@@ -1,0 +1,843 @@
+//! The daemon-free scheduler.
+//!
+//! Honest guarantee: at most one concurrent execution per action key while any
+//! member of the execution's process group holds the inherited action lock; a
+//! finished or cancelled result is published at most once per key; a new
+//! execution can start only after the entire group that held the lock is dead.
+//! This is not "executes exactly once forever": if the supervisor dies before
+//! writing a result, the next requester may execute once the group is dead.
+//!
+//! `ceiling: no fairness without daemon, revisit: when the daemon defaults on`;
+//! `ceiling: result re-execution after supervisor death, revisit: when durable
+//! supervision is required`.
+
+use std::{
+    collections::BTreeMap,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+use xqua_cas::Cas;
+use xqua_home::Home;
+use xqua_os::{Error, FileMode, Fs, Host, LockHandle, LockMode, ProcessTree, RankedFile, Result};
+
+use crate::{
+    action::{ActionKey, ActionSpec, Budget, ProcessOutcome, RelPath, build_key},
+    result::{ResultRecord, load_result, store_result},
+    tree::outputs_tree,
+};
+
+/// Set to `1` in every action's environment, outside the action key. A
+/// `--via cargo` bridge that sees it refuses `conformance.nested_bridge`.
+pub const IN_ACTION_ENV: &str = "XQUA_IN_ACTION";
+
+/// Which output stream a chunk came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stream {
+    /// Standard output.
+    Stdout,
+    /// Standard error.
+    Stderr,
+}
+
+/// A live consumer of an action's output. The CLI writes to its own streams;
+/// the daemon frames chunks to its client.
+pub trait Sink: Send {
+    /// Deliver one chunk.
+    fn data(&mut self, stream: Stream, bytes: &[u8]);
+}
+
+/// A cancellation request shared with a running scheduler.
+#[derive(Clone, Debug)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    /// A fresh, uncancelled token.
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Request cancellation of the process tree.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// True when cancellation was requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// How a request waits for a job slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotWait {
+    /// Wait until the home's `--lock-timeout` deadline, then exit 2
+    /// `lock.timeout`.
+    Deadline,
+    /// Wait with no deadline until a slot frees or the request's cancel token
+    /// is set; a cancelled wait starts no process and writes no result and
+    /// returns `run.cancelled`. Requires `cancel: Some`.
+    UntilCancelled,
+}
+
+/// The code a request cancelled while waiting for a slot returns. No process
+/// started and no result was written.
+pub const RUN_CANCELLED: &str = "run.cancelled";
+
+/// One request to run an action.
+pub struct RunRequest {
+    /// The action to run.
+    pub spec: ActionSpec,
+    /// Absolute root the relative cwd and outputs are resolved against.
+    pub workdir: PathBuf,
+    /// Requesting session id.
+    pub session: String,
+    /// Checkout or worktree label.
+    pub checkout: String,
+    /// Ignore a stored result but still attach to a running execution.
+    pub no_cache: bool,
+    /// Cancellation handle, if the caller can cancel.
+    pub cancel: Option<CancelToken>,
+    /// How to wait for a job slot.
+    pub slot_wait: SlotWait,
+    /// Inherited environment beneath `spec.env`: it reaches the child but
+    /// never the key or the record (the native engine forwards the caller's
+    /// environment to rustc as cargo does).
+    pub base_env: BTreeMap<String, String>,
+    /// A fixed `TMPDIR` replacing the key-derived scratch (a shared engine
+    /// unit's `<store>/scratch/<pre>`). Outside the key, like the default.
+    pub scratch: Option<PathBuf>,
+    /// Extra lock descriptors the supervisor group inherits beside the action
+    /// lock (a shared-store claim), so the OS holds them until every member
+    /// of the group is dead. `FD_CLOEXEC` is cleared in the child only.
+    pub inherit: Vec<std::fs::File>,
+    /// Output consumer.
+    pub sink: Box<dyn Sink>,
+}
+
+/// One request to run an ephemeral (non-cached, lock-free) process such as a
+/// compiled test binary or `rustdoc --test`.
+pub struct EphemeralRequest {
+    /// Executable path.
+    pub program: PathBuf,
+    /// Full argv (`argv[0]` is passed as `arg0` on Unix).
+    pub argv: Vec<String>,
+    /// Working directory for the process.
+    pub workdir: PathBuf,
+    /// Complete environment for the process (never augmented with
+    /// `XQUA_IN_ACTION` or a scheduler-assigned `TMPDIR`).
+    pub env: BTreeMap<String, String>,
+    /// Optional cancellation handle.
+    pub cancel: Option<CancelToken>,
+    /// Live output consumer.
+    pub sink: Box<dyn Sink>,
+}
+
+/// Captured result of an ephemeral execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EphemeralOutcome {
+    /// Exit, signal, or cancellation outcome.
+    pub outcome: ProcessOutcome,
+    /// Captured standard output (up to `budget.output_bytes`).
+    pub stdout: Vec<u8>,
+    /// Captured standard error (up to `budget.output_bytes`).
+    pub stderr: Vec<u8>,
+    /// True when standard output exceeded `budget.output_bytes`.
+    pub stdout_truncated: bool,
+    /// True when standard error exceeded `budget.output_bytes`.
+    pub stderr_truncated: bool,
+    /// Elapsed monotonic milliseconds.
+    pub duration_ms: u64,
+}
+
+struct SpawnParams<'a> {
+    tool_path: &'a Path,
+    invoked: &'a str,
+    argv: &'a [String],
+    cwd: &'a Path,
+    env: &'a BTreeMap<String, String>,
+    inherit: &'a [&'a std::fs::File],
+}
+
+/// What an execution did.
+#[derive(Clone, Debug)]
+pub enum Outcome {
+    /// A stored finished result was returned without executing.
+    Replayed(ResultRecord),
+    /// The action executed and its result was stored.
+    Executed(ResultRecord),
+}
+
+impl Outcome {
+    /// The result record in either case.
+    pub fn record(&self) -> &ResultRecord {
+        match self {
+            Outcome::Replayed(record) | Outcome::Executed(record) => record,
+        }
+    }
+}
+
+/// The scheduler bound to one home.
+pub struct Scheduler<'a> {
+    home: &'a Home,
+    host: &'a Host<'a>,
+    budget: Budget,
+    supervisor: Option<PathBuf>,
+}
+
+impl<'a> Scheduler<'a> {
+    /// Bind the scheduler to a home, its seams, and the fixed job budget.
+    pub fn new(home: &'a Home, host: &'a Host<'a>, budget: Budget) -> Self {
+        Self {
+            home,
+            host,
+            budget,
+            supervisor: None,
+        }
+    }
+
+    /// Run each action behind a supervisor process re-executed from `exe`.
+    ///
+    /// The `xqua` and `xquad` binaries pass their own path so a killed
+    /// requester takes its whole action tree with it. A scheduler left
+    /// without a supervisor spawns the command directly.
+    pub fn with_supervisor(mut self, exe: PathBuf) -> Self {
+        self.supervisor = Some(exe);
+        self
+    }
+
+    /// The key of `spec`, using the PATH in its environment.
+    pub fn key(&self, spec: &ActionSpec) -> Result<ActionKey> {
+        let path = spec.env.get("PATH").map(String::as_str).unwrap_or("");
+        build_key(spec, path)
+    }
+
+    /// Run or attach to one action.
+    pub fn execute(&self, request: RunRequest) -> Result<Outcome> {
+        self.host.barrier()?;
+        let RunRequest {
+            spec,
+            workdir,
+            session,
+            checkout,
+            no_cache,
+            cancel,
+            slot_wait,
+            base_env,
+            scratch,
+            inherit,
+            sink,
+        } = request;
+        if slot_wait == SlotWait::UntilCancelled && cancel.is_none() {
+            return Err(Error::invariant(
+                "scheduler.slot_wait",
+                "a slot wait with no deadline needs a cancel token",
+            ));
+        }
+        let clock = self.host.clock;
+        // `--lock-timeout` bounds each wait, not a long run of many actions:
+        // the deadline restarts here and again before the result is published.
+        let home = self.home.renew_lock_deadline(clock.mono_ns());
+        let deadline = home.lock_deadline_ns();
+        let key = self.key(&spec)?;
+        let request_wall_ms = clock.wall_ms();
+
+        let action_dir = self.home.path("build/actions").join(&key.key);
+        let lock_path = action_dir.join("lock");
+
+        // `--no-cache` ignores a stored result, but attaches to an execution
+        // that is already running: only a non-blocking miss counts as busy.
+        // The action lock keeps its descriptor (the child group inherits it),
+        // so it is acquired through the rank-tracked file variant.
+        let marker = action_dir.join("running");
+        let mut attached = false;
+        let mut marker_before = None;
+        let lock_file: RankedFile = if no_cache {
+            match xqua_os::try_lock_file(&lock_path, LockMode::Exclusive)? {
+                Some(file) => file,
+                None => {
+                    attached = true;
+                    // If the holder is executing it advertised the marker; a
+                    // holder that merely replays clears it.
+                    marker_before = read_marker(self.host.fs, &marker);
+                    #[cfg(feature = "test-hooks")]
+                    attach_notify(self.host.fs);
+                    xqua_os::lock_file(&lock_path, LockMode::Exclusive, deadline, clock)?
+                }
+            }
+        } else {
+            xqua_os::lock_file(&lock_path, LockMode::Exclusive, deadline, clock)?
+        };
+        // Clear any stale marker before deciding, so a holder always leaves a
+        // marker only while it is executing.
+        let _ = self.host.fs.remove_file(&marker);
+
+        // A detached no-cache request never replays, so it skips the lookup
+        // (a miss scans every record pack).
+        if !(no_cache && !attached)
+            && let Some(record) = load_result(&Cas::new(&home, self.host), &key.key)?
+            && should_replay(&record, no_cache, attached, marker_before, request_wall_ms)
+        {
+            return Ok(Outcome::Replayed(record));
+        }
+
+        // Advertise the execution before any slot wait, using the same start
+        // time the result records. A blocked --no-cache caller that saw this
+        // marker attaches; one that only saw a replay executes fresh.
+        let started_at = clock.wall_ms();
+        {
+            let mut marker_file = self
+                .host
+                .fs
+                .create_writer(&marker, FileMode::Private)
+                .map_err(|e| Error::from_io("run.marker", e))?;
+            marker_file
+                .write_all(started_at.to_string().as_bytes())
+                .map_err(|e| Error::from_io("run.marker", e))?;
+        }
+        let slot = match slot_wait {
+            SlotWait::Deadline => self.acquire_slot(deadline).map(Some),
+            SlotWait::UntilCancelled => self.acquire_slot_until(cancel.as_ref()),
+        };
+        let slot: Box<dyn LockHandle> = match slot {
+            Ok(Some(slot)) => slot,
+            Ok(None) => {
+                let _ = self.host.fs.remove_file(&marker);
+                return Err(Error::operational(
+                    RUN_CANCELLED,
+                    "cancelled while waiting for a job slot; nothing ran",
+                ));
+            }
+            Err(error) => {
+                let _ = self.host.fs.remove_file(&marker);
+                return Err(error);
+            }
+        };
+
+        // TMPDIR is key-derived, or fixed by the caller, and never enters the
+        // key.
+        let scratch =
+            scratch.unwrap_or_else(|| self.home.path("build/scratch").join(&key.key).join("tmp"));
+        self.host
+            .fs
+            .create_dir_all(&scratch)
+            .map_err(|e| Error::from_io("run.scratch", e))?;
+
+        let mut child_env = base_env;
+        child_env.extend(spec.env.clone());
+        child_env.insert("TMPDIR".to_string(), scratch.to_string_lossy().into_owned());
+        // Outside the key like TMPDIR. It only ever makes a nested `--via
+        // cargo` bridge refuse; it grants nothing and names no path.
+        child_env.insert(IN_ACTION_ENV.to_string(), "1".to_string());
+
+        // The child and its descendants inherit this descriptor, so the OS
+        // holds the action lock until the whole group is dead. It is made
+        // inheritable in the child only, never in this process, where other
+        // workers fork their own units concurrently.
+
+        let mut inherited: Vec<&std::fs::File> = vec![lock_file.file()];
+        inherited.extend(inherit.iter());
+        let cwd = workdir.join(spec.cwd.as_str());
+        let run = self.spawn_and_collect(
+            SpawnParams {
+                tool_path: &spec.tool.tool_path,
+                invoked: &spec.tool.invoked,
+                argv: &spec.argv,
+                cwd: &cwd,
+                env: &child_env,
+                inherit: &inherited,
+            },
+            cancel,
+            sink,
+        )?;
+        // Ruling U10 (2p P6): the group is reaped and both pipes reached EOF,
+        // so the CPU slot (rank 35) is released before the result is stored.
+        // The action lock (rank 28) stays held until the record is durable
+        // and the marker is gone, which keeps publication at most once.
+        drop(slot);
+
+        let home = self.home.renew_lock_deadline(clock.mono_ns());
+        let cas = Cas::new(&home, self.host);
+        let stdout_blob = cas.put_blob(&run.stdout)?.as_str().to_string();
+        let stderr_blob = cas.put_blob(&run.stderr)?.as_str().to_string();
+        let output_tree = if spec.outputs.is_empty() {
+            String::new()
+        } else {
+            outputs_tree(self.host.fs, &cas, &workdir, &spec.outputs)?
+                .as_str()
+                .to_string()
+        };
+
+        let ended_at = clock.wall_ms();
+        let record = ResultRecord {
+            key: key.key.clone(),
+            platform_key: key.platform_key,
+            task_key: key.task_key,
+            tool: spec.tool.clone(),
+            argv: spec.argv.clone(),
+            cwd: spec.cwd.as_str().to_string(),
+            env: spec.env.clone(),
+            inputs: spec
+                .inputs
+                .iter()
+                .map(|(mount, tree)| (mount.as_str().to_string(), tree.as_str().to_string()))
+                .collect(),
+            outputs: spec
+                .outputs
+                .iter()
+                .map(|out| out.as_str().to_string())
+                .collect(),
+            output_tree,
+            outcome: run.outcome,
+            stdout_blob,
+            stderr_blob,
+            stdout_truncated: run.stdout_truncated,
+            stderr_truncated: run.stderr_truncated,
+            started_at,
+            ended_at,
+            duration_ms: run.duration_ms,
+            session,
+            checkout,
+            host: spec.host.clone(),
+        };
+        // Test-only window between child exit and result publication, so a
+        // crash test can kill the supervisor exactly there. Compiled only with
+        // the `test-hooks` feature, so a release binary has no hook.
+        #[cfg(feature = "test-hooks")]
+        if std::env::var("XQUA_TEST_HOOKS").ok().as_deref() == Some("1")
+            && let Ok(ms) = std::env::var("XQUA_TEST_RESULT_WINDOW_MS")
+            && let Ok(ms) = ms.parse::<u64>()
+            && ms > 0
+        {
+            thread::sleep(Duration::from_millis(ms));
+        }
+        store_result(&cas, &record)?;
+        let _ = self.host.fs.remove_file(&marker);
+        Ok(Outcome::Executed(record))
+    }
+
+    /// Run a non-cached, lock-free child process (e.g. a compiled test binary
+    /// or `rustdoc --test`) after enforcing the W1 barrier.
+    pub fn run_ephemeral(&self, request: EphemeralRequest) -> Result<EphemeralOutcome> {
+        self.host.barrier()?;
+        let Some(invoked) = request.argv.first() else {
+            return Err(Error::operational(
+                "run.spawn",
+                "an ephemeral execution needs a non-empty argv",
+            ));
+        };
+        if request
+            .cancel
+            .as_ref()
+            .is_some_and(CancelToken::is_cancelled)
+        {
+            return Ok(EphemeralOutcome {
+                outcome: ProcessOutcome::Cancelled,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                duration_ms: 0,
+            });
+        }
+        self.spawn_and_collect(
+            SpawnParams {
+                tool_path: &request.program,
+                invoked,
+                argv: &request.argv,
+                cwd: &request.workdir,
+                env: &request.env,
+                inherit: &[],
+            },
+            request.cancel,
+            request.sink,
+        )
+    }
+
+    fn spawn_and_collect(
+        &self,
+        params: SpawnParams<'_>,
+        cancel: Option<CancelToken>,
+        sink: Box<dyn Sink>,
+    ) -> Result<EphemeralOutcome> {
+        let started_ns = self.host.clock.mono_ns();
+        let mut tree = match &self.supervisor {
+            Some(supervisor) => {
+                let supervised = xqua_os::SupervisedCommand {
+                    argv: params.argv,
+                    tool_path: params.tool_path,
+                    cwd: params.cwd,
+                    env: params.env,
+                    supervisor,
+                    inherit: params.inherit,
+                };
+                ProcessTree::spawn_supervised(&supervised)
+            }
+            None => {
+                let mut command = Command::new(params.tool_path);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    command.arg0(params.invoked);
+                }
+                if params.argv.len() > 1 {
+                    command.args(&params.argv[1..]);
+                }
+                command
+                    .current_dir(params.cwd)
+                    .env_clear()
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                for (name, value) in params.env {
+                    command.env(name, value);
+                }
+                for file in params.inherit {
+                    xqua_os::inherit_in_child(&mut command, file);
+                }
+                ProcessTree::spawn(&mut command)
+            }
+        }
+        .map_err(|e| Error::operational("run.spawn", e.to_string()))?;
+        let pid = tree.id();
+
+        let sink = Arc::new(Mutex::new(sink));
+        let limit = self.budget.output_bytes;
+        let stdout_handle = tree
+            .take_stdout()
+            .map(|reader| reader_thread(reader, Stream::Stdout, Arc::clone(&sink), limit));
+        let stderr_handle = tree
+            .take_stderr()
+            .map(|reader| reader_thread(reader, Stream::Stderr, Arc::clone(&sink), limit));
+
+        let killed = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let watcher = cancel.map(|token| {
+            let killed = Arc::clone(&killed);
+            let done = Arc::clone(&done);
+            thread::spawn(move || {
+                while !done.load(Ordering::SeqCst) {
+                    if token.is_cancelled() {
+                        let _ = xqua_os::kill_group(pid);
+                        killed.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+            })
+        });
+
+        let status = tree
+            .wait()
+            .map_err(|e| Error::operational("run.wait", e.to_string()))?;
+        // A cancel that arrived just before the child exited may still have
+        // left descendants alive; never let them outlive a cancelled result.
+        if killed.load(Ordering::SeqCst) {
+            let _ = xqua_os::kill_group(pid);
+            let _ = tree.try_wait();
+        }
+        done.store(true, Ordering::SeqCst);
+        if let Some(handle) = watcher {
+            let _ = handle.join();
+        }
+
+        let (stdout, stdout_truncated) = stdout_handle
+            .map(|handle| handle.join().unwrap_or_default())
+            .unwrap_or_default();
+        let (stderr, stderr_truncated) = stderr_handle
+            .map(|handle| handle.join().unwrap_or_default())
+            .unwrap_or_default();
+        let outcome = if killed.load(Ordering::SeqCst) {
+            ProcessOutcome::Cancelled
+        } else {
+            exit_outcome(&status)
+        };
+        let duration_ms = self.host.clock.mono_ns().saturating_sub(started_ns) / 1_000_000;
+        Ok(EphemeralOutcome {
+            outcome,
+            stdout,
+            stderr,
+            stdout_truncated,
+            stderr_truncated,
+            duration_ms,
+        })
+    }
+
+    /// Poll the slots with no deadline. `None` once `cancel` is set.
+    fn acquire_slot_until(
+        &self,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Option<Box<dyn LockHandle>>> {
+        let max = self.budget.max_jobs();
+        let dir = self.home.path("run/slots");
+        loop {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Ok(None);
+            }
+            for slot in 0..max {
+                let path = dir.join(format!("{slot}.lock"));
+                if let Some(handle) =
+                    xqua_os::try_lock_with(self.host.fs, &path, LockMode::Exclusive)?
+                {
+                    return Ok(Some(handle));
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn acquire_slot(&self, deadline: Option<u64>) -> Result<Box<dyn LockHandle>> {
+        let max = self.budget.max_jobs();
+        let dir = self.home.path("run/slots");
+        let deadline = deadline
+            .unwrap_or_else(|| self.host.clock.mono_ns() + xqua_os::DEFAULT_LOCK_TIMEOUT_NS);
+        loop {
+            for slot in 0..max {
+                let path = dir.join(format!("{slot}.lock"));
+                if let Some(handle) =
+                    xqua_os::try_lock_with(self.host.fs, &path, LockMode::Exclusive)?
+                {
+                    return Ok(handle);
+                }
+            }
+            if self.host.clock.mono_ns() >= deadline {
+                return Err(Error::operational(
+                    "lock.timeout",
+                    format!("timed out waiting for a job slot (max {max})"),
+                ));
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// Test-only barrier: a `--no-cache` requester that found the action busy
+/// touches `<dir>/<pid>` after reading the marker, so a test can hold the
+/// execution until every requester is known to be attached. Compiled only
+/// with the `test-hooks` feature, so a release binary has no hook.
+#[cfg(feature = "test-hooks")]
+fn attach_notify(fs: &dyn Fs) {
+    if std::env::var("XQUA_TEST_HOOKS").ok().as_deref() == Some("1")
+        && let Some(dir) = std::env::var_os("XQUA_TEST_ATTACH_NOTIFY_DIR")
+    {
+        let path = PathBuf::from(dir).join(std::process::id().to_string());
+        let _ = fs.create_writer(&path, FileMode::Private);
+    }
+}
+
+fn read_marker(fs: &dyn Fs, path: &Path) -> Option<u64> {
+    let bytes = fs.read(path).ok()?;
+    std::str::from_utf8(&bytes).ok()?.trim().parse().ok()
+}
+
+/// Whether a stored result may satisfy this request. A finished result replays
+/// unless `--no-cache` asks for a fresh execution. With `--no-cache`, the
+/// caller replays only when it attached to a real execution: either the holder
+/// advertised its marker while the caller was blocked, or the execution
+/// started after the request. A peer that only replayed an older result leaves
+/// no marker and its result is stale, so the caller executes fresh. A signaled
+/// or cancelled result never replays.
+fn should_replay(
+    record: &ResultRecord,
+    no_cache: bool,
+    attached: bool,
+    marker_before: Option<u64>,
+    request_wall_ms: u64,
+) -> bool {
+    if !record.outcome.is_replayable() {
+        return false;
+    }
+    if !no_cache {
+        return true;
+    }
+    if !attached {
+        return false;
+    }
+    let started_after_request = record.started_at >= request_wall_ms;
+    let concurrent_result = marker_before == Some(record.started_at);
+    started_after_request || concurrent_result
+}
+
+/// Map a child exit status to a distinct outcome. A signal death is never an
+/// exercised exit code.
+fn exit_outcome(status: &ExitStatus) -> ProcessOutcome {
+    if let Some(exit) = status.code() {
+        return ProcessOutcome::Exited { exit };
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        ProcessOutcome::Signaled {
+            signal: status.signal().unwrap_or(0),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        ProcessOutcome::Exited { exit: 1 }
+    }
+}
+
+fn reader_thread(
+    mut reader: impl Read + Send + 'static,
+    stream: Stream,
+    sink: Arc<Mutex<Box<dyn Sink>>>,
+    limit: u64,
+) -> thread::JoinHandle<(Vec<u8>, bool)> {
+    thread::spawn(move || {
+        let limit = limit.min(usize::MAX as u64) as usize;
+        let mut all = Vec::new();
+        let mut truncated = false;
+        let mut buffer = [0u8; 8192];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    if all.len() < limit {
+                        let room = limit - all.len();
+                        let take = read.min(room);
+                        all.extend_from_slice(&buffer[..take]);
+                        if take < read {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
+                    }
+                    if let Ok(mut sink) = sink.lock() {
+                        sink.data(stream, &buffer[..read]);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        (all, truncated)
+    })
+}
+
+/// The environment an action runs with: the fixed forwarding set plus declared
+/// `--env` values. Volatile names are not forwarded. `TMPDIR` is added by the
+/// scheduler from the action key and is not part of this map.
+pub fn default_env(declared: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for name in ["PATH", "HOME", "TERM", "LANG", "LC_ALL", "TZ"] {
+        if let Ok(value) = std::env::var(name) {
+            env.insert(name.to_string(), value);
+        }
+    }
+    for name in ["PWD", "SHLVL", "_", "RANDOM"] {
+        env.remove(name);
+    }
+    for (name, value) in declared {
+        env.insert(name.clone(), value.clone());
+    }
+    env
+}
+
+/// Parse a `K=V` environment declaration.
+pub fn parse_env(text: &str) -> Result<(String, String)> {
+    let (name, value) = text
+        .split_once('=')
+        .ok_or_else(|| Error::usage("run.bad_env", format!("{text} is not K=V")))?;
+    if name.is_empty() {
+        return Err(Error::usage("run.bad_env", "--env needs a name"));
+    }
+    Ok((name.to_string(), value.to_string()))
+}
+
+/// Parse a `mount=path` input declaration into a mount name and a relative
+/// path.
+pub fn parse_input(text: &str) -> Result<(crate::action::Mount, RelPath)> {
+    let (mount, path) = text
+        .split_once('=')
+        .ok_or_else(|| Error::usage("run.bad_input", format!("{text} is not mount=path")))?;
+    Ok((crate::action::Mount::parse(mount)?, RelPath::parse(path)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action::ToolId;
+
+    fn record(outcome: ProcessOutcome, started_at: u64) -> ResultRecord {
+        ResultRecord {
+            key: "k".to_string(),
+            platform_key: "p".to_string(),
+            task_key: "t".to_string(),
+            tool: ToolId {
+                invoked: "true".to_string(),
+                tool_path: PathBuf::from("/usr/bin/true"),
+                file_hash: "0".repeat(64),
+                version_hash: "0".repeat(64),
+            },
+            argv: vec!["true".to_string()],
+            cwd: ".".to_string(),
+            env: BTreeMap::new(),
+            inputs: BTreeMap::new(),
+            outputs: Vec::new(),
+            output_tree: String::new(),
+            outcome,
+            stdout_blob: String::new(),
+            stderr_blob: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            started_at,
+            ended_at: started_at,
+            duration_ms: 0,
+            session: "s".to_string(),
+            checkout: "c".to_string(),
+            host: "h".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_no_cache_does_not_replay_an_older_result() {
+        let older = record(ProcessOutcome::Exited { exit: 0 }, 100);
+        // A peer that only replayed this result held the lock, so the caller
+        // attached, but no execution marker was present and the execution
+        // started before the request.
+        assert!(!should_replay(&older, true, true, None, 200));
+        // A real attach to an execution that started after the request does
+        // replay its result.
+        let newer = record(ProcessOutcome::Exited { exit: 0 }, 300);
+        assert!(should_replay(&newer, true, true, None, 200));
+        // A marker matching the stored start means the caller observed the
+        // holder executing.
+        assert!(should_replay(&older, true, true, Some(100), 200));
+        // A stale marker that does not match the stored result means the
+        // execution crashed before publishing, so the caller executes fresh.
+        assert!(!should_replay(&older, true, true, Some(150), 200));
+        // Without an attach, --no-cache always executes.
+        assert!(!should_replay(&newer, true, false, None, 200));
+        // A normal request replays a finished result.
+        assert!(should_replay(&older, false, false, None, 200));
+    }
+
+    #[test]
+    fn test_signaled_result_never_replays() {
+        let signaled = record(ProcessOutcome::Signaled { signal: 9 }, 300);
+        assert!(!should_replay(&signaled, false, false, None, 0));
+        assert!(!should_replay(&signaled, true, true, Some(300), 0));
+        assert_eq!(signaled.outcome.exit_code(), 137);
+        assert_eq!(signaled.outcome.as_str(), "signaled");
+    }
+
+    #[test]
+    fn test_cancelled_result_never_exits_zero() {
+        let cancelled = record(ProcessOutcome::Cancelled, 0);
+        assert!(!should_replay(&cancelled, false, false, None, 0));
+        assert_ne!(cancelled.outcome.exit_code(), 0);
+    }
+}

@@ -1,0 +1,26 @@
+[package]
+name = "xqua-build"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+description = "xqua action model, framed action keys, and the daemon-free scheduler."
+
+[features]
+# Test-only hooks. Off by default so a release binary contains no hook.
+test-hooks = []
+
+[dependencies]
+blake3 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+xqua-cas = { workspace = true }
+xqua-home = { workspace = true }
+xqua-os = { workspace = true }
+
+[dev-dependencies]
+xqua-os-sim = { workspace = true }
+xqua-test-support = { workspace = true }

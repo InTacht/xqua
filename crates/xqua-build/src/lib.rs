@@ -1,0 +1,35 @@
+#![forbid(unsafe_code)]
+//! Actions, framed action keys, result records, and the scheduler.
+//!
+//! An action is a tool identity, an argv, declared inputs, environment, host
+//! and target, and declared outputs. Its key folds the platform part (host,
+//! target, tool identity, PATH) and the task part (arm, cwd, env, inputs,
+//! outputs) with the shared framed hash. Tool identity is resolved through
+//! rustup proxies so a toolchain switch changes the key.
+//!
+//! The scheduler is correct with no daemon: an exclusive action lock is
+//! inherited by the child process group, so at most one execution runs per key
+//! while any member of that group lives; a finished or cancelled result is
+//! published at most once per key. A fixed job budget is enforced with
+//! exclusive slot files, so the limit holds across processes.
+//!
+//! `ceiling: no hermetic sandbox, revisit: phase 2`;
+//! `ceiling: fixed per-job reservation, revisit: phase 2`.
+
+mod action;
+mod result;
+mod scheduler;
+mod tree;
+
+pub use action::{
+    ActionKey, ActionSpec, Budget, Mount, ProcessOutcome, RelPath, ToolId, build_key, resolve_tool,
+    tool_at,
+};
+pub use result::{ResultRecord, load_result, store_result};
+pub use scheduler::{
+    CancelToken, EphemeralOutcome, EphemeralRequest, IN_ACTION_ENV, Outcome, RUN_CANCELLED,
+    RunRequest, Scheduler, Sink, SlotWait, Stream, default_env, parse_env, parse_input,
+};
+pub use tree::{TreeInput, outputs_tree, tree_from_inputs, tree_from_paths};
+/// The crate's stable failure codes are constructed with [`xqua_os::Error`].
+pub use xqua_os::{Error, Result};

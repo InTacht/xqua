@@ -1,0 +1,884 @@
+//! The daemon process: one exclusive lock, one unix socket, a bounded worker
+//! pool with round-robin fairness across sessions, and cancellation.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    io::Write,
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+use xqua_build::{ActionSpec, Budget, CancelToken, Outcome, RunRequest, Scheduler, Sink, Stream};
+use xqua_home::{Home, RealEnv};
+use xqua_os::{Error, Host, Result};
+use xqua_record::EventLog;
+
+use crate::proto::{
+    FrameError, PROTO_MAX, PROTO_MIN, Request, encode_hex, parse_request, read_frame, write_frame,
+};
+
+/// How long a finished job's result stays available to a racing attach. The
+/// result is also in the CAS, so this only covers the attach window.
+const RESULT_TTL_MS: u64 = 60_000;
+
+/// Run `xquad` until shutdown. Returns the process exit code.
+pub fn serve() -> i32 {
+    let host = Host::real();
+    let home = match Home::resolve(&RealEnv, &host).and_then(|home| {
+        home.ensure_with(&host, None, Some(&xqua_record::JournalUpgrade))?;
+        Ok(home)
+    }) {
+        Ok(home) => home,
+        Err(error) => {
+            eprintln!("xquad: {}: {}", error.code, error.message);
+            return error.exit;
+        }
+    };
+    match run(&home, &host) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("xquad: {}: {}", error.code, error.message);
+            error.exit
+        }
+    }
+}
+
+/// The path of the daemon socket under `home`.
+pub fn socket_path(home: &Home) -> Result<PathBuf> {
+    let path = home.run_dir().join("xquad.sock");
+    if path.as_os_str().len() > 107 {
+        return Err(Error::operational(
+            "daemon.socket_path_too_long",
+            format!(
+                "{} is longer than the 107-byte unix socket limit; set a shorter XQUA_HOME",
+                path.display()
+            ),
+        ));
+    }
+    Ok(path)
+}
+
+/// The path of the daemon liveness lock under `home`. The daemon holds it
+/// exclusive; probes only try it shared.
+pub fn lock_path(home: &Home) -> PathBuf {
+    home.run_dir().join("xquad.lock")
+}
+
+/// The single-instance lock, taken only by daemons and never by probes.
+fn instance_lock_path(home: &Home) -> PathBuf {
+    home.run_dir().join("xquad.instance.lock")
+}
+
+/// How long a starting daemon waits for probes to release the liveness lock.
+const LIVENESS_WAIT: Duration = Duration::from_secs(2);
+
+/// Take the liveness lock exclusive, retrying for up to [`LIVENESS_WAIT`]
+/// while probes hold it shared. `None` means another holder kept it.
+fn acquire_liveness(home: &Home) -> Result<Option<std::fs::File>> {
+    let deadline = std::time::Instant::now() + LIVENESS_WAIT;
+    loop {
+        if let Some(file) = xqua_os::try_lock(&lock_path(home), xqua_os::LockMode::Exclusive)? {
+            return Ok(Some(file));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// One action outcome delivered to a submitter or an attached waiter.
+type JobOutcome = std::result::Result<xqua_build::ResultRecord, String>;
+
+struct Job {
+    key: String,
+    spec: ActionSpec,
+    workdir: PathBuf,
+    session: String,
+    checkout: String,
+    no_cache: bool,
+    token: CancelToken,
+    done: mpsc::Sender<JobOutcome>,
+}
+
+/// Everything about one action key, guarded by a single mutex: whether it is
+/// active, its cancel token, its attached waiters and live-output subscribers,
+/// and its completed result. Keeping all of it under one lock is what closes
+/// the attach race: a request either sees the completion and returns it, or
+/// registers before the completion drains the waiters.
+struct JobState {
+    running: bool,
+    token: Option<CancelToken>,
+    waiters: Vec<mpsc::Sender<JobOutcome>>,
+    subscribers: Vec<Arc<Mutex<UnixStream>>>,
+    result: Option<JobOutcome>,
+    started_ms: u64,
+    finished_ms: u64,
+}
+
+struct Shared {
+    home: Home,
+    daemon_id: String,
+    max_jobs: u32,
+    stop: AtomicBool,
+    running_sessions: Mutex<BTreeMap<String, u32>>,
+    running_total: AtomicU32,
+    queued: AtomicU32,
+    jobs: Mutex<BTreeMap<String, JobState>>,
+    queue: Mutex<VecDeque<Job>>,
+}
+
+fn now_ms() -> u64 {
+    Host::real().clock.wall_ms()
+}
+
+/// Drop completed entries older than the attach window.
+fn prune_jobs(jobs: &mut BTreeMap<String, JobState>) {
+    let now = now_ms();
+    jobs.retain(|_, state| {
+        state.running
+            || state.result.is_none()
+            || now.saturating_sub(state.finished_ms) < RESULT_TTL_MS
+    });
+}
+
+fn run(home: &Home, host: &Host<'_>) -> Result<()> {
+    let fs = host.fs;
+    fs.create_dir_all(&home.run_dir())
+        .map_err(|e| Error::from_io("daemon.run_dir", e))?;
+    let _ = std::fs::set_permissions(home.run_dir(), std::fs::Permissions::from_mode(0o700));
+
+    // Daemons alone race for the instance lock, so a probe can never make a
+    // starting daemon believe another instance owns the home.
+    let Some(_instance) =
+        xqua_os::try_lock(&instance_lock_path(home), xqua_os::LockMode::Exclusive)?
+    else {
+        // Another instance owns the home. Never remove its socket.
+        eprintln!("xquad: another daemon is already running");
+        return Ok(());
+    };
+    // Probes hold the liveness lock shared only for one try, so waiting them
+    // out is short. A holder that outlasts the wait is not proof of a running
+    // daemon (it may be a stuck probe or a daemon from an older release that
+    // does not take the instance lock), so this start fails instead of
+    // reporting success.
+    let Some(_lock) = acquire_liveness(home)? else {
+        return Err(Error::operational(
+            "daemon.start_contended",
+            format!(
+                "{} stayed held for {} s; no daemon was started",
+                lock_path(home).display(),
+                LIVENESS_WAIT.as_secs()
+            ),
+        ));
+    };
+
+    let socket_path = socket_path(home)?;
+    if fs.metadata(&socket_path).is_ok() {
+        // We own the lock, so any existing socket is stale.
+        fs.remove_file(&socket_path)
+            .map_err(|e| Error::from_io("daemon.stale_socket", e))?;
+    }
+    let listener = UnixListener::bind(&socket_path)
+        .map_err(|e| Error::operational("daemon.bind", e.to_string()))?;
+    let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| Error::from_io("daemon.nonblocking", e))?;
+
+    let config = home.config(host)?;
+    let budget = Budget::from_config(&config);
+    let daemon_id = xqua_os::random_16_hex().map_err(|e| Error::from_io("daemon.id", e))?;
+    let shared = Arc::new(Shared {
+        home: home.clone(),
+        daemon_id,
+        max_jobs: budget.max_jobs(),
+        stop: AtomicBool::new(false),
+        running_sessions: Mutex::new(BTreeMap::new()),
+        running_total: AtomicU32::new(0),
+        queued: AtomicU32::new(0),
+        jobs: Mutex::new(BTreeMap::new()),
+        queue: Mutex::new(VecDeque::new()),
+    });
+    {
+        let dispatcher = Arc::clone(&shared);
+        thread::spawn(move || dispatch(dispatcher));
+    }
+
+    while !shared.stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let shared = Arc::clone(&shared);
+                thread::spawn(move || handle(stream, shared));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => {
+                return Err(Error::operational("daemon.accept", error.to_string()));
+            }
+        }
+    }
+    let _ = fs.remove_file(&socket_path);
+    Ok(())
+}
+
+fn dispatch(shared: Arc<Shared>) {
+    while !shared.stop.load(Ordering::SeqCst) {
+        if shared.running_total.load(Ordering::SeqCst) < shared.max_jobs
+            && let Some(job) = pop_fair(&shared)
+        {
+            start_worker(Arc::clone(&shared), job);
+            continue;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Pick the next job: FIFO within a session, round-robin across sessions, and
+/// no session above `max(1, max_jobs / active_sessions)` while a peer waits.
+fn pop_fair(shared: &Shared) -> Option<Job> {
+    let mut queue = shared.queue.lock().ok()?;
+    if queue.is_empty() {
+        return None;
+    }
+    let sessions: BTreeSet<&str> = queue.iter().map(|job| job.session.as_str()).collect();
+    let active = sessions.len().max(1) as u32;
+    let cap = (shared.max_jobs / active).max(1);
+    let running = shared.running_sessions.lock().ok()?;
+    for index in 0..queue.len() {
+        let session = &queue[index].session;
+        if running.get(session).copied().unwrap_or(0) < cap {
+            return queue.remove(index);
+        }
+    }
+    queue.pop_front()
+}
+
+fn start_worker(shared: Arc<Shared>, job: Job) {
+    shared.queued.fetch_sub(1, Ordering::SeqCst);
+    shared.running_total.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut running) = shared.running_sessions.lock() {
+        *running.entry(job.session.clone()).or_insert(0) += 1;
+    }
+    thread::spawn(move || run_job(shared, job));
+}
+
+fn run_job(shared: Arc<Shared>, job: Job) {
+    if let Ok(mut jobs) = shared.jobs.lock()
+        && let Some(state) = jobs.get_mut(&job.key)
+    {
+        state.started_ms = now_ms();
+    }
+    let home = shared.home.clone();
+    let host = Host::real();
+    let budget = home
+        .config(&host)
+        .map(|config| Budget::from_config(&config))
+        .unwrap_or(Budget {
+            cpu: 1,
+            mem_bytes: 1,
+            mem_per_job: 1,
+            output_bytes: 1,
+        });
+    let mut scheduler = Scheduler::new(&home, &host, budget);
+    // Re-execute xquad as the action supervisor so killing the daemon takes the
+    // whole action tree with it.
+    if let Ok(exe) = std::env::current_exe() {
+        scheduler = scheduler.with_supervisor(exe);
+    }
+    let sink = Box::new(FrameSink {
+        shared: Arc::clone(&shared),
+        key: job.key.clone(),
+    });
+    let request = RunRequest {
+        spec: job.spec,
+        workdir: job.workdir,
+        session: job.session.clone(),
+        checkout: job.checkout,
+        no_cache: job.no_cache,
+        cancel: Some(job.token.clone()),
+        slot_wait: xqua_build::SlotWait::Deadline,
+        base_env: Default::default(),
+        scratch: None,
+        inherit: Vec::new(),
+        sink,
+    };
+    let outcome = scheduler.execute(request);
+    let message = match outcome {
+        Ok(Outcome::Replayed(record)) | Ok(Outcome::Executed(record)) => Ok(record),
+        Err(error) => Err(format!("{}: {}", error.code, error.message)),
+    };
+
+    // Test-only window between the action result and its publication to the
+    // submitter, so a crash test can kill the daemon exactly there. Compiled
+    // only with the `test-hooks` feature.
+    #[cfg(feature = "test-hooks")]
+    if std::env::var("XQUA_TEST_HOOKS").ok().as_deref() == Some("1")
+        && let Ok(ms) = std::env::var("XQUA_TEST_DAEMON_RESULT_WINDOW_MS")
+        && let Ok(ms) = ms.parse::<u64>()
+        && ms > 0
+    {
+        thread::sleep(Duration::from_millis(ms));
+    }
+
+    // Completion, waiter drain, and subscriber clear happen under the one jobs
+    // lock, so a concurrent submit either sees this result or registered its
+    // waiter before the drain. There is no window that orphans a waiter.
+    let waiters = match shared.jobs.lock() {
+        Ok(mut jobs) => {
+            if let Some(state) = jobs.get_mut(&job.key) {
+                state.running = false;
+                state.token = None;
+                state.result = Some(message.clone());
+                state.finished_ms = now_ms();
+                state.subscribers.clear();
+                std::mem::take(&mut state.waiters)
+            } else {
+                Vec::new()
+            }
+        }
+        Err(_) => Vec::new(),
+    };
+    for waiter in waiters {
+        let _ = waiter.send(message.clone());
+    }
+    let _ = job.done.send(message);
+    shared.running_total.fetch_sub(1, Ordering::SeqCst);
+    if let Ok(mut running) = shared.running_sessions.lock()
+        && let Some(count) = running.get_mut(&job.session)
+    {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            running.remove(&job.session);
+        }
+    }
+    if let Ok(mut jobs) = shared.jobs.lock() {
+        prune_jobs(&mut jobs);
+    }
+}
+
+/// Broadcasts live raw output chunks to every subscriber of one action key.
+struct FrameSink {
+    shared: Arc<Shared>,
+    key: String,
+}
+
+impl Sink for FrameSink {
+    fn data(&mut self, stream: Stream, bytes: &[u8]) {
+        let subscribers = match self.shared.jobs.lock() {
+            Ok(jobs) => jobs
+                .get(&self.key)
+                .map(|state| state.subscribers.clone())
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        let kind = match stream {
+            Stream::Stdout => "stdout",
+            Stream::Stderr => "stderr",
+        };
+        // Hex keeps invalid UTF-8 and split multi-byte characters intact.
+        let frame = json!({"type": kind, "data_hex": encode_hex(bytes)});
+        for writer in subscribers {
+            if let Ok(mut writer) = writer.lock() {
+                let _ = write_frame(&mut *writer, &frame);
+            }
+        }
+    }
+}
+
+fn handle(stream: UnixStream, shared: Arc<Shared>) {
+    let writer = match stream.try_clone() {
+        Ok(clone) => Arc::new(Mutex::new(clone)),
+        Err(_) => return,
+    };
+    match handshake(&stream, &writer, &shared) {
+        Ok(()) => {}
+        Err(()) => return,
+    }
+    let mut stream = stream;
+    loop {
+        let frame = match read_frame(&mut stream) {
+            Ok(frame) => frame,
+            Err(FrameError::TooLarge) => {
+                let _ = send_error(&writer, "daemon.frame_too_large", "a frame exceeds 8 MiB");
+                break;
+            }
+            Err(_) => break,
+        };
+        let request = match parse_request(&frame) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = send_error(&writer, &error.code, &error.message);
+                continue;
+            }
+        };
+        match request {
+            Request::Submit {
+                spec,
+                workdir,
+                session,
+                checkout,
+                no_cache,
+            } => {
+                submit(*spec, workdir, session, checkout, no_cache, writer, shared);
+                break;
+            }
+            Request::Cancel { key } => {
+                if let Ok(jobs) = shared.jobs.lock()
+                    && let Some(state) = jobs.get(&key)
+                    && let Some(token) = &state.token
+                {
+                    token.cancel();
+                }
+                let _ = write_frame(
+                    &mut *writer.lock().expect("writer"),
+                    &json!({"type": "status", "cancelled": key}),
+                );
+            }
+            Request::Subscribe { since } => {
+                subscribe(since, &writer, &shared);
+                break;
+            }
+            Request::Status => {
+                let frame = status_frame(&shared);
+                let _ = write_frame(&mut *writer.lock().expect("writer"), &frame);
+            }
+            Request::Shutdown => {
+                let frame = status_frame(&shared);
+                let _ = write_frame(&mut *writer.lock().expect("writer"), &frame);
+                shared.stop.store(true, Ordering::SeqCst);
+                break;
+            }
+        }
+    }
+}
+
+fn handshake(
+    stream: &UnixStream,
+    writer: &Arc<Mutex<UnixStream>>,
+    shared: &Shared,
+) -> std::result::Result<(), ()> {
+    let mut reader = stream;
+    let hello = match read_frame(&mut reader) {
+        Ok(frame) => frame,
+        Err(FrameError::TooLarge) => {
+            let _ = send_error(writer, "daemon.frame_too_large", "a frame exceeds 8 MiB");
+            return Err(());
+        }
+        Err(_) => return Err(()),
+    };
+    if hello.get("type").and_then(Value::as_str) != Some("hello") {
+        let _ = send_error(
+            writer,
+            "daemon.bad_handshake",
+            "the first frame must be hello",
+        );
+        return Err(());
+    }
+    let proto = hello.get("proto").and_then(Value::as_u64).unwrap_or(0) as u32;
+    if !(PROTO_MIN..=PROTO_MAX).contains(&proto) {
+        let _ = send_error(
+            writer,
+            "daemon.incompatible_protocol",
+            &format!("protocol {proto} is outside {PROTO_MIN}..={PROTO_MAX}"),
+        );
+        return Err(());
+    }
+    let welcome = json!({
+        "type": "welcome",
+        "v": 1,
+        "daemon_id": shared.daemon_id,
+        "proto_min": PROTO_MIN,
+        "proto_max": PROTO_MAX,
+    });
+    let _ = write_frame(&mut *writer.lock().expect("writer"), &welcome);
+    Ok(())
+}
+
+fn submit(
+    spec: ActionSpec,
+    workdir: PathBuf,
+    session: String,
+    checkout: String,
+    no_cache: bool,
+    writer: Arc<Mutex<UnixStream>>,
+    shared: Arc<Shared>,
+) {
+    let host = Host::real();
+    let scheduler = Scheduler::new(
+        &shared.home,
+        &host,
+        Budget {
+            cpu: shared.max_jobs,
+            mem_bytes: 1,
+            mem_per_job: 1,
+            output_bytes: u64::MAX,
+        },
+    );
+    let key = match scheduler.key(&spec) {
+        Ok(key) => key.key,
+        Err(error) => {
+            let _ = send_error(&writer, &error.code, &error.message);
+            return;
+        }
+    };
+    let request_wall_ms = now_ms();
+
+    // One lock covers running, waiters, subscribers, and the completed result.
+    let mut jobs = match shared.jobs.lock() {
+        Ok(jobs) => jobs,
+        Err(_) => {
+            let _ = send_error(&writer, "daemon.state", "the job table is poisoned");
+            return;
+        }
+    };
+    prune_jobs(&mut jobs);
+    if let Some(state) = jobs.get(&key) {
+        if let Some(result) = state.result.clone() {
+            // Only a replayable (exited) result may satisfy a request. A
+            // signaled or cancelled result is never a cache hit, and a
+            // --no-cache caller accepts only an execution that started after
+            // its request.
+            let replayable = matches!(&result, Ok(record) if record.outcome.is_replayable());
+            if replayable && (!no_cache || state.started_ms >= request_wall_ms) {
+                drop(jobs);
+                deliver(&writer, result);
+                return;
+            }
+        } else if state.running {
+            // Register under the same lock the completion drains. Afterwards a
+            // completion either already happened (and its result is stored) or
+            // will see this waiter.
+            let (sender, receiver) = mpsc::channel();
+            if let Some(state) = jobs.get_mut(&key) {
+                state.waiters.push(sender);
+                state.subscribers.push(Arc::clone(&writer));
+            }
+            drop(jobs);
+            let _ = write_frame(
+                &mut *writer.lock().expect("writer"),
+                &json!({"type": "attached", "key": key}),
+            );
+            match receiver.recv_timeout(Duration::from_secs(3600)) {
+                Ok(result) => deliver(&writer, result),
+                Err(_) => {
+                    let _ = send_error(&writer, "daemon.timeout", "the action did not finish");
+                }
+            }
+            return;
+        }
+    }
+
+    // No active or retained job: start a fresh one. Its subscriber list starts
+    // with this connection so the submitter sees live output.
+    let token = CancelToken::new();
+    jobs.insert(
+        key.clone(),
+        JobState {
+            running: true,
+            token: Some(token.clone()),
+            waiters: Vec::new(),
+            subscribers: vec![Arc::clone(&writer)],
+            result: None,
+            started_ms: 0,
+            finished_ms: 0,
+        },
+    );
+    drop(jobs);
+    let _ = write_frame(
+        &mut *writer.lock().expect("writer"),
+        &json!({"type": "queued", "key": key}),
+    );
+    let (done, receiver) = mpsc::channel();
+    shared.queued.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut queue) = shared.queue.lock() {
+        queue.push_back(Job {
+            key: key.clone(),
+            spec,
+            workdir,
+            session,
+            checkout,
+            no_cache,
+            token,
+            done,
+        });
+    }
+    match receiver.recv_timeout(Duration::from_secs(3600)) {
+        Ok(result) => deliver(&writer, result),
+        Err(_) => {
+            let _ = send_error(&writer, "daemon.timeout", "the action did not finish");
+        }
+    }
+}
+
+fn deliver(writer: &Arc<Mutex<UnixStream>>, outcome: JobOutcome) {
+    match outcome {
+        Ok(record) => send_result(writer, &record),
+        Err(message) => {
+            let _ = send_error(writer, "daemon.action_failed", &message);
+        }
+    }
+}
+
+fn send_result(writer: &Arc<Mutex<UnixStream>>, record: &xqua_build::ResultRecord) {
+    let frame = json!({"type": "result", "record": record});
+    let _ = write_frame(&mut *writer.lock().expect("writer"), &frame);
+}
+
+fn subscribe(since: Option<String>, writer: &Arc<Mutex<UnixStream>>, shared: &Shared) {
+    let host = Host::real();
+    let events = EventLog::new(&shared.home, &host);
+    let mut cursor = since;
+    let mut journal_cursor = None;
+    loop {
+        if shared.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        match events.read_next(cursor.as_deref(), &mut journal_cursor) {
+            Ok(batch) => {
+                for event in batch {
+                    let frame = json!({"type": "event", "event": event});
+                    if write_frame(&mut *writer.lock().expect("writer"), &frame).is_err() {
+                        return;
+                    }
+                    cursor = Some(format!("v1:{}", event.seq));
+                }
+            }
+            Err(error) => {
+                let _ = send_error(writer, &error.code, &error.message);
+                return;
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn status_frame(shared: &Shared) -> Value {
+    json!({
+        "type": "status",
+        "daemon_id": shared.daemon_id,
+        "pid": std::process::id(),
+        "running": shared.running_total.load(Ordering::SeqCst),
+        "queued": shared.queued.load(Ordering::SeqCst),
+        "max_jobs": shared.max_jobs,
+    })
+}
+
+fn send_error(writer: &Arc<Mutex<UnixStream>>, code: &str, message: &str) -> std::io::Result<()> {
+    let frame = json!({"type": "error", "code": code, "message": message});
+    let mut guard = writer.lock().expect("writer");
+    let result = write_frame(&mut *guard, &frame);
+    let _ = guard.flush();
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use xqua_build::{ActionSpec, RelPath, ToolId, default_env, resolve_tool};
+    use xqua_home::MapEnv;
+
+    use super::*;
+
+    fn fixture(tag: &str) -> (PathBuf, Home, ActionSpec) {
+        let dir = xqua_test_support::scratch(&format!("server-unit-{tag}"));
+        let home_dir = dir.join("home");
+        std::fs::create_dir_all(&home_dir).expect("home dir");
+        let env = MapEnv::new().with_var("XQUA_HOME", home_dir.to_string_lossy().into_owned());
+        let host = Host::real();
+        let home = Home::resolve(&env, &host).expect("resolve home");
+        home.ensure(&host).expect("ensure home");
+        let env = default_env(&BTreeMap::new());
+        let path = env.get("PATH").cloned().unwrap_or_default();
+        let tool = resolve_tool("true", &path).expect("tool");
+        let spec = ActionSpec {
+            tool,
+            argv: vec!["true".to_string()],
+            cwd: RelPath::parse(".").unwrap(),
+            inputs: BTreeMap::new(),
+            env,
+            host: "h".to_string(),
+            target: "t".to_string(),
+            outputs: Vec::new(),
+        };
+        (dir, home, spec)
+    }
+
+    fn shared(home: Home) -> Arc<Shared> {
+        Arc::new(Shared {
+            home,
+            daemon_id: "test".to_string(),
+            max_jobs: 4,
+            stop: AtomicBool::new(false),
+            running_sessions: Mutex::new(BTreeMap::new()),
+            running_total: AtomicU32::new(0),
+            queued: AtomicU32::new(0),
+            jobs: Mutex::new(BTreeMap::new()),
+            queue: Mutex::new(VecDeque::new()),
+        })
+    }
+
+    fn record() -> xqua_build::ResultRecord {
+        xqua_build::ResultRecord {
+            key: "k".to_string(),
+            platform_key: "p".to_string(),
+            task_key: "t".to_string(),
+            tool: ToolId {
+                invoked: "true".to_string(),
+                tool_path: PathBuf::from("/usr/bin/true"),
+                file_hash: "0".repeat(64),
+                version_hash: "0".repeat(64),
+            },
+            argv: vec!["true".to_string()],
+            cwd: ".".to_string(),
+            env: BTreeMap::new(),
+            inputs: BTreeMap::new(),
+            outputs: Vec::new(),
+            output_tree: String::new(),
+            outcome: xqua_build::ProcessOutcome::Exited { exit: 0 },
+            stdout_blob: String::new(),
+            stderr_blob: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            started_at: 1,
+            ended_at: 2,
+            duration_ms: 1,
+            session: "s".to_string(),
+            checkout: "c".to_string(),
+            host: "h".to_string(),
+        }
+    }
+
+    fn key_of(home: &Home, spec: &ActionSpec) -> String {
+        let host = Host::real();
+        let scheduler = Scheduler::new(
+            home,
+            &host,
+            Budget {
+                cpu: 4,
+                mem_bytes: 1,
+                mem_per_job: 1,
+                output_bytes: 1,
+            },
+        );
+        scheduler.key(spec).expect("key").key
+    }
+
+    /// Deterministic channel-stepped interleaving: a request registers while
+    /// the key is active, then completion drains the waiters under the same
+    /// lock. The request must get the result, never hang.
+    #[test]
+    fn test_attach_registration_is_drained() {
+        let (dir, home, spec) = fixture("drain");
+        let shared = shared(home.clone());
+        let key = key_of(&home, &spec);
+        shared.jobs.lock().unwrap().insert(
+            key.clone(),
+            JobState {
+                running: true,
+                token: Some(CancelToken::new()),
+                waiters: Vec::new(),
+                subscribers: Vec::new(),
+                result: None,
+                started_ms: 1,
+                finished_ms: 0,
+            },
+        );
+        let (server, mut client) = UnixStream::pair().expect("pair");
+        let writer = Arc::new(Mutex::new(server));
+        let shared_for_submit = Arc::clone(&shared);
+        let handle = thread::spawn(move || {
+            submit(
+                spec,
+                dir,
+                "s".to_string(),
+                "c".to_string(),
+                false,
+                writer,
+                shared_for_submit,
+            )
+        });
+        let start = Instant::now();
+        loop {
+            let registered = shared
+                .jobs
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map(|state| state.waiters.len())
+                .unwrap_or(0);
+            if registered == 1 {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "no waiter registered"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let waiters = {
+            let mut jobs = shared.jobs.lock().unwrap();
+            let state = jobs.get_mut(&key).expect("state");
+            state.running = false;
+            state.token = None;
+            state.result = Some(Ok(record()));
+            state.finished_ms = now_ms();
+            std::mem::take(&mut state.waiters)
+        };
+        for waiter in waiters {
+            let _ = waiter.send(Ok(record()));
+        }
+        handle.join().expect("submit");
+        let attached = read_frame(&mut client).expect("attached");
+        assert_eq!(attached["type"].as_str(), Some("attached"));
+        let result = read_frame(&mut client).expect("result");
+        assert_eq!(result["type"].as_str(), Some("result"));
+    }
+
+    /// A completion stored before a request arrives is returned immediately.
+    #[test]
+    fn test_completed_result_is_returned() {
+        let (dir, home, spec) = fixture("completed");
+        let shared = shared(home.clone());
+        let key = key_of(&home, &spec);
+        shared.jobs.lock().unwrap().insert(
+            key,
+            JobState {
+                running: false,
+                token: None,
+                waiters: Vec::new(),
+                subscribers: Vec::new(),
+                result: Some(Ok(record())),
+                started_ms: 1,
+                finished_ms: now_ms(),
+            },
+        );
+        let (server, mut client) = UnixStream::pair().expect("pair");
+        let writer = Arc::new(Mutex::new(server));
+        submit(
+            spec,
+            dir,
+            "s".to_string(),
+            "c".to_string(),
+            false,
+            writer,
+            shared,
+        );
+        let result = read_frame(&mut client).expect("result");
+        assert_eq!(result["type"].as_str(), Some("result"));
+    }
+}

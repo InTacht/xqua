@@ -1,0 +1,34 @@
+[package]
+name = "xqua-daemon"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+description = "xquad: the optional xqua scheduler daemon."
+
+[features]
+# Test-only hooks. Off by default so a release binary contains no hook.
+test-hooks = []
+
+[lib]
+name = "xqua_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "xquad"
+path = "src/main.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+xqua-build = { workspace = true }
+xqua-cas = { workspace = true }
+xqua-home = { workspace = true }
+xqua-os = { workspace = true }
+xqua-record = { workspace = true }
+
+[dev-dependencies]
+xqua-test-support = { workspace = true }
