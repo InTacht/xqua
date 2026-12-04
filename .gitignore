@@ -1,0 +1,11 @@
+target/
+out/
+.xqua/
+.DS_Store
+/dist/
+/target-*
+/.tools/
+*.xquapkg
+
+# Editor and tool folders
+/.vscode/

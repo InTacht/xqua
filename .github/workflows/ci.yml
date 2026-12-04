@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install components
+        run: rustup component add clippy
+      - name: Install nightly rustfmt
+        # rustfmt.toml uses unstable options (import grouping), so CI formats
+        # with `cargo +nightly fmt`, as CONTRIBUTING asks.
+        run: rustup toolchain install nightly --profile minimal --component rustfmt
+      - name: Format
+        run: cargo +nightly fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Feature matrix checks
+        run: |
+          cargo check --locked -p xqua-cli --no-default-features
+          cargo check --locked -p xqua-rs --features tokio_shim --all-targets
+          cargo check --locked -p xqua-rs --features dual_runtime --all-targets
+      - name: Test
+        # Integration tests require an isolated XQUA_HOME; target/ is local to the
+        # runner and never shared with the real ~/.xqua.
+        env:
+          XQUA_HOME: ${{ github.workspace }}/target/xqua-home
+        run: cargo test --locked --workspace
+      - name: Simulation smoke
+        run: cargo run --locked -p xqua-cli -- sim --suite all

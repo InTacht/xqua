@@ -1,0 +1,64 @@
+# Contributing Guide
+
+Contributions are welcome. Before writing code, read [AGENTS.md](AGENTS.md) and the architecture notes under [docs/](docs/architecture.md) for workspace invariants, lock ranks, and verification commands.
+
+Keep each pull request focused on one thing, avoid unrelated refactors or reformatting, and never emit em dashes (`\u2014`) in code comments, docs, or prose.
+
+## Scope
+
+`xqua` comprises the `xqua` CLI (`xqua-cli`), the optional `xquad` daemon (`xqua-daemon`), the deterministic simulation crates (`xqua-rs`, `xqua-sim`, `xqua-sim-packs`), the OS seam and storage crates (`xqua-os`, `xqua-os-sim`, `xqua-home`, `xqua-cas`, `xqua-record`), workspace/session management (`xqua-git`, `xqua-workspace`, `xqua-session`), and the Rust build toolchain (`xqua-build`, `xqua-eco-rust`, `xqua-fetch`, `xqua-bridge`, `xqua-engine`, `xqua-test-support`).
+
+All production dependency edges are guarded by `crates/xqua-cas/tests/dag.rs` (`test_dag_no_sim_in_production`). Any new third-party dependency must be exact-pinned in `[workspace.dependencies]` and justified against the allowlist. Never commit `xqua.lock` to the repository root.
+
+## Checks
+
+Run these checks before opening a pull request:
+
+```sh
+cargo +nightly fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo check --locked -p xqua-cli --no-default-features
+cargo check -p xqua-rs --features tokio_shim --all-targets
+cargo check -p xqua-rs --features dual_runtime --all-targets
+env -u XQUA_HOME cargo test --locked --workspace
+```
+
+When touching scheduler crash windows, capacity grants, or the W1 write-ahead barrier, also run the opt-in `test-hooks` suites:
+
+```sh
+cargo test --locked -p xqua-cli --features test-hooks --test scheduler --test journal_wal --test capacity_bench
+cargo test --locked -p xqua-daemon --features test-hooks
+```
+
+For end-to-end and self-dogfooding verification (using an isolated `XQUA_HOME` outside `/tmp` and `~/.xqua`):
+
+```sh
+make dogfood
+XQUA_HOME=$HOME/.xqua-e2e/run1 scripts/e2e/foundation.sh --slice a
+XQUA_HOME=$HOME/.xqua-e2e/run1 scripts/e2e/foundation.sh --slice b
+XQUA_HOME=$HOME/.xqua-e2e/run1 scripts/e2e/foundation.sh --slice c --daemon down
+XQUA_HOME=$HOME/.xqua-e2e/run1 scripts/e2e/foundation.sh --slice c --daemon up
+for s in 2a 2b 2d 2f 2t; do
+  XQUA_HOME=$HOME/.xqua-e2e/run2 scripts/e2e/toolchain.sh --slice "$s"
+done
+```
+
+Performance benchmarks live in `scripts/bench/bench.sh` and `scripts/bench/report.py`.
+
+## Commits and Pull Requests
+
+Commit subjects and pull request titles name the area first, then state what changed as an imperative sentence:
+
+```text
+<area>: <What the change does>
+```
+
+The area is a crate name without its `xqua-` prefix (`cli`, `rs`, `sim`, `sim-packs`, `os`, `os-sim`, `home`, `cas`, `record`, `git`, `workspace`, `session`, `build`, `daemon`, `eco-rust`, `fetch`, `bridge`, `engine`, `test-support`), or `docs`, `ci`, `scripts`. Do not use conventional commit prefixes (`fix:`, `feat:`, `chore:`). Wrap commit bodies at 72 columns and explain why the change was made.
+
+## AI-Assisted Contributions
+
+AI-assisted development is welcome. The contributor remains responsible for the result: changes must be focused, verified by real tests, and reviewed against [AGENTS.md](AGENTS.md).
+
+## Security and License
+
+Report security issues privately per [SECURITY.md](SECURITY.md). Notable changes are tracked in [CHANGELOG.md](CHANGELOG.md). Licensed under [Apache-2.0](LICENSE).

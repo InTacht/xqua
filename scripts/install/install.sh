@@ -1,0 +1,77 @@
+#!/bin/sh
+# Install the xqua CLI. Run once per machine:
+#   curl -fsSL https://github.com/InTacht/xqua/releases/latest/download/install.sh | sh
+# Later updates are `xqua upgrade`, not this script.
+#
+# Source of truth. The release automation publishes this file with the archives;
+# edit here, never in a published copy.
+set -eu
+
+# Where the releases live. The override exists for tests against a local
+# fixture; the published releases are the default.
+RELEASES="${XQUA_RELEASES_URL:-https://github.com/InTacht/xqua/releases}"
+
+os=$(uname -s)
+arch=$(uname -m)
+case "$os:$arch" in
+  Darwin:arm64) triple=aarch64-apple-darwin ;;
+  Darwin:x86_64) triple=x86_64-apple-darwin ;;
+  Linux:x86_64) triple=x86_64-unknown-linux-gnu ;;
+  Linux:aarch64 | Linux:arm64) triple=aarch64-unknown-linux-gnu ;;
+  *)
+    echo "no xqua build for $os $arch" >&2
+    exit 1
+    ;;
+esac
+archive="xqua-$triple.tar.gz"
+
+# SHA-256 of a file, with whichever tool the machine has.
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{ print $1 }'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{ print $1 }'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" | awk '{ print $NF }'
+  else
+    echo "no SHA-256 tool found (sha256sum, shasum or openssl)" >&2
+    return 1
+  fi
+}
+
+# A pinned version names the release directory; otherwise the latest release
+# serves the archive.
+if [ -n "${XQUA_VERSION:-}" ]; then
+  base="$RELEASES/download/v${XQUA_VERSION#v}"
+else
+  base="$RELEASES/latest/download"
+fi
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+curl -fsSL -o "$tmpdir/SHA256SUMS" "$base/SHA256SUMS"
+curl -fsSL -o "$tmpdir/$archive" "$base/$archive"
+
+expected=$(awk -v name="$archive" '$2 == name || $2 == "*" name { print $1 }' "$tmpdir/SHA256SUMS")
+if [ -z "$expected" ]; then
+  echo "SHA256SUMS has no checksum for $archive" >&2
+  exit 1
+fi
+actual=$(sha256_of "$tmpdir/$archive")
+if [ "$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')" ]; then
+  echo "checksum mismatch for $archive" >&2
+  echo "  expected $expected" >&2
+  echo "  got      $actual" >&2
+  exit 1
+fi
+
+dest="${XQUA_INSTALL_DIR:-$HOME/.local/bin}"
+mkdir -p "$dest"
+tar -xzf "$tmpdir/$archive" -C "$dest"
+chmod +x "$dest/xqua"
+echo "installed xqua $triple to $dest/xqua"
+case ":$PATH:" in
+  *":$dest:"*) ;;
+  *) echo "Add $dest to PATH, then run: xqua --help" ;;
+esac
