@@ -1,0 +1,1698 @@
+//! The unit graph. [`build`] is the only constructor and returns an error
+//! rather than a partial graph.
+//!
+//! Identity is (package, target, mode, resolved profile, features); for_host
+//! is not part of it. Units are first built per side (target or host), then
+//! a sharing pass resolves deferred debuginfo exactly as cargo 1.97.1 does: a
+//! host unit whose only difference from a unit in the graph is its deferred
+//! debuginfo takes that unit's value and becomes it; any other host unit gets
+//! debuginfo 0.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use xqua_cas::hash::{hash, hex_trunc};
+use xqua_eco_rust::build_manifest::{BuildDepKind, BuildManifest, BuildScript, Profiles};
+use xqua_os::{Error, Result};
+
+use crate::{
+    EngineArgs, Mode,
+    features::FeatureMap,
+    profile::{self, LtoSetting, Profile, ProfileName},
+};
+
+/// A registry package's read-only directory and verified tree.
+#[derive(Clone, Debug)]
+pub(crate) struct RegistryPkg {
+    /// `<vendor dir>/<name>-<version>`.
+    pub(crate) dir: std::path::PathBuf,
+    /// The package's CAS tree hash (2b verifies the vendor dir every run).
+    pub(crate) tree: String,
+}
+
+/// One package reachable from the selected members.
+#[derive(Clone, Debug)]
+pub(crate) struct Package {
+    pub(crate) manifest: BuildManifest,
+    pub(crate) member: bool,
+    pub(crate) registry: Option<RegistryPkg>,
+    /// Per manifest dependency entry: the locked package, when locked.
+    pub(crate) dep_pkgs: Vec<Option<usize>>,
+    /// Per manifest dependency entry: its platform matches the host.
+    pub(crate) dep_platform_ok: Vec<bool>,
+    /// `path:<workspace-relative dir>` or the registry source URL.
+    pub(crate) source_text: String,
+}
+
+impl Package {
+    pub(crate) fn is_proc_macro(&self) -> bool {
+        self.manifest.lib.as_ref().is_some_and(|lib| lib.proc_macro)
+    }
+
+    pub(crate) fn has_script(&self) -> bool {
+        matches!(self.manifest.build, BuildScript::Path(_))
+    }
+}
+
+/// Which target of a package a unit compiles or runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum Target {
+    Lib,
+    Bin(usize),
+    BuildScript,
+    Run,
+    LibTest,
+    BinTest(usize),
+    Test(usize),
+}
+
+/// The rustc mode of a unit; `Run` for a build-script run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum UnitMode {
+    Check,
+    Build,
+    Run,
+}
+
+impl UnitMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            UnitMode::Check => "check",
+            UnitMode::Build => "build",
+            UnitMode::Run => "run",
+        }
+    }
+}
+
+/// Unit identity.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct UnitKey {
+    pub(crate) pkg: usize,
+    pub(crate) target: Target,
+    pub(crate) mode: UnitMode,
+    pub(crate) profile: Profile,
+    pub(crate) features: Vec<String>,
+}
+
+/// cargo's per-unit LTO decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Lto {
+    Run(Option<&'static str>),
+    Off,
+    OnlyBitcode,
+    OnlyObject,
+    ObjectAndBitcode,
+}
+
+/// One dependency edge of a unit.
+#[derive(Clone, Debug)]
+pub(crate) struct UnitDep {
+    pub(crate) unit: usize,
+    /// The `--extern` name for a lib dependency.
+    pub(crate) extern_name: Option<String>,
+}
+
+/// One unit of the final graph.
+#[derive(Clone, Debug)]
+pub(crate) struct Unit {
+    pub(crate) key: UnitKey,
+    /// True when every path that reaches this unit is a host path.
+    pub(crate) host_only: bool,
+    pub(crate) deps: Vec<UnitDep>,
+    pub(crate) emit: &'static str,
+    pub(crate) lto: Lto,
+    pub(crate) metadata: String,
+    pub(crate) extra: String,
+    /// The package is one of the selected members (`CARGO_PRIMARY_PACKAGE`).
+    pub(crate) primary: bool,
+    /// A selected root unit (uplifted in build mode when it is a bin).
+    pub(crate) root: bool,
+}
+
+/// Per-package doctest descriptor for `Mode::Test`.
+#[derive(Clone, Debug)]
+pub struct DoctestPlan {
+    pub(crate) pkg: usize,
+    pub(crate) lib_unit: usize,
+    pub(crate) deps: Vec<UnitDep>,
+    pub(crate) to_link: Vec<usize>,
+    pub(crate) plugins: Vec<usize>,
+    pub(crate) features: Vec<String>,
+    pub(crate) edition: String,
+    pub(crate) crate_name: String,
+    pub(crate) crate_types: Vec<String>,
+}
+
+/// The graph one engine run executes.
+#[derive(Debug)]
+pub struct UnitGraph {
+    pub(crate) packages: Vec<Package>,
+    pub(crate) units: Vec<Unit>,
+    /// Dependencies before dependents.
+    pub(crate) order: Vec<usize>,
+    pub(crate) doctests: Vec<DoctestPlan>,
+    pub(crate) test_bin_deps: BTreeSet<usize>,
+    pub(crate) selected: Vec<usize>,
+}
+
+impl UnitGraph {
+    /// The empty graph a plan carries until `plan::resolve` replaces it.
+    pub(crate) fn pending() -> Self {
+        UnitGraph {
+            packages: Vec::new(),
+            units: Vec::new(),
+            order: Vec::new(),
+            doctests: Vec::new(),
+            test_bin_deps: BTreeSet::new(),
+            selected: Vec::new(),
+        }
+    }
+
+    /// Number of units.
+    pub fn len(&self) -> usize {
+        self.units.len()
+    }
+
+    /// True for a graph without units.
+    pub fn is_empty(&self) -> bool {
+        self.units.is_empty()
+    }
+
+    pub(crate) fn pkg(&self, unit: usize) -> &Package {
+        &self.packages[self.units[unit].key.pkg]
+    }
+
+    /// A short label: `name version target`.
+    pub(crate) fn label(&self, unit: usize) -> String {
+        let key = &self.units[unit].key;
+        let pkg = &self.packages[key.pkg].manifest;
+        let target = match key.target {
+            Target::Lib => "lib".to_string(),
+            Target::Bin(index) => format!("bin {}", pkg.bins[index].name),
+            Target::BuildScript => "build-script".to_string(),
+            Target::Run => "build-script run".to_string(),
+            Target::LibTest => "lib test".to_string(),
+            Target::BinTest(index) => format!("bin {} test", pkg.bins[index].name),
+            Target::Test(index) => format!("test {}", pkg.tests[index].name),
+        };
+        format!("{} {} ({target})", pkg.name, pkg.version)
+    }
+
+    /// The crate name rustc is given.
+    pub(crate) fn crate_name(&self, unit: usize) -> String {
+        let key = &self.units[unit].key;
+        let pkg = &self.packages[key.pkg].manifest;
+        match key.target {
+            Target::Lib | Target::LibTest => pkg
+                .lib
+                .as_ref()
+                .map(|lib| lib.name.clone())
+                .unwrap_or_default(),
+            Target::Bin(index) | Target::BinTest(index) => pkg.bins[index].name.replace('-', "_"),
+            Target::Test(index) => pkg.tests[index].name.replace('-', "_"),
+            Target::BuildScript | Target::Run => "build_script_build".to_string(),
+        }
+    }
+
+    /// True for a proc-macro lib or a build-script compile or run.
+    pub(crate) fn target_for_host(&self, unit: usize) -> bool {
+        match self.units[unit].key.target {
+            Target::Lib => self.pkg(unit).is_proc_macro(),
+            Target::Bin(_) | Target::LibTest | Target::BinTest(_) | Target::Test(_) => false,
+            Target::BuildScript | Target::Run => true,
+        }
+    }
+
+    /// True for an rlib (a lib that is not a proc macro).
+    pub(crate) fn is_rlib(&self, unit: usize) -> bool {
+        self.units[unit].key.target == Target::Lib && !self.pkg(unit).is_proc_macro()
+    }
+
+    /// The `CompileScript` unit a `RunScript` executes.
+    pub(crate) fn script_compile(&self, run: usize) -> usize {
+        self.units[run]
+            .deps
+            .iter()
+            .map(|dep| dep.unit)
+            .find(|dep| self.units[*dep].key.target == Target::BuildScript)
+            .unwrap_or(run)
+    }
+
+    /// The `RunScript` unit among a unit's direct dependencies, for the
+    /// unit's own package.
+    pub(crate) fn own_run(&self, unit: usize) -> Option<usize> {
+        let pkg = self.units[unit].key.pkg;
+        self.units[unit]
+            .deps
+            .iter()
+            .map(|dep| dep.unit)
+            .find(|dep| {
+                self.units[*dep].key.target == Target::Run && self.units[*dep].key.pkg == pkg
+            })
+    }
+}
+
+/// Everything [`build`] needs besides the packages.
+pub(crate) struct BuildInputs<'a> {
+    pub(crate) features: &'a FeatureMap,
+    pub(crate) profiles: &'a Profiles,
+    pub(crate) profile: ProfileName,
+    pub(crate) mode: Mode,
+    pub(crate) args: &'a EngineArgs,
+    pub(crate) toolchain_id: &'a str,
+    /// The selected members.
+    pub(crate) selected: &'a [usize],
+}
+
+struct PreUnit {
+    key: UnitKey,
+    for_host: bool,
+    deps: Vec<UnitDep>,
+}
+
+struct PreDoctest {
+    pkg: usize,
+    lib_unit: usize,
+    deps: Vec<UnitDep>,
+    features: Vec<String>,
+    edition: String,
+    crate_name: String,
+    crate_types: Vec<String>,
+}
+
+struct Builder<'a> {
+    pkgs: &'a [Package],
+    inputs: &'a BuildInputs<'a>,
+    pre: Vec<PreUnit>,
+    index: HashMap<(UnitKey, bool), usize>,
+    test_bin_deps: BTreeSet<usize>,
+}
+
+/// Build the unit graph.
+pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<UnitGraph> {
+    let active_map: BTreeMap<usize, BTreeSet<String>> = inputs
+        .selected
+        .iter()
+        .map(|&pkg| {
+            (
+                pkg,
+                inputs.features.features(pkg, false).into_iter().collect(),
+            )
+        })
+        .collect();
+    for name in &inputs.args.bin {
+        let found =
+            inputs.selected.iter().any(|&pkg| {
+                let active = &active_map[&pkg];
+                packages[pkg].manifest.bins.iter().any(|b| {
+                    b.name == *name && b.required_features.iter().all(|f| active.contains(f))
+                })
+            });
+        if !found {
+            return Err(Error::operational(
+                "build.target_not_found",
+                format!("no bin target named `{name}` in selected packages"),
+            ));
+        }
+    }
+    for name in &inputs.args.test {
+        let found =
+            inputs.selected.iter().any(|&pkg| {
+                let active = &active_map[&pkg];
+                packages[pkg].manifest.tests.iter().any(|t| {
+                    t.name == *name && t.required_features.iter().all(|f| active.contains(f))
+                })
+            });
+        if !found {
+            return Err(Error::operational(
+                "build.target_not_found",
+                format!("no test target named `{name}` in selected packages"),
+            ));
+        }
+    }
+
+    let mut builder = Builder {
+        pkgs: &packages,
+        inputs,
+        pre: Vec::new(),
+        index: HashMap::new(),
+        test_bin_deps: BTreeSet::new(),
+    };
+    let mode = match inputs.mode {
+        Mode::Check => UnitMode::Check,
+        Mode::Build | Mode::Test => UnitMode::Build,
+    };
+    let args = inputs.args;
+    let any_selector = args.lib
+        || args.bins
+        || !args.bin.is_empty()
+        || args.tests
+        || !args.test.is_empty()
+        || args.doc
+        || args.all_targets;
+    let mut pre_roots = Vec::new();
+    let mut pre_doctests = Vec::new();
+    for &pkg in inputs.selected {
+        let manifest = &packages[pkg].manifest;
+        let active = &active_map[&pkg];
+        let active_bins: Vec<usize> = manifest
+            .bins
+            .iter()
+            .enumerate()
+            .filter(|(_, bin)| bin.required_features.iter().all(|f| active.contains(f)))
+            .map(|(i, _)| i)
+            .collect();
+        let active_tests: Vec<usize> = manifest
+            .tests
+            .iter()
+            .enumerate()
+            .filter(|(_, test)| test.required_features.iter().all(|f| active.contains(f)))
+            .map(|(i, _)| i)
+            .collect();
+        let host = packages[pkg].is_proc_macro();
+
+        if inputs.mode == Mode::Test {
+            if !any_selector {
+                if let Some(lib) = &manifest.lib {
+                    pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
+                    if lib.test {
+                        pre_roots.push(builder.lib_test_unit(pkg, mode)?);
+                    }
+                    if lib.doctest {
+                        pre_doctests.push(builder.doctest_plan(pkg)?);
+                    }
+                }
+                for &index in &active_bins {
+                    pre_roots.push(builder.bin_unit(pkg, index, mode)?);
+                    if manifest.bins[index].test {
+                        pre_roots.push(builder.bin_test_unit(pkg, index, mode)?);
+                    }
+                }
+                for &index in &active_tests {
+                    pre_roots.push(builder.test_unit(pkg, index, mode, &active_bins)?);
+                }
+            } else if args.doc {
+                if let Some(lib) = &manifest.lib
+                    && lib.doctest
+                {
+                    pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
+                    pre_doctests.push(builder.doctest_plan(pkg)?);
+                }
+            } else {
+                let want_lib = args.tests
+                    || args.all_targets
+                    || (args.lib && manifest.lib.as_ref().is_some_and(|l| !l.test));
+                if want_lib && manifest.lib.is_some() {
+                    pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
+                }
+                if (args.lib || args.tests || args.all_targets)
+                    && manifest.lib.as_ref().is_some_and(|l| l.test)
+                {
+                    pre_roots.push(builder.lib_test_unit(pkg, mode)?);
+                }
+                for &index in &active_bins {
+                    let bin_selected = args.bins
+                        || args.all_targets
+                        || args.bin.contains(&manifest.bins[index].name);
+                    if bin_selected {
+                        pre_roots.push(builder.bin_unit(pkg, index, mode)?);
+                    }
+                    if (bin_selected || args.tests) && manifest.bins[index].test {
+                        pre_roots.push(builder.bin_test_unit(pkg, index, mode)?);
+                    }
+                }
+                for &index in &active_tests {
+                    if args.tests
+                        || args.all_targets
+                        || args.test.contains(&manifest.tests[index].name)
+                    {
+                        pre_roots.push(builder.test_unit(pkg, index, mode, &active_bins)?);
+                    }
+                }
+            }
+        } else if !any_selector {
+            if manifest.lib.is_some() {
+                // A selected proc macro is a host unit in the requested mode
+                // (cargo checks it with `--emit=dep-info,metadata`); only its
+                // uses as a dependency are forced to build.
+                pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
+            }
+            for &index in &active_bins {
+                pre_roots.push(builder.bin_unit(pkg, index, mode)?);
+            }
+        } else {
+            if (args.lib || args.tests || args.all_targets) && manifest.lib.is_some() {
+                pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
+            }
+            if (args.tests || args.all_targets) && manifest.lib.as_ref().is_some_and(|l| l.test) {
+                pre_roots.push(builder.lib_test_unit(pkg, mode)?);
+            }
+            for &index in &active_bins {
+                if args.bins || args.all_targets || args.bin.contains(&manifest.bins[index].name) {
+                    pre_roots.push(builder.bin_unit(pkg, index, mode)?);
+                }
+                if (args.tests || args.all_targets) && manifest.bins[index].test {
+                    pre_roots.push(builder.bin_test_unit(pkg, index, mode)?);
+                }
+            }
+            for &index in &active_tests {
+                if args.tests || args.all_targets || args.test.contains(&manifest.tests[index].name)
+                {
+                    pre_roots.push(builder.test_unit(pkg, index, mode, &active_bins)?);
+                }
+            }
+        }
+    }
+    let pre = builder.pre;
+    let test_bin_deps = builder.test_bin_deps;
+    share(
+        packages,
+        pre,
+        &pre_roots,
+        pre_doctests,
+        &test_bin_deps,
+        inputs,
+    )
+}
+
+impl Builder<'_> {
+    fn intern(&mut self, key: UnitKey, for_host: bool) -> (usize, bool) {
+        if let Some(&id) = self.index.get(&(key.clone(), for_host)) {
+            return (id, false);
+        }
+        let id = self.pre.len();
+        self.pre.push(PreUnit {
+            key: key.clone(),
+            for_host,
+            deps: Vec::new(),
+        });
+        self.index.insert((key, for_host), id);
+        (id, true)
+    }
+
+    fn profile(&self, pkg: usize, for_host: bool) -> Profile {
+        profile::resolve(
+            self.inputs.profiles,
+            self.inputs.profile,
+            &self.pkgs[pkg].manifest.name,
+            self.pkgs[pkg].member,
+            for_host,
+        )
+    }
+
+    fn extern_name(&self, pkg: usize, dep: usize, target: usize) -> String {
+        let entry = &self.pkgs[pkg].manifest.deps[dep];
+        if entry.name != entry.package {
+            entry.name.replace('-', "_")
+        } else {
+            self.pkgs[target]
+                .manifest
+                .lib
+                .as_ref()
+                .map(|lib| lib.name.clone())
+                .unwrap_or_else(|| entry.name.replace('-', "_"))
+        }
+    }
+
+    /// Active entries of one kind with a lib, as (entry, target package).
+    fn edges(&self, pkg: usize, host: bool, kind: BuildDepKind) -> Vec<(usize, usize)> {
+        let manifest = &self.pkgs[pkg].manifest;
+        (0..manifest.deps.len())
+            .filter(|&dep| manifest.deps[dep].kind == kind)
+            .filter(|&dep| self.inputs.features.dep_active(self.pkgs, pkg, host, dep))
+            .filter_map(|dep| self.pkgs[pkg].dep_pkgs[dep].map(|target| (dep, target)))
+            .filter(|&(_, target)| self.pkgs[target].manifest.lib.is_some())
+            .collect()
+    }
+
+    fn normal_deps(&mut self, pkg: usize, host: bool, mode: UnitMode) -> Result<Vec<UnitDep>> {
+        let mut deps = Vec::new();
+        for (dep, target) in self.edges(pkg, host, BuildDepKind::Normal) {
+            let dep_host = host || self.pkgs[target].is_proc_macro();
+            let unit = self.lib_unit(target, dep_host, mode)?;
+            deps.push(UnitDep {
+                unit,
+                extern_name: Some(self.extern_name(pkg, dep, target)),
+            });
+        }
+        Ok(deps)
+    }
+
+    fn dev_deps(&mut self, pkg: usize, host: bool, mode: UnitMode) -> Result<Vec<UnitDep>> {
+        let mut deps = Vec::new();
+        for (dep, target) in self.edges(pkg, host, BuildDepKind::Dev) {
+            let dep_host = host || self.pkgs[target].is_proc_macro();
+            let unit = self.lib_unit(target, dep_host, mode)?;
+            deps.push(UnitDep {
+                unit,
+                extern_name: Some(self.extern_name(pkg, dep, target)),
+            });
+        }
+        Ok(deps)
+    }
+
+    fn own_lib_unit(&mut self, pkg: usize, mode: UnitMode) -> Result<usize> {
+        let for_host = self.pkgs[pkg].is_proc_macro();
+        let mode = if for_host { UnitMode::Build } else { mode };
+        self.lib_unit_in(pkg, for_host, mode, false)
+    }
+
+    fn lib_unit(&mut self, pkg: usize, for_host: bool, mode: UnitMode) -> Result<usize> {
+        let mode = if for_host { UnitMode::Build } else { mode };
+        self.lib_unit_in(pkg, for_host, mode, for_host)
+    }
+
+    /// `profile_host` is false for a selected proc macro: cargo gives a root
+    /// the requested profile, without the host reset.
+    fn lib_unit_in(
+        &mut self,
+        pkg: usize,
+        for_host: bool,
+        mode: UnitMode,
+        profile_host: bool,
+    ) -> Result<usize> {
+        let profile = self.profile(pkg, profile_host);
+        let key = UnitKey {
+            pkg,
+            target: Target::Lib,
+            mode,
+            profile: profile.clone(),
+            features: self.inputs.features.features(pkg, for_host),
+        };
+        let (id, new) = self.intern(key.clone(), for_host);
+        if !new {
+            return Ok(id);
+        }
+        let mut deps = self.normal_deps(pkg, for_host, mode)?;
+        if self.pkgs[pkg].has_script() {
+            let run = self.run_unit(pkg, for_host, &key.features, &profile)?;
+            deps.push(UnitDep {
+                unit: run,
+                extern_name: None,
+            });
+        }
+        self.pre[id].deps = deps;
+        Ok(id)
+    }
+
+    fn bin_unit(&mut self, pkg: usize, bin: usize, mode: UnitMode) -> Result<usize> {
+        let profile = self.profile(pkg, false);
+        let key = UnitKey {
+            pkg,
+            target: Target::Bin(bin),
+            mode,
+            profile: profile.clone(),
+            features: self.inputs.features.features(pkg, false),
+        };
+        let (id, new) = self.intern(key.clone(), false);
+        if !new {
+            return Ok(id);
+        }
+        let mut deps = Vec::new();
+        if let Some(lib) = &self.pkgs[pkg].manifest.lib {
+            let name = lib.name.clone();
+            let unit = self.own_lib_unit(pkg, mode)?;
+            deps.push(UnitDep {
+                unit,
+                extern_name: Some(name),
+            });
+        }
+        deps.extend(self.normal_deps(pkg, false, mode)?);
+        if self.pkgs[pkg].has_script() {
+            let run = self.run_unit(pkg, false, &key.features, &profile)?;
+            deps.push(UnitDep {
+                unit: run,
+                extern_name: None,
+            });
+        }
+        self.pre[id].deps = deps;
+        Ok(id)
+    }
+
+    fn lib_test_unit(&mut self, pkg: usize, mode: UnitMode) -> Result<usize> {
+        let profile = self.profile(pkg, false);
+        let key = UnitKey {
+            pkg,
+            target: Target::LibTest,
+            mode,
+            profile: profile.clone(),
+            features: self.inputs.features.features(pkg, false),
+        };
+        let (id, new) = self.intern(key.clone(), false);
+        if !new {
+            return Ok(id);
+        }
+        let mut deps = self.normal_deps(pkg, false, mode)?;
+        deps.extend(self.dev_deps(pkg, false, mode)?);
+        if self.pkgs[pkg].has_script() {
+            let run = self.run_unit(pkg, false, &key.features, &profile)?;
+            deps.push(UnitDep {
+                unit: run,
+                extern_name: None,
+            });
+        }
+        self.pre[id].deps = deps;
+        Ok(id)
+    }
+
+    fn bin_test_unit(&mut self, pkg: usize, bin: usize, mode: UnitMode) -> Result<usize> {
+        let profile = self.profile(pkg, false);
+        let key = UnitKey {
+            pkg,
+            target: Target::BinTest(bin),
+            mode,
+            profile: profile.clone(),
+            features: self.inputs.features.features(pkg, false),
+        };
+        let (id, new) = self.intern(key.clone(), false);
+        if !new {
+            return Ok(id);
+        }
+        let mut deps = Vec::new();
+        if let Some(lib) = &self.pkgs[pkg].manifest.lib {
+            let name = lib.name.clone();
+            let unit = self.own_lib_unit(pkg, mode)?;
+            deps.push(UnitDep {
+                unit,
+                extern_name: Some(name),
+            });
+        }
+        deps.extend(self.normal_deps(pkg, false, mode)?);
+        deps.extend(self.dev_deps(pkg, false, mode)?);
+        if self.pkgs[pkg].has_script() {
+            let run = self.run_unit(pkg, false, &key.features, &profile)?;
+            deps.push(UnitDep {
+                unit: run,
+                extern_name: None,
+            });
+        }
+        self.pre[id].deps = deps;
+        Ok(id)
+    }
+
+    fn test_unit(
+        &mut self,
+        pkg: usize,
+        test: usize,
+        mode: UnitMode,
+        active_bins: &[usize],
+    ) -> Result<usize> {
+        let profile = self.profile(pkg, false);
+        let key = UnitKey {
+            pkg,
+            target: Target::Test(test),
+            mode,
+            profile: profile.clone(),
+            features: self.inputs.features.features(pkg, false),
+        };
+        let (id, new) = self.intern(key.clone(), false);
+        if !new {
+            return Ok(id);
+        }
+        let mut deps = Vec::new();
+        if let Some(lib) = &self.pkgs[pkg].manifest.lib {
+            let name = lib.name.clone();
+            let unit = self.own_lib_unit(pkg, mode)?;
+            deps.push(UnitDep {
+                unit,
+                extern_name: Some(name),
+            });
+        }
+        deps.extend(self.normal_deps(pkg, false, mode)?);
+        deps.extend(self.dev_deps(pkg, false, mode)?);
+        if self.pkgs[pkg].has_script() {
+            let run = self.run_unit(pkg, false, &key.features, &profile)?;
+            deps.push(UnitDep {
+                unit: run,
+                extern_name: None,
+            });
+        }
+        if mode == UnitMode::Build {
+            for &bin in active_bins {
+                let bin_unit = self.bin_unit(pkg, bin, UnitMode::Build)?;
+                self.test_bin_deps.insert(bin_unit);
+                deps.push(UnitDep {
+                    unit: bin_unit,
+                    extern_name: None,
+                });
+            }
+        }
+        self.pre[id].deps = deps;
+        Ok(id)
+    }
+
+    fn doctest_plan(&mut self, pkg: usize) -> Result<PreDoctest> {
+        let for_host = self.pkgs[pkg].is_proc_macro();
+        let lib_unit = self.own_lib_unit(pkg, UnitMode::Build)?;
+        let mut deps = self.normal_deps(pkg, for_host, UnitMode::Build)?;
+        deps.extend(self.dev_deps(pkg, false, UnitMode::Build)?);
+        let lib = self.pkgs[pkg]
+            .manifest
+            .lib
+            .as_ref()
+            .expect("doctest_plan requires lib");
+        let crate_types = if for_host {
+            vec!["proc-macro".to_string()]
+        } else {
+            lib.crate_types.clone()
+        };
+        Ok(PreDoctest {
+            pkg,
+            lib_unit,
+            deps,
+            features: self.inputs.features.features(pkg, for_host),
+            edition: lib.edition.clone(),
+            crate_name: lib.name.clone(),
+            crate_types,
+        })
+    }
+
+    fn run_unit(
+        &mut self,
+        pkg: usize,
+        for_host: bool,
+        features: &[String],
+        parent: &Profile,
+    ) -> Result<usize> {
+        let key = UnitKey {
+            pkg,
+            target: Target::Run,
+            mode: UnitMode::Run,
+            profile: parent.run_subset(),
+            features: features.to_vec(),
+        };
+        let (id, new) = self.intern(key, for_host);
+        if !new {
+            return Ok(id);
+        }
+        let compile = self.compile_unit(pkg, for_host, features)?;
+        let mut deps = vec![UnitDep {
+            unit: compile,
+            extern_name: None,
+        }];
+        // `DEP_*` reaches only from direct normal dependencies with `links`.
+        for (_, target) in self.edges(pkg, for_host, BuildDepKind::Normal) {
+            if self.pkgs[target].manifest.links.is_none() || !self.pkgs[target].has_script() {
+                continue;
+            }
+            let dep_host = for_host || self.pkgs[target].is_proc_macro();
+            let dep_features = self.inputs.features.features(target, dep_host);
+            let dep_profile = self.profile(target, dep_host);
+            let unit = self.run_unit(target, dep_host, &dep_features, &dep_profile)?;
+            deps.push(UnitDep {
+                unit,
+                extern_name: None,
+            });
+        }
+        self.pre[id].deps = deps;
+        Ok(id)
+    }
+
+    fn compile_unit(
+        &mut self,
+        pkg: usize,
+        parent_host: bool,
+        features: &[String],
+    ) -> Result<usize> {
+        let key = UnitKey {
+            pkg,
+            target: Target::BuildScript,
+            mode: UnitMode::Build,
+            profile: self.profile(pkg, true),
+            features: features.to_vec(),
+        };
+        let (id, new) = self.intern(key, true);
+        if !new {
+            return Ok(id);
+        }
+        let mut deps = Vec::new();
+        for (dep, target) in self.edges(pkg, parent_host, BuildDepKind::Build) {
+            let unit = self.lib_unit(target, true, UnitMode::Build)?;
+            deps.push(UnitDep {
+                unit,
+                extern_name: Some(self.extern_name(pkg, dep, target)),
+            });
+        }
+        self.pre[id].deps = deps;
+        Ok(id)
+    }
+}
+
+fn dedup_deps(deps: impl Iterator<Item = UnitDep>) -> Vec<UnitDep> {
+    let mut seen_units = BTreeSet::new();
+    let mut seen_names = BTreeSet::new();
+    let mut out = Vec::new();
+    for dep in deps {
+        if !seen_units.insert(dep.unit) {
+            continue;
+        }
+        if let Some(name) = &dep.extern_name
+            && !seen_names.insert(name.clone())
+        {
+            continue;
+        }
+        out.push(dep);
+    }
+    out
+}
+
+/// The sharing pass, then emit, LTO, metadata, and order.
+fn share(
+    packages: Vec<Package>,
+    pre: Vec<PreUnit>,
+    pre_roots: &[usize],
+    pre_doctests: Vec<PreDoctest>,
+    pre_test_bin_deps: &BTreeSet<usize>,
+    inputs: &BuildInputs<'_>,
+) -> Result<UnitGraph> {
+    let explicit: BTreeSet<&UnitKey> = pre
+        .iter()
+        .filter(|unit| !unit.key.profile.debuginfo_deferred)
+        .map(|unit| &unit.key)
+        .collect();
+    let final_keys: Vec<UnitKey> = pre
+        .iter()
+        .map(|unit| {
+            let mut key = unit.key.clone();
+            if key.profile.debuginfo_deferred {
+                key.profile.debuginfo_deferred = false;
+                if !explicit.contains(&key) {
+                    key.profile.debuginfo = "0".to_string();
+                }
+            }
+            key
+        })
+        .collect();
+    // Target units first, so a merged unit keeps the target side's edges.
+    let mut visit: Vec<usize> = (0..pre.len()).collect();
+    visit.sort_by_key(|&id| pre[id].for_host);
+    let mut ids: BTreeMap<UnitKey, usize> = BTreeMap::new();
+    let mut map = vec![usize::MAX; pre.len()];
+    let mut units: Vec<Unit> = Vec::new();
+    for &id in &visit {
+        let key = &final_keys[id];
+        match ids.get(key) {
+            Some(&existing) => {
+                map[id] = existing;
+                units[existing].host_only &= pre[id].for_host;
+            }
+            None => {
+                let new = units.len();
+                ids.insert(key.clone(), new);
+                map[id] = new;
+                units.push(Unit {
+                    key: key.clone(),
+                    host_only: pre[id].for_host,
+                    deps: Vec::new(),
+                    emit: "",
+                    lto: Lto::OnlyObject,
+                    metadata: String::new(),
+                    extra: String::new(),
+                    primary: inputs.selected.contains(&key.pkg),
+                    root: false,
+                });
+            }
+        }
+    }
+    let mut filled = vec![false; units.len()];
+    for &id in &visit {
+        let target = map[id];
+        if filled[target] {
+            continue;
+        }
+        filled[target] = true;
+        units[target].deps = dedup_deps(pre[id].deps.iter().map(|dep| UnitDep {
+            unit: map[dep.unit],
+            extern_name: dep.extern_name.clone(),
+        }));
+    }
+    let roots: Vec<usize> = pre_roots.iter().map(|&id| map[id]).collect();
+    for &root in &roots {
+        units[root].root = true;
+    }
+    let test_bin_deps: BTreeSet<usize> = pre_test_bin_deps.iter().map(|&id| map[id]).collect();
+    let doctests: Vec<DoctestPlan> = pre_doctests
+        .into_iter()
+        .map(|dt| DoctestPlan {
+            pkg: dt.pkg,
+            lib_unit: map[dt.lib_unit],
+            deps: dedup_deps(dt.deps.iter().map(|dep| UnitDep {
+                unit: map[dep.unit],
+                extern_name: dep.extern_name.clone(),
+            })),
+            to_link: Vec::new(),
+            plugins: Vec::new(),
+            features: dt.features,
+            edition: dt.edition,
+            crate_name: dt.crate_name,
+            crate_types: dt.crate_types,
+        })
+        .collect();
+    let mut graph = UnitGraph {
+        packages,
+        units,
+        order: Vec::new(),
+        doctests,
+        test_bin_deps,
+        selected: inputs.selected.to_vec(),
+    };
+    sort_deps(&mut graph);
+    graph.order = topo(&graph);
+    populate_doctest_links(&mut graph);
+    for id in 0..graph.units.len() {
+        graph.units[id].emit = emit(&graph, id);
+    }
+    lto(&mut graph, &roots)?;
+    metadata(&mut graph, inputs.toolchain_id)?;
+    Ok(graph)
+}
+
+fn sort_unit_deps(packages: &[Package], units: &[Unit], deps: &mut [UnitDep]) {
+    deps.sort_by(|a, b| {
+        let ka = &units[a.unit].key;
+        let kb = &units[b.unit].key;
+        let pa = &packages[ka.pkg];
+        let pb = &packages[kb.pkg];
+        (&pa.manifest.name, &pa.manifest.version, &pa.source_text, ka).cmp(&(
+            &pb.manifest.name,
+            &pb.manifest.version,
+            &pb.source_text,
+            kb,
+        ))
+    });
+}
+
+/// cargo orders a unit's dependencies by package id (name, version, source).
+fn sort_deps(graph: &mut UnitGraph) {
+    for id in 0..graph.units.len() {
+        let mut deps = std::mem::take(&mut graph.units[id].deps);
+        sort_unit_deps(&graph.packages, &graph.units, &mut deps);
+        graph.units[id].deps = deps;
+    }
+    let mut doctests = std::mem::take(&mut graph.doctests);
+    for dt in &mut doctests {
+        sort_unit_deps(&graph.packages, &graph.units, &mut dt.deps);
+    }
+    graph.doctests = doctests;
+}
+
+fn populate_doctest_links(graph: &mut UnitGraph) {
+    if graph.doctests.is_empty() {
+        return;
+    }
+    let mut unit_to_link: Vec<Vec<usize>> = vec![Vec::new(); graph.units.len()];
+    for &unit in &graph.order {
+        let mut list = Vec::new();
+        let mut seen = BTreeSet::new();
+        let u = &graph.units[unit];
+        if u.key.target != Target::BuildScript
+            && u.key.target != Target::Run
+            && let Some(run) = graph.own_run(unit)
+            && seen.insert(run)
+        {
+            list.push(run);
+        }
+        for dep in &u.deps {
+            let d = dep.unit;
+            if !graph.target_for_host(d) && graph.units[d].key.target == Target::Lib {
+                for &run in &unit_to_link[d] {
+                    if seen.insert(run) {
+                        list.push(run);
+                    }
+                }
+            }
+        }
+        unit_to_link[unit] = list;
+    }
+    let mut doctests = std::mem::take(&mut graph.doctests);
+    for dt in &mut doctests {
+        let mut seen_link = BTreeSet::new();
+        let mut seen_plug = BTreeSet::new();
+        if graph.target_for_host(dt.lib_unit) {
+            if let Some(run) = graph.own_run(dt.lib_unit)
+                && seen_link.insert(run)
+            {
+                dt.to_link.push(run);
+            }
+            for &run in &unit_to_link[dt.lib_unit] {
+                if seen_plug.insert(run) {
+                    dt.plugins.push(run);
+                }
+            }
+        } else {
+            for &run in &unit_to_link[dt.lib_unit] {
+                if seen_link.insert(run) {
+                    dt.to_link.push(run);
+                }
+            }
+        }
+        for dep in &dt.deps {
+            let d = dep.unit;
+            if graph.target_for_host(d) {
+                for &run in &unit_to_link[d] {
+                    if seen_plug.insert(run) {
+                        dt.plugins.push(run);
+                    }
+                }
+            } else if graph.units[d].key.target == Target::Lib {
+                for &run in &unit_to_link[d] {
+                    if seen_link.insert(run) {
+                        dt.to_link.push(run);
+                    }
+                }
+            }
+        }
+    }
+    graph.doctests = doctests;
+}
+
+fn topo(graph: &UnitGraph) -> Vec<usize> {
+    let mut order = Vec::with_capacity(graph.units.len());
+    let mut state = vec![0u8; graph.units.len()];
+    for start in 0..graph.units.len() {
+        let mut stack = vec![(start, 0usize)];
+        while let Some((id, next)) = stack.pop() {
+            if next == 0 {
+                if state[id] != 0 {
+                    continue;
+                }
+                state[id] = 1;
+            }
+            if let Some(dep) = graph.units[id].deps.get(next) {
+                stack.push((id, next + 1));
+                if state[dep.unit] == 0 {
+                    stack.push((dep.unit, 0));
+                }
+            } else {
+                state[id] = 2;
+                order.push(id);
+            }
+        }
+    }
+    order
+}
+
+fn emit(graph: &UnitGraph, id: usize) -> &'static str {
+    let key = &graph.units[id].key;
+    match (key.target, key.mode) {
+        (Target::Run, _) => "",
+        (_, UnitMode::Check) => "dep-info,metadata",
+        (Target::Lib, _) if graph.is_rlib(id) => "dep-info,metadata,link",
+        _ => "dep-info,link",
+    }
+}
+
+fn is_test_unit(target: Target) -> bool {
+    matches!(
+        target,
+        Target::LibTest | Target::BinTest(_) | Target::Test(_)
+    )
+}
+
+/// cargo 1.97.1's `lto::generate`, over the final graph.
+fn lto(graph: &mut UnitGraph, roots: &[usize]) -> Result<()> {
+    let mut map: BTreeMap<usize, Lto> = BTreeMap::new();
+    for &root in roots {
+        let lto = match graph.units[root].key.profile.lto {
+            LtoSetting::False => Lto::OnlyObject,
+            LtoSetting::Off => Lto::Off,
+            _ if is_test_unit(graph.units[root].key.target) => Lto::Off,
+            _ => {
+                if graph.target_for_host(root) {
+                    Lto::OnlyObject
+                } else if needs_object(graph, root) {
+                    Lto::ObjectAndBitcode
+                } else {
+                    Lto::OnlyBitcode
+                }
+            }
+        };
+        calculate(graph, &mut map, root, lto);
+    }
+    for dt in &graph.doctests {
+        let dt_lto = match graph.units[dt.lib_unit].key.profile.lto {
+            LtoSetting::False => Lto::OnlyObject,
+            LtoSetting::Off | LtoSetting::True | LtoSetting::Fat => Lto::Off,
+        };
+        calculate(graph, &mut map, dt.lib_unit, dt_lto);
+        for dep in &dt.deps {
+            calculate(graph, &mut map, dep.unit, Lto::OnlyObject);
+        }
+    }
+    let has_tests =
+        !graph.doctests.is_empty() || graph.units.iter().any(|u| is_test_unit(u.key.target));
+    for (id, value) in map {
+        if value == Lto::ObjectAndBitcode && !graph.target_for_host(id) && !has_tests {
+            return Err(Error::operational(
+                "conformance.lto_shape",
+                format!(
+                    "{} would need object code and bitcode in one rlib; use --via cargo",
+                    graph.label(id)
+                ),
+            ));
+        }
+        graph.units[id].lto = value;
+    }
+    Ok(())
+}
+
+/// A unit whose crate type needs object code: everything but an rlib.
+fn needs_object(graph: &UnitGraph, id: usize) -> bool {
+    !graph.is_rlib(id)
+}
+
+/// Only bins (and build scripts) take part in LTO themselves.
+fn lto_eligible(graph: &UnitGraph, id: usize) -> bool {
+    matches!(
+        graph.units[id].key.target,
+        Target::Bin(_) | Target::BuildScript
+    )
+}
+
+fn calculate(graph: &UnitGraph, map: &mut BTreeMap<usize, Lto>, id: usize, parent: Lto) {
+    let lto = if graph.target_for_host(id) {
+        Lto::OnlyObject
+    } else if is_test_unit(graph.units[id].key.target) {
+        match graph.units[id].key.profile.lto {
+            LtoSetting::False => Lto::OnlyObject,
+            LtoSetting::Off | LtoSetting::True | LtoSetting::Fat => Lto::Off,
+        }
+    } else if lto_eligible(graph, id) {
+        match graph.units[id].key.profile.lto {
+            LtoSetting::Fat => Lto::Run(Some("fat")),
+            LtoSetting::Off => Lto::Off,
+            LtoSetting::True => Lto::Run(None),
+            LtoSetting::False => Lto::OnlyObject,
+        }
+    } else {
+        match (&parent, needs_object(graph, id)) {
+            (Lto::Run(_), false) => Lto::OnlyBitcode,
+            (Lto::Run(_), true) | (Lto::OnlyBitcode, true) => Lto::ObjectAndBitcode,
+            (Lto::Off, _) => Lto::OnlyObject,
+            (_, false) | (Lto::OnlyObject, true) | (Lto::ObjectAndBitcode, true) => parent,
+        }
+    };
+    let merged = match map.get(&id) {
+        None => lto,
+        Some(existing) => {
+            let result = match (&lto, existing) {
+                (Lto::OnlyBitcode, Lto::OnlyBitcode) => Lto::OnlyBitcode,
+                (Lto::OnlyObject, Lto::OnlyObject) => Lto::OnlyObject,
+                (Lto::Run(s), _) | (_, Lto::Run(s)) => Lto::Run(*s),
+                (Lto::Off, _) | (_, Lto::Off) => Lto::Off,
+                (Lto::ObjectAndBitcode, _) | (_, Lto::ObjectAndBitcode) => Lto::ObjectAndBitcode,
+                (Lto::OnlyObject, Lto::OnlyBitcode) | (Lto::OnlyBitcode, Lto::OnlyObject) => {
+                    Lto::ObjectAndBitcode
+                }
+            };
+            if &result == existing {
+                return;
+            }
+            result
+        }
+    };
+    map.insert(id, merged.clone());
+    let deps: Vec<usize> = graph.units[id].deps.iter().map(|dep| dep.unit).collect();
+    for dep in deps {
+        calculate(graph, map, dep, merged.clone());
+    }
+}
+
+/// `-C metadata` and `-C extra-filename`: 16 hex each over the unit's
+/// package, target, mode, resolved profile, features, toolchain, and its
+/// dependencies' metadata. Refuses a collision between distinct identities.
+fn metadata(graph: &mut UnitGraph, toolchain_id: &str) -> Result<()> {
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for position in 0..graph.order.len() {
+        let id = graph.order[position];
+        let key = &graph.units[id].key;
+        let pkg = &graph.packages[key.pkg];
+        let target = match key.target {
+            Target::Lib => "lib".to_string(),
+            Target::Bin(index) => format!("bin:{}", pkg.manifest.bins[index].name),
+            Target::BuildScript => "build-script".to_string(),
+            Target::Run => "run".to_string(),
+            Target::LibTest => "lib-test".to_string(),
+            Target::BinTest(index) => format!("bin-test:{}", pkg.manifest.bins[index].name),
+            Target::Test(index) => format!("test:{}", pkg.manifest.tests[index].name),
+        };
+        let mut dep_meta: Vec<&str> = graph.units[id]
+            .deps
+            .iter()
+            .map(|dep| graph.units[dep.unit].metadata.as_str())
+            .collect();
+        dep_meta.sort();
+        let profile = format!("{:?}", key.profile);
+        let features = key.features.join(",");
+        let version = pkg.manifest.version.to_string();
+        let deps = dep_meta.join(",");
+        let fields: [&[u8]; 9] = [
+            pkg.manifest.name.as_bytes(),
+            version.as_bytes(),
+            pkg.source_text.as_bytes(),
+            target.as_bytes(),
+            key.mode.as_str().as_bytes(),
+            profile.as_bytes(),
+            features.as_bytes(),
+            toolchain_id.as_bytes(),
+            deps.as_bytes(),
+        ];
+        let meta = hex_trunc(&hash("xqua/rustc-meta/v1", &fields), 8);
+        let extra = hex_trunc(&hash("xqua/rustc-extra/v1", &fields), 8);
+        check_collision(&mut seen, &meta, id)?;
+        graph.units[id].metadata = meta;
+        graph.units[id].extra = extra;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_collision(
+    seen: &mut BTreeMap<String, usize>,
+    meta: &str,
+    id: usize,
+) -> Result<()> {
+    if let Some(&other) = seen.get(meta)
+        && other != id
+    {
+        return Err(Error::invariant(
+            "engine.metadata_collision",
+            format!("two distinct units share -C metadata={meta}"),
+        ));
+    }
+    seen.insert(meta.to_string(), id);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::{self, Kit};
+
+    fn units_of(graph: &UnitGraph, name: &str, target: Target) -> Vec<usize> {
+        (0..graph.units.len())
+            .filter(|&u| graph.pkg(u).manifest.name == name && graph.units[u].key.target == target)
+            .collect()
+    }
+
+    /// `app` (lib, bin, build script) with `shared` as a normal and a build
+    /// dependency, `hostonly` (with a build script) as a build dependency.
+    fn kit(tag: &str) -> Kit {
+        let mut kit = Kit::new(tag);
+        kit.pkg(
+            "app",
+            true,
+            "[features]\ndefault = [\"a\"]\na = []\n\
+             [dependencies]\nshared = { path = \"../shared\" }\n\
+             [build-dependencies]\nshared = { path = \"../shared\" }\nhostonly = { path = \"../hostonly\" }\n",
+            &[
+                ("src/lib.rs", ""),
+                ("src/main.rs", "fn main() {}\n"),
+                ("build.rs", "fn main() {}\n"),
+            ],
+        )
+        .pkg("shared", false, "", &[])
+        .pkg(
+            "hostonly",
+            false,
+            "",
+            &[("src/lib.rs", ""), ("build.rs", "fn main() {}\n")],
+        );
+        kit
+    }
+
+    #[test]
+    fn test_script_features() {
+        let kit = kit("script-features");
+        let (graph, _) = testkit::graph(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            Mode::Check,
+        )
+        .unwrap();
+        let lib = units_of(&graph, "app", Target::Lib);
+        assert_eq!(lib.len(), 1);
+        let features = graph.units[lib[0]].key.features.clone();
+        assert_eq!(features, ["a", "default"]);
+        for target in [Target::BuildScript, Target::Run] {
+            let units = units_of(&graph, "app", target);
+            assert_eq!(units.len(), 1, "{target:?}");
+            assert_eq!(graph.units[units[0]].key.features, features, "{target:?}");
+        }
+        // The run executes the compiled script and feeds the lib.
+        let run = units_of(&graph, "app", Target::Run)[0];
+        assert_eq!(
+            graph.script_compile(run),
+            units_of(&graph, "app", Target::BuildScript)[0]
+        );
+        assert_eq!(graph.own_run(lib[0]), Some(run));
+    }
+
+    #[test]
+    fn test_deferred_debuginfo() {
+        let kit = kit("deferred-debuginfo");
+        // Dev build: the host copy of `shared` differs only by its deferred
+        // debuginfo, so it becomes the target unit (debuginfo 2).
+        let (dev, _) = testkit::graph(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            Mode::Build,
+        )
+        .unwrap();
+        let shared = units_of(&dev, "shared", Target::Lib);
+        assert_eq!(shared.len(), 1, "host and target copies merge");
+        assert_eq!(dev.units[shared[0]].key.profile.debuginfo, "2");
+        assert!(!dev.units[shared[0]].host_only);
+        // A host-only unit has no equal to merge into: debuginfo 0, also for
+        // its build-script run.
+        let hostonly = units_of(&dev, "hostonly", Target::Lib);
+        assert_eq!(hostonly.len(), 1);
+        assert_eq!(dev.units[hostonly[0]].key.profile.debuginfo, "0");
+        assert!(dev.units[hostonly[0]].host_only);
+        let run = units_of(&dev, "hostonly", Target::Run);
+        assert_eq!(dev.units[run[0]].key.profile.debuginfo, "0");
+        // The target lib's run keeps the lib's explicit debuginfo.
+        let app_run = units_of(&dev, "app", Target::Run);
+        assert_eq!(dev.units[app_run[0]].key.profile.debuginfo, "2");
+        // No unit keeps a deferred value after the sharing pass.
+        assert!(dev.units.iter().all(|u| !u.key.profile.debuginfo_deferred));
+        // Release: opt-level differs (3 versus the host reset 0), so the host
+        // copy stays separate and gets debuginfo 0.
+        let (release, _) = testkit::graph(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Release,
+            Mode::Build,
+        )
+        .unwrap();
+        let shared = units_of(&release, "shared", Target::Lib);
+        assert_eq!(shared.len(), 2);
+        let mut opts: Vec<(&str, &str)> = shared
+            .iter()
+            .map(|&u| {
+                let p = &release.units[u].key.profile;
+                (p.opt_level.as_str(), p.debuginfo.as_str())
+            })
+            .collect();
+        opts.sort();
+        assert_eq!(opts, [("0", "0"), ("3", "0")]);
+    }
+
+    #[test]
+    fn test_lto_shape() {
+        // Release, lto = true: the bin runs LTO, its rlib deps are bitcode
+        // only, host units are object only.
+        let mut profiles = Profiles::default();
+        profiles.release.lto = Some(xqua_eco_rust::build_manifest::Lto::True);
+        let kit = kit("lto-shape");
+        let (graph, _) = testkit::graph(
+            kit.load(),
+            &["app"],
+            &profiles,
+            ProfileName::Release,
+            Mode::Build,
+        )
+        .unwrap();
+        let bin = units_of(&graph, "app", Target::Bin(0))[0];
+        assert_eq!(graph.units[bin].lto, Lto::Run(None));
+        let target_shared = units_of(&graph, "shared", Target::Lib)
+            .into_iter()
+            .find(|&u| !graph.units[u].host_only)
+            .unwrap();
+        assert_eq!(graph.units[target_shared].lto, Lto::OnlyBitcode);
+        for &u in &units_of(&graph, "app", Target::BuildScript) {
+            assert_eq!(graph.units[u].lto, Lto::OnlyObject);
+        }
+        for &u in &units_of(&graph, "hostonly", Target::Lib) {
+            assert_eq!(graph.units[u].lto, Lto::OnlyObject);
+        }
+        // lto = "fat" names the kind.
+        profiles.release.lto = Some(xqua_eco_rust::build_manifest::Lto::Fat);
+        let (graph, _) = testkit::graph(
+            kit.load(),
+            &["app"],
+            &profiles,
+            ProfileName::Release,
+            Mode::Build,
+        )
+        .unwrap();
+        let bin = units_of(&graph, "app", Target::Bin(0))[0];
+        assert_eq!(graph.units[bin].lto, Lto::Run(Some("fat")));
+        // Dev with lto: `shared` is one merged unit reached as bitcode from the
+        // bin and as object code from the build script, which one rlib
+        // cannot be: refused before any rustc runs.
+        let mut dev = Profiles::default();
+        dev.dev.lto = Some(xqua_eco_rust::build_manifest::Lto::True);
+        let error =
+            testkit::graph(kit.load(), &["app"], &dev, ProfileName::Dev, Mode::Build).unwrap_err();
+        assert_eq!(error.code, "conformance.lto_shape");
+        // lto = "off" never refuses.
+        dev.dev.lto = Some(xqua_eco_rust::build_manifest::Lto::Off);
+        testkit::graph(kit.load(), &["app"], &dev, ProfileName::Dev, Mode::Build).unwrap();
+    }
+
+    #[test]
+    fn test_metadata_collision() {
+        let kit = kit("metadata");
+        let (check, _) = testkit::graph(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            Mode::Check,
+        )
+        .unwrap();
+        let (build, _) = testkit::graph(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            Mode::Build,
+        )
+        .unwrap();
+        for graph in [&check, &build] {
+            let mut seen = BTreeSet::new();
+            for unit in &graph.units {
+                for value in [&unit.metadata, &unit.extra] {
+                    assert_eq!(value.len(), 16, "{value}");
+                    assert!(value.bytes().all(|b| b.is_ascii_hexdigit()));
+                }
+                assert!(seen.insert(unit.metadata.clone()), "metadata is injective");
+                assert_ne!(unit.metadata, unit.extra);
+            }
+        }
+        // Check and build differ for a target unit; a build-script compile
+        // without build-dependencies is the same in both (probe U6). `app`'s
+        // script is not: its build-dependency `shared` merges with the target
+        // unit only in build mode (deferred debuginfo), as in cargo.
+        let meta = |graph: &UnitGraph, pkg: &str, target: Target| {
+            graph.units[units_of(graph, pkg, target)[0]]
+                .metadata
+                .clone()
+        };
+        assert_ne!(
+            meta(&check, "app", Target::Lib),
+            meta(&build, "app", Target::Lib)
+        );
+        assert_eq!(
+            meta(&check, "hostonly", Target::BuildScript),
+            meta(&build, "hostonly", Target::BuildScript)
+        );
+        // A forced collision between two distinct units is refused; the same
+        // unit seen twice is not a collision.
+        let mut seen = BTreeMap::new();
+        check_collision(&mut seen, "0123456789abcdef", 1).unwrap();
+        check_collision(&mut seen, "0123456789abcdef", 1).unwrap();
+        let error = check_collision(&mut seen, "0123456789abcdef", 2).unwrap_err();
+        assert_eq!(error.code, "engine.metadata_collision");
+    }
+
+    #[test]
+    fn test_test_units_graph_and_lto() {
+        let mut kit = Kit::new("test-units-lto");
+        kit.pkg(
+            "app",
+            true,
+            "[dependencies]\nshared = { path = \"../shared\" }\n\
+             [dev-dependencies]\nshared = { path = \"../shared\" }\ndevonly = { path = \"../devonly\" }\n",
+            &[
+                ("src/lib.rs", ""),
+                ("src/main.rs", "fn main() {}\n"),
+                ("tests/it.rs", ""),
+            ],
+        )
+        .pkg("shared", false, "", &[])
+        .pkg("devonly", false, "", &[]);
+
+        let parse = |text: &str| {
+            let argv: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+            crate::parse_engine_argv(&argv).unwrap().unwrap()
+        };
+
+        // 1. Test mode default: Lib, Bin, LibTest, BinTest, Test, DoctestPlan;
+        //    Lib never depends on devonly; Test -> Bin non-extern edge + test_bin_deps;
+        //    `shared` appears at most once in `--extern` deps.
+        let (g, _) = testkit::graph_args(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Test,
+            &parse("xqua test"),
+        )
+        .unwrap();
+        let lib = units_of(&g, "app", Target::Lib)[0];
+        let bin = units_of(&g, "app", Target::Bin(0))[0];
+        let lib_test = units_of(&g, "app", Target::LibTest)[0];
+        let bin_test = units_of(&g, "app", Target::BinTest(0))[0];
+        let it = units_of(&g, "app", Target::Test(0))[0];
+        let devonly = units_of(&g, "devonly", Target::Lib)[0];
+        assert!(g.units[lib].deps.iter().all(|d| d.unit != devonly));
+        assert!(g.units[lib_test].deps.iter().any(|d| d.unit == devonly));
+        assert!(g.units[bin_test].deps.iter().any(|d| d.unit == devonly));
+        assert!(g.units[it].deps.iter().any(|d| d.unit == devonly));
+        assert!(
+            g.units[it]
+                .deps
+                .iter()
+                .any(|d| d.unit == bin && d.extern_name.is_none()),
+            "Test(0) carries non-extern edge to Bin(0) in Test mode"
+        );
+        assert!(g.test_bin_deps.contains(&bin));
+        let extern_names: Vec<&str> = g.units[lib_test]
+            .deps
+            .iter()
+            .filter_map(|d| d.extern_name.as_deref())
+            .collect();
+        assert_eq!(
+            extern_names.iter().filter(|&&n| n == "shared").count(),
+            1,
+            "deduplicated --extern shared: {extern_names:?}"
+        );
+        assert_eq!(g.doctests.len(), 1);
+        assert_eq!(g.doctests[0].lib_unit, lib);
+        let dt_externs: Vec<&str> = g.doctests[0]
+            .deps
+            .iter()
+            .filter_map(|d| d.extern_name.as_deref())
+            .collect();
+        assert_eq!(
+            dt_externs.iter().filter(|&&n| n == "shared").count(),
+            1,
+            "doctest deduplicated --extern shared: {dt_externs:?}"
+        );
+        // Distinct metadata across all 5 target kinds.
+        let metas: BTreeSet<&str> = [lib, bin, lib_test, bin_test, it]
+            .iter()
+            .map(|&u| g.units[u].metadata.as_str())
+            .collect();
+        assert_eq!(metas.len(), 5);
+        // Default dev LTO for test units is OnlyObject.
+        assert_eq!(g.units[lib_test].lto, Lto::OnlyObject);
+        assert_eq!(g.units[it].lto, Lto::OnlyObject);
+
+        // 2. Check mode with --tests: NO Test -> Bin edge and empty test_bin_deps.
+        let (check_g, _) = testkit::graph_args(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &parse("xqua check --tests"),
+        )
+        .unwrap();
+        let check_it = units_of(&check_g, "app", Target::Test(0))[0];
+        assert!(check_g.test_bin_deps.is_empty());
+        assert!(units_of(&check_g, "app", Target::Bin(0)).is_empty());
+        assert!(
+            check_g.units[check_it]
+                .deps
+                .iter()
+                .all(|d| d.extern_name.is_some())
+        );
+
+        // 3. LTO fat in `xqua test --release`: test units get Lto::Off, Bin gets
+        //    Lto::Run("fat"), and shared non-host rlib resolves to ObjectAndBitcode
+        //    without triggering conformance.lto_shape.
+        let mut profiles = Profiles::default();
+        profiles.release.lto = Some(xqua_eco_rust::build_manifest::Lto::Fat);
+        let (rel_g, _) = testkit::graph_args(
+            kit.load(),
+            &["app"],
+            &profiles,
+            ProfileName::Bench,
+            &parse("xqua test --release"),
+        )
+        .unwrap();
+        let rel_bin = units_of(&rel_g, "app", Target::Bin(0))[0];
+        let rel_lib_test = units_of(&rel_g, "app", Target::LibTest)[0];
+        let rel_it = units_of(&rel_g, "app", Target::Test(0))[0];
+        let rel_shared = units_of(&rel_g, "shared", Target::Lib)[0];
+        assert_eq!(rel_g.units[rel_bin].lto, Lto::Run(Some("fat")));
+        assert_eq!(rel_g.units[rel_lib_test].lto, Lto::Off);
+        assert_eq!(rel_g.units[rel_it].lto, Lto::Off);
+        assert_eq!(rel_g.units[rel_shared].lto, Lto::ObjectAndBitcode);
+
+        // 4. `xqua test --release --doc` with `lto = "fat"` propagates object-code
+        //    demand into DoctestPlan's `lib_unit` and `deps`.
+        let (doc_g, _) = testkit::graph_args(
+            kit.load(),
+            &["app"],
+            &profiles,
+            ProfileName::Bench,
+            &parse("xqua test --release --doc"),
+        )
+        .unwrap();
+        assert_eq!(doc_g.doctests.len(), 1);
+        let doc_lib = doc_g.doctests[0].lib_unit;
+        let doc_shared = units_of(&doc_g, "shared", Target::Lib)[0];
+        let doc_devonly = units_of(&doc_g, "devonly", Target::Lib)[0];
+        assert_eq!(doc_g.units[doc_lib].lto, Lto::ObjectAndBitcode);
+        assert_eq!(doc_g.units[doc_shared].lto, Lto::ObjectAndBitcode);
+        assert_eq!(doc_g.units[doc_devonly].lto, Lto::OnlyObject);
+
+        // 5. Target selection and `build.target_not_found`.
+        let (lib_only, _) = testkit::graph_args(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Test,
+            &parse("xqua test --lib"),
+        )
+        .unwrap();
+        assert_eq!(units_of(&lib_only, "app", Target::LibTest).len(), 1);
+        assert!(units_of(&lib_only, "app", Target::Lib).is_empty());
+        assert!(lib_only.doctests.is_empty());
+
+        let (all_targets, _) = testkit::graph_args(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Test,
+            &parse("xqua test --all-targets"),
+        )
+        .unwrap();
+        assert!(all_targets.doctests.is_empty());
+        assert_eq!(units_of(&all_targets, "app", Target::Test(0)).len(), 1);
+
+        let err = testkit::graph_args(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Test,
+            &parse("xqua test --bin nope"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "build.target_not_found");
+        let err = testkit::graph_args(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Test,
+            &parse("xqua test --test nope"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "build.target_not_found");
+    }
+}

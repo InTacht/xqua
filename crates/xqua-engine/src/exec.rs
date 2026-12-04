@@ -1,0 +1,2996 @@
+//! Execution: the coordinator owns every unit state (spec section 8), worker
+//! threads run one scheduler action each, and freshness is decided by the
+//! two-level keys of section 6.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
+    time::Duration,
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use xqua_bridge::{Note, Purpose, VendorHold};
+use xqua_build::{
+    ActionSpec, ProcessOutcome, RUN_CANCELLED, RelPath, ResultRecord, RunRequest, Scheduler, Sink,
+    SlotWait, Stream, ToolId, tool_at,
+};
+use xqua_cas::{BlobKey, Cas, Confirmed, RootConfirm};
+use xqua_home::Home;
+use xqua_os::{Error, Host, Jobserver, LockHandle, LockMode, Result};
+
+use crate::{
+    Mode,
+    capacity::{Capacity, Grant},
+    clock::{self, Sentinel, Stat},
+    depinfo,
+    graph::{Target, UnitGraph, UnitMode},
+    keys::{
+        self, ABSENT, BS_KEY, BsPre, ENV_UNKEYED, RUSTC_KEY, RustcPre, SCRIPT_ENV_UNKEYED,
+        SCRIPT_OUT, Tokens, UNSET,
+    },
+    plan::EnginePlan,
+    receipt,
+    rustc_args::{self, BuildMap, Invocation, Layout},
+    script::{self, Directives},
+    shared::{
+        self, Claim, CompileEntry, Corrupt, Entry, FallbackWhy, FileRef, Kind, Lookup,
+        PORTABLE_SCOPE, Placement, Producer, Published, RunEntry, Scope, Store, StoreHold,
+    },
+    statcache::StatCache,
+    test_run::{self, TestSummary},
+    uplift,
+};
+
+/// A unit's lifecycle state. One owner, the coordinator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum State {
+    Waiting,
+    Ready,
+    Running,
+    MetaReady,
+    /// A shared unit whose claim was busy: off the ready queue until its
+    /// backoff elapses (spec 2f section 7).
+    Deferred,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+/// What can happen to a unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ev {
+    ProducersReady,
+    SlotMatches,
+    Dispatched,
+    RmetaArtifact,
+    OtherArtifact,
+    ExitOk,
+    ExitFailed,
+    PeerFailed,
+    Cancel,
+    /// Every destination byte of a store entry verified and the slot written.
+    SharedHit,
+    /// A shared unit's claim was busy; its token was returned.
+    ClaimBusy,
+    BackoffElapsed,
+}
+
+/// The total transition table; any other pair is `engine.invalid_transition`.
+pub(crate) fn transition(from: State, ev: Ev) -> Result<State> {
+    use Ev::*;
+    use State::*;
+    let to = match (from, ev) {
+        (Waiting, ProducersReady) => Ready,
+        (Ready, SlotMatches) => Done,
+        (Ready, Dispatched) => Running,
+        (Running, RmetaArtifact) => MetaReady,
+        (Running | MetaReady, OtherArtifact) => from,
+        (MetaReady, RmetaArtifact) => MetaReady,
+        (Running | MetaReady, ExitOk) => Done,
+        (Running | MetaReady, ExitFailed) => Failed,
+        (Running, SharedHit) => Done,
+        (Running, ClaimBusy) => Deferred,
+        (Deferred, BackoffElapsed) => Ready,
+        (Waiting | Ready | Deferred, PeerFailed) => Cancelled,
+        (Waiting | Ready | Running | MetaReady | Deferred, Cancel) => Cancelled,
+        _ => {
+            return Err(Error::invariant(
+                "engine.invalid_transition",
+                format!("unit state {from:?} has no transition for {ev:?}"),
+            ));
+        }
+    };
+    Ok(to)
+}
+
+/// One unit's line in the receipt and the envelope.
+#[derive(Clone, Debug, Serialize)]
+pub struct UnitReport {
+    /// `name version (target)`.
+    pub unit: String,
+    /// `lib`, `bin`, `proc-macro`, `build-script`, or `run`.
+    pub kind: &'static str,
+    /// `check`, `build`, or `run`.
+    pub mode: &'static str,
+    /// The unit's pre key.
+    pub pre: String,
+    /// The unit's full key (empty when it did not finish).
+    pub key: String,
+    /// Reused without executing.
+    pub fresh: bool,
+    /// Executed, outputs used, slot not written.
+    pub racy: bool,
+    /// The phase 1C action key when executed.
+    pub action_key: Option<String>,
+    /// Wall milliseconds of the execution.
+    pub duration_ms: u64,
+    /// Recorded for 2f: path-package lib or bin with every input inside its
+    /// package directory and no `OUT_DIR` input.
+    pub stable_path_eligible: bool,
+    /// Final state.
+    pub state: &'static str,
+    /// `portable` or `checkout` (2f static rule).
+    pub scope: &'static str,
+    /// `shared`, `fallback:<why>`, or none for a checkout unit.
+    pub placement: Option<String>,
+    /// `hit`, `published`, `discarded`, `divergent`, `poisoned`,
+    /// `withheld:<why>`, or `local`.
+    pub shared: Option<String>,
+    /// Total milliseconds spent deferred on a busy claim.
+    pub claim_wait_ms: u64,
+    /// A compile that executed without its claim after the wait.
+    pub claim_bypassed: bool,
+    /// The producer of a fetched entry.
+    pub shared_from: Option<Value>,
+}
+
+/// What one engine run did.
+pub struct EngineRun {
+    /// The process exit code: 0, 101, `128 + signal`, 130, or 2.
+    pub exit: i32,
+    /// `exited`, `signaled`, or `cancelled`.
+    pub state: &'static str,
+    /// Per-unit reports in graph order.
+    pub units: Vec<UnitReport>,
+    /// Executed, fresh, and racy counts.
+    pub executed: usize,
+    /// Units reused.
+    pub fresh: usize,
+    /// Units executed whose slot was not written.
+    pub racy: usize,
+    /// The receipt.
+    pub receipt: Value,
+    /// Where the receipt was written.
+    pub receipt_path: PathBuf,
+    /// A refusal or diagnosis code, when the run failed with one.
+    pub diagnosis: Option<String>,
+    /// Wall milliseconds.
+    pub started_at: u64,
+    /// Wall milliseconds.
+    pub ended_at: u64,
+    /// Events to append.
+    pub notes: Vec<Note>,
+    /// Units satisfied from the shared store.
+    pub shared_hits: usize,
+    /// Portable units that executed.
+    pub executed_portable: usize,
+    /// `{unit, key, checkout_id, session, purpose}` of every fetched entry.
+    pub shared_from: Vec<Value>,
+    /// Witness that the vendor root directory confirm completed.
+    pub confirmed: Confirmed,
+    /// Summary of executed test suites (`Some` in `Mode::Test`, `None` otherwise).
+    pub tests: Option<TestSummary>,
+}
+
+/// An engine run holding its vendor dir (21 shared) and its engine dir
+/// (26 exclusive).
+pub struct PreparedEngine {
+    plan: EnginePlan,
+    vendor: VendorHold,
+    store: Store,
+    hold: StoreHold,
+    lock: Box<dyn LockHandle>,
+    jobserver: Jobserver,
+    notes: Vec<Note>,
+    /// Preflight GC notes, already appended as events by the caller; they
+    /// reach the receipt (`gc_notes`, `shared_gc`) only.
+    preflight: Vec<Note>,
+    started_at: u64,
+    root_confirm: RootConfirm,
+    json_output: bool,
+}
+
+impl PreparedEngine {
+    /// The plan.
+    pub fn plan(&self) -> &EnginePlan {
+        &self.plan
+    }
+
+    /// Notes from preparing (vendor events).
+    pub fn take_notes(&mut self) -> Vec<Note> {
+        std::mem::take(&mut self.notes)
+    }
+
+    /// Record the preflight GC notes for the receipt.
+    pub fn record_preflight(&mut self, notes: Vec<Note>) {
+        self.preflight = notes;
+    }
+
+    /// Stream test stdout to stderr so stdout carries only `--json`.
+    pub fn set_json_output(&mut self, on: bool) {
+        self.json_output = on;
+    }
+}
+
+fn io(code: &'static str) -> impl Fn(std::io::Error) -> Error {
+    move |e| Error::from_io(code, e)
+}
+
+/// Pass the store turnstile (rank 19 shared), hold the vendor dir shared
+/// (rank 21), hold the store shared (rank 23) and release 19, then this
+/// enginekey exclusive (rank 26, try-lock: `engine.busy` at once), then
+/// create the jobserver.
+pub fn prepare(
+    host: &Host<'_>,
+    home: &Home,
+    cas: &Cas<'_>,
+    mut plan: EnginePlan,
+) -> Result<PreparedEngine> {
+    let started_at = host.clock.wall_ms();
+    let mut notes = Vec::new();
+    let store = Store::open(home)?;
+    let deadline = home
+        .renew_lock_deadline(host.clock.mono_ns())
+        .lock_deadline_ns();
+    let turnstile = store.turnstile(deadline, host.clock)?;
+    let (vendor, root_confirm) = xqua_bridge::hold_vendor_deferred(
+        host,
+        home,
+        cas,
+        &plan.inputs,
+        plan.ctx.purpose,
+        &mut notes,
+    )?;
+    let deadline = home
+        .renew_lock_deadline(host.clock.mono_ns())
+        .lock_deadline_ns();
+    let hold = store.enter(turnstile, deadline, host.clock)?;
+    let locks = home.path("build/engine/locks");
+    host.fs.create_dir_all(&locks).map_err(io("engine.dir"))?;
+    let lock = xqua_os::try_lock_with(
+        host.fs,
+        &locks.join(format!("{}.lock", plan.enginekey)),
+        LockMode::Exclusive,
+    )?
+    .ok_or_else(|| {
+        Error::operational(
+            "engine.busy",
+            "another xqua build or check is running in this checkout",
+        )
+    })?;
+    crate::plan::resolve(host, &mut plan)?;
+    let profile_dir = plan.engine_dir.join(plan.profile.dir());
+    for sub in ["deps", "build", "units"] {
+        std::fs::create_dir_all(profile_dir.join(sub)).map_err(io("engine.dir"))?;
+    }
+    // A leftover FIFO belongs to a dead run: rank 26 is ours now.
+    let fifo = plan.engine_dir.join("jobserver.fifo");
+    let _ = std::fs::remove_file(&fifo);
+    let jobserver =
+        Jobserver::create(&fifo, plan.jobs.saturating_sub(1)).map_err(io("engine.jobserver"))?;
+    Ok(PreparedEngine {
+        plan,
+        vendor,
+        store,
+        hold,
+        lock,
+        jobserver,
+        notes,
+        preflight: Vec::new(),
+        started_at,
+        root_confirm,
+        json_output: false,
+    })
+}
+
+/// Digests a finished compile unit produced.
+#[derive(Clone, Debug, Default)]
+struct Produced {
+    rmeta: Option<String>,
+    link: Option<String>,
+}
+
+/// What a finished `RunScript` produced.
+#[derive(Clone, Debug)]
+struct RunProduced {
+    directives_blob: String,
+    out_dir: String,
+    bs_key: String,
+}
+
+/// A unit slot (spec section 6).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct Slot {
+    v: u32,
+    pre: String,
+    manifest: BTreeMap<String, String>,
+    env_deps: BTreeMap<String, String>,
+    key: String,
+    outputs: BTreeMap<String, String>,
+    action_key: String,
+}
+
+struct ExecJob {
+    unit: usize,
+    spec: ActionSpec,
+    workdir: PathBuf,
+    pipelined: bool,
+    /// The caller's environment for a checkout rustc unit (empty for a
+    /// script run and for every portable unit).
+    base_env: BTreeMap<String, String>,
+    /// The fixed `TMPDIR` of a shared unit.
+    scratch: Option<PathBuf>,
+    /// A duplicate of the unit's claim, inherited by the supervisor group.
+    inherit: Vec<std::fs::File>,
+}
+
+/// What a publication copies.
+enum PublishWork {
+    Compile {
+        entry: Box<CompileEntry>,
+        srcs: BTreeMap<String, PathBuf>,
+    },
+    Run {
+        entry: Box<RunEntry>,
+        directives: PathBuf,
+        out_dir: PathBuf,
+    },
+}
+
+/// One worker job: execute a unit, fetch a store entry into a unit's
+/// output paths, or publish a unit's outputs.
+enum Job {
+    Exec(Box<ExecJob>),
+    Fetch {
+        unit: usize,
+        entry: Box<CompileEntry>,
+        dest: BTreeMap<String, PathBuf>,
+    },
+    Publish {
+        unit: usize,
+        claim: Option<Claim>,
+        work: PublishWork,
+    },
+}
+
+enum Event {
+    Meta(usize),
+    Finished {
+        unit: usize,
+        /// The window sentinels rewritten before spawn, one per device.
+        t0: Vec<Sentinel>,
+        result: Box<Result<ResultRecord>>,
+        /// Every lock rank the worker has taken under its floor of 28.
+        ranks: Vec<u8>,
+    },
+    Fetched {
+        unit: usize,
+        result: Box<Result<Option<Corrupt>>>,
+    },
+    Published {
+        unit: usize,
+        run: bool,
+        result: Box<Result<Published>>,
+    },
+}
+
+/// A deferred shared unit's backoff.
+#[derive(Clone, Copy, Debug)]
+struct Defer {
+    since_ns: u64,
+    until_ns: u64,
+    backoff_ms: u64,
+}
+
+/// Per-unit 2f facts for the receipt.
+#[derive(Clone, Debug, Default)]
+struct SharedFacts {
+    result: Option<String>,
+    claim_wait_ms: u64,
+    bypassed: bool,
+    from: Option<Value>,
+}
+
+/// Parses rustc's JSON stderr live for the metadata artifact message.
+struct EngineSink {
+    unit: usize,
+    tx: Sender<Event>,
+    buf: Vec<u8>,
+    watching: bool,
+}
+
+impl Sink for EngineSink {
+    fn data(&mut self, stream: Stream, bytes: &[u8]) {
+        if !self.watching || stream != Stream::Stderr {
+            return;
+        }
+        self.buf.extend_from_slice(bytes);
+        while let Some(end) = self.buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=end).collect();
+            let text = String::from_utf8_lossy(&line);
+            if text.contains("\"$message_type\":\"artifact\"")
+                && text.contains("\"emit\":\"metadata\"")
+            {
+                let _ = self.tx.send(Event::Meta(self.unit));
+                self.watching = false;
+                self.buf.clear();
+                return;
+            }
+        }
+    }
+}
+
+/// Run-wide context of the coordinator.
+struct Coordinator<'r> {
+    host: &'r Host<'r>,
+    cas: &'r Cas<'r>,
+    plan: &'r EnginePlan,
+    layout: Layout,
+    map: BuildMap,
+    tokens: Tokens,
+    gate: bool,
+    stat: StatCache,
+    states: Vec<State>,
+    produced: Vec<Option<Produced>>,
+    runs: Vec<Option<RunProduced>>,
+    directives: Vec<Option<Directives>>,
+    pre: Vec<String>,
+    key: Vec<String>,
+    invocations: Vec<Option<Invocation>>,
+    reports: Vec<UnitReport>,
+    remaining: Vec<usize>,
+    capacity: Capacity,
+    /// The grant of each dispatched unit, until its dispatch ends.
+    grants: Vec<Option<Grant>>,
+    /// Shared publications in flight. They hold no grant, yet count against
+    /// `jobs` at dispatch (ruling V2).
+    publishing: u32,
+    failure: Option<(i32, &'static str, Option<String>)>,
+    linker: Option<String>,
+    rustc_tool: ToolId,
+    worker_ranks: BTreeSet<u8>,
+    store: &'r Store,
+    /// `[jobs].cpu`: `NUM_JOBS` of every portable run (S3).
+    home_cpu: u32,
+    /// How long a claim may stay busy before a compile bypasses it or a run
+    /// falls back.
+    claim_wait_ns: u64,
+    scope: Vec<Scope>,
+    /// `None` for a checkout unit.
+    placement: Vec<Option<Placement>>,
+    /// The `OUT_DIR` of each run unit.
+    run_out: Vec<PathBuf>,
+    /// A shared run whose root was not published this run: its readers are
+    /// `Fallback` (S8).
+    unpublished: Vec<bool>,
+    claims: Vec<Option<Claim>>,
+    deferred: Vec<Option<Defer>>,
+    facts: Vec<SharedFacts>,
+    producer: Producer,
+    notes: Vec<Note>,
+    /// The entry a fetch job is copying.
+    fetching: Vec<Option<CompileEntry>>,
+    /// A shared run's slot, written once its `meta/` is published.
+    pending_slot: Vec<Option<Slot>>,
+}
+
+fn unit_kind(graph: &UnitGraph, unit: usize) -> &'static str {
+    match graph.units[unit].key.target {
+        Target::Lib if graph.pkg(unit).is_proc_macro() => "proc-macro",
+        Target::Lib => "lib",
+        Target::Bin(_) => "bin",
+        Target::BuildScript => "build-script",
+        Target::Run => "run",
+        Target::LibTest => "lib-test",
+        Target::BinTest(_) => "bin-test",
+        Target::Test(_) => "test",
+    }
+}
+
+fn state_name(state: State) -> &'static str {
+    match state {
+        State::Done => "done",
+        State::Failed => "failed",
+        State::Cancelled => "cancelled",
+        _ => "pending",
+    }
+}
+
+impl PreparedEngine {
+    /// Execute the graph. Holds 21 and 26 on this thread; workers take only
+    /// 28, 35, 50, and 60.
+    pub fn run(
+        self,
+        host: &Host<'_>,
+        home: &Home,
+        cas: &Cas<'_>,
+        sched: &Scheduler<'_>,
+        cancel: xqua_build::CancelToken,
+    ) -> Result<EngineRun> {
+        let PreparedEngine {
+            plan,
+            vendor,
+            store,
+            hold,
+            lock,
+            jobserver,
+            mut notes,
+            preflight,
+            started_at,
+            root_confirm,
+            json_output,
+        } = self;
+        let layout = Layout::new(&plan);
+        let root = plan.ctx.root.clone();
+        let clock_dir = root.join("target/.xqua-engine/clock");
+        let run_sentinel = clock::touch(&clock_dir.join("run")).map_err(io("engine.clock"))?;
+        let engine_sentinel =
+            clock::touch(&plan.engine_dir.join("clock")).map_err(io("engine.clock"))?;
+        let gate = plan.ctx.purpose == Purpose::Gate;
+        let stat = StatCache::load(
+            &layout.profile_dir.join("statcache"),
+            vec![run_sentinel, engine_sentinel],
+            gate,
+        );
+        let mut layout = layout;
+        layout.store_runs = store.root().join("r");
+        let config = home.config(host)?;
+        let toolchain_root = plan
+            .inputs
+            .toolchain
+            .rustc
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let tokens = Tokens::new(&[
+            (&plan.engine_dir, "<ENGINE>"),
+            (&plan.inputs.vendor_dir, "<VENDOR>"),
+            (&plan.inputs.workspace_root, "<WS>"),
+            (&toolchain_root, "<TOOLCHAIN>"),
+            (&plan.sysroot, "<SYSROOT>"),
+        ]);
+        let n = plan.graph.units.len();
+        let rustc_tool = tool_at(
+            "rustc",
+            &plan.inputs.toolchain.rustc,
+            plan.inputs.toolchain.identity.id.clone(),
+        )?;
+        let mut co = Coordinator {
+            host,
+            cas,
+            layout: layout.clone(),
+            map: rustc_args::build_map(&plan.graph),
+            tokens,
+            gate,
+            stat,
+            states: vec![State::Waiting; n],
+            produced: vec![None; n],
+            runs: vec![None; n],
+            directives: vec![None; n],
+            pre: vec![String::new(); n],
+            key: vec![String::new(); n],
+            invocations: vec![None; n],
+            reports: (0..n)
+                .map(|unit| UnitReport {
+                    unit: plan.graph.label(unit),
+                    kind: unit_kind(&plan.graph, unit),
+                    mode: plan.graph.units[unit].key.mode.as_str(),
+                    pre: String::new(),
+                    key: String::new(),
+                    fresh: false,
+                    racy: false,
+                    action_key: None,
+                    duration_ms: 0,
+                    stable_path_eligible: false,
+                    state: "pending",
+                    scope: "checkout",
+                    placement: None,
+                    shared: None,
+                    claim_wait_ms: 0,
+                    claim_bypassed: false,
+                    shared_from: None,
+                })
+                .collect(),
+            remaining: remaining_path(&plan.graph),
+            capacity: Capacity::new(plan.jobs, jobserver),
+            grants: (0..n).map(|_| None).collect(),
+            publishing: 0,
+            failure: None,
+            linker: None,
+            rustc_tool,
+            worker_ranks: BTreeSet::new(),
+            store: &store,
+            home_cpu: config.jobs_cpu.max(1),
+            claim_wait_ns: config
+                .build_shared_claim_wait_secs
+                .saturating_mul(1_000_000_000),
+            scope: vec![Scope::Checkout; n],
+            placement: vec![None; n],
+            run_out: vec![PathBuf::new(); n],
+            unpublished: vec![false; n],
+            claims: (0..n).map(|_| None).collect(),
+            deferred: vec![None; n],
+            facts: vec![SharedFacts::default(); n],
+            producer: Producer {
+                checkout_id: plan.ctx.checkout_id.clone(),
+                session: plan
+                    .ctx
+                    .session
+                    .clone()
+                    .unwrap_or_else(|| "cli".to_string()),
+                purpose: plan.ctx.purpose.as_str().to_string(),
+                run: format!("{}-{started_at}", plan.enginekey),
+            },
+            notes: Vec::new(),
+            fetching: vec![None; n],
+            pending_slot: vec![None; n],
+            plan: &plan,
+        };
+        let noop_start = host.clock.mono_ns();
+        let session = plan
+            .ctx
+            .session
+            .clone()
+            .unwrap_or_else(|| "cli".to_string());
+        let checkout = plan.ctx.checkout_id.clone();
+        if (0..n).any(|unit| plan.graph.pkg(unit).registry.is_some()) {
+            settle_vendor(
+                &plan.inputs.vendor_dir,
+                &store.sentinel(&format!("{}-vendor", plan.enginekey)),
+            );
+        }
+        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        let (ev_tx, ev_rx) = mpsc::channel::<Event>();
+        let loop_result = std::thread::scope(|scope| {
+            for worker in 0..plan.jobs {
+                let job_rx = Arc::clone(&job_rx);
+                let ev_tx = ev_tx.clone();
+                let cancel = cancel.clone();
+                let session = session.clone();
+                let checkout = checkout.clone();
+                let clocks = WorkerClocks {
+                    worktree: clock_dir.join(format!("w{worker}")),
+                    store: store.sentinel(&format!("{}-w{worker}", plan.enginekey)),
+                };
+                let store = &store;
+                scope.spawn(move || {
+                    worker_loop(
+                        host, sched, store, &job_rx, ev_tx, cancel, &session, &checkout, &clocks,
+                    )
+                });
+            }
+            drop(ev_tx);
+            let result = co.drive(&job_tx, &ev_rx, &cancel);
+            drop(job_tx);
+            // Drain events of units that were running when the loop returned
+            // with an error; the scope joins every worker.
+            if result.is_err() {
+                cancel.cancel();
+                while ev_rx.recv().is_ok() {}
+            }
+            result
+        });
+        // Every worker is joined. A run that ended in order holds no grant
+        // (I1.3); one that failed returns what its units still held.
+        let leaked = co.capacity.live();
+        co.grants.clear();
+        let loop_result = loop_result.and_then(|()| {
+            if leaked == 0 {
+                Ok(())
+            } else {
+                Err(Error::invariant(
+                    "engine.grant_leak",
+                    format!("{leaked} capacity grants were live when the run ended"),
+                ))
+            }
+        });
+        let uplifted = if loop_result.is_ok()
+            && co.failure.is_none()
+            && matches!(plan.args.mode, Mode::Build | Mode::Test)
+        {
+            uplift::uplift_roots(host, &plan, &layout, &mut co.stat)
+        } else {
+            Ok(())
+        };
+        let save = co.stat.save();
+        loop_result?;
+        uplifted?;
+        save.map_err(io("engine.statcache"))?;
+        let noop_ms = (host.clock.mono_ns().saturating_sub(noop_start)) / 1_000_000;
+        let (mut exit, mut state, diagnosis) = co.failure.clone().unwrap_or((0, "exited", None));
+        let tests = if plan.args.mode == Mode::Test {
+            if plan.args.no_run || exit != 0 {
+                Some(TestSummary {
+                    suites: 0,
+                    passed: 0,
+                    failed: 0,
+                    ignored: 0,
+                    doctests_passed: 0,
+                    doctests_failed: 0,
+                    no_run: plan.args.no_run,
+                })
+            } else {
+                let outcome = test_run::run(
+                    host,
+                    &plan,
+                    &layout,
+                    &co.map,
+                    &co.directives,
+                    &co.run_out,
+                    sched,
+                    &cancel,
+                    json_output,
+                )?;
+                if outcome.exit != 0 {
+                    exit = outcome.exit;
+                    state = outcome.state;
+                }
+                Some(outcome.summary)
+            }
+        } else {
+            None
+        };
+        for unit in 0..n {
+            co.reports[unit].state = state_name(co.states[unit]);
+            let facts = std::mem::take(&mut co.facts[unit]);
+            co.reports[unit].scope = co.scope[unit].as_str();
+            co.reports[unit].placement = co.placement[unit].map(Placement::name);
+            co.reports[unit].shared = facts.result;
+            co.reports[unit].claim_wait_ms = facts.claim_wait_ms;
+            co.reports[unit].claim_bypassed = facts.bypassed;
+            co.reports[unit].shared_from = facts.from;
+        }
+        notes.append(&mut co.notes);
+        let reports = co.reports;
+        let executed = reports.iter().filter(|r| r.action_key.is_some()).count();
+        let fresh = reports.iter().filter(|r| r.fresh).count();
+        let racy = reports.iter().filter(|r| r.racy).count();
+        let shared_hits = reports
+            .iter()
+            .filter(|r| r.shared.as_deref() == Some("hit"))
+            .count();
+        let shared_published = reports
+            .iter()
+            .filter(|r| r.shared.as_deref() == Some("published"))
+            .count();
+        let executed_portable = reports
+            .iter()
+            .filter(|r| r.action_key.is_some() && r.scope == "portable")
+            .count();
+        let shared_from: Vec<Value> = reports
+            .iter()
+            .filter_map(|r| r.shared_from.clone())
+            .collect();
+        let (store_bytes, store_bytes_source) = match store.ledger_bytes() {
+            Some(bytes) => (bytes, "ledger"),
+            None => (store.bytes(), "walk"),
+        };
+        let ended_at = host.clock.wall_ms();
+        let confirmed = root_confirm.join()?;
+        let written = receipt::write(
+            host,
+            home,
+            &receipt::Facts {
+                plan: &plan,
+                vendor: &vendor,
+                units: &reports,
+                executed,
+                fresh,
+                racy,
+                noop_ms,
+                started_at,
+                ended_at,
+                exit,
+                state,
+                diagnosis: diagnosis.as_deref(),
+                gc_notes: &preflight.iter().chain(&notes).cloned().collect::<Vec<_>>(),
+                worker_ranks: &co.worker_ranks.iter().copied().collect::<Vec<_>>(),
+                shared_hits,
+                shared_published,
+                executed_portable,
+                store_bytes,
+                store_bytes_source,
+                shared_from: &shared_from,
+                tests: tests.as_ref(),
+            },
+            &confirmed,
+        )?;
+        vendor
+            .finish(host, home, &plan.inputs.vendor_id)
+            .map_err(|e| Error::operational(e.code, e.message))?;
+        // The FIFO goes with the capacity, before rank 26 is released.
+        drop(co.capacity);
+        drop(lock);
+        drop(hold);
+        notes.extend(written.notes);
+        Ok(EngineRun {
+            exit,
+            state,
+            units: reports,
+            executed,
+            fresh,
+            racy,
+            receipt: written.value,
+            receipt_path: written.path,
+            diagnosis,
+            started_at,
+            ended_at,
+            notes,
+            shared_hits,
+            executed_portable,
+            shared_from,
+            confirmed,
+            tests,
+        })
+    }
+}
+
+/// Where a worker rewrites its window sentinels: one on the worktree
+/// device, one on the store (home) device (S6).
+struct WorkerClocks {
+    worktree: PathBuf,
+    store: PathBuf,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn worker_loop(
+    host: &Host<'_>,
+    sched: &Scheduler<'_>,
+    store: &Store,
+    jobs: &Mutex<Receiver<Job>>,
+    events: Sender<Event>,
+    cancel: xqua_build::CancelToken,
+    session: &str,
+    checkout: &str,
+    clocks: &WorkerClocks,
+) {
+    // Workers take only 28, 35, 50, and 60 (spec section 8): the coordinator
+    // holds 21, 23, and 26, and a worker below 28 fails `lock.order`. Claims
+    // are unranked try-locks taken by the coordinator.
+    let floor = xqua_os::rank_floor(28);
+    loop {
+        let job = match jobs.lock() {
+            Ok(guard) => guard.recv(),
+            Err(_) => return,
+        };
+        let Ok(job) = job else {
+            return;
+        };
+        // A panic unwinds through the guard, which ends the unit; the worker
+        // itself lives on, so the pool never shrinks under the coordinator.
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let mut guard = PanicGuard::arm(&job, &events);
+            let event = run_job(
+                job, host, sched, store, &events, &cancel, session, checkout, clocks, &floor,
+            );
+            guard.disarm();
+            let _ = events.send(event);
+        }));
+    }
+}
+
+/// Ends a unit whose worker panicked (ruling V5): dropped while armed, it
+/// sends the job's finishing event with `engine.worker_panic`, so the
+/// coordinator gets the unit's grant back and `drive` cannot wait forever.
+struct PanicGuard<'e> {
+    events: &'e Sender<Event>,
+    /// The unit, and whether a `Published` is for a run; `None` once disarmed.
+    armed: Option<(usize, PanicKind)>,
+}
+
+#[derive(Clone, Copy)]
+enum PanicKind {
+    Exec,
+    Fetch,
+    Publish { run: bool },
+}
+
+impl<'e> PanicGuard<'e> {
+    fn arm(job: &Job, events: &'e Sender<Event>) -> Self {
+        let armed = match job {
+            Job::Exec(job) => (job.unit, PanicKind::Exec),
+            Job::Fetch { unit, .. } => (*unit, PanicKind::Fetch),
+            Job::Publish { unit, work, .. } => (
+                *unit,
+                PanicKind::Publish {
+                    run: matches!(work, PublishWork::Run { .. }),
+                },
+            ),
+        };
+        PanicGuard {
+            events,
+            armed: Some(armed),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = None;
+    }
+}
+
+impl Drop for PanicGuard<'_> {
+    fn drop(&mut self) {
+        let Some((unit, kind)) = self.armed.take() else {
+            return;
+        };
+        let error = Error::invariant("engine.worker_panic", "a worker thread panicked");
+        let _ = self.events.send(match kind {
+            PanicKind::Exec => Event::Finished {
+                unit,
+                t0: Vec::new(),
+                result: Box::new(Err(error)),
+                ranks: Vec::new(),
+            },
+            PanicKind::Fetch => Event::Fetched {
+                unit,
+                result: Box::new(Err(error)),
+            },
+            PanicKind::Publish { run } => Event::Published {
+                unit,
+                run,
+                result: Box::new(Err(error)),
+            },
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_job(
+    job: Job,
+    host: &Host<'_>,
+    sched: &Scheduler<'_>,
+    store: &Store,
+    events: &Sender<Event>,
+    cancel: &xqua_build::CancelToken,
+    session: &str,
+    checkout: &str,
+    clocks: &WorkerClocks,
+    floor: &xqua_os::RankFloor,
+) -> Event {
+    match job {
+        Job::Exec(job) => {
+            #[cfg(feature = "test-hooks")]
+            test_worker_panic(&job.spec);
+            let mut t0 = Vec::new();
+            for path in [&clocks.worktree, &clocks.store] {
+                if let Ok(sentinel) = clock::touch(path)
+                    && !t0.iter().any(|s: &Sentinel| s.dev == sentinel.dev)
+                {
+                    t0.push(sentinel);
+                }
+            }
+            let sink = EngineSink {
+                unit: job.unit,
+                tx: events.clone(),
+                buf: Vec::new(),
+                watching: job.pipelined,
+            };
+            let result = sched
+                .execute(RunRequest {
+                    spec: job.spec,
+                    workdir: job.workdir,
+                    session: session.to_string(),
+                    checkout: checkout.to_string(),
+                    no_cache: true,
+                    cancel: Some(cancel.clone()),
+                    slot_wait: SlotWait::UntilCancelled,
+                    base_env: job.base_env,
+                    scratch: job.scratch,
+                    inherit: job.inherit,
+                    sink: Box::new(sink),
+                })
+                .map(|outcome| outcome.record().clone());
+            Event::Finished {
+                unit: job.unit,
+                t0,
+                result: Box::new(result),
+                ranks: floor.taken(),
+            }
+        }
+        Job::Fetch { unit, entry, dest } => Event::Fetched {
+            unit,
+            result: Box::new(store.fetch(&entry, &dest)),
+        },
+        Job::Publish { unit, claim, work } => {
+            let (run, result) = match work {
+                PublishWork::Compile { entry, srcs } => (
+                    false,
+                    store.publish_compile(host, claim.as_ref(), *entry, &srcs),
+                ),
+                PublishWork::Run {
+                    entry,
+                    directives,
+                    out_dir,
+                } => (
+                    true,
+                    store.publish_run(host, claim.as_ref(), *entry, &directives, &out_dir),
+                ),
+            };
+            // The requester's claim descriptor is released only now.
+            drop(claim);
+            Event::Published {
+                unit,
+                run,
+                result: Box::new(result),
+            }
+        }
+    }
+}
+
+/// Test hook: panic in the worker about to execute a unit whose argv
+/// contains `XQUA_TEST_WORKER_PANIC`. Compiled only with `test-hooks`.
+#[cfg(feature = "test-hooks")]
+fn test_worker_panic(spec: &ActionSpec) {
+    if std::env::var("XQUA_TEST_HOOKS").ok().as_deref() == Some("1")
+        && let Ok(needle) = std::env::var("XQUA_TEST_WORKER_PANIC")
+        && spec.argv.iter().any(|arg| arg.contains(&needle))
+    {
+        panic!("XQUA_TEST_WORKER_PANIC");
+    }
+}
+
+/// Longest path from each unit to a root, for the ready-queue order.
+fn remaining_path(graph: &UnitGraph) -> Vec<usize> {
+    let mut longest = vec![0usize; graph.units.len()];
+    for &unit in graph.order.iter().rev() {
+        for dep in &graph.units[unit].deps {
+            longest[dep.unit] = longest[dep.unit].max(longest[unit] + 1);
+        }
+    }
+    longest
+}
+
+impl Coordinator<'_> {
+    fn graph(&self) -> &UnitGraph {
+        &self.plan.graph
+    }
+
+    fn set(&mut self, unit: usize, ev: Ev) -> Result<()> {
+        self.states[unit] = transition(self.states[unit], ev)?;
+        Ok(())
+    }
+
+    /// The transitive lib units a unit compiles against.
+    fn closure(&self, unit: usize) -> Vec<usize> {
+        let graph = self.graph();
+        let mut seen = BTreeSet::new();
+        let mut stack: Vec<usize> = graph.units[unit]
+            .deps
+            .iter()
+            .filter(|d| d.extern_name.is_some())
+            .map(|d| d.unit)
+            .collect();
+        while let Some(next) = stack.pop() {
+            if !seen.insert(next) {
+                continue;
+            }
+            for dep in &graph.units[next].deps {
+                if dep.extern_name.is_some() {
+                    stack.push(dep.unit);
+                }
+            }
+        }
+        seen.into_iter().collect()
+    }
+
+    /// True when every producer is far enough along for `unit` to start.
+    fn producers_ready(&self, unit: usize) -> bool {
+        let graph = self.graph();
+        let u = &graph.units[unit];
+        let link = rustc_args::links(graph, unit);
+        for dep in &u.deps {
+            let state = self.states[dep.unit];
+            let ok = if dep.extern_name.is_some()
+                && !link
+                && rustc_args::uses_rmeta(graph, unit, dep.unit)
+            {
+                matches!(state, State::MetaReady | State::Done)
+            } else {
+                state == State::Done
+            };
+            if !ok {
+                return false;
+            }
+        }
+        if link {
+            return self
+                .closure(unit)
+                .iter()
+                .all(|&d| self.states[d] == State::Done);
+        }
+        true
+    }
+
+    fn drive(
+        &mut self,
+        jobs: &Sender<Job>,
+        events: &Receiver<Event>,
+        cancel: &xqua_build::CancelToken,
+    ) -> Result<()> {
+        let n = self.states.len();
+        loop {
+            if xqua_os::termination_requested() && !cancel.is_cancelled() {
+                cancel.cancel();
+            }
+            if cancel.is_cancelled() && self.failure.is_none() {
+                self.failure = Some((130, "cancelled", None));
+            }
+            if self.failure.is_some() {
+                let peer = if cancel.is_cancelled() {
+                    Ev::Cancel
+                } else {
+                    Ev::PeerFailed
+                };
+                for unit in 0..n {
+                    if matches!(
+                        self.states[unit],
+                        State::Waiting | State::Ready | State::Deferred
+                    ) {
+                        self.set(unit, peer)?;
+                        self.deferred[unit] = None;
+                    }
+                }
+            }
+            // Deferred units whose backoff elapsed rejoin the ready queue.
+            let now = self.host.clock.mono_ns();
+            for unit in 0..n {
+                if self.states[unit] == State::Deferred
+                    && self.deferred[unit].is_some_and(|d| d.until_ns <= now)
+                {
+                    self.set(unit, Ev::BackoffElapsed)?;
+                }
+            }
+            // Promote and decide freshness in order until nothing moves.
+            let mut moved = true;
+            while moved && self.failure.is_none() {
+                moved = false;
+                for position in 0..self.graph().order.len() {
+                    let unit = self.graph().order[position];
+                    if self.states[unit] == State::Waiting && self.producers_ready(unit) {
+                        self.set(unit, Ev::ProducersReady)?;
+                        self.prepare_unit(unit)?;
+                        if self.failure.is_some() {
+                            break;
+                        }
+                        if self.check_fresh(unit)? {
+                            self.set(unit, Ev::SlotMatches)?;
+                            moved = true;
+                        }
+                    }
+                }
+            }
+            // Dispatch ready units, longest remaining path first.
+            let mut progressed = false;
+            if self.failure.is_none() {
+                let mut ready: Vec<usize> =
+                    (0..n).filter(|&u| self.states[u] == State::Ready).collect();
+                ready.sort_by(|&a, &b| {
+                    self.remaining[b].cmp(&self.remaining[a]).then_with(|| {
+                        self.graph().units[a]
+                            .metadata
+                            .cmp(&self.graph().units[b].metadata)
+                    })
+                });
+                for unit in ready {
+                    if self.capacity.live() + self.publishing >= self.plan.jobs {
+                        break;
+                    }
+                    // A shared unit looks the store up first: a poisoned,
+                    // local, or other-key pre falls back to its checkout and
+                    // may then be fresh there.
+                    let mut lookup = None;
+                    if self.placement[unit] == Some(Placement::Shared) {
+                        match self.lookup(unit)? {
+                            Lookup::Poisoned => self.fall_back(unit, FallbackWhy::Poisoned)?,
+                            Lookup::Local => self.fall_back(unit, FallbackWhy::Local)?,
+                            Lookup::OtherKey => self.fall_back(unit, FallbackWhy::OtherKey)?,
+                            found => lookup = Some(found),
+                        }
+                        if lookup.is_none() && self.check_fresh(unit)? {
+                            self.set(unit, Ev::SlotMatches)?;
+                            progressed = true;
+                            continue;
+                        }
+                    }
+                    self.host.barrier()?;
+                    let Some(grant) = self.capacity.try_grant().map_err(io("engine.jobserver"))?
+                    else {
+                        break;
+                    };
+                    if self.grants[unit].replace(grant).is_some() {
+                        return Err(Error::invariant(
+                            "engine.grant_leak",
+                            format!(
+                                "{} was dispatched holding a grant",
+                                self.graph().label(unit)
+                            ),
+                        ));
+                    }
+                    self.set(unit, Ev::Dispatched)?;
+                    let job = match lookup {
+                        Some(found) => self.resolve(unit, found)?,
+                        None => Some(self.job(unit)?),
+                    };
+                    match job {
+                        Some(job) => {
+                            if jobs.send(job).is_err() {
+                                return Err(Error::invariant(
+                                    "engine.worker",
+                                    "worker pool is gone",
+                                ));
+                            }
+                        }
+                        None => {
+                            // Satisfied from the store, or deferred: the grant
+                            // goes back at once (S4).
+                            self.end_dispatch(unit)?;
+                            progressed = true;
+                        }
+                    }
+                }
+            }
+            // A publication in flight still has an event to deliver.
+            let idle = self.capacity.live() == 0 && self.publishing == 0;
+            if idle
+                && (0..n).all(|u| {
+                    matches!(
+                        self.states[u],
+                        State::Done | State::Failed | State::Cancelled
+                    )
+                })
+            {
+                return Ok(());
+            }
+            if idle
+                && !progressed
+                && (0..n).all(|u| !matches!(self.states[u], State::Ready | State::Deferred))
+            {
+                if self.failure.is_some() {
+                    continue;
+                }
+                return Err(Error::invariant(
+                    "engine.invalid_transition",
+                    "no unit can make progress",
+                ));
+            }
+            if progressed {
+                while let Ok(event) = events.try_recv() {
+                    self.handle(event, jobs)?;
+                }
+                continue;
+            }
+            match events.recv_timeout(Duration::from_millis(5)) {
+                Ok(event) => self.handle(event, jobs)?,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(Error::invariant("engine.worker", "worker pool is gone"));
+                }
+            }
+            while let Ok(event) = events.try_recv() {
+                self.handle(event, jobs)?;
+            }
+        }
+    }
+
+    fn send(&mut self, jobs: &Sender<Job>, job: Job) -> Result<()> {
+        jobs.send(job)
+            .map_err(|_| Error::invariant("engine.worker", "worker pool is gone"))
+    }
+
+    /// A unit's dispatch ended: its grant goes back.
+    fn end_dispatch(&mut self, unit: usize) -> Result<()> {
+        let grant = self.grants[unit].take().ok_or_else(|| {
+            Error::invariant(
+                "engine.grant_leak",
+                format!(
+                    "{} ended a dispatch without a grant",
+                    self.graph().label(unit)
+                ),
+            )
+        })?;
+        self.capacity
+            .give_back(grant)
+            .map_err(io("engine.jobserver"))
+    }
+
+    fn handle(&mut self, event: Event, jobs: &Sender<Job>) -> Result<()> {
+        match event {
+            Event::Meta(unit) => {
+                if self.states[unit] != State::Running {
+                    return self.set(unit, Ev::OtherArtifact);
+                }
+                let art = rustc_args::artifacts(self.graph(), &self.layout, unit);
+                let rmeta = art
+                    .rmeta
+                    .as_deref()
+                    .and_then(|p| self.stat.file(p).ok().flatten());
+                match rmeta {
+                    Some(hashed) => {
+                        self.produced[unit] = Some(Produced {
+                            rmeta: Some(hashed.blob),
+                            link: None,
+                        });
+                        self.set(unit, Ev::RmetaArtifact)
+                    }
+                    None => self.set(unit, Ev::OtherArtifact),
+                }
+            }
+            Event::Finished {
+                unit,
+                t0,
+                result,
+                ranks,
+            } => {
+                self.worker_ranks.extend(ranks);
+                self.end_dispatch(unit)?;
+                let record = match *result {
+                    Ok(record) => record,
+                    Err(error) if error.code == RUN_CANCELLED => {
+                        self.claims[unit] = None;
+                        self.set(unit, Ev::Cancel)?;
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        self.claims[unit] = None;
+                        eprintln!(
+                            "error[{}]: {}: {}",
+                            error.code,
+                            self.graph().label(unit),
+                            error.message
+                        );
+                        self.set(unit, Ev::ExitFailed)?;
+                        if self.failure.is_none() {
+                            self.failure = Some((error.exit, "exited", Some(error.code)));
+                        }
+                        return Ok(());
+                    }
+                };
+                self.reports[unit].action_key = Some(record.key.clone());
+                self.reports[unit].duration_ms = record.duration_ms;
+                match record.outcome {
+                    ProcessOutcome::Exited { exit: 0 } => {
+                        if let Some(job) = self.finish_ok(unit, &record, &t0)? {
+                            self.publishing += 1;
+                            self.send(jobs, job)?;
+                        }
+                        Ok(())
+                    }
+                    ProcessOutcome::Cancelled => {
+                        self.claims[unit] = None;
+                        self.set(unit, Ev::Cancel)?;
+                        if self.failure.is_none() {
+                            self.failure = Some((130, "cancelled", None));
+                        }
+                        Ok(())
+                    }
+                    outcome => {
+                        self.claims[unit] = None;
+                        self.print_output(unit, &record, true);
+                        self.set(unit, Ev::ExitFailed)?;
+                        if self.failure.is_none() {
+                            self.failure = Some(match outcome {
+                                ProcessOutcome::Signaled { signal } => {
+                                    (128 + signal, "signaled", None)
+                                }
+                                ProcessOutcome::Cancelled => (130, "cancelled", None),
+                                ProcessOutcome::Exited { .. } => (101, "exited", None),
+                            });
+                        }
+                        Ok(())
+                    }
+                }
+            }
+            Event::Fetched { unit, result } => {
+                let entry = self.fetching[unit].take();
+                match (*result, entry) {
+                    (Ok(None), Some(entry)) => {
+                        self.end_dispatch(unit)?;
+                        self.compile_hit(unit, &entry)
+                    }
+                    (Ok(Some(corrupt)), _) => {
+                        // The unit keeps its worker slot and executes in its
+                        // checkout instead.
+                        self.corrupt(unit, Kind::Compile, &corrupt)?;
+                        let job = self.job(unit)?;
+                        self.send(jobs, job)
+                    }
+                    (Ok(None), None) => Err(Error::invariant(
+                        "engine.invalid_transition",
+                        "fetched a unit with no entry",
+                    )),
+                    (Err(error), _) => {
+                        self.end_dispatch(unit)?;
+                        eprintln!(
+                            "error[{}]: {}: {}",
+                            error.code,
+                            self.graph().label(unit),
+                            error.message
+                        );
+                        self.fail(unit, error.exit, Some(error.code))
+                    }
+                }
+            }
+            Event::Published { unit, run, result } => {
+                self.publishing = self.publishing.checked_sub(1).ok_or_else(|| {
+                    Error::invariant("engine.invalid_transition", "no publication was in flight")
+                })?;
+                let outcome = match *result {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        eprintln!(
+                            "error[{}]: {}: {}",
+                            error.code,
+                            self.graph().label(unit),
+                            error.message
+                        );
+                        if run {
+                            return self.fail(unit, error.exit, Some(error.code));
+                        }
+                        if self.failure.is_none() {
+                            self.failure = Some((error.exit, "exited", Some(error.code)));
+                        }
+                        return Ok(());
+                    }
+                };
+                let name = match &outcome {
+                    Published::New => "published",
+                    Published::Discarded => "discarded",
+                    Published::Divergent { ours, theirs } => {
+                        self.notes.push(Note {
+                            kind: "build.shared_divergent",
+                            data: json!({
+                                "pre": self.pre[unit],
+                                "key": self.key[unit],
+                                "unit": self.graph().label(unit),
+                                "ours": ours,
+                                "theirs": theirs,
+                            }),
+                        });
+                        "divergent"
+                    }
+                };
+                self.facts[unit].result = Some(name.to_string());
+                if run {
+                    match outcome {
+                        Published::Divergent { .. } => self.unpublished[unit] = true,
+                        _ => {
+                            // A run's slot is written only after its meta/
+                            // rename is durable (S5).
+                            if let Some(slot) = self.pending_slot[unit].take() {
+                                self.write_slot(unit, &slot)?;
+                            }
+                        }
+                    }
+                    self.set(unit, Ev::ExitOk)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Look a shared unit's pre up, re-keying each entry against current
+    /// inputs and the unit's own environment.
+    fn lookup(&mut self, unit: usize) -> Result<Lookup> {
+        let kind = self.kind(unit);
+        let pre = self.pre[unit].clone();
+        let store = self.store;
+        store.lookup(kind, &pre, &mut |entry| {
+            self.rekey(unit, entry).map(|(key, _, _)| key)
+        })
+    }
+
+    fn kind(&self, unit: usize) -> Kind {
+        if self.graph().units[unit].key.target == Target::Run {
+            Kind::Run
+        } else {
+            Kind::Compile
+        }
+    }
+
+    /// An entry's key recomputed from its manifest names against current
+    /// inputs and from its env-dep names against the unit's own map.
+    #[allow(clippy::type_complexity)]
+    fn rekey(
+        &mut self,
+        unit: usize,
+        entry: &Entry,
+    ) -> Result<(String, BTreeMap<String, String>, BTreeMap<String, String>)> {
+        let mut manifest = BTreeMap::new();
+        for name in entry.manifest().keys() {
+            let digest = self.current(unit, name)?;
+            manifest.insert(name.clone(), digest);
+        }
+        let env_deps: BTreeMap<String, String> = entry
+            .env_deps()
+            .keys()
+            .map(|name| (name.clone(), self.env_value(unit, name)))
+            .collect();
+        let domain = match self.kind(unit) {
+            Kind::Run => BS_KEY,
+            Kind::Compile => RUSTC_KEY,
+        };
+        let key = keys::key(
+            domain,
+            &[
+                self.pre[unit].as_bytes(),
+                &keys::canon(&manifest),
+                &keys::canon(&env_deps),
+            ],
+        );
+        Ok((key, manifest, env_deps))
+    }
+
+    /// Re-prepare a portable unit as `Fallback`: checkout scope and paths,
+    /// fixed environment kept.
+    fn fall_back(&mut self, unit: usize, why: FallbackWhy) -> Result<()> {
+        if matches!(why, FallbackWhy::Poisoned | FallbackWhy::Local) {
+            self.facts[unit].result = Some(why.as_str().to_string());
+        }
+        self.claims[unit] = None;
+        self.deferred[unit] = None;
+        self.prepare_placed(unit, Some(why))
+    }
+
+    /// Poison a pre after a destination or root failed its hash, and fall
+    /// back.
+    fn corrupt(&mut self, unit: usize, kind: Kind, corrupt: &Corrupt) -> Result<()> {
+        let pre = self.pre[unit].clone();
+        self.store.poison(kind, &pre)?;
+        self.notes.push(Note {
+            kind: "build.shared_corrupt",
+            data: json!({
+                "pre": pre,
+                "unit": self.graph().label(unit),
+                "file": corrupt.file,
+                "want": corrupt.want,
+                "got": corrupt.got,
+            }),
+        });
+        eprintln!(
+            "warning: {}: shared store file {} is corrupt; building in this checkout",
+            self.graph().label(unit),
+            corrupt.file
+        );
+        self.facts[unit].result = Some("poisoned".to_string());
+        self.fall_back(unit, FallbackWhy::Corrupt)
+    }
+
+    /// Continue a dispatched shared unit after its first lookup: fetch a
+    /// hit, or claim the pre, look up again under the claim, and execute.
+    /// `None` when the unit finished here or was deferred.
+    fn resolve(&mut self, unit: usize, found: Lookup) -> Result<Option<Job>> {
+        if let Lookup::Hit(entry) = found {
+            return self.hit(unit, entry);
+        }
+        let now = self.host.clock.mono_ns();
+        let pre = self.pre[unit].clone();
+        match self.store.try_claim(&pre)? {
+            Some(claim) => {
+                if let Some(defer) = self.deferred[unit].take() {
+                    self.facts[unit].claim_wait_ms = now.saturating_sub(defer.since_ns) / 1_000_000;
+                }
+                match self.lookup(unit)? {
+                    Lookup::Hit(entry) => {
+                        drop(claim);
+                        self.hit(unit, entry)
+                    }
+                    Lookup::Miss => {
+                        self.claims[unit] = Some(claim);
+                        self.job(unit).map(Some)
+                    }
+                    Lookup::Poisoned => {
+                        self.fall_back(unit, FallbackWhy::Poisoned)?;
+                        self.job(unit).map(Some)
+                    }
+                    Lookup::Local => {
+                        self.fall_back(unit, FallbackWhy::Local)?;
+                        self.job(unit).map(Some)
+                    }
+                    Lookup::OtherKey => {
+                        self.fall_back(unit, FallbackWhy::OtherKey)?;
+                        self.job(unit).map(Some)
+                    }
+                }
+            }
+            None => {
+                if self.deferred[unit].is_none() {
+                    // As cargo's "Blocking waiting for file lock": the run
+                    // is waiting on another producer, once per unit.
+                    eprintln!(
+                        "    Blocking waiting for the shared claim on {} (another run is building it)",
+                        self.graph().label(unit)
+                    );
+                }
+                let defer = self.deferred[unit].unwrap_or(Defer {
+                    since_ns: now,
+                    until_ns: now,
+                    backoff_ms: 25,
+                });
+                let waited = now.saturating_sub(defer.since_ns);
+                if waited >= self.claim_wait_ns {
+                    self.deferred[unit] = None;
+                    self.facts[unit].claim_wait_ms = waited / 1_000_000;
+                    if self.kind(unit) == Kind::Run {
+                        // A run never bypasses: two producers never write one
+                        // root.
+                        self.fall_back(unit, FallbackWhy::ClaimWait)?;
+                    } else {
+                        // Duplicate work, never unsoundness: publication
+                        // still renames onto an absent name only.
+                        self.facts[unit].bypassed = true;
+                    }
+                    return self.job(unit).map(Some);
+                }
+                let backoff_ms = (defer.backoff_ms * 2).clamp(50, 1000);
+                self.deferred[unit] = Some(Defer {
+                    since_ns: defer.since_ns,
+                    until_ns: now + backoff_ms * 1_000_000,
+                    backoff_ms,
+                });
+                self.set(unit, Ev::ClaimBusy)?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// A verified-key hit: a compile fetches through a worker; a run is
+    /// checked here (its root is read in place).
+    fn hit(&mut self, unit: usize, entry: Entry) -> Result<Option<Job>> {
+        match entry {
+            Entry::Compile(entry) => {
+                let dest = self.output_paths(unit);
+                self.fetching[unit] = Some((*entry).clone());
+                Ok(Some(Job::Fetch { unit, entry, dest }))
+            }
+            Entry::Run(entry) => self.run_hit(unit, *entry),
+        }
+    }
+
+    fn shared_from(&self, unit: usize, key: &str, producer: &Producer) -> Value {
+        json!({
+            "unit": self.graph().label(unit),
+            "key": key,
+            "checkout_id": producer.checkout_id,
+            "session": producer.session,
+            "purpose": producer.purpose,
+        })
+    }
+
+    /// A shared run hit: the root's `OUT_DIR` digest re-verifies through the
+    /// stat cache, the directives are copied to the 2d side path, and the
+    /// slot records the shared `out_dir`.
+    fn run_hit(&mut self, unit: usize, entry: RunEntry) -> Result<Option<Job>> {
+        let out = self.run_out[unit].clone();
+        let tree = self
+            .stat
+            .tree(&out, &|_| false, &mut |_, _| {})
+            .map_err(io("engine.hash"))?;
+        let side = self.side_path(unit, "directives");
+        let source = self.store.run_directives(&entry.bs_pre);
+        // Bytes only: a copy would carry the store's 0444 mode onto the
+        // side file, which a later local execution rewrites.
+        let copied = std::fs::read(&source)
+            .and_then(|bytes| std::fs::write(&side, bytes))
+            .ok()
+            .and_then(|_| shared::blob_of(&side).ok());
+        let corrupt = if tree != entry.out_dir {
+            Some(Corrupt {
+                file: out.to_string_lossy().into_owned(),
+                want: entry.out_dir.clone(),
+                got: tree.clone(),
+            })
+        } else if copied.as_deref() != Some(entry.directives.blob.as_str()) {
+            Some(Corrupt {
+                file: source.to_string_lossy().into_owned(),
+                want: entry.directives.blob.clone(),
+                got: copied.unwrap_or_else(|| ABSENT.to_string()),
+            })
+        } else {
+            None
+        };
+        if let Some(corrupt) = corrupt {
+            self.corrupt(unit, Kind::Run, &corrupt)?;
+            return self.job(unit).map(Some);
+        }
+        let text = std::fs::read(&side).unwrap_or_default();
+        let pkg = self.graph().pkg(unit).manifest.name.clone();
+        let directives = self.parse_run(unit, &String::from_utf8_lossy(&text), &pkg)?;
+        if self.script_errors(unit, &directives)? {
+            return Ok(None);
+        }
+        let (key, manifest, env_deps) = self.rekey(unit, &Entry::Run(Box::new(entry.clone())))?;
+        let slot = Slot {
+            v: 1,
+            pre: self.pre[unit].clone(),
+            manifest,
+            env_deps,
+            key: key.clone(),
+            outputs: [
+                ("directives".to_string(), entry.directives.blob.clone()),
+                ("out_dir".to_string(), entry.out_dir.clone()),
+            ]
+            .into_iter()
+            .collect(),
+            action_key: format!("shared:{key}"),
+        };
+        self.write_slot(unit, &slot)?;
+        self.directives[unit] = Some(directives);
+        self.runs[unit] = Some(RunProduced {
+            directives_blob: entry.directives.blob.clone(),
+            out_dir: entry.out_dir.clone(),
+            bs_key: key.clone(),
+        });
+        self.store.touch_used(Kind::Run, &entry.bs_pre, &key);
+        self.key[unit] = key.clone();
+        self.reports[unit].key = key.clone();
+        self.facts[unit].result = Some("hit".to_string());
+        self.facts[unit].from = Some(self.shared_from(unit, &key, &entry.producer));
+        self.set(unit, Ev::SharedHit)?;
+        Ok(None)
+    }
+
+    /// A compile whose every destination byte was verified: write the slot
+    /// (action key `shared:<key>`) and release its consumers at once.
+    fn compile_hit(&mut self, unit: usize, entry: &CompileEntry) -> Result<()> {
+        let (key, manifest, env_deps) =
+            self.rekey(unit, &Entry::Compile(Box::new(entry.clone())))?;
+        let mut outputs: BTreeMap<String, String> = entry
+            .outputs
+            .iter()
+            .map(|(name, file)| (name.clone(), file.blob.clone()))
+            .collect();
+        outputs.insert("diagnostics".to_string(), entry.diagnostics.blob.clone());
+        let slot = Slot {
+            v: 1,
+            pre: self.pre[unit].clone(),
+            manifest,
+            env_deps,
+            key: key.clone(),
+            outputs,
+            action_key: format!("shared:{key}"),
+        };
+        self.write_slot(unit, &slot)?;
+        self.produced[unit] = Some(Produced {
+            rmeta: entry.outputs.get("rmeta").map(|f| f.blob.clone()),
+            link: entry.outputs.get("link").map(|f| f.blob.clone()),
+        });
+        self.store.touch_used(Kind::Compile, &entry.pre, &key);
+        self.key[unit] = key.clone();
+        self.reports[unit].key = key.clone();
+        self.facts[unit].result = Some("hit".to_string());
+        self.facts[unit].from = Some(self.shared_from(unit, &key, &entry.producer));
+        self.set(unit, Ev::SharedHit)
+    }
+
+    fn write_slot(&self, unit: usize, slot: &Slot) -> Result<()> {
+        let path = self.slot_path(unit);
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, keys::canon(slot)).map_err(io("engine.slot"))?;
+        std::fs::rename(&tmp, &path).map_err(io("engine.slot"))
+    }
+
+    /// The value an env-dep or `rerun-if-env-changed` name has for a unit. A
+    /// portable unit reads only the map its process received (S2); a
+    /// checkout unit keeps 2d (G4, H1).
+    fn env_value(&self, unit: usize, name: &str) -> String {
+        let empty = BTreeMap::new();
+        let env = self.invocations[unit]
+            .as_ref()
+            .map(|i| &i.env)
+            .unwrap_or(&empty);
+        if self.scope[unit] == Scope::Portable {
+            return env.get(name).cloned().unwrap_or_else(|| UNSET.to_string());
+        }
+        if self.graph().units[unit].key.target == Target::Run {
+            rerun_env(self.plan, name)
+        } else {
+            env_dep(self.plan, env, name)
+        }
+    }
+
+    /// Rule 3's set (2f section 4): every run a unit reads. A compile reads
+    /// its own run (`--cfg`, `rustc-env`, `OUT_DIR`) and every run whose
+    /// link directives reach it or its host dependencies (proc-macro `.so`
+    /// units, script binaries); a run reads the `DEP_*` runs of its direct
+    /// dependencies and everything its script binary reads.
+    fn reads(&self, unit: usize) -> Vec<usize> {
+        let graph = self.graph();
+        let u = &graph.units[unit];
+        let mut out: BTreeSet<usize> = BTreeSet::new();
+        if u.key.target == Target::Run {
+            for dep in &u.deps {
+                let d = &graph.units[dep.unit];
+                if d.key.target == Target::Run && d.key.pkg != u.key.pkg {
+                    out.insert(dep.unit);
+                }
+            }
+            let compile = graph.script_compile(unit);
+            if compile != unit {
+                out.extend(self.reads(compile));
+            }
+        } else {
+            if u.key.target != Target::BuildScript
+                && let Some(run) = graph.own_run(unit)
+            {
+                out.insert(run);
+            }
+            out.extend(self.map.to_link[unit].iter().copied());
+            out.extend(self.map.plugins[unit].iter().copied());
+        }
+        out.into_iter().collect()
+    }
+
+    /// Rules 1 and 3: a registry lib, proc macro, script compile, or run
+    /// whose every read run is portable. Rule 2 is checked on the tokenized
+    /// invocation by the caller.
+    fn static_portable(&self, unit: usize) -> bool {
+        let graph = self.graph();
+        graph.pkg(unit).registry.is_some()
+            && matches!(
+                graph.units[unit].key.target,
+                Target::Lib | Target::BuildScript | Target::Run
+            )
+            && self
+                .reads(unit)
+                .iter()
+                .all(|&run| self.scope[run] == Scope::Portable)
+    }
+
+    /// True when a run this unit reads is not shared this run.
+    fn reads_fallback(&self, unit: usize) -> bool {
+        self.reads(unit).iter().any(|&run| {
+            self.unpublished[run] || matches!(self.placement[run], Some(Placement::Fallback(_)))
+        })
+    }
+
+    /// Build the invocation, scope, placement, and pre key of a unit whose
+    /// producers are ready. Scope is static; placement decides only paths
+    /// and the key's scope, never the environment (S2).
+    fn prepare_unit(&mut self, unit: usize) -> Result<()> {
+        self.prepare_placed(unit, None)
+    }
+
+    /// `prepare_unit`, or with `force` a re-preparation as `Fallback`.
+    fn prepare_placed(&mut self, unit: usize, force: Option<FallbackWhy>) -> Result<()> {
+        let graph = &self.plan.graph;
+        let u = &graph.units[unit];
+        let registry_dir = graph
+            .pkg(unit)
+            .registry
+            .as_ref()
+            .map(|r| r.dir.to_string_lossy().into_owned());
+        let checkout = self.plan.ctx.checkout_id.clone();
+        let static_portable = self.static_portable(unit);
+        if u.key.target == Target::Run {
+            let compile = graph.script_compile(unit);
+            let script_digest = self.produced[compile]
+                .as_ref()
+                .and_then(|p| p.link.clone())
+                .unwrap_or_default();
+            let checkout_out = rustc_args::out_dir(graph, &self.layout, unit);
+            let local_env = rustc_args::script_env(
+                self.plan,
+                &self.layout,
+                unit,
+                &self.directives,
+                &checkout_out,
+                self.plan.jobs,
+            );
+            let local_norm = self.tokens.env(&local_env, SCRIPT_ENV_UNKEYED);
+            let portable = static_portable && !local_norm.values().any(|v| v.contains("<WS>"));
+            let vendor_dir = registry_dir.as_deref().unwrap_or("");
+            let (pre, env, out, scope, placement) = if portable {
+                let env = rustc_args::script_env(
+                    self.plan,
+                    &self.layout,
+                    unit,
+                    &self.directives,
+                    &checkout_out,
+                    self.home_cpu,
+                );
+                let mut norm = self
+                    .tokens
+                    .with(&checkout_out, "<OUT_DIR>")
+                    .env(&env, SCRIPT_ENV_UNKEYED);
+                norm.remove("OUT_DIR");
+                let meta16 = u.metadata.clone();
+                let profile_dir = self.plan.profile.dir();
+                let shared_pre = BsPre {
+                    script_digest: &script_digest,
+                    env_norm: &norm,
+                    scope: PORTABLE_SCOPE,
+                    vendor_pkg_dir: vendor_dir,
+                    portable_run: Some((&meta16, profile_dir)),
+                }
+                .key();
+                let placement = match force {
+                    Some(why) => Placement::Fallback(why),
+                    None => shared::place(
+                        true,
+                        self.gate,
+                        self.reads_fallback(unit),
+                        self.store.poisoned(Kind::Run, &shared_pre),
+                        self.store.local(&shared_pre),
+                    ),
+                };
+                if placement == Placement::Shared {
+                    let out = self
+                        .store
+                        .run_root(&shared_pre)
+                        .join(profile_dir)
+                        .join("build")
+                        .join(format!("{}-{meta16}", graph.pkg(unit).manifest.name))
+                        .join("out");
+                    let env = rustc_args::script_env(
+                        self.plan,
+                        &self.layout,
+                        unit,
+                        &self.directives,
+                        &out,
+                        self.home_cpu,
+                    );
+                    (shared_pre, env, out, Scope::Portable, Some(placement))
+                } else {
+                    let norm = self.tokens.env(&env, SCRIPT_ENV_UNKEYED);
+                    let pre = BsPre {
+                        script_digest: &script_digest,
+                        env_norm: &norm,
+                        scope: &checkout,
+                        vendor_pkg_dir: vendor_dir,
+                        portable_run: None,
+                    }
+                    .key();
+                    (pre, env, checkout_out, Scope::Portable, Some(placement))
+                }
+            } else {
+                let pre = BsPre {
+                    script_digest: &script_digest,
+                    env_norm: &local_norm,
+                    scope: &checkout,
+                    vendor_pkg_dir: vendor_dir,
+                    portable_run: None,
+                }
+                .key();
+                (pre, local_env, checkout_out, Scope::Checkout, None)
+            };
+            let program = rustc_args::script_bin(graph, &self.layout, compile);
+            self.invocations[unit] = Some(Invocation {
+                argv: vec![program.to_string_lossy().into_owned()],
+                program,
+                cwd: graph.pkg(unit).manifest.dir.clone(),
+                env,
+            });
+            self.scope[unit] = scope;
+            self.placement[unit] = placement;
+            self.run_out[unit] = out;
+            self.reports[unit].pre = pre.clone();
+            self.pre[unit] = pre;
+            return Ok(());
+        }
+        let invocation = rustc_args::compile(
+            self.plan,
+            &self.layout,
+            &self.map,
+            unit,
+            &self.directives,
+            &self.run_out,
+        );
+        let link = rustc_args::links(graph, unit);
+        let mut closure_digests: BTreeMap<String, String> = BTreeMap::new();
+        let mut script_digests: BTreeMap<String, String> = BTreeMap::new();
+        let closure = self.closure(unit);
+        for &dep in &closure {
+            let produced = self.produced[dep].clone().unwrap_or_default();
+            let digest = if link || graph.pkg(dep).is_proc_macro() || produced.rmeta.is_none() {
+                produced.link.or(produced.rmeta)
+            } else {
+                produced.rmeta
+            };
+            closure_digests.insert(
+                graph.units[dep].metadata.clone(),
+                digest.unwrap_or_default(),
+            );
+            if let Some(run) = graph.own_run(dep)
+                && let Some(out) = &self.runs[run]
+            {
+                script_digests.insert(
+                    graph.units[run].metadata.clone(),
+                    keys::key(
+                        SCRIPT_OUT,
+                        &[out.directives_blob.as_bytes(), out.out_dir.as_bytes()],
+                    ),
+                );
+            }
+        }
+        if u.key.target != Target::BuildScript
+            && let Some(run) = graph.own_run(unit)
+            && let Some(out) = &self.runs[run]
+        {
+            script_digests.insert(
+                graph.units[run].metadata.clone(),
+                keys::key(
+                    SCRIPT_OUT,
+                    &[
+                        out.bs_key.as_bytes(),
+                        out.directives_blob.as_bytes(),
+                        out.out_dir.as_bytes(),
+                    ],
+                ),
+            );
+        }
+        // A -L native directory outside the engine dir and the shared run
+        // roots is digested as a tree.
+        for &run in &self.map.to_link[unit] {
+            if let Some(directives) = &self.directives[run] {
+                for value in &directives.link_search {
+                    if !self.layout.is_artifact(value) {
+                        let path = PathBuf::from(script::search_path(value));
+                        let digest = self
+                            .stat
+                            .path(&path, &mut |_, _| {})
+                            .map_err(io("engine.hash"))?;
+                        script_digests.insert(format!("native:{}", path.display()), digest);
+                    }
+                }
+            }
+        }
+        let linker = if link {
+            self.linker_id(&invocation)?
+        } else {
+            String::new()
+        };
+        let argv_norm = self.tokens.argv(&invocation.argv[1..]);
+        let env_norm = self.tokens.env(&invocation.env, ENV_UNKEYED);
+        let portable = static_portable
+            && !argv_norm.iter().any(|a| a.contains("<WS>"))
+            && !env_norm.values().any(|v| v.contains("<WS>"));
+        // A portable unit's process sees no caller name, so its key folds
+        // none (S2); a checkout unit keeps ruling H1.
+        let caller_reads: BTreeMap<String, String> = if portable {
+            BTreeMap::new()
+        } else {
+            self.plan
+                .rustc_reads
+                .iter()
+                .filter(|(name, _)| !invocation.env.contains_key(*name))
+                .map(|(name, value)| (name.clone(), self.tokens.apply(value)))
+                .collect()
+        };
+        let crate_root = invocation
+            .argv
+            .iter()
+            .position(|a| a.starts_with("--edition="))
+            .and_then(|i| invocation.argv.get(i + 1))
+            .cloned()
+            .unwrap_or_default();
+        let pre_in = |scope: &str| {
+            RustcPre {
+                toolchain_id: &self.plan.inputs.toolchain.identity.id,
+                target: &self.plan.target,
+                emit: u.emit,
+                argv_norm: &argv_norm,
+                env_norm: &env_norm,
+                scope,
+                closure_digests: &closure_digests,
+                script_digests: &script_digests,
+                linker_id: &linker,
+                crate_root: &crate_root,
+                vendor_pkg_dir: registry_dir.as_deref().unwrap_or(""),
+                caller_reads: &caller_reads,
+            }
+            .key()
+        };
+        let (pre, scope, placement) = if portable {
+            let shared_pre = pre_in(PORTABLE_SCOPE);
+            let placement = match force {
+                Some(why) => Placement::Fallback(why),
+                None => shared::place(
+                    false,
+                    self.gate,
+                    self.reads_fallback(unit),
+                    self.store.poisoned(Kind::Compile, &shared_pre),
+                    false,
+                ),
+            };
+            if placement == Placement::Shared {
+                (shared_pre, Scope::Portable, Some(placement))
+            } else {
+                (pre_in(&checkout), Scope::Portable, Some(placement))
+            }
+        } else {
+            (pre_in(&checkout), Scope::Checkout, None)
+        };
+        self.invocations[unit] = Some(invocation);
+        self.scope[unit] = scope;
+        self.placement[unit] = placement;
+        self.reports[unit].pre = pre.clone();
+        self.pre[unit] = pre;
+        Ok(())
+    }
+
+    /// `linker_id`: the `cc` driver on PATH, its version, the link args, and
+    /// the PATH digest.
+    fn linker_id(&mut self, invocation: &Invocation) -> Result<String> {
+        let base = match &self.linker {
+            Some(base) => base.clone(),
+            None => {
+                let path = invocation.env.get("PATH").cloned().unwrap_or_default();
+                let cc = std::env::split_paths(&path)
+                    .map(|dir| dir.join("cc"))
+                    .find(|candidate| candidate.is_file());
+                let (digest, version) = match &cc {
+                    Some(cc) => {
+                        let digest = self
+                            .stat
+                            .file(cc)
+                            .map_err(io("engine.linker"))?
+                            .map(|h| h.blob)
+                            .unwrap_or_default();
+                        let mut cmd = std::process::Command::new(cc);
+                        cmd.arg("--version");
+                        let version = xqua_os::spawn_probe(&mut cmd)
+                            .map(|out| out.stdout)
+                            .unwrap_or_default();
+                        (digest, version)
+                    }
+                    None => (ABSENT.to_string(), Vec::new()),
+                };
+                let base = keys::key(
+                    keys::LINKER,
+                    &[digest.as_bytes(), &version, &keys::canon(&path)],
+                );
+                self.linker = Some(base.clone());
+                base
+            }
+        };
+        let link_args: Vec<&String> = invocation
+            .argv
+            .windows(2)
+            .filter(|w| w[0] == "-C" && w[1].starts_with("link-arg="))
+            .map(|w| &w[1])
+            .collect();
+        Ok(keys::key(
+            keys::LINKER,
+            &[base.as_bytes(), &keys::canon(&link_args)],
+        ))
+    }
+
+    fn slot_path(&self, unit: usize) -> PathBuf {
+        let u = &self.graph().units[unit];
+        self.layout
+            .units
+            .join(format!("{}-{}.json", u.metadata, u.key.mode.as_str()))
+    }
+
+    fn side_path(&self, unit: usize, ext: &str) -> PathBuf {
+        let u = &self.graph().units[unit];
+        self.layout
+            .units
+            .join(format!("{}-{}.{ext}", u.metadata, u.key.mode.as_str()))
+    }
+
+    fn vendor_entry(&self, unit: usize) -> Option<(String, String)> {
+        self.graph()
+            .pkg(unit)
+            .registry
+            .as_ref()
+            .map(|r| (format!("<vendor:{}>", r.dir.display()), r.tree.clone()))
+    }
+
+    /// The current digest of one manifest entry.
+    fn current(&mut self, unit: usize, name: &str) -> Result<String> {
+        if let Some((vendor, tree)) = self.vendor_entry(unit)
+            && vendor == name
+        {
+            return Ok(tree);
+        }
+        if name == "<package-tree>" {
+            return self.package_tree(unit, &mut |_, _| {});
+        }
+        self.stat
+            .path(Path::new(name), &mut |_, _| {})
+            .map_err(io("engine.hash"))
+    }
+
+    fn package_tree(&mut self, unit: usize, seen: &mut dyn FnMut(&Path, &Stat)) -> Result<String> {
+        if let Some((_, tree)) = self.vendor_entry(unit) {
+            return Ok(tree);
+        }
+        let dir = self.graph().pkg(unit).manifest.dir.clone();
+        let target = self.plan.ctx.root.join("target");
+        let engine = self.layout.engine_dir.clone();
+        let skip = move |path: &Path| -> bool {
+            path.file_name().is_some_and(|n| n == ".git")
+                || path == target
+                || path.starts_with(&engine)
+                || path.join("Cargo.toml").is_file()
+        };
+        self.stat.tree(&dir, &skip, seen).map_err(io("engine.hash"))
+    }
+
+    fn check_fresh(&mut self, unit: usize) -> Result<bool> {
+        let graph = &self.plan.graph;
+        let is_run = graph.units[unit].key.target == Target::Run;
+        if self.gate && (is_run || graph.pkg(unit).registry.is_none()) {
+            return Ok(false);
+        }
+        let Ok(bytes) = std::fs::read(self.slot_path(unit)) else {
+            return Ok(false);
+        };
+        let Ok(slot) = serde_json::from_slice::<Slot>(&bytes) else {
+            return Ok(false);
+        };
+        if slot.v != 1 || slot.pre != self.pre[unit] {
+            return Ok(false);
+        }
+        let mut manifest = BTreeMap::new();
+        for name in slot.manifest.keys() {
+            let digest = self.current(unit, name)?;
+            // An absent input is always stale, as in cargo 1.97.1 ("the file
+            // is missing"): a script declaring `rerun-if-changed` on a path
+            // that does not exist (`../.git/HEAD` in a linked worktree) runs
+            // every time.
+            if digest == ABSENT {
+                return Ok(false);
+            }
+            manifest.insert(name.clone(), digest);
+        }
+        let env_deps: BTreeMap<String, String> = slot
+            .env_deps
+            .keys()
+            .map(|name| (name.clone(), self.env_value(unit, name)))
+            .collect();
+        let domain = if is_run { BS_KEY } else { RUSTC_KEY };
+        let key = keys::key(
+            domain,
+            &[
+                self.pre[unit].as_bytes(),
+                &keys::canon(&manifest),
+                &keys::canon(&env_deps),
+            ],
+        );
+        if key != slot.key {
+            return Ok(false);
+        }
+        // A slot naming a shared run root is fresh only while that root's
+        // published meta carries the slot's key (S5).
+        if is_run
+            && self.placement[unit] == Some(Placement::Shared)
+            && self.store.run_meta_key(&self.pre[unit]).as_deref() != Some(slot.key.as_str())
+        {
+            return Ok(false);
+        }
+        // Outputs must still carry their recorded digests.
+        let outputs = self.output_paths(unit);
+        for (name, recorded) in &slot.outputs {
+            let current = match outputs.get(name) {
+                Some(path) if name == "out_dir" => self
+                    .stat
+                    .tree(path, &|_| false, &mut |_, _| {})
+                    .map_err(io("engine.hash"))?,
+                Some(path) => match self.stat.file(path).map_err(io("engine.hash"))? {
+                    Some(hashed) => hashed.blob,
+                    None => return Ok(false),
+                },
+                None => return Ok(false),
+            };
+            if &current != recorded {
+                return Ok(false);
+            }
+        }
+        if is_run {
+            let text = std::fs::read(self.side_path(unit, "directives")).unwrap_or_default();
+            let pkg = graph.pkg(unit).manifest.name.clone();
+            let directives = match self.parse_run(unit, &String::from_utf8_lossy(&text), &pkg) {
+                // A refused directive (H6) re-executes, which then fails.
+                Ok(d) if d.errors.is_empty() => d,
+                _ => return Ok(false),
+            };
+            self.directives[unit] = Some(directives);
+            self.runs[unit] = Some(RunProduced {
+                directives_blob: slot.outputs.get("directives").cloned().unwrap_or_default(),
+                out_dir: slot.outputs.get("out_dir").cloned().unwrap_or_default(),
+                bs_key: slot.key.clone(),
+            });
+        } else {
+            self.produced[unit] = Some(Produced {
+                rmeta: slot.outputs.get("rmeta").cloned(),
+                link: slot.outputs.get("link").cloned(),
+            });
+            self.replay_diagnostics(unit);
+        }
+        self.key[unit] = slot.key.clone();
+        self.reports[unit].key = slot.key;
+        self.reports[unit].fresh = true;
+        self.reports[unit].stable_path_eligible = self.stable_eligible(unit, &manifest);
+        Ok(true)
+    }
+
+    /// Parse a run's directives under the H6 `RUSTC_BOOTSTRAP` rule, with
+    /// the forwarded caller value (none in a gate, H1).
+    fn parse_run(&self, unit: usize, text: &str, pkg: &str) -> Result<script::Directives> {
+        let mut directives = script::parse_directives(text, pkg)?;
+        let manifest = &self.graph().pkg(unit).manifest;
+        let cargo = &self.plan.inputs.toolchain.identity.cargo_version;
+        script::rustc_bootstrap(
+            &mut directives,
+            &format!("build script of `{} v{}`", manifest.name, manifest.version),
+            manifest.lib.as_ref().map(|lib| lib.name.as_str()),
+            self.plan
+                .caller_env
+                .get("RUSTC_BOOTSTRAP")
+                .map(String::as_str),
+            cargo.contains("-nightly") || cargo.contains("-dev"),
+        );
+        Ok(directives)
+    }
+
+    /// Print a run's script errors and fail it (exit 101, as cargo does).
+    fn script_errors(&mut self, unit: usize, directives: &script::Directives) -> Result<bool> {
+        if directives.errors.is_empty() {
+            return Ok(false);
+        }
+        let manifest = &self.graph().pkg(unit).manifest;
+        for error in &directives.errors {
+            eprintln!("error: {}@{}: {error}", manifest.name, manifest.version);
+        }
+        self.claims[unit] = None;
+        self.fail(unit, 101, None)?;
+        Ok(true)
+    }
+
+    fn stable_eligible(&self, unit: usize, manifest: &BTreeMap<String, String>) -> bool {
+        let graph = self.graph();
+        let pkg = graph.pkg(unit);
+        if pkg.registry.is_some()
+            || !matches!(graph.units[unit].key.target, Target::Lib | Target::Bin(_))
+        {
+            return false;
+        }
+        let dir = &pkg.manifest.dir;
+        manifest.keys().all(|path| Path::new(path).starts_with(dir))
+    }
+
+    /// The files a unit's slot outputs name.
+    fn output_paths(&self, unit: usize) -> BTreeMap<String, PathBuf> {
+        let graph = self.graph();
+        let mut out = BTreeMap::new();
+        if graph.units[unit].key.target == Target::Run {
+            out.insert("directives".to_string(), self.side_path(unit, "directives"));
+            out.insert("out_dir".to_string(), self.run_out[unit].clone());
+            return out;
+        }
+        let art = rustc_args::artifacts(graph, &self.layout, unit);
+        if let Some(rmeta) = art.rmeta {
+            out.insert("rmeta".to_string(), rmeta);
+        }
+        if let Some(link) = art.link {
+            out.insert("link".to_string(), link);
+        }
+        out.insert("diagnostics".to_string(), self.side_path(unit, "diag"));
+        out
+    }
+
+    /// The action spec of a unit about to run. A shared unit gets its fixed
+    /// scratch and, when it holds one, a duplicate of its claim for the
+    /// supervisor group.
+    fn job(&mut self, unit: usize) -> Result<Job> {
+        let graph = &self.plan.graph;
+        let invocation = self.invocations[unit].clone().ok_or_else(|| {
+            Error::invariant("engine.invalid_transition", "dispatch before prepare")
+        })?;
+        let is_run = graph.units[unit].key.target == Target::Run;
+        let shared = self.placement[unit] == Some(Placement::Shared);
+        let tool = if is_run {
+            let out = self.run_out[unit].clone();
+            if shared {
+                // Under the claim: a leftover root is a dead producer's.
+                self.store.reset_run_root(self.host, &self.pre[unit])?;
+            } else {
+                let _ = std::fs::remove_dir_all(&out);
+            }
+            std::fs::create_dir_all(&out).map_err(io("engine.out_dir"))?;
+            // cargo runs the hard-linked `build-script-build` name.
+            let compile = graph.script_compile(unit);
+            let built = rustc_args::artifacts(graph, &self.layout, compile)
+                .link
+                .unwrap_or_default();
+            let _ = std::fs::remove_file(&invocation.program);
+            std::fs::hard_link(&built, &invocation.program)
+                .or_else(|_| std::fs::copy(&built, &invocation.program).map(|_| ()))
+                .map_err(|e| {
+                    Error::from_io(
+                        "engine.script_bin",
+                        std::io::Error::new(e.kind(), format!("{}: {e}", built.display())),
+                    )
+                })?;
+            tool_at(&invocation.argv[0], &invocation.program, String::new())?
+        } else {
+            if matches!(graph.units[unit].key.target, Target::Test(_)) {
+                let tmp = self.plan.ctx.root.join("target/tmp");
+                std::fs::create_dir_all(&tmp).map_err(io("engine.out_dir"))?;
+            }
+            let out = rustc_args::artifacts(graph, &self.layout, unit).out_dir;
+            std::fs::create_dir_all(&out).map_err(io("engine.out_dir"))?;
+            self.rustc_tool.clone()
+        };
+        let pipelined = graph.is_rlib(unit) && graph.units[unit].key.mode == UnitMode::Build;
+        let inherit = match &self.claims[unit] {
+            Some(claim) => vec![claim.inheritable().map_err(io("build.shared_claim"))?],
+            None => Vec::new(),
+        };
+        Ok(Job::Exec(Box::new(ExecJob {
+            unit,
+            spec: ActionSpec {
+                tool,
+                argv: invocation.argv.clone(),
+                cwd: RelPath::parse(".")?,
+                inputs: BTreeMap::new(),
+                env: invocation.env.clone(),
+                host: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
+                target: self.plan.target.clone(),
+                outputs: Vec::new(),
+            },
+            workdir: invocation.cwd,
+            pipelined,
+            // A portable unit's environment is exactly its keyed map (S2).
+            base_env: if is_run || self.scope[unit] == Scope::Portable {
+                BTreeMap::new()
+            } else {
+                self.plan.caller_env.clone()
+            },
+            scratch: shared.then(|| self.store.use_scratch(&self.pre[unit])),
+            inherit,
+        })))
+    }
+
+    /// Print a unit's captured output: rendered diagnostics (registry warnings
+    /// are capped, as cargo hides them), and raw non-JSON lines.
+    fn print_output(&mut self, unit: usize, record: &ResultRecord, failed: bool) {
+        let stderr = self.blob(&record.stderr_blob);
+        let registry = self.graph().pkg(unit).registry.is_some();
+        let is_run = self.graph().units[unit].key.target == Target::Run;
+        let mut diag = Vec::new();
+        let mut text = String::new();
+        for line in String::from_utf8_lossy(&stderr).lines() {
+            if !is_run && line.starts_with('{') {
+                if let Ok(value) = serde_json::from_str::<Value>(line)
+                    && value.get("$message_type").and_then(Value::as_str) == Some("diagnostic")
+                {
+                    diag.extend_from_slice(line.as_bytes());
+                    diag.push(b'\n');
+                    let level = value.get("level").and_then(Value::as_str).unwrap_or("");
+                    if (!registry || level == "error" || failed)
+                        && let Some(rendered) = value.get("rendered").and_then(Value::as_str)
+                    {
+                        text.push_str(rendered);
+                    }
+                }
+                continue;
+            }
+            if failed || !registry {
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+        if is_run && failed {
+            text.insert_str(0, &String::from_utf8_lossy(&self.blob(&record.stdout_blob)));
+        }
+        if !text.is_empty() {
+            eprint!("{text}");
+        }
+        if !is_run {
+            let _ = std::fs::write(self.side_path(unit, "diag"), diag);
+        }
+    }
+
+    fn replay_diagnostics(&self, unit: usize) {
+        if self.graph().pkg(unit).registry.is_some() {
+            return;
+        }
+        let Ok(bytes) = std::fs::read(self.side_path(unit, "diag")) else {
+            return;
+        };
+        let mut text = String::new();
+        for line in String::from_utf8_lossy(&bytes).lines() {
+            if let Ok(value) = serde_json::from_str::<Value>(line)
+                && let Some(rendered) = value.get("rendered").and_then(Value::as_str)
+            {
+                text.push_str(rendered);
+            }
+        }
+        if !text.is_empty() {
+            eprint!("{text}");
+        }
+    }
+
+    fn blob(&self, id: &str) -> Vec<u8> {
+        BlobKey::parse(id.to_string())
+            .and_then(|key| self.cas.get_blob(&key))
+            .unwrap_or_default()
+    }
+
+    fn fail(&mut self, unit: usize, exit: i32, code: Option<String>) -> Result<()> {
+        self.set(unit, Ev::ExitFailed)?;
+        if self.failure.is_none() {
+            self.failure = Some((exit, "exited", code));
+        }
+        Ok(())
+    }
+
+    /// Exit 0: digest inputs under the compile-window rule, digest outputs,
+    /// and write the slot unless racy. A shared unit is published unless an
+    /// input is racy (vendor dep-info included, S6); a run's publication
+    /// comes back as a job, and its slot is written after its `meta/`.
+    fn finish_ok(
+        &mut self,
+        unit: usize,
+        record: &ResultRecord,
+        t0: &[Sentinel],
+    ) -> Result<Option<Job>> {
+        let graph = &self.plan.graph;
+        let is_run = graph.units[unit].key.target == Target::Run;
+        let shared = self.placement[unit] == Some(Placement::Shared);
+        let engine_dir = self.layout.engine_dir.clone();
+        let vendor_dir = graph.pkg(unit).registry.as_ref().map(|r| r.dir.clone());
+        let store = self.store;
+        let mut racy = t0.is_empty();
+        let mut racy_vendor = false;
+        let mut racy_vendor_dep = false;
+        let mut window = |path: &Path, stat: &Stat| {
+            if path.starts_with(&engine_dir) || store.in_published_root(path) {
+                return;
+            }
+            let in_vendor = vendor_dir.as_ref().is_some_and(|v| path.starts_with(v));
+            if !window_racy(stat, t0) {
+                return;
+            }
+            if in_vendor {
+                racy_vendor = true;
+            } else {
+                racy = true;
+            }
+        };
+        let mut manifest: BTreeMap<String, String> = BTreeMap::new();
+        let mut env_deps: BTreeMap<String, String> = BTreeMap::new();
+        let mut outputs: BTreeMap<String, String> = BTreeMap::new();
+        if is_run {
+            let stdout = self.blob(&record.stdout_blob);
+            let text = String::from_utf8_lossy(&stdout).into_owned();
+            std::fs::write(self.side_path(unit, "directives"), &stdout)
+                .map_err(io("engine.directives"))?;
+            let pkg = graph.pkg(unit).manifest.clone();
+            let directives = match self.parse_run(unit, &text, &pkg.name) {
+                Ok(d) => d,
+                Err(error) => {
+                    eprintln!("error[{}]: {}", error.code, error.message);
+                    self.claims[unit] = None;
+                    self.fail(unit, error.exit, Some(error.code))?;
+                    return Ok(None);
+                }
+            };
+            for warning in &directives.warnings {
+                if graph.pkg(unit).registry.is_none() {
+                    eprintln!("warning: {}@{}: {warning}", pkg.name, pkg.version);
+                }
+            }
+            if self.script_errors(unit, &directives)? {
+                return Ok(None);
+            }
+            if directives.rerun_paths.is_empty() {
+                let tree = self.package_tree(unit, &mut window)?;
+                manifest.insert("<package-tree>".to_string(), tree);
+            } else {
+                for rel in &directives.rerun_paths {
+                    let path = pkg.dir.join(rel);
+                    let digest = self
+                        .stat
+                        .path(&path, &mut window)
+                        .map_err(io("engine.hash"))?;
+                    manifest.insert(path.to_string_lossy().into_owned(), digest);
+                }
+            }
+            for name in &directives.rerun_envs {
+                env_deps.insert(name.clone(), self.env_value(unit, name));
+            }
+            let directives_blob = self
+                .stat
+                .file(&self.side_path(unit, "directives"))
+                .map_err(io("engine.hash"))?
+                .map(|h| h.blob)
+                .unwrap_or_default();
+            let out_dir = self.run_out[unit].clone();
+            let out_tree = self
+                .stat
+                .tree(&out_dir, &|_| false, &mut |_, _| {})
+                .map_err(io("engine.hash"))?;
+            outputs.insert("directives".to_string(), directives_blob.clone());
+            outputs.insert("out_dir".to_string(), out_tree.clone());
+            let key = keys::key(
+                BS_KEY,
+                &[
+                    self.pre[unit].as_bytes(),
+                    &keys::canon(&manifest),
+                    &keys::canon(&env_deps),
+                ],
+            );
+            self.directives[unit] = Some(directives);
+            self.runs[unit] = Some(RunProduced {
+                directives_blob,
+                out_dir: out_tree,
+                bs_key: key.clone(),
+            });
+            self.key[unit] = key;
+        } else {
+            self.print_output(unit, record, false);
+            let art = rustc_args::artifacts(graph, &self.layout, unit);
+            let invocation = self.invocations[unit]
+                .clone()
+                .unwrap_or_else(|| Invocation {
+                    program: PathBuf::new(),
+                    argv: Vec::new(),
+                    cwd: PathBuf::new(),
+                    env: BTreeMap::new(),
+                });
+            let text = std::fs::read_to_string(&art.dep_info).map_err(|e| {
+                Error::invariant(
+                    "engine.dep_info",
+                    format!("{}: {e}", art.dep_info.display()),
+                )
+            })?;
+            let info = depinfo::parse(&text, &invocation.cwd, &art.dep_info)?;
+            for path in &info.paths {
+                if let Some(vendor) = &vendor_dir
+                    && path.starts_with(vendor)
+                {
+                    // 2d exempts vendor paths from the window rule for the
+                    // local slot; publication checks them (S6).
+                    if shared
+                        && clock::stat(path)
+                            .ok()
+                            .flatten()
+                            .is_none_or(|stat| window_racy(&stat, t0))
+                    {
+                        racy_vendor_dep = true;
+                    }
+                    if let Some((name, tree)) = self.vendor_entry(unit) {
+                        manifest.insert(name, tree);
+                    }
+                    continue;
+                }
+                let digest = self
+                    .stat
+                    .path(path, &mut window)
+                    .map_err(io("engine.hash"))?;
+                manifest.insert(path.to_string_lossy().into_owned(), digest);
+            }
+            for name in info.env.keys() {
+                env_deps.insert(name.clone(), self.env_value(unit, name));
+            }
+            let mut produced = self.produced[unit].clone().unwrap_or_default();
+            for (name, path) in self.output_paths(unit) {
+                let digest = self
+                    .stat
+                    .file(&path)
+                    .map_err(io("engine.hash"))?
+                    .map(|h| h.blob)
+                    .ok_or_else(|| {
+                        Error::invariant(
+                            "engine.output_missing",
+                            format!("{} was not written", path.display()),
+                        )
+                    })?;
+                match name.as_str() {
+                    "rmeta" => produced.rmeta = Some(digest.clone()),
+                    "link" => produced.link = Some(digest.clone()),
+                    _ => {}
+                }
+                outputs.insert(name, digest);
+            }
+            self.produced[unit] = Some(produced);
+            let key = keys::key(
+                RUSTC_KEY,
+                &[
+                    self.pre[unit].as_bytes(),
+                    &keys::canon(&manifest),
+                    &keys::canon(&env_deps),
+                ],
+            );
+            self.key[unit] = key;
+            self.reports[unit].stable_path_eligible = self.stable_eligible(unit, &manifest);
+        }
+        let racy_vendor = racy_vendor || racy_vendor_dep;
+        self.reports[unit].key = self.key[unit].clone();
+        self.reports[unit].racy = racy;
+        let slot = Slot {
+            v: 1,
+            pre: self.pre[unit].clone(),
+            manifest,
+            env_deps,
+            key: self.key[unit].clone(),
+            outputs,
+            action_key: record.key.clone(),
+        };
+        if !shared {
+            if racy {
+                let _ = std::fs::remove_file(self.slot_path(unit));
+            } else {
+                self.write_slot(unit, &slot)?;
+            }
+            self.set(unit, Ev::ExitOk)?;
+            return Ok(None);
+        }
+        let absent = is_run && slot.manifest.values().any(|digest| digest == ABSENT);
+        let withheld = if racy {
+            Some("withheld:racy")
+        } else if racy_vendor {
+            Some("withheld:racy_vendor")
+        } else if absent {
+            Some("local")
+        } else {
+            None
+        };
+        if let Some(why) = withheld {
+            self.facts[unit].result = Some(why.to_string());
+            self.claims[unit] = None;
+            if is_run {
+                // Its outputs serve this run only; its readers fall back.
+                self.unpublished[unit] = true;
+                let _ = std::fs::remove_file(self.slot_path(unit));
+                if absent {
+                    self.store.mark_local(&self.pre[unit])?;
+                }
+            } else if racy {
+                let _ = std::fs::remove_file(self.slot_path(unit));
+            } else {
+                self.write_slot(unit, &slot)?;
+            }
+            self.set(unit, Ev::ExitOk)?;
+            return Ok(None);
+        }
+        let claim = self.claims[unit].take();
+        let label = self.graph().label(unit);
+        let created_ms = self.host.clock.wall_ms();
+        let file = |name: &str, blob: &str| FileRef {
+            file: name.to_string(),
+            blob: blob.to_string(),
+            bytes: 0,
+        };
+        if is_run {
+            let entry = RunEntry {
+                v: 1,
+                kind: "run".to_string(),
+                bs_pre: slot.pre.clone(),
+                key: slot.key.clone(),
+                meta16: self.graph().units[unit].metadata.clone(),
+                profile_dir: self.plan.profile.dir().to_string(),
+                manifest: slot.manifest.clone(),
+                env_deps: slot.env_deps.clone(),
+                directives: file("directives", &slot.outputs["directives"]),
+                out_dir: slot.outputs["out_dir"].clone(),
+                unit: label,
+                producer: self.producer.clone(),
+                created_ms,
+                bytes: 0,
+            };
+            self.pending_slot[unit] = Some(slot);
+            return Ok(Some(Job::Publish {
+                unit,
+                claim,
+                work: PublishWork::Run {
+                    entry: Box::new(entry),
+                    directives: self.side_path(unit, "directives"),
+                    out_dir: self.run_out[unit].clone(),
+                },
+            }));
+        }
+        self.write_slot(unit, &slot)?;
+        let entry = CompileEntry {
+            v: 1,
+            kind: "compile".to_string(),
+            pre: slot.pre.clone(),
+            key: slot.key.clone(),
+            manifest: slot.manifest.clone(),
+            env_deps: slot.env_deps.clone(),
+            outputs: slot
+                .outputs
+                .iter()
+                .filter(|(name, _)| name.as_str() != "diagnostics")
+                .map(|(name, blob)| (name.clone(), file(name, blob)))
+                .collect(),
+            diagnostics: file(
+                "diagnostics",
+                slot.outputs
+                    .get("diagnostics")
+                    .map(String::as_str)
+                    .unwrap_or(""),
+            ),
+            unit: label,
+            toolchain_id: self.plan.inputs.toolchain.identity.id.clone(),
+            target: self.plan.target.clone(),
+            producer: self.producer.clone(),
+            created_ms,
+            bytes: 0,
+        };
+        let srcs = self.output_paths(unit);
+        // The compile is done for its consumers; publication runs beside them.
+        self.set(unit, Ev::ExitOk)?;
+        Ok(Some(Job::Publish {
+            unit,
+            claim,
+            work: PublishWork::Compile {
+                entry: Box::new(entry),
+                srcs,
+            },
+        }))
+    }
+}
+
+/// The window rule against the sentinel on the path's own device (S6); a
+/// path on a device without a sentinel is racy.
+/// Wait out the window of a just-materialized vendor dir. Its rename is the
+/// last write of every file under it, so once the dir's own times leave the
+/// window (S6) no vendor dep-info path can withhold publication, and the
+/// first build after vendoring publishes its first wave. Bounded to two
+/// margins; any error or other device leaves the post-hoc rule to decide.
+fn settle_vendor(vendor_dir: &Path, sentinel: &Path) {
+    for _ in 0..3 {
+        let (Ok(Some(dir)), Ok(now)) = (clock::stat(vendor_dir), clock::touch(sentinel)) else {
+            return;
+        };
+        if dir.dev != now.dev || !clock::racy(&dir, &now) {
+            return;
+        }
+        let newest = dir.mtime_ns.max(dir.ctime_ns);
+        let wait = (newest + clock::MARGIN_NS - now.mtime_ns).clamp(1_000_000, clock::MARGIN_NS);
+        std::thread::sleep(std::time::Duration::from_nanos(wait as u64 + 10_000_000));
+    }
+}
+
+fn window_racy(stat: &Stat, t0: &[Sentinel]) -> bool {
+    match t0.iter().find(|sentinel| sentinel.dev == stat.dev) {
+        Some(sentinel) => clock::racy(stat, sentinel),
+        None => true,
+    }
+}
+
+/// The value an env-dep name had for a rustc unit: its own environment,
+/// else the caller's (which the unit inherited), else `UNSET`.
+fn env_dep(plan: &EnginePlan, env: &BTreeMap<String, String>, name: &str) -> String {
+    env.get(name)
+        .or_else(|| plan.caller_env.get(name))
+        .cloned()
+        .unwrap_or_else(|| UNSET.to_string())
+}
+
+/// The value a `rerun-if-env-changed` name has for this run: an applied
+/// `[env]` entry, else the forwarded caller environment (none for a gate),
+/// else `UNSET`.
+fn rerun_env(plan: &EnginePlan, name: &str) -> String {
+    plan.config_env
+        .get(name)
+        .or_else(|| plan.caller_env.get(name))
+        .cloned()
+        .unwrap_or_else(|| UNSET.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_unit_transitions() {
+        use Ev::*;
+        use State::*;
+        let states = [
+            Waiting, Ready, Running, MetaReady, Deferred, Done, Failed, Cancelled,
+        ];
+        let events = [
+            SharedHit,
+            ClaimBusy,
+            BackoffElapsed,
+            ProducersReady,
+            SlotMatches,
+            Dispatched,
+            RmetaArtifact,
+            OtherArtifact,
+            ExitOk,
+            ExitFailed,
+            PeerFailed,
+            Cancel,
+        ];
+        let allowed = [
+            (Waiting, ProducersReady, Ready),
+            (Ready, SlotMatches, Done),
+            (Ready, Dispatched, Running),
+            (Running, RmetaArtifact, MetaReady),
+            (MetaReady, RmetaArtifact, MetaReady),
+            (Running, OtherArtifact, Running),
+            (MetaReady, OtherArtifact, MetaReady),
+            (Running, ExitOk, Done),
+            (MetaReady, ExitOk, Done),
+            (Running, ExitFailed, Failed),
+            (MetaReady, ExitFailed, Failed),
+            (Waiting, PeerFailed, Cancelled),
+            (Ready, PeerFailed, Cancelled),
+            (Waiting, Cancel, Cancelled),
+            (Ready, Cancel, Cancelled),
+            (Running, Cancel, Cancelled),
+            (MetaReady, Cancel, Cancelled),
+            // 2f: a shared hit completes a dispatched unit; a busy claim
+            // defers it (its token returned) until the backoff elapses.
+            (Running, SharedHit, Done),
+            (Running, ClaimBusy, Deferred),
+            (Deferred, BackoffElapsed, Ready),
+            (Deferred, PeerFailed, Cancelled),
+            (Deferred, Cancel, Cancelled),
+        ];
+        for from in states {
+            for ev in events {
+                let expected = allowed
+                    .iter()
+                    .find(|(f, e, _)| *f == from && *e == ev)
+                    .map(|(_, _, to)| *to);
+                match (transition(from, ev), expected) {
+                    (Ok(to), Some(want)) => assert_eq!(to, want, "{from:?} {ev:?}"),
+                    (Err(error), None) => assert_eq!(error.code, "engine.invalid_transition"),
+                    (got, want) => panic!("{from:?} {ev:?}: got {got:?}, want {want:?}"),
+                }
+            }
+        }
+        // Terminal states accept nothing.
+        for terminal in [Done, Failed, Cancelled] {
+            for ev in events {
+                assert!(transition(terminal, ev).is_err());
+            }
+        }
+    }
+
+    /// Ruling V5: a panic while a job runs still delivers the job's
+    /// finishing event, as an error, and a finished job delivers nothing
+    /// extra.
+    #[test]
+    fn test_engine_worker_panic_ends_unit() {
+        fn guard(unit: usize, events: &Sender<Event>) -> PanicGuard<'_> {
+            PanicGuard {
+                events,
+                armed: Some((unit, PanicKind::Fetch)),
+            }
+        }
+        let (tx, rx) = mpsc::channel::<Event>();
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = guard(7, &tx);
+            panic!("worker panic under test");
+        }));
+        assert!(panicked.is_err());
+        match rx.try_recv() {
+            Ok(Event::Fetched { unit: 7, result }) => match *result {
+                Err(error) => assert_eq!(error.code, "engine.worker_panic"),
+                Ok(_) => panic!("the panicked job reported success"),
+            },
+            _ => panic!("no Fetched(Err) for the panicked job"),
+        }
+        let mut finished = guard(8, &tx);
+        finished.disarm();
+        drop(finished);
+        assert!(rx.try_recv().is_err());
+    }
+}

@@ -1,0 +1,30 @@
+[package]
+name = "xqua-engine"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+description = "The native content-keyed build engine behind `xqua build` and `xqua check`."
+
+[features]
+# Test-only worker hooks; never enabled in a release build.
+test-hooks = []
+
+[dependencies]
+xqua-bridge = { workspace = true }
+xqua-build = { workspace = true }
+xqua-cas = { workspace = true }
+xqua-eco-rust = { workspace = true }
+xqua-fetch = { workspace = true }
+xqua-home = { workspace = true }
+xqua-os = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+semver = { workspace = true }
+hex = { workspace = true }
+
+[dev-dependencies]
+xqua-test-support = { workspace = true }

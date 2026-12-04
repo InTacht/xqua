@@ -1,0 +1,997 @@
+//! Planning in two steps. [`plan`] holds no lock: the 2b inputs, the
+//! rustflags, linker, and config refusals, the root profiles, the enginekey.
+//! [`resolve`] runs in `prepare` once the vendor dir is verified and held
+//! (rank 21) and the engine dir is ours (rank 26): registry manifests are read
+//! only from a verified vendor dir, then every package refusal, selection,
+//! the feature maps, and the unit graph. Both steps finish before any compile.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
+
+use xqua_bridge::{BridgeContext, ConfigFile, PlanInputs, Purpose};
+use xqua_build::{Budget, IN_ACTION_ENV, default_env};
+use xqua_cas::{
+    Cas,
+    hash::{hash, hex_trunc},
+};
+use xqua_eco_rust::{
+    HOST_TRIPLE, LockSource,
+    build_manifest::{self, BuildDepKind, FeatureValue},
+    cfg::{Cfg, Platform, parse_cfg_list},
+};
+use xqua_home::Home;
+use xqua_os::{Error, Host, Result, replace_unsynced};
+
+use crate::{
+    EngineArgs,
+    features::{self, Request},
+    graph::{self, BuildInputs, Package, RegistryPkg, UnitGraph},
+    profile::ProfileName,
+};
+
+/// Everything an engine run needs, resolved and refused before any lock.
+pub struct EnginePlan {
+    pub(crate) args: EngineArgs,
+    pub(crate) ctx: BridgeContext,
+    pub(crate) inputs: PlanInputs,
+    pub(crate) root: build_manifest::RootInfo,
+    /// Empty until [`resolve`] runs in `prepare`.
+    pub(crate) graph: UnitGraph,
+    pub(crate) profile: ProfileName,
+    pub(crate) target: String,
+    pub(crate) cfgs: Vec<Cfg>,
+    pub(crate) sysroot: PathBuf,
+    pub(crate) enginekey: String,
+    pub(crate) engine_dir: PathBuf,
+    /// Applied `[env]` entries, name to final value.
+    pub(crate) config_env: BTreeMap<String, String>,
+    pub(crate) default_env: BTreeMap<String, String>,
+    /// The caller's environment, forwarded beneath every rustc unit's own
+    /// environment as cargo does (ruling G4); keyed as env-dep values and
+    /// through [`EnginePlan::rustc_reads`]. Empty for a gate (ruling H1).
+    pub(crate) caller_env: BTreeMap<String, String>,
+    /// The forwarded names rustc reads without listing them in dep-info
+    /// (`RUSTC_*`, `SOURCE_DATE_EPOCH`), folded into every `rustc_pre` and
+    /// recorded in the receipt (ruling H1).
+    pub(crate) rustc_reads: BTreeMap<String, String>,
+    pub(crate) jobs: u32,
+    pub(crate) rustdoc: PathBuf,
+}
+
+impl EnginePlan {
+    /// The enginekey naming this run's engine dir.
+    pub fn enginekey(&self) -> &str {
+        &self.enginekey
+    }
+
+    /// The engine dir.
+    pub fn engine_dir(&self) -> &Path {
+        &self.engine_dir
+    }
+
+    /// The pending vendor id.
+    pub fn vendor_id(&self) -> &str {
+        &self.inputs.vendor_id
+    }
+
+    /// The resolved toolchain id.
+    pub fn toolchain_id(&self) -> &str {
+        &self.inputs.toolchain.identity.id
+    }
+
+    /// True when `xqua.lock` has no pin for this host.
+    pub fn unpinned(&self) -> bool {
+        self.inputs.unpinned
+    }
+
+    /// The workspace root.
+    pub fn workspace_root(&self) -> &Path {
+        &self.inputs.workspace_root
+    }
+
+    /// Number of units in the graph.
+    pub fn unit_count(&self) -> usize {
+        self.graph.len()
+    }
+
+    /// The parsed arguments.
+    pub fn args(&self) -> &EngineArgs {
+        &self.args
+    }
+}
+
+/// The 16 hex enginekey.
+pub fn enginekey(
+    checkout_id: &str,
+    toolchain_id: &str,
+    target: &str,
+    flags_digest: &str,
+) -> String {
+    hex_trunc(
+        &hash(
+            "xqua/enginekey/v1",
+            &[
+                checkout_id.as_bytes(),
+                toolchain_id.as_bytes(),
+                target.as_bytes(),
+                flags_digest.as_bytes(),
+            ],
+        ),
+        8,
+    )
+}
+
+fn refuse(code: &str, why: impl std::fmt::Display) -> Error {
+    Error::operational(code, format!("{why}; use --via cargo"))
+}
+
+/// Plan one engine run. Holds no lock.
+pub fn plan(
+    host: &Host<'_>,
+    home: &Home,
+    cas: &Cas<'_>,
+    ctx: &BridgeContext,
+    args: &EngineArgs,
+) -> Result<EnginePlan> {
+    if std::env::var_os(IN_ACTION_ENV).is_some() {
+        return Err(refuse(
+            "conformance.nested_engine",
+            format!(
+                "{IN_ACTION_ENV} is set: the native engine never runs inside another xqua action"
+            ),
+        ));
+    }
+    if !cfg!(target_os = "linux") {
+        return Err(refuse(
+            "conformance.platform_unsupported",
+            "the native engine runs on Linux only",
+        ));
+    }
+    let mut inputs = xqua_bridge::plan_inputs(host, home, cas, ctx)?;
+    let process_env: BTreeMap<String, String> = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
+    check_env(&process_env, HOST_TRIPLE)?;
+    // Ruling H1: a gate builds from the engine's fixed environment only.
+    let caller_env = match ctx.purpose {
+        Purpose::Gate => BTreeMap::new(),
+        Purpose::Dev => process_env,
+    };
+    let rustc_reads = caller_env
+        .iter()
+        .filter(|(name, _)| rustc_reads(name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let default_env = default_env(&BTreeMap::new());
+    // Ruling H2: the cargo home config cargo itself would load for this
+    // environment, under the same deny rules as the repository's.
+    let cargo_home = caller_env
+        .get("CARGO_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            default_env
+                .get("HOME")
+                .map(|home| Path::new(home).join(".cargo"))
+        });
+    let home_configs = match cargo_home {
+        Some(dir) => xqua_bridge::scan_cargo_home(host, &dir)?
+            .into_iter()
+            .filter(|config| !inputs.configs.iter().any(|seen| seen.path == config.path))
+            .collect(),
+        None => Vec::new(),
+    };
+    if !home_configs.is_empty() {
+        inputs.configs.extend(home_configs.iter().cloned());
+        inputs.configs.sort_by(|a, b| a.path.cmp(&b.path));
+        inputs.flags_digest = xqua_bridge::flags_digest(
+            std::env::var("RUSTFLAGS").ok().as_deref(),
+            &inputs
+                .configs
+                .iter()
+                .map(|config| {
+                    (
+                        config.path.to_string_lossy().into_owned(),
+                        config.sha256.clone(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    let target = HOST_TRIPLE.to_string();
+    let (cfgs, sysroot) = host_cfg(host, home, &inputs)?;
+    check_configs(&inputs, &target, &cfgs)?;
+    let root_manifest = inputs.workspace.manifest_path.clone();
+    let root = build_manifest::parse_root(host, &root_manifest)?;
+    let profile = match (args.mode, args.release) {
+        (crate::Mode::Test, false) => ProfileName::Test,
+        (crate::Mode::Test, true) => ProfileName::Bench,
+        (_, false) => ProfileName::Dev,
+        (_, true) => ProfileName::Release,
+    };
+    let enginekey = enginekey(
+        &ctx.checkout_id,
+        &inputs.toolchain.identity.id,
+        &target,
+        &inputs.flags_digest,
+    );
+    let engine_dir = home.path("build/engine/dirs").join(&enginekey);
+    let config_env = config_env(&inputs, &home_configs, &caller_env);
+    let config = home.config(host)?;
+    let budget = Budget::from_config(&config).max_jobs();
+    let jobs = args.jobs.unwrap_or(budget).min(budget).max(1);
+    let rustdoc = inputs.toolchain.rustc.with_file_name("rustdoc");
+    Ok(EnginePlan {
+        args: args.clone(),
+        ctx: ctx.clone(),
+        inputs,
+        root,
+        graph: UnitGraph::pending(),
+        profile,
+        target,
+        cfgs,
+        sysroot,
+        enginekey,
+        engine_dir,
+        config_env,
+        default_env,
+        caller_env,
+        rustc_reads,
+        jobs,
+        rustdoc,
+    })
+}
+
+/// Load every package from the member manifests and the verified vendor dir,
+/// refuse what the engine does not support, select, resolve features, and
+/// build the unit graph. Called with ranks 21 and 26 held, before any compile.
+pub(crate) fn resolve(host: &Host<'_>, plan: &mut EnginePlan) -> Result<()> {
+    let (inputs, args, ctx, root) = (&plan.inputs, &plan.args, &plan.ctx, &plan.root);
+    let include_dev =
+        args.mode == crate::Mode::Test || args.tests || !args.test.is_empty() || args.all_targets;
+    let packages = load_packages(host, inputs, &plan.target, &plan.cfgs, include_dev)?;
+    check_resolver(&root.resolver, &packages, &inputs.workspace_root)?;
+    let mut seen_links: BTreeMap<&str, &str> = BTreeMap::new();
+    for pkg in &packages {
+        if let Some(links) = &pkg.manifest.links
+            && let Some(other) = seen_links.insert(links, &pkg.manifest.name)
+        {
+            return Err(refuse(
+                "conformance.links_duplicate",
+                format!(
+                    "`{}` and `{other}` both declare links = \"{links}\"",
+                    pkg.manifest.name
+                ),
+            ));
+        }
+        if let Some(lib) = &pkg.manifest.lib
+            && lib
+                .crate_types
+                .iter()
+                .any(|ty| !matches!(ty.as_str(), "lib" | "rlib" | "proc-macro"))
+        {
+            return Err(refuse(
+                "conformance.target_kind",
+                format!(
+                    "`{}` builds crate-type {:?}",
+                    pkg.manifest.name, lib.crate_types
+                ),
+            ));
+        }
+    }
+    let cwd = ctx.root.join(ctx.cwd_rel.as_str());
+    let selection = select(&packages, args, &cwd, &root.default_members)?;
+    let feature_map = features::resolve(&packages, &selection, include_dev)?;
+    let selected: Vec<usize> = selection.iter().map(|(pkg, _)| *pkg).collect();
+    let graph = graph::build(
+        packages,
+        &BuildInputs {
+            features: &feature_map,
+            profiles: &root.profiles,
+            profile: plan.profile,
+            mode: args.mode,
+            args,
+            toolchain_id: &inputs.toolchain.identity.id,
+            selected: &selected,
+        },
+    )?;
+    plan.graph = graph;
+    Ok(())
+}
+
+/// `rustc --print=sysroot --print=cfg`, cached per toolchain and target with
+/// `debug_assertions` removed (it is profile dependent).
+fn host_cfg(host: &Host<'_>, home: &Home, inputs: &PlanInputs) -> Result<(Vec<Cfg>, PathBuf)> {
+    let cache = home.path("build/engine/cfg").join(format!(
+        "{}-{}.txt",
+        inputs.toolchain.identity.id, HOST_TRIPLE
+    ));
+    let text = match host.fs.read(&cache) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => {
+            let mut cmd = std::process::Command::new(&inputs.toolchain.rustc);
+            cmd.args(["--print=sysroot", "--print=cfg"])
+                .env_clear()
+                .envs(default_env(&BTreeMap::new()))
+                .current_dir(&inputs.workspace_root);
+            let output = xqua_os::spawn_probe(&mut cmd)
+                .map_err(|e| Error::from_io("engine.rustc_cfg", e))?;
+            if !output.status.success() {
+                return Err(Error::operational(
+                    "engine.rustc_cfg",
+                    format!(
+                        "rustc --print=cfg failed: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    ),
+                ));
+            }
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            let _ = host.fs.create_dir_all(cache.parent().unwrap_or(&cache));
+            let _ = replace_unsynced(host.fs, &home.cas_tmp(), &cache, text.as_bytes());
+            text
+        }
+    };
+    let mut lines = text.lines();
+    let sysroot = PathBuf::from(lines.next().unwrap_or_default());
+    let rest: Vec<&str> = lines.collect();
+    let cfgs = parse_cfg_list(&rest.join("\n"))?
+        .into_iter()
+        .filter(|cfg| !matches!(cfg, Cfg::Name(name) if name == "debug_assertions"))
+        .collect();
+    Ok((cfgs, sysroot))
+}
+
+/// Names rustc 1.97.1 reads from its environment without recording them as
+/// dep-info `env-dep` lines. `RUSTC_BOOTSTRAP` and
+/// `RUSTC_FORCE_RUSTC_VERSION` change the rlib; `RUSTC_LOG` changes only
+/// stderr; `RUSTC_ICE` and `SOURCE_DATE_EPOCH` changed nothing on probe.
+/// All are keyed, so no forwarded name can change an output unseen.
+fn rustc_reads(name: &str) -> bool {
+    name.starts_with("RUSTC_") || name == "SOURCE_DATE_EPOCH"
+}
+
+/// cargo 1.97.1's environment config that changes a host build and that
+/// the engine does not implement (ruling G3). Every other `CARGO_*` name is
+/// inert for a host build or check here: layout (`CARGO_TARGET_DIR`,
+/// `CARGO_BUILD_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR`), width
+/// (`CARGO_BUILD_JOBS`), the rustc cache (`CARGO_INCREMENTAL`,
+/// `CARGO_BUILD_INCREMENTAL`), cargo's own `.d` files
+/// (`CARGO_BUILD_DEP_INFO_BASEDIR`), doc and run settings (`*RUSTDOCFLAGS`,
+/// `*_RUNNER`), the pinned compiler (`CARGO_BUILD_RUSTC`, wrappers,
+/// `CARGO_BUILD_RUSTDOC`), network, registry, and resolver settings (the
+/// engine builds offline from `Cargo.lock`), output and UX settings, other
+/// targets' keys, and names stable cargo ignores (`CARGO_UNSTABLE_*`,
+/// `CARGO_HOST_*`, `CARGO_TARGET_APPLIES_TO_HOST`, `CARGO_SOURCE_*`,
+/// `CARGO_PATCH_*`; probed on 1.97.1).
+fn check_env(env: &BTreeMap<String, String>, triple: &str) -> Result<()> {
+    let host = format!(
+        "CARGO_TARGET_{}_",
+        triple.to_ascii_uppercase().replace(['-', '.'], "_")
+    );
+    for (name, value) in env {
+        if value.is_empty() {
+            continue;
+        }
+        let code = if matches!(
+            name.as_str(),
+            "RUSTC"
+                | "RUSTDOC"
+                | "RUSTC_WRAPPER"
+                | "RUSTC_WORKSPACE_WRAPPER"
+                | "CARGO_BUILD_RUSTC"
+                | "CARGO_BUILD_RUSTC_WRAPPER"
+                | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"
+                | "CARGO_BUILD_RUSTDOC"
+        ) {
+            // Ruling H2: the engine runs the pinned toolchain's own rustc.
+            "conformance.rustc_override"
+        } else if matches!(
+            name.as_str(),
+            "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS" | "CARGO_BUILD_RUSTFLAGS"
+        ) || name.strip_prefix(&host) == Some("RUSTFLAGS")
+        {
+            "conformance.rustflags"
+        } else if name.strip_prefix(&host) == Some("LINKER") {
+            "conformance.linker"
+        } else if name.starts_with("CARGO_PROFILE_")
+            || name == "CARGO_BUILD_TARGET"
+            || (name == "CARGO_BUILD_WARNINGS" && value != "warn")
+        {
+            "conformance.config_refused"
+        } else {
+            continue;
+        };
+        return Err(refuse(
+            code,
+            format!("{name} is set; the native engine does not apply it"),
+        ));
+    }
+    Ok(())
+}
+
+/// The rustflags, linker, links-override, and engine-unsupported key
+/// refusals.
+fn check_configs(inputs: &PlanInputs, triple: &str, cfgs: &[Cfg]) -> Result<()> {
+    let applies = |name: &str| -> bool {
+        Platform::parse(name).is_ok_and(|platform| platform.matches(triple, cfgs))
+    };
+    // `target.<name>.<key> = value`, where `<name>` may contain dots.
+    let target_name = |line: &str, key: &str| -> Option<String> {
+        let head = line.split(" = ").next()?;
+        let inner = head
+            .strip_prefix("target.")?
+            .strip_suffix(&format!(".{key}"))?;
+        Some(inner.trim_matches(['"', '\'']).to_string())
+    };
+    for config in &inputs.configs {
+        for line in &config.rustflags {
+            let refused = line.starts_with("build.rustflags")
+                || target_name(line, "rustflags").is_some_and(|name| applies(&name));
+            if refused {
+                return Err(refuse(
+                    "conformance.rustflags",
+                    format!("{}: `{line}` applies to the host", config.path.display()),
+                ));
+            }
+        }
+        for line in &config.linkers {
+            if target_name(line, "linker").is_some_and(|name| applies(&name)) {
+                return Err(refuse(
+                    "conformance.linker",
+                    format!("{}: `{line}` applies to the host", config.path.display()),
+                ));
+            }
+        }
+        if let Some(key) = config.engine_unsupported.first() {
+            return Err(refuse(
+                "conformance.config_refused",
+                format!(
+                    "{}: `{key}` is not applied by the native engine",
+                    config.path.display()
+                ),
+            ));
+        }
+        for over in &config.links_overrides {
+            if applies(&over.target) {
+                return Err(refuse(
+                    "conformance.config_refused",
+                    format!(
+                        "{}: a links override for `{}` is not supported",
+                        config.path.display(),
+                        over.links
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Applied `[env]` entries: an unforced entry yields to the forwarded
+/// caller value when the caller has that name; `relative = true` joins
+/// `base`. The cargo home config is the weakest; among the others deeper
+/// config files win over shallower ones.
+fn config_env(
+    inputs: &PlanInputs,
+    home_configs: &[ConfigFile],
+    caller_env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let is_home = |config: &ConfigFile| home_configs.iter().any(|h| h.path == config.path);
+    let mut configs: Vec<_> = inputs.configs.iter().collect();
+    configs.sort_by_key(|config| (!is_home(config), config.path.components().count()));
+    let mut out = BTreeMap::new();
+    for config in configs {
+        for entry in &config.env {
+            let value = match caller_env.get(&entry.name) {
+                Some(caller) => caller.clone(),
+                None if entry.relative => {
+                    entry.base.join(&entry.value).to_string_lossy().into_owned()
+                }
+                None => entry.value.clone(),
+            };
+            out.insert(entry.name.clone(), value);
+        }
+    }
+    out
+}
+
+fn check_resolver(resolver: &Option<String>, packages: &[Package], root: &Path) -> Result<()> {
+    match resolver.as_deref() {
+        Some("2" | "3") => Ok(()),
+        Some(other) => Err(refuse(
+            "conformance.resolver_v1",
+            format!("resolver = \"{other}\" is not supported"),
+        )),
+        None => {
+            let edition = packages
+                .iter()
+                .find(|pkg| pkg.member && pkg.manifest.dir == root)
+                .map(|pkg| pkg.manifest.edition.as_str());
+            match edition {
+                Some("2021" | "2024") => Ok(()),
+                _ => Err(refuse(
+                    "conformance.resolver_v1",
+                    "the workspace uses feature resolver 1",
+                )),
+            }
+        }
+    }
+}
+
+/// Every package reachable from the members through active host-matching
+/// edges, each manifest dependency mapped to exactly one lock entry.
+fn load_packages(
+    host: &Host<'_>,
+    inputs: &PlanInputs,
+    triple: &str,
+    cfgs: &[Cfg],
+    include_dev: bool,
+) -> Result<Vec<Package>> {
+    let lock = &inputs.lock;
+    let ws_root = &inputs.workspace_root;
+    let mut by_lock: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut packages: Vec<Package> = Vec::new();
+    let mut lock_of: Vec<usize> = Vec::new();
+    let mut queue: Vec<usize> = Vec::new();
+    let mismatch = |why: String| refuse("conformance.lock_mismatch", why);
+    let member_dirs: BTreeSet<PathBuf> = inputs
+        .workspace
+        .members
+        .iter()
+        .map(|member| member.dir.clone())
+        .collect();
+    let load = |lidx: usize, path_dir: Option<&Path>| -> Result<Package> {
+        let entry = &lock.packages[lidx];
+        let (manifest, registry, source_text, member) = match &entry.source {
+            None => {
+                let dir = path_dir.ok_or_else(|| {
+                    mismatch(format!(
+                        "path package `{}` has no known directory",
+                        entry.name
+                    ))
+                })?;
+                let manifest = build_manifest::parse_build_manifest(
+                    host,
+                    &dir.join("Cargo.toml"),
+                    Some(&inputs.workspace),
+                )?;
+                let rel = dir
+                    .strip_prefix(ws_root)
+                    .map(|rel| rel.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| dir.to_string_lossy().into_owned());
+                let member = member_dirs.contains(dir);
+                (manifest, None, format!("path:{rel}"), member)
+            }
+            Some(LockSource::Registry { .. } | LockSource::Sparse { .. }) => {
+                let dir = inputs
+                    .vendor_dir
+                    .join(format!("{}-{}", entry.name, entry.version));
+                let manifest =
+                    build_manifest::parse_build_manifest(host, &dir.join("Cargo.toml"), None)?;
+                let tree = inputs
+                    .trees
+                    .iter()
+                    .find(|tree| {
+                        tree.name == entry.name && tree.version == entry.version.to_string()
+                    })
+                    .map(|tree| tree.tree.as_str().to_string())
+                    .ok_or_else(|| {
+                        Error::operational(
+                            "conformance.sources_missing",
+                            format!(
+                                "{} {} is not fetched; run xqua fetch",
+                                entry.name, entry.version
+                            ),
+                        )
+                    })?;
+                let source = entry
+                    .source
+                    .as_ref()
+                    .map(|s| s.url().to_string())
+                    .unwrap_or_default();
+                (manifest, Some(RegistryPkg { dir, tree }), source, false)
+            }
+            Some(LockSource::Git { .. }) => {
+                return Err(refuse(
+                    "conformance.git_dependency",
+                    format!("`{}` is a git package", entry.name),
+                ));
+            }
+        };
+        let count = manifest.deps.len();
+        Ok(Package {
+            manifest,
+            member,
+            registry,
+            dep_pkgs: vec![None; count],
+            dep_platform_ok: vec![true; count],
+            source_text,
+        })
+    };
+    for member in &inputs.workspace.members {
+        let lidx = lock
+            .packages
+            .iter()
+            .position(|p| {
+                p.name == member.name && p.source.is_none() && p.version == member.version
+            })
+            .ok_or_else(|| mismatch(format!("member `{}` is not in Cargo.lock", member.name)))?;
+        let pkg = load(lidx, Some(&member.dir))?;
+        by_lock.insert(lidx, packages.len());
+        lock_of.push(lidx);
+        queue.push(packages.len());
+        packages.push(pkg);
+    }
+    while let Some(p) = queue.pop() {
+        let lidx = lock_of[p];
+        let lock_deps = &lock.packages[lidx].dependencies;
+        for index in 0..packages[p].manifest.deps.len() {
+            let entry = packages[p].manifest.deps[index].clone();
+            let platform_ok = entry
+                .platform
+                .as_ref()
+                .is_none_or(|platform| platform.matches(triple, cfgs));
+            packages[p].dep_platform_ok[index] = platform_ok;
+            let allow_dev = include_dev && packages[p].member;
+            if (entry.kind == BuildDepKind::Dev && !allow_dev) || !platform_ok {
+                continue;
+            }
+            let mut candidates: Vec<usize> = lock_deps
+                .iter()
+                .filter(|id| id.name == entry.package)
+                .filter_map(|id| {
+                    lock.packages.iter().position(|pkg| {
+                        pkg.name == id.name
+                            && id
+                                .version
+                                .as_ref()
+                                .is_none_or(|v| *v == pkg.version.to_string())
+                            && id
+                                .source
+                                .as_ref()
+                                .is_none_or(|s| Some(s) == pkg.source.as_ref())
+                    })
+                })
+                .collect();
+            candidates.sort();
+            candidates.dedup();
+            if entry.path.is_some() {
+                candidates.retain(|&c| lock.packages[c].source.is_none());
+            } else {
+                candidates.retain(|&c| lock.packages[c].source.is_some());
+            }
+            if candidates.len() > 1
+                && let Some(req) = &entry.version_req
+            {
+                candidates.retain(|&c| req.matches(&lock.packages[c].version));
+            }
+            let resolved = match candidates.as_slice() {
+                [] => None,
+                [one] => Some(*one),
+                _ => {
+                    return Err(mismatch(format!(
+                        "`{}` matches {} Cargo.lock entries for `{}`",
+                        packages[p].manifest.name,
+                        candidates.len(),
+                        entry.package
+                    )));
+                }
+            };
+            let Some(dep_lidx) = resolved else {
+                continue;
+            };
+            let dep = match by_lock.get(&dep_lidx) {
+                Some(&dep) => dep,
+                None => {
+                    let pkg = load(dep_lidx, entry.path.as_deref())?;
+                    let id = packages.len();
+                    by_lock.insert(dep_lidx, id);
+                    lock_of.push(dep_lidx);
+                    queue.push(id);
+                    packages.push(pkg);
+                    id
+                }
+            };
+            packages[p].dep_pkgs[index] = Some(dep);
+        }
+    }
+    Ok(packages)
+}
+
+/// cargo 1.97.1's package selection and feature requests.
+fn select(
+    packages: &[Package],
+    args: &EngineArgs,
+    cwd: &Path,
+    default_members: &Option<Vec<PathBuf>>,
+) -> Result<Vec<(usize, Request)>> {
+    let members: Vec<usize> = (0..packages.len())
+        .filter(|&p| packages[p].member)
+        .collect();
+    let by_name = |name: &str| {
+        members
+            .iter()
+            .copied()
+            .find(|&p| packages[p].manifest.name == name)
+    };
+    let cwd_member = members
+        .iter()
+        .copied()
+        .filter(|&p| cwd.starts_with(&packages[p].manifest.dir))
+        .max_by_key(|&p| packages[p].manifest.dir.components().count());
+    let selected: Vec<usize> = if !args.packages.is_empty() {
+        let mut out = Vec::new();
+        for name in &args.packages {
+            let pkg = by_name(name).ok_or_else(|| {
+                refuse(
+                    "conformance.argv_unsupported",
+                    format!("-p {name}: the engine selects workspace members only"),
+                )
+            })?;
+            if !out.contains(&pkg) {
+                out.push(pkg);
+            }
+        }
+        out
+    } else if args.workspace {
+        members.clone()
+    } else if let Some(pkg) = cwd_member {
+        vec![pkg]
+    } else if let Some(defaults) = default_members {
+        members
+            .iter()
+            .copied()
+            .filter(|&p| defaults.contains(&packages[p].manifest.dir))
+            .collect()
+    } else {
+        members.clone()
+    };
+    let explicit_target = !args.packages.is_empty() || args.workspace || cwd_member.is_some();
+    let mut requests: Vec<(usize, Request)> = selected
+        .iter()
+        .map(|&pkg| {
+            (
+                pkg,
+                Request {
+                    features: Vec::new(),
+                    default: !args.no_default_features,
+                    all: args.all_features,
+                },
+            )
+        })
+        .collect();
+    // cargo 1.97.1 `members_with_features_new`: each selected member takes
+    // a bare feature it declares, `dep/feat` when `dep` is one of its
+    // dependencies, and `member/feat` as its own feature; a token no selected
+    // member takes is unknown.
+    for token in &args.features {
+        let value = features::parse_feature(token);
+        if matches!(value, FeatureValue::Feature(_)) && !explicit_target {
+            return Err(refuse(
+                "conformance.argv_unsupported",
+                format!("--features {token} at a virtual workspace root needs pkg/feat"),
+            ));
+        }
+        let mut found = false;
+        for (pkg, request) in requests.iter_mut() {
+            let manifest = &packages[*pkg].manifest;
+            let declares = |name: &str| {
+                manifest.features.contains_key(name)
+                    || manifest
+                        .deps
+                        .iter()
+                        .any(|dep| dep.optional && dep.name == name)
+            };
+            let taken = match &value {
+                FeatureValue::Feature(name) if declares(name) => Some(value.clone()),
+                FeatureValue::DepFeature { dep, .. }
+                    if manifest.deps.iter().any(|entry| &entry.name == dep) =>
+                {
+                    Some(value.clone())
+                }
+                FeatureValue::DepFeature { dep, feature, .. }
+                    if *dep == manifest.name && declares(feature) =>
+                {
+                    Some(FeatureValue::Feature(feature.clone()))
+                }
+                FeatureValue::Dep(_) => Some(value.clone()),
+                _ => None,
+            };
+            if let Some(taken) = taken {
+                found = true;
+                request.features.push(taken);
+            }
+        }
+        if !found {
+            return Err(Error::operational(
+                "build.feature_unknown",
+                format!("none of the selected packages contains feature `{token}`"),
+            ));
+        }
+    }
+    if requests.is_empty() {
+        return Err(refuse(
+            "conformance.argv_unsupported",
+            "no package selected",
+        ));
+    }
+    Ok(requests)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{parse_engine_argv, testkit::Kit};
+
+    fn args(text: &str) -> EngineArgs {
+        let argv: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+        parse_engine_argv(&argv).unwrap().unwrap()
+    }
+
+    #[test]
+    fn test_env_refusals() {
+        let host = "x86_64-unknown-linux-gnu";
+        let code = |name: &str, value: &str| {
+            let env = BTreeMap::from([(name.to_string(), value.to_string())]);
+            check_env(&env, host).err().map(|error| error.code)
+        };
+        for (name, value, want) in [
+            ("RUSTFLAGS", "-Copt-level=1", "conformance.rustflags"),
+            (
+                "CARGO_BUILD_RUSTFLAGS",
+                "-Copt-level=1",
+                "conformance.rustflags",
+            ),
+            (
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+                "-Copt-level=1",
+                "conformance.rustflags",
+            ),
+            (
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
+                "cc",
+                "conformance.linker",
+            ),
+            (
+                "CARGO_PROFILE_DEV_OPT_LEVEL",
+                "2",
+                "conformance.config_refused",
+            ),
+            ("CARGO_BUILD_TARGET", host, "conformance.config_refused"),
+            ("CARGO_BUILD_WARNINGS", "deny", "conformance.config_refused"),
+            ("RUSTC", "/x/rustc", "conformance.rustc_override"),
+            ("RUSTDOC", "/x/rustdoc", "conformance.rustc_override"),
+            ("RUSTC_WRAPPER", "sccache", "conformance.rustc_override"),
+            ("RUSTC_WORKSPACE_WRAPPER", "w", "conformance.rustc_override"),
+            (
+                "CARGO_BUILD_RUSTC",
+                "/x/rustc",
+                "conformance.rustc_override",
+            ),
+            (
+                "CARGO_BUILD_RUSTC_WRAPPER",
+                "w",
+                "conformance.rustc_override",
+            ),
+            (
+                "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+                "w",
+                "conformance.rustc_override",
+            ),
+            (
+                "CARGO_BUILD_RUSTDOC",
+                "/x/rustdoc",
+                "conformance.rustc_override",
+            ),
+        ] {
+            assert_eq!(code(name, value).as_deref(), Some(want), "{name}");
+        }
+        for (name, value) in [
+            ("CARGO_BUILD_WARNINGS", "warn"),
+            ("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER", "cc"),
+            ("CARGO_TARGET_DIR", "/t"),
+            ("CARGO_BUILD_JOBS", "4"),
+            ("CARGO_INCREMENTAL", "0"),
+            ("CARGO_PROFILE_DEV_OPT_LEVEL", ""),
+        ] {
+            assert_eq!(code(name, value), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_selection_rules() {
+        let mut kit = Kit::new("selection");
+        kit.pkg("a", true, "[features]\nx = []\n", &[])
+            .pkg("b", true, "[features]\ny = []\n", &[])
+            .pkg("c", true, "[dependencies]\nb = { path = \"../b\" }\n", &[])
+            // An `exclude`d directory is loaded as a non-member.
+            .pkg("excluded", false, "", &[]);
+        let pkgs = kit.load();
+        let root = kit.root.clone();
+        let names = |requests: &[(usize, Request)]| -> Vec<String> {
+            requests
+                .iter()
+                .map(|(pkg, _)| pkgs[*pkg].manifest.name.clone())
+                .collect()
+        };
+        let pick = |text: &str, cwd: &Path, defaults: &Option<Vec<PathBuf>>| {
+            select(&pkgs, &args(text), cwd, defaults)
+        };
+        // -p names members in order, once each.
+        let picked = pick("xqua check -p b -p a -p b", &root, &None).unwrap();
+        assert_eq!(names(&picked), ["b", "a"]);
+        // -p of a non-member is refused.
+        let error = pick("xqua check -p excluded", &root, &None).unwrap_err();
+        assert_eq!(error.code, "conformance.argv_unsupported");
+        // --workspace: every member, never an excluded package.
+        assert_eq!(
+            names(&pick("xqua check --workspace", &root, &None).unwrap()),
+            ["a", "b", "c"]
+        );
+        // The member containing cwd wins over default-members.
+        let defaults = Some(vec![root.join("a")]);
+        let inside_b = root.join("b/src");
+        assert_eq!(
+            names(&pick("xqua check", &inside_b, &defaults).unwrap()),
+            ["b"]
+        );
+        // At the root: default-members, else every member.
+        assert_eq!(names(&pick("xqua check", &root, &defaults).unwrap()), ["a"]);
+        assert_eq!(
+            names(&pick("xqua check", &root, &None).unwrap()),
+            ["a", "b", "c"]
+        );
+        // A cwd inside an excluded package selects no member from it.
+        assert_eq!(
+            names(&pick("xqua check", &root.join("excluded"), &None).unwrap()),
+            ["a", "b", "c"]
+        );
+        // Feature requests: a bare feature at a virtual root needs pkg/feat,
+        // pkg/feat goes to that member, an explicit target takes it bare.
+        let error = pick("xqua check --features x", &root, &None).unwrap_err();
+        assert_eq!(error.code, "conformance.argv_unsupported");
+        let picked = pick("xqua check --workspace --features b/y", &root, &None).unwrap();
+        let b = picked
+            .iter()
+            .find(|(pkg, _)| pkgs[*pkg].manifest.name == "b")
+            .unwrap();
+        assert_eq!(b.1.features, [FeatureValue::Feature("y".into())]);
+        let a = picked
+            .iter()
+            .find(|(pkg, _)| pkgs[*pkg].manifest.name == "a")
+            .unwrap();
+        assert!(a.1.features.is_empty());
+        let picked = pick(
+            "xqua check -p a --features x --no-default-features",
+            &root,
+            &None,
+        )
+        .unwrap();
+        assert_eq!(picked[0].1.features, [FeatureValue::Feature("x".into())]);
+        assert!(!picked[0].1.default);
+        let error = pick("xqua check -p a --features nope", &root, &None).unwrap_err();
+        assert_eq!(error.code, "build.feature_unknown");
+        let error = pick("xqua check -p a --features b/y", &root, &None).unwrap_err();
+        assert_eq!(
+            error.code, "build.feature_unknown",
+            "b is neither selected nor a dependency of a"
+        );
+        // Ruling G5: `b/y` with `b` a dependency of the selected `c` goes to
+        // `c` as a dependency feature, as in cargo.
+        let picked = pick("xqua check -p c --features b/y", &root, &None).unwrap();
+        assert_eq!(
+            picked[0].1.features,
+            [FeatureValue::DepFeature {
+                dep: "b".into(),
+                feature: "y".into(),
+                weak: false,
+            }]
+        );
+        // Selected and a dependency: `b` takes its own `y`, `c` the edge.
+        let picked = pick("xqua check -p b -p c --features b/y", &root, &None).unwrap();
+        assert_eq!(picked[0].1.features, [FeatureValue::Feature("y".into())]);
+        assert_eq!(picked[1].1.features.len(), 1);
+    }
+}

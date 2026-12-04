@@ -1,0 +1,154 @@
+//! Uplift: each selected bin is copied to `<root>/target/<profile>/<bin>`
+//! (temp name in the destination dir, fsync, rename) when its bytes differ.
+//! Never hardlinked: a later compile must never mutate a delivered binary.
+
+use std::{
+    fs::File,
+    io::{self, Read, Write},
+    path::Path,
+};
+
+use xqua_os::{Error, Host, Result};
+
+use crate::{
+    graph::Target,
+    plan::EnginePlan,
+    rustc_args::{self, Layout},
+    statcache::StatCache,
+};
+
+fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return Ok(false);
+    };
+    if ma.len() != mb.len() {
+        return Ok(false);
+    }
+    let (mut fa, mut fb) = (File::open(a)?, File::open(b)?);
+    let (mut ba, mut bb) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    loop {
+        let na = fa.read(&mut ba)?;
+        if na == 0 {
+            return Ok(true);
+        }
+        fb.read_exact(&mut bb[..na])?;
+        if ba[..na] != bb[..na] {
+            return Ok(false);
+        }
+    }
+}
+
+fn copy_bytes(src: &Path, dst: &Path) -> io::Result<()> {
+    let dir = dst.parent().ok_or_else(|| io::Error::other("no parent"))?;
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(
+        ".{}.xqua-uplift",
+        dst.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    ));
+    {
+        let mut input = File::open(src)?;
+        let mut output = File::create(&tmp)?;
+        let mut buffer = vec![0u8; 1 << 16];
+        loop {
+            let n = input.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            output.write_all(&buffer[..n])?;
+        }
+        xqua_os::sync_handle(&output)?;
+        output.set_permissions(std::fs::metadata(src)?.permissions())?;
+    }
+    std::fs::rename(&tmp, dst)?;
+    let _ = xqua_os::sync_dir_path(dir);
+    Ok(())
+}
+
+/// Copy `src` to `dst` through a temp file in `dst`'s directory.
+#[cfg(test)]
+pub(crate) fn copy_into(src: &Path, dst: &Path) -> io::Result<bool> {
+    if same_bytes(src, dst)? {
+        return Ok(false);
+    }
+    copy_bytes(src, dst)?;
+    Ok(true)
+}
+
+/// Uplift every selected bin of a successful build. A destination whose
+/// digest equals the built bin's, both read through the stat cache (which a
+/// gate bypasses), is left alone without a byte compare.
+pub(crate) fn uplift_roots(
+    host: &Host<'_>,
+    plan: &EnginePlan,
+    layout: &Layout,
+    stat: &mut StatCache,
+) -> Result<()> {
+    let graph = &plan.graph;
+    let dest = plan.ctx.root.join("target").join(plan.profile.dir());
+    for unit in 0..graph.units.len() {
+        let u = &graph.units[unit];
+        let Target::Bin(index) = u.key.target else {
+            continue;
+        };
+        if u.key.mode != crate::graph::UnitMode::Build {
+            continue;
+        }
+        if !u.root && !graph.test_bin_deps.contains(&unit) {
+            continue;
+        }
+        let Some(built) = rustc_args::artifacts(graph, layout, unit).link else {
+            continue;
+        };
+        let name = &graph.pkg(unit).manifest.bins[index].name;
+        let target = dest.join(name);
+        let digest = |stat: &mut StatCache, path: &Path| {
+            stat.file(path)
+                .map(|hashed| hashed.map(|h| h.blob))
+                .map_err(|e| Error::from_io("engine.uplift", e))
+        };
+        let built_digest = digest(stat, &built)?;
+        if built_digest.is_some() && built_digest == digest(stat, &target)? {
+            continue;
+        }
+        if !same_bytes(&built, &target).map_err(|e| Error::from_io("engine.uplift", e))? {
+            host.barrier()?;
+            copy_bytes(&built, &target).map_err(|e| Error::from_io("engine.uplift", e))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_uplift() {
+        let dir = xqua_test_support::scratch("uplift");
+        let src = dir.join("deps-bin");
+        std::fs::write(&src, b"binary one").unwrap();
+        let dst = dir.join("out/bin");
+        assert!(copy_into(&src, &dst).unwrap());
+        assert!(
+            !copy_into(&src, &dst).unwrap(),
+            "equal bytes are not copied again"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let (a, b) = (
+                std::fs::metadata(&src).unwrap(),
+                std::fs::metadata(&dst).unwrap(),
+            );
+            assert_ne!(a.ino(), b.ino(), "a copy, never a hardlink");
+            assert_eq!(b.nlink(), 1);
+        }
+        // Mutating the source after uplift never reaches the delivered bin.
+        std::fs::write(&src, b"binary two").unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"binary one");
+        assert!(copy_into(&src, &dst).unwrap());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"binary two");
+    }
+}

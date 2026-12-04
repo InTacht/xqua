@@ -1,0 +1,222 @@
+//! The engine receipt and owner file (spec section 11).
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use xqua_bridge::{Note, VendorHold};
+use xqua_home::Home;
+use xqua_os::{Error, FileMode, Host, Result, atomic_write, replace_unsynced};
+
+use crate::{TestSummary, exec::UnitReport, keys, plan::EnginePlan};
+
+/// `build/engine/owners/<enginekey>.json`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct Owner {
+    pub(crate) v: u32,
+    pub(crate) checkout_id: String,
+    pub(crate) root: String,
+    pub(crate) toolchain_id: String,
+    pub(crate) target: String,
+    pub(crate) last_used_ms: u64,
+    pub(crate) bytes: u64,
+}
+
+pub(crate) fn owner_path(home: &Home, enginekey: &str) -> PathBuf {
+    home.path("build/engine/owners")
+        .join(format!("{enginekey}.json"))
+}
+
+/// Summed file bytes below `dir` (symlinks not followed).
+pub(crate) fn tree_bytes(dir: &Path) -> u64 {
+    let mut total = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if let Ok(meta) = entry.metadata() {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}
+
+/// Everything the receipt records.
+pub(crate) struct Facts<'a> {
+    pub(crate) plan: &'a EnginePlan,
+    pub(crate) vendor: &'a VendorHold,
+    pub(crate) units: &'a [UnitReport],
+    pub(crate) executed: usize,
+    pub(crate) fresh: usize,
+    pub(crate) racy: usize,
+    pub(crate) noop_ms: u64,
+    pub(crate) started_at: u64,
+    pub(crate) ended_at: u64,
+    pub(crate) exit: i32,
+    pub(crate) state: &'static str,
+    pub(crate) diagnosis: Option<&'a str>,
+    pub(crate) gc_notes: &'a [Note],
+    pub(crate) worker_ranks: &'a [u8],
+    pub(crate) shared_hits: usize,
+    pub(crate) shared_published: usize,
+    pub(crate) executed_portable: usize,
+    pub(crate) store_bytes: u64,
+    pub(crate) store_bytes_source: &'static str,
+    pub(crate) shared_from: &'a [Value],
+    pub(crate) tests: Option<&'a TestSummary>,
+}
+
+/// A written receipt.
+pub(crate) struct Written {
+    pub(crate) value: Value,
+    pub(crate) path: PathBuf,
+    pub(crate) notes: Vec<Note>,
+}
+
+/// Rewrite the owner file, then write the receipt view unsynced (the
+/// authoritative receipt frame is committed through the journal).
+pub(crate) fn write(
+    host: &Host<'_>,
+    home: &Home,
+    facts: &Facts<'_>,
+    _confirmed: &xqua_cas::Confirmed,
+) -> Result<Written> {
+    let plan = facts.plan;
+    let path = owner_path(home, &plan.enginekey);
+    let previous = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Owner>(&bytes).ok());
+    let mut owner = Owner {
+        v: 1,
+        checkout_id: plan.ctx.checkout_id.clone(),
+        root: plan.ctx.root.to_string_lossy().into_owned(),
+        toolchain_id: plan.inputs.toolchain.identity.id.clone(),
+        target: plan.target.clone(),
+        last_used_ms: facts.ended_at,
+        bytes: 0,
+    };
+    // A run that executed nothing wrote no artifact: the durable owner file
+    // keeps its byte count and only its mtime is refreshed (ruling U3, GC
+    // takes the later of `last_used_ms` and the mtime). Anything else, or a
+    // failed refresh, rewrites it durably.
+    let refreshed = match previous {
+        Some(prev) if facts.executed == 0 => {
+            owner.bytes = prev.bytes;
+            owner.last_used_ms = prev.last_used_ms;
+            prev == owner
+                && std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .and_then(|file| file.set_modified(std::time::SystemTime::now()))
+                    .is_ok()
+        }
+        _ => false,
+    };
+    if !refreshed {
+        if facts.executed > 0 || owner.bytes == 0 {
+            owner.bytes = tree_bytes(&plan.engine_dir);
+        }
+        owner.last_used_ms = facts.ended_at;
+        atomic_write(
+            host.fs,
+            &home.cas_tmp(),
+            &path,
+            &keys::canon(&owner),
+            FileMode::Private,
+        )
+        .map_err(|e| Error::from_io("engine.owner", e))?;
+    }
+    let bytes = owner.bytes;
+    let value = json!({
+        "v": 1,
+        "engine": "native",
+        "sub": plan.args.mode.as_str(),
+        "argv": plan.args.argv,
+        "purpose": plan.ctx.purpose.as_str(),
+        "session": plan.ctx.session,
+        "checkout_id": plan.ctx.checkout_id,
+        "root": plan.ctx.root.to_string_lossy(),
+        "rustc_vv": plan.inputs.toolchain.version.full,
+        "toolchain_id": plan.inputs.toolchain.identity.id,
+        "target": plan.target,
+        "profile": plan.profile.dir(),
+        "jobs": plan.jobs,
+        "jobserver": "fifo",
+        "enginekey": plan.enginekey,
+        "engine_dir": plan.engine_dir.to_string_lossy(),
+        "engine_bytes": bytes,
+        "vendor_id": plan.inputs.vendor_id,
+        "files_digest": facts.vendor.files_digest(),
+        "vendor_verify_ms": facts.vendor.verify_ms(),
+        "vendor_verify": facts.vendor.verify().as_str(),
+        "toolchain_probe": plan.inputs.toolchain_probe.as_str(),
+        "rustc_env": plan.rustc_reads,
+        "gc_notes": facts.gc_notes.iter().map(|n| json!({"kind": n.kind, "data": n.data})).collect::<Vec<_>>(),
+        "units": facts.units,
+        "executed": facts.executed,
+        "fresh": facts.fresh,
+        "racy": facts.racy,
+        "noop_ms": facts.noop_ms,
+        "started_at": facts.started_at,
+        "ended_at": facts.ended_at,
+        "outcome": {"state": facts.state, "exit": facts.exit},
+        "diagnosis": facts.diagnosis,
+        "worker_ranks": facts.worker_ranks,
+    });
+    let shared_gc: Vec<Value> = facts
+        .gc_notes
+        .iter()
+        .filter(|n| {
+            n.kind == "build.shared_gc"
+                || n.data.get("kind").and_then(Value::as_str) == Some("shared")
+        })
+        .map(|n| json!({"kind": n.kind, "data": n.data}))
+        .collect();
+    let mut value = value;
+    if let Some(map) = value.as_object_mut() {
+        map.insert("shared_hits".into(), json!(facts.shared_hits));
+        map.insert("shared_published".into(), json!(facts.shared_published));
+        map.insert("executed_portable".into(), json!(facts.executed_portable));
+        map.insert("store_bytes".into(), json!(facts.store_bytes));
+        map.insert("store_bytes_source".into(), json!(facts.store_bytes_source));
+        let io = xqua_os::io_stats();
+        map.insert(
+            "io".into(),
+            json!({"fsyncs": io.fsyncs, "dirs_read": io.dirs_read}),
+        );
+        map.insert("shared_gc".into(), Value::Array(shared_gc));
+        map.insert("shared_from".into(), json!(facts.shared_from));
+        if let Some(tests) = facts.tests {
+            map.insert("tests".into(), json!(tests));
+        }
+    }
+    let path = home.path("build/receipts").join(format!(
+        "engine-{}-{}.json",
+        plan.enginekey, facts.started_at
+    ));
+    replace_unsynced(host.fs, &home.cas_tmp(), &path, &keys::canon(&value))
+        .map_err(|e| Error::from_io("engine.receipt", e))?;
+    let mut notes = Vec::new();
+    let config = home.config(host)?;
+    let target_dir = plan.ctx.root.join("target");
+    let target_bytes = tree_bytes(&target_dir);
+    if target_bytes > config.build_target_budget_bytes {
+        notes.push(Note {
+            kind: "build.target_over_budget",
+            data: json!({
+                "target_dir": target_dir.to_string_lossy(),
+                "bytes": target_bytes,
+                "budget": config.build_target_budget_bytes,
+            }),
+        });
+    }
+    Ok(Written { value, path, notes })
+}

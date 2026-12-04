@@ -1,0 +1,1208 @@
+//! Per-unit invocations in cargo 1.97.1's order: the rustc argv, cwd, and
+//! environment of a compile unit, and the environment of a build-script run.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
+
+use xqua_bridge::Purpose;
+use xqua_build::IN_ACTION_ENV;
+
+use crate::{
+    graph::{DoctestPlan, Lto, Target, UnitGraph, UnitMode},
+    lints::lint_flags,
+    plan::EnginePlan,
+    script::{Directives, LinkArgTarget, cfg_env, envify, is_artifact_path, search_path},
+};
+
+/// Fixed paths of one run.
+#[derive(Clone, Debug)]
+pub(crate) struct Layout {
+    pub(crate) engine_dir: PathBuf,
+    /// `<engine dir>/debug` or `<engine dir>/release`.
+    pub(crate) profile_dir: PathBuf,
+    pub(crate) deps: PathBuf,
+    pub(crate) units: PathBuf,
+    pub(crate) jobserver_auth: String,
+    /// `<home>/build/shared/r`: shared run roots, artifact paths like the
+    /// engine dir (2f section 5).
+    pub(crate) store_runs: PathBuf,
+}
+
+impl Layout {
+    /// True when a `rustc-link-search` value names a build artifact: the
+    /// engine dir or a shared run root.
+    pub(crate) fn is_artifact(&self, value: &str) -> bool {
+        is_artifact_path(value, &self.engine_dir)
+            || (!self.store_runs.as_os_str().is_empty()
+                && is_artifact_path(value, &self.store_runs))
+    }
+}
+
+impl Layout {
+    pub(crate) fn new(plan: &EnginePlan) -> Self {
+        let profile_dir = plan.engine_dir.join(plan.profile.dir());
+        Layout {
+            engine_dir: plan.engine_dir.clone(),
+            deps: profile_dir.join("deps"),
+            units: profile_dir.join("units"),
+            jobserver_auth: format!(
+                "-j --jobserver-auth=fifo:{}",
+                plan.engine_dir.join("jobserver.fifo").display()
+            ),
+            profile_dir,
+            store_runs: PathBuf::new(),
+        }
+    }
+}
+
+/// One process to run.
+#[derive(Clone, Debug)]
+pub(crate) struct Invocation {
+    pub(crate) program: PathBuf,
+    /// `argv[0]` is the invoked name.
+    pub(crate) argv: Vec<String>,
+    pub(crate) cwd: PathBuf,
+    pub(crate) env: BTreeMap<String, String>,
+}
+
+/// The artifacts a compile unit writes.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Artifacts {
+    pub(crate) out_dir: PathBuf,
+    pub(crate) rmeta: Option<PathBuf>,
+    /// rlib, `.so`, bin, or build-script binary.
+    pub(crate) link: Option<PathBuf>,
+    pub(crate) dep_info: PathBuf,
+}
+
+/// The build-script directory of a `CompileScript` unit.
+pub(crate) fn script_dir(graph: &UnitGraph, layout: &Layout, unit: usize) -> PathBuf {
+    layout.profile_dir.join("build").join(format!(
+        "{}-{}",
+        graph.pkg(unit).manifest.name,
+        graph.units[unit].extra
+    ))
+}
+
+/// The checkout `OUT_DIR` of a `RunScript` unit (cargo's depth, ruling
+/// R11). A shared run's `OUT_DIR` is the same tail under its run root.
+pub(crate) fn out_dir(graph: &UnitGraph, layout: &Layout, run: usize) -> PathBuf {
+    layout
+        .profile_dir
+        .join("build")
+        .join(format!(
+            "{}-{}",
+            graph.pkg(run).manifest.name,
+            graph.units[run].metadata
+        ))
+        .join("out")
+}
+
+/// The build-script binary a `RunScript` executes (cargo's hard-linked name).
+pub(crate) fn script_bin(graph: &UnitGraph, layout: &Layout, compile: usize) -> PathBuf {
+    script_dir(graph, layout, compile).join("build-script-build")
+}
+
+/// The files a compile unit writes.
+pub(crate) fn artifacts(graph: &UnitGraph, layout: &Layout, unit: usize) -> Artifacts {
+    let u = &graph.units[unit];
+    let crate_name = graph.crate_name(unit);
+    let stem = format!("{crate_name}-{}", u.extra);
+    let out_dir = match u.key.target {
+        Target::BuildScript => script_dir(graph, layout, unit),
+        _ => layout.deps.clone(),
+    };
+    let dep_info = out_dir.join(format!("{stem}.d"));
+    let lib_meta = out_dir.join(format!("lib{stem}.rmeta"));
+    let (rmeta, link) = match (u.key.target, u.key.mode) {
+        (Target::Run, _) => (None, None),
+        (_, UnitMode::Check) => (Some(lib_meta), None),
+        (Target::Lib, _) if graph.pkg(unit).is_proc_macro() => {
+            (None, Some(out_dir.join(format!("lib{stem}.so"))))
+        }
+        (Target::Lib, _) => (
+            Some(lib_meta),
+            Some(out_dir.join(format!("lib{stem}.rlib"))),
+        ),
+        _ => (None, Some(out_dir.join(&stem))),
+    };
+    Artifacts {
+        out_dir,
+        rmeta,
+        link,
+        dep_info,
+    }
+}
+
+/// True when `consumer` reads only the metadata of `dep` (pipelining).
+pub(crate) fn uses_rmeta(graph: &UnitGraph, consumer: usize, dep: usize) -> bool {
+    if graph.pkg(dep).is_proc_macro() {
+        return false;
+    }
+    let c = &graph.units[consumer];
+    graph.units[dep].key.mode == UnitMode::Check
+        || c.key.mode == UnitMode::Check
+        || (graph.is_rlib(consumer) && c.key.mode == UnitMode::Build)
+}
+
+/// True when the unit links: it needs every transitive rlib complete.
+pub(crate) fn links(graph: &UnitGraph, unit: usize) -> bool {
+    let u = &graph.units[unit];
+    u.key.target != Target::Run && u.key.mode == UnitMode::Build && !graph.is_rlib(unit)
+}
+
+/// cargo's `build_map`: per unit, the `RunScript` units whose link
+/// directives reach it (`to_link`) and those whose dynamic search paths
+/// reach its `LD_LIBRARY_PATH` (`plugins`).
+pub(crate) struct BuildMap {
+    pub(crate) to_link: Vec<Vec<usize>>,
+    pub(crate) plugins: Vec<Vec<usize>>,
+}
+
+pub(crate) fn build_map(graph: &UnitGraph) -> BuildMap {
+    let n = graph.units.len();
+    let mut to_link: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut plugins: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &unit in &graph.order {
+        let mut list: Vec<usize> = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut plugin: Vec<usize> = Vec::new();
+        let u = &graph.units[unit];
+        if u.key.target != Target::BuildScript
+            && u.key.target != Target::Run
+            && let Some(run) = graph.own_run(unit)
+            && seen.insert(run)
+        {
+            list.push(run);
+        }
+        for dep in &u.deps {
+            let d = dep.unit;
+            let target_for_host = graph.target_for_host(d);
+            if target_for_host {
+                plugin.extend(to_link[d].iter().copied());
+            } else if graph.units[d].key.target == Target::Lib {
+                for &run in &to_link[d] {
+                    if seen.insert(run) {
+                        list.push(run);
+                    }
+                }
+            }
+        }
+        to_link[unit] = list;
+        plugins[unit] = plugin;
+    }
+    BuildMap { to_link, plugins }
+}
+
+fn pkg_env_for(
+    m: &xqua_eco_rust::build_manifest::BuildManifest,
+    env: &mut BTreeMap<String, String>,
+) {
+    env.insert(
+        "CARGO_MANIFEST_DIR".into(),
+        m.dir.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "CARGO_MANIFEST_PATH".into(),
+        m.manifest_path.to_string_lossy().into_owned(),
+    );
+    env.insert("CARGO_PKG_NAME".into(), m.name.clone());
+    env.insert("CARGO_PKG_VERSION".into(), m.version.to_string());
+    env.insert(
+        "CARGO_PKG_VERSION_MAJOR".into(),
+        m.version.major.to_string(),
+    );
+    env.insert(
+        "CARGO_PKG_VERSION_MINOR".into(),
+        m.version.minor.to_string(),
+    );
+    env.insert(
+        "CARGO_PKG_VERSION_PATCH".into(),
+        m.version.patch.to_string(),
+    );
+    env.insert("CARGO_PKG_VERSION_PRE".into(), m.version.pre.to_string());
+    for key in [
+        "AUTHORS",
+        "DESCRIPTION",
+        "HOMEPAGE",
+        "LICENSE",
+        "LICENSE_FILE",
+        "README",
+        "REPOSITORY",
+        "RUST_VERSION",
+    ] {
+        let value = m.package_fields.get(key).cloned().unwrap_or_default();
+        env.insert(format!("CARGO_PKG_{key}"), value);
+    }
+}
+
+fn pkg_env(graph: &UnitGraph, unit: usize, env: &mut BTreeMap<String, String>) {
+    pkg_env_for(&graph.pkg(unit).manifest, env);
+}
+
+/// The source path rustc is given and the cwd: workspace-relative from the
+/// workspace root for path packages inside it, else absolute from the
+/// package directory (probe U8).
+fn source_and_cwd(plan: &EnginePlan, unit: usize) -> (String, PathBuf) {
+    let graph = &plan.graph;
+    let m = &graph.pkg(unit).manifest;
+    let rel = match graph.units[unit].key.target {
+        Target::Lib | Target::LibTest => m
+            .lib
+            .as_ref()
+            .map(|lib| lib.path.clone())
+            .unwrap_or_default(),
+        Target::Bin(index) | Target::BinTest(index) => m.bins[index].path.clone(),
+        Target::Test(index) => m.tests[index].path.clone(),
+        Target::BuildScript => match &m.build {
+            xqua_eco_rust::build_manifest::BuildScript::Path(path) => path.clone(),
+            xqua_eco_rust::build_manifest::BuildScript::None => PathBuf::from("build.rs"),
+        },
+        Target::Run => PathBuf::new(),
+    };
+    let abs = m.dir.join(&rel);
+    let root = &plan.inputs.workspace_root;
+    if graph.pkg(unit).registry.is_none()
+        && let Ok(inside) = abs.strip_prefix(root)
+    {
+        return (inside.to_string_lossy().into_owned(), root.clone());
+    }
+    (abs.to_string_lossy().into_owned(), m.dir.clone())
+}
+
+fn edition(graph: &UnitGraph, unit: usize) -> String {
+    let m = &graph.pkg(unit).manifest;
+    match graph.units[unit].key.target {
+        Target::Lib | Target::LibTest => m
+            .lib
+            .as_ref()
+            .map(|lib| lib.edition.clone())
+            .unwrap_or_else(|| m.edition.clone()),
+        Target::Bin(index) | Target::BinTest(index) => m.bins[index].edition.clone(),
+        Target::Test(index) => m.tests[index].edition.clone(),
+        _ => m.edition.clone(),
+    }
+}
+
+fn plugin_search_paths(
+    plan: &EnginePlan,
+    layout: &Layout,
+    plugins: &[usize],
+    runs: &[Option<Directives>],
+) -> Vec<String> {
+    let mut search = vec![
+        layout.deps.to_string_lossy().into_owned(),
+        toolchain_lib(plan).to_string_lossy().into_owned(),
+    ];
+    for &run in plugins {
+        if let Some(Some(directives)) = runs.get(run) {
+            for value in &directives.link_search {
+                let path = search_path(value);
+                if Path::new(path).starts_with(&layout.profile_dir)
+                    || (!layout.store_runs.as_os_str().is_empty()
+                        && Path::new(path).starts_with(&layout.store_runs))
+                {
+                    search.push(path.to_string());
+                }
+            }
+        }
+    }
+    search
+}
+
+fn sorted_native_search_paths(
+    layout: &Layout,
+    to_link: &[usize],
+    runs: &[Option<Directives>],
+) -> Vec<String> {
+    let mut library_paths: Vec<(u8, String)> = Vec::new();
+    for &run in to_link {
+        if let Some(Some(directives)) = runs.get(run) {
+            for value in &directives.link_search {
+                let class = u8::from(!layout.is_artifact(value));
+                library_paths.push((class, value.clone()));
+            }
+        }
+    }
+    library_paths.sort_by_key(|(class, _)| *class);
+    library_paths.into_iter().map(|(_, v)| v).collect()
+}
+
+fn insert_bin_exes(
+    plan: &EnginePlan,
+    m: &xqua_eco_rust::build_manifest::BuildManifest,
+    active_features: &[String],
+    env: &mut BTreeMap<String, String>,
+) {
+    let bin_dir = plan.ctx.root.join("target").join(plan.profile.dir());
+    for bin in &m.bins {
+        if bin
+            .required_features
+            .iter()
+            .all(|f| active_features.iter().any(|af| af == f))
+        {
+            env.insert(
+                format!("CARGO_BIN_EXE_{}", bin.name),
+                bin_dir.join(&bin.name).to_string_lossy().into_owned(),
+            );
+        }
+    }
+}
+
+/// The rustc invocation of a compile unit. `runs[r]` holds the directives
+/// of every finished `RunScript` unit `r` and `outs[r]` its `OUT_DIR`.
+pub(crate) fn compile(
+    plan: &EnginePlan,
+    layout: &Layout,
+    map: &BuildMap,
+    unit: usize,
+    runs: &[Option<Directives>],
+    outs: &[PathBuf],
+) -> Invocation {
+    let graph = &plan.graph;
+    let u = &graph.units[unit];
+    let pkg = graph.pkg(unit);
+    let m = &pkg.manifest;
+    let profile = &u.key.profile;
+    let art = artifacts(graph, layout, unit);
+    let (source, cwd) = source_and_cwd(plan, unit);
+    let mut a: Vec<String> = vec!["rustc".into()];
+    let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
+    push(&["--crate-name", &graph.crate_name(unit)]);
+    push(&[&format!("--edition={}", edition(graph, unit))]);
+    push(&[&source]);
+    push(&[
+        "--error-format=json",
+        "--json=diagnostic-rendered-ansi,artifacts,future-incompat",
+    ]);
+    let is_test = matches!(
+        u.key.target,
+        Target::LibTest | Target::BinTest(_) | Target::Test(_)
+    );
+    let harness = match u.key.target {
+        Target::LibTest => m.lib.as_ref().is_none_or(|lib| lib.harness),
+        Target::BinTest(index) => m.bins[index].harness,
+        Target::Test(index) => m.tests[index].harness,
+        _ => false,
+    };
+    if !is_test {
+        let crate_types: Vec<String> = match u.key.target {
+            Target::Lib if pkg.is_proc_macro() => vec!["proc-macro".into()],
+            Target::Lib => m
+                .lib
+                .as_ref()
+                .map(|lib| lib.crate_types.clone())
+                .unwrap_or_else(|| vec!["lib".into()]),
+            _ => vec!["bin".into()],
+        };
+        for ty in &crate_types {
+            push(&["--crate-type", ty]);
+        }
+    }
+    push(&[&format!("--emit={}", u.emit)]);
+    if pkg.is_proc_macro() && u.key.target == Target::Lib {
+        push(&["-C", "prefer-dynamic"]);
+    }
+    if profile.opt_level != "0" {
+        push(&["-C", &format!("opt-level={}", profile.opt_level)]);
+    }
+    if profile.panic != "unwind" && !graph.target_for_host(unit) {
+        push(&["-C", &format!("panic={}", profile.panic)]);
+    }
+    match &u.lto {
+        Lto::Run(None) => push(&["-C", "lto"]),
+        Lto::Run(Some(kind)) => push(&["-C", &format!("lto={kind}")]),
+        Lto::Off => push(&["-C", "lto=off", "-C", "embed-bitcode=no"]),
+        Lto::OnlyBitcode => push(&["-C", "linker-plugin-lto"]),
+        Lto::OnlyObject => push(&["-C", "embed-bitcode=no"]),
+        Lto::ObjectAndBitcode => {}
+    }
+    if let Some(cgu) = profile.codegen_units {
+        push(&["-C", &format!("codegen-units={cgu}")]);
+    }
+    if profile.debuginfo_on() {
+        push(&["-C", &format!("debuginfo={}", profile.debuginfo)]);
+    }
+    let lints = lint_flags(m);
+    a.extend(lints);
+    let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
+    let (da, oc) = (profile.debug_assertions, profile.overflow_checks);
+    if profile.opt_level != "0" {
+        if da {
+            push(&["-C", "debug-assertions=on"]);
+            if !oc {
+                push(&["-C", "overflow-checks=off"]);
+            }
+        } else if oc {
+            push(&["-C", "overflow-checks=on"]);
+        }
+    } else if !da {
+        push(&["-C", "debug-assertions=off"]);
+        if oc {
+            push(&["-C", "overflow-checks=on"]);
+        }
+    } else if !oc {
+        push(&["-C", "overflow-checks=off"]);
+    }
+    if is_test {
+        if harness {
+            push(&["--test"]);
+        } else {
+            push(&["--cfg", "test"]);
+        }
+    }
+    for feature in &u.key.features {
+        push(&["--cfg", &format!("feature=\"{feature}\"")]);
+    }
+    push(&["--check-cfg", "cfg(docsrs,test)"]);
+    let declared: Vec<String> = declared_features(m)
+        .iter()
+        .map(|f| format!("\"{f}\""))
+        .collect();
+    push(&[
+        "--check-cfg",
+        &format!("cfg(feature, values({}))", declared.join(", ")),
+    ]);
+    push(&["-C", &format!("metadata={}", u.metadata)]);
+    push(&["-C", &format!("extra-filename=-{}", u.extra)]);
+    push(&["--out-dir", &art.out_dir.to_string_lossy()]);
+    if profile.strip != "none" && !profile.strip.is_empty() {
+        push(&["-C", &format!("strip={}", profile.strip)]);
+    }
+    push(&["-L", &format!("dependency={}", layout.deps.display())]);
+    for dep in &u.deps {
+        let Some(name) = &dep.extern_name else {
+            continue;
+        };
+        let dart = artifacts(graph, layout, dep.unit);
+        let file = if uses_rmeta(graph, unit, dep.unit) {
+            dart.rmeta.or(dart.link)
+        } else {
+            dart.link.or(dart.rmeta)
+        };
+        if let Some(file) = file {
+            push(&["--extern", &format!("{name}={}", file.display())]);
+        }
+    }
+    if pkg.is_proc_macro() && matches!(u.key.target, Target::Lib | Target::LibTest) {
+        push(&["--extern", "proc_macro"]);
+    }
+    if pkg.registry.is_some() {
+        push(&["--cap-lints", "warn"]);
+    }
+    // Native dependencies: every -L (artifact paths first, stable), then per
+    // script the own package's -l and link args.
+    let to_link = &map.to_link[unit];
+    for value in sorted_native_search_paths(layout, to_link, runs) {
+        push(&["-L", &value]);
+    }
+    let pass_l = matches!(u.key.target, Target::Lib | Target::LibTest) || m.lib.is_none();
+    for &run in to_link {
+        let Some(Some(directives)) = runs.get(run) else {
+            continue;
+        };
+        let own = graph.units[run].key.pkg == u.key.pkg;
+        if own && pass_l && u.key.target != Target::BuildScript {
+            for lib in &directives.link_libs {
+                push(&["-l", lib]);
+            }
+        }
+        for (target, arg) in &directives.link_args {
+            let applies = match target {
+                LinkArgTarget::All => true,
+                LinkArgTarget::Bins => matches!(u.key.target, Target::Bin(_) | Target::BinTest(_)),
+                LinkArgTarget::Bin(name) => {
+                    matches!(
+                        u.key.target,
+                        Target::Bin(i) | Target::BinTest(i) if &m.bins[i].name == name
+                    )
+                }
+                LinkArgTarget::Tests => matches!(u.key.target, Target::Test(_)),
+                LinkArgTarget::Cdylib | LinkArgTarget::Inert => false,
+            };
+            if applies && own {
+                push(&["-C", &format!("link-arg={arg}")]);
+            }
+        }
+    }
+    let own_run = if u.key.target == Target::BuildScript {
+        None
+    } else {
+        graph.own_run(unit)
+    };
+    let own_directives = own_run.and_then(|run| runs.get(run).cloned().flatten());
+    if let Some(directives) = &own_directives {
+        for cfg in &directives.cfgs {
+            push(&["--cfg", cfg]);
+        }
+        for cfg in &directives.check_cfgs {
+            push(&["--check-cfg", cfg]);
+        }
+    }
+
+    let mut env = plan.default_env.clone();
+    env.insert("CARGO".into(), cargo_exe(plan));
+    env.insert("CARGO_CRATE_NAME".into(), graph.crate_name(unit));
+    pkg_env(graph, unit, &mut env);
+    if u.primary {
+        env.insert("CARGO_PRIMARY_PACKAGE".into(), "1".into());
+    }
+    if let Target::Bin(index) | Target::BinTest(index) = u.key.target {
+        env.insert("CARGO_BIN_NAME".into(), m.bins[index].name.clone());
+    }
+    if matches!(u.key.target, Target::Test(_)) {
+        insert_bin_exes(plan, m, &u.key.features, &mut env);
+        env.insert(
+            "CARGO_TARGET_TMPDIR".into(),
+            plan.ctx
+                .root
+                .join("target/tmp")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    if let Some(run) = own_run {
+        env.insert("OUT_DIR".into(), outs[run].to_string_lossy().into_owned());
+    }
+    if let Some(directives) = &own_directives {
+        for (name, value) in &directives.envs {
+            env.insert(name.clone(), value.clone());
+        }
+    }
+    for (name, value) in &plan.config_env {
+        env.insert(name.clone(), value.clone());
+    }
+    let search = plugin_search_paths(plan, layout, &map.plugins[unit], runs);
+    env.insert("LD_LIBRARY_PATH".into(), search.join(":"));
+    env.insert("CARGO_MAKEFLAGS".into(), layout.jobserver_auth.clone());
+    Invocation {
+        program: plan.inputs.toolchain.rustc.clone(),
+        argv: a,
+        cwd,
+        env,
+    }
+}
+
+/// Every feature name cargo declares for `--check-cfg`: `[features]` keys
+/// plus the implicit feature of each optional dependency that no feature
+/// names as `dep:<name>`.
+fn declared_features(m: &xqua_eco_rust::build_manifest::BuildManifest) -> BTreeSet<String> {
+    let explicit_dep = |name: &str| {
+        m.features
+            .values()
+            .flatten()
+            .any(|value| matches!(value, xqua_eco_rust::build_manifest::FeatureValue::Dep(dep) if dep == name))
+    };
+    let mut out: BTreeSet<String> = m.features.keys().cloned().collect();
+    for entry in m.deps.iter().filter(|entry| entry.optional) {
+        if !explicit_dep(&entry.name) {
+            out.insert(entry.name.clone());
+        }
+    }
+    out
+}
+
+/// `CARGO` as cargo sets it: its own executable, symlinks resolved.
+fn cargo_exe(plan: &EnginePlan) -> String {
+    let cargo = &plan.inputs.toolchain.cargo;
+    std::fs::canonicalize(cargo)
+        .unwrap_or_else(|_| cargo.clone())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// `<toolchain>/lib`, the entry rustup's proxy appends to cargo's
+/// `LD_LIBRARY_PATH` (the sysroot's for a rustup toolchain).
+fn toolchain_lib(plan: &EnginePlan) -> PathBuf {
+    plan.inputs
+        .toolchain
+        .rustc
+        .parent()
+        .and_then(Path::parent)
+        .map(|root| root.join("lib"))
+        .unwrap_or_else(|| plan.sysroot.join("lib"))
+}
+
+/// The environment of a `RunScript` unit (spec section 7). `runs` holds the
+/// directives of finished runs, for `DEP_<LINKS>_<KEY>`; `out` is its
+/// `OUT_DIR` and `num_jobs` its `NUM_JOBS` (`[jobs].cpu` for a portable run,
+/// 2f S3).
+pub(crate) fn script_env(
+    plan: &EnginePlan,
+    layout: &Layout,
+    run: usize,
+    runs: &[Option<Directives>],
+    out: &Path,
+    num_jobs: u32,
+) -> BTreeMap<String, String> {
+    let graph = &plan.graph;
+    let u = &graph.units[run];
+    let m = &graph.pkg(run).manifest;
+    let profile = &u.key.profile;
+    let mut env = plan.default_env.clone();
+    env.insert("CARGO".into(), cargo_exe(plan));
+    pkg_env(graph, run, &mut env);
+    if let Some(links) = &m.links {
+        env.insert("CARGO_MANIFEST_LINKS".into(), links.clone());
+    }
+    for feature in &u.key.features {
+        env.insert(format!("CARGO_FEATURE_{}", envify(feature)), "1".into());
+    }
+    env.insert("CARGO_CFG_FEATURE".into(), u.key.features.join(","));
+    env.extend(cfg_env(&plan.cfgs, profile.debug_assertions));
+    env.insert("CARGO_ENCODED_RUSTFLAGS".into(), String::new());
+    env.insert(
+        "DEBUG".into(),
+        if profile.debuginfo_on() {
+            "true"
+        } else {
+            "false"
+        }
+        .into(),
+    );
+    env.insert("HOST".into(), plan.target.clone());
+    env.insert("TARGET".into(), plan.target.clone());
+    let host_lib = plan
+        .sysroot
+        .join("lib/rustlib")
+        .join(&plan.target)
+        .join("lib");
+    // cargo 1.97.1 puts the profile dir first for `build` and `test` commands
+    // (oracle probe: `check` omits it, `build`/`test` keep it).
+    let mut search = Vec::new();
+    if plan.args.mode != crate::Mode::Check {
+        search.push(layout.profile_dir.clone());
+    }
+    search.extend([layout.deps.clone(), host_lib, toolchain_lib(plan)]);
+    env.insert(
+        "LD_LIBRARY_PATH".into(),
+        search
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(":"),
+    );
+    env.insert("NUM_JOBS".into(), num_jobs.to_string());
+    env.insert("OPT_LEVEL".into(), profile.opt_level.clone());
+    env.insert("OUT_DIR".into(), out.to_string_lossy().into_owned());
+    env.insert("PROFILE".into(), plan.profile.dir().into());
+    env.insert(
+        "RUSTC".into(),
+        plan.inputs.toolchain.rustc.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "RUSTDOC".into(),
+        plan.rustdoc.to_string_lossy().into_owned(),
+    );
+    for dep in &u.deps {
+        let d = dep.unit;
+        if graph.units[d].key.target != Target::Run || graph.units[d].key.pkg == u.key.pkg {
+            continue;
+        }
+        let Some(links) = &graph.pkg(d).manifest.links else {
+            continue;
+        };
+        if let Some(Some(directives)) = runs.get(d) {
+            for (key, value) in &directives.metadata {
+                env.insert(
+                    format!("DEP_{}_{}", envify(links), envify(key)),
+                    value.clone(),
+                );
+            }
+        }
+    }
+    for (name, value) in &plan.config_env {
+        env.insert(name.clone(), value.clone());
+    }
+    env.insert("CARGO_MAKEFLAGS".into(), layout.jobserver_auth.clone());
+    let flags = format!(
+        "-ffile-prefix-map={}=/xq/pkg -ffile-prefix-map={}=/xq/out",
+        m.dir.display(),
+        out.display()
+    );
+    env.insert("CFLAGS".into(), flags.clone());
+    env.insert("CXXFLAGS".into(), flags);
+    env
+}
+
+/// Runtime environment for an ephemeral test binary or `rustdoc --test`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn test_binary_env(
+    plan: &EnginePlan,
+    layout: &Layout,
+    pkg_idx: usize,
+    crate_name: &str,
+    own_run: Option<usize>,
+    plugins: &[usize],
+    runs: &[Option<Directives>],
+    outs: &[PathBuf],
+    active_features: &[String],
+    is_integration_test: bool,
+) -> BTreeMap<String, String> {
+    let mut env = match plan.ctx.purpose {
+        Purpose::Dev => {
+            let mut base = plan.caller_env.clone();
+            base.remove(IN_ACTION_ENV);
+            base
+        }
+        Purpose::Gate => plan.default_env.clone(),
+    };
+    let m = &plan.graph.packages[pkg_idx].manifest;
+    env.insert("CARGO".into(), cargo_exe(plan));
+    pkg_env_for(m, &mut env);
+    env.insert("CARGO_CRATE_NAME".into(), crate_name.to_string());
+    if is_integration_test {
+        env.insert(
+            "CARGO_TARGET_TMPDIR".into(),
+            plan.ctx
+                .root
+                .join("target/tmp")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        insert_bin_exes(plan, m, active_features, &mut env);
+    }
+    if let Some(run) = own_run
+        && let Some(out) = outs.get(run)
+    {
+        env.insert("OUT_DIR".into(), out.to_string_lossy().into_owned());
+    }
+    let own_directives = own_run.and_then(|run| runs.get(run).cloned().flatten());
+    if let Some(directives) = &own_directives {
+        for (name, value) in &directives.envs {
+            env.insert(name.clone(), value.clone());
+        }
+    }
+    for (name, value) in &plan.config_env {
+        env.insert(name.clone(), value.clone());
+    }
+    let mut search = plugin_search_paths(plan, layout, plugins, runs);
+    if plan.ctx.purpose == Purpose::Dev
+        && let Some(caller_ld) = plan.caller_env.get("LD_LIBRARY_PATH")
+        && !caller_ld.is_empty()
+    {
+        search.push(caller_ld.clone());
+    }
+    env.insert("LD_LIBRARY_PATH".into(), search.join(":"));
+    env
+}
+
+/// Build the `rustdoc --test` invocation for one [`DoctestPlan`].
+pub(crate) fn rustdoc_invocation(
+    plan: &EnginePlan,
+    layout: &Layout,
+    dt: &DoctestPlan,
+    runs: &[Option<Directives>],
+    outs: &[PathBuf],
+) -> Invocation {
+    let graph = &plan.graph;
+    let pkg = &graph.packages[dt.pkg];
+    let m = &pkg.manifest;
+    let (lib_src, cwd) = source_and_cwd(plan, dt.lib_unit);
+    let mut a: Vec<String> = vec!["rustdoc".into()];
+    let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
+    push(&[&format!("--edition={}", dt.edition)]);
+    for ty in &dt.crate_types {
+        push(&["--crate-type", ty]);
+    }
+    push(&["--crate-name", &dt.crate_name]);
+    push(&["--test", &lib_src]);
+    push(&["--test-run-directory", &m.dir.to_string_lossy()]);
+    push(&["-L", &format!("dependency={}", layout.deps.display())]);
+    for value in sorted_native_search_paths(layout, &dt.to_link, runs) {
+        push(&["-L", &value]);
+    }
+    if let Some(own_link) = artifacts(graph, layout, dt.lib_unit).link {
+        push(&[
+            "--extern",
+            &format!("{}={}", dt.crate_name, own_link.display()),
+        ]);
+    }
+    if pkg.is_proc_macro() {
+        push(&["--extern", "proc_macro"]);
+    }
+    for dep in &dt.deps {
+        let Some(name) = &dep.extern_name else {
+            continue;
+        };
+        // Doctests compile and link binaries, so only `.link` artifacts
+        // (`.rlib`/`.so`), never `.rmeta`, may reach `rustdoc --test`.
+        if let Some(link) = artifacts(graph, layout, dep.unit).link {
+            push(&["--extern", &format!("{name}={}", link.display())]);
+        }
+    }
+    for feature in &dt.features {
+        push(&["--cfg", &format!("feature=\"{feature}\"")]);
+    }
+    push(&["--check-cfg", "cfg(docsrs,test)"]);
+    let declared: Vec<String> = declared_features(m)
+        .iter()
+        .map(|f| format!("\"{f}\""))
+        .collect();
+    push(&[
+        "--check-cfg",
+        &format!("cfg(feature, values({}))", declared.join(", ")),
+    ]);
+    let own_run = graph.own_run(dt.lib_unit);
+    let own_directives = own_run.and_then(|run| runs.get(run).cloned().flatten());
+    if let Some(directives) = &own_directives {
+        for cfg in &directives.cfgs {
+            push(&["--cfg", cfg]);
+        }
+        for cfg in &directives.check_cfgs {
+            push(&["--check-cfg", cfg]);
+        }
+    }
+    push(&["-C", "embed-bitcode=no"]);
+    if let Some(test_name) = &plan.args.test_name {
+        push(&["--test-args", test_name]);
+    }
+    for arg in &plan.args.test_args {
+        push(&["--test-args", arg]);
+    }
+    let env = test_binary_env(
+        plan,
+        layout,
+        dt.pkg,
+        &dt.crate_name,
+        own_run,
+        &dt.plugins,
+        runs,
+        outs,
+        &dt.features,
+        false,
+    );
+    Invocation {
+        program: plan.rustdoc.clone(),
+        argv: a,
+        cwd,
+        env,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use xqua_bridge::{BridgeContext, PlanInputs};
+    use xqua_build::RelPath;
+    use xqua_eco_rust::{
+        build_manifest::{Profiles, RootInfo},
+        lock::{CargoLock, LockVersion},
+        manifest::Workspace,
+        toolchain::{
+            CargoVersion, ResolvedToolchain, RustcVersion, ToolchainIdentity, ToolchainSource,
+        },
+        toolchain_cache::ProbeSource,
+    };
+
+    use super::*;
+    use crate::{
+        parse_engine_argv,
+        profile::ProfileName,
+        testkit::{self, Kit},
+    };
+
+    fn test_plan(kit: &Kit, argv_str: &str, graph: UnitGraph, purpose: Purpose) -> EnginePlan {
+        let argv: Vec<String> = argv_str.split_whitespace().map(str::to_string).collect();
+        let args = parse_engine_argv(&argv).unwrap().unwrap();
+        let identity = ToolchainIdentity::new(
+            "x86_64-unknown-linux-gnu",
+            "1.97.1",
+            "abc",
+            &CargoVersion {
+                stdout: "cargo 1.97.1".into(),
+                stderr: String::new(),
+            },
+        );
+        let root = kit.root.clone();
+        EnginePlan {
+            args,
+            ctx: BridgeContext {
+                root: root.clone(),
+                cwd_rel: RelPath::parse(".").unwrap(),
+                checkout_id: "0".repeat(32),
+                session: None,
+                purpose,
+            },
+            inputs: PlanInputs {
+                workspace_root: root.clone(),
+                lock: CargoLock {
+                    version: LockVersion::V4,
+                    packages: Vec::new(),
+                    patch_unused: Vec::new(),
+                    metadata: None,
+                    header_comments: Vec::new(),
+                },
+                lock_bytes: Vec::new(),
+                workspace: Workspace {
+                    root: root.clone(),
+                    manifest_path: root.join("Cargo.toml"),
+                    members: Vec::new(),
+                    workspace_package: BTreeMap::new(),
+                    workspace_dependencies: BTreeMap::new(),
+                    warnings: Vec::new(),
+                },
+                configs: Vec::new(),
+                toolchain: ResolvedToolchain {
+                    channel: "1.97.1".into(),
+                    source: ToolchainSource::Rustup,
+                    rustc: PathBuf::from("/toolchain/bin/rustc"),
+                    cargo: PathBuf::from("/toolchain/bin/cargo"),
+                    version: RustcVersion {
+                        release: "1.97.1".into(),
+                        commit_hash: "abc".into(),
+                        host: "x86_64-unknown-linux-gnu".into(),
+                        full: "rustc 1.97.1".into(),
+                    },
+                    cargo_version: "cargo 1.97.1".into(),
+                    identity,
+                    targets: BTreeSet::new(),
+                },
+                toolchain_probe: ProbeSource::Probed,
+                unpinned: false,
+                trees: Vec::new(),
+                vendor_id: "0".repeat(32),
+                vendor_dir: root.join("vendor"),
+                flags_digest: "0".repeat(64),
+            },
+            root: RootInfo {
+                resolver: Some("2".into()),
+                default_members: None,
+                profiles: Profiles::default(),
+            },
+            graph,
+            profile: ProfileName::Test,
+            target: "x86_64-unknown-linux-gnu".into(),
+            cfgs: Vec::new(),
+            sysroot: PathBuf::from("/sysroot"),
+            enginekey: "0".repeat(16),
+            engine_dir: root.join("engine"),
+            config_env: BTreeMap::from([("CFG_ENV".into(), "1".into())]),
+            default_env: BTreeMap::from([("PATH".into(), "/bin".into())]),
+            caller_env: BTreeMap::from([
+                ("CALLER_ONLY".into(), "yes".into()),
+                ("LD_LIBRARY_PATH".into(), "/caller/lib".into()),
+                (IN_ACTION_ENV.into(), "1".into()),
+            ]),
+            rustc_reads: BTreeMap::new(),
+            jobs: 1,
+            rustdoc: PathBuf::from("/toolchain/bin/rustdoc"),
+        }
+    }
+
+    #[test]
+    fn test_rustc_test_flags_and_rustdoc() {
+        let mut kit = Kit::new("rustc-args-test");
+        kit.pkg(
+            "app",
+            true,
+            "[features]\ndefault = [\"f1\"]\nf1 = []\n\
+             [[bin]]\nname = \"my-bin\"\npath = \"src/main.rs\"\nharness = false\n\
+             [[test]]\nname = \"it\"\npath = \"tests/it.rs\"\n\
+             [[test]]\nname = \"nohar\"\npath = \"tests/nohar.rs\"\nharness = false\n\
+             [dependencies]\ndep = { path = \"../dep\" }\n",
+            &[
+                ("src/lib.rs", ""),
+                ("src/main.rs", "fn main() {}\n"),
+                ("tests/it.rs", ""),
+                ("tests/nohar.rs", "fn main() {}\n"),
+                ("build.rs", "fn main() {}\n"),
+            ],
+        )
+        .pkg("dep", false, "", &[])
+        .pkg("pm", true, "[lib]\nproc-macro = true\n", &[]);
+
+        // Build/Test graph.
+        let argv_str = "xqua test -p app -p pm my_filter -- --nocapture";
+        let args = parse_engine_argv(
+            &argv_str
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+        .unwrap();
+        let (graph, _) = testkit::graph_args(
+            kit.load(),
+            &["app", "pm"],
+            &Profiles::default(),
+            ProfileName::Test,
+            &args,
+        )
+        .unwrap();
+        let plan = test_plan(&kit, argv_str, graph, Purpose::Dev);
+        let layout = Layout::new(&plan);
+        let map = build_map(&plan.graph);
+        let n = plan.graph.units.len();
+        let mut runs: Vec<Option<Directives>> = vec![None; n];
+        let mut outs: Vec<PathBuf> = vec![PathBuf::new(); n];
+        let run_idx = (0..n)
+            .find(|&u| {
+                plan.graph.pkg(u).manifest.name == "app"
+                    && plan.graph.units[u].key.target == Target::Run
+            })
+            .unwrap();
+        let mut d = Directives::default();
+        d.link_args
+            .push((LinkArgTarget::Tests, "-Wl,--test-arg".into()));
+        d.link_args
+            .push((LinkArgTarget::Bins, "-Wl,--bins-arg".into()));
+        d.cfgs.push("script_cfg".into());
+        d.envs.push(("SCRIPT_ENV".into(), "from_script".into()));
+        runs[run_idx] = Some(d);
+        outs[run_idx] = kit.root.join("out_dir");
+
+        // LibTest: --test (no --crate-type), neither LinkArgTarget::Tests nor Bins applied.
+        let lib_test = (0..n)
+            .find(|&u| {
+                plan.graph.pkg(u).manifest.name == "app"
+                    && plan.graph.units[u].key.target == Target::LibTest
+            })
+            .unwrap();
+        let inv = compile(&plan, &layout, &map, lib_test, &runs, &outs);
+        assert!(inv.argv.contains(&"--test".to_string()));
+        assert!(!inv.argv.contains(&"--crate-type".to_string()));
+        assert!(!inv.argv.contains(&"link-arg=-Wl,--test-arg".to_string()));
+        assert!(!inv.argv.contains(&"link-arg=-Wl,--bins-arg".to_string()));
+
+        // BinTest with harness = false: --cfg test (no --crate-type), CARGO_BIN_NAME,
+        // Bins link args only (Cargo applies rustc-link-arg-tests only to Target::Test).
+        let bin_test = (0..n)
+            .find(|&u| matches!(plan.graph.units[u].key.target, Target::BinTest(0)))
+            .unwrap();
+        let inv = compile(&plan, &layout, &map, bin_test, &runs, &outs);
+        assert!(!inv.argv.contains(&"--test".to_string()));
+        assert!(!inv.argv.contains(&"--crate-type".to_string()));
+        assert!(inv.argv.windows(2).any(|w| w == ["--cfg", "test"]));
+        assert_eq!(
+            inv.env.get("CARGO_BIN_NAME").map(String::as_str),
+            Some("my-bin")
+        );
+        assert!(!inv.argv.contains(&"link-arg=-Wl,--test-arg".to_string()));
+        assert!(inv.argv.contains(&"link-arg=-Wl,--bins-arg".to_string()));
+
+        // Proc-macro LibTest: --extern proc_macro, no prefer-dynamic.
+        let pm_lib_test = (0..n)
+            .find(|&u| {
+                plan.graph.pkg(u).manifest.name == "pm"
+                    && plan.graph.units[u].key.target == Target::LibTest
+            })
+            .unwrap();
+        let inv = compile(&plan, &layout, &map, pm_lib_test, &runs, &outs);
+        assert!(inv.argv.windows(2).any(|w| w == ["--extern", "proc_macro"]));
+        assert!(!inv.argv.contains(&"prefer-dynamic".to_string()));
+
+        // Target::Test sets CARGO_BIN_EXE_<bin>, CARGO_TARGET_TMPDIR, and LinkArgTarget::Tests.
+        let it_unit = (0..n)
+            .find(|&u| matches!(plan.graph.units[u].key.target, Target::Test(0)))
+            .unwrap();
+        let inv = compile(&plan, &layout, &map, it_unit, &runs, &outs);
+        assert!(inv.argv.contains(&"link-arg=-Wl,--test-arg".to_string()));
+        assert!(!inv.argv.contains(&"link-arg=-Wl,--bins-arg".to_string()));
+        assert_eq!(
+            inv.env.get("CARGO_BIN_EXE_my-bin").map(String::as_str),
+            Some(
+                kit.root
+                    .join("target/debug/my-bin")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        assert_eq!(
+            inv.env.get("CARGO_TARGET_TMPDIR").map(String::as_str),
+            Some(kit.root.join("target/tmp").to_string_lossy().as_ref())
+        );
+
+        // script_env includes layout.profile_dir in Mode::Test.
+        let senv = script_env(&plan, &layout, run_idx, &runs, &outs[run_idx], 1);
+        assert!(senv["LD_LIBRARY_PATH"].starts_with(layout.profile_dir.to_string_lossy().as_ref()));
+
+        // rustdoc_invocation: always uses .link artifacts (never .rmeta), passes --test-args.
+        let dt = plan
+            .graph
+            .doctests
+            .iter()
+            .find(|d| plan.graph.packages[d.pkg].manifest.name == "app")
+            .unwrap();
+        let rinv = rustdoc_invocation(&plan, &layout, dt, &runs, &outs);
+        assert_eq!(rinv.program, PathBuf::from("/toolchain/bin/rustdoc"));
+        assert!(!rinv.argv.iter().any(|a| a.ends_with(".rmeta")));
+        assert!(rinv.argv.iter().any(|a| a.ends_with(".rlib")));
+        assert!(
+            rinv.argv
+                .windows(2)
+                .any(|w| w == ["--test-args", "my_filter"])
+        );
+        assert!(
+            rinv.argv
+                .windows(2)
+                .any(|w| w == ["--test-args", "--nocapture"])
+        );
+        assert!(rinv.argv.windows(2).any(|w| w == ["--cfg", "script_cfg"]));
+        assert_eq!(
+            rinv.env.get("SCRIPT_ENV").map(String::as_str),
+            Some("from_script")
+        );
+        assert_eq!(rinv.env.get("CFG_ENV").map(String::as_str), Some("1"));
+        assert_eq!(rinv.env.get("CALLER_ONLY").map(String::as_str), Some("yes"));
+        assert!(!rinv.env.contains_key(IN_ACTION_ENV));
+        assert!(rinv.env["LD_LIBRARY_PATH"].ends_with(":/caller/lib"));
+
+        // Gate mode omits caller_env and caller LD_LIBRARY_PATH.
+        let mut gate_plan = test_plan(&kit, argv_str, plan.graph, Purpose::Gate);
+        let genv = test_binary_env(
+            &gate_plan,
+            &layout,
+            gate_plan.graph.doctests[0].pkg,
+            "app",
+            Some(run_idx),
+            &[],
+            &runs,
+            &outs,
+            &gate_plan.graph.doctests[0].features,
+            true,
+        );
+        let _ = &mut gate_plan;
+        assert!(!genv.contains_key("CALLER_ONLY"));
+        assert!(!genv["LD_LIBRARY_PATH"].contains("/caller/lib"));
+        assert_eq!(genv.get("PATH").map(String::as_str), Some("/bin"));
+        assert!(genv.contains_key("CARGO_BIN_EXE_my-bin"));
+
+        // Check mode with --tests still passes CARGO_BIN_EXE_<bin> and CARGO_TARGET_TMPDIR.
+        let check_argv_str = "xqua check -p app --tests";
+        let check_args = parse_engine_argv(
+            &check_argv_str
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+        .unwrap();
+        let (check_graph, _) = testkit::graph_args(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &check_args,
+        )
+        .unwrap();
+        let check_plan = test_plan(&kit, check_argv_str, check_graph, Purpose::Dev);
+        let check_layout = Layout::new(&check_plan);
+        let check_map = build_map(&check_plan.graph);
+        let check_it = (0..check_plan.graph.units.len())
+            .find(|&u| matches!(check_plan.graph.units[u].key.target, Target::Test(0)))
+            .unwrap();
+        let check_outs = vec![PathBuf::new(); check_plan.graph.units.len()];
+        let check_inv = compile(
+            &check_plan,
+            &check_layout,
+            &check_map,
+            check_it,
+            &[],
+            &check_outs,
+        );
+        assert!(check_inv.env.contains_key("CARGO_BIN_EXE_my-bin"));
+        assert!(check_inv.env.contains_key("CARGO_TARGET_TMPDIR"));
+    }
+}

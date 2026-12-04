@@ -1,0 +1,311 @@
+//! The stat cache (ruling R2): absolute path to
+//! `(dev, ino, size, mtime_ns, ctime_ns, blob, hashed_at_ns)`. An entry is
+//! trusted only when the tuple matches and both times are below `hashed_at`
+//! minus 1 s, where `hashed_at` is the mtime of a sentinel rewritten at run
+//! start on the same device (git's index rule). A path on a device without a
+//! sentinel is never cached. A gate run neither reads nor writes it.
+
+use std::{
+    collections::BTreeMap,
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+use xqua_cas::hash::{DOMAIN_BLOB, hash_stream, hex_encode};
+
+use crate::{
+    clock::{self, MARGIN_NS, Sentinel, Stat, stat},
+    keys::{self, ABSENT, DIR_TREE},
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct Entry {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+    blob: String,
+    hashed_at_ns: i128,
+}
+
+/// One hashed file: its blob id and the stat taken after hashing.
+#[derive(Clone, Debug)]
+pub(crate) struct Hashed {
+    pub(crate) blob: String,
+    pub(crate) stat: Stat,
+}
+
+/// The cache of one engine dir profile.
+pub(crate) struct StatCache {
+    path: PathBuf,
+    entries: BTreeMap<String, Entry>,
+    sentinels: Vec<Sentinel>,
+    bypass: bool,
+    dirty: bool,
+    /// Files actually hashed this run (for tests and the receipt).
+    pub(crate) hashed: u64,
+}
+
+impl StatCache {
+    /// Load `path`; `bypass` (a gate) neither reads nor writes it.
+    pub(crate) fn load(path: &Path, sentinels: Vec<Sentinel>, bypass: bool) -> Self {
+        let entries = if bypass {
+            BTreeMap::new()
+        } else {
+            std::fs::read(path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default()
+        };
+        StatCache {
+            path: path.to_path_buf(),
+            entries,
+            sentinels,
+            bypass,
+            dirty: false,
+            hashed: 0,
+        }
+    }
+
+    /// Persist the cache (atomic rename), unless bypassed or unchanged.
+    pub(crate) fn save(&self) -> io::Result<()> {
+        if self.bypass || !self.dirty {
+            return Ok(());
+        }
+        let tmp = self.path.with_extension("tmp");
+        std::fs::write(&tmp, keys::canon(&self.entries))?;
+        std::fs::rename(&tmp, &self.path)
+    }
+
+    fn sentinel(&self, dev: u64) -> Option<&Sentinel> {
+        self.sentinels.iter().find(|s| s.dev == dev)
+    }
+
+    /// The blob id of a file, `None` when absent. Hashes, then stats.
+    pub(crate) fn file(&mut self, path: &Path) -> io::Result<Option<Hashed>> {
+        let Some(before) = stat(path)? else {
+            self.forget(path);
+            return Ok(None);
+        };
+        let name = path.to_string_lossy().into_owned();
+        if !self.bypass
+            && let Some(entry) = self.entries.get(&name)
+            && entry.dev == before.dev
+            && entry.ino == before.ino
+            && entry.size == before.size
+            && entry.mtime_ns == before.mtime_ns
+            && entry.ctime_ns == before.ctime_ns
+            && entry.mtime_ns < entry.hashed_at_ns - MARGIN_NS
+            && entry.ctime_ns < entry.hashed_at_ns - MARGIN_NS
+        {
+            return Ok(Some(Hashed {
+                blob: entry.blob.clone(),
+                stat: before,
+            }));
+        }
+        let blob = match std::fs::File::open(path) {
+            Ok(mut file) => hex_encode(&hash_stream(DOMAIN_BLOB, &mut file as &mut dyn Read)?),
+            Err(error) if clock::absent(&error) => {
+                self.forget(path);
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        self.hashed += 1;
+        let after = stat(path)?.unwrap_or(before);
+        if !self.bypass {
+            match self.sentinel(after.dev).copied() {
+                Some(sentinel) => {
+                    self.entries.insert(
+                        name,
+                        Entry {
+                            dev: after.dev,
+                            ino: after.ino,
+                            size: after.size,
+                            mtime_ns: after.mtime_ns,
+                            ctime_ns: after.ctime_ns,
+                            blob: blob.clone(),
+                            hashed_at_ns: sentinel.mtime_ns,
+                        },
+                    );
+                    self.dirty = true;
+                }
+                None => self.forget(path),
+            }
+        }
+        Ok(Some(Hashed { blob, stat: after }))
+    }
+
+    fn forget(&mut self, path: &Path) {
+        if self
+            .entries
+            .remove(path.to_string_lossy().as_ref())
+            .is_some()
+        {
+            self.dirty = true;
+        }
+    }
+
+    /// A path's digest: a file's blob, a directory's tree digest, or
+    /// `ABSENT`. Every file stat seen is passed to `seen`.
+    pub(crate) fn path(
+        &mut self,
+        path: &Path,
+        seen: &mut dyn FnMut(&Path, &Stat),
+    ) -> io::Result<String> {
+        match stat(path)? {
+            None => Ok(ABSENT.to_string()),
+            Some(meta) if meta.is_dir => self.tree(path, &|_| false, seen),
+            Some(_) => Ok(match self.file(path)? {
+                Some(hashed) => {
+                    seen(path, &hashed.stat);
+                    format!("f:{}", hashed.blob)
+                }
+                None => ABSENT.to_string(),
+            }),
+        }
+    }
+
+    /// A directory's tree digest over sorted relative paths, executable bits,
+    /// and blob ids. `skip` prunes directories by path.
+    pub(crate) fn tree(
+        &mut self,
+        root: &Path,
+        skip: &dyn Fn(&Path) -> bool,
+        seen: &mut dyn FnMut(&Path, &Stat),
+    ) -> io::Result<String> {
+        let mut files: Vec<(String, bool, String)> = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(error) if clock::absent(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                let kind = entry.file_type()?;
+                if kind.is_dir() {
+                    if !skip(&path) {
+                        stack.push(path);
+                    }
+                    continue;
+                }
+                if let Some(hashed) = self.file(&path)? {
+                    seen(&path, &hashed.stat);
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .into_owned();
+                    files.push((rel, hashed.stat.executable, hashed.blob));
+                }
+            }
+        }
+        files.sort();
+        Ok(format!(
+            "t:{}",
+            keys::key(DIR_TREE, &[&keys::canon(&files)])
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::touch;
+
+    fn scratch(name: &str) -> PathBuf {
+        xqua_test_support::scratch(&format!("statcache-{name}"))
+    }
+
+    #[test]
+    fn test_statcache_racy() {
+        let dir = scratch("racy");
+        let file = dir.join("a.rs");
+        std::fs::write(&file, b"one").unwrap();
+        let cache_path = dir.join("statcache");
+        // A file written in the same second as the sentinel is hashed every
+        // time: the entry is stored but never trusted.
+        let sentinel = touch(&dir.join("clock")).unwrap();
+        let mut cache = StatCache::load(&cache_path, vec![sentinel], false);
+        let first = cache.file(&file).unwrap().unwrap().blob;
+        cache.save().unwrap();
+        let mut cache = StatCache::load(&cache_path, vec![sentinel], false);
+        assert_eq!(cache.file(&file).unwrap().unwrap().blob, first);
+        assert_eq!(cache.hashed, 1, "a racy entry is never trusted");
+        // An entry hashed long after the write is trusted.
+        let later = Sentinel {
+            dev: sentinel.dev,
+            mtime_ns: sentinel.mtime_ns + 5 * MARGIN_NS,
+        };
+        let mut cache = StatCache::load(&cache_path, vec![later], false);
+        cache.file(&file).unwrap();
+        cache.save().unwrap();
+        let mut cache = StatCache::load(&cache_path, vec![later], false);
+        cache.file(&file).unwrap();
+        assert_eq!(cache.hashed, 0, "a settled entry is trusted");
+        // A content change of the same size changes mtime and ctime: rehashed.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&file, b"two").unwrap();
+        let mut cache = StatCache::load(&cache_path, vec![later], false);
+        let second = cache.file(&file).unwrap().unwrap().blob;
+        assert_ne!(second, first);
+        assert_eq!(cache.hashed, 1);
+        // A path on a device without a sentinel is never cached.
+        let foreign = Sentinel {
+            dev: sentinel.dev.wrapping_add(1),
+            mtime_ns: later.mtime_ns,
+        };
+        let mut cache = StatCache::load(&dir.join("other"), vec![foreign], false);
+        cache.file(&file).unwrap();
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn test_gate_statcache_bypass() {
+        let dir = scratch("gate");
+        let file = dir.join("a.rs");
+        std::fs::write(&file, b"one").unwrap();
+        let sentinel = touch(&dir.join("clock")).unwrap();
+        let later = Sentinel {
+            dev: sentinel.dev,
+            mtime_ns: sentinel.mtime_ns + 5 * MARGIN_NS,
+        };
+        let cache_path = dir.join("statcache");
+        let mut cache = StatCache::load(&cache_path, vec![later], false);
+        cache.file(&file).unwrap();
+        cache.save().unwrap();
+        // A gate run rehashes even a trusted entry and writes nothing.
+        let mut gate = StatCache::load(&cache_path, vec![later], true);
+        gate.file(&file).unwrap();
+        gate.path(&dir, &mut |_, _| {}).unwrap();
+        assert_eq!(
+            gate.hashed, 4,
+            "the file, then a.rs, clock, and statcache in the tree"
+        );
+        let before = std::fs::read(&cache_path).unwrap();
+        gate.save().unwrap();
+        assert_eq!(std::fs::read(&cache_path).unwrap(), before);
+    }
+
+    #[test]
+    fn test_path_through_file_is_absent() {
+        // A linked worktree's `.git` is a file, so a script's
+        // `rerun-if-changed=../.git/HEAD` stats through a regular file
+        // (ENOTDIR): keyed as absent, exactly like a missing path.
+        let dir = scratch("enotdir");
+        std::fs::write(dir.join(".git"), b"gitdir: /elsewhere\n").unwrap();
+        let sentinel = touch(&dir.join("clock")).unwrap();
+        let mut cache = StatCache::load(&dir.join("statcache"), vec![sentinel], false);
+        let through = cache.path(&dir.join(".git/HEAD"), &mut |_, _| {}).unwrap();
+        let missing = cache
+            .path(&dir.join("missing/HEAD"), &mut |_, _| {})
+            .unwrap();
+        assert_eq!(through, missing);
+        assert!(cache.file(&dir.join(".git/HEAD")).unwrap().is_none());
+    }
+}
