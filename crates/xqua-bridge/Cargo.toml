@@ -1,0 +1,28 @@
+[package]
+name = "xqua-bridge"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+description = "The temporary `--via cargo` bridge: stock cargo over fetched sources as one xqua action."
+
+[dependencies]
+xqua-build = { workspace = true }
+xqua-cas = { workspace = true }
+xqua-eco-rust = { workspace = true }
+xqua-fetch = { workspace = true }
+xqua-home = { workspace = true }
+xqua-os = { workspace = true }
+toml_edit = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+
+[dev-dependencies]
+xqua-os-sim = { workspace = true }
+xqua-record = { workspace = true }
+xqua-test-support = { workspace = true }

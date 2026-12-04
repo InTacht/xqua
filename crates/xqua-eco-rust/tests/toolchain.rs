@@ -1,0 +1,253 @@
+//! Toolchain channel grammar, identity, and adoption checks with a fake probe.
+
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
+
+use xqua_eco_rust::toolchain::{
+    CargoVersion, RustcVersion, ToolchainInput, ToolchainProbe, resolve, validate_channel,
+};
+use xqua_os::{Host, Result};
+
+struct FakeProbe {
+    installed: BTreeSet<String>,
+    components: BTreeSet<String>,
+    targets: BTreeSet<String>,
+    release: String,
+    cargo_stderr: String,
+}
+
+impl FakeProbe {
+    fn new() -> Self {
+        FakeProbe {
+            installed: ["stable-x86_64-unknown-linux-gnu".to_string()]
+                .into_iter()
+                .collect(),
+            components: ["rustfmt".to_string()].into_iter().collect(),
+            targets: ["x86_64-unknown-linux-gnu".to_string()]
+                .into_iter()
+                .collect(),
+            release: "1.97.1".to_string(),
+            cargo_stderr: String::new(),
+        }
+    }
+}
+
+impl ToolchainProbe for FakeProbe {
+    fn which(&self, _channel: &str, tool: &str) -> Result<PathBuf> {
+        Ok(PathBuf::from(format!("/fake/{tool}")))
+    }
+    fn rustc_version(&self, _rustc: &Path) -> Result<RustcVersion> {
+        Ok(RustcVersion {
+            release: self.release.clone(),
+            commit_hash: "8bab26f4".to_string(),
+            host: "x86_64-unknown-linux-gnu".to_string(),
+            full: "release: 1.97.1\nhost: x86_64-unknown-linux-gnu".to_string(),
+        })
+    }
+    fn cargo_version(&self, _cargo: &Path) -> Result<CargoVersion> {
+        Ok(CargoVersion {
+            stdout: "1.97.1 (c980f4866 2026-06-30)".to_string(),
+            stderr: self.cargo_stderr.clone(),
+        })
+    }
+    fn components(&self, _channel: &str) -> Result<BTreeSet<String>> {
+        Ok(self.components.clone())
+    }
+    fn targets(&self, _channel: &str) -> Result<BTreeSet<String>> {
+        Ok(self.targets.clone())
+    }
+    fn installed(&self) -> Result<BTreeSet<String>> {
+        Ok(self.installed.clone())
+    }
+}
+
+fn write(dir: &Path, rel: &str, text: &str) -> PathBuf {
+    let path = dir.join(rel);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("parent");
+    }
+    std::fs::write(&path, text).expect("write");
+    path
+}
+
+#[test]
+fn test_toolchain_identity() {
+    let probe = FakeProbe::new();
+    let root = xqua_test_support::scratch("toolchain-identity");
+    write(
+        &root,
+        "rust-toolchain.toml",
+        "[toolchain]\nchannel = \"stable-x86_64-unknown-linux-gnu\"\ncomponents = [\"rustfmt\"]\ntargets = [\"x86_64-unknown-linux-gnu\"]\nprofile = \"minimal\"\n",
+    );
+    let host = Host::real();
+    let resolved =
+        resolve(&host, &probe, &root, None, xqua_eco_rust::HOST_TRIPLE).expect("resolve");
+    assert_eq!(resolved.identity.release, "1.97.1");
+    assert_eq!(
+        resolved.identity.id,
+        xqua_eco_rust::ids::toolchain_id(
+            "x86_64-unknown-linux-gnu",
+            "1.97.1",
+            "8bab26f4",
+            &xqua_eco_rust::ids::cargo_version_hash("1.97.1 (c980f4866 2026-06-30)", "")
+        )
+    );
+    let pin = resolved.pin();
+    assert_eq!(pin.source, "rustup");
+    assert_eq!(pin.channel, "stable-x86_64-unknown-linux-gnu");
+}
+
+#[test]
+fn test_toolchain_refusals() {
+    let probe = FakeProbe::new();
+    let host = Host::real();
+    let triple = xqua_eco_rust::HOST_TRIPLE;
+    let leading = validate_channel(&probe, "-stable", triple).expect_err("leading dash");
+    assert_eq!(leading.code, "toolchain.channel_invalid");
+    let unknown = validate_channel(&probe, "stable-x86_64-pc-windows-msvc", triple)
+        .expect_err("host mismatch");
+    assert_eq!(unknown.code, "toolchain.host_mismatch");
+    let not_installed = validate_channel(&probe, "1.99.0", triple).expect_err("not installed");
+    assert_eq!(not_installed.code, "toolchain.not_installed");
+    let junk = validate_channel(&probe, "stable-foo", triple).expect_err("junk");
+    assert_eq!(junk.code, "toolchain.channel_invalid");
+    let date = validate_channel(&probe, "stable-2024-01-01", triple).expect_err("missing");
+    assert_eq!(date.code, "toolchain.not_installed");
+
+    let root = xqua_test_support::scratch("toolchain-refuse");
+    let no_channel = resolve(&host, &probe, &root, None, triple).expect_err("no channel");
+    assert_eq!(no_channel.code, "toolchain.no_channel");
+
+    write(
+        &root,
+        "rust-toolchain.toml",
+        "[toolchain]\npath = \"/nope\"\n",
+    );
+    let bad_path = resolve(&host, &probe, &root, None, triple).expect_err("path");
+    assert_eq!(bad_path.code, "toolchain.path_invalid");
+}
+
+#[test]
+fn test_toolchain_components_and_targets() {
+    let probe = FakeProbe::new();
+    let host = Host::real();
+    let root = xqua_test_support::scratch("toolchain-components");
+    write(
+        &root,
+        "rust-toolchain.toml",
+        "[toolchain]\nchannel = \"stable-x86_64-unknown-linux-gnu\"\ncomponents = [\"clippy\"]\n",
+    );
+    assert_eq!(
+        resolve(&host, &probe, &root, None, xqua_eco_rust::HOST_TRIPLE)
+            .expect_err("component")
+            .code,
+        "toolchain.component_missing"
+    );
+    write(
+        &root,
+        "rust-toolchain.toml",
+        "[toolchain]\nchannel = \"stable-x86_64-unknown-linux-gnu\"\ntargets = [\"aarch64-unknown-linux-gnu\"]\n",
+    );
+    assert_eq!(
+        resolve(&host, &probe, &root, None, xqua_eco_rust::HOST_TRIPLE)
+            .expect_err("target")
+            .code,
+        "toolchain.target_missing"
+    );
+}
+
+#[test]
+fn test_toolchain_path_adoption() {
+    let probe = FakeProbe::new();
+    let host = Host::real();
+    let root = xqua_test_support::scratch("toolchain-path");
+    let toolchain = root.join("tc");
+    write(&toolchain, "bin/rustc", "");
+    write(&toolchain, "bin/cargo", "");
+    write(
+        &root,
+        "rust-toolchain.toml",
+        &format!("[toolchain]\npath = {:?}\n", toolchain.to_string_lossy()),
+    );
+    // A path toolchain bypasses the rustup probe's `which`, but still runs
+    // rustc -vV through the fake.
+    let resolved = resolve(&host, &probe, &root, None, xqua_eco_rust::HOST_TRIPLE).expect("path");
+    assert_eq!(resolved.channel, "path");
+    assert_eq!(resolved.pin().source, "path");
+    let _ = ToolchainInput::default();
+}
+
+#[test]
+fn test_toolchain_cargo_version_hash_frames_stderr() {
+    // The spec frames `cargo -V` stdout and stderr into the version hash, so
+    // a cargo that differs only on stderr is a different toolchain id.
+    let root = xqua_test_support::scratch("toolchain-stderr");
+    write(
+        &root,
+        "rust-toolchain.toml",
+        "[toolchain]\nchannel = \"stable-x86_64-unknown-linux-gnu\"\n",
+    );
+    let host = Host::real();
+    let quiet = resolve(
+        &host,
+        &FakeProbe::new(),
+        &root,
+        None,
+        xqua_eco_rust::HOST_TRIPLE,
+    )
+    .expect("quiet");
+    let mut probe = FakeProbe::new();
+    probe.cargo_stderr = "warning: patched cargo".to_string();
+    let noisy = resolve(&host, &probe, &root, None, xqua_eco_rust::HOST_TRIPLE).expect("noisy");
+    assert_eq!(
+        noisy.identity.cargo_version_hash,
+        xqua_eco_rust::ids::cargo_version_hash(
+            "1.97.1 (c980f4866 2026-06-30)",
+            "warning: patched cargo"
+        )
+    );
+    assert_ne!(
+        noisy.identity.cargo_version_hash,
+        quiet.identity.cargo_version_hash
+    );
+    assert_ne!(noisy.identity.id, quiet.identity.id);
+    // The portable pin still records stdout only.
+    assert_eq!(noisy.pin().cargo_version, quiet.pin().cargo_version);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_real_probe_captures_cargo_stderr() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use xqua_eco_rust::toolchain::RealProbe;
+    let root = xqua_test_support::scratch("toolchain-real-stderr");
+    let cargo = write(
+        &root,
+        "bin/cargo",
+        "#!/bin/sh\necho 'cargo 9.9.9 (fixture)'\necho 'fixture stderr' >&2\n",
+    );
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let version = RealProbe.cargo_version(&cargo).expect("probe");
+    assert_eq!(version.stdout, "cargo 9.9.9 (fixture)");
+    assert_eq!(version.stderr, "fixture stderr");
+}
+
+#[test]
+fn test_toolchain_shorthand_resolves_for_host() {
+    let probe = FakeProbe::new();
+    let host = Host::real();
+    let triple = xqua_eco_rust::HOST_TRIPLE;
+    validate_channel(&probe, "stable", triple).expect("shorthand resolves for host");
+
+    let root = xqua_test_support::scratch("toolchain-shorthand");
+    write(
+        &root,
+        "rust-toolchain.toml",
+        "[toolchain]\nchannel = \"stable\"\n",
+    );
+    let resolved = resolve(&host, &probe, &root, None, triple).expect("resolve shorthand");
+    assert_eq!(resolved.pin().channel, "stable");
+}

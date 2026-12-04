@@ -1,0 +1,27 @@
+[package]
+name = "xqua-fetch"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+description = "Sparse registry client, verified crate download, safe extraction, package records, and fetch roots."
+
+[dependencies]
+xqua-os = { workspace = true }
+xqua-home = { workspace = true }
+xqua-cas = { workspace = true }
+xqua-eco-rust = { workspace = true }
+ureq = { workspace = true }
+flate2 = { workspace = true }
+tar = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+xqua-os-sim = { workspace = true }
+xqua-test-support = { workspace = true }

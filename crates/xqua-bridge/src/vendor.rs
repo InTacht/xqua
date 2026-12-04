@@ -1,0 +1,652 @@
+//! The read-only cargo directory source, one per `Cargo.lock` digest.
+//!
+//! ```text
+//! <home>/build/vendor/dirs/<vendor_id>/          0755, only what is listed here
+//!     .xqua-vendor.json                          0444, written last
+//!     <name>-<version>/                          0555, files 0444 or 0555
+//!         .cargo-checksum.json                   0444
+//! <home>/build/vendor/staging/<vendor_id>/       0700 while being written
+//! <home>/build/vendor/locks/<vendor_id>.lock     rank 21
+//! <home>/build/vendor/used/<vendor_id>           last use and byte size
+//! ```
+//!
+//! Every gate run re-hashes the whole directory before cargo starts, because
+//! cargo checks per-file checksums only when it compiles a package. A dev run
+//! may accept it through the stat cache of [`crate::vendor_stat`] instead; any
+//! stat mismatch falls back to the full rehash. A directory that fails
+//! verification is moved to trash under the exclusive lock and
+//! rematerialized; it is never repaired in place.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use xqua_cas::{
+    BlobKey, Cas, RootConfirm, RootId, canonical_json,
+    hash::{hash, hex_encode},
+};
+use xqua_fetch::LockedTree;
+use xqua_home::Home;
+use xqua_os::{Error, FileMode, Host, LockHandle, LockMode, Result, atomic_write, lock_with};
+
+use crate::{Note, Purpose, trash, vendor_stat};
+
+/// The marker file name at the vendor dir root.
+pub(crate) const MARKER: &str = ".xqua-vendor.json";
+const ROUNDS: usize = 3;
+
+/// A verified vendor dir held shared (rank 21) for the whole run. Its fields
+/// stay private to the bridge; dropping it releases the lock.
+pub struct VendorHold {
+    /// Held for its drop; never read.
+    pub(crate) _lock: Box<dyn LockHandle>,
+    pub(crate) files_digest: String,
+    pub(crate) bytes: u64,
+    /// Wall time of the verification, in milliseconds.
+    pub(crate) verify_ms: u64,
+    /// How the directory was verified.
+    pub(crate) verify: Verify,
+}
+
+/// How a run verifies the vendor dir.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verify {
+    /// Rehash every file (gates, and any dev run whose stat check failed).
+    Full,
+    /// Accepted from the dev stat cache.
+    Stat,
+}
+
+impl Verify {
+    /// `full` or `stat`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verify::Full => "full",
+            Verify::Stat => "stat",
+        }
+    }
+}
+
+impl VendorHold {
+    /// The verified `files_digest`.
+    pub fn files_digest(&self) -> &str {
+        &self.files_digest
+    }
+
+    /// Summed file bytes of the verified dir.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Wall milliseconds the verification took.
+    pub fn verify_ms(&self) -> u64 {
+        self.verify_ms
+    }
+
+    /// How the directory was verified.
+    pub fn verify(&self) -> Verify {
+        self.verify
+    }
+
+    /// Record this use for budget eviction, then release rank 21.
+    pub fn finish(self, host: &Host<'_>, home: &Home, vendor_id: &str) -> Result<()> {
+        touch_used(host, home, vendor_id, self.bytes)
+    }
+}
+
+/// Verify or materialize the vendor dir for `inputs` and hold it shared
+/// (rank 21), deferring the `state/roots` directory confirm when the root
+/// bytes already match (`xqua-phase2qb.md` section 10).
+pub fn hold_vendor_deferred(
+    host: &Host<'_>,
+    home: &Home,
+    cas: &Cas<'_>,
+    inputs: &crate::PlanInputs,
+    purpose: Purpose,
+    notes: &mut Vec<Note>,
+) -> Result<(VendorHold, RootConfirm)> {
+    let (hold, confirm) = ensure_inner(
+        host,
+        home,
+        cas,
+        &inputs.vendor_id,
+        &inputs.trees,
+        purpose,
+        notes,
+        true,
+    )?;
+    let confirm = confirm
+        .ok_or_else(|| Error::invariant("cas.root_write", "deferred retain returned no confirm"))?;
+    Ok((hold, confirm))
+}
+
+/// Verify or materialize the vendor dir for `inputs` and hold it shared
+/// (rank 21). The 2b protocol, with the dev stat cache for a dev run.
+pub fn hold_vendor(
+    host: &Host<'_>,
+    home: &Home,
+    cas: &Cas<'_>,
+    inputs: &crate::PlanInputs,
+    purpose: Purpose,
+    notes: &mut Vec<Note>,
+) -> Result<VendorHold> {
+    ensure(
+        host,
+        home,
+        cas,
+        &inputs.vendor_id,
+        &inputs.trees,
+        purpose,
+        notes,
+    )
+}
+
+/// The vendor dir for one id.
+pub(crate) fn dir(home: &Home, vendor_id: &str) -> PathBuf {
+    home.path("build/vendor/dirs").join(vendor_id)
+}
+
+fn staging(home: &Home, vendor_id: &str) -> PathBuf {
+    home.path("build/vendor/staging").join(vendor_id)
+}
+
+pub(crate) fn root_id(vendor_id: &str) -> Result<RootId> {
+    RootId::parse(format!("vendor-{vendor_id}"))
+}
+
+fn step(host: &Host<'_>, point: &str) -> Result<()> {
+    host.fp
+        .check(&format!("vendor.{point}"))
+        .map_err(Error::from_fault)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// The marker format. Version 2 folds every directory's mode into the digest;
+/// a version 1 marker never verifies, so its directory is rematerialized.
+pub(crate) const MARKER_VERSION: u64 = 2;
+/// Mode of every directory below the top.
+const DIR_MODE: u32 = 0o555;
+
+/// One vendored file: relative path, permission bits, sha256 hex.
+pub(crate) type FileEntry = (String, u32, String);
+/// One vendored directory below the top: relative path, permission bits.
+pub(crate) type DirEntryMode = (String, u32);
+
+/// The 64 hex `files_digest`: `u32_le(count)` and `(relative path, mode,
+/// sha256)` per file, then `u32_le(count)` and `(relative path, mode)` per
+/// directory below the top, each list sorted by path bytes.
+pub(crate) fn files_digest(files: &[FileEntry], dirs: &[DirEntryMode]) -> String {
+    let mut files: Vec<&FileEntry> = files.iter().collect();
+    files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let mut dirs: Vec<&DirEntryMode> = dirs.iter().collect();
+    dirs.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let file_count = (files.len() as u32).to_le_bytes();
+    let dir_count = (dirs.len() as u32).to_le_bytes();
+    let file_modes: Vec<String> = files
+        .iter()
+        .map(|(_, mode, _)| format!("{mode:04o}"))
+        .collect();
+    let dir_modes: Vec<String> = dirs.iter().map(|(_, mode)| format!("{mode:04o}")).collect();
+    let mut fields: Vec<&[u8]> = vec![&file_count];
+    for ((path, _, sha), mode) in files.iter().zip(&file_modes) {
+        fields.push(path.as_bytes());
+        fields.push(mode.as_bytes());
+        fields.push(sha.as_bytes());
+    }
+    fields.push(&dir_count);
+    for ((path, _), mode) in dirs.iter().zip(&dir_modes) {
+        fields.push(path.as_bytes());
+        fields.push(mode.as_bytes());
+    }
+    hex_encode(&hash("xqua/vendor-files/v2", &fields))
+}
+
+/// What `walk` found below the top: files except the root marker, every
+/// directory, the summed file size, and whether every mode is one the
+/// materializer writes (directories 0555, files 0444 or 0555).
+struct Walked {
+    files: Vec<FileEntry>,
+    dirs: Vec<DirEntryMode>,
+    bytes: u64,
+    modes_ok: bool,
+}
+
+fn walk(host: &Host<'_>, top: &Path) -> Result<Walked> {
+    let read = |e: std::io::Error| Error::from_io("vendor.read", e);
+    let mut found = Walked {
+        files: Vec::new(),
+        dirs: Vec::new(),
+        bytes: 0,
+        modes_ok: true,
+    };
+    let mut pending: Vec<(String, PathBuf)> = Vec::new();
+    let mut stack = vec![(top.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let entries = host.fs.read_dir(&dir).map_err(read)?;
+        for entry in entries {
+            let rel = if prefix.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{prefix}/{}", entry.name)
+            };
+            let path = dir.join(&entry.name);
+            if entry.is_dir {
+                let mode = host.fs.file_mode(&path).map_err(read)?.unwrap_or(DIR_MODE);
+                found.modes_ok &= mode == DIR_MODE;
+                found.dirs.push((rel.clone(), mode));
+                stack.push((path, rel));
+                continue;
+            }
+            if prefix.is_empty() && entry.name == MARKER {
+                continue;
+            }
+            pending.push((rel, path));
+        }
+    }
+    // Every file is read and hashed in full, by up to eight threads; the
+    // digest folds the sorted list, so the result equals a serial walk.
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8);
+    let chunk = pending.len().div_ceil(threads).max(1);
+    let hashed: Vec<Result<Vec<(FileEntry, u64)>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = pending
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .map(|(rel, path)| {
+                            let data = host.fs.read(path).map_err(read)?;
+                            let mode = host.fs.file_mode(path).map_err(read)?.unwrap_or(0o444);
+                            Ok(((rel.clone(), mode, sha256_hex(&data)), data.len() as u64))
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle.join().unwrap_or_else(|_| {
+                    Err(Error::invariant(
+                        "vendor.worker",
+                        "a vendor hash worker panicked",
+                    ))
+                })
+            })
+            .collect()
+    });
+    for part in hashed {
+        for (entry, len) in part? {
+            found.modes_ok &= entry.1 == 0o444 || entry.1 == 0o555;
+            found.bytes += len;
+            found.files.push(entry);
+        }
+    }
+    Ok(found)
+}
+
+/// Recompute the directory digest from disk and require the marker to exist,
+/// parse, name this vendor id, and carry that digest. `None` means absent or
+/// bad; the caller never uses such a directory.
+pub(crate) fn verify(
+    host: &Host<'_>,
+    home: &Home,
+    vendor_id: &str,
+) -> Result<Option<(String, u64)>> {
+    Ok(verify_files(host, home, vendor_id)?.map(|(digest, bytes, _)| (digest, bytes)))
+}
+
+/// [`verify`] plus the hashed file list.
+fn verify_files(
+    host: &Host<'_>,
+    home: &Home,
+    vendor_id: &str,
+) -> Result<Option<(String, u64, Vec<FileEntry>)>> {
+    let top = dir(home, vendor_id);
+    if host.fs.metadata(&top).is_err() {
+        return Ok(None);
+    }
+    let Ok(marker) = host.fs.read(&top.join(MARKER)) else {
+        return Ok(None);
+    };
+    let Ok(marker) = serde_json::from_slice::<Value>(&marker) else {
+        return Ok(None);
+    };
+    let walked = match walk(host, &top) {
+        Ok(found) => found,
+        Err(_) => return Ok(None),
+    };
+    let digest = files_digest(&walked.files, &walked.dirs);
+    let bytes = walked.bytes;
+    let good = walked.modes_ok
+        && marker.get("v").and_then(Value::as_u64) == Some(MARKER_VERSION)
+        && marker.get("vendor_id").and_then(Value::as_str) == Some(vendor_id)
+        && marker.get("files_digest").and_then(Value::as_str) == Some(digest.as_str());
+    Ok(good.then_some((digest, bytes, walked.files)))
+}
+
+/// Make sure a verified vendor dir exists and hold its lock shared.
+pub(crate) fn ensure(
+    host: &Host<'_>,
+    home: &Home,
+    cas: &Cas<'_>,
+    vendor_id: &str,
+    trees: &[LockedTree],
+    purpose: Purpose,
+    notes: &mut Vec<Note>,
+) -> Result<VendorHold> {
+    ensure_inner(host, home, cas, vendor_id, trees, purpose, notes, false).map(|(hold, _)| hold)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_inner(
+    host: &Host<'_>,
+    home: &Home,
+    cas: &Cas<'_>,
+    vendor_id: &str,
+    trees: &[LockedTree],
+    purpose: Purpose,
+    notes: &mut Vec<Note>,
+    defer_retain: bool,
+) -> Result<(VendorHold, Option<RootConfirm>)> {
+    let dev = purpose == Purpose::Dev;
+    let root = root_id(vendor_id)?;
+    let lock_path = crate::vendor_lock_path(home, vendor_id);
+    let keys: Vec<String> = trees
+        .iter()
+        .map(|tree| tree.tree.as_str().to_string())
+        .collect();
+    let map_retain_err = |error: Error| {
+        if error.code == "cas.root_missing" {
+            Error::operational(
+                "conformance.sources_missing",
+                format!("{}; run xqua fetch", error.message),
+            )
+        } else {
+            error
+        }
+    };
+    let mut confirm = None;
+    for _round in 0..ROUNDS {
+        // 1. Protect the trees under a root; rank 20 is taken and released
+        // inside.
+        if defer_retain {
+            confirm = Some(cas.retain_deferred(&root, &keys).map_err(map_retain_err)?);
+        } else {
+            cas.retain(&root, &keys).map_err(map_retain_err)?;
+        }
+        step(host, "after_retain")?;
+        // 2. Shared, then the lock-free root check. Vendor GC removes a vendor
+        // root only while holding this lock exclusive.
+        let shared = lock_with(
+            host.fs,
+            &lock_path,
+            LockMode::Shared,
+            home.lock_deadline_ns(),
+            host.clock,
+        )?;
+        if !cas.root_exists(&root)? {
+            drop(shared);
+            continue;
+        }
+        // 3. Verify. A good directory is used as is. A dev run first tries
+        // the stat cache; a gate, or any stat mismatch, rehashes every file.
+        let started = host.clock.mono_ns();
+        let top = dir(home, vendor_id);
+        if dev && let Some((files_digest, bytes)) = vendor_stat::verify(home, vendor_id, &top) {
+            return Ok((
+                VendorHold {
+                    _lock: shared,
+                    files_digest,
+                    bytes,
+                    verify_ms: host.clock.mono_ns().saturating_sub(started) / 1_000_000,
+                    verify: Verify::Stat,
+                },
+                confirm,
+            ));
+        }
+        let clock = if dev {
+            vendor_stat::touch_clock(home)
+        } else {
+            None
+        };
+        if let Some((files_digest, bytes, files)) = verify_files(host, home, vendor_id)? {
+            if let Some(clock) = clock {
+                vendor_stat::record(home, vendor_id, &top, clock, &files, &files_digest);
+            }
+            return Ok((
+                VendorHold {
+                    _lock: shared,
+                    files_digest,
+                    bytes,
+                    verify_ms: host.clock.mono_ns().saturating_sub(started) / 1_000_000,
+                    verify: Verify::Full,
+                },
+                confirm,
+            ));
+        }
+        // 4. Escalate: release, take exclusive fresh, and re-check everything.
+        let mut shared = shared;
+        shared
+            .release()
+            .map_err(|e| Error::from_io("lock.failure", e))?;
+        drop(shared);
+        step(host, "escalate")?;
+        let exclusive = lock_with(
+            host.fs,
+            &lock_path,
+            LockMode::Exclusive,
+            home.lock_deadline_ns(),
+            host.clock,
+        )?;
+        if !cas.root_exists(&root)? {
+            drop(exclusive);
+            continue;
+        }
+        if verify(host, home, vendor_id)?.is_none() {
+            // 5. Never used or repaired in place: a bad or markerless
+            // directory goes to trash, then a fresh staging is published.
+            let top = dir(home, vendor_id);
+            if host.fs.metadata(&top).is_ok() {
+                trash::trash(host, home, &top, &format!("vendor-{vendor_id}"))?;
+                notes.push(Note {
+                    kind: "vendor.repaired",
+                    data: json!({"vendor_id": vendor_id}),
+                });
+            }
+            let (files_digest, bytes) = materialize(host, home, cas, vendor_id, trees)?;
+            notes.push(Note {
+                kind: "vendor.materialized",
+                data: json!({
+                    "vendor_id": vendor_id,
+                    "files_digest": files_digest,
+                    "bytes": bytes,
+                    "packages": trees.len(),
+                }),
+            });
+        }
+        // 6. "Downgrade": release and return to the full re-check.
+        drop(exclusive);
+    }
+    Err(Error::operational(
+        "vendor.contended",
+        format!("the vendor dir {vendor_id} did not settle in {ROUNDS} rounds"),
+    ))
+}
+
+/// Materialize every tree into staging, fsync bottom-up, write the marker
+/// last, and rename into place. Called only under the exclusive lock.
+pub(crate) fn materialize(
+    host: &Host<'_>,
+    home: &Home,
+    cas: &Cas<'_>,
+    vendor_id: &str,
+    trees: &[LockedTree],
+) -> Result<(String, u64)> {
+    let fs = host.fs;
+    let io = |e: std::io::Error| Error::from_io("vendor.write", e);
+    let stage = staging(home, vendor_id);
+    // The exclusive holder is the only possible writer.
+    if fs.metadata(&stage).is_ok() {
+        host.barrier()?;
+        trash::remove_tree(&stage);
+    }
+    fs.create_dir_all(&stage).map_err(io)?;
+    fs.set_file_mode(&stage, 0o700).map_err(io)?;
+    let mut files: Vec<FileEntry> = Vec::new();
+    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut total = 0u64;
+    let mut packages = Vec::new();
+    for tree in trees {
+        let package = format!("{}-{}", tree.name, tree.version);
+        let package_dir = stage.join(&package);
+        let manifest: Value = serde_json::from_slice(&cas.get_tree(&tree.tree)?)
+            .map_err(|e| Error::invariant("cas.corrupt", format!("tree {}: {e}", tree.tree)))?;
+        let entries = manifest
+            .get("entries")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                Error::invariant("cas.corrupt", format!("tree {} has no entries", tree.tree))
+            })?;
+        let mut checks = BTreeMap::new();
+        fs.create_dir_all(&package_dir).map_err(io)?;
+        dirs.insert(package_dir.clone());
+        for entry in entries {
+            let path = entry.get("path").and_then(Value::as_str).unwrap_or("");
+            let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
+            if kind != "file" || path.is_empty() || path.starts_with('/') || path.contains("..") {
+                return Err(Error::invariant(
+                    "cas.corrupt",
+                    format!("tree {} has an unusable entry {path:?}", tree.tree),
+                ));
+            }
+            let blob = BlobKey::parse(
+                entry
+                    .get("blob")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            )?;
+            let exec = entry.get("exec").and_then(Value::as_bool).unwrap_or(false);
+            let bytes = cas.get_blob(&blob)?;
+            let dest = package_dir.join(path);
+            if let Some(parent) = dest.parent() {
+                fs.create_dir_all(parent).map_err(io)?;
+                let mut current = parent.to_path_buf();
+                while current.starts_with(&package_dir) && dirs.insert(current.clone()) {
+                    if !current.pop() {
+                        break;
+                    }
+                }
+            }
+            let mode = if exec { 0o555 } else { 0o444 };
+            write_file(host, &dest, &bytes, mode)?;
+            let sha = sha256_hex(&bytes);
+            total += bytes.len() as u64;
+            checks.insert(path.to_string(), sha.clone());
+            files.push((format!("{package}/{path}"), mode, sha));
+        }
+        let checksum = serde_json::to_vec(&json!({"files": checks, "package": tree.checksum}))
+            .map_err(|e| Error::invariant("vendor.encode", e.to_string()))?;
+        write_file(
+            host,
+            &package_dir.join(".cargo-checksum.json"),
+            &checksum,
+            0o444,
+        )?;
+        total += checksum.len() as u64;
+        files.push((
+            format!("{package}/.cargo-checksum.json"),
+            0o444,
+            sha256_hex(&checksum),
+        ));
+        packages.push(json!({
+            "name": tree.name,
+            "version": tree.version,
+            "checksum": tree.checksum,
+            "tree": tree.tree.as_str(),
+        }));
+    }
+    // Directories read-only and durable, deepest first.
+    let mut ordered: Vec<&PathBuf> = dirs.iter().collect();
+    ordered.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+    for dir in ordered {
+        fs.set_file_mode(dir, DIR_MODE).map_err(io)?;
+        fs.sync_dir(dir).map_err(io)?;
+        step(host, "sync_dir")?;
+    }
+    let dir_modes: Vec<DirEntryMode> = dirs
+        .iter()
+        .filter_map(|dir| dir.strip_prefix(&stage).ok())
+        .map(|rel| {
+            let parts: Vec<String> = rel
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            (parts.join("/"), DIR_MODE)
+        })
+        .collect();
+    let files_digest = files_digest(&files, &dir_modes);
+    let marker = canonical_json(&json!({
+        "v": MARKER_VERSION,
+        "vendor_id": vendor_id,
+        "files_digest": files_digest,
+        "bytes": total,
+        "packages": packages,
+    }))?;
+    let marker_path = stage.join(MARKER);
+    fs.write_new(&marker_path, &marker, FileMode::Private)
+        .map_err(io)?;
+    fs.set_file_mode(&marker_path, 0o444).map_err(io)?;
+    step(host, "marker")?;
+    fs.sync_file(&marker_path).map_err(io)?;
+    step(host, "marker_sync")?;
+    // The top stays owner-writable so it can move between parents.
+    fs.set_file_mode(&stage, 0o755).map_err(io)?;
+    fs.sync_dir(&stage).map_err(io)?;
+    step(host, "staging_sync")?;
+    let final_dir = dir(home, vendor_id);
+    fs.rename(&stage, &final_dir).map_err(io)?;
+    step(host, "rename")?;
+    for parent in [stage.parent(), final_dir.parent()].into_iter().flatten() {
+        fs.sync_dir(parent).map_err(io)?;
+    }
+    step(host, "parents_sync")?;
+    Ok((files_digest, total))
+}
+
+fn write_file(host: &Host<'_>, path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    let io = |e: std::io::Error| Error::from_io("vendor.write", e);
+    host.fs
+        .write_new(path, bytes, FileMode::Private)
+        .map_err(io)?;
+    host.fs.set_file_mode(path, mode).map_err(io)?;
+    step(host, "write_file")?;
+    host.fs.sync_file(path).map_err(io)?;
+    step(host, "sync_file")
+}
+
+/// Record the last use of a vendor dir for budget eviction.
+pub(crate) fn touch_used(host: &Host<'_>, home: &Home, vendor_id: &str, bytes: u64) -> Result<()> {
+    let body = canonical_json(&json!({"last_used_ms": host.clock.wall_ms(), "bytes": bytes}))?;
+    let path = home.path("build/vendor/used").join(vendor_id);
+    // First creation is durable, so GC always discovers the dir. A later
+    // update is a recency hint (2p P3): a lost or torn one leaves the old
+    // record or an unparsable file, and GC falls back to the vendor dir's
+    // mtime plus the grace window; the pending vendor id is never a
+    // candidate either way.
+    if host.fs.metadata(&path).is_ok() {
+        return xqua_os::replace_unsynced(host.fs, &home.cas_tmp(), &path, &body)
+            .map_err(|e| Error::from_io("vendor.used", e));
+    }
+    atomic_write(host.fs, &home.cas_tmp(), &path, &body, FileMode::Private)
+        .map_err(|e| Error::from_io("vendor.used", e))
+}

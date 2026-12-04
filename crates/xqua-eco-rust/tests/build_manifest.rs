@@ -1,0 +1,752 @@
+//! The build view of manifests (phase 2D): inheritance, targets, features,
+//! platform-gated edges, lints, profiles, and cfg evaluation.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use xqua_eco_rust::{
+    build_manifest::{
+        BuildDepKind, BuildScript, FeatureValue, Lto, parse_build_manifest, parse_root,
+    },
+    cfg::{Cfg, CfgExpr, Platform, parse_cfg, parse_cfg_list},
+    manifest,
+};
+use xqua_os::Host;
+
+fn write(dir: &Path, rel: &str, text: &str) -> PathBuf {
+    let path = dir.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("parent");
+    }
+    fs::write(&path, text).expect("write");
+    path
+}
+
+fn fixture() -> PathBuf {
+    let ws = xqua_test_support::scratch("build-manifest").join("ws");
+    write(
+        &ws,
+        "Cargo.toml",
+        r#"[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/app"]
+
+[workspace.package]
+version = "1.2.3"
+edition = "2024"
+authors = ["A <a@x>", "B <b@x>"]
+license = "MIT"
+readme = "README.md"
+license-file = "LICENSE.txt"
+rust-version = "1.97"
+
+[workspace.dependencies]
+lib-a = { path = "crates/lib-a", version = "1.2.3", features = ["one"], default-features = false }
+plain = "1.0"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", priority = -1, check-cfg = ['cfg(xq)', 'cfg(xr, values("a"))'] }
+
+[workspace.lints.clippy]
+pedantic = { level = "deny", priority = 2 }
+
+[profile.dev]
+debug = true
+opt-level = 0
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package."*"]
+debug = "line-tables-only"
+
+[profile.dev.build-override]
+opt-level = 1
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+inherits = "release"
+
+[profile.test]
+opt-level = 1
+"#,
+    );
+    write(&ws, "README.md", "root readme\n");
+    write(
+        &ws,
+        "crates/lib-a/Cargo.toml",
+        r#"[package]
+name = "lib-a"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+readme.workspace = true
+license-file.workspace = true
+rust-version.workspace = true
+description = """two
+lines"""
+
+[lints]
+workspace = true
+
+[features]
+default = ["one"]
+one = []
+two = ["dep:opt-x", "renamed/f1", "weak?/f2"]
+
+[dependencies]
+opt-x = { version = "0.1", optional = true }
+renamed = { package = "real-name", version = "2", features = ["f0"] }
+weak = { version = "3", optional = true, default_features = false }
+
+[target.'cfg(unix)'.dependencies]
+unix-only = "1"
+
+[target.x86_64-pc-windows-msvc.build-dependencies]
+win-build = "1"
+
+[dev-dependencies]
+dev-x = "1"
+"#,
+    );
+    write(&ws, "crates/lib-a/src/lib.rs", "");
+    write(&ws, "crates/lib-a/build.rs", "fn main() {}\n");
+    write(
+        &ws,
+        "crates/app/Cargo.toml",
+        r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+build = false
+
+[[bin]]
+name = "explicit"
+path = "src/main.rs"
+
+[dependencies]
+lib-a = { workspace = true, features = ["two"], optional = true, default-features = true }
+plain = { workspace = true }
+"#,
+    );
+    write(&ws, "crates/app/README", "readme\n");
+    write(&ws, "crates/app/build.rs", "fn main() {}\n");
+    write(&ws, "crates/app/src/main.rs", "fn main() {}\n");
+    write(&ws, "crates/app/src/bin/tool.rs", "fn main() {}\n");
+    write(&ws, "crates/app/src/bin/multi/main.rs", "fn main() {}\n");
+    write(
+        &ws,
+        "crates/pm/Cargo.toml",
+        r#"[package]
+name = "pm"
+version = "0.1.0"
+edition = "2018"
+links = "pmlink"
+
+[lib]
+proc-macro = true
+path = "src/macros.rs"
+
+[dependencies]
+opt-y = { version = "1", optional = true }
+"#,
+    );
+    write(&ws, "crates/pm/src/macros.rs", "");
+    ws
+}
+
+#[test]
+fn test_build_manifest_parse() {
+    let host = Host::real();
+    let ws = fixture();
+    let workspace = manifest::load_workspace(&host, &ws.join("Cargo.toml")).expect("workspace");
+
+    let root = parse_root(&host, &ws.join("Cargo.toml")).expect("root");
+    assert_eq!(root.resolver.as_deref(), Some("3"));
+    assert_eq!(root.default_members, Some(vec![ws.join("crates/app")]));
+    assert_eq!(root.profiles.dev.debug.as_deref(), Some("2"));
+    assert_eq!(root.profiles.dev.opt_level.as_deref(), Some("0"));
+    assert_eq!(
+        root.profiles.dev.package["sha2"].opt_level.as_deref(),
+        Some("3")
+    );
+    assert_eq!(
+        root.profiles.dev.package["*"].debug.as_deref(),
+        Some("line-tables-only")
+    );
+    assert_eq!(
+        root.profiles
+            .dev
+            .build_override
+            .as_ref()
+            .and_then(|o| o.opt_level.as_deref()),
+        Some("1")
+    );
+    assert_eq!(root.profiles.release.lto, Some(Lto::Fat));
+    assert_eq!(root.profiles.release.codegen_units, Some(1));
+    assert_eq!(root.profiles.release.strip.as_deref(), Some("symbols"));
+
+    let lib_a = parse_build_manifest(&host, &ws.join("crates/lib-a/Cargo.toml"), Some(&workspace))
+        .expect("lib-a");
+    assert_eq!(lib_a.version.to_string(), "1.2.3");
+    assert_eq!(lib_a.edition, "2024");
+    assert_eq!(lib_a.package_fields["AUTHORS"], "A <a@x>:B <b@x>");
+    assert_eq!(lib_a.package_fields["README"], "../../README.md");
+    assert_eq!(lib_a.package_fields["LICENSE_FILE"], "../../LICENSE.txt");
+    assert_eq!(lib_a.package_fields["DESCRIPTION"], "two\nlines");
+    assert_eq!(lib_a.package_fields["HOMEPAGE"], "");
+    assert_eq!(lib_a.package_fields["RUST_VERSION"], "1.97");
+    assert_eq!(lib_a.build, BuildScript::Path(PathBuf::from("build.rs")));
+    let lib = lib_a.lib.as_ref().expect("lib");
+    assert_eq!(lib.name, "lib_a");
+    assert_eq!(lib.crate_types, vec!["lib".to_string()]);
+    assert!(lib_a.bins.is_empty());
+    // Edition 2024: no implicit feature for the optional deps.
+    assert!(!lib_a.features.contains_key("weak"));
+    assert_eq!(
+        lib_a.features["two"],
+        vec![
+            FeatureValue::Dep("opt-x".to_string()),
+            FeatureValue::DepFeature {
+                dep: "renamed".to_string(),
+                feature: "f1".to_string(),
+                weak: false
+            },
+            FeatureValue::DepFeature {
+                dep: "weak".to_string(),
+                feature: "f2".to_string(),
+                weak: true
+            },
+        ]
+    );
+    let renamed = lib_a.deps.iter().find(|d| d.name == "renamed").expect("rn");
+    assert_eq!(renamed.package, "real-name");
+    assert_eq!(renamed.features, vec!["f0".to_string()]);
+    let weak = lib_a.deps.iter().find(|d| d.name == "weak").expect("weak");
+    assert!(weak.optional && !weak.default_features);
+    let unix = lib_a
+        .deps
+        .iter()
+        .find(|d| d.name == "unix-only")
+        .expect("unix");
+    assert_eq!(unix.kind, BuildDepKind::Normal);
+    assert!(matches!(unix.platform, Some(Platform::Cfg(_))));
+    let win = lib_a
+        .deps
+        .iter()
+        .find(|d| d.name == "win-build")
+        .expect("win");
+    assert_eq!(win.kind, BuildDepKind::Build);
+    assert_eq!(
+        win.platform,
+        Some(Platform::Name("x86_64-pc-windows-msvc".to_string()))
+    );
+    assert_eq!(
+        lib_a
+            .deps
+            .iter()
+            .find(|d| d.name == "dev-x")
+            .map(|d| d.kind),
+        Some(BuildDepKind::Dev)
+    );
+    let lint_names: Vec<(&str, &str, i8)> = lib_a
+        .lints
+        .iter()
+        .map(|l| (l.name.as_str(), l.level.as_str(), l.priority))
+        .collect();
+    assert!(lint_names.contains(&("missing_docs", "warn", 0)));
+    assert!(lint_names.contains(&("unexpected_cfgs", "warn", -1)));
+    assert!(lint_names.contains(&("clippy::pedantic", "deny", 2)));
+    assert_eq!(
+        lib_a.check_cfg,
+        vec!["cfg(xq)".to_string(), "cfg(xr, values(\"a\"))".to_string()]
+    );
+
+    let app = parse_build_manifest(&host, &ws.join("crates/app/Cargo.toml"), Some(&workspace))
+        .expect("app");
+    assert_eq!(app.build, BuildScript::None);
+    assert_eq!(app.package_fields["README"], "README");
+    assert_eq!(app.package_fields["AUTHORS"], "");
+    assert!(app.lib.is_none());
+    let bins: Vec<(&str, String)> = app
+        .bins
+        .iter()
+        .map(|b| (b.name.as_str(), b.path.to_string_lossy().into_owned()))
+        .collect();
+    // src/main.rs is taken by `explicit`, so no auto `app` bin.
+    assert_eq!(
+        bins,
+        vec![
+            ("explicit", "src/main.rs".to_string()),
+            ("multi", "src/bin/multi/main.rs".to_string()),
+            ("tool", "src/bin/tool.rs".to_string()),
+        ]
+    );
+    let inherited = app
+        .deps
+        .iter()
+        .find(|d| d.name == "lib-a")
+        .expect("lib-a dep");
+    assert_eq!(
+        inherited.features,
+        vec!["one".to_string(), "two".to_string()]
+    );
+    assert!(inherited.optional);
+    assert!(
+        inherited.default_features,
+        "member true beats workspace false"
+    );
+    assert_eq!(inherited.path, Some(ws.join("crates/lib-a")));
+    // Edition 2021: the optional dep gets an implicit feature.
+    assert_eq!(
+        app.features["lib-a"],
+        vec![FeatureValue::Dep("lib-a".to_string())]
+    );
+
+    let pm = parse_build_manifest(&host, &ws.join("crates/pm/Cargo.toml"), Some(&workspace))
+        .expect("pm");
+    let lib = pm.lib.expect("pm lib");
+    assert!(lib.proc_macro);
+    assert_eq!(lib.crate_types, vec!["proc-macro".to_string()]);
+    assert_eq!(lib.path, PathBuf::from("src/macros.rs"));
+    assert_eq!(pm.links.as_deref(), Some("pmlink"));
+    assert_eq!(pm.package_fields["README"], "");
+    assert_eq!(
+        pm.features["opt-y"],
+        vec![FeatureValue::Dep("opt-y".to_string())]
+    );
+
+    // Profile refusals.
+    for (body, needle) in [
+        (
+            "[profile.dev]\nsplit-debuginfo = \"packed\"\n",
+            "split-debuginfo",
+        ),
+        ("[profile.dev]\nrpath = true\n", "rpath"),
+        ("[profile.release]\nlto = \"thin\"\n", "lto"),
+        ("[profile.dev]\ntrim-paths = true\n", "trim-paths"),
+        ("[profile.custom]\ninherits = \"release\"\n", "custom"),
+        (
+            "[profile.dev.package.\"foo@1.0\"]\nopt-level = 1\n",
+            "foo@1.0",
+        ),
+        ("[profile.dev.package.foo]\nlto = true\n", "lto"),
+        (
+            "[profile.dev.build-override]\ninherits = \"dev\"\n",
+            "inherits",
+        ),
+        ("[profile.dev]\nwhatever = 1\n", "whatever"),
+    ] {
+        let dir = xqua_test_support::scratch("profile-refusal");
+        write(
+            &dir,
+            "Cargo.toml",
+            &format!("[workspace]\nmembers = []\n\n{body}"),
+        );
+        let error = parse_root(&host, &dir.join("Cargo.toml")).expect_err(body);
+        assert_eq!(error.code, "conformance.profile_key", "{body}");
+        assert!(error.message.contains(needle), "{body}: {}", error.message);
+    }
+
+    // Every member of this repository.
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let repo = manifest::normalize(&repo);
+    let repo_ws = manifest::load_workspace(&host, &repo.join("Cargo.toml")).expect("repo ws");
+    parse_root(&host, &repo.join("Cargo.toml")).expect("repo root");
+    let mut parsed = std::collections::BTreeMap::new();
+    for member in &repo_ws.members {
+        let built = parse_build_manifest(&host, &member.manifest_path, Some(&repo_ws))
+            .unwrap_or_else(|e| panic!("{}: {e:?}", member.name));
+        parsed.insert(member.name.clone(), built);
+    }
+    assert_eq!(
+        parsed["xqua-test-support"].package_fields["README"],
+        "../../README.md"
+    );
+    assert_eq!(parsed["xqua-rs"].package_fields["README"], "README.md");
+    assert_eq!(parsed["xqua-os"].package_fields["README"], "");
+    assert!(parsed["xqua-cli"].bins.iter().any(|b| b.name == "xqua"));
+    assert_eq!(
+        parsed["xqua-daemon"].lib.as_ref().map(|l| l.name.as_str()),
+        Some("xqua_daemon")
+    );
+    assert!(parsed["xqua-daemon"].bins.iter().any(|b| b.name == "xquad"));
+    assert!(matches!(
+        parsed["xqua-eco-rust"].build,
+        BuildScript::Path(_)
+    ));
+    // No member opts into `[workspace.lints]`, so no lint flags reach rustc.
+    assert!(parsed.values().all(|built| built.lints.is_empty()));
+
+    // Every vendored registry manifest from the probe dir, when configured.
+    if let Some(probe_dir) = std::env::var_os("XQUA_PROBE_DIR") {
+        let probe_dir = std::path::PathBuf::from(probe_dir);
+        let registry = probe_dir.join("cargo-home/registry/src");
+        if let Ok(indexes) = fs::read_dir(&registry) {
+            let mut count = 0;
+            for index in indexes.flatten() {
+                let Ok(packages) = fs::read_dir(index.path()) else {
+                    continue;
+                };
+                for package in packages.flatten() {
+                    let manifest_path = package.path().join("Cargo.toml");
+                    if manifest_path.exists() {
+                        parse_build_manifest(&host, &manifest_path, None)
+                            .unwrap_or_else(|e| panic!("{}: {e:?}", manifest_path.display()));
+                        count += 1;
+                    }
+                }
+            }
+            assert!(count > 0, "registry dir present but no manifests");
+        }
+
+        // Cross-check CARGO_PKG_* against cargo's recorded environment, when the
+        // probe log is present: every package, registry and member alike.
+        let log = probe_dir.join("logs/build-dev.jsonl");
+        if let Ok(text) = fs::read_to_string(&log) {
+            let mut checked = 0;
+            for line in text.lines() {
+                let record: serde_json::Value = serde_json::from_str(line).expect("log line");
+                let env = &record["env"];
+                let Some(manifest_path) = env["CARGO_MANIFEST_PATH"].as_str() else {
+                    continue;
+                };
+                let manifest_path = Path::new(manifest_path);
+                let built = if manifest_path.starts_with(&registry) {
+                    parse_build_manifest(&host, manifest_path, None)
+                } else {
+                    continue;
+                }
+                .unwrap_or_else(|e| panic!("{}: {e:?}", manifest_path.display()));
+                for (key, value) in &built.package_fields {
+                    assert_eq!(
+                        env[format!("CARGO_PKG_{key}")].as_str(),
+                        Some(value.as_str()),
+                        "{} CARGO_PKG_{key}",
+                        manifest_path.display()
+                    );
+                }
+                checked += 1;
+            }
+            assert!(checked > 0);
+        }
+    }
+}
+
+const PRINT_CFG: &str = r#"debug_assertions
+panic="unwind"
+target_abi=""
+target_arch="x86_64"
+target_endian="little"
+target_env="gnu"
+target_family="unix"
+target_feature="fxsr"
+target_feature="sse"
+target_feature="sse2"
+target_has_atomic="16"
+target_has_atomic="32"
+target_has_atomic="64"
+target_has_atomic="8"
+target_has_atomic="ptr"
+target_os="linux"
+target_pointer_width="64"
+target_vendor="unknown"
+unix
+"#;
+
+#[test]
+fn test_cfg_matches() {
+    let cfgs = parse_cfg_list(PRINT_CFG).expect("cfg list");
+    assert!(cfgs.contains(&Cfg::Name("unix".to_string())));
+    assert!(cfgs.contains(&Cfg::KeyPair("target_os".to_string(), "linux".to_string())));
+    assert!(cfgs.contains(&Cfg::KeyPair("target_abi".to_string(), String::new())));
+    for cfg in &cfgs {
+        let text = cfg.to_string();
+        assert_eq!(
+            parse_cfg_list(&text).expect("round trip"),
+            vec![cfg.clone()]
+        );
+    }
+
+    let host = "x86_64-unknown-linux-gnu";
+    let yes = [
+        "cfg(unix)",
+        "cfg(target_os = \"linux\")",
+        "cfg(not(windows))",
+        "cfg(all(unix, target_pointer_width = \"64\"))",
+        "cfg(any(windows, unix))",
+        "cfg(all())",
+        "cfg(all(unix, not(target_os = \"macos\"),))",
+        "x86_64-unknown-linux-gnu",
+    ];
+    let no = [
+        "cfg(windows)",
+        "cfg(target_os = \"macos\")",
+        "cfg(any())",
+        "cfg(not(unix))",
+        "cfg(all(unix, windows))",
+        "x86_64-pc-windows-msvc",
+    ];
+    for text in yes {
+        assert!(
+            Platform::parse(text).expect(text).matches(host, &cfgs),
+            "{text}"
+        );
+    }
+    for text in no {
+        assert!(
+            !Platform::parse(text).expect(text).matches(host, &cfgs),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        parse_cfg("not(unix)").expect("not"),
+        CfgExpr::Not(Box::new(CfgExpr::Value(Cfg::Name("unix".to_string()))))
+    );
+    for bad in [
+        "cfg(unix",
+        "cfg(not(unix, windows))",
+        "cfg(target_os = linux)",
+        "cfg()",
+        "has space",
+    ] {
+        let error = Platform::parse(bad).expect_err(bad);
+        assert_eq!(error.code, "manifest.cfg_invalid", "{bad}");
+    }
+}
+
+#[test]
+fn test_test_targets_and_profiles() {
+    let host = Host::real();
+
+    // 1. [lib].{test,doctest,harness}, [[bin]].{test,harness}, [[test]] in file
+    // order, plus auto-discovery of tests/*.rs and tests/*/main.rs sorted by name.
+    let dir = xqua_test_support::scratch("test-targets-2024");
+    write(
+        &dir,
+        "Cargo.toml",
+        r#"[package]
+name = "sample"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+test = false
+doctest = false
+harness = false
+
+[[bin]]
+name = "cli"
+path = "src/main.rs"
+test = false
+harness = false
+
+[[test]]
+name = "zeta"
+path = "tests/custom_zeta.rs"
+required-features = ["feat-a"]
+edition = "2021"
+harness = false
+
+[[test]]
+name = "alpha_explicit"
+"#,
+    );
+    write(&dir, "src/lib.rs", "");
+    write(&dir, "src/main.rs", "fn main() {}\n");
+    write(&dir, "src/bin/auto_bin.rs", "fn main() {}\n");
+    write(&dir, "tests/custom_zeta.rs", "fn main() {}\n");
+    write(&dir, "tests/alpha_explicit/main.rs", "");
+    write(&dir, "tests/beta.rs", "");
+    write(&dir, "tests/gamma/main.rs", "");
+    // Same name as explicit `zeta` (file tests/zeta.rs) vs explicit path tests/custom_zeta.rs:
+    // skipped because name "zeta" is already explicit.
+    write(&dir, "tests/zeta.rs", "");
+    // Same path as explicit `zeta`: skipped by path check.
+    write(&dir, "tests/not_a_dir/other.rs", "");
+
+    let built = parse_build_manifest(&host, &dir.join("Cargo.toml"), None).expect("sample");
+    let lib = built.lib.expect("lib");
+    assert!(!lib.test);
+    assert!(!lib.doctest);
+    assert!(!lib.harness);
+
+    assert_eq!(built.bins.len(), 2);
+    assert_eq!(built.bins[0].name, "cli");
+    assert!(!built.bins[0].test);
+    assert!(!built.bins[0].harness);
+    assert_eq!(built.bins[1].name, "auto_bin");
+    assert!(built.bins[1].test);
+    assert!(built.bins[1].harness);
+
+    // Explicit targets come first in file order (`zeta`, `alpha_explicit`),
+    // followed by discovered targets sorted by name (`beta`, `gamma`).
+    let summary: Vec<(&str, &str, bool, &str, Vec<&str>)> = built
+        .tests
+        .iter()
+        .map(|t| {
+            (
+                t.name.as_str(),
+                t.path.to_str().expect("utf8"),
+                t.harness,
+                t.edition.as_str(),
+                t.required_features.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (
+                "zeta",
+                "tests/custom_zeta.rs",
+                false,
+                "2021",
+                vec!["feat-a"]
+            ),
+            (
+                "alpha_explicit",
+                "tests/alpha_explicit/main.rs",
+                true,
+                "2024",
+                vec![]
+            ),
+            ("beta", "tests/beta.rs", true, "2024", vec![]),
+            ("gamma", "tests/gamma/main.rs", true, "2024", vec![]),
+        ]
+    );
+
+    // 2. Default [lib] and [[bin]] flags are all true when omitted.
+    let defaults_dir = xqua_test_support::scratch("test-targets-defaults");
+    write(
+        &defaults_dir,
+        "Cargo.toml",
+        "[package]\nname = \"defs\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&defaults_dir, "src/lib.rs", "");
+    write(&defaults_dir, "src/main.rs", "fn main() {}\n");
+    let defs = parse_build_manifest(&host, &defaults_dir.join("Cargo.toml"), None).expect("defs");
+    let def_lib = defs.lib.expect("def lib");
+    assert!(def_lib.test && def_lib.doctest && def_lib.harness);
+    assert_eq!(defs.bins.len(), 1);
+    assert!(defs.bins[0].test && defs.bins[0].harness);
+
+    // 3. Edition 2015 `autotests`: enabled when no [[test]] is declared,
+    // disabled automatically when any [[test]] is declared unless autotests = true.
+    let ed15_no_explicit = xqua_test_support::scratch("test-ed15-auto");
+    write(
+        &ed15_no_explicit,
+        "Cargo.toml",
+        "[package]\nname = \"ed15\"\nversion = \"0.1.0\"\nedition = \"2015\"\n",
+    );
+    write(&ed15_no_explicit, "tests/auto_one.rs", "");
+    let ed15_auto =
+        parse_build_manifest(&host, &ed15_no_explicit.join("Cargo.toml"), None).expect("ed15 auto");
+    assert_eq!(ed15_auto.tests.len(), 1);
+    assert_eq!(ed15_auto.tests[0].name, "auto_one");
+
+    let ed15_explicit = xqua_test_support::scratch("test-ed15-explicit");
+    write(
+        &ed15_explicit,
+        "Cargo.toml",
+        "[package]\nname = \"ed15exp\"\nversion = \"0.1.0\"\nedition = \"2015\"\n\n[[test]]\nname = \"only\"\n",
+    );
+    write(&ed15_explicit, "tests/only.rs", "");
+    write(&ed15_explicit, "tests/ignored.rs", "");
+    let ed15_off =
+        parse_build_manifest(&host, &ed15_explicit.join("Cargo.toml"), None).expect("ed15 off");
+    assert_eq!(
+        ed15_off
+            .tests
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["only"]
+    );
+
+    let ed15_forced = xqua_test_support::scratch("test-ed15-forced");
+    write(
+        &ed15_forced,
+        "Cargo.toml",
+        "[package]\nname = \"ed15on\"\nversion = \"0.1.0\"\nedition = \"2015\"\nautotests = true\n\n[[test]]\nname = \"only\"\n",
+    );
+    write(&ed15_forced, "tests/only.rs", "");
+    write(&ed15_forced, "tests/included.rs", "");
+    let ed15_on =
+        parse_build_manifest(&host, &ed15_forced.join("Cargo.toml"), None).expect("ed15 on");
+    assert_eq!(
+        ed15_on
+            .tests
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["only", "included"]
+    );
+
+    // 4. [profile.test] and [profile.bench] parsing + valid inheritance chains.
+    let prof_ok = xqua_test_support::scratch("profiles-ok");
+    write(
+        &prof_ok,
+        "Cargo.toml",
+        r#"[workspace]
+members = []
+
+[profile.dev]
+inherits = "dev"
+opt-level = 0
+
+[profile.release]
+inherits = "release"
+lto = "fat"
+
+[profile.test]
+inherits = "bench"
+opt-level = 2
+debug-assertions = true
+
+[profile.bench]
+lto = false
+codegen-units = 2
+"#,
+    );
+    let root = parse_root(&host, &prof_ok.join("Cargo.toml")).expect("profiles ok");
+    assert_eq!(root.profiles.dev.inherits.as_deref(), Some("dev"));
+    assert_eq!(root.profiles.release.inherits.as_deref(), Some("release"));
+    assert_eq!(root.profiles.test.inherits.as_deref(), Some("bench"));
+    assert_eq!(root.profiles.test.opt_level.as_deref(), Some("2"));
+    assert_eq!(root.profiles.test.debug_assertions, Some(true));
+    assert_eq!(root.profiles.bench.inherits, None);
+    assert_eq!(root.profiles.bench.lto, Some(Lto::False));
+    assert_eq!(root.profiles.bench.codegen_units, Some(2));
+
+    // 5. Invalid and cyclic profile inheritance refusals (`conformance.profile_key`).
+    for (body, needle) in [
+        ("[profile.dev]\ninherits = \"release\"\n", "dev"),
+        ("[profile.release]\ninherits = \"dev\"\n", "release"),
+        ("[profile.test]\ninherits = \"test\"\n", "test"),
+        ("[profile.bench]\ninherits = \"bench\"\n", "bench"),
+        (
+            "[profile.test]\ninherits = \"bench\"\n[profile.bench]\ninherits = \"test\"\n",
+            "cycle",
+        ),
+        ("[profile.test]\ninherits = \"custom\"\n", "custom"),
+        ("[profile.bench]\ninherits = 1\n", "inherits"),
+    ] {
+        let bad = xqua_test_support::scratch("profiles-bad");
+        write(
+            &bad,
+            "Cargo.toml",
+            &format!("[workspace]\nmembers = []\n\n{body}"),
+        );
+        let err = parse_root(&host, &bad.join("Cargo.toml")).expect_err(body);
+        assert_eq!(err.code, "conformance.profile_key", "{body}");
+        assert!(err.message.contains(needle), "{body}: {}", err.message);
+    }
+}

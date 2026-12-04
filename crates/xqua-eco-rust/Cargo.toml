@@ -1,0 +1,21 @@
+[package]
+name = "xqua-eco-rust"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+description = "Rust workspace discovery, Cargo.toml scope, Cargo.lock, xqua.lock, and toolchain adoption."
+
+[dependencies]
+xqua-os = { workspace = true }
+xqua-cas = { workspace = true }
+toml_edit = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+xqua-test-support = { workspace = true }

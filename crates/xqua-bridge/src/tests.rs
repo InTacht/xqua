@@ -1,0 +1,1717 @@
+//! Unit tests for the bridge internals: ids, argv and config refusals, the
+//! vendor protocol (layout, verification, crash windows, sharing,
+//! escalation, GC races), the build-dir reset and fingerprint rule, and GC.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use serde_json::Value;
+use xqua_build::{RelPath, TreeInput, tree_from_inputs};
+use xqua_cas::{Cas, RootId};
+use xqua_eco_rust::{
+    CargoVersion, RustcVersion, ToolchainIdentity,
+    toolchain::{ResolvedToolchain, ToolchainSource},
+};
+use xqua_fetch::LockedTree;
+use xqua_home::{Home, MapEnv};
+use xqua_os::{
+    DirEntry, Failpoints, Fault, FileMode, Fs, FsKind, Host, LockHandle, LockMode, Meta,
+    NoFailpoints, RealClock, RealFs, lock_with, try_lock_with,
+};
+use xqua_os_sim::SimFaults;
+
+use crate::{
+    BridgeContext, Plan, Purpose, Sub,
+    argv::check_cargo_args,
+    build_dir::{self, Fingerprints},
+    config, gc, parse_bridge_argv, vendor,
+};
+
+static REAL_FS: RealFs = RealFs;
+static CLOCK: RealClock = RealClock;
+static NO_FP: NoFailpoints = NoFailpoints;
+
+fn real_host() -> Host<'static> {
+    Host::new(&REAL_FS, &CLOCK, &NO_FP)
+}
+
+fn home_at(dir: &Path, config: &str) -> Home {
+    std::fs::create_dir_all(dir).expect("home dir");
+    std::fs::write(dir.join("config.toml"), config).expect("config");
+    let host = real_host();
+    let env = MapEnv::new().with_var("XQUA_HOME", dir.to_str().expect("utf8"));
+    let home = Home::resolve(&env, &host)
+        .expect("resolve")
+        .with_lock_deadline(Some(CLOCK_DEADLINE.with(|d| *d)));
+    home.ensure(&host).expect("ensure");
+    home
+}
+
+thread_local! {
+    static CLOCK_DEADLINE: u64 = {
+        use xqua_os::Clock;
+        CLOCK.mono_ns() + 30 * 1_000_000_000
+    };
+}
+
+fn scratch(tag: &str) -> PathBuf {
+    xqua_test_support::scratch(&format!("bridge-{tag}"))
+}
+
+/// Two fetched-looking packages in the CAS.
+fn trees(cas: &Cas<'_>) -> Vec<LockedTree> {
+    let make = |name: &str, files: &[(&str, &[u8], bool)]| {
+        let inputs: Vec<TreeInput> = files
+            .iter()
+            .map(|(path, bytes, exec)| TreeInput::File {
+                path: RelPath::parse(*path).expect("path"),
+                bytes: bytes.to_vec(),
+                exec: *exec,
+            })
+            .collect();
+        LockedTree {
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            checksum: format!("{:0>64}", name.len()),
+            tree: tree_from_inputs(cas, &inputs).expect("tree"),
+        }
+    };
+    vec![
+        make(
+            "alpha",
+            &[
+                ("Cargo.toml", b"[package]\nname = \"alpha\"\n", false),
+                ("src/lib.rs", b"pub fn alpha() {}\n", false),
+                ("src/nested/deep.rs", b"// deep\n", false),
+            ],
+        ),
+        make(
+            "beta",
+            &[
+                ("Cargo.toml", b"[package]\nname = \"beta\"\n", false),
+                ("run.sh", b"#!/bin/sh\n", true),
+            ],
+        ),
+    ]
+}
+
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).expect("meta").permissions().mode() & 0o777
+}
+
+fn set_mode(path: &Path, bits: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).expect("chmod");
+}
+
+const VID: &str = "0123456789abcdef0123456789abcdef";
+
+fn kinds(notes: &[crate::Note]) -> Vec<&'static str> {
+    notes.iter().map(|note| note.kind).collect()
+}
+
+#[test]
+fn test_buildkey_inputs() {
+    let base = crate::buildkey("c1", "t1", "x86_64-unknown-linux-gnu", "f1");
+    assert_eq!(base.len(), 32);
+    assert_eq!(
+        base,
+        crate::buildkey("c1", "t1", "x86_64-unknown-linux-gnu", "f1")
+    );
+    for other in [
+        crate::buildkey("c2", "t1", "x86_64-unknown-linux-gnu", "f1"),
+        crate::buildkey("c1", "t2", "x86_64-unknown-linux-gnu", "f1"),
+        crate::buildkey("c1", "t1", "wasm32-unknown-unknown", "f1"),
+        crate::buildkey("c1", "t1", "x86_64-unknown-linux-gnu", "f2"),
+    ] {
+        assert_ne!(base, other);
+    }
+    // Field boundaries cannot be forged.
+    assert_ne!(
+        crate::buildkey("c1t", "1", "x", "f"),
+        crate::buildkey("c1", "t1", "x", "f")
+    );
+    let config = vec![("/w/.cargo/config.toml".to_string(), "a".repeat(64))];
+    let flags = crate::flags_digest(None, &config);
+    assert_eq!(flags.len(), 64);
+    assert_ne!(flags, crate::flags_digest(Some("-C opt-level=1"), &config));
+    assert_ne!(flags, crate::flags_digest(Some(""), &[]));
+    let changed_byte = vec![("/w/.cargo/config.toml".to_string(), "b".repeat(64))];
+    assert_ne!(flags, crate::flags_digest(None, &changed_byte));
+    let moved = vec![("/v/.cargo/config.toml".to_string(), "a".repeat(64))];
+    assert_ne!(flags, crate::flags_digest(None, &moved));
+    // Order of discovery does not matter, the set does.
+    let two = vec![
+        ("/a/.cargo/config".to_string(), "1".repeat(64)),
+        ("/b/.cargo/config".to_string(), "2".repeat(64)),
+    ];
+    let reversed: Vec<_> = two.iter().cloned().rev().collect();
+    assert_eq!(
+        crate::flags_digest(None, &two),
+        crate::flags_digest(None, &reversed)
+    );
+    // Any config byte moves the buildkey through the digest.
+    let config_scan_a = config::check(
+        Path::new("/w/c"),
+        b"[build]\nrustflags = [\"-Dwarnings\"]\n",
+    )
+    .expect("allowed");
+    let config_scan_b = config::check(
+        Path::new("/w/c"),
+        b"[build]\nrustflags = [\"-Dwarnings\" ]\n",
+    )
+    .expect("allowed");
+    assert_ne!(config_scan_a.sha256, config_scan_b.sha256);
+}
+
+#[test]
+fn test_vendor_id_lock_digest() {
+    let lock = b"version = 4\n";
+    let id = crate::vendor_id(lock);
+    assert_eq!(id.len(), 32);
+    // The id is the lock digest: the path the lock lives at is not an input.
+    let dir = scratch("vendor-id");
+    std::fs::write(dir.join("a.lock"), lock).expect("write");
+    std::fs::create_dir_all(dir.join("elsewhere")).expect("dir");
+    std::fs::write(dir.join("elsewhere/Cargo.lock"), lock).expect("write");
+    assert_eq!(
+        crate::vendor_id(&std::fs::read(dir.join("a.lock")).expect("read")),
+        crate::vendor_id(&std::fs::read(dir.join("elsewhere/Cargo.lock")).expect("read"))
+    );
+    assert_ne!(id, crate::vendor_id(b"version = 4\n\n"));
+    assert_ne!(
+        crate::fallback_checkout_id(Path::new("/a")),
+        crate::fallback_checkout_id(Path::new("/b"))
+    );
+}
+
+#[test]
+fn test_bridge_arg_refusals() {
+    let s = |items: &[&str]| -> Vec<String> { items.iter().map(|s| s.to_string()).collect() };
+    for refused in [
+        s(&["--config", "build.jobs=1"]),
+        s(&["--config=build.jobs=1"]),
+        s(&["--target-dir", "/x"]),
+        s(&["--target-dir=/x"]),
+        s(&["--manifest-path", "Cargo.toml"]),
+        s(&["--manifest-path=Cargo.toml"]),
+        s(&["-Zunstable-options"]),
+        s(&["-Z", "build-std"]),
+        s(&["-vZunstable-options"]),
+        s(&["-vvZ", "build-std"]),
+        s(&["--release", "-qZbuild-std"]),
+        s(&["-pappZ"]),
+        s(&["+nightly"]),
+        s(&["--target", "a", "--target", "b"]),
+        s(&["--target=a", "--target", "b"]),
+        s(&["--target"]),
+    ] {
+        let error = check_cargo_args(&refused).expect_err(&format!("{refused:?} must refuse"));
+        assert_eq!(error.code, "conformance.argv_refused", "{refused:?}");
+        assert_eq!(error.exit, 2);
+    }
+    // After `--`, every form reaches cargo unchanged.
+    let after = s(&[
+        "-p",
+        "app",
+        "--",
+        "--config",
+        "x",
+        "--target-dir=y",
+        "--manifest-path",
+        "z",
+        "-Zunstable-options",
+        "-vZbuild-std",
+    ]);
+    let checked = check_cargo_args(&after).expect("after -- passes");
+    assert_eq!(checked.passed, after);
+    // --offline, --locked, --frozen are dropped; the bridge adds --frozen.
+    let dropped = check_cargo_args(&s(&["--offline", "--locked", "--frozen", "--release"]))
+        .expect("accepted");
+    assert_eq!(dropped.passed, s(&["--release"]));
+    let target = check_cargo_args(&s(&["--target=wasm32-unknown-unknown"])).expect("target");
+    assert_eq!(target.target.as_deref(), Some("wasm32-unknown-unknown"));
+
+    // The xqua argv shape.
+    let parsed = parse_bridge_argv(&s(&["xqua", "test", "--via", "cargo", "--", "--nocapture"]))
+        .expect("parse")
+        .expect("bridge");
+    assert_eq!(parsed.sub(), Sub::Test);
+    assert_eq!(parsed.cargo_args(), s(&["--", "--nocapture"]).as_slice());
+    assert!(
+        parse_bridge_argv(&s(&["cargo", "build"]))
+            .expect("not xqua")
+            .is_none()
+    );
+    assert!(
+        parse_bridge_argv(&s(&["xqua", "run"]))
+            .expect("not a bridge")
+            .is_none()
+    );
+    // build, check, and test without --via belong to the native engine.
+    for engine in [
+        s(&["xqua", "build"]),
+        s(&["xqua", "check", "--release", "-p", "x"]),
+        s(&["xqua", "test", "--lib", "--", "--nocapture"]),
+        s(&["xqua", "test", "--", "--via", "cargo"]),
+    ] {
+        assert!(
+            parse_bridge_argv(&engine).expect("engine argv").is_none(),
+            "{engine:?}"
+        );
+    }
+    for later in [s(&["xqua", "clippy"]), s(&["xqua", "clippy", "--release"])] {
+        let error = parse_bridge_argv(&later).expect_err("later slice");
+        assert_eq!(error.code, "conformance.unsupported", "{later:?}");
+        assert_eq!(error.message, "clippy is a later slice; use --via cargo");
+    }
+    for unsupported in [
+        s(&["xqua", "build", "--via", "native"]),
+        s(&["xqua", "build", "--release", "--via", "cargo"]),
+    ] {
+        let error = parse_bridge_argv(&unsupported).expect_err("unsupported");
+        assert_eq!(error.code, "conformance.unsupported", "{unsupported:?}");
+    }
+    for gate in [
+        s(&["xqua", "build", "--in", "s", "--via", "cargo"]),
+        s(&["xqua", "build", "--json", "--via", "cargo"]),
+        s(&["xqua", "check", "--in=s", "--via", "cargo"]),
+    ] {
+        let error = parse_bridge_argv(&gate).expect_err("gate argv");
+        assert_eq!(error.code, "gate.bridge_argv", "{gate:?}");
+    }
+}
+
+#[test]
+fn test_bridge_config_refused() {
+    let refused: &[(&str, &str)] = &[
+        ("[source.crates-io]\nreplace-with = \"x\"\n", "source"),
+        ("[registries.x]\nindex = \"https://x\"\n", "registries"),
+        ("[patch.crates-io]\nfoo = { path = \"x\" }\n", "patch"),
+        ("paths = [\"x\"]\n", "paths"),
+        ("include = [\"extra.toml\"]\n", "include"),
+        ("[unstable]\nbuild-std = [\"core\"]\n", "unstable"),
+        ("[build]\nrustc = \"/bin/false\"\n", "build.rustc"),
+        (
+            "[build]\nrustc-wrapper = \"sccache\"\n",
+            "build.rustc-wrapper",
+        ),
+        ("build.rustc-wrapper = \"sccache\"\n", "build.rustc-wrapper"),
+        (
+            "[build]\nrustc-workspace-wrapper = \"w\"\n",
+            "build.rustc-workspace-wrapper",
+        ),
+        ("[build]\nrustdoc = \"r\"\n", "build.rustdoc"),
+        (
+            "[build]\ntarget = \"wasm32-unknown-unknown\"\n",
+            "build.target",
+        ),
+        (
+            "[target.x86_64-unknown-linux-gnu]\nrunner = \"valgrind\"\n",
+            "target.x86_64-unknown-linux-gnu.runner",
+        ),
+        (
+            "[target.'cfg(unix)']\nrunner = \"valgrind\"\n",
+            "target.cfg(unix).runner",
+        ),
+        ("[env]\nFOO = { value = \"1\", force = true }\n", "env.FOO"),
+        ("[alias]\nbuild = \"run\"\n", "alias.build"),
+        ("[alias]\ncheck = \"run\"\n", "alias.check"),
+        ("[alias]\ntest = \"run\"\n", "alias.test"),
+        ("[alias]\nclippy = \"run -q\"\n", "alias.clippy"),
+        ("[alias]\nx = \"!echo hi\"\n", "alias.x"),
+        ("[alias]\nx = [\"!echo\", \"hi\"]\n", "alias.x"),
+        ("not toml = = =\n", "does not parse"),
+    ];
+    let dir = scratch("config-refused");
+    let worktree = dir.join("outer/ws");
+    let cargo_home = dir.join("cargo-home");
+    std::fs::create_dir_all(&worktree).expect("ws");
+    std::fs::create_dir_all(&cargo_home).expect("cargo home");
+    let host = real_host();
+    let places = [
+        ("worktree", worktree.join(".cargo")),
+        ("ancestor", dir.join("outer/.cargo")),
+        ("cargo home", cargo_home.clone()),
+    ];
+    for (place, cargo_dir) in &places {
+        for (text, key) in refused {
+            std::fs::create_dir_all(cargo_dir).expect("cargo dir");
+            let file = if *place == "cargo home" {
+                cargo_dir.join("config.toml")
+            } else {
+                cargo_dir.join("config")
+            };
+            std::fs::write(&file, text).expect("config");
+            let error = config::scan(&host, &worktree, &cargo_home)
+                .expect_err(&format!("{place}: {key} must refuse"));
+            assert_eq!(error.code, "conformance.config_refused", "{place}: {key}");
+            assert_eq!(error.exit, 2);
+            assert!(
+                error.message.contains(key),
+                "{place}: {key} not named in {}",
+                error.message
+            );
+            std::fs::remove_file(&file).expect("cleanup");
+        }
+    }
+    // Multi-target config passes: unforced [env], alias.xtask, wasm rustflags,
+    // linker, profiles, jobs, target-dir, build-dir.
+    std::fs::write(
+        worktree.join(".cargo/config.toml"),
+        "[env]\nFOO = \"bar\"\nBAZ = { value = \"1\", relative = true }\n\
+         [alias]\nxtask = \"run -p xtask --\"\n\
+         [target.wasm32-unknown-unknown]\nrustflags = [\"-C\", \"target-feature=+simd128\"]\n\
+         [target.x86_64-unknown-linux-gnu]\nlinker = \"clang\"\n\
+         [build]\njobs = 2\ntarget-dir = \"../../target\"\nbuild-dir = \"x\"\nrustflags = \"-Dwarnings\"\n\
+         [profile.dev]\nopt-level = 1\n",
+    )
+    .expect("multi-target config");
+    let found = config::scan(&host, &worktree, &cargo_home).expect("multi-target config passes");
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].linkers,
+        vec!["target.x86_64-unknown-linux-gnu.linker = \"clang\"".to_string()]
+    );
+    assert_eq!(found[0].rustflags.len(), 2, "{:?}", found[0].rustflags);
+}
+
+// ---- vendor -----------------------------------------------------------------
+
+#[test]
+fn test_vendor_layout_and_checksums() {
+    let dir = scratch("vendor-layout");
+    let home = home_at(&dir.join("home"), "[gc]\ngrace_secs = 0\n");
+    let host = real_host();
+    let cas = Cas::new(&home, &host);
+    let trees = trees(&cas);
+    let mut notes = Vec::new();
+    let hold =
+        vendor::ensure(&host, &home, &cas, VID, &trees, Purpose::Gate, &mut notes).expect("ensure");
+    assert_eq!(kinds(&notes), ["vendor.materialized"]);
+    let top = vendor::dir(&home, VID);
+    assert_eq!(mode(&top), 0o755);
+    assert_eq!(mode(&top.join(vendor::MARKER)), 0o444);
+    let mut names: Vec<String> = std::fs::read_dir(&top)
+        .expect("read")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    assert_eq!(names, [".xqua-vendor.json", "alpha-1.0.0", "beta-1.0.0"]);
+    assert_eq!(mode(&top.join("alpha-1.0.0")), 0o555);
+    assert_eq!(mode(&top.join("alpha-1.0.0/src/nested")), 0o555);
+    assert_eq!(mode(&top.join("alpha-1.0.0/src/lib.rs")), 0o444);
+    assert_eq!(mode(&top.join("beta-1.0.0/run.sh")), 0o555);
+    assert_eq!(mode(&top.join("beta-1.0.0/.cargo-checksum.json")), 0o444);
+    let checksum: Value = serde_json::from_slice(
+        &std::fs::read(top.join("alpha-1.0.0/.cargo-checksum.json")).expect("checksum"),
+    )
+    .expect("json");
+    assert_eq!(checksum["package"], Value::from(trees[0].checksum.clone()));
+    use sha2::Digest;
+    let lib = std::fs::read(top.join("alpha-1.0.0/src/lib.rs")).expect("lib");
+    assert_eq!(
+        checksum["files"]["src/lib.rs"],
+        Value::from(hex::encode(sha2::Sha256::digest(&lib)))
+    );
+    assert_eq!(checksum["files"].as_object().expect("files").len(), 3);
+    let marker: Value =
+        serde_json::from_slice(&std::fs::read(top.join(vendor::MARKER)).expect("marker"))
+            .expect("json");
+    assert_eq!(marker["vendor_id"], Value::from(VID));
+    assert_eq!(
+        marker["files_digest"],
+        Value::from(hold.files_digest.clone())
+    );
+    assert_eq!(marker["packages"].as_array().expect("packages").len(), 2);
+    // The marker digest covers every file, the checksum files included.
+    let (digest, _) = vendor::verify(&host, &home, VID)
+        .expect("verify")
+        .expect("good");
+    assert_eq!(digest, hold.files_digest);
+    assert!(
+        cas.root_exists(&vendor::root_id(VID).expect("root"))
+            .expect("root")
+    );
+    // Staging is gone.
+    assert!(!home.path("build/vendor/staging").join(VID).exists());
+}
+
+type Tamper = Box<dyn Fn(&Path)>;
+
+fn tamper_cases() -> Vec<(&'static str, Tamper)> {
+    vec![
+        (
+            "changed file",
+            Box::new(|top: &Path| {
+                let pkg = top.join("alpha-1.0.0");
+                set_mode(&pkg.join("src"), 0o755);
+                set_mode(&pkg.join("src/lib.rs"), 0o644);
+                std::fs::write(pkg.join("src/lib.rs"), "pub fn evil() {}\n").expect("write");
+                set_mode(&pkg.join("src/lib.rs"), 0o444);
+            }),
+        ),
+        (
+            "changed checksum file",
+            Box::new(|top: &Path| {
+                let pkg = top.join("alpha-1.0.0");
+                set_mode(&pkg, 0o755);
+                let path = pkg.join(".cargo-checksum.json");
+                set_mode(&path, 0o644);
+                std::fs::write(&path, "{\"files\":{},\"package\":\"x\"}").expect("write");
+                set_mode(&path, 0o444);
+            }),
+        ),
+        (
+            "extra file",
+            Box::new(|top: &Path| {
+                let pkg = top.join("beta-1.0.0");
+                set_mode(&pkg, 0o755);
+                std::fs::write(pkg.join("extra.rs"), "").expect("write");
+            }),
+        ),
+        (
+            "changed mode",
+            Box::new(|top: &Path| set_mode(&top.join("alpha-1.0.0/Cargo.toml"), 0o555)),
+        ),
+        (
+            "writable dir",
+            Box::new(|top: &Path| set_mode(&top.join("alpha-1.0.0/src"), 0o755)),
+        ),
+        (
+            "writable dir plus extra empty dir",
+            Box::new(|top: &Path| {
+                let pkg = top.join("alpha-1.0.0");
+                set_mode(&pkg, 0o755);
+                std::fs::create_dir(pkg.join("empty")).expect("mkdir");
+            }),
+        ),
+        (
+            "extra empty dir with read-only modes",
+            Box::new(|top: &Path| {
+                let pkg = top.join("beta-1.0.0");
+                set_mode(&pkg, 0o755);
+                std::fs::create_dir(pkg.join("empty")).expect("mkdir");
+                set_mode(&pkg.join("empty"), 0o555);
+                set_mode(&pkg, 0o555);
+            }),
+        ),
+        (
+            "version 1 marker",
+            Box::new(|top: &Path| {
+                let path = top.join(vendor::MARKER);
+                let mut marker: Value =
+                    serde_json::from_slice(&std::fs::read(&path).expect("marker")).expect("json");
+                marker["v"] = Value::from(1);
+                set_mode(&path, 0o644);
+                std::fs::write(&path, serde_json::to_vec(&marker).expect("encode")).expect("write");
+                set_mode(&path, 0o444);
+            }),
+        ),
+        (
+            "missing file",
+            Box::new(|top: &Path| {
+                let pkg = top.join("alpha-1.0.0/src/nested");
+                set_mode(&pkg, 0o755);
+                std::fs::remove_file(pkg.join("deep.rs")).expect("rm");
+            }),
+        ),
+    ]
+}
+
+#[test]
+fn test_vendor_reuse_verifies_files() {
+    let dir = scratch("vendor-reuse");
+    let home = home_at(&dir.join("home"), "[gc]\ngrace_secs = 0\n");
+    let host = real_host();
+    let cas = Cas::new(&home, &host);
+    let trees = trees(&cas);
+    let mut notes = Vec::new();
+    let good = vendor::ensure(&host, &home, &cas, VID, &trees, Purpose::Gate, &mut notes)
+        .expect("ensure")
+        .files_digest;
+    // A clean reuse rehashes and changes nothing.
+    notes.clear();
+    let again =
+        vendor::ensure(&host, &home, &cas, VID, &trees, Purpose::Gate, &mut notes).expect("reuse");
+    assert!(notes.is_empty(), "{:?}", kinds(&notes));
+    assert_eq!(again.files_digest, good);
+    drop(again);
+    for (name, tamper) in tamper_cases() {
+        tamper(&vendor::dir(&home, VID));
+        assert!(
+            vendor::verify(&host, &home, VID).expect("verify").is_none(),
+            "{name}: verify accepted a tampered dir"
+        );
+        notes.clear();
+        let hold =
+            vendor::ensure(&host, &home, &cas, VID, &trees, Purpose::Gate, &mut notes).expect(name);
+        assert_eq!(
+            kinds(&notes),
+            ["vendor.repaired", "vendor.materialized"],
+            "{name}"
+        );
+        assert_eq!(hold.files_digest, good, "{name}: rematerialized digest");
+        let trashed = std::fs::read_dir(crate::trash::trash_root(&home))
+            .expect("trash")
+            .count();
+        assert!(trashed >= 1, "{name}: nothing trashed");
+    }
+}
+
+/// Rulings U13 and H21: a walker panic or a failed walker spawn during a dev
+/// run is not an error. The run rehashes in full to the same digest, and the
+/// next run is served by the stat cache again.
+#[cfg(unix)]
+#[test]
+fn test_vendor_dev_walker_fault_rehashes() {
+    use crate::vendor_stat::tests::{FAULT, Fault};
+    let dir = scratch("vendor-stat-fault");
+    let home = home_at(&dir.join("home"), "[gc]\ngrace_secs = 0\n");
+    let host = real_host();
+    let cas = Cas::new(&home, &host);
+    let trees = trees(&cas);
+    let ensure = || {
+        let mut notes = Vec::new();
+        let hold = vendor::ensure(&host, &home, &cas, VID, &trees, Purpose::Dev, &mut notes);
+        let hold = hold.map(|hold| (hold.verify(), hold.files_digest.clone()));
+        (hold, kinds(&notes).join(","))
+    };
+    let (first, _) = ensure();
+    let good = first.expect("materialize").1;
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert_eq!(ensure().0.expect("record").0, vendor::Verify::Full);
+    let stat = (Ok((vendor::Verify::Stat, good.clone())), String::new());
+    assert_eq!(ensure(), stat, "the stat cache serves a clean run");
+    for fault in [Fault::Panic, Fault::Spawn] {
+        FAULT.with(|f| f.set(fault));
+        let faulted = ensure();
+        FAULT.with(|f| f.set(Fault::None));
+        assert_eq!(
+            faulted,
+            (Ok((vendor::Verify::Full, good.clone())), String::new()),
+            "a faulted walk rehashes"
+        );
+        assert_eq!(ensure(), stat, "the next run is on the stat path");
+    }
+}
+
+/// Dev runs accept an unchanged vendor dir from the stat cache without
+/// rehashing; any changed tuple falls back to the full rehash and repair; a
+/// gate always rehashes.
+#[test]
+fn test_vendor_dev_stat_cache() {
+    let dir = scratch("vendor-stat");
+    let home = home_at(&dir.join("home"), "[gc]\ngrace_secs = 0\n");
+    let host = real_host();
+    let cas = Cas::new(&home, &host);
+    let trees = trees(&cas);
+    let mut notes = Vec::new();
+    let settle = || std::thread::sleep(std::time::Duration::from_millis(1100));
+    let ensure = |purpose: Purpose, notes: &mut Vec<crate::Note>| {
+        notes.clear();
+        let hold = vendor::ensure(&host, &home, &cas, VID, &trees, purpose, notes).expect("ensure");
+        (hold.verify(), hold.files_digest.clone())
+    };
+    // Materialized just now: too recent to record, so the next run rehashes.
+    let (_, good) = ensure(Purpose::Dev, &mut notes);
+    assert_eq!(ensure(Purpose::Dev, &mut notes).0, vendor::Verify::Full);
+    settle();
+    assert_eq!(ensure(Purpose::Dev, &mut notes).0, vendor::Verify::Full);
+    let (verify, digest) = ensure(Purpose::Dev, &mut notes);
+    assert_eq!(
+        (verify, digest.as_str()),
+        (vendor::Verify::Stat, good.as_str()),
+        "nothing changed: no rehash"
+    );
+    assert!(notes.is_empty(), "{:?}", kinds(&notes));
+    assert_eq!(
+        ensure(Purpose::Gate, &mut notes).0,
+        vendor::Verify::Full,
+        "a gate always rehashes"
+    );
+    // A touched file with unchanged bytes rehashes and needs no repair.
+    let lib = vendor::dir(&home, VID).join("alpha-1.0.0/src/lib.rs");
+    let bytes = std::fs::read(&lib).expect("read");
+    set_mode(&lib, 0o644);
+    std::fs::write(&lib, &bytes).expect("rewrite");
+    set_mode(&lib, 0o444);
+    assert_eq!(ensure(Purpose::Dev, &mut notes).0, vendor::Verify::Full);
+    assert!(notes.is_empty(), "{:?}", kinds(&notes));
+    // Ruling H4: edits whose size and mtime match the recorded tuple. A
+    // rename-replace changes only the inode (and ctimes), with the parent's
+    // mtime restored too; a same-size in-place edit changes only the ctime.
+    fn mtime(path: &Path) -> std::time::SystemTime {
+        std::fs::metadata(path)
+            .expect("meta")
+            .modified()
+            .expect("mtime")
+    }
+    fn set_mtime(path: &Path, at: std::time::SystemTime) {
+        std::fs::File::open(path)
+            .expect("open")
+            .set_modified(at)
+            .expect("set mtime");
+    }
+    fn same_size(bytes: &[u8]) -> Vec<u8> {
+        let mut out = bytes.to_vec();
+        let last = out
+            .iter()
+            .rposition(|b| b.is_ascii_alphabetic())
+            .expect("a letter");
+        out[last] = if out[last] == b'x' { b'y' } else { b'x' };
+        out
+    }
+    let rename_replace: Tamper = Box::new(|top: &Path| {
+        let src = top.join("alpha-1.0.0/src");
+        let (lib, tmp) = (src.join("lib.rs"), src.join("lib.rs.new"));
+        let (file_at, dir_at) = (mtime(&lib), mtime(&src));
+        set_mode(&src, 0o755);
+        std::fs::write(&tmp, same_size(&std::fs::read(&lib).expect("read"))).expect("write");
+        set_mode(&tmp, 0o444);
+        set_mtime(&tmp, file_at);
+        std::fs::rename(&tmp, &lib).expect("rename");
+        set_mode(&src, 0o555);
+        set_mtime(&src, dir_at);
+    });
+    let ctime_only: Tamper = Box::new(|top: &Path| {
+        let lib = top.join("alpha-1.0.0/src/lib.rs");
+        let at = mtime(&lib);
+        let bytes = std::fs::read(&lib).expect("read");
+        set_mode(&lib, 0o644);
+        std::fs::write(&lib, same_size(&bytes)).expect("write");
+        set_mtime(&lib, at);
+        set_mode(&lib, 0o444);
+    });
+    let tampers = [
+        ("rename-replace", rename_replace),
+        ("ctime only", ctime_only),
+    ]
+    .into_iter()
+    .chain(tamper_cases());
+    for (name, tamper) in tampers {
+        settle();
+        ensure(Purpose::Dev, &mut notes);
+        assert_eq!(
+            ensure(Purpose::Dev, &mut notes).0,
+            vendor::Verify::Stat,
+            "{name}"
+        );
+        tamper(&vendor::dir(&home, VID));
+        let (verify, digest) = ensure(Purpose::Dev, &mut notes);
+        assert_eq!(
+            verify,
+            vendor::Verify::Full,
+            "{name}: stat cache accepted it"
+        );
+        assert_eq!(
+            kinds(&notes),
+            ["vendor.repaired", "vendor.materialized"],
+            "{name}"
+        );
+        assert_eq!(digest, good, "{name}: rematerialized digest");
+    }
+}
+
+#[test]
+fn test_vendor_markerless() {
+    let dir = scratch("vendor-markerless");
+    let home = home_at(&dir.join("home"), "[gc]\ngrace_secs = 0\n");
+    let host = real_host();
+    let cas = Cas::new(&home, &host);
+    let trees = trees(&cas);
+    let mut notes = Vec::new();
+    drop(
+        vendor::ensure(&host, &home, &cas, VID, &trees, Purpose::Gate, &mut notes).expect("ensure"),
+    );
+    let top = vendor::dir(&home, VID);
+    std::fs::remove_file(top.join(vendor::MARKER)).expect("rm marker");
+    // Every file is still intact, but without a marker the dir is never used.
+    assert!(vendor::verify(&host, &home, VID).expect("verify").is_none());
+    notes.clear();
+    drop(
+        vendor::ensure(&host, &home, &cas, VID, &trees, Purpose::Gate, &mut notes).expect("ensure"),
+    );
+    assert_eq!(kinds(&notes), ["vendor.repaired", "vendor.materialized"]);
+    assert!(top.join(vendor::MARKER).is_file());
+    // A bare directory someone created by hand is trashed the same way.
+    crate::trash::remove_tree(&top);
+    std::fs::create_dir_all(top.join("alpha-1.0.0")).expect("bare");
+    notes.clear();
+    drop(
+        vendor::ensure(&host, &home, &cas, VID, &trees, Purpose::Gate, &mut notes).expect("ensure"),
+    );
+    assert_eq!(kinds(&notes), ["vendor.repaired", "vendor.materialized"]);
+}
+
+/// A real filesystem that logs every durability-relevant operation.
+struct RecordingFs {
+    log: Mutex<Vec<(String, PathBuf)>>,
+}
+
+impl RecordingFs {
+    fn new() -> Self {
+        Self {
+            log: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn push(&self, op: &str, path: &Path) {
+        self.log
+            .lock()
+            .expect("log")
+            .push((op.to_string(), path.to_path_buf()));
+    }
+
+    fn take(&self) -> Vec<(String, PathBuf)> {
+        std::mem::take(&mut *self.log.lock().expect("log"))
+    }
+}
+
+impl Fs for RecordingFs {
+    fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
+        REAL_FS.read(p)
+    }
+    fn open_read(&self, p: &Path) -> io::Result<Box<dyn Read>> {
+        REAL_FS.open_read(p)
+    }
+    fn read_dir(&self, p: &Path) -> io::Result<Vec<DirEntry>> {
+        REAL_FS.read_dir(p)
+    }
+    fn metadata(&self, p: &Path) -> io::Result<Meta> {
+        REAL_FS.metadata(p)
+    }
+    fn create_dir_all(&self, p: &Path) -> io::Result<()> {
+        REAL_FS.create_dir_all(p)
+    }
+    fn write_new(&self, p: &Path, bytes: &[u8], mode: FileMode) -> io::Result<()> {
+        self.push("write", p);
+        REAL_FS.write_new(p, bytes, mode)
+    }
+    fn create_writer(&self, p: &Path, mode: FileMode) -> io::Result<Box<dyn Write>> {
+        REAL_FS.create_writer(p, mode)
+    }
+    fn append(&self, p: &Path, bytes: &[u8]) -> io::Result<()> {
+        REAL_FS.append(p, bytes)
+    }
+    fn sync_file(&self, p: &Path) -> io::Result<()> {
+        self.push("sync_file", p);
+        REAL_FS.sync_file(p)
+    }
+    fn sync_dir(&self, p: &Path) -> io::Result<()> {
+        self.push("sync_dir", p);
+        REAL_FS.sync_dir(p)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.push("rename", from);
+        REAL_FS.rename(from, to)
+    }
+    fn remove_file(&self, p: &Path) -> io::Result<()> {
+        REAL_FS.remove_file(p)
+    }
+    fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+        REAL_FS.hard_link(from, to)
+    }
+    fn set_readonly(&self, p: &Path, on: bool) -> io::Result<()> {
+        REAL_FS.set_readonly(p, on)
+    }
+    fn fs_kind(&self, p: &Path) -> io::Result<FsKind> {
+        REAL_FS.fs_kind(p)
+    }
+    fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+        REAL_FS.canonicalize(p)
+    }
+    fn open_lock(&self, p: &Path) -> io::Result<Box<dyn LockHandle>> {
+        REAL_FS.open_lock(p)
+    }
+    fn file_mode(&self, p: &Path) -> io::Result<Option<u32>> {
+        REAL_FS.file_mode(p)
+    }
+    fn set_file_mode(&self, p: &Path, bits: u32) -> io::Result<()> {
+        REAL_FS.set_file_mode(p, bits)
+    }
+}
+
+#[test]
+fn test_vendor_crash_each_step() {
+    let dir = scratch("vendor-crash");
+    let home = home_at(&dir.join("home"), "[gc]\ngrace_secs = 0\n");
+    let fs = RecordingFs::new();
+    // Count every step on a clean run first, and assert the fsync order.
+    let counting = SimFaults::new();
+    let trees = {
+        let host = Host::new(&fs, &CLOCK, &counting);
+        let cas = Cas::new(&home, &host);
+        let trees = trees(&cas);
+        fs.take();
+        let mut notes = Vec::new();
+        drop(
+            vendor::ensure(&host, &home, &cas, VID, &trees, Purpose::Gate, &mut notes)
+                .expect("clean"),
+        );
+        trees
+    };
+    let log = fs.take();
+    let stage = home.path("build/vendor/staging").join(VID);
+    let position = |op: &str, path: &Path| {
+        log.iter()
+            .position(|(o, p)| o == op && p == path)
+            .unwrap_or_else(|| panic!("{op} {} missing from {log:?}", path.display()))
+    };
+    let marker = stage.join(vendor::MARKER);
+    let marker_write = position("write", &marker);
+    let marker_sync = position("sync_file", &marker);
+    let stage_sync = position("sync_dir", &stage);
+    let rename = position("rename", &stage);
+    for (index, (op, path)) in log.iter().enumerate() {
+        if op == "write" && path != &marker && path.starts_with(&stage) {
+            let synced = position("sync_file", path);
+            assert!(
+                synced < marker_write,
+                "{} synced after the marker",
+                path.display()
+            );
+        }
+        if op == "sync_dir" && path.starts_with(&stage) && path != &stage {
+            assert!(
+                index < marker_write,
+                "{} dir synced after the marker",
+                path.display()
+            );
+        }
+    }
+    assert!(marker_write < marker_sync && marker_sync < stage_sync && stage_sync < rename);
+    let parents: Vec<usize> = log
+        .iter()
+        .enumerate()
+        .filter(|(_, (op, path))| {
+            op == "sync_dir"
+                && (path == &home.path("build/vendor/staging")
+                    || path == &home.path("build/vendor/dirs"))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(parents.len(), 2, "both parents synced: {log:?}");
+    assert!(parents.iter().all(|index| *index > rename));
+
+    let points = [
+        "write_file",
+        "sync_file",
+        "sync_dir",
+        "marker",
+        "marker_sync",
+        "staging_sync",
+        "rename",
+        "parents_sync",
+    ];
+    let mut crashes = 0;
+    for point in points {
+        let total = counting.count(&format!("vendor.{point}"));
+        assert!(total >= 1, "{point} never checked");
+        for occurrence in 1..=total {
+            // Start from no vendor dir and no root.
+            crate::trash::remove_tree(&vendor::dir(&home, VID));
+            let faults = SimFaults::new();
+            faults.crash_on(&format!("vendor.{point}"), occurrence);
+            let host = Host::new(&fs, &CLOCK, &faults);
+            let cas = Cas::new(&home, &host);
+            let mut notes = Vec::new();
+            let error = vendor::ensure(&host, &home, &cas, VID, &trees, Purpose::Gate, &mut notes)
+                .err()
+                .unwrap_or_else(|| panic!("{point}#{occurrence} did not crash"));
+            assert_eq!(error.code, "os.failpoint_crash");
+            crashes += 1;
+            // Absent, or complete and verifiable: never a partial final dir.
+            let top = vendor::dir(&home, VID);
+            if top.exists() {
+                let host = real_host();
+                assert!(
+                    vendor::verify(&host, &home, VID).expect("verify").is_some(),
+                    "{point}#{occurrence} left a partial final dir"
+                );
+            }
+            // Recovery: the next run succeeds and verifies.
+            let host = real_host();
+            let cas = Cas::new(&home, &host);
+            drop(
+                vendor::ensure(&host, &home, &cas, VID, &trees, Purpose::Gate, &mut notes)
+                    .expect("recover"),
+            );
+            assert!(vendor::verify(&host, &home, VID).expect("verify").is_some());
+        }
+    }
+    assert!(crashes >= points.len());
+}
+
+#[test]
+fn test_vendor_shared_concurrent() {
+    let dir = scratch("vendor-shared");
+    let home = home_at(&dir.join("home"), "[gc]\ngrace_secs = 0\n");
+    let host = real_host();
+    let cas = Cas::new(&home, &host);
+    let trees = trees(&cas);
+    let mut notes = Vec::new();
+    let first =
+        vendor::ensure(&host, &home, &cas, VID, &trees, Purpose::Gate, &mut notes).expect("first");
+    // While the first session holds shared, a second one with a tiny
+    // deadline also gets the directory: nobody waits.
+    let home_b = home.clone().with_lock_deadline(Some({
+        use xqua_os::Clock;
+        CLOCK.mono_ns() + 200_000_000
+    }));
+    let handle = std::thread::spawn({
+        let trees = trees.clone();
+        move || {
+            let host = real_host();
+            let cas = Cas::new(&home_b, &host);
+            let mut notes = Vec::new();
+            let held = vendor::ensure(&host, &home_b, &cas, VID, &trees, Purpose::Gate, &mut notes)
+                .map(|hold| hold.files_digest.clone());
+            (held, notes.len())
+        }
+    });
+    let (second, second_notes) = handle.join().expect("thread");
+    assert_eq!(second.expect("second shared holder"), first.files_digest);
+    assert_eq!(second_notes, 0, "the second session materialized again");
+    // An exclusive request is refused while a shared holder lives.
+    let lock = crate::vendor_lock_path(&home, VID);
+    let busy = std::thread::spawn(move || {
+        let host = real_host();
+        try_lock_with(host.fs, &lock, LockMode::Exclusive)
+            .expect("try")
+            .is_none()
+    })
+    .join()
+    .expect("thread");
+    assert!(busy, "exclusive succeeded under a shared holder");
+    drop(first);
+}
+
+/// Failpoints that run a hook when one point is checked.
+struct Hook {
+    point: &'static str,
+    fired: AtomicBool,
+    action: Box<dyn Fn() + Send + Sync>,
+}
+
+impl Failpoints for Hook {
+    fn check(&self, point: &str) -> Result<(), Fault> {
+        if point == self.point && !self.fired.swap(true, Ordering::SeqCst) {
+            (self.action)();
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn test_vendor_escalation_recheck() {
+    let dir = scratch("vendor-escalate");
+    let home = home_at(&dir.join("home"), "[gc]\ngrace_secs = 0\n");
+    let host = real_host();
+    let cas = Cas::new(&home, &host);
+    let trees = trees(&cas);
+    // Between our shared release and our exclusive acquisition, a peer
+    // publishes the directory. We must adopt it, not materialize again.
+    let peer_home = home.clone();
+    let peer_trees = trees.clone();
+    let peer_published = Arc::new(Mutex::new(None::<String>));
+    let published = Arc::clone(&peer_published);
+    let hook = Hook {
+        point: "vendor.escalate",
+        fired: AtomicBool::new(false),
+        action: Box::new(move || {
+            let home = peer_home.clone();
+            let trees = peer_trees.clone();
+            let published = Arc::clone(&published);
+            std::thread::spawn(move || {
+                let host = real_host();
+                let cas = Cas::new(&home, &host);
+                let mut notes = Vec::new();
+                let hold =
+                    vendor::ensure(&host, &home, &cas, VID, &trees, Purpose::Gate, &mut notes)
+                        .expect("peer");
+                assert_eq!(kinds(&notes), ["vendor.materialized"]);
+                *published.lock().expect("published") = Some(hold.files_digest.clone());
+            })
+            .join()
+            .expect("peer thread");
+        }),
+    };
+    let ours = Host::new(&REAL_FS, &CLOCK, &hook);
+    let cas_ours = Cas::new(&home, &ours);
+    let mut notes = Vec::new();
+    let marker_before = None::<std::time::SystemTime>;
+    let hold = vendor::ensure(
+        &ours,
+        &home,
+        &cas_ours,
+        VID,
+        &trees,
+        Purpose::Gate,
+        &mut notes,
+    )
+    .expect("ours");
+    assert!(
+        hook.fired.load(Ordering::SeqCst),
+        "escalation never happened"
+    );
+    assert!(
+        notes.is_empty(),
+        "the peer's publish was not adopted: {:?}",
+        kinds(&notes)
+    );
+    assert_eq!(
+        Some(hold.files_digest.clone()),
+        *peer_published.lock().expect("published")
+    );
+    let _ = marker_before;
+    // The root was re-checked after every reacquire: removing it while we
+    // wait restarts at step 1 and the root is back when we hold the dir.
+    drop(hold);
+    let root = vendor::root_id(VID).expect("root");
+    let gc_home = home.clone();
+    let remover = Hook {
+        point: "vendor.after_retain",
+        fired: AtomicBool::new(false),
+        action: Box::new(move || {
+            let host = real_host();
+            let cas = Cas::new(&gc_home, &host);
+            cas.lock_roots()
+                .expect("roots")
+                .release(&vendor::root_id(VID).expect("root"))
+                .expect("release");
+        }),
+    };
+    let host_r = Host::new(&REAL_FS, &CLOCK, &remover);
+    let cas_r = Cas::new(&home, &host_r);
+    let hold = vendor::ensure(
+        &host_r,
+        &home,
+        &cas_r,
+        VID,
+        &trees,
+        Purpose::Gate,
+        &mut notes,
+    )
+    .expect("restart");
+    assert!(remover.fired.load(Ordering::SeqCst));
+    assert!(
+        cas.root_exists(&root).expect("root"),
+        "held dir without its root"
+    );
+    drop(hold);
+}
+
+#[test]
+fn test_vendor_gc_root_race() {
+    let dir = scratch("vendor-gc-race");
+    let home = home_at(
+        &dir.join("home"),
+        "[gc]\ngrace_secs = 0\n[build]\nvendor_budget_bytes = 0\n",
+    );
+    let host = real_host();
+    let cas = Cas::new(&home, &host);
+    let trees = trees(&cas);
+    let root = vendor::root_id(VID).expect("root");
+    let mut notes = Vec::new();
+    let hold =
+        vendor::ensure(&host, &home, &cas, VID, &trees, Purpose::Gate, &mut notes).expect("ensure");
+    vendor::touch_used(&host, &home, VID, hold.bytes).expect("used");
+    // A GC pass over budget while the dir is in use skips it (rank 21 busy):
+    // the dir and its root stay, and a grace 0 CAS sweep keeps every tree.
+    // The GC is another process: run it on another thread so the rank
+    // tracker sees only its own locks.
+    let gc_notes = on_thread(&home, |host, home, cas| {
+        gc::collect(host, home, cas, None, None, true)
+    })
+    .expect("gc");
+    assert!(
+        !gc_notes.iter().any(|note| note.kind == "build.evicted"),
+        "{gc_notes:?}"
+    );
+    assert!(cas.root_exists(&root).expect("root"));
+    assert!(vendor::verify(&host, &home, VID).expect("verify").is_some());
+    on_thread(&home, |_, _, cas| cas.gc(false).map(|_| ())).expect("cas gc");
+    for tree in &trees {
+        cas.get_tree(&tree.tree)
+            .expect("tree kept under a used vendor dir");
+    }
+    drop(hold);
+    // A GC that runs between a materializer's retain and its shared lock
+    // evicts the dir and its root; the materializer sees the root gone,
+    // restarts at step 1, and ends holding a verified dir with its root.
+    let gc_home = home.clone();
+    let racer = Hook {
+        point: "vendor.after_retain",
+        fired: AtomicBool::new(false),
+        action: Box::new(move || {
+            let host = real_host();
+            let cas = Cas::new(&gc_home, &host);
+            let notes = gc::collect(&host, &gc_home, &cas, None, None, true).expect("racing gc");
+            assert!(
+                notes.iter().any(|note| note.kind == "build.evicted"),
+                "the racing GC evicted nothing: {notes:?}"
+            );
+            cas.gc(false).expect("racing cas gc");
+        }),
+    };
+    // The fetch root still protects the trees, as `xqua fetch` leaves it.
+    let fetch_root = RootId::parse("fetch-test").expect("root");
+    let keys: Vec<String> = trees
+        .iter()
+        .map(|tree| tree.tree.as_str().to_string())
+        .collect();
+    cas.retain(&fetch_root, &keys).expect("fetch root");
+    let host_r = Host::new(&REAL_FS, &CLOCK, &racer);
+    let cas_r = Cas::new(&home, &host_r);
+    let mut notes = Vec::new();
+    let hold = vendor::ensure(
+        &host_r,
+        &home,
+        &cas_r,
+        VID,
+        &trees,
+        Purpose::Gate,
+        &mut notes,
+    )
+    .expect("restart");
+    assert!(racer.fired.load(Ordering::SeqCst));
+    assert!(
+        cas.root_exists(&root).expect("root"),
+        "used dir without root"
+    );
+    assert!(vendor::verify(&host, &home, VID).expect("verify").is_some());
+    assert_eq!(
+        kinds(&notes),
+        ["vendor.materialized"],
+        "the evicted dir was rebuilt"
+    );
+    // With the vendor dir held, a grace 0 sweep keeps every tree even after
+    // the fetch root is gone.
+    let fetch_root_peer = fetch_root.clone();
+    on_thread(&home, move |_, _, cas| cas.release(&fetch_root_peer)).expect("drop fetch root");
+    on_thread(&home, |_, _, cas| cas.gc(false).map(|_| ())).expect("cas gc");
+    for tree in &trees {
+        cas.get_tree(&tree.tree)
+            .expect("tree kept by the vendor root");
+    }
+    drop(hold);
+}
+
+#[test]
+fn test_vendor_gc_recheck_and_unused() {
+    let budget = "[build]\nvendor_budget_bytes = 0\n";
+    let evicted = |notes: &[crate::Note]| {
+        notes
+            .iter()
+            .filter(|note| note.kind == "build.evicted")
+            .count()
+    };
+    // A vendor dir with no `used` file (its run died before `finish`) is seen
+    // by GC with its mtime as last use, but only after the grace window.
+    for (grace, expect_evicted) in [(3600, false), (0, true)] {
+        let dir = scratch(&format!("vendor-gc-unused-{grace}"));
+        let home = home_at(
+            &dir.join("home"),
+            &format!("[gc]\ngrace_secs = {grace}\n{budget}"),
+        );
+        let host = real_host();
+        let cas = Cas::new(&home, &host);
+        let trees = trees(&cas);
+        let mut notes = Vec::new();
+        drop(
+            vendor::ensure(&host, &home, &cas, VID, &trees, Purpose::Gate, &mut notes)
+                .expect("ensure"),
+        );
+        assert!(!home.path("build/vendor/used").join(VID).exists());
+        let notes = on_thread(&home, |host, home, cas| {
+            gc::collect(host, home, cas, None, None, true)
+        })
+        .expect("gc");
+        assert_eq!(
+            evicted(&notes) == 1,
+            expect_evicted,
+            "grace {grace}: {notes:?}"
+        );
+        assert_eq!(
+            vendor::dir(&home, VID).exists(),
+            !expect_evicted,
+            "grace {grace}"
+        );
+        assert_eq!(
+            cas.root_exists(&vendor::root_id(VID).expect("root"))
+                .expect("root"),
+            !expect_evicted,
+            "grace {grace}"
+        );
+    }
+    // Under rank 21 the GC re-checks the candidate: a run that used the dir
+    // after the candidates were read keeps it.
+    let dir = scratch("vendor-gc-recheck");
+    let home = home_at(
+        &dir.join("home"),
+        &format!("[gc]\ngrace_secs = 0\n{budget}"),
+    );
+    let host = real_host();
+    let cas = Cas::new(&home, &host);
+    let trees = trees(&cas);
+    let mut notes = Vec::new();
+    let hold =
+        vendor::ensure(&host, &home, &cas, VID, &trees, Purpose::Gate, &mut notes).expect("ensure");
+    let bytes = hold.bytes;
+    drop(hold);
+    vendor::touch_used(&host, &home, VID, bytes).expect("used");
+    let used = home.path("build/vendor/used").join(VID);
+    let hook = Hook {
+        point: "gc.vendor_locked",
+        fired: AtomicBool::new(false),
+        action: Box::new(move || {
+            let body = format!("{{\"bytes\":{bytes},\"last_used_ms\":{}}}", u64::MAX / 2);
+            std::fs::write(&used, body).expect("peer use");
+        }),
+    };
+    let gc_home = home.clone();
+    let (notes, fired) = std::thread::spawn(move || {
+        let host = Host::new(&REAL_FS, &CLOCK, &hook);
+        let cas = Cas::new(&gc_home, &host);
+        let notes = gc::collect(&host, &gc_home, &cas, None, None, true).expect("gc");
+        (notes, hook.fired.load(Ordering::SeqCst))
+    })
+    .join()
+    .expect("gc thread");
+    assert!(fired, "the GC never locked the candidate");
+    assert_eq!(evicted(&notes), 0, "{notes:?}");
+    assert!(vendor::verify(&host, &home, VID).expect("verify").is_some());
+    assert!(
+        cas.root_exists(&vendor::root_id(VID).expect("root"))
+            .expect("root")
+    );
+}
+
+// ---- build dir and GC -------------------------------------------------------
+
+fn fake_plan(home: &Home, root: &Path, buildkey: &str, purpose: Purpose) -> Plan {
+    let version = RustcVersion {
+        release: "1.97.1".to_string(),
+        commit_hash: "0".repeat(40),
+        host: "x86_64-unknown-linux-gnu".to_string(),
+        full: "rustc 1.97.1".to_string(),
+    };
+    let cargo = CargoVersion {
+        stdout: "cargo 1.97.1".to_string(),
+        stderr: String::new(),
+    };
+    let identity = ToolchainIdentity::new(
+        "x86_64-unknown-linux-gnu",
+        "1.97.1",
+        &"0".repeat(40),
+        &cargo,
+    );
+    Plan {
+        sub: Sub::Build,
+        ctx: BridgeContext {
+            root: root.to_path_buf(),
+            cwd_rel: RelPath::parse(".").expect("rel"),
+            checkout_id: format!("checkout-{buildkey}"),
+            session: None,
+            purpose,
+        },
+        workspace_root: root.to_path_buf(),
+        toolchain: ResolvedToolchain {
+            channel: "path".to_string(),
+            source: ToolchainSource::Path,
+            rustc: PathBuf::from("/bin/false"),
+            cargo: PathBuf::from("/bin/false"),
+            version,
+            cargo_version: "cargo 1.97.1".to_string(),
+            identity,
+            targets: BTreeSet::new(),
+        },
+        target: "x86_64-unknown-linux-gnu".to_string(),
+        configs: Vec::new(),
+        rustflags: None,
+        flags_digest: "f".repeat(64),
+        buildkey: buildkey.to_string(),
+        vendor_id: VID.to_string(),
+        trees: Vec::new(),
+        path_packages: vec!["app".to_string(), "app-core".to_string()],
+        packages: BTreeMap::from([("alpha 1.0.0".to_string(), "a".repeat(64))]),
+        cargo_argv: Vec::new(),
+        env: BTreeMap::new(),
+        cargo_home: home
+            .path("build/cargo-homes")
+            .join(format!("checkout-{buildkey}")),
+        build_dir: home.path("build/cargo/dirs").join(buildkey),
+        vendor_dir: vendor::dir(home, VID),
+        target_dir: root.join("target"),
+        jobs: 1,
+        unpinned: false,
+        clippy: None,
+    }
+}
+
+#[test]
+fn test_build_dir_reset_on_checksum_change() {
+    let dir = scratch("build-reset");
+    let home = home_at(&dir.join("home"), "[gc]\ngrace_secs = 0\n");
+    let host = real_host();
+    let key = "b".repeat(32);
+    let mut plan = fake_plan(&home, &dir, &key, Purpose::Dev);
+    let mut notes = Vec::new();
+    drop(build_dir::prepare(&host, &home, &plan, &mut notes).expect("first"));
+    std::fs::create_dir_all(plan.build_dir.join("debug/deps")).expect("build dir");
+    std::fs::write(plan.build_dir.join("debug/deps/libalpha.rlib"), "old").expect("artifact");
+    // Same checksum: kept.
+    drop(build_dir::prepare(&host, &home, &plan, &mut notes).expect("same"));
+    assert!(notes.is_empty());
+    assert!(plan.build_dir.join("debug/deps/libalpha.rlib").exists());
+    // A changed checksum for the same name and version resets the dir, from
+    // a dev run (shared, escalated) and from a gate run (exclusive).
+    for purpose in [Purpose::Dev, Purpose::Gate] {
+        plan.ctx.purpose = purpose;
+        let checksum = if plan.packages["alpha 1.0.0"] == "a".repeat(64) {
+            "c".repeat(64)
+        } else {
+            "a".repeat(64)
+        };
+        plan.packages.insert("alpha 1.0.0".to_string(), checksum);
+        std::fs::create_dir_all(plan.build_dir.join("debug/deps")).expect("build dir");
+        std::fs::write(plan.build_dir.join("debug/deps/libalpha.rlib"), "old").expect("artifact");
+        notes.clear();
+        drop(build_dir::prepare(&host, &home, &plan, &mut notes).expect("reset"));
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.kind == "build.dir_reset"
+                    && note.data["reason"] == "checksum_changed"),
+            "{purpose:?}: {notes:?}"
+        );
+        assert!(!plan.build_dir.join("debug/deps/libalpha.rlib").exists());
+    }
+}
+
+#[test]
+fn test_gate_fingerprint_rule() {
+    let dir = scratch("fingerprints");
+    let build = dir.join("build");
+    let names = vec!["app".to_string(), "app-core".to_string()];
+    assert_eq!(
+        build_dir::invalidate_path_fingerprints(&build, &names).expect("absent"),
+        Fingerprints::Empty
+    );
+    let fingerprint = build.join("debug/.fingerprint");
+    let triple = build.join("x86_64-unknown-linux-gnu/debug/.fingerprint");
+    let populate = || {
+        for entry in [
+            "app-0123456789abcdef",
+            "app-core-0123456789abcdef",
+            "alpha-0123456789abcdef",
+            "app-core-extra-0123456789abcdef",
+        ] {
+            std::fs::create_dir_all(fingerprint.join(entry)).expect("fp");
+        }
+        for entry in ["app-fedcba9876543210", "app-core-fedcba9876543210"] {
+            std::fs::create_dir_all(triple.join(entry)).expect("fp");
+        }
+    };
+    populate();
+    assert_eq!(
+        build_dir::invalidate_path_fingerprints(&build, &names).expect("removed"),
+        Fingerprints::Removed(4)
+    );
+    assert!(
+        fingerprint.join("alpha-0123456789abcdef").exists(),
+        "a registry dep was touched"
+    );
+    assert!(fingerprint.join("app-core-extra-0123456789abcdef").exists());
+    // A build dir with content but no recognizable path-package entry is an
+    // unrecognized layout, never a silent skip.
+    assert_eq!(
+        build_dir::invalidate_path_fingerprints(&build, &names).expect("unrecognized"),
+        Fingerprints::Unrecognized
+    );
+    // Unrecognized also when only some entries are missing or odd, in the
+    // host dir or a --target triple dir; nothing is removed then.
+    type Break = fn(&Path, &Path);
+    let partial: [(&str, Break); 5] = [
+        ("triple dir lacks a path package", |_, triple| {
+            std::fs::remove_dir_all(triple.join("app-core-fedcba9876543210")).expect("rm");
+        }),
+        ("host dir lacks a path package", |host, _| {
+            std::fs::remove_dir_all(host.join("app-0123456789abcdef")).expect("rm");
+        }),
+        ("entry with a short hash", |host, _| {
+            std::fs::create_dir_all(host.join("app-0123")).expect("odd");
+        }),
+        ("entry that is a file", |_, triple| {
+            std::fs::write(triple.join("beta-0123456789abcdef"), "").expect("odd");
+        }),
+        ("empty fingerprint dir beside a full one", |host, _| {
+            std::fs::create_dir_all(host.join("../../release/.fingerprint")).expect("odd");
+        }),
+    ];
+    for (case, broken) in partial {
+        let _ = std::fs::remove_dir_all(&build);
+        populate();
+        broken(&fingerprint, &triple);
+        assert_eq!(
+            build_dir::invalidate_path_fingerprints(&build, &names).expect(case),
+            Fingerprints::Unrecognized,
+            "{case}"
+        );
+        assert!(
+            triple.join("app-fedcba9876543210").exists(),
+            "{case}: removed before deciding"
+        );
+    }
+    // The gate falls back to a fresh build dir.
+    let home = home_at(&dir.join("home"), "[gc]\ngrace_secs = 0\n");
+    let host = real_host();
+    let key = "d".repeat(32);
+    let plan = fake_plan(&home, &dir, &key, Purpose::Gate);
+    std::fs::create_dir_all(
+        plan.build_dir
+            .join("debug/.fingerprint/other-0123456789abcdef"),
+    )
+    .expect("fp");
+    let mut notes = Vec::new();
+    drop(build_dir::prepare(&host, &home, &plan, &mut notes).expect("gate"));
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.kind == "build.dir_reset"
+                && note.data["reason"] == "fingerprint_layout"),
+        "{notes:?}"
+    );
+    assert!(
+        !plan.build_dir.exists(),
+        "the gate kept an unrecognized build dir"
+    );
+}
+
+/// Run `f` on a fresh thread with its own rank tracker, as a peer process
+/// would.
+fn on_thread<T: Send + 'static>(
+    home: &Home,
+    f: impl FnOnce(&Host<'_>, &Home, &Cas<'_>) -> T + Send + 'static,
+) -> T {
+    let home = home.clone();
+    std::thread::spawn(move || {
+        let host = real_host();
+        let cas = Cas::new(&home, &host);
+        f(&host, &home, &cas)
+    })
+    .join()
+    .expect("peer thread")
+}
+
+fn write_owner(home: &Home, key: &str, root: &Path, last_used_ms: u64, bytes: u64) {
+    let host = real_host();
+    build_dir::write_owner(
+        &host,
+        home,
+        key,
+        &build_dir::Owner {
+            v: 1,
+            checkout_id: format!("checkout-{key}"),
+            root: root.to_string_lossy().into_owned(),
+            session: None,
+            toolchain_id: "t".to_string(),
+            target: "x".to_string(),
+            last_used_ms,
+            bytes,
+            packages: BTreeMap::new(),
+        },
+    )
+    .expect("owner");
+    std::fs::create_dir_all(home.path("build/cargo/dirs").join(key).join("debug")).expect("dir");
+    std::fs::create_dir_all(
+        home.path("build/cargo-homes")
+            .join(format!("checkout-{key}")),
+    )
+    .expect("cargo home");
+}
+
+#[test]
+fn test_bridge_gc() {
+    let dir = scratch("gc");
+    let home = home_at(
+        &dir.join("home"),
+        "[gc]\ngrace_secs = 0\n[build]\ndir_budget_bytes = 250\n",
+    );
+    let host = real_host();
+    let cas = Cas::new(&home, &host);
+    let live = dir.join("live");
+    std::fs::create_dir_all(&live).expect("live");
+    let gone = dir.join("gone");
+    let key = |c: char| c.to_string().repeat(32);
+    write_owner(&home, &key('1'), &gone, 10, 100); // released checkout
+    write_owner(&home, &key('2'), &live, 20, 100); // oldest live
+    write_owner(&home, &key('3'), &live, 30, 100); // locked
+    write_owner(&home, &key('4'), &live, 40, 100); // pending
+    write_owner(&home, &key('5'), &live, 50, 100); // newest
+    let locked = lock_with(
+        host.fs,
+        &crate::build_lock_path(&home, &key('3')),
+        LockMode::Shared,
+        None,
+        host.clock,
+    )
+    .expect("hold 3");
+    let pending = key('4');
+    let notes = on_thread(&home, move |host, home, cas| {
+        gc::collect(host, home, cas, None, Some(&pending), true)
+    })
+    .expect("gc");
+    let evicted: Vec<(String, String)> = notes
+        .iter()
+        .filter(|note| note.kind == "build.evicted")
+        .map(|note| {
+            (
+                note.data["buildkey"].as_str().unwrap_or("").to_string(),
+                note.data["reason"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        evicted,
+        [
+            (key('1'), "released".to_string()),
+            (key('2'), "budget".to_string()),
+            (key('5'), "budget".to_string()),
+        ],
+        "{notes:?}"
+    );
+    for (k, present) in [
+        ('1', false),
+        ('2', false),
+        ('3', true),
+        ('4', true),
+        ('5', false),
+    ] {
+        assert_eq!(
+            home.path("build/cargo/dirs").join(key(k)).exists(),
+            present,
+            "build dir {k}"
+        );
+    }
+    // The released checkout's cargo home goes with it; live ones stay.
+    assert!(
+        !home
+            .path("build/cargo-homes")
+            .join(format!("checkout-{}", key('1')))
+            .exists()
+    );
+    assert!(
+        home.path("build/cargo-homes")
+            .join(format!("checkout-{}", key('3')))
+            .exists()
+    );
+    // Trash is purged after the grace window (0 here) on the next pass.
+    assert!(
+        std::fs::read_dir(crate::trash::trash_root(&home))
+            .expect("trash")
+            .count()
+            > 0
+    );
+    drop(locked);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    gc::collect(&host, &home, &cas, None, Some(&key('4')), true).expect("gc again");
+    // Disk pressure that cannot be relieved exits build.disk_full.
+    let starved = home_at(
+        &dir.join("home2"),
+        "[gc]\ngrace_secs = 0\n[build]\nlow_disk_bytes = 9223372036854775807\n",
+    );
+    let cas2 = Cas::new(&starved, &host);
+    let error = gc::collect(&host, &starved, &cas2, None, None, true).expect_err("disk full");
+    assert_eq!(error.code, "build.disk_full");
+    assert_eq!(error.exit, 2);
+}
+
+#[test]
+fn test_config_env_typed() {
+    use std::path::Path;
+    let path = Path::new("/ws/sub/.cargo/config.toml");
+    let parsed = config::check(
+        path,
+        b"[env]\nPLAIN = \"p\"\nREL = { value = \"a/b\", relative = true }\nUNFORCED = { value = \"u\", force = false }\n",
+    )
+    .expect("typed env");
+    let names: Vec<&str> = parsed.env.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(names, ["PLAIN", "REL", "UNFORCED"]);
+    let plain = &parsed.env[0];
+    assert_eq!(plain.value, "p");
+    assert!(!plain.relative && !plain.force);
+    assert_eq!(plain.base, Path::new("/ws/sub"));
+    let relative = &parsed.env[1];
+    assert_eq!(relative.value, "a/b");
+    assert!(relative.relative);
+    assert_eq!(relative.base, Path::new("/ws/sub"));
+    assert!(!parsed.env[2].force);
+    // force = true stays refused, now read from the typed field.
+    let forced =
+        config::check(path, b"[env]\nF = { value = \"1\", force = true }\n").expect_err("force");
+    assert_eq!(forced.code, "conformance.config_refused");
+    assert!(forced.message.contains("env.F"), "{}", forced.message);
+    // Any other shape or key is refused.
+    for bad in [
+        &b"[env]\nN = 3\n"[..],
+        b"[env]\nN = { value = \"1\", other = true }\n",
+        b"[env]\nN = { relative = true }\n",
+        b"[env]\nN = { value = 1 }\n",
+        b"[env]\nN = { value = \"1\", relative = \"yes\" }\n",
+    ] {
+        let error = config::check(path, bad).expect_err("bad shape");
+        assert_eq!(error.code, "conformance.config_refused");
+        assert!(error.message.contains("env.N"), "{}", error.message);
+    }
+}
+
+#[test]
+fn test_links_override_refused() {
+    use std::path::Path;
+    let path = Path::new("/ws/.cargo/config.toml");
+    // The scan parses the override; the engine refuses it for the host
+    // target, and the bridge leaves it to cargo.
+    let parsed = config::check(
+        path,
+        b"[target.x86_64-unknown-linux-gnu]\nlinker = \"cc\"\nrustflags = [\"-Cx\"]\n\n[target.x86_64-unknown-linux-gnu.foo]\nrustc-link-search = [\"/opt/x\"]\nrustc-link-lib = [\"m\"]\nkey = \"v\"\n\n[target.'cfg(unix)'.bar]\nrustc-link-lib = [\"c\"]\n",
+    )
+    .expect("parse");
+    assert_eq!(
+        parsed.links_overrides.len(),
+        2,
+        "{:?}",
+        parsed.links_overrides
+    );
+    let foo = parsed
+        .links_overrides
+        .iter()
+        .find(|o| o.links == "foo")
+        .expect("foo");
+    assert_eq!(foo.target, "x86_64-unknown-linux-gnu");
+    assert_eq!(foo.keys, ["key", "rustc-link-lib", "rustc-link-search"]);
+    let bar = parsed
+        .links_overrides
+        .iter()
+        .find(|o| o.links == "bar")
+        .expect("bar");
+    assert_eq!(bar.target, "cfg(unix)");
+    // Target settings are never links overrides.
+    assert_eq!(parsed.linkers.len(), 1);
+    assert_eq!(parsed.rustflags.len(), 1);
+}

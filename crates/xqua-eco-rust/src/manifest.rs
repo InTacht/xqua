@@ -1,0 +1,1106 @@
+//! Workspace discovery and the `Cargo.toml` scope 2A consumes: members,
+//! inheritance, targets, dependencies, and the refusals the spec names.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Component, Path, PathBuf},
+};
+
+use semver::{Version, VersionReq};
+use toml_edit::{DocumentMut, Item, Table, Value};
+use xqua_os::{Error, Host, Result};
+
+use crate::lock::{CargoLock, LockSource};
+
+/// The kind of dependency table a requirement came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DepKind {
+    /// `[dependencies]`.
+    Normal,
+    /// `[dev-dependencies]`.
+    Dev,
+    /// `[build-dependencies]`.
+    Build,
+}
+
+/// One dependency requirement from a manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dependency {
+    /// The table key, possibly a rename.
+    pub name: String,
+    /// The actual crate name (`package` override, else the key).
+    pub package: String,
+    /// The declared version requirement.
+    pub version_req: Option<VersionReq>,
+    /// The resolved absolute path for a path dependency.
+    pub path: Option<PathBuf>,
+    /// The git URL for a git dependency.
+    pub git: Option<String>,
+    /// The registry name for an alternate registry.
+    pub registry: Option<String>,
+    /// The declaring table.
+    pub kind: DepKind,
+}
+
+/// One workspace member.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Member {
+    /// The package name.
+    pub name: String,
+    /// The package version after inheritance.
+    pub version: Version,
+    /// The member directory.
+    pub dir: PathBuf,
+    /// The member manifest path.
+    pub manifest_path: PathBuf,
+    /// Every dependency requirement, target-specific included.
+    pub dependencies: Vec<Dependency>,
+}
+
+/// A parsed workspace.
+#[derive(Clone, Debug)]
+pub struct Workspace {
+    /// The workspace root directory.
+    pub root: PathBuf,
+    /// The root manifest path.
+    pub manifest_path: PathBuf,
+    /// Every member, sorted by name.
+    pub members: Vec<Member>,
+    /// `[workspace.package]` scalars, raw.
+    pub workspace_package: BTreeMap<String, Value>,
+    /// `[workspace.dependencies]`, keyed by table key.
+    pub workspace_dependencies: BTreeMap<String, DependencySpec>,
+    /// Unknown-key warnings collected while parsing.
+    pub warnings: Vec<String>,
+}
+
+/// A raw dependency specification, before it is bound to a member.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DependencySpec {
+    /// The actual crate name.
+    pub package: String,
+    /// The version requirement text.
+    pub version: Option<String>,
+    /// A path relative to the workspace root.
+    pub path: Option<String>,
+    /// The git URL.
+    pub git: Option<String>,
+    /// The registry name.
+    pub registry: Option<String>,
+}
+
+/// A parsed single manifest (root or member), used by discovery and closure.
+#[derive(Clone, Debug)]
+pub struct Manifest {
+    /// The manifest path.
+    pub path: PathBuf,
+    /// Whether the manifest declares `[workspace]`.
+    pub is_workspace: bool,
+    /// The package name when present.
+    pub package_name: Option<String>,
+    /// The package version after inheritance, when present.
+    pub package_version: Option<Version>,
+    /// Explicit `package.workspace` directory.
+    pub package_workspace: Option<PathBuf>,
+    /// `[workspace.package]`.
+    pub workspace_package: BTreeMap<String, Value>,
+    /// `[workspace.dependencies]`.
+    pub workspace_dependencies: BTreeMap<String, DependencySpec>,
+    /// Members patterns.
+    pub members: Vec<String>,
+    /// Exclude patterns.
+    pub exclude: Vec<String>,
+    /// `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`, target specific.
+    pub dependencies: Vec<Dependency>,
+    /// The parsed document, kept for unknown-key warnings.
+    pub document: DocumentMut,
+}
+
+/// Read a manifest's bytes into a document, refusing non-UTF-8, a BOM, and
+/// parse errors with the spec's codes.
+pub fn read_document(host: &Host<'_>, path: &Path) -> Result<DocumentMut> {
+    let bytes = host.fs.read(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Error::operational(
+                "manifest.path_missing",
+                format!("{} does not exist", path.display()),
+            )
+        } else {
+            Error::from_io("manifest.read", e)
+        }
+    })?;
+    if bytes.starts_with(b"\xef\xbb\xbf") {
+        return Err(Error::operational(
+            "manifest.utf8",
+            format!("{} starts with a byte order mark", path.display()),
+        ));
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| {
+        Error::operational("manifest.utf8", format!("{} is not UTF-8", path.display()))
+    })?;
+    text.parse::<DocumentMut>()
+        .map_err(|e| Error::operational("manifest.parse", format!("{}: {e}", path.display())))
+}
+
+fn text(value: &Item) -> Option<&str> {
+    value.as_str()
+}
+
+fn table<'a>(doc: &'a DocumentMut, name: &str) -> Option<&'a Table> {
+    doc.get(name).and_then(Item::as_table)
+}
+
+fn string_array(table: &Table, key: &str) -> Result<Vec<String>> {
+    let Some(item) = table.get(key) else {
+        return Ok(Vec::new());
+    };
+    let array = item.as_array().ok_or_else(|| {
+        Error::operational(
+            "manifest.parse",
+            format!("{key} must be an array of strings"),
+        )
+    })?;
+    array
+        .iter()
+        .map(|item| {
+            item.as_str().map(str::to_string).ok_or_else(|| {
+                Error::operational(
+                    "manifest.parse",
+                    format!("{key} must be an array of strings"),
+                )
+            })
+        })
+        .collect()
+}
+
+/// Parse `workspace.dependencies`.
+fn workspace_dependencies(table: Option<&Table>) -> Result<BTreeMap<String, DependencySpec>> {
+    let mut out = BTreeMap::new();
+    let Some(table) = table else {
+        return Ok(out);
+    };
+    for (key, item) in table.iter() {
+        let spec = parse_dependency_spec(key, item, None)?;
+        out.insert(key.to_string(), spec);
+    }
+    Ok(out)
+}
+
+fn parse_dependency_spec(
+    key: &str,
+    item: &Item,
+    inherited: Option<&Item>,
+) -> Result<DependencySpec> {
+    let item = inherited.unwrap_or(item);
+    if let Some(version) = item.as_str() {
+        return Ok(DependencySpec {
+            package: key.to_string(),
+            version: Some(version.to_string()),
+            path: None,
+            git: None,
+            registry: None,
+        });
+    }
+    let table = item.as_table_like().ok_or_else(|| {
+        Error::operational(
+            "manifest.parse",
+            format!("dependency {key} is neither a version string nor a table"),
+        )
+    })?;
+    let package = table
+        .get("package")
+        .and_then(Item::as_str)
+        .unwrap_or(key)
+        .to_string();
+    Ok(DependencySpec {
+        package,
+        version: table
+            .get("version")
+            .and_then(Item::as_str)
+            .map(str::to_string),
+        path: table.get("path").and_then(Item::as_str).map(str::to_string),
+        git: table.get("git").and_then(Item::as_str).map(str::to_string),
+        registry: table
+            .get("registry")
+            .and_then(Item::as_str)
+            .map(str::to_string),
+    })
+}
+
+fn inherited_scalar(
+    table: &Table,
+    key: &str,
+    workspace_package: &BTreeMap<String, Value>,
+    manifest_path: &Path,
+) -> Result<Option<String>> {
+    let Some(item) = table.get(key) else {
+        return Ok(None);
+    };
+    if let Some(sub) = item.as_table_like() {
+        let workspace = sub
+            .get("workspace")
+            .and_then(Item::as_bool)
+            .unwrap_or(false);
+        if workspace {
+            return match workspace_package.get(key) {
+                Some(Value::String(value)) => Ok(Some(value.value().clone())),
+                Some(_) => Err(Error::operational(
+                    "manifest.parse",
+                    format!(
+                        "{}: workspace.package.{key} must be a string",
+                        manifest_path.display()
+                    ),
+                )),
+                None => Err(Error::operational(
+                    "manifest.parse",
+                    format!(
+                        "{}: {key}.workspace = true but workspace.package.{key} is missing",
+                        manifest_path.display()
+                    ),
+                )),
+            };
+        }
+        return Ok(None);
+    }
+    if let Some(value) = item.as_str() {
+        return Ok(Some(value.to_string()));
+    }
+    Err(Error::operational(
+        "manifest.parse",
+        format!(
+            "{}: {key} is neither a string nor a workspace inheritance table",
+            manifest_path.display()
+        ),
+    ))
+}
+
+/// Parse one manifest. `workspace_package` supplies inheritance from the
+/// workspace this manifest belongs to (or its own when it declares one).
+pub fn parse_manifest(
+    host: &Host<'_>,
+    path: &Path,
+    workspace_root_package: Option<&BTreeMap<String, Value>>,
+    workspace_root: Option<&Path>,
+    inherited_dependencies: Option<&BTreeMap<String, DependencySpec>>,
+) -> Result<Manifest> {
+    let document = read_document(host, path)?;
+    if document.get("cargo-features").is_some() {
+        return Err(Error::operational(
+            "manifest.cargo_features_unsupported",
+            format!("{} uses cargo-features", path.display()),
+        ));
+    }
+    if document.get("replace").is_some() {
+        return Err(Error::operational(
+            "manifest.replace_unsupported",
+            format!("{} uses [replace]", path.display()),
+        ));
+    }
+    if document.get("patch").is_some() {
+        return Err(Error::operational(
+            "manifest.patch_unsupported",
+            format!("{} uses [patch]", path.display()),
+        ));
+    }
+    let is_workspace = document.get("workspace").is_some();
+    let own_workspace_package = match table(&document, "workspace") {
+        Some(workspace) => scalar_table(workspace.get("package").and_then(Item::as_table)),
+        None => BTreeMap::new(),
+    };
+    let workspace_package: BTreeMap<String, Value> = if is_workspace {
+        own_workspace_package
+    } else {
+        workspace_root_package.cloned().unwrap_or_default()
+    };
+    let package_table = table(&document, "package");
+    let package_name = package_table
+        .and_then(|package| package.get("name"))
+        .and_then(text)
+        .map(str::to_string);
+    let package_version = match package_table {
+        Some(package) => inherited_scalar(package, "version", &workspace_package, path)?
+            .map(|version| {
+                Version::parse(&version).map_err(|e| {
+                    Error::operational(
+                        "manifest.parse",
+                        format!("{}: bad package version: {e}", path.display()),
+                    )
+                })
+            })
+            .transpose()?,
+        None => None,
+    };
+    let package_workspace = package_table
+        .and_then(|package| package.get("workspace"))
+        .and_then(text)
+        .map(PathBuf::from);
+    let members = match table(&document, "workspace") {
+        Some(workspace) => string_array(workspace, "members")?,
+        None => Vec::new(),
+    };
+    let exclude = match table(&document, "workspace") {
+        Some(workspace) => string_array(workspace, "exclude")?,
+        None => Vec::new(),
+    };
+    let workspace_dependencies = if is_workspace {
+        workspace_dependencies(
+            table(&document, "workspace")
+                .and_then(|workspace| workspace.get("dependencies").and_then(Item::as_table)),
+        )?
+    } else {
+        inherited_dependencies.cloned().unwrap_or_default()
+    };
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let workspace_root = workspace_root.unwrap_or(dir);
+    let dependencies =
+        parse_dependency_tables(&document, &workspace_dependencies, dir, workspace_root)?;
+    Ok(Manifest {
+        path: path.to_path_buf(),
+        is_workspace,
+        package_name,
+        package_version,
+        package_workspace,
+        workspace_package,
+        workspace_dependencies,
+        members,
+        exclude,
+        dependencies,
+        document,
+    })
+}
+
+fn scalar_table(table: Option<&Table>) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    if let Some(table) = table {
+        for (key, item) in table.iter() {
+            if let Some(value) = item.as_value() {
+                out.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    out
+}
+
+fn parse_dependency_tables(
+    document: &DocumentMut,
+    workspace_dependencies: &BTreeMap<String, DependencySpec>,
+    dir: &Path,
+    workspace_root: &Path,
+) -> Result<Vec<Dependency>> {
+    let mut out = Vec::new();
+    for (name, kind) in [
+        ("dependencies", DepKind::Normal),
+        ("dev-dependencies", DepKind::Dev),
+        ("build-dependencies", DepKind::Build),
+    ] {
+        if let Some(table) = table(document, name) {
+            parse_dependency_table(
+                table,
+                workspace_dependencies,
+                dir,
+                workspace_root,
+                kind,
+                &mut out,
+            )?;
+        }
+    }
+    if let Some(targets) = table(document, "target") {
+        for (_cfg, item) in targets.iter() {
+            let Some(target) = item.as_table() else {
+                continue;
+            };
+            for (name, kind) in [
+                ("dependencies", DepKind::Normal),
+                ("dev-dependencies", DepKind::Dev),
+                ("build-dependencies", DepKind::Build),
+            ] {
+                if let Some(table) = target.get(name).and_then(Item::as_table) {
+                    parse_dependency_table(
+                        table,
+                        workspace_dependencies,
+                        dir,
+                        workspace_root,
+                        kind,
+                        &mut out,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_dependency_table(
+    table: &Table,
+    workspace_dependencies: &BTreeMap<String, DependencySpec>,
+    dir: &Path,
+    workspace_root: &Path,
+    kind: DepKind,
+    out: &mut Vec<Dependency>,
+) -> Result<()> {
+    for (key, item) in table.iter() {
+        let inherited = item
+            .as_table_like()
+            .and_then(|sub| sub.get("workspace"))
+            .and_then(Item::as_bool)
+            .unwrap_or(false);
+        let spec = if inherited {
+            match workspace_dependencies.get(key) {
+                Some(spec) => spec.clone(),
+                None => {
+                    return Err(Error::operational(
+                        "manifest.parse",
+                        format!(
+                            "{key}.workspace = true but workspace.dependencies.{key} is missing"
+                        ),
+                    ));
+                }
+            }
+        } else {
+            parse_dependency_spec(key, item, None)?
+        };
+        let path = spec
+            .path
+            .as_ref()
+            .map(|path| normalize(&(if inherited { workspace_root } else { dir }).join(path)));
+        let version_req = match &spec.version {
+            Some(version) => Some(VersionReq::parse(version).map_err(|e| {
+                Error::operational(
+                    "manifest.version_req",
+                    format!("{key}: invalid version requirement {version:?}: {e}"),
+                )
+            })?),
+            None => None,
+        };
+        out.push(Dependency {
+            name: key.to_string(),
+            package: spec.package,
+            version_req,
+            path,
+            git: spec.git,
+            registry: spec.registry,
+            kind,
+        });
+    }
+    Ok(())
+}
+
+/// Normalize an absolute path lexically: remove `.` and resolve `..` without
+/// touching the filesystem.
+pub fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// The directory that contains a manifest, from either a directory or a
+/// `Cargo.toml` path, made absolute.
+fn start_dir(path: Option<&Path>, host: &Host<'_>) -> Result<PathBuf> {
+    let raw = match path {
+        Some(path) => {
+            if path.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml") {
+                path.parent().unwrap_or(Path::new(".")).to_path_buf()
+            } else {
+                path.to_path_buf()
+            }
+        }
+        None => std::env::current_dir()
+            .map_err(|e| Error::operational("manifest.cwd", e.to_string()))?,
+    };
+    if raw.is_absolute() {
+        Ok(normalize(&raw))
+    } else {
+        let cwd = std::env::current_dir()
+            .map_err(|e| Error::operational("manifest.cwd", e.to_string()))?;
+        let absolute = normalize(&cwd.join(raw));
+        // Existing ancestors are canonicalized by the home rule elsewhere; a
+        // lexical absolute path is enough to locate a manifest.
+        let _ = host;
+        Ok(absolute)
+    }
+}
+
+/// Find the workspace root from a starting manifest path or directory.
+///
+/// Discovery is deliberately lenient: it reads only enough TOML to see
+/// `[workspace]` and `package.workspace`, so `xqua lock --check` stays
+/// serialization-only even when a manifest would fail semantic validation.
+pub fn discover_root(host: &Host<'_>, path: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
+    let start = start_dir(path, host)?;
+    let mut current = start.clone();
+    let mut closest: Option<(PathBuf, ManifestLight)> = None;
+    loop {
+        let manifest_path = current.join("Cargo.toml");
+        if host.fs.metadata(&manifest_path).is_ok() {
+            let light = ManifestLight::read(host, &manifest_path)?;
+            if let Some(explicit) = &light.package_workspace {
+                let root_dir = normalize(&current.join(explicit));
+                if !start.starts_with(&root_dir) {
+                    return Err(Error::operational(
+                        "manifest.workspace_outside",
+                        format!(
+                            "{} names a workspace outside the package tree",
+                            manifest_path.display()
+                        ),
+                    ));
+                }
+                let root_manifest = root_dir.join("Cargo.toml");
+                if host.fs.metadata(&root_manifest).is_err() {
+                    return Err(Error::operational(
+                        "manifest.path_missing",
+                        format!("{} does not exist", root_manifest.display()),
+                    ));
+                }
+                return Ok((root_dir, root_manifest));
+            }
+            if light.is_workspace {
+                return Ok((current.clone(), manifest_path));
+            }
+            if closest.is_none() {
+                closest = Some((current.clone(), light));
+            }
+        }
+        if !current.pop() {
+            break;
+        }
+    }
+    match closest {
+        Some((dir, _)) => {
+            let manifest_path = dir.join("Cargo.toml");
+            Ok((dir, manifest_path))
+        }
+        None => Err(Error::operational(
+            "manifest.parse",
+            format!("no Cargo.toml found from {}", start.display()),
+        )),
+    }
+}
+
+struct ManifestLight {
+    is_workspace: bool,
+    package_workspace: Option<PathBuf>,
+}
+
+impl ManifestLight {
+    fn read(host: &Host<'_>, path: &Path) -> Result<Self> {
+        let document = read_document(host, path)?;
+        let is_workspace = document.get("workspace").is_some();
+        let package_workspace = document
+            .get("package")
+            .and_then(Item::as_table)
+            .and_then(|package| package.get("workspace"))
+            .and_then(text)
+            .map(PathBuf::from);
+        Ok(ManifestLight {
+            is_workspace,
+            package_workspace,
+        })
+    }
+}
+
+/// Load a workspace from its root manifest.
+pub fn load_workspace(host: &Host<'_>, root_manifest: &Path) -> Result<Workspace> {
+    let root_dir = root_manifest
+        .parent()
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    let root = parse_manifest(host, root_manifest, None, None, None)?;
+    if !root.is_workspace {
+        // A single package is its own workspace root.
+        let member = member_from_manifest(host, root_manifest, &root.workspace_package, &root)?;
+        return Ok(Workspace {
+            root: root_dir.clone(),
+            manifest_path: root_manifest.to_path_buf(),
+            members: vec![member],
+            workspace_package: root.workspace_package.clone(),
+            workspace_dependencies: root.workspace_dependencies.clone(),
+            warnings: Vec::new(),
+        });
+    }
+    // Resolver: 1, 2, or 3. Resolver 1 only matters to a build: the bridge
+    // hands it to cargo and the native engine refuses it
+    // (`conformance.resolver_v1`).
+    if let Some(resolver) = table(&root.document, "workspace")
+        .and_then(|workspace| workspace.get("resolver"))
+        .and_then(text)
+        && !matches!(resolver, "1" | "2" | "3")
+    {
+        return Err(Error::operational(
+            "manifest.parse",
+            format!("unsupported workspace resolver {resolver:?}"),
+        ));
+    }
+    let dirs = expand_members(host, &root_dir, &root.members, &root.exclude)?;
+    let mut members = Vec::new();
+    let mut seen_names = BTreeSet::new();
+    for dir in dirs {
+        let manifest_path = dir.join("Cargo.toml");
+        let manifest = parse_manifest(
+            host,
+            &manifest_path,
+            Some(&root.workspace_package),
+            Some(&root_dir),
+            Some(&root.workspace_dependencies),
+        )?;
+        if manifest.is_workspace && dir != root_dir {
+            return Err(Error::operational(
+                "manifest.nested_workspace",
+                format!(
+                    "{} declares [workspace] inside a workspace",
+                    manifest_path.display()
+                ),
+            ));
+        }
+        let member =
+            member_from_manifest(host, &manifest_path, &root.workspace_package, &manifest)?;
+        if !seen_names.insert(member.name.clone()) {
+            return Err(Error::operational(
+                "manifest.duplicate_member",
+                format!("two workspace members are named {}", member.name),
+            ));
+        }
+        members.push(member);
+    }
+    members.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(Workspace {
+        root: root_dir,
+        manifest_path: root_manifest.to_path_buf(),
+        members,
+        workspace_package: root.workspace_package,
+        workspace_dependencies: root.workspace_dependencies,
+        warnings: Vec::new(),
+    })
+}
+
+fn member_from_manifest(
+    _host: &Host<'_>,
+    manifest_path: &Path,
+    _workspace_package: &BTreeMap<String, Value>,
+    manifest: &Manifest,
+) -> Result<Member> {
+    let name = manifest.package_name.clone().ok_or_else(|| {
+        Error::operational(
+            "manifest.parse",
+            format!("{} has no [package] name", manifest_path.display()),
+        )
+    })?;
+    let version = manifest.package_version.clone().ok_or_else(|| {
+        Error::operational(
+            "manifest.parse",
+            format!("{} has no package version", manifest_path.display()),
+        )
+    })?;
+    Ok(Member {
+        name,
+        version,
+        dir: manifest_path
+            .parent()
+            .unwrap_or(Path::new("."))
+            .to_path_buf(),
+        manifest_path: manifest_path.to_path_buf(),
+        dependencies: manifest.dependencies.clone(),
+    })
+}
+
+/// Expand member patterns with the in-crate glob subset: `*`, `?`, `**`, and
+/// `[...]` in one component. Braces, negation, and escaped separators refuse.
+fn expand_members(
+    host: &Host<'_>,
+    root: &Path,
+    patterns: &[String],
+    excludes: &[String],
+) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for pattern in patterns {
+        if pattern.contains(['{', '}', '!', '\\']) {
+            return Err(Error::operational(
+                "manifest.glob_unsupported",
+                format!("member pattern {pattern:?} uses unsupported glob syntax"),
+            ));
+        }
+        let components: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty()).collect();
+        let mut matches = Vec::new();
+        walk_glob(host, root, &components, &mut matches)?;
+        if matches.is_empty() {
+            return Err(Error::operational(
+                "manifest.path_missing",
+                format!("workspace member pattern {pattern:?} matched no Cargo.toml"),
+            ));
+        }
+        for dir in matches {
+            if is_excluded(root, &dir, excludes) {
+                continue;
+            }
+            if seen.insert(dir.clone()) {
+                out.push(dir);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn is_excluded(root: &Path, dir: &Path, excludes: &[String]) -> bool {
+    let relative = match dir.strip_prefix(root) {
+        Ok(relative) => relative,
+        Err(_) => return false,
+    };
+    let relative = relative.to_string_lossy().replace('\\', "/");
+    for exclude in excludes {
+        let pattern: Vec<&str> = exclude.split('/').filter(|c| !c.is_empty()).collect();
+        if pattern.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = relative.split('/').filter(|c| !c.is_empty()).collect();
+        if component_glob_path(&pattern, &parts) {
+            return true;
+        }
+    }
+    false
+}
+
+fn component_glob_path(pattern: &[&str], parts: &[&str]) -> bool {
+    match pattern.split_first() {
+        None => parts.is_empty(),
+        Some((component, rest)) if *component == "**" => {
+            if component_glob_path(rest, parts) {
+                return true;
+            }
+            !parts.is_empty() && component_glob_path(pattern, &parts[1..])
+        }
+        Some((component, rest)) => match parts.split_first() {
+            Some((part, tail)) => {
+                component_match(component.as_bytes(), part.as_bytes())
+                    && component_glob_path(rest, tail)
+            }
+            None => false,
+        },
+    }
+}
+
+fn walk_glob(
+    host: &Host<'_>,
+    current: &Path,
+    components: &[&str],
+    out: &mut Vec<PathBuf>,
+) -> Result<()> {
+    if components.is_empty() {
+        if host.fs.metadata(&current.join("Cargo.toml")).is_ok() {
+            out.push(current.to_path_buf());
+        }
+        return Ok(());
+    }
+    let (first, rest) = components.split_first().expect("non-empty");
+    if *first == "**" {
+        // Zero directories.
+        walk_glob(host, current, rest, out)?;
+        let entries = match host.fs.read_dir(current) {
+            Ok(entries) => entries,
+            Err(_) => return Ok(()),
+        };
+        for entry in entries {
+            if !entry.is_dir {
+                continue;
+            }
+            let child = current.join(&entry.name);
+            walk_glob(host, &child, components, out)?;
+        }
+        return Ok(());
+    }
+    if first.contains(['*', '?', '[']) {
+        let entries = match host.fs.read_dir(current) {
+            Ok(entries) => entries,
+            Err(_) => return Ok(()),
+        };
+        for entry in entries {
+            if !entry.is_dir {
+                continue;
+            }
+            if component_match(first.as_bytes(), entry.name.as_bytes()) {
+                let child = current.join(&entry.name);
+                walk_glob(host, &child, rest, out)?;
+            }
+        }
+        return Ok(());
+    }
+    let child = current.join(first);
+    if host.fs.metadata(&child).is_ok() {
+        walk_glob(host, &child, rest, out)?;
+    }
+    Ok(())
+}
+
+/// Match one path component against a glob component.
+fn component_match(pattern: &[u8], text: &[u8]) -> bool {
+    match pattern.first() {
+        None => text.is_empty(),
+        Some(b'*') => {
+            if component_match(&pattern[1..], text) {
+                return true;
+            }
+            !text.is_empty() && component_match(pattern, &text[1..])
+        }
+        Some(b'?') => !text.is_empty() && component_match(&pattern[1..], &text[1..]),
+        Some(b'[') => {
+            let Some((matched, consumed)) = match_class(&pattern[1..], text.first().copied())
+            else {
+                return false;
+            };
+            matched && component_match(&pattern[consumed + 2..], text.get(1..).unwrap_or(&[]))
+        }
+        Some(byte) => text.first() == Some(byte) && component_match(&pattern[1..], &text[1..]),
+    }
+}
+
+/// Match one byte against a `[...]` class. Returns (matched, bytes consumed
+/// including the closing bracket).
+fn match_class(pattern: &[u8], byte: Option<u8>) -> Option<(bool, usize)> {
+    let byte = byte?;
+    let mut index = 0;
+    while index < pattern.len() {
+        if pattern[index] == b']' {
+            return Some((false, index));
+        }
+        if index + 2 < pattern.len() && pattern[index + 1] == b'-' && pattern[index + 2] != b']' {
+            if pattern[index] <= byte && byte <= pattern[index + 2] {
+                // Consume to the closing bracket.
+                let mut end = index + 3;
+                while end < pattern.len() && pattern[end] != b']' {
+                    end += 1;
+                }
+                return Some((true, end));
+            }
+            index += 3;
+            continue;
+        }
+        if pattern[index] == byte {
+            let mut end = index + 1;
+            while end < pattern.len() && pattern[end] != b']' {
+                end += 1;
+            }
+            return Some((true, end));
+        }
+        index += 1;
+    }
+    None
+}
+
+/// The set of `(name, version)` path packages reachable from the members
+/// through path dependencies, following each external package's own workspace
+/// inheritance.
+pub fn path_closure(host: &Host<'_>, workspace: &Workspace) -> Result<BTreeSet<(String, String)>> {
+    let mut out = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    for member in &workspace.members {
+        out.insert((member.name.clone(), member.version.to_string()));
+        for dep in &member.dependencies {
+            if let Some(path) = &dep.path {
+                walk_path_dependency(
+                    host,
+                    path,
+                    &workspace.workspace_package,
+                    &mut seen,
+                    &mut out,
+                )?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn walk_path_dependency(
+    host: &Host<'_>,
+    dir: &Path,
+    workspace_package: &BTreeMap<String, Value>,
+    seen: &mut BTreeSet<PathBuf>,
+    out: &mut BTreeSet<(String, String)>,
+) -> Result<()> {
+    let dir = normalize(dir);
+    if !seen.insert(dir.clone()) {
+        return Ok(());
+    }
+    let manifest_path = dir.join("Cargo.toml");
+    if host.fs.metadata(&manifest_path).is_err() {
+        return Err(Error::operational(
+            "manifest.path_missing",
+            format!("path dependency {} has no Cargo.toml", dir.display()),
+        ));
+    }
+    // An external path dependency resolves inheritance from its own workspace
+    // root, not from the caller's.
+    let (root_dir, root_manifest) = discover_root(host, Some(&dir))?;
+    let (package_table, inherited_dependencies) =
+        if root_dir == normalize(&dir) || root_manifest == manifest_path {
+            (workspace_package.clone(), BTreeMap::new())
+        } else {
+            let root = parse_manifest(host, &root_manifest, None, None, None)?;
+            (root.workspace_package, root.workspace_dependencies)
+        };
+    let manifest = parse_manifest(
+        host,
+        &manifest_path,
+        Some(&package_table),
+        Some(&root_dir),
+        Some(&inherited_dependencies),
+    )?;
+    let name = manifest.package_name.clone().ok_or_else(|| {
+        Error::operational(
+            "manifest.path_missing",
+            format!("{} has no package name", manifest_path.display()),
+        )
+    })?;
+    let version = manifest.package_version.clone().ok_or_else(|| {
+        Error::operational(
+            "manifest.parse",
+            format!("{} has no package version", manifest_path.display()),
+        )
+    })?;
+    out.insert((name, version.to_string()));
+    for dep in &manifest.dependencies {
+        if let Some(path) = &dep.path {
+            walk_path_dependency(host, path, &manifest.workspace_package, seen, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// The crates.io sources 2A accepts.
+pub fn is_crates_io_source(source: &LockSource) -> bool {
+    match source {
+        LockSource::Registry { url, .. } => url == "https://github.com/rust-lang/crates.io-index",
+        LockSource::Sparse { url, .. } => {
+            url == "https://index.crates.io/" || url == "https://index.crates.io"
+        }
+        LockSource::Git { .. } => false,
+    }
+}
+
+// `validate_lock` needs the path closure, which needs the host seam.
+impl Workspace {
+    /// Semantic validation with the host seam available for path closure.
+    pub fn validate_lock(&self, host: &Host<'_>, lock: &CargoLock) -> Result<()> {
+        let closure = path_closure(host, self)?;
+        validate_lock_with_closure(self, lock, &closure)
+    }
+}
+
+fn validate_lock_with_closure(
+    workspace: &Workspace,
+    lock: &CargoLock,
+    closure: &BTreeSet<(String, String)>,
+) -> Result<()> {
+    for package in &lock.packages {
+        if package.replace.is_some() {
+            return Err(Error::operational(
+                "lock.replace_unsupported",
+                format!(
+                    "{} {} is a locked replacement",
+                    package.name, package.version
+                ),
+            ));
+        }
+        if let Some(source) = &package.source {
+            match source {
+                LockSource::Git { .. } => {
+                    return Err(Error::operational(
+                        "lock.git_source_unsupported",
+                        format!("{} {} is a git package", package.name, package.version),
+                    ));
+                }
+                LockSource::Registry { .. } | LockSource::Sparse { .. } => {
+                    if !is_crates_io_source(source) {
+                        return Err(Error::operational(
+                            "lock.registry_unsupported",
+                            format!(
+                                "{} {} uses an unsupported registry source",
+                                package.name, package.version
+                            ),
+                        ));
+                    }
+                    if package.checksum.is_none() {
+                        return Err(Error::operational(
+                            "lock.checksum_missing",
+                            format!("{} {} has no checksum", package.name, package.version),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let mut locked_paths = BTreeSet::new();
+    for package in &lock.packages {
+        if package.source.is_none() {
+            let key = (package.name.clone(), package.version.to_string());
+            locked_paths.insert(key.clone());
+            if !closure.contains(&key) {
+                return Err(Error::operational(
+                    "lock.path_unknown",
+                    format!(
+                        "{} {} is a path package not reachable from a member",
+                        package.name, package.version
+                    ),
+                ));
+            }
+        }
+    }
+    for member in &workspace.members {
+        if !locked_paths.contains(&(member.name.clone(), member.version.to_string())) {
+            return Err(Error::operational(
+                "lock.stale",
+                format!(
+                    "member {} {} is not a path package",
+                    member.name, member.version
+                ),
+            ));
+        }
+        for dep in &member.dependencies {
+            let candidates: Vec<&crate::lock::LockPackage> = lock
+                .packages
+                .iter()
+                .filter(|package| package.name == dep.package)
+                .collect();
+            if candidates.is_empty() {
+                return Err(Error::operational(
+                    "lock.stale",
+                    format!("dependency {} is not locked", dep.package),
+                ));
+            }
+            let satisfied = candidates.iter().any(|package| {
+                let version_ok = dep
+                    .version_req
+                    .as_ref()
+                    .is_none_or(|req| req.matches(&package.version));
+                let kind_ok = if dep.path.is_some() {
+                    package.source.is_none()
+                } else if dep.git.is_some() {
+                    matches!(package.source, Some(LockSource::Git { .. }))
+                } else {
+                    matches!(
+                        package.source,
+                        Some(LockSource::Registry { .. } | LockSource::Sparse { .. })
+                    )
+                };
+                version_ok && kind_ok
+            });
+            if !satisfied {
+                return Err(Error::operational(
+                    "lock.stale",
+                    format!(
+                        "dependency {} is not satisfied by a locked package",
+                        dep.package
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
