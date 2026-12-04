@@ -1,0 +1,21 @@
+[package]
+name = "xqua-cas"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+description = "Content-addressed store: blobs, trees, packs, roots, GC, verify."
+
+[dependencies]
+xqua-os = { workspace = true }
+xqua-home = { workspace = true }
+blake3 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+xqua-os-sim = { workspace = true }
+xqua-os = { workspace = true }

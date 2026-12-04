@@ -1,0 +1,1439 @@
+//! Evidence chain, event log, receipt log, and v1->v2 migration tests.
+
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use serde_json::json;
+use xqua_cas::{
+    Journal, canonical_json,
+    hash::evidence_id,
+    journal::{Draft, Kind, Tail},
+};
+use xqua_home::{HOME_VERSION, Home, MapEnv};
+use xqua_os::{
+    Clock, FileMode, Fs, Host, LockMode, RealClock, RealFs, WalFs, WriteAhead, atomic_write,
+    lock_with, try_lock_with,
+};
+use xqua_os_sim::{SimClock, SimFaults, SimFs};
+use xqua_record::{
+    Actor, Approval, CommandSpec, EventLog, Evidence, EvidenceBody, EvidenceLog, Gate,
+    GateExpectation, JOURNAL_POISON, JournalUpgrade, Receipts, RepoSubject, Subject,
+    VerifiedApprovals, legacy_after_base,
+};
+
+struct Fixture {
+    fs: SimFs,
+    clock: SimClock,
+    faults: SimFaults,
+    home: Home,
+}
+
+fn fixture() -> Fixture {
+    let fs = SimFs::new();
+    let clock = SimClock::new();
+    let faults = SimFaults::new();
+    let home = {
+        let host = Host {
+            fs: &fs,
+            clock: &clock,
+            fp: &faults,
+        };
+        let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+        let home = Home::resolve(&env, &host).expect("resolve");
+        home.ensure_with(&host, None, Some(&JournalUpgrade))
+            .expect("ensure");
+        home
+    };
+    Fixture {
+        fs,
+        clock,
+        faults,
+        home,
+    }
+}
+
+fn make_v1_home(fs: &SimFs, clock: &SimClock, faults: &SimFaults) -> Home {
+    let host = Host {
+        fs,
+        clock,
+        fp: faults,
+    };
+    let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+    let home = Home::resolve(&env, &host).expect("resolve");
+    for dir in ["events", "evidence/records", "cas/tmp", "run", "journal"] {
+        fs.create_dir_all(&home.path(dir)).expect("dir");
+    }
+    atomic_write(
+        fs,
+        &home.cas_tmp(),
+        &home.path("version"),
+        b"1\n",
+        FileMode::Private,
+    )
+    .expect("v1 version");
+    home
+}
+
+fn write_legacy_event(fs: &dyn Fs, home: &Home, seq: u64, kind: &str) {
+    let line = json!({
+        "v": 1,
+        "seq": seq,
+        "ts": seq * 100,
+        "kind": kind,
+        "actor": actor("legacy"),
+        "subject": subject("legacy"),
+        "data": {},
+    });
+    let mut bytes = canonical_json(&line).expect("json");
+    bytes.push(b'\n');
+    atomic_write(
+        fs,
+        &home.cas_tmp(),
+        &home.path(format!("events/{seq:020}.ndjson")),
+        &bytes,
+        FileMode::Private,
+    )
+    .expect("write legacy event");
+}
+
+fn write_legacy_evidence(
+    fs: &dyn Fs,
+    home: &Home,
+    seq: u64,
+    prev: &str,
+    ev_body: EvidenceBody,
+) -> String {
+    let body_bytes = canonical_json(&ev_body).expect("canonical");
+    let id = evidence_id(&body_bytes);
+    let stored = json!({
+        "id": id,
+        "seq": seq,
+        "prev": prev,
+        "v": ev_body.v,
+        "kind": ev_body.kind,
+        "actor": ev_body.actor,
+        "subject": ev_body.subject,
+        "command": ev_body.command,
+        "inputs": ev_body.inputs,
+        "outputs": ev_body.outputs,
+        "exit": ev_body.exit,
+        "started_at": ev_body.started_at,
+        "ended_at": ev_body.ended_at,
+        "body": ev_body.body,
+    });
+    atomic_write(
+        fs,
+        &home.cas_tmp(),
+        &home.path(format!("evidence/records/{id}.json")),
+        &canonical_json(&stored).expect("stored"),
+        FileMode::ReadOnly,
+    )
+    .expect("write legacy record");
+    fs.append(
+        &home.path("evidence/log.ndjson"),
+        format!("{seq} {prev} {id}\n").as_bytes(),
+    )
+    .expect("append legacy log");
+    atomic_write(
+        fs,
+        &home.cas_tmp(),
+        &home.path("evidence/head"),
+        &canonical_json(&json!({"seq": seq, "id": id})).expect("head"),
+        FileMode::Private,
+    )
+    .expect("write legacy head");
+    id
+}
+
+fn actor(session: &str) -> Actor {
+    Actor {
+        user: "user".to_string(),
+        session: session.to_string(),
+        role: "builder".to_string(),
+        tool: "xqua".to_string(),
+    }
+}
+
+fn subject(session: &str) -> Subject {
+    Subject {
+        session: session.to_string(),
+        repos: Vec::new(),
+    }
+}
+
+fn body(kind: &str, session: &str) -> EvidenceBody {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let started_at = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    EvidenceBody {
+        v: 1,
+        kind: kind.to_string(),
+        actor: actor(session),
+        subject: subject(session),
+        command: CommandSpec {
+            tool: "xqua".to_string(),
+            argv: vec!["xqua".to_string()],
+            cwd: "/".to_string(),
+        },
+        inputs: json!({}),
+        outputs: json!({}),
+        exit: 0,
+        started_at,
+        ended_at: started_at + 1,
+        body: json!({}),
+    }
+}
+
+fn gate_body(session: &str, gate: &str) -> EvidenceBody {
+    let mut record = body("gate", session);
+    record.body = json!({"gate": gate});
+    record
+}
+
+fn real_scratch(tag: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+    let dir = base.join("xqua-record-tests").join(format!(
+        "{}-{}-{}",
+        tag,
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    restore_perms_and_remove(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch");
+    std::fs::canonicalize(&dir).expect("canonical scratch")
+}
+
+fn restore_perms_and_remove(dir: &Path) {
+    #[cfg(unix)]
+    if dir.exists() {
+        use std::os::unix::fs::PermissionsExt;
+        for rel in [
+            ".xqua/events",
+            ".xqua/evidence/records",
+            "events",
+            "evidence/records",
+        ] {
+            let p = dir.join(rel);
+            if p.exists() {
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+trait AmbiguousIfDeserialize<Marker> {
+    fn marker() {}
+}
+
+impl<T: ?Sized> AmbiguousIfDeserialize<()> for T {}
+
+impl<T: for<'de> serde::Deserialize<'de>> AmbiguousIfDeserialize<u8> for T {}
+
+#[test]
+fn test_evidence_no_deserialize() {
+    let _ = <Approval as AmbiguousIfDeserialize<_>>::marker;
+    let _ = <VerifiedApprovals as AmbiguousIfDeserialize<_>>::marker;
+}
+
+#[test]
+fn test_evidence_seq_after_crash() {
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let log = EvidenceLog::new(&f.home, &host);
+    let first = log.append(body("action", "s")).expect("first");
+    assert_eq!(first.seq, 1);
+
+    let next = f.faults.count("record.evidence.5") + 1;
+    f.faults.crash_on("record.evidence.5", next);
+    assert!(
+        log.append(body("action", "s")).is_err(),
+        "crash between commit and index line"
+    );
+
+    let third = log.append(body("action", "s")).expect("third");
+    assert_eq!(third.seq, 3, "the crashed sequence must not be reused");
+    let report = log.verify().expect("verify");
+    assert_eq!(report.orphans.len(), 0);
+    assert_eq!(report.checked, 3);
+}
+
+#[test]
+fn test_evidence_duplicate_append_is_idempotent() {
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let log = EvidenceLog::new(&f.home, &host);
+    let first_body = body("action", "s");
+    let first = log.append(first_body.clone()).expect("first");
+    let again = log.append(first_body).expect("duplicate");
+    assert_eq!(again.id, first.id);
+    assert_eq!(again.seq, first.seq);
+    assert_eq!(again.prev, first.prev);
+    let records = log.records().expect("records");
+    assert_eq!(records.len(), 1, "one id has one collapsed record");
+    let report = log.verify().expect("verify");
+    assert_eq!(report.checked, 1);
+}
+
+#[test]
+fn test_evidence_tamper_detection() {
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let log = EvidenceLog::new(&f.home, &host);
+    log.append(body("action", "s")).expect("append");
+    let seg = f.home.path("journal/s000001.jnl");
+    let mut bytes = f.fs.read(&seg).expect("read");
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0x55;
+    {
+        let mut writer = f.fs.create_writer(&seg, FileMode::Private).expect("open");
+        writer.write_all(&bytes).expect("write");
+    }
+    let error = log.verify().expect_err("tamper must fail closed");
+    assert_eq!(error.code, "journal.corrupt");
+}
+
+#[test]
+fn test_evidence_chain_gap_legacy() {
+    let fs = SimFs::new();
+    let clock = SimClock::new();
+    let faults = SimFaults::new();
+    let home = make_v1_home(&fs, &clock, &faults);
+    let host = Host {
+        fs: &fs,
+        clock: &clock,
+        fp: &faults,
+    };
+    let id1 = write_legacy_evidence(&fs, &home, 1, "0", body("action", "s"));
+    let _id2 = write_legacy_evidence(&fs, &home, 2, &id1, body("action", "s"));
+    home.ensure_with(&host, None, Some(&JournalUpgrade))
+        .expect("migrate");
+
+    let log_path = home.path("evidence/log.ndjson");
+    let text = String::from_utf8(fs.read(&log_path).expect("read")).expect("utf8");
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut parts: Vec<&str> = lines[1].split_whitespace().collect();
+    parts[1] = "deadbeef";
+    lines[1] = parts.join(" ");
+    {
+        let mut writer = fs
+            .create_writer(&log_path, FileMode::Private)
+            .expect("open");
+        writer
+            .write_all(format!("{}\n", lines.join("\n")).as_bytes())
+            .expect("write");
+    }
+    let log = EvidenceLog::new(&home, &host);
+    let error = log.verify().expect_err("gap must break the chain");
+    assert_eq!(error.code, "record.chain_break");
+}
+
+#[test]
+fn test_evidence_orphan_approval_not_counted() {
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let log = EvidenceLog::new(&f.home, &host);
+    let author = actor("me");
+    let approved = subject("me");
+
+    // Write an approval-shaped legacy file that never entered the chain.
+    let mut orphan = gate_body("other", "check");
+    orphan.subject = approved.clone();
+    let canonical = canonical_json(&orphan).expect("canonical");
+    let id = evidence_id(&canonical);
+    let stored = json!({
+        "id": id,
+        "seq": 99,
+        "prev": "0",
+        "v": orphan.v,
+        "kind": orphan.kind,
+        "actor": orphan.actor,
+        "subject": orphan.subject,
+        "command": orphan.command,
+        "inputs": orphan.inputs,
+        "outputs": orphan.outputs,
+        "exit": orphan.exit,
+        "started_at": orphan.started_at,
+        "ended_at": orphan.ended_at,
+        "body": orphan.body,
+    });
+    let orphan_path = f.home.path(format!("evidence/records/{id}.json"));
+    f.fs.write_new(
+        &orphan_path,
+        &canonical_json(&stored).expect("canonical"),
+        FileMode::ReadOnly,
+    )
+    .expect("orphan");
+
+    let report = log.verify().expect("verify");
+    assert!(
+        report.orphans.contains(&id),
+        "orphan must be reported: {report:?}"
+    );
+    let error = log
+        .verify_approvals(&author, &approved, &["check".to_string()])
+        .expect_err("an orphan approval must not count");
+    assert_eq!(error.code, "record.approval_missing");
+
+    // A chain-present approval from another session does count.
+    let mut gate = gate_body("other", "check");
+    gate.subject = approved.clone();
+    log.append(gate).expect("append gate");
+    let verified = log
+        .verify_approvals(&author, &approved, &["check".to_string()])
+        .expect("verified");
+    assert_eq!(verified.count(), 1);
+}
+
+#[test]
+fn test_evidence_concurrent_appends() {
+    let dir = real_scratch("evidence-concurrent");
+    let root = dir.join(".xqua");
+    let env = MapEnv::new().with_var("XQUA_HOME", root.to_string_lossy().into_owned());
+    let host = Host::real();
+    let home = Home::resolve(&env, &host).expect("resolve");
+    home.ensure_with(&host, None, Some(&JournalUpgrade))
+        .expect("ensure");
+    let seqs: Vec<u64> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let home_ref = &home;
+            handles.push(scope.spawn(move || {
+                let host = Host::real();
+                let log = EvidenceLog::new(home_ref, &host);
+                log.append(body("action", "s")).expect("append").seq
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("join"))
+            .collect()
+    });
+    let mut sorted = seqs.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, vec![1, 2, 3, 4], "sequences must be unique");
+    let host = Host::real();
+    let log = EvidenceLog::new(&home, &host);
+    let report = log.verify().expect("verify");
+    assert_eq!(report.checked, 4);
+    restore_perms_and_remove(&dir);
+}
+
+#[test]
+fn test_self_approval_refused() {
+    let gate = Gate {
+        id: "check".to_string(),
+        actor: actor("same"),
+        subject: subject("same"),
+    };
+    assert!(
+        Approval::new(&gate, "same").is_err(),
+        "self approval refused"
+    );
+    assert!(Approval::new(&gate, "other").is_ok());
+}
+
+#[test]
+fn test_events_partial_line_and_continuity() {
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let log = EventLog::new(&f.home, &host);
+    let first = log
+        .append("store.add.requested", actor("s"), subject("s"), json!({}))
+        .expect("first");
+    assert_eq!(first, 1);
+    // Append a torn tail frame above the floor in the journal segment.
+    let seg = f.home.path("journal/s000001.jnl");
+    f.fs.append(&seg, b"\x00\x00\x00\x10torn-partial-frame")
+        .expect("torn tail");
+    assert_eq!(log.read_from(None).expect("read").len(), 1);
+    let second = log
+        .append("store.add.completed", actor("s"), subject("s"), json!({}))
+        .expect("second");
+    assert_eq!(second, 2, "torn tail must not consume a sequence");
+    let all = log.read_from(None).expect("read all");
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].seq, 1);
+    assert_eq!(all[1].seq, 2);
+}
+
+#[test]
+fn test_events_replay_prefix() {
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let log = EventLog::new(&f.home, &host);
+    for kind in ["a", "b", "c"] {
+        log.append(kind, actor("s"), subject("s"), json!({}))
+            .expect("append");
+    }
+    let events = log.read_from(Some("v1:1")).expect("replay");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].seq, 2);
+    assert_eq!(events[1].seq, 3);
+    assert!(log.read_from(Some("v1:3")).expect("after last").is_empty());
+    assert!(log.read_from(Some("bad")).is_err());
+
+    // Cursor-based incremental reader returns only newly appended events.
+    let mut cursor = None;
+    let first_batch = log.read_next(None, &mut cursor).expect("first read_next");
+    assert_eq!(first_batch.len(), 3);
+    assert!(cursor.is_some());
+    assert!(
+        log.read_next(Some("v1:3"), &mut cursor)
+            .expect("empty")
+            .is_empty()
+    );
+    log.append("d", actor("s"), subject("s"), json!({}))
+        .expect("append d");
+    let next_batch = log.read_next(Some("v1:3"), &mut cursor).expect("next");
+    assert_eq!(next_batch.len(), 1);
+    assert_eq!(next_batch[0].kind, "d");
+    assert_eq!(next_batch[0].seq, 4);
+}
+
+#[test]
+fn test_events_unknown_kind() {
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let log = EventLog::new(&f.home, &host);
+    log.append(
+        "custom.unknown.kind",
+        actor("s"),
+        subject("s"),
+        json!({"x": 1}),
+    )
+    .expect("append");
+    let events = log.read_from(None).expect("read");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, "custom.unknown.kind");
+    assert_eq!(events[0].data["x"], json!(1));
+}
+
+fn contended(fs: &RealFs, path: &Path, mode: LockMode) -> bool {
+    let fs = *fs;
+    let path = path.to_path_buf();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || try_lock_with(&fs, &path, mode).expect("try").is_none())
+            .join()
+            .expect("join")
+    })
+}
+
+#[test]
+fn test_evidence_then_events_chain_real_fs() {
+    let dir = real_scratch("evidence-events-chain");
+    let fs = RealFs;
+    let clock = RealClock;
+    let deadline = Some(clock.mono_ns() + 5_000_000_000);
+    let evidence = dir.join("evidence/log.lock");
+    let events = dir.join("events/log.lock");
+    let evidence_lock =
+        lock_with(&fs, &evidence, LockMode::Exclusive, deadline, &clock).expect("rank 80");
+    let events_lock =
+        lock_with(&fs, &events, LockMode::Exclusive, deadline, &clock).expect("rank 90");
+    assert!(contended(&fs, &events, LockMode::Exclusive));
+    drop(events_lock);
+    drop(evidence_lock);
+    let events_lock =
+        lock_with(&fs, &events, LockMode::Exclusive, deadline, &clock).expect("rank 90");
+    let error = lock_with(&fs, &evidence, LockMode::Exclusive, deadline, &clock)
+        .err()
+        .expect("descending ranks must be refused");
+    assert_eq!(error.code, "lock.order");
+    drop(events_lock);
+    restore_perms_and_remove(&dir);
+}
+
+#[test]
+fn test_evidence_and_events_concurrent_campaign() {
+    let dir = real_scratch("evidence-events-concurrent");
+    let root = dir.join(".xqua");
+    let env = MapEnv::new().with_var("XQUA_HOME", root.to_string_lossy().into_owned());
+    let host = Host::real();
+    let home = Home::resolve(&env, &host).expect("resolve");
+    home.ensure_with(&host, None, Some(&JournalUpgrade))
+        .expect("ensure");
+    let round = 4;
+    let pairs: Vec<(u64, u64)> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..round {
+            let home_ref = &home;
+            handles.push(scope.spawn(move || {
+                let host = Host::real();
+                let evidence = EvidenceLog::new(home_ref, &host)
+                    .append(body("action", "s"))
+                    .expect("evidence")
+                    .seq;
+                let event = EventLog::new(home_ref, &host)
+                    .append("store.add.completed", actor("s"), subject("s"), json!({}))
+                    .expect("event");
+                (evidence, event)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("join"))
+            .collect()
+    });
+    let mut evidence_seqs: Vec<u64> = pairs.iter().map(|pair| pair.0).collect();
+    let mut event_seqs: Vec<u64> = pairs.iter().map(|pair| pair.1).collect();
+    evidence_seqs.sort_unstable();
+    event_seqs.sort_unstable();
+    assert_eq!(evidence_seqs, (1..=round).collect::<Vec<u64>>());
+    assert_eq!(event_seqs, (1..=round).collect::<Vec<u64>>());
+    let host = Host::real();
+    let report = EvidenceLog::new(&home, &host).verify().expect("verify");
+    assert_eq!(report.checked, round as usize);
+    let events = EventLog::new(&home, &host).read_from(None).expect("read");
+    assert_eq!(events.len(), round as usize);
+    restore_perms_and_remove(&dir);
+}
+
+#[test]
+fn test_events_every_mutation() {
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let log = EventLog::new(&f.home, &host);
+    let ops = ["store.add", "store.release", "store.gc"];
+    for op in ops {
+        log.append(
+            &format!("{op}.requested"),
+            actor("s"),
+            subject("s"),
+            json!({}),
+        )
+        .expect("requested");
+        log.append(
+            &format!("{op}.completed"),
+            actor("s"),
+            subject("s"),
+            json!({}),
+        )
+        .expect("completed");
+    }
+    log.append(
+        "session.land.requested",
+        actor("s"),
+        subject("s"),
+        json!({}),
+    )
+    .expect("land requested");
+    log.append(
+        "session.land_partial",
+        actor("s"),
+        subject("s"),
+        json!({"exit": 4}),
+    )
+    .expect("land partial");
+    let events = log.read_from(None).expect("read");
+    for op in ops {
+        assert!(
+            events.iter().any(|e| e.kind == format!("{op}.requested")),
+            "{op}.requested missing"
+        );
+        assert!(
+            events.iter().any(|e| e.kind == format!("{op}.completed")),
+            "{op}.completed missing"
+        );
+    }
+    assert!(events.iter().any(|e| e.kind == "session.land_partial"));
+}
+
+#[test]
+fn test_records_rejects_tampered_legacy_body_and_broken_prev() {
+    let fs = SimFs::new();
+    let clock = SimClock::new();
+    let faults = SimFaults::new();
+    let home = make_v1_home(&fs, &clock, &faults);
+    let host = Host {
+        fs: &fs,
+        clock: &clock,
+        fp: &faults,
+    };
+    let id1 = write_legacy_evidence(&fs, &home, 1, "0", body("action", "s"));
+    let id2 = write_legacy_evidence(&fs, &home, 2, &id1, body("action", "s"));
+    home.ensure_with(&host, None, Some(&JournalUpgrade))
+        .expect("migrate");
+    let log = EvidenceLog::new(&home, &host);
+
+    // Tamper legacy record body.
+    let p2 = home.path(format!("evidence/records/{id2}.json"));
+    let orig = fs.read(&p2).expect("read");
+    let mut v: serde_json::Value = serde_json::from_slice(&orig).expect("json");
+    v["exit"] = json!(9);
+    fs.create_writer(&p2, FileMode::Private)
+        .expect("open")
+        .write_all(&canonical_json(&v).expect("canon"))
+        .expect("write");
+    assert_eq!(
+        log.records().expect_err("tampered").code,
+        "record.chain_break"
+    );
+
+    // Restore valid body but break prev.
+    v["exit"] = json!(0);
+    v["prev"] = json!("deadbeef");
+    fs.create_writer(&p2, FileMode::Private)
+        .expect("open")
+        .write_all(&canonical_json(&v).expect("canon"))
+        .expect("write");
+    assert_eq!(
+        log.records().expect_err("broken prev").code,
+        "record.chain_break"
+    );
+}
+
+#[test]
+fn test_gate_argv_digest_lookup() {
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let log = EvidenceLog::new(&f.home, &host);
+    let approved = subject("me");
+    let mut gate = body("gate", "me");
+    gate.subject = approved.clone();
+    gate.body = json!({
+        "gate_name": "check",
+        "argv_digest": "ab".repeat(32),
+    });
+    log.append(gate).expect("gate");
+    assert_eq!(
+        log.gate_argv_digest("check", "me", &approved)
+            .expect("lookup"),
+        Some("ab".repeat(32))
+    );
+    assert!(
+        log.gate_argv_digest("check", "me", &subject("other"))
+            .expect("lookup")
+            .is_none()
+    );
+}
+
+#[test]
+fn test_events_drain_cas_pack_cut_notice() {
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let cas = xqua_cas::Cas::new(&f.home, &host);
+    let (a, b) = (b"record-a".as_slice(), b"record-b".as_slice());
+    cas.put_record(&xqua_cas::hash::record_key(a), a)
+        .expect("a");
+    cas.put_record(&xqua_cas::hash::record_key(b), b)
+        .expect("b");
+    let pack = f.home.path("cas/packs/p0.pack");
+    let mut bytes = f.fs.read(&pack).expect("pack");
+    let b_key = xqua_cas::hash::record_key(b);
+    f.fs.remove_file(
+        &f.home
+            .path("cas/packs/index")
+            .join(&b_key[..2])
+            .join(&b_key),
+    )
+    .expect("drop index");
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0x55;
+    f.fs.create_writer(&pack, FileMode::Private)
+        .expect("rewrite")
+        .write_all(&bytes)
+        .expect("rewrite");
+    cas.put_record(&xqua_cas::hash::record_key(b), b)
+        .expect("the append cuts the torn frame");
+
+    // A deferred append never drains notices.
+    let wal = WriteAhead::new();
+    let wal_fs = WalFs::new(&f.fs, &wal);
+    let dev_host = Host {
+        fs: &wal_fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let deferred = dev_host.deferred().expect("deferred");
+    let dev_log = EventLog::new(&f.home, &dev_host);
+    let seq1 = dev_log
+        .append_deferred(
+            &deferred,
+            "test.deferred",
+            actor("s1"),
+            subject("s1"),
+            json!({}),
+        )
+        .expect("deferred append");
+    assert_eq!(seq1, 1);
+    assert!(
+        !cas.notices().expect("notices").is_empty(),
+        "deferred append must not drain notices"
+    );
+    dev_host.barrier().expect("barrier");
+
+    // A durable append drains pending notices before its own event in one commit.
+    let log = EventLog::new(&f.home, &host);
+    let seq = log
+        .append("test.after", actor("s1"), subject("s1"), json!({}))
+        .expect("append");
+    assert_eq!(seq, 3);
+    let events = log.read_from(None).expect("read");
+    let kinds: Vec<_> = events.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(kinds, ["test.deferred", "cas.pack_cut", "test.after"]);
+    let cut = xqua_cas::PACK_HEADER_BYTES + 4 + 64 + a.len();
+    assert_eq!(
+        events[1].data,
+        json!({"pack": "p0", "offset": cut, "dropped_bytes": 4 + 64 + b.len()})
+    );
+    assert!(cas.notices().expect("notices").is_empty());
+    log.append("test.again", actor("s1"), subject("s1"), json!({}))
+        .expect("append");
+    assert_eq!(log.read_from(Some("v1:3")).expect("read").len(), 1);
+}
+
+struct NoticeFaultFs {
+    inner: SimFs,
+    fail_list: bool,
+    fail_remove: bool,
+}
+
+impl NoticeFaultFs {
+    fn notice(p: &Path) -> bool {
+        p.to_string_lossy().contains("cas/notices")
+    }
+}
+
+impl Fs for NoticeFaultFs {
+    fn read(&self, p: &Path) -> std::io::Result<Vec<u8>> {
+        self.inner.read(p)
+    }
+    fn open_read(&self, p: &Path) -> std::io::Result<Box<dyn std::io::Read>> {
+        self.inner.open_read(p)
+    }
+    fn read_dir(&self, p: &Path) -> std::io::Result<Vec<xqua_os::DirEntry>> {
+        if self.fail_list && Self::notice(p) {
+            return Err(std::io::Error::other("injected notice listing failure"));
+        }
+        self.inner.read_dir(p)
+    }
+    fn metadata(&self, p: &Path) -> std::io::Result<xqua_os::Meta> {
+        self.inner.metadata(p)
+    }
+    fn create_dir_all(&self, p: &Path) -> std::io::Result<()> {
+        self.inner.create_dir_all(p)
+    }
+    fn write_new(&self, p: &Path, bytes: &[u8], mode: FileMode) -> std::io::Result<()> {
+        self.inner.write_new(p, bytes, mode)
+    }
+    fn create_writer(&self, p: &Path, mode: FileMode) -> std::io::Result<Box<dyn std::io::Write>> {
+        self.inner.create_writer(p, mode)
+    }
+    fn append(&self, p: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        self.inner.append(p, bytes)
+    }
+    fn truncate(&self, p: &Path, len: u64) -> std::io::Result<()> {
+        self.inner.truncate(p, len)
+    }
+    fn sync_file(&self, p: &Path) -> std::io::Result<()> {
+        self.inner.sync_file(p)
+    }
+    fn sync_dir(&self, p: &Path) -> std::io::Result<()> {
+        self.inner.sync_dir(p)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+        if self.fail_remove && Self::notice(p) {
+            return Err(std::io::Error::other("injected notice removal failure"));
+        }
+        self.inner.remove_file(p)
+    }
+    fn hard_link(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.inner.hard_link(from, to)
+    }
+    fn set_readonly(&self, p: &Path, on: bool) -> std::io::Result<()> {
+        self.inner.set_readonly(p, on)
+    }
+    fn fs_kind(&self, p: &Path) -> std::io::Result<xqua_os::FsKind> {
+        self.inner.fs_kind(p)
+    }
+    fn open_lock(&self, p: &Path) -> std::io::Result<Box<dyn xqua_os::LockHandle>> {
+        self.inner.open_lock(p)
+    }
+}
+
+#[test]
+fn test_events_notice_drain_never_fails_append() {
+    for (fail_list, fail_remove) in [(true, false), (false, true)] {
+        let f = fixture();
+        let fs = NoticeFaultFs {
+            inner: f.fs,
+            fail_list,
+            fail_remove,
+        };
+        let host = Host {
+            fs: &fs,
+            clock: &f.clock,
+            fp: &f.faults,
+        };
+        let notice = f.home.path("cas/notices/pack-cut-p0-0.json");
+        fs.inner
+            .write_new(
+                &notice,
+                br#"{"dropped_bytes":1,"kind":"cas.pack_cut","offset":0,"pack":"p0"}"#,
+                FileMode::Private,
+            )
+            .expect("notice");
+        let log = EventLog::new(&f.home, &host);
+        log.append("test.one", actor("s1"), subject("s1"), json!({}))
+            .expect("the append succeeds");
+        log.append("test.two", actor("s1"), subject("s1"), json!({}))
+            .expect("the append succeeds");
+        let kinds: Vec<_> = log
+            .read_from(None)
+            .expect("read")
+            .into_iter()
+            .map(|e| e.kind)
+            .collect();
+        if fail_list {
+            assert_eq!(kinds, ["test.one", "test.two"]);
+        } else {
+            assert_eq!(
+                kinds,
+                ["cas.pack_cut", "test.one", "cas.pack_cut", "test.two"]
+            );
+        }
+        assert!(fs.inner.exists(&notice), "the notice stays");
+    }
+
+    // Ruling H17: an unparsable notice file warns and never fails the append.
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let bad = f.home.path("cas/notices/pack-cut-bad.json");
+    f.fs.write_new(&bad, b"{not json", FileMode::Private)
+        .expect("bad notice");
+    let log = EventLog::new(&f.home, &host);
+    log.append("test.ok", actor("s1"), subject("s1"), json!({}))
+        .expect("append succeeds despite corrupt notice");
+    assert!(f.fs.exists(&bad), "unparsable notice stays in place");
+}
+
+#[test]
+fn test_evidence_chain_across_base() {
+    let fs = SimFs::new();
+    let clock = SimClock::new();
+    let faults = SimFaults::new();
+    let home = make_v1_home(&fs, &clock, &faults);
+    let host = Host {
+        fs: &fs,
+        clock: &clock,
+        fp: &faults,
+    };
+    write_legacy_event(&fs, &home, 1, "legacy.one");
+    write_legacy_event(&fs, &home, 2, "legacy.two");
+    let id1 = write_legacy_evidence(&fs, &home, 1, "0", body("action", "s"));
+    let id2 = write_legacy_evidence(&fs, &home, 2, &id1, body("action", "s"));
+
+    home.ensure_with(&host, None, Some(&JournalUpgrade))
+        .expect("migrate");
+
+    let ev_log = EvidenceLog::new(&home, &host);
+    let r3 = ev_log.append(body("action", "s")).expect("third");
+    assert_eq!(r3.seq, 3);
+    assert_eq!(r3.prev, id2);
+
+    let events = EventLog::new(&home, &host);
+    events
+        .append("v2.event", actor("s"), subject("s"), json!({}))
+        .expect("v2 event");
+    let all_events = events.read_from(None).expect("read");
+    assert_eq!(
+        all_events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+
+    let r4 = ev_log.append(body("action", "s")).expect("fourth");
+    assert_eq!(r4.seq, 4);
+    assert_eq!(r4.prev, r3.id);
+
+    let report = ev_log.verify().expect("verify");
+    assert_eq!(report.checked, 4);
+    assert_eq!(report.journal_segments, 1);
+    assert_eq!(report.journal_gaps, 0);
+    assert!(report.orphans.is_empty());
+
+    let records = ev_log.records().expect("records");
+    let seqs: Vec<u64> = records.iter().map(|r| r.seq).collect();
+    assert_eq!(seqs, [1, 2, 3, 4]);
+
+    // Tamper a journal evidence frame below the floor: must fail closed.
+    let seg = home.path("journal/s000001.jnl");
+    let mut bytes = fs.read(&seg).expect("read seg");
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0x55;
+    fs.create_writer(&seg, FileMode::Private)
+        .expect("open")
+        .write_all(&bytes)
+        .expect("write");
+    assert_eq!(ev_log.verify().expect_err("tamper").code, "journal.corrupt");
+    assert_eq!(
+        ev_log.records().expect_err("tamper").code,
+        "journal.corrupt"
+    );
+
+    // Repair across the damaged frame creates a `.gap` and successor segment;
+    // subsequent appends and `verify()` succeed across the gap boundary.
+    let repaired = xqua_record::repair_journal(&home, &host, actor("s"), subject("s"))
+        .expect("repair_journal");
+    assert_eq!(repaired.len(), 1);
+    let r5 = ev_log.append(body("action", "s")).expect("after repair");
+    assert!(r5.seq > 4);
+    let after_repair = ev_log.verify().expect("verify after repair");
+    assert_eq!(after_repair.journal_segments, 2);
+    assert_eq!(after_repair.journal_gaps, 1);
+    assert_eq!(after_repair.checked, 4); // 2 legacy + r3 + r5 (r4 was quarantined)
+    let recs_after = ev_log.records().expect("records after repair");
+    assert_eq!(recs_after.len(), 4);
+    assert_eq!(recs_after[3].id, r5.id);
+}
+
+#[test]
+fn test_evidence_duplicate_id_legal() {
+    // Ruling X3: index loss or kill between commit and index line can cause a
+    // body to be appended twice; both verify in raw order, readers collapse
+    // identical bodies keeping the lowest sequence (first wins).
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let log = EvidenceLog::new(&f.home, &host);
+
+    // Case 1: kill between commit and index_put on a gate record.
+    let sub = Subject {
+        session: "s1".to_string(),
+        repos: vec![RepoSubject {
+            repo_id: "r1".to_string(),
+            commit: "c1".to_string(),
+            tree: "t1".to_string(),
+        }],
+    };
+    let mut gate = body("gate", "s1");
+    gate.subject = sub.clone();
+    gate.body = json!({
+        "gate_name": "check",
+        "argv_digest": "ab".repeat(32),
+        "commit_tree": "t1",
+        "input_tree": "t1",
+        "exit": 0,
+        "gate": "check",
+    });
+    let gate_id = Evidence {
+        id: String::new(),
+        seq: 0,
+        prev: String::new(),
+        body: gate.clone(),
+    }
+    .compute_id()
+    .expect("id");
+
+    let next = f.faults.count("record.evidence.5") + 1;
+    f.faults.crash_on("record.evidence.5", next);
+    assert!(
+        log.append(gate.clone()).is_err(),
+        "killed between commit and index_put"
+    );
+    // Re-append the exact same gate body: misses index, commits at seq 2,
+    // and writes index pointing to seq 2.
+    let second = log.append(gate).expect("second gate append");
+    assert_eq!(second.seq, 2);
+    assert_eq!(second.prev, gate_id);
+
+    // Approval from a different session, also duplicated by dropping its index.
+    let mut approval = body("approval", "reviewer");
+    approval.subject = sub.clone();
+    approval.body = json!({"gate": gate_id});
+    let app1 = log.append(approval.clone()).expect("approval 1");
+    assert_eq!(app1.seq, 3);
+    let idx = f.home.path(format!(
+        "journal/index/evidence/{}/{}",
+        &app1.id[..2],
+        app1.id
+    ));
+    f.fs.remove_file(&idx).expect("drop approval index");
+    let app2 = log.append(approval).expect("approval 2");
+    assert_eq!(app2.seq, 4);
+
+    // Also append a duplicated legacy-style `gate` approval for `verify_approvals`.
+    let mut old_gate = gate_body("reviewer", "check");
+    old_gate.subject = sub.clone();
+    let g1 = log.append(old_gate.clone()).expect("g1");
+    let g_idx = f
+        .home
+        .path(format!("journal/index/evidence/{}/{}", &g1.id[..2], g1.id));
+    f.fs.remove_file(&g_idx).expect("drop g1 index");
+    let _g2 = log.append(old_gate).expect("g2");
+
+    // Verify checks all 6 raw frames in order and passes.
+    let report = log.verify().expect("verify with duplicates");
+    assert_eq!(report.checked, 6);
+
+    // `records()` collapses duplicates keeping lowest sequence.
+    let records = log.records().expect("records");
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0].seq, 1);
+    assert_eq!(records[1].seq, 3);
+    assert_eq!(records[2].seq, 5);
+
+    // `read_record` returns the lowest sequence even though the index line
+    // points to seq 2!
+    let read_gate = log.read_record(&gate_id).expect("read_record");
+    assert_eq!(read_gate.seq, 1, "first wins on read_record");
+    let read_app = log.read_record(&app1.id).expect("read_record app");
+    assert_eq!(read_app.seq, 3, "first wins on approval read_record");
+
+    // `verify_gate_bindings` and `verify_approvals` succeed with duplicates.
+    let expected = [GateExpectation {
+        gate_name: "check",
+        argv_digest: &"ab".repeat(32),
+        commit_tree: "t1",
+        session: "s1",
+        subject: &sub,
+    }];
+    let verified = log
+        .verify_gate_bindings(&expected)
+        .expect("verify_gate_bindings");
+    assert_eq!(verified.count(), 1);
+    let legacy_verified = log
+        .verify_approvals(&actor("s1"), &sub, &["check".to_string()])
+        .expect("verify_approvals");
+    assert_eq!(legacy_verified.count(), 1);
+}
+
+#[test]
+fn test_journal_migration_crash() {
+    let failpoints = [
+        "home.migrate.1",
+        "home.migrate.2",
+        "home.migrate.3",
+        "journal.migrate.m2",
+        "journal.migrate.m3",
+        "journal.migrate.m4",
+        "home.migrate.m5",
+        "home.migrate.4",
+    ];
+    for fp in failpoints {
+        let fs = SimFs::new();
+        let clock = SimClock::new();
+        let faults = SimFaults::new();
+        let home = make_v1_home(&fs, &clock, &faults);
+        write_legacy_event(&fs, &home, 1, "a");
+        write_legacy_event(&fs, &home, 2, "b");
+        let id1 = write_legacy_evidence(&fs, &home, 1, "0", body("action", "s"));
+        let ev1_before = fs
+            .read(&home.path("events/00000000000000000001.ndjson"))
+            .expect("ev1");
+
+        faults.crash_on(fp, 1);
+        let host = Host {
+            fs: &fs,
+            clock: &clock,
+            fp: &faults,
+        };
+        assert!(
+            home.ensure_with(&host, None, Some(&JournalUpgrade))
+                .is_err(),
+            "failpoint {fp} must fail"
+        );
+        if matches!(fp, "journal.migrate.m4" | "home.migrate.m5") {
+            assert_eq!(
+                home.version(&host).expect("version"),
+                1,
+                "version must remain 1 until M5 writes it ({fp})"
+            );
+        }
+
+        // Rerun without fault finishes cleanly to one effective base.
+        home.ensure_with(&host, None, Some(&JournalUpgrade))
+            .expect("rerun migrate");
+        assert_eq!(home.version(&host).expect("version"), HOME_VERSION);
+        assert_eq!(
+            fs.read(&home.path("evidence/head")).expect("poison"),
+            JOURNAL_POISON
+        );
+        assert_eq!(
+            fs.read(&home.path("events/00000000000000000001.ndjson"))
+                .expect("ev1 untouched"),
+            ev1_before
+        );
+        let log = Journal::new(&home, &host)
+            .read(None, &|_| false)
+            .expect("read");
+        assert_eq!(
+            log.base,
+            Tail {
+                es: 2,
+                vs: 1,
+                vid: id1,
+            }
+        );
+    }
+
+    // Ruling X6: a mismatching base with no later frame is superseded; with a
+    // later frame it refuses `home.migrate_inconsistent`.
+    let fs = SimFs::new();
+    let clock = SimClock::new();
+    let faults = SimFaults::new();
+    let home = make_v1_home(&fs, &clock, &faults);
+    write_legacy_event(&fs, &home, 1, "a");
+    let host = Host {
+        fs: &fs,
+        clock: &clock,
+        fp: &faults,
+    };
+    Journal::new(&home, &host)
+        .writer()
+        .expect("writer")
+        .rebase(&Tail {
+            es: 0,
+            vs: 0,
+            vid: "0".to_string(),
+        })
+        .expect("wrong base");
+    home.ensure_with(&host, None, Some(&JournalUpgrade))
+        .expect("supersedes mismatching base with no later frame");
+    let log = Journal::new(&home, &host)
+        .read(None, &|_| false)
+        .expect("read");
+    assert_eq!(log.base.es, 1);
+
+    // Reset version to 1 and add a non-base frame after a mismatching base.
+    let fs = SimFs::new();
+    let clock = SimClock::new();
+    let faults = SimFaults::new();
+    let home = make_v1_home(&fs, &clock, &faults);
+    write_legacy_event(&fs, &home, 1, "a");
+    let host = Host {
+        fs: &fs,
+        clock: &clock,
+        fp: &faults,
+    };
+    let j = Journal::new(&home, &host);
+    j.writer()
+        .expect("writer")
+        .rebase(&Tail {
+            es: 0,
+            vs: 0,
+            vid: "0".to_string(),
+        })
+        .expect("wrong base");
+    let mut drafted = false;
+    let appended = j
+        .append(&mut |tail| {
+            if drafted {
+                return Ok(None);
+            }
+            drafted = true;
+            Ok(Some(Draft::event(tail.es + 1, json!({"v":1,"seq":1}))))
+        })
+        .expect("append");
+    xqua_cas::journal::commit(&fs, &appended).expect("commit");
+    let err = home
+        .ensure_with(&host, None, Some(&JournalUpgrade))
+        .expect_err("must refuse inconsistent base with later frame");
+    assert_eq!(err.code, "home.migrate_inconsistent");
+}
+
+#[test]
+fn test_journal_legacy_after_base() {
+    let fs = SimFs::new();
+    let clock = SimClock::new();
+    let faults = SimFaults::new();
+    let home = make_v1_home(&fs, &clock, &faults);
+    let host = Host {
+        fs: &fs,
+        clock: &clock,
+        fp: &faults,
+    };
+    write_legacy_event(&fs, &home, 1, "legacy.one");
+    let id1 = write_legacy_evidence(&fs, &home, 1, "0", body("action", "s"));
+    home.ensure_with(&host, None, Some(&JournalUpgrade))
+        .expect("migrate");
+
+    // Simulate a stray legacy write after migration base.
+    write_legacy_event(&fs, &home, 99, "stray.legacy");
+    let _id99 = write_legacy_evidence(&fs, &home, 99, &id1, body("action", "s"));
+
+    let events = EventLog::new(&home, &host).read_from(None).expect("events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].seq, 1);
+
+    let records = EvidenceLog::new(&home, &host).records().expect("records");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].seq, 1);
+
+    assert_eq!(
+        legacy_after_base(&home, &host).expect("detect"),
+        Some((1, 1))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_migration_poison_real_fs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = real_scratch("migration-poison");
+    let root = dir.join(".xqua");
+    let env = MapEnv::new().with_var("XQUA_HOME", root.to_string_lossy().into_owned());
+    let host = Host::real();
+    let home = Home::resolve(&env, &host).expect("resolve");
+    for sub in ["events", "evidence/records", "cas/tmp", "run", "journal"] {
+        std::fs::create_dir_all(home.path(sub)).expect("dir");
+    }
+    atomic_write(
+        host.fs,
+        &home.cas_tmp(),
+        &home.path("version"),
+        b"1\n",
+        FileMode::Private,
+    )
+    .expect("v1");
+    write_legacy_event(host.fs, &home, 1, "legacy.event");
+    write_legacy_evidence(host.fs, &home, 1, "0", body("action", "s"));
+
+    home.ensure_with(&host, None, Some(&JournalUpgrade))
+        .expect("migrate");
+
+    // Poisoned `evidence/head` is not JSON.
+    let head = std::fs::read(home.path("evidence/head")).expect("read head");
+    assert_eq!(head, JOURNAL_POISON);
+    assert!(serde_json::from_slice::<serde_json::Value>(&head).is_err());
+
+    // `events/` and `evidence/records/` have mode 0555.
+    let ev_mode = std::fs::metadata(home.path("events"))
+        .expect("meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    let rec_mode = std::fs::metadata(home.path("evidence/records"))
+        .expect("meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(ev_mode, 0o555);
+    assert_eq!(rec_mode, 0o555);
+
+    // Check if not running as root (permission override).
+    let legacy_err = atomic_write(
+        host.fs,
+        &home.cas_tmp(),
+        &home.path("events/00000000000000000002.ndjson"),
+        b"{}\n",
+        FileMode::Private,
+    );
+    if let Err(err) = legacy_err {
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    } else {
+        eprintln!("skipping permission-denied assert: running with CAP_DAC_OVERRIDE");
+    }
+
+    // Ruling Y7: a v2 append succeeds after M3!
+    let seq = EventLog::new(&home, &host)
+        .append("v2.after_poison", actor("s"), subject("s"), json!({}))
+        .expect("v2 event append after M3 succeeds");
+    assert_eq!(seq, 2);
+    let rec = EvidenceLog::new(&home, &host)
+        .append(body("action", "s"))
+        .expect("v2 evidence append after M3 succeeds");
+    assert_eq!(rec.seq, 2);
+
+    // Check Receipt read and rebuild_views on the real fs too.
+    let receipt_path = home.path("build/receipts/engine-test-1.json");
+    let receipt_val = json!({"v": 1, "engine": "native", "ended_at": host.clock.wall_ms()});
+    let wal = WriteAhead::new();
+    let wal_fs = WalFs::new(host.fs, &wal);
+    let dev_host = Host::new(&wal_fs, host.clock, host.fp);
+    let deferred = dev_host.deferred().expect("deferred");
+    EventLog::new(&home, &dev_host)
+        .append_deferred(
+            &deferred,
+            "build.requested",
+            actor("s"),
+            subject("s"),
+            json!({}),
+        )
+        .expect("arm barrier");
+    let cas = xqua_cas::Cas::new(&home, &dev_host);
+    let root_id = xqua_cas::RootId::retained(&"a".repeat(64));
+    let confirm = cas.retain_deferred(&root_id, &[]).expect("retain");
+    let confirmed = confirm.join().expect("join");
+    Receipts::new(&home, &dev_host)
+        .append(&confirmed, &receipt_path, &receipt_val)
+        .expect("append receipt");
+    assert_eq!(
+        Receipts::new(&home, &host)
+            .read(&receipt_path)
+            .expect("read receipt"),
+        receipt_val
+    );
+    assert_eq!(
+        Receipts::new(&home, &host)
+            .rebuild_views()
+            .expect("rebuild views"),
+        1
+    );
+    assert!(receipt_path.exists());
+
+    // Verify journal frames include Receipt kind.
+    let j = Journal::new(&home, &host)
+        .read(None, &|k| k == Kind::Receipt)
+        .expect("read receipts");
+    assert!(j.frames.iter().any(|f| f.kind == Kind::Receipt));
+
+    restore_perms_and_remove(&dir);
+}
