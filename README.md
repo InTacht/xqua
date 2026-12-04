@@ -1,0 +1,119 @@
+# xqua
+
+`xqua` is InTacht's developer toolchain for the AI era: a content-addressed workspace, session, action, and Rust build/test toolchain backed by deterministic simulation and a tamper-evident journal.
+
+## Capabilities (v0.2.0)
+
+- **Native Rust build & test (`build`, `check`, `test`, `clippy --via cargo`)**: Content-keyed compilation, build-script caching, pipelined rustc execution, FIFO jobserver scheduling, doctests, sequential test execution, cross-checkout shared registry output store (`build/shared/`), and a `--via cargo` compatibility bridge.
+- **Rust lock & registry (`fetch`, `lock`, `toolchain`)**: Byte-identical `Cargo.lock` v3/v4 serialization, parallel sparse crates.io fetching with dual SHA-256 verification and safe tar extraction into CAS trees, and `xqua.lock` toolchain pinning.
+- **Workspaces & gated sessions (`workspace`, `repo`, `session`)**: Multi-repo `xqua.toml` workspaces, isolated bare git mirrors, crash-recoverable session state machine (`pending.json`), and fast-forward landing gated by required checks and separate review-session approvals.
+- **Action runner, evidence & daemon (`run`, `evidence`, `events`, `daemon`)**: Framed BLAKE3 action caching, process-tree supervision, sealed hash-chained evidence records, replayable event logs (`v1:<seq>`), and an optional Unix-socket scheduler daemon (`xquad`) with per-session fairness.
+- **Home, CAS & simulation (`home`, `store`, `doctor`, `sim`, `upgrade`, `version`)**: Version-2 home layout, BLAKE3 blobs/trees/record packs, unified append-only run journal with W1 write-ahead barrier and prefix-preserving repair (`store verify --repair-journal`), deterministic simulation (`xqua sim`), and self-update via GitHub Releases (`xqua upgrade`).
+
+## Install
+
+Install `xqua` from the [latest GitHub Release](https://github.com/InTacht/xqua/releases/latest) without a Rust toolchain:
+
+```sh
+curl -fsSL https://github.com/InTacht/xqua/releases/latest/download/install.sh | sh
+```
+
+Windows PowerShell:
+
+```powershell
+irm https://github.com/InTacht/xqua/releases/latest/download/install.ps1 | iex
+```
+
+Both installers verify the archive against `SHA256SUMS`. Update later with `xqua upgrade` (stays within the current major version; `xqua upgrade --major` opts into a new major).
+
+## Quickstart
+
+### Deterministic simulation
+
+```sh
+xqua sim --suite all --json
+```
+
+`xqua sim` reads defaults from the nearest `xqua.config.json` (or built-in defaults) and runs `qa`, `integration`, and `security` campaigns over `xqua-rs`.
+
+### Native Rust build, fetch, and test
+
+```sh
+xqua lock --check                  # verify canonical Cargo.lock v3/v4 formatting
+xqua fetch                         # fetch locked crates.io sources into CAS
+xqua toolchain resolve             # adopt toolchain and pin in xqua.lock
+xqua check --workspace             # native content-keyed check
+xqua build --workspace             # native content-keyed build + bin uplift
+xqua test --workspace              # native unit, integration, and doctests
+```
+
+### Workspaces and gated sessions
+
+```sh
+xqua workspace init --name demo
+xqua workspace add . --pin main
+xqua session new --workspace demo --slug feat-x
+xqua session open <session_id>
+xqua run --in <session_id> --gate check -- xqua check --workspace --all-targets
+xqua session new --kind review --workspace demo --slug rev-x --base commit:<head_sha>
+xqua evidence approve <gate_evidence_id> --session <review_session_id>
+xqua session gate <session_id>
+xqua session land <session_id>
+```
+
+## Build from Source and Self-Dogfooding
+
+With Rust 1.97+ installed:
+
+```sh
+make dev                           # build debug CLI and run workspace tests
+make check                         # fmt, clippy, and feature-matrix checks
+make dogfood                       # fetch, check, build, and test xqua with release xqua
+cargo build --release -p xqua-cli  # build release binary (includes xqua sim)
+```
+
+Building with `--no-default-features` omits the `sim` subcommand (`cargo check -p xqua-cli --no-default-features`).
+
+## Workspace Layout (19 Crates)
+
+| Crate | Purpose |
+| --- | --- |
+| `crates/xqua-cli` | The `xqua` binary dispatching all CLI subcommands and JSON envelopes. |
+| `crates/xqua-rs` | Portable `std`-only deterministic simulation primitives (`#![forbid(unsafe_code)]`, zero external deps). |
+| `crates/xqua-sim` | Deterministic campaign runner library (`xqua sim`). |
+| `crates/xqua-sim-packs` | Simulated service packs linked into `xqua sim`. |
+| `crates/xqua-os` | Single OS seam (`Host { fs, clock, fp }`), ranked locks, process supervision, W1 write-ahead barrier. |
+| `crates/xqua-os-sim` | Dev-only deterministic `SimFs`, `SimClock`, and `SimFaults` over `xqua-rs`. |
+| `crates/xqua-home` | Home resolution (`XQUA_HOME` / `~/.xqua`), layout v2, forward-only migration, `config.toml`. |
+| `crates/xqua-cas` | BLAKE3 blobs, trees, record packs, roots, GC, verification, and the append-only run journal. |
+| `crates/xqua-record` | Sealed evidence hash chain, durable event log, receipts, and v1-to-v2 home migration. |
+| `crates/xqua-git` | Protocol-independent repository identity, bare stores, and hardened git plumbing. |
+| `crates/xqua-workspace` | `xqua.toml` schema parsing/editing, workspace registrations, and checkout records. |
+| `crates/xqua-session` | Work/review sessions, total state machine, crash recovery, and fast-forward gated landing. |
+| `crates/xqua-build` | Action model, framed BLAKE3 action keys, CAS results, process-tree scheduler, ephemeral test runner. |
+| `crates/xqua-daemon` | Optional `xquad` Unix-socket daemon with per-session fairness and live output streaming. |
+| `crates/xqua-eco-rust` | Workspace discovery, manifest scope, `Cargo.lock` v3/v4 byte-identical I/O, `xqua.lock`, toolchain adoption. |
+| `crates/xqua-fetch` | Sparse registry index client, verified crate downloads, safe tar extraction, package records. |
+| `crates/xqua-bridge` | `--via cargo` compatibility bridge: plan refusals, read-only vendor dir, per-checkout build dirs. |
+| `crates/xqua-engine` | Native `build`/`check`/`test` engine: unit graph, content keys, capacity/FIFO jobserver, stat caches, shared store. |
+| `crates/xqua-test-support` | Test-only isolated homes, lock fixtures, and `std`-only HTTP/1.1 fixture registry. |
+
+## Documentation
+
+- [Architecture](docs/architecture.md): Crate DAG, OS seam, `xqua-rs`, content IDs, lock rank order, and `xquad`.
+- [Storage and Journal](docs/storage-and-journal.md): BLAKE3 CAS, record packs, run journal, W1 barrier, repair, and home v2 migration.
+- [Build Engine](docs/build-engine.md): Manifests, `Cargo.lock`, sparse fetch, `xqua.lock`, `--via cargo`, native engine, shared store, and ceilings.
+- [Workspaces and Sessions](docs/workspaces-and-sessions.md): `xqua.toml`, git bare stores, sessions, gated landing, and evidence/event logs.
+- [Agents Guide](AGENTS.md): Hard invariants, lock ranks, and verification commands.
+
+## Contributing, Security, and License
+
+- Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before opening a pull request.
+- Report security vulnerabilities privately via [SECURITY.md](SECURITY.md) (GitHub Security Advisories for `InTacht/xqua`).
+- Notable changes are recorded in [CHANGELOG.md](CHANGELOG.md).
+- Third-party dependencies are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- Licensed under [Apache-2.0](LICENSE).
+
+---
+
+Made by InTacht Labs (<https://intacht.com>). Apache-2.0.

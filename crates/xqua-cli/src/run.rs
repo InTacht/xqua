@@ -1,0 +1,949 @@
+//! `xqua run`: execute one action through the scheduler and seal evidence.
+//!
+//! A normal run defaults its input tree to the worktree's `git ls-files` set. A
+//! gate run (`--gate <name>`) takes its argv only from the declared gate,
+//! refuses `--input` and a dirty worktree, and seals gate evidence only for
+//! exit 0 at the committed HEAD tree.
+
+use std::{
+    collections::BTreeMap,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+use clap::Args;
+use serde_json::{Value, json};
+use xqua_build::{
+    ActionSpec, Budget, Mount, Outcome, ProcessOutcome, RelPath, RunRequest, Scheduler, Sink,
+    Stream, ToolId, TreeInput, default_env, parse_env, parse_input, resolve_tool, tree_from_inputs,
+    tree_from_paths,
+};
+use xqua_cas::Cas;
+use xqua_git::Git;
+use xqua_home::Home;
+use xqua_os::{Error, Host, Result};
+use xqua_record::{Actor, CommandSpec, EventLog, EvidenceBody, EvidenceLog, Subject};
+use xqua_session::{
+    GateEvidenceBody, SessionId, SessionKind, SessionRecord, Sessions, repo_subject,
+};
+
+/// `xqua run` arguments.
+#[derive(Args, Debug)]
+pub struct RunArgs {
+    /// Session (or checkout) to run in; defaults to the session whose worktree
+    /// contains the working directory.
+    #[arg(long = "in")]
+    pub input: Option<String>,
+    /// Working directory relative to the action root.
+    #[arg(long)]
+    pub cwd: Option<String>,
+    /// Run a workspace-declared gate by name.
+    #[arg(long)]
+    pub gate: Option<String>,
+    /// Declare an environment value, `K=V`.
+    #[arg(long = "env")]
+    pub envs: Vec<String>,
+    /// Replace the default input tree, `mount=path`.
+    #[arg(long = "input")]
+    pub inputs: Vec<String>,
+    /// Declare an output path.
+    #[arg(long = "out")]
+    pub outs: Vec<String>,
+    /// Ignore a stored result but still attach to a running execution.
+    #[arg(long)]
+    pub no_cache: bool,
+    /// Print the JSON envelope.
+    #[arg(long)]
+    pub json: bool,
+    /// Command and arguments, after `--`.
+    #[arg(last = true, required = true, value_name = "CMD")]
+    pub command: Vec<String>,
+}
+
+/// What a run produced.
+pub struct RunResult {
+    /// The result record.
+    pub record: xqua_build::ResultRecord,
+    /// True when a stored result was replayed.
+    pub replayed: bool,
+}
+
+impl RunResult {
+    /// The exit code the process should use. Only `Exited(0)` is zero; a
+    /// signal death is `128 + signal` and a cancellation is 130.
+    pub fn exit_code(&self) -> i32 {
+        self.record.outcome.exit_code()
+    }
+}
+
+pub(crate) struct Context {
+    pub(crate) session: Option<SessionRecord>,
+    pub(crate) repo_id: String,
+    pub(crate) worktree: PathBuf,
+    pub(crate) checkout: String,
+}
+
+pub(crate) struct CliSink;
+
+impl Sink for CliSink {
+    fn data(&mut self, stream: Stream, bytes: &[u8]) {
+        match stream {
+            Stream::Stdout => {
+                let mut out = std::io::stdout();
+                let _ = out.write_all(bytes);
+                let _ = out.flush();
+            }
+            Stream::Stderr => {
+                let mut err = std::io::stderr();
+                let _ = err.write_all(bytes);
+                let _ = err.flush();
+            }
+        }
+    }
+}
+
+/// Run `xqua run`.
+pub fn run(home: &Home, host: &Host<'_>, args: &RunArgs) -> Result<RunResult> {
+    if args.command.is_empty() {
+        return Err(Error::usage(
+            "run.empty_command",
+            "xqua run needs a command after --",
+        ));
+    }
+    if args.gate.is_some() && (args.cwd.is_some() || !args.envs.is_empty() || !args.outs.is_empty())
+    {
+        return Err(Error::usage(
+            "gate.override_forbidden",
+            "a gate run never accepts --cwd, --env, or --out",
+        ));
+    }
+    let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
+    let context = resolve_context(home, host, args.input.as_deref(), &cwd)?;
+
+    let cas = Cas::new(home, host);
+    let (inputs, gate_info) = match &args.gate {
+        Some(name) => {
+            let prepared = prepare_gate(home, host, &context, name, args)?;
+            (prepared.inputs.clone(), Some(prepared))
+        }
+        None => {
+            let mut inputs = BTreeMap::new();
+            if args.inputs.is_empty() {
+                let files = list_files(home, host, &context.worktree);
+                let rels = validate_paths(&files)?;
+                let tree = tree_from_paths(host.fs, &cas, &context.worktree, &rels)?;
+                inputs.insert(Mount::parse("worktree")?, tree);
+            } else {
+                for text in &args.inputs {
+                    let (mount, path) = parse_input(text)?;
+                    let prefix = path.as_str().trim_end_matches('/').to_string();
+                    let files: Vec<String> = list_files(home, host, &context.worktree)
+                        .into_iter()
+                        .filter(|file| {
+                            file == &prefix
+                                || file.starts_with(&format!("{prefix}/"))
+                                || prefix == "."
+                        })
+                        .collect();
+                    let rels = validate_paths(&files)?;
+                    let tree = tree_from_paths(host.fs, &cas, &context.worktree, &rels)?;
+                    inputs.insert(mount, tree);
+                }
+            }
+            (inputs, None)
+        }
+    };
+
+    // A declared gate whose argv is `xqua <sub> --via cargo ...` never spawns
+    // `xqua`: the bridge runs in this process and cargo is the gate's own
+    // action, so no action ever nests inside another.
+    // Likewise a declared `xqua build|check|test ...` without `--via` runs
+    // the native engine in this process.
+    let engine = match &gate_info {
+        Some(_) => xqua_engine::parse_engine_argv(&args.command)?,
+        None => None,
+    };
+    let bridge = match (&gate_info, &engine) {
+        (Some(_), None) => xqua_bridge::parse_bridge_argv(&args.command)?,
+        _ => None,
+    };
+    if (bridge.is_some() || engine.is_some())
+        && !Git::new(home, host).is_dir_ignored(&context.worktree, "target")?
+    {
+        return Err(Error::usage(
+            "gate.dirty_worktree",
+            "a build gate writes target/, which git does not ignore here; add `/target` to .gitignore and commit it",
+        ));
+    }
+
+    // A plain action resolves its tool before anything is recorded.
+    let plain_spec = match (&bridge, &engine) {
+        (Some(_), _) | (_, Some(_)) => None,
+        (None, None) => {
+            let mut declared = BTreeMap::new();
+            for text in &args.envs {
+                let (name, value) = parse_env(text)?;
+                declared.insert(name, value);
+            }
+            let env = default_env(&declared);
+            let path = env.get("PATH").cloned().unwrap_or_default();
+            let tool = resolve_tool(&args.command[0], &path)?;
+            // A gate always runs from the repository root of the session
+            // worktree.
+            let cwd_rel = if args.gate.is_some() {
+                RelPath::parse(".")?
+            } else {
+                relative_cwd(&context.worktree, &cwd, args.cwd.as_deref())?
+            };
+            let host_label = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+            let mut outputs = Vec::new();
+            for out in &args.outs {
+                outputs.push(RelPath::parse(out.clone())?);
+            }
+            Some(ActionSpec {
+                tool: ToolId {
+                    invoked: tool.invoked,
+                    tool_path: tool.tool_path,
+                    file_hash: tool.file_hash,
+                    version_hash: tool.version_hash,
+                },
+                argv: args.command.clone(),
+                cwd: cwd_rel,
+                inputs: inputs.clone(),
+                env,
+                host: host_label.clone(),
+                target: host_label,
+                outputs,
+            })
+        }
+    };
+
+    let actor = actor_for(&context);
+    let subject = subject_for(&context);
+    let events = EventLog::new(home, host);
+    events
+        .append(
+            "run.requested",
+            actor.clone(),
+            subject.clone(),
+            json!({"argv": args.command, "gate": args.gate}),
+        )
+        .map_err(|error| {
+            Error::operational(
+                "event.append_failed",
+                format!("run aborted, requested event failed: {}", error.message),
+            )
+        })?;
+
+    let session_id = context
+        .session
+        .as_ref()
+        .map(|record| record.id.clone())
+        .unwrap_or_else(|| "cli".to_string());
+    if let (Some(engine), Some(gate)) = (&engine, &gate_info) {
+        return run_engine_gate(
+            home,
+            host,
+            &context,
+            gate,
+            engine,
+            inputs,
+            &actor,
+            &subject,
+            &events,
+            &args.command,
+            args.json,
+        );
+    }
+    let executed = match (bridge, plain_spec) {
+        (Some(bridge), _) => crate::build::execute_bridge(
+            home,
+            host,
+            &context,
+            &bridge,
+            xqua_bridge::Purpose::Gate,
+            Some(inputs),
+            args.json,
+        )
+        .map(|done| (done.spec, Outcome::Executed(done.record))),
+        (None, Some(spec)) => execute(
+            home,
+            host,
+            &spec,
+            &context,
+            args.no_cache,
+            &session_id,
+            &context.checkout,
+        )
+        .map(|outcome| (spec, outcome)),
+        (None, None) => Err(Error::invariant(
+            "run.no_spec",
+            "a plain run resolved no action spec",
+        )),
+    };
+    let (spec, outcome) = match executed {
+        Ok(executed) => executed,
+        Err(error) => {
+            let _ = events.append(
+                "run.failed",
+                actor.clone(),
+                subject.clone(),
+                json!({"code": error.code}),
+            );
+            return Err(error);
+        }
+    };
+    let record = outcome.record().clone();
+    let replayed = matches!(outcome, Outcome::Replayed(_));
+    // The action may have outlasted `--lock-timeout`; it bounds each wait.
+    let home = &home.renew_lock_deadline(host.clock.mono_ns());
+    let events = EventLog::new(home, host);
+
+    let action_evidence = seal_action(home, host, &actor, &subject, &spec, &record)?;
+
+    if let Some(gate) = gate_info {
+        let command = GateCommand {
+            tool: spec.tool.invoked.clone(),
+            argv: spec.argv.clone(),
+            cwd: spec.cwd.as_str().to_string(),
+            started_at: record.started_at,
+            ended_at: record.ended_at,
+            outcome: record.outcome,
+        };
+        seal_gate(
+            home,
+            host,
+            &context,
+            &gate,
+            &actor,
+            &subject,
+            &command,
+            action_evidence,
+        )?;
+    }
+
+    events
+        .append(
+            "run.completed",
+            actor,
+            subject,
+            json!({
+                "key": record.key,
+                "exit": record.outcome.exit_code(),
+                "state": record.outcome.as_str()
+            }),
+        )
+        .map_err(crate::output::event_after_change)?;
+
+    Ok(RunResult { record, replayed })
+}
+
+/// Seal one action evidence record for an executed or replayed action and
+/// return its id.
+pub(crate) fn seal_action(
+    home: &Home,
+    host: &Host<'_>,
+    actor: &Actor,
+    subject: &Subject,
+    spec: &ActionSpec,
+    record: &xqua_build::ResultRecord,
+) -> Result<String> {
+    let evidence = EvidenceLog::new(home, host);
+    let action_body = EvidenceBody {
+        v: 1,
+        kind: "action".to_string(),
+        actor: actor.clone(),
+        subject: subject.clone(),
+        command: CommandSpec {
+            tool: spec.tool.invoked.clone(),
+            argv: spec.argv.clone(),
+            cwd: spec.cwd.as_str().to_string(),
+        },
+        inputs: json!(
+            spec.inputs
+                .iter()
+                .map(|(mount, tree)| (mount.as_str().to_string(), tree.as_str().to_string()))
+                .collect::<BTreeMap<String, String>>()
+        ),
+        outputs: json!(
+            spec.outputs
+                .iter()
+                .map(|out| out.as_str())
+                .collect::<Vec<_>>()
+        ),
+        exit: record.outcome.evidence_exit(),
+        started_at: record.started_at,
+        ended_at: record.ended_at,
+        body: json!({
+            "key": record.key,
+            "state": record.outcome.as_str(),
+            "exit": record.outcome.exit_code(),
+            "stdout_blob": record.stdout_blob,
+            "stderr_blob": record.stderr_blob,
+            "stdout_truncated": record.stdout_truncated,
+            "stderr_truncated": record.stderr_truncated,
+            "output_tree": record.output_tree,
+            "session": record.session,
+            "checkout": record.checkout,
+        }),
+    };
+    Ok(evidence.append(action_body)?.id)
+}
+
+/// Seal gate evidence after the action ended. The worktree tree is
+/// recomputed over the HEAD path list before the session lock (rank 50 work
+/// cannot run under rank 70); under the session lock HEAD is re-read and the
+/// recomputed tree must equal the content form of the commit tree. Either
+/// change refuses the seal; the action evidence remains.
+///
+/// `ceiling: gate tree checks are two point-in-time reads, revisit: sandboxed
+/// materialized inputs`.
+#[allow(clippy::too_many_arguments)]
+fn seal_gate(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    gate: &PreparedGate,
+    actor: &Actor,
+    subject: &Subject,
+    command: &GateCommand,
+    action_evidence: String,
+) -> Result<()> {
+    let session = context
+        .session
+        .as_ref()
+        .ok_or_else(|| Error::usage("gate.session_required", "--gate needs a session"))?;
+    let cas = Cas::new(home, host);
+    let tree_changed = || {
+        Error::usage(
+            "gate.tree_changed",
+            "a tracked file changed during the gate run; no gate evidence was sealed",
+        )
+    };
+    let now_tree = tree_from_paths(host.fs, &cas, &context.worktree, &gate.rels)
+        .map_err(|_| tree_changed())?;
+    let session_id = SessionId::parse(session.id.clone())?;
+    let files = xqua_session::SessionFiles::new(home, host);
+    let _session_lock = files.lock(&session_id)?;
+    // The gate is bound to the commit checked before the run. Re-read HEAD
+    // under the session lock so a racing commit cannot slip between the
+    // pre-run tree check and the seal.
+    let (now_commit, _) = Git::new(home, host).head(&context.worktree)?;
+    if now_commit != gate.commit {
+        return Err(Error::usage(
+            "gate.head_changed",
+            format!(
+                "HEAD moved from {} to {now_commit} during the gate run",
+                gate.commit
+            ),
+        ));
+    }
+    if now_tree != gate.head_tree {
+        return Err(tree_changed());
+    }
+    if matches!(command.outcome, ProcessOutcome::Exited { exit: 0 }) {
+        let body = GateEvidenceBody {
+            gate_name: gate.spec.name.clone(),
+            argv_digest: gate.spec.argv_digest.clone(),
+            input_tree: gate.commit_tree.clone(),
+            commit_tree: gate.commit_tree.clone(),
+            exit: 0,
+            action_evidence: xqua_session::EvidenceId::parse(action_evidence)?,
+        };
+        let gate_body = EvidenceBody {
+            v: 1,
+            kind: "gate".to_string(),
+            actor: actor.clone(),
+            subject: subject.clone(),
+            command: CommandSpec {
+                tool: command.tool.clone(),
+                argv: command.argv.clone(),
+                cwd: command.cwd.clone(),
+            },
+            inputs: json!({"input_tree": gate.commit_tree}),
+            outputs: json!([]),
+            exit: 0,
+            started_at: command.started_at,
+            ended_at: command.ended_at,
+            body: body.to_value(),
+        };
+        EvidenceLog::new(home, host).append(gate_body)?;
+    }
+    Ok(())
+}
+
+/// The command a gate ran, whichever path ran it: a plain action, the
+/// in-process bridge, or the in-process engine.
+pub(crate) struct GateCommand {
+    pub(crate) tool: String,
+    pub(crate) argv: Vec<String>,
+    pub(crate) cwd: String,
+    pub(crate) started_at: u64,
+    pub(crate) ended_at: u64,
+    pub(crate) outcome: ProcessOutcome,
+}
+
+/// A declared engine gate: the engine runs in process with the committed
+/// HEAD input tree; one action evidence record, then the gate seal.
+#[allow(clippy::too_many_arguments)]
+fn run_engine_gate(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    gate: &PreparedGate,
+    engine: &xqua_engine::EngineArgs,
+    inputs: BTreeMap<Mount, xqua_cas::TreeHash>,
+    actor: &Actor,
+    subject: &Subject,
+    events: &EventLog<'_>,
+    argv: &[String],
+    json: bool,
+) -> Result<RunResult> {
+    let done = match crate::build::execute_engine(
+        home,
+        host,
+        context,
+        engine,
+        xqua_bridge::Purpose::Gate,
+        Some(inputs),
+        json,
+    ) {
+        Ok(done) => done,
+        Err(error) => {
+            let _ = events.append(
+                "run.failed",
+                actor.clone(),
+                subject.clone(),
+                json!({"code": error.code}),
+            );
+            return Err(error);
+        }
+    };
+    // The build may have outlasted `--lock-timeout`; it bounds each wait.
+    let home = &home.renew_lock_deadline(host.clock.mono_ns());
+    let action_evidence = crate::build::seal_engine_run(home, host, actor, subject, argv, &done)?;
+    let outcome = match done.run.state {
+        "cancelled" => ProcessOutcome::Cancelled,
+        "signaled" => ProcessOutcome::Signaled {
+            signal: done.run.exit - 128,
+        },
+        _ => ProcessOutcome::Exited {
+            exit: done.run.exit,
+        },
+    };
+    let command = GateCommand {
+        tool: "xqua".to_string(),
+        argv: argv.to_vec(),
+        cwd: ".".to_string(),
+        started_at: done.run.started_at,
+        ended_at: done.run.ended_at,
+        outcome,
+    };
+    seal_gate(
+        home,
+        host,
+        context,
+        gate,
+        actor,
+        subject,
+        &command,
+        action_evidence.clone(),
+    )?;
+    let record = xqua_build::ResultRecord {
+        key: format!("engine-{}", done.enginekey),
+        platform_key: String::new(),
+        task_key: String::new(),
+        tool: ToolId {
+            invoked: "xqua".to_string(),
+            tool_path: std::env::current_exe().unwrap_or_default(),
+            file_hash: String::new(),
+            version_hash: String::new(),
+        },
+        argv: argv.to_vec(),
+        cwd: ".".to_string(),
+        env: BTreeMap::new(),
+        inputs: done
+            .inputs
+            .iter()
+            .map(|(mount, tree)| (mount.as_str().to_string(), tree.as_str().to_string()))
+            .collect(),
+        outputs: Vec::new(),
+        output_tree: String::new(),
+        outcome,
+        stdout_blob: String::new(),
+        stderr_blob: String::new(),
+        stdout_truncated: false,
+        stderr_truncated: false,
+        started_at: done.run.started_at,
+        ended_at: done.run.ended_at,
+        duration_ms: done.run.ended_at.saturating_sub(done.run.started_at),
+        session: context
+            .session
+            .as_ref()
+            .map(|s| s.id.clone())
+            .unwrap_or_default(),
+        checkout: context.checkout.clone(),
+        host: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
+    };
+    events
+        .append(
+            "run.completed",
+            actor.clone(),
+            subject.clone(),
+            json!({
+                "key": record.key,
+                "exit": done.run.exit,
+                "state": record.outcome.as_str(),
+                "evidence": action_evidence,
+            }),
+        )
+        .map_err(crate::output::event_after_change)?;
+    Ok(RunResult {
+        record,
+        replayed: false,
+    })
+}
+
+fn execute(
+    home: &Home,
+    host: &Host<'_>,
+    spec: &ActionSpec,
+    context: &Context,
+    no_cache: bool,
+    session: &str,
+    checkout: &str,
+) -> Result<Outcome> {
+    // Prefer a running daemon; fall back to the in-process scheduler when the
+    // connection fails, never on an action error.
+    if xqua_daemon::is_running(home) {
+        let mut sink = |stream: Stream, bytes: &[u8]| match stream {
+            Stream::Stdout => {
+                let mut out = std::io::stdout();
+                let _ = out.write_all(bytes);
+                let _ = out.flush();
+            }
+            Stream::Stderr => {
+                let mut err = std::io::stderr();
+                let _ = err.write_all(bytes);
+                let _ = err.flush();
+            }
+        };
+        match xqua_daemon::submit(
+            home,
+            spec,
+            &context.worktree,
+            session,
+            checkout,
+            no_cache,
+            &mut sink,
+        ) {
+            Ok(record) => return Ok(Outcome::Executed(record)),
+            Err(error) if xqua_daemon::is_connection_error(&error) => {
+                eprintln!("warning: daemon connection lost, running locally");
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let config = home.config(host)?;
+    let budget = Budget::from_config(&config);
+    let mut scheduler = Scheduler::new(home, host, budget);
+    // Re-execute this binary as the action supervisor so a killed requester
+    // takes its whole process tree with it.
+    if let Ok(exe) = std::env::current_exe() {
+        scheduler = scheduler.with_supervisor(exe);
+    }
+    scheduler.execute(RunRequest {
+        spec: spec.clone(),
+        workdir: context.worktree.clone(),
+        session: session.to_string(),
+        checkout: checkout.to_string(),
+        no_cache,
+        cancel: None,
+        slot_wait: xqua_build::SlotWait::Deadline,
+        base_env: Default::default(),
+        scratch: None,
+        inherit: Vec::new(),
+        sink: Box::new(CliSink),
+    })
+}
+
+/// What a gate run checked before executing.
+struct PreparedGate {
+    spec: xqua_workspace::GateSpec,
+    inputs: BTreeMap<Mount, xqua_cas::TreeHash>,
+    commit: String,
+    commit_tree: String,
+    /// The HEAD path list, recomputed against the worktree before sealing.
+    rels: Vec<RelPath>,
+    /// The content tree of HEAD, the content form of `commit_tree`.
+    head_tree: xqua_cas::TreeHash,
+}
+
+fn prepare_gate(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    name: &str,
+    args: &RunArgs,
+) -> Result<PreparedGate> {
+    if !args.inputs.is_empty() {
+        return Err(Error::usage(
+            "gate.input_forbidden",
+            "a gate run never accepts --input",
+        ));
+    }
+    let record = context.session.as_ref().ok_or_else(|| {
+        Error::usage(
+            "gate.session_required",
+            "--gate needs a session passed with --in",
+        )
+    })?;
+    if record.kind != SessionKind::Work {
+        return Err(Error::usage(
+            "gate.work_session",
+            "a gate run needs a work session",
+        ));
+    }
+    let workspaces = xqua_workspace::Workspaces::new(home, host);
+    let workspace = workspaces.load(&record.workspace)?;
+    let gate = workspace.gate(name).ok_or_else(|| {
+        Error::usage(
+            "gate.undeclared",
+            format!("the workspace does not declare gate {name}"),
+        )
+    })?;
+    if args.command != gate.argv {
+        return Err(Error::usage(
+            "gate.argv_mismatch",
+            format!(
+                "gate {name} is declared as {:?}, not {:?}",
+                gate.argv, args.command
+            ),
+        ));
+    }
+    let git = Git::new(home, host);
+    if !git.is_clean(&context.worktree)? {
+        return Err(Error::usage(
+            "gate.dirty_worktree",
+            "a gate run needs a clean worktree",
+        ));
+    }
+    let (commit, commit_tree) = git.head(&context.worktree)?;
+    // The action input tree comes from committed blob content, never from the
+    // worktree. The worktree tree is computed separately from actual bytes and
+    // must be identical: a status-clean worktree can still differ from HEAD
+    // through eol normalization, skip-worktree, or assume-unchanged bits.
+    let head_files = git.head_files(&context.worktree)?;
+    let oids: Vec<String> = head_files.iter().map(|file| file.oid.clone()).collect();
+    let blobs = git.blobs(&context.worktree, &oids)?;
+    if blobs.len() != head_files.len() {
+        return Err(Error::invariant(
+            "repo.git_failed",
+            "git cat-file returned the wrong number of blobs",
+        ));
+    }
+    let mut entries = Vec::with_capacity(head_files.len());
+    let mut rels = Vec::with_capacity(head_files.len());
+    for (file, bytes) in head_files.iter().zip(blobs) {
+        let path = RelPath::parse(file.path.clone())?;
+        rels.push(path.clone());
+        match file.mode.as_str() {
+            "100644" => entries.push(TreeInput::File {
+                path,
+                bytes,
+                exec: false,
+            }),
+            "100755" => entries.push(TreeInput::File {
+                path,
+                bytes,
+                exec: true,
+            }),
+            "120000" => entries.push(TreeInput::Symlink {
+                path,
+                target: String::from_utf8_lossy(&bytes).into_owned(),
+            }),
+            other => {
+                return Err(Error::usage(
+                    "gate.unsupported_entry",
+                    format!("HEAD entry {} has git mode {other}", file.path),
+                ));
+            }
+        }
+    }
+    let cas = Cas::new(home, host);
+    let head_tree = tree_from_inputs(&cas, &entries)?;
+    let worktree_tree = tree_from_paths(host.fs, &cas, &context.worktree, &rels)?;
+    if head_tree != worktree_tree {
+        return Err(Error::usage(
+            "gate.tree_mismatch",
+            "the worktree bytes differ from the committed HEAD tree",
+        ));
+    }
+    let mut inputs = BTreeMap::new();
+    inputs.insert(Mount::parse("worktree")?, head_tree.clone());
+    Ok(PreparedGate {
+        spec: gate.clone(),
+        inputs,
+        commit,
+        commit_tree,
+        rels,
+        head_tree,
+    })
+}
+
+pub(crate) fn resolve_context(
+    home: &Home,
+    host: &Host<'_>,
+    input: Option<&str>,
+    cwd: &Path,
+) -> Result<Context> {
+    let sessions = Sessions::new(home, host);
+    if let Some(id) = input {
+        let id = SessionId::parse(id.to_string())?;
+        let status = sessions.status(id.as_str())?;
+        return context_from_record(home, host, status.record, cwd);
+    }
+    for summary in sessions.list()? {
+        let Ok(id) = SessionId::parse(summary.id.clone()) else {
+            continue;
+        };
+        let Ok(status) = sessions.status(id.as_str()) else {
+            continue;
+        };
+        if status.record.kind != SessionKind::Work {
+            continue;
+        }
+        if let Ok(context) = context_from_record(home, host, status.record, cwd) {
+            return Ok(context);
+        }
+    }
+    Ok(Context {
+        session: None,
+        repo_id: String::new(),
+        worktree: cwd.to_path_buf(),
+        checkout: String::new(),
+    })
+}
+
+fn context_from_record(
+    home: &Home,
+    host: &Host<'_>,
+    mut record: SessionRecord,
+    cwd: &Path,
+) -> Result<Context> {
+    let position = record
+        .repos
+        .iter()
+        .position(|repo| path_contains(Path::new(&repo.worktree), cwd))
+        .ok_or_else(|| {
+            Error::usage(
+                "run.cwd_outside_session",
+                format!(
+                    "{} is not inside a worktree of session {}",
+                    cwd.display(),
+                    record.id
+                ),
+            )
+        })?;
+    let worktree = PathBuf::from(&record.repos[position].worktree);
+    let (commit, tree) = Git::new(home, host).head(&worktree)?;
+    record.repos[position].commit = commit;
+    record.repos[position].tree = tree;
+    let repo = &record.repos[position];
+    Ok(Context {
+        repo_id: repo.repo_id.clone(),
+        worktree,
+        checkout: repo.checkout_id.clone(),
+        session: Some(record),
+    })
+}
+
+pub(crate) fn list_files(home: &Home, host: &Host<'_>, worktree: &Path) -> Vec<String> {
+    // A bare action outside any repository has no default input tree.
+    Git::new(home, host)
+        .list_files(worktree)
+        .unwrap_or_default()
+}
+
+pub(crate) fn validate_paths(files: &[String]) -> Result<Vec<RelPath>> {
+    let mut out = Vec::new();
+    for file in files {
+        if let Ok(path) = RelPath::parse(file.clone()) {
+            out.push(path);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+pub(crate) fn relative_cwd(worktree: &Path, cwd: &Path, declared: Option<&str>) -> Result<RelPath> {
+    if let Some(declared) = declared {
+        return RelPath::parse(declared.to_string());
+    }
+    let relative = cwd.strip_prefix(worktree).unwrap_or(Path::new(""));
+    let text = relative.to_string_lossy().replace('\\', "/");
+    if text.is_empty() {
+        return RelPath::parse(".");
+    }
+    RelPath::parse(text)
+}
+
+pub(crate) fn path_contains(root: &Path, path: &Path) -> bool {
+    path == root || path.starts_with(root)
+}
+
+pub(crate) fn actor_for(context: &Context) -> Actor {
+    Actor {
+        user: std::env::var("USER").unwrap_or_else(|_| "unknown".to_string()),
+        session: context
+            .session
+            .as_ref()
+            .map(|record| record.id.clone())
+            .unwrap_or_else(|| "cli".to_string()),
+        role: context
+            .session
+            .as_ref()
+            .map(|record| record.kind.as_str().to_string())
+            .unwrap_or_else(|| "user".to_string()),
+        tool: "xqua".to_string(),
+    }
+}
+
+pub(crate) fn subject_for(context: &Context) -> Subject {
+    if let Some(record) = &context.session
+        && let Some(subject) = repo_subject(record, &context.repo_id)
+    {
+        return subject;
+    }
+    Subject {
+        session: "cli".to_string(),
+        repos: Vec::new(),
+    }
+}
+
+/// Render a run result as the JSON envelope payload.
+pub fn result_value(result: &RunResult) -> Value {
+    json!({
+        "key": result.record.key,
+        "replayed": result.replayed,
+        "state": result.record.outcome.as_str(),
+        "exit": result.record.outcome.exit_code(),
+        "stdout_blob": result.record.stdout_blob,
+        "stderr_blob": result.record.stderr_blob,
+        "stdout_truncated": result.record.stdout_truncated,
+        "stderr_truncated": result.record.stderr_truncated,
+        "session": result.record.session,
+        "checkout": result.record.checkout,
+    })
+}
+
+/// Human summary for a run result, printed to stderr so action output stays
+/// clean.
+pub fn human_summary(result: &RunResult) -> String {
+    format!(
+        "exit={} state={} key={}",
+        result.exit_code(),
+        result.record.outcome.as_str(),
+        result.record.key
+    )
+}

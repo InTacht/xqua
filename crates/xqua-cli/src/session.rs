@@ -1,0 +1,307 @@
+//! `xqua session new|ls|open|status|gate|land|abandon|recover`.
+
+use clap::{Args, Subcommand};
+use serde_json::{Value, json};
+use xqua_home::Home;
+use xqua_os::{Error, Host, Result};
+use xqua_session::{
+    NewSession, Recovery, SessionId, SessionKind, SessionRecord, SessionSummary, Sessions,
+};
+
+use crate::output::Output;
+
+/// `xqua session` arguments.
+#[derive(Args, Debug)]
+pub struct SessionArgs {
+    /// Subcommand.
+    #[command(subcommand)]
+    pub cmd: SessionCmd,
+}
+
+/// `xqua session` subcommands.
+#[derive(Subcommand, Debug)]
+pub enum SessionCmd {
+    /// Create a work or review session.
+    New {
+        /// Workspace name; required for work and forbidden for review.
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Session slug, `[a-z0-9][a-z0-9-]{0,39}`.
+        #[arg(long)]
+        slug: String,
+        /// Member label to include; repeat for several. Empty means every member.
+        #[arg(long = "repo")]
+        repos: Vec<String>,
+        /// `work` or `review`.
+        #[arg(long, default_value = "work")]
+        kind: String,
+        /// Base branch or `commit:<hex>`; defaults to the workspace pin.
+        #[arg(long)]
+        base: Option<String>,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List sessions, including pending-new and alloc-only orphans.
+    Ls {
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
+    /// created -> active.
+    Open {
+        /// Session id.
+        id: String,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one session.
+    Status {
+        /// Session id.
+        id: String,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
+    /// active -> gated after checking every required gate.
+    Gate {
+        /// Session id.
+        id: String,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
+    /// gated -> landed with fast-forward refs.
+    Land {
+        /// Session id.
+        id: String,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Abandon a session and clean up.
+    Abandon {
+        /// Session id.
+        id: String,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resume the pending target, or clear a settled pending marker.
+    Recover {
+        /// Session id.
+        id: String,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+impl SessionArgs {
+    /// The dotted command name for the envelope.
+    pub fn command(&self) -> &'static str {
+        match self.cmd {
+            SessionCmd::New { .. } => "session.new",
+            SessionCmd::Ls { .. } => "session.ls",
+            SessionCmd::Open { .. } => "session.open",
+            SessionCmd::Status { .. } => "session.status",
+            SessionCmd::Gate { .. } => "session.gate",
+            SessionCmd::Land { .. } => "session.land",
+            SessionCmd::Abandon { .. } => "session.abandon",
+            SessionCmd::Recover { .. } => "session.recover",
+        }
+    }
+
+    /// Whether the output is JSON.
+    pub fn json(&self) -> bool {
+        match self.cmd {
+            SessionCmd::New { json, .. }
+            | SessionCmd::Ls { json }
+            | SessionCmd::Open { json, .. }
+            | SessionCmd::Status { json, .. }
+            | SessionCmd::Gate { json, .. }
+            | SessionCmd::Land { json, .. }
+            | SessionCmd::Abandon { json, .. }
+            | SessionCmd::Recover { json, .. } => json,
+        }
+    }
+}
+
+/// Run `xqua session`.
+pub fn run(home: &Home, host: &Host<'_>, args: &SessionArgs) -> Result<Output> {
+    let sessions = Sessions::new(home, host);
+    match &args.cmd {
+        SessionCmd::New {
+            workspace,
+            slug,
+            repos,
+            kind,
+            base,
+            ..
+        } => new(
+            &sessions,
+            workspace.clone(),
+            slug,
+            repos,
+            kind,
+            base.as_ref(),
+        ),
+        SessionCmd::Ls { .. } => list(&sessions),
+        SessionCmd::Open { id, .. } => {
+            let id = SessionId::parse(id.clone())?;
+            record_output(sessions.open(id.as_str())?)
+        }
+        SessionCmd::Status { id, .. } => status(&sessions, id),
+        SessionCmd::Gate { id, .. } => {
+            let id = SessionId::parse(id.clone())?;
+            record_output(sessions.gate(id.as_str())?)
+        }
+        SessionCmd::Land { id, .. } => {
+            let id = SessionId::parse(id.clone())?;
+            record_output(sessions.land(id.as_str())?)
+        }
+        SessionCmd::Abandon { id, .. } => {
+            let id = SessionId::parse(id.clone())?;
+            record_output(sessions.abandon(id.as_str())?)
+        }
+        SessionCmd::Recover { id, .. } => recover(&sessions, id),
+    }
+}
+
+fn session_id(id: &str) -> Result<SessionId> {
+    SessionId::parse(id.to_string())
+}
+
+fn new(
+    sessions: &Sessions<'_>,
+    workspace: Option<String>,
+    slug: &str,
+    repos: &[String],
+    kind: &str,
+    base: Option<&String>,
+) -> Result<Output> {
+    let kind = match kind {
+        "work" => SessionKind::Work,
+        "review" => SessionKind::Review,
+        other => {
+            return Err(Error::usage(
+                "session.bad_kind",
+                format!("--kind is work or review, not {other}"),
+            ));
+        }
+    };
+    let request = NewSession {
+        workspace,
+        slug: slug.to_string(),
+        repos: repos.to_vec(),
+        kind,
+        base: base.cloned(),
+    };
+    record_output(sessions.create(&request)?)
+}
+
+fn list(sessions: &Sessions<'_>) -> Result<Output> {
+    let rows = sessions.list()?;
+    let data = json!({
+        "sessions": rows.iter().map(summary_json).collect::<Vec<_>>(),
+    });
+    let human = rows
+        .iter()
+        .map(|row| format!("{} {} {} repos={}", row.id, row.state, row.slug, row.repos))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(Output::new(data, human))
+}
+
+fn status(sessions: &Sessions<'_>, id: &str) -> Result<Output> {
+    let id = session_id(id)?;
+    let status = sessions.status(id.as_str())?;
+    let repos: Vec<Value> = status
+        .repos
+        .iter()
+        .map(|repo| {
+            json!({
+                "repo_id": repo.repo_id,
+                "worktree": repo.worktree,
+                "clean": repo.clean,
+            })
+        })
+        .collect();
+    let pending = status
+        .pending
+        .as_ref()
+        .map(|pending| pending.target.as_str());
+    let data = json!({
+        "record": record_json(&status.record),
+        "pending": pending,
+        "repos": repos,
+        "cleanup_pending": status.cleanup_pending,
+    });
+    let human = format!(
+        "{} {} pending={} cleanup_pending={}",
+        status.record.id,
+        status.record.state.as_str(),
+        pending.unwrap_or("none"),
+        status.cleanup_pending
+    );
+    Ok(Output::new(data, human))
+}
+
+fn recover(sessions: &Sessions<'_>, id: &str) -> Result<Output> {
+    let id = session_id(id)?;
+    match sessions.recover(id.as_str())? {
+        Recovery::Completed(completed) => record_output(completed),
+        Recovery::RemovedPendingNew { id } => Ok(Output::new(
+            json!({"id": id, "removed": true, "reason": "pending-new"}),
+            format!("removed pending-new session {id}"),
+        )),
+    }
+}
+
+fn record_output(record: SessionRecord) -> Result<Output> {
+    let human = format!(
+        "{} {} {} repos={}",
+        record.id,
+        record.state.as_str(),
+        record.slug,
+        record.repos.len()
+    );
+    Ok(Output::new(record_json(&record), human))
+}
+
+fn record_json(record: &SessionRecord) -> Value {
+    json!({
+        "id": record.id,
+        "slug": record.slug,
+        "kind": record.kind.as_str(),
+        "state": record.state.as_str(),
+        "created_at": record.created_at,
+        "updated_at": record.updated_at,
+        "workspace": record.workspace,
+        "required_gates": record.required_gates,
+        "landed_repos": record.landed_repos,
+        "repos": record.repos.iter().map(|repo| json!({
+            "repo_id": repo.repo_id,
+            "checkout_id": repo.checkout_id,
+            "base_ref": repo.base_ref,
+            "base_commit": repo.base_commit,
+            "commit": repo.commit,
+            "branch": repo.branch,
+            "worktree": repo.worktree,
+            "tree": repo.tree,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn summary_json(summary: &SessionSummary) -> Value {
+    json!({
+        "id": summary.id,
+        "slug": summary.slug,
+        "kind": summary.kind.as_str(),
+        "state": summary.state,
+        "pending": summary.pending,
+        "workspace": summary.workspace,
+        "repos": summary.repos,
+    })
+}

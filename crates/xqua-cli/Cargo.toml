@@ -1,0 +1,52 @@
+[package]
+name = "xqua-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+description = "xqua: developer toolchain for the AI era."
+
+[[bin]]
+name = "xqua"
+path = "src/main.rs"
+
+[features]
+# Default so `cargo run -p xqua-cli -- sim ...` works out of the box.
+# `--no-default-features` drops `xqua sim` and the `xqua-sim` and `xqua-rs` dependencies.
+default = ["sim"]
+sim = ["dep:xqua-sim"]
+# Test-only scheduler hooks, enabled only by the process tests that need them.
+test-hooks = ["xqua-build/test-hooks", "xqua-engine/test-hooks"]
+
+[dependencies]
+anyhow = "=1.0.104"
+clap = { workspace = true }
+xqua-bridge = { workspace = true }
+xqua-build = { workspace = true }
+xqua-cas = { workspace = true }
+xqua-daemon = { workspace = true }
+xqua-eco-rust = { workspace = true }
+xqua-engine = { workspace = true }
+xqua-fetch = { workspace = true }
+xqua-git = { workspace = true }
+xqua-home = { workspace = true }
+xqua-os = { workspace = true }
+xqua-record = { workspace = true }
+xqua-session = { workspace = true }
+xqua-workspace = { workspace = true }
+xqua-sim = { workspace = true, optional = true }
+flate2 = { workspace = true }
+hex = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tar = { workspace = true }
+ureq = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+xqua-test-support = { workspace = true }

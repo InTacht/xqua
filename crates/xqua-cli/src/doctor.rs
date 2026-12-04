@@ -1,0 +1,263 @@
+//! `xqua doctor`: report home health without writing outside the home.
+
+use clap::Args;
+use serde_json::{Value, json};
+use xqua_cas::{Cas, Journal, journal::Kind};
+use xqua_git::Git;
+use xqua_home::{HOME_VERSION, Home, RealEnv};
+use xqua_os::{FsKind, Host, LockMode, Result, lock_with, probe};
+use xqua_record::{JournalUpgrade, Receipts, legacy_after_base};
+
+use crate::output::Output;
+
+/// `xqua doctor` arguments.
+#[derive(Args, Debug)]
+pub struct DoctorArgs {
+    /// Print the JSON envelope.
+    #[arg(long)]
+    pub json: bool,
+}
+
+struct Check {
+    name: &'static str,
+    ok: bool,
+    detail: String,
+}
+
+fn check(name: &'static str, ok: bool, detail: impl Into<String>) -> Check {
+    Check {
+        name,
+        ok,
+        detail: detail.into(),
+    }
+}
+
+/// Run `xqua doctor`.
+pub fn run(host: &Host<'_>, _args: &DoctorArgs, timeout_ns: u64) -> Result<Output> {
+    let deadline = Some(host.clock.mono_ns().saturating_add(timeout_ns));
+    let home = Home::resolve(&RealEnv, host)?.with_lock_deadline(deadline);
+    home.ensure_with(host, deadline, Some(&JournalUpgrade))?;
+
+    let mut checks = Vec::new();
+    checks.push(check("home", true, home.root().display().to_string()));
+
+    let probe_path = home.cas_tmp().join(format!(
+        "doctor-{}.probe",
+        xqua_os::random_16_hex().unwrap_or_default()
+    ));
+    let writable = host
+        .fs
+        .write_new(&probe_path, b"probe", xqua_os::FileMode::Private)
+        .and_then(|()| host.fs.remove_file(&probe_path))
+        .is_ok();
+    checks.push(check(
+        "permissions",
+        writable,
+        if writable {
+            "read and write"
+        } else {
+            "write probe failed"
+        }
+        .to_string(),
+    ));
+
+    let version = home.version(host)?;
+    checks.push(check(
+        "version",
+        version == HOME_VERSION,
+        format!("v{version}"),
+    ));
+
+    let kind = host.fs.fs_kind(home.root())?;
+    checks.push(check("fs_kind", kind == FsKind::Local, format!("{kind:?}")));
+
+    let caps = probe(host.fs, &home.cas_tmp());
+    checks.push(check(
+        "sharing",
+        true,
+        format!("reflink={} hardlink={}", caps.reflink, caps.hardlink),
+    ));
+    checks.push(check(
+        "dir_link",
+        caps.symlink || caps.junction,
+        format!("symlink={} junction={}", caps.symlink, caps.junction),
+    ));
+    checks.push(check(
+        "case",
+        true,
+        format!("case_sensitive={}", caps.case_sensitive),
+    ));
+
+    let sync_ok = host.fs.sync_dir(&home.cas_tmp()).is_ok();
+    checks.push(check(
+        "dir_fsync",
+        sync_ok,
+        if sync_ok { "supported" } else { "unsupported" }.to_string(),
+    ));
+
+    let lock_path = home.run_dir().join("doctor.lock");
+    let lock_ok = lock_with(
+        host.fs,
+        &lock_path,
+        LockMode::Exclusive,
+        Some(host.clock.mono_ns() + 2_000_000_000),
+        host.clock,
+    )
+    .is_ok();
+    checks.push(check(
+        "lock",
+        lock_ok,
+        if lock_ok { "acquired" } else { "failed" }.to_string(),
+    ));
+
+    let git = Git::new(&home, host).git_version().ok();
+    let git_ok = git.is_some();
+    checks.push(check(
+        "git",
+        git_ok,
+        git.unwrap_or_else(|| "git not found".to_string()),
+    ));
+
+    let cas = Cas::new(&home, host);
+    let report = cas.verify(false)?;
+    let cas_detail = match report.journal_corrupt {
+        Some((seg, at)) => format!(
+            "checked={} corrupt={} journal.corrupt=s{seg:06}:{at}",
+            report.checked,
+            report.corrupt.len()
+        ),
+        None => format!(
+            "checked={} corrupt={}",
+            report.checked,
+            report.corrupt.len()
+        ),
+    };
+    checks.push(check("cas", report.ok(), cas_detail));
+
+    match Receipts::new(&home, host).rebuild_views() {
+        Ok(rebuilt) => checks.push(check("receipts", true, format!("rebuilt={rebuilt}"))),
+        Err(error) => checks.push(check(
+            "receipts",
+            false,
+            format!("{}: {}", error.code, error.message),
+        )),
+    }
+
+    match legacy_after_base(&home, host) {
+        Ok(None) => checks.push(check("journal.legacy_after_base", true, "none")),
+        Ok(Some((ev, rec))) => checks.push(check(
+            "journal.legacy_after_base",
+            false,
+            format!("legacy entries past base: events={ev} evidence={rec}"),
+        )),
+        Err(error) => checks.push(check(
+            "journal.legacy_after_base",
+            false,
+            format!("{}: {}", error.code, error.message),
+        )),
+    }
+
+    let missing_locks = missing_lock_files(&home, host);
+    if missing_locks.is_empty() {
+        checks.push(check("locks", true, "ok"));
+    } else {
+        checks.push(check(
+            "locks",
+            false,
+            format!("missing: {}", missing_locks.join(", ")),
+        ));
+    }
+
+    if let Some(detail) = copy_fallback(&home) {
+        checks.push(check("copy_fallback", true, detail));
+    }
+
+    let all_ok = checks.iter().all(|entry| entry.ok);
+    let data = json!({
+        "home": home.root().display().to_string(),
+        "ok": all_ok,
+        "checks": checks
+            .iter()
+            .map(|entry| json!({"name": entry.name, "ok": entry.ok, "detail": entry.detail}))
+            .collect::<Vec<Value>>(),
+    });
+    let human = render(&checks, all_ok);
+    Ok(Output::new(data, human))
+}
+
+fn render(checks: &[Check], all_ok: bool) -> String {
+    let mut out = String::new();
+    for entry in checks {
+        let mark = if entry.ok { "ok" } else { "FAIL" };
+        out.push_str(&format!("[{mark}] {}: {}\n", entry.name, entry.detail));
+    }
+    out.push_str(if all_ok {
+        "doctor: ok"
+    } else {
+        "doctor: problems found"
+    });
+    out
+}
+
+#[cfg(unix)]
+fn copy_fallback(home: &Home) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let cwd = std::env::current_dir().ok()?;
+    let here = std::fs::metadata(cwd).ok()?.dev();
+    let root = std::fs::metadata(home.root()).ok()?.dev();
+    if here != root {
+        Some("copy fallback expected, unverified".to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(not(unix))]
+fn copy_fallback(_home: &Home) -> Option<String> {
+    None
+}
+
+fn dir_non_empty(host: &Host<'_>, path: &std::path::Path) -> bool {
+    host.fs
+        .read_dir(path)
+        .is_ok_and(|entries| !entries.is_empty())
+}
+
+fn is_readonly_dir(host: &Host<'_>, path: &std::path::Path) -> bool {
+    host.fs
+        .file_mode(path)
+        .ok()
+        .flatten()
+        .is_some_and(|mode| (mode & 0o222) == 0)
+}
+
+fn missing_lock_files(home: &Home, host: &Host<'_>) -> Vec<&'static str> {
+    let journal = Journal::new(home, host);
+    let has_segments = journal.segments().is_ok_and(|segs| !segs.is_empty());
+    let has_evidence_frames = journal
+        .peek(None, &|kind| kind == Kind::Evidence)
+        .is_ok_and(|log| log.frames.iter().any(|f| f.kind == Kind::Evidence));
+    let events_expected = has_segments
+        || dir_non_empty(host, &home.path("events"))
+        || is_readonly_dir(host, &home.path("events"));
+    let evidence_expected = has_evidence_frames
+        || host.fs.metadata(&home.path("evidence/log.ndjson")).is_ok()
+        || dir_non_empty(host, &home.path("evidence/records"))
+        || is_readonly_dir(host, &home.path("evidence/records"));
+    let roots_expected = dir_non_empty(host, &home.path("state/roots"));
+    let registry_expected = dir_non_empty(host, &home.path("workspaces"))
+        || dir_non_empty(host, &home.path("checkouts"));
+
+    let mut missing = Vec::new();
+    for (expected, rel) in [
+        (events_expected, "events/log.lock"),
+        (evidence_expected, "evidence/log.lock"),
+        (roots_expected, "state/roots.lock"),
+        (registry_expected, "state/registry.lock"),
+    ] {
+        if expected && host.fs.metadata(&home.path(rel)).is_err() {
+            missing.push(rel);
+        }
+    }
+    missing
+}

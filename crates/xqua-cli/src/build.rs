@@ -1,0 +1,915 @@
+//! `xqua build|check|test` (the native engine) and `xqua build|check|test|clippy
+//! --via cargo` (the temporary cargo bridge).
+//!
+//! The CLI resolves the session, checkout, and root, hands the bridge a plain
+//! context, appends the events the bridge reports, runs the one cargo action
+//! through the in-process scheduler, and seals one action evidence record.
+//! Bridge actions never go through `xquad`: the vendor and build-dir locks
+//! live in this process and the death pipe ties cargo's lifetime to it
+//! (`ceiling: bridge runs are foreground only, revisit: build engine slice`).
+
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+use clap::Args;
+use serde_json::{Value, json};
+use xqua_bridge::{BridgeArgs, BridgeContext, Note, Purpose};
+use xqua_build::{
+    ActionSpec, Budget, Mount, ResultRecord, RunRequest, Scheduler, Sink, Stream, tree_from_paths,
+};
+use xqua_cas::{Cas, TreeHash};
+use xqua_home::Home;
+use xqua_os::{Error, Host, Result};
+use xqua_record::{Actor, CommandSpec, EventLog, EvidenceBody, EvidenceLog, Receipts, Subject};
+use xqua_workspace::CheckoutStore;
+
+use crate::run::{
+    CliSink, Context, actor_for, list_files, path_contains, resolve_context, seal_action,
+    subject_for, validate_paths,
+};
+
+/// Help-only clap shape for the four bridge subcommands. `main` parses these
+/// argv itself so a literal `--` and every cargo flag reach cargo unchanged.
+#[derive(Args, Debug)]
+pub struct BridgeCliArgs {
+    /// Session to run in; defaults to the session whose worktree contains the
+    /// working directory.
+    #[arg(long = "in")]
+    pub input: Option<String>,
+    /// Print the JSON envelope.
+    #[arg(long)]
+    pub json: bool,
+    /// `cargo` runs the temporary bridge; without `--via` the native engine
+    /// runs `build`, `check`, and `test`.
+    #[arg(long, value_name = "ENGINE")]
+    pub via: Option<String>,
+    /// Arguments passed to cargo.
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "CARGO_ARG"
+    )]
+    pub cargo_args: Vec<String>,
+}
+
+/// A bridge invocation split from the process argv.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BridgeCli {
+    /// `xqua <sub> --via cargo ...` with the CLI's own flags removed.
+    pub argv: Vec<String>,
+    /// `--in`.
+    pub input: Option<String>,
+    /// `--json`.
+    pub json: bool,
+    /// `--lock-timeout` seconds, when given.
+    pub lock_timeout: Option<u64>,
+}
+
+/// Recognize `xqua [--lock-timeout N] <build|check|test|clippy> ...` before
+/// clap sees it. `None` hands the argv to clap (any other command, `--help`,
+/// or a non-UTF-8 argument).
+pub fn split_argv(raw: &[OsString]) -> Option<BridgeCli> {
+    let raw: Vec<String> = raw
+        .iter()
+        .map(|arg| arg.to_str().map(str::to_string))
+        .collect::<Option<_>>()?;
+    let mut lock_timeout = None;
+    let mut index = 1;
+    let take_timeout = |raw: &[String], index: &mut usize, out: &mut Option<u64>| -> Option<bool> {
+        let token = &raw[*index];
+        if token == "--lock-timeout" {
+            *out = Some(raw.get(*index + 1)?.parse().ok()?);
+            *index += 2;
+            return Some(true);
+        }
+        if let Some(value) = token.strip_prefix("--lock-timeout=") {
+            *out = Some(value.parse().ok()?);
+            *index += 1;
+            return Some(true);
+        }
+        Some(false)
+    };
+    while index < raw.len() && take_timeout(&raw, &mut index, &mut lock_timeout)? {}
+    let sub = raw.get(index)?;
+    xqua_bridge::Sub::parse(sub)?;
+    let mut argv = vec!["xqua".to_string(), sub.clone()];
+    let mut input = None;
+    let mut json = false;
+    index += 1;
+    while index < raw.len() {
+        let token = raw[index].as_str();
+        if token == "--via" || token.starts_with("--via=") || token == "--" {
+            break;
+        }
+        if matches!(token, "-h" | "--help") {
+            return None;
+        }
+        if take_timeout(&raw, &mut index, &mut lock_timeout)? {
+            continue;
+        }
+        if token == "--json" {
+            json = true;
+            index += 1;
+        } else if token == "--in" {
+            input = Some(raw.get(index + 1)?.clone());
+            index += 2;
+        } else if let Some(value) = token.strip_prefix("--in=") {
+            input = Some(value.to_string());
+            index += 1;
+        } else {
+            // Anything else before `--via` is not a bridge form; the parser
+            // reports it as `conformance.unsupported`.
+            argv.push(token.to_string());
+            index += 1;
+        }
+    }
+    argv.extend(raw[index..].iter().cloned());
+    Some(BridgeCli {
+        argv,
+        input,
+        json,
+        lock_timeout,
+    })
+}
+
+/// What one bridge run produced.
+pub struct BridgeDone {
+    /// The cargo action as executed.
+    pub spec: ActionSpec,
+    /// Its result record.
+    pub record: ResultRecord,
+    /// The receipt value.
+    pub receipt: Value,
+    /// The receipt path.
+    pub receipt_path: PathBuf,
+    /// `conformance.vendor_write` when diagnosed.
+    pub diagnosis: Option<String>,
+}
+
+fn append_notes(events: &EventLog<'_>, actor: &Actor, subject: &Subject, notes: Vec<Note>) {
+    for note in notes {
+        let _ = events.append(note.kind, actor.clone(), subject.clone(), note.data);
+    }
+}
+
+/// The bridge root and checkout id when no session contains the working
+/// directory: a registered checkout containing it, else the Cargo workspace
+/// root with the fallback checkout id.
+fn root_and_checkout(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    cwd: &Path,
+) -> Result<(PathBuf, String)> {
+    let canonical = |path: &Path| {
+        host.fs
+            .canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if context.session.is_some() {
+        return Ok((canonical(&context.worktree), context.checkout.clone()));
+    }
+    let cwd = canonical(cwd);
+    if let Ok(records) = CheckoutStore::new(home, host).list() {
+        let mut best: Option<(PathBuf, String)> = None;
+        for record in records {
+            let path = canonical(&record.path);
+            if path_contains(&path, &cwd)
+                && best.as_ref().is_none_or(|(current, _)| {
+                    path.components().count() > current.components().count()
+                })
+            {
+                best = Some((path, record.checkout_id));
+            }
+        }
+        if let Some(found) = best {
+            return Ok(found);
+        }
+    }
+    let (root, _) = xqua_eco_rust::manifest::discover_root(host, Some(&cwd))?;
+    let root = canonical(&root);
+    let checkout = xqua_bridge::fallback_checkout_id(&root);
+    Ok((root, checkout))
+}
+
+/// Cargo's output under `--json`: stdout is reserved for the envelope, so
+/// cargo's stdout (test output, `--message-format=json`) goes to stderr.
+struct EnvelopeSink;
+
+impl Sink for EnvelopeSink {
+    fn data(&mut self, _stream: Stream, bytes: &[u8]) {
+        let mut err = std::io::stderr();
+        let _ = err.write_all(bytes);
+        let _ = err.flush();
+    }
+}
+
+/// The bridge or engine context: a gate always runs from the repository root
+/// of the session worktree; a dev run from the working directory.
+fn build_context(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    purpose: Purpose,
+) -> Result<BridgeContext> {
+    let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
+    let (root, checkout_id) = match purpose {
+        // A gate always runs from the repository root of the session worktree.
+        Purpose::Gate => (
+            host.fs
+                .canonicalize(&context.worktree)
+                .unwrap_or_else(|_| context.worktree.clone()),
+            context.checkout.clone(),
+        ),
+        Purpose::Dev => root_and_checkout(home, host, context, &cwd)?,
+    };
+    let cwd_rel = match purpose {
+        Purpose::Gate => xqua_build::RelPath::parse(".")?,
+        Purpose::Dev => {
+            let cwd = host.fs.canonicalize(&cwd).unwrap_or(cwd);
+            crate::run::relative_cwd(&root, &cwd, None)?
+        }
+    };
+    Ok(BridgeContext {
+        root,
+        cwd_rel,
+        checkout_id,
+        session: context.session.as_ref().map(|record| record.id.clone()),
+        purpose,
+    })
+}
+
+/// Plan, collect, prepare, execute, and finish one bridge run. The caller
+/// seals the action evidence. `inputs` is the gate's committed-HEAD tree; a
+/// dev run hashes the worktree's file list like `xqua run`. With `json`,
+/// cargo's stdout is written to stderr.
+pub fn execute_bridge(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    args: &BridgeArgs,
+    purpose: Purpose,
+    inputs: Option<BTreeMap<Mount, TreeHash>>,
+    json: bool,
+) -> Result<BridgeDone> {
+    let ctx = build_context(home, host, context, purpose)?;
+    let root = ctx.root.clone();
+    let checkout_id = ctx.checkout_id.clone();
+    let cas = Cas::new(home, host);
+    let plan = xqua_bridge::plan(host, home, &cas, &ctx, args)?;
+
+    let actor = actor_for(context);
+    let subject = subject_for(context);
+    let events = EventLog::new(home, host);
+    if plan.unpinned {
+        let _ = events.append(
+            "build.toolchain_unpinned",
+            actor.clone(),
+            subject.clone(),
+            json!({"toolchain_id": plan.toolchain.identity.id, "root": plan.workspace_root}),
+        );
+    }
+    events
+        .append(
+            "build.requested",
+            actor.clone(),
+            subject.clone(),
+            json!({
+                "sub": plan.sub.as_str(),
+                "purpose": purpose.as_str(),
+                "buildkey": plan.buildkey,
+                "vendor_id": plan.vendor_id,
+            }),
+        )
+        .map_err(|error| {
+            Error::operational(
+                "event.append_failed",
+                format!("build aborted, requested event failed: {}", error.message),
+            )
+        })?;
+    let failed = |error: Error| {
+        let _ = events.append(
+            "build.failed",
+            actor.clone(),
+            subject.clone(),
+            json!({"code": error.code}),
+        );
+        error
+    };
+    let notes = xqua_bridge::preflight_gc(host, home, &cas, &plan).map_err(failed)?;
+    append_notes(&events, &actor, &subject, notes);
+    let mut prepared = xqua_bridge::prepare(host, home, &cas, plan).map_err(failed)?;
+    append_notes(
+        &events,
+        &actor,
+        &subject,
+        std::mem::take(&mut prepared.notes),
+    );
+
+    let inputs = match inputs {
+        Some(inputs) => inputs,
+        None => {
+            let files = list_files(home, host, &root);
+            let rels = validate_paths(&files)?;
+            let tree = tree_from_paths(host.fs, &cas, &root, &rels).map_err(failed)?;
+            let mut inputs = BTreeMap::new();
+            inputs.insert(Mount::parse("worktree")?, tree);
+            inputs
+        }
+    };
+    let spec = prepared.action_spec(inputs);
+    let config = home.config(host)?;
+    let mut scheduler = Scheduler::new(home, host, Budget::from_config(&config));
+    if let Ok(exe) = std::env::current_exe() {
+        scheduler = scheduler.with_supervisor(exe);
+    }
+    let session = ctx.session.clone().unwrap_or_else(|| "cli".to_string());
+    let outcome = scheduler
+        .execute(RunRequest {
+            spec: spec.clone(),
+            workdir: root,
+            session,
+            checkout: checkout_id,
+            no_cache: true,
+            cancel: None,
+            slot_wait: xqua_build::SlotWait::Deadline,
+            base_env: Default::default(),
+            scratch: None,
+            inherit: Vec::new(),
+            sink: if json {
+                Box::new(EnvelopeSink)
+            } else {
+                Box::new(CliSink)
+            },
+        })
+        .map_err(failed)?;
+    let record = outcome.record().clone();
+    let receipt = prepared.finish(host, home, &cas, &record).map_err(failed)?;
+    // Cargo may have outlasted `--lock-timeout`; it bounds each wait.
+    let home = &home.renew_lock_deadline(host.clock.mono_ns());
+    let events = EventLog::new(home, host);
+    append_notes(&events, &actor, &subject, receipt.notes);
+    if let Some(diagnosis) = &receipt.diagnosis {
+        eprintln!(
+            "error[{diagnosis}]: a vendored build script wrote into its read-only source directory; source-writing build scripts are unsupported with --via cargo"
+        );
+    }
+    let exit = record.outcome.exit_code();
+    if exit == 0 {
+        events
+            .append(
+                "build.completed",
+                actor,
+                subject,
+                json!({"key": record.key, "exit": exit, "receipt": receipt.path}),
+            )
+            .map_err(crate::output::event_after_change)?;
+    } else {
+        let _ = events.append(
+            "build.failed",
+            actor,
+            subject,
+            json!({
+                "key": record.key,
+                "exit": exit,
+                "diagnosis": receipt.diagnosis,
+                "receipt": receipt.path,
+            }),
+        );
+    }
+    Ok(BridgeDone {
+        spec,
+        record,
+        receipt: receipt.value,
+        receipt_path: receipt.path,
+        diagnosis: receipt.diagnosis,
+    })
+}
+
+/// Run `xqua <sub> --via cargo` for the developer and seal its action
+/// evidence. Returns the envelope payload and the exit code.
+pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Value, i32)> {
+    if let Some(engine) = xqua_engine::parse_engine_argv(&cli.argv)? {
+        return run_engine(home, host, cli, &engine);
+    }
+    let args = xqua_bridge::parse_bridge_argv(&cli.argv)?.ok_or_else(|| {
+        Error::operational(
+            "conformance.unsupported",
+            "clippy is a later slice; use --via cargo",
+        )
+    })?;
+    let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
+    let context = resolve_context(home, host, cli.input.as_deref(), &cwd)?;
+    let done = execute_bridge(home, host, &context, &args, Purpose::Dev, None, cli.json)?;
+    let home = &home.renew_lock_deadline(host.clock.mono_ns());
+    let actor = actor_for(&context);
+    let subject = subject_for(&context);
+    let evidence = seal_action(home, host, &actor, &subject, &done.spec, &done.record)?;
+    let exit = done.record.outcome.exit_code();
+    let data = json!({
+        "key": done.record.key,
+        "replayed": false,
+        "state": done.record.outcome.as_str(),
+        "exit": exit,
+        "stdout_blob": done.record.stdout_blob,
+        "stderr_blob": done.record.stderr_blob,
+        "stdout_truncated": done.record.stdout_truncated,
+        "stderr_truncated": done.record.stderr_truncated,
+        "session": done.record.session,
+        "checkout": done.record.checkout,
+        "evidence": evidence,
+        "receipt": done.receipt,
+        "receipt_path": done.receipt_path,
+        "buildkey": done.receipt.get("buildkey"),
+        "vendor_id": done.receipt.get("vendor_id"),
+        "diagnosis": done.diagnosis,
+    });
+    Ok((data, exit))
+}
+
+/// What one engine run produced.
+pub struct EngineDone {
+    /// The engine's report.
+    pub run: xqua_engine::EngineRun,
+    /// The run's input trees.
+    pub inputs: BTreeMap<Mount, TreeHash>,
+    /// The enginekey.
+    pub enginekey: String,
+}
+
+/// Plan, collect, prepare, and execute one engine run, appending its events.
+/// The caller seals the action evidence. `inputs` is a gate's committed-HEAD
+/// tree; a dev run hashes the worktree's file list like `xqua run`. With
+/// `json`, test output routes to stderr so stdout stays pure JSON.
+pub fn execute_engine(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    args: &xqua_engine::EngineArgs,
+    purpose: Purpose,
+    inputs: Option<BTreeMap<Mount, TreeHash>>,
+    json: bool,
+) -> Result<EngineDone> {
+    if purpose == Purpose::Gate && host.deferred().is_some() {
+        return Err(Error::invariant(
+            "journal.deferred_gate",
+            "a gate run must not use a deferring host",
+        ));
+    }
+    let ctx = build_context(home, host, context, purpose)?;
+    let root = ctx.root.clone();
+    let cas = Cas::new(home, host);
+    let plan = xqua_engine::plan(host, home, &cas, &ctx, args)?;
+    let enginekey = plan.enginekey().to_string();
+    let actor = actor_for(context);
+    let subject = subject_for(context);
+    let events = EventLog::new(home, host);
+    if plan.unpinned() {
+        let _ = emit_engine_event(
+            &events,
+            host,
+            "build.toolchain_unpinned",
+            actor.clone(),
+            subject.clone(),
+            json!({"toolchain_id": plan.toolchain_id(), "root": plan.workspace_root()}),
+        );
+    }
+    emit_engine_event(
+        &events,
+        host,
+        "build.requested",
+        actor.clone(),
+        subject.clone(),
+        json!({
+            "engine": "native",
+            "sub": args.mode().as_str(),
+            "purpose": purpose.as_str(),
+            "enginekey": enginekey,
+            "vendor_id": plan.vendor_id(),
+        }),
+    )
+    .map_err(|error| {
+        Error::operational(
+            "event.append_failed",
+            format!("build aborted, requested event failed: {}", error.message),
+        )
+    })?;
+    #[cfg(feature = "test-hooks")]
+    maybe_dev_kill_after("f2");
+    let failed = |error: Error| {
+        let _ = events.append(
+            "build.failed",
+            actor.clone(),
+            subject.clone(),
+            json!({"code": error.code}),
+        );
+        error
+    };
+    // A dev run's input tree (worktree file list, hashed into the CAS for the
+    // evidence record) is computed on its own thread while GC, the vendor
+    // verify, and the graph run on this one; a gate brings HEAD's tree.
+    let (prepared, hashed) = std::thread::scope(|scope| {
+        let hashing = inputs.is_none().then(|| {
+            scope.spawn(|| -> Result<TreeHash> {
+                let files = list_files(home, host, &root);
+                let rels = validate_paths(&files)?;
+                tree_from_paths(host.fs, &cas, &root, &rels)
+            })
+        });
+        let prepared = xqua_engine::preflight_gc(host, home, &cas, &plan).and_then(|notes| {
+            emit_engine_notes(&events, host, &actor, &subject, notes.clone());
+            xqua_engine::prepare(host, home, &cas, plan).map(|mut prepared| {
+                prepared.record_preflight(notes);
+                prepared
+            })
+        });
+        let hashed = hashing.map(|handle| {
+            handle.join().unwrap_or_else(|_| {
+                Err(Error::invariant(
+                    "engine.inputs",
+                    "the input tree thread panicked",
+                ))
+            })
+        });
+        (prepared, hashed)
+    });
+    let mut prepared = prepared.map_err(&failed)?;
+    prepared.set_json_output(json);
+    emit_engine_notes(&events, host, &actor, &subject, prepared.take_notes());
+    let inputs = match (inputs, hashed) {
+        (Some(inputs), _) => inputs,
+        (None, Some(tree)) => {
+            let mut inputs = BTreeMap::new();
+            inputs.insert(Mount::parse("worktree")?, tree.map_err(&failed)?);
+            inputs
+        }
+        (None, None) => {
+            return Err(Error::invariant(
+                "engine.inputs",
+                "no input tree was computed",
+            ));
+        }
+    };
+    let config = home.config(host)?;
+    let mut scheduler = Scheduler::new(home, host, Budget::from_config(&config));
+    if let Ok(exe) = std::env::current_exe() {
+        scheduler = scheduler.with_supervisor(exe);
+    }
+    // Ctrl-C, SIGTERM, and SIGHUP cancel every running unit and every wait;
+    // the run then exits 130 with its locks released in order.
+    xqua_os::install_termination_flag();
+    let run = prepared
+        .run(host, home, &cas, &scheduler, xqua_build::CancelToken::new())
+        .map_err(&failed)?;
+    // The build may have outlasted `--lock-timeout`; it bounds each wait.
+    let home = &home.renew_lock_deadline(host.clock.mono_ns());
+    let events = EventLog::new(home, host);
+    emit_engine_notes(&events, host, &actor, &subject, run.notes.clone());
+    let receipts = Receipts::new(home, host);
+    let receipt_append = if let Some(deferred) = host.deferred() {
+        receipts.append_deferred(&deferred, &run.confirmed, &run.receipt_path, &run.receipt)
+    } else {
+        receipts.append(&run.confirmed, &run.receipt_path, &run.receipt)
+    };
+    receipt_append.map_err(&failed)?;
+    if run.exit == 0 {
+        emit_engine_event(
+            &events,
+            host,
+            "build.completed",
+            actor,
+            subject,
+            json!({
+                "receipt": run.receipt_path,
+                "units": run.units.len(),
+                "executed": run.executed,
+                "fresh": run.fresh,
+                "racy": run.racy,
+            }),
+        )
+        .map_err(crate::output::event_after_change)?;
+        #[cfg(feature = "test-hooks")]
+        maybe_dev_kill_after("f4");
+    } else {
+        let unit = run
+            .units
+            .iter()
+            .find(|u| u.state == "failed")
+            .map(|u| u.unit.clone());
+        let _ = events.append(
+            "build.failed",
+            actor,
+            subject,
+            json!({
+                "code": run.diagnosis,
+                "exit": run.exit,
+                "unit": unit,
+                "receipt": run.receipt_path,
+            }),
+        );
+    }
+    Ok(EngineDone {
+        run,
+        inputs,
+        enginekey,
+    })
+}
+
+fn emit_engine_event(
+    events: &EventLog<'_>,
+    host: &Host<'_>,
+    kind: &str,
+    actor: Actor,
+    subject: Subject,
+    data: Value,
+) -> Result<u64> {
+    if let Some(deferred) = host.deferred() {
+        events.append_deferred(&deferred, kind, actor, subject, data)
+    } else {
+        events.append(kind, actor, subject, data)
+    }
+}
+
+fn emit_engine_notes(
+    events: &EventLog<'_>,
+    host: &Host<'_>,
+    actor: &Actor,
+    subject: &Subject,
+    notes: Vec<Note>,
+) {
+    for note in notes {
+        let _ = emit_engine_event(
+            events,
+            host,
+            note.kind,
+            actor.clone(),
+            subject.clone(),
+            note.data,
+        );
+    }
+}
+
+/// Seal the one action evidence record of an engine run.
+pub fn seal_engine_run(
+    home: &Home,
+    host: &Host<'_>,
+    actor: &Actor,
+    subject: &Subject,
+    argv: &[String],
+    done: &EngineDone,
+) -> Result<String> {
+    let run = &done.run;
+    let body = EvidenceBody {
+        v: 1,
+        kind: "action".to_string(),
+        actor: actor.clone(),
+        subject: subject.clone(),
+        command: CommandSpec {
+            tool: "xqua".to_string(),
+            argv: argv.to_vec(),
+            cwd: ".".to_string(),
+        },
+        inputs: json!(
+            done.inputs
+                .iter()
+                .map(|(mount, tree)| (mount.as_str().to_string(), tree.as_str().to_string()))
+                .collect::<BTreeMap<String, String>>()
+        ),
+        outputs: json!([]),
+        exit: run.exit,
+        started_at: run.started_at,
+        ended_at: run.ended_at,
+        body: {
+            let mut value = json!({
+                "engine": "native",
+                "enginekey": done.enginekey,
+                "receipt": run.receipt_path,
+                "state": run.state,
+                "units": run.units.len(),
+                "executed": run.executed,
+                "fresh": run.fresh,
+                "racy": run.racy,
+                "unit_action_keys": run.units.iter().filter_map(|u| u.action_key.clone()).collect::<Vec<_>>(),
+                "shared_hits": run.shared_hits,
+                "executed_portable": run.executed_portable,
+                "shared_from": run.shared_from,
+            });
+            if let Some(tests) = &run.tests
+                && let Some(map) = value.as_object_mut()
+            {
+                map.insert("tests".to_string(), json!(tests));
+            }
+            value
+        },
+    };
+    Ok(EvidenceLog::new(home, host).append(body)?.id)
+}
+
+/// The envelope data of an engine run.
+pub fn engine_value(done: &EngineDone, evidence: &str) -> Value {
+    let run = &done.run;
+    let mut data = json!({
+        "engine": "native",
+        "state": run.state,
+        "exit": run.exit,
+        "evidence": evidence,
+        "receipt": run.receipt,
+        "receipt_path": run.receipt_path,
+        "enginekey": done.enginekey,
+        "units": run.units.len(),
+        "executed": run.executed,
+        "fresh": run.fresh,
+        "racy": run.racy,
+        "shared_hits": run.shared_hits,
+        "executed_portable": run.executed_portable,
+        "diagnosis": run.diagnosis,
+        // The whole process so far: every durable write of the run,
+        // including the events and evidence after the receipt (2p, B6).
+        "io": io_value(),
+    });
+    if let Some(tests) = &run.tests
+        && let Some(map) = data.as_object_mut()
+    {
+        map.insert("tests".to_string(), json!(tests));
+    }
+    data
+}
+
+fn io_value() -> Value {
+    let io = xqua_os::io_stats();
+    json!({"fsyncs": io.fsyncs, "dirs_read": io.dirs_read})
+}
+
+/// Run `xqua build|check|test` on the native engine and seal its action evidence.
+/// This is the only production site that constructs [`xqua_os::WriteAhead`]
+/// and [`xqua_os::WalFs`].
+fn run_engine(
+    home: &Home,
+    host: &Host<'_>,
+    cli: &BridgeCli,
+    args: &xqua_engine::EngineArgs,
+) -> Result<(Value, i32)> {
+    let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
+    let context = resolve_context(home, host, cli.input.as_deref(), &cwd)?;
+    #[cfg(feature = "test-hooks")]
+    let raw_hook_fs = WalFailFs::new(host.fs);
+    #[cfg(feature = "test-hooks")]
+    let base_fs: &dyn xqua_os::Fs = &raw_hook_fs;
+    #[cfg(not(feature = "test-hooks"))]
+    let base_fs: &dyn xqua_os::Fs = host.fs;
+
+    let wal = xqua_os::WriteAhead::new();
+    let wal_fs = xqua_os::WalFs::new(base_fs, &wal);
+    let dev_host = Host::new(&wal_fs, host.clock, host.fp);
+    let finish = (|| -> Result<(Value, i32)> {
+        let done = execute_engine(
+            home,
+            &dev_host,
+            &context,
+            args,
+            Purpose::Dev,
+            None,
+            cli.json,
+        )?;
+        let home = &home.renew_lock_deadline(dev_host.clock.mono_ns());
+        let evidence = seal_engine_run(
+            home,
+            &dev_host,
+            &actor_for(&context),
+            &subject_for(&context),
+            args.argv(),
+            &done,
+        )?;
+        #[cfg(feature = "test-hooks")]
+        maybe_dev_kill_after("f5");
+        Ok((engine_value(&done, &evidence), done.run.exit))
+    })();
+    if !wal.is_unarmed() {
+        let _ = dev_host.barrier();
+    }
+    let result = match finish {
+        Ok(ok) => match wal.failure() {
+            Some(failure) => Err(failure),
+            None => Ok(ok),
+        },
+        Err(error) => Err(wal.failure().unwrap_or(error)),
+    };
+    if result.is_ok() {
+        let home = &home.renew_lock_deadline(host.clock.mono_ns());
+        let _ = EventLog::new(home, host).drain_notices_if_any();
+    }
+    result
+}
+
+#[cfg(feature = "test-hooks")]
+fn maybe_dev_kill_after(stage: &str) {
+    if std::env::var("XQUA_TEST_HOOKS").ok().as_deref() == Some("1")
+        && std::env::var("XQUA_TEST_DEV_KILL_AFTER").ok().as_deref() == Some(stage)
+    {
+        std::process::abort();
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+struct WalFailFs<'a> {
+    inner: &'a dyn xqua_os::Fs,
+    fail_wal: bool,
+}
+
+#[cfg(feature = "test-hooks")]
+impl<'a> WalFailFs<'a> {
+    fn new(inner: &'a dyn xqua_os::Fs) -> Self {
+        let fail_wal = std::env::var("XQUA_TEST_HOOKS").ok().as_deref() == Some("1")
+            && std::env::var("XQUA_TEST_WAL_FAIL").ok().as_deref() == Some("1");
+        Self { inner, fail_wal }
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl xqua_os::Fs for WalFailFs<'_> {
+    fn read(&self, p: &Path) -> std::io::Result<Vec<u8>> {
+        self.inner.read(p)
+    }
+    fn open_read(&self, p: &Path) -> std::io::Result<Box<dyn std::io::Read>> {
+        self.inner.open_read(p)
+    }
+    fn read_range(&self, p: &Path, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+        self.inner.read_range(p, offset, len)
+    }
+    fn read_dir(&self, p: &Path) -> std::io::Result<Vec<xqua_os::DirEntry>> {
+        self.inner.read_dir(p)
+    }
+    fn metadata(&self, p: &Path) -> std::io::Result<xqua_os::Meta> {
+        self.inner.metadata(p)
+    }
+    fn create_dir_all(&self, p: &Path) -> std::io::Result<()> {
+        self.inner.create_dir_all(p)
+    }
+    fn write_new(&self, p: &Path, bytes: &[u8], mode: xqua_os::FileMode) -> std::io::Result<()> {
+        self.inner.write_new(p, bytes, mode)
+    }
+    fn create_writer(
+        &self,
+        p: &Path,
+        mode: xqua_os::FileMode,
+    ) -> std::io::Result<Box<dyn std::io::Write>> {
+        self.inner.create_writer(p, mode)
+    }
+    fn append(&self, p: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        self.inner.append(p, bytes)
+    }
+    fn truncate(&self, p: &Path, len: u64) -> std::io::Result<()> {
+        self.inner.truncate(p, len)
+    }
+    fn sync_file(&self, p: &Path) -> std::io::Result<()> {
+        if self.fail_wal
+            && p.extension().is_some_and(|e| e == "jnl")
+            && p.parent()
+                .and_then(|dir| dir.file_name())
+                .is_some_and(|name| name == "journal")
+        {
+            return Err(std::io::Error::other("injected XQUA_TEST_WAL_FAIL"));
+        }
+        self.inner.sync_file(p)
+    }
+    fn sync_dir(&self, p: &Path) -> std::io::Result<()> {
+        self.inner.sync_dir(p)
+    }
+    fn confirm_dir(
+        &self,
+        dir: &Path,
+    ) -> std::io::Result<Box<dyn FnOnce() -> std::io::Result<()> + Send>> {
+        self.inner.confirm_dir(dir)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+        self.inner.remove_file(p)
+    }
+    fn hard_link(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.inner.hard_link(from, to)
+    }
+    fn set_readonly(&self, p: &Path, on: bool) -> std::io::Result<()> {
+        self.inner.set_readonly(p, on)
+    }
+    fn fs_kind(&self, p: &Path) -> std::io::Result<xqua_os::FsKind> {
+        self.inner.fs_kind(p)
+    }
+    fn canonicalize(&self, p: &Path) -> std::io::Result<PathBuf> {
+        self.inner.canonicalize(p)
+    }
+    fn open_lock(&self, p: &Path) -> std::io::Result<Box<dyn xqua_os::LockHandle>> {
+        self.inner.open_lock(p)
+    }
+    fn file_mode(&self, p: &Path) -> std::io::Result<Option<u32>> {
+        self.inner.file_mode(p)
+    }
+    fn set_file_mode(&self, p: &Path, bits: u32) -> std::io::Result<()> {
+        self.inner.set_file_mode(p, bits)
+    }
+}

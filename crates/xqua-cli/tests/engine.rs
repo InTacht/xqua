@@ -1,0 +1,3372 @@
+//! Phase 2D process tests: `xqua build|check` on the native engine through
+//! the real binary and the real rustc 1.97.1, over a loopback fixture
+//! registry, plus the cargo `-vv` oracle. Every home, workspace, and engine
+//! dir lives under the cargo target dir; no test reads ambient `XQUA_HOME`.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    time::{Duration, Instant},
+};
+
+use flate2::{Compression, write::GzEncoder};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use xqua_eco_rust::lock::CargoLock;
+use xqua_test_support::registry::{RegistryEntry, RegistryServer};
+
+const BIN: &str = env!("CARGO_BIN_EXE_xqua");
+const TOOLCHAIN: &str = "1.97.1-x86_64-unknown-linux-gnu";
+const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+// ---- process helpers
+
+fn command(home: &Path, cwd: &Path) -> Command {
+    let mut command = Command::new(BIN);
+    command
+        .current_dir(cwd)
+        .env("XQUA_HOME", home)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("XQUA_IN_ACTION")
+        .env_remove("XQUA_ACTION_KEY")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_JOBS");
+    command
+}
+
+fn xqua(home: &Path, cwd: &Path, args: &[&str]) -> Output {
+    command(home, cwd).args(args).output().expect("run xqua")
+}
+
+fn ok(output: &Output, what: &str) {
+    assert!(
+        output.status.success(),
+        "{what} failed ({:?}):\nstdout: {}\nstderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn json(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout was not JSON ({e}): {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+fn error_code(output: &Output) -> String {
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    value["error"]["code"].as_str().unwrap_or("").to_string()
+}
+
+fn git(cwd: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdout(Stdio::null())
+        .status()
+        .expect("git");
+    assert!(status.success(), "git {args:?} failed in {}", cwd.display());
+}
+
+fn commit_all(cwd: &Path, message: &str) {
+    git(cwd, &["add", "-A"]);
+    git(
+        cwd,
+        &[
+            "-c",
+            "user.name=E2E",
+            "-c",
+            "user.email=e2e@example.com",
+            "commit",
+            "-q",
+            "-m",
+            message,
+        ],
+    );
+}
+
+fn write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+    std::fs::write(path, text).expect("write");
+}
+
+fn script(path: &Path, body: &str) {
+    write(path, body);
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+/// Sources written in the last second are racy (the compile-window rule
+/// leaves no slot), so a fixture settles before its first engine run.
+fn settle() {
+    std::thread::sleep(Duration::from_millis(1100));
+}
+
+// ---- registry crates
+
+fn sha256(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+struct RegCrate {
+    name: &'static str,
+    version: &'static str,
+    bytes: Vec<u8>,
+}
+
+impl RegCrate {
+    fn new(name: &'static str, version: &'static str, files: &[(&str, &str)]) -> Self {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for (path, body) in files {
+                let mut header = tar::Header::new_gnu();
+                header
+                    .set_path(format!("{name}-{version}/{path}"))
+                    .expect("path");
+                header.set_size(body.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder.append(&header, body.as_bytes()).expect("append");
+            }
+            builder.finish().expect("finish");
+        }
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&tar_bytes).expect("gzip");
+        Self {
+            name,
+            version,
+            bytes: encoder.finish().expect("finish gzip"),
+        }
+    }
+
+    fn manifest(name: &str, version: &str, extra: &str) -> String {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2021\"\n{extra}"
+        )
+    }
+
+    fn alpha() -> Self {
+        Self::new(
+            "alpha",
+            "1.0.0",
+            &[
+                ("Cargo.toml", &Self::manifest("alpha", "1.0.0", "")),
+                (
+                    "src/lib.rs",
+                    "pub fn alpha() -> &'static str {\n    \"alpha\"\n}\n",
+                ),
+            ],
+        )
+    }
+
+    /// A registry crate with a build script that sets a cfg.
+    fn bsreg() -> Self {
+        Self::new(
+            "bsreg",
+            "0.1.0",
+            &[
+                ("Cargo.toml", &Self::manifest("bsreg", "0.1.0", "")),
+                (
+                    "src/lib.rs",
+                    "pub fn bsreg() -> u32 {\n    if cfg!(bsreg_on) { 1 } else { 0 }\n}\n",
+                ),
+                (
+                    "build.rs",
+                    "fn main() {\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    println!(\"cargo:rustc-check-cfg=cfg(bsreg_on)\");\n    println!(\"cargo:rustc-cfg=bsreg_on\");\n}\n",
+                ),
+            ],
+        )
+    }
+}
+
+fn registry(crates: &[&RegCrate]) -> RegistryServer {
+    let mut entries = Vec::new();
+    for krate in crates {
+        entries.push(RegistryEntry::new(
+            format!("/{}", xqua_fetch::index::index_path(krate.name)),
+            format!(
+                "{{\"name\":\"{}\",\"vers\":\"{}\",\"deps\":[],\"cksum\":\"{}\",\"features\":{{}},\"yanked\":false}}\n",
+                krate.name,
+                krate.version,
+                sha256(&krate.bytes)
+            ),
+        ));
+        entries.push(RegistryEntry::new(
+            format!("/crates/{}/{}/download", krate.name, krate.version),
+            krate.bytes.clone(),
+        ));
+    }
+    let server = RegistryServer::start(entries).expect("registry");
+    let port = server.port();
+    server.set_entry(RegistryEntry::new(
+        "/config.json",
+        format!("{{\"dl\":\"http://127.0.0.1:{port}/crates\"}}").into_bytes(),
+    ));
+    server
+}
+
+// ---- workspace fixture
+
+/// The fixture: path packages `app` (bin with a build script reading
+/// `DEP_DEMO_ROOT`), `util` (lib whose script writes `OUT_DIR/gen.rs` and a
+/// cfg), `sys` (`links = "demo"`), and `pm` (a proc macro); registry
+/// packages `alpha` and `bsreg` (with a build script).
+struct Fx {
+    dir: PathBuf,
+    home: PathBuf,
+    ws: PathBuf,
+    _server: RegistryServer,
+}
+
+const UTIL_LIB: &str = "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n\npub fn util() -> u32 {\n    if cfg!(util_cfg) { GEN } else { 0 }\n}\n";
+const UTIL_BUILD: &str = "fn main() {\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    println!(\"cargo:rerun-if-changed=data.txt\");\n    println!(\"cargo:rustc-check-cfg=cfg(util_cfg)\");\n    println!(\"cargo:rustc-cfg=util_cfg\");\n    let data = std::fs::read_to_string(\"data.txt\").unwrap();\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    std::fs::write(std::path::Path::new(&out).join(\"gen.rs\"), format!(\"pub const GEN: u32 = {};\\n\", data.trim())).unwrap();\n}\n";
+const APP_MAIN: &str = "fn main() {\n    println!(\"{} {} {} {} {} {}\", alpha::alpha(), bsreg::bsreg(), util::util(), sys::sys(), pm::answer!(), env!(\"DEMO_ROOT\"));\n}\n";
+
+fn write_workspace(ws: &Path) {
+    let alpha = RegCrate::alpha();
+    let bsreg = RegCrate::bsreg();
+    write(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"app\", \"util\", \"sys\", \"pm\"]\n",
+    );
+    write(
+        &ws.join("app/Cargo.toml"),
+        &RegCrate::manifest(
+            "app",
+            "0.1.0",
+            "[dependencies]\nalpha = \"=1.0.0\"\nbsreg = \"=0.1.0\"\nutil = { path = \"../util\" }\nsys = { path = \"../sys\" }\npm = { path = \"../pm\" }\n",
+        ),
+    );
+    write(&ws.join("app/src/main.rs"), APP_MAIN);
+    write(
+        &ws.join("app/build.rs"),
+        "fn main() {\n    println!(\"cargo:rerun-if-env-changed=DEP_DEMO_ROOT\");\n    println!(\"cargo:rustc-env=DEMO_ROOT={}\", std::env::var(\"DEP_DEMO_ROOT\").unwrap());\n}\n",
+    );
+    write(
+        &ws.join("util/Cargo.toml"),
+        &RegCrate::manifest("util", "0.1.0", ""),
+    );
+    write(&ws.join("util/src/lib.rs"), UTIL_LIB);
+    write(&ws.join("util/build.rs"), UTIL_BUILD);
+    write(&ws.join("util/data.txt"), "7\n");
+    write(
+        &ws.join("sys/Cargo.toml"),
+        &RegCrate::manifest("sys", "0.1.0", "links = \"demo\"\n"),
+    );
+    write(
+        &ws.join("sys/src/lib.rs"),
+        "pub fn sys() -> u32 {\n    3\n}\n",
+    );
+    write(
+        &ws.join("sys/build.rs"),
+        "fn main() {\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    println!(\"cargo:root=/demo/root\");\n}\n",
+    );
+    write(
+        &ws.join("pm/Cargo.toml"),
+        &RegCrate::manifest("pm", "0.1.0", "[lib]\nproc-macro = true\n"),
+    );
+    write(
+        &ws.join("pm/src/lib.rs"),
+        "use proc_macro::TokenStream;\n\n#[proc_macro]\npub fn answer(_input: TokenStream) -> TokenStream {\n    \"42\".parse().unwrap()\n}\n",
+    );
+    let mut lock = String::from(
+        "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n",
+    );
+    lock.push_str(
+        "\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"alpha\",\n \"bsreg\",\n \"pm\",\n \"sys\",\n \"util\",\n]\n",
+    );
+    for krate in [&alpha, &bsreg] {
+        lock.push_str(&format!(
+            "\n[[package]]\nname = \"{}\"\nversion = \"{}\"\nsource = \"{CRATES_IO}\"\nchecksum = \"{}\"\n",
+            krate.name,
+            krate.version,
+            sha256(&krate.bytes)
+        ));
+    }
+    for name in ["pm", "sys", "util"] {
+        lock.push_str(&format!(
+            "\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n"
+        ));
+    }
+    let canonical = CargoLock::parse(lock.as_bytes())
+        .expect("fixture lock")
+        .serialize()
+        .expect("serialize");
+    std::fs::write(ws.join("Cargo.lock"), canonical).expect("lock");
+    write(
+        &ws.join("rust-toolchain.toml"),
+        &format!("[toolchain]\nchannel = \"{TOOLCHAIN}\"\n"),
+    );
+    write(&ws.join(".gitignore"), "/target\n");
+}
+
+fn home_config(home: &Path, extra: &str) {
+    std::fs::create_dir_all(home).expect("home");
+    std::fs::write(
+        home.join("config.toml"),
+        format!("[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n{extra}"),
+    )
+    .expect("config");
+}
+
+/// A git-initialized fixture workspace with its registry crates fetched.
+fn fixture(tag: &str) -> Fx {
+    let dir = xqua_test_support::scratch(tag);
+    let home = dir.join("home");
+    home_config(&home, "");
+    let ws = dir.join("ws");
+    write_workspace(&ws);
+    git(&ws, &["init", "-q", "-b", "main"]);
+    commit_all(&ws, "init");
+    let alpha = RegCrate::alpha();
+    let bsreg = RegCrate::bsreg();
+    let server = registry(&[&alpha, &bsreg]);
+    let fetched = xqua(&home, &ws, &["fetch", "--registry", &server.url()]);
+    ok(&fetched, "xqua fetch");
+    settle();
+    Fx {
+        dir,
+        home,
+        ws,
+        _server: server,
+    }
+}
+
+fn engine(fx: &Fx, args: &[&str]) -> Output {
+    let mut all = vec![args[0], "--json"];
+    all.extend_from_slice(&args[1..]);
+    xqua(&fx.home, &fx.ws, &all)
+}
+
+// ---- toolchain helpers
+
+fn real_tool(name: &str) -> PathBuf {
+    let output = Command::new("rustup")
+        .args(["which", name, "--toolchain", TOOLCHAIN])
+        .output()
+        .expect("rustup which");
+    assert!(output.status.success(), "rustup which {name}");
+    PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
+}
+
+/// The rustup home in use, so a test that moves `HOME` never makes rustup
+/// install a toolchain into the fake one.
+fn rustup_home() -> PathBuf {
+    std::env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(".rustup"))
+}
+
+/// A path toolchain under `dir`: `bin/rustc` is the recorder (or the real
+/// binary), `bin/cargo` and `bin/rustdoc` the real 1.97.1 binaries.
+fn path_toolchain(dir: &Path, rustc: Option<String>) -> PathBuf {
+    let bin = dir.join("bin");
+    let _ = std::fs::remove_dir_all(&bin);
+    std::fs::create_dir_all(&bin).expect("bin");
+    match rustc {
+        Some(body) => script(&bin.join("rustc"), &body),
+        None => symlink(real_tool("rustc"), bin.join("rustc")).expect("rustc link"),
+    }
+    symlink(real_tool("cargo"), bin.join("cargo")).expect("cargo link");
+    symlink(real_tool("rustdoc"), bin.join("rustdoc")).expect("rustdoc link");
+    dir.to_path_buf()
+}
+
+fn use_path_toolchain(ws: &Path, toolchain: &Path) {
+    write(
+        &ws.join("rust-toolchain.toml"),
+        &format!("[toolchain]\npath = \"{}\"\n", toolchain.display()),
+    );
+}
+
+// ---- the oracle
+
+/// A recorder `rustc`: appends one line per call to `<log>/<pid>` holding
+/// the argv (0x1f separated), 0x1e, the cwd, 0x1e, and the parent command
+/// name, then execs the real 1.97.1 rustc.
+fn recorder_body(log: &Path) -> String {
+    std::fs::create_dir_all(log).expect("log dir");
+    format!(
+        "#!/bin/sh\nf={log}/$$\nfor arg in \"$@\"; do printf '%s\\037' \"$arg\" >> \"$f\"; done\nprintf '\\036%s\\036%s\\n' \"$(pwd -P)\" \"$(cat /proc/$PPID/comm)\" >> \"$f\"\nexec {real} \"$@\"\n",
+        log = log.display(),
+        real = real_tool("rustc").display()
+    )
+}
+
+/// One recorded rustc call.
+#[derive(Clone, Debug)]
+struct Recorded {
+    args: Vec<String>,
+    cwd: String,
+    parent: String,
+}
+
+fn read_recorder(log: &Path) -> Vec<Recorded> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(log) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+        for line in text.lines() {
+            let mut parts = line.splitn(3, '\u{1e}');
+            let argv = parts.next().unwrap_or("");
+            let cwd = parts.next().unwrap_or("").to_string();
+            let parent = parts.next().unwrap_or("").to_string();
+            let args = argv
+                .split('\u{1f}')
+                .filter(|a| !a.is_empty())
+                .map(str::to_string)
+                .collect();
+            out.push(Recorded { args, cwd, parent });
+        }
+    }
+    out
+}
+
+/// A compile, not a probe (`-vV`, `--print`, the `___` crate).
+fn is_compile(args: &[String]) -> bool {
+    args.iter()
+        .position(|a| a == "--crate-name")
+        .and_then(|at| args.get(at + 1))
+        .is_some_and(|name| name != "___")
+}
+
+/// The commands of cargo's `-vv` stderr: each starts at "Running `" and ends
+/// at the first backtick outside shell quotes; the text between is split
+/// with POSIX shell quoting, so a multi-line quoted value stays one token.
+fn parse_vv(text: &str) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("Running `") {
+        let body = &rest[at + "Running `".len()..];
+        let mut tokens = Vec::new();
+        let mut current = String::new();
+        let mut started = false;
+        let mut chars = body.char_indices();
+        let mut end = body.len();
+        while let Some((index, c)) = chars.next() {
+            match c {
+                '`' => {
+                    end = index + 1;
+                    break;
+                }
+                '\'' => {
+                    started = true;
+                    for (_, q) in chars.by_ref() {
+                        if q == '\'' {
+                            break;
+                        }
+                        current.push(q);
+                    }
+                }
+                '"' => {
+                    started = true;
+                    while let Some((_, q)) = chars.next() {
+                        match q {
+                            '"' => break,
+                            '\\' => {
+                                if let Some((_, next)) = chars.next() {
+                                    if !matches!(next, '"' | '\\' | '$' | '`' | '\n') {
+                                        current.push('\\');
+                                    }
+                                    if next != '\n' {
+                                        current.push(next);
+                                    }
+                                }
+                            }
+                            _ => current.push(q),
+                        }
+                    }
+                }
+                '\\' => {
+                    started = true;
+                    if let Some((_, next)) = chars.next()
+                        && next != '\n'
+                    {
+                        current.push(next);
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if started {
+                        tokens.push(std::mem::take(&mut current));
+                        started = false;
+                    }
+                }
+                c => {
+                    started = true;
+                    current.push(c);
+                }
+            }
+        }
+        if started {
+            tokens.push(current);
+        }
+        commands.push(tokens);
+        rest = &body[end..];
+    }
+    commands
+}
+
+/// One process of either side, before normalization.
+#[derive(Clone, Debug)]
+struct Proc {
+    program: String,
+    args: Vec<String>,
+    cwd: Option<String>,
+    env: BTreeMap<String, String>,
+}
+
+/// Split a `-vv` command into its leading `NAME=value` env and the process.
+fn vv_proc(tokens: &[String]) -> Proc {
+    let mut env = BTreeMap::new();
+    let mut index = 0;
+    while let Some(token) = tokens.get(index) {
+        match token.split_once('=') {
+            Some((name, value))
+                if !name.is_empty()
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+            {
+                env.insert(name.to_string(), value.to_string());
+                index += 1;
+            }
+            _ => break,
+        }
+    }
+    Proc {
+        program: tokens.get(index).cloned().unwrap_or_default(),
+        args: tokens
+            .get(index + 1..)
+            .map(<[String]>::to_vec)
+            .unwrap_or_default(),
+        cwd: None,
+        env,
+    }
+}
+
+/// Names removed from both sides before the environment comparison.
+const ENV_DROPPED: [&str; 11] = [
+    "PATH",
+    "HOME",
+    "TERM",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "TMPDIR",
+    "XQUA_IN_ACTION",
+    "CFLAGS",
+    "CXXFLAGS",
+    "CARGO_MAKEFLAGS",
+];
+
+/// Path tokens, applied longest first, then every 16-hex metadata value is
+/// masked and returned in order for the bijection check.
+struct Norm {
+    tokens: Vec<(String, String)>,
+    /// `<store>/r`: a shared run root `<store>/r/<pre2>/<bs_pre>/root` is
+    /// the engine's `<TARGET>` for its run (2f oracle 3, the only edit).
+    store_runs: String,
+}
+
+impl Norm {
+    fn new(pairs: &[(&Path, &str)]) -> Self {
+        let mut tokens: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(path, token)| (path.to_string_lossy().into_owned(), token.to_string()))
+            .collect();
+        tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        Norm {
+            tokens,
+            store_runs: String::new(),
+        }
+    }
+
+    fn with_store(mut self, home: &Path) -> Self {
+        let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+        self.store_runs = format!("{}/", home.join("build/shared/r").display());
+        self
+    }
+
+    /// Replace every `<store>/r/<2 hex>/<64 hex>/root` with `<TARGET>`.
+    fn store_roots(&self, value: &str) -> String {
+        if self.store_runs.is_empty() {
+            return value.to_string();
+        }
+        let mut out = String::new();
+        let mut rest = value;
+        while let Some(at) = rest.find(&self.store_runs) {
+            out.push_str(&rest[..at]);
+            let tail = &rest[at + self.store_runs.len()..];
+            let hex =
+                |s: &str, n: usize| s.len() >= n && s[..n].bytes().all(|b| b.is_ascii_hexdigit());
+            if hex(tail, 2)
+                && tail[2..].starts_with('/')
+                && hex(&tail[3..], 64)
+                && tail[67..].starts_with("/root")
+            {
+                out.push_str("<TARGET>");
+                rest = &tail[72..];
+            } else {
+                out.push_str(&self.store_runs);
+                rest = tail;
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    fn text(&self, value: &str, hashes: &mut Vec<String>) -> String {
+        let mut out = self.store_roots(value);
+        for (path, token) in &self.tokens {
+            out = out.replace(path.as_str(), token);
+        }
+        mask_hashes(&out, hashes)
+    }
+}
+
+/// Replace each 16-hex run that follows `-` or `=` and is not followed by
+/// an alphanumeric with `<H>`, collecting the values.
+fn mask_hashes(text: &str, hashes: &mut Vec<String>) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let preceded = index > 0 && matches!(bytes[index - 1], b'-' | b'=');
+        if preceded {
+            let run = bytes[index..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+                .count();
+            let after = bytes.get(index + run);
+            if run == 16 && !after.is_some_and(|b| b.is_ascii_alphanumeric()) {
+                hashes.push(text[index..index + 16].to_string());
+                out.push_str("<H>");
+                index += 16;
+                continue;
+            }
+        }
+        let c = text[index..].chars().next().expect("char");
+        out.push(c);
+        index += c.len_utf8();
+    }
+    out
+}
+
+/// Make a published (read-only) tree removable.
+fn writable_tree(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return;
+    };
+    if meta.is_dir() {
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            writable_tree(&entry.path());
+        }
+    }
+}
+
+/// A normalized process line and its metadata values in order.
+#[derive(Clone, Debug)]
+struct Line {
+    text: String,
+    hashes: Vec<String>,
+}
+
+fn normalize_proc(proc: &Proc, norm: &Norm) -> Line {
+    let mut hashes = Vec::new();
+    let mut parts = vec![format!("prog {}", norm.text(&proc.program, &mut hashes))];
+    let mut iter = proc.args.iter();
+    let mut args = Vec::new();
+    while let Some(arg) = iter.next() {
+        if arg == "--color" || arg == "--diagnostic-width" || arg == "--remap-path-prefix" {
+            iter.next();
+            continue;
+        }
+        if arg.starts_with("--color=") || arg.starts_with("--diagnostic-width=") {
+            continue;
+        }
+        if arg == "-C"
+            && iter
+                .clone()
+                .next()
+                .is_some_and(|v| v.starts_with("incremental="))
+        {
+            iter.next();
+            continue;
+        }
+        args.push(norm.text(arg, &mut hashes));
+    }
+    parts.push(format!("args {}", args.join(" ")));
+    if let Some(cwd) = &proc.cwd {
+        parts.push(format!("cwd {}", norm.text(cwd, &mut hashes)));
+    }
+    for (name, value) in &proc.env {
+        if ENV_DROPPED.contains(&name.as_str()) {
+            continue;
+        }
+        parts.push(format!("env {name}={}", norm.text(value, &mut hashes)));
+    }
+    Line {
+        text: parts.join(" | "),
+        hashes,
+    }
+}
+
+/// Pair equal lines so the engine-to-cargo metadata map is a bijection.
+/// Returns the map, or the first conflict.
+fn bijection(engine: &[Line], cargo: &[Line]) -> Result<BTreeMap<String, String>, String> {
+    let mut groups: BTreeMap<&str, (Vec<&Line>, Vec<&Line>)> = BTreeMap::new();
+    for line in engine {
+        groups.entry(&line.text).or_default().0.push(line);
+    }
+    for line in cargo {
+        groups.entry(&line.text).or_default().1.push(line);
+    }
+    let mut ordered: Vec<(Vec<&Line>, Vec<&Line>)> = groups.into_values().collect();
+    ordered.sort_by_key(|(e, _)| e.len());
+    let mut forward = BTreeMap::new();
+    let mut reverse = BTreeMap::new();
+    fn bind(
+        e: &Line,
+        c: &Line,
+        forward: &mut BTreeMap<String, String>,
+        reverse: &mut BTreeMap<String, String>,
+    ) -> bool {
+        if e.hashes.len() != c.hashes.len() {
+            return false;
+        }
+        for (a, b) in e.hashes.iter().zip(&c.hashes) {
+            match (forward.get(a), reverse.get(b)) {
+                (Some(x), _) if x != b => return false,
+                (_, Some(y)) if y != a => return false,
+                _ => {
+                    forward.insert(a.clone(), b.clone());
+                    reverse.insert(b.clone(), a.clone());
+                }
+            }
+        }
+        true
+    }
+    fn search(
+        groups: &[(Vec<&Line>, Vec<&Line>)],
+        forward: &mut BTreeMap<String, String>,
+        reverse: &mut BTreeMap<String, String>,
+    ) -> bool {
+        let Some(((engine, cargo), rest)) = groups.split_first() else {
+            return true;
+        };
+        let Some((first, others)) = engine.split_first() else {
+            return search(rest, forward, reverse);
+        };
+        for (index, candidate) in cargo.iter().enumerate() {
+            let (mut f, mut r) = (forward.clone(), reverse.clone());
+            if bind(first, candidate, &mut f, &mut r) {
+                let mut remaining = cargo.clone();
+                remaining.remove(index);
+                let mut next = vec![(others.to_vec(), remaining)];
+                next.extend_from_slice(rest);
+                if search(&next, &mut f, &mut r) {
+                    *forward = f;
+                    *reverse = r;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    if search(&ordered, &mut forward, &mut reverse) {
+        Ok(forward)
+    } else {
+        Err("no pairing keeps the metadata map a bijection".to_string())
+    }
+}
+
+/// Assert equal multisets (every difference printed first) and a bijection.
+fn assert_equal(label: &str, engine: &[Line], cargo: &[Line]) -> BTreeMap<String, String> {
+    let count = |lines: &[Line]| {
+        let mut set: BTreeMap<String, usize> = BTreeMap::new();
+        for line in lines {
+            *set.entry(line.text.clone()).or_default() += 1;
+        }
+        set
+    };
+    let (left, right) = (count(engine), count(cargo));
+    for (line, n) in &left {
+        if right.get(line) != Some(n) {
+            eprintln!("{label}: engine only x{n}: {line}");
+        }
+    }
+    for (line, n) in &right {
+        if left.get(line) != Some(n) {
+            eprintln!("{label}: cargo only x{n}: {line}");
+        }
+    }
+    assert!(!engine.is_empty(), "{label}: the engine set is empty");
+    assert_eq!(left, right, "{label}: engine and cargo multisets differ");
+    let map = bijection(engine, cargo).unwrap_or_else(|e| panic!("{label}: {e}"));
+    eprintln!(
+        "{label}: {} processes, equal=true, {} metadata values bijective",
+        engine.len(),
+        map.len()
+    );
+    map
+}
+
+struct TestEnv(PathBuf);
+
+impl xqua_home::Env for TestEnv {
+    fn var(&self, key: &str) -> Option<String> {
+        (key == "XQUA_HOME").then(|| self.0.to_string_lossy().into_owned())
+    }
+
+    fn temp_dir(&self) -> PathBuf {
+        PathBuf::from("/nonexistent-temp-dir")
+    }
+}
+
+/// The engine side of one run: every executed unit's result record (argv,
+/// env, stdout) from the receipt's action keys.
+fn engine_records(
+    home: &Path,
+    receipt: &Value,
+) -> Vec<(String, xqua_build::ResultRecord, Vec<u8>)> {
+    let host = xqua_os::Host::real();
+    let home = xqua_home::Home::resolve(&TestEnv(home.to_path_buf()), &host).expect("home");
+    let cas = xqua_cas::Cas::new(&home, &host);
+    let mut out = Vec::new();
+    for unit in receipt["units"].as_array().expect("units") {
+        let Some(key) = unit["action_key"].as_str() else {
+            continue;
+        };
+        let record = xqua_build::load_result(&cas, key)
+            .expect("load result")
+            .expect("result present");
+        let stdout = xqua_cas::BlobKey::parse(record.stdout_blob.clone())
+            .ok()
+            .and_then(|blob| cas.get_blob(&blob).ok())
+            .unwrap_or_default();
+        out.push((
+            unit["kind"].as_str().unwrap_or("").to_string(),
+            record,
+            stdout,
+        ));
+    }
+    out
+}
+
+/// Every file below `dir`, relative.
+fn file_names(dir: &Path) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                out.insert(
+                    path.strip_prefix(dir)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Inputs of one oracle case.
+struct Case<'a> {
+    label: &'a str,
+    /// `check` or `build` plus flags, shared by both sides.
+    args: &'a [&'a str],
+    home: &'a Path,
+    engine_ws: &'a Path,
+    plain_ws: &'a Path,
+    engine_log: &'a Path,
+    plain_log: &'a Path,
+    engine_tc: &'a Path,
+    plain_tc: &'a Path,
+    scratch: &'a Path,
+    /// Keep the shared store the previous case populated (2f ruling T4):
+    /// registry units hit, and only the units that execute are compared.
+    populated: bool,
+}
+
+/// Per-case result for the report.
+struct Verdict {
+    processes: usize,
+    scripts: usize,
+    /// Units served from the shared store (zero unless `populated`).
+    hits: usize,
+}
+
+/// Run one oracle case: the engine from an empty engine dir, then plain cargo
+/// `-vv` with a fresh target dir and the same vendor dir; compare.
+fn oracle_case(case: &Case<'_>) -> Verdict {
+    let label = case.label;
+    for log in [case.engine_log, case.plain_log] {
+        let _ = std::fs::remove_dir_all(log);
+        std::fs::create_dir_all(log).expect("log");
+    }
+    // 2f: a portable run's `NUM_JOBS` is the home's `[jobs].cpu`, not `-j`
+    // (S3); the oracle home pins it to the `-j 4` both sides pass.
+    let config_path = case.home.join("config.toml");
+    let config = std::fs::read_to_string(&config_path).unwrap_or_default();
+    if !config.contains("[jobs]") {
+        std::fs::write(&config_path, format!("{config}\n[jobs]\ncpu = 4\n")).expect("config");
+    }
+    // Every case starts from no engine dir and, unless `populated`, an
+    // empty shared store (the oracle home is its own), so every unit that is
+    // not a store hit executes and is recorded.
+    let _ = std::fs::remove_dir_all(case.home.join("build/engine/dirs"));
+    if !case.populated {
+        for part in ["u", "r"] {
+            let dir = case.home.join("build/shared").join(part);
+            writable_tree(&dir);
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("store dir");
+        }
+    }
+    let mut args = vec![case.args[0], "--json", "-j", "4"];
+    args.extend_from_slice(&case.args[1..]);
+    let started = Instant::now();
+    let out = xqua(case.home, case.engine_ws, &args);
+    ok(&out, &format!("{label}: engine"));
+    eprintln!("{label}: engine cold {:?}", started.elapsed());
+    let data = &json(&out)["data"];
+    let receipt = &data["receipt"];
+    let units = receipt["units"].as_array().expect("units");
+    let hit = |u: &&Value| u["shared"] == "hit";
+    let hits_run = units
+        .iter()
+        .filter(hit)
+        .filter(|u| u["kind"] == "run")
+        .count();
+    let hits = units.iter().filter(hit).count();
+    for u in units.iter().filter(|u| !hit(u)) {
+        assert!(
+            u["action_key"].is_string(),
+            "{label}: a unit neither executed nor hit: {u}"
+        );
+    }
+    if case.populated {
+        assert!(hits > 0, "{label}: the populated store served no unit");
+    } else {
+        assert_eq!(hits, 0, "{label}: the store was not empty");
+    }
+    let engine_dir = PathBuf::from(receipt["engine_dir"].as_str().expect("engine dir"));
+    let vendor_raw = case
+        .home
+        .join("build/vendor/dirs")
+        .join(receipt["vendor_id"].as_str().expect("vendor id"));
+    let vendor = std::fs::canonicalize(&vendor_raw).expect("vendor dir");
+    let engine_raw = engine_dir.clone();
+    let engine_dir = std::fs::canonicalize(&engine_raw).expect("engine dir");
+    let plain_target = case
+        .scratch
+        .join(format!("plain-target-{}", label.replace(' ', "-")));
+    let _ = std::fs::remove_dir_all(&plain_target);
+    let started = Instant::now();
+    // Through the rustup proxy on PATH, as a user runs cargo: the proxy
+    // appends `<toolchain>/lib` to `LD_LIBRARY_PATH`.
+    let plain = Command::new("cargo")
+        .args(case.args)
+        .args(["--locked", "--offline", "-vv", "-j", "4"])
+        .args([
+            "--config",
+            "source.crates-io.replace-with=\"xqua-vendor\"",
+            "--config",
+            &format!("source.xqua-vendor.directory=\"{}\"", vendor.display()),
+        ])
+        .current_dir(case.plain_ws)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", case.scratch.join("plain-home"))
+        .env("RUSTUP_HOME", rustup_home())
+        .env("CARGO_HOME", case.scratch.join("plain-cargo-home"))
+        .env("CARGO_TARGET_DIR", &plain_target)
+        .env("RUSTC", case.plain_tc.join("bin/rustc"))
+        .env("RUSTDOC", case.plain_tc.join("bin/rustdoc"))
+        .output()
+        .expect("plain cargo");
+    ok(&plain, &format!("{label}: plain cargo"));
+    eprintln!("{label}: cargo cold {:?}", started.elapsed());
+    let sysroot = real_tool("rustc")
+        .parent()
+        .and_then(Path::parent)
+        .expect("sysroot")
+        .to_path_buf();
+    let ews = std::fs::canonicalize(case.engine_ws).expect("ws");
+    let pws = std::fs::canonicalize(case.plain_ws).expect("ws");
+    let norm = Norm::new(&[
+        (&ews, "<WS>"),
+        (&pws, "<WS>"),
+        (&vendor, "<VENDOR>"),
+        (&vendor_raw, "<VENDOR>"),
+        (&engine_dir, "<TARGET>"),
+        (&engine_raw, "<TARGET>"),
+        (&plain_target, "<TARGET>"),
+        (case.engine_tc, "<TOOLCHAIN>"),
+        (case.plain_tc, "<TOOLCHAIN>"),
+        (&sysroot, "<SYSROOT>"),
+    ])
+    .with_store(case.home);
+
+    // Cargo side: the `-vv` commands, rustc cwd from the recorder by argv.
+    let commands = parse_vv(&stderr(&plain));
+    let recorded = read_recorder(case.plain_log);
+    let direct: Vec<&Recorded> = recorded
+        .iter()
+        .filter(|r| is_compile(&r.args) && !r.parent.starts_with("build-script"))
+        .collect();
+    for r in &recorded {
+        assert!(
+            r.parent.starts_with("build-script") || r.parent == "cargo" || !is_compile(&r.args),
+            "{label}: cargo's rustc parent is {:?} (a wrapper?)",
+            r.parent
+        );
+    }
+    let mut cwd_by_args: BTreeMap<Vec<String>, Vec<String>> = BTreeMap::new();
+    for r in &direct {
+        cwd_by_args
+            .entry(r.args.clone())
+            .or_default()
+            .push(r.cwd.clone());
+    }
+    let mut cargo_lines = Vec::new();
+    let mut cargo_is_script = Vec::new();
+    let mut cargo_rustc = 0;
+    let mut cargo_scripts: Vec<Proc> = Vec::new();
+    for tokens in &commands {
+        let mut proc = vv_proc(tokens);
+        if proc.program.ends_with("/rustc") {
+            if !is_compile(&proc.args) {
+                continue;
+            }
+            cargo_rustc += 1;
+            proc.cwd = cwd_by_args
+                .get_mut(&proc.args)
+                .and_then(Vec::pop)
+                .or_else(|| panic!("{label}: no recorded cwd for {:?}", proc.args));
+        } else {
+            cargo_scripts.push(proc.clone());
+        }
+        cargo_is_script.push(!proc.program.ends_with("/rustc"));
+        cargo_lines.push(normalize_proc(&proc, &norm));
+    }
+    assert_eq!(
+        cargo_rustc,
+        direct.len(),
+        "{label}: the -vv parser and the recorder disagree on cargo's rustc count"
+    );
+
+    // Engine side: result records, rustc cwd from the engine recorder.
+    let records = engine_records(case.home, receipt);
+    let engine_recorded = read_recorder(case.engine_log);
+    let mut engine_cwd: BTreeMap<Vec<String>, Vec<String>> = BTreeMap::new();
+    for r in engine_recorded
+        .iter()
+        .filter(|r| is_compile(&r.args) && !r.parent.starts_with("build-script"))
+    {
+        assert_eq!(
+            r.parent, "xqua",
+            "{label}: engine rustc parent {:?}",
+            r.parent
+        );
+        engine_cwd
+            .entry(r.args.clone())
+            .or_default()
+            .push(r.cwd.clone());
+    }
+    let auth = format!(
+        "-j --jobserver-auth=fifo:{}",
+        engine_raw.join("jobserver.fifo").display()
+    );
+    let mut engine_lines = Vec::new();
+    let mut engine_scripts = Vec::new();
+    let mut engine_rustc = 0;
+    for (kind, record, stdout) in &records {
+        assert_eq!(
+            record.env.get("CARGO_MAKEFLAGS"),
+            Some(&auth),
+            "{label}: {kind} jobserver auth"
+        );
+        let is_script = kind == "run";
+        let mut proc = Proc {
+            program: record.tool.tool_path.to_string_lossy().into_owned(),
+            args: record.argv[1..].to_vec(),
+            cwd: None,
+            env: record.env.clone(),
+        };
+        if is_script {
+            let pkg = &record.env["CARGO_MANIFEST_DIR"];
+            let out = &record.env["OUT_DIR"];
+            let want = format!("-ffile-prefix-map={pkg}=/xq/pkg -ffile-prefix-map={out}=/xq/out");
+            assert_eq!(record.env.get("CFLAGS"), Some(&want), "{label}: CFLAGS");
+            assert_eq!(record.env.get("CXXFLAGS"), Some(&want), "{label}: CXXFLAGS");
+            engine_scripts.push((proc.clone(), stdout.clone()));
+        } else {
+            engine_rustc += 1;
+            proc.cwd = engine_cwd
+                .get_mut(&proc.args)
+                .and_then(Vec::pop)
+                .or_else(|| panic!("{label}: no engine recorder line for {:?}", proc.args));
+        }
+        engine_lines.push(normalize_proc(&proc, &norm));
+    }
+    let engine_direct = engine_recorded
+        .iter()
+        .filter(|r| is_compile(&r.args) && !r.parent.starts_with("build-script"))
+        .count();
+    assert_eq!(
+        engine_rustc, engine_direct,
+        "{label}: the engine recorder and the result records disagree"
+    );
+    if case.populated {
+        // Ruling T4: compare only the units that executed. Cargo's lines are
+        // kept up to each engine line's count; what is dropped must be
+        // exactly the store hits, compiles and runs alike.
+        let mut want: BTreeMap<&str, usize> = BTreeMap::new();
+        for line in &engine_lines {
+            *want.entry(&line.text).or_default() += 1;
+        }
+        let (mut kept, mut dropped, mut dropped_runs) = (Vec::new(), 0, 0);
+        for (line, script) in cargo_lines.iter().zip(&cargo_is_script) {
+            match want.get_mut(line.text.as_str()) {
+                Some(n) if *n > 0 => {
+                    *n -= 1;
+                    kept.push(line.clone());
+                }
+                _ => {
+                    dropped += 1;
+                    dropped_runs += usize::from(*script);
+                }
+            }
+        }
+        assert_eq!(
+            (dropped, dropped_runs),
+            (hits, hits_run),
+            "{label}: cargo lines without an executed engine unit are not the store hits"
+        );
+        cargo_lines = kept;
+    }
+    let map = assert_equal(label, &engine_lines, &cargo_lines);
+
+    // Build-script oracle: directives and OUT_DIR file names per run.
+    assert_eq!(
+        engine_scripts.len() + hits_run,
+        cargo_scripts.len(),
+        "{label}: script runs"
+    );
+    for (proc, stdout) in &engine_scripts {
+        let out = PathBuf::from(&proc.env["OUT_DIR"]);
+        let run_dir = out.parent().expect("run dir");
+        let name = run_dir
+            .file_name()
+            .expect("name")
+            .to_string_lossy()
+            .into_owned();
+        let (pkg, hash) = name.rsplit_once('-').expect("pkg-hash");
+        let cargo_hash = map
+            .get(hash)
+            .unwrap_or_else(|| panic!("{label}: {name} unmapped"));
+        let profile = run_dir.parent().and_then(Path::parent).expect("profile");
+        let profile_name = profile.file_name().expect("profile name");
+        let cargo_run = plain_target
+            .join(profile_name)
+            .join("build")
+            .join(format!("{pkg}-{cargo_hash}"));
+        let directives = |text: &str| -> BTreeMap<String, usize> {
+            let mut set = BTreeMap::new();
+            for line in text.lines().filter(|l| l.starts_with("cargo:")) {
+                let mut hashes = Vec::new();
+                *set.entry(norm.text(line, &mut hashes)).or_insert(0) += 1;
+            }
+            set
+        };
+        let cargo_output = std::fs::read_to_string(cargo_run.join("output")).unwrap_or_default();
+        let (mut mine, theirs) = (
+            directives(&String::from_utf8_lossy(stdout)),
+            directives(&cargo_output),
+        );
+        // cc-rs reads `CC_SHELL_ESCAPED_FLAGS` only when a flags variable is
+        // set, so the engine's own `CFLAGS` prefix maps (spec section 7) add
+        // this one directive; nothing else is excused.
+        mine.remove("cargo:rerun-if-env-changed=CC_SHELL_ESCAPED_FLAGS");
+        for (line, n) in &mine {
+            if theirs.get(line) != Some(n) {
+                eprintln!("{label}: {pkg} engine directive x{n}: {line}");
+            }
+        }
+        for (line, n) in &theirs {
+            if mine.get(line) != Some(n) {
+                eprintln!("{label}: {pkg} cargo directive x{n}: {line}");
+            }
+        }
+        assert!(mine == theirs, "{label}: {pkg} directives differ");
+        let (mine, theirs) = (file_names(&out), file_names(&cargo_run.join("out")));
+        assert!(
+            mine == theirs,
+            "{label}: {pkg} OUT_DIR files differ: engine only {:?}, cargo only {:?}",
+            mine.difference(&theirs).collect::<Vec<_>>(),
+            theirs.difference(&mine).collect::<Vec<_>>()
+        );
+    }
+    Verdict {
+        processes: engine_lines.len(),
+        scripts: engine_scripts.len(),
+        hits,
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    let status = Command::new("cp")
+        .args(["-a", from.to_str().unwrap(), to.to_str().unwrap()])
+        .status()
+        .expect("cp");
+    assert!(status.success());
+}
+
+/// Set up both recorder toolchains and the plain copy under `scratch`.
+struct OracleSetup {
+    engine_log: PathBuf,
+    plain_log: PathBuf,
+    engine_tc: PathBuf,
+    plain_tc: PathBuf,
+    plain_ws: PathBuf,
+}
+
+fn oracle_setup(ws: &Path, scratch: &Path) -> OracleSetup {
+    let engine_log = scratch.join("engine.log");
+    let plain_log = scratch.join("plain.log");
+    let engine_tc = path_toolchain(&scratch.join("tc-engine"), Some(recorder_body(&engine_log)));
+    let plain_tc = path_toolchain(&scratch.join("tc-plain"), Some(recorder_body(&plain_log)));
+    let plain_ws = scratch.join("plain-ws");
+    let _ = std::fs::remove_dir_all(&plain_ws);
+    copy_tree(ws, &plain_ws);
+    let _ = std::fs::remove_dir_all(plain_ws.join("target"));
+    use_path_toolchain(ws, &engine_tc);
+    use_path_toolchain(&plain_ws, &plain_tc);
+    OracleSetup {
+        engine_log,
+        plain_log,
+        engine_tc,
+        plain_tc,
+        plain_ws,
+    }
+}
+
+#[test]
+fn test_oracle_vv_parser() {
+    // A recorded multi-line description, single quotes with an escaped quote,
+    // and a command whose end backtick follows a quoted backtick.
+    let text = "   Compiling util v0.1.0\n     Running `CARGO=/tc/bin/cargo CARGO_PKG_DESCRIPTION='first line\nsecond line with a `tick` and it'\\''s ok' CARGO_PKG_NAME=util /tc/bin/rustc --crate-name util --edition=2021 util/src/lib.rs --cfg 'feature=\"std\"'`\n     Running `/t/debug/build/util-0123456789abcdef/build-script-build`\n";
+    let commands = parse_vv(text);
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    let first = vv_proc(&commands[0]);
+    assert_eq!(
+        first.env["CARGO_PKG_DESCRIPTION"],
+        "first line\nsecond line with a `tick` and it's ok"
+    );
+    assert_eq!(first.env["CARGO_PKG_NAME"], "util");
+    assert_eq!(first.program, "/tc/bin/rustc");
+    assert_eq!(
+        first.args,
+        [
+            "--crate-name",
+            "util",
+            "--edition=2021",
+            "util/src/lib.rs",
+            "--cfg",
+            "feature=\"std\""
+        ]
+    );
+    let second = vv_proc(&commands[1]);
+    assert!(second.env.is_empty());
+    assert!(second.program.ends_with("build-script-build"));
+    // Metadata masking feeds the bijection; a 64-hex value is untouched.
+    let mut hashes = Vec::new();
+    let masked = mask_hashes(
+        &format!(
+            "-C metadata=0123456789abcdef libx-fedcba9876543210.rlib sum-{}",
+            "a".repeat(64)
+        ),
+        &mut hashes,
+    );
+    assert_eq!(
+        masked,
+        format!("-C metadata=<H> libx-<H>.rlib sum-{}", "a".repeat(64))
+    );
+    assert_eq!(hashes, ["0123456789abcdef", "fedcba9876543210"]);
+    // A pairing that maps one cargo value to two engine values is refused.
+    let line = |text: &str, hashes: &[&str]| Line {
+        text: text.to_string(),
+        hashes: hashes.iter().map(|h| h.to_string()).collect(),
+    };
+    assert!(
+        bijection(
+            &[line("a", &["e1"]), line("b", &["e2"])],
+            &[line("a", &["c1"]), line("b", &["c1"])]
+        )
+        .is_err()
+    );
+    assert!(bijection(&[line("a", &["e1", "e2"])], &[line("a", &["c1", "c2"])]).is_ok());
+}
+
+#[test]
+#[should_panic(expected = "the engine set is empty")]
+fn test_oracle_refuses_empty() {
+    assert_equal("empty", &[], &[]);
+}
+
+#[test]
+fn test_engine_fixture_oracle() {
+    let fx = fixture("e2d-oracle");
+    // `util/extra` reaches util through app's dependency edge (ruling G5).
+    let util = fx.ws.join("util/Cargo.toml");
+    let text = std::fs::read_to_string(&util).expect("util manifest");
+    write(&util, &format!("{text}\n[features]\nextra = []\n"));
+    let scratch = fx.dir.join("oracle");
+    let setup = oracle_setup(&fx.ws, &scratch);
+    settle();
+    for (label, args, populated) in [
+        ("check", &["check"][..], false),
+        ("build", &["build"][..], false),
+        // Ruling T4: again over the store the build just populated.
+        ("build populated store", &["build"][..], true),
+        ("build release", &["build", "--release"][..], false),
+        (
+            "check -p app --features util/extra",
+            &["check", "-p", "app", "--features", "util/extra"][..],
+            false,
+        ),
+    ] {
+        let verdict = oracle_case(&Case {
+            label,
+            args,
+            home: &fx.home,
+            engine_ws: &fx.ws,
+            plain_ws: &setup.plain_ws,
+            engine_log: &setup.engine_log,
+            plain_log: &setup.plain_log,
+            engine_tc: &setup.engine_tc,
+            plain_tc: &setup.plain_tc,
+            scratch: &scratch,
+            populated,
+        });
+        if populated {
+            // The registry units hit; the path units still execute.
+            assert!(verdict.hits >= 3, "{label}: {} hits", verdict.hits);
+            assert!(verdict.processes >= 3, "{label}");
+            continue;
+        }
+        // path, registry, script, proc macro, and links are all present.
+        assert!(
+            verdict.scripts >= 4,
+            "{label}: {} script runs",
+            verdict.scripts
+        );
+        assert!(verdict.processes >= 10, "{label}");
+    }
+}
+
+/// `XQUA_ENGINE_CORPUS=<copy of this repository>` and
+/// `XQUA_ENGINE_CORPUS_HOME=<home with its crates fetched>`: the five cases
+/// of spec section 13. Reported by the e2e.
+#[test]
+#[ignore]
+fn corpus_oracle_engine() {
+    let (Some(copy), Some(home)) = (
+        std::env::var_os("XQUA_ENGINE_CORPUS").map(PathBuf::from),
+        std::env::var_os("XQUA_ENGINE_CORPUS_HOME").map(PathBuf::from),
+    ) else {
+        eprintln!(
+            "corpus_oracle_engine: XQUA_ENGINE_CORPUS and XQUA_ENGINE_CORPUS_HOME are unset; skipped"
+        );
+        return;
+    };
+    let scratch = copy.parent().expect("parent").join("oracle-engine");
+    std::fs::create_dir_all(&scratch).expect("scratch");
+    let setup = oracle_setup(&copy, &scratch);
+    settle();
+    // Ruling T4: `build populated store` reruns `build` over the shared
+    // store the previous case populated and compares the units that execute.
+    let populated = ("build populated store", vec!["build"], true);
+    let cases: Vec<(&str, Vec<&str>, bool)> = match std::env::var("XQUA_ENGINE_CORPUS_CASES") {
+        Ok(only) if only == "dev" => vec![
+            ("check", vec!["check"], false),
+            ("build", vec!["build"], false),
+            populated,
+        ],
+        _ => vec![
+            ("check", vec!["check"], false),
+            ("build", vec!["build"], false),
+            populated,
+            ("check release", vec!["check", "--release"], false),
+            ("build release", vec!["build", "--release"], false),
+            (
+                "check cli no-default-features",
+                vec!["check", "-p", "xqua-cli", "--no-default-features"],
+                false,
+            ),
+        ],
+    };
+    for (label, args, populated) in &cases {
+        let verdict = oracle_case(&Case {
+            label,
+            args,
+            home: &home,
+            engine_ws: &copy,
+            plain_ws: &setup.plain_ws,
+            engine_log: &setup.engine_log,
+            plain_log: &setup.plain_log,
+            engine_tc: &setup.engine_tc,
+            plain_tc: &setup.plain_tc,
+            scratch: &scratch,
+            populated: *populated,
+        });
+        if *populated {
+            assert!(verdict.hits > 0, "{label}: no store hit");
+        }
+        eprintln!(
+            "corpus {label}: processes={} scripts={} equal=true hits={}",
+            verdict.processes, verdict.scripts, verdict.hits
+        );
+    }
+}
+
+// ---- process tests
+
+fn xqua_env(home: &Path, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut command = command(home, cwd);
+    command.args(args);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.output().expect("run xqua")
+}
+
+/// The `data` of a successful engine run.
+fn engine_ok(fx: &Fx, args: &[&str]) -> Value {
+    let out = engine(fx, args);
+    ok(&out, &format!("{args:?}"));
+    let data = json(&out)["data"].clone();
+    assert_eq!(data["engine"], "native", "{data}");
+    data
+}
+
+/// The receipt line of the unit labelled `label`.
+fn unit<'a>(data: &'a Value, label: &str) -> &'a Value {
+    data["receipt"]["units"]
+        .as_array()
+        .expect("units")
+        .iter()
+        .find(|u| u["unit"] == label)
+        .unwrap_or_else(|| panic!("no unit {label} in {}", data["receipt"]["units"]))
+}
+
+fn executed(data: &Value, label: &str) -> bool {
+    !unit(data, label)["fresh"].as_bool().expect("fresh")
+}
+
+const UTIL_LIB_U: &str = "util 0.1.0 (lib)";
+const UTIL_RUN: &str = "util 0.1.0 (build-script run)";
+const SYS_LIB: &str = "sys 0.1.0 (lib)";
+const SYS_RUN: &str = "sys 0.1.0 (build-script run)";
+const APP_BIN: &str = "app 0.1.0 (bin app)";
+const APP_RUN: &str = "app 0.1.0 (build-script run)";
+
+fn run_app(fx: &Fx) -> String {
+    let output = Command::new(fx.ws.join("target/debug/app"))
+        .output()
+        .expect("run app");
+    assert!(output.status.success());
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn touch_old(path: &Path) {
+    let status = Command::new("touch")
+        .args(["-d", "2020-01-01", path.to_str().unwrap()])
+        .status()
+        .expect("touch");
+    assert!(status.success());
+}
+
+/// A hook toolchain: `bin/rustc` reacts to marker files in `<dir>/ctl` when
+/// compiling crate `util`: `kill` (dies by SIGKILL), `sleep` (touches
+/// `started`, then sleeps), `race` (edits `util/src/lib.rs` once, then
+/// compiles).
+fn hook_toolchain(fx: &Fx) -> (PathBuf, PathBuf) {
+    let ctl = fx.dir.join("ctl");
+    std::fs::create_dir_all(&ctl).expect("ctl");
+    let body = format!(
+        "#!/bin/sh\nctl={ctl}\ncase \" $* \" in *\" --crate-name util \"*)\n  if [ -e $ctl/kill ]; then kill -9 $$; fi\n  if [ -e $ctl/sleep ]; then touch $ctl/started; sleep 60; fi\n  if [ -e $ctl/race ]; then rm -f $ctl/race; printf '\\n// raced\\n' >> {ws}/util/src/lib.rs; fi\n;;\nesac\nexec {real} \"$@\"\n",
+        ctl = ctl.display(),
+        ws = fx.ws.display(),
+        real = real_tool("rustc").display()
+    );
+    let tc = path_toolchain(&fx.dir.join("tc-hook"), Some(body));
+    use_path_toolchain(&fx.ws, &tc);
+    (tc, ctl)
+}
+
+fn wait_for(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn spawn_engine(fx: &Fx, args: &[&str]) -> std::process::Child {
+    command(&fx.home, &fx.ws)
+        .args(args)
+        .arg("--json")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn xqua")
+}
+
+#[test]
+fn test_engine_noop() {
+    let fx = fixture("e2d-noop");
+    write(
+        &fx.ws.join("util/src/extra.rs"),
+        "pub fn unused_helper_2d() {}\n",
+    );
+    write(
+        &fx.ws.join("util/src/lib.rs"),
+        &format!("{UTIL_LIB}mod extra;\n"),
+    );
+    settle();
+    let first = engine(&fx, &["build"]);
+    ok(&first, "first build");
+    assert!(
+        stderr(&first).contains("unused_helper_2d"),
+        "{}",
+        stderr(&first)
+    );
+    assert_eq!(run_app(&fx), "alpha 1 7 3 42 /demo/root");
+    let data = json(&first)["data"].clone();
+    assert_eq!(data["fresh"], 0);
+    // test_engine_worker_ranks, the real path: every rank a worker took is
+    // at least 28, and the action chain was taken.
+    let ranks: Vec<u64> = data["receipt"]["worker_ranks"]
+        .as_array()
+        .expect("worker ranks")
+        .iter()
+        .map(|r| r.as_u64().expect("rank"))
+        .collect();
+    assert!(ranks.contains(&28) && ranks.contains(&35), "{ranks:?}");
+    assert!(ranks.iter().all(|&r| r >= 28), "{ranks:?}");
+    let second = engine(&fx, &["build"]);
+    ok(&second, "second build");
+    let again = json(&second)["data"].clone();
+    assert_eq!(again["executed"], 0, "{again}");
+    assert_eq!(again["fresh"], again["units"]);
+    assert!(
+        stderr(&second).contains("unused_helper_2d"),
+        "diagnostics are replayed: {}",
+        stderr(&second)
+    );
+    // A missing diagnostics file recompiles that unit.
+    let units = PathBuf::from(data["receipt"]["engine_dir"].as_str().unwrap()).join("debug/units");
+    let mut removed = 0;
+    for name in dir_names(&units) {
+        if name.ends_with(".diag")
+            && std::fs::read_to_string(units.join(&name))
+                .unwrap_or_default()
+                .contains("unused_helper_2d")
+        {
+            std::fs::remove_file(units.join(&name)).expect("rm diag");
+            removed += 1;
+        }
+    }
+    assert_eq!(removed, 1);
+    let third = engine_ok(&fx, &["build"]);
+    assert!(executed(&third, UTIL_LIB_U), "{third}");
+    assert!(!executed(&third, SYS_LIB));
+}
+
+/// A warm dev no-op neither probes the toolchain nor rehashes the vendor dir
+/// while nothing changed (both read through their stat caches), and each
+/// comes back when its input changes: a vendor file edit rehashes and
+/// repairs, an edited pin file re-probes. A gate always does both.
+#[test]
+fn test_engine_noop_skips_probe_and_rehash() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture("e2d-noop-stat");
+    let first = engine_ok(&fx, &["build"]);
+    let vendor_dir = fx
+        .home
+        .join("build/vendor/dirs")
+        .join(first["receipt"]["vendor_id"].as_str().expect("vendor id"));
+    settle();
+    // The vendor dir was materialized under a second ago: this run rehashes
+    // it and records its stat tuples.
+    let second = engine_ok(&fx, &["build"]);
+    assert_eq!(second["receipt"]["toolchain_probe"], "cached", "{second}");
+    let warm = engine_ok(&fx, &["build"]);
+    assert_eq!(warm["executed"], 0, "{warm}");
+    assert_eq!(warm["receipt"]["vendor_verify"], "stat", "{warm}");
+    assert_eq!(warm["receipt"]["toolchain_probe"], "cached", "{warm}");
+
+    // An edited vendor file: full rehash, repair, and the same build.
+    let file = std::fs::read_dir(&vendor_dir)
+        .expect("vendor dir")
+        .flatten()
+        .map(|entry| entry.path().join("Cargo.toml"))
+        .find(|path| path.is_file())
+        .expect("a vendored Cargo.toml");
+    let package = file.parent().expect("package dir").to_path_buf();
+    let mode = |path: &Path, bits: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).expect("chmod")
+    };
+    mode(&package, 0o755);
+    mode(&file, 0o644);
+    let mut bytes = std::fs::read(&file).expect("read");
+    bytes.extend_from_slice(b"\n");
+    std::fs::write(&file, bytes).expect("edit");
+    mode(&file, 0o444);
+    mode(&package, 0o555);
+    let edited = engine_ok(&fx, &["build"]);
+    assert_eq!(edited["receipt"]["vendor_verify"], "full", "{edited}");
+    let events = events_of(&fx.home);
+    assert!(
+        events.iter().any(|kind| kind == "vendor.repaired"),
+        "{events:?}"
+    );
+
+    // An edited pin file re-probes.
+    let pin = fx.ws.join("rust-toolchain.toml");
+    let text = std::fs::read_to_string(&pin).expect("pin");
+    write(&pin, &format!("# edited\n{text}"));
+    let reprobed = engine_ok(&fx, &["build"]);
+    assert_eq!(
+        reprobed["receipt"]["toolchain_probe"], "probed",
+        "{reprobed}"
+    );
+}
+
+/// Every event kind in the home's durable log, in sequence order.
+fn events_of(home: &Path) -> Vec<String> {
+    events(home)
+        .into_iter()
+        .filter_map(|event| event["kind"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn dir_names(path: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(path)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[test]
+fn test_freshness_ignores_mtime() {
+    let fx = fixture("e2d-mtime");
+    engine_ok(&fx, &["build"]);
+    assert_eq!(run_app(&fx), "alpha 1 7 3 42 /demo/root");
+    // P7b: new content with an older mtime.
+    let data = fx.ws.join("util/data.txt");
+    write(&data, "9\n");
+    touch_old(&data);
+    let lib = fx.ws.join("sys/src/lib.rs");
+    write(&lib, "pub fn sys() -> u32 {\n    5\n}\n");
+    touch_old(&lib);
+    let run = engine_ok(&fx, &["build"]);
+    for label in [UTIL_RUN, UTIL_LIB_U, SYS_LIB, APP_BIN] {
+        assert!(executed(&run, label), "{label}");
+    }
+    assert_eq!(run_app(&fx), "alpha 1 9 5 42 /demo/root");
+}
+
+/// Ruling G7: a same-size edit in place with the mtime restored to the
+/// nanosecond leaves only the ctime changed; the stat cache must rehash it.
+#[test]
+fn test_freshness_ctime_only() {
+    let fx = fixture("e2d-ctime");
+    engine_ok(&fx, &["build"]);
+    assert_eq!(run_app(&fx), "alpha 1 7 3 42 /demo/root");
+    settle();
+    assert_eq!(engine_ok(&fx, &["build"])["executed"], 0);
+    let lib = fx.ws.join("sys/src/lib.rs");
+    let before = std::fs::metadata(&lib).expect("stat");
+    let text = std::fs::read_to_string(&lib).expect("read");
+    let edited = text.replace("    3\n", "    6\n");
+    assert_eq!(edited.len(), text.len());
+    std::fs::write(&lib, edited).expect("write in place");
+    std::fs::File::options()
+        .write(true)
+        .open(&lib)
+        .expect("open")
+        .set_modified(before.modified().expect("mtime"))
+        .expect("restore mtime");
+    let after = std::fs::metadata(&lib).expect("stat");
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(
+        (after.size(), after.ino(), after.mtime(), after.mtime_nsec()),
+        (
+            before.size(),
+            before.ino(),
+            before.mtime(),
+            before.mtime_nsec()
+        ),
+        "only the ctime may differ"
+    );
+    assert_ne!(
+        (after.ctime(), after.ctime_nsec()),
+        (before.ctime(), before.ctime_nsec())
+    );
+    settle();
+    let run = engine_ok(&fx, &["build"]);
+    assert!(executed(&run, SYS_LIB), "{run}");
+    assert_eq!(run_app(&fx), "alpha 1 7 6 42 /demo/root");
+}
+
+/// Ruling G4: the caller's environment reaches rustc as with cargo, and an
+/// `option_env!` name the caller sets is an env-dep keyed by its value.
+#[test]
+fn test_engine_caller_env() {
+    let fx = fixture("e2d-caller-env");
+    write(
+        &fx.ws.join("util/src/lib.rs"),
+        &format!(
+            "{UTIL_LIB}\npub fn probe() -> &'static str {{\n    option_env!(\"XQ_CALLER_PROBE\").unwrap_or(\"none\")\n}}\n"
+        ),
+    );
+    write(
+        &fx.ws.join("app/src/main.rs"),
+        "fn main() {\n    println!(\"{}\", util::probe());\n}\n",
+    );
+    settle();
+    let build = |value: Option<&str>| -> Value {
+        let mut command = command(&fx.home, &fx.ws);
+        command.args(["build", "--json"]);
+        match value {
+            Some(value) => command.env("XQ_CALLER_PROBE", value),
+            None => command.env_remove("XQ_CALLER_PROBE"),
+        };
+        let out = command.output().expect("run xqua");
+        ok(&out, &format!("build with {value:?}"));
+        json(&out)["data"].clone()
+    };
+    build(Some("one"));
+    assert_eq!(run_app(&fx), "one", "the caller's value is embedded");
+    settle();
+    assert_eq!(build(Some("one"))["executed"], 0);
+    let changed = build(Some("two"));
+    assert!(executed(&changed, UTIL_LIB_U), "{changed}");
+    assert!(!executed(&changed, SYS_LIB));
+    assert_eq!(run_app(&fx), "two");
+    let unset = build(None);
+    assert!(executed(&unset, UTIL_LIB_U), "{unset}");
+    assert_eq!(run_app(&fx), "none");
+}
+
+const FEATURE_LIB: &str = "#![feature(never_type)]\n";
+
+/// Ruling H1: in a dev run every forwarded name rustc reads outside dep-info
+/// is keyed, so toggling `RUSTC_BOOTSTRAP` re-executes (here: fails without
+/// it) instead of replaying a stale success; the receipt records it.
+#[test]
+fn test_engine_rustc_env_keyed() {
+    let fx = fixture("e2d-rustc-env");
+    write(
+        &fx.ws.join("util/src/lib.rs"),
+        &format!("{FEATURE_LIB}{UTIL_LIB}\npub fn never() -> Option<!> {{\n    None\n}}\n"),
+    );
+    settle();
+    let run = |bootstrap: Option<&str>| {
+        let mut command = command(&fx.home, &fx.ws);
+        command.args(["build", "--json"]);
+        match bootstrap {
+            Some(value) => command.env("RUSTC_BOOTSTRAP", value),
+            None => command.env_remove("RUSTC_BOOTSTRAP"),
+        };
+        command.output().expect("run xqua")
+    };
+    let first = run(Some("1"));
+    ok(&first, "a nightly feature with RUSTC_BOOTSTRAP=1");
+    let data = json(&first)["data"].clone();
+    let receipt: Value = serde_json::from_slice(
+        &std::fs::read(data["receipt_path"].as_str().expect("receipt path")).expect("receipt"),
+    )
+    .expect("receipt json");
+    assert_eq!(receipt["rustc_env"]["RUSTC_BOOTSTRAP"], "1", "{receipt}");
+    settle();
+    let again = run(Some("1"));
+    ok(&again, "unchanged");
+    assert_eq!(json(&again)["data"]["executed"], 0);
+    let without = run(None);
+    assert_eq!(without.status.code(), Some(101), "{}", stderr(&without));
+    let data = json(&without)["data"].clone();
+    assert!(executed(&data, UTIL_LIB_U), "{data}");
+}
+
+#[test]
+fn test_closure_keys() {
+    let fx = fixture("e2d-closure");
+    engine_ok(&fx, &["build"]);
+    // Only a function body changes: the link unit still relinks.
+    write(
+        &fx.ws.join("sys/src/lib.rs"),
+        "pub fn sys() -> u32 {\n    4\n}\n",
+    );
+    settle();
+    let run = engine_ok(&fx, &["build"]);
+    assert!(executed(&run, SYS_LIB));
+    assert!(
+        executed(&run, APP_BIN),
+        "the bin relinks against the new rlib"
+    );
+    assert!(!executed(&run, UTIL_LIB_U));
+    assert_eq!(run_app(&fx), "alpha 1 7 4 42 /demo/root");
+}
+
+#[test]
+fn test_engine_failure_and_signals() {
+    let fx = fixture("e2d-fail");
+    let (_tc, ctl) = hook_toolchain(&fx);
+    settle();
+    // A compile error exits 101 and writes no slot.
+    let lib = fx.ws.join("util/src/lib.rs");
+    write(&lib, &format!("{UTIL_LIB}fn broken( {{}}\n"));
+    settle();
+    let failed = engine(&fx, &["build"]);
+    assert_eq!(failed.status.code(), Some(101), "{}", stderr(&failed));
+    let failed_units: Vec<String> = json(&failed)["data"]["receipt"]["units"]
+        .as_array()
+        .expect("units")
+        .iter()
+        .filter(|u| u["state"] == "failed")
+        .map(|u| u["unit"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(failed_units, [UTIL_LIB_U]);
+    write(&lib, UTIL_LIB);
+    settle();
+    // A signal death of rustc exits 128 + 9.
+    write(&ctl.join("kill"), "");
+    let killed = engine(&fx, &["build"]);
+    assert_eq!(killed.status.code(), Some(137), "{}", stderr(&killed));
+    std::fs::remove_file(ctl.join("kill")).expect("rm kill");
+    // SIGINT to xqua cancels the running unit and exits 130.
+    write(&ctl.join("sleep"), "");
+    let child = spawn_engine(&fx, &["build"]);
+    wait_for(&ctl.join("started"));
+    let status = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .expect("kill");
+    assert!(status.success());
+    let started = Instant::now();
+    let out = child.wait_with_output().expect("wait");
+    assert_eq!(out.status.code(), Some(130), "{}", stderr(&out));
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "the sleeping rustc was not killed"
+    );
+    std::fs::remove_file(ctl.join("sleep")).expect("rm sleep");
+    // No slot was written for util by any of the three: it executes now.
+    let run = engine_ok(&fx, &["build"]);
+    assert!(executed(&run, UTIL_LIB_U));
+    assert_eq!(run_app(&fx), "alpha 1 7 3 42 /demo/root");
+}
+
+#[test]
+fn test_engine_busy() {
+    let fx = fixture("e2d-busy");
+    let (_tc, ctl) = hook_toolchain(&fx);
+    write(&ctl.join("sleep"), "");
+    settle();
+    let child = spawn_engine(&fx, &["build"]);
+    wait_for(&ctl.join("started"));
+    let started = Instant::now();
+    let busy = engine(&fx, &["check"]);
+    let elapsed = started.elapsed();
+    assert_eq!(busy.status.code(), Some(2));
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "engine.busy took {elapsed:?}"
+    );
+    assert_eq!(error_code(&busy), "engine.busy", "{}", stderr(&busy));
+    let _ = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status();
+    let out = child.wait_with_output().expect("wait");
+    assert_eq!(out.status.code(), Some(130));
+    std::fs::remove_file(ctl.join("sleep")).expect("rm sleep");
+    // Released: the next run proceeds.
+    engine_ok(&fx, &["check"]);
+}
+
+/// Ruling G1: `--lock-timeout` bounds each wait, never the run. One unit
+/// runs 12 s, past the 10 s timeout, and when its rustc has exited a peer
+/// holds the record pack lock (rank 60) for 1.5 s, so the result publish
+/// waits: the run still exits 0. The timeout leaves every other wait of the
+/// run (the record appends of its other units, under a loaded full suite)
+/// a wide margin.
+#[test]
+fn test_engine_lock_timeout_per_wait() {
+    let fx = fixture("e2d-lock-renew");
+    let ctl = fx.dir.join("ctl");
+    std::fs::create_dir_all(&ctl).expect("ctl");
+    let pack_lock = fx.home.join("cas/packs/p0.lock");
+    let body = format!(
+        "#!/bin/sh\nctl={ctl}\ncase \" $* \" in *\" --crate-name util \"*\" --crate-type lib \"*)\n  sleep 12\n  {real} \"$@\"; code=$?\n  setsid flock {lock} sh -c \"touch $ctl/held; sleep 1.5; touch $ctl/released\" >/dev/null 2>&1 </dev/null &\n  while [ ! -e $ctl/held ]; do sleep 0.02; done\n  exit $code;;\nesac\nexec {real} \"$@\"\n",
+        ctl = ctl.display(),
+        lock = pack_lock.display(),
+        real = real_tool("rustc").display()
+    );
+    let tc = path_toolchain(&fx.dir.join("tc-renew"), Some(body));
+    use_path_toolchain(&fx.ws, &tc);
+    settle();
+    let started = Instant::now();
+    let out = xqua(
+        &fx.home,
+        &fx.ws,
+        &["--lock-timeout", "10", "build", "--json"],
+    );
+    ok(&out, "a run longer than --lock-timeout");
+    assert!(started.elapsed() > Duration::from_secs(12));
+    assert!(ctl.join("held").exists(), "the pack lock was never held");
+    wait_for(&ctl.join("released"));
+    let data = json(&out)["data"].clone();
+    assert!(executed(&data, UTIL_LIB_U), "{data}");
+    assert_eq!(run_app(&fx), "alpha 1 7 3 42 /demo/root");
+}
+
+#[test]
+fn test_compile_window_race() {
+    let fx = fixture("e2d-race");
+    let (_tc, ctl) = hook_toolchain(&fx);
+    settle();
+    // The hook edits util's source while its rustc runs: the outputs are
+    // used, but no slot is written.
+    write(&ctl.join("race"), "");
+    let first = engine_ok(&fx, &["build"]);
+    assert_eq!(unit(&first, UTIL_LIB_U)["racy"], true, "{first}");
+    assert!(first["racy"].as_u64().unwrap() >= 1);
+    settle();
+    let second = engine_ok(&fx, &["build"]);
+    assert!(executed(&second, UTIL_LIB_U), "a racy unit executes again");
+    settle();
+    let third = engine_ok(&fx, &["build"]);
+    assert_eq!(third["executed"], 0, "{third}");
+}
+
+#[test]
+fn test_script_window_race() {
+    let fx = fixture("e2d-script-race");
+    // The script rewrites its own declared input while it runs.
+    write(
+        &fx.ws.join("util/build.rs"),
+        &UTIL_BUILD.replace(
+            "fn main() {\n",
+            "fn main() {\n    if std::path::Path::new(\"race.flag\").exists() {\n        std::fs::remove_file(\"race.flag\").unwrap();\n        std::fs::write(\"data.txt\", \"7\\n\").unwrap();\n    }\n",
+        ),
+    );
+    write(&fx.ws.join("util/race.flag"), "");
+    settle();
+    let first = engine_ok(&fx, &["build"]);
+    assert_eq!(unit(&first, UTIL_RUN)["racy"], true, "{first}");
+    settle();
+    let second = engine_ok(&fx, &["build"]);
+    assert!(executed(&second, UTIL_RUN), "a racy script runs again");
+    settle();
+    let third = engine_ok(&fx, &["build"]);
+    assert_eq!(third["executed"], 0, "{third}");
+}
+
+#[test]
+fn test_script_keys() {
+    let fx = fixture("e2d-script-keys");
+    write(
+        &fx.ws.join("util/build.rs"),
+        &UTIL_BUILD.replace(
+            "fn main() {\n",
+            "fn main() {\n    println!(\"cargo:rerun-if-changed=assets\");\n    println!(\"cargo:rerun-if-changed=absent.txt\");\n    println!(\"cargo:rerun-if-env-changed=UTIL_KNOB_2D\");\n",
+        ),
+    );
+    write(&fx.ws.join("util/assets/a.txt"), "a\n");
+    write(&fx.ws.join("util/absent.txt"), "here\n");
+    // `sys`'s script declares nothing: its package tree is the input.
+    write(
+        &fx.ws.join("sys/build.rs"),
+        "fn main() {\n    println!(\"cargo:root=/demo/root\");\n}\n",
+    );
+    settle();
+    engine_ok(&fx, &["build"]);
+    let step = |what: &str, change: &dyn Fn(), env: &[(&str, &str)], util: bool, sys: bool| {
+        change();
+        settle();
+        let out = xqua_env(&fx.home, &fx.ws, &["build", "--json"], env);
+        ok(&out, what);
+        let data = json(&out)["data"].clone();
+        assert_eq!(executed(&data, UTIL_RUN), util, "{what}: util run");
+        assert_eq!(executed(&data, SYS_RUN), sys, "{what}: sys run");
+    };
+    step(
+        "declared path",
+        &|| write(&fx.ws.join("util/data.txt"), "8\n"),
+        &[],
+        true,
+        false,
+    );
+    step(
+        "undeclared path",
+        &|| write(&fx.ws.join("util/notes.txt"), "x\n"),
+        &[],
+        false,
+        false,
+    );
+    step(
+        "dir entry",
+        &|| write(&fx.ws.join("util/assets/b.txt"), "b\n"),
+        &[],
+        true,
+        false,
+    );
+    step("env", &|| {}, &[("UTIL_KNOB_2D", "1")], true, false);
+    step(
+        "env unchanged",
+        &|| {},
+        &[("UTIL_KNOB_2D", "1")],
+        false,
+        false,
+    );
+    step(
+        "package tree",
+        &|| write(&fx.ws.join("sys/notes.txt"), "x\n"),
+        &[("UTIL_KNOB_2D", "1")],
+        false,
+        true,
+    );
+    // Ruling G2: an absent declared path is always stale, as in cargo.
+    step(
+        "absent path",
+        &|| std::fs::remove_file(fx.ws.join("util/absent.txt")).expect("rm"),
+        &[("UTIL_KNOB_2D", "1")],
+        true,
+        false,
+    );
+    step(
+        "absent path again",
+        &|| {},
+        &[("UTIL_KNOB_2D", "1")],
+        true,
+        false,
+    );
+}
+
+#[test]
+fn test_script_cutoff_own_package() {
+    let fx = fixture("e2d-cutoff");
+    // app's script passes a version script to its own bins; util's script
+    // declares an input that never reaches its outputs.
+    write(
+        &fx.ws.join("app/build.rs"),
+        "fn main() {\n    println!(\"cargo:rerun-if-env-changed=DEP_DEMO_ROOT\");\n    println!(\"cargo:rerun-if-changed=vers.map\");\n    let dir = std::env::var(\"CARGO_MANIFEST_DIR\").unwrap();\n    println!(\"cargo:rustc-link-arg-bins=-Wl,--version-script={dir}/vers.map\");\n    println!(\"cargo:rustc-env=DEMO_ROOT={}\", std::env::var(\"DEP_DEMO_ROOT\").unwrap());\n}\n",
+    );
+    write(
+        &fx.ws.join("app/vers.map"),
+        "{ global: main; local: *; };\n",
+    );
+    write(
+        &fx.ws.join("util/build.rs"),
+        &UTIL_BUILD.replace(
+            "fn main() {\n",
+            "fn main() {\n    println!(\"cargo:rerun-if-changed=unused.txt\");\n",
+        ),
+    );
+    write(&fx.ws.join("util/unused.txt"), "one\n");
+    settle();
+    engine_ok(&fx, &["build"]);
+    // Only `bs_key` changes: the own bin relinks.
+    write(
+        &fx.ws.join("app/vers.map"),
+        "{ global: main; local: *; };\n# v2\n",
+    );
+    settle();
+    let run = engine_ok(&fx, &["build"]);
+    assert!(executed(&run, APP_RUN));
+    assert!(
+        executed(&run, APP_BIN),
+        "the own bin relinks on a link-arg file"
+    );
+    // util's run re-executes with equal outputs: its own lib recompiles,
+    // the downstream bin does not.
+    write(&fx.ws.join("util/unused.txt"), "two\n");
+    settle();
+    let run = engine_ok(&fx, &["build"]);
+    assert!(executed(&run, UTIL_RUN));
+    assert!(
+        executed(&run, UTIL_LIB_U),
+        "bs_key is folded into its own units"
+    );
+    assert!(
+        !executed(&run, APP_BIN),
+        "downstream rebuilds only on output change"
+    );
+}
+
+/// `(label, record)` for every executed unit of a run.
+fn records(fx: &Fx, data: &Value) -> Vec<(String, xqua_build::ResultRecord)> {
+    let labels: BTreeMap<String, String> = data["receipt"]["units"]
+        .as_array()
+        .expect("units")
+        .iter()
+        .filter_map(|u| {
+            Some((
+                u["action_key"].as_str()?.to_string(),
+                u["unit"].as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    engine_records(&fx.home, &data["receipt"])
+        .into_iter()
+        .map(|(_, record, _)| (labels[&record.key].clone(), record))
+        .collect()
+}
+
+#[test]
+fn test_script_env() {
+    let fx = fixture("e2d-script-env");
+    for (release, assertions) in [(false, true), (true, false)] {
+        let args: &[&str] = if release {
+            &["build", "--release"]
+        } else {
+            &["build"]
+        };
+        let data = engine_ok(&fx, args);
+        let all = records(&fx, &data);
+        let get = |label: &str| {
+            &all.iter()
+                .find(|(l, _)| l == label)
+                .unwrap_or_else(|| panic!("{label} did not execute"))
+                .1
+        };
+        let util_run = get(UTIL_RUN);
+        assert_eq!(
+            util_run.env.get("CARGO_CFG_FEATURE").map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            util_run.env.contains_key("CARGO_CFG_DEBUG_ASSERTIONS"),
+            assertions,
+            "release={release}"
+        );
+        let profile = if release { "release" } else { "debug" };
+        let engine_dir = data["receipt"]["engine_dir"].as_str().expect("engine dir");
+        let ld = &util_run.env["LD_LIBRARY_PATH"];
+        assert!(
+            ld.starts_with(&format!(
+                "{engine_dir}/{profile}:{engine_dir}/{profile}/deps:"
+            )),
+            "{ld}"
+        );
+        assert!(
+            ld.contains("/lib/rustlib/x86_64-unknown-linux-gnu/lib:"),
+            "{ld}"
+        );
+        assert_eq!(util_run.env["PROFILE"], profile);
+        assert_eq!(util_run.env["CARGO_ENCODED_RUSTFLAGS"], "");
+        assert_eq!(
+            get(SYS_RUN)
+                .env
+                .get("CARGO_MANIFEST_LINKS")
+                .map(String::as_str),
+            Some("demo")
+        );
+        assert!(!util_run.env.contains_key("CARGO_MANIFEST_LINKS"));
+    }
+}
+
+#[test]
+fn test_directive_reach() {
+    let fx = fixture("e2d-reach");
+    // sys (a lib with a script) adds a search dir and a native lib.
+    write(
+        &fx.ws.join("sys/build.rs"),
+        "fn main() {\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    println!(\"cargo:root=/demo/root\");\n    println!(\"cargo:rustc-link-search=native={}\", std::env::var(\"OUT_DIR\").unwrap());\n    println!(\"cargo:rustc-link-lib=dylib=m\");\n}\n",
+    );
+    settle();
+    let data = engine_ok(&fx, &["build"]);
+    let all = records(&fx, &data);
+    let argv = |label: &str| -> Vec<String> {
+        all.iter()
+            .find(|(l, _)| l == label)
+            .unwrap_or_else(|| panic!("{label} did not execute"))
+            .1
+            .argv
+            .clone()
+    };
+    let flag = |label: &str, name: &str, pred: &dyn Fn(&str) -> bool| -> Option<usize> {
+        argv(label)
+            .windows(2)
+            .position(|w| w[0] == name && pred(&w[1]))
+    };
+    let search = |v: &str| v.starts_with("native=") && v.ends_with("/out");
+    let lib = |v: &str| v == "dylib=m";
+    // -L reaches the lib and every dependent; -l the lib only; -L before -l.
+    let sys_l = flag(SYS_LIB, "-L", &search).expect("sys lib -L");
+    let sys_lib = flag(SYS_LIB, "-l", &lib).expect("sys lib -l");
+    assert!(sys_l < sys_lib, "every -L precedes every -l");
+    assert!(
+        flag(APP_BIN, "-L", &search).is_some(),
+        "a dependent gets -L"
+    );
+    assert!(
+        flag(APP_BIN, "-l", &lib).is_none(),
+        "a dependent never gets -l"
+    );
+    assert!(
+        flag(UTIL_LIB_U, "-L", &search).is_none(),
+        "a non-dependent gets nothing"
+    );
+    // A script's cfg reaches its own lib only; its rustc-env its own units.
+    let has_cfg = |label: &str| flag(label, "--cfg", &|v| v == "util_cfg").is_some();
+    assert!(has_cfg(UTIL_LIB_U));
+    assert!(!has_cfg(APP_BIN));
+    let env = |label: &str| {
+        all.iter()
+            .find(|(l, _)| l == label)
+            .expect("unit")
+            .1
+            .env
+            .clone()
+    };
+    assert_eq!(
+        env(APP_BIN).get("DEMO_ROOT").map(String::as_str),
+        Some("/demo/root")
+    );
+    assert!(!env(UTIL_LIB_U).contains_key("DEMO_ROOT"));
+    assert_eq!(run_app(&fx), "alpha 1 7 3 42 /demo/root");
+}
+
+/// Add `dep` to the lock's dependency list of path package `pkg`.
+fn lock_dep(ws: &Path, pkg: &str, dep: &str) {
+    let path = ws.join("Cargo.lock");
+    let text = std::fs::read_to_string(&path).expect("lock");
+    let from = format!("[[package]]\nname = \"{pkg}\"\nversion = \"0.1.0\"\n");
+    assert!(text.contains(&from), "{pkg} in the lock");
+    let to = format!("{from}dependencies = [\n \"{dep}\",\n]\n");
+    std::fs::write(&path, text.replacen(&from, &to, 1)).expect("lock");
+}
+
+#[test]
+fn test_links() {
+    let fx = fixture("e2d-links");
+    // util reaches sys only through a build-dependency: no `DEP_*`.
+    let manifest = fx.ws.join("util/Cargo.toml");
+    let text = std::fs::read_to_string(&manifest).expect("manifest");
+    write(
+        &manifest,
+        &format!("{text}\n[build-dependencies]\nsys = {{ path = \"../sys\" }}\n"),
+    );
+    lock_dep(&fx.ws, "util", "sys");
+    settle();
+    let data = engine_ok(&fx, &["build"]);
+    let all = records(&fx, &data);
+    let env = |label: &str| {
+        all.iter()
+            .find(|(l, _)| l == label)
+            .expect("unit")
+            .1
+            .env
+            .clone()
+    };
+    assert_eq!(
+        env(APP_RUN).get("DEP_DEMO_ROOT").map(String::as_str),
+        Some("/demo/root")
+    );
+    assert!(
+        !env(UTIL_RUN).keys().any(|k| k.starts_with("DEP_")),
+        "{:?}",
+        env(UTIL_RUN)
+    );
+    // A second package with the same `links` value is refused before compiling.
+    let util = fx.ws.join("util/Cargo.toml");
+    let text = std::fs::read_to_string(&util).expect("manifest");
+    write(
+        &util,
+        &text.replacen(
+            "edition = \"2021\"\n",
+            "edition = \"2021\"\nlinks = \"demo\"\n",
+            1,
+        ),
+    );
+    let out = engine(&fx, &["build"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert_eq!(error_code(&out), "conformance.links_duplicate");
+}
+
+#[test]
+fn test_pipelining() {
+    let fx = fixture("e2d-pipeline");
+    // util's lib depends on sys's lib: it may start on sys's metadata.
+    let manifest = fx.ws.join("util/Cargo.toml");
+    let text = std::fs::read_to_string(&manifest).expect("manifest");
+    write(
+        &manifest,
+        &format!("{text}\n[dependencies]\nsys = {{ path = \"../sys\" }}\n"),
+    );
+    lock_dep(&fx.ws, "util", "sys");
+    // A barrier, never a timing window: the sys compile finishes its outputs
+    // and then holds its exit until the util compile has started (at most
+    // `limit` ticks of 50 ms); the util compile notes whether sys had exited
+    // when it started, then releases sys. A pipelined consumer is therefore
+    // always `before`; one that waits for exit is `after`, once the bound
+    // runs out.
+    let ctl = fx.dir.join("ctl");
+    std::fs::create_dir_all(&ctl).expect("ctl");
+    let body = format!(
+        "#!/bin/sh\nctl={ctl}\ncase \" $* \" in\n  *\" --crate-name sys \"*\" --crate-type lib \"*)\n    {real} \"$@\"; code=$?\n    i=0; limit=$(cat $ctl/limit)\n    while [ ! -e $ctl/util-started ] && [ $i -lt $limit ]; do sleep 0.05; i=$((i+1)); done\n    touch $ctl/sys-exited; exit $code;;\n  *\" --crate-name util \"*\" --crate-type lib \"*)\n    if [ -e $ctl/sys-exited ]; then touch $ctl/util-after; else touch $ctl/util-before; fi\n    touch $ctl/util-started;;\nesac\nexec {real} \"$@\"\n",
+        ctl = ctl.display(),
+        real = real_tool("rustc").display()
+    );
+    let tc = path_toolchain(&fx.dir.join("tc-pipe"), Some(body));
+    use_path_toolchain(&fx.ws, &tc);
+    // Build mode: a long bound, so only a missing pipeline reaches it.
+    write(&ctl.join("limit"), "2400\n");
+    settle();
+    let data = engine_ok(&fx, &["build", "-j", "4"]);
+    assert!(
+        ctl.join("util-before").exists(),
+        "util waited for sys to exit: {data}"
+    );
+    assert!(!ctl.join("util-after").exists());
+    // The link unit still waits for every closure lib to finish.
+    assert_eq!(run_app(&fx), "alpha 1 7 3 42 /demo/root");
+    // In check mode nothing is pipelined: a consumer waits for exit, so sys
+    // holds for its short bound and then exits first.
+    for name in ["util-before", "util-started", "sys-exited"] {
+        std::fs::remove_file(ctl.join(name)).expect("rm");
+    }
+    write(&ctl.join("limit"), "40\n");
+    engine_ok(&fx, &["check", "-j", "4"]);
+    assert!(
+        ctl.join("util-after").exists(),
+        "a check-mode consumer started before exit"
+    );
+}
+
+fn empty_commit(cwd: &Path) {
+    git(
+        cwd,
+        &[
+            "-c",
+            "user.name=E2E",
+            "-c",
+            "user.email=e2e@example.com",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "empty",
+        ],
+    );
+}
+
+fn git_head(cwd: &Path) -> String {
+    let out = Command::new("git")
+        .current_dir(cwd)
+        .args(["rev-parse", "HEAD"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("git rev-parse");
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A script that stamps `git rev-parse HEAD` and declares the usual
+/// `../.git/HEAD` and ref paths. In the main checkout the ref file changes on
+/// commit; in a linked worktree `.git` is a file, so both paths are absent
+/// and, as in cargo 1.97.1 (ruling G2), the script reruns every time and the
+/// binary always embeds the current HEAD.
+#[test]
+fn test_script_git_head() {
+    let fx = fixture("e2d-git-head");
+    write(
+        &fx.ws.join("util/build.rs"),
+        &UTIL_BUILD.replace(
+            "fn main() {\n",
+            "fn main() {\n    println!(\"cargo:rerun-if-changed=../.git/HEAD\");\n    println!(\"cargo:rerun-if-changed=../.git/refs/heads/main\");\n    let head = std::process::Command::new(\"git\").args([\"rev-parse\", \"HEAD\"]).output().unwrap();\n    println!(\"cargo:rustc-env=UTIL_HEAD={}\", String::from_utf8(head.stdout).unwrap().trim());\n",
+        ),
+    );
+    write(
+        &fx.ws.join("util/src/lib.rs"),
+        &format!("{UTIL_LIB}\npub const HEAD: &str = env!(\"UTIL_HEAD\");\n"),
+    );
+    write(
+        &fx.ws.join("app/src/main.rs"),
+        "fn main() {\n    println!(\"{}\", util::HEAD);\n}\n",
+    );
+    commit_all(&fx.ws, "stamp head");
+    settle();
+    engine_ok(&fx, &["build"]);
+    assert_eq!(run_app(&fx), git_head(&fx.ws));
+    settle();
+    assert_eq!(engine_ok(&fx, &["build"])["executed"], 0);
+    // A commit with an equal tree changes the stamped ref.
+    empty_commit(&fx.ws);
+    settle();
+    let run = engine_ok(&fx, &["build"]);
+    assert!(executed(&run, UTIL_RUN), "the script key follows HEAD");
+    assert_eq!(run_app(&fx), git_head(&fx.ws));
+
+    // A linked worktree: `.git` is a file, so `../.git/HEAD` is absent.
+    let wt = fx.dir.join("wt");
+    git(
+        &fx.ws,
+        &["worktree", "add", "-q", "-b", "wt", wt.to_str().unwrap()],
+    );
+    settle();
+    let build_wt = || {
+        let out = xqua(&fx.home, &wt, &["build", "--json"]);
+        ok(&out, "worktree build");
+        json(&out)["data"].clone()
+    };
+    let app_wt = || {
+        let out = Command::new(wt.join("target/debug/app"))
+            .output()
+            .expect("run app");
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    build_wt();
+    assert_eq!(app_wt(), git_head(&wt));
+    settle();
+    let again = build_wt();
+    assert!(
+        executed(&again, UTIL_RUN),
+        "an absent rerun-if-changed path reruns the script every time: {again}"
+    );
+    empty_commit(&wt);
+    settle();
+    build_wt();
+    assert_eq!(app_wt(), git_head(&wt), "the binary embeds the new HEAD");
+}
+
+#[test]
+fn test_via_routing() {
+    let fx = fixture("e2d-via");
+    let native = engine_ok(&fx, &["check"]);
+    assert!(native["enginekey"].is_string());
+    let bridge = engine(&fx, &["check", "--via", "cargo"]);
+    ok(&bridge, "bridge check");
+    let data = json(&bridge)["data"].clone();
+    assert!(data["buildkey"].is_string(), "{data}");
+    assert!(data.get("enginekey").is_none_or(Value::is_null));
+    for args in [
+        &["clippy", "--json"][..],
+        &["build", "--json", "--via", "native"][..],
+    ] {
+        let out = xqua(&fx.home, &fx.ws, args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert_eq!(error_code(&out), "conformance.unsupported", "{args:?}");
+    }
+}
+
+/// A refusal before any rustc ran: exit 2, the code, and no engine dir with
+/// compiled output.
+fn refused(fx: &Fx, args: &[&str], env: &[(&str, &str)]) -> String {
+    let mut all = vec![args[0], "--json"];
+    all.extend_from_slice(&args[1..]);
+    let out = xqua_env(&fx.home, &fx.ws, &all, env);
+    assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
+    let dirs = fx.home.join("build/engine/dirs");
+    for key in dir_names(&dirs) {
+        let deps = dirs.join(&key).join("debug/deps");
+        assert!(
+            dir_names(&deps).is_empty(),
+            "{args:?} compiled before refusing"
+        );
+    }
+    error_code(&out)
+}
+
+#[test]
+fn test_engine_refusals() {
+    let fx = fixture("e2d-refusals");
+    let edit = |path: &str, from: &str, to: &str| {
+        let file = fx.ws.join(path);
+        let text = std::fs::read_to_string(&file).expect("read");
+        assert!(text.contains(from), "{path}: {from}");
+        std::fs::write(&file, text.replacen(from, to, 1)).expect("write");
+    };
+    let with = |path: &str, from: &str, to: &str, args: &[&str], code: &str| {
+        let file = fx.ws.join(path);
+        let saved = std::fs::read(&file).ok();
+        if from.is_empty() {
+            write(&file, to);
+        } else {
+            edit(path, from, to);
+        }
+        assert_eq!(refused(&fx, args, &[]), code, "{path}");
+        match saved {
+            Some(bytes) => std::fs::write(&file, bytes).expect("restore"),
+            None => std::fs::remove_file(&file).expect("remove"),
+        }
+    };
+    assert_eq!(
+        refused(&fx, &["build", "--frobnicate"], &[]),
+        "conformance.argv_unsupported"
+    );
+    assert_eq!(
+        refused(&fx, &["build", "--target", "x86_64-unknown-linux-gnu"], &[]),
+        "conformance.argv_unsupported"
+    );
+    assert_eq!(
+        refused(&fx, &["build"], &[("XQUA_IN_ACTION", "1")]),
+        "conformance.nested_engine"
+    );
+    assert_eq!(
+        refused(&fx, &["build"], &[("RUSTFLAGS", "-Copt-level=1")]),
+        "conformance.rustflags"
+    );
+    // Ruling G3: cargo's env config that changes a host build and that the
+    // engine does not apply.
+    for (name, value, code) in [
+        (
+            "CARGO_BUILD_RUSTFLAGS",
+            "-Copt-level=1",
+            "conformance.rustflags",
+        ),
+        (
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+            "-Copt-level=1",
+            "conformance.rustflags",
+        ),
+        (
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
+            "cc",
+            "conformance.linker",
+        ),
+        (
+            "CARGO_PROFILE_DEV_OPT_LEVEL",
+            "1",
+            "conformance.config_refused",
+        ),
+        (
+            "CARGO_PROFILE_RELEASE_LTO",
+            "true",
+            "conformance.config_refused",
+        ),
+        ("CARGO_BUILD_WARNINGS", "deny", "conformance.config_refused"),
+        (
+            "CARGO_BUILD_TARGET",
+            "x86_64-unknown-linux-gnu",
+            "conformance.config_refused",
+        ),
+    ] {
+        assert_eq!(refused(&fx, &["build"], &[(name, value)]), code, "{name}");
+    }
+    // Ruling H2: compiler and wrapper overrides, each with a binary that
+    // would run if the name were honoured.
+    let decoy = fx.dir.join("decoy-rustc");
+    script(
+        &decoy,
+        "#!/bin/sh
+exit 0
+",
+    );
+    let decoy = decoy.to_str().unwrap();
+    for name in [
+        "RUSTC",
+        "RUSTDOC",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTC",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTDOC",
+    ] {
+        assert_eq!(
+            refused(&fx, &["build"], &[(name, decoy)]),
+            "conformance.rustc_override",
+            "{name}"
+        );
+    }
+    // Ruling H2: the caller's cargo home config, which plain cargo applies,
+    // under the same deny rules as the repository's; `CARGO_HOME`, else
+    // `$HOME/.cargo`, and both file names.
+    let host_target = "[target.x86_64-unknown-linux-gnu]";
+    for (n, (file, text, code)) in [
+        (
+            "config.toml",
+            "[build]\nrustflags = [\"-Copt-level=1\"]\n".to_string(),
+            "conformance.rustflags",
+        ),
+        (
+            "config.toml",
+            "[profile.dev]\nopt-level = 1\n".to_string(),
+            "conformance.config_refused",
+        ),
+        (
+            "config.toml",
+            format!("{host_target}\nlinker = \"{decoy}\"\n"),
+            "conformance.linker",
+        ),
+        (
+            "config.toml",
+            format!("{host_target}\nrustflags = [\"-Copt-level=1\"]\n"),
+            "conformance.rustflags",
+        ),
+        (
+            "config.toml",
+            "[build]\nwarnings = \"deny\"\n".to_string(),
+            "conformance.config_refused",
+        ),
+        (
+            "config.toml",
+            "[target.x86_64-unknown-linux-gnu.demo]\nrustc-link-lib = [\"z\"]\n".to_string(),
+            "conformance.config_refused",
+        ),
+        (
+            "config",
+            format!("[build]\nrustc = \"{decoy}\"\n"),
+            "conformance.config_refused",
+        ),
+        (
+            "config.toml",
+            format!("[build]\nrustc-wrapper = \"{decoy}\"\n"),
+            "conformance.config_refused",
+        ),
+        (
+            "config.toml",
+            format!("[build]\nrustc-workspace-wrapper = \"{decoy}\"\n"),
+            "conformance.config_refused",
+        ),
+        (
+            "config.toml",
+            format!("[build]\nrustdoc = \"{decoy}\"\n"),
+            "conformance.config_refused",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cargo_home = fx.dir.join(format!("cargo-home-{n}"));
+        write(&cargo_home.join(file), &text);
+        assert_eq!(
+            refused(
+                &fx,
+                &["build"],
+                &[("CARGO_HOME", cargo_home.to_str().unwrap())]
+            ),
+            code,
+            "CARGO_HOME {file}: {text}"
+        );
+        let user = fx.dir.join(format!("user-{n}"));
+        write(&user.join(".cargo").join(file), &text);
+        assert_eq!(
+            refused(
+                &fx,
+                &["build"],
+                &[
+                    ("CARGO_HOME", ""),
+                    ("HOME", user.to_str().unwrap()),
+                    ("RUSTUP_HOME", rustup_home().to_str().unwrap()),
+                ]
+            ),
+            code,
+            "$HOME/.cargo/{file}: {text}"
+        );
+    }
+    assert_eq!(
+        refused(&fx, &["build", "-p", "util", "--features", "nope"], &[]),
+        "build.feature_unknown"
+    );
+    // Ruling G6: an explicit resolver "1" refuses with its own code, the
+    // message names `--via cargo`, and that route builds it.
+    {
+        let root = fx.ws.join("Cargo.toml");
+        let saved = std::fs::read(&root).expect("root manifest");
+        edit("Cargo.toml", "resolver = \"2\"", "resolver = \"1\"");
+        let out = xqua(&fx.home, &fx.ws, &["build", "--json"]);
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+        assert_eq!(error_code(&out), "conformance.resolver_v1");
+        let message = json(&out)["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(message.contains("--via cargo"), "{message}");
+        ok(
+            &xqua(&fx.home, &fx.ws, &["check", "--json", "--via", "cargo"]),
+            "resolver 1 through --via cargo",
+        );
+        std::fs::write(&root, saved).expect("restore root");
+    }
+    // A virtual workspace without `resolver` defaults to resolver 1.
+    with(
+        "Cargo.toml",
+        "resolver = \"2\"\n",
+        "",
+        &["build"],
+        "conformance.resolver_v1",
+    );
+    with(
+        "Cargo.toml",
+        "",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"app\", \"util\", \"sys\", \"pm\"]\n\n[profile.dev]\nlto = \"thin\"\n",
+        &["build"],
+        "conformance.profile_key",
+    );
+    with(
+        "util/Cargo.toml",
+        "edition = \"2021\"\n",
+        "edition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n",
+        &["build"],
+        "conformance.target_kind",
+    );
+    // One merged `util` unit reached as bitcode by the LTO bin and as object
+    // code by app's build script cannot be one rlib.
+    {
+        let app = fx.ws.join("app/Cargo.toml");
+        let saved = std::fs::read(&app).expect("app manifest");
+        edit(
+            "app/Cargo.toml",
+            "[dependencies]\n",
+            "[build-dependencies]\nutil = { path = \"../util\" }\n\n[dependencies]\n",
+        );
+        with(
+            "Cargo.toml",
+            "",
+            "[workspace]\nresolver = \"2\"\nmembers = [\"app\", \"util\", \"sys\", \"pm\"]\n\n[profile.dev]\nlto = true\n",
+            &["build"],
+            "conformance.lto_shape",
+        );
+        std::fs::write(&app, saved).expect("restore app");
+    }
+    with(
+        "util/Cargo.toml",
+        "edition = \"2021\"\n",
+        "edition = \"2021\"\nlinks = \"demo\"\n",
+        &["build"],
+        "conformance.links_duplicate",
+    );
+    // A registry requirement the lock does not satisfy is the inherited 2b
+    // `lock.stale`; a path edge the lock does not list is the engine's own.
+    with(
+        "app/Cargo.toml",
+        "alpha = \"=1.0.0\"",
+        "alpha = \"^1.0.1\"",
+        &["build"],
+        "lock.stale",
+    );
+    with(
+        "util/Cargo.toml",
+        "edition = \"2021\"\n",
+        "edition = \"2021\"\n\n[dependencies]\nsys = { path = \"../sys\" }\n",
+        &["build"],
+        "conformance.lock_mismatch",
+    );
+    with(
+        ".cargo/config.toml",
+        "",
+        "[target.x86_64-unknown-linux-gnu]\nlinker = \"cc\"\n",
+        &["build"],
+        "conformance.linker",
+    );
+    with(
+        ".cargo/config.toml",
+        "",
+        "[build]\nrustflags = [\"-Copt-level=1\"]\n",
+        &["build"],
+        "conformance.rustflags",
+    );
+    with(
+        ".cargo/config.toml",
+        "",
+        "[profile.dev]\nopt-level = 1\n",
+        &["build"],
+        "conformance.config_refused",
+    );
+    with(
+        ".cargo/config.toml",
+        "",
+        "[build]\nwarnings = \"deny\"\n",
+        &["build"],
+        "conformance.config_refused",
+    );
+    with(
+        ".cargo/config.toml",
+        "",
+        "[target.x86_64-unknown-linux-gnu.demo]\nrustc-link-lib = [\"z\"]\n",
+        &["build"],
+        "conformance.config_refused",
+    );
+    with(
+        ".cargo/config.toml",
+        "",
+        "[env]\nKNOB = { value = \"x\", force = true }\n",
+        &["build"],
+        "conformance.config_refused",
+    );
+    // A script directive the engine does not support refuses after that
+    // run, before any consumer.
+    let file = fx.ws.join("sys/build.rs");
+    write(
+        &file,
+        "fn main() {\n    println!(\"cargo::rustc-frobnicate=1\");\n}\n",
+    );
+    settle();
+    let out = engine(&fx, &["build"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    // The run itself ends: exit 2 with the code as its diagnosis, and the
+    // consumers of `sys` never started.
+    let data = json(&out)["data"].clone();
+    assert_eq!(data["diagnosis"], "conformance.script_directive", "{data}");
+    assert_eq!(unit(&data, APP_BIN)["action_key"], Value::Null);
+    assert_eq!(unit(&data, SYS_LIB)["action_key"], Value::Null);
+    // Inert for a host build: accepted (after every refusal, since it
+    // compiles).
+    git(&fx.ws, &["checkout", "sys/build.rs"]);
+    settle();
+    ok(
+        &xqua_env(
+            &fx.home,
+            &fx.ws,
+            &["check", "--json"],
+            &[
+                ("CARGO_BUILD_WARNINGS", "warn"),
+                ("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER", "cc"),
+                ("CARGO_INCREMENTAL", "0"),
+                ("CARGO_UNSTABLE_BUILD_STD", "core"),
+            ],
+        ),
+        "inert cargo env",
+    );
+}
+
+#[test]
+fn test_engine_gc() {
+    let fx = fixture("e2d-gc");
+    // A second checkout of the same workspace: its own engine dir.
+    let second = fx.dir.join("ws2");
+    copy_tree(&fx.ws, &second);
+    let _ = std::fs::remove_dir_all(second.join("target"));
+    settle();
+    let a = engine_ok(&fx, &["check"]);
+    let out = xqua(&fx.home, &second, &["check", "--json"]);
+    ok(&out, "second checkout");
+    let b = json(&out)["data"].clone();
+    assert_ne!(a["enginekey"], b["enginekey"]);
+    let dirs = fx.home.join("build/engine/dirs");
+    let evicted = |reason: &str| {
+        events(&fx.home)
+            .iter()
+            // 2f: the joint ceiling also evicts shared entries, counted apart.
+            .filter(|e| {
+                e["kind"] == "build.evicted"
+                    && e["data"]["reason"] == reason
+                    && e["data"]["kind"] != "shared"
+            })
+            .count()
+    };
+    // Root gone.
+    std::fs::rename(&second, fx.dir.join("ws2-moved")).expect("move");
+    engine_ok(&fx, &["check"]);
+    assert_eq!(evicted("root_gone"), 1);
+    assert!(!dirs.join(b["enginekey"].as_str().unwrap()).exists());
+    std::fs::rename(fx.dir.join("ws2-moved"), &second).expect("move back");
+    let out = xqua(&fx.home, &second, &["check", "--json"]);
+    ok(&out, "second checkout again");
+    // Over the engine budget: the other dir goes, never the pending one; a
+    // locked one is skipped.
+    let other = b["enginekey"].as_str().unwrap().to_string();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(
+            fx.home
+                .join("build/engine/locks")
+                .join(format!("{other}.lock")),
+        )
+        .expect("lock file");
+    lock.lock().expect("hold rank 26");
+    home_config(&fx.home, "\n[build]\nengine_dir_budget_bytes = 1\n");
+    engine_ok(&fx, &["check"]);
+    assert_eq!(evicted("over_budget"), 0, "a locked dir is skipped");
+    assert!(dirs.join(&other).exists());
+    lock.unlock().expect("unlock");
+    drop(lock);
+    let run = engine_ok(&fx, &["check"]);
+    assert_eq!(evicted("over_budget"), 1);
+    assert!(!dirs.join(&other).exists());
+    assert!(
+        dirs.join(run["enginekey"].as_str().unwrap()).exists(),
+        "the pending dir stays"
+    );
+    // The joint ceiling.
+    let out = xqua(&fx.home, &second, &["check", "--json"]);
+    ok(&out, "second checkout third");
+    home_config(&fx.home, "\n[build]\njoint_dir_budget_bytes = 1\n");
+    engine_ok(&fx, &["check"]);
+    assert_eq!(evicted("joint_budget"), 1);
+    // Low disk after eviction.
+    home_config(
+        &fx.home,
+        "\n[build]\nlow_disk_bytes = 9223372036854775807\n",
+    );
+    let out = engine(&fx, &["check"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(error_code(&out), "build.disk_full", "{}", stderr(&out));
+}
+
+fn events(home: &Path) -> Vec<Value> {
+    if !home.exists() {
+        return Vec::new();
+    }
+    let output = xqua(home, home, &["events", "--json"]);
+    ok(&output, "xqua events");
+    json(&output)["data"]["events"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+// ---- gates
+
+struct GateFx {
+    fx: Fx,
+    worktree: PathBuf,
+    session: String,
+    ws_toml: PathBuf,
+}
+
+fn gate_fixture(tag: &str) -> GateFx {
+    let fx = fixture(tag);
+    let home = &fx.home;
+    let added = xqua(
+        home,
+        &fx.dir,
+        &["repo", "add", fx.ws.to_str().unwrap(), "--json"],
+    );
+    ok(&added, "repo add");
+    let repo_id = json(&added)["data"]["repo_id"]
+        .as_str()
+        .expect("repo id")
+        .to_string();
+    let wsdir = fx.dir.join("xws");
+    ok(
+        &xqua(
+            home,
+            &fx.dir,
+            &[
+                "workspace",
+                "init",
+                wsdir.to_str().unwrap(),
+                "--name",
+                "xws",
+            ],
+        ),
+        "workspace init",
+    );
+    let ws_toml = wsdir.join("xqua.toml");
+    std::fs::write(
+        &ws_toml,
+        format!(
+            "[workspace]\nschema = 1\nname = \"xws\"\nmembers = [{{ repo = \"{repo_id}\", pin = \"main\" }}]\n\n[sessions]\nlanding = \"gated\"\n\n[gates]\nrequired = []\n"
+        ),
+    )
+    .expect("xqua.toml");
+    let created = xqua(
+        home,
+        &wsdir,
+        &[
+            "session",
+            "new",
+            "--workspace",
+            "xws",
+            "--repo",
+            "ws",
+            "--slug",
+            "s1",
+            "--json",
+        ],
+    );
+    ok(&created, "session new");
+    let created = json(&created);
+    let session = created["data"]["id"].as_str().expect("id").to_string();
+    let worktree = PathBuf::from(
+        created["data"]["repos"][0]["worktree"]
+            .as_str()
+            .expect("worktree"),
+    );
+    ok(
+        &xqua(home, &worktree, &["session", "open", &session]),
+        "session open",
+    );
+    settle();
+    GateFx {
+        fx,
+        worktree,
+        session,
+        ws_toml,
+    }
+}
+
+impl GateFx {
+    fn declare(&self, name: &str, argv: &[&str]) {
+        let mut text = std::fs::read_to_string(&self.ws_toml).expect("toml");
+        let rendered: Vec<String> = argv.iter().map(|arg| format!("{arg:?}")).collect();
+        text.push_str(&format!(
+            "\n[[gates.checks]]\nname = \"{name}\"\nargv = [{}]\n",
+            rendered.join(", ")
+        ));
+        std::fs::write(&self.ws_toml, text).expect("write toml");
+    }
+
+    fn gate(&self, name: &str, argv: &[&str], env: &[(&str, &str)]) -> Output {
+        let mut args = vec!["run", "--gate", name, "--in", &self.session, "--json", "--"];
+        args.extend_from_slice(argv);
+        xqua_env(&self.fx.home, &self.worktree, &args, env)
+    }
+
+    fn gate_records(&self) -> Vec<Value> {
+        let listed = xqua(
+            &self.fx.home,
+            &self.worktree,
+            &[
+                "evidence",
+                "ls",
+                "--session",
+                &self.session,
+                "--kind",
+                "gate",
+                "--json",
+            ],
+        );
+        ok(&listed, "evidence ls");
+        json(&listed)["data"]["records"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+const ENGINE_GATE: [&str; 2] = ["xqua", "build"];
+
+#[test]
+fn test_gate_engine_in_process() {
+    let g = gate_fixture("e2d-gate");
+    g.declare("build", &ENGINE_GATE);
+    // A dev run first: the gate still re-executes every path-package unit.
+    let dev = xqua(
+        &g.fx.home,
+        &g.worktree,
+        &["build", "--in", &g.session, "--json"],
+    );
+    ok(&dev, "dev build");
+    let fake = g.fx.dir.join("fake-bin");
+    let marker = g.fx.dir.join("child-xqua-ran");
+    script(
+        &fake.join("xqua"),
+        &format!("#!/bin/sh\ntouch {}\nexit 3\n", marker.display()),
+    );
+    let path = format!(
+        "{}:{}",
+        fake.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let gate = g.gate("build", &ENGINE_GATE, &[("PATH", &path)]);
+    ok(&gate, "gate");
+    assert!(!marker.exists(), "the gate spawned a child xqua");
+    let records = g.gate_records();
+    assert_eq!(records.len(), 1);
+    let id = records[0]["id"].as_str().expect("gate evidence id");
+    let shown = xqua(&g.fx.home, &g.worktree, &["evidence", "show", id, "--json"]);
+    ok(&shown, "evidence show");
+    let body = &json(&shown)["data"]["body"];
+    assert_eq!(body["body"]["gate_name"], "build");
+    assert_eq!(body["body"]["exit"], 0);
+    assert_eq!(body["body"]["input_tree"], body["body"]["commit_tree"]);
+    let receipts = g.fx.home.join("build/receipts");
+    let receipt: Value = dir_names(&receipts)
+        .iter()
+        .filter(|name| name.starts_with("engine-"))
+        .map(|name| {
+            serde_json::from_slice::<Value>(&std::fs::read(receipts.join(name)).unwrap()).unwrap()
+        })
+        .find(|r| r["purpose"] == "gate")
+        .expect("a gate receipt");
+    for u in receipt["units"].as_array().unwrap() {
+        let label = u["unit"].as_str().unwrap();
+        if ["util ", "sys ", "pm ", "app "]
+            .iter()
+            .any(|p| label.starts_with(p))
+        {
+            assert_eq!(u["fresh"], false, "{label} was fresh in a gate");
+        }
+    }
+}
+
+/// Ruling H1: a gate forwards no caller environment to rustc or build
+/// scripts. A commit that needs `RUSTC_BOOTSTRAP` builds in a dev run with
+/// the caller's value, and its gate still fails and seals no evidence.
+#[test]
+fn test_gate_engine_fixed_env() {
+    let g = gate_fixture("e2d-gate-env");
+    write(
+        &g.worktree.join("util/src/lib.rs"),
+        &format!("{FEATURE_LIB}{UTIL_LIB}\npub fn never() -> Option<!> {{\n    None\n}}\n"),
+    );
+    commit_all(&g.worktree, "a nightly feature");
+    settle();
+    let dev = xqua_env(
+        &g.fx.home,
+        &g.worktree,
+        &["build", "--in", &g.session, "--json"],
+        &[("RUSTC_BOOTSTRAP", "1")],
+    );
+    ok(&dev, "dev build with RUSTC_BOOTSTRAP=1");
+    g.declare("build", &ENGINE_GATE);
+    let gate = g.gate("build", &ENGINE_GATE, &[("RUSTC_BOOTSTRAP", "1")]);
+    assert_eq!(gate.status.code(), Some(101), "{}", stderr(&gate));
+    assert!(g.gate_records().is_empty(), "gate evidence was sealed");
+}
+
+#[test]
+fn test_gate_engine_tree_changed() {
+    let g = gate_fixture("e2d-gate-tree");
+    write(
+        &g.worktree.join("util/build.rs"),
+        &UTIL_BUILD.replace(
+            "fn main() {\n",
+            "fn main() {\n    std::fs::write(\"stamp.txt\", \"changed\\n\").unwrap();\n",
+        ),
+    );
+    write(&g.worktree.join("util/stamp.txt"), "original\n");
+    commit_all(&g.worktree, "stamping script");
+    settle();
+    g.declare("build", &ENGINE_GATE);
+    let gate = g.gate("build", &ENGINE_GATE, &[]);
+    assert!(!gate.status.success());
+    assert_eq!(error_code(&gate), "gate.tree_changed", "{}", stderr(&gate));
+    assert!(g.gate_records().is_empty(), "gate evidence was sealed");
+}
+
+/// 2f gate rule (S9): after a dev build in another checkout published the
+/// registry units, a gate fetches registry compiles from the store but runs every registry
+/// script in its checkout (`fallback:gate`), and names whose output it
+/// relied on in `shared_from`, in its receipt and its evidence.
+#[test]
+fn test_shared_gate_rule() {
+    let g = gate_fixture("e2f-gate-rule");
+    g.declare("build", &ENGINE_GATE);
+    // The producer is another checkout of the home (the original clone).
+    let dev = xqua(&g.fx.home, &g.fx.ws, &["build", "--json"]);
+    ok(&dev, "dev build in the other checkout");
+    let gate = g.gate("build", &ENGINE_GATE, &[]);
+    ok(&gate, "gate");
+    let receipts = g.fx.home.join("build/receipts");
+    let receipt: Value = dir_names(&receipts)
+        .iter()
+        .filter(|name| name.starts_with("engine-"))
+        .map(|name| {
+            serde_json::from_slice::<Value>(&std::fs::read(receipts.join(name)).unwrap()).unwrap()
+        })
+        .find(|r| r["purpose"] == "gate")
+        .expect("a gate receipt");
+    let units = receipt["units"].as_array().unwrap();
+    let find = |label: &str| {
+        units
+            .iter()
+            .find(|u| u["unit"] == label)
+            .unwrap_or_else(|| panic!("no {label}"))
+    };
+    let run = find("bsreg 0.1.0 (build-script run)");
+    assert_eq!(run["placement"], "fallback:gate", "{run}");
+    assert!(
+        run["action_key"].is_string(),
+        "the gate ran the script: {run}"
+    );
+    let alpha = find("alpha 1.0.0 (lib)");
+    assert_eq!(alpha["placement"], "shared", "{alpha}");
+    assert_eq!(alpha["shared"], "hit", "{alpha}");
+    let from = receipt["shared_from"].as_array().expect("shared_from");
+    let named = from
+        .iter()
+        .find(|f| f["unit"] == "alpha 1.0.0 (lib)")
+        .expect("alpha in shared_from");
+    assert_eq!(named["purpose"], "dev", "{named}");
+    assert!(named["checkout_id"].is_string() && named["session"].is_string());
+    let records = g.gate_records();
+    assert_eq!(records.len(), 1);
+    let id = records[0]["id"].as_str().expect("gate evidence id");
+    let shown = xqua(&g.fx.home, &g.worktree, &["evidence", "show", id, "--json"]);
+    ok(&shown, "evidence show");
+    // The gate record names its action evidence, whose body carries the
+    // engine run's `shared_from`.
+    let body = &json(&shown)["data"]["body"]["body"];
+    let action = body["action_evidence"].as_str().expect("action evidence");
+    let shown = xqua(
+        &g.fx.home,
+        &g.worktree,
+        &["evidence", "show", action, "--json"],
+    );
+    ok(&shown, "evidence show action");
+    let action_body = json(&shown)["data"]["body"].clone();
+    let sealed = action_body
+        .pointer("/body/shared_from")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("no shared_from in {action_body}"));
+    assert!(
+        sealed.iter().any(|f| f["unit"] == "alpha 1.0.0 (lib)"),
+        "{action_body}"
+    );
+}
+
+/// Ruling H6: a committed build script emitting
+/// `cargo:rustc-env=RUSTC_BOOTSTRAP=1` over a `#![feature]` lib is refused as
+/// cargo 1.97.1 refuses it: the dev run exits 101 like plain cargo, the
+/// caller escape `RUSTC_BOOTSTRAP=util` lets both pass, and a gate (which
+/// forwards no caller env, H1) exits nonzero and seals no evidence.
+#[test]
+fn test_gate_script_rustc_bootstrap() {
+    let g = gate_fixture("e2d-gate-bootstrap");
+    // A good build first, for the vendor dir plain cargo replaces with.
+    let first = xqua(
+        &g.fx.home,
+        &g.worktree,
+        &["build", "--in", &g.session, "--json"],
+    );
+    ok(&first, "first build");
+    let vendor_id = json(&first)["data"]["receipt"]["vendor_id"]
+        .as_str()
+        .expect("vendor id")
+        .to_string();
+    let vendor =
+        std::fs::canonicalize(g.fx.home.join("build/vendor/dirs").join(vendor_id)).expect("vendor");
+    write(
+        &g.worktree.join("util/src/lib.rs"),
+        &format!("{FEATURE_LIB}{UTIL_LIB}\npub fn never() -> Option<!> {{\n    None\n}}\n"),
+    );
+    write(
+        &g.worktree.join("util/build.rs"),
+        &UTIL_BUILD.replace(
+            "fn main() {\n",
+            "fn main() {\n    println!(\"cargo:rustc-env=RUSTC_BOOTSTRAP=1\");\n",
+        ),
+    );
+    commit_all(&g.worktree, "a script that sets RUSTC_BOOTSTRAP");
+    settle();
+    let cargo = |caller: Option<&str>| {
+        let mut command = Command::new("cargo");
+        command
+            .args(["build", "--locked", "--offline"])
+            .args([
+                "--config",
+                "source.crates-io.replace-with=\"xqua-vendor\"",
+                "--config",
+                &format!("source.xqua-vendor.directory=\"{}\"", vendor.display()),
+            ])
+            .current_dir(&g.worktree)
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("HOME", g.fx.dir.join("plain-home"))
+            .env("RUSTUP_HOME", rustup_home())
+            .env("CARGO_HOME", g.fx.dir.join("plain-cargo-home"))
+            .env("CARGO_TARGET_DIR", g.fx.dir.join("plain-target"));
+        if let Some(value) = caller {
+            command.env("RUSTC_BOOTSTRAP", value);
+        }
+        command.output().expect("plain cargo").status.code()
+    };
+    let dev = |caller: Option<&str>| {
+        let mut command = command(&g.fx.home, &g.worktree);
+        command.args(["build", "--in", &g.session, "--json"]);
+        match caller {
+            Some(value) => command.env("RUSTC_BOOTSTRAP", value),
+            None => command.env_remove("RUSTC_BOOTSTRAP"),
+        };
+        command.output().expect("xqua")
+    };
+    // Ruling H10: the refusal is an error that fails the script run itself,
+    // so a downgrade to a warning (the lib then fails on `#![feature]`, also
+    // 101) fails this test.
+    let failed_units = |receipt: &Value| -> Vec<String> {
+        receipt["units"]
+            .as_array()
+            .expect("units")
+            .iter()
+            .filter(|u| u["state"] == "failed")
+            .map(|u| u["unit"].as_str().unwrap_or("").to_string())
+            .collect()
+    };
+    let refused = dev(None);
+    assert_eq!(cargo(None), Some(101), "cargo refuses");
+    assert_eq!(refused.status.code(), Some(101), "{}", stderr(&refused));
+    assert!(
+        stderr(&refused).contains(
+            "error: util@0.1.0: cannot set `RUSTC_BOOTSTRAP=1` from build script of `util"
+        ),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(
+        failed_units(&json(&refused)["data"]["receipt"]),
+        [UTIL_RUN],
+        "{}",
+        stderr(&refused)
+    );
+    // The caller escape names the lib crate, for cargo and the engine.
+    assert_eq!(cargo(Some("util")), Some(0), "cargo with the escape");
+    ok(&dev(Some("util")), "dev build with RUSTC_BOOTSTRAP=util");
+    g.declare("build", &ENGINE_GATE);
+    let gate = g.gate("build", &ENGINE_GATE, &[("RUSTC_BOOTSTRAP", "util")]);
+    assert!(!gate.status.success(), "{}", stderr(&gate));
+    assert!(g.gate_records().is_empty(), "gate evidence was sealed");
+    let receipts = g.fx.home.join("build/receipts");
+    let gate_receipt: Value = dir_names(&receipts)
+        .iter()
+        .filter(|name| name.starts_with("engine-"))
+        .map(|name| {
+            serde_json::from_slice::<Value>(&std::fs::read(receipts.join(name)).unwrap()).unwrap()
+        })
+        .find(|r| r["purpose"] == "gate")
+        .expect("a gate receipt");
+    assert_eq!(gate_receipt["outcome"]["exit"], 101, "{gate_receipt}");
+    assert_eq!(failed_units(&gate_receipt), [UTIL_RUN], "{}", stderr(&gate));
+}

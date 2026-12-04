@@ -1,0 +1,211 @@
+# Architecture
+
+`xqua` is organized as a 19-crate Rust workspace (edition 2024, MSRV 1.97) backing a single user-facing CLI (`xqua`) and an optional Unix-socket daemon (`xquad`). Every production subsystem separates pure domain logic from operating-system side effects behind a single injected seam (`xqua_os::Host`), uses one framed BLAKE3 content-ID scheme, and enforces a strict global file-lock rank order at runtime.
+
+## Workspace Layout and Dependency DAG
+
+| Crate | Kind | Safety | Role |
+| --- | --- | --- | --- |
+| `xqua-rs` | Library | `#![forbid(unsafe_code)]` | Portable `std`-only deterministic simulation primitives (clocks, seeds, network, scheduler, node lifecycle, buggify, assertions). Zero default external dependencies. |
+| `xqua-sim` | Library | Safe Rust | Deterministic campaign runner for `qa`, `integration`, and `security` suites (`xqua sim`). |
+| `xqua-sim-packs` | Library | Safe Rust | Simulated service packs linked into `xqua sim`. |
+| `xqua-os` | Library | `#![deny(unsafe_code)]` | Single OS seam (`Host { fs, clock, fp }`), ranked file locks, atomic/unsynced writes, W1 write-ahead barrier, `spawn_probe`, and process-group supervision (`sys` is the only module allowed `unsafe`). |
+| `xqua-os-sim` | Dev-only library | Safe Rust | Deterministic in-memory `SimFs`, `SimClock`, and `SimFaults` over `xqua-rs`. Never a production dependency. |
+| `xqua-home` | Library | `#![forbid(unsafe_code)]` | Home path resolution (`XQUA_HOME` / `~/.xqua`), directory layout creation, forward-only migration (`HOME_VERSION = 2`), and `config.toml` parsing. |
+| `xqua-cas` | Library | Safe Rust | Content-addressed store (BLAKE3 blobs, trees, record packs, roots, GC, verify), canonical hash helpers, and the append-only run journal (`<home>/journal/`). |
+| `xqua-record` | Library | Safe Rust | Sealed evidence hash chain (`EvidenceLog`), durable event log (`EventLog`), engine/bridge receipts (`Receipts`), and v1-to-v2 `JournalUpgrade`. |
+| `xqua-git` | Library | `#![forbid(unsafe_code)]` | Canonical repository identity, per-source bare mirrors (`<home>/git/<repo_id>.git`), and hardened `git` plumbing execution. |
+| `xqua-workspace` | Library | Safe Rust | `xqua.toml` schema parsing/editing (`toml_edit`), workspace registrations, and checkout records. |
+| `xqua-session` | Library | Safe Rust | Work and review sessions, total transition table, crash recovery (`pending.json`), and fast-forward gated landing. |
+| `xqua-build` | Library | `#![forbid(unsafe_code)]` | Action model, tool identity, framed action keys, CAS result records, process-tree scheduler, and ephemeral test runner. |
+| `xqua-daemon` | Library + `xquad` binary | `#![forbid(unsafe_code)]` | Optional Unix-socket scheduler daemon (`xquad`) with per-session fairness and live output streaming. |
+| `xqua-eco-rust` | Library | `#![forbid(unsafe_code)]` | Cargo workspace discovery, manifest scope, byte-identical `Cargo.lock` v3/v4 I/O, strict `xqua.lock`, and toolchain adoption/probe cache. |
+| `xqua-fetch` | Library | `#![forbid(unsafe_code)]` | Sole crate permitted network access: sparse crates.io index client, verified tarball download, safe extraction into CAS trees, package records, and fetch roots. |
+| `xqua-bridge` | Library | Safe Rust | `--via cargo` compatibility bridge: plan/refusal checks, read-only vendor directory, per-checkout cargo build directory, GC, and receipts. |
+| `xqua-engine` | Library | `#![forbid(unsafe_code)]` | Native content-keyed build and test engine (`xqua build`, `check`, `test`): unit graph, keys, capacity grants, jobserver FIFO, stat caches, shared registry output store, doctests, and binary uplift. |
+| `xqua-cli` | `xqua` binary | Safe Rust | Top-level CLI dispatch, JSON envelope (`v: 1`), supervisor entrypoint, and self-update (`xqua upgrade`). |
+| `xqua-test-support` | Test-only library | Safe Rust | Isolated target-directory homes, lock fixtures, and `std`-only HTTP/1.1 fixture registry. Zero production dependencies. |
+
+The dependency graph is enforced by `crates/xqua-cas/tests/dag.rs` (`test_dag_no_sim_in_production`), which parses every workspace manifest against a closed production allowlist:
+
+```text
+xqua-cli
+ ├── xqua-sim ── xqua-sim-packs ── xqua-rs (zero deps)
+ ├── xqua-daemon ── xqua-build
+ ├── xqua-session ── xqua-workspace ── xqua-git ── (xqua-cas hash only)
+ ├── xqua-engine ── xqua-bridge ── xqua-fetch ── xqua-eco-rust ── (xqua-cas hash only)
+ └── xqua-record ── xqua-cas ── xqua-home ── xqua-os (libc / windows-sys)
+
+Dev-only:  xqua-os-sim -> xqua-os, xqua-rs
+Test-only: xqua-test-support (zero deps)
+```
+
+Key DAG invariants:
+
+- `xqua-rs` keeps an empty `[dependencies]` table.
+- `xqua-os-sim` is strictly a `[dev-dependencies]` edge; listing it under `[dependencies]` or `[target.*.dependencies]` fails the DAG test.
+- `xqua-git` and `xqua-eco-rust` depend on `xqua-cas` only for its pure BLAKE3 hashing and canonical JSON helpers; neither performs CAS storage writes.
+- `xqua-fetch` is the only crate allowed network access (`ureq`), with no async runtime.
+- `xqua-bridge` and `xqua-engine` never depend on `xqua-session` or `xqua-record`; `xqua-cli` resolves session context and seals evidence/events around builds.
+- `xqua-engine` never depends on `toml_edit`; all TOML config scanning stays in `xqua-bridge` and `xqua-eco-rust`.
+
+## The Single OS Seam (`xqua-os`)
+
+Every production crate performs filesystem, clock, lock, and fault operations through `xqua_os::Host<'a>`:
+
+```rust
+pub struct Host<'a> {
+    pub fs: &'a dyn Fs,
+    pub clock: &'a dyn Clock,
+    pub fp: &'a dyn Failpoints,
+}
+```
+
+- **Production**: `Host::real()` binds `RealFs`, `RealClock`, and `NoFailpoints`.
+- **Simulation**: tests inject `SimFs`, `SimClock`, and `SimFaults` from `xqua-os-sim` to exercise crash failpoints (`Fault::Crash`), I/O errors (`Fault::Io`), and directory-entry durability ledgers deterministically.
+- **I/O counters**: `xqua_os::io_stats()` tracks process-wide fsyncs (`sync_handle`, `sync_dir_path`, and `Fs` sync methods) and directory reads (`read_dir_counted`). Every fsync in production crates must go through `xqua-os`.
+- **Probe spawns**: read-only tool probes (`rustc -vV`, `rustc --print=cfg`, `rustup which`, linker version checks, and `git ls-files`) go through `xqua_os::spawn_probe` (or `GIT_OPTIONAL_LOCKS=0`), keeping all process creation auditable.
+- **Process supervision**: `xqua_os::ProcessTree` and `SupervisedCommand` manage process-group isolation on Unix (via a hidden supervisor re-execution of the running `xqua` or `xquad` binary connected by a death pipe) and Job Objects with kill-on-close on Windows.
+
+All libraries return `xqua_os::Error { code, message, exit }` with standardized exit codes:
+
+| Exit Code | Constant | Meaning |
+| --- | --- | --- |
+| `0` | `EXIT_OK` | Success |
+| `1` | `EXIT_USAGE` | CLI usage or bad user input |
+| `2` | `EXIT_OPERATIONAL` | Operational failure (I/O, lock timeout, refused config/argv, failed build) |
+| `3` | `EXIT_HOME` | Home refusal (unresolved, relative, temporary, network FS, version ahead) |
+| `4` | `EXIT_INVARIANT` | Invariant violation (corruption, self-approval, chain break, invalid state transition, partial landing) |
+
+## Deterministic Simulation (`xqua-rs`)
+
+`xqua-rs` provides the deterministic foundation for `xqua sim` and `xqua-os-sim`:
+
+- `#![forbid(unsafe_code)]` at the crate root.
+- Zero external dependencies by default (`std` only); optional `tokio_shim`, `kimojio_shim`, and `dual_runtime` features are off by default.
+- Zero floating-point arithmetic (`f32`/`f64`) and zero randomized hash containers (`HashMap`/`HashSet` using `RandomState`) on simulation paths. Ordered maps and sets use `BTreeMap` and `BTreeSet`.
+- Probabilities and fault/buggify rates are represented as integer parts per million (`u32`, `<= 1_000_000`).
+- Deterministic PRNG (`SimRng`, `SharedSimRng`), virtual clocks (`SimClock`, `SimClusterClock`), virtual filesystems (`VirtualFs`, `SimEphemeralFs`), framed virtual networking (`SimNetwork`, `RpcRouter`), and `CampaignRunner` (`qa`, `integration`, `security`, `all`).
+
+`xqua sim` loads defaults from the nearest `xqua.config.json` walking upward from the working directory, with built-in defaults when absent:
+
+```json
+{
+  "sim": {
+    "suite": "all",
+    "seeds": 4,
+    "ticks": 16,
+    "tick_ns": 1000000,
+    "nodes": 2,
+    "backend": "instrumented",
+    "seed": null,
+    "check_determinism": false
+  }
+}
+```
+
+## Content IDs and Canonical JSON
+
+Every digest in `xqua` uses BLAKE3 with explicit domain separation and length-prefixed framing (`crates/xqua-cas/src/hash.rs`):
+
+```text
+hash(domain, [f0, f1, ...]) = BLAKE3(domain || 0x00 || u64_le(len(f0)) || f0 || ...)
+hash_stream(domain, bytes)  = BLAKE3(domain || 0x00 || bytes)
+```
+
+Canonical JSON (`canonical_json`) encodes UTF-8 with lexicographically sorted keys, no insignificant whitespace, and explicit rejection of floating-point numbers (`json.float`).
+
+| Domain | Width (hex) | Purpose |
+| --- | --- | --- |
+| `xqua/blob/v1` | 64 | Raw CAS blob content |
+| `xqua/tree/v1` | 64 | Canonical CAS tree manifest |
+| `xqua/record/v1` | 64 | CAS content record payload |
+| `xqua/pack-header/v1` | 64 | CAS pack incarnation header frame |
+| `xqua/journal/v1` | 64 | Run journal frame checksum |
+| `xqua/journal-key/v1` | 64 | Run journal frame key |
+| `xqua/journal-synced/v1` | 16 | Journal `.synced` sidecar integrity check |
+| `xqua/journal-sealed/v1` | 16 | Journal `.sealed` sidecar integrity check |
+| `xqua/evidence/v1` | 64 | Sealed `EvidenceBody` ID |
+| `xqua/argv/v1` | 64 | Gate check `argv_digest` |
+| `xqua/path/v1` | 64 | `PATH` digest in action platform keys |
+| `xqua/repo/v1` | 32 | Canonical repository ID (`repo_id`) |
+| `xqua/source/v1` | 16 | Repository source ID (`source_id`) |
+| `xqua/checkout/v1` | 32 | Checkout record ID (`checkout_id`) |
+| `xqua/tool/v1` | 64 | Executable file digest |
+| `xqua/tool-version/v1` | 64 | Tool version output digest |
+| `xqua/platform/v1` | 64 | Action platform key |
+| `xqua/task/v1` | 64 | Action task key |
+| `xqua/action/v1` | 64 | Framed action key |
+| `xqua/toolchain/v1` | 64 | Adopted Rust toolchain ID |
+| `xqua/pkg/v1` | 64 | Registry package record key |
+| `xqua/lock/v1` | 32 | `Cargo.lock` fetch root ID |
+| `xqua/toolchain-probe/v1` | 16 | Cached toolchain probe key |
+| `xqua/buildcheckout/v1` | 32 | Fallback bridge checkout ID |
+| `xqua/buildflags/v1` | 64 | Cargo config + `RUSTFLAGS` digest |
+| `xqua/buildkey/v1` | 32 | `--via cargo` build directory key |
+| `xqua/vendor/v1` | 32 | Vendored `Cargo.lock` digest (`vendor_id`) |
+| `xqua/vendor-files/v2` | 64 | Vendored directory content and mode digest |
+| `xqua/enginekey/v1` | 16 | Native engine directory key |
+| `xqua/rustc-meta/v1` | 16 | Unit `-C metadata` suffix |
+| `xqua/rustc-extra/v1` | 16 | Unit `-C extra-filename` suffix |
+| `xqua/rustc-pre/v1` | 64 | Pre-dep-info rustc compilation key |
+| `xqua/rustc/v1` | 64 | Full rustc compilation key |
+| `xqua/bs-pre/v1` | 64 | Pre-rerun-if build script run key |
+| `xqua/bs/v1` | 64 | Full build script run key |
+| `xqua/linker/v1` | 64 | Linker driver + args + `PATH` digest |
+| `xqua/script-out/v1` | 64 | Build script directives + `OUT_DIR` digest |
+| `xqua/engine-tree/v1` | 64 | Directory tree digest for engine inputs |
+| `xqua/shared-outputs/v1` | 64 | Shared compile output digest |
+
+`session_id` is 16 OS-random bytes encoded as 32 lowercase hex characters.
+
+## Global Lock Rank Order
+
+All ranked locks are OS file locks (`std::fs::File`) acquired through `xqua_os::lock_with` or `try_lock_with`. A thread-local rank tracker in `crates/xqua-os/src/lock.rs` derives each lock's rank directly from its path and rejects any non-ascending acquisition (`lock.order`, exit `4`). Equal ranks are permitted only when both held and requested locks are `Shared`.
+
+Contended blocking waits (`lock_with`) block in the kernel on a duplicate file descriptor in 2 ms slices up to the monotonic `--lock-timeout` deadline (default 120 s), preventing starvation by fast-reacquiring holders.
+
+| Rank | Lock Path Pattern | Scope / Owner |
+| --- | --- | --- |
+| `10` | `<home>/.migrate.lock` | Home initialization and v1-to-v2 migration |
+| `15` | `registry/locks/crate/<name>-<version>.lock` | Single crate download, checksum verify, extraction, and staging cleanup |
+| `19` | `build/shared/turnstile.lock` | Shared output store turnstile (queues new runs during forced shared GC) |
+| `20` | `state/roots.lock` | GC root registration/release and short per-package publish window |
+| `21` | `build/vendor/locks/<vendor_id>.lock` | Vendor directory verification, materialization, and eviction |
+| `22` | `state/xqua-lock.lock` | `xqua.lock` read-modify-write and toolchain adoption |
+| `23` | `build/shared/store.lock` | Shared registry output store (`build/shared`) readers/publishers (`Shared`) and GC (`Exclusive`) |
+| `24` | `registry/locks/index/<host>[...].lock` | Sparse index `config.json` and per-crate index cache |
+| `25` | `state/registry.lock` | Workspace registration, checkout registry, and git repo metadata |
+| `26` | `build/engine/locks/<enginekey>.lock` | Native engine build directory (`engine.busy` if held) |
+| `27` | `build/cargo/locks/<buildkey>.lock` | `--via cargo` per-checkout build directory |
+| `28` | `build/actions/<key>/lock` | Single action key execution and result publication (inherited by supervisor group) |
+| `30` | `cas/gc.lock` | CAS mark-and-sweep garbage collection |
+| `35` | `run/slots/<n>.lock` | Cross-process job concurrency slot |
+| `50` | `cas/locks/<k[0..2]>/<k>` | CAS blob or tree publish/verify lock |
+| `60` | `cas/packs/<pack_id>.lock` | CAS record pack append/truncate/quarantine |
+| `70` | `sessions/<id>/.lock` | Single session record and `pending.json` transitions |
+| `80` | `evidence/log.lock` | Evidence chain coordination and migration/repair |
+| `90` | `events/log.lock` | Journal segment append, tail truncation, and migration/repair |
+
+Additional rules:
+
+- **Worker rank floor**: Engine worker threads set `xqua_os::rank_floor(28)`, ensuring a worker can never take any coordinator or store lock below rank `28`.
+- **Canonical lock chains**:
+  - CAS GC: `(20, 30, 50, 60)`
+  - Package fetch: `(15, 24)` released, then `(15, 20, 50, 60)`
+  - Home migration: `(10, 80, 90)`
+  - Native engine run: `(19s)` -> `(20)` released -> `(21s, 23s)` -> release `19` -> `(26x)` -> per unit `(28, 35)` then `(28, 50, 60)` -> release `26, 23, 21` -> seal `(80, 90)`
+  - Journal commit (`Journal::commit`) and readers: take no ranked lock.
+- **Unranked try-only locks**:
+  - Shared-store unit claim locks (`build/shared/claims/<pre>.lock`): unranked, `try_lock` only, inherited by the unit's supervisor process group.
+  - Daemon locks (`run/xquad.instance.lock` and `run/xquad.lock`): unranked, `try_lock` only, always taken in `(instance, liveness)` order by `xquad`. Probes take only `run/xquad.lock` shared with a single `try_lock`.
+
+## Optional Scheduler Daemon (`xquad`)
+
+`xquad` is an explicit, opt-in Unix-socket frontend to the action scheduler (`crates/xqua-daemon`).
+
+- **Liveness and socket**: Socket at `<home>/run/xquad.sock` (`0600` inside `0700` `run/`). Liveness uses an exclusive OS file lock on `<home>/run/xquad.lock` (never a PID file). Concurrent `xqua daemon start|ensure` calls race on `run/xquad.instance.lock` before taking `run/xquad.lock`; only the lock owner removes a stale socket.
+- **Wire protocol**: Length-prefixed (`u32_be`, 8 MiB cap) UTF-8 JSON frames. Handshake exchanges `hello {v: 1, client_version, proto: 1}` and `welcome {v: 1, daemon_id, proto_min, proto_max}`, where `daemon_id` regenerates on every daemon start.
+- **Requests and responses**: Requests are `submit_action`, `cancel_action`, `subscribe_events {since}`, `status`, and `shutdown`. Responses are `queued`, `attached`, `stdout`, `stderr`, `result`, `event`, `status`, and `error {code, message}`. Live `stdout`/`stderr` chunks are transmitted as `data_hex` so arbitrary byte splits and non-UTF-8 output remain exact.
+- **Fairness and fallback**: `xquad` queues actions FIFO per session and schedules round-robin across active sessions, capping any single session at `max(1, max_jobs / active_sessions)` while another session waits. `xqua run` uses `xquad` when running and falls back to the local file-lock scheduler on connection failure. If `xquad` dies mid-action, the closed death pipe causes each action supervisor to terminate its process group and release its rank-28 lock so callers can retry locally.
+- **Availability**: Unix only (`daemon.unsupported` on non-Unix platforms).

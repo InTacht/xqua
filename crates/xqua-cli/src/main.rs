@@ -1,0 +1,364 @@
+//! xqua: developer toolchain for the AI era.
+//!
+//! `xqua sim` runs deterministic simulation campaigns, `xqua upgrade` updates
+//! this binary from the GitHub Releases of `InTacht/xqua`, `xqua version`
+//! prints the version, and `xqua home`, `xqua doctor`, and `xqua store` manage
+//! the xqua home and its content-addressed store.
+
+use clap::{Parser, Subcommand};
+use xqua_home::{Home, RealEnv};
+use xqua_os::Host;
+
+mod build;
+mod daemon;
+mod doctor;
+mod events;
+mod evidence;
+mod fetch;
+mod home;
+mod lock;
+mod output;
+mod releases;
+mod repo;
+mod run;
+mod session;
+mod store;
+mod toolchain;
+mod upgrade;
+mod workspace;
+
+#[derive(Parser)]
+#[command(
+    name = "xqua",
+    version,
+    about = "xqua: developer toolchain for the AI era."
+)]
+struct Cli {
+    /// Seconds a blocking lock waits before exiting 2 `lock.timeout`.
+    #[arg(long, global = true, default_value_t = 120, value_name = "SECS")]
+    lock_timeout: u64,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Update this CLI inside the same major (0.x stays 0.x).
+    Upgrade {
+        /// Also move to the next major. Without this, 0.x never jumps to 1.0.
+        #[arg(long)]
+        major: bool,
+    },
+    /// Print this CLI's version.
+    Version,
+    /// Print the resolved home.
+    Home(home::HomeArgs),
+    /// Check home health and report.
+    Doctor(doctor::DoctorArgs),
+    /// Manage the content-addressed store.
+    Store(store::StoreArgs),
+    /// Manage bare repository stores.
+    Repo(repo::RepoArgs),
+    /// Manage workspaces.
+    Workspace(workspace::WorkspaceArgs),
+    /// Manage sessions.
+    Session(session::SessionArgs),
+    /// Run an action through the scheduler and seal evidence.
+    Run(run::RunArgs),
+    /// Inspect and approve sealed evidence.
+    Evidence(evidence::EvidenceArgs),
+    /// Replay the durable event log.
+    Events(events::EventsArgs),
+    /// Control the optional scheduler daemon.
+    Daemon(daemon::DaemonArgs),
+    /// Validate the lock and fetch every locked registry crate.
+    Fetch(fetch::FetchArgs),
+    /// Serialize Cargo.lock byte for byte, or check it.
+    Lock(lock::LockArgs),
+    /// Adopt an installed Rust toolchain and pin it in xqua.lock.
+    Toolchain(toolchain::ToolchainArgs),
+    /// Run `cargo build` as one xqua action over fetched sources (`--via cargo`).
+    Build(build::BridgeCliArgs),
+    /// Run `cargo check` as one xqua action over fetched sources (`--via cargo`).
+    Check(build::BridgeCliArgs),
+    /// Run tests on the native engine or `cargo test` (`--via cargo`).
+    Test(build::BridgeCliArgs),
+    /// Run `cargo clippy` as one xqua action over fetched sources (`--via cargo`).
+    Clippy(build::BridgeCliArgs),
+    /// Deterministic campaign runner (`xqua sim --suite qa|integration|security|all`).
+    ///
+    /// Compiled in by the default `sim` feature. Flags override `xqua.config.json`
+    /// `sim` defaults. Exit 0 pass, 1 campaign or determinism failure, 2 preflight.
+    #[cfg(feature = "sim")]
+    Sim(xqua_sim::cli::SimArgs),
+}
+
+fn main() -> anyhow::Result<()> {
+    // Hidden mode: this process was re-executed as an action supervisor.
+    xqua_os::run_supervisor_if_requested();
+    // The bridge subcommands pass their argv to cargo unchanged, including a
+    // literal `--`, so they are split before clap sees them.
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(bridge) = build::split_argv(&raw) {
+        run_bridge_cli(&bridge);
+    }
+    // Clap treats every parse failure as exit 2; xqua reserves 2 for operational
+    // failures, so usage errors exit 1 while help and version exit 0.
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            let code = if error.use_stderr() { 1 } else { 0 };
+            let _ = error.print();
+            std::process::exit(code);
+        }
+    };
+    let timeout_ns = cli.lock_timeout.saturating_mul(1_000_000_000);
+    match cli.cmd {
+        Cmd::Upgrade { major } => upgrade::run(major),
+        Cmd::Version => {
+            println!("xqua {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Cmd::Home(args) => {
+            let json = args.json();
+            let command = args.command();
+            let host = Host::real();
+            let result = home::run(&host, &args);
+            output::finish(command, json, result);
+            Ok(())
+        }
+        Cmd::Doctor(args) => {
+            let json = args.json;
+            let host = Host::real();
+            let result = doctor::run(&host, &args, timeout_ns);
+            output::finish("doctor", json, result);
+            Ok(())
+        }
+        Cmd::Store(args) => {
+            let json = args.json();
+            let command = args.command();
+            let host = Host::real();
+            let result =
+                open_home(&host, timeout_ns).and_then(|home| store::run(&home, &host, &args));
+            output::finish(command, json, result);
+            Ok(())
+        }
+        Cmd::Repo(args) => {
+            let json = args.json();
+            let command = args.command();
+            let host = Host::real();
+            let result =
+                open_home(&host, timeout_ns).and_then(|home| repo::run(&home, &host, &args));
+            output::finish(command, json, result);
+            Ok(())
+        }
+        Cmd::Workspace(args) => {
+            let json = args.json();
+            let command = args.command();
+            let host = Host::real();
+            let result =
+                open_home(&host, timeout_ns).and_then(|home| workspace::run(&home, &host, &args));
+            output::finish(command, json, result);
+            Ok(())
+        }
+        Cmd::Session(args) => {
+            let json = args.json();
+            let command = args.command();
+            let host = Host::real();
+            let result =
+                open_home(&host, timeout_ns).and_then(|home| session::run(&home, &host, &args));
+            output::finish(command, json, result);
+            Ok(())
+        }
+        Cmd::Run(args) => {
+            let json = args.json;
+            let host = Host::real();
+            let result =
+                open_home(&host, timeout_ns).and_then(|home| run::run(&home, &host, &args));
+            match result {
+                Ok(result) => {
+                    if json {
+                        let envelope = serde_json::json!({
+                            "v": 1,
+                            "ok": true,
+                            "command": "run",
+                            "data": run::result_value(&result),
+                        });
+                        println!("{}", serde_json::to_string(&envelope).expect("encode"));
+                    } else {
+                        eprintln!("{}", run::human_summary(&result));
+                    }
+                    std::process::exit(result.exit_code());
+                }
+                Err(error) => {
+                    output::finish("run", json, Err(error));
+                    Ok(())
+                }
+            }
+        }
+        Cmd::Evidence(args) => {
+            let json = args.json();
+            let command = args.command();
+            let host = Host::real();
+            let result =
+                open_home(&host, timeout_ns).and_then(|home| evidence::run(&home, &host, &args));
+            output::finish(command, json, result);
+            Ok(())
+        }
+        Cmd::Events(args) => {
+            let json = args.json;
+            let host = Host::real();
+            let result =
+                open_home(&host, timeout_ns).and_then(|home| events::run(&home, &host, &args));
+            output::finish("events", json, result);
+            Ok(())
+        }
+        Cmd::Daemon(args) => {
+            let json = args.json();
+            let command = args.command();
+            let host = Host::real();
+            let result = match &args.cmd {
+                daemon::DaemonCmd::Stop { .. } | daemon::DaemonCmd::Status { .. } => {
+                    resolve_home(&host, timeout_ns).and_then(|home| daemon::run(&home, &args))
+                }
+                daemon::DaemonCmd::Ensure { .. } | daemon::DaemonCmd::Start { .. } => {
+                    open_home(&host, timeout_ns).and_then(|home| daemon::run(&home, &args))
+                }
+            };
+            output::finish(command, json, result);
+            Ok(())
+        }
+        Cmd::Fetch(args) => {
+            let json = args.json;
+            let host = Host::real();
+            let result =
+                open_home(&host, timeout_ns).and_then(|home| fetch::run(&home, &host, &args));
+            output::finish("fetch", json, result);
+            Ok(())
+        }
+        Cmd::Lock(args) => {
+            let json = args.json;
+            let host = Host::real();
+            let result =
+                open_home(&host, timeout_ns).and_then(|home| lock::run(&home, &host, &args));
+            output::finish("lock", json, result);
+            Ok(())
+        }
+        Cmd::Toolchain(args) => {
+            let json = args.json();
+            let command = args.command();
+            let host = Host::real();
+            let result =
+                open_home(&host, timeout_ns).and_then(|home| toolchain::run(&home, &host, &args));
+            output::finish(command, json, result);
+            Ok(())
+        }
+        Cmd::Build(_) | Cmd::Check(_) | Cmd::Test(_) | Cmd::Clippy(_) => {
+            // Reached only for forms `split_argv` hands back, such as a
+            // non-UTF-8 argument.
+            output::finish(
+                "build",
+                false,
+                Err(xqua_os::Error::operational(
+                    "conformance.unsupported",
+                    "the native engine and --via cargo take UTF-8 arguments only",
+                )),
+            );
+            Ok(())
+        }
+        #[cfg(feature = "sim")]
+        Cmd::Sim(args) => {
+            let code = xqua_sim::cli::execute(args);
+            if code == 0 {
+                Ok(())
+            } else {
+                std::process::exit(code);
+            }
+        }
+    }
+}
+
+fn run_bridge_cli(bridge: &build::BridgeCli) -> ! {
+    let timeout_ns = bridge
+        .lock_timeout
+        .unwrap_or(120)
+        .saturating_mul(1_000_000_000);
+    let host = Host::real();
+    let command = bridge.argv.get(1).cloned().unwrap_or_default();
+    let result =
+        open_home(&host, timeout_ns).and_then(|home| build::run_bridge(&home, &host, bridge));
+    match result {
+        Ok((data, exit)) => {
+            if bridge.json {
+                let envelope = serde_json::json!({
+                    "v": 1,
+                    "ok": true,
+                    "command": command,
+                    "data": data,
+                });
+                println!("{}", serde_json::to_string(&envelope).expect("encode"));
+            } else if data["engine"] == "native" {
+                eprintln!(
+                    "exit={exit} enginekey={} units={} executed={} fresh={} racy={}",
+                    data["enginekey"].as_str().unwrap_or(""),
+                    data["units"],
+                    data["executed"],
+                    data["fresh"],
+                    data["racy"]
+                );
+                if let Some(tests) = data.get("tests").and_then(serde_json::Value::as_object) {
+                    let suites = tests.get("suites").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let passed = tests.get("passed").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let failed = tests.get("failed").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let ignored = tests.get("ignored").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let doc_passed = tests
+                        .get("doctests_passed")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let doc_failed = tests
+                        .get("doctests_failed")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let no_run = tests
+                        .get("no_run")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if no_run {
+                        eprintln!("tests: no-run (0 suites executed)");
+                    } else {
+                        eprintln!(
+                            "tests: suites={suites} passed={passed} failed={failed} ignored={ignored} doctests={doc_passed}/{}",
+                            doc_passed + doc_failed
+                        );
+                    }
+                }
+            } else {
+                eprintln!(
+                    "exit={exit} key={} buildkey={} vendor_id={}",
+                    data["key"].as_str().unwrap_or(""),
+                    data["buildkey"].as_str().unwrap_or(""),
+                    data["vendor_id"].as_str().unwrap_or("")
+                );
+            }
+            std::process::exit(exit);
+        }
+        Err(error) => {
+            output::finish(&command, bridge.json, Err(error));
+            std::process::exit(1);
+        }
+    }
+}
+
+fn resolve_home(host: &Host<'_>, timeout_ns: u64) -> xqua_os::Result<Home> {
+    let deadline = Some(host.clock.mono_ns().saturating_add(timeout_ns));
+    Ok(Home::resolve(&RealEnv, host)?
+        .with_lock_deadline(deadline)
+        .with_lock_timeout(Some(timeout_ns)))
+}
+
+fn open_home(host: &Host<'_>, timeout_ns: u64) -> xqua_os::Result<Home> {
+    let deadline = Some(host.clock.mono_ns().saturating_add(timeout_ns));
+    let home = resolve_home(host, timeout_ns)?;
+    home.ensure_with(host, deadline, Some(&xqua_record::JournalUpgrade))?;
+    Ok(home)
+}
