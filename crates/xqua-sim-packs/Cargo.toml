@@ -1,0 +1,24 @@
+[package]
+name = "xqua-sim-packs"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = []
+tokio_shim = ["xqua-rs/tokio_shim"]
+kimojio_shim = ["xqua-rs/kimojio_shim"]
+dual_runtime = ["tokio_shim", "kimojio_shim", "xqua-rs/dual_runtime"]
+
+[dependencies]
+xqua-rs = { workspace = true }
+
+[dev-dependencies]
+xqua-sim = { workspace = true }

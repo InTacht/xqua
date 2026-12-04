@@ -1,0 +1,18 @@
+[package]
+name = "xqua-rs"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Portable std-first deterministic simulation and testing primitives for xqua."
+
+[features]
+default = []
+# Optional adapter seam for Tokio-shaped application SUTs.
+tokio_shim = []
+# Optional adapter seam for Kimojio-shaped !Send shard SUTs.
+kimojio_shim = []
+# Plane A + Plane B co-simulation. Does not change `default`.
+dual_runtime = ["tokio_shim", "kimojio_shim"]
