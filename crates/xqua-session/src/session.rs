@@ -1,0 +1,1453 @@
+//! Session transitions, gate binding, landing, abandonment, and recovery.
+
+use std::{collections::BTreeSet, path::PathBuf};
+
+use serde_json::{Value, json};
+use xqua_cas::{Cas, RootId, hash::checkout_id};
+use xqua_git::{CheckoutId, Git, GitStore, RepoId, RepoMeta};
+use xqua_home::Home;
+use xqua_os::{Error, Host, LockMode, Result, lock_with};
+use xqua_record::{
+    Actor, CommandSpec, EventLog, EvidenceBody, EvidenceLog, GateExpectation, RepoSubject, Subject,
+    VerifiedApprovals,
+};
+use xqua_workspace::{CheckoutKind, CheckoutRecord, Member, Workspace, Workspaces};
+
+use crate::{
+    model::{
+        Alloc, AllocEntry, Pending, RepoRecord, SessionId, SessionKind, SessionRecord,
+        SessionState, effects_for, validate_slug,
+    },
+    record::{CreationRequest, SessionFiles},
+};
+
+/// A request to create a session.
+#[derive(Clone, Debug)]
+pub struct NewSession {
+    /// Workspace name; required for work and absent for review.
+    pub workspace: Option<String>,
+    /// Slug, `[a-z0-9][a-z0-9-]{0,39}`.
+    pub slug: String,
+    /// Member labels to include; empty means every member.
+    pub repos: Vec<String>,
+    /// Work or review.
+    pub kind: SessionKind,
+    /// Base branch or `commit:<hex>`; absent uses the workspace pin.
+    pub base: Option<String>,
+}
+
+impl NewSession {
+    /// A work session request with defaults.
+    pub fn work(slug: impl Into<String>) -> Self {
+        Self {
+            workspace: None,
+            slug: slug.into(),
+            repos: Vec::new(),
+            kind: SessionKind::Work,
+            base: None,
+        }
+    }
+
+    /// A review session request.
+    pub fn review(slug: impl Into<String>) -> Self {
+        Self {
+            workspace: None,
+            slug: slug.into(),
+            repos: Vec::new(),
+            kind: SessionKind::Review,
+            base: None,
+        }
+    }
+}
+
+/// The outcome of `recover`.
+#[derive(Clone, Debug)]
+pub enum Recovery {
+    /// The session is at a settled state.
+    Completed(SessionRecord),
+    /// A directory with a pending target and no record was removed.
+    RemovedPendingNew {
+        /// The removed session id.
+        id: String,
+    },
+}
+
+/// One session summary for `session ls`.
+#[derive(Clone, Debug)]
+pub struct SessionSummary {
+    /// Session id.
+    pub id: String,
+    /// Slug.
+    pub slug: String,
+    /// Work or review.
+    pub kind: SessionKind,
+    /// Display state, including `pending-new` and `alloc-orphan`.
+    pub state: String,
+    /// Pending target, when a transition is in progress.
+    pub pending: Option<String>,
+    /// Workspace name.
+    pub workspace: String,
+    /// Repository count.
+    pub repos: usize,
+}
+
+/// One repository's live state for `session status`.
+#[derive(Clone, Debug)]
+pub struct RepoStatus {
+    /// Repository id.
+    pub repo_id: String,
+    /// Worktree path.
+    pub worktree: String,
+    /// True when the worktree is clean.
+    pub clean: bool,
+}
+
+/// The live state of one session.
+#[derive(Clone, Debug)]
+pub struct SessionStatus {
+    /// The stored record.
+    pub record: SessionRecord,
+    /// The pending target, when a transition is in progress.
+    pub pending: Option<Pending>,
+    /// Per-repository dirtiness.
+    pub repos: Vec<RepoStatus>,
+    /// True when a terminal cleanup is still outstanding.
+    pub cleanup_pending: bool,
+}
+
+/// Session operations bound to one home.
+pub struct Sessions<'a> {
+    home: &'a Home,
+    host: &'a Host<'a>,
+    files: SessionFiles<'a>,
+}
+
+impl<'a> Sessions<'a> {
+    /// Bind the service to a home and its seams.
+    pub fn new(home: &'a Home, host: &'a Host<'a>) -> Self {
+        Self {
+            home,
+            host,
+            files: SessionFiles::new(home, host),
+        }
+    }
+
+    /// Create a session. Crash steps are `session.new.1` to `session.new.4`.
+    pub fn create(&self, request: &NewSession) -> Result<SessionRecord> {
+        validate_slug(&request.slug)?;
+        match request.kind {
+            SessionKind::Review => {
+                if request.workspace.is_none() && !request.repos.is_empty() {
+                    return Err(Error::usage(
+                        "session.review_subject",
+                        "a review session needs --workspace to select a subject",
+                    ));
+                }
+                if let Some(workspace) = request.workspace.as_deref() {
+                    self.workspaces().load(workspace)?;
+                }
+            }
+            SessionKind::Work => {
+                let workspace = request.workspace.as_deref().unwrap_or("");
+                if workspace.is_empty() {
+                    return Err(Error::usage(
+                        "session.workspace_required",
+                        "a work session needs --workspace",
+                    ));
+                }
+                self.workspaces().load(workspace)?;
+            }
+        }
+        let id = SessionId::parse(
+            xqua_os::random_16_hex().map_err(|error| Error::from_io("session.id", error))?,
+        )?;
+        self.files.ensure_dir(&id)?;
+        let actor = self.actor(id.as_str());
+        let subject = Subject {
+            session: id.as_str().to_string(),
+            repos: Vec::new(),
+        };
+        self.events()
+            .append(
+                "session.new.requested",
+                actor.clone(),
+                subject.clone(),
+                json!({"slug": request.slug, "kind": request.kind.as_str()}),
+            )
+            .map_err(|error| {
+                Error::operational(
+                    "event.append_failed",
+                    format!(
+                        "creation aborted, requested event failed: {}",
+                        error.message
+                    ),
+                )
+            })?;
+        match self.create_inner(&id, request) {
+            Ok(record) => {
+                self.events()
+                    .append(
+                        "session.new.completed",
+                        actor,
+                        subject,
+                        json!({"id": id.as_str()}),
+                    )
+                    .map_err(|error| {
+                        Error::invariant(
+                            "event.append_failed",
+                            format!("session kept, event failed: {}", error.message),
+                        )
+                    })?;
+                Ok(record)
+            }
+            Err(error) => {
+                let _ = self
+                    .events()
+                    .append("session.new.failed", actor, subject, json!({}));
+                Err(error)
+            }
+        }
+    }
+
+    /// created -> active after verifying every worktree.
+    pub fn open(&self, id: &str) -> Result<SessionRecord> {
+        let id = SessionId::parse(id.to_string())?;
+        let record = self.load_sid(&id)?;
+        if record.state != SessionState::Created {
+            return Err(invalid_transition(&record, "open"));
+        }
+        self.begin("session.open", &record)?;
+        let result: Result<()> = (|| {
+            self.prologue(&id, SessionState::Active)?;
+            self.step("session.open.1")?;
+            self.verify_worktrees(&record)?;
+            self.step("session.open.2")?;
+            self.epilogue(&id, SessionState::Active, "session.open")?;
+            Ok(())
+        })();
+        self.finish("session.open", &id, &record, result)?;
+        self.load_sid(&id)
+    }
+
+    /// active -> gated after checking every required gate.
+    pub fn gate(&self, id: &str) -> Result<SessionRecord> {
+        let id = SessionId::parse(id.to_string())?;
+        let record = self.load_sid(&id)?;
+        if record.state != SessionState::Active {
+            return Err(invalid_transition(&record, "gate"));
+        }
+        if record.kind != SessionKind::Work {
+            return Err(Error::invariant(
+                "session.invalid_transition",
+                "a review session is approved, not gated",
+            ));
+        }
+        self.begin("session.gate", &record)?;
+        let result: Result<()> = (|| {
+            self.prologue(&id, SessionState::Gated)?;
+            self.step("session.gate.1")?;
+            let workspace = self.workspaces().load(&record.workspace)?;
+            let mut current = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
+            self.refresh_heads(&mut current)?;
+            self.verify_gates(&current, &workspace)?;
+            {
+                let _lock = self.files.lock(&id)?;
+                let mut stored = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
+                stored.repos = current.repos.clone();
+                stored.updated_at = self.now();
+                self.files.write(&stored)?;
+            }
+            self.step("session.gate.2")?;
+            self.epilogue(&id, SessionState::Gated, "session.gate")?;
+            Ok(())
+        })();
+        self.finish("session.gate", &id, &record, result)?;
+        self.load_sid(&id)
+    }
+
+    /// gated -> landed after fast-forwarding every landing branch.
+    ///
+    /// Landing is bound to the commit and tree frozen into the record at gate
+    /// time. A commit or tree change after gating returns the session to
+    /// `active` with `land.stale_gate` and moves no ref.
+    pub fn land(&self, id: &str) -> Result<SessionRecord> {
+        let id = SessionId::parse(id.to_string())?;
+        let record = self.load_sid(&id)?;
+        if record.state != SessionState::Gated {
+            return Err(invalid_transition(&record, "land"));
+        }
+        let workspace = self.workspaces().load(&record.workspace)?;
+        if let Err(error) = self.check_gated_heads(&record) {
+            if is_change(&error) {
+                self.detect_change(&id, &record, &error)?;
+            }
+            return Err(error);
+        }
+        if let Err(error) = self.verify_gates(&record, &workspace) {
+            if is_change(&error) {
+                self.detect_change(&id, &record, &error)?;
+            }
+            return Err(error);
+        }
+        self.begin("session.land", &record)?;
+        let result: Result<()> = (|| {
+            self.prologue(&id, SessionState::Landed)?;
+            self.step("session.land.1")?;
+            let current = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
+            self.check_gated_heads(&current)?;
+            self.verify_gates(&current, &workspace)?;
+            self.land_repos(&id, current, &workspace)?;
+            self.step("session.land.2")?;
+            self.epilogue(&id, SessionState::Landed, "session.land")?;
+            Ok(())
+        })();
+        match &result {
+            Ok(()) => {
+                self.finish_ok("session.land", &id)?;
+                if self.files.has_cleanup_pending(&id) {
+                    return Err(cleanup_pending_error());
+                }
+            }
+            Err(error) => {
+                let stored = self.files.read(&id)?.unwrap_or_else(|| record.clone());
+                if !is_crash(error) {
+                    if !stored.landed_repos.is_empty()
+                        && stored.landed_repos.len() < stored.repos.len()
+                    {
+                        let _ = self.events().append(
+                            "session.land_partial",
+                            self.actor(stored.id.as_str()),
+                            self.subject(&stored),
+                            json!({"exit": error.exit, "landed": stored.landed_repos}),
+                        );
+                    }
+                    if is_change(error) {
+                        self.detect_change(&id, &stored, error)?;
+                    } else if stored.state != SessionState::Landed {
+                        let _lock = self.files.lock(&id)?;
+                        self.files.remove_pending(&id)?;
+                    }
+                    self.finish_failed("session.land", &stored);
+                }
+                return Err(error.clone());
+            }
+        }
+        self.load_sid(&id)
+    }
+
+    /// Abandon a session, cleaning up without moving refs.
+    pub fn abandon(&self, id: &str) -> Result<SessionRecord> {
+        let id = SessionId::parse(id.to_string())?;
+        let record = self.load_sid(&id)?;
+        if !matches!(
+            record.state,
+            SessionState::Created
+                | SessionState::Active
+                | SessionState::Gated
+                | SessionState::Interrupted
+        ) {
+            return Err(invalid_transition(&record, "abandon"));
+        }
+        self.begin("session.abandon", &record)?;
+        let result: Result<()> = (|| {
+            self.prologue(&id, SessionState::Abandoned)?;
+            self.step("session.abandon.1")?;
+            self.seal("abandon", &record, 0, json!({}))?;
+            self.cleanup(&record)?;
+            self.step("session.abandon.2")?;
+            self.epilogue(&id, SessionState::Abandoned, "session.abandon")?;
+            Ok(())
+        })();
+        match &result {
+            Ok(()) => {
+                self.finish_ok("session.abandon", &id)?;
+                if self.files.has_cleanup_pending(&id) {
+                    return Err(cleanup_pending_error());
+                }
+            }
+            Err(error) => {
+                let stored = self.files.read(&id)?.unwrap_or_else(|| record.clone());
+                if !is_crash(error) {
+                    if stored.state != SessionState::Abandoned {
+                        let _lock = self.files.lock(&id)?;
+                        self.files.remove_pending(&id)?;
+                    }
+                    self.finish_failed("session.abandon", &stored);
+                }
+                return Err(error.clone());
+            }
+        }
+        self.load_sid(&id)
+    }
+
+    /// Resume a transition from its pending target.
+    pub fn recover(&self, id: &str) -> Result<Recovery> {
+        let id = SessionId::parse(id.to_string())?;
+        let Some(record) = self.files.read(&id)? else {
+            // Only a directory carrying a pending target is a pending-new
+            // session. An alloc-only orphan or an empty directory is left in
+            // place and surfaced by `session ls`.
+            if self.files.read_pending(&id)?.is_some() || self.files.read_request(&id)?.is_some() {
+                self.files.trash_dir(&id)?;
+                return Ok(Recovery::RemovedPendingNew {
+                    id: id.as_str().to_string(),
+                });
+            }
+            return Err(not_found(&id));
+        };
+        // A terminal session whose cleanup did not finish retries it now.
+        // `cleanup` clears the marker only when every registration is gone.
+        if record.state.is_terminal() && self.files.has_cleanup_pending(&id) {
+            self.cleanup(&record)?;
+            if self.files.has_cleanup_pending(&id) {
+                return Err(cleanup_pending_error());
+            }
+        }
+        let pending = self.files.read_pending(&id)?;
+        if pending.is_none() && record.state.is_terminal() {
+            return Ok(Recovery::Completed(record));
+        }
+        self.begin("session.recover", &record)?;
+        let target = pending
+            .as_ref()
+            .map(|pending| pending.target)
+            .unwrap_or(record.state);
+        let result: Result<()> = (|| {
+            match target {
+                SessionState::Created => {
+                    self.recover_created(&id)?;
+                }
+                SessionState::Active => {
+                    self.verify_worktrees(&record)?;
+                    let _lock = self.files.lock(&id)?;
+                    let mut stored = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
+                    stored.state = SessionState::Active;
+                    stored.updated_at = self.now();
+                    self.files.write(&stored)?;
+                }
+                SessionState::Gated => {
+                    let mut current = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
+                    let workspace = self.workspaces().load(&current.workspace)?;
+                    self.refresh_heads(&mut current)?;
+                    let next = match self.verify_gates(&current, &workspace) {
+                        Ok(_) => SessionState::Gated,
+                        Err(_) => SessionState::Active,
+                    };
+                    let _lock = self.files.lock(&id)?;
+                    let mut stored = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
+                    stored.repos = current.repos.clone();
+                    stored.state = next;
+                    stored.updated_at = self.now();
+                    self.files.write(&stored)?;
+                }
+                SessionState::Landed => {
+                    let current = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
+                    let workspace = self.workspaces().load(&current.workspace)?;
+                    self.land_repos(&id, current, &workspace)?;
+                    let _lock = self.files.lock(&id)?;
+                    let mut stored = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
+                    stored.state = SessionState::Landed;
+                    stored.updated_at = self.now();
+                    self.files.write(&stored)?;
+                }
+                SessionState::Abandoned => {
+                    let current = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
+                    self.cleanup(&current)?;
+                    let _lock = self.files.lock(&id)?;
+                    let mut stored = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
+                    stored.state = SessionState::Abandoned;
+                    stored.updated_at = self.now();
+                    self.files.write(&stored)?;
+                }
+                SessionState::Interrupted => {}
+            }
+            let current = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
+            if current.state == target || target.is_terminal() {
+                let _lock = self.files.lock(&id)?;
+                self.files.remove_pending(&id)?;
+            }
+            Ok(())
+        })();
+        self.finish("session.recover", &id, &record, result)?;
+        Ok(Recovery::Completed(self.load_sid(&id)?))
+    }
+
+    /// Load and validate one record.
+    pub fn load(&self, id: &str) -> Result<SessionRecord> {
+        let id = SessionId::parse(id.to_string())?;
+        self.load_sid(&id)
+    }
+
+    fn load_sid(&self, id: &SessionId) -> Result<SessionRecord> {
+        let record = self.files.read(id)?.ok_or_else(|| not_found(id))?;
+        self.validate_record(&record)?;
+        Ok(record)
+    }
+
+    /// Every session directory, including pending-new and alloc-only orphans.
+    pub fn list(&self) -> Result<Vec<SessionSummary>> {
+        let mut out = Vec::new();
+        for id in self.files.dirs()? {
+            match self.files.read(&id)? {
+                Some(record) => {
+                    let pending = self.files.read_pending(&id)?;
+                    let state = if pending.is_some() && !record.state.is_terminal() {
+                        let free = self.files.try_lock(&id)?.is_some();
+                        if free {
+                            SessionState::Interrupted.as_str().to_string()
+                        } else {
+                            record.state.as_str().to_string()
+                        }
+                    } else {
+                        record.state.as_str().to_string()
+                    };
+                    out.push(SessionSummary {
+                        id: record.id.clone(),
+                        slug: record.slug.clone(),
+                        kind: record.kind,
+                        state,
+                        pending: pending.map(|pending| pending.target.as_str().to_string()),
+                        workspace: record.workspace.clone(),
+                        repos: record.repos.len(),
+                    });
+                }
+                None => {
+                    let pending = self.files.read_pending(&id)?;
+                    let alloc = self.files.read_alloc(&id)?;
+                    let state = if pending.is_some() {
+                        Some("pending-new")
+                    } else if alloc.is_some() {
+                        Some("alloc-orphan")
+                    } else {
+                        None
+                    };
+                    if let Some(state) = state {
+                        out.push(SessionSummary {
+                            id: id.as_str().to_string(),
+                            slug: String::new(),
+                            kind: SessionKind::Work,
+                            state: state.to_string(),
+                            pending: pending.map(|pending| pending.target.as_str().to_string()),
+                            workspace: String::new(),
+                            repos: 0,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Live status for one session.
+    pub fn status(&self, id: &str) -> Result<SessionStatus> {
+        let id = SessionId::parse(id.to_string())?;
+        let record = self.load_sid(&id)?;
+        let pending = self.files.read_pending(&id)?;
+        let git = self.git();
+        let mut repos = Vec::new();
+        for repo in &record.repos {
+            let path = PathBuf::from(&repo.worktree);
+            repos.push(RepoStatus {
+                repo_id: repo.repo_id.clone(),
+                worktree: repo.worktree.clone(),
+                clean: git.is_clean(&path).unwrap_or(false),
+            });
+        }
+        Ok(SessionStatus {
+            record,
+            pending,
+            repos,
+            cleanup_pending: self.files.has_cleanup_pending(&id),
+        })
+    }
+
+    fn create_inner(&self, id: &SessionId, request: &NewSession) -> Result<SessionRecord> {
+        {
+            let _lock = self.files.lock(id)?;
+            self.files.write_pending(
+                id,
+                &Pending {
+                    target: SessionState::Created,
+                    effects: effects_for(SessionState::Created),
+                    started_at: self.now(),
+                },
+            )?;
+        }
+        let creation = CreationRequest {
+            repos: request.repos.clone(),
+            base: request.base.clone(),
+        };
+        {
+            let _lock = self.files.lock(id)?;
+            self.files.write_request(id, &creation)?;
+        }
+        self.step("session.new.1")?;
+        let workspace = request.workspace.clone().unwrap_or_default();
+        let required_gates = if request.kind == SessionKind::Work {
+            self.workspaces().load(&workspace)?.required
+        } else {
+            Vec::new()
+        };
+        let mut record = SessionRecord {
+            schema: 1,
+            id: id.as_str().to_string(),
+            slug: request.slug.clone(),
+            kind: request.kind,
+            state: SessionState::Created,
+            created_at: self.now(),
+            updated_at: self.now(),
+            workspace,
+            required_gates,
+            repos: Vec::new(),
+            landed_repos: Vec::new(),
+            reviewed: Vec::new(),
+        };
+        {
+            let _lock = self.files.lock(id)?;
+            self.files.write(&record)?;
+        }
+        self.step("session.new.2")?;
+        let alloc = self.plan(id, request)?;
+        {
+            let _lock = self.files.lock(id)?;
+            self.files.write_alloc(id, &alloc)?;
+        }
+        record.repos = self.materialize(&alloc)?;
+        if request.kind == SessionKind::Review
+            && let Some(workspace) = request.workspace.as_deref()
+        {
+            record.reviewed = self.review_subject(
+                id,
+                workspace,
+                &request.slug,
+                &request.repos,
+                request.base.as_deref(),
+            )?;
+        }
+        {
+            let _lock = self.files.lock(id)?;
+            self.files.write(&record)?;
+        }
+        self.step("session.new.3")?;
+        let root = RootId::parse(format!("session-{id}"))?;
+        self.cas().retain(&root, &[])?;
+        self.step("session.new.4")?;
+        {
+            let _lock = self.files.lock(id)?;
+            self.files.remove_pending(id)?;
+        }
+        let _ = self.files.remove_request(id);
+        Ok(record)
+    }
+
+    fn recover_created(&self, id: &SessionId) -> Result<()> {
+        let mut record = self.files.read(id)?.ok_or_else(|| not_found(id))?;
+        if record.kind == SessionKind::Review {
+            let request = self.files.read_request(id)?.unwrap_or_default();
+            let _lock = self.files.lock(id)?;
+            record.repos = Vec::new();
+            record.reviewed = if record.workspace.is_empty() {
+                Vec::new()
+            } else {
+                self.review_subject(
+                    id,
+                    &record.workspace,
+                    &record.slug,
+                    &request.repos,
+                    request.base.as_deref(),
+                )?
+            };
+            record.updated_at = self.now();
+            self.files.write(&record)?;
+            self.files.remove_request(id)?;
+            return Ok(());
+        }
+        let alloc = match self.files.read_alloc(id)? {
+            Some(alloc) => alloc,
+            None => {
+                let request = self.files.read_request(id)?.unwrap_or_default();
+                self.plan_request(id, &record, &request)?
+            }
+        };
+        {
+            let _lock = self.files.lock(id)?;
+            self.files.write_alloc(id, &alloc)?;
+        }
+        record.repos = self.materialize(&alloc)?;
+        {
+            let _lock = self.files.lock(id)?;
+            record.updated_at = self.now();
+            self.files.write(&record)?;
+        }
+        let root = RootId::parse(format!("session-{id}"))?;
+        let _ = self.cas().retain(&root, &[]);
+        let _ = self.files.remove_request(id);
+        Ok(())
+    }
+
+    fn plan(&self, id: &SessionId, request: &NewSession) -> Result<Alloc> {
+        if request.kind == SessionKind::Review {
+            return Ok(Alloc {
+                created_at: self.now(),
+                worktrees: Vec::new(),
+            });
+        }
+        let workspace = self.workspaces().load(
+            request
+                .workspace
+                .as_deref()
+                .ok_or_else(|| Error::usage("session.workspace_required", "need --workspace"))?,
+        )?;
+        let entries = self.plan_members(
+            id,
+            &request.slug,
+            &workspace,
+            &request.repos,
+            request.base.as_deref(),
+        )?;
+        Ok(Alloc {
+            created_at: self.now(),
+            worktrees: entries,
+        })
+    }
+
+    fn plan_request(
+        &self,
+        id: &SessionId,
+        record: &SessionRecord,
+        request: &CreationRequest,
+    ) -> Result<Alloc> {
+        let workspace = self.workspaces().load(&record.workspace)?;
+        let entries = self.plan_members(
+            id,
+            &record.slug,
+            &workspace,
+            &request.repos,
+            request.base.as_deref(),
+        )?;
+        Ok(Alloc {
+            created_at: self.now(),
+            worktrees: entries,
+        })
+    }
+
+    fn plan_members(
+        &self,
+        id: &SessionId,
+        slug: &str,
+        workspace: &Workspace,
+        labels: &[String],
+        base: Option<&str>,
+    ) -> Result<Vec<AllocEntry>> {
+        let git = self.git();
+        let mut labelled: Vec<(Member, RepoMeta, String)> = Vec::new();
+        let mut used: BTreeSet<String> = BTreeSet::new();
+        for member in &workspace.members {
+            let member_id = RepoId::parse(member.repo.clone())?;
+            let meta = git.open_meta(&member_id)?;
+            let label = repo_label(&meta, &used);
+            used.insert(label.clone());
+            labelled.push((member.clone(), meta, label));
+        }
+        let selected: Vec<(Member, RepoMeta, String)> = if labels.is_empty() {
+            labelled
+        } else {
+            let mut chosen = Vec::new();
+            for label in labels {
+                let found = labelled
+                    .iter()
+                    .find(|(_, _, candidate)| candidate == label)
+                    .cloned()
+                    .ok_or_else(|| {
+                        Error::usage(
+                            "session.repo_unknown",
+                            format!("no workspace member has label {label}"),
+                        )
+                    })?;
+                chosen.push(found);
+            }
+            chosen
+        };
+        let mut entries = Vec::new();
+        for (member, meta, label) in selected {
+            let branch = format!("session/{id}/{slug}");
+            let worktree = self.files.dir(id).join(&label);
+            let path = worktree.to_string_lossy().into_owned();
+            let base = base.unwrap_or(&member.pin);
+            let (base_ref, base_commit) = self.resolve_base(&meta, base)?;
+            entries.push(AllocEntry {
+                checkout_id: checkout_id(&member.repo, &path),
+                repo_id: member.repo,
+                path,
+                branch,
+                base_ref,
+                base_commit,
+            });
+        }
+        Ok(entries)
+    }
+
+    /// Resolve the exact commits a review session attests to: the selected
+    /// workspace members at the requested base. No worktree is created, so a
+    /// review session carries a subject without materializing anything.
+    fn review_subject(
+        &self,
+        id: &SessionId,
+        workspace_name: &str,
+        slug: &str,
+        labels: &[String],
+        base: Option<&str>,
+    ) -> Result<Vec<RepoSubject>> {
+        let workspace = self.workspaces().load(workspace_name)?;
+        let entries = self.plan_members(id, slug, &workspace, labels, base)?;
+        let git = self.git();
+        let mut reviewed = Vec::new();
+        for entry in entries {
+            let repo_id = RepoId::parse(entry.repo_id.clone())?;
+            let meta = git.open_meta(&repo_id)?;
+            let tree = git.commit_tree(&meta, &entry.base_commit)?;
+            reviewed.push(RepoSubject {
+                repo_id: entry.repo_id,
+                commit: entry.base_commit,
+                tree,
+            });
+        }
+        Ok(reviewed)
+    }
+
+    fn resolve_base(&self, meta: &RepoMeta, base: &str) -> Result<(String, String)> {
+        if let Some(hex) = base.strip_prefix("commit:") {
+            let oid = self.git().resolve_commit(meta, hex)?.ok_or_else(|| {
+                Error::operational(
+                    "repo.pin_unresolved",
+                    format!("commit {hex} is not in repository {}", meta.repo_id),
+                )
+            })?;
+            Ok((base.to_string(), oid))
+        } else {
+            let oid = self.git().resolve(meta, base)?;
+            Ok((base.to_string(), oid))
+        }
+    }
+
+    fn materialize(&self, alloc: &Alloc) -> Result<Vec<RepoRecord>> {
+        let git = self.git();
+        let checkouts = self.workspaces().checkouts();
+        let mut repos = Vec::new();
+        for entry in &alloc.worktrees {
+            let entry_id = RepoId::parse(entry.repo_id.clone())?;
+            let meta = git.open_meta(&entry_id)?;
+            let path = PathBuf::from(&entry.path);
+            if self.host.fs.metadata(&path).is_err() || git.head(&path).is_err() {
+                git.worktree_add(&meta, &path, &entry.branch, &entry.base_commit)?;
+            }
+            let (commit, tree) = git.head(&path)?;
+            checkouts.register(&CheckoutRecord {
+                checkout_id: entry.checkout_id.clone(),
+                repo_id: entry.repo_id.clone(),
+                path: path.clone(),
+                kind: CheckoutKind::SessionWorktree,
+                added_at: self.now(),
+            })?;
+            repos.push(RepoRecord {
+                repo_id: entry.repo_id.clone(),
+                checkout_id: entry.checkout_id.clone(),
+                base_ref: entry.base_ref.clone(),
+                base_commit: entry.base_commit.clone(),
+                commit,
+                branch: entry.branch.clone(),
+                worktree: entry.path.clone(),
+                tree,
+            });
+        }
+        Ok(repos)
+    }
+
+    fn verify_worktrees(&self, record: &SessionRecord) -> Result<()> {
+        let git = self.git();
+        for repo in &record.repos {
+            let path = PathBuf::from(&repo.worktree);
+            if self.host.fs.metadata(&path).is_err() {
+                return Err(Error::operational(
+                    "session.worktree_missing",
+                    format!("worktree {} is missing", repo.worktree),
+                ));
+            }
+            let (commit, _tree) = git.head(&path)?;
+            if commit.is_empty() {
+                return Err(Error::invariant(
+                    "session.worktree_empty",
+                    format!("worktree {} has no HEAD", repo.worktree),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn refresh_heads(&self, record: &mut SessionRecord) -> Result<()> {
+        let git = self.git();
+        for repo in &mut record.repos {
+            let path = PathBuf::from(&repo.worktree);
+            if !git.is_clean(&path)? {
+                return Err(Error::invariant(
+                    "session.dirty_worktree",
+                    format!("worktree {} has uncommitted changes", repo.worktree),
+                ));
+            }
+            let (commit, tree) = git.head(&path)?;
+            repo.commit = commit;
+            repo.tree = tree;
+        }
+        Ok(())
+    }
+
+    fn verify_gates(
+        &self,
+        record: &SessionRecord,
+        workspace: &Workspace,
+    ) -> Result<VerifiedApprovals> {
+        // The frozen required set governs landing, not the live xqua.toml: an
+        // edit that empties or adds gates after gating is refused.
+        let mut frozen = record.required_gates.clone();
+        frozen.sort();
+        let mut live = workspace.required.clone();
+        live.sort();
+        if frozen != live {
+            return Err(Error::usage(
+                "land.gates_changed",
+                "the workspace required gates changed after the session was created",
+            ));
+        }
+        let mut subjects: Vec<Subject> = Vec::new();
+        for repo in &record.repos {
+            subjects.push(Subject {
+                session: record.id.clone(),
+                repos: vec![RepoSubject {
+                    repo_id: repo.repo_id.clone(),
+                    commit: repo.commit.clone(),
+                    tree: repo.tree.clone(),
+                }],
+            });
+        }
+        let mut expectations: Vec<GateExpectation<'_>> = Vec::new();
+        for gate_name in &record.required_gates {
+            let spec = workspace
+                .gate(gate_name)
+                .ok_or_else(|| gates_changed(gate_name))?;
+            for (index, repo) in record.repos.iter().enumerate() {
+                expectations.push(GateExpectation {
+                    gate_name: gate_name.as_str(),
+                    argv_digest: spec.argv_digest.as_str(),
+                    commit_tree: repo.tree.as_str(),
+                    session: record.id.as_str(),
+                    subject: &subjects[index],
+                });
+            }
+        }
+        // Evidence checks take rank 80 shared and release: one consistent
+        // snapshot, no writer mid-read.
+        let _lock = lock_with(
+            self.host.fs,
+            &self.home.path("evidence/log.lock"),
+            LockMode::Shared,
+            self.home.lock_deadline_ns(),
+            self.host.clock,
+        )?;
+        let evidence = self.evidence();
+        // Once gated, the sealed digest is the declaration that was approved.
+        // If the live argv digest differs, xqua.toml changed after gating and
+        // the change is refused. During the active -> gated transition there is
+        // no sealed digest yet, so a forged digest falls through to the normal
+        // `record.gate_missing` refusal.
+        if record.state == SessionState::Gated {
+            for gate_name in &record.required_gates {
+                let spec = workspace
+                    .gate(gate_name)
+                    .ok_or_else(|| gates_changed(gate_name))?;
+                for subject in &subjects {
+                    if let Some(gated) =
+                        evidence.gate_argv_digest(gate_name, record.id.as_str(), subject)?
+                        && gated != spec.argv_digest
+                    {
+                        return Err(gates_changed(gate_name));
+                    }
+                }
+            }
+        }
+        evidence.verify_gate_bindings(&expectations)
+    }
+
+    /// Compare each worktree HEAD with the commit and tree frozen at gate time.
+    fn check_gated_heads(&self, record: &SessionRecord) -> Result<()> {
+        let git = self.git();
+        for repo in &record.repos {
+            let path = PathBuf::from(&repo.worktree);
+            if !git.is_clean(&path)? {
+                return Err(Error::invariant(
+                    "session.dirty_worktree",
+                    format!("worktree {} has uncommitted changes", repo.worktree),
+                ));
+            }
+            let (commit, tree) = git.head(&path)?;
+            if commit != repo.commit || tree != repo.tree {
+                return Err(Error::usage(
+                    "land.stale_gate",
+                    format!(
+                        "worktree {} moved after gating; re-gate the session",
+                        repo.worktree
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn land_repos(
+        &self,
+        id: &SessionId,
+        mut record: SessionRecord,
+        workspace: &Workspace,
+    ) -> Result<SessionRecord> {
+        let git = self.git();
+        for repo in record.repos.clone() {
+            if record.landed_repos.contains(&repo.repo_id) {
+                continue;
+            }
+            let member = workspace.member(&repo.repo_id).ok_or_else(|| {
+                Error::invariant(
+                    "session.repo_not_member",
+                    format!(
+                        "{} is no longer a member of {}",
+                        repo.repo_id, workspace.name
+                    ),
+                )
+            })?;
+            if member.pin.starts_with("commit:") {
+                return Err(Error::invariant(
+                    "land.pin_not_branch",
+                    format!("member {} is pinned to a commit, not a branch", member.repo),
+                ));
+            }
+            let path = PathBuf::from(&repo.worktree);
+            if !git.is_clean(&path)? {
+                return Err(Error::invariant(
+                    "session.dirty_worktree",
+                    format!("worktree {} has uncommitted changes", repo.worktree),
+                ));
+            }
+            let (commit, tree) = git.head(&path)?;
+            let repo_id = RepoId::parse(repo.repo_id.clone())?;
+            let meta = git.open_meta(&repo_id)?;
+            let pin = &member.pin;
+            let tip = git.branch_tip(&meta, pin)?.ok_or_else(|| {
+                Error::invariant(
+                    "land.pin_missing",
+                    format!("landing branch {pin} does not exist for {}", repo.repo_id),
+                )
+            })?;
+            // Bind to the gated commit and tree under the session lock
+            // immediately before the ref moves, so a commit added after gating
+            // can never land ungated.
+            {
+                let _lock = self.files.lock(id)?;
+                let stored = self.files.read(id)?.ok_or_else(|| not_found(id))?;
+                let gated = stored
+                    .repos
+                    .iter()
+                    .find(|entry| entry.repo_id == repo.repo_id)
+                    .ok_or_else(|| {
+                        Error::invariant(
+                            "session.record_corrupt",
+                            format!("{} is missing from the session record", repo.repo_id),
+                        )
+                    })?;
+                if commit != gated.commit || tree != gated.tree {
+                    return Err(stale_gate(&repo.worktree));
+                }
+            }
+            if tip != commit {
+                if !git.is_ancestor(&meta, &tip, &commit)? {
+                    return Err(Error::invariant(
+                        "land.not_fast_forward",
+                        format!("session commit {commit} does not descend from {tip} on {pin}"),
+                    ));
+                }
+                git.update_ref(&meta, &format!("refs/heads/{pin}"), &commit, &tip)?;
+            }
+            {
+                let _lock = self.files.lock(id)?;
+                let mut stored = self.files.read(id)?.ok_or_else(|| not_found(id))?;
+                if let Some(entry) = stored
+                    .repos
+                    .iter_mut()
+                    .find(|entry| entry.repo_id == repo.repo_id)
+                {
+                    entry.commit = commit;
+                    entry.tree = tree;
+                }
+                if !stored.landed_repos.contains(&repo.repo_id) {
+                    stored.landed_repos.push(repo.repo_id.clone());
+                }
+                stored.updated_at = self.now();
+                self.files.write(&stored)?;
+                record = stored;
+            }
+        }
+        self.seal("land", &record, 0, json!({"repos": record.landed_repos}))?;
+        self.cleanup(&record)?;
+        Ok(record)
+    }
+
+    /// Remove every registration and root for a terminal session. Errors are
+    /// collected into a `cleanup_pending` marker instead of being swallowed, so
+    /// a later `recover` retries and a terminal state is never reported clean.
+    fn cleanup(&self, record: &SessionRecord) -> Result<()> {
+        let id = SessionId::parse(record.id.clone())?;
+        let mut failed: Option<Error> = None;
+        if let Ok(root) = RootId::parse(format!("session-{}", record.id)) {
+            match self.cas().release(&root) {
+                Ok(()) => {}
+                // A retried cleanup finds the root already released.
+                Err(error) if error.code == "cas.no_root" => {}
+                Err(error) => {
+                    failed.get_or_insert(error);
+                }
+            }
+        }
+        let git = self.git();
+        let checkouts = self.workspaces().checkouts();
+        let trash = self.home.path("state/trash");
+        for repo in &record.repos {
+            match CheckoutId::parse(repo.checkout_id.clone()) {
+                Ok(checkout_id) => {
+                    if let Err(error) = checkouts.remove(&checkout_id) {
+                        failed.get_or_insert(error);
+                    }
+                }
+                Err(error) => {
+                    failed.get_or_insert(error);
+                }
+            }
+            let path = PathBuf::from(&repo.worktree);
+            if self.host.fs.metadata(&path).is_ok()
+                && let Err(error) = xqua_os::trash(self.host.fs, &path, &trash)
+            {
+                failed.get_or_insert(error);
+            }
+            match RepoId::parse(repo.repo_id.clone()) {
+                Ok(repo_id) => {
+                    if let Ok(Some(meta)) = git.load_meta(&repo_id) {
+                        if let Err(error) = git.prune(&meta) {
+                            failed.get_or_insert(error);
+                        }
+                        if let Err(error) = git.delete_branch(&meta, &repo.branch) {
+                            failed.get_or_insert(error);
+                        }
+                    }
+                }
+                Err(error) => {
+                    failed.get_or_insert(error);
+                }
+            }
+        }
+        if let Err(error) = self.files.remove_alloc(&id) {
+            failed.get_or_insert(error);
+        }
+        let _ = self.files.remove_request(&id);
+        match failed {
+            Some(_error) => {
+                self.files.write_cleanup_pending(&id)?;
+                Ok(())
+            }
+            None => {
+                let _ = self.files.remove_cleanup_pending(&id);
+                Ok(())
+            }
+        }
+    }
+
+    fn detect_change(&self, id: &SessionId, record: &SessionRecord, error: &Error) -> Result<()> {
+        self.prologue(id, SessionState::Active)?;
+        self.epilogue(id, SessionState::Active, "session.change_detected")?;
+        let _ = self.events().append(
+            "session.change_detected",
+            self.actor(id.as_str()),
+            self.subject(record),
+            json!({"reason": error.code}),
+        );
+        Ok(())
+    }
+
+    fn seal(&self, kind: &str, record: &SessionRecord, exit: i32, body: Value) -> Result<()> {
+        let now = self.host.clock.wall_ms();
+        let evidence = EvidenceBody {
+            v: 1,
+            kind: kind.to_string(),
+            actor: self.actor(&record.id),
+            subject: self.subject(record),
+            command: CommandSpec {
+                tool: "xqua".to_string(),
+                argv: vec![format!("xqua session {kind}"), record.id.clone()],
+                cwd: self.home.root().to_string_lossy().into_owned(),
+            },
+            inputs: json!({}),
+            outputs: json!({}),
+            exit,
+            started_at: now,
+            ended_at: now,
+            body,
+        };
+        self.evidence().append(evidence).map(|_| ())
+    }
+
+    fn validate_record(&self, record: &SessionRecord) -> Result<()> {
+        if record.schema != 1 {
+            return Err(Error::invariant(
+                "session.record_corrupt",
+                "unsupported session schema",
+            ));
+        }
+        let id = SessionId::parse(record.id.clone()).map_err(|_| {
+            Error::invariant(
+                "session.record_corrupt",
+                "session id is not 32 lowercase hex characters",
+            )
+        })?;
+        let prefix = format!("session/{}/{}", record.id, record.slug);
+        for repo in &record.repos {
+            if repo.branch != prefix {
+                return Err(Error::invariant(
+                    "session.record_corrupt",
+                    format!("branch {} is not the session branch", repo.branch),
+                ));
+            }
+            let path = PathBuf::from(&repo.worktree);
+            if !path.starts_with(self.files.dir(&id)) {
+                return Err(Error::invariant(
+                    "session.record_corrupt",
+                    format!(
+                        "worktree {} is outside the session directory",
+                        repo.worktree
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn prologue(&self, id: &SessionId, target: SessionState) -> Result<()> {
+        let _lock = self.files.lock(id)?;
+        let record = self.files.read(id)?.ok_or_else(|| not_found(id))?;
+        self.validate_record(&record)?;
+        self.files.write_pending(
+            id,
+            &Pending {
+                target,
+                effects: effects_for(target),
+                started_at: self.now(),
+            },
+        )
+    }
+
+    fn epilogue(&self, id: &SessionId, target: SessionState, op: &str) -> Result<()> {
+        let _lock = self.files.lock(id)?;
+        let mut record = self.files.read(id)?.ok_or_else(|| not_found(id))?;
+        record.state = target;
+        record.updated_at = self.now();
+        self.files.write(&record)?;
+        self.step(&format!("{op}.3"))?;
+        self.files.remove_pending(id)
+    }
+
+    fn begin(&self, op: &str, record: &SessionRecord) -> Result<()> {
+        self.events()
+            .append(
+                &format!("{op}.requested"),
+                self.actor(&record.id),
+                self.subject(record),
+                json!({}),
+            )
+            .map(|_| ())
+            .map_err(|error| {
+                Error::operational(
+                    "event.append_failed",
+                    format!("change aborted, requested event failed: {}", error.message),
+                )
+            })
+    }
+
+    fn finish(
+        &self,
+        op: &str,
+        id: &SessionId,
+        record: &SessionRecord,
+        result: Result<()>,
+    ) -> Result<()> {
+        match result {
+            Ok(()) => self.finish_ok(op, id),
+            Err(error) => {
+                if !is_crash(&error) {
+                    let _lock = self.files.lock(id)?;
+                    self.files.remove_pending(id)?;
+                    self.finish_failed(op, record);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn finish_ok(&self, op: &str, id: &SessionId) -> Result<()> {
+        let record = self.load_sid(id)?;
+        self.events()
+            .append(
+                &format!("{op}.completed"),
+                self.actor(id.as_str()),
+                self.subject(&record),
+                json!({}),
+            )
+            .map(|_| ())
+            .map_err(|error| {
+                Error::invariant(
+                    "event.append_failed",
+                    format!("change kept, event failed: {}", error.message),
+                )
+            })
+    }
+
+    fn finish_failed(&self, op: &str, record: &SessionRecord) {
+        let _ = self.events().append(
+            &format!("{op}.failed"),
+            self.actor(&record.id),
+            self.subject(record),
+            json!({}),
+        );
+    }
+
+    fn step(&self, point: &str) -> Result<()> {
+        self.host.fp.check(point).map_err(Error::from_fault)
+    }
+
+    fn actor(&self, id: &str) -> Actor {
+        Actor {
+            user: std::env::var("USER").unwrap_or_else(|_| "unknown".to_string()),
+            session: id.to_string(),
+            role: "user".to_string(),
+            tool: "xqua".to_string(),
+        }
+    }
+
+    fn subject(&self, record: &SessionRecord) -> Subject {
+        Subject {
+            session: record.id.clone(),
+            repos: record.subject_repos(),
+        }
+    }
+
+    fn git(&self) -> Git<'a> {
+        Git::new(self.home, self.host)
+    }
+
+    fn workspaces(&self) -> Workspaces<'a> {
+        Workspaces::new(self.home, self.host)
+    }
+
+    fn events(&self) -> EventLog<'a> {
+        EventLog::new(self.home, self.host)
+    }
+
+    fn evidence(&self) -> EvidenceLog<'a> {
+        EvidenceLog::new(self.home, self.host)
+    }
+
+    fn cas(&self) -> Cas<'a> {
+        Cas::new(self.home, self.host)
+    }
+
+    fn now(&self) -> String {
+        self.host.clock.wall_ms().to_string()
+    }
+}
+
+fn repo_label(meta: &RepoMeta, used: &BTreeSet<String>) -> String {
+    let value = meta
+        .primary_source
+        .as_ref()
+        .and_then(|source_id| {
+            meta.sources
+                .iter()
+                .find(|source| &source.source_id == source_id)
+        })
+        .map(|source| source.value.as_str())
+        .unwrap_or("");
+    let candidate = value.rsplit(['/', '\\']).next().unwrap_or("");
+    let mut label: String = candidate
+        .chars()
+        .map(|ch| {
+            let lower = ch.to_ascii_lowercase();
+            if lower.is_ascii_alphanumeric() || matches!(lower, '.' | '_' | '-') {
+                lower
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if let Some(stripped) = label.strip_suffix(".git") {
+        label = stripped.to_string();
+    }
+    label = label.trim_matches('-').to_string();
+    if label.is_empty() || label == "." || label == ".." {
+        label = format!("repo-{}", &meta.repo_id[..8]);
+    }
+    if used.contains(&label) {
+        label = format!("{label}-{}", &meta.repo_id[..8]);
+    }
+    label
+}
+
+fn invalid_transition(record: &SessionRecord, event: &str) -> Error {
+    Error::invariant(
+        "session.invalid_transition",
+        format!(
+            "session {} in state {} cannot {event}",
+            record.id,
+            record.state.as_str()
+        ),
+    )
+}
+
+fn not_found(id: impl std::fmt::Display) -> Error {
+    Error::usage("session.not_found", format!("session {id} does not exist"))
+}
+
+fn gates_changed(gate: &str) -> Error {
+    Error::usage(
+        "land.gates_changed",
+        format!("required gate {gate} no longer matches the gated declaration"),
+    )
+}
+
+fn stale_gate(worktree: &str) -> Error {
+    Error::usage(
+        "land.stale_gate",
+        format!("worktree {worktree} moved after gating; re-gate the session"),
+    )
+}
+
+fn cleanup_pending_error() -> Error {
+    Error::new(
+        "session.cleanup_pending",
+        4,
+        "cleanup is incomplete; run session recover",
+    )
+}
+
+fn is_change(error: &Error) -> bool {
+    matches!(
+        error.code.as_str(),
+        "land.stale_gate" | "session.dirty_worktree"
+    )
+}
+
+fn is_crash(error: &Error) -> bool {
+    error.code == "os.failpoint_crash"
+}

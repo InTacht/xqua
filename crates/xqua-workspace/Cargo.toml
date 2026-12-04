@@ -1,0 +1,21 @@
+[package]
+name = "xqua-workspace"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+description = "Workspace registrations, xqua.toml schema, and checkout records."
+
+[dependencies]
+xqua-os = { workspace = true }
+xqua-home = { workspace = true }
+xqua-cas = { workspace = true }
+xqua-git = { workspace = true }
+serde = { workspace = true }
+toml_edit = { workspace = true }
+
+[dev-dependencies]
+xqua-test-support = { workspace = true }

@@ -1,0 +1,328 @@
+//! Session states, records, pending targets, and allocation.
+
+use std::fmt;
+
+use xqua_cas::hash::is_hex32;
+use xqua_os::{Error, Result};
+use xqua_record::RepoSubject;
+
+/// A session id: exactly 32 lowercase hex characters.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SessionId(String);
+
+impl SessionId {
+    /// Validate and wrap a session id.
+    pub fn parse(value: impl Into<String>) -> Result<Self> {
+        let value = value.into();
+        if !is_hex32(&value) {
+            return Err(Error::usage(
+                "session.bad_id",
+                "a session id is 32 lowercase hex characters",
+            ));
+        }
+        Ok(Self(value))
+    }
+
+    /// The id string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SessionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The total session state set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionState {
+    /// The record and worktrees exist but the session is not open.
+    Created,
+    /// The worktrees were verified and the session may run.
+    Active,
+    /// Every required gate has bound evidence and an approval.
+    Gated,
+    /// The session commit reached every landing branch.
+    Landed,
+    /// The session was cleaned up without landing.
+    Abandoned,
+    /// A transition stopped part way and left a pending target.
+    Interrupted,
+}
+
+impl SessionState {
+    /// The stable lowercase spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionState::Created => "created",
+            SessionState::Active => "active",
+            SessionState::Gated => "gated",
+            SessionState::Landed => "landed",
+            SessionState::Abandoned => "abandoned",
+            SessionState::Interrupted => "interrupted",
+        }
+    }
+
+    /// Parse a stored spelling.
+    pub fn parse(text: &str) -> Result<Self> {
+        match text {
+            "created" => Ok(SessionState::Created),
+            "active" => Ok(SessionState::Active),
+            "gated" => Ok(SessionState::Gated),
+            "landed" => Ok(SessionState::Landed),
+            "abandoned" => Ok(SessionState::Abandoned),
+            "interrupted" => Ok(SessionState::Interrupted),
+            other => Err(Error::invariant(
+                "session.record_corrupt",
+                format!("unknown session state {other}"),
+            )),
+        }
+    }
+
+    /// True for states that are never resurrected.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, SessionState::Landed | SessionState::Abandoned)
+    }
+}
+
+/// What a session is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionKind {
+    /// Work with per-repo worktrees and branches.
+    Work,
+    /// A boundary that exists only to approve gates.
+    Review,
+}
+
+impl SessionKind {
+    /// The stable lowercase spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionKind::Work => "work",
+            SessionKind::Review => "review",
+        }
+    }
+
+    /// Parse a stored spelling.
+    pub fn parse(text: &str) -> Result<Self> {
+        match text {
+            "work" => Ok(SessionKind::Work),
+            "review" => Ok(SessionKind::Review),
+            other => Err(Error::invariant(
+                "session.record_corrupt",
+                format!("unknown session kind {other}"),
+            )),
+        }
+    }
+}
+
+/// One idempotent effect a transition performs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    /// Ensure the record exists.
+    Record,
+    /// Ensure the allocation exists.
+    Alloc,
+    /// Ensure the worktrees and branches exist.
+    Worktrees,
+    /// Verify every worktree.
+    VerifyWorktrees,
+    /// Re-run the approval check.
+    CheckApprovals,
+    /// Fast-forward every landing branch.
+    FastForward,
+    /// Remove worktrees, branches, checkout records, and roots.
+    Cleanup,
+}
+
+impl Effect {
+    /// The stable lowercase spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Effect::Record => "record",
+            Effect::Alloc => "alloc",
+            Effect::Worktrees => "worktrees",
+            Effect::VerifyWorktrees => "verify-worktrees",
+            Effect::CheckApprovals => "check-approvals",
+            Effect::FastForward => "fast-forward",
+            Effect::Cleanup => "cleanup",
+        }
+    }
+
+    /// Parse a stored spelling.
+    pub fn parse(text: &str) -> Result<Self> {
+        match text {
+            "record" => Ok(Effect::Record),
+            "alloc" => Ok(Effect::Alloc),
+            "worktrees" => Ok(Effect::Worktrees),
+            "verify-worktrees" => Ok(Effect::VerifyWorktrees),
+            "check-approvals" => Ok(Effect::CheckApprovals),
+            "fast-forward" => Ok(Effect::FastForward),
+            "cleanup" => Ok(Effect::Cleanup),
+            other => Err(Error::invariant(
+                "session.record_corrupt",
+                format!("unknown session effect {other}"),
+            )),
+        }
+    }
+}
+
+/// The intended target and effects of a transition in progress.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pending {
+    /// The state the transition is moving to.
+    pub target: SessionState,
+    /// The effects to re-run on recovery.
+    pub effects: Vec<Effect>,
+    /// Wall time in Unix milliseconds, as a decimal string.
+    pub started_at: String,
+}
+
+/// One session repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoRecord {
+    /// Target repository id.
+    pub repo_id: String,
+    /// Checkout record id for the worktree.
+    pub checkout_id: String,
+    /// The requested base: a branch pin or `commit:<hex>`.
+    pub base_ref: String,
+    /// The resolved base commit.
+    pub base_commit: String,
+    /// The current HEAD commit.
+    pub commit: String,
+    /// `session/<id>/<slug>`.
+    pub branch: String,
+    /// Absolute worktree path.
+    pub worktree: String,
+    /// The current HEAD tree.
+    pub tree: String,
+}
+
+/// One session record, persisted as `session.toml`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionRecord {
+    /// Record schema version, always 1.
+    pub schema: u32,
+    /// Thirty-two lowercase hex characters.
+    pub id: String,
+    /// Validated slug.
+    pub slug: String,
+    /// Work or review.
+    pub kind: SessionKind,
+    /// Current state.
+    pub state: SessionState,
+    /// Wall time in Unix milliseconds, as a decimal string.
+    pub created_at: String,
+    /// Wall time in Unix milliseconds, as a decimal string.
+    pub updated_at: String,
+    /// Workspace name, empty for review sessions.
+    pub workspace: String,
+    /// Gates that must be satisfied before landing.
+    pub required_gates: Vec<String>,
+    /// One entry per repository.
+    pub repos: Vec<RepoRecord>,
+    /// Repositories whose landing ref already moved.
+    pub landed_repos: Vec<String>,
+    /// Exact commits a review session reviewed. Empty for work sessions.
+    pub reviewed: Vec<RepoSubject>,
+}
+
+impl SessionRecord {
+    /// The subject naming every repository at its current commit.
+    pub fn subject_repos(&self) -> Vec<xqua_record::RepoSubject> {
+        self.repos
+            .iter()
+            .map(|repo| xqua_record::RepoSubject {
+                repo_id: repo.repo_id.clone(),
+                commit: repo.commit.clone(),
+                tree: repo.tree.clone(),
+            })
+            .collect()
+    }
+}
+
+/// The reserved allocation for one session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Alloc {
+    /// Wall time in Unix milliseconds, as a decimal string.
+    pub created_at: String,
+    /// Planned worktrees.
+    pub worktrees: Vec<AllocEntry>,
+}
+
+/// One planned worktree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllocEntry {
+    /// Target repository id.
+    pub repo_id: String,
+    /// Checkout record id.
+    pub checkout_id: String,
+    /// Absolute worktree path.
+    pub path: String,
+    /// Branch name.
+    pub branch: String,
+    /// Requested base reference.
+    pub base_ref: String,
+    /// Resolved base commit.
+    pub base_commit: String,
+}
+
+/// An evidence record id (64 lowercase hex characters).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvidenceId(String);
+
+impl EvidenceId {
+    /// Validate and wrap an evidence id.
+    pub fn parse(value: impl Into<String>) -> Result<Self> {
+        let value = value.into();
+        if value.len() != 64
+            || !value
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(Error::usage(
+                "session.bad_evidence_id",
+                "an evidence id is 64 lowercase hex characters",
+            ));
+        }
+        Ok(Self(value))
+    }
+
+    /// The id string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The effects a fresh transition to `target` performs.
+pub fn effects_for(target: SessionState) -> Vec<Effect> {
+    match target {
+        SessionState::Created => vec![Effect::Record, Effect::Alloc, Effect::Worktrees],
+        SessionState::Active => vec![Effect::VerifyWorktrees],
+        SessionState::Gated => vec![Effect::CheckApprovals],
+        SessionState::Landed => vec![Effect::FastForward, Effect::Cleanup],
+        SessionState::Abandoned => vec![Effect::Cleanup],
+        SessionState::Interrupted => Vec::new(),
+    }
+}
+
+/// Validate a slug: `[a-z0-9][a-z0-9-]{0,39}`.
+pub fn validate_slug(slug: &str) -> Result<()> {
+    let bytes = slug.as_bytes();
+    let valid = !bytes.is_empty()
+        && bytes.len() <= 40
+        && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
+        && bytes
+            .iter()
+            .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'));
+    if !valid {
+        return Err(Error::usage(
+            "session.bad_slug",
+            "a slug matches [a-z0-9][a-z0-9-]{0,39}",
+        ));
+    }
+    Ok(())
+}

@@ -1,0 +1,136 @@
+//! Workspace, member, gate, and checkout shapes.
+
+use std::path::PathBuf;
+
+use serde::Serialize;
+
+/// A loaded workspace: its registration root plus the shareable declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Workspace {
+    /// Workspace name, unique across the home.
+    pub name: String,
+    /// The directory holding `xqua.toml`.
+    pub root: PathBuf,
+    /// Declared repository members.
+    pub members: Vec<Member>,
+    /// Declared gate checks.
+    pub gates: Vec<GateSpec>,
+    /// Names that must have evidence and an approval before landing.
+    pub required: Vec<String>,
+}
+
+impl Workspace {
+    /// The check declared for `name`, if any.
+    pub fn gate(&self, name: &str) -> Option<&GateSpec> {
+        self.gates.iter().find(|gate| gate.name == name)
+    }
+
+    /// The member whose repository id is `repo`.
+    pub fn member(&self, repo: &str) -> Option<&Member> {
+        self.members.iter().find(|member| member.repo == repo)
+    }
+
+    /// Every declared check name.
+    pub fn gate_names(&self) -> Vec<String> {
+        self.gates.iter().map(|gate| gate.name.clone()).collect()
+    }
+}
+
+/// One `[workspace].members` entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Member {
+    /// Repository id (32 lowercase hex characters).
+    pub repo: String,
+    /// Branch pin or `commit:<hex>`.
+    pub pin: String,
+}
+
+/// One `[[gates.checks]]` entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GateSpec {
+    /// Gate name.
+    pub name: String,
+    /// Argument vector, run without a shell.
+    pub argv: Vec<String>,
+    /// `argv_digest(argv)` under `xqua/argv/v1`.
+    pub argv_digest: String,
+}
+
+/// How a checkout record came to exist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CheckoutKind {
+    /// An existing clone added with `repo add`.
+    Adopted,
+    /// A worktree created for a session.
+    SessionWorktree,
+    /// A checkout xqua created itself.
+    Created,
+}
+
+impl CheckoutKind {
+    /// The stable lowercase spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CheckoutKind::Adopted => "adopted",
+            CheckoutKind::SessionWorktree => "session-worktree",
+            CheckoutKind::Created => "created",
+        }
+    }
+
+    /// Parse a stored spelling.
+    pub fn parse(text: &str) -> crate::Result<Self> {
+        match text {
+            "adopted" => Ok(CheckoutKind::Adopted),
+            "session-worktree" => Ok(CheckoutKind::SessionWorktree),
+            "created" => Ok(CheckoutKind::Created),
+            other => Err(crate::Error::invariant(
+                "checkout.corrupt",
+                format!("unknown checkout kind {other}"),
+            )),
+        }
+    }
+}
+
+/// One record under `<home>/checkouts`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CheckoutRecord {
+    /// Thirty-two lowercase hex characters.
+    pub checkout_id: String,
+    /// Target repository id.
+    pub repo_id: String,
+    /// Canonical worktree path.
+    pub path: PathBuf,
+    /// How the checkout exists.
+    pub kind: CheckoutKind,
+    /// Wall time in Unix milliseconds, as a decimal string.
+    pub added_at: String,
+}
+
+/// One member's live status.
+#[derive(Clone, Debug, Serialize)]
+pub struct MemberStatus {
+    /// Repository id.
+    pub repo: String,
+    /// Declared pin.
+    pub pin: String,
+    /// The resolved local branch tip, when the pin resolves.
+    pub tip: Option<String>,
+    /// Checkout records for this repository.
+    pub checkouts: Vec<CheckoutRecord>,
+    /// True when every adopted checkout is clean; `None` without a checkout.
+    pub clean: Option<bool>,
+}
+
+/// One workspace's live status.
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkspaceStatus {
+    /// Workspace name.
+    pub name: String,
+    /// Registration root.
+    pub root: String,
+    /// Member statuses.
+    pub members: Vec<MemberStatus>,
+    /// Session ids bound to this workspace.
+    pub sessions: Vec<String>,
+}

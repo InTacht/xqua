@@ -1,0 +1,24 @@
+#![forbid(unsafe_code)]
+//! Workspaces, the shareable `xqua.toml`, and checkout records.
+//!
+//! A workspace is a named registration plus a `xqua.toml` at its root. The
+//! registry lives under `<home>/workspaces`, checkout records under
+//! `<home>/checkouts`, and both are written under the rank-25 lock. The same
+//! repository may belong to several workspaces and still resolve to one bare
+//! store and one checkout record.
+
+mod config;
+mod model;
+mod registry;
+mod service;
+
+pub use config::{
+    RESERVED_TABLES, WorkspaceConfig, init_text, insert_member, parse as parse_toml, parse_document,
+};
+pub use model::{
+    CheckoutKind, CheckoutRecord, GateSpec, Member, MemberStatus, Workspace, WorkspaceStatus,
+};
+pub use registry::{CheckoutStore, Registration, Registry};
+pub use service::Workspaces;
+/// The crate's stable failure codes are constructed with [`xqua_os::Error`].
+pub use xqua_os::{Error, Result};

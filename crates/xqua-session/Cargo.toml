@@ -1,0 +1,23 @@
+[package]
+name = "xqua-session"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+description = "Sessions: worktrees, the total transition table, recovery, and gated landing."
+
+[dependencies]
+xqua-os = { workspace = true }
+xqua-home = { workspace = true }
+xqua-cas = { workspace = true }
+xqua-git = { workspace = true }
+xqua-workspace = { workspace = true }
+xqua-record = { workspace = true }
+serde_json = { workspace = true }
+toml_edit = { workspace = true }
+
+[dev-dependencies]
+xqua-test-support = { workspace = true }

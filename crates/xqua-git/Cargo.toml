@@ -1,0 +1,19 @@
+[package]
+name = "xqua-git"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+description = "Protocol-independent repository identity and a git plumbing driver."
+
+[dependencies]
+xqua-os = { workspace = true }
+xqua-home = { workspace = true }
+xqua-cas = { workspace = true }
+toml_edit = { workspace = true }
+
+[dev-dependencies]
+xqua-test-support = { workspace = true }
