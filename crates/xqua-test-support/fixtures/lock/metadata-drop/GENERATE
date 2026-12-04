@@ -1,0 +1,1 @@
+./generate.sh metadata-drop <empty work dir outside /tmp> > metadata-drop/Cargo.lock

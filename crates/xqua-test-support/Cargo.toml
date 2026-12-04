@@ -1,0 +1,14 @@
+[package]
+name = "xqua-test-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+readme.workspace = true
+repository.workspace = true
+publish = false
+description = "Test-only fixtures: a fresh isolated home under the cargo target dir."
+
+[dependencies]

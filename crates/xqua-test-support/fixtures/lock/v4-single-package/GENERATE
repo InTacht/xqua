@@ -1,0 +1,1 @@
+./generate.sh v4-single-package <empty work dir outside /tmp> > v4-single-package/Cargo.lock

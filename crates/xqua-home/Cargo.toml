@@ -1,0 +1,18 @@
+[package]
+name = "xqua-home"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+description = "The xqua home layout, resolution, migration, and configuration."
+
+[dependencies]
+xqua-os = { workspace = true }
+toml_edit = { workspace = true }
+
+[dev-dependencies]
+xqua-os = { workspace = true }
+xqua-os-sim = { workspace = true }

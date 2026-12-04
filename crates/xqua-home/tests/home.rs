@@ -1,0 +1,530 @@
+//! Home resolution, layout, migration, write confinement, and permissions.
+
+use std::{
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use xqua_home::{Config, Env, HOME_DIRS, HOME_VERSION, Home, MapEnv, Upgrade};
+use xqua_os::{
+    DirEntry, FileMode, Fs, FsKind, Host, LockHandle, LockMode, Meta, NoFailpoints, RealClock,
+    RealFs, try_lock_with,
+};
+use xqua_os_sim::{SimClock, SimFaults, SimFs};
+
+fn scratch(tag: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+    let dir = base.join("xqua-home-tests").join(format!(
+        "{}-{}-{}",
+        tag,
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch");
+    std::fs::canonicalize(&dir).expect("canonical scratch")
+}
+
+fn sim_host<'a>(fs: &'a SimFs, clock: &'a SimClock, faults: &'a SimFaults) -> Host<'a> {
+    Host {
+        fs,
+        clock,
+        fp: faults,
+    }
+}
+
+#[test]
+fn test_home_resolve_fresh() {
+    let dir = scratch("resolve-fresh");
+    let fresh = dir.join("nested/deep/.xqua");
+    assert!(!fresh.exists(), "the fixture must be fresh");
+    let env = MapEnv::new().with_var("XQUA_HOME", fresh.to_string_lossy().into_owned());
+    let fs = RealFs;
+    let clock = RealClock;
+    let fp = NoFailpoints;
+    let host = Host {
+        fs: &fs,
+        clock: &clock,
+        fp: &fp,
+    };
+    let home = Home::resolve(&env, &host).expect("fresh home resolves");
+    assert_eq!(home.root(), fresh.as_path());
+}
+
+#[test]
+fn test_home_refuses_network() {
+    let fs = SimFs::with_fs_kind(FsKind::Network);
+    let clock = SimClock::new();
+    let faults = SimFaults::new();
+    let host = sim_host(&fs, &clock, &faults);
+    let env = MapEnv::new().with_var("XQUA_HOME", "/home/x/.xqua");
+    let error = Home::resolve(&env, &host).expect_err("network home refused");
+    assert_eq!(error.code, "home.network_fs");
+    assert_eq!(error.exit, 3);
+}
+
+#[test]
+fn test_home_resolve_refusals() {
+    let fs = SimFs::new();
+    let clock = SimClock::new();
+    let faults = SimFaults::new();
+    let host = sim_host(&fs, &clock, &faults);
+
+    let empty = MapEnv::new().with_var("XQUA_HOME", "   ");
+    assert_eq!(
+        Home::resolve(&empty, &host).expect_err("empty").code,
+        "home.empty"
+    );
+
+    let relative = MapEnv::new().with_var("XQUA_HOME", "relative/home");
+    assert_eq!(
+        Home::resolve(&relative, &host).expect_err("relative").code,
+        "home.relative"
+    );
+
+    let temp = MapEnv::new()
+        .with_var("XQUA_HOME", "/tmp/xqua-home")
+        .with_temp_dir("/tmp");
+    assert_eq!(
+        Home::resolve(&temp, &host).expect_err("temp").code,
+        "home.in_tmp"
+    );
+
+    let unresolved = MapEnv::new();
+    assert_eq!(
+        Home::resolve(&unresolved, &host)
+            .expect_err("unresolved")
+            .code,
+        "home.unresolved"
+    );
+}
+
+#[test]
+fn test_home_resolve_uses_home_fallback() {
+    let fs = SimFs::new();
+    let clock = SimClock::new();
+    let faults = SimFaults::new();
+    let host = sim_host(&fs, &clock, &faults);
+    let env = MapEnv::new().with_var("HOME", "/home/alice");
+    let home = Home::resolve(&env, &host).expect("fallback to HOME/.xqua");
+    assert_eq!(home.root(), Path::new("/home/alice/.xqua"));
+}
+
+struct Tracer<'a> {
+    inner: &'a dyn Fs,
+    writes: Mutex<Vec<PathBuf>>,
+}
+
+impl<'a> Tracer<'a> {
+    fn new(inner: &'a dyn Fs) -> Self {
+        Self {
+            inner,
+            writes: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn record(&self, path: &Path) {
+        self.writes.lock().expect("writes").push(path.to_path_buf());
+    }
+}
+
+impl Fs for Tracer<'_> {
+    fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
+        self.inner.read(p)
+    }
+    fn open_read(&self, p: &Path) -> io::Result<Box<dyn Read>> {
+        self.inner.open_read(p)
+    }
+    fn read_dir(&self, p: &Path) -> io::Result<Vec<DirEntry>> {
+        self.inner.read_dir(p)
+    }
+    fn metadata(&self, p: &Path) -> io::Result<Meta> {
+        self.inner.metadata(p)
+    }
+    fn create_dir_all(&self, p: &Path) -> io::Result<()> {
+        self.inner.create_dir_all(p)
+    }
+    fn write_new(&self, p: &Path, bytes: &[u8], mode: FileMode) -> io::Result<()> {
+        self.record(p);
+        self.inner.write_new(p, bytes, mode)
+    }
+    fn create_writer(&self, p: &Path, mode: FileMode) -> io::Result<Box<dyn Write>> {
+        self.record(p);
+        self.inner.create_writer(p, mode)
+    }
+    fn append(&self, p: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.record(p);
+        self.inner.append(p, bytes)
+    }
+    fn sync_file(&self, p: &Path) -> io::Result<()> {
+        self.inner.sync_file(p)
+    }
+    fn sync_dir(&self, p: &Path) -> io::Result<()> {
+        self.inner.sync_dir(p)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.record(to);
+        self.inner.rename(from, to)
+    }
+    fn remove_file(&self, p: &Path) -> io::Result<()> {
+        self.inner.remove_file(p)
+    }
+    fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.record(to);
+        self.inner.hard_link(from, to)
+    }
+    fn set_readonly(&self, p: &Path, on: bool) -> io::Result<()> {
+        self.inner.set_readonly(p, on)
+    }
+    fn fs_kind(&self, p: &Path) -> io::Result<FsKind> {
+        self.inner.fs_kind(p)
+    }
+    fn open_lock(&self, p: &Path) -> io::Result<Box<dyn LockHandle>> {
+        self.inner.open_lock(p)
+    }
+}
+
+#[test]
+fn test_home_no_writes_outside() {
+    let fs = SimFs::new();
+    let tracer = Tracer::new(&fs);
+    let clock = SimClock::new();
+    let faults = SimFaults::new();
+    let host = Host {
+        fs: &tracer,
+        clock: &clock,
+        fp: &faults,
+    };
+    let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+    let home = Home::resolve(&env, &host).expect("resolve");
+    home.ensure(&host).expect("ensure");
+
+    let writes = tracer.writes.lock().expect("writes");
+    assert!(!writes.is_empty(), "ensure must write something");
+    for path in writes.iter() {
+        assert!(
+            path.starts_with(home.root()),
+            "write outside the home: {}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn test_home_temp_location() {
+    let fs = SimFs::new();
+    let tracer = Tracer::new(&fs);
+    let clock = SimClock::new();
+    let faults = SimFaults::new();
+    let host = Host {
+        fs: &tracer,
+        clock: &clock,
+        fp: &faults,
+    };
+    let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+    let home = Home::resolve(&env, &host).expect("resolve");
+    home.ensure(&host).expect("ensure");
+    assert!(home.cas_tmp().ends_with("cas/tmp"));
+    assert!(home.run_dir().ends_with("run"));
+    let writes = tracer.writes.lock().expect("writes");
+    for path in writes.iter() {
+        let text = path.to_string_lossy();
+        if text.contains(".part") {
+            assert!(
+                path.starts_with(home.cas_tmp()),
+                "staging outside cas/tmp: {}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn test_home_version_ahead() {
+    let fs = SimFs::new();
+    let clock = SimClock::new();
+    let faults = SimFaults::new();
+    let host = sim_host(&fs, &clock, &faults);
+    assert_eq!(HOME_VERSION, 2);
+    fs.write_new(
+        Path::new("/xqua/version"),
+        format!("{}\n", HOME_VERSION + 1).as_bytes(),
+        FileMode::Private,
+    )
+    .expect("seed version");
+    let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+    let home = Home::resolve(&env, &host).expect("resolve");
+    let error = home.ensure(&host).expect_err("version ahead refuses");
+    assert_eq!(error.code, "home.version_ahead");
+    assert_eq!(error.exit, 3);
+}
+
+#[test]
+fn test_home_migration_idempotent() {
+    let fs = SimFs::new();
+    let clock = SimClock::new();
+    let faults = SimFaults::new();
+    let host = sim_host(&fs, &clock, &faults);
+    let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+    let home = Home::resolve(&env, &host).expect("resolve");
+    home.ensure(&host).expect("first ensure");
+    assert_eq!(home.version(&host).expect("version"), HOME_VERSION);
+    home.ensure(&host).expect("second ensure");
+    home.ensure(&host).expect("third ensure");
+    assert_eq!(home.version(&host).expect("version"), HOME_VERSION);
+    let config_bytes = fs.read(&home.path("config.toml")).expect("config");
+    let (parsed, _) = Config::parse(&config_bytes).expect("parse config");
+    assert_eq!(parsed, Config::default());
+}
+
+#[test]
+fn test_home_config_never_overwritten() {
+    let fs = SimFs::new();
+    let clock = SimClock::new();
+    let faults = SimFaults::new();
+    let host = sim_host(&fs, &clock, &faults);
+    let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+    let home = Home::resolve(&env, &host).expect("resolve");
+    fs.write_new(
+        Path::new("/xqua/config.toml"),
+        b"[gc]\nbudget_bytes = 12345\ngrace_secs = 7\n",
+        FileMode::Private,
+    )
+    .expect("seed config");
+    home.ensure(&host).expect("ensure");
+    let config = home.config(&host).expect("read config");
+    assert_eq!(config.gc_budget_bytes, 12345);
+    assert_eq!(config.gc_grace_secs, 7);
+}
+
+#[test]
+fn test_home_config_bad_type_refuses() {
+    let bytes = b"[jobs]\ncpu = \"lots\"\n";
+    let error = Config::parse(bytes).expect_err("wrong type");
+    assert_eq!(error.code, "config.type");
+    assert_eq!(error.exit, 2);
+}
+
+#[test]
+fn test_home_config_unknown_key_warns() {
+    let bytes = b"[jobs]\ncpu = 3\nsurprise = true\n[other]\nx = 1\n";
+    let (config, warnings) = Config::parse(bytes).expect("parse");
+    assert_eq!(config.jobs_cpu, 3);
+    assert!(
+        warnings.iter().any(|w| w.contains("surprise")),
+        "unknown nested key must warn: {warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("other")),
+        "unknown table must warn: {warnings:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_home_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("permissions");
+    let root = dir.join(".xqua");
+    let env = MapEnv::new().with_var("XQUA_HOME", root.to_string_lossy().into_owned());
+    let fs = RealFs;
+    let clock = RealClock;
+    let fp = NoFailpoints;
+    let host = Host {
+        fs: &fs,
+        clock: &clock,
+        fp: &fp,
+    };
+    let home = Home::resolve(&env, &host).expect("resolve");
+    home.ensure(&host).expect("ensure");
+    let dir_mode = std::fs::metadata(home.path("cas"))
+        .expect("cas")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(dir_mode, 0o700, "home directories must be 0700");
+    let file_mode = std::fs::metadata(home.path("config.toml"))
+        .expect("config")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(file_mode, 0o600, "home files must be 0600");
+}
+
+#[test]
+fn test_home_env_trait_is_object_safe() {
+    let env: Box<dyn Env> = Box::new(MapEnv::new().with_var("X", "y"));
+    assert_eq!(env.var("X").as_deref(), Some("y"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_home_resolve_symlinked_parent() {
+    let dir = scratch("resolve-symlink");
+    let real = dir.join("real");
+    std::fs::create_dir_all(&real).expect("real parent");
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink");
+    let fresh = link.join("nested/.xqua");
+    let env = MapEnv::new().with_var("XQUA_HOME", fresh.to_string_lossy().into_owned());
+    let fs = RealFs;
+    let clock = RealClock;
+    let fp = NoFailpoints;
+    let host = Host {
+        fs: &fs,
+        clock: &clock,
+        fp: &fp,
+    };
+    let home = Home::resolve(&env, &host).expect("fresh home under a symlink resolves");
+    let canonical = std::fs::canonicalize(&real).expect("canonical real");
+    assert_eq!(
+        home.root(),
+        canonical.join("nested").join(".xqua"),
+        "the nearest existing ancestor's symlink must be resolved"
+    );
+}
+
+#[test]
+fn test_home_migration_crash_each_step() {
+    for step in ["1", "2", "3", "4"] {
+        let fs = SimFs::new();
+        let clock = SimClock::new();
+        let faults = SimFaults::new();
+        let host = sim_host(&fs, &clock, &faults);
+        let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+        let home = Home::resolve(&env, &host).expect("resolve");
+        home.ensure(&host).expect("initial ensure");
+        let point = format!("home.migrate.{step}");
+        faults.crash_on(&point, faults.count(&point) + 1);
+        let error = home
+            .migrate(&host, None, None)
+            .expect_err("a crash at the step must abort migration");
+        assert_eq!(error.code, "os.failpoint_crash");
+        // A crash must release the rank-10 lock, just as a dead process does.
+        let free = try_lock_with(&fs, &home.path(".migrate.lock"), LockMode::Exclusive)
+            .expect("try migrate lock");
+        assert!(
+            free.is_some(),
+            "step {step} leaked the migration lock after a crash"
+        );
+        drop(free);
+        // The home stays usable and idempotent after every crash point.
+        home.ensure(&host).expect("ensure after the crash");
+        assert_eq!(home.version(&host).expect("version"), HOME_VERSION);
+    }
+}
+
+#[test]
+fn test_home_config_engine_budgets() {
+    let defaults = Config::default();
+    assert_eq!(
+        defaults.build_engine_dir_budget_bytes,
+        50 * 1024 * 1024 * 1024
+    );
+    assert_eq!(
+        defaults.build_joint_dir_budget_bytes,
+        120 * 1024 * 1024 * 1024
+    );
+    let (config, warnings) = Config::parse(
+        b"[build]\nengine_dir_budget_bytes = 11\njoint_dir_budget_bytes = 22\ndir_budget_bytes = 33\n",
+    )
+    .expect("parse");
+    assert!(warnings.is_empty(), "known keys: {warnings:?}");
+    assert_eq!(config.build_engine_dir_budget_bytes, 11);
+    assert_eq!(config.build_joint_dir_budget_bytes, 22);
+    assert_eq!(config.build_dir_budget_bytes, 33);
+    // The rendered default round-trips both keys.
+    let (rendered, warnings) = Config::parse(defaults.render().as_bytes()).expect("render");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(rendered, defaults);
+}
+
+#[test]
+fn test_home_ensure_engine_dirs() {
+    let fs = SimFs::new();
+    let clock = SimClock::new();
+    let faults = SimFaults::new();
+    let host = sim_host(&fs, &clock, &faults);
+    let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+    let home = Home::resolve(&env, &host).expect("resolve");
+    home.ensure(&host).expect("ensure");
+    for dir in [
+        "build/engine/dirs",
+        "build/engine/locks",
+        "build/engine/owners",
+        "build/engine/cfg",
+        "journal",
+        "journal/index",
+    ] {
+        assert!(HOME_DIRS.contains(&dir), "{dir} in HOME_DIRS");
+        assert!(
+            fs.metadata(&home.path(dir)).expect(dir).is_dir,
+            "{dir} exists"
+        );
+    }
+}
+
+struct NoopUpgrade;
+
+impl Upgrade for NoopUpgrade {
+    fn v1_to_v2(&self, _home: &Home, _host: &Host<'_>) -> xqua_os::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn test_home_migrate_requires_upgrader() {
+    let fs = SimFs::new();
+    let clock = SimClock::new();
+    let faults = SimFaults::new();
+    let host = sim_host(&fs, &clock, &faults);
+    fs.write_new(Path::new("/xqua/version"), b"1\n", FileMode::Private)
+        .expect("seed v1");
+    let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+    let home = Home::resolve(&env, &host).expect("resolve");
+    let error = home.ensure(&host).expect_err("v1 requires upgrader");
+    assert_eq!(error.code, "home.migrate_required");
+    assert_eq!(error.exit, 3);
+    assert_eq!(home.version(&host).expect("still v1"), 1);
+}
+
+#[test]
+fn test_home_migrate_daemon_running() {
+    let fs = SimFs::new();
+    let clock = SimClock::new();
+    let faults = SimFaults::new();
+    let host = sim_host(&fs, &clock, &faults);
+    let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+    let home = Home::resolve(&env, &host).expect("resolve");
+    fs.write_new(&home.path("version"), b"1\n", FileMode::Private)
+        .expect("seed v1");
+
+    // Held exclusive: migration refuses so a live old daemon cannot race it.
+    let mut exclusive = fs.open_lock(&home.path("run/xquad.lock")).expect("open");
+    assert!(
+        exclusive
+            .try_acquire(LockMode::Exclusive)
+            .expect("exclusive")
+    );
+    let error = home
+        .ensure_with(&host, None, Some(&NoopUpgrade))
+        .expect_err("running daemon blocks migration");
+    assert_eq!(error.code, "home.migrate_daemon_running");
+    assert_eq!(error.exit, 2);
+    assert_eq!(home.version(&host).expect("still v1"), 1);
+    drop(exclusive);
+
+    // Held shared (another probe or shared holder): M0 takes shared, so it proceeds.
+    let mut shared = fs.open_lock(&home.path("run/xquad.lock")).expect("open");
+    assert!(shared.try_acquire(LockMode::Shared).expect("shared"));
+    home.ensure_with(&host, None, Some(&NoopUpgrade))
+        .expect("shared holder does not block migration");
+    assert_eq!(home.version(&host).expect("upgraded to v2"), HOME_VERSION);
+}

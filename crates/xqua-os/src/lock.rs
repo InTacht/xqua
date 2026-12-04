@@ -1,0 +1,621 @@
+//! File locks. Blocking acquisitions carry a monotonic deadline; `try_lock`
+//! never waits. A returned `File` (or seam handle) must outlive the critical
+//! section.
+//!
+//! Every seam acquisition passes through a per-thread rank tracker. The global
+//! lock order (spec section 5) is enforced at runtime: acquiring rank `r` while
+//! this thread still holds any rank `>= r` fails with `lock.order` instead of
+//! risking a deadlock. Ranks are derived from the lock path, so there is no
+//! second table to drift from the one the code uses.
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+    fs::File,
+    path::Path,
+    time::Duration,
+};
+
+use crate::{
+    Error, Result,
+    seam::{Clock, Fs, LockHandle, LockMode},
+};
+
+/// Default blocking lock wait, matching `--lock-timeout`.
+pub const DEFAULT_LOCK_TIMEOUT_NS: u64 = 120 * 1_000_000_000;
+
+const POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+thread_local! {
+    /// `(rank, exclusive)` pairs this thread holds, innermost last.
+    static HELD_RANKS: RefCell<Vec<(u8, bool)>> = const { RefCell::new(Vec::new()) };
+    /// The lowest rank this thread may take (0: no floor).
+    static RANK_FLOOR: Cell<u8> = const { Cell::new(0) };
+    /// Every rank taken while a floor is set.
+    static TAKEN_RANKS: RefCell<BTreeSet<u8>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+/// A per-thread rank floor: while it lives, this thread's acquisitions of any
+/// rank below `floor` fail with `lock.order`, even with nothing held, and
+/// every rank the thread takes is recorded. Engine workers set 28, so a
+/// worker can never take a lock the coordinator holds below its actions.
+pub struct RankFloor {
+    previous: u8,
+}
+
+/// Set this thread's rank floor until the returned guard drops.
+pub fn rank_floor(floor: u8) -> RankFloor {
+    let previous = RANK_FLOOR.with(|cell| cell.replace(floor));
+    TAKEN_RANKS.with(|taken| taken.borrow_mut().clear());
+    RankFloor { previous }
+}
+
+impl RankFloor {
+    /// Every rank this thread took since the floor was set, ascending.
+    pub fn taken(&self) -> Vec<u8> {
+        TAKEN_RANKS.with(|taken| taken.borrow().iter().copied().collect())
+    }
+}
+
+impl Drop for RankFloor {
+    fn drop(&mut self) {
+        RANK_FLOOR.with(|cell| cell.set(self.previous));
+    }
+}
+
+/// The rank of a lock path from spec section 5, or `None` for a path outside
+/// the table (for example a test's own scratch lock or `run/doctor.lock`).
+fn lock_rank(path: &Path) -> Option<u8> {
+    let name = path.file_name()?.to_str()?;
+    if name == ".migrate.lock" {
+        return Some(10);
+    }
+    if path.ends_with("build/shared/turnstile.lock") {
+        return Some(19);
+    }
+    if path.ends_with("state/roots.lock") {
+        return Some(20);
+    }
+    if path.ends_with("build/shared/store.lock") {
+        return Some(23);
+    }
+    if path.ends_with("state/xqua-lock.lock") {
+        return Some(22);
+    }
+    // rank 24: registry/locks/index/<host>.lock
+    if path
+        .parent()
+        .is_some_and(|parent| parent.ends_with("registry/locks/index"))
+    {
+        return Some(24);
+    }
+    // rank 15: registry/locks/crate/<name>-<version>.lock
+    if path
+        .parent()
+        .is_some_and(|parent| parent.ends_with("registry/locks/crate"))
+    {
+        return Some(15);
+    }
+    // rank 21: build/vendor/locks/<vendor_id>.lock
+    if path
+        .parent()
+        .is_some_and(|parent| parent.ends_with("build/vendor/locks"))
+    {
+        return Some(21);
+    }
+    if path.ends_with("state/registry.lock") {
+        return Some(25);
+    }
+    // rank 26: build/engine/locks/<enginekey>.lock
+    if path
+        .parent()
+        .is_some_and(|parent| parent.ends_with("build/engine/locks"))
+    {
+        return Some(26);
+    }
+    // rank 27: build/cargo/locks/<buildkey>.lock
+    if path
+        .parent()
+        .is_some_and(|parent| parent.ends_with("build/cargo/locks"))
+    {
+        return Some(27);
+    }
+    if path.ends_with("cas/gc.lock") {
+        return Some(30);
+    }
+    if path.ends_with("evidence/log.lock") {
+        return Some(80);
+    }
+    if path.ends_with("events/log.lock") {
+        return Some(90);
+    }
+    // rank 28: build/actions/<key>/lock
+    if name == "lock"
+        && path
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|grand| grand.ends_with("build/actions"))
+    {
+        return Some(28);
+    }
+    // rank 35: run/slots/<n>.lock
+    if path
+        .parent()
+        .is_some_and(|parent| parent.ends_with("run/slots"))
+    {
+        return Some(35);
+    }
+    // rank 50: cas/locks/<k[0..2]>/<k>
+    if let Some(parent) = path.parent()
+        && let Some(grand) = parent.parent()
+        && grand.ends_with("cas/locks")
+    {
+        return Some(50);
+    }
+    // rank 60: cas/packs/<pack_id>.lock
+    if name.ends_with(".lock")
+        && path
+            .parent()
+            .is_some_and(|parent| parent.ends_with("cas/packs"))
+    {
+        return Some(60);
+    }
+    // rank 70: sessions/<id>/.lock
+    if name == ".lock"
+        && path
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|grand| grand.ends_with("sessions"))
+    {
+        return Some(70);
+    }
+    None
+}
+
+/// Refuse a non-ascending acquisition before any lock is attempted. Equal
+/// ranks are allowed only for a second shared lock: shared holders cannot
+/// deadlock each other, while any exclusive holder at an equal or higher rank
+/// would.
+fn enter_rank(path: &Path, mode: LockMode) -> Result<Option<u8>> {
+    let Some(rank) = lock_rank(path) else {
+        return Ok(None);
+    };
+    let exclusive = mode.is_exclusive();
+    let floor = RANK_FLOOR.with(Cell::get);
+    if rank < floor {
+        return Err(Error::invariant(
+            "lock.order",
+            format!(
+                "lock rank {rank} for {} is below this thread's floor {floor}",
+                path.display()
+            ),
+        ));
+    }
+    HELD_RANKS.with(|held| {
+        let held = held.borrow();
+        let Some(&(last, _)) = held.last() else {
+            return Ok(Some(rank));
+        };
+        let equal_conflict = rank == last
+            && (exclusive
+                || held
+                    .iter()
+                    .any(|(rank, exclusive)| *rank == last && *exclusive));
+        if rank < last || equal_conflict {
+            return Err(Error::invariant(
+                "lock.order",
+                format!(
+                    "lock rank {rank} for {} does not ascend after held rank {last}",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(Some(rank))
+    })
+}
+
+fn push_rank(rank: u8, exclusive: bool) {
+    HELD_RANKS.with(|held| held.borrow_mut().push((rank, exclusive)));
+    if RANK_FLOOR.with(Cell::get) > 0 {
+        TAKEN_RANKS.with(|taken| taken.borrow_mut().insert(rank));
+    }
+}
+
+fn pop_rank(rank: u8, exclusive: bool) {
+    HELD_RANKS.with(|held| {
+        let mut held = held.borrow_mut();
+        if let Some(position) = held.iter().rposition(|entry| *entry == (rank, exclusive)) {
+            held.remove(position);
+        }
+    });
+}
+
+/// A seam handle that pops its rank from the thread tracker when released.
+struct TrackedHandle {
+    inner: Box<dyn LockHandle>,
+    rank: u8,
+    exclusive: bool,
+}
+
+impl LockHandle for TrackedHandle {
+    fn try_acquire(&mut self, mode: LockMode) -> std::io::Result<bool> {
+        self.inner.try_acquire(mode)
+    }
+
+    fn release(&mut self) -> std::io::Result<()> {
+        let result = self.inner.release();
+        if result.is_ok() {
+            pop_rank(self.rank, self.exclusive);
+        }
+        result
+    }
+}
+
+impl Drop for TrackedHandle {
+    fn drop(&mut self) {
+        let _ = self.inner.release();
+        pop_rank(self.rank, self.exclusive);
+    }
+}
+
+fn track(handle: Box<dyn LockHandle>, rank: Option<u8>, mode: LockMode) -> Box<dyn LockHandle> {
+    match rank {
+        Some(rank) => {
+            push_rank(rank, mode.is_exclusive());
+            Box::new(TrackedHandle {
+                inner: handle,
+                rank,
+                exclusive: mode.is_exclusive(),
+            })
+        }
+        None => handle,
+    }
+}
+
+/// Blocking lock over the real filesystem. Returns the held `File`; dropping it
+/// releases the lock.
+pub fn lock(
+    path: &Path,
+    mode: LockMode,
+    deadline_mono_ns: Option<u64>,
+    clock: &dyn Clock,
+) -> Result<File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| Error::from_io("lock.open", e))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| Error::from_io("lock.open", e))?;
+    let deadline =
+        deadline_mono_ns.unwrap_or_else(|| clock.mono_ns().saturating_add(DEFAULT_LOCK_TIMEOUT_NS));
+    loop {
+        match crate::sys::try_flock(&file, mode.is_exclusive()) {
+            Ok(true) => return Ok(file),
+            Ok(false) if clock.mono_ns() >= deadline => {
+                return Err(Error::operational(
+                    "lock.timeout",
+                    format!("timed out waiting for {}", path.display()),
+                ));
+            }
+            Ok(false) => std::thread::sleep(POLL_INTERVAL),
+            Err(e) => return Err(Error::from_io("lock.failure", e)),
+        }
+    }
+}
+
+/// Non-blocking lock over the real filesystem. `None` means busy.
+pub fn try_lock(path: &Path, mode: LockMode) -> Result<Option<File>> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| Error::from_io("lock.open", e))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| Error::from_io("lock.open", e))?;
+    match crate::sys::try_flock(&file, mode.is_exclusive()) {
+        Ok(true) => Ok(Some(file)),
+        Ok(false) => Ok(None),
+        Err(e) => Err(Error::from_io("lock.failure", e)),
+    }
+}
+
+/// A blocking or non-blocking OS file lock that registers its rank in the
+/// thread tracker. The action lock's descriptor must be inherited by the child
+/// process, and the seam's `LockHandle` exposes no descriptor, so this variant
+/// keeps the `File` while still taking part in the lock order.
+pub struct RankedFile {
+    file: Option<File>,
+    rank: Option<u8>,
+    exclusive: bool,
+}
+
+impl RankedFile {
+    /// The held lock descriptor.
+    pub fn file(&self) -> &File {
+        self.file
+            .as_ref()
+            .expect("a RankedFile always holds a file")
+    }
+}
+
+impl Drop for RankedFile {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            let _ = crate::sys::unlock(&file);
+        }
+        if let Some(rank) = self.rank {
+            pop_rank(rank, self.exclusive);
+        }
+    }
+}
+
+fn open_lock_file(path: &Path) -> Result<File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| Error::from_io("lock.open", e))?;
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| Error::from_io("lock.open", e))
+}
+
+impl RankedFile {
+    fn finish(file: File, rank: Option<u8>, mode: LockMode) -> Self {
+        if let Some(rank) = rank {
+            push_rank(rank, mode.is_exclusive());
+        }
+        Self {
+            file: Some(file),
+            rank,
+            exclusive: mode.is_exclusive(),
+        }
+    }
+}
+
+/// Blocking OS file lock that also registers its rank. Returns a handle whose
+/// drop releases the lock; use [`RankedFile::file`] when the descriptor must
+/// be inherited by a child process.
+pub fn lock_file(
+    path: &Path,
+    mode: LockMode,
+    deadline_mono_ns: Option<u64>,
+    clock: &dyn Clock,
+) -> Result<RankedFile> {
+    let rank = enter_rank(path, mode)?;
+    let file = open_lock_file(path)?;
+    let deadline =
+        deadline_mono_ns.unwrap_or_else(|| clock.mono_ns().saturating_add(DEFAULT_LOCK_TIMEOUT_NS));
+    loop {
+        match crate::sys::try_flock(&file, mode.is_exclusive()) {
+            Ok(true) => return Ok(RankedFile::finish(file, rank, mode)),
+            Ok(false) if clock.mono_ns() >= deadline => {
+                return Err(Error::operational(
+                    "lock.timeout",
+                    format!("timed out waiting for {}", path.display()),
+                ));
+            }
+            Ok(false) => std::thread::sleep(POLL_INTERVAL),
+            Err(e) => return Err(Error::from_io("lock.failure", e)),
+        }
+    }
+}
+
+/// Non-blocking OS file lock that also registers its rank. `None` means busy.
+pub fn try_lock_file(path: &Path, mode: LockMode) -> Result<Option<RankedFile>> {
+    let rank = enter_rank(path, mode)?;
+    let file = open_lock_file(path)?;
+    match crate::sys::try_flock(&file, mode.is_exclusive()) {
+        Ok(true) => Ok(Some(RankedFile::finish(file, rank, mode))),
+        Ok(false) => Ok(None),
+        Err(e) => Err(Error::from_io("lock.failure", e)),
+    }
+}
+
+/// True when an exclusive OS lock on `path` actually excludes a second
+/// descriptor of this process: the first takes it, the second's try must
+/// fail with `EWOULDBLOCK`. False on a filesystem where `flock` is a no-op
+/// (some network or FUSE mounts), whose locks protect nothing.
+pub fn flock_excludes(path: &Path) -> Result<bool> {
+    let first = open_lock_file(path)?;
+    let second = open_lock_file(path)?;
+    match crate::sys::try_flock(&first, true) {
+        Ok(true) => {}
+        // Someone else holds it: a lock that blocked another holder excludes.
+        Ok(false) => return Ok(true),
+        Err(e) => return Err(Error::from_io("lock.failure", e)),
+    }
+    let excluded = match crate::sys::try_flock(&second, true) {
+        Ok(true) => false,
+        Ok(false) => true,
+        Err(e) => return Err(Error::from_io("lock.failure", e)),
+    };
+    let _ = crate::sys::unlock(&second);
+    let _ = crate::sys::unlock(&first);
+    Ok(excluded)
+}
+
+/// Blocking lock through the `Fs` seam, so simulated filesystems never touch
+/// the real disk.
+pub fn lock_with(
+    fs: &dyn Fs,
+    path: &Path,
+    mode: LockMode,
+    deadline_mono_ns: Option<u64>,
+    clock: &dyn Clock,
+) -> Result<Box<dyn LockHandle>> {
+    let rank = enter_rank(path, mode)?;
+    let mut handle = fs
+        .open_lock(path)
+        .map_err(|e| Error::from_io("lock.open", e))?;
+    let deadline =
+        deadline_mono_ns.unwrap_or_else(|| clock.mono_ns().saturating_add(DEFAULT_LOCK_TIMEOUT_NS));
+    loop {
+        if handle
+            .try_acquire(mode)
+            .map_err(|e| Error::from_io("lock.failure", e))?
+        {
+            return Ok(track(handle, rank, mode));
+        }
+        if clock.mono_ns() >= deadline {
+            let _ = handle.release();
+            return Err(Error::operational(
+                "lock.timeout",
+                format!("timed out waiting for {}", path.display()),
+            ));
+        }
+        // A kernel-blocked wait in slices, so the deadline is still checked
+        // on the seam's clock between them.
+        if handle
+            .acquire_within(mode, POLL_INTERVAL)
+            .map_err(|e| Error::from_io("lock.failure", e))?
+        {
+            return Ok(track(handle, rank, mode));
+        }
+    }
+}
+
+/// Non-blocking lock through the `Fs` seam. `None` means busy.
+pub fn try_lock_with(
+    fs: &dyn Fs,
+    path: &Path,
+    mode: LockMode,
+) -> Result<Option<Box<dyn LockHandle>>> {
+    let rank = enter_rank(path, mode)?;
+    let mut handle = fs
+        .open_lock(path)
+        .map_err(|e| Error::from_io("lock.open", e))?;
+    if handle
+        .try_acquire(mode)
+        .map_err(|e| Error::from_io("lock.failure", e))?
+    {
+        Ok(Some(track(handle, rank, mode)))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::lock_rank;
+
+    #[test]
+    fn test_lock_rank_mapping_phase2a() {
+        assert_eq!(lock_rank(Path::new("/x/state/xqua-lock.lock")), Some(22));
+        assert_eq!(
+            lock_rank(Path::new("/x/registry/locks/index/index.crates.io.lock")),
+            Some(24)
+        );
+        assert_eq!(
+            lock_rank(Path::new("/x/registry/locks/crate/serde-1.0.229.lock")),
+            Some(15)
+        );
+        // The inherited ranks still map.
+        assert_eq!(lock_rank(Path::new("/x/state/roots.lock")), Some(20));
+        assert_eq!(lock_rank(Path::new("/x/state/registry.lock")), Some(25));
+        assert_eq!(lock_rank(Path::new("/x/cas/locks/ab/abcdef")), Some(50));
+        assert_eq!(lock_rank(Path::new("/x/cas/packs/p0.lock")), Some(60));
+        // A path outside the table has no rank.
+        assert_eq!(lock_rank(Path::new("/x/run/doctor.lock")), None);
+    }
+
+    #[test]
+    fn test_lock_rank_mapping_phase2b() {
+        let vendor = "/x/build/vendor/locks/0123456789abcdef0123456789abcdef.lock";
+        assert_eq!(lock_rank(Path::new(vendor)), Some(21));
+        let build = "/x/build/cargo/locks/0123456789abcdef0123456789abcdef.lock";
+        assert_eq!(lock_rank(Path::new(build)), Some(27));
+        // Neither pattern leaks into a neighbour directory.
+        assert_eq!(lock_rank(Path::new("/x/build/vendor/used/abc")), None);
+        assert_eq!(lock_rank(Path::new("/x/build/cargo/owners/a.lock")), None);
+        // The 2A mappings are unchanged.
+        assert_eq!(lock_rank(Path::new("/x/state/xqua-lock.lock")), Some(22));
+        assert_eq!(
+            lock_rank(Path::new("/x/registry/locks/index/index.crates.io.lock")),
+            Some(24)
+        );
+        assert_eq!(
+            lock_rank(Path::new("/x/registry/locks/crate/serde-1.0.229.lock")),
+            Some(15)
+        );
+        assert_eq!(lock_rank(Path::new("/x/state/roots.lock")), Some(20));
+        assert_eq!(lock_rank(Path::new("/x/state/registry.lock")), Some(25));
+        assert_eq!(lock_rank(Path::new("/x/build/actions/abc/lock")), Some(28));
+        assert_eq!(lock_rank(Path::new("/x/run/slots/0.lock")), Some(35));
+    }
+
+    #[test]
+    fn test_lock_rank_mapping_phase2f() {
+        assert_eq!(
+            lock_rank(Path::new("/x/build/shared/turnstile.lock")),
+            Some(19)
+        );
+        assert_eq!(lock_rank(Path::new("/x/build/shared/store.lock")), Some(23));
+        // Claims are unranked: try-only and inherited by the supervisor.
+        let claim = "/x/build/shared/claims/0123456789abcdef0123456789abcdef.lock";
+        assert_eq!(lock_rank(Path::new(claim)), None);
+        // Neither name maps outside build/shared.
+        assert_eq!(lock_rank(Path::new("/x/build/store.lock")), None);
+        assert_eq!(lock_rank(Path::new("/x/shared/turnstile.lock")), None);
+        // Earlier mappings are unchanged.
+        assert_eq!(lock_rank(Path::new("/x/state/roots.lock")), Some(20));
+        let vendor = "/x/build/vendor/locks/0123456789abcdef0123456789abcdef.lock";
+        assert_eq!(lock_rank(Path::new(vendor)), Some(21));
+        assert_eq!(lock_rank(Path::new("/x/state/xqua-lock.lock")), Some(22));
+        assert_eq!(
+            lock_rank(Path::new("/x/build/engine/locks/0123456789abcdef.lock")),
+            Some(26)
+        );
+        assert_eq!(lock_rank(Path::new("/x/build/actions/abc/lock")), Some(28));
+        assert_eq!(lock_rank(Path::new("/x/run/slots/0.lock")), Some(35));
+    }
+
+    #[test]
+    fn test_flock_excludes_on_this_filesystem() {
+        let dir = xqua_test_support::scratch("flock-probe");
+        let probe = dir.join("flock.probe");
+        assert!(super::flock_excludes(&probe).expect("probe"));
+        // The probe leaves the lock free.
+        let held = super::try_lock(&probe, crate::seam::LockMode::Exclusive).expect("try");
+        assert!(held.is_some());
+        drop(held);
+    }
+
+    #[test]
+    fn test_lock_rank_mapping_phase2d() {
+        let engine = "/x/build/engine/locks/0123456789abcdef.lock";
+        assert_eq!(lock_rank(Path::new(engine)), Some(26));
+        // Neither neighbour directory maps.
+        assert_eq!(lock_rank(Path::new("/x/build/engine/owners/a.lock")), None);
+        assert_eq!(lock_rank(Path::new("/x/build/engine/dirs/a.lock")), None);
+        // The 2A and 2B mappings are unchanged.
+        let vendor = "/x/build/vendor/locks/0123456789abcdef0123456789abcdef.lock";
+        assert_eq!(lock_rank(Path::new(vendor)), Some(21));
+        let build = "/x/build/cargo/locks/0123456789abcdef0123456789abcdef.lock";
+        assert_eq!(lock_rank(Path::new(build)), Some(27));
+        assert_eq!(lock_rank(Path::new("/x/state/xqua-lock.lock")), Some(22));
+        assert_eq!(
+            lock_rank(Path::new("/x/registry/locks/index/index.crates.io.lock")),
+            Some(24)
+        );
+        assert_eq!(
+            lock_rank(Path::new("/x/registry/locks/crate/serde-1.0.229.lock")),
+            Some(15)
+        );
+        assert_eq!(lock_rank(Path::new("/x/state/roots.lock")), Some(20));
+        assert_eq!(lock_rank(Path::new("/x/state/registry.lock")), Some(25));
+        assert_eq!(lock_rank(Path::new("/x/build/actions/abc/lock")), Some(28));
+        assert_eq!(lock_rank(Path::new("/x/run/slots/0.lock")), Some(35));
+    }
+}

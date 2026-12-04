@@ -1,0 +1,17 @@
+[package]
+name = "xqua-os-sim"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+description = "Dev-only deterministic OS seam over xqua-rs. Never a production dependency."
+
+[dependencies]
+xqua-os = { workspace = true }
+xqua-rs = { workspace = true }
+
+[dev-dependencies]
+xqua-os = { workspace = true }

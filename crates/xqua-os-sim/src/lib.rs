@@ -1,0 +1,13 @@
+#![forbid(unsafe_code)]
+//! Dev-only deterministic implementations of the xqua OS seam.
+//!
+//! This crate is a `dev-dependency` only. No production crate may depend on it
+//! or on `xqua-rs`; `test_dag_no_sim_in_production` enforces that edge.
+
+mod clock;
+mod fault;
+mod fs;
+
+pub use clock::SimClock;
+pub use fault::SimFaults;
+pub use fs::{SimFs, Suffix};

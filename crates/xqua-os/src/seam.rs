@@ -1,0 +1,250 @@
+//! The `Fs`, `Clock`, and `Failpoints` test seam. Every production crate takes
+//! a [`Host`] for file, time, and fault work so the simulation crates can drive
+//! the same code with deterministic faults.
+
+use std::{
+    io::{self, Read, Write},
+    path::Path,
+};
+
+/// Whether a directory sits on a local or a network filesystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsKind {
+    /// A locally mounted filesystem.
+    Local,
+    /// A network or otherwise lock-hostile filesystem.
+    Network,
+}
+
+/// Permission mode for a write. The concrete bits are OS specific.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileMode {
+    /// Owner-only, `0600` on Unix.
+    Private,
+    /// Read-only, `0444` on Unix.
+    ReadOnly,
+}
+
+impl FileMode {
+    /// True when the mode makes the file read-only after write.
+    pub fn is_readonly(self) -> bool {
+        matches!(self, FileMode::ReadOnly)
+    }
+}
+
+/// Metadata an operation needs from a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Meta {
+    /// Byte length, zero for directories.
+    pub len: u64,
+    /// True for a directory.
+    pub is_dir: bool,
+    /// True when the file rejects writes.
+    pub readonly: bool,
+    /// Last modification time in Unix milliseconds when the platform exposes it.
+    pub modified_ms: Option<u64>,
+}
+
+/// One directory entry name and whether it is a directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirEntry {
+    /// Bare file name, never a path.
+    pub name: String,
+    /// True for a directory.
+    pub is_dir: bool,
+}
+
+/// Shared or exclusive file lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockMode {
+    /// Many readers.
+    Shared,
+    /// One writer.
+    Exclusive,
+}
+
+impl LockMode {
+    /// True for an exclusive lock.
+    pub fn is_exclusive(self) -> bool {
+        matches!(self, LockMode::Exclusive)
+    }
+}
+
+/// An open lock file. Dropping the handle releases the lock.
+pub trait LockHandle {
+    /// Try to take the lock without waiting. Returns false when busy.
+    fn try_acquire(&mut self, mode: LockMode) -> io::Result<bool>;
+    /// Release a held lock.
+    fn release(&mut self) -> io::Result<()>;
+    /// Wait up to `slice` for a busy lock and take it. An implementation that
+    /// can block in the kernel wakes as soon as the holder releases, so a
+    /// holder that keeps reacquiring cannot starve the waiter between polls.
+    /// The default sleeps for `slice` and tries once.
+    fn acquire_within(&mut self, mode: LockMode, slice: std::time::Duration) -> io::Result<bool> {
+        std::thread::sleep(slice);
+        self.try_acquire(mode)
+    }
+}
+
+/// A named crash or I/O fault returned by a failpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// Simulated process death at this step. The operation stops.
+    Crash,
+    /// Return this I/O error to the operation.
+    Io(io::ErrorKind),
+}
+
+/// The file seam. Production uses [`crate::RealFs`]; simulation uses `SimFs`.
+/// Seams are shared across fetch worker threads, so every implementation is
+/// `Send + Sync`.
+pub trait Fs: Send + Sync {
+    /// Read a whole file.
+    fn read(&self, p: &Path) -> io::Result<Vec<u8>>;
+    /// Open a file for streaming reads.
+    fn open_read(&self, p: &Path) -> io::Result<Box<dyn Read>>;
+    /// Read exactly `len` bytes at `offset` (a short file is an error). The
+    /// default streams past `offset`; real files seek.
+    fn read_range(&self, p: &Path, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let mut reader = self.open_read(p)?;
+        io::copy(&mut (&mut reader).take(offset), &mut io::sink())?;
+        let mut out = vec![0; len];
+        reader.read_exact(&mut out)?;
+        Ok(out)
+    }
+    /// List a directory.
+    fn read_dir(&self, p: &Path) -> io::Result<Vec<DirEntry>>;
+    /// Metadata for a path.
+    fn metadata(&self, p: &Path) -> io::Result<Meta>;
+    /// Create a directory and all missing parents.
+    fn create_dir_all(&self, p: &Path) -> io::Result<()>;
+    /// Create a brand new file. Fails when the path exists.
+    fn write_new(&self, p: &Path, bytes: &[u8], mode: FileMode) -> io::Result<()>;
+    /// Create or truncate a file and return a streaming writer.
+    fn create_writer(&self, p: &Path, mode: FileMode) -> io::Result<Box<dyn Write>>;
+    /// Append bytes, creating the file when absent.
+    fn append(&self, p: &Path, bytes: &[u8]) -> io::Result<()>;
+    /// Cut an existing file to `len` bytes in place (same inode). The
+    /// default refuses; the real and simulated seams implement it.
+    fn truncate(&self, _p: &Path, _len: u64) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this seam cannot truncate",
+        ))
+    }
+    /// Flush a file's data and metadata durably.
+    fn sync_file(&self, p: &Path) -> io::Result<()>;
+    /// Flush a directory entry change durably where the platform supports it.
+    fn sync_dir(&self, p: &Path) -> io::Result<()>;
+    /// Start a directory fsync and return the rest of it as an owned closure
+    /// a helper thread can run (2q-b Q2). The real seam opens the directory
+    /// now and fsyncs the handle later; the default syncs now and returns a
+    /// no-op.
+    fn confirm_dir(&self, dir: &Path) -> io::Result<Box<dyn FnOnce() -> io::Result<()> + Send>> {
+        self.sync_dir(dir)?;
+        Ok(Box::new(|| Ok(())))
+    }
+    /// The write-ahead barrier this seam carries and the undecorated seam
+    /// beneath it. `None` for every seam but [`crate::WalFs`].
+    fn write_ahead(&self) -> Option<(&crate::WriteAhead, &dyn Fs)> {
+        None
+    }
+    /// Rename, replacing the destination atomically.
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    /// Remove one file.
+    fn remove_file(&self, p: &Path) -> io::Result<()>;
+    /// Hard link `from` to `to`.
+    fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()>;
+    /// Toggle the read-only attribute.
+    fn set_readonly(&self, p: &Path, on: bool) -> io::Result<()>;
+    /// Classify the filesystem holding a path.
+    fn fs_kind(&self, p: &Path) -> io::Result<FsKind>;
+    /// Resolve every symlink in an existing path to its real target. The
+    /// default returns the path unchanged; implementations that model symlinks
+    /// override it so home resolution can canonicalize a linked parent.
+    fn canonicalize(&self, p: &Path) -> io::Result<std::path::PathBuf> {
+        Ok(p.to_path_buf())
+    }
+    /// Open a lock file. Acquiring is separate so a caller can bound the wait.
+    fn open_lock(&self, p: &Path) -> io::Result<Box<dyn LockHandle>>;
+    /// The Unix permission bits of an existing file, or `None` where the
+    /// platform has no file modes. The default is `None`.
+    fn file_mode(&self, _p: &Path) -> io::Result<Option<u32>> {
+        Ok(None)
+    }
+    /// Set Unix permission bits on an existing file. A no-op where the
+    /// platform has no file modes.
+    fn set_file_mode(&self, _p: &Path, _bits: u32) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Monotonic and wall clock seam.
+pub trait Clock: Send + Sync {
+    /// Monotonic nanoseconds since an arbitrary origin.
+    fn mono_ns(&self) -> u64;
+    /// Wall clock milliseconds since the Unix epoch.
+    fn wall_ms(&self) -> u64;
+}
+
+/// Named failpoint seam.
+pub trait Failpoints: Send + Sync {
+    /// Return a fault when `point` is armed, otherwise `Ok(())`.
+    fn check(&self, point: &str) -> std::result::Result<(), Fault>;
+}
+
+/// The injected bundle every production crate takes.
+pub struct Host<'a> {
+    /// File seam.
+    pub fs: &'a dyn Fs,
+    /// Clock seam.
+    pub clock: &'a dyn Clock,
+    /// Failpoint seam.
+    pub fp: &'a dyn Failpoints,
+}
+
+impl<'a> Host<'a> {
+    /// Bundle explicit seams.
+    pub fn new(fs: &'a dyn Fs, clock: &'a dyn Clock, fp: &'a dyn Failpoints) -> Self {
+        Self { fs, clock, fp }
+    }
+
+    /// Rule W1: make every deferred journal frame durable before an effect
+    /// the seam cannot see (a spawn, a trash move, a `std::fs` removal). A
+    /// no-op for a host that does not defer.
+    pub fn barrier(&self) -> crate::Result<()> {
+        crate::wal::barrier(self.fs)
+    }
+
+    /// The witness a deferred append needs: `Some` only when this host's
+    /// seam is a [`crate::WalFs`].
+    pub fn deferred(&self) -> Option<crate::Deferred<'_>> {
+        self.fs
+            .write_ahead()
+            .map(|(wal, raw)| crate::Deferred::new(wal, raw))
+    }
+
+    /// The undecorated file seam: the journal's own I/O never fires the
+    /// barrier.
+    pub fn raw_fs(&self) -> &dyn Fs {
+        match self.fs.write_ahead() {
+            Some((_, raw)) => raw,
+            None => self.fs,
+        }
+    }
+}
+
+static REAL_FS: crate::RealFs = crate::RealFs;
+static REAL_CLOCK: crate::RealClock = crate::RealClock;
+static NO_FAILPOINTS: crate::NoFailpoints = crate::NoFailpoints;
+
+impl Host<'static> {
+    /// The real platform seams, no faults armed.
+    pub fn real() -> Self {
+        Self {
+            fs: &REAL_FS,
+            clock: &REAL_CLOCK,
+            fp: &NO_FAILPOINTS,
+        }
+    }
+}

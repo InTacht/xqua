@@ -1,0 +1,90 @@
+#![forbid(unsafe_code)]
+//! Test-only fixtures.
+//!
+//! Every fixture lives outside the repository workspace (so nested Cargo and
+//! Git discovery cannot escape into this repo), outside `std::env::temp_dir()`
+//! (which `xqua-home` refuses with `home.in_tmp`), never under `~/.xqua`, and
+//! never under an ambient `XQUA_HOME`. Tests pass the returned path to the
+//! code and to child processes explicitly.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+pub mod registry;
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+// Keep scratch base directories short so `<base>/xt/<tag>-<pid>-<n>/home/run/xquad.sock`
+// stays below the 107-byte Linux and 103-byte macOS Unix socket path limits.
+const MAX_BASE_BYTES: usize = 48;
+
+fn workspace_root() -> PathBuf {
+    let raw = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
+    fs::canonicalize(&raw).unwrap_or(raw)
+}
+
+fn is_usable_base(dir: &Path, ws: &Path, tmp: &Path) -> bool {
+    dir.is_absolute() && !dir.starts_with(ws) && !dir.starts_with(tmp)
+}
+
+fn candidate_bases() -> Vec<PathBuf> {
+    let mut bases = Vec::new();
+    for var in ["CARGO_TARGET_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"] {
+        if let Some(dir) = std::env::var_os(var).map(PathBuf::from) {
+            bases.push(dir);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    {
+        bases.push(home.join(".cache"));
+    }
+    bases
+}
+
+fn scratch_root() -> PathBuf {
+    let ws = workspace_root();
+    let tmp = std::env::temp_dir();
+    let tmp_canon = fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone());
+    let usable = |p: &Path| is_usable_base(p, &ws, &tmp) && is_usable_base(p, &ws, &tmp_canon);
+    let candidates = candidate_bases();
+
+    for dir in &candidates {
+        if usable(dir) && dir.as_os_str().len() <= MAX_BASE_BYTES {
+            return dir.join("xt");
+        }
+    }
+    for dir in &candidates {
+        if usable(dir) {
+            return dir.join("xt");
+        }
+    }
+    ws.join("target").join("xt")
+}
+
+/// A fresh scratch directory unique to this process and call.
+///
+/// The previous contents, if any, are removed before use.
+pub fn scratch(tag: &str) -> PathBuf {
+    let dir = scratch_root().join(format!(
+        "{tag}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create isolated test scratch dir");
+    dir
+}
+
+/// A fresh isolated home directory under the test scratch root.
+pub fn home(tag: &str) -> PathBuf {
+    let dir = scratch(tag).join("home");
+    fs::create_dir_all(&dir).expect("create isolated test home");
+    dir
+}

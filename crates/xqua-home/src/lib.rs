@@ -1,0 +1,426 @@
+#![forbid(unsafe_code)]
+//! The xqua home: resolution, layout creation, forward-only migration, and
+//! configuration. Every file operation goes through the injected `Host`.
+
+use std::{
+    ffi::OsString,
+    path::{Component, Path, PathBuf},
+};
+
+use xqua_os::{Error, FileMode, Fs, FsKind, Host, LockMode, Result, atomic_write, lock_with};
+
+mod config;
+pub mod env;
+
+pub use config::Config;
+pub use env::{Env, MapEnv, RealEnv};
+
+/// The layout version this binary writes and understands.
+pub const HOME_VERSION: u32 = 2;
+
+/// Directories `Home::ensure` creates, relative to the root.
+pub const HOME_DIRS: &[&str] = &[
+    "bin",
+    "cas/blobs",
+    "cas/trees",
+    "cas/packs",
+    "cas/packs/index",
+    "cas/tmp",
+    "cas/locks",
+    "git",
+    "workspaces",
+    "checkouts",
+    "sessions",
+    "evidence",
+    "events",
+    "journal",
+    "journal/index",
+    "build/actions",
+    "build/scratch",
+    "build/vendor/dirs",
+    "build/vendor/staging",
+    "build/vendor/locks",
+    "build/vendor/used",
+    "build/cargo/dirs",
+    "build/cargo/locks",
+    "build/cargo/owners",
+    "build/cargo-homes",
+    "build/engine/dirs",
+    "build/engine/locks",
+    "build/engine/owners",
+    "build/engine/cfg",
+    "build/shared/u",
+    "build/shared/r",
+    "build/shared/claims",
+    "build/shared/scratch",
+    "build/shared/clock",
+    "build/shared/tmp",
+    "build/shared/trash",
+    "build/receipts",
+    "registry",
+    "registry/config",
+    "registry/index",
+    "registry/tmp",
+    "registry/locks/index",
+    "registry/locks/crate",
+    "pkgs",
+    "toolchains",
+    "intel",
+    "loops",
+    "state/roots",
+    "state/trash",
+    "state/quarantine",
+    "run",
+    "logs",
+];
+
+/// The result of one forward migration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Migration {
+    /// Version found before migration.
+    pub from: u32,
+    /// Version after migration.
+    pub to: u32,
+}
+
+/// The one step `xqua-home` cannot perform itself: it has no edge to the
+/// crates that write journal frames, so the caller hands the step in.
+pub trait Upgrade {
+    /// Move a version-1 home's logs behind a durable journal base (spec
+    /// `xqua-phase2qb.md` section 7, steps M1 to M4). Idempotent; called with
+    /// rank 10 held exclusive. The caller writes the version afterwards.
+    fn v1_to_v2(&self, home: &Home, host: &Host<'_>) -> Result<()>;
+}
+
+/// A resolved xqua home root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Home {
+    root: PathBuf,
+    lock_deadline_ns: Option<u64>,
+    lock_timeout_ns: Option<u64>,
+}
+
+impl Home {
+    /// Resolve the home from `XQUA_HOME`, then `$HOME/.xqua`, then
+    /// `%USERPROFILE%\.xqua`. Refuses relative, empty, temporary, and network
+    /// paths. A path that does not exist is resolved from its deepest existing
+    /// ancestor.
+    pub fn resolve(env: &dyn Env, host: &Host<'_>) -> Result<Self> {
+        let raw = env
+            .var("XQUA_HOME")
+            .or_else(|| {
+                env.var("HOME")
+                    .map(|home| format!("{}/.xqua", home.trim_end_matches(['/', '\\'])))
+            })
+            .or_else(|| {
+                env.var("USERPROFILE")
+                    .map(|home| format!("{}/.xqua", home.trim_end_matches(['/', '\\'])))
+            })
+            .ok_or_else(|| {
+                Error::home(
+                    "home.unresolved",
+                    "set XQUA_HOME or HOME (or USERPROFILE on Windows)",
+                )
+            })?;
+        if raw.trim().is_empty() {
+            return Err(Error::home("home.empty", "the home path is empty"));
+        }
+        let path = PathBuf::from(&raw);
+        if !path.is_absolute() {
+            return Err(Error::home(
+                "home.relative",
+                format!("{raw} is not an absolute path"),
+            ));
+        }
+        let normalized = normalize_absolute(&path);
+        let temp = normalize_absolute(&env.temp_dir());
+        if normalized == temp || normalized.starts_with(&temp) {
+            return Err(Error::home(
+                "home.in_tmp",
+                format!("{} is inside the temporary directory", normalized.display()),
+            ));
+        }
+        let resolved = canonicalize_lenient(host.fs, &normalized);
+        let kind = host
+            .fs
+            .fs_kind(&resolved)
+            .map_err(|e| Error::from_io("home.fs_kind", e))?;
+        if kind == FsKind::Network {
+            return Err(Error::home(
+                "home.network_fs",
+                format!(
+                    "{} is on a network filesystem; xqua locks require a local disk",
+                    resolved.display()
+                ),
+            ));
+        }
+        Ok(Self {
+            root: resolved,
+            lock_deadline_ns: None,
+            lock_timeout_ns: None,
+        })
+    }
+
+    /// The absolute home root.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Carry the monotonic deadline every blocking lock wait in this command
+    /// shares. `None` uses each wait's 120 s default.
+    pub fn with_lock_deadline(mut self, deadline_ns: Option<u64>) -> Self {
+        self.lock_deadline_ns = deadline_ns;
+        self
+    }
+
+    /// Carry the `--lock-timeout` duration, so a long command can bound each
+    /// wait instead of its whole run. See [`Home::renew_lock_deadline`].
+    pub fn with_lock_timeout(mut self, timeout_ns: Option<u64>) -> Self {
+        self.lock_timeout_ns = timeout_ns;
+        self
+    }
+
+    /// This home with the deadline restarted at `mono_now_ns` plus the
+    /// timeout. A command whose own work outlasts the timeout (a parallel
+    /// fetch) renews before each wait; without a timeout the home is
+    /// unchanged.
+    pub fn renew_lock_deadline(&self, mono_now_ns: u64) -> Self {
+        let mut home = self.clone();
+        if let Some(timeout) = self.lock_timeout_ns {
+            home.lock_deadline_ns = Some(mono_now_ns.saturating_add(timeout));
+        }
+        home
+    }
+
+    /// The monotonic deadline for blocking lock waits, from `--lock-timeout`.
+    pub fn lock_deadline_ns(&self) -> Option<u64> {
+        self.lock_deadline_ns
+    }
+
+    /// Join a relative path under the root.
+    pub fn path(&self, rel: impl AsRef<Path>) -> PathBuf {
+        self.root.join(rel)
+    }
+
+    /// `<home>/cas/tmp`, the only staging directory.
+    pub fn cas_tmp(&self) -> PathBuf {
+        self.root.join("cas/tmp")
+    }
+
+    /// `<home>/run`, the other allowed temporary directory.
+    pub fn run_dir(&self) -> PathBuf {
+        self.root.join("run")
+    }
+
+    /// Create the layout, version file, and default config. Never overwrites an
+    /// existing config. Idempotent. Uses the spec's 120 s migration deadline.
+    pub fn ensure(&self, host: &Host<'_>) -> Result<()> {
+        self.ensure_with(host, None, None)
+    }
+
+    /// Like [`Home::ensure`], but the rank-10 migration lock waits until
+    /// `lock_deadline_ns` (monotonic). `None` uses the 120 s default, so a CLI
+    /// can pass `--lock-timeout` as `Some(clock.mono_ns() + timeout)`, or by
+    /// calling [`Home::migrate`] directly. A version-1 home is migrated only
+    /// when `upgrade` is given; without one it is `home.migrate_required`.
+    pub fn ensure_with(
+        &self,
+        host: &Host<'_>,
+        lock_deadline_ns: Option<u64>,
+        upgrade: Option<&dyn Upgrade>,
+    ) -> Result<()> {
+        let fs = host.fs;
+        fs.create_dir_all(&self.root)
+            .map_err(|e| Error::from_io("home.create", e))?;
+        for dir in HOME_DIRS {
+            let path = self.root.join(dir);
+            fs.create_dir_all(&path)
+                .map_err(|e| Error::from_io("home.create_dir", e))?;
+        }
+        self.write_version(host)?;
+        self.migrate(host, lock_deadline_ns, upgrade)?;
+        self.write_default_config(host)?;
+        Ok(())
+    }
+
+    /// Read the layout version. A missing file is version 0.
+    pub fn version(&self, host: &Host<'_>) -> Result<u32> {
+        let path = self.root.join("version");
+        match host.fs.read(&path) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                text.trim().parse::<u32>().map_err(|_| {
+                    Error::invariant("home.version_corrupt", "version file is not an integer")
+                })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(Error::from_io("home.version_read", e)),
+        }
+    }
+
+    fn write_version(&self, host: &Host<'_>) -> Result<()> {
+        if host.fs.metadata(&self.root.join("version")).is_ok() {
+            return Ok(());
+        }
+        self.put_version(host)
+    }
+
+    fn put_version(&self, host: &Host<'_>) -> Result<()> {
+        let path = self.root.join("version");
+        atomic_write(
+            host.fs,
+            &self.cas_tmp(),
+            &path,
+            format!("{HOME_VERSION}\n").as_bytes(),
+            FileMode::Private,
+        )
+        .map_err(|e| Error::from_io("home.version_write", e))
+    }
+
+    /// Forward-only migration under the rank-10 lock. A version above this
+    /// binary refuses instead of downgrading. `lock_deadline_ns` is the
+    /// monotonic deadline for the lock; `None` uses the spec's 120 s default.
+    pub fn migrate(
+        &self,
+        host: &Host<'_>,
+        lock_deadline_ns: Option<u64>,
+        upgrade: Option<&dyn Upgrade>,
+    ) -> Result<Migration> {
+        self.migrate_step(host, "1")?;
+        let lock_path = self.root.join(".migrate.lock");
+        let _lock = lock_with(
+            host.fs,
+            &lock_path,
+            LockMode::Exclusive,
+            lock_deadline_ns,
+            host.clock,
+        )?;
+        self.migrate_step(host, "2")?;
+        let from = self.version(host)?;
+        self.migrate_step(host, "3")?;
+        if from > HOME_VERSION {
+            return Err(Error::home(
+                "home.version_ahead",
+                format!("home layout is version {from}; this binary understands {HOME_VERSION}"),
+            ));
+        }
+        // Ordered migration table: version 1 to 2 moves the logs behind the
+        // journal (spec `xqua-phase2qb.md` section 7).
+        if from == 1 {
+            let Some(upgrade) = upgrade else {
+                return Err(Error::home(
+                    "home.migrate_required",
+                    "home layout is version 1; run any xqua command of this release to migrate it",
+                ));
+            };
+            // M0: a daemon of the old release still appends to the legacy
+            // logs. Its liveness lock is unranked and only ever tried, and
+            // the shared hold keeps one from starting until the version is
+            // written.
+            let mut liveness = host
+                .fs
+                .open_lock(&self.root.join("run/xquad.lock"))
+                .map_err(|e| Error::from_io("home.migrate_lock", e))?;
+            // Guard M0: without this check a migration runs under a live
+            // daemon of the old release.
+            if !liveness
+                .try_acquire(LockMode::Shared)
+                .map_err(|e| Error::from_io("home.migrate_lock", e))?
+            {
+                return Err(Error::operational(
+                    "home.migrate_daemon_running",
+                    "a daemon is running on this version-1 home; run `xqua daemon stop` and retry",
+                ));
+            }
+            upgrade.v1_to_v2(self, host)?;
+            self.migrate_step(host, "m5")?;
+            // M5: the version is written only after the base is durable.
+            self.put_version(host)?;
+        }
+        self.migrate_step(host, "4")?;
+        Ok(Migration {
+            from,
+            to: from.max(HOME_VERSION),
+        })
+    }
+
+    fn migrate_step(&self, host: &Host<'_>, step: &str) -> Result<()> {
+        host.fp
+            .check(&format!("home.migrate.{step}"))
+            .map_err(Error::from_fault)
+    }
+
+    fn write_default_config(&self, host: &Host<'_>) -> Result<()> {
+        let path = self.root.join("config.toml");
+        if host.fs.metadata(&path).is_ok() {
+            return Ok(());
+        }
+        let rendered = Config::default().render();
+        atomic_write(
+            host.fs,
+            &self.cas_tmp(),
+            &path,
+            rendered.as_bytes(),
+            FileMode::Private,
+        )
+        .map_err(|e| Error::from_io("home.config_write", e))
+    }
+
+    /// Parse the home config, warning on unknown keys.
+    pub fn config(&self, host: &Host<'_>) -> Result<Config> {
+        let path = self.root.join("config.toml");
+        match host.fs.read(&path) {
+            Ok(bytes) => {
+                let (config, warnings) = Config::parse(&bytes)?;
+                for warning in warnings {
+                    eprintln!("warning: {warning}");
+                }
+                Ok(config)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(Error::from_io("home.config_read", e)),
+        }
+    }
+}
+
+fn normalize_absolute(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(std::path::MAIN_SEPARATOR.to_string()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(name) => out.push(name),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(std::path::MAIN_SEPARATOR.to_string());
+    }
+    out
+}
+
+fn canonicalize_lenient(fs: &dyn Fs, path: &Path) -> PathBuf {
+    let mut existing = path.to_path_buf();
+    let mut tail: Vec<OsString> = Vec::new();
+    while fs.metadata(&existing).is_err() {
+        match existing.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                if !existing.pop() {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    // Resolve every symlink in the deepest existing ancestor, then re-append
+    // the components that do not exist yet verbatim.
+    let mut out = fs.canonicalize(&existing).unwrap_or(existing);
+    for name in tail.iter().rev() {
+        out.push(name);
+    }
+    out
+}

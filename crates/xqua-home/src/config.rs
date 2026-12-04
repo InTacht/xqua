@@ -1,0 +1,456 @@
+//! `config.toml` under the home: typed keys, unknown keys warn, wrong types
+//! refuse.
+
+use std::str::FromStr;
+
+use toml_edit::{DocumentMut, Table};
+use xqua_os::{Error, Result};
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// Home configuration, one struct for `config.toml`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// Total job slots.
+    pub jobs_cpu: u32,
+    /// Total memory budget in bytes.
+    pub mem_bytes: u64,
+    /// Memory reserved per running job in bytes.
+    pub mem_per_job: u64,
+    /// Per-stream captured output ceiling in bytes.
+    pub output_bytes: u64,
+    /// GC disk budget in bytes.
+    pub gc_budget_bytes: u64,
+    /// Minimum age before an unreachable key may be swept.
+    pub gc_grace_secs: u64,
+    /// Whether the optional daemon may start.
+    pub daemon_enabled: bool,
+    /// Registry offline mode.
+    pub registry_offline: bool,
+    /// Index cache TTL in seconds.
+    pub registry_index_ttl_secs: u64,
+    /// `config.json` cache TTL in seconds.
+    pub registry_config_ttl_secs: u64,
+    /// Registry connect timeout.
+    pub registry_connect_timeout_secs: u64,
+    /// Registry read timeout.
+    pub registry_read_timeout_secs: u64,
+    /// Total registry request watchdog.
+    pub registry_request_timeout_secs: u64,
+    /// Total request attempts.
+    pub registry_retries: u32,
+    /// Maximum crate size.
+    pub registry_max_crate_bytes: u64,
+    /// Maximum index or config body size.
+    pub registry_max_index_bytes: u64,
+    /// Summed bridge build dir budget (bridge dirs only).
+    pub build_dir_budget_bytes: u64,
+    /// Summed native engine dir budget.
+    pub build_engine_dir_budget_bytes: u64,
+    /// Ceiling on engine dirs plus bridge build dirs together.
+    pub build_joint_dir_budget_bytes: u64,
+    /// Summed bridge vendor dir budget.
+    pub build_vendor_budget_bytes: u64,
+    /// Per-worktree target dir size that triggers a warning event.
+    pub build_target_budget_bytes: u64,
+    /// Free space under which the bridge evicts, then refuses.
+    pub build_low_disk_bytes: u64,
+    /// Budget of the shared build store (`build/shared`).
+    pub build_shared_budget_bytes: u64,
+    /// Seconds a shared unit waits on a busy claim before a compile bypasses
+    /// it and a script run falls back to its checkout.
+    pub build_shared_claim_wait_secs: u64,
+    /// Seconds a forced shared GC waits for the turnstile and the store lock.
+    pub build_shared_gc_wait_secs: u64,
+    /// Busy skips after which shared GC enters forced mode.
+    pub build_shared_gc_busy_skips: u64,
+    /// Seconds after which a run does a full shared GC pass even with the
+    /// ledger under budget and nothing pending (2p ruling U5).
+    pub build_shared_gc_interval_secs: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let cpu = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(1);
+        Self {
+            jobs_cpu: cpu,
+            mem_bytes: 8 * GIB,
+            mem_per_job: 2 * GIB,
+            output_bytes: 64 * 1024 * 1024,
+            gc_budget_bytes: 10 * GIB,
+            gc_grace_secs: 3600,
+            daemon_enabled: false,
+            registry_offline: false,
+            registry_index_ttl_secs: 600,
+            registry_config_ttl_secs: 3600,
+            registry_connect_timeout_secs: 10,
+            registry_read_timeout_secs: 30,
+            registry_request_timeout_secs: 120,
+            registry_retries: 3,
+            registry_max_crate_bytes: 100 * 1024 * 1024,
+            registry_max_index_bytes: 64 * 1024 * 1024,
+            build_dir_budget_bytes: 100 * GIB,
+            build_engine_dir_budget_bytes: 50 * GIB,
+            build_joint_dir_budget_bytes: 120 * GIB,
+            build_vendor_budget_bytes: 20 * GIB,
+            build_target_budget_bytes: 20 * GIB,
+            build_low_disk_bytes: 2 * GIB,
+            build_shared_budget_bytes: 30 * GIB,
+            build_shared_claim_wait_secs: 120,
+            build_shared_gc_wait_secs: 30,
+            build_shared_gc_busy_skips: 3,
+            build_shared_gc_interval_secs: 3600,
+        }
+    }
+}
+
+impl Config {
+    /// Parse `config.toml`. Returns the config plus warnings for unknown keys.
+    pub fn parse(bytes: &[u8]) -> Result<(Self, Vec<String>)> {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| Error::operational("config.utf8", "config.toml is not UTF-8"))?;
+        let doc = DocumentMut::from_str(text)
+            .map_err(|e| Error::operational("config.parse", e.to_string()))?;
+        let mut warnings = Vec::new();
+        for (key, _) in doc.iter() {
+            if !matches!(key, "jobs" | "gc" | "daemon" | "registry" | "build") {
+                warnings.push(format!("unknown config key [{key}]"));
+            }
+        }
+        let defaults = Self::default();
+        let jobs = table(&doc, "jobs", &mut warnings)?;
+        let gc = table(&doc, "gc", &mut warnings)?;
+        let daemon = table(&doc, "daemon", &mut warnings)?;
+        let registry = table(&doc, "registry", &mut warnings)?;
+        let build = table(&doc, "build", &mut warnings)?;
+
+        let mut config = defaults;
+        if let Some(jobs) = jobs {
+            config.jobs_cpu = u32_field(jobs, "cpu", defaults.jobs_cpu, &mut warnings)?;
+            config.mem_bytes = u64_field(jobs, "mem_bytes", defaults.mem_bytes, &mut warnings)?;
+            config.mem_per_job =
+                u64_field(jobs, "mem_per_job", defaults.mem_per_job, &mut warnings)?;
+            config.output_bytes =
+                u64_field(jobs, "output_bytes", defaults.output_bytes, &mut warnings)?;
+            unknown_keys(
+                jobs,
+                &["cpu", "mem_bytes", "mem_per_job", "output_bytes"],
+                "jobs",
+                &mut warnings,
+            );
+        }
+        if let Some(gc) = gc {
+            config.gc_budget_bytes =
+                u64_field(gc, "budget_bytes", defaults.gc_budget_bytes, &mut warnings)?;
+            config.gc_grace_secs =
+                u64_field(gc, "grace_secs", defaults.gc_grace_secs, &mut warnings)?;
+            unknown_keys(gc, &["budget_bytes", "grace_secs"], "gc", &mut warnings);
+        }
+        if let Some(daemon) = daemon {
+            config.daemon_enabled =
+                bool_field(daemon, "enabled", defaults.daemon_enabled, &mut warnings)?;
+            unknown_keys(daemon, &["enabled"], "daemon", &mut warnings);
+        }
+        if let Some(registry) = registry {
+            config.registry_offline = bool_field(
+                registry,
+                "offline",
+                defaults.registry_offline,
+                &mut warnings,
+            )?;
+            config.registry_index_ttl_secs = u64_field(
+                registry,
+                "index_ttl_secs",
+                defaults.registry_index_ttl_secs,
+                &mut warnings,
+            )?;
+            config.registry_config_ttl_secs = u64_field(
+                registry,
+                "config_ttl_secs",
+                defaults.registry_config_ttl_secs,
+                &mut warnings,
+            )?;
+            config.registry_connect_timeout_secs = u64_field(
+                registry,
+                "connect_timeout_secs",
+                defaults.registry_connect_timeout_secs,
+                &mut warnings,
+            )?;
+            config.registry_read_timeout_secs = u64_field(
+                registry,
+                "read_timeout_secs",
+                defaults.registry_read_timeout_secs,
+                &mut warnings,
+            )?;
+            config.registry_request_timeout_secs = u64_field(
+                registry,
+                "request_timeout_secs",
+                defaults.registry_request_timeout_secs,
+                &mut warnings,
+            )?;
+            config.registry_retries = u32_field(
+                registry,
+                "retries",
+                defaults.registry_retries,
+                &mut warnings,
+            )?;
+            config.registry_max_crate_bytes = u64_field(
+                registry,
+                "max_crate_bytes",
+                defaults.registry_max_crate_bytes,
+                &mut warnings,
+            )?;
+            config.registry_max_index_bytes = u64_field(
+                registry,
+                "max_index_bytes",
+                defaults.registry_max_index_bytes,
+                &mut warnings,
+            )?;
+            unknown_keys(
+                registry,
+                &[
+                    "offline",
+                    "index_ttl_secs",
+                    "config_ttl_secs",
+                    "connect_timeout_secs",
+                    "read_timeout_secs",
+                    "request_timeout_secs",
+                    "retries",
+                    "max_crate_bytes",
+                    "max_index_bytes",
+                ],
+                "registry",
+                &mut warnings,
+            );
+        }
+        if let Some(build) = build {
+            config.build_dir_budget_bytes = u64_field(
+                build,
+                "dir_budget_bytes",
+                defaults.build_dir_budget_bytes,
+                &mut warnings,
+            )?;
+            config.build_engine_dir_budget_bytes = u64_field(
+                build,
+                "engine_dir_budget_bytes",
+                defaults.build_engine_dir_budget_bytes,
+                &mut warnings,
+            )?;
+            config.build_joint_dir_budget_bytes = u64_field(
+                build,
+                "joint_dir_budget_bytes",
+                defaults.build_joint_dir_budget_bytes,
+                &mut warnings,
+            )?;
+            config.build_vendor_budget_bytes = u64_field(
+                build,
+                "vendor_budget_bytes",
+                defaults.build_vendor_budget_bytes,
+                &mut warnings,
+            )?;
+            config.build_target_budget_bytes = u64_field(
+                build,
+                "target_budget_bytes",
+                defaults.build_target_budget_bytes,
+                &mut warnings,
+            )?;
+            config.build_low_disk_bytes = u64_field(
+                build,
+                "low_disk_bytes",
+                defaults.build_low_disk_bytes,
+                &mut warnings,
+            )?;
+            config.build_shared_budget_bytes = u64_field(
+                build,
+                "shared_budget_bytes",
+                defaults.build_shared_budget_bytes,
+                &mut warnings,
+            )?;
+            config.build_shared_claim_wait_secs = u64_field(
+                build,
+                "shared_claim_wait_secs",
+                defaults.build_shared_claim_wait_secs,
+                &mut warnings,
+            )?;
+            config.build_shared_gc_wait_secs = u64_field(
+                build,
+                "shared_gc_wait_secs",
+                defaults.build_shared_gc_wait_secs,
+                &mut warnings,
+            )?;
+            config.build_shared_gc_busy_skips = u64_field(
+                build,
+                "shared_gc_busy_skips",
+                defaults.build_shared_gc_busy_skips,
+                &mut warnings,
+            )?;
+            config.build_shared_gc_interval_secs = u64_field(
+                build,
+                "shared_gc_interval_secs",
+                defaults.build_shared_gc_interval_secs,
+                &mut warnings,
+            )?;
+            unknown_keys(
+                build,
+                &[
+                    "dir_budget_bytes",
+                    "engine_dir_budget_bytes",
+                    "joint_dir_budget_bytes",
+                    "vendor_budget_bytes",
+                    "target_budget_bytes",
+                    "low_disk_bytes",
+                    "shared_budget_bytes",
+                    "shared_claim_wait_secs",
+                    "shared_gc_wait_secs",
+                    "shared_gc_busy_skips",
+                    "shared_gc_interval_secs",
+                ],
+                "build",
+                &mut warnings,
+            );
+        }
+        Ok((config, warnings))
+    }
+
+    /// Render the canonical default file.
+    pub fn render(&self) -> String {
+        format!(
+            "[jobs]\ncpu = {}\nmem_bytes = {}\nmem_per_job = {}\noutput_bytes = {}\n\n\
+             [gc]\nbudget_bytes = {}\ngrace_secs = {}\n\n\
+             [daemon]\nenabled = {}\n\n\
+             [registry]\noffline = {}\nindex_ttl_secs = {}\nconfig_ttl_secs = {}\n\
+             connect_timeout_secs = {}\nread_timeout_secs = {}\nrequest_timeout_secs = {}\n\
+             retries = {}\nmax_crate_bytes = {}\nmax_index_bytes = {}\n\n\
+             [build]\ndir_budget_bytes = {}\nengine_dir_budget_bytes = {}\n\
+             joint_dir_budget_bytes = {}\nvendor_budget_bytes = {}\n\
+             target_budget_bytes = {}\nlow_disk_bytes = {}\n\
+             shared_budget_bytes = {}\nshared_claim_wait_secs = {}\n\
+             shared_gc_wait_secs = {}\nshared_gc_busy_skips = {}\n\
+             shared_gc_interval_secs = {}\n",
+            self.jobs_cpu,
+            self.mem_bytes,
+            self.mem_per_job,
+            self.output_bytes,
+            self.gc_budget_bytes,
+            self.gc_grace_secs,
+            self.daemon_enabled,
+            self.registry_offline,
+            self.registry_index_ttl_secs,
+            self.registry_config_ttl_secs,
+            self.registry_connect_timeout_secs,
+            self.registry_read_timeout_secs,
+            self.registry_request_timeout_secs,
+            self.registry_retries,
+            self.registry_max_crate_bytes,
+            self.registry_max_index_bytes,
+            self.build_dir_budget_bytes,
+            self.build_engine_dir_budget_bytes,
+            self.build_joint_dir_budget_bytes,
+            self.build_vendor_budget_bytes,
+            self.build_target_budget_bytes,
+            self.build_low_disk_bytes,
+            self.build_shared_budget_bytes,
+            self.build_shared_claim_wait_secs,
+            self.build_shared_gc_wait_secs,
+            self.build_shared_gc_busy_skips,
+            self.build_shared_gc_interval_secs
+        )
+    }
+}
+
+fn table<'a>(
+    doc: &'a DocumentMut,
+    name: &str,
+    warnings: &mut Vec<String>,
+) -> Result<Option<&'a Table>> {
+    match doc.get(name) {
+        None => Ok(None),
+        Some(item) => match item.as_table() {
+            Some(table) => Ok(Some(table)),
+            None => {
+                warnings.push(format!("[{name}] is not a table"));
+                Err(Error::operational(
+                    "config.type",
+                    format!("[{name}] must be a table"),
+                ))
+            }
+        },
+    }
+}
+
+fn u64_field(table: &Table, name: &str, default: u64, _warnings: &mut [String]) -> Result<u64> {
+    match table.get(name) {
+        None => Ok(default),
+        Some(item) => item
+            .as_integer()
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or_else(|| {
+                Error::operational(
+                    "config.type",
+                    format!("{name} must be a non-negative integer"),
+                )
+            }),
+    }
+}
+
+fn u32_field(table: &Table, name: &str, default: u32, _warnings: &mut [String]) -> Result<u32> {
+    match table.get(name) {
+        None => Ok(default),
+        Some(item) => item
+            .as_integer()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| {
+                Error::operational(
+                    "config.type",
+                    format!("{name} must be a non-negative 32-bit integer"),
+                )
+            }),
+    }
+}
+
+fn bool_field(table: &Table, name: &str, default: bool, _warnings: &mut [String]) -> Result<bool> {
+    match table.get(name) {
+        None => Ok(default),
+        Some(item) => item
+            .as_bool()
+            .ok_or_else(|| Error::operational("config.type", format!("{name} must be a boolean"))),
+    }
+}
+
+fn unknown_keys(table: &Table, known: &[&str], section: &str, warnings: &mut Vec<String>) {
+    for (key, _) in table.iter() {
+        if !known.contains(&key) {
+            warnings.push(format!("unknown config key [{section}] {key}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_home_config_shared_keys() {
+        let defaults = Config::default();
+        assert_eq!(defaults.build_shared_budget_bytes, 30 * GIB);
+        assert_eq!(defaults.build_shared_claim_wait_secs, 120);
+        assert_eq!(defaults.build_shared_gc_wait_secs, 30);
+        assert_eq!(defaults.build_shared_gc_busy_skips, 3);
+        assert_eq!(defaults.build_shared_gc_interval_secs, 3600);
+        let (config, warnings) = Config::parse(
+            b"[build]\nshared_budget_bytes = 0\nshared_claim_wait_secs = 2\nshared_gc_wait_secs = 5\nshared_gc_busy_skips = 1\n",
+        )
+        .expect("parse");
+        assert!(warnings.is_empty(), "known keys: {warnings:?}");
+        assert_eq!(config.build_shared_budget_bytes, 0);
+        assert_eq!(config.build_shared_claim_wait_secs, 2);
+        assert_eq!(config.build_shared_gc_wait_secs, 5);
+        assert_eq!(config.build_shared_gc_busy_skips, 1);
+        let (rendered, warnings) = Config::parse(defaults.render().as_bytes()).expect("render");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(rendered, defaults);
+        assert!(Config::parse(b"[build]\nshared_budget_bytes = -1\n").is_err());
+    }
+}

@@ -1,0 +1,1 @@
+./generate.sh v4-two-sources <empty work dir outside /tmp> > v4-two-sources/Cargo.lock

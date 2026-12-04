@@ -1,0 +1,610 @@
+//! `SimFs`: the xqua `Fs` seam over `xqua_rs::SimEphemeralFs`.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{self, Read, Write},
+    path::{Component, Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use xqua_os::{DirEntry, FileMode, Fs, FsKind, LockHandle, LockMode, Meta};
+use xqua_rs::{EphemeralFsConfig, NodeId, SimEphemeralFs, VirtualFile, VirtualFs};
+
+/// One simulated lock file: at most one exclusive holder or many shared ones.
+#[derive(Debug, Default)]
+struct LockEntry {
+    exclusive: Option<u64>,
+    shared: BTreeSet<u64>,
+}
+
+/// An in-memory filesystem driven by the xqua-rs ephemeral filesystem.
+pub struct SimFs {
+    inner: SimEphemeralFs,
+    node: NodeId,
+    dirs: Mutex<BTreeSet<PathBuf>>,
+    files: Mutex<BTreeSet<PathBuf>>,
+    readonly: Mutex<BTreeSet<PathBuf>>,
+    symlinks: Mutex<BTreeMap<PathBuf, PathBuf>>,
+    mtimes: Mutex<BTreeMap<PathBuf, u64>>,
+    now_ms: AtomicU64,
+    kind: Mutex<FsKind>,
+    /// Simulated in-flight locks, keyed by normalized path. This makes shared
+    /// and exclusive contention real inside one simulation, exactly as `flock`
+    /// contends between two file descriptors of one real process.
+    locks: Arc<Mutex<BTreeMap<PathBuf, LockEntry>>>,
+    next_lock_id: Arc<AtomicU64>,
+    /// Directory entries created (written or renamed into place) whose
+    /// parent directory has not been fsynced since: a power loss could drop
+    /// them, whoever created them.
+    pending: Mutex<BTreeSet<PathBuf>>,
+    /// Directories whose next `sync_dir` fails once, as a crash between a
+    /// rename and its directory fsync would leave it.
+    fail_sync_dir: Mutex<BTreeSet<PathBuf>>,
+    /// Per file, the length its last successful `sync_file` covered. A file
+    /// absent from the map was never fsynced.
+    synced: Mutex<BTreeMap<PathBuf, u64>>,
+}
+
+/// What a power loss leaves of one file's unsynced suffix
+/// ([`SimFs::power_loss`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Suffix {
+    /// The bytes survive as written.
+    Keep,
+    /// The length survives, the bytes read as zeros.
+    Zero,
+    /// The file ends at its synced length.
+    Drop,
+    /// The suffix is replaced by these bytes (a partial or damaged survival).
+    Edit(Vec<u8>),
+}
+
+impl SimFs {
+    /// A new simulated filesystem on a local-kind mount.
+    pub fn new() -> Self {
+        let inner = SimEphemeralFs::new(EphemeralFsConfig::default());
+        let node = NodeId("xqua-sim".to_string());
+        inner.on_node_create(&node, 0);
+        Self {
+            inner,
+            node,
+            dirs: Mutex::new(BTreeSet::new()),
+            files: Mutex::new(BTreeSet::new()),
+            readonly: Mutex::new(BTreeSet::new()),
+            symlinks: Mutex::new(BTreeMap::new()),
+            mtimes: Mutex::new(BTreeMap::new()),
+            now_ms: AtomicU64::new(1_000_000),
+            kind: Mutex::new(FsKind::Local),
+            locks: Arc::new(Mutex::new(BTreeMap::new())),
+            next_lock_id: Arc::new(AtomicU64::new(0)),
+            pending: Mutex::new(BTreeSet::new()),
+            fail_sync_dir: Mutex::new(BTreeSet::new()),
+            synced: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// The length of `p` its last `sync_file` covered (0 when never synced).
+    pub fn synced_len(&self, p: &Path) -> u64 {
+        self.synced
+            .lock()
+            .expect("synced")
+            .get(&vpath(p))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Simulate a power loss. Every file whose directory entry is still
+    /// pending (created or renamed into place with no `sync_dir` of its
+    /// parent since) is dropped. For every other file with bytes past its
+    /// synced length, `plan` receives the path and that unsynced suffix and
+    /// decides what survives. Afterwards every surviving byte is durable.
+    pub fn power_loss(&self, mut plan: impl FnMut(&Path, &[u8]) -> Suffix) {
+        let pending: Vec<PathBuf> = self
+            .pending
+            .lock()
+            .expect("pending")
+            .iter()
+            .cloned()
+            .collect();
+        for path in pending {
+            if self.files.lock().expect("files").contains(&path) {
+                let _ = self.remove_file(&path);
+            }
+        }
+        self.pending.lock().expect("pending").clear();
+        let files: Vec<PathBuf> = self.files.lock().expect("files").iter().cloned().collect();
+        for path in files {
+            let Ok(bytes) = self.read(&path) else {
+                continue;
+            };
+            let synced = (self.synced_len(&path) as usize).min(bytes.len());
+            if synced < bytes.len() {
+                let tail = match plan(&path, &bytes[synced..]) {
+                    Suffix::Keep => bytes[synced..].to_vec(),
+                    Suffix::Zero => vec![0; bytes.len() - synced],
+                    Suffix::Drop => Vec::new(),
+                    Suffix::Edit(tail) => tail,
+                };
+                let mut next = bytes[..synced].to_vec();
+                next.extend_from_slice(&tail);
+                if let Ok(file) = self.inner.create(&self.node, &path.to_string_lossy()) {
+                    let _ = file.write_all_at(&next, 0);
+                }
+            }
+            let len = self.read(&path).map(|b| b.len() as u64).unwrap_or(0);
+            self.synced.lock().expect("synced").insert(path, len);
+        }
+    }
+
+    fn unsynced(&self, vp: &Path) {
+        self.synced.lock().expect("synced").remove(vp);
+    }
+
+    /// Make the next `sync_dir` of `dir` fail once without syncing.
+    pub fn fail_sync_dir_once(&self, dir: &Path) {
+        self.fail_sync_dir
+            .lock()
+            .expect("fail sync dir")
+            .insert(vpath(dir));
+    }
+
+    /// True when `p` exists and its directory entry survives a power loss:
+    /// its parent was fsynced after the entry was created.
+    pub fn entry_durable(&self, p: &Path) -> bool {
+        self.exists(p) && !self.pending.lock().expect("pending").contains(&vpath(p))
+    }
+
+    fn created(&self, vp: &Path) {
+        self.pending
+            .lock()
+            .expect("pending")
+            .insert(vp.to_path_buf());
+    }
+
+    /// A new simulated filesystem reporting the given mount kind.
+    pub fn with_fs_kind(kind: FsKind) -> Self {
+        let fs = Self::new();
+        fs.set_fs_kind(kind);
+        fs
+    }
+
+    /// Override the mount classification.
+    pub fn set_fs_kind(&self, kind: FsKind) {
+        *self.kind.lock().expect("kind") = kind;
+    }
+
+    /// Advance the simulated wall clock used for file mtimes.
+    pub fn advance_ms(&self, ms: u64) {
+        self.now_ms.fetch_add(ms, Ordering::AcqRel);
+    }
+
+    /// Current simulated wall clock in milliseconds.
+    pub fn now_ms(&self) -> u64 {
+        self.now_ms.load(Ordering::Acquire)
+    }
+
+    /// True when a path exists as a file, directory, or link.
+    pub fn exists(&self, p: &Path) -> bool {
+        let vp = vpath(p);
+        self.dirs.lock().expect("dirs").contains(&vp)
+            || self.files.lock().expect("files").contains(&vp)
+            || self.symlinks.lock().expect("links").contains_key(&vp)
+    }
+
+    fn ensure_parent(&self, vp: &Path) -> io::Result<()> {
+        let Some(parent) = vp.parent() else {
+            return Ok(());
+        };
+        let mut dirs = self.dirs.lock().expect("dirs");
+        let mut mtimes = self.mtimes.lock().expect("mtimes");
+        let mut acc = PathBuf::new();
+        for component in parent.components() {
+            if let Component::Normal(name) = component {
+                acc.push(name);
+                dirs.insert(acc.clone());
+                mtimes.insert(acc.clone(), self.now_ms());
+            }
+        }
+        Ok(())
+    }
+
+    fn touch(&self, vp: &Path) {
+        self.mtimes
+            .lock()
+            .expect("mtimes")
+            .insert(vp.to_path_buf(), self.now_ms());
+    }
+}
+
+impl Default for SimFs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for SimFs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SimFs")
+            .field("files", &self.files.lock().map(|s| s.len()).unwrap_or(0))
+            .finish()
+    }
+}
+
+impl Fs for SimFs {
+    fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
+        self.inner.read(&self.node, &key(p)?)
+    }
+
+    fn open_read(&self, p: &Path) -> io::Result<Box<dyn Read>> {
+        let file = self.inner.open_read(&self.node, &key(p)?)?;
+        Ok(Box::new(SimReader { file, offset: 0 }))
+    }
+
+    fn read_dir(&self, p: &Path) -> io::Result<Vec<DirEntry>> {
+        let vp = vpath(p);
+        if !self.dirs.lock().expect("dirs").contains(&vp) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "directory not found",
+            ));
+        }
+        let mut seen: BTreeMap<String, bool> = BTreeMap::new();
+        for dir in self.dirs.lock().expect("dirs").iter() {
+            if dir.parent() == Some(vp.as_path())
+                && let Some(name) = dir.file_name()
+            {
+                seen.insert(name.to_string_lossy().into_owned(), true);
+            }
+        }
+        for file in self.files.lock().expect("files").iter() {
+            if file.parent() == Some(vp.as_path())
+                && let Some(name) = file.file_name()
+            {
+                seen.insert(name.to_string_lossy().into_owned(), false);
+            }
+        }
+        for link in self.symlinks.lock().expect("links").keys() {
+            if link.parent() == Some(vp.as_path())
+                && let Some(name) = link.file_name()
+            {
+                seen.insert(name.to_string_lossy().into_owned(), false);
+            }
+        }
+        Ok(seen
+            .into_iter()
+            .map(|(name, is_dir)| DirEntry { name, is_dir })
+            .collect())
+    }
+
+    fn metadata(&self, p: &Path) -> io::Result<Meta> {
+        let vp = vpath(p);
+        let modified_ms = self.mtimes.lock().expect("mtimes").get(&vp).copied();
+        if self.dirs.lock().expect("dirs").contains(&vp) {
+            return Ok(Meta {
+                len: 0,
+                is_dir: true,
+                readonly: self.readonly.lock().expect("ro").contains(&vp),
+                modified_ms,
+            });
+        }
+        if self.symlinks.lock().expect("links").contains_key(&vp) {
+            return Ok(Meta {
+                len: 0,
+                is_dir: false,
+                readonly: false,
+                modified_ms,
+            });
+        }
+        let meta = self.inner.metadata(&self.node, &key(p)?)?;
+        Ok(Meta {
+            len: meta.len,
+            is_dir: meta.is_dir,
+            readonly: self.readonly.lock().expect("ro").contains(&vp),
+            modified_ms,
+        })
+    }
+
+    fn create_dir_all(&self, p: &Path) -> io::Result<()> {
+        let vp = vpath(p);
+        let mut dirs = self.dirs.lock().expect("dirs");
+        let mut mtimes = self.mtimes.lock().expect("mtimes");
+        let mut acc = PathBuf::new();
+        for component in vp.components() {
+            if let Component::Normal(name) = component {
+                acc.push(name);
+                dirs.insert(acc.clone());
+                mtimes.insert(acc.clone(), self.now_ms());
+            }
+        }
+        Ok(())
+    }
+
+    fn write_new(&self, p: &Path, bytes: &[u8], mode: FileMode) -> io::Result<()> {
+        let vp = vpath(p);
+        if self.files.lock().expect("files").contains(&vp) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "file exists"));
+        }
+        self.ensure_parent(&vp)?;
+        let file = self.inner.create(&self.node, &key(p)?)?;
+        file.write_all_at(bytes, 0)?;
+        self.files.lock().expect("files").insert(vp.clone());
+        if mode.is_readonly() {
+            self.readonly.lock().expect("ro").insert(vp.clone());
+        }
+        self.touch(&vp);
+        self.created(&vp);
+        self.unsynced(&vp);
+        Ok(())
+    }
+
+    fn create_writer(&self, p: &Path, mode: FileMode) -> io::Result<Box<dyn Write>> {
+        let vp = vpath(p);
+        self.ensure_parent(&vp)?;
+        let file = self.inner.create(&self.node, &key(p)?)?;
+        self.files.lock().expect("files").insert(vp.clone());
+        if mode.is_readonly() {
+            self.readonly.lock().expect("ro").insert(vp.clone());
+        }
+        self.touch(&vp);
+        self.created(&vp);
+        self.unsynced(&vp);
+        Ok(Box::new(SimWriter { file, offset: 0 }))
+    }
+
+    fn append(&self, p: &Path, bytes: &[u8]) -> io::Result<()> {
+        let vp = vpath(p);
+        self.ensure_parent(&vp)?;
+        let existing = if self.files.lock().expect("files").contains(&vp) {
+            self.inner.read(&self.node, &key(p)?)?
+        } else {
+            Vec::new()
+        };
+        let file = self.inner.open_rw(&self.node, &key(p)?, true, false)?;
+        file.write_all_at(bytes, existing.len() as u64)?;
+        self.files.lock().expect("files").insert(vp.clone());
+        self.touch(&vp);
+        Ok(())
+    }
+
+    fn truncate(&self, p: &Path, len: u64) -> io::Result<()> {
+        let vp = vpath(p);
+        let bytes = self.inner.read(&self.node, &key(p)?)?;
+        if (len as usize) > bytes.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the simulated truncate only shortens",
+            ));
+        }
+        // The same file (its directory entry and pending state are kept),
+        // shorter: a later power loss cannot bring the cut bytes back.
+        let file = self.inner.create(&self.node, &key(p)?)?;
+        file.write_all_at(&bytes[..len as usize], 0)?;
+        let mut synced = self.synced.lock().expect("synced");
+        if let Some(covered) = synced.get_mut(&vp) {
+            *covered = (*covered).min(len);
+        }
+        self.touch(&vp);
+        Ok(())
+    }
+
+    fn sync_file(&self, p: &Path) -> io::Result<()> {
+        let file = self.inner.open_read(&self.node, &key(p)?)?;
+        file.sync_all()?;
+        let len = file.metadata()?.len;
+        self.synced.lock().expect("synced").insert(vpath(p), len);
+        Ok(())
+    }
+
+    fn sync_dir(&self, p: &Path) -> io::Result<()> {
+        let dir = vpath(p);
+        if self
+            .fail_sync_dir
+            .lock()
+            .expect("fail sync dir")
+            .remove(&dir)
+        {
+            return Err(io::Error::other("injected directory fsync failure"));
+        }
+        self.pending
+            .lock()
+            .expect("pending")
+            .retain(|entry| entry.parent() != Some(dir.as_path()));
+        Ok(())
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let from_v = vpath(from);
+        let to_v = vpath(to);
+        self.ensure_parent(&to_v)?;
+        self.inner.rename(&self.node, &key(from)?, &key(to)?)?;
+        if self.files.lock().expect("files").remove(&from_v) {
+            self.files.lock().expect("files").insert(to_v.clone());
+        }
+        if self.dirs.lock().expect("dirs").remove(&from_v) {
+            self.dirs.lock().expect("dirs").insert(to_v.clone());
+        }
+        if let Some(target) = self.symlinks.lock().expect("links").remove(&from_v) {
+            self.symlinks
+                .lock()
+                .expect("links")
+                .insert(to_v.clone(), target);
+        }
+        if self.readonly.lock().expect("ro").remove(&from_v) {
+            self.readonly.lock().expect("ro").insert(to_v.clone());
+        }
+        self.touch(&to_v);
+        {
+            let mut synced = self.synced.lock().expect("synced");
+            match synced.remove(&from_v) {
+                Some(len) => synced.insert(to_v.clone(), len),
+                None => synced.remove(&to_v),
+            };
+        }
+        let mut pending = self.pending.lock().expect("pending");
+        pending.remove(&from_v);
+        pending.insert(to_v);
+        Ok(())
+    }
+
+    fn remove_file(&self, p: &Path) -> io::Result<()> {
+        let vp = vpath(p);
+        if self.symlinks.lock().expect("links").remove(&vp).is_some() {
+            return Ok(());
+        }
+        self.inner.remove_file(&self.node, &key(p)?)?;
+        self.files.lock().expect("files").remove(&vp);
+        self.readonly.lock().expect("ro").remove(&vp);
+        self.mtimes.lock().expect("mtimes").remove(&vp);
+        self.pending.lock().expect("pending").remove(&vp);
+        self.unsynced(&vp);
+        Ok(())
+    }
+
+    fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let bytes = self.read(from)?;
+        self.write_new(to, &bytes, FileMode::Private)
+    }
+
+    fn set_readonly(&self, p: &Path, on: bool) -> io::Result<()> {
+        let vp = vpath(p);
+        if on {
+            self.readonly.lock().expect("ro").insert(vp);
+        } else {
+            self.readonly.lock().expect("ro").remove(&vp);
+        }
+        Ok(())
+    }
+
+    fn fs_kind(&self, _p: &Path) -> io::Result<FsKind> {
+        Ok(*self.kind.lock().expect("kind"))
+    }
+
+    fn open_lock(&self, p: &Path) -> io::Result<Box<dyn LockHandle>> {
+        let vp = vpath(p);
+        self.ensure_parent(&vp)?;
+        let id = self.next_lock_id.fetch_add(1, Ordering::AcqRel) + 1;
+        Ok(Box::new(SimLock {
+            locks: Arc::clone(&self.locks),
+            path: vp,
+            id,
+            held: false,
+        }))
+    }
+}
+
+fn vpath(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in p.components() {
+        match component {
+            Component::Normal(name) => out.push(name),
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    out
+}
+
+fn key(p: &Path) -> io::Result<String> {
+    let vp = vpath(p);
+    if vp.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty simulated path",
+        ));
+    }
+    Ok(vp.to_string_lossy().into_owned())
+}
+
+struct SimReader {
+    file: Arc<dyn VirtualFile>,
+    offset: u64,
+}
+
+impl Read for SimReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.file.read_at(buf, self.offset)?;
+        self.offset += read as u64;
+        Ok(read)
+    }
+}
+
+struct SimWriter {
+    file: Arc<dyn VirtualFile>,
+    offset: u64,
+}
+
+impl Write for SimWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file.write_all_at(buf, self.offset)?;
+        self.offset += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct SimLock {
+    locks: Arc<Mutex<BTreeMap<PathBuf, LockEntry>>>,
+    path: PathBuf,
+    id: u64,
+    held: bool,
+}
+
+impl LockHandle for SimLock {
+    fn try_acquire(&mut self, mode: LockMode) -> io::Result<bool> {
+        if self.held {
+            return Ok(true);
+        }
+        let mut table = self.locks.lock().expect("locks");
+        let entry = table.entry(self.path.clone()).or_default();
+        let free = match mode {
+            LockMode::Exclusive => entry.exclusive.is_none() && entry.shared.is_empty(),
+            LockMode::Shared => entry.exclusive.is_none(),
+        };
+        if !free {
+            return Ok(false);
+        }
+        match mode {
+            LockMode::Exclusive => entry.exclusive = Some(self.id),
+            LockMode::Shared => {
+                entry.shared.insert(self.id);
+            }
+        }
+        self.held = true;
+        Ok(true)
+    }
+
+    fn release(&mut self) -> io::Result<()> {
+        if !self.held {
+            return Ok(());
+        }
+        let mut table = self.locks.lock().expect("locks");
+        if let Some(entry) = table.get_mut(&self.path) {
+            if entry.exclusive == Some(self.id) {
+                entry.exclusive = None;
+            }
+            entry.shared.remove(&self.id);
+            if entry.exclusive.is_none() && entry.shared.is_empty() {
+                table.remove(&self.path);
+            }
+        }
+        self.held = false;
+        Ok(())
+    }
+}
+
+impl Drop for SimLock {
+    fn drop(&mut self) {
+        // A simulated process crash unwinds or returns through the operation,
+        // so the handle drops here and the lock is released, just as the OS
+        // releases a dead process's flock.
+        let _ = self.release();
+    }
+}
