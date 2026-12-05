@@ -268,10 +268,10 @@ fn test_bridge_arg_refusals() {
             "{engine:?}"
         );
     }
-    for later in [s(&["xqua", "clippy"]), s(&["xqua", "clippy", "--release"])] {
-        let error = parse_bridge_argv(&later).expect_err("later slice");
-        assert_eq!(error.code, "conformance.unsupported", "{later:?}");
-        assert_eq!(error.message, "clippy is a later slice; use --via cargo");
+    for clippy in [s(&["xqua", "clippy"]), s(&["xqua", "clippy", "--release"])] {
+        let error = parse_bridge_argv(&clippy).expect_err("clippy unsupported");
+        assert_eq!(error.code, "conformance.unsupported", "{clippy:?}");
+        assert_eq!(error.message, "the native engine does not run clippy; use --via cargo");
     }
     for unsupported in [
         s(&["xqua", "build", "--via", "native"]),

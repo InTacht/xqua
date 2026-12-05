@@ -4,7 +4,7 @@
 //!
 //! This is the only crate allowed network access. It adds no async runtime:
 //! blocking I/O with a bounded thread pool keeps the isolation the crate
-//! boundary already gives us, and a later slice may switch inside this crate.
+//! boundary already gives us, and any later switch stays inside this crate.
 
 pub mod cache;
 pub mod extract;

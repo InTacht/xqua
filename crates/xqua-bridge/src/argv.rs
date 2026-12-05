@@ -31,10 +31,10 @@ fn unsupported() -> Error {
     )
 }
 
-fn later_slice() -> Error {
+fn clippy_unsupported() -> Error {
     Error::operational(
         "conformance.unsupported",
-        "clippy is a later slice; use --via cargo",
+        "the native engine does not run clippy; use --via cargo",
     )
 }
 
@@ -75,7 +75,7 @@ pub fn parse_bridge_argv(argv: &[String]) -> Result<Option<BridgeArgs>> {
     let Some(index) = index else {
         return match sub {
             Sub::Build | Sub::Check | Sub::Test => Ok(None),
-            Sub::Clippy => Err(later_slice()),
+            Sub::Clippy => Err(clippy_unsupported()),
         };
     };
     if !before.is_empty() {

@@ -1589,7 +1589,7 @@ fn test_bridge_clippy_still_refused() {
     let body: Value = serde_json::from_slice(&out.stdout).expect("json");
     assert_eq!(
         body["error"]["message"],
-        "clippy is a later slice; use --via cargo"
+        "the native engine does not run clippy; use --via cargo"
     );
 }
 

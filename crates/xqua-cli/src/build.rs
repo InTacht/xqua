@@ -399,7 +399,7 @@ pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Valu
     let args = xqua_bridge::parse_bridge_argv(&cli.argv)?.ok_or_else(|| {
         Error::operational(
             "conformance.unsupported",
-            "clippy is a later slice; use --via cargo",
+            "the native engine does not run clippy; use --via cargo",
         )
     })?;
     let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;

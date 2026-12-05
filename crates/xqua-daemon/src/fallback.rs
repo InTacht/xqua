@@ -59,7 +59,7 @@ pub fn submit(
 
 /// The daemon cannot serve on this platform.
 pub fn serve() -> i32 {
-    eprintln!("xquad: daemon.unsupported: the daemon is unix only in phase 1");
+    eprintln!("xquad: daemon.unsupported: the daemon runs on Unix only");
     xqua_os::EXIT_OPERATIONAL
 }
 
@@ -69,5 +69,5 @@ pub fn is_connection_error(_error: &Error) -> bool {
 }
 
 fn unsupported() -> Error {
-    Error::operational("daemon.unsupported", "the daemon is unix only in phase 1")
+    Error::operational("daemon.unsupported", "the daemon runs on Unix only")
 }
