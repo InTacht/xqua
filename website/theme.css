@@ -1,0 +1,9 @@
+/* Brand tokens for xqua.dev. site.css derives the page accent from --primary. */
+:root {
+  --primary: oklch(0.457 0.24 264);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --primary: oklch(0.623 0.214 259);
+  }
+}

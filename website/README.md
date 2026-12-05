@@ -1,0 +1,50 @@
+# xqua.dev
+
+The static homepage of xqua. It lives in this repository, next to the source
+and the docs it describes, and depends on nothing outside this directory.
+
+## Shape
+
+- `public/index.html`, `public/404.html`, `public/site.css`: the site source.
+  Plain HTML and CSS with one inline script block. The page reads in full with
+  scripts disabled; the script adds reveal motion, the small-screen menu, the copy
+  buttons and the footer wordmark fill.
+- `theme.css`: the brand token (`--primary`). `site.css` derives the page
+  accent from it and falls back to a fixed blue in browsers without relative
+  color syntax.
+- `build.sh`: copies `public/` and `theme.css` into `dist/`.
+- `dist/`: build output (not committed), served by Cloudflare Workers static
+  assets.
+- `wrangler.jsonc`: Worker `xqua-dev`, assets from `./dist`, 404 page.
+
+## Build and preview
+
+```sh
+./build.sh              # stage dist/
+./build.sh --dry-run    # print the plan only
+python3 -m http.server 8792 --bind 127.0.0.1 --directory dist
+```
+
+With wrangler:
+
+```sh
+npm install        # wrangler only
+npm run dev        # build, then preview http://127.0.0.1:8792
+npm run check      # build, then wrangler deploy --dry-run
+npm run deploy     # build, then deploy Worker xqua-dev
+```
+
+npm exists only to run wrangler. Fonts are Geist and Geist Mono from Google
+Fonts; there are no other external requests.
+
+## Content rules
+
+- Every claim on the page comes from `README.md`, `AGENTS.md`, `CHANGELOG.md`
+  or `docs/` in this repository. When those change, change the page.
+- No performance numbers and no comparisons with other tools. The performance
+  bars are still being verified.
+- Anything that is not shipped is labelled planned, unverified or not native.
+- The install section shows build from source. Switch it to the release
+  installer (`scripts/install/`) once a GitHub Release is published and the
+  `releases/latest/download/install.sh` URL resolves.
+- Zero em dashes.

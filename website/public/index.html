@@ -1,0 +1,697 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>xqua · The developer toolchain for the AI era</title>
+<meta name="description" content="xqua is InTacht's developer toolchain for the AI era: a content-addressed workspace, session, action, and Rust build and test toolchain backed by deterministic simulation and a tamper-evident journal.">
+<meta name="theme-color" content="#09090B">
+<link rel="canonical" href="https://xqua.dev/">
+<meta property="og:site_name" content="xqua">
+<meta property="og:title" content="xqua · The developer toolchain for the AI era">
+<meta property="og:description" content="Workspaces, gated sessions, a content-keyed Rust build and test engine, a BLAKE3 store and a tamper-evident journal, in one CLI. Open source, Apache-2.0.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://xqua.dev/">
+<meta name="twitter:card" content="summary">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2309090B'/%3E%3Cpath d='M8 8h7v7H8zm9 0h7v7h-7zM8 17h7v7H8z' fill='%232580FF'/%3E%3Cpath d='M17 17h7v7h-7z' fill='%2358DDEB'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@300..600&family=Geist+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="theme.css">
+<link rel="stylesheet" href="site.css">
+<script>document.documentElement.className = "js";</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="nav">
+  <div class="nav-in">
+    <a class="brand" href="#top" aria-label="xqua home">
+      <svg aria-hidden="true" width="22" height="22" viewBox="0 0 22 22" fill="none">
+        <rect x="1.5" y="1.5" width="8" height="8" fill="currentColor"></rect>
+        <rect x="12.5" y="1.5" width="8" height="8" stroke="currentColor" stroke-width="1.2"></rect>
+        <rect x="1.5" y="12.5" width="8" height="8" stroke="currentColor" stroke-width="1.2"></rect>
+        <rect x="12.5" y="12.5" width="8" height="8" stroke="#58DDEB" stroke-width="1.2"></rect>
+      </svg>
+      xqua <span>toolchain</span>
+    </a>
+    <nav class="links" id="navlinks" aria-label="Primary">
+      <a href="#sessions" data-spy="sessions">Sessions</a>
+      <a href="#rust" data-spy="rust">Rust</a>
+      <a href="#storage" data-spy="storage">Storage</a>
+      <a href="#sim" data-spy="sim">Simulation</a>
+      <a href="#next" data-spy="next">Next</a>
+      <a href="https://github.com/InTacht/xqua">GitHub</a>
+    </nav>
+    <div class="nav-right">
+      <span class="ver">version <b>0.2.0</b></span>
+      <a class="btn btn-solid" href="#install">Install
+        <svg aria-hidden="true" width="8" height="11" viewBox="0 0 9 12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 1l5 5-5 5"/></svg>
+      </a>
+      <button class="menu-btn" id="menuBtn" type="button" aria-label="Open menu" aria-expanded="false" aria-controls="navlinks">
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 6h14M2 12h14"/></svg>
+      </button>
+    </div>
+  </div>
+</header>
+
+<div class="frame">
+<main id="main">
+
+<!-- ============ HERO ============ -->
+<section class="hero" id="top">
+  <div class="hero-grid">
+    <div class="hero-copy">
+      <div class="eyebrow" data-r>
+        <span class="dot" aria-hidden="true"></span>
+        <span class="mono">xqua · version 0.2.0 · open source</span>
+      </div>
+      <h1 data-split aria-label="The developer toolchain for the AI era.">
+        <span class="line">The developer</span>
+        <span class="line">toolchain for</span>
+        <span class="line">the <span class="acc">AI era.</span></span>
+      </h1>
+      <p class="lead" data-r style="--d:220ms">xqua is a content-addressed workspace, session, action, and Rust build and test toolchain, backed by deterministic simulation and a tamper-evident journal. One CLI, with all of its state in one home directory.</p>
+      <div class="btns" data-r style="--d:320ms">
+        <a class="btn btn-solid" href="#install">Build from source
+          <svg aria-hidden="true" width="8" height="11" viewBox="0 0 9 12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 1l5 5-5 5"/></svg>
+        </a>
+        <a class="btn btn-line" href="https://github.com/InTacht/xqua">Source on GitHub</a>
+      </div>
+      <div class="meta" data-r style="--d:420ms">
+        <span>one CLI</span>
+        <span>Rust build and test</span>
+        <span>BLAKE3 content IDs</span>
+        <span>Apache-2.0</span>
+      </div>
+    </div>
+
+    <div class="homebox" data-r style="--d:260ms">
+      <span class="figtag"><i>home</i> one directory holds all state</span>
+      <pre class="tree" tabindex="0" role="region" aria-label="Layout of the xqua home directory"><span class="d">~/.xqua/</span>        <span class="d"># or XQUA_HOME</span>
+├─ <span class="hl"><b>cas/</b></span>         <span class="d"># BLAKE3 blobs, trees, packs</span>
+├─ <span class="hl"><b>journal/</b></span>     <span class="d"># append-only run journal</span>
+├─ <b>git/</b>         <span class="d"># one bare store per repo</span>
+├─ <b>workspaces/</b>  <span class="d"># workspace registrations</span>
+├─ <b>sessions/</b>    <span class="d"># session state, worktrees</span>
+├─ <b>pkgs/</b>        <span class="d"># fetched crate records</span>
+├─ <b>toolchains/</b>  <span class="d"># adopted Rust toolchains</span>
+├─ <b>build/</b>       <span class="d"># engine and shared store</span>
+└─ <b>run/</b>         <span class="d"># slots, daemon socket</span></pre>
+      <span class="mono">Abridged from docs/storage-and-journal.md</span>
+    </div>
+  </div>
+
+  <div class="stats" data-r style="--d:500ms">
+    <div class="stat">
+      <span class="mono">Version</span>
+      <div class="v acc">0.2.0</div>
+      <span class="mono">19 crates behind one CLI, plus an optional daemon.</span>
+    </div>
+    <div class="stat">
+      <span class="mono">Verified on</span>
+      <div class="v">Linux x86_64</div>
+      <span class="mono">With Rust 1.97.1. Other platforms are listed under limits.</span>
+    </div>
+    <div class="stat">
+      <span class="mono">License</span>
+      <div class="v">Apache-2.0</div>
+      <span class="mono">No hosted control plane and no package registry.</span>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 01 SESSIONS ============ -->
+<section class="sec" id="sessions" data-nav="sessions">
+  <div class="sec-head">
+    <div>
+      <span class="idx mono" data-r><i>01</i>Parallel work</span>
+      <h2 data-split>Many agents, many checkouts, one landing rule.</h2>
+    </div>
+    <div class="side">
+      <p class="lead" data-r style="--d:150ms">Agents working in parallel each need a checkout of their own and a rule for landing that none of them can skip. xqua gives each piece of work a session, and a session lands only when sealed evidence shows its gates passed and a separate review session approved them.</p>
+      <div class="chips" data-r style="--d:260ms">
+        <span class="chip a">xqua.toml</span>
+        <span class="chip">work and review sessions</span>
+        <span class="chip c">fast-forward only</span>
+      </div>
+    </div>
+  </div>
+  <div class="sec-body">
+    <div class="ledger" data-r>
+      <div class="lrow">
+        <span class="n">01</span>
+        <h3>Workspace<span>xqua.toml, one or more repositories</span></h3>
+        <p>Members, pins and required gates live in <code>xqua.toml</code>. Each repository gets one bare git store under the home directory, and xqua never writes to your <code>.git</code> directory.</p>
+        <span class="where">xqua workspace</span>
+      </div>
+      <div class="lrow">
+        <span class="n">02</span>
+        <h3>Session<span>worktrees and a branch per session</span></h3>
+        <p>A work session materializes linked worktrees for each repository on its own session branch, and records the required gates at creation time.</p>
+        <span class="where">xqua session new</span>
+      </div>
+      <div class="lrow">
+        <span class="n">03</span>
+        <h3>Gate<span>the declared command, on the committed tree</span></h3>
+        <p><code>xqua run --gate</code> runs the exact argv declared in <code>xqua.toml</code> against the committed HEAD tree and forwards no caller environment. A failed or signaled run never seals gate evidence.</p>
+        <span class="where">xqua run --gate</span>
+      </div>
+      <div class="lrow">
+        <span class="n">04</span>
+        <h3>Land<span>evidence first, then a separate approval</span></h3>
+        <p>Landing is fast-forward only. Every required gate needs evidence in the chain and an approval authored by a different review session. Self-approval is refused.</p>
+        <span class="where">xqua session land</span>
+      </div>
+    </div>
+    <div class="duo">
+      <article data-r>
+        <span class="figtag"><i>states</i> one total transition table</span>
+        <h3>Six states, and a crash does not lose one.</h3>
+        <dl>
+          <div><dt>created</dt><dd>After <code>session new</code>.</dd></div>
+          <div><dt>active</dt><dd>After <code>session open</code>. A commit added after gating returns the session here.</dd></div>
+          <div><dt>gated</dt><dd>After <code>session gate</code>, ready to land.</dd></div>
+          <div><dt>landed</dt><dd>Terminal. Never resurrected by recovery.</dd></div>
+          <div><dt>abandoned</dt><dd>Terminal. Never resurrected by recovery.</dd></div>
+          <div><dt>interrupted</dt><dd>After a crash. <code>session recover</code> re-runs the pending transition and never invents a target.</dd></div>
+        </dl>
+      </article>
+      <article data-r style="--d:120ms">
+        <span class="figtag"><i>xquad</i> optional daemon</span>
+        <h3>Fair scheduling across sessions.</h3>
+        <p><code>xquad</code> is an opt-in Unix-socket scheduler. It queues actions per session and schedules round-robin across the active ones. <code>xqua run</code> uses it when it is running and falls back to the local scheduler when it is not.</p>
+        <p>Every transition is written to <code>pending.json</code> before any git operation runs, so an interrupted transition can be finished rather than guessed at.</p>
+        <div class="chips">
+          <span class="chip c">xqua daemon ensure</span>
+          <span class="chip">per-session fairness</span>
+          <span class="chip a">opt-in</span>
+        </div>
+      </article>
+    </div>
+    <div class="split flip gap">
+      <div class="window" data-r>
+        <div class="win-top">
+          <span class="win-title">from workspace to landed</span>
+          <button class="copybtn" type="button" data-copy="codeSession">Copy</button>
+        </div>
+<pre class="code" tabindex="0" role="region" aria-label="Session commands from the README"><code id="codeSession">xqua workspace init --name demo
+xqua workspace add . --pin main
+xqua session new --workspace demo --slug feat-x
+xqua session open &lt;session_id&gt;
+xqua run --in &lt;session_id&gt; --gate check -- \
+  xqua check --workspace --all-targets
+xqua session new --kind review --workspace demo \
+  --slug rev-x --base commit:&lt;head_sha&gt;
+xqua evidence approve &lt;gate_evidence_id&gt; \
+  --session &lt;review_session_id&gt;
+xqua session gate &lt;session_id&gt;
+xqua session land &lt;session_id&gt;</code></pre>
+        <div class="code-note"><span>README.md · quickstart</span><span>exit 4 on an invariant violation</span></div>
+      </div>
+      <div class="copy" data-r style="--d:140ms">
+        <span class="figtag"><i>land</i> what is checked</span>
+        <h3>Evidence you can verify afterwards.</h3>
+        <p>Gate evidence and approvals are records in a hash chain. <code>xqua evidence verify</code> checks that chain.</p>
+        <ul class="facts">
+          <li><b>01</b><span>Gate evidence must match the declared argv and the HEAD tree, with exit code 0.</span></li>
+          <li><b>02</b><span>The landing branch moves by compare-and-swap, and only forward.</span></li>
+          <li><b>03</b><span>Changing the required gates in <code>xqua.toml</code> after the session started refuses the landing.</span></li>
+          <li><b>04</b><span>A landing that fails partway across several repositories is recorded, and the next run resumes it.</span></li>
+        </ul>
+      </div>
+    </div>
+  </div>
+  <div class="rule-note mono"><span>States: created, active, gated, landed, abandoned, interrupted</span><span>An invalid transition exits 4</span></div>
+</section>
+
+<!-- ============ 02 RUST ============ -->
+<section class="sec" id="rust" data-nav="rust">
+  <div class="sec-head">
+    <div>
+      <span class="idx mono" data-r><i>02</i>Rust today</span>
+      <h2 data-split>Rust build, check and test, keyed by content.</h2>
+    </div>
+    <div class="side">
+      <p class="lead" data-r style="--d:150ms"><code>xqua build</code>, <code>check</code> and <code>test</code> run on a native engine. It plans a unit graph from your Cargo workspace and <code>Cargo.lock</code>, then invokes rustc, build scripts and rustdoc directly. Every unit has a content key.</p>
+      <div class="chips" data-r style="--d:260ms">
+        <span class="chip a">build · check · test</span>
+        <span class="chip">--via cargo</span>
+        <span class="chip c">shared across checkouts</span>
+      </div>
+    </div>
+  </div>
+  <div class="sec-body">
+    <div class="split">
+      <div class="copy" data-r>
+        <span class="figtag"><i>cache</i> one store per home</span>
+        <h3>The cache belongs to the home, not the checkout.</h3>
+        <p>Compiled registry libraries, proc-macros, build-script binaries and build-script outputs are shared across every checkout and session that uses the same home and the same <code>Cargo.lock</code> bytes. Your own path packages and test targets stay scoped to their checkout.</p>
+        <ul class="facts">
+          <li><b>01</b><span><strong>xqua build, check, test</strong> run natively. <strong>xqua clippy</strong> currently requires <code>--via cargo</code>.</span></li>
+          <li><b>02</b><span><strong>--via cargo</strong> runs stock Cargo as one foreground action against a read-only vendor directory, for what the native engine does not cover.</span></li>
+          <li><b>03</b><span><strong>xqua lock</strong> reads and writes <code>Cargo.lock</code> v3 and v4 byte for byte. <code>--check</code> verifies without writing.</span></li>
+          <li><b>04</b><span><strong>xqua fetch</strong> downloads the locked crates.io packages over the sparse index, checks each against the index and the lockfile SHA-256, and extracts it into the store.</span></li>
+          <li><b>05</b><span><strong>xqua toolchain resolve</strong> adopts the Rust toolchain you have installed and pins it in <code>xqua.lock</code>. It does not download toolchains.</span></li>
+        </ul>
+      </div>
+      <div class="window" data-r style="--d:140ms">
+        <div class="win-top">
+          <span class="win-title">a Rust workspace, natively</span>
+          <button class="copybtn" type="button" data-copy="codeRust">Copy</button>
+        </div>
+<pre class="code" tabindex="0" role="region" aria-label="Rust commands from the README"><code id="codeRust">xqua lock --check          <span class="c"># verify canonical Cargo.lock v3/v4 formatting</span>
+xqua fetch                 <span class="c"># fetch locked crates.io sources into the store</span>
+xqua toolchain resolve     <span class="c"># adopt the toolchain and pin it in xqua.lock</span>
+xqua check --workspace     <span class="c"># native content-keyed check</span>
+xqua build --workspace     <span class="c"># native content-keyed build, binaries uplifted</span>
+xqua test --workspace      <span class="c"># native unit, integration and doc tests</span>
+
+<span class="c"># stock Cargo, for anything outside the native surface</span>
+xqua clippy --via cargo</code></pre>
+        <div class="code-note"><span>README.md · quickstart</span><span>exit 101 on a failed unit</span></div>
+      </div>
+    </div>
+    <div class="cards3 gap">
+      <article data-r>
+        <span class="mono">scheduling</span>
+        <h3>Pipelined rustc, one job budget.</h3>
+        <p>A library's consumers start as soon as its metadata is ready. A FIFO jobserver shares the job budget between rustc and jobserver-aware build scripts.</p>
+      </article>
+      <article data-r style="--d:100ms">
+        <span class="mono">build scripts</span>
+        <h3>Script results are cached.</h3>
+        <p>Dependent units key on what a build script produced. A script that produces identical output does not trigger rebuilds downstream.</p>
+      </article>
+      <article data-r style="--d:200ms">
+        <span class="mono">gates</span>
+        <h3>Gate runs re-verify.</h3>
+        <p>A gate run checks every artifact it takes from the shared store byte for byte, bypasses the stat caches, and runs build scripts locally against the committed tree.</p>
+      </article>
+    </div>
+    <div class="subhead gap" data-r>
+      <h3>Limits today</h3>
+      <span class="mono">from docs/build-engine.md</span>
+    </div>
+    <div class="trust" data-r>
+      <div><span class="mono">platform</span><span>Verified on Linux x86_64 with Rust 1.97.1. The native engine reports macOS and Windows as unsupported.</span></div>
+      <div><span class="mono">not native</span><span><code>[patch]</code>, <code>[replace]</code>, git dependencies, alternate registries, <code>--examples</code>, <code>--benches</code> and clippy.</span></div>
+      <div><span class="mono">cross-compilation</span><span><code>--target</code> is deferred to <code>--via cargo</code>.</span></div>
+      <div><span class="mono">sandboxing</span><span>Environment allowlists and read-only vendor directories. There is no filesystem or network sandbox.</span></div>
+    </div>
+  </div>
+  <div class="rule-note mono"><span>No performance numbers on this page</span><span>The bars are still being verified</span></div>
+</section>
+
+<!-- ============ 03 STORAGE ============ -->
+<section class="sec" id="storage" data-nav="storage">
+  <div class="sec-head">
+    <div>
+      <span class="idx mono" data-r><i>03</i>Storage and journal</span>
+      <h2 data-split>A content-addressed store, and a journal that fails closed.</h2>
+    </div>
+    <div class="side">
+      <p class="lead" data-r style="--d:150ms">Blobs, trees and records are addressed by BLAKE3 with a domain tag for each kind. Events, evidence and build receipts go to one append-only run journal. A damaged frame below the durable floor is an error, never a silent gap in the history.</p>
+      <div class="chips" data-r style="--d:260ms">
+        <span class="chip a">BLAKE3</span>
+        <span class="chip">append-only</span>
+        <span class="chip c">xqua store verify</span>
+      </div>
+    </div>
+  </div>
+  <div class="sec-body">
+    <div class="duo">
+      <article data-r>
+        <span class="figtag"><i>store</i> xqua store</span>
+        <h3>Every object is named by its content.</h3>
+        <dl>
+          <div><dt>Blobs</dt><dd>Immutable. The key is 64 hex characters of BLAKE3 over a domain tag and the bytes.</dd></div>
+          <div><dt>Trees</dt><dd>Canonical sorted manifests of path, blob key and executable flag.</dd></div>
+          <div><dt>Packs</dt><dd>Small records are packed into append-only files that roll at 64 MiB.</dd></div>
+          <div><dt>GC</dt><dd><code>xqua store gc</code> marks from the roots and moves aged unreachable objects to trash.</dd></div>
+        </dl>
+      </article>
+      <article data-r style="--d:120ms">
+        <span class="figtag"><i>journal</i> one append-only log</span>
+        <h3>Events, evidence and receipts in one journal.</h3>
+        <dl>
+          <div><dt>Frames</dt><dd>Each frame carries a BLAKE3 checksum over the segment nonce, its offset, its key and its payload.</dd></div>
+          <div><dt>Evidence</dt><dd>Each record has a BLAKE3 ID over its canonical JSON body and links to the record before it.</dd></div>
+          <div><dt>Events</dt><dd>Replayable from a cursor with <code class="wrap">xqua events --since v1:&lt;seq&gt;</code>.</dd></div>
+          <div><dt>Crash tail</dt><dd>An incomplete write past the durable floor is cut by the next appender, and the cut is recorded.</dd></div>
+        </dl>
+      </article>
+    </div>
+    <div class="sim-grid gap" data-r>
+      <div class="sim-left">
+        <span class="figtag"><i>repair</i> after a disk fault or power loss</span>
+        <pre class="sim-cmd" tabindex="0" role="region" aria-label="Journal repair steps"><span class="p">$</span> xqua store verify <span class="k">--repair-journal</span>
+<span class="c">quarantine  copy the corrupt suffix aside</span>
+<span class="c">gap         write a durable discontinuity marker</span>
+<span class="c">prefix      keep the verified prefix readable in place</span>
+<span class="c">seal        seal the segment, open a successor</span>
+<span class="c">event       append journal.repaired, rebuild indexes</span></pre>
+        <p class="small">Until repair runs, readers fail closed with <code>journal.corrupt</code>. Afterwards <code>xqua evidence verify</code> reports the gap, so a repair stays visible.</p>
+      </div>
+      <div class="sim-right">
+        <span class="figtag"><i>order</i> journal first</span>
+        <h3>The record is durable before the side effect.</h3>
+        <ul class="sim-list">
+          <li><b>01</b><span>Dev builds buffer their journal frames. A write-ahead barrier makes them durable before any side effect of the run.</span></li>
+          <li><b>02</b><span>Gate runs do not defer journal appends at all.</span></li>
+          <li><b>03</b><span>A warm no-op <code>check</code>, <code>build</code> or <code>test --no-run</code> executes zero units and performs two fsyncs.</span></li>
+          <li><b>04</b><span>Temporary directories and network filesystems are refused as a home.</span></li>
+        </ul>
+      </div>
+    </div>
+  </div>
+  <div class="rule-note mono"><span>Readers fail closed</span><span>A repair leaves an audited gap, not a rewrite</span></div>
+</section>
+
+<!-- ============ 04 SIM ============ -->
+<section class="sec" id="sim" data-nav="sim">
+  <div class="sec-head">
+    <div>
+      <span class="idx mono" data-r><i>04</i>Simulation</span>
+      <h2 data-split>Deterministic simulation, in the same CLI.</h2>
+    </div>
+    <div class="side">
+      <p class="lead" data-r style="--d:150ms"><code>xqua sim</code> runs seeded <code>qa</code>, <code>integration</code> and <code>security</code> campaigns. The same primitives sit under the simulated filesystem, clock and faults that xqua's own tests use to exercise crashes and I/O errors.</p>
+      <div class="chips" data-r style="--d:260ms">
+        <span class="chip a">xqua sim</span>
+        <span class="chip c">seeded</span>
+        <span class="chip">std only</span>
+      </div>
+    </div>
+  </div>
+  <div class="sec-body">
+    <div class="sim-grid" data-r>
+      <div class="sim-left">
+        <span class="figtag"><i>CLI</i> campaign run</span>
+        <pre class="sim-cmd" tabindex="0" role="region" aria-label="Simulation command and options"><span class="p">$</span> xqua sim <span class="k">--suite</span> all <span class="k">--json</span>
+<span class="c">suite    qa | integration | security | all</span>
+<span class="c">config   nearest xqua.config.json, else built-in defaults</span>
+<span class="c">keys     seeds, ticks, tick_ns, nodes, backend, seed</span>
+<span class="c">check    --check-determinism</span></pre>
+        <p class="small">The default build of the CLI includes it. Building with <code>--no-default-features</code> leaves the <code>sim</code> subcommand out.</p>
+        <div class="chips">
+          <span class="chip">qa</span>
+          <span class="chip">integration</span>
+          <span class="chip">security</span>
+        </div>
+      </div>
+      <div class="sim-right">
+        <span class="figtag"><i>xqua-rs</i> the primitives</span>
+        <h3>Time and chance, from a seed.</h3>
+        <ul class="sim-list">
+          <li><b>01</b><span>A deterministic random number generator.</span></li>
+          <li><b>02</b><span>Virtual clocks.</span></li>
+          <li><b>03</b><span>Virtual filesystems and a framed virtual network.</span></li>
+          <li><b>04</b><span>A scheduler and node lifecycle.</span></li>
+          <li><b>05</b><span>Buggify, for injected faults. Rates are integer parts per million.</span></li>
+          <li><b>06</b><span>Assertions.</span></li>
+        </ul>
+        <p class="sim-note">std only · no external dependencies by default · unsafe code forbidden · no floats and no randomized hash containers on simulation paths</p>
+      </div>
+    </div>
+  </div>
+  <div class="rule-note mono"><span>Production code reaches the OS through one seam</span><span>Tests swap in a simulated one</span></div>
+</section>
+
+<!-- ============ 05 NEXT ============ -->
+<section class="sec" id="next" data-nav="next">
+  <div class="sec-head">
+    <div>
+      <span class="idx mono" data-r><i>05</i>What is next</span>
+      <h2 data-split>Rust first. The rest is labelled as it stands.</h2>
+    </div>
+    <div class="side">
+      <p class="lead" data-r style="--d:150ms">xqua builds and tests Rust today. Nothing in this section is shipped. Each item is marked as planned, or as not yet covered by the native engine.</p>
+    </div>
+  </div>
+  <div class="sec-body">
+    <div class="cards3">
+      <article data-r>
+        <span class="mono">planned</span>
+        <h3>TypeScript and JavaScript.</h3>
+        <p>Support for the TypeScript and JavaScript ecosystem is planned. It is not shipped, and nothing above depends on it.</p>
+        <span class="chip a">planned · not shipped</span>
+      </article>
+      <article data-r style="--d:100ms">
+        <span class="mono">not yet verified</span>
+        <h3>macOS and Windows.</h3>
+        <p>The native build engine is verified on Linux x86_64 only. On macOS and Windows it reports the platform as unsupported.</p>
+        <span class="chip">unverified</span>
+      </article>
+      <article data-r style="--d:200ms">
+        <span class="mono">not native yet</span>
+        <h3>More of Cargo's surface.</h3>
+        <p>Native clippy, cross-compilation, git dependencies, <code>[patch]</code> and alternate registries are not on the native engine. Where it is supported, <code>--via cargo</code> covers them today.</p>
+        <span class="chip c">--via cargo today</span>
+      </article>
+    </div>
+  </div>
+  <div class="rule-note mono"><span>Planned means planned</span><span>See CHANGELOG.md for what has shipped</span></div>
+</section>
+
+<!-- ============ 06 INSTALL ============ -->
+<section class="sec" id="install" data-nav="install">
+  <div class="sec-head">
+    <div>
+      <span class="idx mono" data-r><i>06</i>Install</span>
+      <h2 data-split>Build it from source.</h2>
+    </div>
+    <div class="side">
+      <p class="lead" data-r style="--d:150ms">With Rust 1.97 or newer, one cargo command builds the CLI. The result is a single <code>xqua</code> binary with the simulation subcommand included.</p>
+      <div class="chips" data-r style="--d:260ms">
+        <span class="chip a">Rust 1.97+</span>
+        <span class="chip">one binary</span>
+        <span class="chip c">Apache-2.0</span>
+      </div>
+    </div>
+  </div>
+  <div class="sec-body">
+    <div class="install" data-r>
+      <div class="install-cmds">
+        <span class="figtag"><i>source</i> clone, build, run</span>
+        <div class="cmdrow">
+          <span class="lab">clone</span>
+          <code id="cmdClone">git clone https://github.com/InTacht/xqua &amp;&amp; cd xqua</code>
+          <button class="copybtn" type="button" data-copy="cmdClone" aria-label="Copy the clone command">Copy</button>
+        </div>
+        <div class="cmdrow">
+          <span class="lab">build</span>
+          <code id="cmdBuild">cargo build --release -p xqua-cli</code>
+          <button class="copybtn" type="button" data-copy="cmdBuild" aria-label="Copy the build command">Copy</button>
+        </div>
+        <div class="cmdrow">
+          <span class="lab">run</span>
+          <code id="cmdRun">./target/release/xqua version</code>
+          <button class="copybtn" type="button" data-copy="cmdRun" aria-label="Copy the run command">Copy</button>
+        </div>
+        <p class="small">Prebuilt binaries: the repository carries a release workflow and install scripts that check each archive against <code>SHA256SUMS</code>. Look at the <a href="https://github.com/InTacht/xqua/releases">releases page</a> for a published version. An install from a release updates with <code>xqua upgrade</code>, which stays within the current major version unless you pass <code>--major</code>.</p>
+      </div>
+      <div class="install-next">
+        <span class="figtag"><i>next</i> first commands</span>
+        <dl class="nextlist">
+          <div><dt>xqua version</dt><dd>Prints the version of the CLI.</dd></div>
+          <div><dt>xqua home path</dt><dd>Prints the home directory in use.</dd></div>
+          <div><dt>xqua sim --suite all</dt><dd>Runs the simulation campaigns.</dd></div>
+          <div><dt>xqua check --workspace</dt><dd>Checks a Rust workspace on the native engine.</dd></div>
+          <div><dt>make dogfood</dt><dd>In the xqua repository: fetch, check, build and test xqua with xqua.</dd></div>
+        </dl>
+      </div>
+      <div class="install-foot">
+        <span>version 0.2.0 · Apache-2.0</span>
+        <span>Rust edition 2024 · minimum Rust 1.97</span>
+      </div>
+    </div>
+  </div>
+  <div class="rule-note mono"><span>No hosted control plane, no package registry</span><span>Verified on Linux x86_64</span></div>
+</section>
+
+<!-- ============ CTA ============ -->
+<section class="sec cta" id="cta">
+  <div class="inner">
+    <span class="figtag" data-r><i>open</i> source · Apache-2.0</span>
+    <h2 data-split>Read the source. Run the simulation.</h2>
+    <p class="lead" data-r style="--d:220ms">The docs in the repository describe the invariants, the lock order and the limits in full.</p>
+    <div class="btns" data-r style="--d:340ms">
+      <a class="btn btn-solid" href="https://github.com/InTacht/xqua">xqua on GitHub
+        <svg aria-hidden="true" width="8" height="11" viewBox="0 0 9 12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 1l5 5-5 5"/></svg>
+      </a>
+      <a class="btn btn-line" href="https://github.com/InTacht/xqua/blob/main/docs/architecture.md">Read the architecture</a>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer class="sec">
+  <div class="foot">
+    <div class="foot-brand">
+      <a class="brand" href="#top" aria-label="xqua home">
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 22 22" fill="none">
+          <rect x="1.5" y="1.5" width="8" height="8" fill="currentColor"></rect>
+          <rect x="12.5" y="1.5" width="8" height="8" stroke="currentColor" stroke-width="1.2"></rect>
+          <rect x="1.5" y="12.5" width="8" height="8" stroke="currentColor" stroke-width="1.2"></rect>
+          <rect x="12.5" y="12.5" width="8" height="8" stroke="#58DDEB" stroke-width="1.2"></rect>
+        </svg>
+        xqua
+      </a>
+      <p>InTacht's developer toolchain for the AI era.</p>
+      <div class="chips">
+        <span class="chip">version 0.2.0</span>
+        <span class="chip a">Apache-2.0</span>
+      </div>
+    </div>
+    <nav aria-label="Toolchain">
+      <span class="mono">Toolchain</span>
+      <a href="#sessions">Sessions and gates</a>
+      <a href="#rust">Rust build and test</a>
+      <a href="#storage">Storage and journal</a>
+      <a href="#sim">Simulation</a>
+    </nav>
+    <nav aria-label="Start">
+      <span class="mono">Start</span>
+      <a href="#install">Build from source</a>
+      <a href="#next">What is next</a>
+      <a href="https://github.com/InTacht/xqua/releases">Releases</a>
+      <a href="https://github.com/InTacht/xqua/blob/main/CHANGELOG.md">Changelog</a>
+    </nav>
+    <nav aria-label="Docs">
+      <span class="mono">Docs</span>
+      <a href="https://github.com/InTacht/xqua/blob/main/docs/architecture.md">Architecture</a>
+      <a href="https://github.com/InTacht/xqua/blob/main/docs/build-engine.md">Build engine</a>
+      <a href="https://github.com/InTacht/xqua/blob/main/docs/storage-and-journal.md">Storage and journal</a>
+      <a href="https://github.com/InTacht/xqua/blob/main/docs/workspaces-and-sessions.md">Workspaces and sessions</a>
+    </nav>
+    <nav aria-label="Project">
+      <span class="mono">Project</span>
+      <a href="https://github.com/InTacht/xqua">GitHub</a>
+      <a href="https://github.com/InTacht/xqua/blob/main/CONTRIBUTING.md">Contributing</a>
+      <a href="https://github.com/InTacht/xqua/blob/main/SECURITY.md">Security</a>
+      <a href="https://github.com/InTacht/xqua/blob/main/LICENSE">License</a>
+    </nav>
+  </div>
+  <div class="wordmark sec" id="wordmark" aria-hidden="true">xqua<span>xqua</span></div>
+  <div class="legal sec">
+    <span>xqua · Apache-2.0 · Made by <a href="https://intacht.com">InTacht Labs</a></span>
+    <span>Static site · no cookies</span>
+  </div>
+</footer>
+</div>
+
+<script>
+(() => {
+  "use strict";
+  const RM = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const $ = (s, c = document) => c.querySelector(s);
+  const $$ = (s, c = document) => [...c.querySelectorAll(s)];
+
+  /* ---------- word reveals ---------- */
+  $$("[data-split]").forEach(el => {
+    let i = 0;
+    const splitText = text => {
+      const frag = document.createDocumentFragment();
+      text.textContent.split(/(\s+)/).forEach(part => {
+        if (!part) return;
+        if (/^\s+$/.test(part)) { frag.appendChild(document.createTextNode(" ")); return; }
+        const w = document.createElement("span");
+        w.className = "w";
+        w.setAttribute("aria-hidden", "true");
+        const wi = document.createElement("span");
+        wi.className = "wi";
+        wi.textContent = part;
+        wi.style.setProperty("--i", i++);
+        w.appendChild(wi);
+        frag.appendChild(w);
+      });
+      text.replaceWith(frag);
+    };
+    const walk = root => [...root.childNodes].forEach(ch => {
+      if (ch.nodeType === 3) splitText(ch);
+      else if (ch.nodeType === 1) walk(ch);
+    });
+    const label = el.textContent.replace(/\s+/g, " ").trim();
+    walk(el);
+    if (!el.getAttribute("aria-label")) el.setAttribute("aria-label", label);
+  });
+
+  /* ---------- reveal ---------- */
+  const io = new IntersectionObserver(entries => {
+    entries.forEach(e => {
+      if (!e.isIntersecting) return;
+      e.target.classList.add("in");
+      io.unobserve(e.target);
+    });
+  }, { threshold: 0.1, rootMargin: "0px 0px -4% 0px" });
+  $$("[data-r],[data-split],.sec").forEach(el => {
+    if (RM) el.classList.add("in");
+    else io.observe(el);
+  });
+
+  /* ---------- nav ---------- */
+  const menuBtn = $("#menuBtn"), links = $("#navlinks");
+  const setMenu = open => {
+    links.classList.toggle("open", open);
+    menuBtn.setAttribute("aria-expanded", String(open));
+    menuBtn.setAttribute("aria-label", open ? "Close menu" : "Open menu");
+  };
+  menuBtn.addEventListener("click", () => setMenu(!links.classList.contains("open")));
+  links.addEventListener("click", e => { if (e.target.closest("a")) setMenu(false); });
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && links.classList.contains("open")) { setMenu(false); menuBtn.focus(); }
+  });
+  const spyLinks = $$("[data-spy]");
+  const spy = new IntersectionObserver(entries => {
+    entries.forEach(e => {
+      if (!e.isIntersecting) return;
+      spyLinks.forEach(a => a.classList.toggle("active", a.dataset.spy === e.target.id));
+    });
+  }, { rootMargin: "-45% 0px -50% 0px" });
+  $$("[data-nav]").forEach(s => spy.observe(s));
+
+  /* ---------- copy ---------- */
+  const writeClip = async text => {
+    if (navigator.clipboard && window.isSecureContext) {
+      try { await navigator.clipboard.writeText(text); return; } catch {}
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    if (!ok) throw new Error("copy unavailable");
+  };
+  const flash = (btn, label) => {
+    const was = btn.textContent;
+    btn.textContent = label;
+    btn.classList.add("done");
+    setTimeout(() => { btn.textContent = was; btn.classList.remove("done"); }, 1600);
+  };
+  $$("[data-copy]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const src = document.getElementById(btn.dataset.copy);
+      try { await writeClip(src.textContent.trim()); flash(btn, "Copied"); }
+      catch { flash(btn, "Failed"); }
+    });
+  });
+
+  /* ---------- footer wordmark fill ---------- */
+  const wm = $("#wordmark");
+  const onScroll = () => {
+    const left = document.documentElement.scrollHeight - innerHeight - scrollY;
+    const p = RM ? 1 : 1 - Math.min(1, Math.max(0, left / (innerHeight * 0.4)));
+    wm.style.setProperty("--p", p * 100 + "%");
+  };
+  addEventListener("scroll", onScroll, { passive: true });
+  addEventListener("resize", onScroll);
+  onScroll();
+})();
+</script>
+</body>
+</html>

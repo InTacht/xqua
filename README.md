@@ -105,6 +105,7 @@ Building with `--no-default-features` omits the `sim` subcommand (`cargo check -
 - [Build Engine](docs/build-engine.md): Manifests, `Cargo.lock`, sparse fetch, `xqua.lock`, `--via cargo`, native engine, shared store, and ceilings.
 - [Workspaces and Sessions](docs/workspaces-and-sessions.md): `xqua.toml`, git bare stores, sessions, gated landing, and evidence/event logs.
 - [Agents Guide](AGENTS.md): Hard invariants, lock ranks, and verification commands.
+- [Website](website/README.md): Source of the xqua.dev static site.
 
 ## Contributing, Security, and License
 

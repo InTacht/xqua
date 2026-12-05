@@ -96,3 +96,4 @@ Exit codes across CLI commands: `0` ok, `1` usage, `2` operational, `3` home ref
 - [docs/build-engine.md](docs/build-engine.md): Manifests, `Cargo.lock`, sparse fetch, `xqua.lock`, `--via cargo`, native engine, shared store, and ceilings.
 - [docs/workspaces-and-sessions.md](docs/workspaces-and-sessions.md): `xqua.toml`, git bare stores, session state machine, gated landing, and evidence/event logs.
 - [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md): Contribution rules and security boundaries.
+- [website/README.md](website/README.md): xqua.dev static site (`website/`). Every claim on the page must trace to this repository's docs; no performance numbers; unshipped work is labelled planned.
