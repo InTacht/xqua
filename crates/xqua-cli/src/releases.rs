@@ -25,6 +25,25 @@ pub const RELEASES_URL: &str = "https://github.com/InTacht/xqua/releases";
 /// The file in a release that lists the SHA-256 of every archive in it.
 pub const SUMS_FILE: &str = "SHA256SUMS";
 
+/// The release channel answered, and has no published release yet.
+#[derive(Debug)]
+pub struct NoRelease {
+    /// The releases' base URL.
+    pub base: String,
+}
+
+impl std::fmt::Display for NoRelease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "no xqua release is published at {} yet; build from source instead (see README.md)",
+            self.base
+        )
+    }
+}
+
+impl std::error::Error for NoRelease {}
+
 /// The client for the release channel.
 pub struct Client {
     /// The releases' base URL, without a trailing slash.
@@ -53,6 +72,14 @@ impl Client {
         let location = self
             .redirect(&url)
             .with_context(|| format!("reading the latest release at {url}"))?;
+        // With no release published, `<base>/latest` redirects to the
+        // release list instead of to a tag.
+        if !location.contains("/tag/") {
+            return Err(NoRelease {
+                base: self.base.clone(),
+            }
+            .into());
+        }
         version_of_tag(&location)
             .with_context(|| format!("the release at {location} names no version"))
     }
@@ -348,6 +375,17 @@ mod tests {
             fixture.client().latest_version().unwrap(),
             Version::new(0, 3, 0)
         );
+    }
+
+    #[test]
+    fn a_channel_without_a_release_says_so() {
+        let fixture = Fixture::start([(
+            "/releases/latest",
+            Reply::redirect("https://github.test/InTacht/xqua/releases"),
+        )]);
+        let error = fixture.client().latest_version().unwrap_err();
+        let none = error.downcast_ref::<NoRelease>().expect("a typed error");
+        assert!(none.to_string().contains("no xqua release is published"));
     }
 
     #[test]

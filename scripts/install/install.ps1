@@ -1,5 +1,6 @@
 # Install the xqua CLI on Windows. Run once:
 #   irm https://github.com/InTacht/xqua/releases/latest/download/install.ps1 | iex
+# This works from the first tagged release. Before that, build from source.
 # Later updates are `xqua upgrade`. No account and no token.
 #
 # Source of truth. The release automation publishes this file with the archives;
@@ -23,8 +24,20 @@ if ($env:XQUA_VERSION) {
 }
 
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) $archive
-Invoke-WebRequest -Uri "$base/SHA256SUMS" -OutFile "$tmp.sums"
-Invoke-WebRequest -Uri "$base/$archive" -OutFile $tmp
+# A missing release stops the install with a plain message and exit 1.
+function Get-ReleaseFile($uri, $out) {
+  try {
+    Invoke-WebRequest -Uri $uri -OutFile $out
+  } catch {
+    [Console]::Error.WriteLine("xqua install: could not download $uri")
+    [Console]::Error.WriteLine("No xqua release may be published yet, or the network is unreachable.")
+    [Console]::Error.WriteLine("Build from source instead: https://github.com/InTacht/xqua#install")
+    exit 1
+  }
+}
+
+Get-ReleaseFile "$base/SHA256SUMS" "$tmp.sums"
+Get-ReleaseFile "$base/$archive" $tmp
 
 $expected = (Get-Content "$tmp.sums" | Where-Object { $_ -match "\s\*?$([regex]::Escape($archive))$" } | ForEach-Object { ($_ -split '\s+')[0] } | Select-Object -First 1)
 if (-not $expected) { Write-Error "SHA256SUMS has no checksum for $archive" }

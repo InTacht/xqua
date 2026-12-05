@@ -8,7 +8,19 @@ use semver::Version;
 
 use crate::releases::{self, Client};
 
-pub fn run(allow_major: bool) -> anyhow::Result<()> {
+/// Run `xqua upgrade`. A failure is operational (exit 2) and carries a code:
+/// `upgrade.no_release` when nothing is published yet, else `upgrade.failed`.
+pub fn run(allow_major: bool) -> xqua_os::Result<()> {
+    upgrade(allow_major).map_err(|error| {
+        let code = match error.downcast_ref::<releases::NoRelease>() {
+            Some(_) => "upgrade.no_release",
+            None => "upgrade.failed",
+        };
+        xqua_os::Error::operational(code, format!("{error:#}"))
+    })
+}
+
+fn upgrade(allow_major: bool) -> anyhow::Result<()> {
     let client = Client::new();
     let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
     let latest = client.latest_version()?;

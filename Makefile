@@ -1,5 +1,5 @@
 # Maintainer commands. Users do not need this file:
-# they install from a GitHub Release, then run `xqua upgrade`.
+# they build from source or install from a GitHub Release.
 #
 #   make dev            build the CLI (debug) and run the tests
 #   make check          format, clippy, and feature-matrix checks

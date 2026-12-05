@@ -12,10 +12,20 @@
 
 ## Install
 
-Install `xqua` from the [latest GitHub Release](https://github.com/InTacht/xqua/releases/latest) without a Rust toolchain:
+Build from source with a stable Rust toolchain (1.97 or newer) installed through rustup:
 
 ```sh
-curl -fsSL https://github.com/InTacht/xqua/releases/latest/download/install.sh | sh
+git clone https://github.com/InTacht/xqua && cd xqua
+cargo build --release -p xqua-cli
+./target/release/xqua version
+```
+
+Copy `target/release/xqua` to a directory on your `PATH`.
+
+Prebuilt binaries are available from the first tagged release; until one is listed on the [releases page](https://github.com/InTacht/xqua/releases), the commands below stop with a message and a non-zero exit. From then on:
+
+```sh
+curl -fsSL https://github.com/InTacht/xqua/releases/latest/download/install.sh -o install.sh && sh install.sh
 ```
 
 Windows PowerShell:
@@ -24,7 +34,7 @@ Windows PowerShell:
 irm https://github.com/InTacht/xqua/releases/latest/download/install.ps1 | iex
 ```
 
-Both installers verify the archive against `SHA256SUMS`. Update later with `xqua upgrade` (stays within the current major version; `xqua upgrade --major` opts into a new major).
+Both installers verify the archive against `SHA256SUMS`. An installed release updates with `xqua upgrade` (stays within the current major version; `xqua upgrade --major` opts into a new major). With no release published, `xqua upgrade` exits `2` with `upgrade.no_release`.
 
 ## Quickstart
 

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Install the xqua CLI. Run once per machine:
-#   curl -fsSL https://github.com/InTacht/xqua/releases/latest/download/install.sh | sh
+#   curl -fsSL https://github.com/InTacht/xqua/releases/latest/download/install.sh -o install.sh && sh install.sh
+# This works from the first tagged release. Before that, build from source.
 # Later updates are `xqua upgrade`, not this script.
 #
 # Source of truth. The release automation publishes this file with the archives;
@@ -50,8 +51,19 @@ fi
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
 
-curl -fsSL -o "$tmpdir/SHA256SUMS" "$base/SHA256SUMS"
-curl -fsSL -o "$tmpdir/$archive" "$base/$archive"
+# A missing release must stop the install with a plain message, not leave a
+# bare curl error behind.
+download() {
+  if ! curl -fsSL -o "$2" "$1"; then
+    echo "xqua install: could not download $1" >&2
+    echo "No xqua release may be published yet, or the network is unreachable." >&2
+    echo "Build from source instead: https://github.com/InTacht/xqua#install" >&2
+    exit 1
+  fi
+}
+
+download "$base/SHA256SUMS" "$tmpdir/SHA256SUMS"
+download "$base/$archive" "$tmpdir/$archive"
 
 expected=$(awk -v name="$archive" '$2 == name || $2 == "*" name { print $1 }' "$tmpdir/SHA256SUMS")
 if [ -z "$expected" ]; then

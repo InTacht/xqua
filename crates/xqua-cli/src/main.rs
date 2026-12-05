@@ -114,7 +114,13 @@ fn main() -> anyhow::Result<()> {
     };
     let timeout_ns = cli.lock_timeout.saturating_mul(1_000_000_000);
     match cli.cmd {
-        Cmd::Upgrade { major } => upgrade::run(major),
+        Cmd::Upgrade { major } => {
+            if let Err(error) = upgrade::run(major) {
+                eprintln!("xqua: {}: {}", error.code, error.message);
+                std::process::exit(error.exit);
+            }
+            Ok(())
+        }
         Cmd::Version => {
             println!("xqua {}", env!("CARGO_PKG_VERSION"));
             Ok(())
