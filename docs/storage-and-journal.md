@@ -96,7 +96,7 @@ Small structured records (such as action `ResultRecord`s up to 1 MiB) are packed
   - If `.synced` is missing or invalid, both appenders and readers treat the directory entry as unproven and run `sync_file`, `sync_dir(journal/)`, and durable `.synced` before serving or committing.
   - `Journal::commit` takes no ranked lock, verifies the segment length is `>= end` with matching header nonce (`journal.commit_lost` otherwise), fsyncs the segment once, and updates `.synced` unsynced upward.
 
-## W1 Write-Ahead Barrier and 2-Fsync Warm No-Op (`B6`)
+## Write-Ahead Barrier and 2-Fsync Warm No-Op
 
 During interactive dev builds (`xqua build`, `xqua check`, `xqua test`), `xqua-cli` wraps `RealFs` in `WalFs` backed by a command-local `WriteAhead` state machine (`crates/xqua-os/src/wal.rs`):
 

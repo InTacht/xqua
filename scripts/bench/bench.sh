@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
-# Phase 2P benchmark harness: warm no-op and cold engine runs against plain
+# Benchmark harness: warm no-op and cold engine runs against plain
 # cargo over the same vendor dir, interleaved and quiet-gated.
 #
-#   XQUA_HOME=$HOME/.xqua-e2e/bench-2p-<run> XQUA_BIN=<release xqua> \
+#   XQUA_HOME=$HOME/.xqua-e2e/bench-<run> XQUA_BIN=<release xqua> \
 #     scripts/bench/bench.sh [--runs N] [--workload a,b,...] [--corpus-rev REV] [--setup-only]
 #
 # Workloads and bars (medians over quiet pairs only):
-#   noop-check, noop-build    corpus warm no-op            engine <= 1.25 x cargo (B1, B2)
-#   copy2-check, copy2-build  second checkout, same home   engine <= 1.25 x cargo (B3)
-#   noop-tiny, noop-tiny-check two path crates             engine <= cargo + 40 ms (B5)
-#   cold-check                check -j 4, empty target and store, warm CAS   <= 1.15 x (B4)
+#   noop-check, noop-build    corpus warm no-op            engine <= 1.25 x cargo
+#   copy2-check, copy2-build  second checkout, same home   engine <= 1.25 x cargo
+#   noop-tiny, noop-tiny-check two path crates             engine <= cargo + 40 ms
+#   cold-check                check -j 4, empty target and store, warm CAS   <= 1.15 x
 #   cold-check-emptycas       the same with the CAS reset to its post-fetch state (reported)
 # A cold workload also takes a 5-sample 4 KiB write plus fsync probe before
-# and after each pair (phase 2Q, Q5). The probe never filters a verdict: every
+# and after each pair. The probe never filters a verdict: every
 # bar is judged on the quiet pairs. A pair whose pre-pair probe median is
 # under 5 ms is "disk gated"; cold pairs repeat until --runs of them are quiet
 # and disk gated or 2 x --runs pairs were attempted, and the report carries
 # the disk-gated and the ungated medians beside the judged one.
 # Setup is idempotent and kept in the home, so workloads can run in separate
 # invocations. The corpus `xqua fetch` is the only network step. Each
-# invocation writes $XQUA_HOME/results/bench-2p-<utc>.json (never overwritten)
+# invocation writes $XQUA_HOME/results/bench-<utc>.json (never overwritten)
 # and exits 0 (every verdict PASS or REPORTED), 1 (any FAIL), 3 (any
 # INCONCLUSIVE: fewer than 8 quiet pairs), or 2 (usage or setup error).
 set -euo pipefail
@@ -34,17 +34,17 @@ while [ "$#" -gt 0 ]; do
     --workload) WORKLOADS="${2:-}"; shift 2 ;;
     --corpus-rev) CORPUS_REV="${2:-}"; shift 2 ;;
     --setup-only) SETUP_ONLY=1; shift ;;
-    *) echo "bench-phase2p: unknown argument: $1" >&2; exit 2 ;;
+    *) echo "bench: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
-die() { echo "bench-phase2p: $*" >&2; exit 2; }
-log() { echo "bench-phase2p: $*" >&2; }
+die() { echo "bench: $*" >&2; exit 2; }
+log() { echo "bench: $*" >&2; }
 
 case "$RUNS" in ''|*[!0-9]*) die "--runs must be a number" ;; esac
 [ "$RUNS" -ge 10 ] || die "--runs must be at least 10"
-: "${XQUA_HOME:?bench-phase2p: XQUA_HOME must be set}"
-: "${XQUA_BIN:?bench-phase2p: XQUA_BIN must name a release xqua}"
+: "${XQUA_HOME:?bench: XQUA_HOME must be set}"
+: "${XQUA_BIN:?bench: XQUA_BIN must name a release xqua}"
 case "$XQUA_HOME" in
   /tmp|/tmp/*) die "XQUA_HOME must not be under /tmp" ;;
   "$HOME"/.xqua-e2e/?*) ;;
@@ -226,8 +226,9 @@ w, e_ms, c_ms, out, first = sys.argv[1:6]
 quiet, idle, bo, gate_us = sys.argv[-4:]
 d = json.load(open(out))["data"]
 r = d.get("receipt") or {}
-# Ruling U14: the whole-process counts from the envelope (`data.io`), which
-# bar B6 counts, not the receipt's (taken before the events and evidence).
+# The whole-process counts from the envelope (`data.io`), which the 2-fsync
+# warm no-op budget counts, not the receipt's (taken before the events and
+# evidence).
 io = d.get("io") or {}
 rio = r.get("io") or {}
 pair = {"workload": w, "engine_ms": int(e_ms), "cargo_ms": int(c_ms), "first": first,
@@ -348,7 +349,7 @@ COMMIT="$(git -C "$ROOT" rev-parse HEAD)"
 DIRTY=false
 [ -z "$(git -C "$ROOT" status --porcelain)" ] || DIRTY=true
 DIFF_SHA="$(git -C "$ROOT" diff HEAD | sha256sum | cut -d' ' -f1)"
-OUT="$H/results/bench-2p-$STAMP.json"
+OUT="$H/results/bench-$STAMP.json"
 [ ! -e "$OUT" ] || die "$OUT exists"
 python3 -I "$ROOT/scripts/bench/report.py" "$RUN_DIR/pairs.ndjson" "$WORKLOADS" >"$RUN_DIR/workloads.json" \
   || die "the report failed"
@@ -379,16 +380,16 @@ with open(out_path, "x") as f:
     f.write(json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n")
 code = 0
 for w, r in workloads.items():
-    print("bench-phase2p: %s quiet=%d/%d engine=%s cargo=%s ratio=%s bar=[%s] %s" % (
+    print("bench: %s quiet=%d/%d engine=%s cargo=%s ratio=%s bar=[%s] %s" % (
         w, r["quiet_pairs"], r["total_pairs"], r["engine_median"], r["cargo_median"], r["ratio"], r["bar"], r["verdict"]))
     if "disk_gated" in r:
         g, u = r["disk_gated"], r["ungated"]
-        print("bench-phase2p: %s diagnosis only: disk_gated=%d ratio=%s ungated=%d ratio=%s disk_after_slow=%d" % (
+        print("bench: %s diagnosis only: disk_gated=%d ratio=%s ungated=%d ratio=%s disk_after_slow=%d" % (
             w, g["pairs"], g["ratio"], u["pairs"], u["ratio"], r["disk_after_slow"]))
     if r["verdict"] == "FAIL":
         code = 1
     elif r["verdict"] == "INCONCLUSIVE" and code == 0:
         code = 3
-print("bench-phase2p: results %s" % out_path)
+print("bench: results %s" % out_path)
 sys.exit(code)
 EOF

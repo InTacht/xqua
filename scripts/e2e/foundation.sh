@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# End-to-end checks for the phase 1 slices.
+# End-to-end checks for the foundation: home, store, sessions, runs, and
+# the scheduler, in three cumulative slices a, b, and c.
 #
 #   XQUA_HOME=$HOME/.xqua-e2e/<run>-a scripts/e2e/foundation.sh --slice a
 #   XQUA_HOME=$HOME/.xqua-e2e/<run>-b scripts/e2e/foundation.sh --slice b
@@ -24,7 +25,7 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     *)
-      echo "e2e-phase1: unknown argument: $1" >&2
+      echo "e2e-foundation: unknown argument: $1" >&2
       exit 2
       ;;
   esac
@@ -32,26 +33,26 @@ done
 case "$SLICE" in
   a|b|c) ;;
   *)
-    echo "e2e-phase1: --slice a, b, or c is required" >&2
+    echo "e2e-foundation: --slice a, b, or c is required" >&2
     exit 2
     ;;
 esac
 case "$DAEMON" in
   up|down) ;;
   *)
-    echo "e2e-phase1: --daemon is up or down" >&2
+    echo "e2e-foundation: --daemon is up or down" >&2
     exit 2
     ;;
 esac
 
 if [ -z "${XQUA_HOME:-}" ]; then
-  echo "e2e-phase1: XQUA_HOME must be set to an isolated directory" >&2
+  echo "e2e-foundation: XQUA_HOME must be set to an isolated directory" >&2
   exit 2
 fi
 case "$XQUA_HOME" in
   /*) ;;
   *)
-    echo "e2e-phase1: XQUA_HOME must be absolute" >&2
+    echo "e2e-foundation: XQUA_HOME must be absolute" >&2
     exit 2
     ;;
 esac
@@ -65,12 +66,12 @@ REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 TARGET="${CARGO_TARGET_DIR:-$REPO/target}"
 BIN="${XQUA_BIN:-$TARGET/debug/xqua}"
 if [ ! -x "$BIN" ]; then
-  echo "e2e-phase1: building $BIN"
+  echo "e2e-foundation: building $BIN"
   ( cd "$REPO" && cargo build -p xqua-cli --bin xqua )
 fi
 XQUAD="$(dirname "$BIN")/xquad"
 if [ "$DAEMON" = "up" ] && [ ! -x "$XQUAD" ]; then
-  echo "e2e-phase1: building $XQUAD"
+  echo "e2e-foundation: building $XQUAD"
   ( cd "$REPO" && cargo build -p xqua-daemon --bin xquad )
 fi
 
@@ -163,7 +164,7 @@ run_slice_a() {
     *) fail "home path $PATH_OUT is not under $HOME_DIR" ;;
   esac
 
-  printf 'phase1 slice A payload %s\n' "$HOME_DIR" > "$HOME_DIR/payload.txt"
+  printf 'foundation slice a payload %s\n' "$HOME_DIR" > "$HOME_DIR/payload.txt"
   echo "== store add (retained) =="
   ADD_OUT="$("$BIN" store add "$HOME_DIR/payload.txt" --json)" || fail "store add"
   echo "$ADD_OUT"
@@ -414,11 +415,11 @@ run_slice_c() {
   : > "$counter"
   local cmd="echo run >> $counter; sleep 1"
   ( cd "$WT3" && "$BIN" run -- sh -c "$cmd" > "$HOME_DIR/.c-run3.out" 2>&1; echo $? > "$HOME_DIR/.c-run3.code" ) &
-  local P3=$!
+  local PID3=$!
   ( cd "$WT4" && "$BIN" run -- sh -c "$cmd" > "$HOME_DIR/.c-run4.out" 2>&1; echo $? > "$HOME_DIR/.c-run4.code" ) &
-  local P4=$!
-  wait "$P3"
-  wait "$P4"
+  local PID4=$!
+  wait "$PID3"
+  wait "$PID4"
   [ "$(cat "$HOME_DIR/.c-run3.code")" = "0" ] || fail "run from s3 failed"
   [ "$(cat "$HOME_DIR/.c-run4.code")" = "0" ] || fail "run from s4 failed"
   local RUNS

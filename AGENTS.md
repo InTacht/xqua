@@ -9,7 +9,7 @@ Repository law for `InTacht/xqua`. Zero em dashes (`\u2014`) in prose, comments,
 ## Workspace Crates
 
 - **Simulation**: `xqua-rs` (zero-dep deterministic primitives), `xqua-sim` (campaign runner), `xqua-sim-packs` (simulated service packs).
-- **Platform and Storage**: `xqua-os` (single OS seam, ranked locks, process supervision, W1 barrier), `xqua-os-sim` (dev-only deterministic seam), `xqua-home` (home layout v2, `config.toml`), `xqua-cas` (BLAKE3 CAS, record packs, run journal), `xqua-record` (evidence chain, event log, receipts).
+- **Platform and Storage**: `xqua-os` (single OS seam, ranked locks, process supervision, write-ahead barrier), `xqua-os-sim` (dev-only deterministic seam), `xqua-home` (home layout v2, `config.toml`), `xqua-cas` (BLAKE3 CAS, record packs, run journal), `xqua-record` (evidence chain, event log, receipts).
 - **Workspaces and Sessions**: `xqua-git` (canonical repo IDs, bare mirrors), `xqua-workspace` (`xqua.toml`, checkouts), `xqua-session` (worktrees, total transition table, gated landing).
 - **Execution and Rust Toolchain**: `xqua-build` (action keys, scheduler, ephemeral runner), `xqua-daemon` (`xquad` Unix-socket scheduler), `xqua-eco-rust` (manifests, `Cargo.lock` v3/v4, `xqua.lock`, toolchains), `xqua-fetch` (sparse registry fetch, safe tar extraction), `xqua-bridge` (`--via cargo` bridge), `xqua-engine` (native `build`/`check`/`test` engine + shared registry store).
 - **CLI and Fixtures**: `xqua-cli` (`xqua` binary), `xqua-test-support` (test-only homes and HTTP/1.1 fixture registry).
@@ -31,10 +31,10 @@ See [docs/architecture.md](docs/architecture.md) for the complete crate table an
 4. **Dependency DAG guard (`crates/xqua-cas/tests/dag.rs`)**:
    - `test_dag_no_sim_in_production` verifies every crate's `Cargo.toml` against a closed allowlist: `xqua-rs` has zero dependencies, `xqua-os-sim` is dev-only, `xqua-fetch` is the only library crate with a network client (`xqua-cli` also uses `ureq`, for `xqua upgrade` alone), and `xqua-git`/`xqua-eco-rust` use `xqua-cas` only for hashing.
    - New direct crates.io dependencies must be exact-pinned in `[workspace.dependencies]`.
-5. **W1 write-ahead barrier and B6 = 2 fsyncs**:
+5. **Write-ahead barrier and a 2-fsync warm no-op**:
    - Dev engine runs wrap `RealFs` in `WalFs` backed by `WriteAhead` (owned solely in `crates/xqua-cli/src/build.rs`); `host.barrier()?` flushes deferred journal frames before any run side effect (unit spawn, uplift, trash/GC move, eviction).
    - Gate runs forbid deferred appends (`journal.deferred_gate`) and forward zero caller environment variables.
-   - `Cas::retain_deferred` overlaps identical-root directory confirmation on `xqua-root-confirm` (`Confirmed` witness before receipt seal), keeping warm no-op builds at `B6 = 2` fsyncs (`test_noop_fsync_budget`).
+   - `Cas::retain_deferred` overlaps identical-root directory confirmation on `xqua-root-confirm` (`Confirmed` witness before receipt seal), keeping warm no-op builds at 2 fsyncs (`test_noop_fsync_budget`).
 6. **Zero `XQUA_TEST_*` hooks in release builds**:
    - Test fault/crash hooks (`XQUA_TEST_HOOKS`, `XQUA_TEST_RESULT_WINDOW_MS`, `XQUA_TEST_ATTACH_NOTIFY_DIR`, `XQUA_TEST_DAEMON_RESULT_WINDOW_MS`, `XQUA_TEST_WORKER_PANIC`, `XQUA_TEST_WAL_FAIL`, `XQUA_TEST_DEV_KILL_AFTER`) live behind opt-in `test-hooks` features (off by default).
    - The release workflow, `scripts/release.sh`, and `test_release_build_ignores_result_window_hook` reject any release binary containing those hook names.
@@ -79,12 +79,12 @@ XQUA_HOME=$HOME/.xqua-e2e/run1-b scripts/e2e/foundation.sh --slice b
 XQUA_HOME=$HOME/.xqua-e2e/run1-c scripts/e2e/foundation.sh --slice c --daemon down
 XQUA_HOME=$HOME/.xqua-e2e/run1-cd scripts/e2e/foundation.sh --slice c --daemon up
 # toolchain.sh slices continue one home in order
-for s in 2a 2b 2d 2f 2t; do
+for s in lock bridge engine shared test; do
   XQUA_HOME=$HOME/.xqua-e2e/run2 scripts/e2e/toolchain.sh --slice "$s"
 done
 
 # Benchmark harness (paired runs of xqua and cargo; prints verdicts and
-# writes $XQUA_HOME/results/bench-2p-<utc>.json; report.py is its helper)
+# writes $XQUA_HOME/results/bench-<utc>.json; report.py is its helper)
 XQUA_HOME=$HOME/.xqua-e2e/bench XQUA_BIN=./target/release/xqua scripts/bench/bench.sh
 ```
 
@@ -93,7 +93,7 @@ Exit codes across CLI commands: `0` ok, `1` usage, `2` operational, `3` home ref
 ## Documentation
 
 - [docs/architecture.md](docs/architecture.md): Crate layout, DAG, OS seam, `xqua-rs`, content IDs, lock ranks, and `xquad`.
-- [docs/storage-and-journal.md](docs/storage-and-journal.md): BLAKE3 CAS, record packs, run journal, W1 barrier, repair, and home v2 migration.
+- [docs/storage-and-journal.md](docs/storage-and-journal.md): BLAKE3 CAS, record packs, run journal, write-ahead barrier, repair, and home v2 migration.
 - [docs/build-engine.md](docs/build-engine.md): Manifests, `Cargo.lock`, sparse fetch, `xqua.lock`, `--via cargo`, native engine, shared store, and ceilings.
 - [docs/workspaces-and-sessions.md](docs/workspaces-and-sessions.md): `xqua.toml`, git bare stores, session state machine, gated landing, and evidence/event logs.
 - [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md): Contribution rules and security boundaries.

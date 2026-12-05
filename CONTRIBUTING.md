@@ -25,7 +25,7 @@ env -u XQUA_HOME cargo test --locked --workspace
 
 The native engine and bridge suites (`engine`, `cargo_bridge`, `native_test`, `shared_cache`, `perf_budget`, `capacity_bench`, `journal_wal`, and `xqua-bridge`'s `locks`) drive the real toolchain `1.97.1` on Linux `x86_64`; install it with `rustup toolchain install 1.97.1 --component clippy --component rustfmt`. On any other target those files compile to nothing. CI pins every toolchain version it uses in `.github/workflows/ci.yml` (`RUST_STABLE`, `RUST_NIGHTLY`, `RUST_ENGINE`); move a pin there when a newer release has passed the checks above.
 
-When touching scheduler crash windows, capacity grants, or the W1 write-ahead barrier, also run the opt-in `test-hooks` suites:
+When touching scheduler crash windows, capacity grants, or the write-ahead barrier, also run the opt-in `test-hooks` suites:
 
 ```sh
 cargo test --locked -p xqua-cli --features test-hooks --test scheduler --test journal_wal --test capacity_bench
@@ -40,7 +40,7 @@ XQUA_HOME=$HOME/.xqua-e2e/run1-a scripts/e2e/foundation.sh --slice a
 XQUA_HOME=$HOME/.xqua-e2e/run1-b scripts/e2e/foundation.sh --slice b
 XQUA_HOME=$HOME/.xqua-e2e/run1-c scripts/e2e/foundation.sh --slice c --daemon down
 XQUA_HOME=$HOME/.xqua-e2e/run1-cd scripts/e2e/foundation.sh --slice c --daemon up
-for s in 2a 2b 2d 2f 2t; do
+for s in lock bridge engine shared test; do
   XQUA_HOME=$HOME/.xqua-e2e/run2 scripts/e2e/toolchain.sh --slice "$s"
 done
 ```

@@ -13,7 +13,7 @@ Notable changes to `xqua`. Sections are Added, Changed, Fixed, and Removed.
   - `xqua-os` and dev-only `xqua-os-sim`: injected `Host { fs, clock, fp }` seam, kernel-blocking ranked file locks (`10`..`90`), process-group supervision, `spawn_probe`, and I/O stats (`io_stats`).
   - `xqua-home`: home resolution (`XQUA_HOME` / `~/.xqua`), network-FS refusal, `config.toml`, and version-2 forward-only home migration (`xqua home path`, `xqua doctor`).
   - `xqua-cas`: BLAKE3 blobs, trees, record packs with 84-byte incarnation nonce headers, verified durable floors, outbox pack-cut notices, roots, mark-and-sweep GC, and the append-only `<home>/journal/` segment store (`xqua store add|get|ls|verify|release|gc` including `--repair-journal`).
-  - W1 write-ahead barrier (`WriteAhead`, `WalFs`, `Deferred`) and overlapped identical-root confirmation (`RootConfirm`), keeping warm no-op engine runs at 2 fsyncs (`B6`).
+  - Write-ahead barrier (`WriteAhead`, `WalFs`, `Deferred`) and overlapped identical-root confirmation (`RootConfirm`), keeping warm no-op engine runs at 2 fsyncs.
 - **Workspaces, git stores, sessions, evidence, and events**:
   - `xqua-git`: canonical origin repository IDs, per-source bare mirrors (`<home>/git/<repo_id>.git`), and hardened plumbing (`xqua repo add|ls`).
   - `xqua-workspace`: strict `xqua.toml` schema (`workspace`, `sessions`, `gates`) preserving reserved tables via `toml_edit`, and checkout tracking (`xqua workspace init|add|ls|status|remove`).

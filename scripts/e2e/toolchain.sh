@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
-# End-to-end checks for xqua phase 2, slices 2A, 2B, 2D, 2F, and 2T.
+# End-to-end checks for the Rust toolchain, in five cumulative slices:
+# lock, bridge, engine, shared, and test.
 #
-#   XQUA_HOME=$HOME/.xqua-e2e/<run> scripts/e2e/toolchain.sh --slice 2a
-#   XQUA_HOME=$HOME/.xqua-e2e/<run> scripts/e2e/toolchain.sh --slice 2b
-#   XQUA_HOME=$HOME/.xqua-e2e/<run> scripts/e2e/toolchain.sh --slice 2d
-#   XQUA_HOME=$HOME/.xqua-e2e/<run> scripts/e2e/toolchain.sh --slice 2f
-#   XQUA_HOME=$HOME/.xqua-e2e/<run> scripts/e2e/toolchain.sh --slice 2t
+#   XQUA_HOME=$HOME/.xqua-e2e/<run> scripts/e2e/toolchain.sh --slice lock
+#   XQUA_HOME=$HOME/.xqua-e2e/<run> scripts/e2e/toolchain.sh --slice bridge
+#   XQUA_HOME=$HOME/.xqua-e2e/<run> scripts/e2e/toolchain.sh --slice engine
+#   XQUA_HOME=$HOME/.xqua-e2e/<run> scripts/e2e/toolchain.sh --slice shared
+#   XQUA_HOME=$HOME/.xqua-e2e/<run> scripts/e2e/toolchain.sh --slice test
 #
-# Slice 2b continues a home that passed 2a, or starts from an empty one;
-# slice 2d continues a home that passed 2b; slice 2f one that passed 2d and
-# also uses a second home under /dev/shm (tmpfs) for its cross-device step;
-# slice 2t continues a home that passed 2f. Step 6 of 2d is the only network
-# step: one `xqua fetch` of this repository's lock from crates.io.
+# Slice bridge continues a home that passed lock, or starts from an empty
+# one; slice engine continues a home that passed bridge; slice shared one that
+# passed engine and also uses a second home under /dev/shm (tmpfs) for its
+# cross-device step; slice test continues a home that passed shared. Step 6
+# of the engine slice is the only network step: one `xqua fetch` of this
+# repository's lock from crates.io.
 # Nothing is written to /tmp or to the real ~/.xqua. Every fixture lives under
 # XQUA_HOME, which must be an isolated absolute directory.
 set -euo pipefail
@@ -24,40 +26,40 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     *)
-      echo "e2e-phase2: unknown argument: $1" >&2
+      echo "e2e-toolchain: unknown argument: $1" >&2
       exit 2
       ;;
   esac
 done
 case "$SLICE" in
-  2a|2b|2d|2f|2t) ;;
+  lock|bridge|engine|shared|test) ;;
   *)
-    echo "e2e-phase2: --slice 2a, 2b, 2d, 2f, or 2t is required" >&2
+    echo "e2e-toolchain: --slice lock, bridge, engine, shared, or test is required" >&2
     exit 2
     ;;
 esac
 
-: "${XQUA_HOME:?e2e-phase2: XQUA_HOME must be set to an isolated directory}"
+: "${XQUA_HOME:?e2e-toolchain: XQUA_HOME must be set to an isolated directory}"
 case "$XQUA_HOME" in
   /*) ;;
   *)
-    echo "e2e-phase2: XQUA_HOME must be absolute" >&2
+    echo "e2e-toolchain: XQUA_HOME must be absolute" >&2
     exit 2
     ;;
 esac
 case "$XQUA_HOME" in
   /tmp|/tmp/*)
-    echo "e2e-phase2: XQUA_HOME must not be under /tmp" >&2
+    echo "e2e-toolchain: XQUA_HOME must not be under /tmp" >&2
     exit 2
     ;;
 esac
 HOME_ROOT="$XQUA_HOME"
 if [ -e "$HOME_ROOT" ] && [ -n "$(ls -A "$HOME_ROOT" 2>/dev/null)" ]; then
-  if ! { [ "$SLICE" = "2b" ] && [ -e "$HOME_ROOT/.e2e-2a-passed" ]; } \
-    && ! { [ "$SLICE" = "2d" ] && [ -e "$HOME_ROOT/.e2e-2b-passed" ]; } \
-    && ! { [ "$SLICE" = "2f" ] && [ -e "$HOME_ROOT/.e2e-2d-passed" ]; } \
-    && ! { [ "$SLICE" = "2t" ] && [ -e "$HOME_ROOT/.e2e-2f-passed" ]; }; then
-    echo "e2e-phase2: $HOME_ROOT is not empty" >&2
+  if ! { [ "$SLICE" = "bridge" ] && [ -e "$HOME_ROOT/.e2e-lock-passed" ]; } \
+    && ! { [ "$SLICE" = "engine" ] && [ -e "$HOME_ROOT/.e2e-bridge-passed" ]; } \
+    && ! { [ "$SLICE" = "shared" ] && [ -e "$HOME_ROOT/.e2e-engine-passed" ]; } \
+    && ! { [ "$SLICE" = "test" ] && [ -e "$HOME_ROOT/.e2e-shared-passed" ]; }; then
+    echo "e2e-toolchain: $HOME_ROOT is not empty" >&2
     exit 2
   fi
 fi
@@ -81,12 +83,12 @@ cleanup() {
 trap cleanup EXIT
 
 fail() {
-  echo "e2e-phase2: FAIL: $*" >&2
+  echo "e2e-toolchain: FAIL: $*" >&2
   exit 1
 }
 
 pass() {
-  echo "e2e-phase2: ok: $*"
+  echo "e2e-toolchain: ok: $*"
 }
 
 sha256_file() {
@@ -215,13 +217,13 @@ fetch_code() {
   return "$code"
 }
 
-echo "e2e-phase2: building xqua and the fixture registry"
+echo "e2e-toolchain: building xqua and the fixture registry"
 (cd "$ROOT" && cargo build -p xqua-cli -p xqua-test-support) >"$HOME_ROOT/build.log" 2>&1 \
   || { cat "$HOME_ROOT/build.log" >&2; fail "cargo build"; }
 [ -x "$XQUA" ] || fail "xqua binary missing"
 [ -x "$REGISTRY_BIN" ] || fail "registry-fixture binary missing"
 
-if [ "$SLICE" = "2a" ]; then
+if [ "$SLICE" = "lock" ]; then
 # --- Step 1: fixture workspace and registry under the home. ----------------
 REG="$HOME_ROOT/registry-fixture"
 WS="$HOME_ROOT/ws"
@@ -311,12 +313,12 @@ if [ -n "${XQUA_LOCK_CORPUS:-}" ]; then
     if [ -d "$entry" ]; then entry="$entry/Cargo.lock"; fi
     index=$((index + 1))
     check_corpus_lock "external-$index" "$entry"
-    echo "e2e-phase2: external corpus ok: $entry"
+    echo "e2e-toolchain: external corpus ok: $entry"
   done
   IFS="$old_ifs"
   [ "$index" -gt 0 ] || fail "XQUA_LOCK_CORPUS is set but names no lockfile"
 else
-  echo "e2e-phase2: NOTICE: XQUA_LOCK_CORPUS is unset; the external Cargo.lock corpus was NOT checked"
+  echo "e2e-toolchain: NOTICE: XQUA_LOCK_CORPUS is unset; the external Cargo.lock corpus was NOT checked"
 fi
 GIT_FIXTURE="$ROOT/crates/xqua-test-support/fixtures/lock/v4-git-hash/Cargo.lock"
 GIT_DIR="$HOME_ROOT/corpus/git"
@@ -472,13 +474,13 @@ if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
 fi
 pass "no writes outside XQUA_HOME and the fixture workspace"
 
-touch "$HOME_ROOT/.e2e-2a-passed"
-echo "e2e-phase2: slice 2a PASSED"
+touch "$HOME_ROOT/.e2e-lock-passed"
+echo "e2e-toolchain: slice lock PASSED"
 exit 0
 fi
 
 # ===========================================================================
-# Slice 2B: the --via cargo bridge. Its helpers also serve slice 2D.
+# Slice bridge: the --via cargo bridge. Its helpers also serve the engine slice.
 # ===========================================================================
 B="$HOME_ROOT/$SLICE"
 [ ! -e "$B" ] || fail "$B already exists"
@@ -574,8 +576,8 @@ write_bridge_ws() {
   printf '/target\n' >"$dir/.gitignore"
 }
 
-if [ "$SLICE" = "2b" ]; then
-# --- 2b step 1: registry, fixture repository, fetch. ------------------------
+if [ "$SLICE" = "bridge" ]; then
+# --- bridge step 1: registry, fixture repository, fetch. ------------------------
 BREG="$B/registry"
 mkdir -p "$BREG"
 make_reg_crate alpha 1.0.0 'pub fn alpha() -> &'"'"'static str { "alpha" }'
@@ -586,23 +588,23 @@ write_bridge_ws "$BWS"
 git -C "$BWS" init -q -b main
 git -C "$BWS" add -A
 git -C "$BWS" "${GIT_ID[@]}" commit -q -m init
-# 2a cached another alpha for the same loopback host name.
+# The lock slice cached another alpha for the same loopback host name.
 rm -f "$HOME_ROOT/registry/config/127.0.0.1.json" "$HOME_ROOT/registry/config/127.0.0.1.json.meta.json"
 rm -rf "$HOME_ROOT/registry/index/127.0.0.1"
 start_server "$BREG" "$B/requests.log"
 printf '{"dl":"http://127.0.0.1:%s/crates"}' "$PORT" >"$BREG/config.json"
 "$XQUA" fetch --manifest-path "$BWS/Cargo.toml" --registry "http://127.0.0.1:$PORT/" >"$B/fetch.log" 2>&1 \
-  || { cat "$B/fetch.log" >&2; fail "2b fetch"; }
-pass "2b fixture repository fetched"
+  || { cat "$B/fetch.log" >&2; fail "bridge fetch"; }
+pass "bridge fixture repository fetched"
 
-# --- 2b step 2: plain checkout and two session worktrees. -------------------
+# --- bridge step 2: plain checkout and two session worktrees. -------------------
 REPO_ID="$("$XQUA" repo add "$BWS" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["repo_id"])')"
 XWS="$B/xws"
-"$XQUA" workspace init "$XWS" --name xws2b >/dev/null 2>&1 || fail "workspace init"
+"$XQUA" workspace init "$XWS" --name xwsbridge >/dev/null 2>&1 || fail "workspace init"
 cat >"$XWS/xqua.toml" <<TOML
 [workspace]
 schema = 1
-name = "xws2b"
+name = "xwsbridge"
 members = [{ repo = "$REPO_ID", pin = "main" }]
 
 [sessions]
@@ -616,17 +618,17 @@ name = "bridge"
 argv = ["xqua", "build", "--via", "cargo", "-v"]
 TOML
 new_session() {
-  (cd "$XWS" && "$XQUA" session new --workspace xws2b --repo repo --slug "$1" --json) >"$B/session.json" \
+  (cd "$XWS" && "$XQUA" session new --workspace xwsbridge --repo repo --slug "$1" --json) >"$B/session.json" \
     || fail "session new $1"
   SID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["id"])' "$B/session.json")"
   SWT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["repos"][0]["worktree"])' "$B/session.json")"
   (cd "$SWT" && "$XQUA" session open "$SID") >/dev/null 2>&1 || fail "session open $1"
 }
 new_session s1
-S1="$SID"
+SID1="$SID"
 WT1="$SWT"
 new_session s2
-S2="$SID"
+SID2="$SID"
 WT2="$SWT"
 bridge "$BWS" build --json --via cargo
 expect_ok "plain checkout build"
@@ -634,9 +636,9 @@ jq_out data.receipt.rustc_vv | grep -q 'release: 1.97.1' || fail "receipt rustc 
 jq_out data.receipt.cargo_v | grep -q '^cargo 1.97.1' || fail "receipt cargo -V"
 [ "$(jq_out data.receipt.cargo_net_offline)" = "true" ] || fail "receipt cargo_net_offline"
 VENDOR_MS="$(jq_out data.receipt.vendor_verify_ms)"
-bridge "$WT1" build --in "$S1" --json --via cargo
+bridge "$WT1" build --in "$SID1" --json --via cargo
 expect_ok "session s1 build"
-bridge "$WT2" build --in "$S2" --json --via cargo
+bridge "$WT2" build --in "$SID2" --json --via cargo
 expect_ok "session s2 build"
 for root in "$BWS" "$WT1" "$WT2"; do
   [ "$("$root/target/debug/app")" = "alpha util-v1" ] || fail "artifact in $root"
@@ -656,14 +658,14 @@ for pkg in pathlib.Path(sys.argv[1]).iterdir():
 PY
 pass "three checkouts, three build dirs, one read-only vendor dir (verify ${VENDOR_MS} ms)"
 
-# --- 2b step 3: rerun executes and cargo reports Fresh. ---------------------
+# --- bridge step 3: rerun executes and cargo reports Fresh. ---------------------
 bridge "$BWS" build --json --via cargo -v
 expect_ok "rerun"
 [ "$(jq_out data.replayed)" = "false" ] || fail "rerun replayed"
 grep -q 'Fresh util' "$B/err.log" || fail "rerun did not run cargo"
 pass "rerun executed and cargo reported Fresh"
 
-# --- 2b step 4: offline. ----------------------------------------------------
+# --- bridge step 4: offline. ----------------------------------------------------
 : >"$B/requests.log"
 if unshare -n -r true 2>/dev/null; then
   set +e
@@ -681,7 +683,7 @@ fi
 [ ! -s "$B/requests.log" ] || fail "the bridge contacted the registry"
 pass "offline build ($OFFLINE_MODE)"
 
-# --- 2b step 5: recorder oracle on a copy of the fixture. -------------------
+# --- bridge step 5: recorder oracle on a copy of the fixture. -------------------
 ORACLE="$B/oracle/ws"
 mkdir -p "$B/oracle"
 cp -a "$BWS" "$ORACLE"
@@ -692,7 +694,7 @@ rm -rf "$ORACLE/target"
 grep -q 'equal=true' "$B/oracle.log" || fail "oracle did not compare"
 pass "recorder oracle: $(grep 'corpus oracle' "$B/oracle.log")"
 
-# --- 2b step 6: negative fixtures. ------------------------------------------
+# --- bridge step 6: negative fixtures. ------------------------------------------
 NEG="$B/neg"
 neg_reset() {
   rm -rf "$NEG" "$B/.cargo"
@@ -798,13 +800,13 @@ stop_server
 rm -rf "$B/.cargo"
 pass "negative fixtures refused by name"
 
-# --- 2b step 7: gates. ------------------------------------------------------
+# --- bridge step 7: gates. ------------------------------------------------------
 FAKE="$B/fake-bin"
 mkdir -p "$FAKE"
 printf '#!/bin/sh\ntouch %s\nexit 3\n' "$B/child-xqua" >"$FAKE/xqua"
 chmod +x "$FAKE/xqua"
 set +e
-(cd "$WT1" && PATH="$FAKE:$PATH" "$XQUA" run --gate bridge --in "$S1" --json -- xqua build --via cargo -v) \
+(cd "$WT1" && PATH="$FAKE:$PATH" "$XQUA" run --gate bridge --in "$SID1" --json -- xqua build --via cargo -v) \
   >"$B/out.json" 2>"$B/err.log"
 CODE=$?
 set -e
@@ -812,7 +814,7 @@ expect_ok "bridge gate"
 [ ! -e "$B/child-xqua" ] || fail "the gate spawned a child xqua"
 grep -q 'Compiling util' "$B/err.log" || fail "the gate did not recompile util"
 grep -q 'Fresh alpha' "$B/err.log" || fail "the gate recompiled alpha"
-"$XQUA" evidence ls --session "$S1" --kind gate --json >"$B/gates.json"
+"$XQUA" evidence ls --session "$SID1" --kind gate --json >"$B/gates.json"
 GATE_ID="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["data"]["records"]; print(r[0]["id"] if len(r) == 1 else "")' "$B/gates.json")"
 [ -n "$GATE_ID" ] || fail "expected one gate evidence record"
 "$XQUA" evidence show "$GATE_ID" --json >"$B/gate.json"
@@ -831,18 +833,18 @@ printf 'original\n' >"$WT2/util/stamp.txt"
 git -C "$WT2" add -A
 git -C "$WT2" "${GIT_ID[@]}" commit -q -m stamp
 set +e
-(cd "$WT2" && "$XQUA" run --gate bridge --in "$S2" --json -- xqua build --via cargo -v) \
+(cd "$WT2" && "$XQUA" run --gate bridge --in "$SID2" --json -- xqua build --via cargo -v) \
   >"$B/out.json" 2>"$B/err.log"
 CODE=$?
 set -e
 expect_code gate.tree_changed "tree-changing gate"
-"$XQUA" evidence ls --session "$S2" --kind gate --json >"$B/gates2.json"
+"$XQUA" evidence ls --session "$SID2" --kind gate --json >"$B/gates2.json"
 python3 -c 'import json,sys; sys.exit(0 if not json.load(open(sys.argv[1]))["data"]["records"] else 1)' "$B/gates2.json" \
   || fail "a tree-changing gate sealed evidence"
 git -C "$WT2" checkout -q -- util/stamp.txt
 pass "bridge gate in process; tree change refused"
 
-# --- 2b step 8: tamper one vendor file. -------------------------------------
+# --- bridge step 8: tamper one vendor file. -------------------------------------
 LIB="$VDIR/alpha-1.0.0/src/lib.rs"
 chmod u+w "$(dirname "$LIB")" "$LIB"
 printf '// tampered\n' >>"$LIB"
@@ -852,7 +854,7 @@ expect_ok "build after tamper"
 [ -z "$(find "$VDIR" -mindepth 1 -perm /222 | head -1)" ] || fail "repaired vendor dir is writable"
 pass "tampered vendor file trashed and rematerialized"
 
-# --- 2b step 9: GC. ---------------------------------------------------------
+# --- bridge step 9: GC. ---------------------------------------------------------
 GONE="$B/gone"
 cp -a "$BWS" "$GONE"
 rm -rf "$GONE/target" "$GONE/.git"
@@ -892,7 +894,7 @@ bridge "$BWS" build --json --via cargo
 expect_ok "build after store gc"
 pass "GC: released and over-budget evicted, locked skipped, vendor roots protect trees"
 
-# --- 2b step 10: no writes outside. -----------------------------------------
+# --- bridge step 10: no writes outside. -----------------------------------------
 [ -z "$(git -C "$BWS" status --porcelain)" ] || fail "the bridge dirtied the fixture repository"
 [ -z "$(git -C "$WT1" status --porcelain)" ] || fail "the bridge dirtied session s1"
 if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
@@ -900,13 +902,13 @@ if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
 fi
 pass "no writes outside the target dirs and XQUA_HOME"
 
-touch "$HOME_ROOT/.e2e-2b-passed"
-echo "e2e-phase2: slice 2b PASSED"
+touch "$HOME_ROOT/.e2e-bridge-passed"
+echo "e2e-toolchain: slice bridge PASSED"
 exit 0
 fi
 
 # ===========================================================================
-# Slice 2D: the native engine (`xqua build|check` without `--via`).
+# Slice engine: the native engine (`xqua build|check` without `--via`).
 # ===========================================================================
 # The engine refuses a caller compiler wrapper (conformance.rustc_override,
 # checked in step 4), so the wrapper exported above for the bridge and for
@@ -954,7 +956,7 @@ HOOK
   ln -s "$(rustup which rustdoc --toolchain "$RUSTUP_TOOLCHAIN")" "$dir/bin/rustdoc"
 }
 
-# --- 2d step 1: fixture, build and check, second run executes nothing. ------
+# --- engine step 1: fixture, build and check, second run executes nothing. ------
 BREG="$B/registry"
 mkdir -p "$BREG"
 make_reg_crate alpha 1.0.0 'pub fn alpha() -> &'"'"'static str { "alpha" }'
@@ -1011,9 +1013,9 @@ RS
   printf '[toolchain]\nchannel = "%s"\n' "$RUSTUP_TOOLCHAIN" >"$dir/rust-toolchain.toml"
   printf '/target\n' >"$dir/.gitignore"
 }
-if [ "$SLICE" = "2f" ]; then
+if [ "$SLICE" = "shared" ]; then
 # ===========================================================================
-# Slice 2F: registry units shared across checkouts through build/shared.
+# Slice shared: registry units shared across checkouts through build/shared.
 # ===========================================================================
 # shared_facts: "executed_portable shared_hits shared_units withheld" of the
 # last run.
@@ -1047,7 +1049,7 @@ PY
 STORE="$HOME_ROOT/build/shared"
 cp "$HOME_ROOT/config.toml" "$B/config.saved"
 
-# --- 2f steps 1 to 3: fixture oracles 1, 2a to 2d, 4, and the gate rule. ---
+# --- shared steps 1 to 3: fixture oracles 1, 2a to 2d, 4, and the gate rule. ---
 (cd "$ROOT" && RUSTC_WRAPPER="$CARGO_RUSTC_WRAPPER" cargo test -q --locked -p xqua-cli --test shared_cache -- --nocapture) \
   >"$B/shared_cache.log" 2>&1 || { tail -60 "$B/shared_cache.log" >&2; fail "shared_cache process tests"; }
 grep -q "test result: ok. 12 passed" "$B/shared_cache.log" || { tail -20 "$B/shared_cache.log" >&2; fail "shared_cache: expected 12 passed"; }
@@ -1069,7 +1071,7 @@ start_server "$BREG" "$B/requests.log"
 printf '{"dl":"http://127.0.0.1:%s/crates"}' "$PORT" >"$BREG/config.json"
 for ws in "$EWS" "$EWS2"; do
   "$XQUA" fetch --manifest-path "$ws/Cargo.toml" --registry "http://127.0.0.1:$PORT/" >"$B/fetch.log" 2>&1 \
-    || { cat "$B/fetch.log" >&2; fail "2f fetch"; }
+    || { cat "$B/fetch.log" >&2; fail "shared fetch"; }
 done
 settle
 APP_OUT="alpha 1 7 3 42 /demo/root"
@@ -1081,9 +1083,9 @@ FIX_FACTS="$(expect_all_hits "fixture copy B")"
 [ "$("$EWS2/target/debug/app")" = "$APP_OUT" ] || fail "copy B output"
 pass "fixture copy B: executed_portable shared_hits shared withheld = $FIX_FACTS"
 
-# --- 2f step 5: a tampered store file is corrupt, and the build is right. --
+# --- shared step 5: a tampered store file is corrupt, and the build is right. --
 # The link output of a compile entry copy B fetched (the store also holds
-# the 2d corpus entries, so the entry is picked by copy B's receipt).
+# the engine slice corpus entries, so the entry is picked by copy B's receipt).
 ENTRY="$(python3 - "$B/out.json" "$STORE/u" <<'PY'
 import json, os, sys
 units = json.load(open(sys.argv[1]))["data"]["receipt"]["units"]
@@ -1111,13 +1113,13 @@ expect_ok "build over a tampered entry"
 [ "$("$EWS2/target/debug/app")" = "$APP_OUT" ] || fail "output over a tampered entry"
 pass "tampered store file: build.shared_corrupt, pre poisoned, correct output"
 
-# --- 2f step 6: shared GC, busy skips, forced entry. -----------------------
+# --- shared step 6: shared GC, busy skips, forced entry. -----------------------
 printf '\n[build]\nshared_budget_bytes = 0\nshared_gc_wait_secs = 30\n' >>"$HOME_ROOT/config.toml"
 engine "$EWS" build
 expect_ok "GC build"
 shared_gc_has kind shared || fail "budget 0 evicted no shared entry with no run active"
 # Within budget again, so only busy skips can force the next entry. A zero
-# interval makes every run's full pass due (2p P1: otherwise a run with the
+# interval makes every run's full pass due (the shared GC ledger rule: otherwise a run with the
 # ledger under budget and nothing pending never tries 23x).
 cp "$B/config.saved" "$HOME_ROOT/config.toml"
 printf '\n[build]\nshared_gc_wait_secs = 30\nshared_gc_interval_secs = 0\n' >>"$HOME_ROOT/config.toml"
@@ -1125,7 +1127,7 @@ HOLD_DONE="$B/hold-done"
 HOLD_RELEASE="$B/hold-release"
 rm -f "$HOLD_DONE" "$HOLD_RELEASE"
 # A run's rank-23 shared hold, simulated by flock(1) until the forced GC is
-# seen waiting (ruling H14: a signal file, never a fixed sleep).
+# seen waiting (a signal file, never a fixed sleep).
 flock -s "$STORE/store.lock" -c "while [ ! -e '$HOLD_RELEASE' ]; do sleep 0.05; done; touch '$HOLD_DONE'" &
 HOLDER=$!
 for _ in $(seq 1 100); do
@@ -1153,51 +1155,51 @@ wait "$HOLDER"
 cp "$B/config.saved" "$HOME_ROOT/config.toml"
 pass "shared GC: evicts with no run active, busy x3 while 23s is held, then forced and complete"
 
-# --- 2f step 7: an engine gate in copy B. -----------------------------------
+# --- shared step 7: an engine gate in copy B. -----------------------------------
 # Covered on a session worktree by test_shared_gate_rule (step 1 to 3).
 
-# --- 2f step 8: a cross-device home on tmpfs, checkouts on ext4. -----------
-SHM="/dev/shm/xqua-e2e-2f-$$"
+# --- shared step 8: a cross-device home on tmpfs, checkouts on ext4. -----------
+SHM="/dev/shm/xqua-e2e-shared-$$"
 [ -d /dev/shm ] || fail "no /dev/shm for the cross-device home"
 rm -rf "$SHM"
 mkdir -p "$SHM"
 trap 'cleanup; chmod -R u+w "$SHM" 2>/dev/null; rm -rf "$SHM"' EXIT
 cp "$B/config.saved" "$SHM/config.toml"
-X1="$B/xdev/one"
-X2="$B/xdev/copies/two"
+XDEV1="$B/xdev/one"
+XDEV2="$B/xdev/copies/two"
 mkdir -p "$B/xdev/copies"
-cp -a "$EWS" "$X1"
-cp -a "$EWS" "$X2"
-rm -rf "$X1/target" "$X2/target"
-for ws in "$X1" "$X2"; do
+cp -a "$EWS" "$XDEV1"
+cp -a "$EWS" "$XDEV2"
+rm -rf "$XDEV1/target" "$XDEV2/target"
+for ws in "$XDEV1" "$XDEV2"; do
   XQUA_HOME="$SHM" "$XQUA" fetch --manifest-path "$ws/Cargo.toml" --registry "http://127.0.0.1:$PORT/" >"$B/fetch.log" 2>&1 \
     || { cat "$B/fetch.log" >&2; fail "tmpfs home fetch"; }
 done
 stop_server
 settle
-(cd "$X1" && XQUA_HOME="$SHM" "$XQUA" build --json) >"$B/out.json" 2>"$B/err.log" || fail "tmpfs copy 1"
-(cd "$X2" && XQUA_HOME="$SHM" "$XQUA" build --json) >"$B/out.json" 2>"$B/err.log" || fail "tmpfs copy 2"
+(cd "$XDEV1" && XQUA_HOME="$SHM" "$XQUA" build --json) >"$B/out.json" 2>"$B/err.log" || fail "tmpfs copy 1"
+(cd "$XDEV2" && XQUA_HOME="$SHM" "$XQUA" build --json) >"$B/out.json" 2>"$B/err.log" || fail "tmpfs copy 2"
 XDEV_FACTS="$(expect_all_hits "tmpfs home copy 2")"
 [ "$(stat -f -c %T "$SHM")" = "tmpfs" ] || fail "$SHM is not tmpfs"
-[ "$(stat -c %d "$SHM")" != "$(stat -c %d "$X2")" ] || fail "the tmpfs home shares a device with the checkouts"
+[ "$(stat -c %d "$SHM")" != "$(stat -c %d "$XDEV2")" ] || fail "the tmpfs home shares a device with the checkouts"
 pass "cross-device home (tmpfs, checkouts on another device): $XDEV_FACTS, zero withheld"
 
-# --- 2f step 4: the corpus, copy 2 and an empty-store rebuild. -------------
-CORPUS="$HOME_ROOT/2d/corpus/ws"
-[ -d "$CORPUS" ] || fail "no 2d corpus at $CORPUS"
+# --- shared step 4: the corpus, copy 2 and an empty-store rebuild. -------------
+CORPUS="$HOME_ROOT/engine/corpus/ws"
+[ -d "$CORPUS" ] || fail "no engine-slice corpus at $CORPUS"
 (cd "$ROOT" && XQUA_ENGINE_CORPUS="$CORPUS" XQUA_ENGINE_CORPUS_HOME="$HOME_ROOT" \
   RUSTC_WRAPPER="$CARGO_RUSTC_WRAPPER" cargo test -q --locked -p xqua-cli --test shared_cache -- --ignored --exact corpus_shared_engine --nocapture) \
   >"$B/corpus-shared.log" 2>&1 || { tail -60 "$B/corpus-shared.log" >&2; fail "corpus_shared_engine"; }
-grep -E '^corpus' "$B/corpus-shared.log" | sed 's/^/e2e-phase2:   /'
+grep -E '^corpus' "$B/corpus-shared.log" | sed 's/^/e2e-toolchain:   /'
 grep -q '^corpus: bins byte-identical' "$B/corpus-shared.log" || fail "corpus byte identity"
 grep -q "^corpus: bins byte-identical .*release/xqua" "$B/corpus-shared.log" || fail "corpus release bins not compared"
 pass "corpus copy 2: executed_portable 0 for dev and release build and check; every bin equal to an empty-store rebuild"
 
-# --- 2f step 9: the 2d warm no-op stop rule on corpus copy 2. -------------
-COPY2="$HOME_ROOT/2d/corpus/corpus-copy2"
-PLAIN="$HOME_ROOT/2d/corpus/oracle-engine"
+# --- shared step 9: the engine slice warm no-op stop rule on corpus copy 2. -------------
+COPY2="$HOME_ROOT/engine/corpus/corpus-copy2"
+PLAIN="$HOME_ROOT/engine/corpus/oracle-engine"
 NOOP_X="$CORPUS/target/release/xqua"
-[ -x "$NOOP_X" ] || fail "no engine-built release xqua from 2d"
+[ -x "$NOOP_X" ] || fail "no engine-built release xqua from the engine slice"
 printf '[toolchain]\nchannel = "%s"\n' "$RUSTUP_TOOLCHAIN" >"$COPY2/rust-toolchain.toml"
 (cd "$COPY2" && "$NOOP_X" build --json) >"$B/noop.json" 2>"$B/noop.log" || { tail -20 "$B/noop.log" >&2; fail "copy 2 warm-up"; }
 VDIR2F="$HOME_ROOT/build/vendor/dirs/$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["receipt"]["vendor_id"])' "$B/noop.json")"
@@ -1230,8 +1232,8 @@ echo "noop copy2 engine_ms=${ENGINE_MS[*]} median=$NOOP_ENGINE cargo_ms=${CARGO_
   || fail "warm no-op stop rule on copy 2: engine median ${NOOP_ENGINE} ms exceeds cargo median ${NOOP_CARGO} ms + 500"
 pass "warm no-op on copy 2: engine median ${NOOP_ENGINE} ms, cargo median ${NOOP_CARGO} ms"
 
-# --- 2f step 10: no writes outside. -----------------------------------------
-for ws in "$EWS" "$EWS2" "$X1" "$X2"; do
+# --- shared step 10: no writes outside. -----------------------------------------
+for ws in "$EWS" "$EWS2" "$XDEV1" "$XDEV2"; do
   [ -z "$(git -C "$ws" status --porcelain)" ] || fail "the engine dirtied $ws"
 done
 if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
@@ -1239,25 +1241,25 @@ if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
 fi
 pass "no writes outside the copies' target dirs and the homes"
 
-touch "$HOME_ROOT/.e2e-2f-passed"
-echo "e2e-phase2: slice 2f PASSED"
+touch "$HOME_ROOT/.e2e-shared-passed"
+echo "e2e-toolchain: slice shared PASSED"
 exit 0
 fi
 
-if [ "$SLICE" = "2t" ]; then
+if [ "$SLICE" = "test" ]; then
 # ===========================================================================
-# Slice 2T: native `xqua test`, test targets, doctests, and self-dogfooding.
+# Slice test: native `xqua test`, test targets, doctests, and self-dogfooding.
 # ===========================================================================
-[ -e "$HOME_ROOT/.e2e-2f-passed" ] || fail "slice 2t requires a home that passed 2f (.e2e-2f-passed)"
+[ -e "$HOME_ROOT/.e2e-shared-passed" ] || fail "slice test requires a home that passed shared (.e2e-shared-passed)"
 
-# --- 2t step 1: native_test process tests (fixtures, W1 barrier, gate, oracle). -
+# --- test step 1: native_test process tests (fixtures, write-ahead barrier, gate, oracle). -
 (cd "$ROOT" && RUSTC_WRAPPER="$CARGO_RUSTC_WRAPPER" cargo test -q --locked -p xqua-cli --features test-hooks --test native_test -- --nocapture) \
   >"$B/native_test.log" 2>&1 || { tail -60 "$B/native_test.log" >&2; fail "native_test process tests"; }
 grep -q 'test oracle: .* equal=true' "$B/native_test.log" || fail "native_test test oracle did not pass"
 grep -q "test result: ok. 4 passed" "$B/native_test.log" || { tail -20 "$B/native_test.log" >&2; fail "native_test: expected 4 passed"; }
-pass "native_test process tests (targets, doctests, W1 barrier, gate, Cargo 1.97.1 test oracle)"
+pass "native_test process tests (targets, doctests, write-ahead barrier, gate, Cargo 1.97.1 test oracle)"
 
-# --- 2t step 2: CLI fixture suites, --no-run warm, --no-fail-fast, gate. ---
+# --- test step 2: CLI fixture suites, --no-run warm, --no-fail-fast, gate. ---
 mkdir -p "$BREG"
 make_reg_crate alpha 1.0.0 'pub fn alpha() -> &'"'"'static str { "alpha" }'
 ALPHA_SHA="$(sha256_file "$BREG/crates/alpha/1.0.0/download")"
@@ -1366,7 +1368,7 @@ dependencies = [
 name = "util"
 version = "0.1.0"
 EOF
-"$XQUA" lock --manifest-path "$TWS" >/dev/null 2>&1 || fail "2t lock"
+"$XQUA" lock --manifest-path "$TWS" >/dev/null 2>&1 || fail "test lock"
 printf '[toolchain]\nchannel = "%s"\n' "$RUSTUP_TOOLCHAIN" >"$TWS/rust-toolchain.toml"
 printf '/target\n' >"$TWS/.gitignore"
 git -C "$TWS" init -q -b main
@@ -1378,21 +1380,21 @@ rm -rf "$HOME_ROOT/registry/index/127.0.0.1"
 start_server "$BREG" "$B/requests.log"
 printf '{"dl":"http://127.0.0.1:%s/crates"}' "$PORT" >"$BREG/config.json"
 "$XQUA" fetch --manifest-path "$TWS/Cargo.toml" --registry "http://127.0.0.1:$PORT/" >"$B/fetch.log" 2>&1 \
-  || { cat "$B/fetch.log" >&2; fail "2t fetch"; }
+  || { cat "$B/fetch.log" >&2; fail "test fetch"; }
 stop_server
 settle
 
 engine "$TWS" test
-expect_ok "2t fixture test"
-[ "$(jq_out data.tests.failed)" = "0" ] || fail "2t fixture test failed"
-[ "$(jq_out data.tests.passed)" -ge 3 ] || fail "2t fixture passed count"
-[ "$(jq_out data.tests.doctests_passed)" -ge 2 ] || fail "2t fixture doctests count"
+expect_ok "test fixture test"
+[ "$(jq_out data.tests.failed)" = "0" ] || fail "test fixture test failed"
+[ "$(jq_out data.tests.passed)" -ge 3 ] || fail "test fixture passed count"
+[ "$(jq_out data.tests.doctests_passed)" -ge 2 ] || fail "test fixture doctests count"
 grep -q 'CUSTOM_HARNESS_OK' "$B/err.log" || fail "harness=false did not run"
 
 engine "$TWS" test --no-run
-expect_ok "2t --no-run 1"
+expect_ok "test --no-run 1"
 engine "$TWS" test --no-run
-expect_ok "2t --no-run 2"
+expect_ok "test --no-run 2"
 [ "$(jq_out data.executed)" = "0" ] || fail "warm --no-run executed units"
 [ "$(jq_out data.tests.no_run)" = "true" ] || fail "warm --no-run flag"
 
@@ -1402,11 +1404,11 @@ engine "$TWS" test -p app -p util --features fail_both --tests --no-fail-fast
 
 REPO_ID="$("$XQUA" repo add "$TWS" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["repo_id"])')"
 XWS="$B/xws"
-"$XQUA" workspace init "$XWS" --name xws2t >/dev/null 2>&1 || fail "workspace init"
+"$XQUA" workspace init "$XWS" --name xwstest >/dev/null 2>&1 || fail "workspace init"
 cat >"$XWS/xqua.toml" <<TOML
 [workspace]
 schema = 1
-name = "xws2t"
+name = "xwstest"
 members = [{ repo = "$REPO_ID", pin = "main" }]
 
 [sessions]
@@ -1419,14 +1421,14 @@ required = ["test"]
 name = "test"
 argv = ["xqua", "test"]
 TOML
-(cd "$XWS" && "$XQUA" session new --workspace xws2t --repo ws --slug s1 --json) >"$B/session.json" \
+(cd "$XWS" && "$XQUA" session new --workspace xwstest --repo ws --slug s1 --json) >"$B/session.json" \
   || fail "session new"
 SID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["id"])' "$B/session.json")"
 SWT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["repos"][0]["worktree"])' "$B/session.json")"
 (cd "$SWT" && "$XQUA" session open "$SID") >/dev/null 2>&1 || fail "session open"
 settle
 (cd "$SWT" && "$XQUA" run --gate test --in "$SID" --json -- xqua test) >"$B/out.json" 2>"$B/err.log" \
-  || { cat "$B/err.log" >&2; fail "2t test gate"; }
+  || { cat "$B/err.log" >&2; fail "test-slice gate"; }
 [ "$("$XQUA" evidence ls --session "$SID" --kind gate --json | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["data"]["records"]))')" -eq 1 ] \
   || fail "test gate did not seal"
 
@@ -1439,45 +1441,45 @@ set +e
 (cd "$SWT" && "$XQUA" run --gate test --in "$SID" --json -- xqua test) >"$B/out.json" 2>"$B/err.log"
 CODE=$?
 set -e
-expect_code gate.tree_changed "2t tree-changing test gate"
+expect_code gate.tree_changed "test tree-changing test gate"
 pass "fixture suites, --no-run warm 0, --no-fail-fast exit 101, test gate + gate.tree_changed"
 
-# --- 2t step 3: live self-dogfooding on an archive copy of this repo. -------
-CORPUS_2T="$B/corpus-2t/ws"
-mkdir -p "$CORPUS_2T"
-git -C "$ROOT" archive HEAD | tar -x -C "$CORPUS_2T"
-printf '[toolchain]\nchannel = "%s"\n' "$RUSTUP_TOOLCHAIN" >"$CORPUS_2T/rust-toolchain.toml"
-"$XQUA" fetch --manifest-path "$CORPUS_2T/Cargo.toml" >"$B/corpus-fetch.log" 2>&1 \
-  || { cat "$B/corpus-fetch.log" >&2; fail "2t corpus fetch"; }
+# --- test step 3: live self-dogfooding on an archive copy of this repo. -------
+CORPUS_TEST="$B/corpus-test/ws"
+mkdir -p "$CORPUS_TEST"
+git -C "$ROOT" archive HEAD | tar -x -C "$CORPUS_TEST"
+printf '[toolchain]\nchannel = "%s"\n' "$RUSTUP_TOOLCHAIN" >"$CORPUS_TEST/rust-toolchain.toml"
+"$XQUA" fetch --manifest-path "$CORPUS_TEST/Cargo.toml" >"$B/corpus-fetch.log" 2>&1 \
+  || { cat "$B/corpus-fetch.log" >&2; fail "test corpus fetch"; }
 settle
 
-engine "$CORPUS_2T" check --workspace --all-targets
+engine "$CORPUS_TEST" check --workspace --all-targets
 expect_ok "dogfood check --workspace --all-targets"
-engine "$CORPUS_2T" build --workspace
+engine "$CORPUS_TEST" build --workspace
 expect_ok "dogfood build --workspace"
-engine "$CORPUS_2T" test --workspace
+engine "$CORPUS_TEST" test --workspace
 expect_ok "dogfood test --workspace"
 [ "$(jq_out data.tests.failed)" = "0" ] || fail "dogfood test --workspace failed"
 [ "$(jq_out data.tests.passed)" -gt 0 ] || fail "dogfood test --workspace passed=0"
-engine "$CORPUS_2T" test -p xqua-cli --features test-hooks --test journal_wal
+engine "$CORPUS_TEST" test -p xqua-cli --features test-hooks --test journal_wal
 expect_ok "dogfood test journal_wal (test-hooks)"
 [ "$(jq_out data.tests.failed)" = "0" ] || fail "dogfood journal_wal failed"
 settle
-engine "$CORPUS_2T" test --workspace --no-run
+engine "$CORPUS_TEST" test --workspace --no-run
 expect_ok "dogfood warm test --no-run"
 [ "$(jq_out data.executed)" = "0" ] || fail "dogfood warm --no-run executed $(jq_out data.executed) units"
 [ "$(jq_out data.tests.no_run)" = "true" ] || fail "dogfood warm --no-run tests.no_run"
 pass "self-dogfooding: check --all-targets, build, test --workspace, journal_wal (test-hooks), warm --no-run 0 units"
 
-# --- 2t step 4: repository cleanliness (no committed xqua.lock). -----------
+# --- test step 4: repository cleanliness (no committed xqua.lock). -----------
 [ ! -e "$ROOT/xqua.lock" ] || fail "xqua.lock was created in the repository root"
 if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
   [ -z "$(git -C "$ROOT" status --short)" ] || fail "the e2e dirtied the repository"
 fi
 pass "repo clean and no xqua.lock at root"
 
-touch "$HOME_ROOT/.e2e-2t-passed"
-echo "e2e-phase2: slice 2t PASSED"
+touch "$HOME_ROOT/.e2e-test-passed"
+echo "e2e-toolchain: slice test PASSED"
 exit 0
 fi
 
@@ -1490,7 +1492,7 @@ rm -rf "$HOME_ROOT/registry/index/127.0.0.1"
 start_server "$BREG" "$B/requests.log"
 printf '{"dl":"http://127.0.0.1:%s/crates"}' "$PORT" >"$BREG/config.json"
 "$XQUA" fetch --manifest-path "$EWS/Cargo.toml" --registry "http://127.0.0.1:$PORT/" >"$B/fetch.log" 2>&1 \
-  || { cat "$B/fetch.log" >&2; fail "2d fetch"; }
+  || { cat "$B/fetch.log" >&2; fail "engine fetch"; }
 stop_server
 settle
 APP_OUT="alpha 1 7 3 42 /demo/root"
@@ -1512,7 +1514,7 @@ expect_ok "engine recheck"
 [ "$(jq_out data.executed)" = "0" ] || fail "a second check executed units"
 pass "fixture: build ($UNITS units) and check, bins uplifted by copy, second runs execute nothing"
 
-# --- 2d step 2: content changed with an older mtime. ------------------------
+# --- engine step 2: content changed with an older mtime. ------------------------
 printf 'pub fn sys() -> u32 {\n    5\n}\n' >"$EWS/sys/src/lib.rs"
 touch -d 2020-01-01 "$EWS/sys/src/lib.rs"
 engine "$EWS" build
@@ -1527,7 +1529,7 @@ engine "$EWS" build
 expect_ok "restore sys"
 pass "an edit with an older mtime executes the unit and its dependents"
 
-# --- 2d step 3: script reruns. ----------------------------------------------
+# --- engine step 3: script reruns. ----------------------------------------------
 printf '8\n' >"$EWS/util/data.txt"
 settle
 engine "$EWS" build
@@ -1559,7 +1561,7 @@ engine "$EWS" build
 expect_ok "restore vers.map"
 pass "scripts rerun on declared inputs, a git HEAD stamp, and an own link-arg file; not on undeclared ones"
 
-# --- 2d step 4: refusals by code and engine.busy. ---------------------------
+# --- engine step 4: refusals by code and engine.busy. ---------------------------
 NEG="$B/neg"
 neg_reset() {
   rm -rf "$NEG"
@@ -1666,14 +1668,14 @@ expect_code engine.busy "concurrent run"
 [ "$BUSY_MS" -lt 1000 ] || fail "engine.busy took ${BUSY_MS} ms"
 pass "refusals by code before any compile, script_directive before consumers, engine.busy in ${BUSY_MS} ms"
 
-# --- 2d step 5: engine gate and gate.tree_changed. --------------------------
+# --- engine step 5: engine gate and gate.tree_changed. --------------------------
 REPO_ID="$("$XQUA" repo add "$EWS" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["repo_id"])')"
 XWS="$B/xws"
-"$XQUA" workspace init "$XWS" --name xws2d >/dev/null 2>&1 || fail "workspace init"
+"$XQUA" workspace init "$XWS" --name xwsengine >/dev/null 2>&1 || fail "workspace init"
 cat >"$XWS/xqua.toml" <<TOML
 [workspace]
 schema = 1
-name = "xws2d"
+name = "xwsengine"
 members = [{ repo = "$REPO_ID", pin = "main" }]
 
 [sessions]
@@ -1686,14 +1688,14 @@ required = []
 name = "engine"
 argv = ["xqua", "build"]
 TOML
-new_session2d() {
-  (cd "$XWS" && "$XQUA" session new --workspace xws2d --repo repo --slug "$1" --json) >"$B/session.json" \
+new_session_engine() {
+  (cd "$XWS" && "$XQUA" session new --workspace xwsengine --repo repo --slug "$1" --json) >"$B/session.json" \
     || fail "session new $1"
   SID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["id"])' "$B/session.json")"
   SWT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["repos"][0]["worktree"])' "$B/session.json")"
   (cd "$SWT" && "$XQUA" session open "$SID") >/dev/null 2>&1 || fail "session open $1"
 }
-new_session2d g1
+new_session_engine g1
 FAKE="$B/fake-bin"
 mkdir -p "$FAKE"
 printf '#!/bin/sh\ntouch %s\nexit 3\n' "$B/child-xqua" >"$FAKE/xqua"
@@ -1724,7 +1726,7 @@ for unit in max(gates, key=lambda r: r["started_at"])["units"]:
     if unit["unit"].split()[0] in ("app", "util", "sys", "pm"):
         assert not unit["fresh"], unit["unit"]
 PY
-new_session2d g2
+new_session_engine g2
 printf 'fn main() {\n    std::fs::write("stamp.txt", "changed\\n").unwrap();\n    println!("cargo:root=/demo/root");\n}\n' >"$SWT/sys/build.rs"
 printf 'original\n' >"$SWT/sys/stamp.txt"
 git -C "$SWT" add -A
@@ -1740,7 +1742,7 @@ python3 -c 'import json,sys; sys.exit(0 if not json.load(open(sys.argv[1]))["dat
   || fail "a tree-changing engine gate sealed evidence"
 pass "engine gate in process (path units executed, one gate record); tree change refused"
 
-# --- 2d step 6 and 7: fetch this repository's lock, corpus and script oracle.
+# --- engine step 6 and 7: fetch this repository's lock, corpus and script oracle.
 CORPUS="$B/corpus/ws"
 mkdir -p "$CORPUS"
 git -C "$ROOT" archive HEAD | tar -x -C "$CORPUS"
@@ -1757,12 +1759,12 @@ for case in "check" "build" "build populated store" "check release" "build relea
   grep -q "^corpus $case: processes=[1-9][0-9]* scripts=[0-9]* equal=true" "$B/corpus-oracle.log" \
     || fail "corpus oracle case $case"
 done
-grep -E '^(corpus |[a-z ]+: (engine|cargo) cold|[a-z ]+: [0-9]+ processes)' "$B/corpus-oracle.log" | sed 's/^/e2e-phase2:   /'
+grep -E '^(corpus |[a-z ]+: (engine|cargo) cold|[a-z ]+: [0-9]+ processes)' "$B/corpus-oracle.log" | sed 's/^/e2e-toolchain:   /'
 grep -q "^corpus build populated store: .* equal=true hits=[1-9]" "$B/corpus-oracle.log" \
   || fail "corpus oracle: the populated store served no unit"
 pass "corpus oracle at $CORPUS_COMMIT: five cases and one populated-store case equal, script directives and OUT_DIR names equal"
 
-# --- 2d step 8: the engine-built xqua. --------------------------------------
+# --- engine step 8: the engine-built xqua. --------------------------------------
 PLAIN="$B/corpus/oracle-engine"
 for profile in debug release; do
   plain_dir="$PLAIN/plain-target-build"
@@ -1771,12 +1773,12 @@ for profile in debug release; do
   [ "$("$CORPUS/target/$profile/xqua" version)" = "$("$plain_dir/$profile/xqua" version)" ] \
     || fail "engine-built $profile xqua version differs from cargo's"
 done
-P1C="$B/p1c-home"
-(cd "$ROOT" && XQUA_HOME="$P1C" XQUA_BIN="$CORPUS/target/debug/xqua" scripts/e2e/foundation.sh --slice c --daemon down) \
-  >"$B/p1c.log" 2>&1 || { tail -40 "$B/p1c.log" >&2; fail "phase 1 slice C with the engine-built xqua"; }
-pass "engine-built xqua: version equals cargo's (debug, release); phase 1 slice C passed"
+FOUNDATION_C="$B/foundation-c-home"
+(cd "$ROOT" && XQUA_HOME="$FOUNDATION_C" XQUA_BIN="$CORPUS/target/debug/xqua" scripts/e2e/foundation.sh --slice c --daemon down) \
+  >"$B/foundation-c.log" 2>&1 || { tail -40 "$B/foundation-c.log" >&2; fail "foundation slice c with the engine-built xqua"; }
+pass "engine-built xqua: version equals cargo's (debug, release); foundation slice c passed"
 
-# --- 2d step 9: warm no-op timing and the stop rule. ----------------------
+# --- engine step 9: warm no-op timing and the stop rule. ----------------------
 for dir in "$CORPUS" "$PLAIN/plain-ws"; do
   printf '[toolchain]\nchannel = "%s"\n' "$RUSTUP_TOOLCHAIN" >"$dir/rust-toolchain.toml"
 done
@@ -1816,12 +1818,12 @@ echo "noop engine_ms=${ENGINE_MS[*]} median=$NOOP_ENGINE cargo_ms=${CARGO_MS[*]}
   || fail "warm no-op stop rule: engine median ${NOOP_ENGINE} ms exceeds cargo median ${NOOP_CARGO} ms + 500"
 pass "warm no-op (engine-built release xqua, 10 runs): engine median ${NOOP_ENGINE} ms, cargo median ${NOOP_CARGO} ms, within cargo + 500 ms"
 
-# --- 2d step 10: no writes outside. -----------------------------------------
+# --- engine step 10: no writes outside. -----------------------------------------
 [ -z "$(git -C "$EWS" status --porcelain)" ] || fail "the engine dirtied the fixture repository"
 if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
   [ -z "$(git -C "$ROOT" status --short)" ] || fail "the e2e dirtied the repository"
 fi
 pass "no writes outside the target dirs and XQUA_HOME"
 
-touch "$HOME_ROOT/.e2e-2d-passed"
-echo "e2e-phase2: slice 2d PASSED"
+touch "$HOME_ROOT/.e2e-engine-passed"
+echo "e2e-toolchain: slice engine PASSED"

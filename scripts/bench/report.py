@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Per-workload summary of bench-phase2p pairs.
+"""Per-workload summary of bench.sh pairs.
 
     python3 -I scripts/bench/report.py <pairs.ndjson> <workload,workload,...>
 
 Prints one JSON object keyed by workload. A verdict is always judged on the
 quiet pairs (the vmstat gate), fewer than 8 being INCONCLUSIVE. For a cold
 workload the fsync probe taken before and after each pair is reported and
-never filters the verdict (phase 2Q rulings V3 and V6): `disk_gated` is the
+never filters the verdict: `disk_gated` is the
 median over quiet pairs whose pre-pair probe was under 5 ms, `ungated` the
 median over every attempted pair, both for diagnosis only.
 """

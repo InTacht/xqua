@@ -8,7 +8,7 @@
 - **Rust lock & registry (`fetch`, `lock`, `toolchain`)**: Byte-identical `Cargo.lock` v3/v4 serialization, parallel sparse crates.io fetching with dual SHA-256 verification and safe tar extraction into CAS trees, and `xqua.lock` toolchain pinning.
 - **Workspaces & gated sessions (`workspace`, `repo`, `session`)**: Multi-repo `xqua.toml` workspaces, isolated bare git mirrors, crash-recoverable session state machine (`pending.json`), and fast-forward landing gated by required checks and separate review-session approvals.
 - **Action runner, evidence & daemon (`run`, `evidence`, `events`, `daemon`)**: Framed BLAKE3 action caching, process-tree supervision, sealed hash-chained evidence records, replayable event logs (`v1:<seq>`), and an optional Unix-socket scheduler daemon (`xquad`) with per-session fairness.
-- **Home, CAS & simulation (`home`, `store`, `doctor`, `sim`, `upgrade`, `version`)**: Version-2 home layout, BLAKE3 blobs/trees/record packs, unified append-only run journal with W1 write-ahead barrier and prefix-preserving repair (`store verify --repair-journal`), deterministic simulation (`xqua sim`), and self-update via GitHub Releases (`xqua upgrade`).
+- **Home, CAS & simulation (`home`, `store`, `doctor`, `sim`, `upgrade`, `version`)**: Version-2 home layout, BLAKE3 blobs/trees/record packs, unified append-only run journal with a write-ahead barrier and prefix-preserving repair (`store verify --repair-journal`), deterministic simulation (`xqua sim`), and self-update via GitHub Releases (`xqua upgrade`).
 
 ## Platforms
 
@@ -121,7 +121,7 @@ Building with `--no-default-features` omits the `sim` subcommand (`cargo check -
 | `crates/xqua-rs` | Portable `std`-only deterministic simulation primitives (`#![forbid(unsafe_code)]`, zero external deps). |
 | `crates/xqua-sim` | Campaign runner and the three built-in smoke suites behind `xqua sim`. |
 | `crates/xqua-sim-packs` | Simulated S3 and gRPC service packs over `xqua-rs`, a library with its own test campaign. Not linked into the `xqua` binary. |
-| `crates/xqua-os` | Single OS seam (`Host { fs, clock, fp }`), ranked locks, process supervision, W1 write-ahead barrier. |
+| `crates/xqua-os` | Single OS seam (`Host { fs, clock, fp }`), ranked locks, process supervision, write-ahead barrier. |
 | `crates/xqua-os-sim` | Dev-only deterministic `SimFs`, `SimClock`, and `SimFaults` over `xqua-rs`. |
 | `crates/xqua-home` | Home resolution (`XQUA_HOME` / `~/.xqua`), layout v2, forward-only migration, `config.toml`. |
 | `crates/xqua-cas` | BLAKE3 blobs, trees, record packs, roots, GC, verification, and the append-only run journal. |
@@ -140,7 +140,7 @@ Building with `--no-default-features` omits the `sim` subcommand (`cargo check -
 ## Documentation
 
 - [Architecture](docs/architecture.md): Crate DAG, OS seam, `xqua-rs`, content IDs, lock rank order, and `xquad`.
-- [Storage and Journal](docs/storage-and-journal.md): BLAKE3 CAS, record packs, run journal, W1 barrier, repair, and home v2 migration.
+- [Storage and Journal](docs/storage-and-journal.md): BLAKE3 CAS, record packs, run journal, write-ahead barrier, repair, and home v2 migration.
 - [Build Engine](docs/build-engine.md): Manifests, `Cargo.lock`, sparse fetch, `xqua.lock`, `--via cargo`, native engine, shared store, and ceilings.
 - [Workspaces and Sessions](docs/workspaces-and-sessions.md): `xqua.toml`, git bare stores, sessions, gated landing, and evidence/event logs.
 - [Agents Guide](AGENTS.md): Hard invariants, lock ranks, and verification commands.

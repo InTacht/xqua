@@ -9,7 +9,7 @@
 | `xqua-rs` | Library | `#![forbid(unsafe_code)]` | Portable `std`-only deterministic simulation primitives (clocks, seeds, network, scheduler, node lifecycle, buggify, assertions). Zero default external dependencies. |
 | `xqua-sim` | Library | Safe Rust | Campaign runner and the built-in `qa`, `integration`, and `security` smoke suites (`xqua sim`). |
 | `xqua-sim-packs` | Library | Safe Rust | Simulated S3 and gRPC service packs over `xqua-rs` with their own test campaign. A standalone library: nothing else in the workspace links it, the `xqua` binary included. |
-| `xqua-os` | Library | `#![deny(unsafe_code)]` | Single OS seam (`Host { fs, clock, fp }`), ranked file locks, atomic/unsynced writes, W1 write-ahead barrier, `spawn_probe`, and process-group supervision (`sys` is the only module allowed `unsafe`). |
+| `xqua-os` | Library | `#![deny(unsafe_code)]` | Single OS seam (`Host { fs, clock, fp }`), ranked file locks, atomic/unsynced writes, write-ahead barrier, `spawn_probe`, and process-group supervision (`sys` is the only module allowed `unsafe`). |
 | `xqua-os-sim` | Dev-only library | Safe Rust | Deterministic in-memory `SimFs`, `SimClock`, and `SimFaults` over `xqua-rs`. Never a production dependency. |
 | `xqua-home` | Library | `#![forbid(unsafe_code)]` | Home path resolution (`XQUA_HOME` / `~/.xqua`), directory layout creation, forward-only migration (`HOME_VERSION = 2`), and `config.toml` parsing. |
 | `xqua-cas` | Library | Safe Rust | Content-addressed store (BLAKE3 blobs, trees, record packs, roots, GC, verify), canonical hash helpers, and the append-only run journal (`<home>/journal/`). |
