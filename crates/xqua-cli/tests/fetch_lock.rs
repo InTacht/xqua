@@ -1,4 +1,4 @@
-//! Phase 2A CLI: lock round trips, fetch events, and toolchain adoption.
+//! CLI lock round trips, fetch events, and toolchain adoption.
 
 use std::{
     io::Write,

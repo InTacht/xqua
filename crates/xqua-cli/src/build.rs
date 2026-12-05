@@ -728,7 +728,7 @@ pub fn engine_value(done: &EngineDone, evidence: &str) -> Value {
         "executed_portable": run.executed_portable,
         "diagnosis": run.diagnosis,
         // The whole process so far: every durable write of the run,
-        // including the events and evidence after the receipt (2p, B6).
+        // including the events and evidence after the receipt (the 2-fsync warm no-op budget).
         "io": io_value(),
     });
     if let Some(tests) = &run.tests

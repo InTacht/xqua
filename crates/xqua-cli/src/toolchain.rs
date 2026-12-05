@@ -1,5 +1,5 @@
 //! `xqua toolchain resolve|show`: adopt an installed toolchain, pin it in
-//! `xqua.lock`, and report it. Nothing is downloaded or installed in 2A.
+//! `xqua.lock`, and report it. Nothing is downloaded or installed.
 
 use std::path::PathBuf;
 

@@ -614,7 +614,7 @@ fn test_daemon_attach_race_stress() {
         });
     }
     drop(sender);
-    // Ruling U16: count results until every submitter has reported (the
+    // Count results until every submitter has reported (the
     // channel disconnects), under one generous deadline. A fixed 1 s gap
     // between results ended the count early when the first result took
     // longer than that under load.

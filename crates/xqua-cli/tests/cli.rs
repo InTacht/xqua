@@ -329,8 +329,8 @@ fn test_cli_events_every_mutation() {
 #[cfg(unix)]
 #[test]
 fn test_cli_unreadable_notice_warns() {
-    // Ruling H17: one unreadable notice file warns exactly as an unreadable
-    // notices dir does (ruling H12), never fails the command, and stays.
+    // One unreadable notice file warns exactly as an unreadable
+    // notices dir does, never fails the command, and stays.
     use std::os::unix::fs::PermissionsExt;
     let dir = scratch("notice-warn");
     let home = dir.join(".xqua");

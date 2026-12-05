@@ -30,7 +30,7 @@ pub use time::{
 use crate::entropy::SimSeed;
 pub use crate::{sim_join as join, sim_select as select};
 
-/// Configuration marker for the optional Tokio-shaped SUT adapter (`P1`).
+/// Configuration marker for the optional Tokio-shaped SUT adapter.
 /// Off by default; never enabled on `std`-only kernel paths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TokioShimConfig {

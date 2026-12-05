@@ -13,9 +13,9 @@ use xqua_os::{Error, Result};
 
 use crate::model::{GateSpec, Member};
 
-/// Tables phase 1 parses with types.
+/// Tables xqua parses with types.
 const DEFINED_TABLES: &[&str] = &["workspace", "sessions", "gates"];
-/// Tables phase 1 accepts and preserves but does not interpret.
+/// Tables xqua accepts and preserves but does not interpret.
 pub const RESERVED_TABLES: &[&str] = &["toolchains", "build", "packages", "loops", "intel", "sim"];
 
 /// The typed content of one `xqua.toml`, without a root.

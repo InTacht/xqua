@@ -1,4 +1,6 @@
-//! Phase 2Q-b process tests (`xqua-phase2qb.md` section 12 and rulings X7, Y7).
+//! Journal and write-ahead barrier process tests over real engine runs:
+//! effect ordering, crash views, durable gates, migration, and receipt
+//! views rebuilt from the journal.
 
 // These tests drive the real rustc and cargo 1.97.1 for Linux x86_64 and
 // compare against that toolchain's exact behaviour. On any other target the
@@ -334,13 +336,13 @@ fn assert_wal_fail_leaves_no_effect(home: &Path, ws: &Path, label: &str) {
 fn test_wal_no_effect_before_requested_durable() {
     // 1. Cold build (and input-tree thread CAS put on first build).
     {
-        let fx = fixture_with_opts("2qb-wal-cold", false);
+        let fx = fixture_with_opts("jw-wal-cold", false);
         assert_wal_fail_leaves_no_effect(&fx.home, &fx.ws, "cold");
     }
 
     // 2. Edited source (also exercises input-tree hashing thread put).
     {
-        let fx = fixture_with_opts("2qb-wal-edit", false);
+        let fx = fixture_with_opts("jw-wal-edit", false);
         settle();
         ok(&xqua(&fx.home, &fx.ws, &["build", "--json"]), "warm");
         settle();
@@ -353,7 +355,7 @@ fn test_wal_no_effect_before_requested_durable() {
 
     // 3. Deleted target/debug/<bin> (uplift barrier site).
     {
-        let fx = fixture_with_opts("2qb-wal-delbin", false);
+        let fx = fixture_with_opts("jw-wal-delbin", false);
         settle();
         ok(&xqua(&fx.home, &fx.ws, &["build", "--json"]), "warm");
         let bin = fx.ws.join("target/debug/app");
@@ -364,7 +366,7 @@ fn test_wal_no_effect_before_requested_durable() {
 
     // 4. Build-script rerun (OUT_DIR removal & script execution).
     {
-        let fx = fixture_with_opts("2qb-wal-buildrs", true);
+        let fx = fixture_with_opts("jw-wal-buildrs", true);
         settle();
         ok(&xqua(&fx.home, &fx.ws, &["build", "--json"]), "warm");
         settle();
@@ -377,7 +379,7 @@ fn test_wal_no_effect_before_requested_durable() {
 
     // 5. Over-budget engine dir (engine GC barrier site).
     {
-        let fx = fixture_with_opts("2qb-wal-enggc", false);
+        let fx = fixture_with_opts("jw-wal-enggc", false);
         settle();
         ok(&xqua(&fx.home, &fx.ws, &["build", "--json"]), "warm 1");
         let ws2 = fx.dir.join("ws2");
@@ -392,7 +394,7 @@ fn test_wal_no_effect_before_requested_durable() {
 
     // 6. Damaged vendor file (vendor trash + rematerialize barrier site).
     {
-        let fx = fixture_with_opts("2qb-wal-vendor", false);
+        let fx = fixture_with_opts("jw-wal-vendor", false);
         settle();
         ok(&xqua(&fx.home, &fx.ws, &["build", "--json"]), "warm");
         let vendor_dirs = fx.home.join("build/vendor/dirs");
@@ -418,7 +420,7 @@ fn test_wal_no_effect_before_requested_durable() {
 
     // 7. Shared-store fetch from a second checkout.
     {
-        let fx = fixture_with_opts("2qb-wal-shared", false);
+        let fx = fixture_with_opts("jw-wal-shared", false);
         settle();
         ok(&xqua(&fx.home, &fx.ws, &["build", "--json"]), "warm 1");
         let ws2 = fx.dir.join("ws2");
@@ -543,7 +545,7 @@ fn test_dev_run_crash_views() {
         ("f4", true, false),
         ("f5", true, true),
     ] {
-        let fx = fixture_with_opts(&format!("2qb-kill-{stage}"), false);
+        let fx = fixture_with_opts(&format!("jw-kill-{stage}"), false);
         settle();
         let out = xqua_env(
             &fx.home,
@@ -591,7 +593,7 @@ fn test_dev_run_crash_views() {
 
 #[test]
 fn test_gate_appends_stay_durable() {
-    let fx = fixture_with_opts("2qb-gate-durable", false);
+    let fx = fixture_with_opts("jw-gate-durable", false);
     let repo_add = ok(
         &xqua(
             &fx.home,
@@ -718,7 +720,7 @@ fn test_gate_appends_stay_durable() {
 
 #[test]
 fn test_daemon_stop_before_migration() {
-    let dir = xqua_test_support::scratch("2qb-daemon-v1");
+    let dir = xqua_test_support::scratch("jw-daemon-v1");
     let home = dir.join("home");
     for sub in ["events", "evidence/records", "cas/tmp", "run"] {
         std::fs::create_dir_all(home.join(sub)).expect("dir");
@@ -773,7 +775,7 @@ fn test_daemon_stop_before_migration() {
 
 #[test]
 fn test_receipt_view_fallback_to_journal() {
-    let fx = fixture_with_opts("2qb-receipt-fallback", false);
+    let fx = fixture_with_opts("jw-receipt-fallback", false);
     settle();
     let built = ok(&xqua(&fx.home, &fx.ws, &["build", "--json"]), "build");
     let receipt_path = PathBuf::from(built["receipt_path"].as_str().expect("receipt_path"));
@@ -809,7 +811,7 @@ fn test_receipt_view_fallback_to_journal() {
 
 #[test]
 fn test_doctor_reports_missing_lock() {
-    let fx = fixture_with_opts("2qb-doctor-lock", false);
+    let fx = fixture_with_opts("jw-doctor-lock", false);
     settle();
     ok(&xqua(&fx.home, &fx.ws, &["build", "--json"]), "build");
     let clean = ok(

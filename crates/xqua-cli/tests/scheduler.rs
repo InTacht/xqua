@@ -1200,7 +1200,7 @@ fn test_release_build_ignores_result_window_hook() {
     );
 }
 
-/// Ruling H5: the action lock descriptor (rank 28) is made inheritable in
+/// The action lock descriptor (rank 28) is made inheritable in
 /// the spawned child only. A unit started while another unit of the same
 /// process still runs never inherits that unit's lock, through the direct
 /// spawn and through the `xqua` supervisor alike.

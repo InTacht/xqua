@@ -1,4 +1,4 @@
-//! Phase 2Q process tests (slice 2q-a): capacity grants of the native
+//! Process tests for capacity grants of the native
 //! engine through the real binary and the real rustc 1.97.1, and the bench
 //! harness report. Every home and workspace lives under the cargo target
 //! dir; no test reads ambient `XQUA_HOME`.
@@ -214,10 +214,10 @@ fn assert_exit(output: &Output, code: i32, what: &str) {
     assert!(!text.contains("engine.grant_leak"), "{what}:\n{text}");
 }
 
-// ---- Q1
+// ---- Compile capacity
 
 /// `check -j 4` over 8 independent libs keeps exactly 4 rustc running, never
-/// 5 (ruling V2), in the steady state too: the 2d rule reached 4 only until
+/// 5, in the steady state too: the earlier rule reached 4 only until
 /// the unit holding the implicit token finished, then ran 3. Each lib's
 /// rustc registers itself in `live/` and logs how many are registered. The
 /// first 4 (wave 1) compile once all 4 are registered; the 4 that start
@@ -338,7 +338,7 @@ fn test_engine_grant_paths_release() {
     assert_eq!(data(&last)["exit"], 0, "{}", data(&last));
 }
 
-/// Ruling V5: a worker that panics still ends its unit, so the run fails
+/// A worker that panics still ends its unit, so the run fails
 /// `engine.worker_panic` instead of waiting forever for the unit's event.
 #[cfg(feature = "test-hooks")]
 #[test]
@@ -372,10 +372,10 @@ fn test_engine_worker_panic_ends_run() {
     );
 }
 
-// ---- Q5
+// ---- Bench report
 
 /// The harness report (`scripts/bench/report.py`) judges a cold
-/// workload on its quiet pairs alone (ruling V6): the fsync probe never
+/// workload on its quiet pairs alone: the fsync probe never
 /// filters the verdict, and the probe-gated and ungated medians are
 /// reported beside it.
 #[test]

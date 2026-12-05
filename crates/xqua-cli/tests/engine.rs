@@ -1,4 +1,4 @@
-//! Phase 2D process tests: `xqua build|check` on the native engine through
+//! Engine process tests: `xqua build|check` on the native engine through
 //! the real binary and the real rustc 1.97.1, over a loopback fixture
 //! registry, plus the cargo `-vv` oracle. Every home, workspace, and engine
 //! dir lives under the cargo target dir; no test reads ambient `XQUA_HOME`.
@@ -589,7 +589,7 @@ const ENV_DROPPED: [&str; 11] = [
 struct Norm {
     tokens: Vec<(String, String)>,
     /// `<store>/r`: a shared run root `<store>/r/<pre2>/<bs_pre>/root` is
-    /// the engine's `<TARGET>` for its run (2f oracle 3, the only edit).
+    /// the engine's `<TARGET>` for its run (shared store oracle 3, the only edit).
     store_runs: String,
 }
 
@@ -918,7 +918,7 @@ struct Case<'a> {
     engine_tc: &'a Path,
     plain_tc: &'a Path,
     scratch: &'a Path,
-    /// Keep the shared store the previous case populated (2f ruling T4):
+    /// Keep the shared store the previous case populated:
     /// registry units hit, and only the units that execute are compared.
     populated: bool,
 }
@@ -939,8 +939,8 @@ fn oracle_case(case: &Case<'_>) -> Verdict {
         let _ = std::fs::remove_dir_all(log);
         std::fs::create_dir_all(log).expect("log");
     }
-    // 2f: a portable run's `NUM_JOBS` is the home's `[jobs].cpu`, not `-j`
-    // (S3); the oracle home pins it to the `-j 4` both sides pass.
+    // A portable run's `NUM_JOBS` is the home's `[jobs].cpu`, not `-j`;
+    // the oracle home pins it to the `-j 4` both sides pass.
     let config_path = case.home.join("config.toml");
     let config = std::fs::read_to_string(&config_path).unwrap_or_default();
     if !config.contains("[jobs]") {
@@ -1154,7 +1154,7 @@ fn oracle_case(case: &Case<'_>) -> Verdict {
         "{label}: the engine recorder and the result records disagree"
     );
     if case.populated {
-        // Ruling T4: compare only the units that executed. Cargo's lines are
+        // Compare only the units that executed. Cargo's lines are
         // kept up to each engine line's count; what is dropped must be
         // exactly the store hits, compiles and runs alike.
         let mut want: BTreeMap<&str, usize> = BTreeMap::new();
@@ -1221,7 +1221,7 @@ fn oracle_case(case: &Case<'_>) -> Verdict {
             directives(&cargo_output),
         );
         // cc-rs reads `CC_SHELL_ESCAPED_FLAGS` only when a flags variable is
-        // set, so the engine's own `CFLAGS` prefix maps (spec section 7) add
+        // set, so the engine's own `CFLAGS` prefix maps add
         // this one directive; nothing else is excused.
         mine.remove("cargo:rerun-if-env-changed=CC_SHELL_ESCAPED_FLAGS");
         for (line, n) in &mine {
@@ -1353,7 +1353,7 @@ fn test_oracle_refuses_empty() {
 #[test]
 fn test_engine_fixture_oracle() {
     let fx = fixture("e2d-oracle");
-    // `util/extra` reaches util through app's dependency edge (ruling G5).
+    // `util/extra` reaches util through app's dependency edge.
     let util = fx.ws.join("util/Cargo.toml");
     let text = std::fs::read_to_string(&util).expect("util manifest");
     write(&util, &format!("{text}\n[features]\nextra = []\n"));
@@ -1363,7 +1363,7 @@ fn test_engine_fixture_oracle() {
     for (label, args, populated) in [
         ("check", &["check"][..], false),
         ("build", &["build"][..], false),
-        // Ruling T4: again over the store the build just populated.
+        // Again over the store the build just populated.
         ("build populated store", &["build"][..], true),
         ("build release", &["build", "--release"][..], false),
         (
@@ -1403,7 +1403,7 @@ fn test_engine_fixture_oracle() {
 
 /// `XQUA_ENGINE_CORPUS=<copy of this repository>` and
 /// `XQUA_ENGINE_CORPUS_HOME=<home with its crates fetched>`: the five cases
-/// of spec section 13. Reported by the e2e.
+/// of the corpus oracle. Reported by the e2e.
 #[test]
 #[ignore]
 fn corpus_oracle_engine() {
@@ -1420,7 +1420,7 @@ fn corpus_oracle_engine() {
     std::fs::create_dir_all(&scratch).expect("scratch");
     let setup = oracle_setup(&copy, &scratch);
     settle();
-    // Ruling T4: `build populated store` reruns `build` over the shared
+    // `build populated store` reruns `build` over the shared
     // store the previous case populated and compares the units that execute.
     let populated = ("build populated store", vec!["build"], true);
     let cases: Vec<(&str, Vec<&str>, bool)> = match std::env::var("XQUA_ENGINE_CORPUS_CASES") {
@@ -1568,7 +1568,7 @@ fn test_engine_noop() {
     let fx = fixture("e2d-noop");
     write(
         &fx.ws.join("util/src/extra.rs"),
-        "pub fn unused_helper_2d() {}\n",
+        "pub fn unused_helper_fixture() {}\n",
     );
     write(
         &fx.ws.join("util/src/lib.rs"),
@@ -1578,7 +1578,7 @@ fn test_engine_noop() {
     let first = engine(&fx, &["build"]);
     ok(&first, "first build");
     assert!(
-        stderr(&first).contains("unused_helper_2d"),
+        stderr(&first).contains("unused_helper_fixture"),
         "{}",
         stderr(&first)
     );
@@ -1601,7 +1601,7 @@ fn test_engine_noop() {
     assert_eq!(again["executed"], 0, "{again}");
     assert_eq!(again["fresh"], again["units"]);
     assert!(
-        stderr(&second).contains("unused_helper_2d"),
+        stderr(&second).contains("unused_helper_fixture"),
         "diagnostics are replayed: {}",
         stderr(&second)
     );
@@ -1612,7 +1612,7 @@ fn test_engine_noop() {
         if name.ends_with(".diag")
             && std::fs::read_to_string(units.join(&name))
                 .unwrap_or_default()
-                .contains("unused_helper_2d")
+                .contains("unused_helper_fixture")
         {
             std::fs::remove_file(units.join(&name)).expect("rm diag");
             removed += 1;
@@ -1710,7 +1710,7 @@ fn test_freshness_ignores_mtime() {
     let fx = fixture("e2d-mtime");
     engine_ok(&fx, &["build"]);
     assert_eq!(run_app(&fx), "alpha 1 7 3 42 /demo/root");
-    // P7b: new content with an older mtime.
+    // New content with an older mtime.
     let data = fx.ws.join("util/data.txt");
     write(&data, "9\n");
     touch_old(&data);
@@ -1724,7 +1724,7 @@ fn test_freshness_ignores_mtime() {
     assert_eq!(run_app(&fx), "alpha 1 9 5 42 /demo/root");
 }
 
-/// Ruling G7: a same-size edit in place with the mtime restored to the
+/// A same-size edit in place with the mtime restored to the
 /// nanosecond leaves only the ctime changed; the stat cache must rehash it.
 #[test]
 fn test_freshness_ctime_only() {
@@ -1767,7 +1767,7 @@ fn test_freshness_ctime_only() {
     assert_eq!(run_app(&fx), "alpha 1 7 6 42 /demo/root");
 }
 
-/// Ruling G4: the caller's environment reaches rustc as with cargo, and an
+/// The caller's environment reaches rustc as with cargo, and an
 /// `option_env!` name the caller sets is an env-dep keyed by its value.
 #[test]
 fn test_engine_caller_env() {
@@ -1809,7 +1809,7 @@ fn test_engine_caller_env() {
 
 const FEATURE_LIB: &str = "#![feature(never_type)]\n";
 
-/// Ruling H1: in a dev run every forwarded name rustc reads outside dep-info
+/// In a dev run every forwarded name rustc reads outside dep-info
 /// is keyed, so toggling `RUSTC_BOOTSTRAP` re-executes (here: fails without
 /// it) instead of replaying a stale success; the receipt records it.
 #[test]
@@ -1943,7 +1943,7 @@ fn test_engine_busy() {
     engine_ok(&fx, &["check"]);
 }
 
-/// Ruling G1: `--lock-timeout` bounds each wait, never the run. One unit
+/// `--lock-timeout` bounds each wait, never the run. One unit
 /// runs 12 s, past the 10 s timeout, and when its rustc has exited a peer
 /// holds the record pack lock (rank 60) for 1.5 s, so the result publish
 /// waits: the run still exits 0. The timeout leaves every other wait of the
@@ -2085,7 +2085,7 @@ fn test_script_keys() {
         false,
         true,
     );
-    // Ruling G2: an absent declared path is always stale, as in cargo.
+    // An absent declared path is always stale, as in cargo.
     step(
         "absent path",
         &|| std::fs::remove_file(fx.ws.join("util/absent.txt")).expect("rm"),
@@ -2426,7 +2426,7 @@ fn git_head(cwd: &Path) -> String {
 /// A script that stamps `git rev-parse HEAD` and declares the usual
 /// `../.git/HEAD` and ref paths. In the main checkout the ref file changes on
 /// commit; in a linked worktree `.git` is a file, so both paths are absent
-/// and, as in cargo 1.97.1 (ruling G2), the script reruns every time and the
+/// and, as in cargo 1.97.1, the script reruns every time and the
 /// binary always embeds the current HEAD.
 #[test]
 fn test_script_git_head() {
@@ -2569,7 +2569,7 @@ fn test_engine_refusals() {
         refused(&fx, &["build"], &[("RUSTFLAGS", "-Copt-level=1")]),
         "conformance.rustflags"
     );
-    // Ruling G3: cargo's env config that changes a host build and that the
+    // cargo's env config that changes a host build and that the
     // engine does not apply.
     for (name, value, code) in [
         (
@@ -2606,7 +2606,7 @@ fn test_engine_refusals() {
     ] {
         assert_eq!(refused(&fx, &["build"], &[(name, value)]), code, "{name}");
     }
-    // Ruling H2: compiler and wrapper overrides, each with a binary that
+    // Compiler and wrapper overrides, each with a binary that
     // would run if the name were honoured.
     let decoy = fx.dir.join("decoy-rustc");
     script(
@@ -2632,7 +2632,7 @@ exit 0
             "{name}"
         );
     }
-    // Ruling H2: the caller's cargo home config, which plain cargo applies,
+    // The caller's cargo home config, which plain cargo applies,
     // under the same deny rules as the repository's; `CARGO_HOME`, else
     // `$HOME/.cargo`, and both file names.
     let host_target = "[target.x86_64-unknown-linux-gnu]";
@@ -2722,7 +2722,7 @@ exit 0
         refused(&fx, &["build", "-p", "util", "--features", "nope"], &[]),
         "build.feature_unknown"
     );
-    // Ruling G6: an explicit resolver "1" refuses with its own code, the
+    // An explicit resolver "1" refuses with its own code, the
     // message names `--via cargo`, and that route builds it.
     {
         let root = fx.ws.join("Cargo.toml");
@@ -2790,7 +2790,7 @@ exit 0
         &["build"],
         "conformance.links_duplicate",
     );
-    // A registry requirement the lock does not satisfy is the inherited 2b
+    // A registry requirement the lock does not satisfy is the inherited bridge
     // `lock.stale`; a path edge the lock does not list is the engine's own.
     with(
         "app/Cargo.toml",
@@ -2901,7 +2901,7 @@ fn test_engine_gc() {
     let evicted = |reason: &str| {
         events(&fx.home)
             .iter()
-            // 2f: the joint ceiling also evicts shared entries, counted apart.
+            // The joint ceiling also evicts shared entries, counted apart.
             .filter(|e| {
                 e["kind"] == "build.evicted"
                     && e["data"]["reason"] == reason
@@ -3147,7 +3147,7 @@ fn test_gate_engine_in_process() {
     }
 }
 
-/// Ruling H1: a gate forwards no caller environment to rustc or build
+/// A gate forwards no caller environment to rustc or build
 /// scripts. A commit that needs `RUSTC_BOOTSTRAP` builds in a dev run with
 /// the caller's value, and its gate still fails and seals no evidence.
 #[test]
@@ -3192,13 +3192,13 @@ fn test_gate_engine_tree_changed() {
     assert!(g.gate_records().is_empty(), "gate evidence was sealed");
 }
 
-/// 2f gate rule (S9): after a dev build in another checkout published the
+/// Shared store gate rule: after a dev build in another checkout published the
 /// registry units, a gate fetches registry compiles from the store but runs every registry
 /// script in its checkout (`fallback:gate`), and names whose output it
 /// relied on in `shared_from`, in its receipt and its evidence.
 #[test]
 fn test_shared_gate_rule() {
-    let g = gate_fixture("e2f-gate-rule");
+    let g = gate_fixture("shared-gate-rule");
     g.declare("build", &ENGINE_GATE);
     // The producer is another checkout of the home (the original clone).
     let dev = xqua(&g.fx.home, &g.fx.ws, &["build", "--json"]);
@@ -3263,11 +3263,11 @@ fn test_shared_gate_rule() {
     );
 }
 
-/// Ruling H6: a committed build script emitting
+/// A committed build script emitting
 /// `cargo:rustc-env=RUSTC_BOOTSTRAP=1` over a `#![feature]` lib is refused as
 /// cargo 1.97.1 refuses it: the dev run exits 101 like plain cargo, the
 /// caller escape `RUSTC_BOOTSTRAP=util` lets both pass, and a gate (which
-/// forwards no caller env, H1) exits nonzero and seals no evidence.
+/// forwards no caller env) exits nonzero and seals no evidence.
 #[test]
 fn test_gate_script_rustc_bootstrap() {
     let g = gate_fixture("e2d-gate-bootstrap");
@@ -3328,7 +3328,7 @@ fn test_gate_script_rustc_bootstrap() {
         };
         command.output().expect("xqua")
     };
-    // Ruling H10: the refusal is an error that fails the script run itself,
+    // The refusal is an error that fails the script run itself,
     // so a downgrade to a warning (the lib then fails on `#![feature]`, also
     // 101) fails this test.
     let failed_units = |receipt: &Value| -> Vec<String> {

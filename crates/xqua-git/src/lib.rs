@@ -9,7 +9,7 @@
 //! installed `git` binary is driven through plumbing with optional locks off,
 //! and nothing is written into a user's `.git`.
 //!
-//! `ceiling: git binary dependency, revisit: phase 4`.
+//! `ceiling: git binary dependency, revisit: when a host without git must be supported`.
 
 mod git;
 mod ids;

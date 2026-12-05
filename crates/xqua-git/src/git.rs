@@ -63,7 +63,7 @@ pub struct ResolvedSource {
     pub local_path: Option<PathBuf>,
 }
 
-/// The git store operations phase 1 needs. The trait isolates the git binary.
+/// The git store operations workspaces and sessions need. The trait isolates the git binary.
 pub trait GitStore {
     /// Register a source and mirror it into its namespace.
     fn add_source(&self, meta: &mut RepoMeta, path_or_url: &str, fetch_origin: bool) -> Result<()>;

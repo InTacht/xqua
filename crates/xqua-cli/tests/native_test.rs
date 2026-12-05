@@ -1,5 +1,5 @@
-//! Phase 2T process tests: native `xqua test`, test targets, doctests,
-//! gates, W1 barrier, Cargo 1.97.1 test oracle, and self-dogfooding.
+//! Process tests for native `xqua test`, test targets, doctests,
+//! gates, write-ahead barrier, Cargo 1.97.1 test oracle, and self-dogfooding.
 
 // These tests drive the real rustc and cargo 1.97.1 for Linux x86_64 and
 // compare against that toolchain's exact behaviour. On any other target the
@@ -417,7 +417,7 @@ fn fixture(tag: &str) -> Fx {
 
 #[test]
 fn test_native_test_targets_and_doctests() {
-    let fx = fixture("2t-targets");
+    let fx = fixture("native-test-targets");
 
     // 1. `xqua check --all-targets` compiles lib, bin, lib test, bin test, and integration tests.
     let checked = xqua(&fx.home, &fx.ws, &["check", "--all-targets", "--json"]);
@@ -701,8 +701,8 @@ fn test_native_test_targets_and_doctests() {
 }
 
 #[test]
-fn test_test_gate_and_w1_barrier() {
-    let fx = fixture("2t-gate");
+fn test_test_gate_and_write_ahead_barrier() {
+    let fx = fixture("native-test-gate");
     let repo_add = xqua(
         &fx.home,
         &fx.dir,
@@ -860,7 +860,7 @@ fn test_test_gate_and_w1_barrier() {
         "gate.tree_changed must not seal gate evidence"
     );
 
-    // 4. W1 barrier check: warm `xqua test` with `XQUA_TEST_WAL_FAIL=1` aborts before
+    // 4. Write-ahead barrier check: warm `xqua test` with `XQUA_TEST_WAL_FAIL=1` aborts before
     //    spawning any test binary.
     #[cfg(feature = "test-hooks")]
     {
@@ -888,7 +888,7 @@ fn test_test_gate_and_w1_barrier() {
         );
         assert!(
             !wal_marker.exists(),
-            "test binary ran even though W1 journal barrier failed"
+            "test binary ran even though the write-ahead barrier failed"
         );
     }
 }
@@ -1291,7 +1291,7 @@ fn recorder_toolchain(dir: &Path, rustc_log: &Path, rustdoc_log: &Path) -> PathB
 
 #[test]
 fn test_test_oracle_cargo_1971() {
-    let fx = fixture("2t-oracle");
+    let fx = fixture("native-test-oracle");
     let scratch = fx.dir.join("oracle");
     let engine_rustc_log = scratch.join("engine-rustc.log");
     let plain_rustc_log = scratch.join("plain-rustc.log");
@@ -1582,7 +1582,7 @@ fn test_test_oracle_cargo_1971() {
 
 #[test]
 fn test_bridge_clippy_still_refused() {
-    let fx = fixture("2t-clippy");
+    let fx = fixture("native-test-clippy");
     let out = xqua(&fx.home, &fx.ws, &["clippy", "--json"]);
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     assert_eq!(error_code(&out), "conformance.unsupported");

@@ -1,4 +1,4 @@
-//! Phase 2B process tests: `xqua build|check|test --via cargo` through the
+//! Bridge process tests: `xqua build|check|test --via cargo` through the
 //! real binary and the real cargo 1.97.1, over a loopback fixture registry.
 //! Every home, workspace, and build dir lives under the cargo target dir.
 
@@ -1223,7 +1223,7 @@ fn test_bridge_gate_recompiles_path_packages() {
     ok(&dev, "dev build");
     let app = g.worktree.join("target/debug/app");
     assert_eq!(run_bin(&app), "alpha util-v1");
-    // Probe P7b: new content with an older mtime fools cargo's freshness.
+    // New content with an older mtime fools cargo's freshness.
     let lib = g.worktree.join("util/src/lib.rs");
     write(&lib, &UTIL_V1.replace("util-v1", "util-v2"));
     let touched = Command::new("touch")

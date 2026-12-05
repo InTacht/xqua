@@ -1,5 +1,4 @@
-//! Phase 2P process tests: deterministic counts behind the hot-path bars
-//! (spec `xqua-phase2p.md` section 5), over a loopback fixture registry and
+//! Process tests for the deterministic counts behind the hot-path bars, over a loopback fixture registry and
 //! the real rustc 1.97.1. Every home and checkout lives under the cargo
 //! target dir; no test reads ambient `XQUA_HOME`.
 
@@ -215,8 +214,8 @@ impl Fx {
 
 #[test]
 fn test_shared_walk_independent_of_entries() {
-    // Bar B7: a warm no-op reads the same number of directories under
-    // `build/shared` with 1 and with 500 store entries (P1: the ledger, not
+    // A warm no-op reads the same number of directories under
+    // `build/shared` with 1 and with 500 store entries (the ledger, not
     // a walk, gives the store's bytes).
     let fx = fixture("e2p-walk");
     fx.warm();
@@ -238,7 +237,7 @@ fn test_shared_walk_independent_of_entries() {
 
 #[test]
 fn test_noop_fsync_budget() {
-    // Bar B6 (2q-b): a warm no-op's whole-process fsyncs, read from the
+    // A warm no-op's whole-process fsyncs, read from the
     // envelope printed after every write, are exactly 2 with the toolchain
     // pinned in xqua.lock and 2 unpinned (the deferred build.toolchain_unpinned
     // frame shares the single seal fsync; guards: writing the receipt durably
@@ -262,7 +261,7 @@ fn test_noop_fsync_budget() {
 #[test]
 fn test_fsync_only_through_os() {
     // Every fsync in a production crate goes through the xqua-os helpers,
-    // which feed the I/O counter (section 4 rule 4). Comments are skipped.
+    // which feed the I/O counter. Comments are skipped.
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut offenders = Vec::new();
     let mut stack: Vec<PathBuf> = std::fs::read_dir(&crates)

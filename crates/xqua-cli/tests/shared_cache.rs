@@ -1,4 +1,4 @@
-//! Phase 2F process tests: registry units shared across the checkouts of
+//! Shared store process tests: registry units shared across the checkouts of
 //! one home through `<home>/build/shared`, over a loopback fixture registry
 //! and the real rustc 1.97.1. Every home and checkout lives under the cargo
 //! target dir; no test reads ambient `XQUA_HOME`.
@@ -506,7 +506,7 @@ fn assert_all_hits(data: &Value, what: &str) {
 
 #[test]
 fn test_shared_two_checkouts_equal() {
-    let fx = standard("e2f-equal");
+    let fx = standard("shared-equal");
     let one = fx.checkout("one", "");
     let two = fx.checkout("copies/two", "");
     settle();
@@ -563,7 +563,7 @@ fn test_shared_two_checkouts_equal() {
 fn test_shared_foreign_content() {
     // 2a: an `[env]` value read by a registry crate's `env!`.
     {
-        let dir = xqua_test_support::scratch("e2f-2a");
+        let dir = xqua_test_support::scratch("shared-oracle-2a");
         let fx = Fx::new(
             dir.clone(),
             dir.join("ctl"),
@@ -588,7 +588,7 @@ fn test_shared_foreign_content() {
     }
     // 2b: a relative `[env]` entry makes the consumer per-checkout.
     {
-        let dir = xqua_test_support::scratch("e2f-2b");
+        let dir = xqua_test_support::scratch("shared-oracle-2b");
         let fx = Fx::new(
             dir.clone(),
             dir.join("ctl"),
@@ -611,7 +611,7 @@ fn test_shared_foreign_content() {
     // 2c: a script's `rerun-if-env-changed` name set through `[env]`; a
     // caller export with no `[env]` entry is never seen.
     {
-        let dir = xqua_test_support::scratch("e2f-2c");
+        let dir = xqua_test_support::scratch("shared-oracle-2c");
         let fx = Fx::new(
             dir.clone(),
             dir.join("ctl"),
@@ -649,7 +649,7 @@ fn test_shared_foreign_content() {
     // 2d: a script reading a file outside every checkout: two keys under
     // one `bs_pre`, so the second is a fallback.
     {
-        let dir = xqua_test_support::scratch("e2f-2d");
+        let dir = xqua_test_support::scratch("shared-oracle-2d");
         let input = dir.join("home/ext/input.txt");
         let fx = Fx::new(
             dir.clone(),
@@ -693,7 +693,7 @@ fn test_shared_foreign_content() {
 
 #[test]
 fn test_shared_concurrent_producers() {
-    let fx = standard("e2f-concurrent");
+    let fx = standard("shared-concurrent");
     let one = fx.checkout("one", "");
     let two = fx.checkout("two", "");
     settle();
@@ -735,7 +735,7 @@ fn test_shared_concurrent_producers() {
 /// `-j` and another caller `TMPDIR` still hits.
 #[test]
 fn test_shared_fixed_env() {
-    let fx = standard("e2f-fixed-env");
+    let fx = standard("shared-fixed-env");
     fx.config("\n[jobs]\ncpu = 3\n");
     let one = fx.checkout("one", "");
     let two = fx.checkout("two", "");
@@ -778,7 +778,7 @@ fn test_shared_fixed_env() {
 /// second copy still hits, and both binaries print `none`.
 #[test]
 fn test_shared_no_caller_env() {
-    let dir = xqua_test_support::scratch("e2f-no-caller-env");
+    let dir = xqua_test_support::scratch("shared-no-caller-env");
     let optenv = RegCrate::new(
         "optenv",
         &[
@@ -818,7 +818,7 @@ fn test_shared_no_caller_env() {
 /// carries its key: with `meta/` gone the run executes again.
 #[test]
 fn test_shared_slot_needs_meta() {
-    let fx = standard("e2f-slot-meta");
+    let fx = standard("shared-slot-meta");
     let one = fx.checkout("one", "");
     settle();
     let first = fx.engine_ok(&one, &["build"]);
@@ -853,10 +853,10 @@ fn test_shared_slot_needs_meta() {
 }
 
 /// A vendor file inside the window withholds publication while the local
-/// slot follows 2d, and a store-device sentinel decides for home files.
+/// slot follows the checkout window rule, and a store-device sentinel decides for home files.
 #[test]
 fn test_shared_window_rule() {
-    let fx = standard("e2f-window");
+    let fx = standard("shared-window");
     let one = fx.checkout("one", "");
     let two = fx.checkout("two", "");
     settle();
@@ -874,8 +874,8 @@ fn test_shared_window_rule() {
     std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o644)).unwrap();
     // Same bytes, an mtime an hour ahead: the content and keys are
     // unchanged, and the file is inside the window of whatever unit start
-    // reads it, however long the run takes to get there under load (ruling
-    // U16; a fresh ctime alone is inside it only for about 1 s).
+    // reads it, however long the run takes to get there under load (a
+    // fresh ctime alone is inside it only for about 1 s).
     let bytes = std::fs::read(&lib).unwrap();
     std::fs::write(&lib, &bytes).unwrap();
     std::fs::File::options()
@@ -899,7 +899,7 @@ fn test_shared_window_rule() {
 /// event log.
 #[test]
 fn test_shared_gc_receipt() {
-    let fx = standard("e2f-gc-receipt");
+    let fx = standard("shared-gc-receipt");
     let one = fx.checkout("one", "");
     settle();
     fx.engine_ok(&one, &["build"]);
@@ -918,7 +918,7 @@ fn test_shared_gc_receipt() {
 /// claim frees.
 #[test]
 fn test_shared_claim_defer() {
-    let fx = standard("e2f-claim-defer");
+    let fx = standard("shared-claim-defer");
     let one = fx.checkout("one", "");
     let two = fx.checkout("two", "");
     settle();
@@ -937,7 +937,7 @@ fn test_shared_claim_defer() {
         .expect("claim");
     claim.lock().expect("hold the claim");
     let mut child = fx.spawn(&two, &["build"]);
-    // Ruling U16: hold the claim until the run reports it is blocked on it
+    // Hold the claim until the run reports it is blocked on it
     // (an event, however long the units before it take under load), never
     // for a fixed time.
     let (blocked, waiting) = std::sync::mpsc::channel();
@@ -982,13 +982,13 @@ fn test_shared_claim_defer() {
     assert_eq!(run_bin(&two, "debug"), "7 42 7");
 }
 
-/// 2q ruling V2: the run never ends with a publication in flight. `pmreg`
+/// The run never ends with a publication in flight. `pmreg`
 /// is the only unit that executes (its output was removed and the store is
 /// empty) and every unit after it is fresh, so its publication is still
 /// running when the last unit is done; the receipt must carry its result.
 #[test]
 fn test_shared_publication_drained_before_end() {
-    let fx = standard("e2f-publish-drain");
+    let fx = standard("shared-publish-drain");
     let one = fx.checkout("one", "");
     settle();
     fx.engine_ok(&one, &["build"]);
@@ -1022,7 +1022,7 @@ fn test_shared_publication_drained_before_end() {
 /// falls back.
 #[test]
 fn test_shared_claim_bypass() {
-    let fx = standard("e2f-claim-bypass");
+    let fx = standard("shared-claim-bypass");
     let one = fx.checkout("one", "");
     let two = fx.checkout("two", "");
     settle();
@@ -1057,10 +1057,10 @@ fn test_shared_claim_bypass() {
 
 /// The claim descriptor is inherited by the supervised tree: with the xqua
 /// process killed mid-run, the claim stays held by the script's `setsid`
-/// waiter (which escapes the group kill, a 2c ceiling) until it exits.
+/// waiter (which escapes the group kill, a known ceiling) until it exits.
 #[test]
 fn test_shared_claim_inherited_by_supervisor() {
-    let fx = standard("e2f-claim-inherit");
+    let fx = standard("shared-claim-inherit");
     let one = fx.checkout("one", "");
     let two = fx.checkout("two", "");
     settle();
@@ -1119,10 +1119,10 @@ fn test_shared_claim_inherited_by_supervisor() {
 
 /// `XQUA_ENGINE_CORPUS=<copy of this repository>` and
 /// `XQUA_ENGINE_CORPUS_HOME=<home with its crates fetched>`: oracle 1 on the
-/// corpus, `build` and `check` in dev and release (ruling T5). A second copy
+/// corpus, `build` and `check` in dev and release. A second copy
 /// is made beside the first (`corpus-copy2`); copy 2 must execute no
 /// portable unit, and every `target/<profile>/<bin>` must equal an
-/// empty-store rebuild byte for byte. Run by the 2f e2e.
+/// empty-store rebuild byte for byte. Run by the shared e2e slice.
 #[test]
 #[ignore]
 fn corpus_shared_engine() {
@@ -1133,7 +1133,7 @@ fn corpus_shared_engine() {
         eprintln!("corpus_shared_engine: XQUA_ENGINE_CORPUS(_HOME) unset; skipped");
         return;
     };
-    // Ruling H13: copy 2 is always recreated, never reused from a prior run.
+    // Copy 2 is always recreated, never reused from a prior run.
     let two = copy.parent().expect("parent").join("corpus-copy2");
     remove_tree(&two);
     std::fs::create_dir_all(&two).expect("copy 2");
