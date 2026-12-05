@@ -1,4 +1,4 @@
-//! Process-wide I/O counters (spec `xqua-phase2p.md` section 5). Every fsync
+//! Process-wide I/O counters. Every fsync
 //! in a production crate goes through these helpers (or [`crate::RealFs`],
 //! which calls them), so a receipt can report the count; `dirs_read` counts
 //! only listings made through [`read_dir_counted`].

@@ -87,7 +87,7 @@ impl<'a> EventLog<'a> {
 
     fn collect_notices(&self) -> Vec<(PathBuf, String, Value)> {
         let cas = Cas::new(self.home, self.host);
-        // Ruling H12: draining store notices never fails this append. A
+        // Draining store notices never fails this append. A
         // notice that cannot be listed, read, parsed, or cleared stays for the
         // next append (at-least-once).
         let notices = cas.notices().unwrap_or_else(|e| {
@@ -99,7 +99,7 @@ impl<'a> EventLog<'a> {
         });
         let mut out = Vec::new();
         for (path, body) in notices {
-            // Ruling H17: one unreadable notice warns exactly as an
+            // One unreadable notice warns exactly as an
             // unreadable notices dir does, and stays in place.
             let mut body = match body {
                 Ok(body) => body,
@@ -295,7 +295,7 @@ impl<'a> EventLog<'a> {
         self.read_next(cursor, &mut journal_cursor)
     }
 
-    /// Incremental cursor-based reader for daemon followers (ruling Y9).
+    /// Incremental cursor-based reader for daemon followers.
     /// Resumes from `journal_cursor` when `Some`, updating it to the last
     /// verified segment offset on return. Fails closed on `journal.corrupt`.
     pub fn read_next(

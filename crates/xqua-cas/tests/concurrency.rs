@@ -267,7 +267,7 @@ fn test_campaign_pack_append_vs_gc() {
     assert_eq!(cas.get_record(&record_key(live)).expect("live"), live);
 }
 
-/// Ruling H3: the pack lock (rank 60) covers only the append. A writer
+/// The pack lock (rank 60) covers only the append. A writer
 /// paused at its pack fsync no longer holds the lock, so a second writer
 /// appends meanwhile and both records read back.
 #[test]
@@ -327,7 +327,7 @@ fn test_campaign_pack_fsync_outside_lock() {
     assert!(cas.verify(true).expect("verify").ok());
 }
 
-/// Ruling H3: a reader that finds an unindexed frame by scanning (its writer
+/// A reader that finds an unindexed frame by scanning (its writer
 /// may not have fsynced yet) fsyncs the pack before it repairs the index or
 /// returns the record, so nothing can act on a record a power loss drops.
 #[test]

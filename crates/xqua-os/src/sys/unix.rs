@@ -183,7 +183,7 @@ impl SysChild {
 /// Let `file` survive the `exec` of `cmd`'s child only: `FD_CLOEXEC` is
 /// cleared after the fork, in the child's own descriptor table. Clearing it in
 /// the parent instead would leak the descriptor into every process another
-/// thread forks meanwhile (ruling H5: a sibling unit's rustc would hold this
+/// thread forks meanwhile (a sibling unit's rustc would hold this
 /// unit's action lock).
 pub fn inherit_in_child(cmd: &mut Command, file: &File) {
     let fd = file.as_raw_fd();

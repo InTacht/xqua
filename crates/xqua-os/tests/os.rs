@@ -127,7 +127,7 @@ fn test_lock_timeout_releases() {
     .expect("reacquire after release");
 }
 
-/// Ruling H3: a contended `lock_with` on the real filesystem blocks in the
+/// A contended `lock_with` on the real filesystem blocks in the
 /// kernel (a `->` waiter in `/proc/locks`), so it wakes on release instead of
 /// polling past a holder that keeps reacquiring; a timed-out wait leaves no
 /// lock behind once the holder releases.

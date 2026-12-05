@@ -97,7 +97,7 @@ fn test_engine_worker_ranks() {
         let slot = try_lock_with(host.fs, &dir.join("run/slots/0.lock"), LockMode::Exclusive)
             .expect("slot try lock")
             .expect("slot is free");
-        // Ruling U10: the slot is released once the group is reaped; the
+        // The slot is released once the group is reaped; the
         // result store then takes 50 and 60 under the action lock alone.
         drop(slot);
         let object = lock_with(
@@ -137,10 +137,10 @@ fn test_engine_worker_ranks() {
 }
 
 #[test]
-fn test_engine_lock_order_phase2f() {
-    // The 2f prepare chain: 19s, 21s, 23s, release 19, then 26x. A GC's 19x
+fn test_engine_lock_order_shared_store() {
+    // The shared store prepare chain: 19s, 21s, 23s, release 19, then 26x. A GC's 19x
     // or 23x is never taken under 26, and 19 is refused under 23.
-    let dir = scratch("phase2f");
+    let dir = scratch("shared-store");
     let host = Host::real();
     let turnstile = dir.join("build/shared/turnstile.lock");
     let store = dir.join("build/shared/store.lock");

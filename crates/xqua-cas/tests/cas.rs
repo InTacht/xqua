@@ -154,7 +154,7 @@ fn test_cas_crash_each_step() {
 fn test_cas_pack_crash() {
     let payload = b"record-payload-0123456789";
     let key = record_key(payload);
-    // The first append also carries the pack header (ruling H15), so a
+    // The first append also carries the pack header, so a
     // crash can tear the header too.
     let frame_len = PACK_HEADER_BYTES + 4 + 64 + payload.len();
     for byte in 0..frame_len {
@@ -243,7 +243,7 @@ fn test_cas_pack_large_frame_chunk_crash() {
     }
 }
 
-/// Ruling H3 crash campaign over the shortened pack critical section: a
+/// Crash campaign over the shortened pack critical section: a
 /// crash at every step leaves the earlier record readable, the crashed one
 /// either whole or missing, the index absent until the fsync step has run,
 /// and the next append clean.
@@ -586,7 +586,7 @@ fn test_lock_order_global() {
         .expect("release");
     let report = cas.verify(true).expect("verify");
     assert!(report.ok(), "{report:?}");
-    // Phase 2B root operations: the lock-free existence check, one rank 20
+    // Root operations: the lock-free existence check, one rank 20
     // hold across several removals, and a fresh retain after the guard drops.
     let vendor = RootId::parse("vendor-ordered").expect("root id");
     cas.retain(&vendor, &[blob.to_string()])
@@ -639,7 +639,7 @@ fn test_cas_key_types() {
 
 #[test]
 fn test_cas_pack_end_hint_verifies_last_frame() {
-    // Ruling H7: after a crash the end hint can be durable while the pack's
+    // After a crash the end hint can be durable while the pack's
     // last frame is not (a zero-filled tail of exactly the frame's length).
     // The hint must not be trusted: the next append scans, cuts the zero
     // tail, and appends on the last valid boundary.
@@ -685,7 +685,7 @@ fn test_cas_pack_end_hint_verifies_last_frame() {
     assert!(report.ok(), "{report:?}");
 }
 
-/// One torn-final-frame case for ruling H8: the damage applied to a pack
+/// One torn-final-frame case: the damage applied to a pack
 /// holding records `a` then `b` (`b` last, starting at `b_start`).
 enum Damage {
     /// The second half of `b`'s payload zeroed under the valid v2 hint.
@@ -724,7 +724,7 @@ fn test_cas_torn_final_frame_recovers() {
         let id = "p0";
         let pack_path = packs.join(format!("{id}.pack"));
         let mut bytes = f.fs.read(&pack_path).expect("pack");
-        // Torn means the crash came before b's index (ruling H11): an
+        // Torn means the crash came before b's index: an
         // indexed frame was fsynced and can never be a crash tail.
         if !matches!(damage, Damage::GarbageTail) {
             drop_index(&f, b);
@@ -839,7 +839,7 @@ fn test_cas_torn_final_frame_cut_rewrites_hint() {
 
 #[test]
 fn test_cas_mid_pack_mismatch_quarantines() {
-    // Ruling H8: a failed frame followed by a valid frame is corruption, not
+    // A failed frame followed by a valid frame is corruption, not
     // a crash tail: the append refuses and verify quarantines the pack.
     let f = sim_fixture(3600);
     let host = Host {
@@ -880,12 +880,12 @@ fn drop_index(f: &SimFixture, record: &[u8]) {
         .expect("drop index");
 }
 
-/// Ruling H11 attack: put `a` and `b`, damage the pack bytes, optionally drop
+/// Durable-floor attack: put `a` and `b`, damage the pack bytes, optionally drop
 /// the end hint, then append `c`. The damage sees the pack bytes after the
 /// header (`a` starts at 0). Damage below the durable floor must read
 /// as `cas.corrupt` and be quarantined by verify, with no cut and no record
 /// dropped.
-fn h11_attack(damage: &dyn Fn(&mut Vec<u8>), keep_hint: bool) {
+fn floor_attack(damage: &dyn Fn(&mut Vec<u8>), keep_hint: bool) {
     let f = sim_fixture(3600);
     let host = Host {
         fs: &f.fs,
@@ -932,24 +932,24 @@ fn h11_attack(damage: &dyn Fn(&mut Vec<u8>), keep_hint: bool) {
 }
 
 #[test]
-fn test_cas_h11_mid_pack_length_flip() {
+fn test_cas_floor_mid_pack_length_flip() {
     // a's length header flipped upward past EOF, b a durable frame after it.
     for keep_hint in [false, true] {
-        h11_attack(&|bytes| bytes[1] ^= 0x01, keep_hint);
+        floor_attack(&|bytes| bytes[1] ^= 0x01, keep_hint);
     }
 }
 
 #[test]
-fn test_cas_h11_mid_pack_length_zero_and_down() {
-    h11_attack(&|bytes| bytes[0..4].fill(0), false);
-    h11_attack(&|bytes| bytes[3] -= 1, false);
-    h11_attack(&|bytes| bytes[0..4].fill(0xff), false);
+fn test_cas_floor_mid_pack_length_zero_and_down() {
+    floor_attack(&|bytes| bytes[0..4].fill(0), false);
+    floor_attack(&|bytes| bytes[3] -= 1, false);
+    floor_attack(&|bytes| bytes[0..4].fill(0xff), false);
 }
 
 #[test]
-fn test_cas_h11_indexed_last_frame_rot_then_unfinished() {
+fn test_cas_floor_indexed_last_frame_rot_then_unfinished() {
     // b (indexed, so durable) bit-rotted, then a torn unfinished frame.
-    h11_attack(
+    floor_attack(
         &|bytes| {
             let len = bytes.len();
             bytes[len - 2] ^= 0x10;
@@ -961,7 +961,7 @@ fn test_cas_h11_indexed_last_frame_rot_then_unfinished() {
 }
 
 #[test]
-fn test_cas_h11_torn_frames_above_floor_cut() {
+fn test_cas_floor_torn_frames_above_floor_cut() {
     // b and c appended without indexes (a crash before both index writes),
     // c's pages flushed and b's lost: everything above a's floor is cut.
     let f = sim_fixture(3600);
@@ -1002,7 +1002,7 @@ fn test_cas_h11_torn_frames_above_floor_cut() {
     assert!(cas.verify(true).expect("verify").ok());
 }
 
-/// A `SimFs` that counts file writes and fsyncs (2p P3 tests).
+/// A `SimFs` that counts file writes and fsyncs.
 struct CountingFs {
     inner: SimFs,
     writes: AtomicU64,
@@ -1010,7 +1010,7 @@ struct CountingFs {
     read_bytes: AtomicU64,
     /// Pack range reads to let through before `range_faults` apply.
     range_skips: AtomicU64,
-    /// Pack range reads that fail next (ruling H20 tests).
+    /// Pack range reads that fail next.
     range_faults: AtomicU64,
     /// Whole-pack reads that fail next.
     read_faults: AtomicU64,
@@ -1130,7 +1130,7 @@ fn counting_fixture() -> (CountingFs, SimClock, SimFaults, Home) {
 
 #[test]
 fn test_put_tree_existing_no_write() {
-    // 2p P3: an existing tree costs no temp write and no fsync; a corrupted
+    // An existing tree costs no temp write and no fsync; a corrupted
     // existing tree is quarantined.
     let (fs, clock, faults, home) = counting_fixture();
     let host = Host {
@@ -1163,7 +1163,7 @@ fn test_put_tree_existing_no_write() {
 
 #[test]
 fn test_retain_unchanged_no_write() {
-    // 2p P3 with ruling U2: identical root bytes are not rewritten; only the
+    // Identical root bytes are not rewritten; only the
     // directory fsync of the skip path remains.
     let (fs, clock, faults, home) = counting_fixture();
     let host = Host {
@@ -1184,7 +1184,7 @@ fn test_retain_unchanged_no_write() {
 
 #[test]
 fn test_cas_index_unsynced_crash() {
-    // 2p P4 and bar B8: a record put costs exactly one fsync (the pack's);
+    // A record put costs exactly one fsync (the pack's);
     // the index is written after it without fsync, so after a crash it may
     // be lost or torn, and the record then reads from the durable frame
     // through the scan.
@@ -1222,7 +1222,7 @@ fn test_cas_index_unsynced_crash() {
 
 #[test]
 fn test_get_record_reads_frame_only() {
-    // 2p P4: an indexed hit reads its index line and its frame, not the pack.
+    // An indexed hit reads its index line and its frame, not the pack.
     let (fs, clock, faults, home) = counting_fixture();
     let host = Host {
         fs: &fs,
@@ -1240,8 +1240,7 @@ fn test_get_record_reads_frame_only() {
     let before = fs.read_bytes.load(Ordering::SeqCst);
     assert_eq!(cas.get_record(&record_key(target)).expect("hit"), *target);
     let read = fs.read_bytes.load(Ordering::SeqCst) - before;
-    // The line carries the 32-hex nonce, and the header is read to match it
-    // (ruling H15).
+    // The line carries the 32-hex nonce, and the header is read to match it.
     let offset = PACK_HEADER_BYTES + 10 * (68 + target.len());
     let line = format!("p0 {offset} {} {}", target.len(), "0".repeat(32)).len();
     assert_eq!(
@@ -1274,8 +1273,8 @@ fn code<T>(r: &xqua_os::Result<T>) -> String {
 const OTHER_NONCE: &str = "0123456789abcdef0123456789abcdef";
 
 #[test]
-fn test_cas_h15_stale_index_after_pack_reuse() {
-    // Ruling H15 (recheck5 R5REUSE): GC sweeps p0, the same key is re-put
+fn test_cas_incarnation_stale_index_after_pack_reuse() {
+    // GC sweeps p0, the same key is re-put
     // into a new p0 at the same offset, and a crash before its index leaves
     // the old incarnation's entry on disk. That entry must not raise the
     // floor: a torn new frame is cut, never quarantined.
@@ -1326,8 +1325,8 @@ fn test_cas_h15_stale_index_after_pack_reuse() {
 }
 
 #[test]
-fn test_cas_h15_stale_index_at_torn_frame() {
-    // Ruling H15 (recheck5 R5IDX mode 4): c is torn and unindexed, but an
+fn test_cas_incarnation_stale_index_at_torn_frame() {
+    // c is torn and unindexed, but an
     // entry for c's key naming c's offset survives from another incarnation
     // (or carries no nonce). It must not prove c durable: c is cut, a and b
     // stay, nothing is quarantined.
@@ -1375,8 +1374,8 @@ fn test_cas_h15_stale_index_at_torn_frame() {
 }
 
 #[test]
-fn test_cas_h15_index_of_cut_frame() {
-    // Ruling H15 (recheck5 R5CUTIDX): after b was legitimately cut and c
+fn test_cas_incarnation_index_of_cut_frame() {
+    // After b was legitimately cut and c
     // appended at b's offset, stale entries (b at that offset, c with a
     // forged length) from another incarnation never lift the floor.
     for stale_nonce in [Some(OTHER_NONCE), None] {
@@ -1428,8 +1427,8 @@ fn test_cas_h15_index_of_cut_frame() {
 }
 
 #[test]
-fn test_cas_h16_indexed_length_header_corrupt() {
-    // Ruling H16: a's length header flipped (a and b indexed, so durable).
+fn test_cas_indexed_length_header_corrupt() {
+    // a's length header flipped (a and b indexed, so durable).
     // Reading a is `cas.corrupt`, not a miss; the pack then refuses appends
     // even with a valid end hint; verify quarantines it and drops its
     // index entries.
@@ -1477,7 +1476,7 @@ fn test_cas_h16_indexed_length_header_corrupt() {
 }
 
 #[test]
-fn test_cas_h15_header_damage_quarantines() {
+fn test_cas_header_damage_quarantines() {
     // A bit flip in the header (nonce byte) with valid frames after it is
     // corruption: never a cut.
     let f = sim_fixture(3600);
@@ -1507,8 +1506,8 @@ fn test_cas_h15_header_damage_quarantines() {
 }
 
 #[test]
-fn test_cas_h15_legacy_pack() {
-    // A pack written before ruling H15 (no header, three-field entries)
+fn test_cas_headerless_legacy_pack() {
+    // A pack written before packs had headers (three-field entries)
     // stays readable through its index and appendable, and its entries
     // never raise the floor: a torn indexed last frame is cut.
     let f = sim_fixture(3600);
@@ -1584,8 +1583,8 @@ fn test_cas_header_key_refused() {
 }
 
 #[test]
-fn test_cas_h18_scan_never_indexes_past_a_failing_frame() {
-    // Ruling H18. Crash state: [header][A durable, indexed][T torn, unsynced]
+fn test_cas_scan_never_indexes_past_a_failing_frame() {
+    // Crash state: [header][A durable, indexed][T torn, unsynced]
     // [V valid, unsynced], the entries of T and V and the hint lost. A
     // reader that asks for V finds it by scanning. Indexing V would prove
     // everything before it durable and turn the torn T into corruption
@@ -1645,7 +1644,7 @@ fn test_cas_h18_scan_never_indexes_past_a_failing_frame() {
 }
 
 #[test]
-fn test_cas_h18_scan_indexes_inside_the_verified_prefix() {
+fn test_cas_scan_indexes_inside_the_verified_prefix() {
     // The repair still indexes a frame every frame before which verifies.
     let f = sim_fixture(3600);
     let host = Host {
@@ -1664,8 +1663,8 @@ fn test_cas_h18_scan_indexes_inside_the_verified_prefix() {
 }
 
 #[test]
-fn test_cas_h19_header_damage_every_byte() {
-    // Ruling H19: a flip of any header byte (length, key, hash, nonce) on a
+fn test_cas_header_hash_damage_every_byte() {
+    // A flip of any header byte (length, key, hash, nonce) on a
     // pack with durable records is corruption. The pack is never cut, never
     // appended to as a legacy pack, and verify quarantines it; the records
     // behind the header still read until then.
@@ -1715,7 +1714,7 @@ fn test_cas_h19_header_damage_every_byte() {
 }
 
 #[test]
-fn test_cas_h19_header_key_flip_then_rot() {
+fn test_cas_header_key_flip_then_rot() {
     // A header key bit flips, then the last indexed (durable) frame rots,
     // and the hint is lost. Read as a legacy pack the entries would prove
     // nothing and the rotted record would be cut as a crash tail. With one
@@ -1757,8 +1756,8 @@ fn test_cas_h19_header_key_flip_then_rot() {
 }
 
 #[test]
-fn test_cas_h19_pre_h19_header_still_read() {
-    // A pack created between H15 and H19: its header hashes only the nonce,
+fn test_cas_first_format_header_still_read() {
+    // A pack with the first header format: its header hashes only the nonce,
     // as a record frame does. It keeps its incarnation: entries match, and
     // appends carry the same nonce.
     let f = sim_fixture(3600);
@@ -1789,8 +1788,8 @@ fn test_cas_h19_pre_h19_header_still_read() {
 }
 
 #[test]
-fn test_cas_h20_io_error_is_not_corruption() {
-    // Ruling H20: an I/O error on the indexed frame range read is retried
+fn test_cas_io_error_is_not_corruption() {
+    // An I/O error on the indexed frame range read is retried
     // once as a full read. If that fails too the read returns the I/O
     // error: never `cas.corrupt`, and the pack keeps its end hint, so it
     // still appends.

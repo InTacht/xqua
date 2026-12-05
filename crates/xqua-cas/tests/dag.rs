@@ -54,7 +54,7 @@ fn edges(text: &str) -> (Vec<String>, Vec<String>) {
     (normal, dev)
 }
 
-/// The production edges spec section 13 allows, per crate. A crate absent from
+/// The production edges the DAG allows, per crate. A crate absent from
 /// this table fails the guard, so a new crate cannot enter the workspace
 /// without being added here deliberately.
 fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
@@ -85,7 +85,7 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
             "xqua-sim",
             "xqua-workspace",
         ],
-        // Phase 2D: the native engine. It is permanent and the bridge
+        // The native engine. It is permanent and the bridge
         // temporary, so the engine uses the bridge's planning, vendor, config,
         // and GC API; all TOML parsing of config stays in the bridge, and
         // xqua-fetch serves only the `LockedTree` type.
@@ -102,7 +102,7 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
             "semver",
             "hex",
         ],
-        // Phase 2B: the temporary `--via cargo` bridge. Session, workspace,
+        // The `--via cargo` bridge. Session, workspace,
         // record, and git duties stay in xqua-cli; `sha2` and `hex` serve the
         // `.cargo-checksum.json` SHA-256 and the marker uses the xqua-cas hash.
         "xqua-bridge" => &[
@@ -118,7 +118,7 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
             "sha2",
             "hex",
         ],
-        // Phase 2A: Rust ecosystem manifests, lockfiles, and the registry client.
+        // Rust ecosystem manifests, lockfiles, and the registry client.
         "xqua-eco-rust" => &[
             "toml_edit",
             "semver",
@@ -140,7 +140,7 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
             "xqua-home",
             "xqua-os",
         ],
-        // Phase 1C: the scheduler and its optional daemon.
+        // The scheduler and its optional daemon.
         "xqua-build" => &[
             "blake3",
             "serde",
@@ -177,7 +177,7 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
             "xqua-os",
         ],
         // xqua-git shares only the hash function with xqua-cas; AGENTS.md names
-        // that as the one deliberate edge beyond the phase 1A DAG.
+        // that as the one deliberate edge beyond the foundation DAG.
         "xqua-git" => &["toml_edit", "xqua-cas", "xqua-home", "xqua-os"],
         "xqua-record" => &["serde", "serde_json", "xqua-cas", "xqua-home", "xqua-os"],
         "xqua-cas" => &["blake3", "serde", "serde_json", "xqua-home", "xqua-os"],
@@ -281,7 +281,7 @@ fn test_dag_allowlist_rejects_new_edges() {
         .is_err(),
         "blake3 under a target is still a disallowed production edge"
     );
-    // The one deliberate edge beyond the phase 1A DAG is allowed.
+    // The one deliberate edge beyond the foundation DAG is allowed.
     assert!(
         check_crate(
             "xqua-git",

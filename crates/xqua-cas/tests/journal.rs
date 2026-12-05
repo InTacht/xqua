@@ -1,4 +1,4 @@
-//! Run journal and deferred root-confirm tests (`xqua-phase2qb.md` section 12).
+//! Run journal and deferred root-confirm tests.
 
 use std::{
     collections::BTreeMap,
@@ -366,7 +366,7 @@ fn test_journal_hint_is_not_a_proof() {
         .expect("cut frame");
     assert_eq!(cut2.body["offset"], d0.end);
 
-    // Ruling Y4: missing/bad hint with no frame in F..L scans H..L once and rewrites hint.
+    // Missing/bad hint with no frame in F..L scans H..L once and rewrites hint.
     f2.fs
         .remove_file(&marker_path(&f2.home, 1, "end"))
         .expect("drop hint");
@@ -378,7 +378,7 @@ fn test_journal_hint_is_not_a_proof() {
     .expect("no-op append");
     assert!(
         f2.fs.exists(&marker_path(&f2.home, 1, "end")),
-        "Y4 must rewrite missing hint"
+        "a scan with no frame past the floor must rewrite the missing hint"
     );
 }
 
@@ -410,11 +410,11 @@ fn test_journal_embedded_synced_end() {
         j.read(None, &|_| true).expect_err("corrupt").code,
         "journal.corrupt"
     );
-    // Append (ruling Y2) scans F..L = g1.end..g2.end and does NOT cut g1.
+    // Append scans F..L = g1.end..g2.end and does NOT cut g1.
     assert_eq!(f.fs.metadata(&seg).expect("meta").len, g2.end);
 
     // Now ALSO tear g2 (the last frame): hint fails, floor drops to H, and
-    // section 5.6 ceiling cuts at H, losing both g1 and g2.
+    // the scan ceiling cuts at H, losing both g1 and g2.
     bytes[(g2.end - 1) as usize] ^= 0x44;
     rewrite_bytes(&f.fs, &seg, &bytes);
     let g3 = append_ev(&f, &j, "g3", true);
@@ -480,7 +480,7 @@ fn test_journal_synced_rejects_torn_and_foreign() {
         assert_eq!(cut.body["offset"], h);
     }
 
-    // Ruling Y5: commit after repair truncated or rotated the segment fails journal.commit_lost.
+    // Commit after repair truncated or rotated the segment fails journal.commit_lost.
     let f = Fixture::new(3600);
     let host = f.host();
     let j = Journal::new(&f.home, &host);
@@ -738,7 +738,7 @@ fn test_journal_crash_points() {
         }
     }
 
-    // 3. Ruling X11: kill after rename, second process appends and commits, then
+    // 3. Kill after rename, second process appends and commits, then
     // power loss dropping pending directory entries, for creation, roll, cut, repair, rebase.
     for scenario in ["creation", "roll", "cut", "repair", "rebase"] {
         let f = Fixture::new(3600);
@@ -753,7 +753,7 @@ fn test_journal_crash_points() {
                     try_append(&j, "p1").expect_err("p1 crash").code,
                     "os.failpoint_crash"
                 );
-                // Second process appends and commits (X2 proves the dir entry).
+                // Second process appends and commits (an unproven segment proves its dir entry first).
                 append_ev(&f, &j, "p2", true);
             }
             "roll" => {
@@ -1026,7 +1026,7 @@ fn test_journal_reader_fsyncs_before_serving() {
     let err = j.read(None, &|_| true).expect_err("sync error");
     assert_eq!(err.code, "journal.sync");
 
-    // Ruling X2: missing .synced even when end == floor triggers sync_file + sync_dir.
+    // Missing .synced even when end == floor triggers sync_file + sync_dir.
     let j_sync = Journal::new(&home, &host);
     let log_ok = j_sync.read(None, &|_| true).expect("read ok");
     let _ = log_ok;
@@ -1040,7 +1040,7 @@ fn test_journal_reader_fsyncs_before_serving() {
     assert!(ops.contains(&"sync_dir:journal".to_string()));
     assert!(decorator.read(&marker_path(&home, 1, "synced")).is_ok());
 
-    // Ruling X8: a roll between reading segment 1 and walk exit causes re-read of segment 2.
+    // A roll between reading segment 1 and walk exit causes re-read of segment 2.
     let f_x8 = Fixture::new(3600);
     let dec_x8 = Arc::new(ReaderTestFs::new(SimFs::new()));
     let host_x8 = Host {
@@ -1121,7 +1121,7 @@ fn test_journal_readers_fail_closed() {
     bytes[(ev1.locs[0].offset + 70) as usize] ^= 0x01;
     rewrite_bytes(&f.fs, &seg, &bytes);
 
-    // Ruling Y2: every reader fails closed; Cas::gc fails closed and sweeps nothing.
+    // Every reader fails closed; Cas::gc fails closed and sweeps nothing.
     assert_eq!(
         j.read(None, &|_| true).expect_err("read").code,
         "journal.corrupt"
@@ -1450,7 +1450,7 @@ fn test_journal_repair_keeps_prefix() {
             .any(|fr| fr.seg == 2 && fr.kind == Kind::Base && fr.after_gap)
     );
 
-    // Ruling X5: damage the LAST frame (frame 9 of 9) below the floor; unverified
+    // Damage the LAST frame (frame 9 of 9) below the floor; unverified
     // bytes advance es_max and vs_max by ceil(bytes / 68) so 9 is never reused.
     let f_last = Fixture::new(3600);
     let h_last = f_last.host();
@@ -1468,7 +1468,7 @@ fn test_journal_repair_keeps_prefix() {
     let post = append_ev(&f_last, &j_last, "post-last", true);
     assert!(
         post.tail.es > 9,
-        "X5: last damaged frame's sequence 9 must not be reused (got {})",
+        "the last damaged frame's sequence 9 must not be reused (got {})",
         post.tail.es
     );
 
@@ -1513,7 +1513,7 @@ fn test_journal_repair_keeps_prefix() {
     assert_eq!(seqs[..321], (1..=321).collect::<Vec<u64>>()[..]);
     assert_eq!(seqs.len(), 322);
 
-    // Crashes at each of R1..R5 recover cleanly on rerun.
+    // Crashes at each of repair steps 1 to 5 recover cleanly on rerun.
     for r_step in [
         "repair.r1",
         "repair.r2",

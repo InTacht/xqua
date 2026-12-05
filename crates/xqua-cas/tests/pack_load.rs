@@ -1,4 +1,4 @@
-//! Record-pack contention probe (ruling H3). Many concurrent publishers
+//! Record-pack contention probe. Many concurrent publishers
 //! append to one pack that already holds `XQUA_PACK_LOAD_MB` MiB of records,
 //! as an engine run's workers do, and the probe reports the longest single
 //! `put_record`. Run it with an fsync load on the same filesystem:

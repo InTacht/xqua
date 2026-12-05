@@ -65,7 +65,7 @@ pub struct Config {
     /// Busy skips after which shared GC enters forced mode.
     pub build_shared_gc_busy_skips: u64,
     /// Seconds after which a run does a full shared GC pass even with the
-    /// ledger under budget and nothing pending (2p ruling U5).
+    /// ledger under budget and nothing pending.
     pub build_shared_gc_interval_secs: u64,
 }
 

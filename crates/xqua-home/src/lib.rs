@@ -82,8 +82,8 @@ pub struct Migration {
 /// The one step `xqua-home` cannot perform itself: it has no edge to the
 /// crates that write journal frames, so the caller hands the step in.
 pub trait Upgrade {
-    /// Move a version-1 home's logs behind a durable journal base (spec
-    /// `xqua-phase2qb.md` section 7, steps M1 to M4). Idempotent; called with
+    /// Move a version-1 home's logs behind a durable journal base
+    /// (migration steps M1 to M4). Idempotent; called with
     /// rank 10 held exclusive. The caller writes the version afterwards.
     fn v1_to_v2(&self, home: &Home, host: &Host<'_>) -> Result<()>;
 }
@@ -301,7 +301,7 @@ impl Home {
             ));
         }
         // Ordered migration table: version 1 to 2 moves the logs behind the
-        // journal (spec `xqua-phase2qb.md` section 7).
+        // journal.
         if from == 1 {
             let Some(upgrade) = upgrade else {
                 return Err(Error::home(

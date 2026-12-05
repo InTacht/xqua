@@ -24,10 +24,10 @@ const MAX_RECORD_BYTES: usize = 1024 * 1024;
 const PACK_SEAL_BYTES: u64 = 64 * 1024 * 1024;
 const TRASH_RETENTION_MS: u64 = 60 * 60 * 1000;
 const VERIFY_SAMPLE: usize = 64;
-/// Ruling H15: every pack created by this release starts with one header
+/// Every pack created by this release starts with one header
 /// frame (the all-zero key, a 16-byte random nonce as payload) naming the
 /// pack incarnation. `put_record` refuses the all-zero key, so no record
-/// frame can pose as a header. Ruling H19: the header's hash field covers
+/// frame can pose as a header. The header's hash field covers
 /// its whole frame (length, key, nonce) under its own domain, so a damaged
 /// header never reads as a record frame, and so never as a legacy pack.
 pub const PACK_HEADER_BYTES: usize = 68 + PACK_NONCE_BYTES;
@@ -66,13 +66,13 @@ impl VerifyReport {
 }
 
 /// Witness that a deferred root confirm finished and the root directory entry
-/// is durable (ruling X9). Private constructor so only [`RootConfirm::join`]
+/// is durable. Private constructor so only [`RootConfirm::join`]
 /// produces it.
 #[derive(Debug)]
 pub struct Confirmed(());
 
-/// Background directory confirm for an identical root (spec
-/// `xqua-phase2qb.md` section 10). `None` when the root changed and was written
+/// Background directory confirm for an identical root, overlapped with the
+/// run. `None` when the root changed and was written
 /// durably inline, or when thread spawning fell back inline.
 #[must_use]
 #[derive(Debug)]
@@ -353,7 +353,7 @@ impl<'a> Cas<'a> {
     }
 
     /// Store a canonical tree manifest. An existing tree takes the same fast
-    /// path as an existing blob (2p P3): no temp write, no fsync.
+    /// path as an existing blob: no temp write, no fsync.
     pub fn put_tree(&self, manifest: &[u8]) -> Result<TreeHash> {
         let key = hex_encode(&hash_bytes(DOMAIN_TREE, manifest));
         if self.existing(DOMAIN_TREE, "tree", &key)? {
@@ -455,7 +455,7 @@ impl<'a> Cas<'a> {
             PackParse::Complete(end) => Ok(end as u64),
             PackParse::Partial(end) => {
                 if end < bytes.len() {
-                    // Ruling H8: the notice is durable before the cut, so a
+                    // The notice is durable before the cut, so a
                     // crash between them reports a cut that a rerun repeats.
                     self.write_notice(
                         &format!("pack-cut-{pack_id}-{end}"),
@@ -500,11 +500,11 @@ impl<'a> Cas<'a> {
         }
     }
 
-    /// Ruling H11: the largest frame end of `pack_id` proven durable, which
+    /// The largest frame end of `pack_id` proven durable, which
     /// no cut may go below. Proofs: an index entry on disk that names this
-    /// pack incarnation (ruling H15: its nonce equals the pack header's; an
+    /// pack incarnation (its nonce equals the pack header's; an
     /// index is written only after an fsync covering its frame), and a `v2`
-    /// end hint whose last frame verifies (H7). An entry naming another
+    /// end hint whose last frame verifies. An entry naming another
     /// incarnation (a swept and reused id), a torn one, and every entry of a
     /// legacy pack without a header prove nothing. Zero when there is no
     /// proof. Runs only off the hot path (repair, a failed read, verify): it
@@ -556,7 +556,7 @@ impl<'a> Cas<'a> {
         out
     }
 
-    /// Ruling H15 hygiene: remove the index entries naming the incarnation
+    /// Remove the index entries naming the incarnation
     /// `nonce` of `pack_id` (swept or quarantined), and its entries without
     /// a nonce. Entries of another incarnation are kept. Best effort: a
     /// stale entry left behind is ignored by every reader.
@@ -568,8 +568,8 @@ impl<'a> Cas<'a> {
         }
     }
 
-    /// What starts a pack that holds at least one frame, decided by format
-    /// (ruling H19). Reads the header, and for a pack without one only its
+    /// What starts a pack that holds at least one frame, decided by format.
+    /// Reads the header, and for a pack without one only its
     /// first frame.
     fn read_head(&self, pack_path: &Path) -> io::Result<Head> {
         let fs = self.host.fs;
@@ -630,7 +630,7 @@ impl<'a> Cas<'a> {
 
     /// Pending store notices, in name order: `(path, body)`, where `body`
     /// carries `kind` and the event data, or the error for a notice file
-    /// that cannot be read or parsed (ruling H17: the drain warns about it
+    /// that cannot be read or parsed (the drain warns about it
     /// and leaves it in place).
     pub fn notices(&self) -> Result<Vec<Notice>> {
         let fs = self.host.fs;
@@ -676,7 +676,7 @@ impl<'a> Cas<'a> {
     /// current length and the last frame it names verifies, else a full
     /// parse that cuts a crash tail. The hint is `v2 <end> <start>\n` (the
     /// last frame spans `start..end`), rewritten after every append without
-    /// fsync; a torn, empty, stale, or `v1` one never matches. Ruling H7: the
+    /// fsync; a torn, empty, stale, or `v1` one never matches. The
     /// hint can be durable while the pack's tail is not (a zero-filled tail
     /// of the right length after a crash), so the frame ending at the hint
     /// must parse and hash-check before it is trusted.
@@ -753,7 +753,7 @@ impl<'a> Cas<'a> {
         // frame boundary and cuts the tail before writing, so one poisoned
         // append can never quarantine the whole pack.
         let start = self.pack_end(&pack_path, pack.as_str())?;
-        // Ruling H15: an empty pack (new, or cut to nothing) gets a header
+        // An empty pack (new, or cut to nothing) gets a header
         // with a fresh nonce in the same append as its first frame, so the
         // fsync below covers both and costs nothing extra. Otherwise the
         // header names the incarnation the index entry must carry; a legacy
@@ -770,7 +770,7 @@ impl<'a> Cas<'a> {
             {
                 Head::Valid(nonce) => (frame, Some(nonce)),
                 Head::Legacy => (frame, None),
-                // Ruling H19: a pack with records and a damaged header is
+                // A pack with records and a damaged header is
                 // corrupt, never demoted to legacy. Without its hint every
                 // later append parses against the floor and refuses too.
                 Head::Damaged => {
@@ -825,10 +825,10 @@ impl<'a> Cas<'a> {
             Err(e) => return Err(Error::from_io("cas.pack_sync", e)),
         }
         self.step("pack", "3")?;
-        // 2p P4: the index is written without fsync, still strictly after
+        // The index is written without fsync, still strictly after
         // the pack fsync that covers its frame, so a visible index always
-        // names a durable frame (and stays a durability proof for the H11
-        // floor). A lost or torn index reads as a miss: the scan finds the
+        // names a durable frame (and stays a durability proof for the pack's
+        // durable floor). A lost or torn index reads as a miss: the scan finds the
         // frame and fsyncs the pack before serving it.
         let line = index_line(
             pack.as_str(),
@@ -889,7 +889,7 @@ impl<'a> Cas<'a> {
                     .and_then(|head| pack_nonce(&head))
             };
             let current = head_nonce(fs);
-            // 2p P4: read only the indexed frame (ruling U8).
+            // Read only the indexed frame.
             let frame = if len > MAX_RECORD_BYTES {
                 None
             } else {
@@ -905,7 +905,7 @@ impl<'a> Cas<'a> {
                     {
                         None
                     }
-                    // Ruling H20: an I/O error says nothing about the bytes.
+                    // An I/O error says nothing about the bytes.
                     // One full read is tried; if it fails too the error is
                     // returned as an I/O error, never as `cas.corrupt`, and
                     // the pack keeps its hint.
@@ -925,10 +925,10 @@ impl<'a> Cas<'a> {
                     .flatten()
             });
             match (&nonce, &current) {
-                // Ruling H15: the entry names this pack incarnation, so its
+                // The entry names this pack incarnation, so its
                 // frame was fsynced before the entry was written: any failed
                 // check (length header, key, hash, a short pack) is
-                // corruption (ruling H16), unless the pack was swept or
+                // corruption, unless the pack was swept or
                 // replaced while we read it.
                 (Some(nonce), Some(current)) if nonce == current => {
                     if let Some(payload) = read {
@@ -946,7 +946,7 @@ impl<'a> Cas<'a> {
                     }
                 }
                 // A legacy pack (no header) with a legacy entry: the frame
-                // read, then the full read and the H8 path. Its entries never
+                // read, then the full read and the torn-tail path. Its entries never
                 // raise the floor, so a crash tail reads as missing.
                 (None, None) => {
                     if let Some(payload) = read {
@@ -990,7 +990,7 @@ impl<'a> Cas<'a> {
                 // make it durable before anyone can act on it.
                 fs.sync_file(&self.pack_path(&pack))
                     .map_err(|e| Error::from_io("cas.pack_sync", e))?;
-                // Ruling H18: an index entry is a floor proof for everything
+                // An index entry is a floor proof for everything
                 // before its frame, so only a frame in the contiguous
                 // verified prefix is indexed. One found after a failing
                 // frame is served and never indexed: the failing frame stays
@@ -1016,7 +1016,7 @@ impl<'a> Cas<'a> {
         ))
     }
 
-    /// Ruling H16: a pack with a known-corrupt frame below its floor refuses
+    /// A pack with a known-corrupt frame below its floor refuses
     /// appends. Removing the end hint under the pack lock sends the next
     /// append through the full parse against the durable floor, which
     /// refuses it (`cas.corrupt`) until `store verify` quarantines the pack.
@@ -1036,7 +1036,7 @@ impl<'a> Cas<'a> {
 
     fn scan_pack(bytes: &[u8], target: &str) -> Option<(usize, usize)> {
         // A frame with the all-zero key at offset 0 is the header slot,
-        // whatever its length field says: a damaged header (ruling H19)
+        // whatever its length field says: a damaged header
         // must not misalign the walk over the records behind it.
         let header_slot = bytes.len() >= PACK_HEADER_BYTES && bytes[4..36].iter().all(|&b| b == 0);
         let mut offset = if header_slot { PACK_HEADER_BYTES } else { 0 };
@@ -1640,20 +1640,20 @@ enum PackParse {
     /// The whole file is complete, valid frames (end offset).
     Complete(usize),
     /// Valid complete frames up to the offset, then a crash tail: an
-    /// unfinished frame, a zero fill, or a torn final frame (ruling H8).
+    /// unfinished frame, a zero fill, or a torn final frame.
     Partial(usize),
     /// A frame failed its check at the offset and a valid frame follows it
     /// (or more than one frame's worth of bytes does).
     Corrupt(usize),
 }
 
-/// Parse a pack against its durable floor (ruling H11). A frame that fails
+/// Parse a pack against its durable floor. A frame that fails
 /// any check (zero fill, short header, length overrun, hash) and starts
 /// below `floor` is corruption: bytes an fsync covered never become a crash
 /// tail, so nothing below the floor is ever cut. One that starts at or above
 /// a nonzero floor is the crash tail (unsynced frames may all be torn, since
 /// pages flush out of order). With no proof (floor 0) a failure is a crash
-/// tail only when no valid frame starts after it (H8).
+/// tail only when no valid frame starts after it.
 fn parse_pack(bytes: &[u8], floor: usize) -> PackParse {
     let mut offset = 0usize;
     while offset < bytes.len() {
@@ -1709,7 +1709,7 @@ fn frame_valid_at(bytes: &[u8], offset: usize) -> bool {
         .is_some_and(|payload| header[36..] == hash_bytes(DOMAIN_RECORD, payload))
 }
 
-/// Ruling H8: a frame at `offset` that fails its length or hash check is a
+/// A frame at `offset` that fails its length or hash check is a
 /// crash tail when it is the pack's final frame: what follows it fits in one
 /// append (one frame of at most `MAX_RECORD_BYTES`, plus the header on a
 /// pack's first append) and no valid frame starts
@@ -1718,7 +1718,7 @@ fn frame_valid_at(bytes: &[u8], offset: usize) -> bool {
 /// damaged header. A failed frame followed by a valid one is corruption.
 /// The scan is bounded by one frame and runs only on a failed check.
 fn crash_tail(bytes: &[u8], offset: usize) -> bool {
-    // A pack's first append carries its header too (ruling H15).
+    // A pack's first append carries its header too.
     bytes.len() - offset <= MAX_RECORD_BYTES + 68 + PACK_HEADER_BYTES
         && !(offset + 1..bytes.len()).any(|at| frame_valid_at(bytes, at))
 }
@@ -1728,12 +1728,12 @@ fn frame_ok(bytes: &[u8], offset: usize) -> bool {
     frame_valid_at(bytes, offset) || (offset == 0 && pack_nonce(bytes).is_some())
 }
 
-/// What starts a pack (ruling H19).
+/// What starts a pack.
 enum Head {
     /// A valid header frame carrying this incarnation nonce (32 hex).
     Valid(String),
     /// No header by format: the first frame is a valid record frame (a pack
-    /// written before ruling H15).
+    /// written before packs had headers).
     Legacy,
     /// Neither: a header or first frame that fails its check.
     Damaged,
@@ -1756,11 +1756,11 @@ fn encode_header(nonce: &[u8; PACK_NONCE_BYTES]) -> Vec<u8> {
     head
 }
 
-/// Rulings H15 and H19: the incarnation nonce (32 hex) of a pack whose bytes
+/// The incarnation nonce (32 hex) of a pack whose bytes
 /// start with a valid header frame; `None` for a legacy pack (no header) or
-/// a damaged one. A header written between H15 and H19 hashed only its
+/// a damaged one. A header from the first header format hashed only its
 /// nonce, as a record frame does; it is still read (`ceiling: a pack created
-/// before ruling H19 keeps a header whose hash does not cover its key, so a
+/// with the first header format keeps a header whose hash does not cover its key, so a
 /// flipped key bit there still reads as a legacy pack, revisit: when GC
 /// rewrites packs`).
 fn pack_nonce(bytes: &[u8]) -> Option<String> {
@@ -1772,7 +1772,7 @@ fn pack_nonce(bytes: &[u8]) -> Option<String> {
 }
 
 /// The nonce index entries of this pack carry: the header's, read raw when
-/// the header fails its check (ruling H19), so entries written for this
+/// the header fails its check, so entries written for this
 /// incarnation still prove its floor and a damaged header is corruption,
 /// never a crash tail over durable records. `None` when a valid record
 /// frame starts the pack (legacy) or it is shorter than a header.

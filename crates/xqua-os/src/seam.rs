@@ -137,7 +137,7 @@ pub trait Fs: Send + Sync {
     /// Flush a directory entry change durably where the platform supports it.
     fn sync_dir(&self, p: &Path) -> io::Result<()>;
     /// Start a directory fsync and return the rest of it as an owned closure
-    /// a helper thread can run (2q-b Q2). The real seam opens the directory
+    /// a helper thread can run. The real seam opens the directory
     /// now and fsyncs the handle later; the default syncs now and returns a
     /// no-op.
     fn confirm_dir(&self, dir: &Path) -> io::Result<Box<dyn FnOnce() -> io::Result<()> + Send>> {
@@ -209,7 +209,7 @@ impl<'a> Host<'a> {
         Self { fs, clock, fp }
     }
 
-    /// Rule W1: make every deferred journal frame durable before an effect
+    /// Make every deferred journal frame durable before an effect
     /// the seam cannot see (a spawn, a trash move, a `std::fs` removal). A
     /// no-op for a host that does not defer.
     pub fn barrier(&self) -> crate::Result<()> {

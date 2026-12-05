@@ -3,7 +3,7 @@
 //! section.
 //!
 //! Every seam acquisition passes through a per-thread rank tracker. The global
-//! lock order (spec section 5) is enforced at runtime: acquiring rank `r` while
+//! lock order is enforced at runtime: acquiring rank `r` while
 //! this thread still holds any rank `>= r` fails with `lock.order` instead of
 //! risking a deadlock. Ranks are derived from the lock path, so there is no
 //! second table to drift from the one the code uses.
@@ -63,7 +63,7 @@ impl Drop for RankFloor {
     }
 }
 
-/// The rank of a lock path from spec section 5, or `None` for a path outside
+/// The rank of a lock path, or `None` for a path outside
 /// the table (for example a test's own scratch lock or `run/doctor.lock`).
 fn lock_rank(path: &Path) -> Option<u8> {
     let name = path.file_name()?.to_str()?;
@@ -511,7 +511,7 @@ mod tests {
     use super::lock_rank;
 
     #[test]
-    fn test_lock_rank_mapping_phase2a() {
+    fn test_lock_rank_mapping_lockfile_and_registry() {
         assert_eq!(lock_rank(Path::new("/x/state/xqua-lock.lock")), Some(22));
         assert_eq!(
             lock_rank(Path::new("/x/registry/locks/index/index.crates.io.lock")),
@@ -531,7 +531,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lock_rank_mapping_phase2b() {
+    fn test_lock_rank_mapping_bridge() {
         let vendor = "/x/build/vendor/locks/0123456789abcdef0123456789abcdef.lock";
         assert_eq!(lock_rank(Path::new(vendor)), Some(21));
         let build = "/x/build/cargo/locks/0123456789abcdef0123456789abcdef.lock";
@@ -539,7 +539,7 @@ mod tests {
         // Neither pattern leaks into a neighbour directory.
         assert_eq!(lock_rank(Path::new("/x/build/vendor/used/abc")), None);
         assert_eq!(lock_rank(Path::new("/x/build/cargo/owners/a.lock")), None);
-        // The 2A mappings are unchanged.
+        // The lockfile and registry mappings are unchanged.
         assert_eq!(lock_rank(Path::new("/x/state/xqua-lock.lock")), Some(22));
         assert_eq!(
             lock_rank(Path::new("/x/registry/locks/index/index.crates.io.lock")),
@@ -556,7 +556,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lock_rank_mapping_phase2f() {
+    fn test_lock_rank_mapping_shared_store() {
         assert_eq!(
             lock_rank(Path::new("/x/build/shared/turnstile.lock")),
             Some(19)
@@ -593,13 +593,13 @@ mod tests {
     }
 
     #[test]
-    fn test_lock_rank_mapping_phase2d() {
+    fn test_lock_rank_mapping_engine() {
         let engine = "/x/build/engine/locks/0123456789abcdef.lock";
         assert_eq!(lock_rank(Path::new(engine)), Some(26));
         // Neither neighbour directory maps.
         assert_eq!(lock_rank(Path::new("/x/build/engine/owners/a.lock")), None);
         assert_eq!(lock_rank(Path::new("/x/build/engine/dirs/a.lock")), None);
-        // The 2A and 2B mappings are unchanged.
+        // The lockfile, registry, and bridge mappings are unchanged.
         let vendor = "/x/build/vendor/locks/0123456789abcdef0123456789abcdef.lock";
         assert_eq!(lock_rank(Path::new(vendor)), Some(21));
         let build = "/x/build/cargo/locks/0123456789abcdef0123456789abcdef.lock";

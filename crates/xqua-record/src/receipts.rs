@@ -70,7 +70,7 @@ impl<'a> Receipts<'a> {
     }
 
     /// Append one receipt frame durably after `RootConfirm::join` produced
-    /// `confirmed` (ruling X9).
+    /// `confirmed`.
     pub fn append(&self, _confirmed: &Confirmed, path: &Path, receipt: &Value) -> Result<()> {
         let key = self.key_for(path);
         let journal = Journal::new(self.home, self.host);
@@ -83,7 +83,7 @@ impl<'a> Receipts<'a> {
 
     /// Append one receipt frame unsynced under rank 90 and register its commit
     /// with the write-ahead barrier after `RootConfirm::join` produced
-    /// `confirmed` (rulings X9, Y3).
+    /// `confirmed`.
     pub fn append_deferred(
         &self,
         deferred: &Deferred<'_>,
@@ -105,7 +105,7 @@ impl<'a> Receipts<'a> {
     }
 
     /// Read a receipt by view path, falling back to scanning `Kind::Receipt`
-    /// frames in the journal when the view is missing or stale (ruling Y7).
+    /// frames in the journal when the view is missing or stale.
     /// Fails closed on `journal.corrupt`.
     pub fn read(&self, path: &Path) -> Result<Value> {
         let journal = Journal::new(self.home, self.host);

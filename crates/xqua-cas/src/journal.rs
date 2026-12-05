@@ -1,5 +1,5 @@
 //! The run journal: events, evidence records, and engine receipts as frames
-//! in one append-only segment file per home (spec `xqua-phase2qb.md`).
+//! in one append-only segment file per home.
 //!
 //! An append writes frames unsynced under rank 90; a commit is one fsync of
 //! the segment and takes no ranked lock. A frame is cut only at or above a
@@ -27,7 +27,7 @@ const DOMAIN_FRAME: &str = "xqua/journal/v1";
 const DOMAIN_KEY: &str = "xqua/journal-key/v1";
 const DOMAIN_SYNCED: &str = "xqua/journal-synced/v1";
 const DOMAIN_SEALED: &str = "xqua/journal-sealed/v1";
-/// Ruling Y8: a legal length is below 2^24, so a frame starts with a NUL
+/// A legal length is below 2^24, so a frame starts with a NUL
 /// byte, which canonical JSON never contains: no frame verifies at an offset
 /// inside another frame's payload.
 const MAX_FRAME: usize = 16 * 1024 * 1024 - 1;
@@ -309,7 +309,7 @@ impl From<Fail> for Error {
 type Walk<T> = std::result::Result<T, Fail>;
 
 fn frame_hash(nonce: &Nonce, offset: u64, key: &[u8], payload: &[u8]) -> [u8; 32] {
-    // Ruling X10b: the nonce and the offset are in the hash, so bytes of
+    // The nonce and the offset are in the hash, so bytes of
     // another incarnation or another position never verify here.
     hash(DOMAIN_FRAME, &[nonce, &offset.to_le_bytes(), key, payload])
 }
@@ -374,7 +374,7 @@ fn payload(kind: Kind, tail: &Tail, se: u64, body: &Value) -> Result<Vec<u8>> {
     }))
 }
 
-/// Section 3.2: a frame continues its predecessor.
+/// A frame continues its predecessor.
 fn continues(prev: &Tail, meta: &Meta, kind: Kind) -> bool {
     match kind {
         Kind::Event => meta.es == prev.es + 1 && meta.vs == prev.vs && meta.vid == prev.vid,
@@ -468,7 +468,7 @@ fn marker_line(domain: &str, nonce: &Nonce, end: u64) -> String {
     )
 }
 
-/// Section 3.3: a `.synced` (or `.sealed`) line counts only when it parses,
+/// A `.synced` (or `.sealed`) line counts only when it parses,
 /// its check matches, and it names this segment incarnation.
 fn parse_marker(domain: &str, bytes: &[u8], nonce: &Nonce) -> Option<u64> {
     let text = std::str::from_utf8(bytes).ok()?;
@@ -685,7 +685,7 @@ impl<'a> Journal<'a> {
 
     /// The frame the hint names, when the hint names exactly the segment's
     /// length and that one frame verifies. The hint's own numbers prove
-    /// nothing (ruling V7.1): it only locates the frame.
+    /// nothing: it only locates the frame.
     fn hint_frame(&self, number: u32, head: &Head, len: u64) -> Option<(u64, Meta)> {
         let fs = self.fs();
         let (end, start) = parse_hint(&fs.read(&self.marker(number, "end")).ok()?)?;
@@ -740,7 +740,7 @@ impl<'a> Journal<'a> {
         !events && !evidence
     }
 
-    /// Section 5.4: header plus base to a temp file, fsync, rename, fsync
+    /// Header plus base to a temp file, fsync, rename, fsync
     /// `journal/`, then a durable `.synced` at the creation end, all before
     /// any frame is appended to the segment.
     fn create_segment(&self, number: u32, base: &Tail) -> Result<Active> {
@@ -772,7 +772,7 @@ impl<'a> Journal<'a> {
         fs.rename(&temp, &path)
             .map_err(Self::io("journal.create"))?;
         self.step("create.rename")?;
-        // Guard (ruling V7.5): the directory fsync precedes the first commit
+        // Guard: the directory fsync precedes the first commit
         // of the new segment.
         fs.sync_dir(&self.dir())
             .map_err(Self::io("journal.create"))?;
@@ -795,7 +795,7 @@ impl<'a> Journal<'a> {
         })
     }
 
-    /// The tail after the last verified frame below `upto` (ruling Y4: one
+    /// The tail after the last verified frame below `upto` (one
     /// scan from the creation end when the hint cannot name it).
     fn tail_before(&self, number: u32, head: &Head, upto: u64) -> Walk<(Tail, u64)> {
         let start = HEADER_BYTES as u64;
@@ -831,7 +831,7 @@ impl<'a> Journal<'a> {
         )
     }
 
-    /// Section 4.1 steps 2 to 4: find the active segment, compute the floor,
+    /// Find the active segment, compute the floor,
     /// always scan `floor..len`, cut a crash tail, prove an unproven entry,
     /// and roll a full segment.
     fn open_active(&self) -> Walk<Active> {
@@ -851,13 +851,13 @@ impl<'a> Journal<'a> {
             let nonce = parse_gap_nonce(&gap.nonce);
             let sealed = self.read_marker(number, "sealed", DOMAIN_SEALED, &nonce);
             if sealed.is_none() {
-                // A repair stopped between R2 and R4.
+                // A repair stopped after its gap marker and before its seal.
                 return Err(Fail::Corrupt {
                     seg: number,
                     at: gap.at,
                 });
             }
-            // R5 after a crash: the successor comes from the marker.
+            // Repair step 5 after a crash: the successor comes from the marker.
             let base = Tail {
                 es: gap.es_max,
                 vs: gap.vs_max,
@@ -882,7 +882,7 @@ impl<'a> Journal<'a> {
         }
         let synced = self.read_marker(number, "synced", DOMAIN_SYNCED, &head.nonce);
         let hint = self.hint_frame(number, &head, len);
-        // Section 3.4: F = max(H, S, se of the frame the hint locates).
+        // The floor: F = max(H, S, se of the frame the hint locates).
         let mut floor = head
             .h
             .max(synced.unwrap_or(0))
@@ -931,7 +931,7 @@ impl<'a> Journal<'a> {
         };
         let mut cut = None;
         if end < len {
-            // Section 5.5 with ruling X1: the cut is in place (same inode),
+            // The tail cut is in place (same inode),
             // then fsynced. Everything below `end` is verified, so the
             // `.synced` line written next is a proof.
             self.step("cut.before")?;
@@ -945,7 +945,7 @@ impl<'a> Journal<'a> {
             len = end;
         }
         if cut.is_some() || synced.is_none() {
-            // Ruling X2: without an accepted `.synced` the segment's
+            // Without an accepted `.synced` the segment's
             // directory entry is unproven (its creator may have died between
             // the rename and the directory fsync): fsync the file and the
             // directory, then write the proof, before any commit.
@@ -969,7 +969,7 @@ impl<'a> Journal<'a> {
             cut,
         };
         if len >= self.roll_bytes {
-            // Section 5.4, roll: the old segment is fsynced, proven at its
+            // Roll: the old segment is fsynced, proven at its
             // full length, and sealed before its successor exists, so every
             // unsynced frame of every process lives in the active segment.
             fs.sync_file(&active.path)
@@ -1031,7 +1031,7 @@ impl<'a> Journal<'a> {
                     &mut frames,
                 )?;
             }
-            // Ruling X8: a roll may have sealed the last segment and created
+            // A roll may have sealed the last segment and created
             // a successor after it was read; read again from the cursor.
             if self.segments()?.last() == Some(&last) {
                 break;
@@ -1096,7 +1096,7 @@ impl<'a> Journal<'a> {
             return Err(corrupt(file_len));
         }
         let len = gap.as_ref().map_or(file_len, |g| g.at.min(file_len));
-        // Ruling X10c: a sealed segment's synced end is its sealed length.
+        // A sealed segment's synced end is its sealed length.
         let synced =
             sealed.or_else(|| self.read_marker(number, "synced", DOMAIN_SYNCED, &head.nonce));
         let hint_se = self
@@ -1185,7 +1185,7 @@ impl<'a> Journal<'a> {
             // served; a failed fsync serves nothing above the floor.
             fs.sync_file(&path).map_err(Self::io("journal.sync"))?;
             if synced.is_none() {
-                // Ruling X2: prove the directory entry first.
+                // Prove the directory entry first.
                 fs.sync_dir(&self.dir()).map_err(Self::io("journal.sync"))?;
                 self.write_synced(number, &head.nonce, end)?;
             } else {
@@ -1291,8 +1291,8 @@ impl<'a> Journal<'a> {
     }
 }
 
-/// Section 4.2: one fsync of the segment the frames went into, no ranked
-/// lock. Ruling Y5: the `.synced` line is raised only when the file still
+/// One fsync of the segment the frames went into, no ranked
+/// lock. The `.synced` line is raised only when the file still
 /// holds the frames (its length covers `end` and its header names the
 /// incarnation appended to); otherwise a repair replaced them and the commit
 /// is lost.
@@ -1420,7 +1420,7 @@ impl Writer<'_> {
         })
     }
 
-    /// Migration step M4 (with ruling X6): make `base` the effective base.
+    /// Migration step M4, durable after M3: make `base` the effective base.
     /// No segment: create the first one with it. Only base frames so far: a
     /// different last base is superseded by a new, committed one (last base
     /// wins). Later frames: accepted when the effective base equals `base`,
@@ -1448,9 +1448,9 @@ impl Writer<'_> {
         commit(journal.fs(), &appended)
     }
 
-    /// Section 9, steps R1 to R5, for every segment that scans corrupt and
+    /// Repair steps 1 to 5 for every segment that scans corrupt and
     /// every repair a crash interrupted. The caller holds rank 80 and
-    /// performs R6 (the event and the rebuilt views) afterwards.
+    /// performs step 6 (the event and the rebuilt views) afterwards.
     pub fn repair(&self) -> Result<Vec<Repaired>> {
         let journal = self.journal;
         let mut done = Vec::new();
@@ -1480,7 +1480,7 @@ impl Writer<'_> {
         ))
     }
 
-    /// R1 and R2: quarantine the bytes from `at` and record the intent.
+    /// Quarantine the bytes from `at` and record the intent.
     fn start_repair(&self, number: u32, at: u64) -> Result<Repaired> {
         let journal = self.journal;
         let fs = journal.fs();
@@ -1540,7 +1540,7 @@ impl Writer<'_> {
                 }
             }
         }
-        // Ruling X5: every unverified byte could hide a frame whose sequence
+        // Every unverified byte could hide a frame whose sequence
         // a reader served; a frame is at least 68 bytes, so skip that many
         // sequences and never reuse one.
         // The count runs to the highest end a completed fsync recorded for
@@ -1563,7 +1563,7 @@ impl Writer<'_> {
             "journal-s{number:06}-{nonce_hex}-{at}.{}",
             journal.host.clock.wall_ms()
         ));
-        // R1.
+        // Step 1: quarantine the unverified bytes.
         atomic_write(
             fs,
             &journal.home.cas_tmp(),
@@ -1573,7 +1573,7 @@ impl Writer<'_> {
         )
         .map_err(Journal::io("journal.quarantine"))?;
         journal.step("repair.r1")?;
-        // R2.
+        // Step 2: record the intent in a durable gap marker.
         let gap = Gap {
             at,
             quarantine: quarantine.to_string_lossy().into_owned(),
@@ -1594,24 +1594,24 @@ impl Writer<'_> {
         })
     }
 
-    /// R3 to R5, resumable from the gap marker.
+    /// Repair steps 3 to 5, resumable from the gap marker.
     fn finish_repair(&self, number: u32, gap: &Gap) -> Result<()> {
         let journal = self.journal;
         let fs = journal.fs();
         let path = journal.seg_path(number);
-        // R3: the verified prefix stays readable in place.
+        // Step 3: the verified prefix stays readable in place.
         if journal.seg_len(number)? > gap.at {
             fs.truncate(&path, gap.at)
                 .map_err(Journal::io("journal.repair"))?;
         }
         fs.sync_file(&path).map_err(Journal::io("journal.repair"))?;
         journal.step("repair.r3")?;
-        // R4.
+        // Step 4: prove the cut and seal the segment.
         let nonce = parse_gap_nonce(&gap.nonce);
         journal.write_synced(number, &nonce, gap.at)?;
         journal.seal(number, &nonce, gap.at)?;
         journal.step("repair.r4")?;
-        // R5: the successor's base carries the maxima, so no sequence a
+        // Step 5: the successor's base carries the maxima, so no sequence a
         // reader may have been served is reused.
         if journal.segments()?.last() == Some(&number) {
             let base = Tail {

@@ -1,4 +1,4 @@
-//! `SimFs::power_loss` and `truncate` tests (`xqua-phase2qb.md` section 13).
+//! `SimFs::power_loss` and `truncate` tests.
 
 use std::path::Path;
 

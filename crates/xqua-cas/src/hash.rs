@@ -11,7 +11,7 @@ pub const DOMAIN_BLOB: &str = "xqua/blob/v1";
 pub const DOMAIN_TREE: &str = "xqua/tree/v1";
 /// Domain for content record keys.
 pub const DOMAIN_RECORD: &str = "xqua/record/v1";
-/// Domain for a record pack's header frame hash (2d ruling H19).
+/// Domain for a record pack's header frame hash.
 pub const DOMAIN_PACK_HEADER: &str = "xqua/pack-header/v1";
 /// Domain for evidence ids.
 pub const DOMAIN_EVIDENCE: &str = "xqua/evidence/v1";

@@ -945,7 +945,7 @@ fn test_events_notice_drain_never_fails_append() {
         assert!(fs.inner.exists(&notice), "the notice stays");
     }
 
-    // Ruling H17: an unparsable notice file warns and never fails the append.
+    // An unparsable notice file warns and never fails the append.
     let f = fixture();
     let host = Host {
         fs: &f.fs,
@@ -1042,7 +1042,7 @@ fn test_evidence_chain_across_base() {
 
 #[test]
 fn test_evidence_duplicate_id_legal() {
-    // Ruling X3: index loss or kill between commit and index line can cause a
+    // Index loss or kill between commit and index line can cause a
     // body to be appended twice; both verify in raw order, readers collapse
     // identical bodies keeping the lowest sequence (first wins).
     let f = fixture();
@@ -1223,7 +1223,7 @@ fn test_journal_migration_crash() {
         );
     }
 
-    // Ruling X6: a mismatching base with no later frame is superseded; with a
+    // A mismatching base with no later frame is superseded; with a
     // later frame it refuses `home.migrate_inconsistent`.
     let fs = SimFs::new();
     let clock = SimClock::new();
@@ -1382,7 +1382,7 @@ fn test_migration_poison_real_fs() {
         eprintln!("skipping permission-denied assert: running with CAP_DAC_OVERRIDE");
     }
 
-    // Ruling Y7: a v2 append succeeds after M3!
+    // A v2 append succeeds after M3!
     let seq = EventLog::new(&home, &host)
         .append("v2.after_poison", actor("s"), subject("s"), json!({}))
         .expect("v2 event append after M3 succeeds");

@@ -351,7 +351,7 @@ impl<'a> EvidenceLog<'a> {
         .compute_id()?;
 
         let journal = Journal::new(self.home, self.host);
-        // Ruling X4: check dedup against legacy `evidence/records/<id>.json`.
+        // Check dedup against legacy `evidence/records/<id>.json`.
         if let Some(existing) = self.legacy_dedup(&id, &journal)? {
             return Ok(existing);
         }
@@ -610,7 +610,7 @@ impl<'a> EvidenceLog<'a> {
     }
 
     /// Every chain-present record, in chain order, collapsing identical bodies
-    /// by id (lowest sequence wins, rulings X3 and Y6). Fails closed on
+    /// by id (lowest sequence wins). Fails closed on
     /// `journal.corrupt` or `record.chain_break`.
     pub fn records(&self) -> Result<Vec<Evidence>> {
         let (raw, _, _, _) = self.walk_raw_records()?;
@@ -625,7 +625,7 @@ impl<'a> EvidenceLog<'a> {
     }
 
     /// Rebuild missing evidence index lines from verified `Kind::Evidence`
-    /// frames in the journal (repair step R6).
+    /// frames in the journal (repair step 6).
     pub fn rebuild_index(&self) -> Result<usize> {
         let journal = Journal::new(self.home, self.host);
         let log = journal.read(None, &|kind| kind == Kind::Evidence)?;

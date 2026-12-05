@@ -16,7 +16,7 @@ use crate::{
     receipts::Receipts,
 };
 
-/// Durable poison written to `evidence/head` during M3 (rulings X10e, Y10).
+/// Durable poison written to `evidence/head` during M3.
 pub const JOURNAL_POISON: &[u8] = b"xqua-journal-v2\n";
 
 /// Migrates a version-1 home's legacy logs behind a durable journal base.
@@ -54,7 +54,7 @@ impl Upgrade for JournalUpgrade {
             .check("journal.migrate.m2")
             .map_err(Error::from_fault)?;
 
-        // M3 (durable before M4 per ruling X6): poison `evidence/head` and set
+        // M3 (durable before M4): poison `evidence/head` and set
         // `events/` and `evidence/records/` to mode 0555 with parent dir syncs.
         atomic_write(
             fs,
@@ -80,7 +80,7 @@ impl Upgrade for JournalUpgrade {
             .check("journal.migrate.m3")
             .map_err(Error::from_fault)?;
 
-        // M4: create or supersede the base segment (ruling X6).
+        // M4: create or supersede the base segment.
         writer.rebase(&base)?;
         host.fp
             .check("journal.migrate.m4")
@@ -189,7 +189,7 @@ pub fn legacy_after_base(home: &Home, host: &Host<'_>) -> Result<Option<(usize, 
 }
 
 /// Repair corrupt journal segments (or a v2 home with legacy logs and missing
-/// base) under ranks 80 and 90 exclusive, then perform R6: append
+/// base) under ranks 80 and 90 exclusive, then perform repair step 6: append
 /// `journal.repaired`, rebuild missing/stale receipt views, and rebuild missing
 /// evidence index lines.
 pub fn repair_journal(

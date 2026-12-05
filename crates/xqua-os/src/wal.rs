@@ -1,4 +1,5 @@
-//! The write-ahead barrier (spec `xqua-phase2qb.md` section 4.3, rule W1).
+//! The write-ahead barrier: no run side effect before its journal frames are
+//! durable.
 //!
 //! A dev run appends its journal frames unsynced and registers the fsync that
 //! makes them durable as the pending commit. Every effect of the run (a seam
@@ -250,7 +251,7 @@ impl Fs for WalFs<'_> {
         self.before_sync()?;
         self.raw.sync_dir(p)
     }
-    // Q2: the confirm makes durable a root entry whose bytes existed before
+    // The confirm makes durable a root entry whose bytes existed before
     // the run, so it is not an effect and does not fire the barrier.
     fn confirm_dir(&self, dir: &Path) -> io::Result<Box<dyn FnOnce() -> io::Result<()> + Send>> {
         self.raw.confirm_dir(dir)

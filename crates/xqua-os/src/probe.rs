@@ -1,4 +1,4 @@
-//! Read-only probe spawns (spec `xqua-phase2qb.md` section 4.4).
+//! Read-only probe spawns, which bypass the write-ahead barrier.
 
 use std::{
     io,
