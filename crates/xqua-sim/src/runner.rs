@@ -150,6 +150,38 @@ mod tests {
         let report = CampaignRunner::check_determinism(&cfg, qa::default_smoke_harness).unwrap();
         assert!(report.passed);
 
+        // Every built-in suite draws from the seeded RNG, so the double run
+        // compares a real draw stream: the digest is not the empty one and
+        // differs between seeds.
+        cfg.seed_count = 2;
+        for (suite, report) in [
+            (
+                SuiteKind::Qa,
+                CampaignRunner::check_determinism(&cfg, qa::default_smoke_harness),
+            ),
+            (
+                SuiteKind::Integration,
+                CampaignRunner::check_determinism(&cfg, integration::default_smoke_harness),
+            ),
+            (
+                SuiteKind::Security,
+                CampaignRunner::check_determinism(&cfg, security::default_smoke_harness),
+            ),
+        ] {
+            let report = report.unwrap_or_else(|err| panic!("{suite:?}: {err}"));
+            let digests: Vec<&str> = report
+                .runs
+                .iter()
+                .map(|run| run.rng_trace_digest.as_str())
+                .collect();
+            assert!(
+                digests.iter().all(|d| *d != "0x0000000000000000"),
+                "{suite:?} drew nothing: {digests:?}"
+            );
+            assert_ne!(digests[0], digests[1], "{suite:?}");
+        }
+        cfg.seed_count = 1;
+
         let err = CampaignRunner::check_determinism(&cfg, || Vacuous).unwrap_err();
         assert!(matches!(err, SimError::CampaignFailed(_)));
 

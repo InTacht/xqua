@@ -20,14 +20,22 @@ impl SimHarness for QaHarness {
         ctx.assertions
             .declare("task_completion", AssertionKind::Sometimes)
             .expect("declare completion");
+        // The delays come from the seeded RNG, so each seed schedules its own
+        // pair and a replay of the seed must draw the same stream.
+        let early_ns = 1 + ctx.kernel.rng.gen_range_u64(0..2);
+        let late_ns = early_ns + 1 + ctx.kernel.rng.gen_range_u64(0..2);
         let late = Rc::clone(&self.log);
-        ctx.kernel.scheduler.schedule_after_ns(2, move |_clock| {
-            late.borrow_mut().push(2);
-        });
+        ctx.kernel
+            .scheduler
+            .schedule_after_ns(late_ns, move |_clock| {
+                late.borrow_mut().push(2);
+            });
         let early = Rc::clone(&self.log);
-        ctx.kernel.scheduler.schedule_after_ns(1, move |_clock| {
-            early.borrow_mut().push(1);
-        });
+        ctx.kernel
+            .scheduler
+            .schedule_after_ns(early_ns, move |_clock| {
+                early.borrow_mut().push(1);
+            });
     }
 
     fn step(&mut self, ctx: &mut SimContext, _tick: u64) -> Result<(), SimError> {

@@ -44,7 +44,7 @@ Both installers verify the archive against `SHA256SUMS`. The Linux binaries need
 xqua sim --suite all --json
 ```
 
-`xqua sim` reads defaults from the nearest `xqua.config.json` (or built-in defaults) and runs `qa`, `integration`, and `security` campaigns over `xqua-rs`.
+`xqua sim` reads defaults from the nearest `xqua.config.json` (or built-in defaults) and runs three small built-in campaigns over `xqua-rs`: `qa` (clock and task ordering), `integration` (a network partition and heal), and `security` (an oversize frame is refused). They are a fixed smoke check of the simulator, 4 seeds of 16 ticks by default, not a test of your project. Add `--check-determinism` to run every seed twice and compare the seeded RNG draw stream and the report; the `rng_trace_digest` in the report is recorded only in that mode.
 
 ### Native Rust build, fetch, and test
 
@@ -92,8 +92,8 @@ Building with `--no-default-features` omits the `sim` subcommand (`cargo check -
 | --- | --- |
 | `crates/xqua-cli` | The `xqua` binary dispatching all CLI subcommands and JSON envelopes. |
 | `crates/xqua-rs` | Portable `std`-only deterministic simulation primitives (`#![forbid(unsafe_code)]`, zero external deps). |
-| `crates/xqua-sim` | Deterministic campaign runner library (`xqua sim`). |
-| `crates/xqua-sim-packs` | Simulated service packs linked into `xqua sim`. |
+| `crates/xqua-sim` | Campaign runner and the three built-in smoke suites behind `xqua sim`. |
+| `crates/xqua-sim-packs` | Simulated S3 and gRPC service packs over `xqua-rs`, a library with its own test campaign. Not linked into the `xqua` binary. |
 | `crates/xqua-os` | Single OS seam (`Host { fs, clock, fp }`), ranked locks, process supervision, W1 write-ahead barrier. |
 | `crates/xqua-os-sim` | Dev-only deterministic `SimFs`, `SimClock`, and `SimFaults` over `xqua-rs`. |
 | `crates/xqua-home` | Home resolution (`XQUA_HOME` / `~/.xqua`), layout v2, forward-only migration, `config.toml`. |

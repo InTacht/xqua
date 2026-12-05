@@ -7,8 +7,8 @@
 | Crate | Kind | Safety | Role |
 | --- | --- | --- | --- |
 | `xqua-rs` | Library | `#![forbid(unsafe_code)]` | Portable `std`-only deterministic simulation primitives (clocks, seeds, network, scheduler, node lifecycle, buggify, assertions). Zero default external dependencies. |
-| `xqua-sim` | Library | Safe Rust | Deterministic campaign runner for `qa`, `integration`, and `security` suites (`xqua sim`). |
-| `xqua-sim-packs` | Library | Safe Rust | Simulated service packs linked into `xqua sim`. |
+| `xqua-sim` | Library | Safe Rust | Campaign runner and the built-in `qa`, `integration`, and `security` smoke suites (`xqua sim`). |
+| `xqua-sim-packs` | Library | Safe Rust | Simulated S3 and gRPC service packs over `xqua-rs` with their own test campaign. A standalone library: nothing else in the workspace links it, the `xqua` binary included. |
 | `xqua-os` | Library | `#![deny(unsafe_code)]` | Single OS seam (`Host { fs, clock, fp }`), ranked file locks, atomic/unsynced writes, W1 write-ahead barrier, `spawn_probe`, and process-group supervision (`sys` is the only module allowed `unsafe`). |
 | `xqua-os-sim` | Dev-only library | Safe Rust | Deterministic in-memory `SimFs`, `SimClock`, and `SimFaults` over `xqua-rs`. Never a production dependency. |
 | `xqua-home` | Library | `#![forbid(unsafe_code)]` | Home path resolution (`XQUA_HOME` / `~/.xqua`), directory layout creation, forward-only migration (`HOME_VERSION = 2`), and `config.toml` parsing. |
@@ -30,13 +30,14 @@ The dependency graph is enforced by `crates/xqua-cas/tests/dag.rs` (`test_dag_no
 
 ```text
 xqua-cli
- ├── xqua-sim ── xqua-sim-packs ── xqua-rs (zero deps)
+ ├── xqua-sim ── xqua-rs (zero deps)
  ├── xqua-daemon ── xqua-build
  ├── xqua-session ── xqua-workspace ── xqua-git ── (xqua-cas hash only)
  ├── xqua-engine ── xqua-bridge ── xqua-fetch ── xqua-eco-rust ── (xqua-cas hash only)
  └── xqua-record ── xqua-cas ── xqua-home ── xqua-os (libc / windows-sys)
 
 Dev-only:  xqua-os-sim -> xqua-os, xqua-rs
+Standalone: xqua-sim-packs -> xqua-rs (linked by no other crate)
 Test-only: xqua-test-support (zero deps)
 ```
 

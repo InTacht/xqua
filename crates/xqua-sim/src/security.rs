@@ -67,15 +67,18 @@ impl SimHarness for SecurityHarness {
                 }
             }
         }
+        // A bounded frame of seeded bytes must pass where the oversize one
+        // was refused.
+        let bounded = ctx.kernel.rng.next_u64().to_le_bytes();
         ctx.kernel
             .net
-            .send_frame(&n0, &n1, b"ok")
+            .send_frame(&n0, &n1, &bounded)
             .map_err(|source| io_step(ctx, "security", tick, source))?;
         let frames = ctx
             .net
             .poll_frames(&n1)
             .map_err(|source| io_step(ctx, "security", tick, source))?;
-        let good = frames.iter().any(|frame| frame.payload == b"ok");
+        let good = frames.iter().any(|frame| frame.payload == bounded);
         check(
             ctx,
             "bounded_frame",
