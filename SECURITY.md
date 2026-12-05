@@ -20,9 +20,9 @@ Do not open public issues or pull requests for undisclosed security issues. Incl
 - **Release integrity and self-upgrade**:
   - `scripts/install/install.sh` and `scripts/install/install.ps1` verify downloaded release archives against the release `SHA256SUMS`.
   - `xqua upgrade` stays within the current major version unless `--major` is explicitly passed.
-  - Release binaries compile out all `test-hooks` (`XQUA_TEST_*` variables); `scripts/release.sh` and tests reject any release binary containing test hook names.
+  - Release binaries compile out all `test-hooks` (`XQUA_TEST_*` variables); the release workflow (`.github/workflows/release.yml`), `scripts/release.sh`, and `test_release_build_ignores_result_window_hook` reject any release binary containing a test hook name.
 - **Registry fetch and tar extraction (`xqua-fetch`)**:
-  - `xqua-fetch` is the only crate allowed network access. It enforces HTTPS (except literal loopback test registries), restricts download hosts to the registry host or `static.crates.io`, and refuses credentials, proxies, `file:`, `ext::`, and HTTP redirects.
+  - Two crates open network connections: `xqua-fetch` for the crate registry, and `xqua-cli` for `xqua upgrade` only (`crates/xqua-cli/src/releases.rs`, which reads the GitHub Releases of `InTacht/xqua` and verifies the archive against that release's `SHA256SUMS`). No other crate depends on an HTTP client. `xqua-fetch` enforces HTTPS (except literal loopback test registries), restricts download hosts to the registry host or `static.crates.io`, and refuses credentials, proxies, `file:`, `ext::`, and HTTP redirects.
   - Downloaded `.crate` archives are size-capped (100 MiB) and verified against both the sparse index SHA-256 and the `Cargo.lock` checksum before extraction.
   - Tar extraction accepts regular files and directories only, refusing symlinks, hardlinks, devices, FIFOs, GNU sparse entries, path traversals, Windows reserved device names, setuid/setgid/sticky modes, case collisions, and oversized files or entry counts.
 - **Git isolation (`xqua-git`)**:

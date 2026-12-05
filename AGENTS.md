@@ -29,7 +29,7 @@ See [docs/architecture.md](docs/architecture.md) for the complete crate table an
      `10` `.migrate.lock`, `15` `registry/locks/crate/*`, `19` `build/shared/turnstile.lock`, `20` `state/roots.lock`, `21` `build/vendor/locks/*`, `22` `state/xqua-lock.lock`, `23` `build/shared/store.lock`, `24` `registry/locks/index/*`, `25` `state/registry.lock`, `26` `build/engine/locks/*`, `27` `build/cargo/locks/*`, `28` `build/actions/*/lock`, `30` `cas/gc.lock`, `35` `run/slots/*`, `50` `cas/locks/*/*`, `60` `cas/packs/*.lock`, `70` `sessions/*/.lock`, `80` `evidence/log.lock`, `90` `events/log.lock`.
    - Engine worker threads enforce `rank_floor(28)`. Shared claims and daemon locks (`run/xquad.instance.lock`, `run/xquad.lock`) are unranked try-only locks.
 4. **Dependency DAG guard (`crates/xqua-cas/tests/dag.rs`)**:
-   - `test_dag_no_sim_in_production` verifies every crate's `Cargo.toml` against a closed allowlist: `xqua-rs` has zero dependencies, `xqua-os-sim` is dev-only, `xqua-fetch` is the sole network crate, and `xqua-git`/`xqua-eco-rust` use `xqua-cas` only for hashing.
+   - `test_dag_no_sim_in_production` verifies every crate's `Cargo.toml` against a closed allowlist: `xqua-rs` has zero dependencies, `xqua-os-sim` is dev-only, `xqua-fetch` is the only library crate with a network client (`xqua-cli` also uses `ureq`, for `xqua upgrade` alone), and `xqua-git`/`xqua-eco-rust` use `xqua-cas` only for hashing.
    - New direct crates.io dependencies must be exact-pinned in `[workspace.dependencies]`.
 5. **W1 write-ahead barrier and B6 = 2 fsyncs**:
    - Dev engine runs wrap `RealFs` in `WalFs` backed by `WriteAhead` (owned solely in `crates/xqua-cli/src/build.rs`); `host.barrier()?` flushes deferred journal frames before any run side effect (unit spawn, uplift, trash/GC move, eviction).
@@ -37,9 +37,9 @@ See [docs/architecture.md](docs/architecture.md) for the complete crate table an
    - `Cas::retain_deferred` overlaps identical-root directory confirmation on `xqua-root-confirm` (`Confirmed` witness before receipt seal), keeping warm no-op builds at `B6 = 2` fsyncs (`test_noop_fsync_budget`).
 6. **Zero `XQUA_TEST_*` hooks in release builds**:
    - Test fault/crash hooks (`XQUA_TEST_HOOKS`, `XQUA_TEST_RESULT_WINDOW_MS`, `XQUA_TEST_ATTACH_NOTIFY_DIR`, `XQUA_TEST_DAEMON_RESULT_WINDOW_MS`, `XQUA_TEST_WORKER_PANIC`, `XQUA_TEST_WAL_FAIL`, `XQUA_TEST_DEV_KILL_AFTER`) live behind opt-in `test-hooks` features (off by default).
-   - `scripts/release.sh` and `test_release_build_ignores_result_window_hook` reject any release binary containing those hook names.
+   - The release workflow, `scripts/release.sh`, and `test_release_build_ignores_result_window_hook` reject any release binary containing those hook names.
 7. **No `xqua.lock` at repository root**:
-   - Never commit `xqua.lock` to the root of `InTacht/xqua`.
+   - Never commit `xqua.lock` to the root of `InTacht/xqua` (`.gitignore` lists it).
 
 ## Build, Test, E2E, Bench, and Dogfood Commands
 
@@ -83,12 +83,12 @@ for s in 2a 2b 2d 2f 2t; do
   XQUA_HOME=$HOME/.xqua-e2e/run2 scripts/e2e/toolchain.sh --slice "$s"
 done
 
-# Performance benchmarks against cargo
+# Benchmark harness (paired runs of xqua and cargo; prints verdicts and
+# writes $XQUA_HOME/results/bench-2p-<utc>.json; report.py is its helper)
 XQUA_HOME=$HOME/.xqua-e2e/bench XQUA_BIN=./target/release/xqua scripts/bench/bench.sh
-python3 scripts/bench/report.py "$HOME/.xqua-e2e/bench/results"/bench-2p-*.json
 ```
 
-Exit codes across CLI commands: `0` ok, `1` usage, `2` operational, `3` home refusal, `4` invariant violation. Linux `x86_64` with Rust `1.97.1` is actively verified; macOS and Windows native engine paths remain unverified.
+Exit codes across CLI commands: `0` ok, `1` usage, `2` operational, `3` home refusal, `4` invariant violation. The workspace builds with stable Rust (CI pins the exact release in `.github/workflows/ci.yml`). The native engine and the `--via cargo` bridge are verified on Linux `x86_64` against the `1.97.1` toolchain; on macOS and Windows `xqua build|check|test` refuse with `conformance.platform_unsupported`, and the remaining commands are unverified there.
 
 ## Documentation
 

@@ -23,7 +23,8 @@ pub struct SessionArgs {
 pub enum SessionCmd {
     /// Create a work or review session.
     New {
-        /// Workspace name; required for work and forbidden for review.
+        /// Workspace name; required for a work session, and for a review
+        /// session that approves that workspace's gate evidence.
         #[arg(long)]
         workspace: Option<String>,
         /// Session slug, `[a-z0-9][a-z0-9-]{0,39}`.

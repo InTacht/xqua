@@ -53,6 +53,20 @@ jobs:
         run: >-
           cargo build --locked --release
           -p xqua-cli --target "${{ matrix.triple }}"
+      - name: Refuse a binary that names a test hook
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Test-only hooks are compiled out of a release binary; their names
+          # must not even appear in it.
+          built="target/${{ matrix.triple }}/release"
+          if [ -f "$built/xqua.exe" ]; then bin="$built/xqua.exe"; else bin="$built/xqua"; fi
+          if grep -qaF -e XQUA_TEST_HOOKS -e XQUA_TEST_RESULT_WINDOW_MS \
+            -e XQUA_TEST_ATTACH_NOTIFY_DIR -e XQUA_TEST_DAEMON_RESULT_WINDOW_MS \
+            -e XQUA_TEST_WORKER_PANIC -e XQUA_TEST_WAL_FAIL -e XQUA_TEST_DEV_KILL_AFTER "$bin"; then
+            echo "release: ${{ matrix.triple }} binary contains a test-only hook name" >&2
+            exit 1
+          fi
       - name: Check the glibc the Linux binary needs
         if: runner.os == 'Linux'
         shell: bash

@@ -10,6 +10,10 @@
 - **Action runner, evidence & daemon (`run`, `evidence`, `events`, `daemon`)**: Framed BLAKE3 action caching, process-tree supervision, sealed hash-chained evidence records, replayable event logs (`v1:<seq>`), and an optional Unix-socket scheduler daemon (`xquad`) with per-session fairness.
 - **Home, CAS & simulation (`home`, `store`, `doctor`, `sim`, `upgrade`, `version`)**: Version-2 home layout, BLAKE3 blobs/trees/record packs, unified append-only run journal with W1 write-ahead barrier and prefix-preserving repair (`store verify --repair-journal`), deterministic simulation (`xqua sim`), and self-update via GitHub Releases (`xqua upgrade`).
 
+## Platforms
+
+Linux `x86_64` is the supported platform. The test suites verify the native engine and the `--via cargo` bridge there against the Rust `1.97.1` toolchain; the self-build (`make dogfood`) runs on the current stable toolchain. The release workflow also packages macOS and Windows binaries, but on those systems `xqua build`, `xqua check`, and `xqua test` refuse with `conformance.platform_unsupported`, and the other commands are not verified yet.
+
 ## Install
 
 Build from source with a stable Rust toolchain (1.97 or newer) installed through rustup:
@@ -61,17 +65,40 @@ Run these in a Cargo workspace that has a `Cargo.lock`. A project with a `rust-t
 
 ### Workspaces and gated sessions
 
+Run this in a git repository on branch `main` with a clean tree. `xqua workspace init` writes an `xqua.toml` with `required = []`; with no required gate, a session gates and lands without any check or approval, so declare one first:
+
 ```sh
 xqua workspace init --name demo
 xqua workspace add . --pin main
-xqua session new --workspace demo --slug feat-x
+```
+
+Edit `xqua.toml` so the `[gates]` table reads:
+
+```toml
+[gates]
+required = ["check"]
+
+[[gates.checks]]
+name = "check"
+argv = ["xqua", "check", "--workspace", "--all-targets"]
+```
+
+Then open a work session, commit in its worktree, run the gate there, and have a separate review session approve the gate evidence:
+
+```sh
+xqua session new --workspace demo --slug feat-x       # prints <session_id>
 xqua session open <session_id>
-xqua run --in <session_id> --gate check -- xqua check --workspace --all-targets
+cd "$(xqua home path)/sessions/<session_id>/<repo_dir>"   # the session worktree
+# edit, then: git add -A && git commit -m "..."
+xqua run --gate check -- xqua check --workspace --all-targets
+xqua evidence ls --session <session_id> --kind gate   # prints <gate_evidence_id>
 xqua session new --kind review --workspace demo --slug rev-x --base commit:<head_sha>
 xqua evidence approve <gate_evidence_id> --session <review_session_id>
 xqua session gate <session_id>
 xqua session land <session_id>
 ```
+
+`<repo_dir>` is the name of the repository's directory, and `<head_sha>` is `git rev-parse HEAD` in the session worktree. A gate runs from inside the session worktree; from anywhere else `xqua run` exits with `run.cwd_outside_session`. Landing fast-forwards `main` in xqua's bare store for the repository (`<home>/git/<repo_id>.git`); it never writes into your own `.git`.
 
 ## Build from Source and Self-Dogfooding
 

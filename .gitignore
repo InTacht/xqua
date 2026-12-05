@@ -6,6 +6,9 @@ out/
 /target-*
 /.tools/
 *.xquapkg
+# `xqua toolchain resolve` run in this repository writes a root xqua.lock,
+# which is never committed here.
+/xqua.lock
 
 # Editor and tool folders
 /.vscode/

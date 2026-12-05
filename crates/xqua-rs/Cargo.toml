@@ -6,6 +6,7 @@ authors.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
+publish = false
 description = "Portable std-first deterministic simulation and testing primitives for xqua."
 
 [features]

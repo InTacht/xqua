@@ -46,7 +46,7 @@ Key DAG invariants:
 - `xqua-rs` keeps an empty `[dependencies]` table.
 - `xqua-os-sim` is strictly a `[dev-dependencies]` edge; listing it under `[dependencies]` or `[target.*.dependencies]` fails the DAG test.
 - `xqua-git` and `xqua-eco-rust` depend on `xqua-cas` only for its pure BLAKE3 hashing and canonical JSON helpers; neither performs CAS storage writes.
-- `xqua-fetch` is the only crate allowed network access (`ureq`), with no async runtime.
+- `xqua-fetch` is the only library crate with a network client (`ureq`), with no async runtime. `xqua-cli` uses `ureq` as well, only for `xqua upgrade`.
 - `xqua-bridge` and `xqua-engine` never depend on `xqua-session` or `xqua-record`; `xqua-cli` resolves session context and seals evidence/events around builds.
 - `xqua-engine` never depends on `toml_edit`; all TOML config scanning stays in `xqua-bridge` and `xqua-eco-rust`.
 

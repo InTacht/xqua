@@ -20,7 +20,6 @@ pub const HOME_VERSION: u32 = 2;
 
 /// Directories `Home::ensure` creates, relative to the root.
 pub const HOME_DIRS: &[&str] = &[
-    "bin",
     "cas/blobs",
     "cas/trees",
     "cas/packs",
@@ -65,13 +64,10 @@ pub const HOME_DIRS: &[&str] = &[
     "registry/locks/crate",
     "pkgs",
     "toolchains",
-    "intel",
-    "loops",
     "state/roots",
     "state/trash",
     "state/quarantine",
     "run",
-    "logs",
 ];
 
 /// The result of one forward migration.

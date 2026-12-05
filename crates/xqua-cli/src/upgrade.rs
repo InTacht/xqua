@@ -112,8 +112,8 @@ fn upgrade_cli(client: &Client, version: &Version) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Extract `xqua` (and `agent`, when present) from the release tarball into
-/// `dest_dir`, replacing `current_exe` last so a failure leaves the old CLI.
+/// Extract `xqua` from the release tarball into `dest_dir`, replacing
+/// `current_exe` last so a failure leaves the old CLI.
 fn replace_cli_dir(
     tar_gz: &Path,
     dest_dir: &Path,
@@ -149,9 +149,6 @@ fn replace_cli_dir(
         bail!("the release tarball has no {exe_name} binary");
     }
 
-    install_sibling(&staging, dest_dir, "agent");
-    install_sibling(&staging, dest_dir, "agent.exe");
-
     #[cfg(not(windows))]
     {
         let backup = current_exe.with_extension("old");
@@ -172,18 +169,9 @@ fn replace_cli_dir(
     Ok(())
 }
 
-fn install_sibling(staging: &Path, dest_dir: &Path, name: &str) {
-    let from = staging.join(name);
-    if from.is_file() {
-        let dest = dest_dir.join(name);
-        let _ = fs::remove_file(&dest);
-        let _ = fs::rename(&from, dest);
-    }
-}
-
 fn cli_entry_name(path: &Path) -> Option<&str> {
     let name = path.file_name()?.to_str()?;
-    if !matches!(name, "xqua" | "xqua.exe" | "agent" | "agent.exe") {
+    if !matches!(name, "xqua" | "xqua.exe") {
         return None;
     }
     let depth = path.components().count();
@@ -292,7 +280,11 @@ mod tests {
     fn a_pinned_version_downloads_and_installs() {
         let archive = releases::archive_name().unwrap();
         let version = Version::new(0, 3, 0);
-        let bytes = tarball_bytes(&[("bin/xqua", b"new"), ("bin/agent", b"helper")]);
+        let bytes = tarball_bytes(&[
+            ("xqua", b"new"),
+            ("LICENSE", b"license"),
+            ("THIRD_PARTY_NOTICES.md", b"notices"),
+        ]);
         let sums = format!("{}  {archive}\n", hex::encode(sha2::Sha256::digest(&bytes)));
         let fixture = Fixture::start([
             (
@@ -320,7 +312,8 @@ mod tests {
             .unwrap();
         replace_cli_dir(&tar_path, &dir, "xqua", &exe).unwrap();
         assert_eq!(fs::read(&exe).unwrap(), b"new");
-        assert_eq!(fs::read(dir.join("agent")).unwrap(), b"helper");
+        assert!(!dir.join("LICENSE").exists());
+        assert!(!dir.join("THIRD_PARTY_NOTICES.md").exists());
         assert!(!dir.join(".xqua-upgrade").exists());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -340,7 +333,7 @@ mod tests {
 
     #[test]
     #[cfg(not(windows))]
-    fn an_archive_keeps_only_the_cli_and_agent() {
+    fn an_archive_keeps_only_the_cli() {
         let dir = std::env::temp_dir().join(format!("xqua-extract-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -350,6 +343,7 @@ mod tests {
             tarball_bytes(&[
                 ("bin/xqua", b"new"),
                 ("bin/doc", b"skip"),
+                ("bin/agent", b"skip"),
                 ("nested/dir/xqua", b"skip"),
             ]),
         )
@@ -359,6 +353,7 @@ mod tests {
         replace_cli_dir(&tar_path, &dir, "xqua", &exe).unwrap();
         assert_eq!(fs::read(&exe).unwrap(), b"new");
         assert!(!dir.join("doc").exists());
+        assert!(!dir.join("agent").exists());
         assert!(!dir.join(".xqua-upgrade").exists());
         assert!(!dir.join("xqua.old").exists());
         let _ = fs::remove_dir_all(&dir);

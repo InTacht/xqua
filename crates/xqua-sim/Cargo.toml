@@ -7,6 +7,7 @@ license.workspace = true
 homepage.workspace = true
 repository.workspace = true
 publish = false
+description = "Campaign runner and built-in smoke suites behind `xqua sim`."
 
 [lib]
 path = "src/lib.rs"

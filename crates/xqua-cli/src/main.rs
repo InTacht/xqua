@@ -77,13 +77,13 @@ enum Cmd {
     Lock(lock::LockArgs),
     /// Adopt an installed Rust toolchain and pin it in xqua.lock.
     Toolchain(toolchain::ToolchainArgs),
-    /// Run `cargo build` as one xqua action over fetched sources (`--via cargo`).
+    /// Build on the native engine, or run `cargo build` as one action (`--via cargo`).
     Build(build::BridgeCliArgs),
-    /// Run `cargo check` as one xqua action over fetched sources (`--via cargo`).
+    /// Check on the native engine, or run `cargo check` as one action (`--via cargo`).
     Check(build::BridgeCliArgs),
     /// Run tests on the native engine or `cargo test` (`--via cargo`).
     Test(build::BridgeCliArgs),
-    /// Run `cargo clippy` as one xqua action over fetched sources (`--via cargo`).
+    /// Run `cargo clippy` as one action over fetched sources (needs `--via cargo`).
     Clippy(build::BridgeCliArgs),
     /// Deterministic campaign runner (`xqua sim --suite qa|integration|security|all`).
     ///
