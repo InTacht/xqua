@@ -48,6 +48,8 @@ if ($actual -ne $expected.ToLower()) {
 
 $dest = if ($env:XQUA_INSTALL_DIR) { $env:XQUA_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "xqua\bin" }
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
-tar -xzf $tmp -C $dest
+# Only the binary goes on PATH; the archive's LICENSE and
+# THIRD_PARTY_NOTICES.md stay in the archive.
+tar -xzf $tmp -C $dest xqua.exe
 Write-Host "installed xqua $triple to $dest\xqua.exe"
 Write-Host "Add $dest to PATH, then run: xqua --help"

@@ -167,8 +167,10 @@ build_cli() {
     echo "release: $triple binary contains a test-only hook name" >&2
     exit 1
   fi
+  # The archive carries the license and the third-party notices.
+  cp "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$stage/"
   local archive="$DIST/xqua-$triple.tar.gz"
-  tar -C "$stage" -czf "$archive" "$name"
+  tar -C "$stage" -czf "$archive" "$name" LICENSE THIRD_PARTY_NOTICES.md
   echo "built CLI $triple"
 }
 

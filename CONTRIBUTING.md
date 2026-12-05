@@ -8,7 +8,7 @@ Keep each pull request focused on one thing, avoid unrelated refactors or reform
 
 `xqua` comprises the `xqua` CLI (`xqua-cli`), the optional `xquad` daemon (`xqua-daemon`), the deterministic simulation crates (`xqua-rs`, `xqua-sim`, `xqua-sim-packs`), the OS seam and storage crates (`xqua-os`, `xqua-os-sim`, `xqua-home`, `xqua-cas`, `xqua-record`), workspace/session management (`xqua-git`, `xqua-workspace`, `xqua-session`), and the Rust build toolchain (`xqua-build`, `xqua-eco-rust`, `xqua-fetch`, `xqua-bridge`, `xqua-engine`, `xqua-test-support`).
 
-All production dependency edges are guarded by `crates/xqua-cas/tests/dag.rs` (`test_dag_no_sim_in_production`). Any new third-party dependency must be exact-pinned in `[workspace.dependencies]` and justified against the allowlist. Never commit `xqua.lock` to the repository root.
+All production dependency edges are guarded by `crates/xqua-cas/tests/dag.rs` (`test_dag_no_sim_in_production`). Any new third-party dependency must be exact-pinned in `[workspace.dependencies]` and justified against the allowlist; after any `Cargo.lock` change, run `make notices` to regenerate `THIRD_PARTY_NOTICES.md` (CI checks it with `python3 scripts/notices.py --check`). Never commit `xqua.lock` to the repository root.
 
 ## Checks
 

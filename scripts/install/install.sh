@@ -100,7 +100,9 @@ fi
 
 dest="${XQUA_INSTALL_DIR:-$HOME/.local/bin}"
 mkdir -p "$dest"
-tar -xzf "$tmpdir/$archive" -C "$dest"
+# Only the binary goes on PATH; the archive's LICENSE and
+# THIRD_PARTY_NOTICES.md stay in the archive.
+tar -xzf "$tmpdir/$archive" -C "$dest" xqua
 chmod +x "$dest/xqua"
 echo "installed xqua $triple to $dest/xqua"
 case ":$PATH:" in

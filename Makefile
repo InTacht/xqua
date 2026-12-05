@@ -4,11 +4,12 @@
 #   make dev            build the CLI (debug) and run the tests
 #   make check          format, clippy, and feature-matrix checks
 #   make dogfood        build release xqua and run fetch, check, build, test on this repo
+#   make notices        regenerate THIRD_PARTY_NOTICES.md from cargo metadata
 #   make release        bump, tag, build in dist/ (no upload)
 
 BUMP ?= patch
 
-.PHONY: dev build test check dogfood clean version bump tag release release-dry cli
+.PHONY: dev build test check dogfood notices clean version bump tag release release-dry cli
 
 dev: build test
 
@@ -38,6 +39,9 @@ dogfood:
 	chmod -R u+w $(CURDIR)/target/dogfood-home 2>/dev/null || true; \
 	rm -rf $(CURDIR)/target/dogfood-home; \
 	exit $$status
+
+notices:
+	python3 scripts/notices.py
 
 clean:
 	cargo clean

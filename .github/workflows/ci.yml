@@ -52,6 +52,8 @@ jobs:
           env -u XQUA_HOME cargo "+$RUST_STABLE" test --locked -p xqua-daemon --features test-hooks
       - name: Simulation smoke
         run: cargo "+$RUST_STABLE" run --locked -p xqua-cli -- sim --suite all
+      - name: Third-party notices are current
+        run: python3 scripts/notices.py --check
 
   portable:
     # The native engine, the bridge, and their suites are Linux x86_64 only.
