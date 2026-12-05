@@ -39,13 +39,15 @@ xqua sim --suite all --json
 ### Native Rust build, fetch, and test
 
 ```sh
-xqua lock --check                  # verify canonical Cargo.lock v3/v4 formatting
-xqua fetch                         # fetch locked crates.io sources into CAS
-xqua toolchain resolve             # adopt toolchain and pin in xqua.lock
-xqua check --workspace             # native content-keyed check
-xqua build --workspace             # native content-keyed build + bin uplift
-xqua test --workspace              # native unit, integration, and doctests
+xqua lock --check                         # verify canonical Cargo.lock v3/v4 formatting
+xqua fetch                                # fetch locked crates.io sources into CAS
+xqua toolchain resolve --channel stable   # adopt an installed toolchain and pin it in xqua.lock
+xqua check --workspace                    # native content-keyed check
+xqua build --workspace                    # native content-keyed build + bin uplift
+xqua test --workspace                     # native unit, integration, and doctests
 ```
+
+Run these in a Cargo workspace that has a `Cargo.lock`. A project with a `rust-toolchain.toml` can drop `--channel`; without one, the channel recorded by `--channel` is what `check`, `build`, and `test` use. Nothing is downloaded: the channel must already be installed with rustup.
 
 ### Workspaces and gated sessions
 

@@ -5,8 +5,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use xqua_eco_rust::toolchain::{
-    CargoVersion, RustcVersion, ToolchainInput, ToolchainProbe, resolve, validate_channel,
+use xqua_eco_rust::{
+    toolchain::{
+        CargoVersion, RustcVersion, ToolchainInput, ToolchainProbe, recorded_channel, resolve,
+        validate_channel,
+    },
+    xqua_lock::XquaLock,
 };
 use xqua_os::{Host, Result};
 
@@ -119,6 +123,13 @@ fn test_toolchain_refusals() {
     let root = xqua_test_support::scratch("toolchain-refuse");
     let no_channel = resolve(&host, &probe, &root, None, triple).expect_err("no channel");
     assert_eq!(no_channel.code, "toolchain.no_channel");
+    assert!(
+        no_channel
+            .message
+            .contains("xqua toolchain resolve --channel stable"),
+        "the refusal names the command to run: {}",
+        no_channel.message
+    );
 
     write(
         &root,
@@ -250,4 +261,46 @@ fn test_toolchain_shorthand_resolves_for_host() {
     );
     let resolved = resolve(&host, &probe, &root, None, triple).expect("resolve shorthand");
     assert_eq!(resolved.pin().channel, "stable");
+}
+
+#[test]
+fn test_toolchain_recorded_channel() {
+    let probe = FakeProbe::new();
+    let host = Host::real();
+    let triple = xqua_eco_rust::HOST_TRIPLE;
+    let root = xqua_test_support::scratch("toolchain-recorded");
+
+    // `toolchain resolve --channel` on a project with no toolchain file
+    // records the channel; a later plain resolve finds it again.
+    let adopted = resolve(
+        &host,
+        &probe,
+        &root,
+        Some("stable-x86_64-unknown-linux-gnu"),
+        triple,
+    )
+    .expect("explicit channel");
+    let mut lock = XquaLock::empty();
+    lock.upsert(adopted.pin());
+    assert_eq!(recorded_channel(&host, &root, None, triple).unwrap(), None);
+    let recorded = recorded_channel(&host, &root, Some(&lock), triple).unwrap();
+    assert_eq!(recorded.as_deref(), Some("stable-x86_64-unknown-linux-gnu"));
+    let again = resolve(&host, &probe, &root, recorded.as_deref(), triple).expect("recorded");
+    assert_eq!(again.identity.id, adopted.identity.id);
+    assert_eq!(
+        recorded_channel(&host, &root, Some(&lock), "aarch64-apple-darwin").unwrap(),
+        None,
+        "a pin for another host selects nothing"
+    );
+
+    // A toolchain file that names a channel stays authoritative.
+    write(
+        &root,
+        "rust-toolchain.toml",
+        "[toolchain]\nchannel = \"1.99.0\"\n",
+    );
+    assert_eq!(
+        recorded_channel(&host, &root, Some(&lock), triple).unwrap(),
+        None
+    );
 }

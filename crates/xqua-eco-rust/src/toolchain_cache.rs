@@ -238,7 +238,13 @@ fn stat(_path: &Path) -> Option<StatTuple> {
 }
 
 /// The cache key: host triple, toolchain files, and environment.
-fn cache_key(host: &Host<'_>, root: &Path, host_triple: &str, env: &ProbeEnv) -> String {
+fn cache_key(
+    host: &Host<'_>,
+    root: &Path,
+    channel: Option<&str>,
+    host_triple: &str,
+    env: &ProbeEnv,
+) -> String {
     let file = |name: &str| -> Vec<u8> {
         match host.fs.read(&root.join(name)) {
             Ok(bytes) => [b"present\0".as_slice(), &bytes].concat(),
@@ -259,6 +265,7 @@ fn cache_key(host: &Host<'_>, root: &Path, host_triple: &str, env: &ProbeEnv) ->
         var(&env.rustup_home),
         var(&env.home),
         var(&env.path),
+        var(&channel.map(str::to_string)),
     ];
     let refs: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
     hex_trunc(&hash("xqua/toolchain-probe/v1", &refs), 16)
@@ -302,7 +309,8 @@ fn stats_match(entry: &Entry) -> bool {
         .all(|(path, recorded)| stat(path) == *recorded)
 }
 
-/// Resolve like [`resolve`] (no explicit channel), replaying a cache entry
+/// Resolve like [`resolve`] with `channel` as the explicit channel (the one
+/// recorded in `xqua.lock`, if any), replaying a cache entry
 /// under `cache_dir` when its key and every keyed stat still match, and
 /// otherwise probing and, for a rustup toolchain whose files are older than
 /// the clock margin, writing a new entry.
@@ -310,16 +318,17 @@ pub fn resolve_cached(
     host: &Host<'_>,
     probe: &dyn ToolchainProbe,
     root: &Path,
+    channel: Option<&str>,
     host_triple: &str,
     env: &ProbeEnv,
     cache_dir: &Path,
 ) -> Result<(ResolvedToolchain, ProbeSource)> {
-    let key = cache_key(host, root, host_triple, env);
+    let key = cache_key(host, root, channel, host_triple, env);
     let path = cache_dir.join(format!("{key}.json"));
     if let Some(entry) = load(&path, &key)
         && stats_match(&entry)
     {
-        match resolve(host, &Replay(&entry.answers), root, None, host_triple) {
+        match resolve(host, &Replay(&entry.answers), root, channel, host_triple) {
             Ok(resolved) => return Ok((resolved, ProbeSource::Cached)),
             Err(error) if error.code == MISS => {}
             Err(error) => return Err(error),
@@ -330,7 +339,7 @@ pub fn resolve_cached(
         inner: probe,
         answers: RefCell::new(Answers::default()),
     };
-    let resolved = resolve(host, &recording, root, None, host_triple)?;
+    let resolved = resolve(host, &recording, root, channel, host_triple)?;
     let answers = recording.answers.into_inner();
     if resolved.source == ToolchainSource::Rustup
         && let Some((clock_dev, hashed_at)) = clock
@@ -464,7 +473,7 @@ mod tests {
         let run = |env: &ProbeEnv| {
             let before = fake.calls.get();
             let (resolved, source) =
-                resolve_cached(&host, &fake, &root, "x86_64-unknown-linux-gnu", env, &cache)
+                resolve_cached(&host, &fake, &root, None, "x86_64-unknown-linux-gnu", env, &cache)
                     .unwrap();
             (resolved, source, fake.calls.get() - before)
         };
@@ -528,6 +537,7 @@ mod tests {
             &host,
             &fake,
             &root,
+            None,
             "x86_64-unknown-linux-gnu",
             &env,
             &cache,

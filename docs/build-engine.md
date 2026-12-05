@@ -27,6 +27,7 @@
 
 - Channels (`stable`, `beta`, `nightly`, SemVer, optional date/host triple, or installed rustup name) and explicit `path` toolchains (must contain `bin/rustc` and `bin/cargo` and installed components/targets) are probed (`rustc -vV`, `cargo -V`) and stored under `toolchains/rust/<id>.toml`.
 - `xqua.lock` sits at the workspace root (`version = 1`, `[[toolchain.rust]]` entries sorted by host with `host`, `channel`, `release`, `commit_hash`, `cargo_version`, `source`). Unknown keys refuse (`xqua_lock.unknown_key`); version > 1 refuses (`xqua_lock.version_ahead`).
+- A project with no toolchain file selects its toolchain once with `xqua toolchain resolve --channel <c>` (for example `--channel stable`). The channel is recorded in `xqua.lock`, and later `xqua toolchain resolve|show` and `xqua build|check|test` use it; a toolchain file that names a channel or a path always wins. With neither, the commands exit `2` with `toolchain.no_channel` and name that command.
 - Rank `22` (`state/xqua-lock.lock`) serializes `xqua.lock` read-modify-write and re-probes after writing (`toolchain.path_changed` retry). `--locked` refuses missing or mismatched pins (`toolchain.pin_missing`, `toolchain.pin_stale`).
 
 ## The `--via cargo` Bridge (`xqua-bridge`)

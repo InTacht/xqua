@@ -327,21 +327,31 @@ pub fn plan_inputs(
     // 7. Toolchain.
     // A gate probes once per run; a dev run replays the last probe while the
     // toolchain files, environment, and binaries are unchanged.
+    // With no toolchain file, the channel recorded in `xqua.lock` selects
+    // the toolchain; the pin check below still holds it to that release.
+    let pin = XquaLock::load(host, &workspace_root.join("xqua.lock"))?;
+    let recorded = toolchain::recorded_channel(host, &ctx.root, pin.as_ref(), HOST_TRIPLE)?;
     let (toolchain, toolchain_probe) = match ctx.purpose {
         Purpose::Gate => (
-            toolchain::resolve(host, &RealProbe, &ctx.root, None, HOST_TRIPLE)?,
+            toolchain::resolve(
+                host,
+                &RealProbe,
+                &ctx.root,
+                recorded.as_deref(),
+                HOST_TRIPLE,
+            )?,
             ProbeSource::Probed,
         ),
         Purpose::Dev => toolchain_cache::resolve_cached(
             host,
             &RealProbe,
             &ctx.root,
+            recorded.as_deref(),
             HOST_TRIPLE,
             &ProbeEnv::from_process(),
             &home.path("toolchains/rust/probes"),
         )?,
     };
-    let pin = XquaLock::load(host, &workspace_root.join("xqua.lock"))?;
     let unpinned = match &pin {
         Some(lock) if lock.pin_for(&toolchain.identity.host).is_some() => {
             toolchain::check_locked(&toolchain, Some(lock))?;

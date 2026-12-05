@@ -9,7 +9,10 @@ use std::{
 
 use xqua_os::{Error, Host, Result};
 
-use crate::{HOST_TRIPLE, ids, xqua_lock::ToolchainPin};
+use crate::{
+    HOST_TRIPLE, ids,
+    xqua_lock::{ToolchainPin, XquaLock},
+};
 
 /// The fields 2A reads from `rustc -vV`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -333,6 +336,28 @@ fn looks_like_triple(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+/// The channel `xqua toolchain resolve --channel <c>` recorded in `lock` for
+/// `host_triple`, when no toolchain file under `root` names a channel or a
+/// path. Pass it to [`resolve`] as the explicit channel: the toolchain file
+/// stays authoritative, and the recorded release is still checked against the
+/// pin afterwards.
+pub fn recorded_channel(
+    host: &Host<'_>,
+    root: &Path,
+    lock: Option<&XquaLock>,
+    host_triple: &str,
+) -> Result<Option<String>> {
+    if read_toolchain_file(host, root)?
+        .is_some_and(|input| input.channel.is_some() || input.path.is_some())
+    {
+        return Ok(None);
+    }
+    Ok(lock
+        .and_then(|lock| lock.pin_for(host_triple))
+        .filter(|pin| pin.source == "rustup")
+        .map(|pin| pin.channel.clone()))
+}
+
 /// Resolve a toolchain from the explicit channel (if any), else the file under
 /// `root`. No file, no path, and no channel is `toolchain.no_channel`.
 pub fn resolve(
@@ -356,7 +381,7 @@ pub fn resolve(
         (None, Some(path)) => resolve_path(host, probe, &path, root),
         (None, None) => Err(Error::operational(
             "toolchain.no_channel",
-            "no rust-toolchain.toml, rust-toolchain, path, or --channel",
+            "no Rust toolchain is selected for this workspace: run `xqua toolchain resolve --channel stable` (or another installed channel) to record one in xqua.lock, or add a rust-toolchain.toml",
         )),
     }
 }

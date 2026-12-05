@@ -103,8 +103,20 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ToolchainArgs) -> Result<Output>
         ToolchainCmd::Show { manifest_path, .. } => {
             let (root, _) = xqua_eco_rust::manifest::discover_root(host, manifest_path.as_deref())?;
             let probe = RealProbe;
-            let resolved =
-                toolchain::resolve(host, &probe, &root, None, xqua_eco_rust::HOST_TRIPLE)?;
+            let lock = XquaLock::load(host, &root.join("xqua.lock"))?;
+            let recorded = toolchain::recorded_channel(
+                host,
+                &root,
+                lock.as_ref(),
+                xqua_eco_rust::HOST_TRIPLE,
+            )?;
+            let resolved = toolchain::resolve(
+                host,
+                &probe,
+                &root,
+                recorded.as_deref(),
+                xqua_eco_rust::HOST_TRIPLE,
+            )?;
             Ok(show_output(&resolved))
         }
     }
@@ -123,6 +135,18 @@ fn resolve(
     // the adoption records live in the home.
     let lock_path = root.join("xqua.lock");
     let events = EventLog::new(home, host);
+    // A plain `xqua toolchain resolve` re-adopts the channel an earlier
+    // `--channel` recorded when no toolchain file selects one.
+    let recorded = match channel {
+        Some(_) => None,
+        None => toolchain::recorded_channel(
+            host,
+            &root,
+            XquaLock::load(host, &lock_path)?.as_ref(),
+            xqua_eco_rust::HOST_TRIPLE,
+        )?,
+    };
+    let channel = channel.or(recorded.as_deref());
     let mut requested_sent = false;
     for attempt in 0..2 {
         let resolved =
