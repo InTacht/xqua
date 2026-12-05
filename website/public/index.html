@@ -252,7 +252,7 @@ xqua session land &lt;session_id&gt;</code></pre>
           <li><b>02</b><span><strong>--via cargo</strong> runs stock Cargo as one foreground action against a read-only vendor directory, for what the native engine does not cover.</span></li>
           <li><b>03</b><span><strong>xqua lock</strong> reads and writes <code>Cargo.lock</code> v3 and v4 byte for byte. <code>--check</code> verifies without writing.</span></li>
           <li><b>04</b><span><strong>xqua fetch</strong> downloads the locked crates.io packages over the sparse index, checks each against the index and the lockfile SHA-256, and extracts it into the store.</span></li>
-          <li><b>05</b><span><strong>xqua toolchain resolve</strong> adopts the Rust toolchain you have installed and pins it in <code>xqua.lock</code>. It does not download toolchains.</span></li>
+          <li><b>05</b><span><strong>xqua toolchain resolve</strong> adopts the Rust toolchain you have installed and pins it in <code>xqua.lock</code>. A project with no <code>rust-toolchain.toml</code> names one with <code>--channel stable</code>. It does not download toolchains.</span></li>
         </ul>
       </div>
       <div class="window" data-r style="--d:140ms">
@@ -376,7 +376,7 @@ xqua clippy --via cargo</code></pre>
       <h2 data-split>Deterministic simulation, in the same CLI.</h2>
     </div>
     <div class="side">
-      <p class="lead" data-r style="--d:150ms"><code>xqua sim</code> runs seeded <code>qa</code>, <code>integration</code> and <code>security</code> campaigns. The same primitives sit under the simulated filesystem, clock and faults that xqua's own tests use to exercise crashes and I/O errors.</p>
+      <p class="lead" data-r style="--d:150ms"><code>xqua sim</code> runs three small built-in smoke campaigns, <code>qa</code>, <code>integration</code> and <code>security</code>, each from a seed. They check the simulator itself, not your project. The same primitives sit under the simulated filesystem, clock and faults that xqua's own tests use to exercise crashes and I/O errors.</p>
       <div class="chips" data-r style="--d:260ms">
         <span class="chip a">xqua sim</span>
         <span class="chip c">seeded</span>
@@ -392,7 +392,7 @@ xqua clippy --via cargo</code></pre>
 <span class="c">suite    qa | integration | security | all</span>
 <span class="c">config   nearest xqua.config.json, else built-in defaults</span>
 <span class="c">keys     seeds, ticks, tick_ns, nodes, backend, seed</span>
-<span class="c">check    --check-determinism</span></pre>
+<span class="c">check    --check-determinism (each seed twice, compare RNG draws)</span></pre>
         <p class="small">The default build of the CLI includes it. Building with <code>--no-default-features</code> leaves the <code>sim</code> subcommand out.</p>
         <div class="chips">
           <span class="chip">qa</span>
@@ -489,7 +489,7 @@ xqua clippy --via cargo</code></pre>
           <code id="cmdRun">./target/release/xqua version</code>
           <button class="copybtn" type="button" data-copy="cmdRun" aria-label="Copy the run command">Copy</button>
         </div>
-        <p class="small">Prebuilt binaries: the repository carries a release workflow and install scripts that check each archive against <code>SHA256SUMS</code>. Look at the <a href="https://github.com/InTacht/xqua/releases">releases page</a> for a published version. An install from a release updates with <code>xqua upgrade</code>, which stays within the current major version unless you pass <code>--major</code>.</p>
+        <p class="small">Prebuilt binaries: the repository carries a release workflow and install scripts that check each archive against <code>SHA256SUMS</code>. They work from the first tagged release; until the <a href="https://github.com/InTacht/xqua/releases">releases page</a> lists one, they stop with a message. The Linux binaries need glibc 2.35 or newer. An install from a release updates with <code>xqua upgrade</code>, which stays within the current major version unless you pass <code>--major</code>.</p>
       </div>
       <div class="install-next">
         <span class="figtag"><i>next</i> first commands</span>
