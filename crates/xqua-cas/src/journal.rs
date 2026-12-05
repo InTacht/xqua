@@ -1543,7 +1543,18 @@ impl Writer<'_> {
         // Ruling X5: every unverified byte could hide a frame whose sequence
         // a reader served; a frame is at least 68 bytes, so skip that many
         // sequences and never reuse one.
-        let unverified = (quarantined.len() - covered) as u64;
+        // The count runs to the highest end a completed fsync recorded for
+        // this incarnation, not to the file's length: a segment cut short
+        // below its `.synced` or `.sealed` line lost frames that were
+        // served, and their bytes are no longer here to be counted.
+        let recorded_end = nonce.as_ref().map_or(0, |nonce| {
+            [("synced", DOMAIN_SYNCED), ("sealed", DOMAIN_SEALED)]
+                .into_iter()
+                .filter_map(|(ext, domain)| journal.read_marker(number, ext, domain, nonce))
+                .max()
+                .unwrap_or(0)
+        });
+        let unverified = recorded_end.max(bytes.len() as u64) - at - covered as u64;
         let skipped = unverified.div_ceil(FRAME_HEAD as u64);
         es_max += skipped;
         vs_max += skipped;

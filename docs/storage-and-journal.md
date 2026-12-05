@@ -122,7 +122,7 @@ xqua store verify --repair-journal
 Under exclusive ranks 80 and 90, repair performs six steps:
 
 1. **Quarantine corrupt suffix**: Copies `bytes[at..]` to `state/quarantine/journal-s<n>-<nonce>-<at>.<ms>`.
-2. **Write gap marker**: Scans the quarantined suffix to find the highest observed `es_max` and `vs_max`, adds `ceil(unverified_bytes / 68)` to both sequence counters so no previously served sequence number can ever collide with future appends, and writes a durable `s<n>.gap` marker.
+2. **Write gap marker**: Scans the quarantined suffix to find the highest observed `es_max` and `vs_max`, adds `ceil(unverified_bytes / 68)` to both sequence counters so no previously served sequence number can ever collide with future appends, and writes a durable `s<n>.gap` marker. Unverified bytes are counted up to the highest end recorded by the segment's `.synced` or `.sealed` line, so a segment truncated below that end still skips the sequences of the frames it lost. A truncation that also removes those lines can only be bounded by the bytes still present.
 3. **Preserve verified prefix**: Rewrites `bytes[..at]` atomically (`atomic_write`) so the intact prefix stays readable in place.
 4. **Seal segment**: Writes durable `.synced` at `at` and `.sealed`.
 5. **Open successor segment**: Creates `s<n+1>.jnl` with a rotated random nonce and a `base` frame starting at `(es_max, vs_max, vid)`.

@@ -1472,6 +1472,47 @@ fn test_journal_repair_keeps_prefix() {
         post.tail.es
     );
 
+    // A segment cut short below its recorded synced end lost served frames
+    // whose bytes are gone: 730 committed events, the file truncated in the
+    // middle, and the next event must still take a sequence above 730.
+    let f_cut = Fixture::new(3600);
+    let h_cut = f_cut.host();
+    let j_cut = Journal::new(&f_cut.home, &h_cut);
+    let mut apps_cut = Vec::new();
+    for i in 1..=730 {
+        apps_cut.push(append_ev(&f_cut, &j_cut, &format!("t{i}"), true));
+    }
+    let served = j_cut.read(None, &|k| k == Kind::Event).expect("served");
+    assert_eq!(
+        served
+            .frames
+            .iter()
+            .filter(|fr| fr.kind == Kind::Event)
+            .count(),
+        730
+    );
+    let seg_cut = seg_path(&f_cut.home, 1);
+    // Mid-frame, inside event 322: events 1..=321 stay verified.
+    let cut_at = apps_cut[321].locs[0].offset + 40;
+    f_cut.fs.truncate(&seg_cut, cut_at).expect("truncate");
+    assert!(j_cut.verify().expect("verify").is_some());
+    j_cut.writer().expect("writer").repair().expect("repair");
+    let post_cut = append_ev(&f_cut, &j_cut, "post-cut", true);
+    assert!(
+        post_cut.tail.es > 730,
+        "served sequences 322..=730 must not be reused (got {})",
+        post_cut.tail.es
+    );
+    let kept = j_cut.read(None, &|k| k == Kind::Event).expect("read");
+    let seqs: Vec<u64> = kept
+        .frames
+        .iter()
+        .filter(|fr| fr.kind == Kind::Event)
+        .map(|fr| fr.tail.es)
+        .collect();
+    assert_eq!(seqs[..321], (1..=321).collect::<Vec<u64>>()[..]);
+    assert_eq!(seqs.len(), 322);
+
     // Crashes at each of R1..R5 recover cleanly on rerun.
     for r_step in [
         "repair.r1",
