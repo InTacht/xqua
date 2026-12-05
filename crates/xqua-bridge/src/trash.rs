@@ -3,7 +3,7 @@
 //! name because a rename keeps the directory's own mtime.
 //!
 //! `ceiling: std remove_dir_all outside the Fs seam, revisit: when the seam
-//! gains directory removal` (inherited from 2A).
+//! gains directory removal` (shared with `xqua-fetch`).
 
 use std::path::{Path, PathBuf};
 

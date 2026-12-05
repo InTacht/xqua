@@ -1,5 +1,5 @@
-//! Ruling U15: the result store of one scheduler execution, counted at the
-//! scheduler level. Bar B8: while the action lock (rank 28) is held, an
+//! The result store of one scheduler execution, counted at the
+//! scheduler level. While the action lock (rank 28) is held, an
 //! execution fsyncs once for its record (the pack), plus two for each new
 //! output blob (the file and its directory); the record index is written
 //! strictly after the pack fsync that covers its frame, and never fsynced.

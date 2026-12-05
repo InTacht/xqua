@@ -1,5 +1,5 @@
-//! Key domains, path tokenization, and canonical field encoding (spec
-//! section 6). Every key is `hash(domain, fields)` over the shared xqua hash;
+//! Key domains, path tokenization, and canonical field encoding.
+//! Every key is `hash(domain, fields)` over the shared xqua hash;
 //! structured fields are canonical JSON, so boundaries cannot be forged.
 
 use std::{collections::BTreeMap, path::Path};
@@ -108,7 +108,7 @@ impl Tokens {
     }
 }
 
-/// The fields of `rustc_pre` (spec section 6), hashed in this order.
+/// The fields of `rustc_pre`, hashed in this order.
 pub(crate) struct RustcPre<'a> {
     pub(crate) toolchain_id: &'a str,
     pub(crate) target: &'a str,
@@ -123,7 +123,7 @@ pub(crate) struct RustcPre<'a> {
     /// The raw vendor package dir of a registry unit, else empty.
     pub(crate) vendor_pkg_dir: &'a str,
     /// Forwarded caller names rustc reads outside dep-info and the unit's
-    /// own environment does not set (ruling H1), tokenized.
+    /// own environment does not set, tokenized.
     pub(crate) caller_reads: &'a BTreeMap<String, String>,
 }
 
@@ -150,15 +150,15 @@ impl RustcPre<'_> {
     }
 }
 
-/// The fields of `bs_pre` (spec section 6), hashed in this order.
+/// The fields of `bs_pre`, hashed in this order.
 pub(crate) struct BsPre<'a> {
     pub(crate) script_digest: &'a str,
     pub(crate) env_norm: &'a BTreeMap<String, String>,
     pub(crate) scope: &'a str,
     pub(crate) vendor_pkg_dir: &'a str,
-    /// A shared portable run (2f S1): its run metadata16 and profile dir
+    /// A shared portable run: its run metadata16 and profile dir
     /// name, folded in place of `OUT_DIR`, which `env_norm` then omits.
-    /// `None` keeps the 2d fields exactly.
+    /// `None` keeps the checkout fields exactly.
     pub(crate) portable_run: Option<(&'a str, &'a str)>,
 }
 
@@ -470,7 +470,7 @@ mod tests {
     #[test]
     fn test_shared_meta16_profile_split() {
         // One root holds one OUT_DIR: metadata16 and the profile dir are
-        // folded in place of OUT_DIR, and None keeps the 2d fields.
+        // folded in place of OUT_DIR, and None keeps the checkout fields.
         let env = BTreeMap::new();
         let mut seen = BTreeSet::new();
         for run in [

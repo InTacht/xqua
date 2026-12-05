@@ -1,4 +1,4 @@
-//! The build view of manifests (phase 2D): inheritance, targets, features,
+//! The build view of manifests: inheritance, targets, features,
 //! platform-gated edges, lints, profiles, and cfg evaluation.
 
 use std::{

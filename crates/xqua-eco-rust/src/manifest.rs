@@ -1,4 +1,4 @@
-//! Workspace discovery and the `Cargo.toml` scope 2A consumes: members,
+//! Workspace discovery and the `Cargo.toml` scope fetch and lock consume: members,
 //! inheritance, targets, dependencies, and the refusals the spec names.
 
 use std::{
@@ -973,7 +973,7 @@ fn walk_path_dependency(
     Ok(())
 }
 
-/// The crates.io sources 2A accepts.
+/// The crates.io sources xqua accepts.
 pub fn is_crates_io_source(source: &LockSource) -> bool {
     match source {
         LockSource::Registry { url, .. } => url == "https://github.com/rust-lang/crates.io-index",

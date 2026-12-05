@@ -1,5 +1,5 @@
 //! Toolchain discovery and adoption. An installed rustup or path toolchain is
-//! recorded, never copied or modified; nothing is downloaded in 2A.
+//! recorded, never copied or modified; nothing is downloaded.
 
 use std::{
     collections::BTreeSet,
@@ -14,7 +14,7 @@ use crate::{
     xqua_lock::{ToolchainPin, XquaLock},
 };
 
-/// The fields 2A reads from `rustc -vV`.
+/// The fields xqua reads from `rustc -vV`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RustcVersion {
     /// The release line, for example `1.97.1`.

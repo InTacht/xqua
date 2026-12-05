@@ -99,7 +99,7 @@ impl VendorHold {
 
 /// Verify or materialize the vendor dir for `inputs` and hold it shared
 /// (rank 21), deferring the `state/roots` directory confirm when the root
-/// bytes already match (`xqua-phase2qb.md` section 10).
+/// bytes already match (the confirm overlaps the run).
 pub fn hold_vendor_deferred(
     host: &Host<'_>,
     home: &Home,
@@ -124,7 +124,7 @@ pub fn hold_vendor_deferred(
 }
 
 /// Verify or materialize the vendor dir for `inputs` and hold it shared
-/// (rank 21). The 2b protocol, with the dev stat cache for a dev run.
+/// (rank 21). The bridge vendor protocol, with the dev stat cache for a dev run.
 pub fn hold_vendor(
     host: &Host<'_>,
     home: &Home,
@@ -639,7 +639,7 @@ pub(crate) fn touch_used(host: &Host<'_>, home: &Home, vendor_id: &str, bytes: u
     let body = canonical_json(&json!({"last_used_ms": host.clock.wall_ms(), "bytes": bytes}))?;
     let path = home.path("build/vendor/used").join(vendor_id);
     // First creation is durable, so GC always discovers the dir. A later
-    // update is a recency hint (2p P3): a lost or torn one leaves the old
+    // update is a recency hint: a lost or torn one leaves the old
     // record or an unparsable file, and GC falls back to the vendor dir's
     // mtime plus the grace window; the pending vendor id is never a
     // candidate either way.

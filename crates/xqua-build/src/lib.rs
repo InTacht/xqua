@@ -13,8 +13,8 @@
 //! published at most once per key. A fixed job budget is enforced with
 //! exclusive slot files, so the limit holds across processes.
 //!
-//! `ceiling: no hermetic sandbox, revisit: phase 2`;
-//! `ceiling: fixed per-job reservation, revisit: phase 2`.
+//! `ceiling: no hermetic sandbox, revisit: when untrusted build scripts must be contained`;
+//! `ceiling: fixed per-job reservation, revisit: when jobs need unequal shares`.
 
 mod action;
 mod result;

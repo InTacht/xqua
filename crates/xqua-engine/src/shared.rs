@@ -1,4 +1,4 @@
-//! The shared build store (spec `xqua-phase2f.md`): registry compile outputs
+//! The shared build store: registry compile outputs
 //! and registry build-script runs shared by every checkout of one home. This
 //! is the only module that touches `<home>/build/shared`.
 //!
@@ -27,7 +27,7 @@ use crate::{keys, statcache::StatCache};
 /// The scope of every `Shared` portable unit's keys.
 pub(crate) const PORTABLE_SCOPE: &str = "portable/v1";
 
-/// Static portability (spec section 4), decided from the plan alone.
+/// Static portability, decided from the plan alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Scope {
     Portable,
@@ -85,7 +85,7 @@ impl Placement {
     }
 }
 
-/// The placement rule (spec section 4): a portable unit is `Shared` unless a
+/// The placement rule: a portable unit is `Shared` unless a
 /// cause in the table makes it `Fallback`. Markers are read by the caller.
 pub(crate) fn place(
     is_run: bool,
@@ -114,7 +114,7 @@ pub(crate) enum Kind {
     Run,
 }
 
-/// Who published an entry (copied into a gate's `shared_from`, S9).
+/// Who published an entry (copied into a gate's `shared_from`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Producer {
     pub(crate) checkout_id: String,
@@ -244,7 +244,7 @@ pub(crate) struct StoreHold {
 }
 
 /// An advisory try-only claim on one pre. Its descriptor is duplicated into
-/// the supervisor group, which holds it until every member is dead (S4).
+/// the supervisor group, which holds it until every member is dead.
 #[derive(Debug)]
 pub(crate) struct Claim(File);
 
@@ -297,7 +297,7 @@ fn is_exec(_path: &Path) -> bool {
 }
 
 /// Restore u+w on every directory and file below `path`, so it can be
-/// renamed across parents or deleted (P9).
+/// renamed across parents or deleted.
 pub(crate) fn make_writable(path: &Path) -> io::Result<()> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -390,7 +390,7 @@ pub(crate) fn tree_digest(dir: &Path) -> io::Result<String> {
 
 impl Store {
     /// Open the home's store. Refuses `build.store_unsupported` (exit 2,
-    /// before any lock) when an exclusive `flock` does not exclude (S4).
+    /// before any lock) when an exclusive `flock` does not exclude.
     pub(crate) fn open(home: &Home) -> Result<Store> {
         let root = home.path("build/shared");
         for sub in ["u", "r", "claims", "scratch", "clock", "tmp", "trash"] {
@@ -479,7 +479,7 @@ impl Store {
     }
 
     /// The scratch of a shared unit about to execute. What it leaves there
-    /// is never ledgered, so the next run does a full pass (ruling U5).
+    /// is never ledgered, so the next run does a full pass.
     pub(crate) fn use_scratch(&self, pre: &str) -> PathBuf {
         self.mark_pending();
         self.scratch(pre)
@@ -607,7 +607,7 @@ impl Store {
         self.pre_dir(kind, pre).join("poisoned").exists()
     }
 
-    /// True when a run carries a `local` marker (S8).
+    /// True when a run carries a `local` marker.
     pub(crate) fn local(&self, bs_pre: &str) -> bool {
         self.pre_dir(Kind::Run, bs_pre).join("local").exists()
     }
@@ -701,8 +701,8 @@ impl Store {
 
     /// Copy (reflink where the filesystem clones on copy) each output to a
     /// temp name beside its destination, hash the destination bytes against
-    /// the entry (S5: a reflink reads no bytes), fsync, and rename onto the
-    /// 2d output path. `Some` names the first mismatch; nothing is renamed
+    /// the entry (a reflink reads no bytes), fsync, and rename onto the
+    /// checkout output path. `Some` names the first mismatch; nothing is renamed
     /// for it or after it.
     pub(crate) fn fetch(
         &self,
@@ -896,7 +896,7 @@ impl Store {
     }
 
     /// Under the claim, with no entry: move any leftover root (a dead
-    /// producer's) into `trash/` after restoring u+w (S5, P9), create an
+    /// producer's) into `trash/` after restoring u+w, create an
     /// empty root, and empty the scratch.
     pub(crate) fn reset_run_root(&self, host: &Host<'_>, bs_pre: &str) -> Result<()> {
         // A root that never publishes (a failed or killed run) is not
@@ -1085,7 +1085,7 @@ pub(crate) struct GcHold {
     _held: RankedFile,
 }
 
-/// Enter shared GC (S7): normally a `23x` try; busy skips and counts. Forced
+/// Enter shared GC: normally a `23x` try; busy skips and counts. Forced
 /// (after `shared_gc_busy_skips` skips, or over budget): `19x` then `23x`,
 /// each within `shared_gc_wait_secs`, then 19 is released.
 pub(crate) fn gc_enter(
@@ -1095,7 +1095,7 @@ pub(crate) fn gc_enter(
     notes: &mut Vec<Note>,
 ) -> Result<Option<GcHold>> {
     let skips = read_skips(store);
-    // Ruling U5 / P1: a run decides from the ledger and two flags, no walk.
+    // A run decides from the ledger and two flags, no walk.
     // A missing ledger is a full pass; its over-budget test walks once.
     let ledger = store.ledger_bytes();
     let bytes = ledger.unwrap_or_else(|| store.bytes());
@@ -1167,7 +1167,7 @@ pub(crate) fn gc_enter(
     }
 }
 
-/// The shared GC passes (section 12) under a held `23x`: (1) empty `tmp/`
+/// The shared GC passes under a held `23x`: (1) empty `tmp/`
 /// and `scratch/`; (2) trash poisoned and local pre dirs and runs without
 /// `meta/entry.json`; (3) trash the least recently used entries while over
 /// `budget`. Returns the entry bytes left. Trash is emptied by the caller
@@ -1244,7 +1244,7 @@ pub(crate) fn gc_evict(
     Ok(store.rewrite_ledger(_hold))
 }
 
-/// A `23x` try for the joint ceiling and low disk (S7). `None` when busy.
+/// A `23x` try for the joint ceiling and low disk. `None` when busy.
 pub(crate) fn gc_try(store: &Store) -> Result<Option<GcHold>> {
     Ok(
         xqua_os::try_lock_file(&store.store_lock_path(), LockMode::Exclusive)?

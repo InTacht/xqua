@@ -208,7 +208,7 @@ pub struct Profiles {
     pub bench: ProfileToml,
 }
 
-/// `lto` values 2d supports.
+/// `lto` values the engine supports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lto {
     /// `false`: no LTO, cargo's default.

@@ -1,6 +1,6 @@
 //! `[lints]` to rustc flags: `--<level>=<lint>` sorted by priority ascending,
-//! ties by lint name with the tool prefix removed, descending (probe U4; the
-//! order is semantic, probe U5), then the `unexpected_cfgs` check-cfg values.
+//! ties by lint name with the tool prefix removed, descending (the
+//! order is semantic, as rustc applies later flags last), then the `unexpected_cfgs` check-cfg values.
 
 use xqua_eco_rust::build_manifest::BuildManifest;
 
@@ -34,7 +34,7 @@ mod tests {
 
     use super::*;
 
-    /// Probe U4's lint set (fixture `a`), declared in two different orders.
+    /// One lint set (fixture `a`), declared in two different orders.
     #[test]
     fn test_lint_order() {
         let host = Host::real();
@@ -71,7 +71,7 @@ mod tests {
             .unwrap();
             let manifest = parse_build_manifest(&host, &dir.join("Cargo.toml"), None).unwrap();
             let mut flags = lint_flags(&manifest);
-            // unexpected_cfgs itself is a lint flag; keep the U4 five plus check-cfg.
+            // unexpected_cfgs itself is a lint flag; keep the fixture's five plus check-cfg.
             flags.retain(|flag| flag != "--warn=unexpected_cfgs");
             assert_eq!(flags, expected, "declaration order {tag} never matters");
         }

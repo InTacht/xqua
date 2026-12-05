@@ -1,4 +1,4 @@
-//! The dev-run vendor stat cache (coordinator ruling of 2026-12-03).
+//! The dev-run vendor stat cache.
 //!
 //! ```text
 //! <home>/build/vendor/statcache/<vendor_id>.json   one entry per vendor dir
@@ -25,7 +25,7 @@ use xqua_home::Home;
 
 use crate::vendor::{FileEntry, MARKER, MARKER_VERSION, files_digest};
 
-/// Version 2 is the compact line format (2p P2); a version 1 JSON entry
+/// Version 2 is the compact line format; a version 1 JSON entry
 /// reads as `None` once and is rewritten by the next full verify.
 const VERSION: u32 = 2;
 /// Walk threads: `min(8, available_parallelism)`.
@@ -126,9 +126,9 @@ fn walk_into(path: &Path, prefix: &str, dev: u64, stats: &mut Stats) -> Option<(
 /// when anything else is there, a device differs, or a read fails. The top
 /// level (files directly under `top` and each top-level dir's own entry) is
 /// listed here; the top-level dirs are walked on up to [`MAX_WALKERS`]
-/// scoped threads and merged into the same ordered maps (2p P2, ruling U6).
+/// scoped threads and merged into the same ordered maps.
 /// A walker that cannot be spawned or that panics makes the walk `None`, so
-/// the caller runs the full rehash (ruling U13).
+/// the caller runs the full rehash.
 #[cfg(unix)]
 fn stat_walk(top: &Path) -> Option<Stats> {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -491,7 +491,7 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// Ruling U13 test hook: a walker fault injected on this thread's walks.
+    /// Test hook: a walker fault injected on this thread's walks.
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Fault {
         None,
@@ -505,7 +505,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_vendor_stat_walker_fault_falls_back() {
-        // Ruling U13: a walker panic or a failed spawn never escapes the
+        // A walker panic or a failed spawn never escapes the
         // walk; it is `None`, so the stat cache refuses and the caller runs
         // the full rehash. The next walk is unaffected.
         let top = tree("fault");
@@ -551,7 +551,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// The serial walk 2p P2 replaced, kept as the reference.
+    /// The serial walk the parallel one replaced, kept as the reference.
     fn serial_walk(top: &Path) -> Option<Stats> {
         let (dev, _) = tuple(&std::fs::symlink_metadata(top).ok()?);
         let mut stats = Stats {

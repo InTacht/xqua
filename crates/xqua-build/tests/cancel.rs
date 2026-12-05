@@ -1,6 +1,6 @@
 //! Cancellation kills the whole process tree, including grandchildren, and
 //! every finished or cancelled execution frees its job slot before storing
-//! its result while still holding the action lock (ruling U10).
+//! its result while still holding the action lock.
 
 use std::{
     collections::BTreeMap,
@@ -291,7 +291,7 @@ fn probed_run(tag: &str, argv: &[&str], cancel_ms: Option<u64>) -> (ProcessOutco
 
 #[test]
 fn test_scheduler_slot_released_before_store() {
-    // Ruling U10: an exited group frees its slot (35) before the result
+    // An exited group frees its slot (35) before the result
     // blobs are stored; the action lock (28) is still held.
     let (outcome, (slot_free, action_free)) =
         probed_run("slot-store", &["sh", "-c", "echo out"], None);

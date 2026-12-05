@@ -1,6 +1,6 @@
-//! Execution: the coordinator owns every unit state (spec section 8), worker
+//! Execution: the coordinator owns every unit state, worker
 //! threads run one scheduler action each, and freshness is decided by the
-//! two-level keys of section 6.
+//! two-level unit keys.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -55,7 +55,7 @@ pub(crate) enum State {
     Running,
     MetaReady,
     /// A shared unit whose claim was busy: off the ready queue until its
-    /// backoff elapses (spec 2f section 7).
+    /// backoff elapses.
     Deferred,
     Done,
     Failed,
@@ -126,16 +126,16 @@ pub struct UnitReport {
     pub fresh: bool,
     /// Executed, outputs used, slot not written.
     pub racy: bool,
-    /// The phase 1C action key when executed.
+    /// The scheduler action key when executed.
     pub action_key: Option<String>,
     /// Wall milliseconds of the execution.
     pub duration_ms: u64,
-    /// Recorded for 2f: path-package lib or bin with every input inside its
+    /// Recorded for the shared store: path-package lib or bin with every input inside its
     /// package directory and no `OUT_DIR` input.
     pub stable_path_eligible: bool,
     /// Final state.
     pub state: &'static str,
-    /// `portable` or `checkout` (2f static rule).
+    /// `portable` or `checkout` (the static portability rule).
     pub scope: &'static str,
     /// `shared`, `fallback:<why>`, or none for a checkout unit.
     pub placement: Option<String>,
@@ -314,7 +314,7 @@ struct RunProduced {
     bs_key: String,
 }
 
-/// A unit slot (spec section 6).
+/// A unit slot.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Slot {
     v: u32,
@@ -398,7 +398,7 @@ struct Defer {
     backoff_ms: u64,
 }
 
-/// Per-unit 2f facts for the receipt.
+/// Per-unit shared-store facts for the receipt.
 #[derive(Clone, Debug, Default)]
 struct SharedFacts {
     result: Option<String>,
@@ -459,14 +459,14 @@ struct Coordinator<'r> {
     /// The grant of each dispatched unit, until its dispatch ends.
     grants: Vec<Option<Grant>>,
     /// Shared publications in flight. They hold no grant, yet count against
-    /// `jobs` at dispatch (ruling V2).
+    /// `jobs` at dispatch.
     publishing: u32,
     failure: Option<(i32, &'static str, Option<String>)>,
     linker: Option<String>,
     rustc_tool: ToolId,
     worker_ranks: BTreeSet<u8>,
     store: &'r Store,
-    /// `[jobs].cpu`: `NUM_JOBS` of every portable run (S3).
+    /// `[jobs].cpu`: `NUM_JOBS` of every portable run.
     home_cpu: u32,
     /// How long a claim may stay busy before a compile bypasses it or a run
     /// falls back.
@@ -477,7 +477,7 @@ struct Coordinator<'r> {
     /// The `OUT_DIR` of each run unit.
     run_out: Vec<PathBuf>,
     /// A shared run whose root was not published this run: its readers are
-    /// `Fallback` (S8).
+    /// `Fallback`.
     unpublished: Vec<bool>,
     claims: Vec<Option<Claim>>,
     deferred: Vec<Option<Defer>>,
@@ -844,7 +844,7 @@ impl PreparedEngine {
 }
 
 /// Where a worker rewrites its window sentinels: one on the worktree
-/// device, one on the store (home) device (S6).
+/// device, one on the store (home) device.
 struct WorkerClocks {
     worktree: PathBuf,
     store: PathBuf,
@@ -862,7 +862,7 @@ fn worker_loop(
     checkout: &str,
     clocks: &WorkerClocks,
 ) {
-    // Workers take only 28, 35, 50, and 60 (spec section 8): the coordinator
+    // Workers take only 28, 35, 50, and 60: the coordinator
     // holds 21, 23, and 26, and a worker below 28 fails `lock.order`. Claims
     // are unranked try-locks taken by the coordinator.
     let floor = xqua_os::rank_floor(28);
@@ -887,7 +887,7 @@ fn worker_loop(
     }
 }
 
-/// Ends a unit whose worker panicked (ruling V5): dropped while armed, it
+/// Ends a unit whose worker panicked: dropped while armed, it
 /// sends the job's finishing event with `engine.worker_panic`, so the
 /// coordinator gets the unit's grant back and `drive` cannot wait forever.
 struct PanicGuard<'e> {
@@ -1240,7 +1240,7 @@ impl Coordinator<'_> {
                         }
                         None => {
                             // Satisfied from the store, or deferred: the grant
-                            // goes back at once (S4).
+                            // goes back at once.
                             self.end_dispatch(unit)?;
                             progressed = true;
                         }
@@ -1473,7 +1473,7 @@ impl Coordinator<'_> {
                         Published::Divergent { .. } => self.unpublished[unit] = true,
                         _ => {
                             // A run's slot is written only after its meta/
-                            // rename is durable (S5).
+                            // rename is durable.
                             if let Some(slot) = self.pending_slot[unit].take() {
                                 self.write_slot(unit, &slot)?;
                             }
@@ -1675,7 +1675,7 @@ impl Coordinator<'_> {
     }
 
     /// A shared run hit: the root's `OUT_DIR` digest re-verifies through the
-    /// stat cache, the directives are copied to the 2d side path, and the
+    /// stat cache, the directives are copied to the checkout side path, and the
     /// slot records the shared `out_dir`.
     fn run_hit(&mut self, unit: usize, entry: RunEntry) -> Result<Option<Job>> {
         let out = self.run_out[unit].clone();
@@ -1788,8 +1788,8 @@ impl Coordinator<'_> {
     }
 
     /// The value an env-dep or `rerun-if-env-changed` name has for a unit. A
-    /// portable unit reads only the map its process received (S2); a
-    /// checkout unit keeps 2d (G4, H1).
+    /// portable unit reads only the map its process received; a
+    /// checkout unit reads the forwarded caller environment.
     fn env_value(&self, unit: usize, name: &str) -> String {
         let empty = BTreeMap::new();
         let env = self.invocations[unit]
@@ -1806,7 +1806,7 @@ impl Coordinator<'_> {
         }
     }
 
-    /// Rule 3's set (2f section 4): every run a unit reads. A compile reads
+    /// The read set: every run a unit reads. A compile reads
     /// its own run (`--cfg`, `rustc-env`, `OUT_DIR`) and every run whose
     /// link directives reach it or its host dependencies (proc-macro `.so`
     /// units, script binaries); a run reads the `DEP_*` runs of its direct
@@ -1863,7 +1863,7 @@ impl Coordinator<'_> {
 
     /// Build the invocation, scope, placement, and pre key of a unit whose
     /// producers are ready. Scope is static; placement decides only paths
-    /// and the key's scope, never the environment (S2).
+    /// and the key's scope, never the environment.
     fn prepare_unit(&mut self, unit: usize) -> Result<()> {
         self.prepare_placed(unit, None)
     }
@@ -2063,7 +2063,7 @@ impl Coordinator<'_> {
             && !argv_norm.iter().any(|a| a.contains("<WS>"))
             && !env_norm.values().any(|v| v.contains("<WS>"));
         // A portable unit's process sees no caller name, so its key folds
-        // none (S2); a checkout unit keeps ruling H1.
+        // none; a checkout unit folds the caller names it reads (none in a gate).
         let caller_reads: BTreeMap<String, String> = if portable {
             BTreeMap::new()
         } else {
@@ -2271,7 +2271,7 @@ impl Coordinator<'_> {
             return Ok(false);
         }
         // A slot naming a shared run root is fresh only while that root's
-        // published meta carries the slot's key (S5).
+        // published meta carries the slot's key.
         if is_run
             && self.placement[unit] == Some(Placement::Shared)
             && self.store.run_meta_key(&self.pre[unit]).as_deref() != Some(slot.key.as_str())
@@ -2300,7 +2300,7 @@ impl Coordinator<'_> {
             let text = std::fs::read(self.side_path(unit, "directives")).unwrap_or_default();
             let pkg = graph.pkg(unit).manifest.name.clone();
             let directives = match self.parse_run(unit, &String::from_utf8_lossy(&text), &pkg) {
-                // A refused directive (H6) re-executes, which then fails.
+                // A refused directive re-executes, which then fails.
                 Ok(d) if d.errors.is_empty() => d,
                 _ => return Ok(false),
             };
@@ -2324,8 +2324,8 @@ impl Coordinator<'_> {
         Ok(true)
     }
 
-    /// Parse a run's directives under the H6 `RUSTC_BOOTSTRAP` rule, with
-    /// the forwarded caller value (none in a gate, H1).
+    /// Parse a run's directives under cargo's `RUSTC_BOOTSTRAP` rule, with
+    /// the forwarded caller value (none in a gate).
     fn parse_run(&self, unit: usize, text: &str, pkg: &str) -> Result<script::Directives> {
         let mut directives = script::parse_directives(text, pkg)?;
         let manifest = &self.graph().pkg(unit).manifest;
@@ -2451,7 +2451,7 @@ impl Coordinator<'_> {
             },
             workdir: invocation.cwd,
             pipelined,
-            // A portable unit's environment is exactly its keyed map (S2).
+            // A portable unit's environment is exactly its keyed map.
             base_env: if is_run || self.scope[unit] == Scope::Portable {
                 BTreeMap::new()
             } else {
@@ -2538,7 +2538,7 @@ impl Coordinator<'_> {
 
     /// Exit 0: digest inputs under the compile-window rule, digest outputs,
     /// and write the slot unless racy. A shared unit is published unless an
-    /// input is racy (vendor dep-info included, S6); a run's publication
+    /// input is racy (vendor dep-info included); a run's publication
     /// comes back as a job, and its slot is written after its `meta/`.
     fn finish_ok(
         &mut self,
@@ -2661,8 +2661,8 @@ impl Coordinator<'_> {
                 if let Some(vendor) = &vendor_dir
                     && path.starts_with(vendor)
                 {
-                    // 2d exempts vendor paths from the window rule for the
-                    // local slot; publication checks them (S6).
+                    // The checkout rule exempts vendor paths from the window rule for the
+                    // local slot; publication checks them.
                     if shared
                         && clock::stat(path)
                             .ok()
@@ -2844,11 +2844,11 @@ impl Coordinator<'_> {
     }
 }
 
-/// The window rule against the sentinel on the path's own device (S6); a
+/// The window rule against the sentinel on the path's own device; a
 /// path on a device without a sentinel is racy.
 /// Wait out the window of a just-materialized vendor dir. Its rename is the
 /// last write of every file under it, so once the dir's own times leave the
-/// window (S6) no vendor dep-info path can withhold publication, and the
+/// window no vendor dep-info path can withhold publication, and the
 /// first build after vendoring publishes its first wave. Bounded to two
 /// margins; any error or other device leaves the post-hoc rule to decide.
 fn settle_vendor(vendor_dir: &Path, sentinel: &Path) {
@@ -2935,7 +2935,7 @@ mod tests {
             (Ready, Cancel, Cancelled),
             (Running, Cancel, Cancelled),
             (MetaReady, Cancel, Cancelled),
-            // 2f: a shared hit completes a dispatched unit; a busy claim
+            // A shared hit completes a dispatched unit; a busy claim
             // defers it (its token returned) until the backoff elapses.
             (Running, SharedHit, Done),
             (Running, ClaimBusy, Deferred),
@@ -2964,7 +2964,7 @@ mod tests {
         }
     }
 
-    /// Ruling V5: a panic while a job runs still delivers the job's
+    /// A panic while a job runs still delivers the job's
     /// finishing event, as an error, and a finished job delivers nothing
     /// extra.
     #[test]

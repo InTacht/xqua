@@ -1,6 +1,6 @@
-//! Engine GC (ruling R6), called with no lock held, before ranks 20 and 21:
+//! Engine GC, called with no lock held, before ranks 20 and 21:
 //! (1) engine dirs whose root is gone, then over `engine_dir_budget_bytes`
-//! least recently used first; (1b) the shared store GC (2f section 12, ranks
+//! least recently used first; (1b) the shared store GC (ranks
 //! 19 and 23 released at its end, then its trash deleted); (2) the bridge GC
 //! for bridge build dirs and vendor dirs; (3) the joint ceiling over engine,
 //! bridge, and shared bytes; (4) low disk, then `build.disk_full`. Steps 3
@@ -22,7 +22,7 @@ use crate::{
 
 /// Every engine dir's owner, least recently used first. Recency is the
 /// later of `last_used_ms` and the file's mtime (a run that executed
-/// nothing only refreshes the mtime, ruling U3). An unparsable owner file
+/// nothing only refreshes the mtime). An unparsable owner file
 /// (torn, empty) still names an eviction candidate: recency 0, bytes
 /// re-walked, root unknown (`None`), never invisible.
 fn owners(home: &Home) -> Vec<(String, Owner, Option<String>)> {
@@ -153,7 +153,7 @@ pub(crate) fn collect(
         "over_budget",
         &|b| b <= budget,
     )?;
-    // (1b) the shared store: entered by a 23x try, or forced (S7).
+    // (1b) the shared store: entered by a 23x try, or forced.
     let store = Store::open(home)?;
     if let Some(hold) = shared::gc_enter(host, &store, &config, &mut notes)? {
         shared::gc_passes(
@@ -167,7 +167,7 @@ pub(crate) fn collect(
         drop(hold);
     }
     store.empty_trash(host)?;
-    // (2) bridge build dirs and vendor dirs, their 2b budgets and locks.
+    // (2) bridge build dirs and vendor dirs, their bridge budgets and locks.
     notes.extend(xqua_bridge::gc_preflight(
         host,
         home,
@@ -181,7 +181,7 @@ pub(crate) fn collect(
     // (3) the joint ceiling: 23x try first, engine dirs, then shared entries.
     let bridge_bytes = xqua_bridge::build_dir_bytes(host, home)?;
     let joint = config.build_joint_dir_budget_bytes;
-    // The ledger (P1): the overshoot bound I1.2 covers this ceiling too.
+    // The ledger: the shared store's overshoot bound covers this ceiling too.
     let shared_bytes = store.ledger_bytes().unwrap_or_else(|| store.bytes());
     if engine_bytes
         .saturating_add(bridge_bytes)
@@ -244,7 +244,7 @@ mod tests {
 
     #[test]
     fn test_engine_gc_unparsable_owner_evicted() {
-        // Ruling U3: a torn or zero-length owner file never hides its engine
+        // A torn or zero-length owner file never hides its engine
         // dir from GC: it is a candidate with recency 0 and walked bytes.
         let dir = xqua_test_support::scratch("engine-gc-owner");
         let host = Host::real();

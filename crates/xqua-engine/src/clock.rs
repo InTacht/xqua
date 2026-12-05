@@ -1,6 +1,6 @@
 //! Filesystem clocks. A sentinel is rewritten and its mtime read back, so
 //! every time the engine compares against is the filesystem's own clock on
-//! the same device, never the process clock (rulings R1 and R2).
+//! the same device, never the process clock.
 
 use std::{io, path::Path};
 
@@ -115,7 +115,7 @@ mod tests {
             mtime_ns: 10 * MARGIN_NS,
         };
         assert!(!racy(&at(8 * MARGIN_NS, 8 * MARGIN_NS, 7), &t0));
-        // Same tick as t0 (probe G1-R1b) and inside the margin.
+        // Same tick as t0 and inside the margin.
         assert!(racy(&at(10 * MARGIN_NS, 8 * MARGIN_NS, 7), &t0));
         assert!(racy(&at(9 * MARGIN_NS, 8 * MARGIN_NS, 7), &t0));
         // ctime alone (touch -d leaves ctime now).

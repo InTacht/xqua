@@ -271,7 +271,10 @@ fn test_bridge_arg_refusals() {
     for clippy in [s(&["xqua", "clippy"]), s(&["xqua", "clippy", "--release"])] {
         let error = parse_bridge_argv(&clippy).expect_err("clippy unsupported");
         assert_eq!(error.code, "conformance.unsupported", "{clippy:?}");
-        assert_eq!(error.message, "the native engine does not run clippy; use --via cargo");
+        assert_eq!(
+            error.message,
+            "the native engine does not run clippy; use --via cargo"
+        );
     }
     for unsupported in [
         s(&["xqua", "build", "--via", "native"]),
@@ -573,7 +576,7 @@ fn test_vendor_reuse_verifies_files() {
     }
 }
 
-/// Rulings U13 and H21: a walker panic or a failed walker spawn during a dev
+/// A walker panic or a failed walker spawn during a dev
 /// run is not an error. The run rehashes in full to the same digest, and the
 /// next run is served by the stat cache again.
 #[cfg(unix)]
@@ -652,7 +655,7 @@ fn test_vendor_dev_stat_cache() {
     set_mode(&lib, 0o444);
     assert_eq!(ensure(Purpose::Dev, &mut notes).0, vendor::Verify::Full);
     assert!(notes.is_empty(), "{:?}", kinds(&notes));
-    // Ruling H4: edits whose size and mtime match the recorded tuple. A
+    // Edits whose size and mtime match the recorded tuple. A
     // rename-replace changes only the inode (and ctimes), with the parent's
     // mtime restored too; a same-size in-place edit changes only the ctime.
     fn mtime(path: &Path) -> std::time::SystemTime {

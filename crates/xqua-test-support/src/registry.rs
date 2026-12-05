@@ -1,4 +1,4 @@
-//! A std-only HTTP/1.1 fixture registry for tests and the phase 2A e2e.
+//! A std-only HTTP/1.1 fixture registry for tests and the toolchain e2e.
 //!
 //! Unit tests start it with explicit entries; the e2e binary serves a
 //! directory tree. Every request is logged so a test can assert that a cache

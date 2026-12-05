@@ -53,7 +53,7 @@ pub struct Keep<'a> {
 }
 
 /// The bridge preflight GC over bridge build dirs and vendor dirs with their
-/// 2b budgets and locks. Takes rank 20, 21, and 27 one pass at a time; the
+/// bridge budgets and locks. Takes rank 20, 21, and 27 one pass at a time; the
 /// caller holds no lock.
 pub fn preflight(host: &Host<'_>, home: &Home, cas: &Cas<'_>, keep: Keep<'_>) -> Result<Vec<Note>> {
     collect(

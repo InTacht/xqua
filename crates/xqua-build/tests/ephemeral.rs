@@ -50,7 +50,7 @@ fn test_run_ephemeral_contract() {
         output_bytes: 64,
     };
 
-    // 1. W1 barrier: unarmed WriteAhead refuses before spawning.
+    // 1. Write-ahead barrier: unarmed WriteAhead refuses before spawning.
     let unarmed = WriteAhead::new();
     let real_fs = RealFs;
     let real_clock = RealClock;
@@ -134,7 +134,10 @@ fn test_run_ephemeral_contract() {
     );
     drop(floor);
     drop(slot_lock);
-    assert!(committed.load(Ordering::SeqCst), "W1 barrier must commit");
+    assert!(
+        committed.load(Ordering::SeqCst),
+        "the write-ahead barrier must commit"
+    );
     assert_eq!(res.outcome, ProcessOutcome::Exited { exit: 0 });
     assert_eq!(
         String::from_utf8_lossy(&res.stdout),

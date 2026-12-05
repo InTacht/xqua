@@ -1,8 +1,8 @@
 //! The native build engine: `xqua build`, `xqua check`, and `xqua test` without cargo.
 //!
 //! xqua plans units from the manifests plus the existing `Cargo.lock`, runs
-//! `rustc`, build scripts, and tests itself through the phase 1C scheduler, and
-//! decides freshness by content keys (spec `xqua-phase2d.md`, `xqua-phase2t.md`).
+//! `rustc`, build scripts, and tests itself through the `xqua-build` scheduler,
+//! and decides freshness by content keys.
 
 #![forbid(unsafe_code)]
 

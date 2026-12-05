@@ -111,8 +111,7 @@ pub(crate) fn scan(host: &Host<'_>, cwd: &Path, cargo_home: &Path) -> Result<Vec
 
 /// Scan, read, and check a caller's cargo home config (`config` and
 /// `config.toml` in `cargo_home`), which plain cargo loads after every
-/// directory config. The native engine refuses it under the same deny list
-/// (ruling H2).
+/// directory config. The native engine refuses it under the same deny list.
 pub fn scan_cargo_home(host: &Host<'_>, cargo_home: &Path) -> Result<Vec<ConfigFile>> {
     read_checked(
         host,

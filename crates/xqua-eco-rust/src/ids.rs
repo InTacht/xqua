@@ -1,4 +1,4 @@
-//! Phase 1A framed ids for the Rust ecosystem records.
+//! Framed ids for the Rust ecosystem records.
 
 use xqua_cas::hash::{hash, hex_encode, hex_trunc};
 

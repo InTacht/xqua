@@ -266,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn test_engine_argv_phase2t() {
+    fn test_engine_argv_target_selection() {
         for sub in ["build", "check", "test"] {
             let args = parse_engine_argv(&argv(&format!(
                 "xqua {sub} --lib --bins --bin a --bin=b --tests --test t1 --test=t2 --all-targets"

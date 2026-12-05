@@ -26,7 +26,7 @@ pub(crate) struct Layout {
     pub(crate) units: PathBuf,
     pub(crate) jobserver_auth: String,
     /// `<home>/build/shared/r`: shared run roots, artifact paths like the
-    /// engine dir (2f section 5).
+    /// engine dir.
     pub(crate) store_runs: PathBuf,
 }
 
@@ -86,8 +86,8 @@ pub(crate) fn script_dir(graph: &UnitGraph, layout: &Layout, unit: usize) -> Pat
     ))
 }
 
-/// The checkout `OUT_DIR` of a `RunScript` unit (cargo's depth, ruling
-/// R11). A shared run's `OUT_DIR` is the same tail under its run root.
+/// The checkout `OUT_DIR` of a `RunScript` unit (cargo's
+/// depth). A shared run's `OUT_DIR` is the same tail under its run root.
 pub(crate) fn out_dir(graph: &UnitGraph, layout: &Layout, run: usize) -> PathBuf {
     layout
         .profile_dir
@@ -244,7 +244,7 @@ fn pkg_env(graph: &UnitGraph, unit: usize, env: &mut BTreeMap<String, String>) {
 
 /// The source path rustc is given and the cwd: workspace-relative from the
 /// workspace root for path packages inside it, else absolute from the
-/// package directory (probe U8).
+/// package directory.
 fn source_and_cwd(plan: &EnginePlan, unit: usize) -> (String, PathBuf) {
     let graph = &plan.graph;
     let m = &graph.pkg(unit).manifest;
@@ -625,10 +625,10 @@ fn toolchain_lib(plan: &EnginePlan) -> PathBuf {
         .unwrap_or_else(|| plan.sysroot.join("lib"))
 }
 
-/// The environment of a `RunScript` unit (spec section 7). `runs` holds the
+/// The environment of a `RunScript` unit, as cargo sets it. `runs` holds the
 /// directives of finished runs, for `DEP_<LINKS>_<KEY>`; `out` is its
 /// `OUT_DIR` and `num_jobs` its `NUM_JOBS` (`[jobs].cpu` for a portable run,
-/// 2f S3).
+/// so a shared run's key does not depend on `-j`).
 pub(crate) fn script_env(
     plan: &EnginePlan,
     layout: &Layout,

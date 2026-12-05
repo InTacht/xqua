@@ -2,7 +2,7 @@
 //! The temporary `--via cargo` bridge.
 //!
 //! `xqua build|check|test|clippy --via cargo` runs the pinned stock cargo as
-//! one top-level phase 1C action over sources phase 2A already fetched into
+//! one top-level scheduler action over sources `xqua fetch` already put into
 //! the CAS. The bridge never resolves, downloads, or vendors git, patch, or
 //! external path packages, and it shares no artifact between checkouts. Any
 //! input outside that contract exits 2 with a `conformance.*` code.

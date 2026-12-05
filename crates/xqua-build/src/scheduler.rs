@@ -363,7 +363,7 @@ impl<'a> Scheduler<'a> {
             cancel,
             sink,
         )?;
-        // Ruling U10 (2p P6): the group is reaped and both pipes reached EOF,
+        // The group is reaped and both pipes reached EOF,
         // so the CPU slot (rank 35) is released before the result is stored.
         // The action lock (rank 28) stays held until the record is durable
         // and the marker is gone, which keeps publication at most once.
@@ -430,7 +430,7 @@ impl<'a> Scheduler<'a> {
     }
 
     /// Run a non-cached, lock-free child process (e.g. a compiled test binary
-    /// or `rustdoc --test`) after enforcing the W1 barrier.
+    /// or `rustdoc --test`) after enforcing the write-ahead barrier.
     pub fn run_ephemeral(&self, request: EphemeralRequest) -> Result<EphemeralOutcome> {
         self.host.barrier()?;
         let Some(invoked) = request.argv.first() else {

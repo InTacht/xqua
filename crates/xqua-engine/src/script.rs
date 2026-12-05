@@ -110,7 +110,7 @@ pub(crate) fn parse_directives(stdout: &str, package: &str) -> Result<Directives
     Ok(out)
 }
 
-/// Ruling H6, cargo 1.97.1's rule for a script's `rustc-env=RUSTC_BOOTSTRAP`
+/// Cargo 1.97.1's rule for a script's `rustc-env=RUSTC_BOOTSTRAP`
 /// (`custom_build.rs`, probed with `cargo +1.97.1 build` on a lib `my-lib`:
 /// caller unset, `0`, `other`, `my-lib` exit 101; `1`, `my_lib`,
 /// `other,my_lib` exit 0 with a warning). Allowed only when cargo's channel
@@ -118,7 +118,7 @@ pub(crate) fn parse_directives(stdout: &str, package: &str) -> Result<Directives
 /// `RUSTC_BOOTSTRAP=1`) or the caller's comma list names the lib crate
 /// (`-` as `_`); then it is a warning and the variable is never set.
 /// Otherwise it is an error. `caller` is the forwarded caller value: a gate
-/// forwards none (H1), so a gate always refuses on a stable toolchain.
+/// forwards none, so a gate always refuses on a stable toolchain.
 pub(crate) fn rustc_bootstrap(
     directives: &mut Directives,
     whence: &str,

@@ -1,4 +1,4 @@
-//! Compile capacity of one engine run (spec `xqua-phase2q.md`, Q1).
+//! Compile capacity of one engine run.
 //!
 //! A run may have `jobs` unit processes alive: its own implicit token (the
 //! one every jobserver client holds by existing) plus the `jobs - 1` tokens
@@ -184,7 +184,7 @@ mod tests {
         assert_eq!((capacity.live(), fifo_tokens(&capacity)), (0, 3));
     }
 
-    /// Ruling V5: tokens a nested client over-released never raise the
+    /// Tokens a nested client over-released never raise the
     /// bound above `jobs`.
     #[test]
     fn capacity_bound_ignores_extra_fifo_tokens() {

@@ -1,5 +1,5 @@
 //! Test-only package fixtures: manifests written under a scratch dir, parsed
-//! with the real 2d manifest parser, dependency entries wired to the loaded
+//! with the real build manifest parser, dependency entries wired to the loaded
 //! package of the same name.
 
 use std::path::PathBuf;

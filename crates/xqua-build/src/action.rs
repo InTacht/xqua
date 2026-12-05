@@ -387,7 +387,7 @@ pub fn resolve_tool(invoked: &str, path: &str) -> Result<ToolId> {
 
 /// The identity of a tool at a known path: no `PATH` lookup and no rustup
 /// proxy resolution. The caller supplies the version hash it already framed
-/// (for cargo, the 2A hash over `cargo -V`).
+/// (for cargo, the toolchain hash over `cargo -V`).
 pub fn tool_at(invoked: &str, tool_path: &Path, version_hash: String) -> Result<ToolId> {
     let file_hash = hash_file(tool_path)?;
     Ok(ToolId {

@@ -25,7 +25,7 @@ use crate::{
 pub(crate) struct RegistryPkg {
     /// `<vendor dir>/<name>-<version>`.
     pub(crate) dir: std::path::PathBuf,
-    /// The package's CAS tree hash (2b verifies the vendor dir every run).
+    /// The package's CAS tree hash (the bridge verifies the vendor dir every run).
     pub(crate) tree: String,
 }
 
@@ -1485,7 +1485,7 @@ mod tests {
             }
         }
         // Check and build differ for a target unit; a build-script compile
-        // without build-dependencies is the same in both (probe U6). `app`'s
+        // without build-dependencies is the same in both. `app`'s
         // script is not: its build-dependency `shared` merges with the target
         // unit only in build mode (deferred debuginfo), as in cargo.
         let meta = |graph: &UnitGraph, pkg: &str, target: Target| {

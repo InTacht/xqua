@@ -1,4 +1,4 @@
-//! Planning in two steps. [`plan`] holds no lock: the 2b inputs, the
+//! Planning in two steps. [`plan`] holds no lock: the bridge planning inputs, the
 //! rustflags, linker, and config refusals, the root profiles, the enginekey.
 //! [`resolve`] runs in `prepare` once the vendor dir is verified and held
 //! (rank 21) and the engine dir is ours (rank 26): registry manifests are read
@@ -49,12 +49,12 @@ pub struct EnginePlan {
     pub(crate) config_env: BTreeMap<String, String>,
     pub(crate) default_env: BTreeMap<String, String>,
     /// The caller's environment, forwarded beneath every rustc unit's own
-    /// environment as cargo does (ruling G4); keyed as env-dep values and
-    /// through [`EnginePlan::rustc_reads`]. Empty for a gate (ruling H1).
+    /// environment as cargo does; keyed as env-dep values and
+    /// through [`EnginePlan::rustc_reads`]. Empty for a gate.
     pub(crate) caller_env: BTreeMap<String, String>,
     /// The forwarded names rustc reads without listing them in dep-info
     /// (`RUSTC_*`, `SOURCE_DATE_EPOCH`), folded into every `rustc_pre` and
-    /// recorded in the receipt (ruling H1).
+    /// recorded in the receipt.
     pub(crate) rustc_reads: BTreeMap<String, String>,
     pub(crate) jobs: u32,
     pub(crate) rustdoc: PathBuf,
@@ -154,7 +154,7 @@ pub fn plan(
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
         .collect();
     check_env(&process_env, HOST_TRIPLE)?;
-    // Ruling H1: a gate builds from the engine's fixed environment only.
+    // A gate builds from the engine's fixed environment only.
     let caller_env = match ctx.purpose {
         Purpose::Gate => BTreeMap::new(),
         Purpose::Dev => process_env,
@@ -165,7 +165,7 @@ pub fn plan(
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     let default_env = default_env(&BTreeMap::new());
-    // Ruling H2: the cargo home config cargo itself would load for this
+    // The cargo home config cargo itself would load for this
     // environment, under the same deny rules as the repository's.
     let cargo_home = caller_env
         .get("CARGO_HOME")
@@ -353,7 +353,7 @@ fn rustc_reads(name: &str) -> bool {
 }
 
 /// cargo 1.97.1's environment config that changes a host build and that
-/// the engine does not implement (ruling G3). Every other `CARGO_*` name is
+/// the engine does not implement. Every other `CARGO_*` name is
 /// inert for a host build or check here: layout (`CARGO_TARGET_DIR`,
 /// `CARGO_BUILD_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR`), width
 /// (`CARGO_BUILD_JOBS`), the rustc cache (`CARGO_INCREMENTAL`,
@@ -385,7 +385,7 @@ fn check_env(env: &BTreeMap<String, String>, triple: &str) -> Result<()> {
                 | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"
                 | "CARGO_BUILD_RUSTDOC"
         ) {
-            // Ruling H2: the engine runs the pinned toolchain's own rustc.
+            // The engine runs the pinned toolchain's own rustc.
             "conformance.rustc_override"
         } else if matches!(
             name.as_str(),
@@ -978,7 +978,7 @@ mod tests {
             error.code, "build.feature_unknown",
             "b is neither selected nor a dependency of a"
         );
-        // Ruling G5: `b/y` with `b` a dependency of the selected `c` goes to
+        // `b/y` with `b` a dependency of the selected `c` goes to
         // `c` as a dependency feature, as in cargo.
         let picked = pick("xqua check -p c --features b/y", &root, &None).unwrap();
         assert_eq!(

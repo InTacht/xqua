@@ -1,4 +1,4 @@
-//! The engine receipt and owner file (spec section 11).
+//! The engine receipt and owner file.
 
 use std::path::{Path, PathBuf};
 
@@ -104,7 +104,7 @@ pub(crate) fn write(
         bytes: 0,
     };
     // A run that executed nothing wrote no artifact: the durable owner file
-    // keeps its byte count and only its mtime is refreshed (ruling U3, GC
+    // keeps its byte count and only its mtime is refreshed (GC
     // takes the later of `last_used_ms` and the mtime). Anything else, or a
     // failed refresh, rewrites it durably.
     let refreshed = match previous {

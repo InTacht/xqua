@@ -1,4 +1,4 @@
-//! Workspace discovery, the 2A manifest scope, and semantic lock validation.
+//! Workspace discovery, the supported manifest scope, and semantic lock validation.
 
 use std::{
     fs,

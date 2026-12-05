@@ -253,7 +253,7 @@ pub fn plan(
     })
 }
 
-/// What 2b planning steps 2 to 5, 7, and 8 resolve: the lock, the workspace,
+/// What bridge planning resolves: the lock, the workspace,
 /// path roots, the config scan, the toolchain, and fetched sources. Shared by
 /// the bridge and the native engine; argv and nesting stay with each caller.
 #[derive(Clone, Debug)]
@@ -296,7 +296,7 @@ pub fn plan_inputs(
 
     // 2. Lock.
     let (workspace_root, manifest_path) =
-        manifest::discover_root(host, Some(&cwd)).map_err(map_2a)?;
+        manifest::discover_root(host, Some(&cwd)).map_err(map_manifest_refusal)?;
     let lock_path = workspace_root.join("Cargo.lock");
     if host.fs.metadata(&lock_path).is_err() {
         return Err(Error::operational(
@@ -311,11 +311,13 @@ pub fn plan_inputs(
         .fs
         .read(&lock_path)
         .map_err(|e| Error::from_io("lock.read", e))?;
-    let lock = CargoLock::parse(&lock_bytes).map_err(map_2a)?;
+    let lock = CargoLock::parse(&lock_bytes).map_err(map_manifest_refusal)?;
 
     // 3. Workspace.
-    let workspace = manifest::load_workspace(host, &manifest_path).map_err(map_2a)?;
-    workspace.validate_lock(host, &lock).map_err(map_2a)?;
+    let workspace = manifest::load_workspace(host, &manifest_path).map_err(map_manifest_refusal)?;
+    workspace
+        .validate_lock(host, &lock)
+        .map_err(map_manifest_refusal)?;
 
     // 4. Path roots.
     check_path_roots(host, &ctx.root, &workspace)?;
@@ -399,9 +401,9 @@ impl Plan {
     }
 }
 
-/// Map the 2A refusal codes onto the bridge's conformance codes. Other codes
+/// Map the manifest and lockfile refusal codes onto the bridge's conformance codes. Other codes
 /// pass through unchanged.
-pub(crate) fn map_2a(error: Error) -> Error {
+pub(crate) fn map_manifest_refusal(error: Error) -> Error {
     let code = match error.code.as_str() {
         "lock.git_source_unsupported" => "conformance.git_dependency",
         "manifest.patch_unsupported" => "conformance.patch",
@@ -482,7 +484,7 @@ fn check_path_roots(host: &Host<'_>, root: &Path, workspace: &Workspace) -> Resu
             Some(&workspace.root),
             Some(&workspace.workspace_dependencies),
         )
-        .map_err(map_2a)?;
+        .map_err(map_manifest_refusal)?;
         for dep in &parsed.dependencies {
             if let Some(path) = &dep.path {
                 stack.push((dep.package.clone(), path.clone()));

@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
-//! Rust ecosystem identity and file formats for xqua phase 2A.
+//! Rust ecosystem identity and file formats for xqua.
 //!
-//! This crate owns workspace discovery, the `Cargo.toml` scope 2A consumes,
+//! This crate owns workspace discovery, the `Cargo.toml` scope fetch and lock consume,
 //! the `Cargo.lock` v3 and v4 model with a byte-identical writer, the strict
 //! `xqua.lock` schema, toolchain adoption, and the build view of a manifest
-//! (targets, features, platform-gated edges, lints, profiles) for phase 2D. It reads and writes files only
+//! (targets, features, platform-gated edges, lints, profiles) for the native engine. It reads and writes files only
 //! through the injected [`xqua_os::Host`] seams.
 //!
 //! [`xqua_cas`] is used for the shared hash function alone, the same

@@ -1,4 +1,4 @@
-//! Entry-by-entry tar extraction with the safety matrix from spec section 9,
+//! Entry-by-entry tar extraction with a safety matrix,
 //! then per-file CAS publication and a canonical tree manifest.
 
 use std::{

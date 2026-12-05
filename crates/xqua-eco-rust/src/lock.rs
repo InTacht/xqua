@@ -11,7 +11,7 @@ use semver::Version;
 use toml_edit::{DocumentMut, Item};
 use xqua_os::{Error, Host, Result, atomic_write_mode};
 
-/// The only `Cargo.lock` versions 2A reads and writes.
+/// The only `Cargo.lock` versions xqua reads and writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LockVersion {
     /// The v3 encoding.

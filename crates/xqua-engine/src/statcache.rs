@@ -1,4 +1,4 @@
-//! The stat cache (ruling R2): absolute path to
+//! The stat cache: absolute path to
 //! `(dev, ino, size, mtime_ns, ctime_ns, blob, hashed_at_ns)`. An entry is
 //! trusted only when the tuple matches and both times are below `hashed_at`
 //! minus 1 s, where `hashed_at` is the mtime of a sentinel rewritten at run
