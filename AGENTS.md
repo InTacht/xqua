@@ -73,11 +73,12 @@ cargo run -p xqua-cli -- sim --suite all --json
 # Self-dogfooding (native check, build, test, and warm no-op on xqua itself)
 make dogfood
 
-# End-to-end suites (run slices sequentially on one isolated XQUA_HOME)
-XQUA_HOME=$HOME/.xqua-e2e/run1 scripts/e2e/foundation.sh --slice a
-XQUA_HOME=$HOME/.xqua-e2e/run1 scripts/e2e/foundation.sh --slice b
-XQUA_HOME=$HOME/.xqua-e2e/run1 scripts/e2e/foundation.sh --slice c --daemon down
-XQUA_HOME=$HOME/.xqua-e2e/run1 scripts/e2e/foundation.sh --slice c --daemon up
+# End-to-end suites (cumulative slices; a fresh isolated XQUA_HOME per invocation)
+XQUA_HOME=$HOME/.xqua-e2e/run1-a scripts/e2e/foundation.sh --slice a
+XQUA_HOME=$HOME/.xqua-e2e/run1-b scripts/e2e/foundation.sh --slice b
+XQUA_HOME=$HOME/.xqua-e2e/run1-c scripts/e2e/foundation.sh --slice c --daemon down
+XQUA_HOME=$HOME/.xqua-e2e/run1-cd scripts/e2e/foundation.sh --slice c --daemon up
+# toolchain.sh slices continue one home in order
 for s in 2a 2b 2d 2f 2t; do
   XQUA_HOME=$HOME/.xqua-e2e/run2 scripts/e2e/toolchain.sh --slice "$s"
 done

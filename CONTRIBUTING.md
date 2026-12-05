@@ -34,10 +34,10 @@ For end-to-end and self-dogfooding verification (using an isolated `XQUA_HOME` o
 
 ```sh
 make dogfood
-XQUA_HOME=$HOME/.xqua-e2e/run1 scripts/e2e/foundation.sh --slice a
-XQUA_HOME=$HOME/.xqua-e2e/run1 scripts/e2e/foundation.sh --slice b
-XQUA_HOME=$HOME/.xqua-e2e/run1 scripts/e2e/foundation.sh --slice c --daemon down
-XQUA_HOME=$HOME/.xqua-e2e/run1 scripts/e2e/foundation.sh --slice c --daemon up
+XQUA_HOME=$HOME/.xqua-e2e/run1-a scripts/e2e/foundation.sh --slice a
+XQUA_HOME=$HOME/.xqua-e2e/run1-b scripts/e2e/foundation.sh --slice b
+XQUA_HOME=$HOME/.xqua-e2e/run1-c scripts/e2e/foundation.sh --slice c --daemon down
+XQUA_HOME=$HOME/.xqua-e2e/run1-cd scripts/e2e/foundation.sh --slice c --daemon up
 for s in 2a 2b 2d 2f 2t; do
   XQUA_HOME=$HOME/.xqua-e2e/run2 scripts/e2e/toolchain.sh --slice "$s"
 done

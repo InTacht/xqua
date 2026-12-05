@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # End-to-end checks for the phase 1 slices.
 #
-#   XQUA_HOME=${TMPDIR:-/tmp}/xqua-e2e/<run> scripts/e2e/foundation.sh --slice a
-#   XQUA_HOME=${TMPDIR:-/tmp}/xqua-e2e/<run> scripts/e2e/foundation.sh --slice b
+#   XQUA_HOME=$HOME/.xqua-e2e/<run>-a scripts/e2e/foundation.sh --slice a
+#   XQUA_HOME=$HOME/.xqua-e2e/<run>-b scripts/e2e/foundation.sh --slice b
+#   XQUA_HOME=$HOME/.xqua-e2e/<run>-c scripts/e2e/foundation.sh --slice c
 #
-# `--slice b` runs the A checks and then the B checks against the same home.
+# Slices are cumulative: `--slice b` runs the A checks and then the B checks,
+# and `--slice c` runs A, B, and C. Use a fresh home for each invocation.
 # XQUA_HOME is required and must point at an isolated directory; nothing is
 # written to /tmp or to the real ~/.xqua.
 set -euo pipefail
@@ -72,6 +74,13 @@ if [ "$DAEMON" = "up" ] && [ ! -x "$XQUAD" ]; then
   ( cd "$REPO" && cargo build -p xqua-daemon --bin xquad )
 fi
 
+# Each invocation builds its git fixtures from scratch, so it needs a home
+# that no earlier invocation used for the workspace checks.
+if [ "$SLICE" != "a" ] && [ -e "$HOME_DIR/fixtures" ]; then
+  echo "e2e-foundation: $HOME_DIR already holds fixtures from an earlier run; use a fresh XQUA_HOME for each invocation" >&2
+  exit 2
+fi
+
 mkdir -p "$HOME_DIR"
 cat > "$HOME_DIR/config.toml" <<'EOF'
 [jobs]
@@ -91,6 +100,19 @@ fail() {
   echo "E2E slice ${SLICE}: FAIL: $*" >&2
   exit 1
 }
+
+# Stop the daemon this run started on every exit path, a failed check
+# included. `daemon stop` is tried first; the recorded pid is the fallback.
+DAEMON_PID=""
+stop_daemon() {
+  [ -n "$DAEMON_PID" ] || return 0
+  "$BIN" daemon stop --json >/dev/null 2>&1 || true
+  if kill -0 "$DAEMON_PID" 2>/dev/null; then
+    kill "$DAEMON_PID" 2>/dev/null || true
+  fi
+  DAEMON_PID=""
+}
+trap stop_daemon EXIT
 
 hash_of() {
   printf '%s' "$1" | sed -n 's/.*"hash":"\([0-9a-f]\{64\}\)".*/\1/p' | head -n 1
@@ -559,7 +581,10 @@ EOF
 snapshot > "$HOME_DIR/.e2e-before"
 if [ "$DAEMON" = "up" ]; then
   echo "== daemon up =="
-  "$BIN" daemon ensure --json || fail "daemon ensure"
+  DAEMON_UP="$("$BIN" daemon ensure --json)" || fail "daemon ensure"
+  echo "$DAEMON_UP"
+  DAEMON_PID="$(printf '%s' "$DAEMON_UP" | sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+  [ -n "$DAEMON_PID" ] || fail "daemon ensure reported no pid"
   "$BIN" daemon status --json
 fi
 run_slice_a
@@ -575,6 +600,7 @@ if [ "$DAEMON" = "up" ]; then
   DAEMON_STATUS="$("$BIN" daemon status --json)"
   echo "$DAEMON_STATUS"
   printf '%s' "$DAEMON_STATUS" | grep -q '"running":false' || fail "the daemon is still running"
+  DAEMON_PID=""
 fi
 
 echo "== no writes outside the home =="
