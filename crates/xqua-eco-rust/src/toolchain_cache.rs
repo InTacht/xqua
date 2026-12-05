@@ -472,9 +472,16 @@ mod tests {
         };
         let run = |env: &ProbeEnv| {
             let before = fake.calls.get();
-            let (resolved, source) =
-                resolve_cached(&host, &fake, &root, None, "x86_64-unknown-linux-gnu", env, &cache)
-                    .unwrap();
+            let (resolved, source) = resolve_cached(
+                &host,
+                &fake,
+                &root,
+                None,
+                "x86_64-unknown-linux-gnu",
+                env,
+                &cache,
+            )
+            .unwrap();
             (resolved, source, fake.calls.get() - before)
         };
         let settle = || std::thread::sleep(Duration::from_millis(1100));

@@ -2,6 +2,11 @@
 //! real binary and the real cargo 1.97.1, over a loopback fixture registry.
 //! Every home, workspace, and build dir lives under the cargo target dir.
 
+// These tests drive the real rustc and cargo 1.97.1 for Linux x86_64 and
+// compare against that toolchain's exact behaviour. On any other target the
+// file compiles to nothing, so the suite reports zero tests there.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
 use std::{
     collections::BTreeMap,
     io::Write,

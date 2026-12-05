@@ -14,38 +14,67 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The exact stable release that builds, lints, and tests the workspace.
+  RUST_STABLE: "1.100.1"
+  # rustfmt.toml uses unstable options (import grouping), so formatting runs
+  # on this exact nightly.
+  RUST_NIGHTLY: "nightly-2026-11-29"
+  # The toolchain the native engine and bridge suites drive on Linux x86_64.
+  RUST_ENGINE: "1.97.1"
 
 jobs:
-  test:
-    name: ${{ matrix.os }}
+  linux:
+    name: ubuntu-24.04 (full gate)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned toolchains
+        run: |
+          rustup toolchain install "$RUST_STABLE" --profile minimal --component clippy
+          rustup toolchain install "$RUST_ENGINE" --profile minimal --component clippy --component rustfmt
+          rustup toolchain install "$RUST_NIGHTLY" --profile minimal --component rustfmt
+      - name: Format
+        run: cargo "+$RUST_NIGHTLY" fmt --all -- --check
+      - name: Clippy
+        run: cargo "+$RUST_STABLE" clippy --locked --workspace --all-targets -- -D warnings
+      - name: Feature matrix checks
+        run: |
+          cargo "+$RUST_STABLE" check --locked -p xqua-cli --no-default-features
+          cargo "+$RUST_STABLE" check --locked -p xqua-rs --features tokio_shim --all-targets
+          cargo "+$RUST_STABLE" check --locked -p xqua-rs --features dual_runtime --all-targets
+      - name: Test
+        # Every suite builds its own isolated home; no ambient XQUA_HOME.
+        run: env -u XQUA_HOME cargo "+$RUST_STABLE" test --locked --workspace
+      - name: Test-hooks suites
+        run: |
+          env -u XQUA_HOME cargo "+$RUST_STABLE" test --locked -p xqua-cli --features test-hooks --test scheduler --test journal_wal --test capacity_bench
+          env -u XQUA_HOME cargo "+$RUST_STABLE" test --locked -p xqua-daemon --features test-hooks
+      - name: Simulation smoke
+        run: cargo "+$RUST_STABLE" run --locked -p xqua-cli -- sim --suite all
+
+  portable:
+    # The native engine, the bridge, and their suites are Linux x86_64 only.
+    # The other platforms build the CLI and run the portable simulation
+    # crates.
+    name: ${{ matrix.os }} (portable)
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2022]
+        os: [ubuntu-24.04-arm, macos-15, windows-2022]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install components
-        run: rustup component add clippy
-      - name: Install nightly rustfmt
-        # rustfmt.toml uses unstable options (import grouping), so CI formats
-        # with `cargo +nightly fmt`, as CONTRIBUTING asks.
-        run: rustup toolchain install nightly --profile minimal --component rustfmt
-      - name: Format
-        run: cargo +nightly fmt --all -- --check
-      - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Feature matrix checks
-        run: |
-          cargo check --locked -p xqua-cli --no-default-features
-          cargo check --locked -p xqua-rs --features tokio_shim --all-targets
-          cargo check --locked -p xqua-rs --features dual_runtime --all-targets
-      - name: Test
-        # Integration tests require an isolated XQUA_HOME; target/ is local to the
-        # runner and never shared with the real ~/.xqua.
-        env:
-          XQUA_HOME: ${{ github.workspace }}/target/xqua-home
-        run: cargo test --locked --workspace
+      - name: Install the pinned toolchain
+        shell: bash
+        run: rustup toolchain install "$RUST_STABLE" --profile minimal
+      - name: Build the CLI
+        shell: bash
+        run: cargo "+$RUST_STABLE" build --locked -p xqua-cli
+      - name: Test the simulation crates
+        shell: bash
+        run: cargo "+$RUST_STABLE" test --locked -p xqua-rs -p xqua-sim -p xqua-sim-packs
       - name: Simulation smoke
-        run: cargo run --locked -p xqua-cli -- sim --suite all
+        shell: bash
+        run: cargo "+$RUST_STABLE" run --locked -p xqua-cli -- sim --suite all

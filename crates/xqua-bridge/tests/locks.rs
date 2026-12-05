@@ -6,6 +6,11 @@
 //! in-process gate followed by its seal (70, then 80 and 90), all on one
 //! thread under the always-on rank tracker.
 
+// These tests drive the real rustc and cargo 1.97.1 for Linux x86_64 and
+// compare against that toolchain's exact behaviour. On any other target the
+// file compiles to nothing, so the suite reports zero tests there.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
 use std::{collections::BTreeMap, fs};
 
 use xqua_bridge::{BridgeContext, Purpose, parse_bridge_argv};

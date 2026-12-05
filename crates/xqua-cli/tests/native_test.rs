@@ -1,6 +1,11 @@
 //! Phase 2T process tests: native `xqua test`, test targets, doctests,
 //! gates, W1 barrier, Cargo 1.97.1 test oracle, and self-dogfooding.
 
+// These tests drive the real rustc and cargo 1.97.1 for Linux x86_64 and
+// compare against that toolchain's exact behaviour. On any other target the
+// file compiles to nothing, so the suite reports zero tests there.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,

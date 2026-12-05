@@ -23,6 +23,8 @@ cargo check -p xqua-rs --features dual_runtime --all-targets
 env -u XQUA_HOME cargo test --locked --workspace
 ```
 
+The native engine and bridge suites (`engine`, `cargo_bridge`, `native_test`, `shared_cache`, `perf_budget`, `capacity_bench`, `journal_wal`, and `xqua-bridge`'s `locks`) drive the real toolchain `1.97.1` on Linux `x86_64`; install it with `rustup toolchain install 1.97.1 --component clippy --component rustfmt`. On any other target those files compile to nothing. CI pins every toolchain version it uses in `.github/workflows/ci.yml` (`RUST_STABLE`, `RUST_NIGHTLY`, `RUST_ENGINE`); move a pin there when a newer release has passed the checks above.
+
 When touching scheduler crash windows, capacity grants, or the W1 write-ahead barrier, also run the opt-in `test-hooks` suites:
 
 ```sh
