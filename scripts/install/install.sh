@@ -26,6 +26,26 @@ case "$os:$arch" in
 esac
 archive="xqua-$triple.tar.gz"
 
+# The Linux archives are built on Ubuntu 22.04 and link against glibc, so
+# they need glibc 2.35 or newer. Check before downloading anything.
+NEED_GLIBC=2.35
+if [ "$os" = Linux ]; then
+  have_glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{ print $2 }')
+  if [ -z "$have_glibc" ]; then
+    echo "xqua install: the Linux build needs glibc $NEED_GLIBC or newer, and this system reports no glibc version." >&2
+    echo "musl-based systems such as Alpine are not supported by the prebuilt binary. Build from source instead: https://github.com/InTacht/xqua#install" >&2
+    exit 1
+  fi
+  if ! printf '%s %s\n' "$have_glibc" "$NEED_GLIBC" | awk '{
+    split($1, have, "."); split($2, need, ".")
+    exit !(have[1] > need[1] || (have[1] == need[1] && have[2] + 0 >= need[2] + 0))
+  }'; then
+    echo "xqua install: the Linux build needs glibc $NEED_GLIBC or newer; this system has glibc $have_glibc." >&2
+    echo "Build from source instead: https://github.com/InTacht/xqua#install" >&2
+    exit 1
+  fi
+fi
+
 # SHA-256 of a file, with whichever tool the machine has.
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then

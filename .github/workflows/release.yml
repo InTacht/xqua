@@ -26,9 +26,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
+          # The Linux archives are built on the oldest supported runner image
+          # so they run on glibc 2.35 and newer: Ubuntu 22.04 and Debian 12
+          # qualify, RHEL 9 (glibc 2.34) does not. A musl build was not
+          # chosen: the binary's own target triple is the host triple it
+          # resolves rustup toolchains for, and those are glibc.
+          - os: ubuntu-22.04
             triple: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
+          - os: ubuntu-22.04-arm
             triple: aarch64-unknown-linux-gnu
           # Intel macOS is cross-compiled on Apple silicon; Intel runners are retired.
           - os: macos-15
@@ -48,6 +53,19 @@ jobs:
         run: >-
           cargo build --locked --release
           -p xqua-cli --target "${{ matrix.triple }}"
+      - name: Check the glibc the Linux binary needs
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # install.sh promises glibc 2.35; refuse a binary that needs more.
+          needed=$(objdump -T "target/${{ matrix.triple }}/release/xqua" \
+            | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -n 1)
+          echo "highest glibc symbol version: $needed"
+          if [ "$(printf '%s\n' "$needed" 2.35 | sort -V | tail -n 1)" != "2.35" ]; then
+            echo "the binary needs glibc $needed, newer than 2.35" >&2
+            exit 1
+          fi
       - name: Package the archive
         shell: bash
         run: |
