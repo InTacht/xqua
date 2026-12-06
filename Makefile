@@ -6,6 +6,8 @@
 #   make dogfood        build release xqua and run fetch, check, build, test on this repo
 #   make notices        regenerate THIRD_PARTY_NOTICES.md from cargo metadata
 #   make release        bump, tag, build in dist/ (no upload)
+#
+# DRY_RUN=1 with bump, tag, or release prints the plan and changes nothing.
 
 BUMP ?= patch
 
@@ -51,13 +53,13 @@ version:
 	./scripts/release.sh version
 
 bump:
-	BUMP=$(BUMP) ./scripts/release.sh bump
+	BUMP=$(BUMP) DRY_RUN=$(DRY_RUN) ./scripts/release.sh bump
 
 tag:
-	./scripts/release.sh tag
+	DRY_RUN=$(DRY_RUN) ./scripts/release.sh tag
 
 release:
-	BUMP=$(BUMP) ./scripts/release.sh release
+	BUMP=$(BUMP) DRY_RUN=$(DRY_RUN) ./scripts/release.sh release
 
 cli:
 	./scripts/release.sh cli
