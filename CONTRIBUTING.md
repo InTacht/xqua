@@ -73,9 +73,13 @@ Release tags are `vMAJOR.MINOR.PATCH` with an optional `-<prerelease>`, never bu
 
 ```sh
 make bump BUMP=0.2.0-rc.1   # or BUMP=patch|minor, or BUMP=x.y.z
-make tag                    # commits Cargo.toml and tags v<version> locally
+make tag                    # tags v<version> locally
 git push origin main v0.2.0-rc.1
 ```
+
+Both steps need a clean tree. `make bump` writes the new version into `Cargo.toml` (the workspace version and the internal path dependencies) and `Cargo.lock` (`cargo update -w --offline`), renames the CHANGELOG's `## [Unreleased]` section to `## [X.Y.Z] - YYYY-MM-DD` with today's UTC date, opens a new empty `## [Unreleased]` section above it, and commits the three files as `release: vX.Y.Z`. Write the release notes under `## [Unreleased]` before you bump. `make tag` checks that `Cargo.lock` matches (`cargo metadata --locked --offline`) and tags `v` plus the crate version on `HEAD`.
+
+The first release, `v0.1.0`, has no bump: the crate version already is the version to ship. Run only `make tag`. It finds the undated `## [0.1.0] - Unreleased` entry, dates it, commits that as `release: v0.1.0`, and tags that commit, so every tag sits on a commit whose CHANGELOG entry is dated.
 
 `BUMP=patch` from a prerelease ships that version (`0.2.0-rc.1` to `0.2.0`). The tag push runs `.github/workflows/release.yml`, which builds every archive, writes `SHA256SUMS`, attests the archives, and creates the GitHub Release:
 

@@ -3,7 +3,7 @@
 #
 #   ./scripts/release.sh version
 #   ./scripts/release.sh bump          # BUMP=patch|minor|major|x.y.z|x.y.z-<pre>
-#   ./scripts/release.sh tag
+#   ./scripts/release.sh tag           # tag v<crate version> on a dated CHANGELOG
 #   ./scripts/release.sh cli           # build CLI binaries and checksums into dist/release
 #   ./scripts/release.sh release       # bump, tag and build the CLI archives
 #
@@ -23,8 +23,9 @@ MODE=${1:-release}
 BUMP=${BUMP:-patch}
 DIST="$ROOT/dist/release"
 CARGO_TOML="$ROOT/Cargo.toml"
+CHANGELOG="$ROOT/CHANGELOG.md"
 
-die() { echo "error: $*" >&2; exit 1; }
+die() { printf "error: %b\n" "$*" >&2; exit 1; }
 
 current_version() {
   python3 - "$CARGO_TOML" <<'PY'
@@ -85,8 +86,78 @@ text = open(cargo, encoding="utf-8").read()
 text, n = re.subn(r'(?m)^version = "[^"]+"', f'version = "{ver}"', text, count=1)
 if n != 1:
     raise SystemExit("could not update Cargo.toml version")
+# Internal path dependencies carry the workspace version too. A stale one
+# stops resolving after a minor or prerelease bump (^0.1.0 rejects 0.2.0-rc.1).
+text = re.sub(
+    r'(?m)^(\S+ = \{ path = "crates/[^"]+", version = ")[^"]+"',
+    lambda m: f'{m.group(1)}{ver}"',
+    text,
+)
 open(cargo, "w", encoding="utf-8").write(text)
 PY
+}
+
+# Date the CHANGELOG entry for $1 with today's UTC date and open an empty
+# `## [Unreleased]` section above it. The entry dated is the open
+# `## [Unreleased]` section, or a `## [<version>] - Unreleased` one.
+# Exits 1, changing nothing, when the entry for $1 is already dated.
+date_changelog() {
+  python3 - "$CHANGELOG" "$1" "$(date -u +%Y-%m-%d)" <<'PY'
+import re, sys
+path, ver, day = sys.argv[1:]
+text = open(path, encoding="utf-8").read()
+if re.search(rf"(?m)^## \[{re.escape(ver)}\] - \d{{4}}-\d{{2}}-\d{{2}}$", text):
+    raise SystemExit(1)
+match = re.search(r"(?m)^## \[(Unreleased\]|[^\]]+\] - Unreleased)$", text)
+if not match:
+    print(f"error: CHANGELOG.md has no Unreleased section to date as {ver}", file=sys.stderr)
+    raise SystemExit(2)
+text = text[: match.start()] + f"## [Unreleased]\n\n## [{ver}] - {day}" + text[match.end() :]
+open(path, "w", encoding="utf-8").write(text)
+PY
+}
+
+commit_release() {
+  git add "$CARGO_TOML" "$ROOT/Cargo.lock" "$CHANGELOG"
+  git commit -q -m "release: v$1"
+}
+
+# Write the version into Cargo.toml and Cargo.lock, date the CHANGELOG, and
+# commit the three files.
+do_bump() {
+  local ver=$1
+  require_clean
+  if tag_taken "$ver"; then
+    die "tag v$ver already exists"
+  fi
+  write_version "$ver"
+  cargo update -w --offline --quiet
+  local rc=0
+  date_changelog "$ver" || rc=$?
+  [[ $rc -le 1 ]] || die "could not date CHANGELOG.md for $ver"
+  commit_release "$ver"
+  echo "version is now $ver (committed)"
+}
+
+# Tag v<crate version>. The first release has no bump commit, so an undated
+# CHANGELOG entry is dated and committed here, before the tag.
+do_tag() {
+  local ver rc=0
+  ver=$(current_version)
+  require_clean
+  if tag_taken "$ver"; then
+    die "tag v$ver already exists"
+  fi
+  cargo metadata --locked --offline --format-version 1 >/dev/null ||
+    die "Cargo.lock does not match Cargo.toml. Run cargo update -w --offline and commit it"
+  date_changelog "$ver" || rc=$?
+  case $rc in
+    0) commit_release "$ver" ;;
+    1) ;;
+    *) die "could not date CHANGELOG.md for $ver" ;;
+  esac
+  git tag -a "v$ver" -m "v$ver"
+  echo "tagged v$ver"
 }
 
 require_macos() {
@@ -232,27 +303,10 @@ case "$MODE" in
     current_version
     ;;
   bump)
-    ver=$(compute_version "$(current_version)" "$BUMP")
-    write_version "$ver"
-    echo "version is now $ver (not committed)"
+    do_bump "$(compute_version "$(current_version)" "$BUMP")"
     ;;
   tag)
-    ver=$(current_version)
-    if tag_taken "$ver"; then
-      die "tag v$ver already exists"
-    fi
-    others=$(git status --porcelain | grep -v -e ' Cargo.toml$' || true)
-    if [[ -n "$others" ]]; then
-      die "refusing to tag with unrelated changes:\n$others"
-    fi
-    git add "$CARGO_TOML"
-    git commit -m "$(cat <<EOF
-release: v$ver
-
-EOF
-)"
-    git tag -a "v$ver" -m "v$ver"
-    echo "tagged v$ver"
+    do_tag
     ;;
   cli)
     # Rebuild every CLI binary for the current version, with checksums.
@@ -269,7 +323,7 @@ EOF
     fi
     if [[ -n "${DRY_RUN:-}" ]]; then
       echo "dry run: would release v$ver (from $cur, bump $BUMP)"
-      echo "dry run: commit the version bump and tag v$ver locally (no push)"
+      echo "dry run: commit Cargo.toml, Cargo.lock and the dated CHANGELOG, then tag v$ver locally (no push)"
       echo "dry run: build ${#CLI_TRIPLES[@]} CLI triples with sha256 checksums into dist/release"
       echo "dry run: stage installers in dist/release/install"
       echo "dry run: stop. Nothing is uploaded from this repo."
@@ -277,18 +331,9 @@ EOF
       exit 0
     fi
     require_macos
-    require_clean
-    write_version "$ver"
-    git add "$CARGO_TOML"
-    git commit -m "$(cat <<EOF
-release: v$ver
-
-EOF
-)"
-    git tag -a "v$ver" -m "v$ver"
-
+    do_bump "$ver"
+    do_tag
     build_cli_release
-
     echo "released v$ver locally: tag v$ver, artifacts in dist/release"
     echo "next: push the tag; the release automation publishes the archives"
     ;;
