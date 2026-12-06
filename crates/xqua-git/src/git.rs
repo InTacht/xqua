@@ -212,9 +212,6 @@ impl<'a> Git<'a> {
         let id = Self::id_of(meta)?;
         let source_id = hash::source_id(id.as_str(), &resolved.source_value);
         self.ensure_bare(&id)?;
-        if meta.sources.iter().any(|s| s.source_id == source_id) {
-            return Ok(AddReport::default());
-        }
         let fetch_target = if fetch_origin {
             self.origin_remote(&resolved)?
                 .unwrap_or_else(|| resolved.fetch_target.clone())
@@ -222,13 +219,20 @@ impl<'a> Git<'a> {
             resolved.fetch_target.clone()
         };
         validate_fetch_target(&fetch_target)?;
+        // A known source is fetched again, so adding it a second time picks up
+        // branches and commits made since the first add. Existing landing
+        // branches never move here; a different tip is reported as diverged.
         self.fetch_source(&id, &source_id, &fetch_target)?;
         let diverged = self.create_landing_branches(&id, &source_id)?;
-        meta.sources.push(SourceRef {
-            source_id: source_id.clone(),
-            value: resolved.source_value,
-            fetched_at: self.now(),
-        });
+        let fetched_at = self.now();
+        match meta.sources.iter_mut().find(|s| s.source_id == source_id) {
+            Some(source) => source.fetched_at = fetched_at,
+            None => meta.sources.push(SourceRef {
+                source_id: source_id.clone(),
+                value: resolved.source_value,
+                fetched_at,
+            }),
+        }
         if meta.primary_source.is_none() {
             meta.primary_source = Some(source_id);
         }

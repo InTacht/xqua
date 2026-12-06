@@ -265,6 +265,39 @@ fn test_git_pin_primary_source() {
     );
 }
 
+/// A repository added on `master` and then renamed to `main`, with a commit
+/// made afterwards: adding the same source again fetches it, so the `main`
+/// pin resolves to the new tip.
+#[test]
+fn test_git_readd_fetches_new_branches() {
+    let dir = scratch("readd-fetch");
+    let home = open_home(&dir);
+    let host = Host::real();
+    let git = Git::new(&home, &host);
+    let repo = dir.join("repo");
+    init_repo(&repo, "readd");
+    run_git(&["branch", "-m", "main", "master"], Some(&repo));
+
+    let mut meta = RepoMeta::draft();
+    git.add_source(&mut meta, repo.to_str().unwrap(), false)
+        .expect("first add");
+    assert!(
+        git.resolve(&meta, "main").is_err(),
+        "main is not fetched yet"
+    );
+
+    run_git(&["branch", "-m", "master", "main"], Some(&repo));
+    fs::write(repo.join("later.txt"), b"later").expect("later");
+    run_git(&["add", "."], Some(&repo));
+    run_git(&["commit", "-m", "later"], Some(&repo));
+    let tip = run_git(&["rev-parse", "HEAD"], Some(&repo));
+
+    git.add_source(&mut meta, repo.to_str().unwrap(), false)
+        .expect("second add");
+    assert_eq!(meta.sources.len(), 1, "the source is not registered twice");
+    assert_eq!(git.resolve(&meta, "main").expect("resolve main"), tip);
+}
+
 #[test]
 fn test_git_adopted_clone_untouched() {
     let dir = scratch("adopted-untouched");
