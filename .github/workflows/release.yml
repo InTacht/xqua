@@ -15,6 +15,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # The archives build with the exact stable release CI tests with. Keep it
+  # equal to RUST_STABLE in ci.yml; the install step refuses a mismatch.
+  RUST_STABLE: "1.100.1"
 
 jobs:
   channel:
@@ -87,13 +90,19 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
-      - name: Add target
+      - name: Install the pinned toolchain
         shell: bash
-        run: rustup target add "${{ matrix.triple }}"
+        run: |
+          set -euo pipefail
+          if ! grep -qF "RUST_STABLE: \"$RUST_STABLE\"" .github/workflows/ci.yml; then
+            echo "release.yml RUST_STABLE $RUST_STABLE differs from ci.yml" >&2
+            exit 1
+          fi
+          rustup toolchain install "$RUST_STABLE" --profile minimal --target "${{ matrix.triple }}"
       - name: Build the CLI
         shell: bash
         run: >-
-          cargo build --locked --release
+          cargo "+$RUST_STABLE" build --locked --release
           -p xqua-cli --target "${{ matrix.triple }}"
       - name: Refuse a binary that names a test hook
         shell: bash
