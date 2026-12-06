@@ -1,5 +1,9 @@
 # xqua
 
+[![CI](https://github.com/InTacht/xqua/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/InTacht/xqua/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/InTacht/xqua)](https://github.com/InTacht/xqua/releases/latest)
+[![License](https://img.shields.io/github/license/InTacht/xqua)](LICENSE)
+
 `xqua` is InTacht's developer toolchain for the AI era: a content-addressed workspace, session, action, and Rust build/test toolchain backed by deterministic simulation and a tamper-evident journal.
 
 ## Capabilities (v0.1.0)
