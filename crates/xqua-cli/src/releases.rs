@@ -84,9 +84,11 @@ impl Client {
             .with_context(|| format!("the release at {location} names no version"))
     }
 
-    /// The published versions, newest first, read from the release feed.
-    /// The feed lists the recent releases; the same-major choice needs it.
-    /// Each entry links to `releases/tag/<tag>`, whatever its title is.
+    /// The published production versions, newest first, read from the
+    /// release feed. The feed lists the recent releases; the same-major
+    /// choice needs it. Each entry links to `releases/tag/<tag>`, whatever
+    /// its title is. The feed also lists preview releases (`vX.Y.Z-<pre>`);
+    /// they are skipped, so `xqua upgrade` never moves onto a preview.
     pub fn versions(&self) -> anyhow::Result<Vec<Version>> {
         let url = format!("{}.atom", self.base);
         let body = self.get(&url).with_context(|| format!("reading {url}"))?;
@@ -97,7 +99,9 @@ impl Client {
                 .split(['"', '<', '?', '#', '/'])
                 .next()
                 .unwrap_or_default();
-            if let Ok(version) = Version::parse(tag.trim_start_matches('v')) {
+            if let Ok(version) = Version::parse(tag.trim_start_matches('v'))
+                && version.pre.is_empty()
+            {
                 versions.push(version);
             }
         }
@@ -389,11 +393,13 @@ mod tests {
     }
 
     #[test]
-    fn the_feed_lists_the_versions_newest_first() {
+    fn the_feed_lists_the_production_versions_newest_first() {
         let feed = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
             <feed xmlns=\"http://www.w3.org/2005/Atom\">\n\
             <title>Release notes from xqua</title>\n\
             <link href=\"https://github.test/InTacht/xqua/releases\"/>\n\
+            <entry><title>xqua v0.4.0-rc.1</title>\
+            <link href=\"https://github.test/InTacht/xqua/releases/tag/v0.4.0-rc.1\"/></entry>\n\
             <entry><title>xqua v0.3.0</title>\
             <link href=\"https://github.test/InTacht/xqua/releases/tag/v0.3.0\"/></entry>\n\
             <entry><title>xqua v0.2.0</title>\
