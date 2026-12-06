@@ -86,6 +86,7 @@ git push origin main v0.2.0-rc.1
 
 `website/` deploys as the Cloudflare Worker `xqua-dev` through `.github/workflows/website.yml`, with wrangler pinned in `website/package-lock.json`:
 
+- `website/wrangler.jsonc` is assets only: no Worker script and no `run_worker_first`.
 - A pull request from this repository that touches `website/` uploads a preview version (`wrangler versions upload --preview-alias pr-<n>`) and keeps one PR comment with its URL current. A version upload takes no traffic and attaches no domain. Pull requests from forks only build and check the bundle, since they get no secrets.
 - A push to `main` that touches `website/`, or a manual run on `main`, runs `wrangler deploy`, which serves the site and attaches the `xqua.dev` custom domain from `website/wrangler.jsonc`. Production deploys queue and never overlap.
 
@@ -97,14 +98,12 @@ In the GitHub repository settings:
 - **Environments**: `preview` (PR previews) and `production` (the live site). Add required reviewers to `production` to gate each deploy, and restrict its deployment branches to `main`.
 - Releases need nothing extra: the workflow uses the built-in `GITHUB_TOKEN`.
 
-In Cloudflare, the `xqua.dev` zone must be active in the same account. Create a custom API token limited to this account and the `xqua.dev` zone with:
+In Cloudflare, the `xqua.dev` zone must be active in the same account. Create a custom API token with exactly:
 
-- Account: Workers Scripts Edit (uploads, deploys, and the [custom domain API](https://developers.cloudflare.com/api/resources/workers/subresources/domains/methods/update/))
-- Account: Account Settings Read
-- Zone (`xqua.dev`): Workers Routes Edit
-- User: User Details Read, Memberships Read
+- **Account > Workers Scripts > Edit**, for this account only (uploads, deploys, and the [custom domain API](https://developers.cloudflare.com/api/resources/workers/subresources/domains/methods/update/)).
+- **Zone > Workers Routes > Edit**, for zone `xqua.dev` only.
 
-This is the deploy token Cloudflare documents in [Workers Builds configuration](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/) without the KV and R2 storage permissions, which the site does not use. The **Edit Cloudflare Workers** template from the [GitHub Actions guide](https://developers.cloudflare.com/workers/ci-cd/external-cicd/github-actions/) also works but grants more.
+See [Workers GitHub Actions](https://developers.cloudflare.com/workers/ci-cd/external-cicd/github-actions/) for creating the token. Creating a brand-new Worker can need wider Workers rights than this token holds: if the first CI deploy is refused, a maintainer runs `npm ci && npm run deploy` once from `website/` with their own login, after which CI deploys with the narrow token. Run that first production deploy before the first preview, since a version upload expects the Worker to exist.
 
 ## AI-Assisted Contributions
 

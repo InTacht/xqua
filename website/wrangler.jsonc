@@ -6,7 +6,8 @@
   "preview_urls": true,
   // Production only: `wrangler deploy` attaches the custom domain.
   // `wrangler versions upload` (PR previews) deploys no routes, so a preview
-  // never claims it.
+  // never claims it. A named env is not used: it would deploy a second
+  // Worker (xqua-dev-<env>) and previews would no longer share one Worker.
   "routes": [
     {
       "pattern": "xqua.dev",
@@ -21,11 +22,5 @@
     "directory": "./dist",
     "html_handling": "auto-trailing-slash",
     "not_found_handling": "404-page"
-  },
-  "observability": {
-    "enabled": true,
-    "traces": {
-      "enabled": true
-    }
   }
 }
