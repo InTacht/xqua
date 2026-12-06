@@ -101,7 +101,8 @@ PY
 # Date the CHANGELOG entry for $1 with today's UTC date and open an empty
 # `## [Unreleased]` section above it. The entry dated is the open
 # `## [Unreleased]` section, or a `## [<version>] - Unreleased` one.
-# Exits 1, changing nothing, when the entry for $1 is already dated.
+# Exits 1, changing nothing, when the entry for $1 is already dated, and 2
+# when the entry to date is empty: release notes come from it.
 # With a second argument `check`, it only reports: 0 would date, 1 dated.
 date_changelog() {
   python3 - "$CHANGELOG" "$1" "$(date -u +%Y-%m-%d)" "${2:-write}" <<'PY'
@@ -113,6 +114,15 @@ if re.search(rf"(?m)^## \[{re.escape(ver)}\] - \d{{4}}-\d{{2}}-\d{{2}}$", text):
 match = re.search(r"(?m)^## \[(Unreleased\]|[^\]]+\] - Unreleased)$", text)
 if not match:
     print(f"error: CHANGELOG.md has no Unreleased section to date as {ver}", file=sys.stderr)
+    raise SystemExit(2)
+following = re.search(r"(?m)^## ", text[match.end() :])
+body = text[match.end() : match.end() + following.start()] if following else text[match.end() :]
+if not body.strip():
+    print(
+        f"error: the CHANGELOG.md {match.group(0)[3:]} section is empty. The release notes for {ver} "
+        "come from it: add entries under it before bumping",
+        file=sys.stderr,
+    )
     raise SystemExit(2)
 if mode == "check":
     raise SystemExit(0)
@@ -138,9 +148,10 @@ do_bump() {
   if tag_taken "$ver"; then
     die "tag v$ver already exists"
   fi
+  # Check the CHANGELOG before writing anything, so a refusal changes nothing.
+  date_changelog "$ver" check || rc=$?
+  [[ $rc -le 1 ]] || die "could not date CHANGELOG.md for $ver"
   if dry_run; then
-    date_changelog "$ver" check || rc=$?
-    [[ $rc -le 1 ]] || die "could not date CHANGELOG.md for $ver"
     echo "dry run: would set the version to $ver (from $(current_version)) in Cargo.toml and Cargo.lock"
     if [[ $rc -eq 0 ]]; then
       echo "dry run: would date the CHANGELOG entry as [$ver] - $(date -u +%Y-%m-%d) and open a new [Unreleased]"
@@ -153,7 +164,7 @@ do_bump() {
   fi
   write_version "$ver"
   cargo update -w --offline --quiet
-  local rc=0
+  rc=0
   date_changelog "$ver" || rc=$?
   [[ $rc -le 1 ]] || die "could not date CHANGELOG.md for $ver"
   commit_release "$ver"
