@@ -1,8 +1,8 @@
 #!/bin/sh
 # Install the xqua CLI. Run once per machine:
 #   curl -fsSL https://github.com/InTacht/xqua/releases/latest/download/install.sh -o install.sh && sh install.sh
-# This works from the first tagged release. Before that, build from source.
-# Later updates are `xqua upgrade`, not this script.
+# It edits no shell startup file; when the install directory is not on PATH it
+# prints the line to add. Later updates are `xqua upgrade`, not this script.
 #
 # Source of truth. The release automation publishes this file with the archives;
 # edit here, never in a published copy.
@@ -107,6 +107,25 @@ tar -xzf "$tmpdir/$archive" -C "$dest" xqua
 chmod +x "$dest/xqua"
 echo "installed xqua $triple to $dest/xqua"
 case ":$PATH:" in
-  *":$dest:"*) ;;
-  *) echo "Add $dest to PATH, then run: xqua --help" ;;
+  *":$dest:"*)
+    echo "run: xqua --help"
+    ;;
+  *)
+    # The startup file of the login shell, and the line that puts $dest on
+    # PATH there. Nothing is written; the user adds the line.
+    case "${SHELL##*/}" in
+      zsh) rc="${ZDOTDIR:-$HOME}/.zshrc" ;;
+      bash) if [ "$os" = Darwin ]; then rc="$HOME/.bash_profile"; else rc="$HOME/.bashrc"; fi ;;
+      fish) rc="$HOME/.config/fish/config.fish" ;;
+      *) rc="$HOME/.profile" ;;
+    esac
+    if [ "${SHELL##*/}" = fish ]; then
+      line="fish_add_path \"$dest\""
+    else
+      line="export PATH=\"$dest:\$PATH\""
+    fi
+    echo "$dest is not on PATH. Add this line to $rc, then open a new shell:"
+    echo "  $line"
+    echo "Then run: xqua --help"
+    ;;
 esac
