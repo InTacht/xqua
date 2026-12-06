@@ -22,7 +22,7 @@ sim = ["dep:xqua-sim"]
 test-hooks = ["xqua-build/test-hooks", "xqua-engine/test-hooks"]
 
 [dependencies]
-anyhow = "=1.0.104"
+anyhow = "=1.0.105"
 clap = { workspace = true }
 xqua-bridge = { workspace = true }
 xqua-build = { workspace = true }
