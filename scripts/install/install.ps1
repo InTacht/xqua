@@ -16,6 +16,8 @@ $archive = "xqua-$triple.tar.gz"
 
 # A pinned version names the release directory; otherwise the latest release
 # serves the archive.
+# `latest` is always a production release; a preview installs only when
+# pinned: $env:XQUA_VERSION = "0.2.0-rc.1"
 if ($env:XQUA_VERSION) {
   $pinned = $env:XQUA_VERSION.TrimStart("v")
   $base = "$releases/download/v$pinned"

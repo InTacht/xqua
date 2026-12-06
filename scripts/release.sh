@@ -2,7 +2,7 @@
 # Maintainer release script. The Makefile is the interface.
 #
 #   ./scripts/release.sh version
-#   ./scripts/release.sh bump          # BUMP=patch|minor|major|x.y.z
+#   ./scripts/release.sh bump          # BUMP=patch|minor|major|x.y.z|x.y.z-<pre>
 #   ./scripts/release.sh tag
 #   ./scripts/release.sh cli           # build CLI binaries and checksums into dist/release
 #   ./scripts/release.sh release       # bump, tag and build the CLI archives
@@ -41,19 +41,29 @@ compute_version() {
   python3 - "$1" "$2" <<'PY'
 import os, re, sys
 cur, kind = sys.argv[1], sys.argv[2]
+# SemVer 2.0.0 without build metadata: release tags carry none.
+NUM = r"(0|[1-9]\d*)"
+IDENT = r"(0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)"
+SEMVER = re.compile(rf"{NUM}\.{NUM}\.{NUM}(-{IDENT}(\.{IDENT})*)?")
 def refuse_major(new_major, old_major):
     if new_major > old_major and os.environ.get("ALLOW_MAJOR") != "1":
         raise SystemExit("major stays 0. Use BUMP=patch or BUMP=minor. Set ALLOW_MAJOR=1 only when you mean to ship 1.0.0.")
-if re.fullmatch(r"\d+\.\d+\.\d+", kind):
+if not SEMVER.fullmatch(cur):
+    raise SystemExit(f"Cargo.toml version {cur} is not SemVer MAJOR.MINOR.PATCH[-PRERELEASE]")
+if SEMVER.fullmatch(kind):
     refuse_major(int(kind.split(".")[0]), int(cur.split(".")[0]))
     print(kind)
     raise SystemExit
 if kind not in ("patch", "minor", "major"):
-    raise SystemExit(f"BUMP must be patch, minor, major, or x.y.z, not {kind}")
+    raise SystemExit(f"BUMP must be patch, minor, major, or x.y.z[-pre] (SemVer, no build metadata), not {kind}")
+core, _, pre = cur.partition("-")
+major, minor, patch = (int(part) for part in core.split("."))
 if kind == "major":
-    refuse_major(int(cur.split(".")[0]) + 1, int(cur.split(".")[0]))
-major, minor, patch = (int(part) for part in cur.split("."))
-if kind == "patch":
+    refuse_major(major + 1, major)
+if pre and kind == "patch":
+    # A patch bump from a prerelease ships that version: 0.2.0-rc.1 -> 0.2.0.
+    pass
+elif kind == "patch":
     patch += 1
 elif kind == "minor":
     minor += 1

@@ -61,7 +61,8 @@ sha256_of() {
 }
 
 # A pinned version names the release directory; otherwise the latest release
-# serves the archive.
+# serves the archive. `latest` is always a production release; a preview
+# (prerelease) installs only when pinned: XQUA_VERSION=0.2.0-rc.1 sh install.sh
 if [ -n "${XQUA_VERSION:-}" ]; then
   base="$RELEASES/download/v${XQUA_VERSION#v}"
 else
