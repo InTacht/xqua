@@ -1,0 +1,62 @@
+name: Bug report
+description: Something in xqua does not work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. For a security vulnerability, do not open an issue: use the private advisory flow in SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: xqua version
+      description: The output of `xqua version`.
+      placeholder: xqua 0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How xqua was installed
+      options:
+        - install.sh
+        - install.ps1
+        - Built from source
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: OS, version and architecture, and the Rust toolchain if the bug involves a build.
+      placeholder: Ubuntu 24.04 x86_64, rustc 1.97.1
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The exact commands, from a clean state if you can.
+      render: sh
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+      description: What happened instead, with the exit code and the error code (for example `upgrade.no_release`). `--json` output helps.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output or logs
+      description: Remove paths or secrets you do not want public.
+      render: text
