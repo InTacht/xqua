@@ -14,8 +14,9 @@ use windows_sys::Win32::{
     },
     Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom},
     Storage::FileSystem::{
-        CreateSymbolicLinkW, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
-        SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY, UnlockFileEx,
+        CreateSymbolicLinkW, GetDriveTypeW, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+        LockFileEx, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY,
+        UnlockFileEx,
     },
     System::{
         IO::OVERLAPPED,
@@ -24,8 +25,8 @@ use windows_sys::Win32::{
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject, TerminateJobObject,
         },
-        SystemInformation::{DRIVE_REMOTE, GetDriveTypeW},
         Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess},
+        WindowsProgramming::DRIVE_REMOTE,
     },
 };
 
