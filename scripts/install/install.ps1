@@ -26,15 +26,14 @@ if ($env:XQUA_VERSION) {
 }
 
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) $archive
-# A missing release stops the install with a plain message and exit 1.
+# A missing release stops the install with a plain message. It throws rather
+# than exits: under `irm | iex` the script runs in the caller's session, and
+# `exit` would close that PowerShell window.
 function Get-ReleaseFile($uri, $out) {
   try {
     Invoke-WebRequest -Uri $uri -OutFile $out
   } catch {
-    [Console]::Error.WriteLine("xqua install: could not download $uri")
-    [Console]::Error.WriteLine("No xqua release may be published yet, or the network is unreachable.")
-    [Console]::Error.WriteLine("Build from source instead: https://github.com/InTacht/xqua#install")
-    exit 1
+    throw "xqua install: could not download $uri`nNo xqua release may be published yet, or the network is unreachable.`nBuild from source instead: https://github.com/InTacht/xqua#install"
   }
 }
 
