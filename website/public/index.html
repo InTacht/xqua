@@ -73,7 +73,7 @@
       </h1>
       <p class="lead" data-r style="--d:220ms">xqua is a content-addressed workspace, session, action, and Rust build and test toolchain, backed by deterministic simulation and a tamper-evident journal. One CLI, with all of its state in one home directory.</p>
       <div class="btns" data-r style="--d:320ms">
-        <a class="btn btn-solid" href="#install">Build from source
+        <a class="btn btn-solid" href="#install">Install xqua
           <svg aria-hidden="true" width="8" height="11" viewBox="0 0 9 12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 1l5 5-5 5"/></svg>
         </a>
         <a class="btn btn-line" href="https://github.com/InTacht/xqua">Source on GitHub</a>
@@ -469,12 +469,12 @@ xqua clippy --via cargo</code></pre>
   <div class="sec-head">
     <div>
       <span class="idx mono" data-r><i>06</i>Install</span>
-      <h2 data-split>Build it from source.</h2>
+      <h2 data-split>Install the release.</h2>
     </div>
     <div class="side">
-      <p class="lead" data-r style="--d:150ms">With Rust 1.97 or newer, one cargo command builds the CLI. The result is a single <code>xqua</code> binary with the simulation subcommand included.</p>
+      <p class="lead" data-r style="--d:150ms">One command installs a prebuilt <code>xqua</code> from the latest GitHub Release, checked against its <code>SHA256SUMS</code>. With Rust 1.97 or newer, one cargo command builds the same binary from source.</p>
       <div class="chips" data-r style="--d:260ms">
-        <span class="chip a">Rust 1.97+</span>
+        <span class="chip a">SHA256SUMS</span>
         <span class="chip">one binary</span>
         <span class="chip c">Apache-2.0</span>
       </div>
@@ -483,6 +483,18 @@ xqua clippy --via cargo</code></pre>
   <div class="sec-body">
     <div class="install" data-r>
       <div class="install-cmds">
+        <span class="figtag"><i>release</i> install script</span>
+        <div class="cmdrow">
+          <span class="lab">sh</span>
+          <code class="wrap" id="cmdInstallSh">curl -fsSL https://github.com/InTacht/xqua/releases/latest/download/install.sh <span class="nb">-o install.sh</span> &amp;&amp; <span class="nb">sh install.sh</span></code>
+          <button class="copybtn" type="button" data-copy="cmdInstallSh" aria-label="Copy the install command for Linux and macOS">Copy</button>
+        </div>
+        <div class="cmdrow">
+          <span class="lab">pwsh</span>
+          <code class="wrap" id="cmdInstallPs">irm https://github.com/InTacht/xqua/releases/latest/download/install.ps1 <span class="nb">| iex</span></code>
+          <button class="copybtn" type="button" data-copy="cmdInstallPs" aria-label="Copy the install command for Windows PowerShell">Copy</button>
+        </div>
+        <p class="small">The <code>sh</code> script runs on Linux and macOS and installs into <code>~/.local/bin</code>; the PowerShell one installs into <code>%LOCALAPPDATA%\xqua\bin</code>. Both check the archive against the release <code>SHA256SUMS</code> before installing. The Linux binaries need glibc 2.35 or newer; <code>install.sh</code> checks first and says so. On older or musl-based systems, build from source. An installed release updates with <code>xqua upgrade</code>, which installs the newest compatible release (same major from 1.0, same 0.y before it) unless you pass <code>--major</code>.</p>
         <span class="figtag"><i>source</i> clone, build, run</span>
         <div class="cmdrow">
           <span class="lab">clone</span>
@@ -499,7 +511,7 @@ xqua clippy --via cargo</code></pre>
           <code id="cmdRun">./target/release/xqua version</code>
           <button class="copybtn" type="button" data-copy="cmdRun" aria-label="Copy the run command">Copy</button>
         </div>
-        <p class="small">Prebuilt binaries: the repository carries a release workflow and install scripts that check each archive against <code>SHA256SUMS</code>. They work from the first tagged release; until the <a href="https://github.com/InTacht/xqua/releases">releases page</a> lists one, they stop with a message. The Linux binaries need glibc 2.35 or newer. An install from a release updates with <code>xqua upgrade</code>, which installs the newest compatible release (same major from 1.0, same 0.y before it) unless you pass <code>--major</code>.</p>
+        <p class="small">Building from source needs a stable Rust toolchain, 1.97 or newer, installed through rustup. Copy <code>target/release/xqua</code> to a directory on your <code>PATH</code>.</p>
       </div>
       <div class="install-next">
         <span class="figtag"><i>next</i> first commands</span>
@@ -563,7 +575,7 @@ xqua clippy --via cargo</code></pre>
     </nav>
     <nav aria-label="Start">
       <span class="mono">Start</span>
-      <a href="#install">Build from source</a>
+      <a href="#install">Install</a>
       <a href="#next">What is next</a>
       <a href="https://github.com/InTacht/xqua/releases">Releases</a>
       <a href="https://github.com/InTacht/xqua/blob/main/CHANGELOG.md">Changelog</a>
