@@ -302,7 +302,8 @@ pub fn plan_inputs(
         return Err(Error::operational(
             "conformance.lock_missing",
             format!(
-                "{} is missing; --via cargo builds only a locked workspace",
+                "{} is missing; xqua builds only a locked workspace. \
+                 Run `cargo generate-lockfile` to create it",
                 lock_path.display()
             ),
         ));
