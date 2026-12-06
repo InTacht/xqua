@@ -22,4 +22,4 @@ No external checkout is needed: `cargo check` and `cargo test` resolve inside th
 
 ## Neighbors
 
-This crate is a member of the `xqua` workspace. `crates/xqua-sim` (campaign runner) and `crates/xqua-sim-packs` depend on it through the workspace dependency `xqua-rs = { path = "crates/xqua-rs", version = "0.2.0" }`. It has no dependencies of its own, so it also builds standalone.
+This crate is a member of the `xqua` workspace. `crates/xqua-sim` (campaign runner) and `crates/xqua-sim-packs` depend on it through the workspace dependency `xqua-rs = { path = "crates/xqua-rs", version = "0.1.0" }`. It has no dependencies of its own, so it also builds standalone.

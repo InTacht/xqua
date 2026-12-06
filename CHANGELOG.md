@@ -1,8 +1,13 @@
 # Changelog
 
-Notable changes to `xqua`. Sections are Added, Changed, Fixed, and Removed.
+All notable changes to `xqua` are documented in this file.
 
-## 0.2.0
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - Unreleased
+
+The first release.
 
 ### Added
 
@@ -29,8 +34,3 @@ Notable changes to `xqua`. Sections are Added, Changed, Fixed, and Removed.
   - `xqua-engine`: native content-keyed `xqua build`, `xqua check`, and `xqua test` engine with unit graph planning, Resolver 2 feature unification, capacity grants, FIFO jobserver, compile-window race detection, unit/vendor/toolchain stat caches, cross-checkout shared registry output store (`build/shared/`), doctests, sequential test suites, binary uplift, and `make dogfood` self-dogfooding.
 - **CLI distribution and documentation**:
   - `xqua-cli`: unified JSON envelope (`v: 1`), `scripts/install/install.sh`, `scripts/install/install.ps1`, `scripts/release.sh`, `xqua upgrade [--major]`, and `docs/`.
-
-### Changed
-
-- Expanded from the initial 4-crate simulation layout to the 19-crate toolchain under `crates/`, guarded by `crates/xqua-cas/tests/dag.rs`.
-- Reorganized end-to-end scripts (`scripts/e2e/foundation.sh`, `scripts/e2e/toolchain.sh`), benchmarks (`scripts/bench/bench.sh`, `scripts/bench/report.py`), and CLI integration tests (`crates/xqua-cli/tests/*.rs`).

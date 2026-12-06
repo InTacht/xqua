@@ -12,8 +12,7 @@ Do not open public issues or pull requests for undisclosed security issues. Incl
 
 | Version | Supported |
 | --- | --- |
-| `0.2.x` | Yes |
-| `< 0.2.0` | No |
+| `0.1.x` | Yes |
 
 ## Key Security and Trust Boundaries
 

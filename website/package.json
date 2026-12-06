@@ -1,7 +1,7 @@
 {
   "name": "xqua-dev",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.1.0",
   "description": "xqua.dev static site (Cloudflare Workers static assets)",
   "engines": {
     "node": ">=22.12.0"

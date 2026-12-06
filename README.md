@@ -2,7 +2,7 @@
 
 `xqua` is InTacht's developer toolchain for the AI era: a content-addressed workspace, session, action, and Rust build/test toolchain backed by deterministic simulation and a tamper-evident journal.
 
-## Capabilities (v0.2.0)
+## Capabilities (v0.1.0)
 
 - **Native Rust build & test (`build`, `check`, `test`, `clippy --via cargo`)**: Content-keyed compilation, build-script caching, pipelined rustc execution, FIFO jobserver scheduling, doctests, sequential test execution, cross-checkout shared registry output store (`build/shared/`), and a `--via cargo` compatibility bridge.
 - **Rust lock & registry (`fetch`, `lock`, `toolchain`)**: Byte-identical `Cargo.lock` v3/v4 serialization, parallel sparse crates.io fetching with dual SHA-256 verification and safe tar extraction into CAS trees, and `xqua.lock` toolchain pinning.
