@@ -57,6 +57,55 @@ Commit subjects and pull request titles name the area first, then state what cha
 
 The area is a crate name without its `xqua-` prefix (`cli`, `rs`, `sim`, `sim-packs`, `os`, `os-sim`, `home`, `cas`, `record`, `git`, `workspace`, `session`, `build`, `daemon`, `eco-rust`, `fetch`, `bridge`, `engine`, `test-support`), or `docs`, `ci`, `scripts`, `website`, `repo`. The first commits of this history import whole components and use broader names (`store`, `sessions`, `scheduler`, `rust`, `engine`). Do not use conventional commit prefixes (`fix:`, `feat:`, `chore:`). Wrap commit bodies at 72 columns and explain why the change was made.
 
+## Releases and the Website
+
+### Versioning
+
+`xqua` follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html). The workspace version in `Cargo.toml` is the one version of every crate and of the CLI. While the major is `0`:
+
+- **minor** (`0.1.0` to `0.2.0`): any breaking change to the CLI, its JSON output, exit codes, or the home layout.
+- **patch** (`0.1.0` to `0.1.1`): compatible fixes and additions only.
+- **prerelease** (`0.2.0-rc.1`, `0.2.0-preview.1`): a preview of the next version. It sorts before that version.
+
+Release tags are `vMAJOR.MINOR.PATCH` with an optional `-<prerelease>`, never build metadata (`+...`), and must equal `v` plus the crate version exactly. The release workflow rejects anything else before it builds. Record each release in [CHANGELOG.md](CHANGELOG.md).
+
+### Cutting a release
+
+```sh
+make bump BUMP=0.2.0-rc.1   # or BUMP=patch|minor, or BUMP=x.y.z
+make tag                    # commits Cargo.toml and tags v<version> locally
+git push origin main v0.2.0-rc.1
+```
+
+`BUMP=patch` from a prerelease ships that version (`0.2.0-rc.1` to `0.2.0`). The tag push runs `.github/workflows/release.yml`, which builds every archive, writes `SHA256SUMS`, attests the archives, and creates the GitHub Release:
+
+- `vX.Y.Z` is a production release, marked latest. `install.sh`, `install.ps1` and `xqua upgrade` follow `releases/latest`, which only ever names a production release; `xqua upgrade` also skips prereleases in the release feed.
+- `vX.Y.Z-<pre>` is a preview release: a GitHub prerelease, never marked latest. Install one only by pinning it: `XQUA_VERSION=0.2.0-rc.1 sh install.sh` (or `$env:XQUA_VERSION = "0.2.0-rc.1"` before `install.ps1`). There is no upgrade flag for previews.
+
+### The website
+
+`website/` deploys as the Cloudflare Worker `xqua-dev` through `.github/workflows/website.yml`, with wrangler pinned in `website/package-lock.json`:
+
+- A pull request from this repository that touches `website/` uploads a preview version (`wrangler versions upload --preview-alias pr-<n>`) and keeps one PR comment with its URL current. A version upload takes no traffic and attaches no domain. Pull requests from forks only build and check the bundle, since they get no secrets.
+- A push to `main` that touches `website/`, or a manual run on `main`, runs `wrangler deploy`, which serves the site and attaches the `xqua.dev` custom domain from `website/wrangler.jsonc`. Production deploys queue and never overlap.
+
+### Maintainer setup
+
+In the GitHub repository settings:
+
+- **Secrets** (repository or per environment): `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. No other secret is used, and none belongs in a file.
+- **Environments**: `preview` (PR previews) and `production` (the live site). Add required reviewers to `production` to gate each deploy, and restrict its deployment branches to `main`.
+- Releases need nothing extra: the workflow uses the built-in `GITHUB_TOKEN`.
+
+In Cloudflare, the `xqua.dev` zone must be active in the same account. Create a custom API token limited to this account and the `xqua.dev` zone with:
+
+- Account: Workers Scripts Edit (uploads, deploys, and the [custom domain API](https://developers.cloudflare.com/api/resources/workers/subresources/domains/methods/update/))
+- Account: Account Settings Read
+- Zone (`xqua.dev`): Workers Routes Edit
+- User: User Details Read, Memberships Read
+
+This is the deploy token Cloudflare documents in [Workers Builds configuration](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/) without the KV and R2 storage permissions, which the site does not use. The **Edit Cloudflare Workers** template from the [GitHub Actions guide](https://developers.cloudflare.com/workers/ci-cd/external-cicd/github-actions/) also works but grants more.
+
 ## AI-Assisted Contributions
 
 AI-assisted development is welcome. The contributor remains responsible for the result: changes must be focused, verified by real tests, and reviewed against [AGENTS.md](AGENTS.md).

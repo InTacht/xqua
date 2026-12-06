@@ -38,7 +38,7 @@ Windows PowerShell:
 irm https://github.com/InTacht/xqua/releases/latest/download/install.ps1 | iex
 ```
 
-Both installers verify the archive against `SHA256SUMS`. The Linux binaries need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, and later); `install.sh` checks this first and says so. On older or musl-based systems, build from source. An installed release updates with `xqua upgrade` (stays within the current major version; `xqua upgrade --major` opts into a new major). With no release published, `xqua upgrade` exits `2` with `upgrade.no_release`.
+Both installers verify the archive against `SHA256SUMS`. The Linux binaries need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, and later); `install.sh` checks this first and says so. On older or musl-based systems, build from source. An installed release updates with `xqua upgrade` (stays within the current major version; `xqua upgrade --major` opts into a new major). With no release published, `xqua upgrade` exits `2` with `upgrade.no_release`. Preview releases (`vX.Y.Z-<pre>`) install only when pinned, as in `XQUA_VERSION=0.2.0-rc.1 sh install.sh`.
 
 ## Quickstart
 
