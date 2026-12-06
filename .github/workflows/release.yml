@@ -181,13 +181,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
+          GH_REPO: ${{ github.repository }}
           PRERELEASE: ${{ needs.channel.outputs.prerelease }}
         run: |
           set -euo pipefail
           if [ "$PRERELEASE" = true ]; then
             channel=(--prerelease --latest=false)
           else
-            channel=(--latest)
+            # Latest only when no published production release is newer, so
+            # a backport never takes releases/latest from a newer line.
+            published=$(gh api --paginate "repos/$GH_REPO/releases" \
+              --jq '.[] | select(.prerelease | not) | select(.draft | not) | .tag_name')
+            latest=$(printf '%s\n' "$published" | python3 scripts/release_latest.py "$TAG")
+            echo "mark $TAG latest: $latest"
+            channel=(--latest="$latest")
           fi
           gh release create "$TAG" \
             "${channel[@]}" \
