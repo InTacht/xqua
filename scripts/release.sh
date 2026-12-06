@@ -11,7 +11,8 @@
 # release automation's job: it builds the same archives, writes SHA256SUMS and
 # creates the GitHub Release. No hosting credentials are in this repo.
 #
-# DRY_RUN=1 release prints the plan and does not edit, commit, build, or tag.
+# DRY_RUN=1 bump, tag, or release runs the read-only checks, prints the plan,
+# and does not edit, commit, build, or tag.
 # The published binary is `xqua` from crates/xqua-cli. Default features include
 # `sim`, so the archive ships `xqua sim`. Do not pass `--no-default-features`.
 set -euo pipefail
@@ -101,10 +102,11 @@ PY
 # `## [Unreleased]` section above it. The entry dated is the open
 # `## [Unreleased]` section, or a `## [<version>] - Unreleased` one.
 # Exits 1, changing nothing, when the entry for $1 is already dated.
+# With a second argument `check`, it only reports: 0 would date, 1 dated.
 date_changelog() {
-  python3 - "$CHANGELOG" "$1" "$(date -u +%Y-%m-%d)" <<'PY'
+  python3 - "$CHANGELOG" "$1" "$(date -u +%Y-%m-%d)" "${2:-write}" <<'PY'
 import re, sys
-path, ver, day = sys.argv[1:]
+path, ver, day, mode = sys.argv[1:]
 text = open(path, encoding="utf-8").read()
 if re.search(rf"(?m)^## \[{re.escape(ver)}\] - \d{{4}}-\d{{2}}-\d{{2}}$", text):
     raise SystemExit(1)
@@ -112,6 +114,8 @@ match = re.search(r"(?m)^## \[(Unreleased\]|[^\]]+\] - Unreleased)$", text)
 if not match:
     print(f"error: CHANGELOG.md has no Unreleased section to date as {ver}", file=sys.stderr)
     raise SystemExit(2)
+if mode == "check":
+    raise SystemExit(0)
 text = text[: match.start()] + f"## [Unreleased]\n\n## [{ver}] - {day}" + text[match.end() :]
 open(path, "w", encoding="utf-8").write(text)
 PY
@@ -122,13 +126,30 @@ commit_release() {
   git commit -q -m "release: v$1"
 }
 
+dry_run() {
+  [[ -n "${DRY_RUN:-}" ]]
+}
+
 # Write the version into Cargo.toml and Cargo.lock, date the CHANGELOG, and
-# commit the three files.
+# commit the three files. A dry run checks, prints the plan, and stops.
 do_bump() {
-  local ver=$1
+  local ver=$1 rc=0
   require_clean
   if tag_taken "$ver"; then
     die "tag v$ver already exists"
+  fi
+  if dry_run; then
+    date_changelog "$ver" check || rc=$?
+    [[ $rc -le 1 ]] || die "could not date CHANGELOG.md for $ver"
+    echo "dry run: would set the version to $ver (from $(current_version)) in Cargo.toml and Cargo.lock"
+    if [[ $rc -eq 0 ]]; then
+      echo "dry run: would date the CHANGELOG entry as [$ver] - $(date -u +%Y-%m-%d) and open a new [Unreleased]"
+    else
+      echo "dry run: the CHANGELOG entry for $ver is already dated"
+    fi
+    echo "dry run: would commit the three files as release: v$ver"
+    echo "dry run: nothing changed"
+    return
   fi
   write_version "$ver"
   cargo update -w --offline --quiet
@@ -140,7 +161,8 @@ do_bump() {
 }
 
 # Tag v<crate version>. The first release has no bump commit, so an undated
-# CHANGELOG entry is dated and committed here, before the tag.
+# CHANGELOG entry is dated and committed here, before the tag. A dry run
+# checks, prints the plan, and stops.
 do_tag() {
   local ver rc=0
   ver=$(current_version)
@@ -150,6 +172,17 @@ do_tag() {
   fi
   cargo metadata --locked --offline --format-version 1 >/dev/null ||
     die "Cargo.lock does not match Cargo.toml. Run cargo update -w --offline and commit it"
+  if dry_run; then
+    date_changelog "$ver" check || rc=$?
+    case $rc in
+      0) echo "dry run: would date the CHANGELOG entry for $ver and commit it as release: v$ver" ;;
+      1) ;;
+      *) die "could not date CHANGELOG.md for $ver" ;;
+    esac
+    echo "dry run: would tag v$ver on $(git rev-parse --short HEAD) (annotated, local, not pushed)"
+    echo "dry run: nothing changed"
+    return
+  fi
   date_changelog "$ver" || rc=$?
   case $rc in
     0) commit_release "$ver" ;;
@@ -321,7 +354,7 @@ case "$MODE" in
     if tag_taken "$ver"; then
       die "tag v$ver already exists"
     fi
-    if [[ -n "${DRY_RUN:-}" ]]; then
+    if dry_run; then
       echo "dry run: would release v$ver (from $cur, bump $BUMP)"
       echo "dry run: commit Cargo.toml, Cargo.lock and the dated CHANGELOG, then tag v$ver locally (no push)"
       echo "dry run: build ${#CLI_TRIPLES[@]} CLI triples with sha256 checksums into dist/release"
