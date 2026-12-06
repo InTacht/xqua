@@ -691,6 +691,9 @@ p a:hover, dd a:hover { color: var(--fg); }
   align-self: center;
 }
 .cmdrow .copybtn { margin: 7px; align-self: center; }
+/* A long command wraps instead of hiding its tail behind a scroll. */
+.cmdrow code.wrap { white-space: normal; overflow-wrap: anywhere; }
+.cmdrow code .nb { white-space: nowrap; }
 .install-next { padding: 26px 24px 28px; display: flex; flex-direction: column; gap: 14px; }
 .nextlist { display: flex; flex-direction: column; margin: 0; }
 .nextlist div {
