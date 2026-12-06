@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Fixed
+
+- The Windows installer (`install.ps1`) now puts the install directory on the user PATH and on the current session's PATH, so `xqua` runs right after installing. Set `XQUA_NO_MODIFY_PATH=1` to skip this.
+- `install.sh` prints the exact line that adds the install directory to PATH for the detected shell.
+- `DRY_RUN=1 make bump` and `DRY_RUN=1 make tag` print the plan and change nothing.
+
 ## [0.1.0] - 2026-12-06
 
 The first release.
