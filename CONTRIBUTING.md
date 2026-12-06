@@ -57,6 +57,8 @@ Commit subjects and pull request titles name the area first, then state what cha
 
 The area is a crate name without its `xqua-` prefix (`cli`, `rs`, `sim`, `sim-packs`, `os`, `os-sim`, `home`, `cas`, `record`, `git`, `workspace`, `session`, `build`, `daemon`, `eco-rust`, `fetch`, `bridge`, `engine`, `test-support`), or `docs`, `ci`, `scripts`, `website`, `repo`. The first commits of this history import whole components and use broader names (`store`, `sessions`, `scheduler`, `rust`, `engine`). Do not use conventional commit prefixes (`fix:`, `feat:`, `chore:`). Wrap commit bodies at 72 columns and explain why the change was made.
 
+Each pull request that changes behaviour adds its entries to [CHANGELOG.md](CHANGELOG.md) under `## [Unreleased]`. Release notes come from them: `make bump` dates that section, refusing an empty one, and the release workflow publishes the dated section as the GitHub Release notes (`scripts/release_notes.py`).
+
 ## Releases and the Website
 
 ### Versioning
@@ -77,7 +79,7 @@ make tag                    # tags v<version> locally
 git push origin main v0.2.0-rc.1
 ```
 
-Both steps need a clean tree. `make bump` writes the new version into `Cargo.toml` (the workspace version and the internal path dependencies) and `Cargo.lock` (`cargo update -w --offline`), renames the CHANGELOG's `## [Unreleased]` section to `## [X.Y.Z] - YYYY-MM-DD` with today's UTC date, opens a new empty `## [Unreleased]` section above it, and commits the three files as `release: vX.Y.Z`. Write the release notes under `## [Unreleased]` before you bump. `make tag` checks that `Cargo.lock` matches (`cargo metadata --locked --offline`) and tags `v` plus the crate version on `HEAD`.
+Both steps need a clean tree. `make bump` writes the new version into `Cargo.toml` (the workspace version and the internal path dependencies) and `Cargo.lock` (`cargo update -w --offline`), renames the CHANGELOG's `## [Unreleased]` section to `## [X.Y.Z] - YYYY-MM-DD` with today's UTC date, opens a new empty `## [Unreleased]` section above it, and commits the three files as `release: vX.Y.Z`. It refuses to bump while `## [Unreleased]` is empty, since that section becomes the release notes. `make tag` checks that `Cargo.lock` matches (`cargo metadata --locked --offline`) and tags `v` plus the crate version on `HEAD`.
 
 The first release, `v0.1.0`, has no bump: the crate version already is the version to ship. Run only `make tag`. It finds the undated `## [0.1.0] - Unreleased` entry, dates it, commits that as `release: v0.1.0`, and tags that commit, so every tag sits on a commit whose CHANGELOG entry is dated.
 

@@ -12,4 +12,4 @@
 - [ ] `env -u XQUA_HOME cargo test --locked --workspace`
 - [ ] `test-hooks` suites, if this touches scheduler crash windows, capacity grants, or the write-ahead barrier
 - [ ] `make notices`, if `Cargo.lock` changed
-- [ ] `CHANGELOG.md` under `## [Unreleased]`, if users see the change
+- [ ] CHANGELOG.md updated under [Unreleased] if behaviour changed
