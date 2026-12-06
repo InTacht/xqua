@@ -533,7 +533,7 @@ mod tests {
         assert!(map.reached.contains(&(only_b_dev, false)));
         assert!(!map.reached.contains(&(ignored_dev, false)));
 
-        // Gate 1 M1: proc-macro root activates both `(pm, true)` and `(pm, false)`.
+        // A proc-macro root activates both `(pm, true)` and `(pm, false)`.
         let pm_reqs = vec![(
             pm,
             Request {

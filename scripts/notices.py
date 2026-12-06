@@ -50,7 +50,7 @@ def license_files(package):
         # Normalize line endings and trailing space. This repository carries
         # no em dash, so the one some texts use as a separator line is
         # written as two hyphens; no wording changes.
-        text = text.replace("\r\n", "\n").replace("—", "--")
+        text = text.replace("\r\n", "\n").replace("\u2014", "--")
         text = "\n".join(line.rstrip() for line in text.split("\n")).strip("\n")
         files.append((name, text))
     return files
