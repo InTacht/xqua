@@ -195,12 +195,22 @@
           <span class="win-title">from workspace to landed</span>
           <button class="copybtn" type="button" data-copy="codeSession">Copy</button>
         </div>
-<pre class="code" tabindex="0" role="region" aria-label="Session commands from the README"><code id="codeSession">xqua workspace init --name demo
+<pre class="code" tabindex="0" role="region" aria-label="Session commands from the README"><code id="codeSession"># in a repo on main with Cargo.lock and xqua.lock committed
+xqua workspace init --name demo
 xqua workspace add . --pin main
+# declare the gate in xqua.toml:
+#   [gates]
+#   required = ["check"]
+#   [[gates.checks]]
+#   name = "check"
+#   argv = ["xqua", "check", "--workspace", "--all-targets"]
 xqua session new --workspace demo --slug feat-x
 xqua session open &lt;session_id&gt;
-xqua run --in &lt;session_id&gt; --gate check -- \
+cd "$(xqua home path)/sessions/&lt;session_id&gt;/&lt;repo_dir&gt;"
+# commit your change, then gate it from inside the worktree
+xqua run --gate check -- \
   xqua check --workspace --all-targets
+xqua evidence ls --session &lt;session_id&gt; --kind gate
 xqua session new --kind review --workspace demo \
   --slug rev-x --base commit:&lt;head_sha&gt;
 xqua evidence approve &lt;gate_evidence_id&gt; \
