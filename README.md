@@ -16,17 +16,7 @@ Linux `x86_64` is the supported platform. The test suites verify the native engi
 
 ## Install
 
-Build from source with a stable Rust toolchain (1.97 or newer) installed through rustup:
-
-```sh
-git clone https://github.com/InTacht/xqua && cd xqua
-cargo build --release -p xqua-cli
-./target/release/xqua version
-```
-
-Copy `target/release/xqua` to a directory on your `PATH`.
-
-Prebuilt binaries are available from the first tagged release; until one is listed on the [releases page](https://github.com/InTacht/xqua/releases), the commands below stop with a message and a non-zero exit. From then on:
+Install the latest release on Linux or macOS:
 
 ```sh
 curl -fsSL https://github.com/InTacht/xqua/releases/latest/download/install.sh -o install.sh && sh install.sh
@@ -38,7 +28,21 @@ Windows PowerShell:
 irm https://github.com/InTacht/xqua/releases/latest/download/install.ps1 | iex
 ```
 
-Both installers verify the archive against `SHA256SUMS`. The Linux binaries need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, and later); `install.sh` checks this first and says so. On older or musl-based systems, build from source. An installed release updates with `xqua upgrade`, which installs the newest compatible release under the SemVer caret rule (same major from 1.0, same 0.y below it, no automatic upgrade for 0.0.z) and names any newer incompatible one; `xqua upgrade --major`, or pinning `XQUA_VERSION` for the installer, crosses that boundary. With no release published, `xqua upgrade` exits `2` with `upgrade.no_release`. Preview releases (`vX.Y.Z-<pre>`) install only when pinned, as in `XQUA_VERSION=0.2.0-rc.1 sh install.sh`.
+`install.sh` needs `curl`, `tar`, and one of `sha256sum`, `shasum`, or `openssl`; it installs `xqua` into `~/.local/bin` (override with `XQUA_INSTALL_DIR`). `install.ps1` installs into `%LOCALAPPDATA%\xqua\bin`. Both installers verify the archive against the release `SHA256SUMS` before installing. The Linux binaries need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, and later); `install.sh` checks this first and says so. On older or musl-based systems, build from source.
+
+An installed release updates with `xqua upgrade`, which installs the newest compatible release under the SemVer caret rule (same major from 1.0, same 0.y below it, no automatic upgrade for 0.0.z) and names any newer incompatible one; `xqua upgrade --major`, or pinning `XQUA_VERSION` for the installer, crosses that boundary. Preview releases (`vX.Y.Z-<pre>`) install only when pinned, as in `XQUA_VERSION=0.2.0-rc.1 sh install.sh`.
+
+### Build from source
+
+With a stable Rust toolchain (1.97 or newer) installed through rustup:
+
+```sh
+git clone https://github.com/InTacht/xqua && cd xqua
+cargo build --release -p xqua-cli
+./target/release/xqua version
+```
+
+Copy `target/release/xqua` to a directory on your `PATH`.
 
 ## Quickstart
 
