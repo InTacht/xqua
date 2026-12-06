@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Changed
+
+- Each GitHub Release now carries its CHANGELOG section as notes, with install, upgrade and verify instructions (`scripts/release_notes.py`). A release without a dated CHANGELOG section fails before it builds, and `make bump` refuses an empty `[Unreleased]` section.
+
 ## [0.1.1] - 2026-12-06
 
 ### Fixed
