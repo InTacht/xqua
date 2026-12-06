@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-06
+
 ### Fixed
 
 - The Windows installer (`install.ps1`) now puts the install directory on the user PATH and on the current session's PATH, so `xqua` runs right after installing. Set `XQUA_NO_MODIFY_PATH=1` to skip this.
