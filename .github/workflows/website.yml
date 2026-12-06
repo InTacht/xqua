@@ -1,0 +1,177 @@
+name: Website
+
+# xqua.dev is the Cloudflare Worker `xqua-dev`, static assets from website/.
+# Pull requests from this repository upload a preview version; pushes to main
+# deploy production. Forked pull requests get no secrets and only build.
+
+on:
+  pull_request:
+    paths:
+      - "website/**"
+      - ".github/workflows/website.yml"
+  push:
+    branches: [main]
+    paths:
+      - "website/**"
+      - ".github/workflows/website.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: website
+
+jobs:
+  fork:
+    name: Build (forked pull request)
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - name: Install wrangler
+        run: npm ci --no-audit --no-fund
+      - name: Build and check the Worker bundle
+        run: |
+          set -euo pipefail
+          ./build.sh
+          npx wrangler deploy --dry-run --outdir "$RUNNER_TEMP/bundle"
+      - name: Skip the preview deploy
+        run: >-
+          echo "::notice::Forked pull request: no Cloudflare secrets, so the
+          site was built and checked but no preview was uploaded."
+
+  preview:
+    name: Upload a preview version
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    environment:
+      name: preview
+      url: ${{ steps.upload.outputs.url }}
+    concurrency:
+      group: website-preview-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    outputs:
+      url: ${{ steps.upload.outputs.url }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - name: Install wrangler
+        run: npm ci --no-audit --no-fund
+      - name: Build
+        run: ./build.sh
+      - name: Upload the version
+        id: upload
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ALIAS: pr-${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          # A version upload deploys no routes and does not take traffic; the
+          # production custom domain stays on the deployed version.
+          npx wrangler versions upload --preview-alias "$ALIAS" \
+            --message "PR #${ALIAS#pr-} at ${GITHUB_SHA}" 2>&1 | tee "$RUNNER_TEMP/upload.log"
+          url=$(sed -n 's/^.*Version Preview Alias URL: \(https:[^ ]*\).*$/\1/p' "$RUNNER_TEMP/upload.log" | tail -n 1)
+          if [ -z "$url" ]; then
+            url=$(sed -n 's/^.*Version Preview URL: \(https:[^ ]*\).*$/\1/p' "$RUNNER_TEMP/upload.log" | tail -n 1)
+          fi
+          if [ -z "$url" ]; then
+            echo "wrangler printed no preview URL; are preview_urls and workers_dev enabled?" >&2
+            exit 1
+          fi
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+  comment:
+    name: Comment the preview URL
+    needs: preview
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: write
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - name: Post or update the comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          URL: ${{ needs.preview.outputs.url }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          marker="<!-- xqua-website-preview -->"
+          body=$(printf '%s\nWebsite preview for %s: %s\n' "$marker" "$SHA" "$URL")
+          id=$(gh api --paginate "repos/$GH_REPO/issues/$PR/comments" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" \
+            | head -n 1)
+          if [ -n "$id" ]; then
+            gh api --method PATCH "repos/$GH_REPO/issues/comments/$id" -f body="$body" >/dev/null
+            echo "updated comment $id"
+          else
+            gh api --method POST "repos/$GH_REPO/issues/$PR/comments" -f body="$body" >/dev/null
+            echo "posted a new comment"
+          fi
+
+  production:
+    name: Deploy production
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    environment:
+      name: production
+      url: https://xqua.dev
+    # Production deploys queue; one never cancels or overlaps another.
+    concurrency:
+      group: website-production
+      cancel-in-progress: false
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - name: Install wrangler
+        run: npm ci --no-audit --no-fund
+      - name: Build
+        run: ./build.sh
+      - name: Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler deploy --message "main at ${GITHUB_SHA}"

@@ -15,7 +15,10 @@ and the docs it describes, and depends on nothing outside this directory.
 - `build.sh`: copies `public/` and `theme.css` into `dist/`.
 - `dist/`: build output (not committed), served by Cloudflare Workers static
   assets.
-- `wrangler.jsonc`: Worker `xqua-dev`, assets from `./dist`, 404 page.
+- `wrangler.jsonc`: Worker `xqua-dev`, assets from `./dist`, 404 page, and
+  the `xqua.dev` custom domain (attached by `wrangler deploy` only).
+- CI: `.github/workflows/website.yml` uploads PR previews and deploys
+  production from `main`; see `CONTRIBUTING.md`.
 
 ## Build and preview
 
@@ -28,7 +31,7 @@ python3 -m http.server 8792 --bind 127.0.0.1 --directory dist
 With wrangler:
 
 ```sh
-npm install        # wrangler only
+npm ci             # wrangler only, the exact version in package-lock.json
 npm run dev        # build, then preview http://127.0.0.1:8792
 npm run check      # build, then wrangler deploy --dry-run
 npm run deploy     # build, then deploy Worker xqua-dev
