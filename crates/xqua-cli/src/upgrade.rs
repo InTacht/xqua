@@ -24,73 +24,74 @@ fn upgrade(allow_major: bool) -> anyhow::Result<()> {
     let client = Client::new();
     let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
     let latest = client.latest_version()?;
-    let target = match choose(&current, &latest, allow_major, &client)? {
-        Choice::Upgrade(version) => version,
-        Choice::MajorBlocked(blocked) => {
-            println!(
-                "xqua {blocked} is a new major. This CLI stays on {current} (major {major}).",
-                major = current.major
-            );
-            println!("Breaking upgrades are opt-in: xqua upgrade --major");
-            match same_major(&current, &client)? {
-                Some(version) if version > current => version,
-                _ => {
-                    println!("CLI is already {current}");
-                    return Ok(());
-                }
-            }
-        }
-    };
-
-    if target > current {
-        upgrade_cli(&client, &target)?;
-    } else if target < current {
+    let plan = plan(&current, &latest, allow_major, &client)?;
+    if let Some(newer) = &plan.newer {
         println!(
-            "this CLI is {current}, which is newer than the latest release ({latest}). Not downgrading the CLI."
+            "xqua {newer} is available but not compatible with {current}; install it with `xqua upgrade --major`."
         );
-    } else {
-        println!("CLI is already {current}");
+    }
+    match plan.install {
+        Some(target) => upgrade_cli(&client, &target)?,
+        None if current > latest => println!(
+            "this CLI is {current}, which is newer than the latest release ({latest}). Not downgrading the CLI."
+        ),
+        None => println!("CLI is already {current}"),
     }
     Ok(())
 }
 
-/// Patch and minor move automatically inside the same major. A new major
-/// (0.x to 1.0, or 1.x to 2.0) waits for `--major`. Major stays 0 until
-/// then.
+/// What `xqua upgrade` does: the version to install, if any, and a newer
+/// release it leaves alone because it is not compatible.
 #[derive(Debug, PartialEq, Eq)]
-enum Choice {
-    Upgrade(Version),
-    MajorBlocked(Version),
+struct Plan {
+    install: Option<Version>,
+    newer: Option<Version>,
 }
 
-fn choose(
+/// Upgrades follow the Cargo caret rule: the newest compatible production
+/// release replaces this CLI, and anything incompatible waits for `--major`,
+/// which installs the newest production release whatever it breaks.
+/// Prereleases are never chosen; `versions` and `/releases/latest` both skip
+/// them.
+fn plan(
     current: &Version,
     latest: &Version,
     allow_major: bool,
     client: &Client,
-) -> anyhow::Result<Choice> {
-    if latest.major != current.major && !allow_major {
-        return Ok(Choice::MajorBlocked(latest.clone()));
+) -> anyhow::Result<Plan> {
+    let mut published = client.versions()?;
+    published.push(latest.clone());
+    let newer_than = |best: Option<Version>| best.filter(|version| version > current);
+    let newest = newer_than(published.iter().max().cloned());
+    if allow_major {
+        return Ok(Plan {
+            install: newest,
+            newer: None,
+        });
     }
-    if latest.major == current.major {
-        // A newer release in the same major may exist even when the latest
-        // overall is a new major; take the newest of this major.
-        if let Some(version) = same_major(current, client)?
-            && version > *latest
-        {
-            return Ok(Choice::Upgrade(version));
-        }
-    }
-    Ok(Choice::Upgrade(latest.clone()))
+    let install = newer_than(
+        published
+            .iter()
+            .filter(|version| compatible(current, version))
+            .max()
+            .cloned(),
+    );
+    let newer = newest.filter(|version| !compatible(current, version));
+    Ok(Plan { install, newer })
 }
 
-/// The newest published release in the same major as `current`, if any.
-fn same_major(current: &Version, client: &Client) -> anyhow::Result<Option<Version>> {
-    Ok(client
-        .versions()?
-        .into_iter()
-        .filter(|version| version.major == current.major)
-        .max())
+/// Whether `candidate` is a compatible upgrade target for `current` under
+/// the Cargo caret rule: the same major from 1.0.0, the same 0.y for 0.y.z
+/// with y >= 1, and only the same version for 0.0.z. A prerelease is never
+/// compatible.
+fn compatible(current: &Version, candidate: &Version) -> bool {
+    candidate.pre.is_empty()
+        && candidate.major == current.major
+        && match (current.major, current.minor) {
+            (0, 0) => candidate.minor == 0 && candidate.patch == current.patch,
+            (0, minor) => candidate.minor == minor,
+            _ => true,
+        }
 }
 
 fn upgrade_cli(client: &Client, version: &Version) -> anyhow::Result<()> {
@@ -214,64 +215,113 @@ mod tests {
         Version::parse(text).unwrap()
     }
 
-    fn feed() -> &'static str {
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <feed xmlns=\"http://www.w3.org/2005/Atom\">\n\
-         <title>Release notes from xqua</title>\n\
-         <entry><title>xqua v1.0.0</title>\
-         <link href=\"https://github.test/InTacht/xqua/releases/tag/v1.0.0\"/></entry>\n\
-         <entry><title>xqua v0.3.0</title>\
-         <link href=\"https://github.test/InTacht/xqua/releases/tag/v0.3.0\"/></entry>\n\
-         <entry><title>xqua v0.2.0</title>\
-         <link href=\"https://github.test/InTacht/xqua/releases/tag/v0.2.0\"/></entry>\n\
-         <entry><title>xqua v0.1.1</title>\
-         <link href=\"https://github.test/InTacht/xqua/releases/tag/v0.1.1\"/></entry>\n\
-         </feed>\n"
-    }
-
-    fn channel() -> Fixture {
+    /// A release channel whose feed lists `tags`; `latest` is what
+    /// `/releases/latest` redirects to.
+    fn channel(latest: &str, tags: &[&str]) -> Fixture {
+        let entries: String = tags
+            .iter()
+            .map(|tag| {
+                format!(
+                    "<entry><link href=\"https://github.test/InTacht/xqua/releases/tag/{tag}\"/></entry>\n"
+                )
+            })
+            .collect();
         Fixture::start([
             (
-                "/releases/latest",
-                Reply::redirect("https://github.test/InTacht/xqua/releases/tag/v1.0.0"),
+                "/releases/latest".to_string(),
+                Reply::redirect(&format!(
+                    "https://github.test/InTacht/xqua/releases/tag/{latest}"
+                )),
             ),
-            ("/releases.atom", Reply::ok(feed())),
+            (
+                "/releases.atom".to_string(),
+                Reply::ok(format!(
+                    "<feed><title>Release notes</title>\n{entries}</feed>"
+                )),
+            ),
         ])
     }
 
-    #[test]
-    fn the_same_major_choice_reads_the_feed() {
-        let fixture = channel();
+    fn plan_for(current: &str, latest: &str, tags: &[&str], allow_major: bool) -> Plan {
+        let fixture = channel(latest, tags);
         let client = fixture.client();
-        assert_eq!(client.latest_version().unwrap(), v("1.0.0"));
-        assert_eq!(same_major(&v("0.2.0"), &client).unwrap(), Some(v("0.3.0")));
+        let latest = client.latest_version().unwrap();
+        plan(&v(current), &latest, allow_major, &client).unwrap()
+    }
+
+    #[test]
+    fn a_zero_minor_upgrades_inside_its_minor_and_notes_the_next() {
         assert_eq!(
-            choose(&v("0.2.0"), &v("1.0.0"), false, &client).unwrap(),
-            Choice::MajorBlocked(v("1.0.0"))
-        );
-        assert_eq!(
-            choose(&v("0.2.0"), &v("0.3.0"), false, &client).unwrap(),
-            Choice::Upgrade(v("0.3.0"))
+            plan_for("0.1.0", "v0.2.0", &["v0.2.0", "v0.1.3", "v0.1.0"], false),
+            Plan {
+                install: Some(v("0.1.3")),
+                newer: Some(v("0.2.0")),
+            }
         );
     }
 
     #[test]
-    fn a_patch_release_upgrades_inside_the_major() {
-        let feed = "<feed><title>Release notes</title>\
-            <entry><link href=\"https://github.test/InTacht/xqua/releases/tag/v0.1.1\"/></entry>\
-            <entry><link href=\"https://github.test/InTacht/xqua/releases/tag/v0.1.0\"/></entry></feed>";
-        let fixture = Fixture::start([
-            (
-                "/releases/latest",
-                Reply::redirect("https://github.test/InTacht/xqua/releases/tag/v0.1.1"),
-            ),
-            ("/releases.atom", Reply::ok(feed)),
-        ]);
-        let client = fixture.client();
-        assert_eq!(same_major(&v("0.1.0"), &client).unwrap(), Some(v("0.1.1")));
+    fn a_major_upgrades_inside_its_major() {
         assert_eq!(
-            choose(&v("0.1.0"), &v("0.1.1"), false, &client).unwrap(),
-            Choice::Upgrade(v("0.1.1"))
+            plan_for("1.2.0", "v2.0.0", &["v2.0.0", "v1.9.0", "v1.2.0"], false),
+            Plan {
+                install: Some(v("1.9.0")),
+                newer: Some(v("2.0.0")),
+            }
+        );
+    }
+
+    #[test]
+    fn a_zero_zero_version_never_upgrades_on_its_own() {
+        assert_eq!(
+            plan_for("0.0.1", "v0.0.2", &["v0.0.2", "v0.0.1"], false),
+            Plan {
+                install: None,
+                newer: Some(v("0.0.2")),
+            }
+        );
+    }
+
+    #[test]
+    fn a_prerelease_is_ignored() {
+        assert_eq!(
+            plan_for(
+                "0.1.0",
+                "v0.1.1",
+                &["v0.1.2-rc.1", "v0.1.1", "v0.1.0"],
+                false
+            ),
+            Plan {
+                install: Some(v("0.1.1")),
+                newer: None,
+            }
+        );
+        assert!(!compatible(&v("0.1.0"), &v("0.1.2-rc.1")));
+    }
+
+    #[test]
+    fn major_crosses_a_breaking_boundary() {
+        assert_eq!(
+            plan_for("0.1.0", "v0.2.0", &["v0.2.0", "v0.1.3", "v0.1.0"], true),
+            Plan {
+                install: Some(v("0.2.0")),
+                newer: None,
+            }
+        );
+        assert_eq!(
+            plan_for("1.2.0", "v2.0.0", &["v2.0.0", "v1.9.0"], true).install,
+            Some(v("2.0.0"))
+        );
+    }
+
+    #[test]
+    fn an_up_to_date_cli_stays() {
+        assert_eq!(
+            plan_for("0.1.3", "v0.1.3", &["v0.1.3", "v0.1.0"], false),
+            Plan {
+                install: None,
+                newer: None,
+            }
         );
     }
 
@@ -357,22 +407,5 @@ mod tests {
         assert!(!dir.join(".xqua-upgrade").exists());
         assert!(!dir.join("xqua.old").exists());
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_new_major_is_opt_in() {
-        let client = Client::with_base("http://127.0.0.1:1");
-        assert_eq!(
-            choose(&v("0.9.0"), &v("1.0.0"), false, &client).unwrap(),
-            Choice::MajorBlocked(v("1.0.0"))
-        );
-        assert_eq!(
-            choose(&v("0.9.0"), &v("1.0.0"), true, &client).unwrap(),
-            Choice::Upgrade(v("1.0.0"))
-        );
-        assert_eq!(
-            choose(&v("1.4.2"), &v("2.0.0"), false, &client).unwrap(),
-            Choice::MajorBlocked(v("2.0.0"))
-        );
     }
 }

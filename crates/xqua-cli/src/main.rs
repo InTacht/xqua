@@ -43,9 +43,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Update this CLI inside the same major (0.x stays 0.x).
+    /// Update this CLI to the newest compatible release (SemVer caret rule:
+    /// same major from 1.0, same 0.y below it, never a 0.0.z or a prerelease).
     Upgrade {
-        /// Also move to the next major. Without this, 0.x never jumps to 1.0.
+        /// Install the newest release even across a breaking boundary (a new
+        /// major, or a new 0.y).
         #[arg(long)]
         major: bool,
     },

@@ -489,7 +489,7 @@ xqua clippy --via cargo</code></pre>
           <code id="cmdRun">./target/release/xqua version</code>
           <button class="copybtn" type="button" data-copy="cmdRun" aria-label="Copy the run command">Copy</button>
         </div>
-        <p class="small">Prebuilt binaries: the repository carries a release workflow and install scripts that check each archive against <code>SHA256SUMS</code>. They work from the first tagged release; until the <a href="https://github.com/InTacht/xqua/releases">releases page</a> lists one, they stop with a message. The Linux binaries need glibc 2.35 or newer. An install from a release updates with <code>xqua upgrade</code>, which stays within the current major version unless you pass <code>--major</code>.</p>
+        <p class="small">Prebuilt binaries: the repository carries a release workflow and install scripts that check each archive against <code>SHA256SUMS</code>. They work from the first tagged release; until the <a href="https://github.com/InTacht/xqua/releases">releases page</a> lists one, they stop with a message. The Linux binaries need glibc 2.35 or newer. An install from a release updates with <code>xqua upgrade</code>, which installs the newest compatible release (same major from 1.0, same 0.y before it) unless you pass <code>--major</code>.</p>
       </div>
       <div class="install-next">
         <span class="figtag"><i>next</i> first commands</span>

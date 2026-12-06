@@ -80,6 +80,7 @@ git push origin main v0.2.0-rc.1
 `BUMP=patch` from a prerelease ships that version (`0.2.0-rc.1` to `0.2.0`). The tag push runs `.github/workflows/release.yml`, which builds every archive, writes `SHA256SUMS`, attests the archives, and creates the GitHub Release:
 
 - `vX.Y.Z` is a production release, marked latest. `install.sh`, `install.ps1` and `xqua upgrade` follow `releases/latest`, which only ever names a production release; `xqua upgrade` also skips prereleases in the release feed.
+- `xqua upgrade` installs the newest compatible production release under the Cargo caret rule: the same major from `1.0.0`, the same `0.y` for `0.y.z`, and no automatic upgrade for `0.0.z`. It names a newer incompatible release and leaves it alone; `xqua upgrade --major`, or a pinned `XQUA_VERSION` for the installers, crosses that boundary on purpose.
 - `vX.Y.Z-<pre>` is a preview release: a GitHub prerelease, never marked latest. Install one only by pinning it: `XQUA_VERSION=0.2.0-rc.1 sh install.sh` (or `$env:XQUA_VERSION = "0.2.0-rc.1"` before `install.ps1`). There is no upgrade flag for previews.
 
 ### The website

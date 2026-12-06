@@ -18,7 +18,7 @@ Do not open public issues or pull requests for undisclosed security issues. Incl
 
 - **Release integrity and self-upgrade**:
   - `scripts/install/install.sh` and `scripts/install/install.ps1` verify downloaded release archives against the release `SHA256SUMS`.
-  - `xqua upgrade` stays within the current major version unless `--major` is explicitly passed.
+  - `xqua upgrade` installs only a compatible production release (SemVer caret rule: same major from 1.0, same 0.y below it, nothing automatic for 0.0.z, never a prerelease) unless `--major` is explicitly passed.
   - Release binaries compile out all `test-hooks` (`XQUA_TEST_*` variables); the release workflow (`.github/workflows/release.yml`), `scripts/release.sh`, and `test_release_build_ignores_result_window_hook` reject any release binary containing a test hook name.
 - **Registry fetch and tar extraction (`xqua-fetch`)**:
   - Two crates open network connections: `xqua-fetch` for the crate registry, and `xqua-cli` for `xqua upgrade` only (`crates/xqua-cli/src/releases.rs`, which reads the GitHub Releases of `InTacht/xqua` and verifies the archive against that release's `SHA256SUMS`). No other crate depends on an HTTP client. `xqua-fetch` enforces HTTPS (except literal loopback test registries), restricts download hosts to the registry host or `static.crates.io`, and refuses credentials, proxies, `file:`, `ext::`, and HTTP redirects.
