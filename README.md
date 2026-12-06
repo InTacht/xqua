@@ -61,11 +61,11 @@ xqua build --workspace                    # native content-keyed build + bin upl
 xqua test --workspace                     # native unit, integration, and doctests
 ```
 
-Run these in a Cargo workspace that has a `Cargo.lock`. A project with a `rust-toolchain.toml` can drop `--channel`; without one, the channel recorded by `--channel` is what `check`, `build`, and `test` use. Nothing is downloaded: the channel must already be installed with rustup.
+Run these in a Cargo workspace that has a `Cargo.lock` (`cargo generate-lockfile` creates one after `cargo new`). A project with a `rust-toolchain.toml` can drop `--channel`; without one, the channel recorded in `xqua.lock` by `--channel` is what `check`, `build`, and `test` use. Commit `xqua.lock` with `Cargo.lock`: a session worktree is checked out from committed history, so a pin that is not committed is not there. Nothing is downloaded: the channel must already be installed with rustup.
 
 ### Workspaces and gated sessions
 
-Run this in a git repository on branch `main` with a clean tree. `xqua workspace init` writes an `xqua.toml` with `required = []`; with no required gate, a session gates and lands without any check or approval, so declare one first:
+Run this in a git repository on branch `main` with a clean tree, a committed `Cargo.lock`, and either a `rust-toolchain.toml` or a committed `xqua.lock` from `xqua toolchain resolve --channel stable` (see above). `xqua workspace init` writes an `xqua.toml` with `required = []`; with no required gate, a session gates and lands without any check or approval, so declare one first:
 
 ```sh
 xqua workspace init --name demo
@@ -98,7 +98,7 @@ xqua session gate <session_id>
 xqua session land <session_id>
 ```
 
-`<repo_dir>` is the name of the repository's directory, and `<head_sha>` is `git rev-parse HEAD` in the session worktree. A gate runs from inside the session worktree; from anywhere else `xqua run` exits with `run.cwd_outside_session`. Landing fast-forwards `main` in xqua's bare store for the repository (`<home>/git/<repo_id>.git`); it never writes into your own `.git`.
+`<repo_dir>` is the name of the repository's directory, and `<head_sha>` is `git rev-parse HEAD` in the session worktree. A gate runs from inside the session worktree; from anywhere else `xqua run` exits with `run.cwd_outside_session`. If the gate stops with `toolchain.no_channel`, the worktree has neither a `rust-toolchain.toml` nor an `xqua.lock`: run `xqua toolchain resolve --channel stable` inside the worktree and commit the `xqua.lock` it writes before the gate, since a gate needs a clean worktree. `workspace add` and `repo add` fetch the repository each time they run, so run `xqua workspace add . --pin main` again after committing in your own checkout when a new session should start from those commits. Landing fast-forwards `main` in xqua's bare store for the repository (`<home>/git/<repo_id>.git`); it never writes into your own `.git`.
 
 ## Build from Source and Self-Dogfooding
 
