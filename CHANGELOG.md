@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Added
+
+- `[scope]` in `xqua.toml` freezes `protected` and `high_risk` globs onto a work session. `session gate` and `session land` refuse a protected diff (`session.protected_path_modified`, exit 4, `detail.paths`). A high_risk diff gates with one review approval and lands only after two distinct review sessions approve each required gate (`session.high_risk_approval_missing`). Workspaces without `[scope]` are unchanged.
+
 ### Changed
 
 - `install.sh` runs inside `main` so a truncated `curl | sh` stream does not execute. An optional version argument selects the release (`curl -fsSL https://xqua.dev/install.sh | sh -s -- v0.1.2`), `XQUA_VERSION` still works, and downloads use a 15 second connect timeout. The README, release notes, and xqua.dev install snippet use that pipe form.

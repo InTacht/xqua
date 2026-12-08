@@ -11,10 +11,13 @@ use xqua_cas::hash::argv_digest;
 use xqua_git::{GitRef, RepoId, validate_oid};
 use xqua_os::{Error, Result};
 
-use crate::model::{GateSpec, Member};
+use crate::{
+    model::{GateSpec, Member},
+    scope::{ScopePolicy, validate_glob},
+};
 
 /// Tables xqua parses with types.
-const DEFINED_TABLES: &[&str] = &["workspace", "sessions", "gates"];
+const DEFINED_TABLES: &[&str] = &["workspace", "sessions", "gates", "scope"];
 /// Tables xqua accepts and preserves but does not interpret.
 pub const RESERVED_TABLES: &[&str] = &["toolchains", "build", "packages", "loops", "intel", "sim"];
 
@@ -29,6 +32,8 @@ pub struct WorkspaceConfig {
     pub gates: Vec<GateSpec>,
     /// `[gates].required`.
     pub required: Vec<String>,
+    /// `[scope]`, empty when the table is absent.
+    pub scope: ScopePolicy,
 }
 
 /// Parse a document that has already been read.
@@ -150,12 +155,67 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
         }
     }
 
+    let scope = parse_scope(doc.get("scope"))?;
+    if !scope.high_risk.is_empty() && required.is_empty() {
+        return Err(Error::operational(
+            "workspace.high_risk_needs_gate",
+            "scope.high_risk needs at least one [gates].required entry",
+        ));
+    }
+
     Ok(WorkspaceConfig {
         name,
         members,
         gates,
         required,
+        scope,
     })
+}
+
+fn parse_scope(item: Option<&Item>) -> Result<ScopePolicy> {
+    let Some(item) = item else {
+        return Ok(ScopePolicy::default());
+    };
+    let table = item
+        .as_table()
+        .ok_or_else(|| Error::operational("workspace.invalid_schema", "[scope] must be a table"))?;
+    check_keys(table, &["protected", "high_risk"], "scope")?;
+    let protected = optional_strings(table.get("protected"), "scope.protected")?;
+    let high_risk = optional_strings(table.get("high_risk"), "scope.high_risk")?;
+    for pattern in protected.iter().chain(high_risk.iter()) {
+        validate_glob(pattern)?;
+    }
+    Ok(ScopePolicy {
+        protected,
+        high_risk,
+    })
+}
+
+fn optional_strings(item: Option<&Item>, name: &str) -> Result<Vec<String>> {
+    let Some(item) = item else {
+        return Ok(Vec::new());
+    };
+    let array = item.as_array().ok_or_else(|| {
+        Error::operational(
+            "workspace.invalid_schema",
+            format!("{name} must be an array of strings"),
+        )
+    })?;
+    let mut out = Vec::new();
+    for value in array.iter() {
+        out.push(
+            value
+                .as_str()
+                .ok_or_else(|| {
+                    Error::operational(
+                        "workspace.invalid_schema",
+                        format!("{name} must contain only strings"),
+                    )
+                })?
+                .to_string(),
+        );
+    }
+    Ok(out)
 }
 
 /// Parse `xqua.toml` text.
@@ -462,4 +522,55 @@ fn member_table(repo: &str, pin: &str) -> Table {
     table["repo"] = value(repo);
     table["pin"] = value(pin);
     table
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    fn with_scope(scope: &str) -> String {
+        format!(
+            "[workspace]\nschema = 1\nname = \"g\"\nmembers = []\n\n\
+             [gates]\nrequired = [\"check\"]\n\
+             [[gates.checks]]\nname = \"check\"\nargv = [\"true\"]\n{scope}"
+        )
+    }
+
+    #[test]
+    fn scope_config_validates_globs_and_gate_requirement() {
+        let parsed = parse(&with_scope(
+            "\n[scope]\nprotected = [\"secrets/**\", \"dir/\"]\nhigh_risk = [\"crates/xqua-os/**\"]\n",
+        ))
+        .expect("valid scope");
+        assert_eq!(
+            parsed.scope.protected,
+            vec!["secrets/**".to_string(), "dir/".to_string()]
+        );
+        assert_eq!(
+            parsed.scope.high_risk,
+            vec!["crates/xqua-os/**".to_string()]
+        );
+
+        let missing_gate = parse(
+            "[workspace]\nschema = 1\nname = \"g\"\nmembers = []\n\n\
+             [scope]\nhigh_risk = [\"crates/**\"]\n",
+        )
+        .expect_err("high_risk needs a required gate");
+        assert_eq!(missing_gate.code, "workspace.high_risk_needs_gate");
+
+        let bad_glob = parse(&with_scope("\n[scope]\nprotected = [\"../secret\"]\n"))
+            .expect_err("traversal glob");
+        assert_eq!(bad_glob.code, "workspace.invalid_glob");
+
+        let unknown = parse(&with_scope("\n[scope]\nextra = []\n")).expect_err("unknown key");
+        assert_eq!(unknown.code, "workspace.unknown_key");
+
+        let not_strings =
+            parse(&with_scope("\n[scope]\nprotected = [1]\n")).expect_err("not strings");
+        assert_eq!(not_strings.code, "workspace.invalid_schema");
+
+        let absent = parse(&with_scope("")).expect("no scope table");
+        assert!(absent.scope.protected.is_empty());
+        assert!(absent.scope.high_risk.is_empty());
+    }
 }

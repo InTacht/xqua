@@ -1517,3 +1517,76 @@ fn test_migration_poison_real_fs() {
 
     restore_perms_and_remove(&dir);
 }
+
+#[test]
+fn test_verify_gate_bindings_min_counts_distinct_sessions() {
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let log = EvidenceLog::new(&f.home, &host);
+    let sub = Subject {
+        session: "s1".to_string(),
+        repos: vec![RepoSubject {
+            repo_id: "r".to_string(),
+            commit: "c".to_string(),
+            tree: "t".to_string(),
+        }],
+    };
+    let digest = "ab".repeat(32);
+    let mut gate = body("gate", "s1");
+    gate.subject = sub.clone();
+    gate.body = json!({
+        "gate_name": "check",
+        "argv_digest": digest,
+        "commit_tree": "t",
+        "input_tree": "t",
+        "exit": 0,
+    });
+    let gate_id = log.append(gate).expect("gate").id;
+    let expected = [GateExpectation {
+        gate_name: "check",
+        argv_digest: &digest,
+        commit_tree: "t",
+        session: "s1",
+        subject: &sub,
+    }];
+
+    let mut self_approval = body("approval", "s1");
+    self_approval.subject = sub.clone();
+    self_approval.body = json!({"gate": gate_id});
+    log.append(self_approval).expect("self approval record");
+    let missing = log
+        .verify_gate_bindings_min(&expected, 2)
+        .expect_err("self approval does not count");
+    assert_eq!(missing.code, "record.approval_missing");
+
+    for _ in 0..2 {
+        let mut approval = body("approval", "rev1");
+        approval.subject = sub.clone();
+        approval.body = json!({"gate": gate_id});
+        log.append(approval).expect("rev1");
+    }
+    let short = log
+        .verify_gate_bindings_min(&expected, 2)
+        .expect_err("one session twice is not two approvers");
+    assert_eq!(short.code, "record.approvals_insufficient");
+    assert!(short.message.contains('1'), "{}", short.message);
+    assert_eq!(
+        log.verify_gate_bindings(&expected).expect("min 1").count(),
+        1
+    );
+
+    let mut second = body("approval", "rev2");
+    second.subject = sub.clone();
+    second.body = json!({"gate": gate_id});
+    log.append(second).expect("rev2");
+    assert_eq!(
+        log.verify_gate_bindings_min(&expected, 2)
+            .expect("two sessions")
+            .count(),
+        1
+    );
+}

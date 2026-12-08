@@ -1,6 +1,7 @@
 //! One error type for every xqua library, carrying a stable code and exit code.
 
 use std::{
+    collections::BTreeMap,
     fmt,
     io::{self, ErrorKind},
 };
@@ -25,6 +26,8 @@ pub struct Error {
     pub message: String,
     /// Process exit code this failure maps to.
     pub exit: i32,
+    /// Structured lists for JSON `error.detail`. Empty stays `{}`.
+    pub detail: BTreeMap<String, Vec<String>>,
 }
 
 impl Error {
@@ -34,7 +37,14 @@ impl Error {
             code: code.into(),
             message: message.into(),
             exit,
+            detail: BTreeMap::new(),
         }
+    }
+
+    /// Attach one string list under `error.detail.<key>`.
+    pub fn with_detail_list(mut self, key: impl Into<String>, values: Vec<String>) -> Self {
+        self.detail.insert(key.into(), values);
+        self
     }
 
     /// Usage or user error, exit 1.

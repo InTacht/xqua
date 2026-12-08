@@ -11,7 +11,9 @@ use xqua_record::{
     Actor, CommandSpec, EventLog, EvidenceBody, EvidenceLog, GateExpectation, RepoSubject, Subject,
     VerifiedApprovals,
 };
-use xqua_workspace::{CheckoutKind, CheckoutRecord, Member, Workspace, Workspaces};
+use xqua_workspace::{
+    CheckoutKind, CheckoutRecord, Member, ScopePolicy, Workspace, Workspaces, classify_paths,
+};
 
 use crate::{
     model::{
@@ -62,6 +64,10 @@ impl NewSession {
 
 /// The outcome of `recover`.
 #[derive(Clone, Debug)]
+// SessionRecord crossed the clippy size threshold once scope globs and
+// per-repo high_risk paths were added. Boxing would change the public match
+// shape. ceiling: keep Recovery unboxed, revisit: if SessionRecord grows again.
+#[allow(clippy::large_enum_variant)]
 pub enum Recovery {
     /// The session is at a settled state.
     Completed(SessionRecord),
@@ -249,7 +255,8 @@ impl<'a> Sessions<'a> {
             let workspace = self.workspaces().load(&record.workspace)?;
             let mut current = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
             self.refresh_heads(&mut current)?;
-            self.verify_gates(&current, &workspace)?;
+            self.verify_scope(&mut current, &workspace)?;
+            self.verify_gates(&current, &workspace, 1)?;
             {
                 let _lock = self.files.lock(&id)?;
                 let mut stored = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
@@ -283,7 +290,9 @@ impl<'a> Sessions<'a> {
             }
             return Err(error);
         }
-        if let Err(error) = self.verify_gates(&record, &workspace) {
+        let mut checked = record.clone();
+        let min_approvals = self.approval_floor(&mut checked, &workspace)?;
+        if let Err(error) = self.verify_gates(&checked, &workspace, min_approvals) {
             if is_change(&error) {
                 self.detect_change(&id, &record, &error)?;
             }
@@ -293,9 +302,10 @@ impl<'a> Sessions<'a> {
         let result: Result<()> = (|| {
             self.prologue(&id, SessionState::Landed)?;
             self.step("session.land.1")?;
-            let current = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
+            let mut current = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
             self.check_gated_heads(&current)?;
-            self.verify_gates(&current, &workspace)?;
+            let min_approvals = self.approval_floor(&mut current, &workspace)?;
+            self.verify_gates(&current, &workspace, min_approvals)?;
             self.land_repos(&id, current, &workspace)?;
             self.step("session.land.2")?;
             self.epilogue(&id, SessionState::Landed, "session.land")?;
@@ -429,9 +439,18 @@ impl<'a> Sessions<'a> {
                     let mut current = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
                     let workspace = self.workspaces().load(&current.workspace)?;
                     self.refresh_heads(&mut current)?;
-                    let next = match self.verify_gates(&current, &workspace) {
-                        Ok(_) => SessionState::Gated,
-                        Err(_) => SessionState::Active,
+                    let next = match self.verify_scope(&mut current, &workspace) {
+                        Ok(_) => match self.verify_gates(&current, &workspace, 1) {
+                            Ok(_) => SessionState::Gated,
+                            Err(_) => {
+                                clear_high_risk(&mut current);
+                                SessionState::Active
+                            }
+                        },
+                        Err(_) => {
+                            clear_high_risk(&mut current);
+                            SessionState::Active
+                        }
                     };
                     let _lock = self.files.lock(&id)?;
                     let mut stored = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
@@ -441,8 +460,12 @@ impl<'a> Sessions<'a> {
                     self.files.write(&stored)?;
                 }
                 SessionState::Landed => {
-                    let current = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
+                    let mut current = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
                     let workspace = self.workspaces().load(&current.workspace)?;
+                    if current.landed_repos.is_empty() {
+                        let min_approvals = self.approval_floor(&mut current, &workspace)?;
+                        self.verify_gates(&current, &workspace, min_approvals)?;
+                    }
                     self.land_repos(&id, current, &workspace)?;
                     let _lock = self.files.lock(&id)?;
                     let mut stored = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
@@ -583,11 +606,17 @@ impl<'a> Sessions<'a> {
         }
         self.step("session.new.1")?;
         let workspace = request.workspace.clone().unwrap_or_default();
-        let required_gates = if request.kind == SessionKind::Work {
-            self.workspaces().load(&workspace)?.required
-        } else {
-            Vec::new()
-        };
+        let (required_gates, protected_globs, high_risk_globs) =
+            if request.kind == SessionKind::Work {
+                let loaded = self.workspaces().load(&workspace)?;
+                (
+                    loaded.required,
+                    loaded.scope.protected.clone(),
+                    loaded.scope.high_risk.clone(),
+                )
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
         let mut record = SessionRecord {
             schema: 1,
             id: id.as_str().to_string(),
@@ -598,6 +627,8 @@ impl<'a> Sessions<'a> {
             updated_at: self.now(),
             workspace,
             required_gates,
+            protected_globs,
+            high_risk_globs,
             repos: Vec::new(),
             landed_repos: Vec::new(),
             reviewed: Vec::new(),
@@ -858,6 +889,7 @@ impl<'a> Sessions<'a> {
                 branch: entry.branch.clone(),
                 worktree: entry.path.clone(),
                 tree,
+                high_risk_paths: Vec::new(),
             });
         }
         Ok(repos)
@@ -901,10 +933,88 @@ impl<'a> Sessions<'a> {
         Ok(())
     }
 
+    fn verify_scope(&self, record: &mut SessionRecord, workspace: &Workspace) -> Result<()> {
+        if glob_set(&record.protected_globs) != glob_set(&workspace.scope.protected)
+            || glob_set(&record.high_risk_globs) != glob_set(&workspace.scope.high_risk)
+        {
+            return Err(Error::usage(
+                "land.scope_changed",
+                "the workspace scope changed after the session was created",
+            ));
+        }
+        let policy = ScopePolicy {
+            protected: record.protected_globs.clone(),
+            high_risk: record.high_risk_globs.clone(),
+        };
+        let git = self.git();
+        let multi = record.repos.len() > 1;
+        let mut protected = Vec::new();
+        let mut computed = Vec::new();
+        for repo in &record.repos {
+            let repo_id = RepoId::parse(repo.repo_id.clone())?;
+            let meta = git.open_meta(&repo_id)?;
+            let changed = git.diff_paths(&meta, &repo.base_commit, &repo.commit)?;
+            let class = classify_paths(&policy, &changed);
+            for path in class.protected_hits {
+                if multi {
+                    protected.push(format!("{}:{path}", repo.repo_id));
+                } else {
+                    protected.push(path);
+                }
+            }
+            computed.push(class.high_risk_hits);
+        }
+        protected.sort();
+        protected.dedup();
+        if !protected.is_empty() {
+            return Err(Error::invariant(
+                "session.protected_path_modified",
+                format!("protected paths were modified: {}", protected.join(", ")),
+            )
+            .with_detail_list("paths", protected));
+        }
+        if record.state == SessionState::Gated {
+            for (repo, hits) in record.repos.iter().zip(computed.iter()) {
+                let mut stored = repo.high_risk_paths.clone();
+                let mut hits = hits.clone();
+                stored.sort();
+                hits.sort();
+                stored.dedup();
+                hits.dedup();
+                if stored != hits {
+                    return Err(Error::invariant(
+                        "session.record_corrupt",
+                        format!(
+                            "high_risk_paths for {} drifted from the gated diff",
+                            repo.repo_id
+                        ),
+                    ));
+                }
+            }
+        } else {
+            for (repo, hits) in record.repos.iter_mut().zip(computed) {
+                repo.high_risk_paths = hits;
+            }
+        }
+        Ok(())
+    }
+
+    /// Scope check plus the approval floor it implies. `2` when any repo diff
+    /// touched a high_risk path, otherwise `1`.
+    fn approval_floor(&self, record: &mut SessionRecord, workspace: &Workspace) -> Result<usize> {
+        self.verify_scope(record, workspace)?;
+        Ok(if record.extra_approval_required() {
+            2
+        } else {
+            1
+        })
+    }
+
     fn verify_gates(
         &self,
         record: &SessionRecord,
         workspace: &Workspace,
+        min_approvals: usize,
     ) -> Result<VerifiedApprovals> {
         // The frozen required set governs landing, not the live xqua.toml: an
         // edit that empties or adds gates after gating is refused.
@@ -974,7 +1084,16 @@ impl<'a> Sessions<'a> {
                 }
             }
         }
-        evidence.verify_gate_bindings(&expectations)
+        match evidence.verify_gate_bindings_min(&expectations, min_approvals) {
+            Ok(verified) => Ok(verified),
+            Err(error) if min_approvals > 1 && error.code == "record.approvals_insufficient" => {
+                Err(
+                    Error::invariant("session.high_risk_approval_missing", error.message)
+                        .with_detail_list("paths", record.listed_high_risk_paths()),
+                )
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Compare each worktree HEAD with the commit and tree frozen at gate time.
@@ -1298,12 +1417,20 @@ impl<'a> Sessions<'a> {
 
     fn finish_ok(&self, op: &str, id: &SessionId) -> Result<()> {
         let record = self.load_sid(id)?;
+        let data = if op == "session.gate" {
+            json!({
+                "high_risk_paths": record.listed_high_risk_paths(),
+                "extra_approval_required": record.extra_approval_required(),
+            })
+        } else {
+            json!({})
+        };
         self.events()
             .append(
                 &format!("{op}.completed"),
                 self.actor(id.as_str()),
                 self.subject(&record),
-                json!({}),
+                data,
             )
             .map(|_| ())
             .map_err(|error| {
@@ -1365,6 +1492,16 @@ impl<'a> Sessions<'a> {
 
     fn now(&self) -> String {
         self.host.clock.wall_ms().to_string()
+    }
+}
+
+fn glob_set(values: &[String]) -> BTreeSet<&str> {
+    values.iter().map(String::as_str).collect()
+}
+
+fn clear_high_risk(record: &mut SessionRecord) {
+    for repo in &mut record.repos {
+        repo.high_risk_paths.clear();
     }
 }
 

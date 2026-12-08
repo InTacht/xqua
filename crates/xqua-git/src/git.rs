@@ -6,6 +6,7 @@
 //! written.
 
 use std::{
+    collections::BTreeSet,
     io::Write,
     path::{Component, Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -826,6 +827,41 @@ impl<'a> Git<'a> {
         self.host.clock.wall_ms().to_string()
     }
 
+    /// Paths added, modified, deleted, or type-changed between two commits.
+    ///
+    /// Runs against the xqua bare store with `--no-renames`, so a rename is
+    /// `D old` plus `A new` and copy detection cannot invent a second path.
+    pub fn diff_paths(
+        &self,
+        meta: &RepoMeta,
+        base_commit: &str,
+        head_commit: &str,
+    ) -> Result<Vec<String>> {
+        validate_oid(base_commit)?;
+        validate_oid(head_commit)?;
+        if base_commit == head_commit {
+            return Ok(Vec::new());
+        }
+        let id = Self::id_of(meta)?;
+        let bare = self.bare_path(&id);
+        let args = [
+            format!("--git-dir={}", bare.display()),
+            "diff".to_string(),
+            "--name-status".to_string(),
+            "-z".to_string(),
+            "--no-ext-diff".to_string(),
+            "--no-textconv".to_string(),
+            "--no-renames".to_string(),
+            base_commit.to_string(),
+            head_commit.to_string(),
+        ];
+        let output = self.run(&args, None)?;
+        if !output.status.success() {
+            return Err(self.command_error(&args, &output));
+        }
+        parse_diff_name_status(&output.stdout)
+    }
+
     fn run_ok(&self, args: &[String], cwd: Option<&Path>) -> Result<String> {
         let output = self.run(args, cwd)?;
         if !output.status.success() {
@@ -872,6 +908,57 @@ impl<'a> Git<'a> {
             format!("git {} failed: {stderr}", args.join(" ")),
         )
     }
+}
+
+/// Parse `git diff --name-status -z` bytes. Non-UTF-8 paths fail closed.
+pub(crate) fn parse_diff_name_status(stdout: &[u8]) -> Result<Vec<String>> {
+    if stdout.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut parts: Vec<&[u8]> = stdout.split(|byte| *byte == 0).collect();
+    if parts.last().is_some_and(|part| part.is_empty()) {
+        parts.pop();
+    }
+    let mut paths = BTreeSet::new();
+    let mut index = 0;
+    while index < parts.len() {
+        let status = std::str::from_utf8(parts[index]).map_err(|_| {
+            Error::invariant(
+                "session.diff_non_utf8",
+                "git diff status token is not UTF-8",
+            )
+        })?;
+        let kind = status.as_bytes().first().copied().unwrap_or(0);
+        let scored = status.len() > 1
+            && status.as_bytes()[1..]
+                .iter()
+                .all(|byte| byte.is_ascii_digit());
+        let one = matches!(kind, b'A' | b'M' | b'D' | b'T' | b'U' | b'X') && status.len() == 1;
+        let two = matches!(kind, b'R' | b'C') && scored;
+        if !one && !two {
+            return Err(Error::invariant(
+                "session.diff_parse",
+                format!("unexpected git diff status {status:?}"),
+            ));
+        }
+        let needed = if two { 2 } else { 1 };
+        if index + needed >= parts.len() {
+            return Err(Error::invariant(
+                "session.diff_parse",
+                "git diff name-status record was truncated",
+            ));
+        }
+        for offset in 1..=needed {
+            paths.insert(diff_path(parts[index + offset])?);
+        }
+        index += 1 + needed;
+    }
+    Ok(paths.into_iter().collect())
+}
+
+fn diff_path(bytes: &[u8]) -> Result<String> {
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| Error::invariant("session.diff_non_utf8", "git diff path is not UTF-8"))
 }
 
 impl GitStore for Git<'_> {
@@ -1065,4 +1152,113 @@ fn canonicalize_lenient(fs: &dyn Fs, path: &Path) -> PathBuf {
         out.push(name);
     }
     out
+}
+
+#[cfg(test)]
+mod diff_paths_tests {
+    use std::{fs, path::Path, process::Command};
+
+    use xqua_home::{Home, MapEnv};
+    use xqua_os::Host;
+
+    use super::parse_diff_name_status;
+    use crate::{Git, GitStore, RepoId, RepoMeta};
+
+    fn git(args: &[&str], cwd: Option<&Path>) -> String {
+        let mut command = Command::new("git");
+        command
+            .args(args)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .env("LC_ALL", "C");
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        let output = command.output().expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn diff_name_status_fails_closed_on_non_utf8() {
+        let error = parse_diff_name_status(b"M\0\xff\xfe\0").expect_err("non-utf8 path");
+        assert_eq!(error.code, "session.diff_non_utf8");
+        let truncated = parse_diff_name_status(b"R100\0only-old\0").expect_err("truncated");
+        assert_eq!(truncated.code, "session.diff_parse");
+        let both = parse_diff_name_status(b"C100\0old\0new\0").expect("copy status");
+        assert_eq!(both, vec!["new".to_string(), "old".to_string()]);
+    }
+
+    #[test]
+    fn diff_paths_lists_add_modify_delete_rename_without_copy_detection() {
+        let dir = xqua_test_support::scratch("diff-paths");
+        let home_dir = dir.join("home");
+        fs::create_dir_all(&home_dir).expect("home dir");
+        let env = MapEnv::new().with_var("XQUA_HOME", home_dir.to_string_lossy().into_owned());
+        let host = Host::real();
+        let home = Home::resolve(&env, &host).expect("home");
+        home.ensure(&host).expect("ensure");
+        let git_store = Git::new(&home, &host);
+
+        let repo = dir.join("repo");
+        fs::create_dir_all(&repo).expect("repo");
+        git(&["init", "-b", "main"], Some(&repo));
+        fs::write(repo.join("README.md"), "v1\n").expect("readme");
+        fs::write(repo.join("keep.txt"), "keep\n").expect("keep");
+        fs::write(repo.join("a file.txt"), "spaces\n").expect("spaces");
+        fs::write(repo.join("unicodé.txt"), "unicode\n").expect("unicode");
+        git(&["add", "."], Some(&repo));
+        git(&["commit", "-m", "init"], Some(&repo));
+        let base = git(&["rev-parse", "HEAD"], Some(&repo));
+
+        let mut meta = RepoMeta::draft();
+        git_store
+            .add_source(&mut meta, repo.to_str().expect("utf8"), false)
+            .expect("add source");
+        let work = dir.join("work");
+        git_store
+            .worktree_add(&meta, &work, "session/scope/t", &base)
+            .expect("worktree");
+
+        fs::write(work.join("README.md"), "v2\n").expect("modify");
+        fs::remove_file(work.join("keep.txt")).expect("delete");
+        fs::write(work.join("new file.txt"), "added\n").expect("add");
+        git(&["mv", "a file.txt", "renamed file.txt"], Some(&work));
+        fs::copy(work.join("unicodé.txt"), work.join("copie.txt")).expect("copy");
+        git(&["add", "-A"], Some(&work));
+        git(&["commit", "-m", "change"], Some(&work));
+        let head = git(&["rev-parse", "HEAD"], Some(&work));
+
+        let same = git_store
+            .diff_paths(&meta, &base, &base)
+            .expect("empty diff");
+        assert!(same.is_empty());
+
+        let paths = git_store.diff_paths(&meta, &base, &head).expect("diff");
+        assert_eq!(
+            paths,
+            vec![
+                "README.md".to_string(),
+                "a file.txt".to_string(),
+                "copie.txt".to_string(),
+                "keep.txt".to_string(),
+                "new file.txt".to_string(),
+                "renamed file.txt".to_string(),
+            ]
+        );
+        assert!(
+            !paths.iter().any(|path| path == "unicodé.txt"),
+            "copy detection must not report the unchanged source"
+        );
+        let _ = RepoId::parse(meta.repo_id).expect("repo id");
+    }
 }

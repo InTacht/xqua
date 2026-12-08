@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
+use crate::scope::ScopePolicy;
+
 /// A loaded workspace: its registration root plus the shareable declaration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Workspace {
@@ -17,6 +19,8 @@ pub struct Workspace {
     pub gates: Vec<GateSpec>,
     /// Names that must have evidence and an approval before landing.
     pub required: Vec<String>,
+    /// Path policy frozen into work sessions at creation.
+    pub scope: ScopePolicy,
 }
 
 impl Workspace {
