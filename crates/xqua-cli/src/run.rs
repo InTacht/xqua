@@ -21,7 +21,7 @@ use xqua_build::{
 use xqua_cas::Cas;
 use xqua_git::Git;
 use xqua_home::Home;
-use xqua_os::{Error, Host, Result};
+use xqua_os::{Error, Host, Result, SandboxMode, SandboxPolicy};
 use xqua_record::{Actor, CommandSpec, EventLog, EvidenceBody, EvidenceLog, Subject};
 use xqua_session::{
     GateEvidenceBody, SessionId, SessionKind, SessionRecord, Sessions, repo_subject,
@@ -52,6 +52,12 @@ pub struct RunArgs {
     /// Ignore a stored result but still attach to a running execution.
     #[arg(long)]
     pub no_cache: bool,
+    /// Sandbox mode: auto, require, or off. Refused with --gate.
+    #[arg(long, value_name = "MODE")]
+    pub sandbox: Option<String>,
+    /// Allow TCP bind and connect. Refused with --gate.
+    #[arg(long)]
+    pub network: bool,
     /// Print the JSON envelope.
     #[arg(long)]
     pub json: bool,
@@ -110,13 +116,24 @@ pub fn run(home: &Home, host: &Host<'_>, args: &RunArgs) -> Result<RunResult> {
             "xqua run needs a command after --",
         ));
     }
-    if args.gate.is_some() && (args.cwd.is_some() || !args.envs.is_empty() || !args.outs.is_empty())
+    if args.gate.is_some()
+        && (args.cwd.is_some()
+            || !args.envs.is_empty()
+            || !args.outs.is_empty()
+            || args.sandbox.is_some()
+            || args.network)
     {
         return Err(Error::usage(
             "gate.override_forbidden",
-            "a gate run never accepts --cwd, --env, or --out",
+            "a gate run never accepts --cwd, --env, --out, --sandbox, or --network",
         ));
     }
+    let cli_mode = match &args.sandbox {
+        Some(text) => SandboxMode::parse(text).ok_or_else(|| {
+            Error::usage("run.bad_sandbox", "sandbox must be auto, require, or off")
+        })?,
+        None => SandboxMode::Auto,
+    };
     let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
     let context = resolve_context(home, host, args.input.as_deref(), &cwd)?;
 
@@ -255,6 +272,10 @@ pub fn run(home: &Home, host: &Host<'_>, args: &RunArgs) -> Result<RunResult> {
             args.json,
         );
     }
+    let (mode, network) = match gate_info.as_ref() {
+        Some(gate) => (gate.spec.sandbox, gate.spec.network),
+        None => (cli_mode, args.network),
+    };
     let executed = match (bridge, plain_spec) {
         (Some(bridge), _) => crate::build::execute_bridge(
             home,
@@ -264,6 +285,8 @@ pub fn run(home: &Home, host: &Host<'_>, args: &RunArgs) -> Result<RunResult> {
             xqua_bridge::Purpose::Gate,
             Some(inputs),
             args.json,
+            mode,
+            network,
         )
         .map(|done| (done.spec, Outcome::Executed(done.record))),
         (None, Some(spec)) => execute(
@@ -274,6 +297,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &RunArgs) -> Result<RunResult> {
             args.no_cache,
             &session_id,
             &context.checkout,
+            &action_sandbox(&context.worktree, &spec.tool.tool_path, mode, network),
         )
         .map(|outcome| (spec, outcome)),
         (None, None) => Err(Error::invariant(
@@ -330,7 +354,8 @@ pub fn run(home: &Home, host: &Host<'_>, args: &RunArgs) -> Result<RunResult> {
             json!({
                 "key": record.key,
                 "exit": record.outcome.exit_code(),
-                "state": record.outcome.as_str()
+                "state": record.outcome.as_str(),
+                "sandbox": record.sandbox,
             }),
         )
         .map_err(crate::output::event_after_change)?;
@@ -385,6 +410,8 @@ pub(crate) fn seal_action(
             "output_tree": record.output_tree,
             "session": record.session,
             "checkout": record.checkout,
+            "sandbox": record.sandbox,
+            "network": record.network,
         }),
     };
     Ok(evidence.append(action_body)?.id)
@@ -507,6 +534,8 @@ fn run_engine_gate(
         xqua_bridge::Purpose::Gate,
         Some(inputs),
         json,
+        gate.spec.sandbox,
+        gate.spec.network,
     ) {
         Ok(done) => done,
         Err(error) => {
@@ -584,6 +613,8 @@ fn run_engine_gate(
             .unwrap_or_default(),
         checkout: context.checkout.clone(),
         host: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
+        sandbox: done.run.sandbox.clone(),
+        network: gate.spec.network,
     };
     events
         .append(
@@ -594,6 +625,7 @@ fn run_engine_gate(
                 "key": record.key,
                 "exit": done.run.exit,
                 "state": record.outcome.as_str(),
+                "sandbox": record.sandbox,
                 "evidence": action_evidence,
             }),
         )
@@ -604,6 +636,7 @@ fn run_engine_gate(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute(
     home: &Home,
     host: &Host<'_>,
@@ -612,6 +645,7 @@ fn execute(
     no_cache: bool,
     session: &str,
     checkout: &str,
+    sandbox: &SandboxPolicy,
 ) -> Result<Outcome> {
     // Prefer a running daemon; fall back to the in-process scheduler when the
     // connection fails, never on an action error.
@@ -636,6 +670,7 @@ fn execute(
             checkout,
             no_cache,
             &mut sink,
+            Some(sandbox),
         ) {
             Ok(record) => return Ok(Outcome::Executed(record)),
             Err(error) if xqua_daemon::is_connection_error(&error) => {
@@ -663,6 +698,7 @@ fn execute(
         base_env: Default::default(),
         scratch: None,
         inherit: Vec::new(),
+        sandbox: Some(sandbox.clone()),
         sink: Box::new(CliSink),
     })
 }
@@ -950,6 +986,8 @@ pub fn result_value(result: &RunResult) -> Value {
         "stderr_truncated": result.record.stderr_truncated,
         "session": result.record.session,
         "checkout": result.record.checkout,
+        "sandbox": result.record.sandbox,
+        "network": result.record.network,
     })
 }
 
@@ -957,9 +995,28 @@ pub fn result_value(result: &RunResult) -> Value {
 /// clean.
 pub fn human_summary(result: &RunResult) -> String {
     format!(
-        "exit={} state={} key={}",
+        "exit={} state={} sandbox={} key={}",
         result.exit_code(),
         result.record.outcome.as_str(),
+        result.record.sandbox,
         result.record.key
     )
+}
+
+fn action_sandbox(workdir: &Path, tool: &Path, mode: SandboxMode, network: bool) -> SandboxPolicy {
+    let mut ro = Vec::new();
+    if let Some(dir) = xqua_os::toolchain_root(tool) {
+        ro.push(dir);
+    }
+    if let Some(dir) = xqua_os::toolchain_link_root(tool) {
+        ro.push(dir);
+    }
+    SandboxPolicy {
+        mode,
+        ro_paths: ro,
+        rw_paths: vec![workdir.to_path_buf()],
+        optional_ro_paths: xqua_os::system_optional_ro(network),
+        rw_files: vec![xqua_os::dev_null()],
+        network,
+    }
 }

@@ -302,3 +302,39 @@ fn test_workspace_root_symlink_is_one_root() {
         .expect_err("a symlink spelling is the same root");
     assert_eq!(error.code, "workspace.root_conflict");
 }
+
+#[test]
+fn test_gate_network_and_sandbox() {
+    use xqua_os::SandboxMode;
+
+    let table = base_document(
+        "[\"check\"]",
+        "[[gates.checks]]\nname = \"check\"\nargv = [\"true\"]\nnetwork = true\nsandbox = \"require\"\n",
+    );
+    let parsed = xqua_workspace::parse_toml(&table).expect("table gate");
+    let gate = &parsed.gates[0];
+    assert!(gate.network);
+    assert_eq!(gate.sandbox, SandboxMode::Require);
+
+    let inline = base_document(
+        "[]",
+        "checks = [{ name = \"check\", argv = [\"true\"], network = false, sandbox = \"off\" }]\n",
+    );
+    let parsed = xqua_workspace::parse_toml(&inline).expect("inline gate");
+    assert!(!parsed.gates[0].network);
+    assert_eq!(parsed.gates[0].sandbox, SandboxMode::Off);
+
+    let bad = base_document(
+        "[]",
+        "[[gates.checks]]\nname = \"check\"\nargv = [\"true\"]\nsandbox = \"maybe\"\n",
+    );
+    let error = xqua_workspace::parse_toml(&bad).expect_err("bad sandbox");
+    assert_eq!(error.code, "workspace.invalid_schema");
+
+    let bad_net = base_document(
+        "[]",
+        "[[gates.checks]]\nname = \"check\"\nargv = [\"true\"]\nnetwork = \"yes\"\n",
+    );
+    let error = xqua_workspace::parse_toml(&bad_net).expect_err("bad network");
+    assert_eq!(error.code, "workspace.invalid_schema");
+}

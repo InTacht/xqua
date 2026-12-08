@@ -1358,6 +1358,8 @@ fn test_engine_fixture_oracle() {
     let text = std::fs::read_to_string(&util).expect("util manifest");
     write(&util, &format!("{text}\n[features]\nextra = []\n"));
     let scratch = fx.dir.join("oracle");
+    // The recorder rustc writes argv logs beside the workspace.
+    home_config(&fx.home, "[build]\nsandbox = \"off\"\n");
     let setup = oracle_setup(&fx.ws, &scratch);
     settle();
     for (label, args, populated) in [
@@ -1528,6 +1530,9 @@ fn touch_old(path: &Path) {
 /// `started`, then sleeps), `race` (edits `util/src/lib.rs` once, then
 /// compiles).
 fn hook_toolchain(fx: &Fx) -> (PathBuf, PathBuf) {
+    // The stand-in rustc touches control files beside the workspace, then
+    // execs the real compiler.
+    home_config(&fx.home, "[build]\nsandbox = \"off\"\n");
     let ctl = fx.dir.join("ctl");
     std::fs::create_dir_all(&ctl).expect("ctl");
     let body = format!(
@@ -1952,6 +1957,8 @@ fn test_engine_busy() {
 #[test]
 fn test_engine_lock_timeout_per_wait() {
     let fx = fixture("e2d-lock-renew");
+    // The stand-in rustc holds a lock file the sandbox would not grant.
+    home_config(&fx.home, "[build]\nsandbox = \"off\"\n");
     let ctl = fx.dir.join("ctl");
     std::fs::create_dir_all(&ctl).expect("ctl");
     let pack_lock = fx.home.join("cas/packs/p0.lock");
@@ -2001,6 +2008,8 @@ fn test_compile_window_race() {
 #[test]
 fn test_script_window_race() {
     let fx = fixture("e2d-script-race");
+    // The script rewrites a declared input. Landlock would refuse that write.
+    home_config(&fx.home, "[build]\nsandbox = \"off\"\n");
     // The script rewrites its own declared input while it runs.
     write(
         &fx.ws.join("util/build.rs"),
@@ -2347,6 +2356,8 @@ fn test_links() {
 #[test]
 fn test_pipelining() {
     let fx = fixture("e2d-pipeline");
+    // The stand-in rustc records pipeline order beside the workspace.
+    home_config(&fx.home, "[build]\nsandbox = \"off\"\n");
     // util's lib depends on sys's lib: it may start on sys's metadata.
     let manifest = fx.ws.join("util/Cargo.toml");
     let text = std::fs::read_to_string(&manifest).expect("manifest");
@@ -2431,6 +2442,8 @@ fn git_head(cwd: &Path) -> String {
 #[test]
 fn test_script_git_head() {
     let fx = fixture("e2d-git-head");
+    // `git rev-parse` locks `.git`. The sandbox keeps the workspace read-only.
+    home_config(&fx.home, "[build]\nsandbox = \"off\"\n");
     write(
         &fx.ws.join("util/build.rs"),
         &UTIL_BUILD.replace(
@@ -3186,6 +3199,14 @@ fn test_gate_engine_tree_changed() {
     commit_all(&g.worktree, "stamping script");
     settle();
     g.declare("build", &ENGINE_GATE);
+    // The script writes a source file. A sandboxed gate would refuse that write
+    // before the tree-change check can see it.
+    let mut toml = std::fs::read_to_string(&g.ws_toml).expect("toml");
+    toml = toml.replace(
+        "name = \"build\"\nargv = [\"xqua\", \"build\"]\n",
+        "name = \"build\"\nargv = [\"xqua\", \"build\"]\nsandbox = \"off\"\n",
+    );
+    std::fs::write(&g.ws_toml, toml).expect("toml");
     let gate = g.gate("build", &ENGINE_GATE, &[]);
     assert!(!gate.status.success());
     assert_eq!(error_code(&gate), "gate.tree_changed", "{}", stderr(&gate));

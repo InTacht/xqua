@@ -189,6 +189,7 @@ fn execute(dir: &Path, home: &Home, fs: &LogFs, script: &str) -> (String, Vec<Lo
             base_env: Default::default(),
             scratch: None,
             inherit: Vec::new(),
+            sandbox: None,
             sink: Box::new(NullSink),
         })
         .expect("run");

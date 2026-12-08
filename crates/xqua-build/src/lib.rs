@@ -13,10 +13,11 @@
 //! published at most once per key. A fixed job budget is enforced with
 //! exclusive slot files, so the limit holds across processes.
 //!
-//! `ceiling: no hermetic sandbox, revisit: when untrusted build scripts must be contained`;
+//! `ceiling: Landlock worktree stays read-write for xqua run, revisit: overlayfs inputs`;
 //! `ceiling: fixed per-job reservation, revisit: when jobs need unequal shares`.
 
 mod action;
+mod policy;
 mod result;
 mod scheduler;
 mod tree;
@@ -25,6 +26,7 @@ pub use action::{
     ActionKey, ActionSpec, Budget, Mount, ProcessOutcome, RelPath, ToolId, build_key, resolve_tool,
     tool_at,
 };
+pub use policy::{inflight_ok, replay_ok};
 pub use result::{ResultRecord, load_result, store_result};
 pub use scheduler::{
     CancelToken, EphemeralOutcome, EphemeralRequest, IN_ACTION_ENV, Outcome, RUN_CANCELLED,

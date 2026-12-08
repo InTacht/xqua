@@ -165,6 +165,7 @@ pub fn stop(home: &Home) -> Result<()> {
 }
 
 /// Submit one action and stream its output through `sink` until the result.
+#[allow(clippy::too_many_arguments)]
 pub fn submit(
     home: &Home,
     spec: &ActionSpec,
@@ -173,10 +174,11 @@ pub fn submit(
     checkout: &str,
     no_cache: bool,
     sink: &mut dyn FnMut(Stream, &[u8]),
+    sandbox: Option<&xqua_os::SandboxPolicy>,
 ) -> Result<ResultRecord> {
     let (mut stream, _) = connect(home)?;
     let wire = WireActionSpec::from(spec);
-    let frame = json!({
+    let mut frame = json!({
         "type": "submit_action",
         "spec": wire,
         "workdir": workdir.to_string_lossy(),
@@ -184,6 +186,9 @@ pub fn submit(
         "checkout": checkout,
         "no_cache": no_cache,
     });
+    if let Some(policy) = sandbox {
+        frame["sandbox"] = crate::proto::sandbox_value(policy);
+    }
     write_frame(&mut stream, &frame).map_err(connection)?;
     loop {
         let reply = read_frame(&mut stream).map_err(|_| connection_err("the daemon closed"))?;

@@ -631,6 +631,8 @@ fn test_bridge_nested_refused() {
 #[test]
 fn test_bridge_env_hygiene() {
     let fx = fixture("b2b-env", Opts::default());
+    // The stand-in cargo writes its env dump beside the workspace.
+    home_config(&fx.home, "[build]\nsandbox = \"off\"\n");
     let log = fx.dir.join("cargo-env");
     let real_cargo = real_tool("cargo");
     let toolchain = path_toolchain(
@@ -725,7 +727,7 @@ fn test_bridge_clippy_pinned() {
     let fx = fixture("b2b-clippy", Opts::default());
     let toolchain = path_toolchain(&fx.dir.join("toolchain"), None, None);
     use_path_toolchain(&fx.ws, &toolchain);
-    let pinned = fx.dir.join("pinned-ran");
+    let pinned = fx.ws.join("target/pinned-ran");
     let decoy = fx.dir.join("decoy-ran");
     let clippy = |marker: &Path, tag: &str| {
         format!(
@@ -859,6 +861,8 @@ fn test_bridge_output_and_signals() {
             ..Opts::default()
         },
     );
+    // The stand-in build script writes a marker beside the workspace.
+    home_config(&slow.home, "[build]\nsandbox = \"off\"\n");
     std::fs::write(&flag, "").expect("flag");
     let mut child = command(&slow.home, &slow.ws)
         .args(["build", "--via", "cargo"])
@@ -1736,6 +1740,8 @@ fn test_bridge_fixture_oracle() {
             ..Opts::default()
         },
     );
+    // The recorder rustc writes argv logs beside the workspace.
+    home_config(&fx.home, "[build]\nsandbox = \"off\"\n");
     let bridge_log = fx.dir.join("bridge.log");
     let plain_log = fx.dir.join("plain.log");
     let bridge_tc = path_toolchain(

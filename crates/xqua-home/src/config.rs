@@ -4,7 +4,7 @@
 use std::str::FromStr;
 
 use toml_edit::{DocumentMut, Table};
-use xqua_os::{Error, Result};
+use xqua_os::{Error, Result, SandboxMode};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -67,6 +67,8 @@ pub struct Config {
     /// Seconds after which a run does a full shared GC pass even with the
     /// ledger under budget and nothing pending.
     pub build_shared_gc_interval_secs: u64,
+    /// Sandbox mode for `xqua build`, `check`, and `test`.
+    pub build_sandbox: SandboxMode,
 }
 
 impl Default for Config {
@@ -102,6 +104,7 @@ impl Default for Config {
             build_shared_gc_wait_secs: 30,
             build_shared_gc_busy_skips: 3,
             build_shared_gc_interval_secs: 3600,
+            build_sandbox: SandboxMode::Auto,
         }
     }
 }
@@ -292,6 +295,7 @@ impl Config {
                 defaults.build_shared_gc_interval_secs,
                 &mut warnings,
             )?;
+            config.build_sandbox = sandbox_field(build)?;
             unknown_keys(
                 build,
                 &[
@@ -306,6 +310,7 @@ impl Config {
                     "shared_gc_wait_secs",
                     "shared_gc_busy_skips",
                     "shared_gc_interval_secs",
+                    "sandbox",
                 ],
                 "build",
                 &mut warnings,
@@ -328,7 +333,8 @@ impl Config {
              target_budget_bytes = {}\nlow_disk_bytes = {}\n\
              shared_budget_bytes = {}\nshared_claim_wait_secs = {}\n\
              shared_gc_wait_secs = {}\nshared_gc_busy_skips = {}\n\
-             shared_gc_interval_secs = {}\n",
+             shared_gc_interval_secs = {}\n\
+             sandbox = \"{}\"\n",
             self.jobs_cpu,
             self.mem_bytes,
             self.mem_per_job,
@@ -355,7 +361,8 @@ impl Config {
             self.build_shared_claim_wait_secs,
             self.build_shared_gc_wait_secs,
             self.build_shared_gc_busy_skips,
-            self.build_shared_gc_interval_secs
+            self.build_shared_gc_interval_secs,
+            self.build_sandbox.as_str()
         )
     }
 }
@@ -416,6 +423,20 @@ fn bool_field(table: &Table, name: &str, default: bool, _warnings: &mut [String]
         Some(item) => item
             .as_bool()
             .ok_or_else(|| Error::operational("config.type", format!("{name} must be a boolean"))),
+    }
+}
+
+fn sandbox_field(table: &Table) -> Result<SandboxMode> {
+    match table.get("sandbox") {
+        None => Ok(SandboxMode::Auto),
+        Some(item) => {
+            let text = item.as_str().ok_or_else(|| {
+                Error::operational("config.type", "sandbox must be auto, require, or off")
+            })?;
+            SandboxMode::parse(text).ok_or_else(|| {
+                Error::operational("config.type", "sandbox must be auto, require, or off")
+            })
+        }
     }
 }
 

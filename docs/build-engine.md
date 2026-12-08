@@ -40,7 +40,7 @@ For unsupported target kinds, flags, or projects requiring stock Cargo, `xqua bu
 
 ## Native Build and Test Engine (`xqua-engine`)
 
-`xqua build`, `xqua check`, and `xqua test` (without `--via`) execute natively inside `xqua-engine` (`#![forbid(unsafe_code)]`), invoking `rustc`, `build-script-build`, and `rustdoc` directly through the `xqua-build` scheduler. (`xqua clippy` currently requires `--via cargo`.)
+`xqua build`, `xqua check`, and `xqua test` (without `--via`) execute natively inside `xqua-engine` (`#![forbid(unsafe_code)]`), invoking `rustc`, `build-script-build`, and `rustdoc` directly through the `xqua-build` scheduler. (`xqua clippy` currently requires `--via cargo`.) On Linux, `rustc` and build scripts run under Landlock when the kernel supports it. `[build] sandbox` in the home config is `auto` (enforce when available), `require` (refuse with `sandbox.unsupported` when the kernel cannot enforce the policy), or `off`. Writes are limited to the unit output directory, `target/tmp` for tests, and the action scratch directory. The workspace, toolchain, and system library paths stay read-only. Network is off for dev builds. A cached `off` result is not replayed under `auto` or `require`, and a `network = true` result is not replayed when the request denies network.
 
 ### Supported Surface
 

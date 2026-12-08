@@ -163,8 +163,11 @@ fn run_command(
     extra_env: &[(&str, &str)],
 ) -> Command {
     let mut command = command(&fixture.home, &fixture.worktree);
+    // These actions write marker files outside the worktree. That is the
+    // scheduler probe, not a sandbox case.
     command
         .arg("run")
+        .args(["--sandbox", "off"])
         .args(flags)
         .arg("--")
         .args(argv)
@@ -485,6 +488,8 @@ fn test_requester_kill_kills_orphan_tree() {
                 "--lock-timeout",
                 "5",
                 "run",
+                "--sandbox",
+                "off",
                 "--no-cache",
                 "--",
                 "sh",
@@ -540,8 +545,7 @@ fn test_scheduler_exit_result_window() {
 
     // Without --no-cache the third request replays the stored result.
     let third = command(&fixture.home, &fixture.worktree)
-        .arg("run")
-        .arg("--")
+        .args(["run", "--sandbox", "off", "--"])
         .args(["sh", "-c", &action])
         .output()
         .expect("third run");
@@ -627,7 +631,16 @@ fn count_lines(path: &Path) -> usize {
 #[test]
 fn test_run_signal_death_is_not_success() {
     let fixture = fixture("signal", 4, 8 * 1024 * 1024 * 1024, 2 * 1024 * 1024 * 1024);
-    let argv = ["run", "--json", "--", "sh", "-c", "kill -9 $$"];
+    let argv = [
+        "run",
+        "--sandbox",
+        "off",
+        "--json",
+        "--",
+        "sh",
+        "-c",
+        "kill -9 $$",
+    ];
     let first = try_run(&fixture, &argv);
     assert_eq!(
         first.status.code(),
@@ -737,7 +750,10 @@ fn test_no_cache_executes_after_a_peer_replay() {
     let fixture = fixture("nocache", 4, 8 * 1024 * 1024 * 1024, 2 * 1024 * 1024 * 1024);
     let counter = fixture.dir.join("nocache-counter.txt");
     let command_text = format!("echo run >> {}", counter.to_string_lossy());
-    let first = try_run(&fixture, &["run", "--", "sh", "-c", &command_text]);
+    let first = try_run(
+        &fixture,
+        &["run", "--sandbox", "off", "--", "sh", "-c", &command_text],
+    );
     assert!(first.status.success());
     assert_eq!(count_lines(&counter), 1);
 
@@ -759,7 +775,16 @@ fn test_no_cache_executes_after_a_peer_replay() {
     .expect("hold the action lock");
 
     let mut child = command(&fixture.home, &fixture.worktree)
-        .args(["run", "--no-cache", "--", "sh", "-c", &command_text])
+        .args([
+            "run",
+            "--sandbox",
+            "off",
+            "--no-cache",
+            "--",
+            "sh",
+            "-c",
+            &command_text,
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1188,7 +1213,7 @@ fn test_release_build_ignores_result_window_hook() {
     let fixture = fixture("no-hook", 4, 8 * 1024 * 1024 * 1024, 2 * 1024 * 1024 * 1024);
     let start = Instant::now();
     let out = command(&fixture.home, &fixture.worktree)
-        .args(["run", "--", "true"])
+        .args(["run", "--sandbox", "off", "--", "true"])
         .env("XQUA_TEST_HOOKS", "1")
         .env("XQUA_TEST_RESULT_WINDOW_MS", "60000")
         .output()
@@ -1255,6 +1280,7 @@ fn test_sibling_child_never_holds_action_lock() {
         base_env: BTreeMap::new(),
         scratch: None,
         inherit: Vec::new(),
+        sandbox: None,
         sink: Box::new(NullSink),
     };
     for supervised in [false, true] {

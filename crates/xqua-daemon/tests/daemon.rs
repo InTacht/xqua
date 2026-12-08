@@ -240,6 +240,7 @@ fn test_scheduler_fairness() {
                     "c",
                     false,
                     &mut |_, _| {},
+                    None,
                 )
             })
         })
@@ -298,6 +299,7 @@ fn test_daemon_death_mid_action() {
             "c",
             false,
             &mut |_, _| {},
+            None,
         )
     });
     thread::sleep(Duration::from_millis(250));
@@ -370,7 +372,16 @@ fn test_daemon_kill_kills_orphan_tree() {
         let home_for = home.clone();
         let dir_for = dir.clone();
         let handle = thread::spawn(move || {
-            xqua_daemon::submit(&home_for, &spec, &dir_for, "s", "c", true, &mut |_, _| {})
+            xqua_daemon::submit(
+                &home_for,
+                &spec,
+                &dir_for,
+                "s",
+                "c",
+                true,
+                &mut |_, _| {},
+                None,
+            )
         });
         wait_for_file(&pid_file, Duration::from_secs(10));
         let grandchild: u32 = fs::read_to_string(&pid_file)
@@ -400,7 +411,7 @@ fn test_daemon_kill_kills_orphan_tree() {
         fs::write(&stop, b"stop").expect("stop file");
         let replacement = Daemon::start(&home);
         let spec = action(&["sh", "-c", &script]);
-        let record = xqua_daemon::submit(&home, &spec, &dir, "s", "c", true, &mut |_, _| {})
+        let record = xqua_daemon::submit(&home, &spec, &dir, "s", "c", true, &mut |_, _| {}, None)
             .expect("the retry must execute, not time out on the lock");
         assert_eq!(record.outcome, ProcessOutcome::Exited { exit: 0 });
         drop(replacement);
@@ -450,9 +461,18 @@ fn test_daemon_preserves_invalid_utf8() {
     let _daemon = Daemon::start(&home);
     let spec = action(&["sh", "-c", "printf '\\377\\376\\000\\001'"]);
     let mut got = Vec::new();
-    let record = xqua_daemon::submit(&home, &spec, &dir, "s", "c", false, &mut |_, bytes| {
-        got.extend_from_slice(bytes);
-    })
+    let record = xqua_daemon::submit(
+        &home,
+        &spec,
+        &dir,
+        "s",
+        "c",
+        false,
+        &mut |_, bytes| {
+            got.extend_from_slice(bytes);
+        },
+        None,
+    )
     .expect("submit");
     assert!(record.outcome.is_replayable());
     assert_eq!(got, vec![0xff, 0xfe, 0x00, 0x01]);
@@ -466,9 +486,18 @@ fn test_daemon_preserves_split_multibyte() {
     let script = "head -c 8191 /dev/zero | tr '\\000' a; printf '\\303\\251'";
     let spec = action(&["sh", "-c", script]);
     let mut got = Vec::new();
-    xqua_daemon::submit(&home, &spec, &dir, "s", "c", false, &mut |_, bytes| {
-        got.extend_from_slice(bytes);
-    })
+    xqua_daemon::submit(
+        &home,
+        &spec,
+        &dir,
+        "s",
+        "c",
+        false,
+        &mut |_, bytes| {
+            got.extend_from_slice(bytes);
+        },
+        None,
+    )
     .expect("submit");
     let mut expected = vec![b'a'; 8191];
     expected.extend_from_slice("\u{e9}".as_bytes());
@@ -487,10 +516,18 @@ fn test_daemon_fans_out_live_output() {
         let spec = spec.clone();
         thread::spawn(move || {
             let mut got = Vec::new();
-            let result =
-                xqua_daemon::submit(&home, &spec, &dir, "s", "c", false, &mut |_, bytes| {
+            let result = xqua_daemon::submit(
+                &home,
+                &spec,
+                &dir,
+                "s",
+                "c",
+                false,
+                &mut |_, bytes| {
                     got.extend_from_slice(bytes);
-                });
+                },
+                None,
+            );
             (result.is_ok(), got)
         })
     };
@@ -501,10 +538,18 @@ fn test_daemon_fans_out_live_output() {
         let spec = spec.clone();
         thread::spawn(move || {
             let mut got = Vec::new();
-            let result =
-                xqua_daemon::submit(&home, &spec, &dir, "s", "c", false, &mut |_, bytes| {
+            let result = xqua_daemon::submit(
+                &home,
+                &spec,
+                &dir,
+                "s",
+                "c",
+                false,
+                &mut |_, bytes| {
                     got.extend_from_slice(bytes);
-                });
+                },
+                None,
+            );
             (result.is_ok(), got)
         })
     };
@@ -609,7 +654,8 @@ fn test_daemon_attach_race_stress() {
         let spec = spec.clone();
         let sender = sender.clone();
         thread::spawn(move || {
-            let result = xqua_daemon::submit(&home, &spec, &dir, "s", "c", false, &mut |_, _| {});
+            let result =
+                xqua_daemon::submit(&home, &spec, &dir, "s", "c", false, &mut |_, _| {}, None);
             let _ = sender.send(result.is_ok());
         });
     }
@@ -680,7 +726,7 @@ fn test_daemon_death_during_result_publication() {
         let home = home.clone();
         let dir = dir.clone();
         thread::spawn(move || {
-            xqua_daemon::submit(&home, &spec, &dir, "s", "c", false, &mut |_, _| {})
+            xqua_daemon::submit(&home, &spec, &dir, "s", "c", false, &mut |_, _| {}, None)
         })
     };
     wait_for_file(&counter, Duration::from_secs(10));

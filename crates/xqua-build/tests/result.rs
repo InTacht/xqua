@@ -86,6 +86,7 @@ fn test_output_truncation_records_marker() {
             base_env: Default::default(),
             scratch: None,
             inherit: Vec::new(),
+            sandbox: None,
             sink: Box::new(NullSink),
         })
         .expect("run");
@@ -118,6 +119,7 @@ fn test_action_result_nonzero_replays() {
             base_env: Default::default(),
             scratch: None,
             inherit: Vec::new(),
+            sandbox: None,
             sink: Box::new(NullSink),
         })
         .expect("first run");
@@ -139,6 +141,7 @@ fn test_action_result_nonzero_replays() {
             base_env: Default::default(),
             scratch: None,
             inherit: Vec::new(),
+            sandbox: None,
             sink: Box::new(NullSink),
         })
         .expect("second run");
@@ -177,6 +180,7 @@ fn test_action_result_cancelled_not_replayed() {
             base_env: Default::default(),
             scratch: None,
             inherit: Vec::new(),
+            sandbox: None,
             sink: Box::new(NullSink),
         })
         .expect("first run");
@@ -208,6 +212,7 @@ fn test_action_result_cancelled_not_replayed() {
             base_env: Default::default(),
             scratch: None,
             inherit: Vec::new(),
+            sandbox: None,
             sink: Box::new(NullSink),
         })
         .expect("second run");

@@ -88,6 +88,7 @@ fn test_bridge_lock_order() {
             base_env: Default::default(),
             scratch: None,
             inherit: Vec::new(),
+            sandbox: None,
             sink: Box::new(NullSink),
         })
         .expect("execution under 21 and 27");
@@ -211,6 +212,7 @@ fn test_bridge_lock_order_real_path() {
                 base_env: Default::default(),
                 scratch: None,
                 inherit: Vec::new(),
+                sandbox: None,
                 sink: Box::new(NullSink),
             })
             .expect("cargo under 21 and 27");

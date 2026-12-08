@@ -22,7 +22,7 @@ use xqua_build::{
 };
 use xqua_cas::{BlobKey, Cas, Confirmed, RootConfirm};
 use xqua_home::{Config, Home};
-use xqua_os::{Error, Host, LockHandle, LockMode, Result};
+use xqua_os::{Error, Host, LockHandle, LockMode, Result, SandboxMode, SandboxPolicy};
 
 use crate::{
     Mode,
@@ -185,6 +185,8 @@ pub struct EngineRun {
     pub confirmed: Confirmed,
     /// Summary of executed test suites (`Some` in `Mode::Test`, `None` otherwise).
     pub tests: Option<TestSummary>,
+    /// `landlock-vN`, `unsupported`, or `off`.
+    pub sandbox: String,
 }
 
 /// An engine run holding its vendor dir (21 shared) and its engine dir
@@ -348,6 +350,8 @@ struct ExecJob {
     scratch: Option<PathBuf>,
     /// A duplicate of the unit's claim, inherited by the supervisor group.
     inherit: Vec<std::fs::File>,
+    /// Landlock policy for this unit. Scratch is appended by the scheduler.
+    sandbox: SandboxPolicy,
 }
 
 /// What a publication copies.
@@ -498,6 +502,9 @@ struct Coordinator<'r> {
     fetching: Vec<Option<CompileEntry>>,
     /// A shared run's slot, written once its `meta/` is published.
     pending_slot: Vec<Option<Slot>>,
+    sandbox_mode: SandboxMode,
+    sandbox_network: bool,
+    observed_sandbox: Option<String>,
 }
 
 fn unit_kind(graph: &UnitGraph, unit: usize) -> &'static str {
@@ -525,6 +532,7 @@ fn state_name(state: State) -> &'static str {
 impl PreparedEngine {
     /// Execute the graph. Holds 21 and 26 on this thread; workers take only
     /// 28, 35, 50, and 60.
+    #[allow(clippy::too_many_arguments)]
     pub fn run(
         self,
         host: &Host<'_>,
@@ -533,6 +541,8 @@ impl PreparedEngine {
         sched: &Scheduler<'_>,
         config: &Config,
         cancel: xqua_build::CancelToken,
+        sandbox_mode: SandboxMode,
+        sandbox_network: bool,
     ) -> Result<EngineRun> {
         let PreparedEngine {
             plan,
@@ -546,6 +556,12 @@ impl PreparedEngine {
             root_confirm,
             json_output,
         } = self;
+        let predicted = xqua_os::predict_status(&SandboxPolicy {
+            mode: sandbox_mode,
+            network: sandbox_network,
+            ..SandboxPolicy::default()
+        })
+        .map_err(sandbox_error)?;
         let layout = Layout::new(&plan);
         let root = plan.ctx.root.clone();
         let clock_dir = root.join("target/.xqua-engine/clock");
@@ -650,6 +666,9 @@ impl PreparedEngine {
             notes: Vec::new(),
             fetching: vec![None; n],
             pending_slot: vec![None; n],
+            sandbox_mode,
+            sandbox_network,
+            observed_sandbox: Some(predicted.label()),
             plan: &plan,
         };
         let noop_start = host.clock.mono_ns();
@@ -860,7 +879,22 @@ impl PreparedEngine {
             shared_from,
             confirmed,
             tests,
+            sandbox: co
+                .observed_sandbox
+                .clone()
+                .unwrap_or_else(|| predicted.label()),
         })
+    }
+}
+
+fn sandbox_error(error: std::io::Error) -> Error {
+    if error.kind() == std::io::ErrorKind::Unsupported {
+        Error::operational(
+            "sandbox.unsupported",
+            "Landlock cannot enforce the requested sandbox policy",
+        )
+    } else {
+        Error::operational("sandbox.setup_failed", error.to_string())
     }
 }
 
@@ -1016,6 +1050,7 @@ fn run_job(
                     base_env: job.base_env,
                     scratch: job.scratch,
                     inherit: job.inherit,
+                    sandbox: Some(job.sandbox),
                     sink: Box::new(sink),
                 })
                 .map(|outcome| outcome.record().clone());
@@ -1399,6 +1434,9 @@ impl Coordinator<'_> {
                 };
                 self.reports[unit].action_key = Some(record.key.clone());
                 self.reports[unit].duration_ms = record.duration_ms;
+                if !record.sandbox.is_empty() {
+                    self.observed_sandbox = Some(record.sandbox.clone());
+                }
                 match record.outcome {
                     ProcessOutcome::Exited { exit: 0 } => {
                         if let Some(job) = self.finish_ok(unit, &record, &t0)? {
@@ -2490,7 +2528,57 @@ impl Coordinator<'_> {
             },
             scratch: shared.then(|| self.store.use_scratch(&self.pre[unit])),
             inherit,
+            sandbox: self.unit_policy(unit, is_run),
         })))
+    }
+
+    /// Landlock allowlist for one unit. `vendor_dir` is optional so a
+    /// workspace with no registry crates does not fail closed. External path
+    /// dependencies outside the workspace root are read-only. Scratch is
+    /// added by the scheduler after it creates `TMPDIR`.
+    fn unit_policy(&self, unit: usize, is_run: bool) -> SandboxPolicy {
+        let root = &self.plan.ctx.root;
+        let mut rw = Vec::new();
+        if is_run {
+            rw.push(self.run_out[unit].clone());
+        } else {
+            rw.push(rustc_args::artifacts(self.graph(), &self.layout, unit).out_dir);
+            if matches!(self.graph().units[unit].key.target, Target::Test(_)) {
+                rw.push(root.join("target/tmp"));
+            }
+        }
+        let mut ro = vec![
+            root.clone(),
+            self.plan.sysroot.clone(),
+            self.layout.engine_dir.clone(),
+            self.store.root().join("r"),
+            self.store.root().join("u"),
+        ];
+        if let Some(dir) = xqua_os::toolchain_root(&self.plan.inputs.toolchain.rustc) {
+            ro.push(dir);
+        }
+        if let Some(dir) = xqua_os::toolchain_link_root(&self.plan.inputs.toolchain.rustc) {
+            ro.push(dir);
+        }
+        ro.push(self.plan.inputs.toolchain.rustc.clone());
+        for pkg in &self.plan.graph.packages {
+            if pkg.registry.is_none() && !pkg.manifest.dir.starts_with(root) {
+                ro.push(pkg.manifest.dir.clone());
+            }
+        }
+        let mut optional = xqua_os::system_optional_ro(self.sandbox_network);
+        optional.push(self.plan.inputs.vendor_dir.clone());
+        SandboxPolicy {
+            mode: self.sandbox_mode,
+            ro_paths: ro,
+            rw_paths: rw,
+            optional_ro_paths: optional,
+            rw_files: vec![
+                xqua_os::dev_null(),
+                self.layout.engine_dir.join("jobserver.fifo"),
+            ],
+            network: self.sandbox_network,
+        }
     }
 
     /// Print a unit's captured output: rendered diagnostics (registry warnings

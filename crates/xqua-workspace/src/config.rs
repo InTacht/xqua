@@ -9,7 +9,7 @@ use std::str::FromStr;
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value, value};
 use xqua_cas::hash::argv_digest;
 use xqua_git::{GitRef, RepoId, validate_oid};
-use xqua_os::{Error, Result};
+use xqua_os::{Error, Result, SandboxMode};
 
 use crate::{
     model::{GateSpec, Member},
@@ -406,19 +406,70 @@ fn gate_from_table(table: &Table) -> Result<GateSpec> {
     check_gate_keys(table.iter().map(|(key, _)| key), "gate check")?;
     let name = required_str(table.get("name"), "gate name")?;
     let argv = argv_from_item(table.get("argv"))?;
-    Ok(gate(name, argv))
+    let network = optional_bool_item(table.get("network"))?;
+    let sandbox = optional_sandbox_item(table.get("sandbox"))?;
+    Ok(gate(name, argv, network, sandbox))
 }
 
 fn gate_from_inline(table: &InlineTable) -> Result<GateSpec> {
     check_gate_keys(table.iter().map(|(key, _)| key), "gate check")?;
     let name = required_inline_str(table.get("name"), "gate name")?;
     let argv = argv_from_inline(table.get("argv"))?;
-    Ok(gate(name, argv))
+    let network = optional_bool_value(table.get("network"))?;
+    let sandbox = optional_sandbox_value(table.get("sandbox"))?;
+    Ok(gate(name, argv, network, sandbox))
+}
+
+fn optional_bool_item(item: Option<&Item>) -> Result<bool> {
+    match item {
+        None => Ok(false),
+        Some(item) => item.as_bool().ok_or_else(|| {
+            Error::operational("workspace.invalid_schema", "gate network must be a boolean")
+        }),
+    }
+}
+
+fn optional_bool_value(item: Option<&Value>) -> Result<bool> {
+    match item {
+        None => Ok(false),
+        Some(value) => value.as_bool().ok_or_else(|| {
+            Error::operational("workspace.invalid_schema", "gate network must be a boolean")
+        }),
+    }
+}
+
+fn optional_sandbox_item(item: Option<&Item>) -> Result<SandboxMode> {
+    match item {
+        None => Ok(SandboxMode::Auto),
+        Some(item) => parse_sandbox(item.as_str()),
+    }
+}
+
+fn optional_sandbox_value(item: Option<&Value>) -> Result<SandboxMode> {
+    match item {
+        None => Ok(SandboxMode::Auto),
+        Some(value) => parse_sandbox(value.as_str()),
+    }
+}
+
+fn parse_sandbox(text: Option<&str>) -> Result<SandboxMode> {
+    let Some(text) = text else {
+        return Err(Error::operational(
+            "workspace.invalid_schema",
+            "gate sandbox must be auto, require, or off",
+        ));
+    };
+    SandboxMode::parse(text).ok_or_else(|| {
+        Error::operational(
+            "workspace.invalid_schema",
+            "gate sandbox must be auto, require, or off",
+        )
+    })
 }
 
 fn check_gate_keys<'a>(keys: impl Iterator<Item = &'a str>, what: &str) -> Result<()> {
     for key in keys {
-        if !matches!(key, "name" | "argv") {
+        if !matches!(key, "name" | "argv" | "network" | "sandbox") {
             return Err(Error::operational(
                 "workspace.unknown_key",
                 format!("unknown key {key} in a {what}"),
@@ -428,11 +479,13 @@ fn check_gate_keys<'a>(keys: impl Iterator<Item = &'a str>, what: &str) -> Resul
     Ok(())
 }
 
-fn gate(name: String, argv: Vec<String>) -> GateSpec {
+fn gate(name: String, argv: Vec<String>, network: bool, sandbox: SandboxMode) -> GateSpec {
     GateSpec {
         argv_digest: argv_digest(&argv),
         name,
         argv,
+        network,
+        sandbox,
     }
 }
 
