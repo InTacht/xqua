@@ -1,0 +1,570 @@
+//! Linux Landlock ruleset construction. The child applies the ruleset in
+//! `pre_exec` with two async-signal-safe calls. Other targets return a
+//! status and do not spawn under `SandboxMode::Require`.
+
+#![allow(unsafe_code)]
+
+use std::{io, path::Path, process::Command};
+
+use crate::sandbox::{SandboxMode, SandboxPolicy, SandboxStatus};
+
+/// Decide the status for `mode` given a probed ABI.
+/// `network` false on ABI below 4 cannot deny TCP, so `Require` fails.
+pub fn resolve_status(
+    mode: SandboxMode,
+    network: bool,
+    abi: Option<u32>,
+) -> io::Result<SandboxStatus> {
+    if mode == SandboxMode::Off {
+        return Ok(SandboxStatus::Off);
+    }
+    let Some(abi) = abi else {
+        return if mode == SandboxMode::Require {
+            Err(unsupported())
+        } else {
+            Ok(SandboxStatus::Unsupported)
+        };
+    };
+    if abi < 1 {
+        return if mode == SandboxMode::Require {
+            Err(unsupported())
+        } else {
+            Ok(SandboxStatus::Unsupported)
+        };
+    }
+    let net_enforced = !network && abi >= 4;
+    if mode == SandboxMode::Require && !network && abi < 4 {
+        return Err(unsupported());
+    }
+    Ok(SandboxStatus::Enforced { abi, net_enforced })
+}
+
+/// Status a spawn with this policy would record, without building a ruleset.
+pub fn predict_status(policy: &SandboxPolicy) -> io::Result<SandboxStatus> {
+    resolve_status(policy.mode, policy.network, probe_landlock_abi())
+}
+
+/// True when `Require` can be satisfied for this `network` flag.
+pub fn require_satisfiable(network: bool) -> bool {
+    resolve_status(SandboxMode::Require, network, probe_landlock_abi()).is_ok()
+}
+
+/// Probed Landlock ABI, or `None` when the kernel or the OS has no Landlock.
+pub fn probe_landlock_abi() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        cached_abi()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+fn unsupported() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "sandbox.unsupported")
+}
+
+fn setup(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("sandbox.setup_failed: {error}"))
+}
+
+/// A ruleset built in the parent. Drop it only after `Command::spawn` returns.
+pub struct PreparedSandbox {
+    status: SandboxStatus,
+    #[cfg(target_os = "linux")]
+    ruleset: Option<std::os::fd::OwnedFd>,
+}
+
+impl PreparedSandbox {
+    /// No Landlock. The recorded status is `off`.
+    pub fn inactive() -> Self {
+        Self {
+            status: SandboxStatus::Off,
+            #[cfg(target_os = "linux")]
+            ruleset: None,
+        }
+    }
+
+    /// The status to record for this spawn.
+    pub fn status(&self) -> SandboxStatus {
+        self.status.clone()
+    }
+
+    /// Register the `pre_exec` hook. On non-Linux this is a no-op.
+    pub fn install(&self, cmd: &mut Command) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let Some(fd) = self.ruleset.as_ref().map(|fd| fd.as_raw_fd()) else {
+                return;
+            };
+            unsafe {
+                use std::os::unix::process::CommandExt;
+                cmd.pre_exec(move || restrict(fd));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = cmd;
+        }
+    }
+}
+
+/// Build a ruleset for `policy`, plus file rules for `tool_path` and `supervisor`.
+pub fn prepare_sandbox(
+    policy: &SandboxPolicy,
+    tool_path: &Path,
+    supervisor: Option<&Path>,
+) -> io::Result<PreparedSandbox> {
+    let status = resolve_status(policy.mode, policy.network, probe_landlock_abi())?;
+    if !status.is_enforced() {
+        return Ok(PreparedSandbox {
+            status,
+            #[cfg(target_os = "linux")]
+            ruleset: None,
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let abi = match status {
+            SandboxStatus::Enforced { abi, .. } => abi,
+            _ => 0,
+        };
+        let ruleset = build_ruleset(policy, tool_path, supervisor, abi)?;
+        Ok(PreparedSandbox {
+            status,
+            ruleset: Some(ruleset),
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (policy, tool_path, supervisor);
+        Ok(PreparedSandbox { status })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn restrict(ruleset_fd: std::os::fd::RawFd) -> io::Result<()> {
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn cached_abi() -> Option<u32> {
+    use std::sync::OnceLock;
+    static ABI: OnceLock<Option<u32>> = OnceLock::new();
+    *ABI.get_or_init(probe_once)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_once() -> Option<u32> {
+    // LANDLOCK_CREATE_RULESET_VERSION asks the kernel for its ABI.
+    const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<libc::c_void>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    if rc > 0 { Some(rc as u32) } else { None }
+}
+
+#[cfg(target_os = "linux")]
+fn build_ruleset(
+    policy: &SandboxPolicy,
+    tool_path: &Path,
+    supervisor: Option<&Path>,
+    abi: u32,
+) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::{
+        fd::{FromRawFd, OwnedFd},
+        unix::io::AsRawFd,
+    };
+
+    const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+    let handled_fs = handled_access_fs(abi);
+    let handled_net = if abi >= 4 && !policy.network {
+        BIND_TCP | CONNECT_TCP
+    } else {
+        0
+    };
+    let attr = RulesetAttr {
+        handled_access_fs: handled_fs,
+        handled_access_net: handled_net,
+    };
+    let size = if abi >= 4 {
+        std::mem::size_of::<RulesetAttr>()
+    } else {
+        std::mem::size_of::<u64>()
+    };
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            &attr as *const RulesetAttr,
+            size,
+            0u32,
+        )
+    };
+    if rc < 0 {
+        return Err(setup(io::Error::last_os_error()));
+    }
+    let ruleset = unsafe { OwnedFd::from_raw_fd(rc as std::os::fd::RawFd) };
+    set_cloexec(ruleset.as_raw_fd())?;
+
+    for path in &policy.ro_paths {
+        add_path(
+            ruleset.as_raw_fd(),
+            path,
+            false,
+            false,
+            handled_fs,
+            LANDLOCK_RULE_PATH_BENEATH,
+        )?;
+    }
+    for path in &policy.optional_ro_paths {
+        add_path(
+            ruleset.as_raw_fd(),
+            path,
+            false,
+            true,
+            handled_fs,
+            LANDLOCK_RULE_PATH_BENEATH,
+        )?;
+    }
+    for path in &policy.rw_paths {
+        add_path(
+            ruleset.as_raw_fd(),
+            path,
+            true,
+            false,
+            handled_fs,
+            LANDLOCK_RULE_PATH_BENEATH,
+        )?;
+    }
+    for path in &policy.rw_files {
+        add_file(
+            ruleset.as_raw_fd(),
+            path,
+            true,
+            handled_fs,
+            LANDLOCK_RULE_PATH_BENEATH,
+        )?;
+    }
+    add_file(
+        ruleset.as_raw_fd(),
+        tool_path,
+        false,
+        handled_fs,
+        LANDLOCK_RULE_PATH_BENEATH,
+    )?;
+    if let Some(supervisor) = supervisor {
+        add_file(
+            ruleset.as_raw_fd(),
+            supervisor,
+            false,
+            handled_fs,
+            LANDLOCK_RULE_PATH_BENEATH,
+        )?;
+    }
+    Ok(ruleset)
+}
+
+#[cfg(target_os = "linux")]
+fn set_cloexec(fd: std::os::fd::RawFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(setup(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn add_path(
+    ruleset: std::os::fd::RawFd,
+    path: &Path,
+    write: bool,
+    optional: bool,
+    handled_fs: u64,
+    rule_type: u32,
+) -> io::Result<()> {
+    match open_path(path) {
+        Ok(fd) => add_fd(ruleset, fd, write, handled_fs, rule_type),
+        Err(error) if optional && is_missing(&error) => Ok(()),
+        Err(error) => Err(setup(error)),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn add_file(
+    ruleset: std::os::fd::RawFd,
+    path: &Path,
+    write: bool,
+    handled_fs: u64,
+    rule_type: u32,
+) -> io::Result<()> {
+    let fd = open_path(path).map_err(setup)?;
+    add_fd(ruleset, fd, write, handled_fs, rule_type)
+}
+
+#[cfg(target_os = "linux")]
+fn add_fd(
+    ruleset: std::os::fd::RawFd,
+    fd: std::os::fd::OwnedFd,
+    write: bool,
+    handled_fs: u64,
+    rule_type: u32,
+) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let raw = fd.as_raw_fd();
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(raw, &mut stat) } != 0 {
+        return Err(setup(io::Error::last_os_error()));
+    }
+    let is_dir = (stat.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+    let access = access_mask(write, is_dir, handled_fs);
+    let attr = PathBeneathAttr {
+        allowed_access: access,
+        parent_fd: raw,
+    };
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_add_rule,
+            ruleset,
+            rule_type,
+            &attr as *const PathBeneathAttr,
+            0u32,
+        )
+    };
+    if rc != 0 {
+        return Err(setup(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn open_path(path: &Path) -> io::Result<std::os::fd::OwnedFd> {
+    use std::{
+        ffi::CString,
+        os::{fd::FromRawFd, unix::ffi::OsStrExt},
+    };
+    let bytes = path.as_os_str().as_bytes();
+    let c_path = CString::new(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul in sandbox path"))?;
+    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if fd < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_missing(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(code) if code == libc::ENOENT || code == libc::ENOTDIR
+    )
+}
+
+#[cfg(target_os = "linux")]
+const EXECUTE: u64 = 1 << 0;
+#[cfg(target_os = "linux")]
+const WRITE_FILE: u64 = 1 << 1;
+#[cfg(target_os = "linux")]
+const READ_FILE: u64 = 1 << 2;
+#[cfg(target_os = "linux")]
+const READ_DIR: u64 = 1 << 3;
+#[cfg(target_os = "linux")]
+const BIND_TCP: u64 = 1 << 0;
+#[cfg(target_os = "linux")]
+const CONNECT_TCP: u64 = 1 << 1;
+
+#[cfg(target_os = "linux")]
+fn handled_access_fs(abi: u32) -> u64 {
+    // ABI v1 file and directory rights, bits 0 through 12.
+    let mut mask = 0x1fff_u64;
+    if abi >= 2 {
+        mask |= 1 << 13; // REFER
+    }
+    if abi >= 3 {
+        mask |= 1 << 14; // TRUNCATE
+    }
+    mask
+}
+
+#[cfg(target_os = "linux")]
+fn access_mask(write: bool, is_dir: bool, handled: u64) -> u64 {
+    let mask = if is_dir {
+        if write {
+            handled
+        } else {
+            EXECUTE | READ_FILE | READ_DIR
+        }
+    } else if write {
+        EXECUTE | READ_FILE | WRITE_FILE | (1 << 14)
+    } else {
+        EXECUTE | READ_FILE
+    };
+    mask & handled
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct RulesetAttr {
+    handled_access_fs: u64,
+    handled_access_net: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C, packed)]
+struct PathBeneathAttr {
+    allowed_access: u64,
+    parent_fd: libc::c_int,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn resolve_require_refuses_a_missing_kernel() {
+        let error = resolve_status(SandboxMode::Require, false, None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(
+            resolve_status(SandboxMode::Auto, false, None)
+                .unwrap()
+                .label()
+                .eq("unsupported")
+        );
+        assert_eq!(
+            resolve_status(SandboxMode::Off, true, Some(7))
+                .unwrap()
+                .label(),
+            "off"
+        );
+    }
+
+    #[test]
+    fn resolve_require_refuses_tcp_below_abi_4() {
+        let error = resolve_status(SandboxMode::Require, false, Some(3)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        let status = resolve_status(SandboxMode::Require, true, Some(3)).unwrap();
+        assert_eq!(
+            status,
+            SandboxStatus::Enforced {
+                abi: 3,
+                net_enforced: false
+            }
+        );
+        let status = resolve_status(SandboxMode::Auto, false, Some(4)).unwrap();
+        assert_eq!(
+            status,
+            SandboxStatus::Enforced {
+                abi: 4,
+                net_enforced: true
+            }
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_abi_and_file_rules() {
+        let abi = probe_landlock_abi().expect("this kernel exposes Landlock");
+        assert!(abi >= 4, "expected Landlock ABI >= 4, got {abi}");
+        let dir = xqua_test_support::scratch("landlock-masks");
+        let file = dir.join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let policy = SandboxPolicy {
+            mode: SandboxMode::Require,
+            ro_paths: vec![file],
+            rw_paths: vec![dir],
+            optional_ro_paths: vec![PathBuf::from("/no/such/landlock/optional")],
+            rw_files: vec![crate::sandbox::dev_null()],
+            network: false,
+        };
+        let tool = std::env::current_exe().unwrap();
+        let prepared = prepare_sandbox(&policy, &tool, None).expect("ruleset");
+        assert!(prepared.status().label().starts_with("landlock-v"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_write_and_tcp() {
+        let abi = probe_landlock_abi().expect("Landlock");
+        assert!(abi >= 4, "expected ABI >= 4, got {abi}");
+        let root = xqua_test_support::scratch("landlock-live");
+        let inside = root.join("in");
+        let outside = root.join("out");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let sh = PathBuf::from("/bin/sh");
+        let policy = |network: bool| SandboxPolicy {
+            mode: SandboxMode::Require,
+            ro_paths: Vec::new(),
+            rw_paths: vec![inside.clone()],
+            optional_ro_paths: crate::sandbox::system_optional_ro(network),
+            rw_files: vec![crate::sandbox::dev_null()],
+            network,
+        };
+
+        let ok = spawn_status(
+            &sh,
+            &policy(false),
+            &[
+                "-c",
+                "printf ok > \"$1/ok\"",
+                "sh",
+                &inside.to_string_lossy(),
+            ],
+        );
+        assert_eq!(ok, 0, "write inside RW root");
+        assert_eq!(std::fs::read(inside.join("ok")).unwrap(), b"ok");
+
+        let denied = spawn_status(
+            &sh,
+            &policy(false),
+            &[
+                "-c",
+                "printf no > \"$1/no\"",
+                "sh",
+                &outside.to_string_lossy(),
+            ],
+        );
+        assert_ne!(denied, 0, "write outside RW root");
+        assert!(!outside.join("no").exists());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        let python = PathBuf::from("/usr/bin/python3");
+        let script = "import socket,sys; socket.create_connection(('127.0.0.1', int(sys.argv[1])))";
+        let blocked = spawn_status(&python, &policy(false), &["-c", script, &port]);
+        assert_ne!(blocked, 0, "TCP connect with network=false");
+        let allowed = spawn_status(&python, &policy(true), &["-c", script, &port]);
+        assert_eq!(allowed, 0, "TCP connect with network=true");
+        drop(listener);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_status(tool: &Path, policy: &SandboxPolicy, args: &[&str]) -> i32 {
+        let mut cmd = Command::new(tool);
+        cmd.args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let prepared = prepare_sandbox(policy, tool, None).expect("prepare");
+        prepared.install(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn");
+        drop(prepared);
+        child.wait().expect("wait").code().unwrap_or(1)
+    }
+}

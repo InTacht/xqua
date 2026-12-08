@@ -45,6 +45,7 @@ pub fn stop(_home: &Home) -> Result<()> {
 }
 
 /// Submission is unavailable.
+#[allow(clippy::too_many_arguments)]
 pub fn submit(
     _home: &Home,
     _spec: &ActionSpec,
@@ -53,6 +54,7 @@ pub fn submit(
     _checkout: &str,
     _no_cache: bool,
     _sink: &mut dyn FnMut(Stream, &[u8]),
+    _sandbox: Option<&xqua_os::SandboxPolicy>,
 ) -> Result<ResultRecord> {
     Err(unsupported())
 }

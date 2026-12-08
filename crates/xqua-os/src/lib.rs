@@ -20,6 +20,7 @@ mod lock;
 mod probe;
 mod process;
 mod real;
+mod sandbox;
 mod seam;
 mod sharing;
 mod short;
@@ -40,13 +41,18 @@ pub use lock::{
 pub use probe::spawn_probe;
 pub use process::{ProcessTree, SupervisedCommand};
 pub use real::{NoFailpoints, RealClock, RealFs};
+pub use sandbox::{
+    SandboxMode, SandboxPolicy, SandboxStatus, dev_null, system_optional_ro, toolchain_link_root,
+    toolchain_root,
+};
 pub use seam::{
     Clock, DirEntry, Failpoints, Fault, FileMode, Fs, FsKind, Host, LockHandle, LockMode, Meta,
 };
 pub use sharing::{DirLink, FsCaps, Sharing, probe, share_file};
 pub use short::short_path;
 pub use sys::{
-    inherit_in_child, install_termination_flag, kill_group, run_supervisor_if_requested,
+    PreparedSandbox, inherit_in_child, install_termination_flag, kill_group, predict_status,
+    prepare_sandbox, probe_landlock_abi, require_satisfiable, run_supervisor_if_requested,
     set_inheritable, termination_requested,
 };
 pub use trash::trash;

@@ -2,7 +2,8 @@
 
 use std::path::PathBuf;
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
+use xqua_os::SandboxMode;
 
 use crate::scope::ScopePolicy;
 
@@ -58,6 +59,18 @@ pub struct GateSpec {
     pub argv: Vec<String>,
     /// `argv_digest(argv)` under `xqua/argv/v1`.
     pub argv_digest: String,
+    /// Allow TCP bind and connect for this gate. Default false.
+    pub network: bool,
+    /// Sandbox mode for this gate. Default `auto`.
+    #[serde(serialize_with = "serialize_sandbox_mode")]
+    pub sandbox: SandboxMode,
+}
+
+fn serialize_sandbox_mode<S: Serializer>(
+    mode: &SandboxMode,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(mode.as_str())
 }
 
 /// How a checkout record came to exist.

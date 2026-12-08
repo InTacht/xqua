@@ -105,7 +105,9 @@ impl SysChild {
     ///
     /// `ceiling: a command that calls setsid escapes the group kill, revisit:
     /// cgroups`.
-    pub fn spawn_supervised(spec: &crate::process::SupervisedCommand<'_>) -> io::Result<Self> {
+    pub fn spawn_supervised(
+        spec: &crate::process::SupervisedCommand<'_>,
+    ) -> io::Result<(Self, crate::sandbox::SandboxStatus)> {
         if spec.argv.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -136,14 +138,26 @@ impl SysChild {
             command.env(name, value);
         }
         command.process_group(0);
+        let prepared = match spec.sandbox {
+            Some(policy) => {
+                crate::sys::prepare_sandbox(policy, spec.tool_path, Some(spec.supervisor))?
+            }
+            None => crate::sys::PreparedSandbox::inactive(),
+        };
+        prepared.install(&mut command);
+        let status = prepared.status();
         let child = command.spawn()?;
+        drop(prepared);
         // This process keeps only the write end; the supervisor owns the read
         // end after the exec.
         drop(read);
-        Ok(Self {
-            child,
-            _death: Some(write),
-        })
+        Ok((
+            Self {
+                child,
+                _death: Some(write),
+            },
+            status,
+        ))
     }
 
     pub fn id(&self) -> u32 {

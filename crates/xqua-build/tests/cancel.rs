@@ -95,6 +95,7 @@ fn test_scheduler_cancel_tree() {
             base_env: Default::default(),
             scratch: None,
             inherit: Vec::new(),
+            sandbox: None,
             sink: Box::new(NullSink),
         })
         .expect("run");
@@ -271,6 +272,7 @@ fn probed_run(tag: &str, argv: &[&str], cancel_ms: Option<u64>) -> (ProcessOutco
             base_env: Default::default(),
             scratch: None,
             inherit: Vec::new(),
+            sandbox: None,
             sink: Box::new(NullSink),
         })
         .expect("run");

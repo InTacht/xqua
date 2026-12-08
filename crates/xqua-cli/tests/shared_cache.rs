@@ -665,6 +665,8 @@ fn test_shared_foreign_content() {
             "fn main() {\n    println!(\"{}\", extfile::get());\n}\n",
             None,
         );
+        // The script reads a file outside every checkout. Landlock would deny it.
+        fx.config("[build]\nsandbox = \"off\"\n");
         write(&input, "one\n");
         touch_old(&input);
         let a = fx.checkout("a", "");
@@ -1061,6 +1063,8 @@ fn test_shared_claim_bypass() {
 #[test]
 fn test_shared_claim_inherited_by_supervisor() {
     let fx = standard("shared-claim-inherit");
+    // The script writes `<ctl>/started` and spawns a waiter outside the sandbox.
+    fx.config("[build]\nsandbox = \"off\"\n");
     let one = fx.checkout("one", "");
     let two = fx.checkout("two", "");
     settle();

@@ -60,6 +60,13 @@ pub struct ResultRecord {
     pub checkout: String,
     /// Host label.
     pub host: String,
+    /// `landlock-vN`, `unsupported`, `off`, or empty for a record written
+    /// before sandbox status existed.
+    #[serde(default)]
+    pub sandbox: String,
+    /// True when the execution was allowed to bind and connect TCP.
+    #[serde(default)]
+    pub network: bool,
 }
 
 /// Store a result record under its action key, before the action lock is

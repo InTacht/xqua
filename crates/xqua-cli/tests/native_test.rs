@@ -1292,6 +1292,12 @@ fn recorder_toolchain(dir: &Path, rustc_log: &Path, rustdoc_log: &Path) -> PathB
 #[test]
 fn test_test_oracle_cargo_1971() {
     let fx = fixture("native-test-oracle");
+    // The recorder rustc and rustdoc write argv logs beside the workspace.
+    std::fs::write(
+        fx.home.join("config.toml"),
+        "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n[build]\nsandbox = \"off\"\n",
+    )
+    .expect("config");
     let scratch = fx.dir.join("oracle");
     let engine_rustc_log = scratch.join("engine-rustc.log");
     let plain_rustc_log = scratch.join("plain-rustc.log");

@@ -86,9 +86,11 @@ struct Fx {
 fn fixture(tag: &str, libs: usize) -> Fx {
     let dir = xqua_test_support::scratch(tag);
     let home = dir.join("home");
+    // The probe rustc counts jobs by creating files in `live/`, outside every
+    // unit output directory. Landlock would deny that, so this fixture opts out.
     write(
         &home.join("config.toml"),
-        "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n",
+        "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n[build]\nsandbox = \"off\"\n",
     );
     let ws = dir.join("ws");
     let names: Vec<String> = (0..libs).map(|i| format!("l{i}")).collect();

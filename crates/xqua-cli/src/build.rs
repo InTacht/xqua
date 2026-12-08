@@ -247,6 +247,7 @@ fn build_context(
 /// seals the action evidence. `inputs` is the gate's committed-HEAD tree; a
 /// dev run hashes the worktree's file list like `xqua run`. With `json`,
 /// cargo's stdout is written to stderr.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_bridge(
     home: &Home,
     host: &Host<'_>,
@@ -255,6 +256,8 @@ pub fn execute_bridge(
     purpose: Purpose,
     inputs: Option<BTreeMap<Mount, TreeHash>>,
     json: bool,
+    sandbox_mode: xqua_os::SandboxMode,
+    network: bool,
 ) -> Result<BridgeDone> {
     let ctx = build_context(home, host, context, purpose)?;
     let root = ctx.root.clone();
@@ -300,6 +303,14 @@ pub fn execute_bridge(
         );
         error
     };
+    let bridge_paths = (
+        plan.workspace_root.clone(),
+        plan.target_dir.clone(),
+        plan.build_dir.clone(),
+        plan.cargo_home.clone(),
+        plan.vendor_dir.clone(),
+        plan.toolchain.rustc.clone(),
+    );
     let notes = xqua_bridge::preflight_gc(host, home, &cas, &plan).map_err(failed)?;
     append_notes(&events, &actor, &subject, notes);
     let mut prepared = xqua_bridge::prepare(host, home, &cas, plan).map_err(failed)?;
@@ -322,6 +333,19 @@ pub fn execute_bridge(
         }
     };
     let spec = prepared.action_spec(inputs);
+    for path in [
+        &bridge_paths.0,
+        &bridge_paths.1,
+        &bridge_paths.2,
+        &bridge_paths.3,
+    ] {
+        std::fs::create_dir_all(path).map_err(|error| {
+            Error::from_io(
+                "sandbox.setup_failed",
+                std::io::Error::new(error.kind(), format!("{}: {error}", path.display())),
+            )
+        })?;
+    }
     let config = home.config(host)?;
     let mut scheduler = Scheduler::new(home, host, Budget::from_config(&config));
     if let Ok(exe) = std::env::current_exe() {
@@ -340,6 +364,7 @@ pub fn execute_bridge(
             base_env: Default::default(),
             scratch: None,
             inherit: Vec::new(),
+            sandbox: Some(bridge_sandbox(&bridge_paths, sandbox_mode, network)),
             sink: if json {
                 Box::new(EnvelopeSink)
             } else {
@@ -404,7 +429,18 @@ pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Valu
     })?;
     let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
     let context = resolve_context(home, host, cli.input.as_deref(), &cwd)?;
-    let done = execute_bridge(home, host, &context, &args, Purpose::Dev, None, cli.json)?;
+    let sandbox_mode = home.config(host)?.build_sandbox;
+    let done = execute_bridge(
+        home,
+        host,
+        &context,
+        &args,
+        Purpose::Dev,
+        None,
+        cli.json,
+        sandbox_mode,
+        false,
+    )?;
     let home = &home.renew_lock_deadline(host.clock.mono_ns());
     let actor = actor_for(&context);
     let subject = subject_for(&context);
@@ -445,6 +481,7 @@ pub struct EngineDone {
 /// The caller seals the action evidence. `inputs` is a gate's committed-HEAD
 /// tree; a dev run hashes the worktree's file list like `xqua run`. With
 /// `json`, test output routes to stderr so stdout stays pure JSON.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_engine(
     home: &Home,
     host: &Host<'_>,
@@ -453,6 +490,8 @@ pub fn execute_engine(
     purpose: Purpose,
     inputs: Option<BTreeMap<Mount, TreeHash>>,
     json: bool,
+    sandbox_mode: xqua_os::SandboxMode,
+    network: bool,
 ) -> Result<EngineDone> {
     if purpose == Purpose::Gate && host.deferred().is_some() {
         return Err(Error::invariant(
@@ -571,6 +610,8 @@ pub fn execute_engine(
             &scheduler,
             &config,
             xqua_build::CancelToken::new(),
+            sandbox_mode,
+            network,
         )
         .map_err(&failed)?;
     // The build may have outlasted `--lock-timeout`; it bounds each wait.
@@ -812,6 +853,44 @@ pub fn engine_value(done: &EngineDone, evidence: &str) -> Value {
     data
 }
 
+fn bridge_sandbox(
+    paths: &(
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ),
+    mode: xqua_os::SandboxMode,
+    network: bool,
+) -> xqua_os::SandboxPolicy {
+    let (workspace_root, target_dir, build_dir, cargo_home, vendor_dir, rustc) = paths;
+    let mut ro = Vec::new();
+    if let Some(dir) = xqua_os::toolchain_root(rustc) {
+        ro.push(dir);
+    }
+    if let Some(dir) = xqua_os::toolchain_link_root(rustc) {
+        ro.push(dir);
+    }
+    ro.push(rustc.clone());
+    let mut optional = xqua_os::system_optional_ro(network);
+    optional.push(vendor_dir.clone());
+    xqua_os::SandboxPolicy {
+        mode,
+        ro_paths: ro,
+        rw_paths: vec![
+            workspace_root.clone(),
+            target_dir.clone(),
+            build_dir.clone(),
+            cargo_home.clone(),
+        ],
+        optional_ro_paths: optional,
+        rw_files: vec![xqua_os::dev_null()],
+        network,
+    }
+}
+
 fn io_value() -> Value {
     let io = xqua_os::io_stats();
     json!({"fsyncs": io.fsyncs, "dirs_read": io.dirs_read})
@@ -839,6 +918,7 @@ fn run_engine(
     let wal_fs = xqua_os::WalFs::new(base_fs, &wal);
     let dev_host = Host::new(&wal_fs, host.clock, host.fp);
     let finish = (|| -> Result<(Value, i32)> {
+        let sandbox_mode = home.config(&dev_host)?.build_sandbox;
         let done = execute_engine(
             home,
             &dev_host,
@@ -847,6 +927,8 @@ fn run_engine(
             Purpose::Dev,
             None,
             cli.json,
+            sandbox_mode,
+            false,
         )?;
         let home = &home.renew_lock_deadline(dev_host.clock.mono_ns());
         let evidence = if done.run.exit == 0 {

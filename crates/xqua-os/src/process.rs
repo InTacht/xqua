@@ -28,19 +28,46 @@ pub struct SupervisedCommand<'a> {
     /// Descriptors the supervisor and the command inherit (the action lock,
     /// and a shared-store claim), made inheritable in the child only.
     pub inherit: &'a [&'a std::fs::File],
+    /// Landlock policy applied to the supervisor and the command. `None`
+    /// spawns without a sandbox.
+    pub sandbox: Option<&'a crate::sandbox::SandboxPolicy>,
 }
 
 /// A child process plus the group or job that owns its descendants.
 pub struct ProcessTree {
     inner: crate::sys::SysChild,
+    sandbox: crate::sandbox::SandboxStatus,
 }
 
 impl ProcessTree {
-    /// Spawn `cmd` as a new process tree.
+    /// Spawn `cmd` as a new process tree, with no sandbox.
     pub fn spawn(cmd: &mut Command) -> io::Result<Self> {
+        Self::spawn_with_sandbox(cmd, Path::new(""), None)
+    }
+
+    /// Spawn `cmd` under `sandbox`. `tool_path` is the file the child executes.
+    pub fn spawn_with_sandbox(
+        cmd: &mut Command,
+        tool_path: &Path,
+        sandbox: Option<&crate::sandbox::SandboxPolicy>,
+    ) -> io::Result<Self> {
+        let prepared = match sandbox {
+            Some(policy) => crate::sys::prepare_sandbox(policy, tool_path, None)?,
+            None => crate::sys::PreparedSandbox::inactive(),
+        };
+        prepared.install(cmd);
+        let status = prepared.status();
+        let inner = crate::sys::SysChild::spawn(cmd)?;
+        drop(prepared);
         Ok(Self {
-            inner: crate::sys::SysChild::spawn(cmd)?,
+            inner,
+            sandbox: status,
         })
+    }
+
+    /// The sandbox status recorded for this tree.
+    pub fn sandbox_status(&self) -> &crate::sandbox::SandboxStatus {
+        &self.sandbox
     }
 
     /// Spawn `spec` behind an intermediate supervisor.
@@ -58,9 +85,8 @@ impl ProcessTree {
         }
         #[cfg(unix)]
         {
-            Ok(Self {
-                inner: crate::sys::SysChild::spawn_supervised(spec)?,
-            })
+            let (inner, sandbox) = crate::sys::SysChild::spawn_supervised(spec)?;
+            Ok(Self { inner, sandbox })
         }
         #[cfg(not(unix))]
         {
@@ -77,7 +103,7 @@ impl ProcessTree {
             for file in spec.inherit {
                 crate::sys::inherit_in_child(&mut cmd, file);
             }
-            Self::spawn(&mut cmd)
+            Self::spawn_with_sandbox(&mut cmd, spec.tool_path, spec.sandbox)
         }
     }
 

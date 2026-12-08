@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Added
 
+- Linux Landlock sandbox for `xqua run` actions and for `rustc` and build scripts. `[build] sandbox` and gate `sandbox` / `network` choose `auto`, `require`, or `off`. A cached or in-flight `off` result is not reused under `auto` or `require`, and an open-network result is not reused when network is denied.
 - `[scope]` in `xqua.toml` freezes `protected` and `high_risk` globs onto a work session. `session gate` and `session land` refuse a protected diff (`session.protected_path_modified`, exit 4, `detail.paths`). A high_risk diff gates with one review approval and lands only after two distinct review sessions approve each required gate (`session.high_risk_approval_missing`). Workspaces without `[scope]` are unchanged.
 
 ### Changed

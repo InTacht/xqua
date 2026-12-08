@@ -19,9 +19,12 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use xqua_build::{ActionSpec, Budget, CancelToken, Outcome, RunRequest, Scheduler, Sink, Stream};
+use xqua_build::{
+    ActionSpec, Budget, CancelToken, Outcome, RunRequest, Scheduler, Sink, Stream, inflight_ok,
+    replay_ok,
+};
 use xqua_home::{Home, RealEnv};
-use xqua_os::{Error, Host, Result};
+use xqua_os::{Error, Host, Result, SandboxPolicy};
 use xqua_record::EventLog;
 
 use crate::proto::{
@@ -110,6 +113,7 @@ struct Job {
     no_cache: bool,
     token: CancelToken,
     done: mpsc::Sender<JobOutcome>,
+    sandbox: Option<SandboxPolicy>,
 }
 
 /// Everything about one action key, guarded by a single mutex: whether it is
@@ -125,6 +129,10 @@ struct JobState {
     result: Option<JobOutcome>,
     started_ms: u64,
     finished_ms: u64,
+    /// Policy this execution was started with. `None` does not constrain attach.
+    policy: Option<SandboxPolicy>,
+    /// Waiters that must not receive this execution's result.
+    idle_waiters: Vec<mpsc::Sender<()>>,
 }
 
 struct Shared {
@@ -314,6 +322,7 @@ fn run_job(shared: Arc<Shared>, job: Job) {
         base_env: Default::default(),
         scratch: None,
         inherit: Vec::new(),
+        sandbox: job.sandbox.clone(),
         sink,
     };
     let outcome = scheduler.execute(request);
@@ -345,6 +354,10 @@ fn run_job(shared: Arc<Shared>, job: Job) {
                 state.result = Some(message.clone());
                 state.finished_ms = now_ms();
                 state.subscribers.clear();
+                let idle = std::mem::take(&mut state.idle_waiters);
+                for waiter in idle {
+                    let _ = waiter.send(());
+                }
                 std::mem::take(&mut state.waiters)
             } else {
                 Vec::new()
@@ -432,8 +445,11 @@ fn handle(stream: UnixStream, shared: Arc<Shared>) {
                 session,
                 checkout,
                 no_cache,
+                sandbox,
             } => {
-                submit(*spec, workdir, session, checkout, no_cache, writer, shared);
+                submit(
+                    *spec, workdir, session, checkout, no_cache, writer, shared, sandbox,
+                );
                 break;
             }
             Request::Cancel { key } => {
@@ -508,6 +524,7 @@ fn handshake(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn submit(
     spec: ActionSpec,
     workdir: PathBuf,
@@ -516,6 +533,7 @@ fn submit(
     no_cache: bool,
     writer: Arc<Mutex<UnixStream>>,
     shared: Arc<Shared>,
+    sandbox: Option<SandboxPolicy>,
 ) {
     let host = Host::real();
     let scheduler = Scheduler::new(
@@ -538,89 +556,100 @@ fn submit(
     let request_wall_ms = now_ms();
 
     // One lock covers running, waiters, subscribers, and the completed result.
-    let mut jobs = match shared.jobs.lock() {
-        Ok(jobs) => jobs,
-        Err(_) => {
-            let _ = send_error(&writer, "daemon.state", "the job table is poisoned");
-            return;
-        }
-    };
-    prune_jobs(&mut jobs);
-    if let Some(state) = jobs.get(&key) {
-        if let Some(result) = state.result.clone() {
-            // Only a replayable (exited) result may satisfy a request. A
-            // signaled or cancelled result is never a cache hit, and a
-            // --no-cache caller accepts only an execution that started after
-            // its request.
-            let replayable = matches!(&result, Ok(record) if record.outcome.is_replayable());
-            if replayable && (!no_cache || state.started_ms >= request_wall_ms) {
+    loop {
+        let mut jobs = match shared.jobs.lock() {
+            Ok(jobs) => jobs,
+            Err(_) => {
+                let _ = send_error(&writer, "daemon.state", "the job table is poisoned");
+                return;
+            }
+        };
+        prune_jobs(&mut jobs);
+        if let Some(state) = jobs.get_mut(&key) {
+            let cached = state.result.as_ref().is_some_and(|result| match result {
+                Ok(record) => {
+                    record.outcome.is_replayable()
+                        && replay_ok(record, sandbox.as_ref())
+                        && (!no_cache || state.started_ms >= request_wall_ms)
+                }
+                Err(_) => false,
+            });
+            if cached {
+                let result = state.result.clone().expect("cached result");
                 drop(jobs);
                 deliver(&writer, result);
                 return;
             }
-        } else if state.running {
-            // Register under the same lock the completion drains. Afterwards a
-            // completion either already happened (and its result is stored) or
-            // will see this waiter.
-            let (sender, receiver) = mpsc::channel();
-            if let Some(state) = jobs.get_mut(&key) {
+            if state.running && inflight_ok(state.policy.as_ref(), sandbox.as_ref()) {
+                let (sender, receiver) = mpsc::channel();
                 state.waiters.push(sender);
                 state.subscribers.push(Arc::clone(&writer));
-            }
-            drop(jobs);
-            let _ = write_frame(
-                &mut *writer.lock().expect("writer"),
-                &json!({"type": "attached", "key": key}),
-            );
-            match receiver.recv_timeout(Duration::from_secs(3600)) {
-                Ok(result) => deliver(&writer, result),
-                Err(_) => {
-                    let _ = send_error(&writer, "daemon.timeout", "the action did not finish");
+                drop(jobs);
+                let _ = write_frame(
+                    &mut *writer.lock().expect("writer"),
+                    &json!({"type": "attached", "key": key}),
+                );
+                match receiver.recv_timeout(Duration::from_secs(3600)) {
+                    Ok(result) => deliver(&writer, result),
+                    Err(_) => {
+                        let _ = send_error(&writer, "daemon.timeout", "the action did not finish");
+                    }
                 }
+                return;
             }
-            return;
+            if state.running {
+                let (sender, receiver) = mpsc::channel();
+                state.idle_waiters.push(sender);
+                drop(jobs);
+                let _ = receiver.recv_timeout(Duration::from_secs(3600));
+                continue;
+            }
         }
-    }
 
-    // No active or retained job: start a fresh one. Its subscriber list starts
-    // with this connection so the submitter sees live output.
-    let token = CancelToken::new();
-    jobs.insert(
-        key.clone(),
-        JobState {
-            running: true,
-            token: Some(token.clone()),
-            waiters: Vec::new(),
-            subscribers: vec![Arc::clone(&writer)],
-            result: None,
-            started_ms: 0,
-            finished_ms: 0,
-        },
-    );
-    drop(jobs);
-    let _ = write_frame(
-        &mut *writer.lock().expect("writer"),
-        &json!({"type": "queued", "key": key}),
-    );
-    let (done, receiver) = mpsc::channel();
-    shared.queued.fetch_add(1, Ordering::SeqCst);
-    if let Ok(mut queue) = shared.queue.lock() {
-        queue.push_back(Job {
-            key: key.clone(),
-            spec,
-            workdir,
-            session,
-            checkout,
-            no_cache,
-            token,
-            done,
-        });
-    }
-    match receiver.recv_timeout(Duration::from_secs(3600)) {
-        Ok(result) => deliver(&writer, result),
-        Err(_) => {
-            let _ = send_error(&writer, "daemon.timeout", "the action did not finish");
+        // No active or retained job: start a fresh one. Its subscriber list starts
+        // with this connection so the submitter sees live output.
+        let token = CancelToken::new();
+        jobs.insert(
+            key.clone(),
+            JobState {
+                running: true,
+                token: Some(token.clone()),
+                waiters: Vec::new(),
+                subscribers: vec![Arc::clone(&writer)],
+                result: None,
+                started_ms: 0,
+                finished_ms: 0,
+                policy: sandbox.clone(),
+                idle_waiters: Vec::new(),
+            },
+        );
+        drop(jobs);
+        let _ = write_frame(
+            &mut *writer.lock().expect("writer"),
+            &json!({"type": "queued", "key": key}),
+        );
+        let (done, receiver) = mpsc::channel();
+        shared.queued.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut queue) = shared.queue.lock() {
+            queue.push_back(Job {
+                key: key.clone(),
+                spec,
+                workdir,
+                session,
+                checkout,
+                no_cache,
+                token,
+                done,
+                sandbox: sandbox.clone(),
+            });
         }
+        match receiver.recv_timeout(Duration::from_secs(3600)) {
+            Ok(result) => deliver(&writer, result),
+            Err(_) => {
+                let _ = send_error(&writer, "daemon.timeout", "the action did not finish");
+            }
+        }
+        return;
     }
 }
 
@@ -691,6 +720,7 @@ mod tests {
 
     use xqua_build::{ActionSpec, RelPath, ToolId, default_env, resolve_tool};
     use xqua_home::MapEnv;
+    use xqua_os::SandboxMode;
 
     use super::*;
 
@@ -760,6 +790,8 @@ mod tests {
             session: "s".to_string(),
             checkout: "c".to_string(),
             host: "h".to_string(),
+            sandbox: String::new(),
+            network: false,
         }
     }
 
@@ -796,6 +828,8 @@ mod tests {
                 result: None,
                 started_ms: 1,
                 finished_ms: 0,
+                policy: None,
+                idle_waiters: Vec::new(),
             },
         );
         let (server, mut client) = UnixStream::pair().expect("pair");
@@ -810,6 +844,7 @@ mod tests {
                 false,
                 writer,
                 shared_for_submit,
+                None,
             )
         });
         let start = Instant::now();
@@ -865,6 +900,8 @@ mod tests {
                 result: Some(Ok(record())),
                 started_ms: 1,
                 finished_ms: now_ms(),
+                policy: None,
+                idle_waiters: Vec::new(),
             },
         );
         let (server, mut client) = UnixStream::pair().expect("pair");
@@ -877,8 +914,124 @@ mod tests {
             false,
             writer,
             shared,
+            None,
         );
         let result = read_frame(&mut client).expect("result");
         assert_eq!(result["type"].as_str(), Some("result"));
+    }
+
+    /// An in-flight `off` or open-network execution is not attached. The
+    /// requester waits, then runs under its own policy.
+    #[test]
+    fn test_incompatible_inflight_is_not_attached() {
+        let (dir, home, spec) = fixture("no-attach");
+        let shared = shared(home.clone());
+        let key = key_of(&home, &spec);
+        let off = SandboxPolicy {
+            mode: SandboxMode::Off,
+            network: true,
+            ..SandboxPolicy::default()
+        };
+        shared.jobs.lock().unwrap().insert(
+            key.clone(),
+            JobState {
+                running: true,
+                token: Some(CancelToken::new()),
+                waiters: Vec::new(),
+                subscribers: Vec::new(),
+                result: None,
+                started_ms: 1,
+                finished_ms: 0,
+                policy: Some(off),
+                idle_waiters: Vec::new(),
+            },
+        );
+        let request = SandboxPolicy {
+            mode: SandboxMode::Auto,
+            rw_paths: vec![dir.clone()],
+            optional_ro_paths: xqua_os::system_optional_ro(false),
+            rw_files: vec![xqua_os::dev_null()],
+            network: false,
+            ..SandboxPolicy::default()
+        };
+        let (server, mut client) = UnixStream::pair().expect("pair");
+        let writer = Arc::new(Mutex::new(server));
+        let shared_for_submit = Arc::clone(&shared);
+        let handle = thread::spawn(move || {
+            submit(
+                spec,
+                dir,
+                "s".to_string(),
+                "c".to_string(),
+                false,
+                writer,
+                shared_for_submit,
+                Some(request),
+            )
+        });
+        let start = Instant::now();
+        loop {
+            let (waiters, idle) = shared
+                .jobs
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map(|state| (state.waiters.len(), state.idle_waiters.len()))
+                .unwrap_or((0, 0));
+            assert_eq!(waiters, 0, "incompatible request must not attach");
+            if idle == 1 {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "no idle waiter");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let idle = {
+            let mut jobs = shared.jobs.lock().unwrap();
+            let state = jobs.get_mut(&key).expect("state");
+            state.running = false;
+            state.token = None;
+            let mut done = record();
+            done.sandbox = "off".to_string();
+            done.network = true;
+            state.result = Some(Ok(done));
+            state.finished_ms = now_ms();
+            std::mem::take(&mut state.idle_waiters)
+        };
+        for waiter in idle {
+            let _ = waiter.send(());
+        }
+        let start = Instant::now();
+        loop {
+            if handle.is_finished() {
+                break;
+            }
+            if let Some(job) = pop_fair(&shared) {
+                start_worker(Arc::clone(&shared), job);
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "fresh execution did not finish"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        handle.join().expect("submit");
+        let mut saw_attached = false;
+        let mut sandbox = String::new();
+        let mut network = true;
+        while let Ok(frame) = read_frame(&mut client) {
+            if frame["type"].as_str() == Some("attached") {
+                saw_attached = true;
+            }
+            if frame["type"].as_str() == Some("result") {
+                sandbox = frame["record"]["sandbox"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                network = frame["record"]["network"].as_bool().unwrap_or(true);
+            }
+        }
+        assert!(!saw_attached, "must not attach to the off execution");
+        assert_ne!(sandbox, "off");
+        assert!(!network);
     }
 }

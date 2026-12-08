@@ -129,6 +129,7 @@ fn test_slot_wait_until_cancelled() {
             base_env: Default::default(),
             scratch: None,
             inherit: Vec::new(),
+            sandbox: None,
             sink: Box::new(NullSink),
         });
         finished.store(true, Ordering::SeqCst);
@@ -174,6 +175,7 @@ fn test_slot_wait_until_cancelled_needs_token() {
         base_env: Default::default(),
         scratch: None,
         inherit: Vec::new(),
+        sandbox: None,
         sink: Box::new(NullSink),
     }) {
         Ok(_) => panic!("an untimed wait without a token is refused"),
@@ -220,6 +222,7 @@ fn test_execute_renews_lock_deadline() {
         base_env: Default::default(),
         scratch: None,
         inherit: Vec::new(),
+        sandbox: None,
         sink: Box::new(NullSink),
     });
     holder.join().expect("holder");

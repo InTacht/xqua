@@ -12,7 +12,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use xqua_build::{ActionSpec, Mount, RelPath, ToolId};
 use xqua_cas::TreeHash;
 use xqua_os::{Error, Result};
@@ -218,6 +218,8 @@ pub enum Request {
         checkout: String,
         /// Ignore a cached result.
         no_cache: bool,
+        /// Sandbox policy, when the client sent one.
+        sandbox: Option<xqua_os::SandboxPolicy>,
     },
     /// Cancel the running action under a key.
     Cancel {
@@ -233,6 +235,70 @@ pub enum Request {
     Status,
     /// Stop the daemon.
     Shutdown,
+}
+
+fn parse_sandbox(value: &Value) -> Result<xqua_os::SandboxPolicy> {
+    let mode = value
+        .get("mode")
+        .and_then(Value::as_str)
+        .and_then(xqua_os::SandboxMode::parse)
+        .ok_or_else(|| {
+            Error::usage(
+                "daemon.bad_request",
+                "sandbox.mode must be auto, require, or off",
+            )
+        })?;
+    let network = value
+        .get("network")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| Error::usage("daemon.bad_request", "sandbox.network must be a boolean"))?;
+    Ok(xqua_os::SandboxPolicy {
+        mode,
+        network,
+        ro_paths: path_list(value, "ro_paths")?,
+        rw_paths: path_list(value, "rw_paths")?,
+        optional_ro_paths: path_list(value, "optional_ro_paths")?,
+        rw_files: path_list(value, "rw_files")?,
+    })
+}
+
+fn path_list(value: &Value, key: &str) -> Result<Vec<PathBuf>> {
+    let Some(list) = value.get(key) else {
+        return Ok(Vec::new());
+    };
+    let array = list.as_array().ok_or_else(|| {
+        Error::usage(
+            "daemon.bad_request",
+            format!("sandbox.{key} must be an array of paths"),
+        )
+    })?;
+    array
+        .iter()
+        .map(|item| {
+            item.as_str().map(PathBuf::from).ok_or_else(|| {
+                Error::usage(
+                    "daemon.bad_request",
+                    format!("sandbox.{key} paths must be strings"),
+                )
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn sandbox_value(policy: &xqua_os::SandboxPolicy) -> Value {
+    let paths = |list: &[PathBuf]| {
+        list.iter()
+            .map(|path| Value::String(path.to_string_lossy().into_owned()))
+            .collect::<Vec<_>>()
+    };
+    json!({
+        "mode": policy.mode.as_str(),
+        "network": policy.network,
+        "ro_paths": paths(&policy.ro_paths),
+        "rw_paths": paths(&policy.rw_paths),
+        "optional_ro_paths": paths(&policy.optional_ro_paths),
+        "rw_files": paths(&policy.rw_files),
+    })
 }
 
 /// Parse a post-handshake request frame.
@@ -265,12 +331,17 @@ pub fn parse_request(frame: &Frame) -> Result<Request> {
                 .get("no_cache")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let sandbox = match frame.get("sandbox") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(parse_sandbox(value)?),
+            };
             Ok(Request::Submit {
                 spec: Box::new(spec),
                 workdir: PathBuf::from(workdir),
                 session,
                 checkout,
                 no_cache,
+                sandbox,
             })
         }
         "cancel_action" => {

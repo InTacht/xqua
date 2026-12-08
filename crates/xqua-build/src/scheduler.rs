@@ -26,7 +26,10 @@ use std::{
 
 use xqua_cas::Cas;
 use xqua_home::Home;
-use xqua_os::{Error, FileMode, Fs, Host, LockHandle, LockMode, ProcessTree, RankedFile, Result};
+use xqua_os::{
+    Error, FileMode, Fs, Host, LockHandle, LockMode, ProcessTree, RankedFile, Result,
+    SandboxPolicy, SandboxStatus,
+};
 
 use crate::{
     action::{ActionKey, ActionSpec, Budget, ProcessOutcome, RelPath, build_key},
@@ -126,6 +129,9 @@ pub struct RunRequest {
     pub inherit: Vec<std::fs::File>,
     /// Output consumer.
     pub sink: Box<dyn Sink>,
+    /// Landlock policy for this spawn. `None` does not sandbox and does not
+    /// constrain cache replay.
+    pub sandbox: Option<SandboxPolicy>,
 }
 
 /// One request to run an ephemeral (non-cached, lock-free) process such as a
@@ -170,6 +176,12 @@ struct SpawnParams<'a> {
     cwd: &'a Path,
     env: &'a BTreeMap<String, String>,
     inherit: &'a [&'a std::fs::File],
+    sandbox: Option<SandboxPolicy>,
+}
+
+struct Collected {
+    outcome: EphemeralOutcome,
+    sandbox: SandboxStatus,
 }
 
 /// What an execution did.
@@ -240,6 +252,7 @@ impl<'a> Scheduler<'a> {
             scratch,
             inherit,
             sink,
+            sandbox,
         } = request;
         if slot_wait == SlotWait::UntilCancelled && cancel.is_none() {
             return Err(Error::invariant(
@@ -289,7 +302,14 @@ impl<'a> Scheduler<'a> {
         // (a miss scans every record pack).
         if !(no_cache && !attached)
             && let Some(record) = load_result(&Cas::new(&home, self.host), &key.key)?
-            && should_replay(&record, no_cache, attached, marker_before, request_wall_ms)
+            && should_replay(
+                &record,
+                no_cache,
+                attached,
+                marker_before,
+                request_wall_ms,
+                sandbox.as_ref(),
+            )
         {
             return Ok(Outcome::Replayed(record));
         }
@@ -335,6 +355,12 @@ impl<'a> Scheduler<'a> {
             .fs
             .create_dir_all(&scratch)
             .map_err(|e| Error::from_io("run.scratch", e))?;
+        // The scratch directory exists before Landlock sees it. A missing
+        // TMPDIR would fail closed.
+        let mut sandbox = sandbox;
+        if let Some(policy) = sandbox.as_mut() {
+            policy.rw_paths.push(scratch.clone());
+        }
 
         let mut child_env = base_env;
         child_env.extend(spec.env.clone());
@@ -359,6 +385,7 @@ impl<'a> Scheduler<'a> {
                 cwd: &cwd,
                 env: &child_env,
                 inherit: &inherited,
+                sandbox: sandbox.clone(),
             },
             cancel,
             sink,
@@ -371,8 +398,8 @@ impl<'a> Scheduler<'a> {
 
         let home = self.home.renew_lock_deadline(clock.mono_ns());
         let cas = Cas::new(&home, self.host);
-        let stdout_blob = cas.put_blob(&run.stdout)?.as_str().to_string();
-        let stderr_blob = cas.put_blob(&run.stderr)?.as_str().to_string();
+        let stdout_blob = cas.put_blob(&run.outcome.stdout)?.as_str().to_string();
+        let stderr_blob = cas.put_blob(&run.outcome.stderr)?.as_str().to_string();
         let output_tree = if spec.outputs.is_empty() {
             String::new()
         } else {
@@ -401,17 +428,23 @@ impl<'a> Scheduler<'a> {
                 .map(|out| out.as_str().to_string())
                 .collect(),
             output_tree,
-            outcome: run.outcome,
+            outcome: run.outcome.outcome,
             stdout_blob,
             stderr_blob,
-            stdout_truncated: run.stdout_truncated,
-            stderr_truncated: run.stderr_truncated,
+            stdout_truncated: run.outcome.stdout_truncated,
+            stderr_truncated: run.outcome.stderr_truncated,
             started_at,
             ended_at,
-            duration_ms: run.duration_ms,
+            duration_ms: run.outcome.duration_ms,
             session,
             checkout,
             host: spec.host.clone(),
+            sandbox: if sandbox.is_some() {
+                run.sandbox.label()
+            } else {
+                String::new()
+            },
+            network: sandbox.as_ref().is_some_and(|policy| policy.network),
         };
         // Test-only window between child exit and result publication, so a
         // crash test can kill the supervisor exactly there. Compiled only with
@@ -453,18 +486,21 @@ impl<'a> Scheduler<'a> {
                 duration_ms: 0,
             });
         }
-        self.spawn_and_collect(
-            SpawnParams {
-                tool_path: &request.program,
-                invoked,
-                argv: &request.argv,
-                cwd: &request.workdir,
-                env: &request.env,
-                inherit: &[],
-            },
-            request.cancel,
-            request.sink,
-        )
+        Ok(self
+            .spawn_and_collect(
+                SpawnParams {
+                    tool_path: &request.program,
+                    invoked,
+                    argv: &request.argv,
+                    cwd: &request.workdir,
+                    env: &request.env,
+                    inherit: &[],
+                    sandbox: None,
+                },
+                request.cancel,
+                request.sink,
+            )?
+            .outcome)
     }
 
     fn spawn_and_collect(
@@ -472,7 +508,7 @@ impl<'a> Scheduler<'a> {
         params: SpawnParams<'_>,
         cancel: Option<CancelToken>,
         sink: Box<dyn Sink>,
-    ) -> Result<EphemeralOutcome> {
+    ) -> Result<Collected> {
         let started_ns = self.host.clock.mono_ns();
         let mut tree = match &self.supervisor {
             Some(supervisor) => {
@@ -483,6 +519,7 @@ impl<'a> Scheduler<'a> {
                     env: params.env,
                     supervisor,
                     inherit: params.inherit,
+                    sandbox: params.sandbox.as_ref(),
                 };
                 ProcessTree::spawn_supervised(&supervised)
             }
@@ -508,10 +545,15 @@ impl<'a> Scheduler<'a> {
                 for file in params.inherit {
                     xqua_os::inherit_in_child(&mut command, file);
                 }
-                ProcessTree::spawn(&mut command)
+                ProcessTree::spawn_with_sandbox(
+                    &mut command,
+                    params.tool_path,
+                    params.sandbox.as_ref(),
+                )
             }
         }
-        .map_err(|e| Error::operational("run.spawn", e.to_string()))?;
+        .map_err(map_spawn)?;
+        let sandbox_status = tree.sandbox_status().clone();
         let pid = tree.id();
 
         let sink = Arc::new(Mutex::new(sink));
@@ -566,13 +608,16 @@ impl<'a> Scheduler<'a> {
             exit_outcome(&status)
         };
         let duration_ms = self.host.clock.mono_ns().saturating_sub(started_ns) / 1_000_000;
-        Ok(EphemeralOutcome {
-            outcome,
-            stdout,
-            stderr,
-            stdout_truncated,
-            stderr_truncated,
-            duration_ms,
+        Ok(Collected {
+            outcome: EphemeralOutcome {
+                outcome,
+                stdout,
+                stderr,
+                stdout_truncated,
+                stderr_truncated,
+                duration_ms,
+            },
+            sandbox: sandbox_status,
         })
     }
 
@@ -650,14 +695,32 @@ fn read_marker(fs: &dyn Fs, path: &Path) -> Option<u64> {
 /// started after the request. A peer that only replayed an older result leaves
 /// no marker and its result is stale, so the caller executes fresh. A signaled
 /// or cancelled result never replays.
+fn map_spawn(error: std::io::Error) -> Error {
+    let message = error.to_string();
+    if error.kind() == std::io::ErrorKind::Unsupported || message.contains("sandbox.unsupported") {
+        Error::operational(
+            "sandbox.unsupported",
+            "Landlock cannot enforce the requested sandbox policy",
+        )
+    } else if message.contains("sandbox.setup_failed") {
+        Error::operational("sandbox.setup_failed", message)
+    } else {
+        Error::operational("run.spawn", message)
+    }
+}
+
 fn should_replay(
     record: &ResultRecord,
     no_cache: bool,
     attached: bool,
     marker_before: Option<u64>,
     request_wall_ms: u64,
+    sandbox: Option<&SandboxPolicy>,
 ) -> bool {
     if !record.outcome.is_replayable() {
+        return false;
+    }
+    if !crate::policy::replay_ok(record, sandbox) {
         return false;
     }
     if !no_cache {
@@ -799,6 +862,8 @@ mod tests {
             session: "s".to_string(),
             checkout: "c".to_string(),
             host: "h".to_string(),
+            sandbox: String::new(),
+            network: false,
         }
     }
 
@@ -808,28 +873,28 @@ mod tests {
         // A peer that only replayed this result held the lock, so the caller
         // attached, but no execution marker was present and the execution
         // started before the request.
-        assert!(!should_replay(&older, true, true, None, 200));
+        assert!(!should_replay(&older, true, true, None, 200, None));
         // A real attach to an execution that started after the request does
         // replay its result.
         let newer = record(ProcessOutcome::Exited { exit: 0 }, 300);
-        assert!(should_replay(&newer, true, true, None, 200));
+        assert!(should_replay(&newer, true, true, None, 200, None));
         // A marker matching the stored start means the caller observed the
         // holder executing.
-        assert!(should_replay(&older, true, true, Some(100), 200));
+        assert!(should_replay(&older, true, true, Some(100), 200, None));
         // A stale marker that does not match the stored result means the
         // execution crashed before publishing, so the caller executes fresh.
-        assert!(!should_replay(&older, true, true, Some(150), 200));
+        assert!(!should_replay(&older, true, true, Some(150), 200, None));
         // Without an attach, --no-cache always executes.
-        assert!(!should_replay(&newer, true, false, None, 200));
+        assert!(!should_replay(&newer, true, false, None, 200, None));
         // A normal request replays a finished result.
-        assert!(should_replay(&older, false, false, None, 200));
+        assert!(should_replay(&older, false, false, None, 200, None));
     }
 
     #[test]
     fn test_signaled_result_never_replays() {
         let signaled = record(ProcessOutcome::Signaled { signal: 9 }, 300);
-        assert!(!should_replay(&signaled, false, false, None, 0));
-        assert!(!should_replay(&signaled, true, true, Some(300), 0));
+        assert!(!should_replay(&signaled, false, false, None, 0, None));
+        assert!(!should_replay(&signaled, true, true, Some(300), 0, None));
         assert_eq!(signaled.outcome.exit_code(), 137);
         assert_eq!(signaled.outcome.as_str(), "signaled");
     }
@@ -837,7 +902,52 @@ mod tests {
     #[test]
     fn test_cancelled_result_never_exits_zero() {
         let cancelled = record(ProcessOutcome::Cancelled, 0);
-        assert!(!should_replay(&cancelled, false, false, None, 0));
+        assert!(!should_replay(&cancelled, false, false, None, 0, None));
         assert_ne!(cancelled.outcome.exit_code(), 0);
+    }
+
+    #[test]
+    fn test_replay_refuses_off_and_open_network() {
+        use xqua_os::{SandboxMode, SandboxPolicy};
+        let mut off = record(ProcessOutcome::Exited { exit: 0 }, 1);
+        off.sandbox = "off".to_string();
+        off.network = false;
+        let auto = SandboxPolicy {
+            mode: SandboxMode::Auto,
+            ..SandboxPolicy::default()
+        };
+        let require = SandboxPolicy {
+            mode: SandboxMode::Require,
+            ..SandboxPolicy::default()
+        };
+        assert!(!should_replay(&off, false, false, None, 0, Some(&auto)));
+        assert!(!should_replay(&off, false, false, None, 0, Some(&require)));
+        let mut open = record(ProcessOutcome::Exited { exit: 0 }, 1);
+        open.sandbox = "landlock-v4".to_string();
+        open.network = true;
+        let closed = SandboxPolicy {
+            mode: SandboxMode::Auto,
+            network: false,
+            ..SandboxPolicy::default()
+        };
+        assert!(!should_replay(&open, false, false, None, 0, Some(&closed)));
+        let same = SandboxPolicy {
+            mode: SandboxMode::Auto,
+            network: true,
+            ..SandboxPolicy::default()
+        };
+        assert!(should_replay(&open, false, false, None, 0, Some(&same)));
+        assert!(!crate::policy::inflight_ok(
+            Some(&off_policy()),
+            Some(&auto)
+        ));
+        assert!(!crate::policy::inflight_ok(Some(&same), Some(&closed)));
+    }
+
+    fn off_policy() -> xqua_os::SandboxPolicy {
+        xqua_os::SandboxPolicy {
+            mode: xqua_os::SandboxMode::Off,
+            ..xqua_os::SandboxPolicy::default()
+        }
     }
 }
