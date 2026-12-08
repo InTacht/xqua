@@ -1,7 +1,8 @@
 # xqua.dev
 
 The static homepage of xqua. It lives in this repository, next to the source
-and the docs it describes, and depends on nothing outside this directory.
+and the docs it describes. `build.sh` injects `__XQUA_VERSION__` from
+`../Cargo.toml`.
 
 ## Shape
 
@@ -15,7 +16,9 @@ and the docs it describes, and depends on nothing outside this directory.
 - `theme.css`: the brand token (`--primary`). `site.css` derives the page
   accent from it and falls back to a fixed blue in browsers without relative
   color syntax.
-- `build.sh`: copies `public/` and `theme.css` into `dist/`.
+- `build.sh`: copies `public/` and `theme.css` into `dist/`, and replaces
+  `__XQUA_VERSION__` in `index.html` with the `[workspace.package]` version
+  from `../Cargo.toml`. Set `XQUA_VERSION` to override that version.
 - `dist/`: build output (not committed), served by Cloudflare Workers static
   assets.
 - `wrangler.jsonc`: Worker `xqua-dev`, assets from `./dist`, 404 page, and
