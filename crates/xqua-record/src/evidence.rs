@@ -422,8 +422,10 @@ impl<'a> EvidenceLog<'a> {
 
     /// One rank-80 then rank-90 append of a dev run's closing frames.
     /// Order is the receipt, then `events`, then the evidence record when
-    /// `body` is `Some`. `body` is `None` only for the f4 crash split, which
-    /// must observe `build.completed` and no evidence.
+    /// `body` is `Some` and that id is new. An id already on the chain still
+    /// appends the receipt and events, commits them, and returns that record.
+    /// `body` is `None` only for the f4 crash split, which must observe
+    /// `build.completed` and no evidence.
     pub fn append_dev_batch(
         &self,
         receipt_key: &str,
@@ -441,6 +443,7 @@ impl<'a> EvidenceLog<'a> {
             self.host.clock,
         )?;
         let journal = Journal::new(self.home, self.host);
+        let mut preexisting = None;
         let id = if let Some(body) = &body {
             let id = Evidence {
                 id: String::new(),
@@ -450,9 +453,9 @@ impl<'a> EvidenceLog<'a> {
             }
             .compute_id()?;
             if let Some(existing) = self.legacy_dedup(&id, &journal)? {
-                return Ok(Some(existing));
-            }
-            if let Some(frame) = journal.index_get(&id) {
+                preexisting = Some(existing);
+                None
+            } else if let Some(frame) = journal.index_get(&id) {
                 let stored: Stored = serde_json::from_value(frame.body).map_err(|e| {
                     Error::invariant(
                         "journal.corrupt",
@@ -469,9 +472,11 @@ impl<'a> EvidenceLog<'a> {
                         format!("record {id} was tampered with"),
                     ));
                 }
-                return Ok(Some(existing));
+                preexisting = Some(existing);
+                None
+            } else {
+                Some(id)
             }
-            Some(id)
         } else {
             None
         };
@@ -480,7 +485,7 @@ impl<'a> EvidenceLog<'a> {
         let events_log = crate::EventLog::new(self.home, self.host);
         let mut receipt_left = Some((receipt_key.to_string(), receipt.clone()));
         let mut event_at = 0;
-        let mut body_left = body;
+        let mut body_left = if preexisting.is_some() { None } else { body };
         let mut created: Option<Evidence> = None;
         let id_owned = id.clone();
         let appended = writer.append(&mut |tail| {
@@ -538,7 +543,7 @@ impl<'a> EvidenceLog<'a> {
         {
             let _ = journal.index_put(id, &appended, loc);
         }
-        Ok(created)
+        Ok(created.or(preexisting))
     }
 
     fn walk_raw_records(&self) -> Result<(Vec<Evidence>, usize, u64, BTreeSet<String>)> {
