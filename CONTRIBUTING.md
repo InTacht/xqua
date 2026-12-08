@@ -95,7 +95,7 @@ The first release, `v0.1.0`, has no bump: the crate version already is the versi
 
 - `website/wrangler.jsonc` is assets only: no Worker script and no `run_worker_first`.
 - A pull request from this repository that touches `website/` uploads a preview version (`wrangler versions upload --preview-alias pr-<n>`) and keeps one PR comment with its URL current. A version upload takes no traffic and attaches no domain. Pull requests from forks only build and check the bundle, since they get no secrets.
-- A push to `main` that touches `website/`, or a manual run on `main`, runs `wrangler deploy`, which serves the site and attaches the `xqua.dev` custom domain from `website/wrangler.jsonc`. Production deploys queue and never overlap.
+- A push to `main` that touches `website/`, a manual run on `main`, or a published production GitHub Release (not a prerelease) runs `wrangler deploy`, which serves the site and attaches the `xqua.dev` custom domain from `website/wrangler.jsonc`. The release event checks out the release tag, so the homepage version matches that tag's `Cargo.toml`. Production deploys queue and never overlap. Prereleases do not deploy the site.
 
 ### Maintainer setup
 
