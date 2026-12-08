@@ -9,6 +9,9 @@ and the docs it describes, and depends on nothing outside this directory.
   Plain HTML and CSS with one inline script block. The page reads in full with
   scripts disabled; the script adds reveal motion, the small-screen menu, the copy
   buttons and the footer wordmark fill.
+- `public/_redirects`: Cloudflare Workers static-asset redirects. `/install.sh`
+  and `/install.ps1` return `302` to
+  `https://github.com/InTacht/xqua/releases/latest/download/install.{sh,ps1}`.
 - `theme.css`: the brand token (`--primary`). `site.css` derives the page
   accent from it and falls back to a fixed blue in browsers without relative
   color syntax.
@@ -47,7 +50,7 @@ Fonts; there are no other external requests.
 - No performance numbers and no comparisons with other tools. The performance
   bars are still being verified.
 - Anything that is not shipped is labelled planned, unverified or not native.
-- The install section shows build from source. Switch it to the release
-  installer (`scripts/install/`) once a GitHub Release is published and the
-  `releases/latest/download/install.sh` URL resolves.
+- The install section shows `https://xqua.dev/install.sh` and
+  `https://xqua.dev/install.ps1`. Those paths redirect to the latest GitHub
+  Release installers (`scripts/install/`).
 - Zero em dashes.
