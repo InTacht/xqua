@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 REPO = "InTacht/xqua"
-RELEASES = f"https://github.com/{REPO}/releases"
+SITE = "https://xqua.dev"
 ROOT = Path(__file__).resolve().parent.parent
 
 NUM = r"(0|[1-9]\d*)"
@@ -104,15 +104,13 @@ def notes(version):
         raise SystemExit(f"error: {version} is not SemVer MAJOR.MINOR.PATCH[-PRERELEASE] without a leading v")
     body = changelog_body(version)
     tag = f"v{version}"
-    pinned_sh = (
-        f"curl -fsSL {RELEASES}/download/{tag}/install.sh -o install.sh && XQUA_VERSION={version} sh install.sh"
-    )
-    pinned_ps = f'$env:XQUA_VERSION = "{version}"; irm {RELEASES}/download/{tag}/install.ps1 | iex'
+    pinned_sh = f"curl -fsSL {SITE}/install.sh | sh -s -- v{version}"
+    pinned_ps = f'$env:XQUA_VERSION = "{version}"; irm {SITE}/install.ps1 | iex'
     out = []
     if parsed[3] is not None:
         out += [
             f"> This is a preview release. `xqua upgrade` and the installers skip it unless "
-            f"`XQUA_VERSION={version}` pins it.",
+            f"you pass `v{version}` or set `XQUA_VERSION={version}`.",
             "",
         ]
     out += [body, "", "### Install", ""]
@@ -121,20 +119,20 @@ def notes(version):
             "macOS and Linux:",
             "",
             "```sh",
-            f"curl -fsSL {RELEASES}/latest/download/install.sh -o install.sh && sh install.sh",
+            f"curl -fsSL {SITE}/install.sh | sh",
             "```",
             "",
             "Windows (PowerShell):",
             "",
             "```powershell",
-            f"irm {RELEASES}/latest/download/install.ps1 | iex",
+            f"irm {SITE}/install.ps1 | iex",
             "```",
             "",
-            f"These install the latest release. To install exactly {version}, pin it with `XQUA_VERSION={version}`:",
+            f"These install the latest release. To install exactly {version}:",
             "",
         ]
     else:
-        out += [f"Pin `XQUA_VERSION={version}` to install this preview.", ""]
+        out += [f"Pass `v{version}` or set `XQUA_VERSION={version}` to install this preview.", ""]
     out += ["```sh", pinned_sh, "```", "", "```powershell", pinned_ps, "```", ""]
     out += ["### Upgrade", "", upgrade_line(version, parsed), ""]
     out += [

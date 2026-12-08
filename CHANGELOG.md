@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Changed
+
+- `install.sh` runs inside `main` so a truncated `curl | sh` stream does not execute. An optional version argument selects the release (`curl -fsSL https://xqua.dev/install.sh | sh -s -- v0.1.2`), `XQUA_VERSION` still works, and downloads use a 15 second connect timeout. The README, release notes, and xqua.dev install snippet use that pipe form.
+
 ### Fixed
 
 - A production release deploys xqua.dev by calling the website workflow. The `GITHUB_TOKEN` does not start a workflow from a published release, and a backport that is not marked latest does not deploy.

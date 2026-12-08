@@ -23,18 +23,18 @@ Linux `x86_64` is the supported platform. The test suites verify the native engi
 Install the latest release on Linux or macOS:
 
 ```sh
-curl -fsSL https://github.com/InTacht/xqua/releases/latest/download/install.sh -o install.sh && sh install.sh
+curl -fsSL https://xqua.dev/install.sh | sh
 ```
 
 Windows PowerShell:
 
 ```powershell
-irm https://github.com/InTacht/xqua/releases/latest/download/install.ps1 | iex
+irm https://xqua.dev/install.ps1 | iex
 ```
 
 `install.sh` needs `curl`, `tar`, and one of `sha256sum`, `shasum`, or `openssl`; it installs `xqua` into `~/.local/bin` (override with `XQUA_INSTALL_DIR`) and, when that directory is not on `PATH`, prints the line to add to your shell startup file; it edits none itself. `install.ps1` installs into `%LOCALAPPDATA%\xqua\bin` and adds that directory to your user `PATH` and to the current session, so `xqua` runs right away; set `XQUA_NO_MODIFY_PATH=1` to leave `PATH` alone. Both installers verify the archive against the release `SHA256SUMS` before installing. The Linux binaries need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, and later); `install.sh` checks this first and says so. On older or musl-based systems, build from source.
 
-An installed release updates with `xqua upgrade`, which installs the newest compatible release under the SemVer caret rule (same major from 1.0, same 0.y below it, no automatic upgrade for 0.0.z) and names any newer incompatible one; `xqua upgrade --major`, or pinning `XQUA_VERSION` for the installer, crosses that boundary. Preview releases (`vX.Y.Z-<pre>`) install only when pinned, as in `XQUA_VERSION=0.2.0-rc.1 sh install.sh`.
+An installed release updates with `xqua upgrade`, which installs the newest compatible release under the SemVer caret rule (same major from 1.0, same 0.y below it, no automatic upgrade for 0.0.z) and names any newer incompatible one; `xqua upgrade --major`, or pinning a version for the installer, crosses that boundary. Preview releases (`vX.Y.Z-<pre>`) install only when pinned, as in `curl -fsSL https://xqua.dev/install.sh | sh -s -- v0.2.0-rc.1` (or `XQUA_VERSION=0.2.0-rc.1 sh install.sh`).
 
 ### Build from source
 

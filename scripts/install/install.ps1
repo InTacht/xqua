@@ -1,5 +1,5 @@
 # Install the xqua CLI on Windows. Run once:
-#   irm https://github.com/InTacht/xqua/releases/latest/download/install.ps1 | iex
+#   irm https://xqua.dev/install.ps1 | iex
 # It adds the install directory to your user PATH; set XQUA_NO_MODIFY_PATH=1
 # to skip that. Later updates are `xqua upgrade`. No account and no token.
 #
