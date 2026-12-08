@@ -6,6 +6,37 @@ use std::fmt;
 
 use xqua_os::{Error, Result};
 
+impl fmt::Display for CfgExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CfgExpr::Not(inner) => write!(f, "not({inner})"),
+            CfgExpr::All(items) => write_list(f, "all", items),
+            CfgExpr::Any(items) => write_list(f, "any", items),
+            CfgExpr::Value(cfg) => write!(f, "{cfg}"),
+        }
+    }
+}
+
+fn write_list(f: &mut fmt::Formatter<'_>, name: &str, items: &[CfgExpr]) -> fmt::Result {
+    write!(f, "{name}(")?;
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            write!(f, ", ")?;
+        }
+        write!(f, "{item}")?;
+    }
+    write!(f, ")")
+}
+
+impl fmt::Display for Platform {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Platform::Name(name) => write!(f, "{name}"),
+            Platform::Cfg(expr) => write!(f, "cfg({expr})"),
+        }
+    }
+}
+
 /// One configuration atom: `unix` or `target_os = "linux"`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Cfg {

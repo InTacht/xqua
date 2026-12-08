@@ -146,7 +146,7 @@ impl<'a> EventLog<'a> {
         }
     }
 
-    fn event_draft(
+    pub(crate) fn event_draft(
         &self,
         seq: u64,
         kind: &str,

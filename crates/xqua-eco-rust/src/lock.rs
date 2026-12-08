@@ -8,6 +8,7 @@
 use std::{cmp::Ordering, fmt, path::Path};
 
 use semver::Version;
+use serde_json::{Value, json};
 use toml_edit::{DocumentMut, Item};
 use xqua_os::{Error, Host, Result, atomic_write_mode};
 
@@ -822,4 +823,123 @@ impl fmt::Display for PackageId {
         }
         Ok(())
     }
+}
+
+fn cache_wire(source: &LockSource) -> String {
+    match source {
+        LockSource::Registry { wire, url }
+        | LockSource::Sparse { wire, url }
+        | LockSource::Git { wire, url, .. } => {
+            if wire.is_empty() {
+                url.clone()
+            } else {
+                wire.clone()
+            }
+        }
+    }
+}
+
+fn cache_id(id: &PackageId) -> Value {
+    json!({
+        "name": id.name,
+        "version": id.version,
+        "source": id.source.as_ref().map(cache_wire),
+    })
+}
+
+/// JSON of the lock fields the engine plan reads. Metadata is omitted.
+pub fn cache_value(lock: &CargoLock) -> Value {
+    json!({
+        "version": lock.version.number(),
+        "header_comments": lock.header_comments,
+        "packages": lock.packages.iter().map(|package| json!({
+            "name": package.name,
+            "version": package.version.to_string(),
+            "source": package.source.as_ref().map(cache_wire),
+            "checksum": package.checksum,
+            "dependencies": package.dependencies.iter().map(cache_id).collect::<Vec<_>>(),
+            "replace": package.replace.as_ref().map(cache_id),
+        })).collect::<Vec<_>>(),
+        "patch_unused": lock.patch_unused.iter().map(|patch| json!({
+            "name": patch.name,
+            "version": patch.version.to_string(),
+            "source": patch.source.as_ref().map(cache_wire),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn cache_source(value: Option<&Value>) -> Option<LockSource> {
+    let wire = value.and_then(Value::as_str)?;
+    LockSource::parse(wire).ok()
+}
+
+fn cache_package_id(value: &Value) -> Option<PackageId> {
+    Some(PackageId {
+        name: value.get("name")?.as_str()?.to_string(),
+        version: value
+            .get("version")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        source: match value.get("source") {
+            None | Some(Value::Null) => None,
+            Some(source) => Some(cache_source(Some(source))?),
+        },
+    })
+}
+
+/// Inverse of [`cache_value`]. `None` when the JSON is not a lock snapshot.
+pub fn from_cache_value(value: Value) -> Option<CargoLock> {
+    let version = match value.get("version")?.as_i64()? {
+        3 => LockVersion::V3,
+        4 => LockVersion::V4,
+        _ => return None,
+    };
+    let mut packages = Vec::new();
+    for package in value.get("packages")?.as_array()? {
+        let mut dependencies = Vec::new();
+        for dep in package.get("dependencies")?.as_array()? {
+            dependencies.push(cache_package_id(dep)?);
+        }
+        packages.push(LockPackage {
+            name: package.get("name")?.as_str()?.to_string(),
+            version: Version::parse(package.get("version")?.as_str()?).ok()?,
+            source: match package.get("source") {
+                None | Some(Value::Null) => None,
+                Some(source) => Some(cache_source(Some(source))?),
+            },
+            checksum: match package.get("checksum") {
+                None | Some(Value::Null) => None,
+                Some(checksum) => Some(checksum.as_str()?.to_string()),
+            },
+            dependencies,
+            replace: match package.get("replace") {
+                None | Some(Value::Null) => None,
+                Some(replace) => Some(cache_package_id(replace)?),
+            },
+        });
+    }
+    let mut patch_unused = Vec::new();
+    for patch in value.get("patch_unused")?.as_array()? {
+        patch_unused.push(PatchUnused {
+            name: patch.get("name")?.as_str()?.to_string(),
+            version: Version::parse(patch.get("version")?.as_str()?).ok()?,
+            source: match patch.get("source") {
+                None | Some(Value::Null) => None,
+                Some(source) => Some(cache_source(Some(source))?),
+            },
+        });
+    }
+    let header_comments = value
+        .get("header_comments")?
+        .as_array()?
+        .iter()
+        .map(|line| line.as_str().map(str::to_string))
+        .collect::<Option<Vec<_>>>()?;
+    Some(CargoLock {
+        version,
+        packages,
+        patch_unused,
+        metadata: None,
+        header_comments,
+    })
 }

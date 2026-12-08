@@ -23,11 +23,11 @@ use std::{
 use serde_json::Value;
 use xqua_home::Home;
 
-use crate::vendor::{FileEntry, MARKER, MARKER_VERSION, files_digest};
+use crate::vendor::{FileEntry, MARKER, MARKER_VERSION};
 
-/// Version 2 is the compact line format; a version 1 JSON entry
-/// reads as `None` once and is rewritten by the next full verify.
-const VERSION: u32 = 2;
+/// Version 3 is the flat line format without per-file digests. Version 2
+/// entries read as `None` once and are rewritten by the next full verify.
+const VERSION: u32 = 3;
 /// Walk threads: `min(8, available_parallelism)`.
 const MAX_WALKERS: usize = 8;
 const MARGIN_NS: i128 = 1_000_000_000;
@@ -42,10 +42,13 @@ struct Entry {
     dev: u64,
     hashed_at_ns: i128,
     files_digest: String,
-    /// Relative path to its tuple and SHA-256.
-    files: BTreeMap<String, (Tuple, String)>,
-    /// Relative directory path below the top to its tuple.
-    dirs: BTreeMap<String, Tuple>,
+    file_count: u64,
+    dir_count: u64,
+    total_bytes: u64,
+    /// Relative path to its tuple, sorted by path.
+    files: Vec<(String, Tuple)>,
+    /// Relative directory path below the top to its tuple, sorted by path.
+    dirs: Vec<(String, Tuple)>,
 }
 
 /// What a stat walk found below the top, the root marker excluded.
@@ -273,35 +276,270 @@ pub(crate) fn verify(home: &Home, vendor_id: &str, top: &Path) -> Option<(String
     {
         return None;
     }
-    let stats = stat_walk(top)?;
-    if stats.dev != entry.dev
-        || stats.files.len() != entry.files.len()
-        || stats.dirs.len() != entry.dirs.len()
-    {
+    let total = verify_flat(top, &entry)?;
+    (total == entry.total_bytes).then_some((entry.files_digest, total))
+}
+
+/// One `read_dir` of an empty vendor dir: only the marker file.
+fn empty_top(top: &Path) -> Option<()> {
+    let mut marker = false;
+    let mut count = 0usize;
+    for entry in std::fs::read_dir(top).ok()? {
+        count += 1;
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let name = name.to_str()?;
+        if name != MARKER {
+            return None;
+        }
+        let meta = std::fs::symlink_metadata(entry.path()).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        marker = true;
+    }
+    (marker && count == 1).then_some(())
+}
+
+enum Child<'a> {
+    File(&'a str, &'a Tuple),
+    Dir(&'a str, &'a Tuple),
+}
+
+impl Child<'_> {
+    fn name(&self) -> &str {
+        match self {
+            Child::File(name, _) | Child::Dir(name, _) => name,
+        }
+    }
+}
+
+fn rest<'a>(rel: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() {
+        Some(rel)
+    } else {
+        rel.strip_prefix(prefix)?.strip_prefix('/')
+    }
+}
+
+fn children<'a>(
+    files: &'a [(String, Tuple)],
+    dirs: &'a [(String, Tuple)],
+    prefix: &str,
+) -> Vec<Child<'a>> {
+    let mut out = Vec::new();
+    for (rel, tuple) in files {
+        let Some(rest) = rest(rel, prefix) else {
+            continue;
+        };
+        if !rest.contains('/') {
+            out.push(Child::File(rest, tuple));
+        }
+    }
+    for (rel, tuple) in dirs {
+        let Some(rest) = rest(rel, prefix) else {
+            continue;
+        };
+        if !rest.contains('/') {
+            out.push(Child::Dir(rest, tuple));
+        }
+    }
+    out.sort_by(|a, b| a.name().cmp(b.name()));
+    out
+}
+
+fn live_tuple(path: &Path, dev: u64) -> Option<Tuple> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
         return None;
     }
-    for (rel, now) in &stats.dirs {
-        if entry.dirs.get(rel) != Some(now) || !trusted(now, entry.hashed_at_ns) {
+    let (entry_dev, tuple) = tuple(&meta);
+    (entry_dev == dev).then_some(tuple)
+}
+
+/// Check one directory level against the sorted slices. `prefix` is empty at
+/// the vendor root. Returns the summed file size under this directory.
+fn check_level(
+    path: &Path,
+    prefix: &str,
+    files: &[(String, Tuple)],
+    dirs: &[(String, Tuple)],
+    hashed_at_ns: i128,
+    dev: u64,
+) -> Option<u64> {
+    let mut listed: Vec<std::fs::DirEntry> = std::fs::read_dir(path)
+        .ok()?
+        .collect::<std::io::Result<_>>()
+        .ok()?;
+    listed.sort_by_key(|entry| entry.file_name());
+    let expected = children(files, dirs, prefix);
+    let mut seen = Vec::with_capacity(listed.len());
+    for entry in &listed {
+        let name = entry.file_name();
+        let name = name.to_str()?;
+        if prefix.is_empty() && name == MARKER {
+            let meta = std::fs::symlink_metadata(entry.path()).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            continue;
+        }
+        seen.push(name.to_string());
+    }
+    if seen.len() != expected.len() {
+        return None;
+    }
+    let mut total = 0u64;
+    let mut nested: Vec<(std::path::PathBuf, String)> = Vec::new();
+    for (name, child) in seen.into_iter().zip(expected) {
+        if name != child.name() {
             return None;
         }
-    }
-    let mut files: Vec<FileEntry> = Vec::with_capacity(stats.files.len());
-    let mut total = 0;
-    for (rel, now) in &stats.files {
-        let (recorded, sha) = entry.files.get(rel)?;
-        if recorded != now || !trusted(now, entry.hashed_at_ns) {
+        let child_path = path.join(&name);
+        let now = live_tuple(&child_path, dev)?;
+        if !trusted(&now, hashed_at_ns) {
             return None;
         }
-        total += now.0;
-        files.push((rel.clone(), now.4, sha.clone()));
+        match child {
+            Child::File(_, recorded) => {
+                if now != *recorded {
+                    return None;
+                }
+                total += now.0;
+            }
+            Child::Dir(_, recorded) => {
+                if now != *recorded {
+                    return None;
+                }
+                let next = if prefix.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                nested.push((child_path, next));
+            }
+        }
     }
-    let dirs: Vec<(String, u32)> = stats
-        .dirs
-        .iter()
-        .map(|(rel, tuple)| (rel.clone(), tuple.4))
-        .collect();
-    let digest = files_digest(&files, &dirs);
-    (digest == entry.files_digest).then_some((digest, total))
+    for (child_path, next) in nested {
+        total += check_level(&child_path, &next, files, dirs, hashed_at_ns, dev)?;
+    }
+    Some(total)
+}
+
+fn verify_flat(top: &Path, entry: &Entry) -> Option<u64> {
+    if entry.files.is_empty() && entry.dirs.is_empty() {
+        empty_top(top)?;
+        return Some(0);
+    }
+    let (dev, _) = tuple(&std::fs::symlink_metadata(top).ok()?);
+    if dev != entry.dev {
+        return None;
+    }
+    // Top level on this thread. Each top-level crate directory is one worker
+    // slice, so an empty vendor never starts the pool.
+    let mut listed: Vec<std::fs::DirEntry> = std::fs::read_dir(top)
+        .ok()?
+        .collect::<std::io::Result<_>>()
+        .ok()?;
+    listed.sort_by_key(|entry| entry.file_name());
+    let expected = children(&entry.files, &entry.dirs, "");
+    let mut names = Vec::new();
+    for entry_dir in &listed {
+        let name = entry_dir.file_name();
+        let name = name.to_str()?;
+        if name == MARKER {
+            let meta = std::fs::symlink_metadata(entry_dir.path()).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            continue;
+        }
+        names.push(name.to_string());
+    }
+    if names.len() != expected.len() {
+        return None;
+    }
+    let mut total = 0u64;
+    let mut crates = Vec::new();
+    for (name, child) in names.iter().zip(expected) {
+        if name != child.name() {
+            return None;
+        }
+        let child_path = top.join(name);
+        let now = live_tuple(&child_path, dev)?;
+        if !trusted(&now, entry.hashed_at_ns) {
+            return None;
+        }
+        match child {
+            Child::File(_, recorded) => {
+                if now != *recorded {
+                    return None;
+                }
+                total += now.0;
+            }
+            Child::Dir(_, recorded) => {
+                if now != *recorded {
+                    return None;
+                }
+                crates.push(name.clone());
+            }
+        }
+    }
+    if crates.is_empty() {
+        return Some(total);
+    }
+    let hashed_at_ns = entry.hashed_at_ns;
+    let files = &entry.files;
+    let dirs = &entry.dirs;
+    #[cfg(test)]
+    let fault = tests::FAULT.with(std::cell::Cell::get);
+    let parts: Option<Vec<u64>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(crates.len());
+        for (index, name) in crates.iter().enumerate() {
+            #[cfg(test)]
+            let inject_panic = fault == tests::Fault::Panic && index + 1 == crates.len();
+            #[cfg(not(test))]
+            let inject_panic = {
+                let _ = index;
+                false
+            };
+            let prefix = name.clone();
+            let walker = move || {
+                if inject_panic {
+                    panic!("injected walker panic");
+                }
+                check_level(&top.join(&prefix), &prefix, files, dirs, hashed_at_ns, dev)
+            };
+            #[cfg(test)]
+            let spawned = if fault == tests::Fault::Spawn && index + 1 == crates.len() {
+                Err(std::io::Error::other("injected spawn failure"))
+            } else {
+                std::thread::Builder::new().spawn_scoped(scope, walker)
+            };
+            #[cfg(not(test))]
+            let spawned = std::thread::Builder::new().spawn_scoped(scope, walker);
+            match spawned {
+                Ok(handle) => handles.push(Some(handle)),
+                Err(_) => {
+                    handles.push(None);
+                    break;
+                }
+            }
+        }
+        let mut parts = Some(Vec::with_capacity(handles.len()));
+        for handle in handles {
+            let part = handle.and_then(|h| h.join().ok().flatten());
+            match (&mut parts, part) {
+                (Some(parts), Some(part)) => parts.push(part),
+                _ => parts = None,
+            }
+        }
+        parts
+    });
+    for part in parts? {
+        total += part;
+    }
+    Some(total)
 }
 
 /// After a full verify that passed with `files` and `digest`, record the
@@ -324,15 +562,18 @@ pub(crate) fn record(
     if stats.dev != clock.dev || stats.files.len() != files.len() {
         return;
     }
-    let mut recorded = BTreeMap::new();
-    for (rel, mode, sha) in files {
+    let mut recorded = Vec::with_capacity(files.len());
+    let mut total_bytes = 0u64;
+    for (rel, mode, _sha) in files {
         match stats.files.get(rel) {
             Some(tuple) if tuple.4 == *mode && trusted(tuple, clock.mtime_ns) => {
-                recorded.insert(rel.clone(), (*tuple, sha.clone()));
+                total_bytes += tuple.0;
+                recorded.push((rel.clone(), *tuple));
             }
             _ => return,
         }
     }
+    recorded.sort_by(|a, b| a.0.cmp(&b.0));
     if !stats
         .dirs
         .values()
@@ -340,14 +581,19 @@ pub(crate) fn record(
     {
         return;
     }
+    let mut dirs: Vec<(String, Tuple)> = stats.dirs.into_iter().collect();
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
     let entry = Entry {
         v: VERSION,
         vendor_id: vendor_id.to_string(),
         dev: stats.dev,
         hashed_at_ns: clock.mtime_ns,
         files_digest: digest.to_string(),
+        file_count: recorded.len() as u64,
+        dir_count: dirs.len() as u64,
+        total_bytes,
         files: recorded,
-        dirs: stats.dirs,
+        dirs,
     };
     let body = entry.encode();
     let path = entry_path(home, vendor_id);
@@ -365,14 +611,21 @@ impl Entry {
     /// length-prefixed path (any byte but the length is safe in it):
     ///
     /// ```text
-    /// xqua-vendor-stat <v> <vendor_id> <dev> <hashed_at_ns> <files_digest>
-    /// f <len>:<path> <size> <mtime> <ctime> <ino> <mode> <sha256>
+    /// xqua-vendor-stat <v> <vendor_id> <dev> <hashed_at_ns> <files_digest> <file_count> <dir_count> <total_bytes>
+    /// f <len>:<path> <size> <mtime> <ctime> <ino> <mode>
     /// d <len>:<path> <size> <mtime> <ctime> <ino> <mode>
     /// ```
     fn encode(&self) -> Vec<u8> {
         let mut out = format!(
-            "xqua-vendor-stat {} {} {} {} {}\n",
-            self.v, self.vendor_id, self.dev, self.hashed_at_ns, self.files_digest
+            "xqua-vendor-stat {} {} {} {} {} {} {} {}\n",
+            self.v,
+            self.vendor_id,
+            self.dev,
+            self.hashed_at_ns,
+            self.files_digest,
+            self.file_count,
+            self.dir_count,
+            self.total_bytes
         )
         .into_bytes();
         let line = |kind: &str, rel: &str, t: &Tuple| {
@@ -386,8 +639,8 @@ impl Entry {
                 t.4
             )
         };
-        for (rel, (tuple, sha)) in &self.files {
-            out.extend_from_slice(format!("{} {sha}\n", line("f", rel, tuple)).as_bytes());
+        for (rel, tuple) in &self.files {
+            out.extend_from_slice(format!("{}\n", line("f", rel, tuple)).as_bytes());
         }
         for (rel, tuple) in &self.dirs {
             out.extend_from_slice(format!("{}\n", line("d", rel, tuple)).as_bytes());
@@ -405,15 +658,21 @@ impl Entry {
         let vendor_id = cur.word()?.to_string();
         let dev = cur.word()?.parse().ok()?;
         let hashed_at_ns = cur.word()?.parse().ok()?;
-        let files_digest = cur.last()?.to_string();
+        let files_digest = cur.word()?.to_string();
+        let file_count = cur.word()?.parse().ok()?;
+        let dir_count = cur.word()?.parse().ok()?;
+        let total_bytes = cur.last()?.parse().ok()?;
         let mut entry = Entry {
             v,
             vendor_id,
             dev,
             hashed_at_ns,
             files_digest,
-            files: BTreeMap::new(),
-            dirs: BTreeMap::new(),
+            file_count,
+            dir_count,
+            total_bytes,
+            files: Vec::new(),
+            dirs: Vec::new(),
         };
         while cur.at < bytes.len() {
             let kind = cur.word()?;
@@ -430,25 +689,30 @@ impl Entry {
             let mtime = cur.word()?.parse().ok()?;
             let ctime = cur.word()?.parse().ok()?;
             let ino = cur.word()?.parse().ok()?;
-            let tuple: Tuple;
+            let mode = cur.last()?.parse().ok()?;
+            let tuple: Tuple = (size, mtime, ctime, ino, mode);
             match kind {
                 "f" => {
-                    let mode = cur.word()?.parse().ok()?;
-                    tuple = (size, mtime, ctime, ino, mode);
-                    let sha = cur.last()?.to_string();
-                    if entry.files.insert(rel, (tuple, sha)).is_some() {
+                    if entry.files.last().is_some_and(|(prev, _)| prev >= &rel) {
                         return None;
                     }
+                    entry.files.push((rel, tuple));
                 }
                 "d" => {
-                    let mode = cur.last()?.parse().ok()?;
-                    tuple = (size, mtime, ctime, ino, mode);
-                    if entry.dirs.insert(rel, tuple).is_some() {
+                    if entry.dirs.last().is_some_and(|(prev, _)| prev >= &rel) {
                         return None;
                     }
+                    entry.dirs.push((rel, tuple));
                 }
                 _ => return None,
             }
+        }
+        let summed: u64 = entry.files.iter().map(|(_, tuple)| tuple.0).sum();
+        if entry.files.len() as u64 != entry.file_count
+            || entry.dirs.len() as u64 != entry.dir_count
+            || summed != entry.total_bytes
+        {
+            return None;
         }
         Some(entry)
     }
@@ -490,6 +754,7 @@ pub(crate) mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+    use crate::vendor::files_digest;
 
     /// Test hook: a walker fault injected on this thread's walks.
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -662,18 +927,24 @@ pub(crate) mod tests {
         let top = tree("round-trip");
         let stats = stat_walk(&top).expect("walk");
         assert!(stats.files.contains_key("c d\ne-1.0.0/f g.rs"));
+        let mut files: Vec<(String, Tuple)> =
+            stats.files.iter().map(|(k, t)| (k.clone(), *t)).collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut dirs: Vec<(String, Tuple)> =
+            stats.dirs.iter().map(|(k, t)| (k.clone(), *t)).collect();
+        dirs.sort_by(|a, b| a.0.cmp(&b.0));
+        let total_bytes = files.iter().map(|(_, tuple)| tuple.0).sum();
         let entry = Entry {
             v: VERSION,
             vendor_id: "0123456789abcdef0123456789abcdef".to_string(),
             dev: stats.dev,
             hashed_at_ns: 42,
             files_digest: "d".repeat(64),
-            files: stats
-                .files
-                .iter()
-                .map(|(k, t)| (k.clone(), (*t, "e".repeat(64))))
-                .collect(),
-            dirs: stats.dirs.clone(),
+            file_count: files.len() as u64,
+            dir_count: dirs.len() as u64,
+            total_bytes,
+            files,
+            dirs,
         };
         let bytes = entry.encode();
         assert_eq!(Entry::decode(&bytes), Some(entry));

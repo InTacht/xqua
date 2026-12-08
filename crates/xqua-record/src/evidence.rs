@@ -420,6 +420,127 @@ impl<'a> EvidenceLog<'a> {
         Ok(created.expect("one evidence frame drafted"))
     }
 
+    /// One rank-80 then rank-90 append of a dev run's closing frames.
+    /// Order is the receipt, then `events`, then the evidence record when
+    /// `body` is `Some`. `body` is `None` only for the f4 crash split, which
+    /// must observe `build.completed` and no evidence.
+    pub fn append_dev_batch(
+        &self,
+        receipt_key: &str,
+        receipt: &Value,
+        events: Vec<(String, Actor, Subject, Value)>,
+        body: Option<EvidenceBody>,
+    ) -> Result<Option<Evidence>> {
+        let raw_fs = self.host.raw_fs();
+        self.step("1")?;
+        let _lock = lock_with(
+            raw_fs,
+            &self.lock_path(),
+            LockMode::Exclusive,
+            self.home.lock_deadline_ns(),
+            self.host.clock,
+        )?;
+        let journal = Journal::new(self.home, self.host);
+        let id = if let Some(body) = &body {
+            let id = Evidence {
+                id: String::new(),
+                seq: 0,
+                prev: String::new(),
+                body: body.clone(),
+            }
+            .compute_id()?;
+            if let Some(existing) = self.legacy_dedup(&id, &journal)? {
+                return Ok(Some(existing));
+            }
+            if let Some(frame) = journal.index_get(&id) {
+                let stored: Stored = serde_json::from_value(frame.body).map_err(|e| {
+                    Error::invariant(
+                        "journal.corrupt",
+                        format!(
+                            "evidence frame at s{:06}:{} is invalid: {e}",
+                            frame.seg, frame.offset
+                        ),
+                    )
+                })?;
+                let existing: Evidence = stored.into();
+                if existing.id != id || existing.compute_id()? != id {
+                    return Err(Error::invariant(
+                        "record.chain_break",
+                        format!("record {id} was tampered with"),
+                    ));
+                }
+                return Ok(Some(existing));
+            }
+            Some(id)
+        } else {
+            None
+        };
+
+        let writer = journal.writer()?;
+        let events_log = crate::EventLog::new(self.home, self.host);
+        let mut receipt_left = Some((receipt_key.to_string(), receipt.clone()));
+        let mut event_at = 0;
+        let mut body_left = body;
+        let mut created: Option<Evidence> = None;
+        let id_owned = id.clone();
+        let appended = writer.append(&mut |tail| {
+            if let Some((key, value)) = receipt_left.take() {
+                return Ok(Some(Draft::receipt(&key, value)));
+            }
+            if event_at < events.len() {
+                let (kind, actor, subject, data) = events[event_at].clone();
+                event_at += 1;
+                return Ok(Some(events_log.event_draft(
+                    tail.es + 1,
+                    &kind,
+                    actor,
+                    subject,
+                    data,
+                )?));
+            }
+            if let Some(body) = body_left.take() {
+                let id = id_owned.clone().expect("evidence id");
+                let seq = tail.vs + 1;
+                let prev = tail.vid.clone();
+                let ev = Evidence {
+                    id: id.clone(),
+                    seq,
+                    prev: prev.clone(),
+                    body,
+                };
+                let stored = Stored {
+                    id: ev.id.clone(),
+                    seq: ev.seq,
+                    prev: ev.prev.clone(),
+                    body: ev.body.clone(),
+                };
+                let val = serde_json::to_value(&stored)
+                    .map_err(|e| Error::operational("record.encode", e.to_string()))?;
+                created = Some(ev);
+                return Ok(Some(Draft::evidence(&id, val)));
+            }
+            Ok(None)
+        })?;
+        drop(writer);
+
+        let commit_appended = appended.clone();
+        if let Some(deferred) = self.host.deferred() {
+            deferred.wal().commit_now(
+                deferred.raw(),
+                Box::new(move |raw| journal::commit(raw, &commit_appended)),
+            )?;
+        } else {
+            journal::commit(raw_fs, &commit_appended)?;
+        }
+        self.step("5")?;
+        if let Some(id) = &id
+            && let Some(loc) = appended.locs.last()
+        {
+            let _ = journal.index_put(id, &appended, loc);
+        }
+        Ok(created)
+    }
+
     fn walk_raw_records(&self) -> Result<(Vec<Evidence>, usize, u64, BTreeSet<String>)> {
         let journal = Journal::new(self.home, self.host);
         let segments = journal.segments()?.len();

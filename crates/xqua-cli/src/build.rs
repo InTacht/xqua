@@ -463,7 +463,8 @@ pub fn execute_engine(
     let ctx = build_context(home, host, context, purpose)?;
     let root = ctx.root.clone();
     let cas = Cas::new(home, host);
-    let plan = xqua_engine::plan(host, home, &cas, &ctx, args)?;
+    let config = home.config(host)?;
+    let plan = xqua_engine::plan(host, home, &cas, &ctx, args, &config)?;
     let enginekey = plan.enginekey().to_string();
     let actor = actor_for(context);
     let subject = subject_for(context);
@@ -520,13 +521,14 @@ pub fn execute_engine(
                 tree_from_paths(host.fs, &cas, &root, &rels)
             })
         });
-        let prepared = xqua_engine::preflight_gc(host, home, &cas, &plan).and_then(|notes| {
-            emit_engine_notes(&events, host, &actor, &subject, notes.clone());
-            xqua_engine::prepare(host, home, &cas, plan).map(|mut prepared| {
-                prepared.record_preflight(notes);
-                prepared
-            })
-        });
+        let prepared =
+            xqua_engine::preflight_gc(host, home, &cas, &plan, &config).and_then(|notes| {
+                emit_engine_notes(&events, host, &actor, &subject, notes.clone());
+                xqua_engine::prepare(host, home, &cas, plan).map(|mut prepared| {
+                    prepared.record_preflight(notes);
+                    prepared
+                })
+            });
         let hashed = hashing.map(|handle| {
             handle.join().unwrap_or_else(|_| {
                 Err(Error::invariant(
@@ -554,7 +556,6 @@ pub fn execute_engine(
             ));
         }
     };
-    let config = home.config(host)?;
     let mut scheduler = Scheduler::new(home, host, Budget::from_config(&config));
     if let Ok(exe) = std::env::current_exe() {
         scheduler = scheduler.with_supervisor(exe);
@@ -563,20 +564,32 @@ pub fn execute_engine(
     // the run then exits 130 with its locks released in order.
     xqua_os::install_termination_flag();
     let run = prepared
-        .run(host, home, &cas, &scheduler, xqua_build::CancelToken::new())
+        .run(
+            host,
+            home,
+            &cas,
+            &scheduler,
+            &config,
+            xqua_build::CancelToken::new(),
+        )
         .map_err(&failed)?;
     // The build may have outlasted `--lock-timeout`; it bounds each wait.
     let home = &home.renew_lock_deadline(host.clock.mono_ns());
     let events = EventLog::new(home, host);
-    emit_engine_notes(&events, host, &actor, &subject, run.notes.clone());
-    let receipts = Receipts::new(home, host);
-    let receipt_append = if let Some(deferred) = host.deferred() {
-        receipts.append_deferred(&deferred, &run.confirmed, &run.receipt_path, &run.receipt)
-    } else {
-        receipts.append(&run.confirmed, &run.receipt_path, &run.receipt)
-    };
-    receipt_append.map_err(&failed)?;
-    if run.exit == 0 {
+    // A successful dev run batches the receipt, build.completed, run notes,
+    // and evidence into one journal append in `run_engine`.
+    let batch = purpose == Purpose::Dev && host.deferred().is_some() && run.exit == 0;
+    if !batch {
+        emit_engine_notes(&events, host, &actor, &subject, run.notes.clone());
+        let receipts = Receipts::new(home, host);
+        let receipt_append = if let Some(deferred) = host.deferred() {
+            receipts.append_deferred(&deferred, &run.confirmed, &run.receipt_path, &run.receipt)
+        } else {
+            receipts.append(&run.confirmed, &run.receipt_path, &run.receipt)
+        };
+        receipt_append.map_err(&failed)?;
+    }
+    if run.exit == 0 && !batch {
         emit_engine_event(
             &events,
             host,
@@ -594,7 +607,7 @@ pub fn execute_engine(
         .map_err(crate::output::event_after_change)?;
         #[cfg(feature = "test-hooks")]
         maybe_dev_kill_after("f4");
-    } else {
+    } else if run.exit != 0 {
         let unit = run
             .units
             .iter()
@@ -653,17 +666,15 @@ fn emit_engine_notes(
     }
 }
 
-/// Seal the one action evidence record of an engine run.
-pub fn seal_engine_run(
-    home: &Home,
-    host: &Host<'_>,
+/// The action evidence body of an engine run.
+fn action_body(
     actor: &Actor,
     subject: &Subject,
     argv: &[String],
     done: &EngineDone,
-) -> Result<String> {
+) -> EvidenceBody {
     let run = &done.run;
-    let body = EvidenceBody {
+    EvidenceBody {
         v: 1,
         kind: "action".to_string(),
         actor: actor.clone(),
@@ -705,8 +716,70 @@ pub fn seal_engine_run(
             }
             value
         },
-    };
+    }
+}
+
+/// Seal the one action evidence record of an engine run.
+pub fn seal_engine_run(
+    home: &Home,
+    host: &Host<'_>,
+    actor: &Actor,
+    subject: &Subject,
+    argv: &[String],
+    done: &EngineDone,
+) -> Result<String> {
+    let body = action_body(actor, subject, argv, done);
     Ok(EvidenceLog::new(home, host).append(body)?.id)
+}
+
+/// Batch a successful dev run's receipt, `build.completed`, run notes, and
+/// evidence into one journal append. The f4 crash hook appends everything
+/// except evidence, then aborts.
+fn seal_dev_success(
+    home: &Home,
+    host: &Host<'_>,
+    actor: &Actor,
+    subject: &Subject,
+    argv: &[String],
+    done: &EngineDone,
+) -> Result<String> {
+    let run = &done.run;
+    #[cfg(feature = "test-hooks")]
+    let split_f4 = std::env::var("XQUA_TEST_HOOKS").ok().as_deref() == Some("1")
+        && std::env::var("XQUA_TEST_DEV_KILL_AFTER").ok().as_deref() == Some("f4");
+    #[cfg(not(feature = "test-hooks"))]
+    let split_f4 = false;
+    let mut events = vec![(
+        "build.completed".to_string(),
+        actor.clone(),
+        subject.clone(),
+        json!({
+            "receipt": run.receipt_path,
+            "units": run.units.len(),
+            "executed": run.executed,
+            "fresh": run.fresh,
+            "racy": run.racy,
+        }),
+    )];
+    for note in &run.notes {
+        events.push((
+            note.kind.to_string(),
+            actor.clone(),
+            subject.clone(),
+            note.data.clone(),
+        ));
+    }
+    let key = Receipts::new(home, host).path_key(&run.receipt_path);
+    let body = (!split_f4).then(|| action_body(actor, subject, argv, done));
+    let created =
+        EvidenceLog::new(home, host).append_dev_batch(&key, &run.receipt, events, body)?;
+    #[cfg(feature = "test-hooks")]
+    if split_f4 {
+        maybe_dev_kill_after("f4");
+    }
+    Ok(created
+        .ok_or_else(|| Error::invariant("record.missing", "dev evidence was not appended"))?
+        .id)
 }
 
 /// The envelope data of an engine run.
@@ -776,14 +849,25 @@ fn run_engine(
             cli.json,
         )?;
         let home = &home.renew_lock_deadline(dev_host.clock.mono_ns());
-        let evidence = seal_engine_run(
-            home,
-            &dev_host,
-            &actor_for(&context),
-            &subject_for(&context),
-            args.argv(),
-            &done,
-        )?;
+        let evidence = if done.run.exit == 0 {
+            seal_dev_success(
+                home,
+                &dev_host,
+                &actor_for(&context),
+                &subject_for(&context),
+                args.argv(),
+                &done,
+            )?
+        } else {
+            seal_engine_run(
+                home,
+                &dev_host,
+                &actor_for(&context),
+                &subject_for(&context),
+                args.argv(),
+                &done,
+            )?
+        };
         #[cfg(feature = "test-hooks")]
         maybe_dev_kill_after("f5");
         Ok((engine_value(&done, &evidence), done.run.exit))

@@ -860,9 +860,25 @@ fn context_from_record(
 
 pub(crate) fn list_files(home: &Home, host: &Host<'_>, worktree: &Path) -> Vec<String> {
     // A bare action outside any repository has no default input tree.
+    // `git ls-files` exits 128 there; skip the subprocess when no ancestor
+    // has a `.git` entry. A gate session worktree always has one.
+    if !inside_git(host, worktree) {
+        return Vec::new();
+    }
     Git::new(home, host)
         .list_files(worktree)
         .unwrap_or_default()
+}
+
+fn inside_git(host: &Host<'_>, start: &Path) -> bool {
+    let mut dir = Some(start);
+    while let Some(current) = dir {
+        if host.fs.metadata(&current.join(".git")).is_ok() {
+            return true;
+        }
+        dir = current.parent();
+    }
+    false
 }
 
 pub(crate) fn validate_paths(files: &[String]) -> Result<Vec<RelPath>> {

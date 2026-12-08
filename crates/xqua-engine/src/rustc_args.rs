@@ -625,6 +625,36 @@ fn toolchain_lib(plan: &EnginePlan) -> PathBuf {
         .unwrap_or_else(|| plan.sysroot.join("lib"))
 }
 
+fn join_paths(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|path| path.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Execution environment of a `RunScript` unit, plus the mode-invariant
+/// `LD_LIBRARY_PATH` used to key `bs_pre`.
+pub(crate) struct ScriptEnv {
+    /// Exact cargo 1.97.1 environment passed to the spawned build script.
+    pub(crate) exec: BTreeMap<String, String>,
+    /// Mode-invariant `LD_LIBRARY_PATH` for `bs_pre` keying when xqua
+    /// synthesized `LD_LIBRARY_PATH` (`[layout.deps, host_lib, toolchain_lib]`).
+    /// `None` when `plan.config_env` explicitly sets `LD_LIBRARY_PATH`, in
+    /// which case `exec["LD_LIBRARY_PATH"]` is keyed verbatim.
+    pub(crate) keyed_ld_library_path: Option<String>,
+}
+
+impl ScriptEnv {
+    pub(crate) fn keyed_norm(&self, tokens: &crate::keys::Tokens) -> BTreeMap<String, String> {
+        let mut norm = tokens.env(&self.exec, crate::keys::SCRIPT_ENV_UNKEYED);
+        if let Some(ld) = &self.keyed_ld_library_path {
+            norm.insert("LD_LIBRARY_PATH".to_string(), tokens.apply(ld));
+        }
+        norm
+    }
+}
+
 /// The environment of a `RunScript` unit, as cargo sets it. `runs` holds the
 /// directives of finished runs, for `DEP_<LINKS>_<KEY>`; `out` is its
 /// `OUT_DIR` and `num_jobs` its `NUM_JOBS` (`[jobs].cpu` for a portable run,
@@ -636,7 +666,7 @@ pub(crate) fn script_env(
     runs: &[Option<Directives>],
     out: &Path,
     num_jobs: u32,
-) -> BTreeMap<String, String> {
+) -> ScriptEnv {
     let graph = &plan.graph;
     let u = &graph.units[run];
     let m = &graph.pkg(run).manifest;
@@ -670,20 +700,19 @@ pub(crate) fn script_env(
         .join(&plan.target)
         .join("lib");
     // cargo 1.97.1 puts the profile dir first for `build` and `test` commands
-    // (oracle probe: `check` omits it, `build`/`test` keep it).
-    let mut search = Vec::new();
-    if plan.args.mode != crate::Mode::Check {
-        search.push(layout.profile_dir.clone());
-    }
-    search.extend([layout.deps.clone(), host_lib, toolchain_lib(plan)]);
-    env.insert(
-        "LD_LIBRARY_PATH".into(),
-        search
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join(":"),
-    );
+    // (oracle probe: `check` omits it, `build`/`test` keep it). The keyed
+    // path omits that prefix so `check` and `build` share one `bs_pre`.
+    let base_search = vec![layout.deps.clone(), host_lib, toolchain_lib(plan)];
+    let base_ld = join_paths(&base_search);
+    let exec_ld = if plan.args.mode != crate::Mode::Check {
+        let mut exec_search = Vec::with_capacity(base_search.len() + 1);
+        exec_search.push(layout.profile_dir.clone());
+        exec_search.extend(base_search);
+        join_paths(&exec_search)
+    } else {
+        base_ld.clone()
+    };
+    env.insert("LD_LIBRARY_PATH".into(), exec_ld);
     env.insert("NUM_JOBS".into(), num_jobs.to_string());
     env.insert("OPT_LEVEL".into(), profile.opt_level.clone());
     env.insert("OUT_DIR".into(), out.to_string_lossy().into_owned());
@@ -724,7 +753,12 @@ pub(crate) fn script_env(
     );
     env.insert("CFLAGS".into(), flags.clone());
     env.insert("CXXFLAGS".into(), flags);
-    env
+    let keyed_ld_library_path =
+        (!plan.config_env.contains_key("LD_LIBRARY_PATH")).then_some(base_ld);
+    ScriptEnv {
+        exec: env,
+        keyed_ld_library_path,
+    }
 }
 
 /// Runtime environment for an ephemeral test binary or `rustdoc --test`.
@@ -988,6 +1022,9 @@ mod tests {
             rustc_reads: BTreeMap::new(),
             jobs: 1,
             rustdoc: PathBuf::from("/toolchain/bin/rustdoc"),
+            registry_manifests: None,
+            write_plan_cache: false,
+            cfgs_digest: String::new(),
         }
     }
 
@@ -1116,7 +1153,9 @@ mod tests {
 
         // script_env includes layout.profile_dir in Mode::Test.
         let senv = script_env(&plan, &layout, run_idx, &runs, &outs[run_idx], 1);
-        assert!(senv["LD_LIBRARY_PATH"].starts_with(layout.profile_dir.to_string_lossy().as_ref()));
+        assert!(
+            senv.exec["LD_LIBRARY_PATH"].starts_with(layout.profile_dir.to_string_lossy().as_ref())
+        );
 
         // rustdoc_invocation: always uses .link artifacts (never .rmeta), passes --test-args.
         let dt = plan
@@ -1204,5 +1243,76 @@ mod tests {
         );
         assert!(check_inv.env.contains_key("CARGO_BIN_EXE_my-bin"));
         assert!(check_inv.env.contains_key("CARGO_TARGET_TMPDIR"));
+    }
+
+    fn script_plan(tag: &str) -> (Kit, EnginePlan, usize) {
+        let mut kit = Kit::new(tag);
+        kit.pkg(
+            "app",
+            true,
+            "[[bin]]\nname = \"app\"\npath = \"src/main.rs\"\n",
+            &[
+                ("src/lib.rs", ""),
+                ("src/main.rs", "fn main() {}\n"),
+                ("build.rs", "fn main() {}\n"),
+            ],
+        );
+        let argv = ["xqua", "build"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let argv = parse_engine_argv(&argv).unwrap().unwrap();
+        let (graph, _) = testkit::graph_args(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &argv,
+        )
+        .unwrap();
+        let plan = test_plan(&kit, "xqua build", graph, Purpose::Dev);
+        let run = (0..plan.graph.units.len())
+            .find(|&u| plan.graph.units[u].key.target == Target::Run)
+            .unwrap();
+        (kit, plan, run)
+    }
+
+    #[test]
+    fn test_script_env_ld_library_path_mode_invariance() {
+        let (_kit, mut plan, run) = script_plan("ld-mode");
+        plan.args.mode = crate::Mode::Check;
+        let layout = Layout::new(&plan);
+        let out = _kit.root.join("out");
+        let runs = vec![None; plan.graph.units.len()];
+        let check = script_env(&plan, &layout, run, &runs, &out, 1);
+        plan.args.mode = crate::Mode::Build;
+        let build = script_env(&plan, &layout, run, &runs, &out, 1);
+        let tokens = crate::keys::Tokens::new(&[]);
+        let profile = format!("{}:", layout.profile_dir.display());
+        let deps = format!("{}:", layout.deps.display());
+        assert!(build.exec["LD_LIBRARY_PATH"].starts_with(&profile));
+        assert!(check.exec["LD_LIBRARY_PATH"].starts_with(&deps));
+        assert!(!check.exec["LD_LIBRARY_PATH"].starts_with(&profile));
+        assert_eq!(
+            check.keyed_norm(&tokens)["LD_LIBRARY_PATH"],
+            build.keyed_norm(&tokens)["LD_LIBRARY_PATH"]
+        );
+        assert!(check.keyed_norm(&tokens)["LD_LIBRARY_PATH"].starts_with(&deps));
+        assert_eq!(check.keyed_ld_library_path, build.keyed_ld_library_path);
+    }
+
+    #[test]
+    fn test_script_env_config_ld_library_path_keyed() {
+        let (kit, mut plan, run) = script_plan("ld-config");
+        plan.config_env
+            .insert("LD_LIBRARY_PATH".into(), "/from/config".into());
+        let layout = Layout::new(&plan);
+        let out = kit.root.join("out");
+        let runs = vec![None; plan.graph.units.len()];
+        let env = script_env(&plan, &layout, run, &runs, &out, 1);
+        assert!(env.keyed_ld_library_path.is_none());
+        assert_eq!(env.exec["LD_LIBRARY_PATH"], "/from/config");
+        let norm = env.keyed_norm(&crate::keys::Tokens::new(&[]));
+        assert_eq!(norm["LD_LIBRARY_PATH"], "/from/config");
     }
 }

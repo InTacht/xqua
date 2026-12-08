@@ -33,6 +33,7 @@ mod build_dir;
 mod config;
 mod gc;
 mod plan;
+pub mod plan_cache;
 mod receipt;
 mod trash;
 mod vendor;
@@ -44,7 +45,7 @@ mod tests;
 pub use argv::{BridgeArgs, parse_bridge_argv};
 pub use config::{ConfigFile, EnvEntry, LinksOverride, scan_cargo_home};
 pub use gc::{Keep, build_dir_bytes, preflight as gc_preflight, preflight_gc, trash_dir};
-pub use plan::{ClippyTool, Plan, PlanInputs, plan, plan_inputs};
+pub use plan::{ClippyTool, Plan, PlanInputs, plan, plan_inputs, plan_inputs_with};
 pub use receipt::{Prepared, Receipt, prepare};
 pub use vendor::{VendorHold, Verify as VendorVerify, hold_vendor, hold_vendor_deferred};
 

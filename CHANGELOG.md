@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 ### Changed
 
 - Each GitHub Release now carries its CHANGELOG section as notes, with install, upgrade and verify instructions (`scripts/release_notes.py`). A release without a dated CHANGELOG section fails before it builds, and `make bump` refuses an empty `[Unreleased]` section.
+- Warm `check` and `build` share one build-script key: `LD_LIBRARY_PATH` is keyed without the profile-dir prefix that only the spawned script sees. A dev plan cache, a ready-home fast path, vendor-stat v3, and a single end-of-run journal append keep a warm no-op at 2 fsyncs. Gate runs still bypass those caches and append durably.
 
 ## [0.1.1] - 2026-12-06
 

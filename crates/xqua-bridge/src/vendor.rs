@@ -375,10 +375,17 @@ fn ensure_inner(
         }
     };
     let mut confirm = None;
+    let empty = keys.is_empty();
     for _round in 0..ROUNDS {
         // 1. Protect the trees under a root; rank 20 is taken and released
-        // inside.
-        if defer_retain {
+        // inside. An empty vendor set references no CAS object, so the root
+        // lock and its directory fsync are skipped. The vendor dir is still
+        // verified below, including the empty-dir read.
+        if empty {
+            if defer_retain {
+                confirm = Some(RootConfirm::empty());
+            }
+        } else if defer_retain {
             confirm = Some(cas.retain_deferred(&root, &keys).map_err(map_retain_err)?);
         } else {
             cas.retain(&root, &keys).map_err(map_retain_err)?;
@@ -393,7 +400,7 @@ fn ensure_inner(
             home.lock_deadline_ns(),
             host.clock,
         )?;
-        if !cas.root_exists(&root)? {
+        if !empty && !cas.root_exists(&root)? {
             drop(shared);
             continue;
         }
@@ -447,7 +454,7 @@ fn ensure_inner(
             home.lock_deadline_ns(),
             host.clock,
         )?;
-        if !cas.root_exists(&root)? {
+        if !empty && !cas.root_exists(&root)? {
             drop(exclusive);
             continue;
         }

@@ -35,6 +35,11 @@ impl<'a> Receipts<'a> {
         Self { home, host }
     }
 
+    /// Journal path key for a receipt file.
+    pub fn path_key(&self, path: &Path) -> String {
+        self.key_for(path)
+    }
+
     fn key_for(&self, path: &Path) -> String {
         if let Ok(rel) = path.strip_prefix(self.home.root()) {
             rel.to_string_lossy().into_owned()

@@ -11,7 +11,7 @@
 use serde_json::json;
 use xqua_bridge::{Keep, Note};
 use xqua_cas::Cas;
-use xqua_home::Home;
+use xqua_home::{Config, Home};
 use xqua_os::{Error, Host, LockMode, Result};
 
 use crate::{
@@ -103,8 +103,16 @@ pub fn preflight_gc(
     home: &Home,
     cas: &Cas<'_>,
     plan: &EnginePlan,
+    config: &Config,
 ) -> Result<Vec<Note>> {
-    collect(host, home, cas, &plan.enginekey, &plan.inputs.vendor_id)
+    collect(
+        host,
+        home,
+        cas,
+        &plan.enginekey,
+        &plan.inputs.vendor_id,
+        config,
+    )
 }
 
 pub(crate) fn collect(
@@ -113,8 +121,8 @@ pub(crate) fn collect(
     cas: &Cas<'_>,
     pending: &str,
     vendor_id: &str,
+    config: &Config,
 ) -> Result<Vec<Note>> {
-    let config = home.config(host)?;
     let mut notes = Vec::new();
     // (1) root gone, then the engine budget.
     let mut live: Vec<(String, Owner)> = Vec::new();
@@ -155,7 +163,7 @@ pub(crate) fn collect(
     )?;
     // (1b) the shared store: entered by a 23x try, or forced.
     let store = Store::open(home)?;
-    if let Some(hold) = shared::gc_enter(host, &store, &config, &mut notes)? {
+    if let Some(hold) = shared::gc_enter(host, &store, config, &mut notes)? {
         shared::gc_passes(
             host,
             &store,
@@ -283,7 +291,8 @@ mod tests {
         )
         .expect("config");
         let cas = Cas::new(&home, &host);
-        let notes = collect(&host, &home, &cas, "none", &"0".repeat(32)).expect("gc");
+        let config = home.config(&host).expect("config");
+        let notes = collect(&host, &home, &cas, "none", &"0".repeat(32), &config).expect("gc");
         let evicted: Vec<_> = notes
             .iter()
             .filter(|n| n.kind == "build.evicted")
