@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-08
+
 ### Changed
 
 - xqua.dev takes its displayed version from `Cargo.toml` at build time. Publishing a production GitHub Release rebuilds and deploys the site; a prerelease does not.
