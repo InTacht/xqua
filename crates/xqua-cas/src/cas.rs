@@ -79,6 +79,12 @@ pub struct Confirmed(());
 pub struct RootConfirm(Option<std::thread::JoinHandle<io::Result<()>>>);
 
 impl RootConfirm {
+    /// No background confirm. Used when a run retains no CAS trees, so there
+    /// is no `state/roots` directory fsync to overlap.
+    pub fn empty() -> Self {
+        RootConfirm(None)
+    }
+
     /// Wait for the confirm thread, mapping any I/O error or panic to
     /// `cas.root_write`.
     pub fn join(mut self) -> Result<Confirmed> {

@@ -18,10 +18,10 @@ use xqua_cas::{
 };
 use xqua_eco_rust::{
     HOST_TRIPLE, LockSource,
-    build_manifest::{self, BuildDepKind, FeatureValue},
+    build_manifest::{self, BuildDepKind, BuildManifest, FeatureValue},
     cfg::{Cfg, Platform, parse_cfg_list},
 };
-use xqua_home::Home;
+use xqua_home::{Config, Home};
 use xqua_os::{Error, Host, Result, replace_unsynced};
 
 use crate::{
@@ -58,6 +58,13 @@ pub struct EnginePlan {
     pub(crate) rustc_reads: BTreeMap<String, String>,
     pub(crate) jobs: u32,
     pub(crate) rustdoc: PathBuf,
+    /// Vendored registry manifests from the dev plan cache, keyed
+    /// `name-version`. `None` means parse them from the vendor dir.
+    pub(crate) registry_manifests: Option<BTreeMap<String, BuildManifest>>,
+    /// Write the dev plan cache after a fresh registry load.
+    pub(crate) write_plan_cache: bool,
+    /// Digest of [`EnginePlan::cfgs`], part of the plan-cache key.
+    pub(crate) cfgs_digest: String,
 }
 
 impl EnginePlan {
@@ -134,6 +141,7 @@ pub fn plan(
     cas: &Cas<'_>,
     ctx: &BridgeContext,
     args: &EngineArgs,
+    config: &Config,
 ) -> Result<EnginePlan> {
     if std::env::var_os(IN_ACTION_ENV).is_some() {
         return Err(refuse(
@@ -149,7 +157,18 @@ pub fn plan(
             "the native engine runs on Linux only",
         ));
     }
-    let mut inputs = xqua_bridge::plan_inputs(host, home, cas, ctx)?;
+    let cached = if ctx.purpose == Purpose::Dev {
+        xqua_bridge::plan_cache::load(host, home, ctx)
+    } else {
+        None
+    };
+    let reuse = cached
+        .as_ref()
+        .map(|hit| xqua_bridge::plan_cache::PlanReuse {
+            lock: hit.lock.clone(),
+            trees: hit.trees.clone(),
+        });
+    let mut inputs = xqua_bridge::plan_inputs_with(host, home, cas, ctx, reuse)?;
     let process_env: BTreeMap<String, String> = std::env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
         .collect();
@@ -219,8 +238,20 @@ pub fn plan(
     );
     let engine_dir = home.path("build/engine/dirs").join(&enginekey);
     let config_env = config_env(&inputs, &home_configs, &caller_env);
-    let config = home.config(host)?;
-    let budget = Budget::from_config(&config).max_jobs();
+    let cfgs_digest = xqua_bridge::plan_cache::cfgs_digest(&cfgs);
+    let (registry_manifests, write_plan_cache) = match cached {
+        Some(hit) if hit.manifests.contains_key(&cfgs_digest) => {
+            (hit.manifests.get(&cfgs_digest).cloned(), false)
+        }
+        Some(_) => {
+            inputs.lock = xqua_eco_rust::CargoLock::parse(&inputs.lock_bytes)
+                .map_err(|error| Error::operational(error.code, error.message))?;
+            inputs.trees = xqua_fetch::locked_registry_trees(host, home, cas, &inputs.lock)?;
+            (None, true)
+        }
+        None => (None, ctx.purpose == Purpose::Dev),
+    };
+    let budget = Budget::from_config(config).max_jobs();
     let jobs = args.jobs.unwrap_or(budget).min(budget).max(1);
     let rustdoc = inputs.toolchain.rustc.with_file_name("rustdoc");
     Ok(EnginePlan {
@@ -241,17 +272,52 @@ pub fn plan(
         rustc_reads,
         jobs,
         rustdoc,
+        registry_manifests,
+        write_plan_cache,
+        cfgs_digest,
     })
 }
 
 /// Load every package from the member manifests and the verified vendor dir,
 /// refuse what the engine does not support, select, resolve features, and
 /// build the unit graph. Called with ranks 21 and 26 held, before any compile.
-pub(crate) fn resolve(host: &Host<'_>, plan: &mut EnginePlan) -> Result<()> {
+pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Result<()> {
     let (inputs, args, ctx, root) = (&plan.inputs, &plan.args, &plan.ctx, &plan.root);
     let include_dev =
         args.mode == crate::Mode::Test || args.tests || !args.test.is_empty() || args.all_targets;
-    let packages = load_packages(host, inputs, &plan.target, &plan.cfgs, include_dev)?;
+    let packages = load_packages(
+        host,
+        inputs,
+        &plan.target,
+        &plan.cfgs,
+        include_dev,
+        plan.registry_manifests.as_ref(),
+    )?;
+    if plan.write_plan_cache {
+        let mut manifests = BTreeMap::new();
+        for pkg in &packages {
+            if pkg.registry.is_some() {
+                manifests.insert(
+                    format!("{}-{}", pkg.manifest.name, pkg.manifest.version),
+                    pkg.manifest.clone(),
+                );
+            }
+        }
+        xqua_bridge::plan_cache::store(
+            host,
+            home,
+            &xqua_bridge::plan_cache::PlanCacheStore {
+                vendor_dir: &inputs.vendor_dir,
+                vendor_id: &inputs.vendor_id,
+                lock_bytes: &inputs.lock_bytes,
+                target: &plan.target,
+                cfgs_digest: &plan.cfgs_digest,
+                lock: &inputs.lock,
+                trees: &inputs.trees,
+                manifests: &manifests,
+            },
+        );
+    }
     check_resolver(&root.resolver, &packages, &inputs.workspace_root)?;
     let mut seen_links: BTreeMap<&str, &str> = BTreeMap::new();
     for pkg in &packages {
@@ -528,6 +594,7 @@ fn load_packages(
     triple: &str,
     cfgs: &[Cfg],
     include_dev: bool,
+    cached: Option<&BTreeMap<String, BuildManifest>>,
 ) -> Result<Vec<Package>> {
     let lock = &inputs.lock;
     let ws_root = &inputs.workspace_root;
@@ -568,8 +635,12 @@ fn load_packages(
                 let dir = inputs
                     .vendor_dir
                     .join(format!("{}-{}", entry.name, entry.version));
-                let manifest =
-                    build_manifest::parse_build_manifest(host, &dir.join("Cargo.toml"), None)?;
+                let key = format!("{}-{}", entry.name, entry.version);
+                let manifest = if let Some(hit) = cached.and_then(|map| map.get(&key)) {
+                    hit.clone()
+                } else {
+                    build_manifest::parse_build_manifest(host, &dir.join("Cargo.toml"), None)?
+                };
                 let tree = inputs
                     .trees
                     .iter()

@@ -13,8 +13,79 @@ use std::{
 };
 
 use semver::{Version, VersionReq};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use toml_edit::{DocumentMut, Item, TableLike};
 use xqua_os::{Error, Host, Result};
+
+mod serde_version {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(
+        version: &Version,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&version.to_string())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Version, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Version::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+mod serde_req {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(
+        version: &Option<VersionReq>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match version {
+            Some(version) => serializer.serialize_some(&version.to_string()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Option<VersionReq>, D::Error> {
+        let text = Option::<String>::deserialize(deserializer)?;
+        match text {
+            None => Ok(None),
+            Some(text) => VersionReq::parse(&text)
+                .map(Some)
+                .map_err(serde::de::Error::custom),
+        }
+    }
+}
+
+mod serde_platform {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(
+        platform: &Option<Platform>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match platform {
+            Some(platform) => serializer.serialize_some(&platform.to_string()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Option<Platform>, D::Error> {
+        let text = Option::<String>::deserialize(deserializer)?;
+        match text {
+            None => Ok(None),
+            Some(text) => Platform::parse(&text)
+                .map(Some)
+                .map_err(serde::de::Error::custom),
+        }
+    }
+}
 
 use crate::{
     cfg::Platform,
@@ -22,11 +93,12 @@ use crate::{
 };
 
 /// One package as the build sees it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BuildManifest {
     /// Package name.
     pub name: String,
     /// Package version (cargo's `0.0.0` when absent).
+    #[serde(with = "serde_version")]
     pub version: Version,
     /// Package edition (`2015` when absent).
     pub edition: String,
@@ -60,7 +132,7 @@ pub struct BuildManifest {
 }
 
 /// The package's build script.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BuildScript {
     /// No build script.
     None,
@@ -69,7 +141,7 @@ pub enum BuildScript {
 }
 
 /// The library target.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibTarget {
     /// Crate name (`-` replaced by `_`).
     pub name: String,
@@ -90,7 +162,7 @@ pub struct LibTarget {
 }
 
 /// One binary target.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BinTarget {
     /// Binary name as declared (may contain `-`).
     pub name: String,
@@ -107,7 +179,7 @@ pub struct BinTarget {
 }
 
 /// One integration test target.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestTarget {
     /// Test target name as declared (may contain `-`).
     pub name: String,
@@ -122,7 +194,7 @@ pub struct TestTarget {
 }
 
 /// One entry of a feature's value list.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum FeatureValue {
     /// Another feature of this package.
     Feature(String),
@@ -140,7 +212,7 @@ pub enum FeatureValue {
 }
 
 /// The table a dependency came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum BuildDepKind {
     /// `[dependencies]`.
     Normal,
@@ -151,7 +223,7 @@ pub enum BuildDepKind {
 }
 
 /// One dependency edge.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BuildDep {
     /// The table key (the extern name before `-` becomes `_`).
     pub name: String,
@@ -160,6 +232,7 @@ pub struct BuildDep {
     /// Declaring table.
     pub kind: BuildDepKind,
     /// `[target.<platform>]` when target specific.
+    #[serde(with = "serde_platform")]
     pub platform: Option<Platform>,
     /// `optional = true`.
     pub optional: bool,
@@ -168,13 +241,14 @@ pub struct BuildDep {
     /// Requested features after workspace inheritance (additive).
     pub features: Vec<String>,
     /// The version requirement.
+    #[serde(with = "serde_req")]
     pub version_req: Option<VersionReq>,
     /// The absolute normalized path of a path dependency.
     pub path: Option<PathBuf>,
 }
 
 /// One configured lint.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lint {
     /// `missing_docs` for tool `rust`, else `<tool>::<name>`.
     pub name: String,

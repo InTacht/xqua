@@ -5,7 +5,12 @@
 //! of its FIFO. A dispatched unit holds exactly one [`Grant`] until its
 //! dispatch ends.
 
-use std::{cell::RefCell, io, rc::Rc};
+use std::{
+    cell::RefCell,
+    io,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use xqua_os::Jobserver;
 
@@ -26,7 +31,8 @@ struct State {
 #[derive(Debug)]
 struct Inner {
     jobs: u32,
-    fifo: Jobserver,
+    fifo_path: PathBuf,
+    fifo: RefCell<Option<Jobserver>>,
     state: RefCell<State>,
 }
 
@@ -39,7 +45,7 @@ impl Inner {
                 state.implicit_free = true;
                 Ok(())
             }
-            Kind::Fifo => self.fifo.release(),
+            Kind::Fifo => self.fifo.borrow().as_ref().expect("fifo token").release(),
         }
     }
 }
@@ -65,18 +71,22 @@ impl Drop for Grant {
 
 /// The run's grants. Owns the FIFO, which is removed once the capacity and
 /// every grant are gone.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Capacity {
     inner: Rc<Inner>,
 }
 
 impl Capacity {
-    /// `fifo` was created with `jobs - 1` tokens.
+    /// `fifo` was created with `jobs - 1` tokens. Production runs use
+    /// [`Capacity::pending`] and create the FIFO on the first job.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(jobs: u32, fifo: Jobserver) -> Self {
+        let fifo_path = fifo.path().to_path_buf();
         Capacity {
             inner: Rc::new(Inner {
                 jobs,
-                fifo,
+                fifo_path,
+                fifo: RefCell::new(Some(fifo)),
                 state: RefCell::new(State {
                     implicit_free: true,
                     live: 0,
@@ -84,6 +94,33 @@ impl Capacity {
                 }),
             }),
         }
+    }
+
+    /// No FIFO until [`Capacity::ensure_fifo`]. A warm no-op never calls it.
+    pub(crate) fn pending(path: &Path, jobs: u32) -> Self {
+        Capacity {
+            inner: Rc::new(Inner {
+                jobs,
+                fifo_path: path.to_path_buf(),
+                fifo: RefCell::new(None),
+                state: RefCell::new(State {
+                    implicit_free: true,
+                    live: 0,
+                    fault: None,
+                }),
+            }),
+        }
+    }
+
+    /// Create the FIFO with `jobs - 1` tokens. A second call does nothing.
+    pub(crate) fn ensure_fifo(&self) -> io::Result<()> {
+        if self.inner.fifo.borrow().is_some() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&self.inner.fifo_path);
+        let fifo = Jobserver::create(&self.inner.fifo_path, self.inner.jobs.saturating_sub(1))?;
+        *self.inner.fifo.borrow_mut() = Some(fifo);
+        Ok(())
     }
 
     /// Grants not yet returned.
@@ -95,24 +132,47 @@ impl Capacity {
     /// more than `jobs` live, whatever the FIFO holds: a nested client can
     /// write back more tokens than it took.
     pub(crate) fn try_grant(&self) -> io::Result<Option<Grant>> {
+        {
+            let mut state = self.inner.state.borrow_mut();
+            if let Some(fault) = state.fault.take() {
+                return Err(fault);
+            }
+            if state.live >= self.inner.jobs {
+                return Ok(None);
+            }
+            if state.implicit_free {
+                state.implicit_free = false;
+                state.live += 1;
+                return Ok(Some(Grant {
+                    kind: Some(Kind::Implicit),
+                    inner: Rc::clone(&self.inner),
+                }));
+            }
+        }
+        self.ensure_fifo()?;
+        let acquired = self
+            .inner
+            .fifo
+            .borrow()
+            .as_ref()
+            .expect("fifo")
+            .try_acquire()?;
         let mut state = self.inner.state.borrow_mut();
         if let Some(fault) = state.fault.take() {
+            if acquired {
+                self.inner.fifo.borrow().as_ref().expect("fifo").release()?;
+            }
             return Err(fault);
         }
-        if state.live >= self.inner.jobs {
+        if state.live >= self.inner.jobs || !acquired {
+            if acquired {
+                self.inner.fifo.borrow().as_ref().expect("fifo").release()?;
+            }
             return Ok(None);
         }
-        let kind = if state.implicit_free {
-            state.implicit_free = false;
-            Kind::Implicit
-        } else if self.inner.fifo.try_acquire()? {
-            Kind::Fifo
-        } else {
-            return Ok(None);
-        };
         state.live += 1;
         Ok(Some(Grant {
-            kind: Some(kind),
+            kind: Some(Kind::Fifo),
             inner: Rc::clone(&self.inner),
         }))
     }
@@ -138,7 +198,8 @@ mod tests {
 
     /// Tokens in the FIFO right now (taken and written back).
     fn fifo_tokens(capacity: &Capacity) -> u32 {
-        let fifo = &capacity.inner.fifo;
+        let fifo = capacity.inner.fifo.borrow();
+        let fifo = fifo.as_ref().expect("fifo");
         let mut count = 0;
         while fifo.try_acquire().expect("acquire") {
             count += 1;
@@ -189,8 +250,12 @@ mod tests {
     #[test]
     fn capacity_bound_ignores_extra_fifo_tokens() {
         let capacity = capacity("extra", 2);
-        capacity.inner.fifo.release().expect("extra token");
-        capacity.inner.fifo.release().expect("extra token");
+        {
+            let fifo = capacity.inner.fifo.borrow();
+            let fifo = fifo.as_ref().expect("fifo");
+            fifo.release().expect("extra token");
+            fifo.release().expect("extra token");
+        }
         let _a = capacity.try_grant().expect("grant").expect("implicit");
         let _b = capacity.try_grant().expect("grant").expect("fifo");
         assert!(capacity.try_grant().expect("grant").is_none(), "third");

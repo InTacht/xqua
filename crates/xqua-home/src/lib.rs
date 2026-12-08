@@ -225,6 +225,27 @@ impl Home {
         lock_deadline_ns: Option<u64>,
         upgrade: Option<&dyn Upgrade>,
     ) -> Result<()> {
+        // A ready home (version matches and config exists) skips the 44
+        // directory creates and the rank-10 migration lock. A newer layout
+        // still refuses before any write. Anything else takes the full path.
+        match self.version(host) {
+            Ok(version) if version > HOME_VERSION => {
+                return Err(Error::home(
+                    "home.version_ahead",
+                    format!(
+                        "home layout is version {version}; this binary understands {HOME_VERSION}"
+                    ),
+                ));
+            }
+            Ok(version)
+                if version == HOME_VERSION
+                    && host.fs.metadata(&self.root.join("config.toml")).is_ok() =>
+            {
+                return Ok(());
+            }
+            Err(error) if error.code == "home.version_corrupt" => return Err(error),
+            Ok(_) | Err(_) => {}
+        }
         let fs = host.fs;
         fs.create_dir_all(&self.root)
             .map_err(|e| Error::from_io("home.create", e))?;

@@ -21,8 +21,8 @@ use xqua_build::{
     SlotWait, Stream, ToolId, tool_at,
 };
 use xqua_cas::{BlobKey, Cas, Confirmed, RootConfirm};
-use xqua_home::Home;
-use xqua_os::{Error, Host, Jobserver, LockHandle, LockMode, Result};
+use xqua_home::{Config, Home};
+use xqua_os::{Error, Host, LockHandle, LockMode, Result};
 
 use crate::{
     Mode,
@@ -31,8 +31,7 @@ use crate::{
     depinfo,
     graph::{Target, UnitGraph, UnitMode},
     keys::{
-        self, ABSENT, BS_KEY, BsPre, ENV_UNKEYED, RUSTC_KEY, RustcPre, SCRIPT_ENV_UNKEYED,
-        SCRIPT_OUT, Tokens, UNSET,
+        self, ABSENT, BS_KEY, BsPre, ENV_UNKEYED, RUSTC_KEY, RustcPre, SCRIPT_OUT, Tokens, UNSET,
     },
     plan::EnginePlan,
     receipt,
@@ -196,7 +195,6 @@ pub struct PreparedEngine {
     store: Store,
     hold: StoreHold,
     lock: Box<dyn LockHandle>,
-    jobserver: Jobserver,
     notes: Vec<Note>,
     /// Preflight GC notes, already appended as events by the caller; they
     /// reach the receipt (`gc_notes`, `shared_gc`) only.
@@ -257,6 +255,20 @@ pub fn prepare(
         plan.ctx.purpose,
         &mut notes,
     )?;
+    if plan.registry_manifests.is_some() && vendor.verify() != xqua_bridge::VendorVerify::Stat {
+        plan.registry_manifests = None;
+        plan.write_plan_cache = plan.ctx.purpose == xqua_bridge::Purpose::Dev;
+        plan.inputs.lock = xqua_eco_rust::CargoLock::parse(&plan.inputs.lock_bytes)
+            .map_err(|error| Error::operational(error.code, error.message))?;
+        plan.inputs.trees = xqua_fetch::locked_registry_trees(host, home, cas, &plan.inputs.lock)?;
+        xqua_bridge::plan_cache::invalidate(
+            home,
+            &plan.inputs.vendor_id,
+            &plan.inputs.lock_bytes,
+            &plan.target,
+            &plan.cfgs_digest,
+        );
+    }
     let deadline = home
         .renew_lock_deadline(host.clock.mono_ns())
         .lock_deadline_ns();
@@ -274,23 +286,21 @@ pub fn prepare(
             "another xqua build or check is running in this checkout",
         )
     })?;
-    crate::plan::resolve(host, &mut plan)?;
+    crate::plan::resolve(host, home, &mut plan)?;
     let profile_dir = plan.engine_dir.join(plan.profile.dir());
     for sub in ["deps", "build", "units"] {
         std::fs::create_dir_all(profile_dir.join(sub)).map_err(io("engine.dir"))?;
     }
-    // A leftover FIFO belongs to a dead run: rank 26 is ours now.
+    // A leftover FIFO belongs to a dead run: rank 26 is ours now. The
+    // FIFO itself is created on the first dispatched job.
     let fifo = plan.engine_dir.join("jobserver.fifo");
     let _ = std::fs::remove_file(&fifo);
-    let jobserver =
-        Jobserver::create(&fifo, plan.jobs.saturating_sub(1)).map_err(io("engine.jobserver"))?;
     Ok(PreparedEngine {
         plan,
         vendor,
         store,
         hold,
         lock,
-        jobserver,
         notes,
         preflight: Vec::new(),
         started_at,
@@ -521,6 +531,7 @@ impl PreparedEngine {
         home: &Home,
         cas: &Cas<'_>,
         sched: &Scheduler<'_>,
+        config: &Config,
         cancel: xqua_build::CancelToken,
     ) -> Result<EngineRun> {
         let PreparedEngine {
@@ -529,7 +540,6 @@ impl PreparedEngine {
             store,
             hold,
             lock,
-            jobserver,
             mut notes,
             preflight,
             started_at,
@@ -550,7 +560,6 @@ impl PreparedEngine {
         );
         let mut layout = layout;
         layout.store_runs = store.root().join("r");
-        let config = home.config(host)?;
         let toolchain_root = plan
             .inputs
             .toolchain
@@ -609,7 +618,7 @@ impl PreparedEngine {
                 })
                 .collect(),
             remaining: remaining_path(&plan.graph),
-            capacity: Capacity::new(plan.jobs, jobserver),
+            capacity: Capacity::pending(&plan.engine_dir.join("jobserver.fifo"), plan.jobs),
             grants: (0..n).map(|_| None).collect(),
             publishing: 0,
             failure: None,
@@ -659,26 +668,38 @@ impl PreparedEngine {
         let (job_tx, job_rx) = mpsc::channel::<Job>();
         let job_rx = Arc::new(Mutex::new(job_rx));
         let (ev_tx, ev_rx) = mpsc::channel::<Event>();
+        let spawned = std::sync::atomic::AtomicBool::new(false);
+        let capacity = co.capacity.clone();
         let loop_result = std::thread::scope(|scope| {
-            for worker in 0..plan.jobs {
-                let job_rx = Arc::clone(&job_rx);
-                let ev_tx = ev_tx.clone();
-                let cancel = cancel.clone();
-                let session = session.clone();
-                let checkout = checkout.clone();
-                let clocks = WorkerClocks {
-                    worktree: clock_dir.join(format!("w{worker}")),
-                    store: store.sentinel(&format!("{}-w{worker}", plan.enginekey)),
-                };
-                let store = &store;
-                scope.spawn(move || {
-                    worker_loop(
-                        host, sched, store, &job_rx, ev_tx, cancel, &session, &checkout, &clocks,
-                    )
-                });
-            }
-            drop(ev_tx);
-            let result = co.drive(&job_tx, &ev_rx, &cancel);
+            let mut ev_tx = Some(ev_tx);
+            let mut ensure = || -> Result<()> {
+                if spawned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let ev_tx = ev_tx.take().expect("event sender");
+                capacity.ensure_fifo().map_err(io("engine.jobserver"))?;
+                for worker in 0..plan.jobs {
+                    let job_rx = Arc::clone(&job_rx);
+                    let ev_tx = ev_tx.clone();
+                    let cancel = cancel.clone();
+                    let session = session.clone();
+                    let checkout = checkout.clone();
+                    let clocks = WorkerClocks {
+                        worktree: clock_dir.join(format!("w{worker}")),
+                        store: store.sentinel(&format!("{}-w{worker}", plan.enginekey)),
+                    };
+                    let store = &store;
+                    scope.spawn(move || {
+                        worker_loop(
+                            host, sched, store, &job_rx, ev_tx, cancel, &session, &checkout,
+                            &clocks,
+                        )
+                    });
+                }
+                drop(ev_tx);
+                Ok(())
+            };
+            let result = co.drive(&job_tx, &ev_rx, &cancel, &mut ensure);
             drop(job_tx);
             // Drain events of units that were running when the loop returned
             // with an error; the scope joins every worker.
@@ -1124,6 +1145,7 @@ impl Coordinator<'_> {
         jobs: &Sender<Job>,
         events: &Receiver<Event>,
         cancel: &xqua_build::CancelToken,
+        ensure: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
         let n = self.states.len();
         loop {
@@ -1231,6 +1253,7 @@ impl Coordinator<'_> {
                     };
                     match job {
                         Some(job) => {
+                            ensure()?;
                             if jobs.send(job).is_err() {
                                 return Err(Error::invariant(
                                     "engine.worker",
@@ -1273,24 +1296,30 @@ impl Coordinator<'_> {
             }
             if progressed {
                 while let Ok(event) = events.try_recv() {
-                    self.handle(event, jobs)?;
+                    self.handle(event, jobs, ensure)?;
                 }
                 continue;
             }
             match events.recv_timeout(Duration::from_millis(5)) {
-                Ok(event) => self.handle(event, jobs)?,
+                Ok(event) => self.handle(event, jobs, ensure)?,
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     return Err(Error::invariant("engine.worker", "worker pool is gone"));
                 }
             }
             while let Ok(event) = events.try_recv() {
-                self.handle(event, jobs)?;
+                self.handle(event, jobs, ensure)?;
             }
         }
     }
 
-    fn send(&mut self, jobs: &Sender<Job>, job: Job) -> Result<()> {
+    fn send(
+        &mut self,
+        jobs: &Sender<Job>,
+        job: Job,
+        ensure: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        ensure()?;
         jobs.send(job)
             .map_err(|_| Error::invariant("engine.worker", "worker pool is gone"))
     }
@@ -1311,7 +1340,12 @@ impl Coordinator<'_> {
             .map_err(io("engine.jobserver"))
     }
 
-    fn handle(&mut self, event: Event, jobs: &Sender<Job>) -> Result<()> {
+    fn handle(
+        &mut self,
+        event: Event,
+        jobs: &Sender<Job>,
+        ensure: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
         match event {
             Event::Meta(unit) => {
                 if self.states[unit] != State::Running {
@@ -1369,7 +1403,7 @@ impl Coordinator<'_> {
                     ProcessOutcome::Exited { exit: 0 } => {
                         if let Some(job) = self.finish_ok(unit, &record, &t0)? {
                             self.publishing += 1;
-                            self.send(jobs, job)?;
+                            self.send(jobs, job, ensure)?;
                         }
                         Ok(())
                     }
@@ -1410,7 +1444,7 @@ impl Coordinator<'_> {
                         // checkout instead.
                         self.corrupt(unit, Kind::Compile, &corrupt)?;
                         let job = self.job(unit)?;
-                        self.send(jobs, job)
+                        self.send(jobs, job, ensure)
                     }
                     (Ok(None), None) => Err(Error::invariant(
                         "engine.invalid_transition",
@@ -1894,7 +1928,7 @@ impl Coordinator<'_> {
                 &checkout_out,
                 self.plan.jobs,
             );
-            let local_norm = self.tokens.env(&local_env, SCRIPT_ENV_UNKEYED);
+            let local_norm = local_env.keyed_norm(&self.tokens);
             let portable = static_portable && !local_norm.values().any(|v| v.contains("<WS>"));
             let vendor_dir = registry_dir.as_deref().unwrap_or("");
             let (pre, env, out, scope, placement) = if portable {
@@ -1906,10 +1940,7 @@ impl Coordinator<'_> {
                     &checkout_out,
                     self.home_cpu,
                 );
-                let mut norm = self
-                    .tokens
-                    .with(&checkout_out, "<OUT_DIR>")
-                    .env(&env, SCRIPT_ENV_UNKEYED);
+                let mut norm = env.keyed_norm(&self.tokens.with(&checkout_out, "<OUT_DIR>"));
                 norm.remove("OUT_DIR");
                 let meta16 = u.metadata.clone();
                 let profile_dir = self.plan.profile.dir();
@@ -1949,7 +1980,7 @@ impl Coordinator<'_> {
                     );
                     (shared_pre, env, out, Scope::Portable, Some(placement))
                 } else {
-                    let norm = self.tokens.env(&env, SCRIPT_ENV_UNKEYED);
+                    let norm = env.keyed_norm(&self.tokens);
                     let pre = BsPre {
                         script_digest: &script_digest,
                         env_norm: &norm,
@@ -1976,7 +2007,7 @@ impl Coordinator<'_> {
                 argv: vec![program.to_string_lossy().into_owned()],
                 program,
                 cwd: graph.pkg(unit).manifest.dir.clone(),
-                env,
+                env: env.exec,
             });
             self.scope[unit] = scope;
             self.placement[unit] = placement;

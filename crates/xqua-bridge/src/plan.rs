@@ -292,6 +292,18 @@ pub fn plan_inputs(
     cas: &Cas<'_>,
     ctx: &BridgeContext,
 ) -> Result<PlanInputs> {
+    plan_inputs_with(host, home, cas, ctx, None)
+}
+
+/// [`plan_inputs`], optionally reusing a dev plan-cache hit for the lock and
+/// the locked registry trees. `None` is the full read.
+pub fn plan_inputs_with(
+    host: &Host<'_>,
+    home: &Home,
+    cas: &Cas<'_>,
+    ctx: &BridgeContext,
+    reuse: Option<crate::plan_cache::PlanReuse>,
+) -> Result<PlanInputs> {
     let cwd = ctx.root.join(ctx.cwd_rel.as_str());
 
     // 2. Lock.
@@ -312,7 +324,13 @@ pub fn plan_inputs(
         .fs
         .read(&lock_path)
         .map_err(|e| Error::from_io("lock.read", e))?;
-    let lock = CargoLock::parse(&lock_bytes).map_err(map_manifest_refusal)?;
+    let (lock, reused_trees) = match reuse {
+        Some(reuse) => (reuse.lock, Some(reuse.trees)),
+        None => (
+            CargoLock::parse(&lock_bytes).map_err(map_manifest_refusal)?,
+            None,
+        ),
+    };
 
     // 3. Workspace.
     let workspace = manifest::load_workspace(host, &manifest_path).map_err(map_manifest_refusal)?;
@@ -364,7 +382,10 @@ pub fn plan_inputs(
     };
 
     // 8. Sources.
-    let trees = xqua_fetch::locked_registry_trees(host, home, cas, &lock)?;
+    let trees = match reused_trees {
+        Some(trees) => trees,
+        None => xqua_fetch::locked_registry_trees(host, home, cas, &lock)?,
+    };
 
     let rustflags = std::env::var("RUSTFLAGS").ok();
     let digest_inputs: Vec<(String, String)> = configs
