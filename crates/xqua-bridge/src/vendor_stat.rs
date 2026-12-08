@@ -281,6 +281,7 @@ pub(crate) fn verify(home: &Home, vendor_id: &str, top: &Path) -> Option<(String
 }
 
 /// One `read_dir` of an empty vendor dir: only the marker file.
+#[cfg(unix)]
 fn empty_top(top: &Path) -> Option<()> {
     let mut marker = false;
     let mut count = 0usize;
@@ -301,11 +302,13 @@ fn empty_top(top: &Path) -> Option<()> {
     (marker && count == 1).then_some(())
 }
 
+#[cfg(unix)]
 enum Child<'a> {
     File(&'a str, &'a Tuple),
     Dir(&'a str, &'a Tuple),
 }
 
+#[cfg(unix)]
 impl Child<'_> {
     fn name(&self) -> &str {
         match self {
@@ -314,6 +317,7 @@ impl Child<'_> {
     }
 }
 
+#[cfg(unix)]
 fn rest<'a>(rel: &'a str, prefix: &str) -> Option<&'a str> {
     if prefix.is_empty() {
         Some(rel)
@@ -322,6 +326,7 @@ fn rest<'a>(rel: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
+#[cfg(unix)]
 fn children<'a>(
     files: &'a [(String, Tuple)],
     dirs: &'a [(String, Tuple)],
@@ -348,6 +353,7 @@ fn children<'a>(
     out
 }
 
+#[cfg(unix)]
 fn live_tuple(path: &Path, dev: u64) -> Option<Tuple> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() {
@@ -359,6 +365,7 @@ fn live_tuple(path: &Path, dev: u64) -> Option<Tuple> {
 
 /// Check one directory level against the sorted slices. `prefix` is empty at
 /// the vendor root. Returns the summed file size under this directory.
+#[cfg(unix)]
 fn check_level(
     path: &Path,
     prefix: &str,
@@ -426,6 +433,7 @@ fn check_level(
     Some(total)
 }
 
+#[cfg(unix)]
 fn verify_flat(top: &Path, entry: &Entry) -> Option<u64> {
     if entry.files.is_empty() && entry.dirs.is_empty() {
         empty_top(top)?;
@@ -540,6 +548,13 @@ fn verify_flat(top: &Path, entry: &Entry) -> Option<u64> {
         total += part;
     }
     Some(total)
+}
+
+/// Windows has no portable `(dev, inode, ctime)` tuple. A stat-cache miss
+/// sends the caller through the full rehash, as before this cache existed.
+#[cfg(not(unix))]
+fn verify_flat(_top: &Path, _entry: &Entry) -> Option<u64> {
+    None
 }
 
 /// After a full verify that passed with `files` and `digest`, record the
