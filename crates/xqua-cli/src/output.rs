@@ -1,6 +1,6 @@
 //! One JSON envelope for every `--json` command, plus human text.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use xqua_os::Error;
 
 /// What a command prints.
@@ -39,6 +39,13 @@ pub fn finish(command: &str, json: bool, result: xqua_os::Result<Output>) {
         }
         Err(error) => {
             if json {
+                let mut detail = Map::new();
+                for (key, values) in &error.detail {
+                    detail.insert(
+                        key.clone(),
+                        Value::Array(values.iter().cloned().map(Value::String).collect()),
+                    );
+                }
                 let envelope = json!({
                     "v": 1,
                     "ok": false,
@@ -46,7 +53,7 @@ pub fn finish(command: &str, json: bool, result: xqua_os::Result<Output>) {
                     "error": {
                         "code": error.code,
                         "message": error.message,
-                        "detail": {},
+                        "detail": Value::Object(detail),
                     },
                 });
                 println!("{}", serde_json::to_string(&envelope).expect("encode"));

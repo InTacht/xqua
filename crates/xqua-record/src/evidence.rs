@@ -827,14 +827,27 @@ impl<'a> EvidenceLog<'a> {
         Ok(None)
     }
 
-    /// Verify the slice-B gate binding: for each expectation there is one
-    /// chain-present gate authored by the session at the expected argv digest
-    /// and commit tree, with `input_tree == commit_tree` and `exit == 0`, plus
-    /// one chain-present approval of that exact gate evidence by a different
-    /// session with the same subject.
+    /// Verify the slice-B gate binding with one distinct approval per expectation.
+    ///
+    /// Delegates to [`Self::verify_gate_bindings_min`] with `min_approvals = 1`.
     pub fn verify_gate_bindings(
         &self,
         expectations: &[GateExpectation<'_>],
+    ) -> Result<VerifiedApprovals> {
+        self.verify_gate_bindings_min(expectations, 1)
+    }
+
+    /// Verify each expectation has `min_approvals` distinct approver sessions.
+    ///
+    /// Zero counted approvers is `record.approval_missing`. When more than one
+    /// approval is required and at least one distinct approver exists but the
+    /// count is still short, the code is `record.approvals_insufficient`.
+    /// Callers that know why a higher floor was requested map that code
+    /// themselves. This crate does not name sessions or workspaces.
+    pub fn verify_gate_bindings_min(
+        &self,
+        expectations: &[GateExpectation<'_>],
+        min_approvals: usize,
     ) -> Result<VerifiedApprovals> {
         let records = self.records()?;
         let mut count = 0;
@@ -851,13 +864,27 @@ impl<'a> EvidenceLog<'a> {
                     ),
                 ));
             };
-            let approved = records
+            let mut approvers = std::collections::BTreeSet::new();
+            for record in records
                 .iter()
-                .any(|record| approval_matches(record, gate, expectation));
-            if !approved {
+                .filter(|record| approval_matches(record, gate, expectation))
+            {
+                approvers.insert(record.body.actor.session.as_str());
+            }
+            let distinct = approvers.len();
+            if distinct == 0 {
                 return Err(Error::invariant(
                     "record.approval_missing",
                     format!("gate {} has no verified approval", expectation.gate_name),
+                ));
+            }
+            if distinct < min_approvals {
+                return Err(Error::invariant(
+                    "record.approvals_insufficient",
+                    format!(
+                        "gate {} has {distinct} distinct approval(s); {min_approvals} required",
+                        expectation.gate_name
+                    ),
                 ));
             }
             count += 1;

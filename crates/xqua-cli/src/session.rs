@@ -261,13 +261,17 @@ fn recover(sessions: &Sessions<'_>, id: &str) -> Result<Output> {
 }
 
 fn record_output(record: SessionRecord) -> Result<Output> {
-    let human = format!(
+    let mut human = format!(
         "{} {} {} repos={}",
         record.id,
         record.state.as_str(),
         record.slug,
         record.repos.len()
     );
+    let high_risk = record.listed_high_risk_paths();
+    if !high_risk.is_empty() {
+        human.push_str(&format!(" high_risk={}", high_risk.len()));
+    }
     Ok(Output::new(record_json(&record), human))
 }
 
@@ -281,6 +285,10 @@ fn record_json(record: &SessionRecord) -> Value {
         "updated_at": record.updated_at,
         "workspace": record.workspace,
         "required_gates": record.required_gates,
+        "protected_globs": record.protected_globs,
+        "high_risk_globs": record.high_risk_globs,
+        "high_risk_paths": record.listed_high_risk_paths(),
+        "extra_approval_required": record.extra_approval_required(),
         "landed_repos": record.landed_repos,
         "repos": record.repos.iter().map(|repo| json!({
             "repo_id": repo.repo_id,
@@ -291,6 +299,7 @@ fn record_json(record: &SessionRecord) -> Value {
             "branch": repo.branch,
             "worktree": repo.worktree,
             "tree": repo.tree,
+            "high_risk_paths": repo.high_risk_paths,
         })).collect::<Vec<_>>(),
     })
 }

@@ -9,6 +9,7 @@ use xqua_git::{CheckoutId, RepoId, validate_oid};
 use xqua_home::Home;
 use xqua_os::{Error, FileMode, Host, LockHandle, LockMode, Result, atomic_write, lock_with};
 use xqua_record::RepoSubject;
+use xqua_workspace::validate_glob;
 
 use crate::model::{
     Alloc, AllocEntry, Effect, Pending, RepoRecord, SessionId, SessionKind, SessionRecord,
@@ -328,6 +329,8 @@ fn render_record(record: &SessionRecord) -> String {
     doc["updated_at"] = value(&record.updated_at);
     doc["workspace"] = value(&record.workspace);
     doc["required_gates"] = Item::Value(Value::Array(string_array(&record.required_gates)));
+    doc["protected_globs"] = Item::Value(Value::Array(string_array(&record.protected_globs)));
+    doc["high_risk_globs"] = Item::Value(Value::Array(string_array(&record.high_risk_globs)));
     doc["landed_repos"] = Item::Value(Value::Array(string_array(&record.landed_repos)));
     let mut reviewed = ArrayOfTables::new();
     for repo in &record.reviewed {
@@ -349,6 +352,7 @@ fn render_record(record: &SessionRecord) -> String {
         table["branch"] = value(&repo.branch);
         table["worktree"] = value(&repo.worktree);
         table["tree"] = value(&repo.tree);
+        table["high_risk_paths"] = Item::Value(Value::Array(string_array(&repo.high_risk_paths)));
         repos.push(table);
     }
     doc["repos"] = Item::ArrayOfTables(repos);
@@ -386,6 +390,8 @@ fn parse_record(bytes: &[u8]) -> Result<SessionRecord> {
     if let Some(item) = doc.get("landed_repos") {
         landed_repos = strings(item, "landed_repos")?;
     }
+    let protected_globs = optional_globs(&doc, "protected_globs")?;
+    let high_risk_globs = optional_globs(&doc, "high_risk_globs")?;
     let mut reviewed = Vec::new();
     if let Some(Item::ArrayOfTables(tables)) = doc.get("reviewed") {
         for table in tables.iter() {
@@ -420,10 +426,28 @@ fn parse_record(bytes: &[u8]) -> Result<SessionRecord> {
         updated_at: doc_string(&doc, "updated_at")?,
         workspace: doc_string(&doc, "workspace")?,
         required_gates,
+        protected_globs,
+        high_risk_globs,
         repos,
         landed_repos,
         reviewed,
     })
+}
+
+fn optional_globs(doc: &DocumentMut, name: &str) -> Result<Vec<String>> {
+    let Some(item) = doc.get(name) else {
+        return Ok(Vec::new());
+    };
+    let globs = strings(item, name)?;
+    for glob in &globs {
+        validate_glob(glob).map_err(|error| {
+            Error::invariant(
+                "session.record_corrupt",
+                format!("{name} contains an invalid glob: {}", error.message),
+            )
+        })?;
+    }
+    Ok(globs)
 }
 
 fn repo_from_table(table: &Table) -> Result<RepoRecord> {
@@ -440,6 +464,10 @@ fn repo_from_table(table: &Table) -> Result<RepoRecord> {
         branch: table_string(table, "branch")?,
         worktree: table_string(table, "worktree")?,
         tree: table_string(table, "tree")?,
+        high_risk_paths: match table.get("high_risk_paths") {
+            Some(item) => strings(item, "high_risk_paths")?,
+            None => Vec::new(),
+        },
     })
 }
 

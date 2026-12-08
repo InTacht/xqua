@@ -199,6 +199,9 @@ pub struct RepoRecord {
     pub worktree: String,
     /// The current HEAD tree.
     pub tree: String,
+    /// Repo-relative paths in `base_commit..commit` that matched `high_risk`.
+    /// Empty until `session gate` classifies the diff.
+    pub high_risk_paths: Vec<String>,
 }
 
 /// One session record, persisted as `session.toml`.
@@ -222,6 +225,10 @@ pub struct SessionRecord {
     pub workspace: String,
     /// Gates that must be satisfied before landing.
     pub required_gates: Vec<String>,
+    /// `protected` globs copied from the workspace at creation. Empty for review.
+    pub protected_globs: Vec<String>,
+    /// `high_risk` globs copied from the workspace at creation. Empty for review.
+    pub high_risk_globs: Vec<String>,
     /// One entry per repository.
     pub repos: Vec<RepoRecord>,
     /// Repositories whose landing ref already moved.
@@ -241,6 +248,31 @@ impl SessionRecord {
                 tree: repo.tree.clone(),
             })
             .collect()
+    }
+
+    /// High-risk paths for events and errors. Multi-repo sessions prefix `repo_id:`.
+    pub fn listed_high_risk_paths(&self) -> Vec<String> {
+        let multi = self.repos.len() > 1;
+        let mut paths = Vec::new();
+        for repo in &self.repos {
+            for path in &repo.high_risk_paths {
+                if multi {
+                    paths.push(format!("{}:{path}", repo.repo_id));
+                } else {
+                    paths.push(path.clone());
+                }
+            }
+        }
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
+    /// True when landing must collect two distinct review approvals.
+    pub fn extra_approval_required(&self) -> bool {
+        self.repos
+            .iter()
+            .any(|repo| !repo.high_risk_paths.is_empty())
     }
 }
 

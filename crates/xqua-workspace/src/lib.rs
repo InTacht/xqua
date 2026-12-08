@@ -10,6 +10,7 @@
 mod config;
 mod model;
 mod registry;
+mod scope;
 mod service;
 
 pub use config::{
@@ -19,6 +20,7 @@ pub use model::{
     CheckoutKind, CheckoutRecord, GateSpec, Member, MemberStatus, Workspace, WorkspaceStatus,
 };
 pub use registry::{CheckoutStore, Registration, Registry};
+pub use scope::{ScopeClassification, ScopePolicy, classify_paths, glob_match, validate_glob};
 pub use service::Workspaces;
 /// The crate's stable failure codes are constructed with [`xqua_os::Error`].
 pub use xqua_os::{Error, Result};

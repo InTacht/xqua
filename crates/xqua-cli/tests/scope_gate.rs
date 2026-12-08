@@ -1,0 +1,554 @@
+//! Scope gate: protected refusal, frozen globs, and high_risk approvals.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+use serde_json::{Value, json};
+
+fn scratch(tag: &str) -> PathBuf {
+    xqua_test_support::scratch(tag)
+}
+
+fn git(cwd: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Tester")
+        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+        .env("GIT_COMMITTER_NAME", "Tester")
+        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+        .env("LC_ALL", "C")
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn git_dir(bare: &Path, args: &[&str]) -> String {
+    let mut full = vec!["--git-dir", bare.to_str().expect("utf8")];
+    full.extend_from_slice(args);
+    let output = Command::new("git")
+        .args(&full)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("LC_ALL", "C")
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {full:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn xqua(home: &Path, cwd: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_xqua"))
+        .env("XQUA_HOME", home)
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .expect("run xqua")
+}
+
+fn envelope(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "stdout was not JSON ({error}): {} / stderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+fn ok_json(home: &Path, cwd: &Path, args: &[&str]) -> Value {
+    let output = xqua(home, cwd, args);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "xqua {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    envelope(&output)
+}
+
+struct World {
+    home: PathBuf,
+    workspace: PathBuf,
+    repo_id: String,
+}
+
+fn init_world(tag: &str, files: &[(&str, &str)], scope: Option<&str>) -> World {
+    let root = scratch(tag);
+    let home = root.join("home");
+    let repo = root.join("repo");
+    let workspace = root.join("ws");
+    fs::create_dir_all(&repo).expect("repo");
+    fs::create_dir_all(&workspace).expect("workspace");
+    git(&repo, &["init", "-b", "main"]);
+    for (path, body) in files {
+        let full = repo.join(path);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("parent");
+        }
+        fs::write(&full, body).expect("file");
+    }
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    ok_json(
+        &home,
+        &workspace,
+        &[
+            "workspace",
+            "init",
+            workspace.to_str().expect("utf8"),
+            "--name",
+            "w",
+            "--json",
+        ],
+    );
+    ok_json(
+        &home,
+        &workspace,
+        &[
+            "workspace",
+            "add",
+            repo.to_str().expect("utf8"),
+            "--pin",
+            "main",
+            "--json",
+        ],
+    );
+    let written = fs::read_to_string(workspace.join("xqua.toml")).expect("toml");
+    let repo_id = written
+        .split("repo = \"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("member repo id")
+        .to_string();
+    let scope_text = scope.unwrap_or("");
+    let toml = format!(
+        "[workspace]\nschema = 1\nname = \"w\"\n\
+         members = [{{ repo = \"{repo_id}\", pin = \"main\" }}]\n\n\
+         [sessions]\nlanding = \"gated\"\n\n\
+         [gates]\nrequired = [\"check\"]\n\
+         [[gates.checks]]\nname = \"check\"\nargv = [\"true\"]\n{scope_text}"
+    );
+    fs::write(workspace.join("xqua.toml"), toml).expect("rewrite toml");
+    World {
+        home,
+        workspace,
+        repo_id,
+    }
+}
+
+fn new_work(world: &World, slug: &str) -> (String, PathBuf) {
+    let created = ok_json(
+        &world.home,
+        &world.workspace,
+        &[
+            "session",
+            "new",
+            "--kind",
+            "work",
+            "--workspace",
+            "w",
+            "--slug",
+            slug,
+            "--json",
+        ],
+    );
+    let id = created["data"]["id"].as_str().expect("id").to_string();
+    let worktree = PathBuf::from(
+        created["data"]["repos"][0]["worktree"]
+            .as_str()
+            .expect("worktree"),
+    );
+    ok_json(&world.home, &worktree, &["session", "open", &id, "--json"]);
+    (id, worktree)
+}
+
+fn commit_all(worktree: &Path, message: &str) -> String {
+    git(worktree, &["add", "-A"]);
+    git(worktree, &["commit", "-m", message]);
+    git(worktree, &["rev-parse", "HEAD"])
+}
+
+fn run_check(world: &World, id: &str, worktree: &Path) {
+    let output = xqua(
+        &world.home,
+        worktree,
+        &["run", "--in", id, "--gate", "check", "--", "true"],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "gate run failed: {} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn approve_from_review(world: &World, work_id: &str, worktree: &Path, slug: &str) -> String {
+    let head = git(worktree, &["rev-parse", "HEAD"]);
+    let review = ok_json(
+        &world.home,
+        &world.workspace,
+        &[
+            "session",
+            "new",
+            "--kind",
+            "review",
+            "--workspace",
+            "w",
+            "--slug",
+            slug,
+            "--base",
+            &format!("commit:{head}"),
+            "--json",
+        ],
+    );
+    let review_id = review["data"]["id"]
+        .as_str()
+        .expect("review id")
+        .to_string();
+    let listed = ok_json(
+        &world.home,
+        &world.workspace,
+        &[
+            "evidence",
+            "ls",
+            "--session",
+            work_id,
+            "--kind",
+            "gate",
+            "--json",
+        ],
+    );
+    let records = listed["data"]["records"].as_array().expect("records");
+    let gate_id = records
+        .last()
+        .and_then(|row| row["id"].as_str())
+        .expect("gate id")
+        .to_string();
+    ok_json(
+        &world.home,
+        &world.workspace,
+        &[
+            "evidence",
+            "approve",
+            &gate_id,
+            "--session",
+            &review_id,
+            "--json",
+        ],
+    );
+    review_id
+}
+
+fn bare_main(world: &World) -> String {
+    git_dir(
+        &world
+            .home
+            .join("git")
+            .join(format!("{}.git", world.repo_id)),
+        &["rev-parse", "refs/heads/main"],
+    )
+}
+
+fn force_gated(world: &World, id: &str, worktree: &Path) {
+    let commit = git(worktree, &["rev-parse", "HEAD"]);
+    let tree = git(worktree, &["rev-parse", "HEAD^{tree}"]);
+    let path = world.home.join("sessions").join(id).join("session.toml");
+    let text = fs::read_to_string(&path).expect("session.toml");
+    let mut out = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("state = ") {
+            out.push_str("state = \"gated\"\n");
+        } else if trimmed.starts_with("commit = ") {
+            let indent = &line[..line.find("commit").expect("commit key")];
+            out.push_str(&format!("{indent}commit = \"{commit}\"\n"));
+        } else if trimmed.starts_with("tree = ") {
+            let indent = &line[..line.find("tree").expect("tree key")];
+            out.push_str(&format!("{indent}tree = \"{tree}\"\n"));
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    fs::write(&path, out).expect("rewrite session");
+}
+
+#[test]
+fn test_scope_protected_refused_on_gate_and_land() {
+    let world = init_world(
+        "protected",
+        &[
+            ("README.md", "hi\n"),
+            ("secrets/key.txt", "secret\n"),
+            ("public/a.txt", "public\n"),
+        ],
+        Some("\n[scope]\nprotected = [\"secrets/**\"]\nhigh_risk = []\n"),
+    );
+    let (id, worktree) = new_work(&world, "s");
+    fs::write(worktree.join("secrets/key.txt"), "changed\n").expect("edit");
+    commit_all(&worktree, "touch secret");
+    run_check(&world, &id, &worktree);
+    approve_from_review(&world, &id, &worktree, "rev1");
+    let gated = xqua(&world.home, &worktree, &["session", "gate", &id, "--json"]);
+    assert_eq!(
+        gated.status.code(),
+        Some(4),
+        "{}",
+        String::from_utf8_lossy(&gated.stderr)
+    );
+    let gated = envelope(&gated);
+    assert_eq!(gated["error"]["code"], "session.protected_path_modified");
+    assert_eq!(
+        gated["error"]["detail"]["paths"],
+        json!(["secrets/key.txt"])
+    );
+    let status = ok_json(
+        &world.home,
+        &worktree,
+        &["session", "status", &id, "--json"],
+    );
+    assert_eq!(status["data"]["record"]["state"], "active");
+
+    git(&worktree, &["mv", "secrets/key.txt", "public/key.txt"]);
+    git(&worktree, &["mv", "public/a.txt", "secrets/a.txt"]);
+    commit_all(&worktree, "rename across the boundary");
+    let renamed = xqua(&world.home, &worktree, &["session", "gate", &id, "--json"]);
+    assert_eq!(renamed.status.code(), Some(4));
+    let renamed = envelope(&renamed);
+    assert_eq!(renamed["error"]["code"], "session.protected_path_modified");
+    assert_eq!(
+        renamed["error"]["detail"]["paths"],
+        json!(["secrets/a.txt", "secrets/key.txt"])
+    );
+
+    let before = bare_main(&world);
+    force_gated(&world, &id, &worktree);
+    let landed = xqua(&world.home, &worktree, &["session", "land", &id, "--json"]);
+    assert_eq!(landed.status.code(), Some(4));
+    let landed = envelope(&landed);
+    assert_eq!(landed["error"]["code"], "session.protected_path_modified");
+    assert_eq!(bare_main(&world), before, "land moved a ref");
+}
+
+#[test]
+fn test_scope_branch_tampering_caught_by_frozen_globs() {
+    let world = init_world(
+        "tamper",
+        &[("README.md", "hi\n"), ("Cargo.lock", "lock-v1\n")],
+        Some("\n[scope]\nprotected = [\"Cargo.lock\"]\nhigh_risk = []\n"),
+    );
+    let (id, worktree) = new_work(&world, "s");
+    fs::write(
+        worktree.join("xqua.toml"),
+        "[workspace]\nschema = 1\nname = \"w\"\nmembers = []\n",
+    )
+    .expect("weaken toml in the branch");
+    fs::write(worktree.join("Cargo.lock"), "lock-v2\n").expect("lock");
+    commit_all(&worktree, "drop scope in the branch and edit the lock");
+    run_check(&world, &id, &worktree);
+    approve_from_review(&world, &id, &worktree, "rev1");
+    let gated = xqua(&world.home, &worktree, &["session", "gate", &id, "--json"]);
+    assert_eq!(gated.status.code(), Some(4));
+    let gated = envelope(&gated);
+    assert_eq!(gated["error"]["code"], "session.protected_path_modified");
+    assert_eq!(gated["error"]["detail"]["paths"], json!(["Cargo.lock"]));
+    let status = ok_json(
+        &world.home,
+        &worktree,
+        &["session", "status", &id, "--json"],
+    );
+    assert_eq!(
+        status["data"]["record"]["protected_globs"],
+        json!(["Cargo.lock"])
+    );
+}
+
+#[test]
+fn test_scope_protected_wins_over_high_risk() {
+    let world = init_world(
+        "precedence",
+        &[("README.md", "hi\n"), ("crates/core/lib.rs", "fn a() {}\n")],
+        Some("\n[scope]\nprotected = [\"crates/core/**\"]\nhigh_risk = [\"crates/core/**\"]\n"),
+    );
+    let (id, worktree) = new_work(&world, "s");
+    fs::write(worktree.join("crates/core/lib.rs"), "fn b() {}\n").expect("edit");
+    commit_all(&worktree, "edit core");
+    run_check(&world, &id, &worktree);
+    approve_from_review(&world, &id, &worktree, "rev1");
+    let gated = xqua(&world.home, &worktree, &["session", "gate", &id, "--json"]);
+    assert_eq!(gated.status.code(), Some(4));
+    let gated = envelope(&gated);
+    assert_eq!(gated["error"]["code"], "session.protected_path_modified");
+    assert_eq!(
+        gated["error"]["detail"]["paths"],
+        json!(["crates/core/lib.rs"])
+    );
+}
+
+#[test]
+fn test_scope_high_risk_requires_two_distinct_review_sessions() {
+    let world = init_world(
+        "high-risk",
+        &[("README.md", "hi\n"), ("crates/core/lib.rs", "fn a() {}\n")],
+        Some("\n[scope]\nprotected = []\nhigh_risk = [\"crates/core/**\"]\n"),
+    );
+    let (id, worktree) = new_work(&world, "s");
+    fs::write(worktree.join("crates/core/lib.rs"), "fn b() {}\n").expect("edit");
+    commit_all(&worktree, "edit core");
+    run_check(&world, &id, &worktree);
+    let rev1 = approve_from_review(&world, &id, &worktree, "rev1");
+    let gated = ok_json(&world.home, &worktree, &["session", "gate", &id, "--json"]);
+    assert_eq!(gated["data"]["state"], "gated");
+    assert_eq!(
+        gated["data"]["high_risk_paths"],
+        json!(["crates/core/lib.rs"])
+    );
+    assert_eq!(gated["data"]["extra_approval_required"], true);
+    assert_eq!(
+        gated["data"]["repos"][0]["high_risk_paths"],
+        json!(["crates/core/lib.rs"])
+    );
+    let events = ok_json(
+        &world.home,
+        &worktree,
+        &["events", "--kind", "session.gate.completed", "--json"],
+    );
+    let completed = events["data"]["events"]
+        .as_array()
+        .expect("events")
+        .last()
+        .expect("gate completed");
+    assert_eq!(completed["kind"], "session.gate.completed");
+    assert_eq!(
+        completed["data"]["high_risk_paths"],
+        json!(["crates/core/lib.rs"])
+    );
+    assert_eq!(completed["data"]["extra_approval_required"], true);
+
+    let landed = xqua(&world.home, &worktree, &["session", "land", &id, "--json"]);
+    assert_eq!(landed.status.code(), Some(4));
+    let landed = envelope(&landed);
+    assert_eq!(
+        landed["error"]["code"],
+        "session.high_risk_approval_missing"
+    );
+    assert_eq!(
+        landed["error"]["detail"]["paths"],
+        json!(["crates/core/lib.rs"])
+    );
+    let status = ok_json(
+        &world.home,
+        &worktree,
+        &["session", "status", &id, "--json"],
+    );
+    assert_eq!(status["data"]["record"]["state"], "gated");
+
+    let listed = ok_json(
+        &world.home,
+        &worktree,
+        &[
+            "evidence",
+            "ls",
+            "--session",
+            &id,
+            "--kind",
+            "gate",
+            "--json",
+        ],
+    );
+    let gate_id = listed["data"]["records"][0]["id"]
+        .as_str()
+        .expect("gate")
+        .to_string();
+    ok_json(
+        &world.home,
+        &worktree,
+        &[
+            "evidence",
+            "approve",
+            &gate_id,
+            "--session",
+            &rev1,
+            "--json",
+        ],
+    );
+    let again = xqua(&world.home, &worktree, &["session", "land", &id, "--json"]);
+    assert_eq!(again.status.code(), Some(4));
+    assert_eq!(
+        envelope(&again)["error"]["code"],
+        "session.high_risk_approval_missing"
+    );
+
+    let self_approval = xqua(
+        &world.home,
+        &worktree,
+        &["evidence", "approve", &gate_id, "--session", &id, "--json"],
+    );
+    assert_eq!(self_approval.status.code(), Some(4));
+    assert_eq!(
+        envelope(&self_approval)["error"]["code"],
+        "evidence.self_approval"
+    );
+
+    let before = bare_main(&world);
+    let head = git(&worktree, &["rev-parse", "HEAD"]);
+    approve_from_review(&world, &id, &worktree, "rev2");
+    let landed = ok_json(&world.home, &worktree, &["session", "land", &id, "--json"]);
+    assert_eq!(landed["data"]["state"], "landed");
+    let after = bare_main(&world);
+    assert_ne!(after, before);
+    assert_eq!(after, head);
+}
+
+#[test]
+fn test_scope_backward_compat_no_scope_table() {
+    for (tag, scope) in [
+        ("compat-absent", None),
+        (
+            "compat-empty",
+            Some("\n[scope]\nprotected = []\nhigh_risk = []\n"),
+        ),
+    ] {
+        let world = init_world(tag, &[("README.md", "hi\n")], scope);
+        let (id, worktree) = new_work(&world, "s");
+        let created = ok_json(
+            &world.home,
+            &worktree,
+            &["session", "status", &id, "--json"],
+        );
+        assert_eq!(created["data"]["record"]["protected_globs"], json!([]));
+        assert_eq!(created["data"]["record"]["high_risk_globs"], json!([]));
+        assert_eq!(created["data"]["record"]["extra_approval_required"], false);
+        fs::write(worktree.join("README.md"), "changed\n").expect("edit");
+        commit_all(&worktree, "change");
+        run_check(&world, &id, &worktree);
+        approve_from_review(&world, &id, &worktree, "rev1");
+        let gated = ok_json(&world.home, &worktree, &["session", "gate", &id, "--json"]);
+        assert_eq!(gated["data"]["state"], "gated");
+        assert_eq!(gated["data"]["extra_approval_required"], false);
+        let before = bare_main(&world);
+        let head = git(&worktree, &["rev-parse", "HEAD"]);
+        let landed = ok_json(&world.home, &worktree, &["session", "land", &id, "--json"]);
+        assert_eq!(landed["data"]["state"], "landed");
+        assert_eq!(bare_main(&world), head);
+        assert_ne!(head, before);
+    }
+}
