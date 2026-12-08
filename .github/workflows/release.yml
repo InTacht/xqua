@@ -163,6 +163,9 @@ jobs:
     name: Publish the GitHub Release
     needs: [channel, build]
     runs-on: ubuntu-24.04
+    outputs:
+      # true when this tag is marked the GitHub latest release.
+      latest: ${{ steps.publish.outputs.latest }}
     permissions:
       contents: write
       id-token: write
@@ -199,6 +202,7 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: python3 scripts/release_notes.py "${TAG#v}" > "$RUNNER_TEMP/notes.md"
       - name: Create the release
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
@@ -207,6 +211,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$PRERELEASE" = true ]; then
+            echo "latest=false" >> "$GITHUB_OUTPUT"
             channel=(--prerelease --latest=false)
           else
             # Latest only when no published production release is newer, so
@@ -215,6 +220,7 @@ jobs:
               --jq '.[] | select(.prerelease | not) | select(.draft | not) | .tag_name')
             latest=$(printf '%s\n' "$published" | python3 scripts/release_latest.py "$TAG")
             echo "mark $TAG latest: $latest"
+            echo "latest=$latest" >> "$GITHUB_OUTPUT"
             channel=(--latest="$latest")
           fi
           gh release create "$TAG" \
@@ -225,3 +231,10 @@ jobs:
             scripts/install/install.ps1 \
             --title "xqua $TAG" \
             --notes-file "$RUNNER_TEMP/notes.md"
+
+  website:
+    name: Deploy xqua.dev
+    needs: [channel, release]
+    if: needs.channel.outputs.prerelease == 'false' && needs.release.outputs.latest == 'true'
+    uses: ./.github/workflows/website.yml
+    secrets: inherit

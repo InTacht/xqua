@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Fixed
+
+- A production release deploys xqua.dev by calling the website workflow. The `GITHUB_TOKEN` does not start a workflow from a published release, and a backport that is not marked latest does not deploy.
+
 ## [0.1.2] - 2026-12-08
 
 ### Changed

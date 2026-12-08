@@ -95,14 +95,14 @@ The first release, `v0.1.0`, has no bump: the crate version already is the versi
 
 - `website/wrangler.jsonc` is assets only: no Worker script and no `run_worker_first`.
 - A pull request from this repository that touches `website/` uploads a preview version (`wrangler versions upload --preview-alias pr-<n>`) and keeps one PR comment with its URL current. A version upload takes no traffic and attaches no domain. Pull requests from forks only build and check the bundle, since they get no secrets.
-- A push to `main` that touches `website/`, a manual run on `main`, or a published production GitHub Release (not a prerelease) runs `wrangler deploy`, which serves the site and attaches the `xqua.dev` custom domain from `website/wrangler.jsonc`. The release event checks out the release tag, so the homepage version matches that tag's `Cargo.toml`. Production deploys queue and never overlap. Prereleases do not deploy the site.
+- A push to `main` that touches `website/`, a manual run on `main`, or a production release that `release.yml` marks latest runs `wrangler deploy`, which serves the site and attaches the `xqua.dev` custom domain from `website/wrangler.jsonc`. `release.yml` calls `website.yml` through `workflow_call` only when the release is not a prerelease and its `latest` output is true, so an older backport tag does not replace the live site. The call checks out the release tag, so the homepage version matches that tag's `Cargo.toml`. Production deploys queue and never overlap. Prereleases do not deploy the site.
 
 ### Maintainer setup
 
 In the GitHub repository settings:
 
 - **Secrets** (repository or per environment): `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. No other secret is used, and none belongs in a file.
-- **Environments**: `preview` (PR previews) and `production` (the live site). Add required reviewers to `production` to gate each deploy, and restrict its deployment branches to `main`.
+- **Environments**: `preview` (PR previews) and `production` (the live site). Add required reviewers to `production` to gate each deploy, and restrict its deployment branches to `main` and tags `v*`. A latest production release deploys from its tag.
 - Releases need nothing extra: the workflow uses the built-in `GITHUB_TOKEN`.
 
 In Cloudflare, the `xqua.dev` zone must be active in the same account. Create a custom API token with exactly:

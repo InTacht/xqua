@@ -1,10 +1,11 @@
 name: Website
 
 # xqua.dev is the Cloudflare Worker `xqua-dev`, static assets from website/.
-# Pull requests from this repository upload a preview version. Pushes to main,
-# manual runs on main, and published production releases deploy production.
-# Prereleases do not. Forked pull requests get no secrets and only build.
-# A release event checks out the release tag by default.
+# Pull requests from this repository upload a preview version. Pushes to main
+# and manual runs on main deploy production. release.yml calls this workflow
+# when a production release is marked latest, and that call checks out the tag.
+# Prereleases and older backports do not call it. Forked pull requests get no
+# secrets and only build.
 
 on:
   pull_request:
@@ -17,8 +18,7 @@ on:
       - "website/**"
       - ".github/workflows/website.yml"
   workflow_dispatch:
-  release:
-    types: [published]
+  workflow_call:
 
 permissions:
   contents: read
@@ -115,6 +115,7 @@ jobs:
   comment:
     name: Comment the preview URL
     needs: preview
+    if: github.event_name == 'pull_request' && success()
     runs-on: ubuntu-24.04
     permissions:
       pull-requests: write
@@ -147,9 +148,9 @@ jobs:
   production:
     name: Deploy production
     if: >-
+      github.event_name == 'workflow_call' ||
       ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-      github.ref == 'refs/heads/main') ||
-      (github.event_name == 'release' && !github.event.release.prerelease)
+      github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
     permissions:
       contents: read
