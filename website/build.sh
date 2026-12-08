@@ -21,7 +21,7 @@ case "${1:-}" in
 esac
 
 echo "plan: xqua.dev"
-echo "  page in:    $PUBLIC/index.html, $PUBLIC/404.html, $PUBLIC/site.css"
+echo "  page in:    $PUBLIC/index.html, $PUBLIC/404.html, $PUBLIC/site.css, $PUBLIC/_redirects"
 echo "  tokens in:  $THEME"
 echo "  out:        $OUT"
 
@@ -30,7 +30,7 @@ if [ "$DRY_RUN" = 1 ]; then
   exit 0
 fi
 
-for f in "$PUBLIC/index.html" "$PUBLIC/404.html" "$PUBLIC/site.css" "$THEME"; do
+for f in "$PUBLIC/index.html" "$PUBLIC/404.html" "$PUBLIC/site.css" "$PUBLIC/_redirects" "$THEME"; do
   if [ ! -f "$f" ]; then
     echo "error: missing $f" >&2
     exit 1
