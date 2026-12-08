@@ -268,6 +268,86 @@ fn test_evidence_seq_after_crash() {
 }
 
 #[test]
+fn test_dev_batch_dedup_still_appends_receipt_and_events() {
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let log = EvidenceLog::new(&f.home, &host);
+    let record = body("action", "s");
+    let receipt = json!({"v": 1, "engine": "native"});
+    let events = vec![
+        (
+            "build.completed".to_string(),
+            actor("s"),
+            subject("s"),
+            json!({"executed": 0}),
+        ),
+        (
+            "run.notes".to_string(),
+            actor("s"),
+            subject("s"),
+            json!({"note": "warm"}),
+        ),
+    ];
+    let first = log
+        .append_dev_batch(
+            "build/receipts/dup.json",
+            &receipt,
+            events.clone(),
+            Some(record.clone()),
+        )
+        .expect("first batch")
+        .expect("evidence");
+    let again = log
+        .append_dev_batch(
+            "build/receipts/dup-again.json",
+            &receipt,
+            events,
+            Some(record),
+        )
+        .expect("dedup batch")
+        .expect("existing evidence");
+    assert_eq!(again.id, first.id);
+    assert_eq!(again.seq, first.seq);
+    assert_eq!(log.records().expect("records").len(), 1);
+    let evidence_frames = Journal::new(&f.home, &host)
+        .read(None, &|kind| kind == Kind::Evidence)
+        .expect("evidence frames")
+        .frames
+        .iter()
+        .filter(|frame| frame.kind == Kind::Evidence)
+        .count();
+    assert_eq!(evidence_frames, 1, "a colliding body must not append again");
+    let kinds: Vec<String> = EventLog::new(&f.home, &host)
+        .read_from(None)
+        .expect("events")
+        .into_iter()
+        .map(|event| event.kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "build.completed",
+            "run.notes",
+            "build.completed",
+            "run.notes"
+        ]
+    );
+    let receipts = Receipts::new(&f.home, &host);
+    for name in ["build/receipts/dup.json", "build/receipts/dup-again.json"] {
+        assert_eq!(
+            receipts.read(&f.home.path(name)).expect(name),
+            receipt,
+            "{name}"
+        );
+    }
+    log.verify().expect("chain still verifies");
+}
+
+#[test]
 fn test_evidence_duplicate_append_is_idempotent() {
     let f = fixture();
     let host = Host {
