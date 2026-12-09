@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-09
+
 ### Fixed
 
 - `xqua-git`: `Git::blobs` now validates OIDs before spawn and streams `stdin`, `stdout`, and capped `stderr` concurrently via `std::thread::scope`, fixing the Linux pipe-buffer deadlock on repositories with more than ~1,599 tracked files.
