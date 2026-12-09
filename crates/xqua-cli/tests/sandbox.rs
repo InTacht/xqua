@@ -363,8 +363,57 @@ fn test_build_script_cannot_write_outside_out_dir() {
 }
 
 #[cfg(target_os = "linux")]
+fn rustup_tool_exists(toolchain: &str, tool: &str) -> bool {
+    let Ok(output) = Command::new("rustup")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .args(["which", "--toolchain", toolchain, tool])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let resolved = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    !resolved.is_empty() && PathBuf::from(&resolved).is_file()
+}
+
+#[cfg(target_os = "linux")]
+fn discover_cargo_fmt_toolchain() -> String {
+    let output = Command::new("rustup")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .args(["toolchain", "list"])
+        .output()
+        .expect("rustup toolchain list");
+    assert!(
+        output.status.success(),
+        "rustup toolchain list failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut candidates = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Some(name) = line.split(" (").next().map(str::trim) else {
+            continue;
+        };
+        if name.is_empty() || candidates.iter().any(|seen| seen == name) {
+            continue;
+        }
+        if rustup_tool_exists(name, "cargo-fmt") && rustup_tool_exists(name, "rustfmt") {
+            candidates.push(name.to_string());
+        }
+    }
+    candidates
+        .iter()
+        .find(|tc| tc.contains("nightly"))
+        .or_else(|| candidates.first())
+        .cloned()
+        .expect("at least one installed rustup toolchain must provide cargo-fmt and rustfmt")
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn test_run_cargo_fmt_under_landlock_require() {
+    let toolchain = discover_cargo_fmt_toolchain();
     let fx = fixture("cargo-fmt-landlock");
     fs::create_dir_all(fx.worktree.join("src")).expect("src");
     fs::write(
@@ -378,9 +427,9 @@ fn test_run_cargo_fmt_under_landlock_require() {
     )
     .expect("lib.rs");
 
-    // 1. Ambient RUSTUP_TOOLCHAIN=nightly
+    // 1. Ambient RUSTUP_TOOLCHAIN=<toolchain>
     let ambient = command(&fx.home, &fx.worktree)
-        .env("RUSTUP_TOOLCHAIN", "nightly")
+        .env("RUSTUP_TOOLCHAIN", &toolchain)
         .args([
             "run",
             "--json",
@@ -399,7 +448,7 @@ fn test_run_cargo_fmt_under_landlock_require() {
         .expect("run ambient cargo fmt");
     assert!(
         ambient.status.success(),
-        "ambient RUSTUP_TOOLCHAIN=nightly cargo fmt failed: {}{}",
+        "ambient RUSTUP_TOOLCHAIN={toolchain} cargo fmt failed: {}{}",
         String::from_utf8_lossy(&ambient.stdout),
         String::from_utf8_lossy(&ambient.stderr)
     );
@@ -412,7 +461,8 @@ fn test_run_cargo_fmt_under_landlock_require() {
         "{ambient_json}"
     );
 
-    // 2. Declared --env RUSTUP_TOOLCHAIN=nightly (ambient removed)
+    // 2. Declared --env RUSTUP_TOOLCHAIN=<toolchain> (ambient removed)
+    let declared_env = format!("RUSTUP_TOOLCHAIN={toolchain}");
     let declared = command(&fx.home, &fx.worktree)
         .env_remove("RUSTUP_TOOLCHAIN")
         .args([
@@ -423,7 +473,7 @@ fn test_run_cargo_fmt_under_landlock_require() {
             "--sandbox",
             "require",
             "--env",
-            "RUSTUP_TOOLCHAIN=nightly",
+            &declared_env,
             "--",
             "cargo",
             "fmt",
@@ -435,7 +485,7 @@ fn test_run_cargo_fmt_under_landlock_require() {
         .expect("run declared cargo fmt");
     assert!(
         declared.status.success(),
-        "declared --env RUSTUP_TOOLCHAIN=nightly cargo fmt failed: {}{}",
+        "declared --env RUSTUP_TOOLCHAIN={toolchain} cargo fmt failed: {}{}",
         String::from_utf8_lossy(&declared.stdout),
         String::from_utf8_lossy(&declared.stderr)
     );

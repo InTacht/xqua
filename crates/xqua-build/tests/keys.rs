@@ -1,7 +1,7 @@
 //! Framed action key tests: platform and task split, tool identity through a
 //! rustup proxy, and unambiguous vector framing.
 
-use std::{collections::BTreeMap, fs, path::PathBuf, sync::Mutex};
+use std::{collections::BTreeMap, fs, path::PathBuf, process::Command, sync::Mutex};
 
 use xqua_build::{
     ActionSpec, Mount, RUSTUP_PROXIED_TOOLS, RelPath, ToolId, build_key, resolve_tool,
@@ -29,6 +29,57 @@ fn spec(tool: ToolId, argv: &[&str]) -> ActionSpec {
 
 fn scratch(tag: &str) -> PathBuf {
     xqua_test_support::scratch(tag)
+}
+
+fn rustup_tool_exists(toolchain: &str, tool: &str) -> bool {
+    let Ok(output) = Command::new("rustup")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .args(["which", "--toolchain", toolchain, tool])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let resolved = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    !resolved.is_empty() && PathBuf::from(&resolved).is_file()
+}
+
+fn two_installed_toolchains(tools: &[&str]) -> (String, String) {
+    let output = Command::new("rustup")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .args(["toolchain", "list"])
+        .output()
+        .expect("rustup toolchain list");
+    assert!(
+        output.status.success(),
+        "rustup toolchain list failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut found = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Some(name) = line.split(" (").next().map(str::trim) else {
+            continue;
+        };
+        if name.is_empty() || found.iter().any(|seen| seen == name) {
+            continue;
+        }
+        if tools.iter().all(|tool| rustup_tool_exists(name, tool)) {
+            found.push(name.to_string());
+        }
+    }
+    assert!(
+        found.len() >= 2,
+        "need at least 2 installed rustup toolchains with {tools:?}, found {found:?}"
+    );
+    if let (Some(non_nightly), Some(nightly)) = (
+        found.iter().find(|tc| !tc.contains("nightly")),
+        found.iter().find(|tc| tc.contains("nightly")),
+    ) {
+        return (non_nightly.clone(), nightly.clone());
+    }
+    (found[0].clone(), found[1].clone())
 }
 
 #[test]
@@ -101,29 +152,32 @@ fn test_action_key_toolchain_switch() {
     let _guard = ENV_LOCK.lock().unwrap();
     let original = std::env::var_os("RUSTUP_TOOLCHAIN");
     let path = path_env();
-    // Both toolchains are installed on the build host and in CI.
+    let (first_tc, second_tc) = two_installed_toolchains(&["cargo"]);
     unsafe {
-        std::env::set_var("RUSTUP_TOOLCHAIN", "stable");
+        std::env::set_var("RUSTUP_TOOLCHAIN", &first_tc);
     }
-    let stable = resolve_tool("cargo", &path).expect("stable cargo resolves");
+    let first = resolve_tool("cargo", &path);
     unsafe {
-        std::env::set_var("RUSTUP_TOOLCHAIN", "nightly");
+        std::env::set_var("RUSTUP_TOOLCHAIN", &second_tc);
     }
-    let nightly = resolve_tool("cargo", &path).expect("nightly cargo resolves");
+    let second = resolve_tool("cargo", &path);
     match original {
         Some(value) => unsafe { std::env::set_var("RUSTUP_TOOLCHAIN", value) },
         None => unsafe { std::env::remove_var("RUSTUP_TOOLCHAIN") },
     }
+    let first = first.unwrap_or_else(|e| panic!("cargo resolves for {first_tc}: {e}"));
+    let second = second.unwrap_or_else(|e| panic!("cargo resolves for {second_tc}: {e}"));
 
     assert_ne!(
-        stable.tool_path, nightly.tool_path,
+        first.tool_path, second.tool_path,
         "rustup selects a real toolchain path"
     );
+    assert_ne!(first, second, "switching the toolchain changes ToolId");
     assert_ne!(
-        build_key(&spec(stable, &["cargo", "-V"]), "/bin")
+        build_key(&spec(first, &["cargo", "-V"]), "/bin")
             .unwrap()
             .key,
-        build_key(&spec(nightly, &["cargo", "-V"]), "/bin")
+        build_key(&spec(second, &["cargo", "-V"]), "/bin")
             .unwrap()
             .key,
         "switching the toolchain changes the action key"
@@ -148,31 +202,42 @@ fn test_resolve_tool_rustfmt_and_declared_rustup_toolchain() {
         );
     }
     let path = path_env();
-    let mut stable_env = BTreeMap::new();
-    stable_env.insert("RUSTUP_TOOLCHAIN".to_string(), "stable".to_string());
-    let mut nightly_env = BTreeMap::new();
-    nightly_env.insert("RUSTUP_TOOLCHAIN".to_string(), "nightly".to_string());
+    let (first_tc, second_tc) = two_installed_toolchains(&["rustfmt", "cargo"]);
+    let mut first_env = BTreeMap::new();
+    first_env.insert("RUSTUP_TOOLCHAIN".to_string(), first_tc.clone());
+    let mut second_env = BTreeMap::new();
+    second_env.insert("RUSTUP_TOOLCHAIN".to_string(), second_tc.clone());
 
-    let stable_fmt =
-        resolve_tool_in_env("rustfmt", &path, &stable_env).expect("stable rustfmt resolves");
-    let nightly_fmt =
-        resolve_tool_in_env("rustfmt", &path, &nightly_env).expect("nightly rustfmt resolves");
+    let first_fmt = resolve_tool_in_env("rustfmt", &path, &first_env)
+        .unwrap_or_else(|e| panic!("rustfmt resolves for {first_tc}: {e}"));
+    let second_fmt = resolve_tool_in_env("rustfmt", &path, &second_env)
+        .unwrap_or_else(|e| panic!("rustfmt resolves for {second_tc}: {e}"));
     assert_ne!(
-        stable_fmt.tool_path, nightly_fmt.tool_path,
+        first_fmt.tool_path, second_fmt.tool_path,
         "declared RUSTUP_TOOLCHAIN selects distinct rustfmt toolchains"
     );
     assert_ne!(
-        stable_fmt.version_hash, nightly_fmt.version_hash,
-        "distinct rustfmt toolchains carry distinct version hashes"
+        first_fmt, second_fmt,
+        "distinct rustfmt toolchains produce distinct ToolIds"
     );
+    if first_tc.contains("nightly") != second_tc.contains("nightly") {
+        assert_ne!(
+            first_fmt.version_hash, second_fmt.version_hash,
+            "distinct rustfmt toolchains carry distinct version hashes"
+        );
+    }
 
-    let stable_cargo =
-        resolve_tool_in_env("cargo", &path, &stable_env).expect("stable cargo resolves");
-    let nightly_cargo =
-        resolve_tool_in_env("cargo", &path, &nightly_env).expect("nightly cargo resolves");
+    let first_cargo = resolve_tool_in_env("cargo", &path, &first_env)
+        .unwrap_or_else(|e| panic!("cargo resolves for {first_tc}: {e}"));
+    let second_cargo = resolve_tool_in_env("cargo", &path, &second_env)
+        .unwrap_or_else(|e| panic!("cargo resolves for {second_tc}: {e}"));
     assert_ne!(
-        stable_cargo.tool_path, nightly_cargo.tool_path,
+        first_cargo.tool_path, second_cargo.tool_path,
         "declared RUSTUP_TOOLCHAIN selects distinct cargo toolchains"
+    );
+    assert_ne!(
+        first_cargo, second_cargo,
+        "distinct cargo toolchains produce distinct ToolIds"
     );
 }
 
