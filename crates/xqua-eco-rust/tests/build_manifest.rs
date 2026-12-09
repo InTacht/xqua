@@ -750,3 +750,118 @@ codegen-units = 2
         assert!(err.message.contains(needle), "{body}: {}", err.message);
     }
 }
+
+#[test]
+fn test_parse_root_for_profile_ignores_unreachable_custom_profiles() {
+    use xqua_eco_rust::build_manifest::parse_root_for_profile;
+
+    let host = Host::real();
+    let dir = xqua_test_support::scratch("profiles-active-chain");
+    let manifest = dir.join("Cargo.toml");
+    write(
+        &dir,
+        "Cargo.toml",
+        r#"[workspace]
+members = []
+
+[profile.dev]
+opt-level = 0
+
+[profile.dev.package.serde]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+
+[profile.web]
+inherits = "release"
+opt-level = "z"
+strip = true
+panic = "abort"
+lto = "thin"
+"#,
+    );
+
+    // `parse_root` (`active == None`) keeps rejecting unknown `[profile.*]` tables.
+    let err = parse_root(&host, &manifest).expect_err("parse_root must refuse custom profile");
+    assert_eq!(err.code, "conformance.profile_key");
+    assert!(err.message.contains("web"), "{}", err.message);
+
+    // Every built-in active profile succeeds while ignoring unreachable `[profile.web]`.
+    for active in ["dev", "release", "test", "bench"] {
+        let root = parse_root_for_profile(&host, &manifest, Some(active)).expect(active);
+        if matches!(active, "dev" | "test") {
+            assert_eq!(
+                root.profiles
+                    .dev
+                    .package
+                    .get("serde")
+                    .and_then(|p| p.opt_level.as_deref()),
+                Some("3"),
+                "active={active}"
+            );
+        }
+    }
+
+    // Unknown active profile is refused.
+    let err = parse_root_for_profile(&host, &manifest, Some("web")).expect_err("active web");
+    assert_eq!(err.code, "conformance.profile_key");
+
+    // Active `test` inheriting a custom profile is refused; `dev` still succeeds.
+    let dir2 = xqua_test_support::scratch("profiles-active-inherits-custom");
+    let manifest2 = dir2.join("Cargo.toml");
+    write(
+        &dir2,
+        "Cargo.toml",
+        r#"[workspace]
+members = []
+
+[profile.dev]
+opt-level = 0
+
+[profile.test]
+inherits = "web"
+
+[profile.web]
+inherits = "release"
+"#,
+    );
+    parse_root_for_profile(&host, &manifest2, Some("dev")).expect("dev ignores test");
+    let err = parse_root_for_profile(&host, &manifest2, Some("test"))
+        .expect_err("test inherits custom web");
+    assert_eq!(err.code, "conformance.profile_key");
+    assert!(err.message.contains("web"), "{}", err.message);
+
+    // Active `test` inheriting `bench` inheriting `test` fails with cycle.
+    let dir3 = xqua_test_support::scratch("profiles-active-cycle");
+    let manifest3 = dir3.join("Cargo.toml");
+    write(
+        &dir3,
+        "Cargo.toml",
+        r#"[workspace]
+members = []
+
+[profile.test]
+inherits = "bench"
+
+[profile.bench]
+inherits = "test"
+"#,
+    );
+    for active in ["test", "bench"] {
+        let err = parse_root_for_profile(&host, &manifest3, Some(active)).expect_err("cycle");
+        assert_eq!(err.code, "conformance.profile_key");
+        assert!(err.message.contains("cycle"), "{}", err.message);
+    }
+
+    // Non-table `[profile.<name>]` still fails with `manifest.parse` regardless of active profile.
+    let dir4 = xqua_test_support::scratch("profiles-non-table");
+    let manifest4 = dir4.join("Cargo.toml");
+    write(
+        &dir4,
+        "Cargo.toml",
+        "[workspace]\nmembers = []\n\n[profile]\nweb = \"oops\"\n",
+    );
+    let err = parse_root_for_profile(&host, &manifest4, Some("dev")).expect_err("non-table");
+    assert_eq!(err.code, "manifest.parse");
+}

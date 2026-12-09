@@ -378,3 +378,33 @@ fn test_crate_pax_size_agreement() {
         assert_eq!(error.code, "crate.unsafe_entry", "{tag}");
     }
 }
+
+#[test]
+fn test_crate_accepts_dot_dot_filenames_and_rejects_reserved_checksum() {
+    let limits = base();
+    run(
+        &[
+            entry(b"alpha-1.0.0/src/lib.rs"),
+            entry(b"alpha-1.0.0/src/a..b.rs"),
+            entry(b"alpha-1.0.0/.cargo_vcs_info.json"),
+            entry(b"alpha-1.0.0/dir/a:b"),
+            entry(b"alpha-1.0.0/tests/rolldown/errors/preserve_modules_dot_dot_name/..y.js"),
+        ],
+        "alpha",
+        "1.0.0",
+        &limits,
+    )
+    .expect("legitimate dot-dot and interior-colon filenames must extract");
+
+    for (label, raw) in [
+        ("checksum", entry(b"alpha-1.0.0/.cargo-checksum.json")),
+        ("nested drive", entry(b"alpha-1.0.0/C:/evil")),
+        ("control char", entry(b"alpha-1.0.0/bad\x07name")),
+        ("del char", entry(b"alpha-1.0.0/bad\x7fname")),
+        ("triple dot", entry(b"alpha-1.0.0/...")),
+    ] {
+        let error = run(&[raw], "alpha", "1.0.0", &limits).expect_err(label);
+        assert_eq!(error.code, "crate.unsafe_entry", "{label}");
+        assert_eq!(error.exit, 4, "{label}");
+    }
+}

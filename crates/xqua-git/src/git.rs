@@ -7,9 +7,9 @@
 
 use std::{
     collections::BTreeSet,
-    io::Write,
+    io::{self, BufRead, BufReader, BufWriter, Read, Write},
     path::{Component, Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{ChildStdout, Command, Output, Stdio},
 };
 
 use xqua_cas::hash;
@@ -503,6 +503,9 @@ impl<'a> Git<'a> {
         if oids.is_empty() {
             return Ok(Vec::new());
         }
+        for oid in oids {
+            validate_oid(oid)?;
+        }
         let mut command = self.base_command();
         command
             .current_dir(worktree)
@@ -510,77 +513,77 @@ impl<'a> Git<'a> {
             .arg("--batch")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         let mut child = command.spawn().map_err(|error| {
             Error::operational("repo.git_missing", format!("could not run git: {error}"))
         })?;
-        if let Some(stdin) = child.stdin.as_mut() {
-            for oid in oids {
-                stdin
-                    .write_all(oid.as_bytes())
-                    .and_then(|()| stdin.write_all(b"\n"))
-                    .map_err(|e| Error::from_io("repo.git_stdin", e))?;
-            }
-        }
-        let output = child
-            .wait_with_output()
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::invariant(
+                "repo.git_failed",
+                "git cat-file pipe missing",
+            ));
+        };
+        const MAX_STDERR_BYTES: u64 = 64 * 1024;
+        let (read_result, write_result, stderr_bytes) = std::thread::scope(|scope| {
+            let writer_handle = scope.spawn(move || -> io::Result<()> {
+                let mut writer = BufWriter::new(stdin);
+                for oid in oids {
+                    writer.write_all(oid.as_bytes())?;
+                    writer.write_all(b"\n")?;
+                }
+                writer.flush()
+            });
+            let stderr_handle = scope.spawn(move || -> Vec<u8> {
+                let mut buf = Vec::new();
+                let mut limited = stderr.take(MAX_STDERR_BYTES);
+                let _ = limited.read_to_end(&mut buf);
+                let mut rest = limited.into_inner();
+                let _ = io::copy(&mut rest, &mut io::sink());
+                buf
+            });
+            // `read_batch_blobs` owns `stdout` and drops it before thread joins,
+            // delivering EPIPE/SIGPIPE to `git` on early protocol/entry error.
+            let read_result = read_batch_blobs(stdout, oids.len());
+            let write_result = match writer_handle.join() {
+                Ok(res) => Ok(res),
+                Err(_) => Err(Error::invariant(
+                    "repo.git_stdin",
+                    "git cat-file stdin writer panicked",
+                )),
+            };
+            let stderr_bytes = stderr_handle.join().unwrap_or_default();
+            (read_result, write_result, stderr_bytes)
+        });
+        let status = child
+            .wait()
             .map_err(|e| Error::from_io("repo.git_wait", e))?;
-        if !output.status.success() {
+        if let Err(BatchReadError::Protocol(err)) = read_result {
+            return Err(err);
+        }
+        if !status.success() {
             return Err(Error::operational(
                 "repo.git_failed",
                 format!(
                     "git cat-file failed: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
+                    String::from_utf8_lossy(&stderr_bytes).trim()
                 ),
             ));
         }
-        let bytes = output.stdout;
-        let mut cursor = 0usize;
-        let mut out = Vec::with_capacity(oids.len());
-        for _ in oids {
-            let line_end = bytes[cursor..]
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map(|offset| cursor + offset)
-                .ok_or_else(|| {
-                    Error::invariant("repo.git_failed", "git cat-file output ended early")
-                })?;
-            let header = std::str::from_utf8(&bytes[cursor..line_end]).map_err(|_| {
-                Error::invariant("repo.git_failed", "git cat-file emitted a non-UTF-8 header")
-            })?;
-            cursor = line_end + 1;
-            let mut fields = header.split(' ');
-            let (Some(_oid), Some(kind), Some(size)) =
-                (fields.next(), fields.next(), fields.next())
-            else {
-                return Err(Error::invariant(
-                    "repo.git_failed",
-                    "git cat-file emitted a malformed header",
-                ));
-            };
-            if kind != "blob" {
-                return Err(Error::usage(
-                    "repo.unsupported_entry",
-                    format!("HEAD entry is a {kind}, not a blob"),
-                ));
-            }
-            let size: usize = size.parse().map_err(|_| {
-                Error::invariant("repo.git_failed", "git cat-file emitted a bad size")
-            })?;
-            let end = cursor.checked_add(size).filter(|end| *end <= bytes.len());
-            let Some(end) = end else {
-                return Err(Error::invariant(
-                    "repo.git_failed",
-                    "git cat-file output ended inside a blob",
-                ));
-            };
-            out.push(bytes[cursor..end].to_vec());
-            cursor = end;
-            if bytes.get(cursor) == Some(&b'\n') {
-                cursor += 1;
-            }
+        match write_result {
+            Err(panic_err) => return Err(panic_err),
+            Ok(Err(io_err)) => return Err(Error::from_io("repo.git_stdin", io_err)),
+            Ok(Ok(())) => {}
         }
-        Ok(out)
+        match read_result {
+            Ok(blobs) => Ok(blobs),
+            Err(BatchReadError::EarlyEof(msg)) => Err(Error::invariant("repo.git_failed", msg)),
+            Err(BatchReadError::Io(io_err)) => Err(Error::from_io("repo.git_wait", io_err)),
+            Err(BatchReadError::Protocol(err)) => Err(err),
+        }
     }
 
     /// True when git ignores the directory `rel` in this worktree
@@ -1253,6 +1256,84 @@ impl<'a> Git<'a> {
             format!("git {} failed: {stderr}", args.join(" ")),
         )
     }
+}
+
+enum BatchReadError {
+    /// EOF before reading `expected` complete records (for example child exited non-zero).
+    EarlyEof(&'static str),
+    /// Non-EOF stdout read failure.
+    Io(io::Error),
+    /// Deterministic protocol or entry-kind violation; wins over downstream SIGPIPE status.
+    Protocol(Error),
+}
+
+fn read_batch_blobs(
+    stdout: ChildStdout,
+    expected: usize,
+) -> std::result::Result<Vec<Vec<u8>>, BatchReadError> {
+    let mut reader = BufReader::new(stdout);
+    let mut header_buf = Vec::new();
+    let mut out = Vec::with_capacity(expected);
+    for _ in 0..expected {
+        header_buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut header_buf)
+            .map_err(BatchReadError::Io)?;
+        if n == 0 || !header_buf.ends_with(b"\n") {
+            return Err(BatchReadError::EarlyEof("git cat-file output ended early"));
+        }
+        header_buf.pop();
+        let header = std::str::from_utf8(&header_buf).map_err(|_| {
+            BatchReadError::Protocol(Error::invariant(
+                "repo.git_failed",
+                "git cat-file emitted a non-UTF-8 header",
+            ))
+        })?;
+        let mut fields = header.split(' ');
+        let (Some(_oid), Some(kind), Some(size)) = (fields.next(), fields.next(), fields.next())
+        else {
+            return Err(BatchReadError::Protocol(Error::invariant(
+                "repo.git_failed",
+                "git cat-file emitted a malformed header",
+            )));
+        };
+        if kind != "blob" {
+            return Err(BatchReadError::Protocol(Error::usage(
+                "repo.unsupported_entry",
+                format!("HEAD entry is a {kind}, not a blob"),
+            )));
+        }
+        let size: usize = size.parse().map_err(|_| {
+            BatchReadError::Protocol(Error::invariant(
+                "repo.git_failed",
+                "git cat-file emitted a bad size",
+            ))
+        })?;
+        let mut blob = vec![0u8; size];
+        if let Err(err) = reader.read_exact(&mut blob) {
+            return Err(if err.kind() == io::ErrorKind::UnexpectedEof {
+                BatchReadError::EarlyEof("git cat-file output ended inside a blob")
+            } else {
+                BatchReadError::Io(err)
+            });
+        }
+        let mut lf = [0u8; 1];
+        if let Err(err) = reader.read_exact(&mut lf) {
+            return Err(if err.kind() == io::ErrorKind::UnexpectedEof {
+                BatchReadError::EarlyEof("git cat-file output ended early")
+            } else {
+                BatchReadError::Io(err)
+            });
+        }
+        if lf[0] != b'\n' {
+            return Err(BatchReadError::Protocol(Error::invariant(
+                "repo.git_failed",
+                "git cat-file emitted a malformed blob terminator",
+            )));
+        }
+        out.push(blob);
+    }
+    Ok(out)
 }
 
 /// Parse `git diff --name-status -z` bytes. Non-UTF-8 paths fail closed.

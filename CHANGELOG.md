@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Fixed
+
+- `xqua-git`: `Git::blobs` now validates OIDs before spawn and streams `stdin`, `stdout`, and capped `stderr` concurrently via `std::thread::scope`, fixing the Linux pipe-buffer deadlock on repositories with more than ~1,599 tracked files.
+- `xqua-cas`, `xqua-fetch`, and `xqua-bridge`: unified relative tree and crate entry path validation (`validate_tree_entry_path` / `validate_crate_entry_path`), accepting legitimate filenames with leading or interior dots such as `..y.js` while enforcing safety checks across `Cas::put_tree`, `Cas::get_tree`, `Cas::verify(true)`, tar extraction, and `vendor::materialize` (including rejecting `.cargo-checksum.json` and file/directory collisions).
+- `xqua-eco-rust` and `xqua-engine`: native engine planning now validates only the active built-in profile's `inherits` chain via `parse_root_for_profile`, ignoring unreachable sibling custom `[profile.*]` tables such as `[profile.web]` while preserving strict rejection on `parse_root` and on active chains.
+- `xqua-cli`: `split_argv` now extracts `--json`, `--in`, and `--lock-timeout` anywhere before `--` (including after `--via cargo`) while consuming `--via`'s value token unconditionally, so `xqua <build|check|test|clippy> --via cargo --json` emits the `v: 1` JSON error envelope on failure and does not leak `--json` to `cargo`.
+
 ## [0.1.3] - 2026-12-09
 
 ### Added

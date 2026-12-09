@@ -361,6 +361,7 @@ impl<'a> Cas<'a> {
     /// Store a canonical tree manifest. An existing tree takes the same fast
     /// path as an existing blob: no temp write, no fsync.
     pub fn put_tree(&self, manifest: &[u8]) -> Result<TreeHash> {
+        validate_tree_manifest(manifest)?;
         let key = hex_encode(&hash_bytes(DOMAIN_TREE, manifest));
         if self.existing(DOMAIN_TREE, "tree", &key)? {
             return TreeHash::parse(key);
@@ -407,6 +408,10 @@ impl<'a> Cas<'a> {
                 "cas.corrupt",
                 format!("tree {} failed its hash check", key),
             ));
+        }
+        if let Err(err) = validate_tree_manifest(&bytes) {
+            self.quarantine(&path, key.as_str())?;
+            return Err(err);
         }
         Ok(bytes)
     }
@@ -1569,7 +1574,9 @@ impl<'a> Cas<'a> {
                     Ok(bytes) => bytes,
                     Err(_) => continue,
                 };
-                if hex_encode(&hash_bytes(DOMAIN_TREE, &bytes)) != key {
+                if hex_encode(&hash_bytes(DOMAIN_TREE, &bytes)) != key
+                    || validate_tree_manifest(&bytes).is_err()
+                {
                     self.quarantine(&path, &key)?;
                     report.corrupt.push(format!("tree:{key}"));
                 }
@@ -1612,6 +1619,102 @@ impl<'a> Cas<'a> {
         }
         Ok(dst)
     }
+}
+
+/// Validate a relative CAS tree entry path and return its `/` components.
+///
+/// Rejects empty paths, leading or trailing `/`, `\`, NUL or ASCII control
+/// bytes (`0x00..=0x1f`, `0x7f`), empty segments (`//`), exact `.` and `..`
+/// components, and component-0 Windows drive prefixes (`[A-Za-z]:*`). Allows
+/// legitimate filenames with leading or interior dots such as `..y.js`,
+/// `a..b`, and `.cargo_vcs_info.json`, and interior colons like `dir/a:b`.
+pub fn validate_tree_entry_path(path: &str) -> std::result::Result<Vec<&str>, &'static str> {
+    if path.is_empty() {
+        return Err("an empty path");
+    }
+    if path.starts_with('/') {
+        return Err("absolute or UNC path");
+    }
+    if path.ends_with('/') {
+        return Err("trailing slash is not allowed");
+    }
+    if path.contains('\\') {
+        return Err("a backslash is not allowed");
+    }
+    if path.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("control character is not allowed");
+    }
+    let mut components = Vec::new();
+    for (index, component) in path.split('/').enumerate() {
+        if component.is_empty() || component == "." || component == ".." {
+            return Err("empty, dot, or parent component");
+        }
+        if index == 0 {
+            let bytes = component.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return Err("a drive prefix is not allowed");
+            }
+        }
+        components.push(component);
+    }
+    Ok(components)
+}
+
+/// Validate a portable crate archive or vendor entry path and return its `/`
+/// components.
+///
+/// Enforces [`validate_tree_entry_path`] plus per-component trailing `.` or
+/// `' '` rejection, case-insensitive Windows reserved device stem rejection
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1..COM9`, `LPT1..LPT9`), and top-level
+/// `.cargo-checksum.json` rejection.
+pub fn validate_crate_entry_path(path: &str) -> std::result::Result<Vec<&str>, &'static str> {
+    let components = validate_tree_entry_path(path)?;
+    if path == ".cargo-checksum.json" {
+        return Err(".cargo-checksum.json is reserved");
+    }
+    for &component in &components {
+        if component.ends_with('.') || component.ends_with(' ') {
+            return Err("a component ends in a dot or space");
+        }
+        if is_reserved_device(component) {
+            return Err("a reserved Windows device name");
+        }
+    }
+    Ok(components)
+}
+
+fn is_reserved_device(component: &str) -> bool {
+    let stem = component.split('.').next().unwrap_or(component);
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let rest = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"));
+    matches!(rest, Some(digit) if digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit() && digit != "0")
+}
+
+fn validate_tree_manifest(manifest: &[u8]) -> Result<()> {
+    let value: Value = serde_json::from_slice(manifest)
+        .map_err(|e| Error::invariant("cas.corrupt", format!("tree manifest is not JSON: {e}")))?;
+    let entries = value
+        .get("entries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Error::invariant("cas.corrupt", "tree manifest has no entries array"))?;
+    for entry in entries {
+        let path = entry
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::invariant("cas.corrupt", "tree manifest entry has no path"))?;
+        validate_tree_entry_path(path).map_err(|why| {
+            Error::invariant(
+                "cas.corrupt",
+                format!("tree manifest entry {path:?}: {why}"),
+            )
+        })?;
+    }
+    Ok(())
 }
 
 fn old_enough(now: u64, modified_ms: Option<u64>, grace_ms: u64) -> bool {

@@ -99,14 +99,34 @@ pub fn split_argv(raw: &[OsString]) -> Option<BridgeCli> {
     let mut argv = vec!["xqua".to_string(), sub.clone()];
     let mut input = None;
     let mut json = false;
+    let mut seen_via = false;
     index += 1;
     while index < raw.len() {
         let token = raw[index].as_str();
-        if token == "--via" || token.starts_with("--via=") || token == "--" {
+        if token == "--" {
             break;
         }
-        if matches!(token, "-h" | "--help") {
+        if !seen_via && matches!(token, "-h" | "--help") {
             return None;
+        }
+        if token == "--via" {
+            seen_via = true;
+            argv.push(token.to_string());
+            if let Some(next) = raw.get(index + 1)
+                && next != "--"
+            {
+                argv.push(next.clone());
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if token.starts_with("--via=") {
+            seen_via = true;
+            argv.push(token.to_string());
+            index += 1;
+            continue;
         }
         if take_timeout(&raw, &mut index, &mut lock_timeout)? {
             continue;
@@ -121,8 +141,6 @@ pub fn split_argv(raw: &[OsString]) -> Option<BridgeCli> {
             input = Some(value.to_string());
             index += 1;
         } else {
-            // Anything else before `--via` is not a bridge form; the parser
-            // reports it as `conformance.unsupported`.
             argv.push(token.to_string());
             index += 1;
         }
@@ -1077,5 +1095,155 @@ impl xqua_os::Fs for WalFailFs<'_> {
     }
     fn set_file_mode(&self, p: &Path, bits: u32) -> std::io::Result<()> {
         self.inner.set_file_mode(p, bits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+
+    use super::{BridgeCli, split_argv};
+
+    fn os(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn test_split_argv_extracts_flags_after_via_and_guards_via_value() {
+        assert_eq!(
+            split_argv(&os(&[
+                "xqua",
+                "check",
+                "--via",
+                "cargo",
+                "--json",
+                "-p",
+                "flow-i18n"
+            ])),
+            Some(BridgeCli {
+                argv: vec![
+                    "xqua".into(),
+                    "check".into(),
+                    "--via".into(),
+                    "cargo".into(),
+                    "-p".into(),
+                    "flow-i18n".into(),
+                ],
+                input: None,
+                json: true,
+                lock_timeout: None,
+            })
+        );
+
+        assert_eq!(
+            split_argv(&os(&[
+                "xqua",
+                "build",
+                "--via=cargo",
+                "--json",
+                "--in",
+                "sess1",
+                "--lock-timeout",
+                "5",
+                "-p",
+                "app",
+                "--",
+                "--json",
+                "--help",
+            ])),
+            Some(BridgeCli {
+                argv: vec![
+                    "xqua".into(),
+                    "build".into(),
+                    "--via=cargo".into(),
+                    "-p".into(),
+                    "app".into(),
+                    "--".into(),
+                    "--json".into(),
+                    "--help".into(),
+                ],
+                input: Some("sess1".into()),
+                json: true,
+                lock_timeout: Some(5),
+            })
+        );
+
+        // `--via --json` must consume `--json` as `--via`'s value, not as a CLI flag.
+        assert_eq!(
+            split_argv(&os(&["xqua", "check", "--via", "--json"])),
+            Some(BridgeCli {
+                argv: vec![
+                    "xqua".into(),
+                    "check".into(),
+                    "--via".into(),
+                    "--json".into(),
+                ],
+                input: None,
+                json: false,
+                lock_timeout: None,
+            })
+        );
+
+        // `--via -- --json` must stop at `--` without consuming `--` as `--via`'s value.
+        assert_eq!(
+            split_argv(&os(&["xqua", "check", "--via", "--", "--json"])),
+            Some(BridgeCli {
+                argv: vec![
+                    "xqua".into(),
+                    "check".into(),
+                    "--via".into(),
+                    "--".into(),
+                    "--json".into(),
+                ],
+                input: None,
+                json: false,
+                lock_timeout: None,
+            })
+        );
+
+        // `-h`/`--help` before `--via` hands off to clap; after `--via` passes through to cargo.
+        assert_eq!(split_argv(&os(&["xqua", "check", "--help"])), None);
+        assert_eq!(
+            split_argv(&os(&["xqua", "check", "--via", "cargo", "--help"])),
+            Some(BridgeCli {
+                argv: vec![
+                    "xqua".into(),
+                    "check".into(),
+                    "--via".into(),
+                    "cargo".into(),
+                    "--help".into(),
+                ],
+                input: None,
+                json: false,
+                lock_timeout: None,
+            })
+        );
+
+        // Everything from `--` onward stays untouched.
+        assert_eq!(
+            split_argv(&os(&[
+                "xqua",
+                "test",
+                "--via",
+                "cargo",
+                "--",
+                "--nocapture",
+                "--json"
+            ])),
+            Some(BridgeCli {
+                argv: vec![
+                    "xqua".into(),
+                    "test".into(),
+                    "--via".into(),
+                    "cargo".into(),
+                    "--".into(),
+                    "--nocapture".into(),
+                    "--json".into(),
+                ],
+                input: None,
+                json: false,
+                lock_timeout: None,
+            })
+        );
     }
 }

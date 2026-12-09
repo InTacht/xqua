@@ -648,3 +648,60 @@ fn test_bare_store_sets_origin_url_without_fetch_refspec_and_propagates_local_id
         .expect_err("invalid oid must fail");
     assert_eq!(bad_oid.code, "git.bad_oid");
 }
+
+#[test]
+fn test_git_blobs_large_batch_no_pipe_deadlock() {
+    let dir = scratch("blobs-large-batch");
+    let home = open_home(&dir);
+    let host = Host::real();
+    let git = Git::new(&home, &host);
+
+    let repo = dir.join("repo");
+    fs::create_dir_all(repo.join("f")).expect("repo dir");
+    run_git(&["init", "-b", "main"], Some(&repo));
+
+    // 3,000 tracked files (~123 KiB OID stdin, >1.2 MiB stdout) exceeds Linux's
+    // 64 KiB default pipe buffer on both stdin and stdout.
+    let payload_suffix = "x".repeat(400);
+    for idx in 0..3_000usize {
+        fs::write(
+            repo.join(format!("f/{idx:04}.txt")),
+            format!("file-{idx:04}-{payload_suffix}\n"),
+        )
+        .expect("write file");
+    }
+    run_git(&["add", "."], Some(&repo));
+    run_git(&["commit", "-q", "-m", "3000 files"], Some(&repo));
+
+    let files = git.head_files(&repo).expect("head_files");
+    assert_eq!(files.len(), 3_000);
+    let oids: Vec<String> = files.iter().map(|f| f.oid.clone()).collect();
+    let blobs = git.blobs(&repo, &oids).expect("large blobs batch");
+    assert_eq!(blobs.len(), 3_000);
+    let total_bytes: usize = blobs.iter().map(Vec::len).sum();
+    assert!(
+        total_bytes > 1_000_000,
+        "expected >1 MiB stdout, got {total_bytes}"
+    );
+    assert!(blobs[0].starts_with(b"file-0000-"));
+    assert!(blobs[1_500].starts_with(b"file-1500-"));
+    assert!(blobs[2_999].starts_with(b"file-2999-"));
+
+    // Malformed OID (including newline injection) fails before spawn.
+    let bad = git
+        .blobs(&repo, &["deadbeef\n".to_string()])
+        .expect_err("bad oid");
+    assert_eq!(bad.code, "git.bad_oid");
+    assert_eq!(bad.exit, 1);
+
+    // Non-blob entry at index 0 of a 3,000-entry batch exits cleanly without deadlock.
+    let (_, tree_oid) = git.head(&repo).expect("head");
+    let mut mixed = Vec::with_capacity(3_000);
+    mixed.push(tree_oid);
+    mixed.extend(oids.into_iter().take(2_999));
+    let unsupported = git
+        .blobs(&repo, &mixed)
+        .expect_err("tree oid in large batch");
+    assert_eq!(unsupported.code, "repo.unsupported_entry");
+    assert_eq!(unsupported.exit, 1);
+}

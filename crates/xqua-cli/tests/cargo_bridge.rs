@@ -2005,3 +2005,58 @@ fn corpus_wrapper_config() {
         stderr(&out)
     );
 }
+
+#[test]
+fn test_bridge_via_cargo_json_error_envelope() {
+    let fx = fixture("bridge-json-after-via", Opts::default());
+
+    for sub in ["build", "check", "test", "clippy"] {
+        let out = xqua(
+            &fx.home,
+            &fx.ws,
+            &[sub, "--via", "cargo", "--json", "--config", "build.jobs=1"],
+        );
+        assert_eq!(out.status.code(), Some(2), "{sub}: {}", stderr(&out));
+        assert!(
+            out.stderr.is_empty(),
+            "{sub} emitted stderr under --json: {}",
+            stderr(&out)
+        );
+        let env = json(&out);
+        assert_eq!(env["v"], 1, "{sub}: {env}");
+        assert_eq!(env["ok"], false, "{sub}: {env}");
+        assert_eq!(env["command"], sub, "{sub}: {env}");
+        assert_eq!(
+            env["error"]["code"], "conformance.argv_refused",
+            "{sub}: {env}"
+        );
+        assert!(env["error"]["message"].is_string(), "{sub}: {env}");
+        assert!(env["error"]["detail"].is_object(), "{sub}: {env}");
+    }
+
+    // `--via --json` treats `--json` as `--via`'s value, not a CLI flag.
+    let bad_via = xqua(&fx.home, &fx.ws, &["check", "--via", "--json"]);
+    assert_eq!(bad_via.status.code(), Some(2));
+    assert!(
+        bad_via.stdout.is_empty(),
+        "expected plain-text stderr error, got stdout: {}",
+        String::from_utf8_lossy(&bad_via.stdout)
+    );
+    assert!(
+        stderr(&bad_via).contains("conformance.unsupported"),
+        "{}",
+        stderr(&bad_via)
+    );
+
+    // `--json` after `--via cargo` succeeds without leaking `--json` to cargo.
+    let ok_out = xqua(
+        &fx.home,
+        &fx.ws,
+        &["check", "--via", "cargo", "--json", "-p", "app"],
+    );
+    ok(&ok_out, "check --via cargo --json -p app");
+    let env = json(&ok_out);
+    assert_eq!(env["v"], 1, "{env}");
+    assert_eq!(env["ok"], true, "{env}");
+    assert_eq!(env["command"], "check", "{env}");
+}
