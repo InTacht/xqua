@@ -357,20 +357,6 @@ pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Re
                 ),
             ));
         }
-        if let Some(lib) = &pkg.manifest.lib
-            && lib
-                .crate_types
-                .iter()
-                .any(|ty| !matches!(ty.as_str(), "lib" | "rlib" | "proc-macro"))
-        {
-            return Err(refuse(
-                "conformance.target_kind",
-                format!(
-                    "`{}` builds crate-type {:?}",
-                    pkg.manifest.name, lib.crate_types
-                ),
-            ));
-        }
     }
     let cwd = ctx.root.join(ctx.cwd_rel.as_str());
     let selection = select(&packages, args, &cwd, &root.default_members)?;
@@ -388,6 +374,29 @@ pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Re
             selected: &selected,
         },
     )?;
+    for u in &graph.units {
+        if u.key.target != graph::Target::Lib {
+            continue;
+        }
+        let pkg = &graph.packages[u.key.pkg];
+        if pkg.is_proc_macro() {
+            continue;
+        }
+        if let Some(lib) = &pkg.manifest.lib
+            && lib
+                .crate_types
+                .iter()
+                .any(|ty| !matches!(ty.as_str(), "lib" | "rlib" | "proc-macro"))
+        {
+            return Err(refuse(
+                "conformance.target_kind",
+                format!(
+                    "`{}` builds crate-type {:?}",
+                    pkg.manifest.name, lib.crate_types
+                ),
+            ));
+        }
+    }
     plan.graph = graph;
     Ok(())
 }
