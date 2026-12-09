@@ -70,6 +70,7 @@ pub(crate) enum Target {
 pub(crate) enum UnitMode {
     Check,
     Build,
+    Clippy,
     Run,
 }
 
@@ -78,6 +79,7 @@ impl UnitMode {
         match self {
             UnitMode::Check => "check",
             UnitMode::Build => "build",
+            UnitMode::Clippy => "clippy",
             UnitMode::Run => "run",
         }
     }
@@ -285,6 +287,7 @@ struct Builder<'a> {
     pre: Vec<PreUnit>,
     index: HashMap<(UnitKey, bool), usize>,
     test_bin_deps: BTreeSet<usize>,
+    clippy_scripts: Vec<usize>,
 }
 
 /// Build the unit graph.
@@ -336,9 +339,11 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
         pre: Vec::new(),
         index: HashMap::new(),
         test_bin_deps: BTreeSet::new(),
+        clippy_scripts: Vec::new(),
     };
     let mode = match inputs.mode {
         Mode::Check => UnitMode::Check,
+        Mode::Clippy => UnitMode::Clippy,
         Mode::Build | Mode::Test => UnitMode::Build,
     };
     let args = inputs.args;
@@ -462,6 +467,7 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
             }
         }
     }
+    pre_roots.extend(builder.clippy_scripts);
     let pre = builder.pre;
     let test_bin_deps = builder.test_bin_deps;
     share(
@@ -524,11 +530,30 @@ impl Builder<'_> {
             .collect()
     }
 
+    fn dep_lib_mode(&self, target: usize, for_host: bool, parent_mode: UnitMode) -> UnitMode {
+        if for_host {
+            return UnitMode::Build;
+        }
+        if parent_mode == UnitMode::Clippy {
+            if self.pkgs[target].registry.is_some() {
+                return UnitMode::Check;
+            }
+            if self.inputs.selected.contains(&target)
+                || (!self.inputs.args.no_deps && self.pkgs[target].member)
+            {
+                return UnitMode::Clippy;
+            }
+            return UnitMode::Check;
+        }
+        parent_mode
+    }
+
     fn normal_deps(&mut self, pkg: usize, host: bool, mode: UnitMode) -> Result<Vec<UnitDep>> {
         let mut deps = Vec::new();
         for (dep, target) in self.edges(pkg, host, BuildDepKind::Normal) {
             let dep_host = host || self.pkgs[target].is_proc_macro();
-            let unit = self.lib_unit(target, dep_host, mode)?;
+            let dep_mode = self.dep_lib_mode(target, dep_host, mode);
+            let unit = self.lib_unit(target, dep_host, dep_mode)?;
             deps.push(UnitDep {
                 unit,
                 extern_name: Some(self.extern_name(pkg, dep, target)),
@@ -541,7 +566,8 @@ impl Builder<'_> {
         let mut deps = Vec::new();
         for (dep, target) in self.edges(pkg, host, BuildDepKind::Dev) {
             let dep_host = host || self.pkgs[target].is_proc_macro();
-            let unit = self.lib_unit(target, dep_host, mode)?;
+            let dep_mode = self.dep_lib_mode(target, dep_host, mode);
+            let unit = self.lib_unit(target, dep_host, dep_mode)?;
             deps.push(UnitDep {
                 unit,
                 extern_name: Some(self.extern_name(pkg, dep, target)),
@@ -589,6 +615,9 @@ impl Builder<'_> {
                 unit: run,
                 extern_name: None,
             });
+            if mode == UnitMode::Clippy {
+                self.record_clippy_script(pkg, for_host, &key.features)?;
+            }
         }
         self.pre[id].deps = deps;
         Ok(id)
@@ -623,6 +652,9 @@ impl Builder<'_> {
                 unit: run,
                 extern_name: None,
             });
+            if mode == UnitMode::Clippy {
+                self.record_clippy_script(pkg, false, &key.features)?;
+            }
         }
         self.pre[id].deps = deps;
         Ok(id)
@@ -649,6 +681,9 @@ impl Builder<'_> {
                 unit: run,
                 extern_name: None,
             });
+            if mode == UnitMode::Clippy {
+                self.record_clippy_script(pkg, false, &key.features)?;
+            }
         }
         self.pre[id].deps = deps;
         Ok(id)
@@ -684,6 +719,9 @@ impl Builder<'_> {
                 unit: run,
                 extern_name: None,
             });
+            if mode == UnitMode::Clippy {
+                self.record_clippy_script(pkg, false, &key.features)?;
+            }
         }
         self.pre[id].deps = deps;
         Ok(id)
@@ -725,6 +763,9 @@ impl Builder<'_> {
                 unit: run,
                 extern_name: None,
             });
+            if mode == UnitMode::Clippy {
+                self.record_clippy_script(pkg, false, &key.features)?;
+            }
         }
         if mode == UnitMode::Build {
             for &bin in active_bins {
@@ -817,6 +858,48 @@ impl Builder<'_> {
             pkg,
             target: Target::BuildScript,
             mode: UnitMode::Build,
+            profile: self.profile(pkg, true),
+            features: features.to_vec(),
+        };
+        let (id, new) = self.intern(key, true);
+        if !new {
+            return Ok(id);
+        }
+        let mut deps = Vec::new();
+        for (dep, target) in self.edges(pkg, parent_host, BuildDepKind::Build) {
+            let unit = self.lib_unit(target, true, UnitMode::Build)?;
+            deps.push(UnitDep {
+                unit,
+                extern_name: Some(self.extern_name(pkg, dep, target)),
+            });
+        }
+        self.pre[id].deps = deps;
+        Ok(id)
+    }
+
+    fn record_clippy_script(
+        &mut self,
+        pkg: usize,
+        parent_host: bool,
+        features: &[String],
+    ) -> Result<()> {
+        let id = self.clippy_script_unit(pkg, parent_host, features)?;
+        if !self.clippy_scripts.contains(&id) {
+            self.clippy_scripts.push(id);
+        }
+        Ok(())
+    }
+
+    fn clippy_script_unit(
+        &mut self,
+        pkg: usize,
+        parent_host: bool,
+        features: &[String],
+    ) -> Result<usize> {
+        let key = UnitKey {
+            pkg,
+            target: Target::BuildScript,
+            mode: UnitMode::Clippy,
             profile: self.profile(pkg, true),
             features: features.to_vec(),
         };
@@ -1095,7 +1178,7 @@ fn emit(graph: &UnitGraph, id: usize) -> &'static str {
     let key = &graph.units[id].key;
     match (key.target, key.mode) {
         (Target::Run, _) => "",
-        (_, UnitMode::Check) => "dep-info,metadata",
+        (_, UnitMode::Check | UnitMode::Clippy) => "dep-info,metadata",
         (Target::Lib, _) if graph.is_rlib(id) => "dep-info,metadata,link",
         _ => "dep-info,link",
     }
@@ -1694,5 +1777,141 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "build.target_not_found");
+    }
+
+    #[test]
+    fn test_clippy_graph_modes_and_build_scripts() {
+        let mut kit = Kit::new("clippy-graph");
+        kit.pkg(
+            "app",
+            true,
+            "[dependencies]\nmember_dep = { path = \"../member_dep\" }\nreg_dep = { path = \"../reg_dep\" }\npm = { path = \"../pm\" }\n\
+             [build-dependencies]\nbuild_member = { path = \"../build_member\" }\n",
+            &[("src/lib.rs", ""), ("build.rs", "fn main() {}\n")],
+        )
+        .pkg(
+            "member_dep",
+            true,
+            "",
+            &[("src/lib.rs", ""), ("build.rs", "fn main() {}\n")],
+        )
+        .pkg("reg_dep", false, "", &[("src/lib.rs", "")])
+        .pkg("pm", true, "[lib]\nproc-macro = true\n", &[("src/lib.rs", "")])
+        .pkg(
+            "build_member",
+            true,
+            "",
+            &[("src/lib.rs", ""), ("build.rs", "fn main() {}\n")],
+        );
+        let load_with_reg = || {
+            let mut pkgs = kit.load();
+            let reg = testkit::find(&pkgs, "reg_dep");
+            pkgs[reg].registry = Some(RegistryPkg {
+                dir: kit.root.join("reg_dep"),
+                tree: "0".repeat(64),
+            });
+            pkgs
+        };
+        let parse = |text: &str| {
+            let argv: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+            crate::parse_engine_argv(&argv).unwrap().unwrap()
+        };
+
+        // Without --no-deps: app and member_dep get Clippy + Clippy BuildScript;
+        // reg_dep gets Check; pm (used as dep) gets Build; build_member (reached
+        // solely as a build-dep) gets ONLY Build and NO Clippy BuildScript!
+        let (g, _) = testkit::graph_args(
+            load_with_reg(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &parse("xqua clippy -p app"),
+        )
+        .unwrap();
+        let modes = |pkg: &str, target: Target| -> Vec<UnitMode> {
+            let mut m: Vec<UnitMode> = units_of(&g, pkg, target)
+                .into_iter()
+                .map(|u| g.units[u].key.mode)
+                .collect();
+            m.sort();
+            m
+        };
+        assert_eq!(modes("app", Target::Lib), [UnitMode::Clippy]);
+        assert_eq!(
+            modes("app", Target::BuildScript),
+            [UnitMode::Build, UnitMode::Clippy]
+        );
+        assert_eq!(modes("member_dep", Target::Lib), [UnitMode::Clippy]);
+        assert_eq!(
+            modes("member_dep", Target::BuildScript),
+            [UnitMode::Build, UnitMode::Clippy]
+        );
+        assert_eq!(modes("reg_dep", Target::Lib), [UnitMode::Check]);
+        assert_eq!(modes("pm", Target::Lib), [UnitMode::Build]);
+        assert_eq!(modes("build_member", Target::Lib), [UnitMode::Build]);
+        assert_eq!(
+            modes("build_member", Target::BuildScript),
+            [UnitMode::Build],
+            "workspace member reached solely as build-dep must not get Clippy BuildScript"
+        );
+        // Check that Target::Run still links to UnitMode::Build BuildScript.
+        let app_run = units_of(&g, "app", Target::Run)[0];
+        let compile = g.script_compile(app_run);
+        assert_eq!(g.units[compile].key.mode, UnitMode::Build);
+        // Check that Clippy BuildScript emits dep-info,metadata.
+        let clippy_bs = units_of(&g, "app", Target::BuildScript)
+            .into_iter()
+            .find(|&u| g.units[u].key.mode == UnitMode::Clippy)
+            .unwrap();
+        assert_eq!(g.units[clippy_bs].emit, "dep-info,metadata");
+        assert!(g.units[clippy_bs].root);
+
+        // With --no-deps: member_dep gets Check (and NO Clippy BuildScript).
+        let (g_nd, _) = testkit::graph_args(
+            load_with_reg(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &parse("xqua clippy -p app --no-deps"),
+        )
+        .unwrap();
+        let modes_nd = |pkg: &str, target: Target| -> Vec<UnitMode> {
+            let mut m: Vec<UnitMode> = units_of(&g_nd, pkg, target)
+                .into_iter()
+                .map(|u| g_nd.units[u].key.mode)
+                .collect();
+            m.sort();
+            m
+        };
+        assert_eq!(modes_nd("app", Target::Lib), [UnitMode::Clippy]);
+        assert_eq!(modes_nd("member_dep", Target::Lib), [UnitMode::Check]);
+        assert_eq!(
+            modes_nd("member_dep", Target::BuildScript),
+            [UnitMode::Build]
+        );
+
+        // UnitMode::Check and UnitMode::Clippy produce distinct metadata and extra.
+        let (g_check, _) = testkit::graph_args(
+            load_with_reg(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &parse("xqua check -p app"),
+        )
+        .unwrap();
+        let check_lib = units_of(&g_check, "app", Target::Lib)[0];
+        let clippy_lib = units_of(&g, "app", Target::Lib)[0];
+        assert_ne!(
+            g_check.units[check_lib].metadata,
+            g.units[clippy_lib].metadata
+        );
+        assert_ne!(g_check.units[check_lib].extra, g.units[clippy_lib].extra);
+        // Registry dep metadata matches identically between check and clippy!
+        let check_reg = units_of(&g_check, "reg_dep", Target::Lib)[0];
+        let clippy_reg = units_of(&g, "reg_dep", Target::Lib)[0];
+        assert_eq!(
+            g_check.units[check_reg].metadata,
+            g.units[clippy_reg].metadata
+        );
     }
 }

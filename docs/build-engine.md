@@ -27,7 +27,7 @@
 
 - Channels (`stable`, `beta`, `nightly`, SemVer, optional date/host triple, or installed rustup name) and explicit `path` toolchains (must contain `bin/rustc` and `bin/cargo` and installed components/targets) are probed (`rustc -vV`, `cargo -V`) and stored under `toolchains/rust/<id>.toml`.
 - `xqua.lock` sits at the workspace root (`version = 1`, `[[toolchain.rust]]` entries sorted by host with `host`, `channel`, `release`, `commit_hash`, `cargo_version`, `source`). Unknown keys refuse (`xqua_lock.unknown_key`); version > 1 refuses (`xqua_lock.version_ahead`).
-- A project with no toolchain file selects its toolchain once with `xqua toolchain resolve --channel <c>` (for example `--channel stable`). The channel is recorded in `xqua.lock`, and later `xqua toolchain resolve|show` and `xqua build|check|test` use it; a toolchain file that names a channel or a path always wins. With neither, the commands exit `2` with `toolchain.no_channel` and name that command.
+- A project with no toolchain file selects its toolchain once with `xqua toolchain resolve --channel <c>` (for example `--channel stable`). The channel is recorded in `xqua.lock`, and later `xqua toolchain resolve|show` and `xqua build|check|test|clippy` use it; a toolchain file that names a channel or a path always wins. With neither, the commands exit `2` with `toolchain.no_channel` and name that command.
 - Rank `22` (`state/xqua-lock.lock`) serializes `xqua.lock` read-modify-write and re-probes after writing (`toolchain.path_changed` retry). `--locked` refuses missing or mismatched pins (`toolchain.pin_missing`, `toolchain.pin_stale`).
 
 ## The `--via cargo` Bridge (`xqua-bridge`)
@@ -40,13 +40,14 @@ For unsupported target kinds, flags, or projects requiring stock Cargo, `xqua bu
 
 ## Native Build and Test Engine (`xqua-engine`)
 
-`xqua build`, `xqua check`, and `xqua test` (without `--via`) execute natively inside `xqua-engine` (`#![forbid(unsafe_code)]`), invoking `rustc`, `build-script-build`, and `rustdoc` directly through the `xqua-build` scheduler. (`xqua clippy` currently requires `--via cargo`.) On Linux, `rustc` and build scripts run under Landlock when the kernel supports it. `[build] sandbox` in the home config is `auto` (enforce when available), `require` (refuse with `sandbox.unsupported` when the kernel cannot enforce the policy), or `off`. Writes are limited to the unit output directory, `target/tmp` for tests, and the action scratch directory. The workspace, toolchain, and system library paths stay read-only. Network is off for dev builds. A cached `off` result is not replayed under `auto` or `require`, and a `network = true` result is not replayed when the request denies network.
+`xqua build`, `xqua check`, `xqua test`, and `xqua clippy` (without `--via`) execute natively inside `xqua-engine` (`#![forbid(unsafe_code)]`), invoking `rustc`, `clippy-driver`, `build-script-build`, and `rustdoc` directly through the `xqua-build` scheduler. On Linux, `rustc`, `clippy-driver`, and build scripts run under Landlock when the kernel supports it. `[build] sandbox` in the home config is `auto` (enforce when available), `require` (refuse with `sandbox.unsupported` when the kernel cannot enforce the policy), or `off`. Writes are limited to the unit output directory, `target/tmp` for tests, and the action scratch directory. The workspace, toolchain, and system library paths stay read-only. Network is off for dev builds. A cached `off` result is not replayed under `auto` or `require`, and a `network = true` result is not replayed when the request denies network.
 
 ### Supported Surface
 
 - Common flags: `--in <session>`, `--json`, `-p`/`--package <pkg>`, `--workspace`/`--all`, `--release`/`-r`, `--features`, `--no-default-features`, `--all-features`, `-j`/`--jobs N` (plus accepted no-ops `--locked`, `--offline`, `--frozen`).
 - Target selectors: `--lib`, `--bins`, `--bin <name>`, `--tests`, `--test <name>`, `--all-targets`.
 - `xqua test` extras: `--doc`, `--no-run`, `--no-fail-fast`, optional `TESTNAME`, and `-- TEST_ARG...`.
+- `xqua clippy` extras: `--no-deps` (before or after `--`), and validated lint flags after `--` (`-D`/`--deny`, `-W`/`--warn`, `-A`/`--allow`, `-F`/`--forbid`, `--force-warn`, `--cap-lints=allow|warn|deny|forbid`). Registry dependencies, proc-macros, and build-script execution reuse existing `check`/`build`/`run` slots and the shared registry store; linted units use separate `UnitMode::Clippy` slots keyed over `clippy-driver`, lint flags, `CARGO_PRIMARY_PACKAGE`, and every `.clippy.toml`/`clippy.toml` along `pkg_dir..=workspace_root`. `CLIPPY_*` environment variables (other than `CLIPPY_TERMINAL_WIDTH`), `--fix`, and arbitrary flags after `--` refuse and direct callers to `--via cargo`.
 - Exit codes: `0` pass, `101` failed compile/test/doctest unit, `128 + signal` signaled unit, `130` cancelled (`SIGINT`/`SIGTERM`/`SIGHUP`).
 
 ### Unit Graph and Content Keys
@@ -100,7 +101,7 @@ The end-to-end and test suites (`scripts/e2e/toolchain.sh` and `crates/xqua-cli/
 ## Honest Limitations and Ceilings
 
 - **Toolchain & platform**: Verified on Linux `x86_64` with Rust `1.97.1`; macOS and Windows native engine paths are unsupported (`conformance.platform_unsupported`), and cross-compilation (`--target`) is deferred to `--via cargo`.
-- **Manifest & target scope**: `[patch]`, `[replace]`, git dependencies, alternate/private registries, `--examples`, `--benches`, `split-debuginfo`, `-C incremental`, and `xqua clippy` natively are not supported on the native engine (use `--via cargo` where supported, or future slices).
+- **Manifest & target scope**: `[patch]`, `[replace]`, git dependencies, alternate/private registries, `--examples`, `--benches`, `split-debuginfo`, `-C incremental`, and `xqua clippy --fix` / `--explain` are not supported on the native engine (use `--via cargo` where supported, or future slices). Under `sandbox = "off"`, native `xqua clippy` keys `.clippy.toml`/`clippy.toml` only within `pkg_dir..=workspace_root`.
 - **Sharing & freshness**: Registry sharing requires identical `Cargo.lock` bytes; path packages and test targets stay checkout-scoped (`Scope::Checkout`). Adding a sibling source file without editing the root file is caught by gates (which re-run path units) rather than dev dep-info scans.
 - **Sandboxing**: Actions use environment allowlists and read-only vendor directories rather than a filesystem/network sandbox; undeclared proc-macro or build-script filesystem/tool/system-library reads are not tracked in content keys.
 - **Test execution**: Native test suites run sequentially in Cargo order (`--no-fail-fast` supported).

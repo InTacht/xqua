@@ -1587,16 +1587,13 @@ fn test_test_oracle_cargo_1971() {
 }
 
 #[test]
-fn test_bridge_clippy_still_refused() {
+fn test_native_clippy_routes_to_engine() {
     let fx = fixture("native-test-clippy");
     let out = xqua(&fx.home, &fx.ws, &["clippy", "--json"]);
-    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
-    assert_eq!(error_code(&out), "conformance.unsupported");
-    let body: Value = serde_json::from_slice(&out.stdout).expect("json");
-    assert_eq!(
-        body["error"]["message"],
-        "the native engine does not run clippy; use --via cargo"
-    );
+    ok(&out, "native clippy");
+    let data = json(&out)["data"].clone();
+    assert!(data["enginekey"].is_string(), "{data}");
+    assert_eq!(data["receipt"]["sub"], "clippy", "{data}");
 }
 
 #[test]

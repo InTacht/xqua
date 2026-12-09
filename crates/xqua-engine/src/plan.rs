@@ -58,6 +58,8 @@ pub struct EnginePlan {
     pub(crate) rustc_reads: BTreeMap<String, String>,
     pub(crate) jobs: u32,
     pub(crate) rustdoc: PathBuf,
+    /// `<toolchain_bin>/clippy-driver`, resolved only when `args.mode == Mode::Clippy`.
+    pub(crate) clippy_driver: Option<PathBuf>,
     /// Vendored registry manifests from the dev plan cache, keyed
     /// `name-version`. `None` means parse them from the vendor dir.
     pub(crate) registry_manifests: Option<BTreeMap<String, BuildManifest>>,
@@ -172,7 +174,7 @@ pub fn plan(
     let process_env: BTreeMap<String, String> = std::env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
         .collect();
-    check_env(&process_env, HOST_TRIPLE)?;
+    check_env(&process_env, HOST_TRIPLE, args.mode)?;
     // A gate builds from the engine's fixed environment only.
     let caller_env = match ctx.purpose {
         Purpose::Gate => BTreeMap::new(),
@@ -238,6 +240,25 @@ pub fn plan(
     );
     let engine_dir = home.path("build/engine/dirs").join(&enginekey);
     let config_env = config_env(&inputs, &home_configs, &caller_env);
+    if args.mode == crate::Mode::Clippy {
+        check_clippy_env(&config_env)?;
+    }
+    let clippy_driver = if args.mode == crate::Mode::Clippy {
+        let driver = inputs.toolchain.rustc.with_file_name("clippy-driver");
+        if host.fs.metadata(&driver).is_err() {
+            return Err(Error::operational(
+                "toolchain.component_missing",
+                format!(
+                    "{} is missing; install clippy for toolchain `{}`",
+                    driver.display(),
+                    inputs.toolchain.channel
+                ),
+            ));
+        }
+        Some(driver)
+    } else {
+        None
+    };
     let cfgs_digest = xqua_bridge::plan_cache::cfgs_digest(&cfgs);
     let (registry_manifests, write_plan_cache) = match cached {
         Some(hit) if hit.manifests.contains_key(&cfgs_digest) => {
@@ -272,6 +293,7 @@ pub fn plan(
         rustc_reads,
         jobs,
         rustdoc,
+        clippy_driver,
         registry_manifests,
         write_plan_cache,
         cfgs_digest,
@@ -418,6 +440,18 @@ fn rustc_reads(name: &str) -> bool {
     name.starts_with("RUSTC_") || name == "SOURCE_DATE_EPOCH"
 }
 
+fn check_clippy_env(env: &BTreeMap<String, String>) -> Result<()> {
+    for name in env.keys() {
+        if name.starts_with("CLIPPY_") && name != "CLIPPY_TERMINAL_WIDTH" {
+            return Err(refuse(
+                "conformance.config_refused",
+                format!("{name} is set; the native engine does not apply it"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// cargo 1.97.1's environment config that changes a host build and that
 /// the engine does not implement. Every other `CARGO_*` name is
 /// inert for a host build or check here: layout (`CARGO_TARGET_DIR`,
@@ -431,7 +465,10 @@ fn rustc_reads(name: &str) -> bool {
 /// targets' keys, and names stable cargo ignores (`CARGO_UNSTABLE_*`,
 /// `CARGO_HOST_*`, `CARGO_TARGET_APPLIES_TO_HOST`, `CARGO_SOURCE_*`,
 /// `CARGO_PATCH_*`; probed on 1.97.1).
-fn check_env(env: &BTreeMap<String, String>, triple: &str) -> Result<()> {
+fn check_env(env: &BTreeMap<String, String>, triple: &str, mode: crate::Mode) -> Result<()> {
+    if mode == crate::Mode::Clippy {
+        check_clippy_env(env)?;
+    }
     let host = format!(
         "CARGO_TARGET_{}_",
         triple.to_ascii_uppercase().replace(['-', '.'], "_")
@@ -904,10 +941,11 @@ mod tests {
     #[test]
     fn test_env_refusals() {
         let host = "x86_64-unknown-linux-gnu";
-        let code = |name: &str, value: &str| {
+        let code_in = |mode: crate::Mode, name: &str, value: &str| {
             let env = BTreeMap::from([(name.to_string(), value.to_string())]);
-            check_env(&env, host).err().map(|error| error.code)
+            check_env(&env, host, mode).err().map(|error| error.code)
         };
+        let code = |name: &str, value: &str| code_in(crate::Mode::Check, name, value);
         for (name, value, want) in [
             ("RUSTFLAGS", "-Copt-level=1", "conformance.rustflags"),
             (
@@ -966,9 +1004,41 @@ mod tests {
             ("CARGO_BUILD_JOBS", "4"),
             ("CARGO_INCREMENTAL", "0"),
             ("CARGO_PROFILE_DEV_OPT_LEVEL", ""),
+            ("CLIPPY_ARGS", "-Dwarnings"),
+            ("CLIPPY_CONF_DIR", "/etc"),
+            ("CLIPPY_CONF_DIR", ""),
         ] {
             assert_eq!(code(name, value), None, "{name}");
         }
+        // In Mode::Clippy, any present CLIPPY_* except CLIPPY_TERMINAL_WIDTH is
+        // refused, including empty values (preventing CLIPPY_CONF_DIR="" from
+        // reading ./clippy.toml in cwd).
+        for (name, value) in [
+            ("CLIPPY_ARGS", "-Dwarnings"),
+            ("CLIPPY_ARGS", ""),
+            ("CLIPPY_CONF_DIR", "/etc"),
+            ("CLIPPY_CONF_DIR", ""),
+            ("CLIPPY_DISABLE_DOCS_LINKS", "1"),
+            ("CLIPPY_DISABLE_DOCS_LINKS", ""),
+            ("CLIPPY_CUSTOM", "x"),
+        ] {
+            assert_eq!(
+                code_in(crate::Mode::Clippy, name, value).as_deref(),
+                Some("conformance.config_refused"),
+                "{name}={value:?}"
+            );
+            for other in [crate::Mode::Check, crate::Mode::Build, crate::Mode::Test] {
+                assert_eq!(code_in(other, name, value), None, "{other:?} {name}");
+            }
+        }
+        assert_eq!(
+            code_in(crate::Mode::Clippy, "CLIPPY_TERMINAL_WIDTH", "120"),
+            None
+        );
+        assert_eq!(
+            code_in(crate::Mode::Clippy, "CLIPPY_TERMINAL_WIDTH", ""),
+            None
+        );
     }
 
     #[test]

@@ -31,20 +31,12 @@ fn unsupported() -> Error {
     )
 }
 
-fn clippy_unsupported() -> Error {
-    Error::operational(
-        "conformance.unsupported",
-        "the native engine does not run clippy; use --via cargo",
-    )
-}
-
 /// Parse `xqua <build|check|test|clippy> --via cargo [CARGO_ARG...]`.
 ///
 /// `Ok(None)` means the argv is not a bridge run: not an xqua build subcommand
 /// at all (the first element is not exactly `xqua`, or the second is not one
-/// of the four), or `build`, `check`, or `test` with no `--via`, which the
-/// native engine runs. `clippy` without `--via`, and `--via` naming any
-/// engine but `cargo`, are `conformance.unsupported`.
+/// of the four), or any of the four with no `--via`, which the native engine
+/// runs. `--via` naming any engine but `cargo` is `conformance.unsupported`.
 /// `--in` or `--json` before `--via` is `gate.bridge_argv`: the CLI strips its
 /// own flags before calling, so only a declared gate argv can carry them.
 pub fn parse_bridge_argv(argv: &[String]) -> Result<Option<BridgeArgs>> {
@@ -73,10 +65,7 @@ pub fn parse_bridge_argv(argv: &[String]) -> Result<Option<BridgeArgs>> {
         ));
     }
     let Some(index) = index else {
-        return match sub {
-            Sub::Build | Sub::Check | Sub::Test => Ok(None),
-            Sub::Clippy => Err(clippy_unsupported()),
-        };
+        return Ok(None);
     };
     if !before.is_empty() {
         return Err(unsupported());

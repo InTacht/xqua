@@ -1005,10 +1005,9 @@ fn test_bridge_refusals() {
         ),
         "toolchain.pin_stale"
     );
-    // Unsupported forms: `build` and `test` without `--via` are the native engine,
-    // `clippy` still needs the bridge.
+    // Unsupported forms: `--via` accepts only `cargo`.
     assert_eq!(
-        refuse(&fx, &fx.ws, &["clippy", "--json"]),
+        refuse(&fx, &fx.ws, &["clippy", "--json", "--via", "native"]),
         "conformance.unsupported"
     );
     assert_eq!(

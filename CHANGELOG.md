@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Added
 
+- Native `xqua clippy` in `xqua-engine`: invokes the resolved toolchain's `clippy-driver` directly through the scheduler (including `Purpose::Gate` and Landlock `sandbox = "require"`), supports `--no-deps` and allowlisted lint flags after `--`, reuses registry `check`/`build`/`run` slots and `build/shared/`, isolates linted units under `UnitMode::Clippy`, keys `.clippy.toml`/`clippy.toml` across `pkg_dir..=workspace_root`, and keeps `xqua clippy --via cargo` intact.
 - Linux Landlock sandbox for `xqua run` actions and for `rustc` and build scripts. `[build] sandbox` and gate `sandbox` / `network` choose `auto`, `require`, or `off`. A cached or in-flight `off` result is not reused under `auto` or `require`, and an open-network result is not reused when network is denied.
 - `[scope]` in `xqua.toml` freezes `protected` and `high_risk` globs onto a work session. `session gate` and `session land` refuse a protected diff (`session.protected_path_modified`, exit 4, `detail.paths`). A high_risk diff gates with one review approval and lands only after two distinct review sessions approve each required gate (`session.high_risk_approval_missing`). Workspaces without `[scope]` are unchanged.
 

@@ -9,6 +9,7 @@ use xqua_cas::hash::{hash, hex_encode};
 
 pub(crate) const RUSTC_PRE: &str = "xqua/rustc-pre/v1";
 pub(crate) const RUSTC_KEY: &str = "xqua/rustc/v1";
+pub(crate) const CLIPPY_WRAPPER: &str = "xqua/clippy-wrapper/v1";
 pub(crate) const BS_PRE: &str = "xqua/bs-pre/v1";
 pub(crate) const BS_KEY: &str = "xqua/bs/v1";
 pub(crate) const LINKER: &str = "xqua/linker/v1";
@@ -115,6 +116,8 @@ pub(crate) struct RustcPre<'a> {
     pub(crate) emit: &'a str,
     pub(crate) argv_norm: &'a [String],
     pub(crate) env_norm: &'a BTreeMap<String, String>,
+    /// `b"none"` for `rustc` units; `CLIPPY_WRAPPER` digest bytes for `UnitMode::Clippy`.
+    pub(crate) wrapper: &'a [u8],
     pub(crate) scope: &'a str,
     pub(crate) closure_digests: &'a BTreeMap<String, String>,
     pub(crate) script_digests: &'a BTreeMap<String, String>,
@@ -137,7 +140,7 @@ impl RustcPre<'_> {
                 self.emit.as_bytes(),
                 &canon(&self.argv_norm),
                 &canon(self.env_norm),
-                b"none",
+                self.wrapper,
                 self.scope.as_bytes(),
                 &canon(self.closure_digests),
                 &canon(self.script_digests),
@@ -241,6 +244,7 @@ mod tests {
         emit: String,
         argv_norm: Vec<String>,
         env_norm: BTreeMap<String, String>,
+        wrapper: Vec<u8>,
         scope: String,
         closure: BTreeMap<String, String>,
         scripts: BTreeMap<String, String>,
@@ -258,6 +262,7 @@ mod tests {
                 emit: "dep-info,metadata".into(),
                 argv_norm: strings(&["--crate-name", "a", "src/lib.rs"]),
                 env_norm: map(&[("CARGO_PKG_NAME", "a")]),
+                wrapper: b"none".to_vec(),
                 scope: "checkout".into(),
                 closure: map(&[("m1", "d1")]),
                 scripts: map(&[("r1", "s1")]),
@@ -275,6 +280,7 @@ mod tests {
                 emit: &self.emit,
                 argv_norm: &self.argv_norm,
                 env_norm: &self.env_norm,
+                wrapper: &self.wrapper,
                 scope: &self.scope,
                 closure_digests: &self.closure,
                 script_digests: &self.scripts,
@@ -299,6 +305,9 @@ mod tests {
             ("env_norm", |f| {
                 f.env_norm
                     .insert("CARGO_PKG_VERSION".into(), "1.0.0".into());
+            }),
+            ("wrapper", |f| {
+                f.wrapper = key(CLIPPY_WRAPPER, &[b"clippy-v1"]).into_bytes();
             }),
             ("scope", |f| f.scope.push('2')),
             ("closure_digests", |f| {

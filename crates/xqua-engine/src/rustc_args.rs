@@ -118,7 +118,7 @@ pub(crate) fn artifacts(graph: &UnitGraph, layout: &Layout, unit: usize) -> Arti
     let lib_meta = out_dir.join(format!("lib{stem}.rmeta"));
     let (rmeta, link) = match (u.key.target, u.key.mode) {
         (Target::Run, _) => (None, None),
-        (_, UnitMode::Check) => (Some(lib_meta), None),
+        (_, UnitMode::Check | UnitMode::Clippy) => (Some(lib_meta), None),
         (Target::Lib, _) if graph.pkg(unit).is_proc_macro() => {
             (None, Some(out_dir.join(format!("lib{stem}.so"))))
         }
@@ -142,8 +142,10 @@ pub(crate) fn uses_rmeta(graph: &UnitGraph, consumer: usize, dep: usize) -> bool
         return false;
     }
     let c = &graph.units[consumer];
-    graph.units[dep].key.mode == UnitMode::Check
-        || c.key.mode == UnitMode::Check
+    matches!(
+        graph.units[dep].key.mode,
+        UnitMode::Check | UnitMode::Clippy
+    ) || matches!(c.key.mode, UnitMode::Check | UnitMode::Clippy)
         || (graph.is_rlib(consumer) && c.key.mode == UnitMode::Build)
 }
 
@@ -368,7 +370,15 @@ pub(crate) fn compile(
     let profile = &u.key.profile;
     let art = artifacts(graph, layout, unit);
     let (source, cwd) = source_and_cwd(plan, unit);
-    let mut a: Vec<String> = vec!["rustc".into()];
+    let is_clippy = u.key.mode == UnitMode::Clippy;
+    let mut a: Vec<String> = if is_clippy {
+        vec![
+            "clippy-driver".into(),
+            plan.inputs.toolchain.rustc.to_string_lossy().into_owned(),
+        ]
+    } else {
+        vec!["rustc".into()]
+    };
     let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
     push(&["--crate-name", &graph.crate_name(unit)]);
     push(&[&format!("--edition={}", edition(graph, unit))]);
@@ -541,6 +551,9 @@ pub(crate) fn compile(
             push(&["--check-cfg", cfg]);
         }
     }
+    if is_clippy {
+        a.extend(plan.args.clippy_args.iter().cloned());
+    }
 
     let mut env = plan.default_env.clone();
     env.insert("CARGO".into(), cargo_exe(plan));
@@ -577,8 +590,21 @@ pub(crate) fn compile(
     let search = plugin_search_paths(plan, layout, &map.plugins[unit], runs);
     env.insert("LD_LIBRARY_PATH".into(), search.join(":"));
     env.insert("CARGO_MAKEFLAGS".into(), layout.jobserver_auth.clone());
+    let program = if is_clippy {
+        let driver = plan
+            .clippy_driver
+            .as_ref()
+            .expect("clippy_driver resolved in plan");
+        env.insert(
+            "RUSTC_WORKSPACE_WRAPPER".into(),
+            driver.to_string_lossy().into_owned(),
+        );
+        driver.clone()
+    } else {
+        plan.inputs.toolchain.rustc.clone()
+    };
     Invocation {
-        program: plan.inputs.toolchain.rustc.clone(),
+        program,
         argv: a,
         cwd,
         env,
@@ -700,11 +726,12 @@ pub(crate) fn script_env(
         .join(&plan.target)
         .join("lib");
     // cargo 1.97.1 puts the profile dir first for `build` and `test` commands
-    // (oracle probe: `check` omits it, `build`/`test` keep it). The keyed
-    // path omits that prefix so `check` and `build` share one `bs_pre`.
+    // (oracle probe: `check` and `clippy` omit it, `build`/`test` keep it).
+    // The keyed path omits that prefix so `check`, `clippy`, and `build` share
+    // one `bs_pre`.
     let base_search = vec![layout.deps.clone(), host_lib, toolchain_lib(plan)];
     let base_ld = join_paths(&base_search);
-    let exec_ld = if plan.args.mode != crate::Mode::Check {
+    let exec_ld = if !matches!(plan.args.mode, crate::Mode::Check | crate::Mode::Clippy) {
         let mut exec_search = Vec::with_capacity(base_search.len() + 1);
         exec_search.push(layout.profile_dir.clone());
         exec_search.extend(base_search);
@@ -950,6 +977,8 @@ mod tests {
             },
         );
         let root = kit.root.clone();
+        let clippy_driver = (args.mode == crate::Mode::Clippy)
+            .then(|| PathBuf::from("/toolchain/bin/clippy-driver"));
         EnginePlan {
             args,
             ctx: BridgeContext {
@@ -1022,6 +1051,7 @@ mod tests {
             rustc_reads: BTreeMap::new(),
             jobs: 1,
             rustdoc: PathBuf::from("/toolchain/bin/rustdoc"),
+            clippy_driver,
             registry_manifests: None,
             write_plan_cache: false,
             cfgs_digest: String::new(),
@@ -1314,5 +1344,66 @@ mod tests {
         assert_eq!(env.exec["LD_LIBRARY_PATH"], "/from/config");
         let norm = env.keyed_norm(&crate::keys::Tokens::new(&[]));
         assert_eq!(norm["LD_LIBRARY_PATH"], "/from/config");
+    }
+
+    #[test]
+    fn test_clippy_compile_and_script_env() {
+        let mut kit = Kit::new("rustc-args-clippy");
+        kit.pkg(
+            "app",
+            true,
+            "[lints.clippy]\nall = \"warn\"\n",
+            &[("src/lib.rs", ""), ("build.rs", "fn main() {}\n")],
+        );
+        let argv_str = "xqua clippy -p app -- -D warnings -A clippy::needless_return";
+        let argv: Vec<String> = argv_str.split_whitespace().map(str::to_string).collect();
+        let args = parse_engine_argv(&argv).unwrap().unwrap();
+        let (graph, _) = testkit::graph_args(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &args,
+        )
+        .unwrap();
+        let plan = test_plan(&kit, argv_str, graph, Purpose::Dev);
+        let layout = Layout::new(&plan);
+        let map = build_map(&plan.graph);
+        let n = plan.graph.units.len();
+        let runs: Vec<Option<Directives>> = vec![None; n];
+        let outs: Vec<PathBuf> = vec![kit.root.join("out"); n];
+        let lib = (0..n)
+            .find(|&u| plan.graph.units[u].key.target == Target::Lib)
+            .unwrap();
+        let inv = compile(&plan, &layout, &map, lib, &runs, &outs);
+        assert_eq!(inv.program, PathBuf::from("/toolchain/bin/clippy-driver"));
+        assert_eq!(inv.argv[0], "clippy-driver");
+        assert_eq!(inv.argv[1], "/toolchain/bin/rustc");
+        let tail = &inv.argv[inv.argv.len() - 2..];
+        assert_eq!(tail, ["--deny=warnings", "--allow=clippy::needless_return"]);
+        assert_eq!(
+            inv.env.get("RUSTC_WORKSPACE_WRAPPER").map(String::as_str),
+            Some("/toolchain/bin/clippy-driver")
+        );
+        // The BuildScript compile unit in UnitMode::Build still invokes rustc without wrapper.
+        let build_bs = (0..n)
+            .find(|&u| {
+                plan.graph.units[u].key.target == Target::BuildScript
+                    && plan.graph.units[u].key.mode == UnitMode::Build
+            })
+            .unwrap();
+        let bs_inv = compile(&plan, &layout, &map, build_bs, &runs, &outs);
+        assert_eq!(bs_inv.program, PathBuf::from("/toolchain/bin/rustc"));
+        assert_eq!(bs_inv.argv[0], "rustc");
+        assert!(!bs_inv.env.contains_key("RUSTC_WORKSPACE_WRAPPER"));
+        // script_env omits profile_dir in Mode::Clippy, matching Mode::Check.
+        let run = (0..n)
+            .find(|&u| plan.graph.units[u].key.target == Target::Run)
+            .unwrap();
+        let senv = script_env(&plan, &layout, run, &runs, &outs[run], 1);
+        let profile = format!("{}:", layout.profile_dir.display());
+        let deps = format!("{}:", layout.deps.display());
+        assert!(!senv.exec["LD_LIBRARY_PATH"].starts_with(&profile));
+        assert!(senv.exec["LD_LIBRARY_PATH"].starts_with(&deps));
     }
 }

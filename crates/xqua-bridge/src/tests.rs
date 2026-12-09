@@ -256,28 +256,33 @@ fn test_bridge_arg_refusals() {
             .expect("not a bridge")
             .is_none()
     );
-    // build, check, and test without --via belong to the native engine.
+    // build, check, test, and clippy without --via belong to the native engine.
     for engine in [
         s(&["xqua", "build"]),
         s(&["xqua", "check", "--release", "-p", "x"]),
         s(&["xqua", "test", "--lib", "--", "--nocapture"]),
         s(&["xqua", "test", "--", "--via", "cargo"]),
+        s(&["xqua", "clippy"]),
+        s(&["xqua", "clippy", "--release", "--", "-D", "warnings"]),
     ] {
         assert!(
             parse_bridge_argv(&engine).expect("engine argv").is_none(),
             "{engine:?}"
         );
     }
-    for clippy in [s(&["xqua", "clippy"]), s(&["xqua", "clippy", "--release"])] {
-        let error = parse_bridge_argv(&clippy).expect_err("clippy unsupported");
-        assert_eq!(error.code, "conformance.unsupported", "{clippy:?}");
-        assert_eq!(
-            error.message,
-            "the native engine does not run clippy; use --via cargo"
-        );
-    }
+    let clippy_bridge = parse_bridge_argv(&s(&[
+        "xqua", "clippy", "--via", "cargo", "--", "-D", "warnings",
+    ]))
+    .expect("clippy bridge")
+    .expect("bridge");
+    assert_eq!(clippy_bridge.sub(), Sub::Clippy);
+    assert_eq!(
+        clippy_bridge.cargo_args(),
+        s(&["--", "-D", "warnings"]).as_slice()
+    );
     for unsupported in [
         s(&["xqua", "build", "--via", "native"]),
+        s(&["xqua", "clippy", "--via", "native"]),
         s(&["xqua", "build", "--release", "--via", "cargo"]),
     ] {
         let error = parse_bridge_argv(&unsupported).expect_err("unsupported");

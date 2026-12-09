@@ -85,7 +85,7 @@ enum Cmd {
     Check(build::BridgeCliArgs),
     /// Run tests on the native engine or `cargo test` (`--via cargo`).
     Test(build::BridgeCliArgs),
-    /// Run `cargo clippy` as one action over fetched sources (needs `--via cargo`).
+    /// Lint on the native engine via `clippy-driver`, or run `cargo clippy` (`--via cargo`).
     Clippy(build::BridgeCliArgs),
     /// Deterministic campaign runner (`xqua sim --suite qa|integration|security|all`).
     ///
