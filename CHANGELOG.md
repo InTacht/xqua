@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-09
+
 ### Added
 
 - Post-PR-merge session reconciliation: `xqua session reconcile <id> [--fetch] [--json]` transitions a `gated` work session to `landed` after verifying frozen gates, `[scope]` approvals, and either exact commit ancestry (`ancestry`) or an exact gated root tree OID match on the first-parent range `base_commit..target` (capped at 256 commits, `rebased-tree`). Loose patch-ID similarity is refused (`reconcile.unverified`, exit 4), local landing branches advance via CAS, and crash recovery resumes `Effect::Reconcile` idempotently.
