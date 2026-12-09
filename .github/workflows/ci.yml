@@ -29,11 +29,50 @@ jobs:
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup xqua (released binary)
+        id: setup-xqua
+        uses: ./
+        with:
+          version: latest
+      - name: Verify action-installed xqua
+        env:
+          EXPECTED_VERSION: ${{ steps.setup-xqua.outputs.version }}
+        run: |
+          set -euo pipefail
+          actual="$(xqua --version | tr -d '\r')"
+          if [ "$actual" != "xqua $EXPECTED_VERSION" ]; then
+            echo "expected 'xqua $EXPECTED_VERSION', got '$actual'" >&2
+            exit 1
+          fi
+          xqua sim --suite all --check-determinism --json
       - name: Install the pinned toolchains
         run: |
+          rustup toolchain install stable --profile minimal
           rustup toolchain install "$RUST_STABLE" --profile minimal --component clippy
           rustup toolchain install "$RUST_ENGINE" --profile minimal --component clippy --component rustfmt
           rustup toolchain install "$RUST_NIGHTLY" --profile minimal --component rustfmt
+      - name: Dogfood released xqua (native check and warm no-op)
+        run: |
+          set -euo pipefail
+          export XQUA_HOME="$RUNNER_WORKSPACE/.xqua-dogfood"
+          cleanup() {
+            chmod -R u+w "$XQUA_HOME" 2>/dev/null || true
+            rm -rf "$XQUA_HOME"
+          }
+          trap cleanup EXIT
+          cleanup
+          xqua lock --check --json
+          xqua fetch
+          xqua check --workspace --all-targets --json
+          warm="$(xqua check --workspace --all-targets --json)"
+          printf '%s\n' "$warm"
+          printf '%s\n' "$warm" | python3 -c '
+          import json, sys
+          doc = json.load(sys.stdin)
+          assert doc.get("ok") is True, f"warm check failed: {doc}"
+          executed = doc.get("data", {}).get("executed")
+          assert executed == 0, f"expected warm no-op data.executed == 0, got {executed}"
+          '
       - name: Format
         run: cargo "+$RUST_NIGHTLY" fmt --all -- --check
       - name: Clippy
@@ -54,6 +93,8 @@ jobs:
         run: cargo "+$RUST_STABLE" run --locked -p xqua-cli -- sim --suite all
       - name: Third-party notices are current
         run: python3 scripts/notices.py --check
+      - name: Setup action unit tests
+        run: python3 scripts/test_action_setup.py
 
   portable:
     # The native engine, the bridge, and their suites are Linux x86_64 only.
@@ -68,6 +109,23 @@ jobs:
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup xqua (released binary)
+        id: setup-xqua
+        uses: ./
+        with:
+          version: latest
+      - name: Verify action-installed xqua
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ steps.setup-xqua.outputs.version }}
+        run: |
+          set -euo pipefail
+          actual="$(xqua --version | tr -d '\r')"
+          if [ "$actual" != "xqua $EXPECTED_VERSION" ]; then
+            echo "expected 'xqua $EXPECTED_VERSION', got '$actual'" >&2
+            exit 1
+          fi
+          xqua sim --suite all --check-determinism --json
       - name: Install the pinned toolchain
         shell: bash
         run: rustup toolchain install "$RUST_STABLE" --profile minimal

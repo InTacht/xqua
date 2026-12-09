@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Added
+
+- Public composite GitHub Action (`action.yml`, `.github/actions/setup/setup.sh`, `.github/actions/setup/setup.ps1`) supporting Linux (`x86_64`, `arm64`), macOS (`arm64`, `x86_64`), and Windows (`x86_64`) with strict input and origin validation, mandatory `SHA256SUMS` verification on download, optional SHA-pinned `actions/cache` binary caching, and 4-platform CI dogfooding.
+
 ## [0.1.4] - 2026-12-09
 
 ### Fixed

@@ -36,6 +36,18 @@ irm https://xqua.dev/install.ps1 | iex
 
 An installed release updates with `xqua upgrade`, which installs the newest compatible release under the SemVer caret rule (same major from 1.0, same 0.y below it, no automatic upgrade for 0.0.z) and names any newer incompatible one; `xqua upgrade --major`, or pinning a version for the installer, crosses that boundary. Preview releases (`vX.Y.Z-<pre>`) install only when pinned, as in `curl -fsSL https://xqua.dev/install.sh | sh -s -- v0.2.0-rc.1` (or `XQUA_VERSION=0.2.0-rc.1 sh install.sh`).
 
+### GitHub Actions
+
+Install a SHA-256 verified `xqua` binary on Linux (`x86_64`, `arm64`), macOS (`arm64`, `x86_64`), and Windows (`x86_64`) runners:
+
+```yaml
+- uses: InTacht/xqua@v0.1.4
+  with:
+    version: latest # or a pinned SemVer tag such as 0.1.4
+```
+
+Pin an exact release tag (such as `InTacht/xqua@v0.1.4`) or 40-character commit SHA. Set `cache: 'false'` in security-sensitive workflows to verify the archive against `SHA256SUMS` on every run instead of restoring from `actions/cache`.
+
 ### Build from source
 
 With a stable Rust toolchain (1.97 or newer) installed through rustup:
