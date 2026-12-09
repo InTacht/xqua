@@ -133,6 +133,8 @@ pub enum Effect {
     CheckApprovals,
     /// Fast-forward every landing branch.
     FastForward,
+    /// Reconcile every landing branch against an already-merged upstream tip.
+    Reconcile,
     /// Remove worktrees, branches, checkout records, and roots.
     Cleanup,
 }
@@ -147,6 +149,7 @@ impl Effect {
             Effect::VerifyWorktrees => "verify-worktrees",
             Effect::CheckApprovals => "check-approvals",
             Effect::FastForward => "fast-forward",
+            Effect::Reconcile => "reconcile",
             Effect::Cleanup => "cleanup",
         }
     }
@@ -160,12 +163,115 @@ impl Effect {
             "verify-worktrees" => Ok(Effect::VerifyWorktrees),
             "check-approvals" => Ok(Effect::CheckApprovals),
             "fast-forward" => Ok(Effect::FastForward),
+            "reconcile" => Ok(Effect::Reconcile),
             "cleanup" => Ok(Effect::Cleanup),
             other => Err(Error::invariant(
                 "session.record_corrupt",
                 format!("unknown session effect {other}"),
             )),
         }
+    }
+}
+
+/// Cryptographic proof mode used to verify a reconciled repository.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconcileMode {
+    /// Exact commit OID lineage: `session_commit` is an ancestor of `target_commit`.
+    Ancestry,
+    /// Exact root tree OID match on the first-parent range `base_commit..target_commit`.
+    RebasedTree,
+}
+
+impl ReconcileMode {
+    /// Stable lowercase spelling for JSON and evidence bodies.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReconcileMode::Ancestry => "ancestry",
+            ReconcileMode::RebasedTree => "rebased-tree",
+        }
+    }
+
+    /// True only when commit OID ancestry was proven.
+    pub fn commit_ancestry(self) -> bool {
+        matches!(self, ReconcileMode::Ancestry)
+    }
+}
+
+/// Verified reconciliation proof for one session repository.
+///
+/// Constructed solely after git object verification inside `xqua-session`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoReconcile {
+    repo_id: String,
+    pin: String,
+    mode: ReconcileMode,
+    session_commit: String,
+    session_tree: String,
+    matched_commit: String,
+    target_commit: String,
+}
+
+impl RepoReconcile {
+    pub(crate) fn new(
+        repo_id: String,
+        pin: String,
+        mode: ReconcileMode,
+        session_commit: String,
+        session_tree: String,
+        matched_commit: String,
+        target_commit: String,
+    ) -> Self {
+        Self {
+            repo_id,
+            pin,
+            mode,
+            session_commit,
+            session_tree,
+            matched_commit,
+            target_commit,
+        }
+    }
+
+    /// Repository id.
+    pub fn repo_id(&self) -> &str {
+        &self.repo_id
+    }
+
+    /// Branch pin that was reconciled.
+    pub fn pin(&self) -> &str {
+        &self.pin
+    }
+
+    /// Verification mode (`Ancestry` or `RebasedTree`).
+    pub fn mode(&self) -> ReconcileMode {
+        self.mode
+    }
+
+    /// True only when commit OID ancestry was proven.
+    pub fn commit_ancestry(&self) -> bool {
+        self.mode.commit_ancestry()
+    }
+
+    /// Gated session HEAD commit OID.
+    pub fn session_commit(&self) -> &str {
+        &self.session_commit
+    }
+
+    /// Gated session HEAD root tree OID.
+    pub fn session_tree(&self) -> &str {
+        &self.session_tree
+    }
+
+    /// Commit OID on the target pin that matched (`session_commit` for
+    /// `Ancestry`, or the rebased commit with identical root tree for
+    /// `RebasedTree`).
+    pub fn matched_commit(&self) -> &str {
+        &self.matched_commit
+    }
+
+    /// Target commit OID of the reconciled pin.
+    pub fn target_commit(&self) -> &str {
+        &self.target_commit
     }
 }
 

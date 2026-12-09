@@ -102,6 +102,17 @@ pub fn run(home: &Home, host: &Host<'_>, args: &EvidenceArgs) -> Result<Output> 
     }
 }
 
+fn gate_name_of(record: &Evidence) -> Option<&str> {
+    if record.body.kind != "gate" {
+        return None;
+    }
+    record
+        .body
+        .body
+        .get("gate_name")
+        .and_then(serde_json::Value::as_str)
+}
+
 fn list(log: &EvidenceLog<'_>, session: Option<&str>, kind: Option<&str>) -> Result<Output> {
     let records = log.records()?;
     let rows: Vec<&Evidence> = records
@@ -112,21 +123,30 @@ fn list(log: &EvidenceLog<'_>, session: Option<&str>, kind: Option<&str>) -> Res
         })
         .collect();
     let data = json!({
-        "records": rows.iter().map(|record| json!({
-            "id": record.id,
-            "seq": record.seq,
-            "kind": record.body.kind,
-            "session": record.body.actor.session,
-            "exit": record.body.exit,
-        })).collect::<Vec<_>>(),
+        "records": rows.iter().map(|record| {
+            let mut row = serde_json::Map::new();
+            row.insert("id".to_string(), json!(record.id));
+            row.insert("seq".to_string(), json!(record.seq));
+            row.insert("kind".to_string(), json!(record.body.kind));
+            row.insert("session".to_string(), json!(record.body.actor.session));
+            row.insert("exit".to_string(), json!(record.body.exit));
+            if let Some(gate_name) = gate_name_of(record) {
+                row.insert("gate_name".to_string(), json!(gate_name));
+            }
+            serde_json::Value::Object(row)
+        }).collect::<Vec<_>>(),
     });
     let human = rows
         .iter()
-        .map(|record| {
-            format!(
+        .map(|record| match gate_name_of(record) {
+            Some(gate_name) => format!(
+                "{} {} {} gate={} exit={}",
+                record.id, record.seq, record.body.kind, gate_name, record.body.exit
+            ),
+            None => format!(
                 "{} {} {} exit={}",
                 record.id, record.seq, record.body.kind, record.body.exit
-            )
+            ),
         })
         .collect::<Vec<_>>()
         .join("\n");

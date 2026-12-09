@@ -14,9 +14,9 @@ use std::{
 use clap::Args;
 use serde_json::{Value, json};
 use xqua_build::{
-    ActionSpec, Budget, Mount, Outcome, ProcessOutcome, RelPath, RunRequest, Scheduler, Sink,
-    Stream, ToolId, TreeInput, default_env, parse_env, parse_input, resolve_tool, tree_from_inputs,
-    tree_from_paths,
+    ActionSpec, Budget, Mount, Outcome, ProcessOutcome, RUSTUP_PROXIED_TOOLS, RelPath, RunRequest,
+    Scheduler, Sink, Stream, ToolId, TreeInput, default_env, parse_env, parse_input,
+    resolve_tool_in_env, tree_from_inputs, tree_from_paths,
 };
 use xqua_cas::Cas;
 use xqua_git::Git;
@@ -202,9 +202,34 @@ pub fn run(home: &Home, host: &Host<'_>, args: &RunArgs) -> Result<RunResult> {
                 let (name, value) = parse_env(text)?;
                 declared.insert(name, value);
             }
-            let env = default_env(&declared);
+            let mut env = default_env(&declared);
             let path = env.get("PATH").cloned().unwrap_or_default();
-            let tool = resolve_tool(&args.command[0], &path)?;
+            let tool = resolve_tool_in_env(&args.command[0], &path, &declared)?;
+            if RUSTUP_PROXIED_TOOLS.contains(&tool.invoked.as_str())
+                && let Some(tc_root) = xqua_os::toolchain_root(&tool.tool_path)
+            {
+                let canon_tool = std::fs::canonicalize(&tool.tool_path)
+                    .unwrap_or_else(|_| tool.tool_path.clone());
+                if let Some(tc_bin) = canon_tool.parent()
+                    && tc_bin.starts_with(&tc_root)
+                {
+                    let sep = if cfg!(windows) { ';' } else { ':' };
+                    let lead = tc_bin.to_string_lossy().into_owned();
+                    let current = env.get("PATH").cloned().unwrap_or_default();
+                    let already_leading =
+                        current.split(sep).next().is_some_and(|first| first == lead);
+                    if !already_leading {
+                        env.insert(
+                            "PATH".to_string(),
+                            if current.is_empty() {
+                                lead
+                            } else {
+                                format!("{lead}{sep}{current}")
+                            },
+                        );
+                    }
+                }
+            }
             // A gate always runs from the repository root of the session
             // worktree.
             let cwd_rel = if args.gate.is_some() {

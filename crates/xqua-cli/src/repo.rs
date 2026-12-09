@@ -5,7 +5,7 @@ use serde_json::json;
 use xqua_cas::hash::checkout_id;
 use xqua_git::{Git, GitStore, RepoId, RepoMeta};
 use xqua_home::Home;
-use xqua_os::{Host, Result};
+use xqua_os::{Error, Host, Result};
 use xqua_record::EventLog;
 use xqua_workspace::{CheckoutKind, CheckoutRecord, Workspaces};
 
@@ -32,6 +32,12 @@ pub enum RepoCmd {
         /// Treat the input as a remote URL and register no checkout.
         #[arg(long)]
         url: bool,
+        /// Set `user.name` in the bare store config (create-only; requires `--user-email`).
+        #[arg(long)]
+        user_name: Option<String>,
+        /// Set `user.email` in the bare store config (create-only; requires `--user-name`).
+        #[arg(long)]
+        user_email: Option<String>,
         /// Print the JSON envelope.
         #[arg(long)]
         json: bool,
@@ -65,13 +71,44 @@ impl RepoArgs {
 pub fn run(home: &Home, host: &Host<'_>, args: &RepoArgs) -> Result<Output> {
     match &args.cmd {
         RepoCmd::Add {
-            path, fetch, url, ..
-        } => add(home, host, path, *fetch, *url),
+            path,
+            fetch,
+            url,
+            user_name,
+            user_email,
+            ..
+        } => add(
+            home,
+            host,
+            path,
+            *fetch,
+            *url,
+            user_name.as_deref(),
+            user_email.as_deref(),
+        ),
         RepoCmd::Ls { .. } => list(home, host),
     }
 }
 
-fn add(home: &Home, host: &Host<'_>, path: &str, fetch_origin: bool, url: bool) -> Result<Output> {
+fn add(
+    home: &Home,
+    host: &Host<'_>,
+    path: &str,
+    fetch_origin: bool,
+    url: bool,
+    user_name: Option<&str>,
+    user_email: Option<&str>,
+) -> Result<Output> {
+    let identity = match (user_name, user_email) {
+        (Some(name), Some(email)) => Some((name, email)),
+        (None, None) => None,
+        _ => {
+            return Err(Error::usage(
+                "repo.incomplete_identity",
+                "--user-name and --user-email must be provided together",
+            ));
+        }
+    };
     let events = EventLog::new(home, host);
     events::begin(&events, "repo.add")?;
     let git = Git::new(home, host);
@@ -79,7 +116,8 @@ fn add(home: &Home, host: &Host<'_>, path: &str, fetch_origin: bool, url: bool) 
         let resolved = git.resolve_input(path)?;
         let resolved_id = RepoId::parse(resolved.repo_id.clone())?;
         let mut meta = git.load_meta(&resolved_id)?.unwrap_or_else(RepoMeta::draft);
-        let report = git.add_source_report(&mut meta, path, fetch_origin)?;
+        let report =
+            git.add_source_report_with_identity(&mut meta, path, fetch_origin, identity)?;
         let mut checkout = None;
         if !url && let Some(local) = &resolved.local_path {
             let canonical = local.to_string_lossy().into_owned();

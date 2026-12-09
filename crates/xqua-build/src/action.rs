@@ -316,21 +316,43 @@ fn vector(items: impl Iterator<Item = Vec<u8>>) -> Vec<u8> {
     out
 }
 
+/// Compiler and toolchain binaries that rustup wraps with a proxy in
+/// `~/.cargo/bin`.
+pub const RUSTUP_PROXIED_TOOLS: &[&str] = &[
+    "cargo",
+    "rustc",
+    "rustdoc",
+    "rustfmt",
+    "cargo-fmt",
+    "clippy-driver",
+    "cargo-clippy",
+];
+
 /// Resolve a tool through `PATH`, following a rustup proxy to the selected
-/// toolchain when `argv[0]` is `cargo` or `rustc`. A missing tool is exit 2
-/// `tool.unresolved`.
+/// toolchain when `argv[0]` is a rustup-proxied Rust tool. A missing tool is
+/// exit 2 `tool.unresolved`.
 pub fn resolve_tool(invoked: &str, path: &str) -> Result<ToolId> {
+    resolve_tool_in_env(invoked, path, &BTreeMap::new())
+}
+
+/// Resolve a tool through `PATH`, honoring a declared `RUSTUP_TOOLCHAIN` in
+/// `declared_env` when following a rustup proxy.
+pub fn resolve_tool_in_env(
+    invoked: &str,
+    path: &str,
+    declared_env: &BTreeMap<String, String>,
+) -> Result<ToolId> {
     let located = which(invoked, path).ok_or_else(|| {
         Error::operational("tool.unresolved", format!("{invoked} is not on PATH"))
     })?;
     let real = std::fs::canonicalize(&located).unwrap_or_else(|_| located.clone());
     let file_hash = hash_file(&real)?;
 
-    if (invoked == "cargo" || invoked == "rustc") && is_rustup_proxy(&real, &file_hash)? {
-        // `rustup which` runs without a shell and inherits RUSTUP_TOOLCHAIN.
-        // A proxy that cannot be resolved is refused instead of keying the
-        // proxy binary with an empty version, which would hide a toolchain
-        // switch. rustup itself is resolved through the action PATH.
+    if RUSTUP_PROXIED_TOOLS.contains(&invoked) && is_rustup_proxy(&real, &file_hash)? {
+        // `rustup which` runs without a shell and honors declared or ambient
+        // RUSTUP_TOOLCHAIN. A proxy that cannot be resolved is refused instead
+        // of keying the proxy binary with an empty version, which would hide a
+        // toolchain switch. rustup itself is resolved through the action PATH.
         let rustup = which("rustup", path).ok_or_else(|| {
             Error::operational(
                 "tool.unresolved",
@@ -338,7 +360,14 @@ pub fn resolve_tool(invoked: &str, path: &str) -> Result<ToolId> {
             )
         })?;
         let mut cmd = Command::new(&rustup);
-        cmd.arg("which").arg(invoked);
+        cmd.arg("which");
+        if let Some(tc) = declared_env
+            .get("RUSTUP_TOOLCHAIN")
+            .filter(|value| !value.is_empty())
+        {
+            cmd.arg("--toolchain").arg(tc).env("RUSTUP_TOOLCHAIN", tc);
+        }
+        cmd.arg(invoked);
         let output = xqua_os::spawn_probe(&mut cmd).map_err(|e| {
             Error::operational(
                 "tool.unresolved",

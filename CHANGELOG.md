@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Added
 
+- Post-PR-merge session reconciliation: `xqua session reconcile <id> [--fetch] [--json]` transitions a `gated` work session to `landed` after verifying frozen gates, `[scope]` approvals, and either exact commit ancestry (`ancestry`) or an exact gated root tree OID match on the first-parent range `base_commit..target` (capped at 256 commits, `rebased-tree`). Loose patch-ID similarity is refused (`reconcile.unverified`, exit 4), local landing branches advance via CAS, and crash recovery resumes `Effect::Reconcile` idempotently.
+- Bare-store git ergonomics: `xqua repo add` configures `remote.origin.url` create-only (without `remote.origin.fetch`) and propagates `user.name`/`user.email` create-only from `--user-name`/`--user-email` (`repo.incomplete_identity` if only one is passed), local source config, matching-origin `cwd`, or ambient global gitconfig when `GIT_CONFIG_GLOBAL` is not null.
+- `xqua evidence ls` projects `gate_name` in JSON (for `gate` records only) and `gate=<name>` in human output without altering evidence chain hashes.
 - Optional `bin/cargo` toolchains: `xqua toolchain resolve|show`, `xqua.lock`, the dev probe cache, and the native engine (`xqua check`, `xqua build`, `xqua test`, `xqua clippy`) now work on Cargo-less sysroots (`bin/rustc` without `bin/cargo`). Toolchains with `bin/cargo` preserve byte-for-byte identity (`xqua/toolchain/v1`) and `xqua.lock` output; Cargo-less toolchains use domain-separated `xqua/toolchain-nocargo/v1` IDs, omit `cargo_version` in `xqua.lock`, omit `CARGO` in native engine environments, and refuse `--via cargo` with `toolchain.component_missing` (exit 2) before locking or spawning.
 - Native `xqua clippy` in `xqua-engine`: invokes the resolved toolchain's `clippy-driver` directly through the scheduler (including `Purpose::Gate` and Landlock `sandbox = "require"`), supports `--no-deps` and allowlisted lint flags after `--`, reuses registry `check`/`build`/`run` slots and `build/shared/`, isolates linted units under `UnitMode::Clippy`, keys `.clippy.toml`/`clippy.toml` across `pkg_dir..=workspace_root`, and keeps `xqua clippy --via cargo` intact.
 - Linux Landlock sandbox for `xqua run` actions and for `rustc` and build scripts. `[build] sandbox` and gate `sandbox` / `network` choose `auto`, `require`, or `off`. A cached or in-flight `off` result is not reused under `auto` or `require`, and an open-network result is not reused when network is denied.
@@ -21,6 +24,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Fixed
 
+- `xqua run --sandbox require -- cargo fmt ...` (and other rustup-proxied tools `cargo`, `rustc`, `rustdoc`, `rustfmt`, `cargo-fmt`, `clippy-driver`, `cargo-clippy`, with ambient or `--env RUSTUP_TOOLCHAIN`) resolves the active toolchain proxy and prepends `<toolchain>/bin` to `ActionSpec.env["PATH"]` so external subcommands execute inside the allowed toolchain directory without widening Landlock to `~/.cargo`.
 - A production release deploys xqua.dev by calling the website workflow. The `GITHUB_TOKEN` does not start a workflow from a published release, and a backport that is not marked latest does not deploy.
 
 ## [0.1.2] - 2026-12-08

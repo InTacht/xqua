@@ -17,8 +17,8 @@ use xqua_record::{
     Subject,
 };
 use xqua_session::{
-    EvidenceId, GateEvidenceBody, NewSession, Recovery, SessionId, SessionRecord, SessionState,
-    Sessions,
+    EvidenceId, GateEvidenceBody, NewSession, ReconcileMode, Recovery, SessionId, SessionRecord,
+    SessionState, Sessions,
 };
 use xqua_workspace::{GateSpec, Workspace, Workspaces};
 
@@ -1413,4 +1413,281 @@ fn test_session_recover_retries_cleanup_marker() {
         "recover clears the cleanup marker"
     );
     assert!(!sessions.status(&landed.id).expect("status").cleanup_pending);
+}
+
+#[test]
+fn test_session_reconcile_ancestry_and_rebased_tree() {
+    // 1. Ancestry mode (exact session commit merged into upstream main).
+    {
+        let fixture = Fixture::new("reconcile-ancestry");
+        let source_repo = setup_workspace(&fixture, "w", true);
+        let host = fixture.host();
+        let sessions = Sessions::new(&fixture.home, &host);
+        let (gated, _ws, _base, _gate) = gated_session(&fixture, "w", "ancestry-payload\n");
+        let worktree = PathBuf::from(&gated.repos[0].worktree);
+        let (session_commit, session_tree) = head_of(&worktree);
+
+        // Fetch and fast-forward session commit into source_repo's main (simulating PR merge).
+        git_ok(&source_repo, &["fetch", worktree.to_str().unwrap(), "HEAD"]);
+        git_ok(&source_repo, &["merge", "--ff-only", "FETCH_HEAD"]);
+        let (landed, proofs) = sessions
+            .reconcile(&gated.id, true)
+            .expect("reconcile ancestry");
+        assert_eq!(landed.state, SessionState::Landed);
+        assert_eq!(proofs.len(), 1);
+        assert_eq!(proofs[0].mode(), ReconcileMode::Ancestry);
+        assert!(proofs[0].commit_ancestry());
+        assert_eq!(proofs[0].matched_commit(), session_commit);
+        assert_eq!(proofs[0].session_tree(), session_tree);
+        assert_eq!(landing_ref(&fixture, &landed), session_commit);
+        assert_cleanup(&fixture, &landed);
+
+        let records = EvidenceLog::new(&fixture.home, &host)
+            .records()
+            .expect("evidence");
+        let land_ev = records
+            .iter()
+            .find(|r| r.body.kind == "land")
+            .expect("land evidence");
+        assert_eq!(land_ev.body.body["mode"], "reconcile");
+        assert_eq!(
+            land_ev.body.body["reconciled"][0]["verification"],
+            "ancestry"
+        );
+        assert_eq!(land_ev.body.body["reconciled"][0]["commit_ancestry"], true);
+    }
+
+    // 2. Rebased-tree mode (different commit SHA, exact gated tree, plus a follow-up commit N on top of M).
+    {
+        let fixture = Fixture::new("reconcile-rebased-tree");
+        let source_repo = setup_workspace(&fixture, "w", true);
+        let host = fixture.host();
+        let sessions = Sessions::new(&fixture.home, &host);
+        let (gated, _ws, _base, _gate) = gated_session(&fixture, "w", "rebased-payload\n");
+        let session_commit = gated.repos[0].commit.clone();
+        let session_tree = gated.repos[0].tree.clone();
+
+        // Create a different commit SHA on upstream main with the exact same root tree M,
+        // then add a subsequent commit N on top of M.
+        fs::write(source_repo.join("file.txt"), "rebased-payload\n").expect("write");
+        git_ok(&source_repo, &["add", "-A"]);
+        git_ok(
+            &source_repo,
+            &[
+                "-c",
+                "user.name=GitHub",
+                "-c",
+                "user.email=merge@example.com",
+                "commit",
+                "-m",
+                "rebased PR commit",
+            ],
+        );
+        let commit_m = git_ok(&source_repo, &["rev-parse", "HEAD"]);
+        let tree_m = git_ok(&source_repo, &["rev-parse", "HEAD^{tree}"]);
+        assert_ne!(
+            commit_m, session_commit,
+            "rebased commit must have a new SHA"
+        );
+        assert_eq!(
+            tree_m, session_tree,
+            "rebased commit M has identical root tree"
+        );
+
+        fs::write(source_repo.join("followup.txt"), "later\n").expect("followup");
+        git_ok(&source_repo, &["add", "-A"]);
+        git_ok(&source_repo, &["commit", "-m", "follow-up commit N"]);
+        let commit_n = git_ok(&source_repo, &["rev-parse", "HEAD"]);
+
+        let (landed, proofs) = sessions
+            .reconcile(&gated.id, true)
+            .expect("reconcile rebased-tree");
+        assert_eq!(landed.state, SessionState::Landed);
+        assert_eq!(proofs.len(), 1);
+        assert_eq!(proofs[0].mode(), ReconcileMode::RebasedTree);
+        assert!(!proofs[0].commit_ancestry());
+        assert_eq!(proofs[0].matched_commit(), commit_m);
+        assert_eq!(proofs[0].target_commit(), commit_n);
+        assert_eq!(landing_ref(&fixture, &landed), commit_n);
+        assert_cleanup(&fixture, &landed);
+
+        let records = EvidenceLog::new(&fixture.home, &host)
+            .records()
+            .expect("evidence");
+        let land_ev = records
+            .iter()
+            .find(|r| r.body.kind == "land")
+            .expect("land evidence");
+        assert_eq!(land_ev.body.body["mode"], "reconcile");
+        assert_eq!(
+            land_ev.body.body["reconciled"][0]["verification"],
+            "rebased-tree"
+        );
+        assert_eq!(land_ev.body.body["reconciled"][0]["commit_ancestry"], false);
+        assert_eq!(
+            land_ev.body.body["reconciled"][0]["matched_commit"],
+            commit_m
+        );
+        assert_eq!(
+            land_ev.body.body["reconciled"][0]["target_commit"],
+            commit_n
+        );
+    }
+}
+
+#[test]
+fn test_session_reconcile_refuses_modified_tree_and_patch_similarity() {
+    let fixture = Fixture::new("reconcile-refuse-patch");
+    let source_repo = setup_workspace(&fixture, "w", true);
+    let host = fixture.host();
+    let sessions = Sessions::new(&fixture.home, &host);
+    let (gated, _ws, base, _gate) = gated_session(&fixture, "w", "session-change\n");
+
+    // Intervening commit on upstream main modifies an unrelated file, then applies
+    // the exact same patch (`file.txt` -> "session-change\n") so git patch-id matches
+    // while the root tree OID differs from gated.tree.
+    fs::write(source_repo.join("unrelated.txt"), "upstream\n").expect("unrelated");
+    git_ok(&source_repo, &["add", "-A"]);
+    git_ok(&source_repo, &["commit", "-m", "unrelated upstream commit"]);
+    fs::write(source_repo.join("file.txt"), "session-change\n").expect("same patch");
+    git_ok(&source_repo, &["add", "-A"]);
+    git_ok(&source_repo, &["commit", "-m", "rebased with moved base"]);
+
+    let err = sessions
+        .reconcile(&gated.id, true)
+        .expect_err("reconcile must refuse modified root tree even with identical patch");
+    assert_eq!(err.code, "reconcile.unverified");
+    assert_eq!(err.exit, 4);
+    assert_eq!(
+        sessions.load(&gated.id).expect("load").state,
+        SessionState::Gated
+    );
+    assert_eq!(
+        landing_ref(&fixture, &gated),
+        base,
+        "local ref must not move"
+    );
+}
+
+#[test]
+fn test_session_reconcile_enforces_scope_approvals_and_crash_recovery() {
+    // 1. high_risk 2-reviewer floor on reconcile
+    {
+        let fixture = Fixture::new("reconcile-high-risk");
+        let source_repo = setup_workspace(&fixture, "w", true);
+        let host = fixture.host();
+        let workspace = Workspaces::new(&fixture.home, &host)
+            .load("w")
+            .expect("workspace");
+        let scoped_toml = format!(
+            "{}\n[scope]\nhigh_risk = [\"critical/**\"]\n",
+            fs::read_to_string(workspace.root.join("xqua.toml")).expect("read toml")
+        );
+        fs::write(workspace.root.join("xqua.toml"), scoped_toml).expect("write scope");
+        let workspace = Workspaces::new(&fixture.home, &host)
+            .load("w")
+            .expect("reloaded workspace");
+
+        let sessions = Sessions::new(&fixture.home, &host);
+        let record = create_work(&fixture, "w", "hr");
+        let record = sessions.open(&record.id).expect("open");
+        let worktree = PathBuf::from(&record.repos[0].worktree);
+        fs::create_dir_all(worktree.join("critical")).expect("critical dir");
+        commit_in(&worktree, "critical/auth.rs", "pub fn ok() {}\n");
+        let (commit, tree) = head_of(&worktree);
+        let gate_id = grant(&fixture, &record, &workspace, "reviewer-1");
+        let gated = sessions.gate(&record.id).expect("gate");
+
+        // Upstream main receives exact commit
+        git_ok(&source_repo, &["fetch", worktree.to_str().unwrap(), "HEAD"]);
+        git_ok(&source_repo, &["merge", "--ff-only", "FETCH_HEAD"]);
+
+        let err = sessions
+            .reconcile(&gated.id, true)
+            .expect_err("high_risk requires 2 distinct reviewers");
+        assert_eq!(err.code, "session.high_risk_approval_missing");
+        assert_eq!(err.exit, 4);
+
+        // Add second distinct reviewer approval -> reconcile succeeds
+        seal_approval(
+            &fixture,
+            &gated.id,
+            &gated.repos[0].repo_id,
+            &commit,
+            &tree,
+            &gate_id,
+            "reviewer-2",
+        );
+        let (landed, proofs) = sessions
+            .reconcile(&gated.id, true)
+            .expect("reconcile with 2 approvals");
+        assert_eq!(landed.state, SessionState::Landed);
+        assert_eq!(proofs[0].mode(), ReconcileMode::Ancestry);
+    }
+
+    // 2. Crash recovery across session.reconcile.1, .2, .3 (including idempotent single land evidence seal)
+    for point in [
+        "session.reconcile.1",
+        "session.reconcile.2",
+        "session.reconcile.3",
+    ] {
+        let fixture = Fixture::new(&format!("reconcile-crash-{}", point.replace('.', "-")));
+        let source_repo = setup_workspace(&fixture, "w", true);
+        let (gated, _ws, _base, _gate) = gated_session(&fixture, "w", "crash-recovery\n");
+        fs::write(source_repo.join("file.txt"), "crash-recovery\n").expect("write");
+        git_ok(&source_repo, &["add", "-A"]);
+        git_ok(
+            &source_repo,
+            &[
+                "-c",
+                "user.name=GitHub",
+                "-c",
+                "user.email=merge@example.com",
+                "commit",
+                "-m",
+                "rebased",
+            ],
+        );
+        let commit_m = git_ok(&source_repo, &["rev-parse", "HEAD"]);
+
+        let faults = CrashAt::default();
+        faults.arm(point);
+        let crash_host = Host {
+            fs: &REAL_FS,
+            clock: &REAL_CLOCK,
+            fp: &faults,
+        };
+        let err = Sessions::new(&fixture.home, &crash_host)
+            .reconcile(&gated.id, true)
+            .expect_err("armed failpoint must crash");
+        assert_eq!(err.code, "os.failpoint_crash", "crash point {point}");
+        faults.clear();
+
+        let host = fixture.host();
+        let sessions = Sessions::new(&fixture.home, &host);
+        let recovered = match sessions.recover(&gated.id).expect("recover") {
+            Recovery::Completed(rec) => rec,
+            other => panic!("unexpected recovery at {point}: {other:?}"),
+        };
+        assert_eq!(recovered.state, SessionState::Landed, "recovered {point}");
+        assert_eq!(landing_ref(&fixture, &recovered), commit_m);
+        assert_cleanup(&fixture, &recovered);
+
+        let land_records: Vec<_> = EvidenceLog::new(&fixture.home, &host)
+            .records()
+            .expect("evidence")
+            .into_iter()
+            .filter(|r| r.body.kind == "land")
+            .collect();
+        assert_eq!(
+            land_records.len(),
+            1,
+            "recover after {point} must seal land evidence exactly once"
+        );
+        assert_eq!(land_records[0].body.body["mode"], "reconcile");
+        assert_eq!(
+            land_records[0].body.body["reconciled"][0]["verification"],
+            "rebased-tree"
+        );
+    }
 }

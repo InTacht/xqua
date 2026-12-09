@@ -92,21 +92,26 @@ xqua session open <work-id>
 cd <worktree>
 xqua fetch
 
-# 3. Edit, commit inside the worktree, then run all three required gates
+# 3. Edit, commit inside the worktree, check formatting under Landlock, then run all three required gates
+RUSTUP_TOOLCHAIN=nightly xqua run --sandbox require -- cargo fmt --all -- --check
 xqua run --gate check --json -- xqua check --workspace --all-targets
 xqua run --gate test --json -- xqua test --workspace
 xqua run --gate clippy --json -- xqua clippy --via cargo --locked --workspace --all-targets -- -D warnings
 
-# 4. Open an independent review session, approve each gate evidence ID, and gate
+# 4. Open an independent review session, list gate evidence IDs (with gate names), approve each, and gate
 xqua session new --kind review --workspace xqua-dev --slug <review-slug> --base commit:<head>
+xqua evidence ls --session <work-id> --kind gate
 xqua evidence approve <evidence-id> --session <review-id>
 xqua session gate <work-id>
 
-# 5. Push to the canonical URL and open a pull request against protected main
-git push https://github.com/InTacht/xqua.git HEAD:refs/heads/session/<work-id>/<slug>
+# 5. Push to origin and open a pull request against protected main
+git push origin HEAD:refs/heads/session/<work-id>/<slug>
+
+# 6. After the PR merges on GitHub, reconcile the local session cleanly to landed
+xqua session reconcile <work-id> --fetch
 ```
 
-Because `main` is protected on GitHub and merges through pull requests, leave the local work session in the `gated` state rather than running `xqua session land`.
+Because `main` is protected on GitHub and merges through pull requests, run `xqua session reconcile <work-id> --fetch` after the PR merges (instead of `xqua session land`) to verify ancestry or exact gated root tree inclusion, fast-forward the bare store's `main`, and clean up the worktree. If upstream moved before merge and changed files outside the gated tree, `reconcile` fails closed with `reconcile.unverified` (exit `4`).
 
 ## Commits and Pull Requests
 

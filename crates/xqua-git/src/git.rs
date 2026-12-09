@@ -22,8 +22,12 @@ use crate::{
         validate_ref_full,
     },
     meta::{RepoKind, RepoMeta, SourceRef},
-    origin::{SourceInput, parse_source},
+    origin::{SourceInput, canonical_origin_key, parse_source},
 };
+
+/// Maximum first-parent commits scanned from `target_commit` back toward
+/// `base_commit` when verifying a rebased root tree during `session reconcile`.
+pub const MAX_RECONCILE_SCAN: usize = 256;
 
 /// One file in HEAD's tree, as `git ls-tree -r` reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,6 +197,25 @@ impl<'a> Git<'a> {
         path_or_url: &str,
         fetch_origin: bool,
     ) -> Result<AddReport> {
+        self.add_source_report_with_identity(meta, path_or_url, fetch_origin, None)
+    }
+
+    /// Register a source with an optional explicit bare-store `(user.name, user.email)`
+    /// identity (create-only), returning any divergence report.
+    pub fn add_source_report_with_identity(
+        &self,
+        meta: &mut RepoMeta,
+        path_or_url: &str,
+        fetch_origin: bool,
+        identity: Option<(&str, &str)>,
+    ) -> Result<AddReport> {
+        let explicit_identity = match identity {
+            Some((name, email)) => Some((
+                validate_identity_value(name)?,
+                validate_identity_value(email)?,
+            )),
+            None => None,
+        };
         let resolved = self.resolve_input(path_or_url)?;
         self.apply_identity(meta, &resolved)?;
         if resolved.provisional
@@ -213,8 +236,14 @@ impl<'a> Git<'a> {
         let id = Self::id_of(meta)?;
         let source_id = hash::source_id(id.as_str(), &resolved.source_value);
         self.ensure_bare(&id)?;
-        let fetch_target = if fetch_origin {
+        let origin_remote = if fetch_origin {
             self.origin_remote(&resolved)?
+        } else {
+            self.origin_remote(&resolved).ok().flatten()
+        };
+        let fetch_target = if fetch_origin {
+            origin_remote
+                .clone()
                 .unwrap_or_else(|| resolved.fetch_target.clone())
         } else {
             resolved.fetch_target.clone()
@@ -224,6 +253,20 @@ impl<'a> Git<'a> {
         // branches and commits made since the first add. Existing landing
         // branches never move here; a different tip is reported as diverged.
         self.fetch_source(&id, &source_id, &fetch_target)?;
+        let bare_origin = if resolved.kind == RepoKind::Origin {
+            Some(resolved.fetch_target.as_str())
+        } else {
+            origin_remote.as_deref()
+        };
+        self.configure_bare_origin(&id, bare_origin)?;
+        self.configure_bare_identity(
+            &id,
+            meta,
+            &resolved,
+            explicit_identity
+                .as_ref()
+                .map(|(name, email)| (name.as_str(), email.as_str())),
+        )?;
         let diverged = self.create_landing_branches(&id, &source_id)?;
         let fetched_at = self.now();
         match meta.sources.iter_mut().find(|s| s.source_id == source_id) {
@@ -239,6 +282,83 @@ impl<'a> Git<'a> {
         }
         self.save_meta(meta)?;
         Ok(AddReport { diverged })
+    }
+
+    /// Fetch the repository's primary source into `refs/xqua/sources/<id>/*`.
+    /// Intended to run outside all xqua locks before `session reconcile`.
+    pub fn fetch_primary_source(&self, meta: &RepoMeta) -> Result<()> {
+        let id = Self::id_of(meta)?;
+        let source_id = meta.primary_source.as_deref().ok_or_else(|| {
+            Error::operational(
+                "repo.no_primary_source",
+                format!("repository {} has no primary source", meta.repo_id),
+            )
+        })?;
+        let source = meta
+            .sources
+            .iter()
+            .find(|entry| entry.source_id == source_id)
+            .ok_or_else(|| {
+                Error::operational(
+                    "repo.no_primary_source",
+                    format!(
+                        "primary source {source_id} is missing from repository {}",
+                        meta.repo_id
+                    ),
+                )
+            })?;
+        let bare = self.bare_path(&id);
+        let fetch_target = if meta.kind == RepoKind::Origin {
+            match self.bare_config_get(&bare, "remote.origin.url")? {
+                Some(url) => url,
+                None => reconstruct_https_origin(&source.value)?,
+            }
+        } else {
+            source.value.clone()
+        };
+        self.fetch_source(&id, source_id, &fetch_target)
+    }
+
+    /// Scan at most [`MAX_RECONCILE_SCAN`] first-parent commits from
+    /// `target_commit` back toward `base_commit` and return the commit closest
+    /// to `base_commit` whose git root tree OID equals `expected_tree`.
+    pub fn find_commit_with_tree(
+        &self,
+        meta: &RepoMeta,
+        base_commit: &str,
+        target_commit: &str,
+        expected_tree: &str,
+    ) -> Result<Option<String>> {
+        validate_oid(base_commit)?;
+        validate_oid(target_commit)?;
+        validate_oid(expected_tree)?;
+        if base_commit == target_commit {
+            return Ok(None);
+        }
+        let id = Self::id_of(meta)?;
+        let bare = self.bare_path(&id);
+        let range = format!("{base_commit}..{target_commit}");
+        let output = self.run_ok(
+            &[
+                format!("--git-dir={}", bare.display()),
+                "log".to_string(),
+                "--first-parent".to_string(),
+                format!("--max-count={}", MAX_RECONCILE_SCAN + 1),
+                "--format=%H:%T".to_string(),
+                range,
+            ],
+            None,
+        )?;
+        let mut matched = None;
+        for line in output.lines().take(MAX_RECONCILE_SCAN) {
+            let Some((commit, tree)) = line.trim().split_once(':') else {
+                continue;
+            };
+            if tree == expected_tree && validate_oid(commit).is_ok() {
+                matched = Some(commit.to_string());
+            }
+        }
+        Ok(matched)
     }
 
     /// Read a metadata file; `None` when the repository is unknown.
@@ -733,6 +853,231 @@ impl<'a> Git<'a> {
         Ok(())
     }
 
+    fn bare_config_get(&self, bare: &Path, key: &str) -> Result<Option<String>> {
+        let output = self.run(
+            &[
+                format!("--git-dir={}", bare.display()),
+                "config".to_string(),
+                "--local".to_string(),
+                "--get".to_string(),
+                "--".to_string(),
+                key.to_string(),
+            ],
+            None,
+        )?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok((!value.is_empty()).then_some(value))
+    }
+
+    fn bare_config_set(&self, bare: &Path, key: &str, value: &str) -> Result<()> {
+        self.run_ok(
+            &[
+                format!("--git-dir={}", bare.display()),
+                "config".to_string(),
+                "--local".to_string(),
+                "--".to_string(),
+                key.to_string(),
+                value.to_string(),
+            ],
+            None,
+        )?;
+        Ok(())
+    }
+
+    fn configure_bare_origin(&self, repo_id: &RepoId, remote_url: Option<&str>) -> Result<()> {
+        let Some(url) = remote_url else {
+            return Ok(());
+        };
+        let bare = self.bare_path(repo_id);
+        if self.bare_config_get(&bare, "remote.origin.url")?.is_some() {
+            return Ok(());
+        }
+        validate_fetch_target(url)?;
+        // Set remote.origin.url only (never remote.origin.fetch) so linked
+        // worktrees can `git push origin` without polluting refs/remotes/*.
+        self.bare_config_set(&bare, "remote.origin.url", url)
+    }
+
+    fn configure_bare_identity(
+        &self,
+        repo_id: &RepoId,
+        meta: &RepoMeta,
+        resolved: &ResolvedSource,
+        explicit: Option<(&str, &str)>,
+    ) -> Result<()> {
+        let bare = self.bare_path(repo_id);
+        let has_name = self.bare_config_get(&bare, "user.name")?.is_some();
+        let has_email = self.bare_config_get(&bare, "user.email")?.is_some();
+        if has_name && has_email {
+            return Ok(());
+        }
+        let pair = if let Some((name, email)) = explicit {
+            Some((name.to_string(), email.to_string()))
+        } else if let Some(local_path) = resolved.local_path.as_deref() {
+            match self.local_repo_identity(local_path)? {
+                Some(pair) => Some(pair),
+                None => self.global_identity()?,
+            }
+        } else {
+            match self.cwd_matching_identity(meta.origin_key.as_deref())? {
+                Some(pair) => Some(pair),
+                None => self.global_identity()?,
+            }
+        };
+        if let Some((name, email)) = pair {
+            if !has_name {
+                self.bare_config_set(&bare, "user.name", &name)?;
+            }
+            if !has_email {
+                self.bare_config_set(&bare, "user.email", &email)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn local_repo_identity(&self, repo_dir: &Path) -> Result<Option<(String, String)>> {
+        let Ok(path_arg) = safe_path_arg(repo_dir) else {
+            return Ok(None);
+        };
+        let name = self.repo_local_config_get(&path_arg, "user.name")?;
+        let email = self.repo_local_config_get(&path_arg, "user.email")?;
+        Ok(match (name, email) {
+            (Some(name), Some(email)) => Some((name, email)),
+            _ => None,
+        })
+    }
+
+    fn repo_local_config_get(&self, path_arg: &str, key: &str) -> Result<Option<String>> {
+        let output = self.run(
+            &[
+                "-C".to_string(),
+                path_arg.to_string(),
+                "config".to_string(),
+                "--local".to_string(),
+                "--get".to_string(),
+                "--".to_string(),
+                key.to_string(),
+            ],
+            None,
+        )?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let trimmed = raw.trim_end_matches(&['\r', '\n'][..]);
+        Ok(validate_identity_value(trimmed).ok())
+    }
+
+    fn cwd_matching_identity(&self, origin_key: Option<&str>) -> Result<Option<(String, String)>> {
+        let Some(expected) = origin_key else {
+            return Ok(None);
+        };
+        let Ok(cwd) = std::env::current_dir() else {
+            return Ok(None);
+        };
+        let Ok(cwd_arg) = safe_path_arg(&cwd) else {
+            return Ok(None);
+        };
+        let output = self.run(
+            &[
+                "-C".to_string(),
+                cwd_arg,
+                "config".to_string(),
+                "--get".to_string(),
+                "remote.origin.url".to_string(),
+            ],
+            None,
+        )?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let url = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if url.is_empty() {
+            return Ok(None);
+        }
+        match canonical_origin_key(&url) {
+            Ok(Some(actual)) if actual == expected => self.local_repo_identity(&cwd),
+            _ => Ok(None),
+        }
+    }
+
+    fn global_identity(&self) -> Result<Option<(String, String)>> {
+        let candidates = self.ambient_global_config_files();
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let mut name = None;
+        let mut email = None;
+        for file in candidates {
+            if self.host.fs.metadata(&file).is_err() {
+                continue;
+            }
+            let Ok(file_arg) = safe_path_arg(&file) else {
+                continue;
+            };
+            if name.is_none() {
+                name = self.file_config_get(&file_arg, "user.name")?;
+            }
+            if email.is_none() {
+                email = self.file_config_get(&file_arg, "user.email")?;
+            }
+            if name.is_some() && email.is_some() {
+                break;
+            }
+        }
+        Ok(match (name, email) {
+            (Some(name), Some(email)) => Some((name, email)),
+            _ => None,
+        })
+    }
+
+    fn ambient_global_config_files(&self) -> Vec<PathBuf> {
+        if let Some(val) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+            let text = val.to_string_lossy();
+            if text.is_empty() || text == "/dev/null" || text.eq_ignore_ascii_case("nul") {
+                return Vec::new();
+            }
+            return vec![PathBuf::from(val)];
+        }
+        let mut out = Vec::new();
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            let home_dir = PathBuf::from(home);
+            out.push(home_dir.join(".gitconfig"));
+            if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+                && !xdg.is_empty()
+            {
+                out.push(PathBuf::from(xdg).join("git/config"));
+            } else {
+                out.push(home_dir.join(".config/git/config"));
+            }
+        }
+        out
+    }
+
+    fn file_config_get(&self, file_arg: &str, key: &str) -> Result<Option<String>> {
+        let output = self.run(
+            &[
+                "config".to_string(),
+                "--includes".to_string(),
+                "--file".to_string(),
+                file_arg.to_string(),
+                "--get".to_string(),
+                "--".to_string(),
+                key.to_string(),
+            ],
+            None,
+        )?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let trimmed = raw.trim_end_matches(&['\r', '\n'][..]);
+        Ok(validate_identity_value(trimmed).ok())
+    }
+
     fn fetch_source(&self, repo_id: &RepoId, source_id: &str, target: &str) -> Result<()> {
         validate_fetch_target(target)?;
         let bare = self.bare_path(repo_id);
@@ -1106,6 +1451,60 @@ fn parse_git_version(text: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
+fn validate_identity_value(value: &str) -> Result<String> {
+    if value
+        .chars()
+        .any(|c| (c as u32) < 0x20 || (c as u32) == 0x7f)
+    {
+        return Err(Error::usage(
+            "git.bad_arg",
+            "git identity must not contain control characters",
+        ));
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(Error::usage(
+            "git.bad_arg",
+            "git identity must not be empty",
+        ));
+    }
+    if trimmed.len() > 256 {
+        return Err(Error::usage(
+            "git.bad_arg",
+            "git identity must not exceed 256 bytes",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn reconstruct_https_origin(origin_key: &str) -> Result<String> {
+    let rest = origin_key.strip_prefix("remote/").ok_or_else(|| {
+        Error::operational(
+            "repo.invalid_source",
+            format!("cannot reconstruct fetch URL from origin key {origin_key}"),
+        )
+    })?;
+    let (host_part, path) = rest.split_once('/').ok_or_else(|| {
+        Error::operational(
+            "repo.invalid_source",
+            format!("origin key {origin_key} is missing a repository path"),
+        )
+    })?;
+    if host_part.is_empty() || path.is_empty() {
+        return Err(Error::operational(
+            "repo.invalid_source",
+            format!("origin key {origin_key} has an empty host or path"),
+        ));
+    }
+    let host_port = match host_part.rsplit_once('#') {
+        Some((host, port)) if !host.is_empty() && !port.is_empty() => format!("{host}:{port}"),
+        _ => host_part.to_string(),
+    };
+    let url = format!("https://{host_port}/{path}");
+    validate_fetch_target(&url)?;
+    Ok(url)
+}
+
 fn null_config() -> &'static str {
     if cfg!(windows) { "NUL" } else { "/dev/null" }
 }
@@ -1260,5 +1659,47 @@ mod diff_paths_tests {
             "copy detection must not report the unchanged source"
         );
         let _ = RepoId::parse(meta.repo_id).expect("repo id");
+    }
+
+    #[test]
+    fn reconstruct_https_origin_handles_default_and_custom_ports() {
+        assert_eq!(
+            super::reconstruct_https_origin("remote/github.com/intacht/xqua")
+                .expect("default port"),
+            "https://github.com/intacht/xqua"
+        );
+        assert_eq!(
+            super::reconstruct_https_origin("remote/git.example.com#8443/org/repo")
+                .expect("custom port"),
+            "https://git.example.com:8443/org/repo"
+        );
+        assert!(super::reconstruct_https_origin("not-remote/foo/bar").is_err());
+    }
+
+    #[test]
+    fn validate_identity_rejects_control_empty_and_oversized() {
+        assert_eq!(
+            super::validate_identity_value("  Alice Dev  ").expect("trimmed"),
+            "Alice Dev"
+        );
+        assert_eq!(
+            super::validate_identity_value("Bad\nName")
+                .expect_err("newline")
+                .code,
+            "git.bad_arg"
+        );
+        assert_eq!(
+            super::validate_identity_value("   ")
+                .expect_err("empty")
+                .code,
+            "git.bad_arg"
+        );
+        let long = "a".repeat(257);
+        assert_eq!(
+            super::validate_identity_value(&long)
+                .expect_err("too long")
+                .code,
+            "git.bad_arg"
+        );
     }
 }
