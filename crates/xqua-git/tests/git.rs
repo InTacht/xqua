@@ -501,3 +501,150 @@ fn test_git_dir_ignored_without_dir() {
         );
     }
 }
+
+#[test]
+fn test_bare_store_sets_origin_url_without_fetch_refspec_and_propagates_local_identity() {
+    let dir = scratch("bare-origin-identity");
+    let home = open_home(&dir);
+    let host = Host::real();
+    let git = Git::new(&home, &host);
+
+    let upstream = dir.join("upstream");
+    init_repo(&upstream, "upstream");
+    let local = dir.join("local");
+    clone_repo(&upstream, &local);
+    run_git(
+        &["config", "--local", "user.name", "Local Dev"],
+        Some(&local),
+    );
+    run_git(
+        &["config", "--local", "user.email", "local@example.com"],
+        Some(&local),
+    );
+
+    let before = snapshot(&local);
+    let mut meta = RepoMeta::draft();
+    git.add_source_report(&mut meta, local.to_str().unwrap(), false)
+        .expect("add local source");
+    let after = snapshot(&local);
+    assert_eq!(before.0, after.0, "source clone fsck unchanged");
+    assert_eq!(before.1, after.1, "source clone refs unchanged");
+    assert_eq!(before.2, after.2, "source clone files unchanged");
+
+    let bare = git.bare_path(&RepoId::parse(meta.repo_id.clone()).expect("repo id"));
+    let origin_url = run_git(
+        &[
+            "--git-dir",
+            bare.to_str().unwrap(),
+            "config",
+            "--local",
+            "--get",
+            "remote.origin.url",
+        ],
+        None,
+    );
+    assert!(
+        !origin_url.is_empty(),
+        "bare store must record remote.origin.url"
+    );
+
+    // No remote.origin.fetch refspec and no refs/remotes/ pollution.
+    let fetch_spec = Command::new("git")
+        .args([
+            "--git-dir",
+            bare.to_str().unwrap(),
+            "config",
+            "--local",
+            "--get-all",
+            "remote.origin.fetch",
+        ])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("check remote.origin.fetch");
+    assert!(
+        !fetch_spec.status.success(),
+        "remote.origin.fetch must not be configured"
+    );
+    let remotes_refs = run_git(
+        &[
+            "--git-dir",
+            bare.to_str().unwrap(),
+            "for-each-ref",
+            "refs/remotes/",
+        ],
+        None,
+    );
+    assert!(remotes_refs.is_empty(), "refs/remotes/ must stay empty");
+
+    // Linked worktree commit succeeds with GIT_CONFIG_GLOBAL=/dev/null and NO author env vars.
+    let base = run_git(&["rev-parse", "HEAD"], Some(&local));
+    let wt = dir.join("wt");
+    git.worktree_add(&meta, &wt, "session/id1/test", &base)
+        .expect("worktree add");
+    fs::write(wt.join("change.txt"), "hello\n").expect("write");
+    let add_out = Command::new("git")
+        .current_dir(&wt)
+        .args(["add", "change.txt"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_AUTHOR_NAME")
+        .env_remove("GIT_AUTHOR_EMAIL")
+        .env_remove("GIT_COMMITTER_NAME")
+        .env_remove("GIT_COMMITTER_EMAIL")
+        .output()
+        .expect("git add");
+    assert!(add_out.status.success(), "git add failed");
+    let commit_out = Command::new("git")
+        .current_dir(&wt)
+        .args(["commit", "-m", "from worktree"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_AUTHOR_NAME")
+        .env_remove("GIT_AUTHOR_EMAIL")
+        .env_remove("GIT_COMMITTER_NAME")
+        .env_remove("GIT_COMMITTER_EMAIL")
+        .output()
+        .expect("git commit");
+    assert!(
+        commit_out.status.success(),
+        "linked worktree commit must succeed without GIT_AUTHOR_* env: {}",
+        String::from_utf8_lossy(&commit_out.stderr)
+    );
+    let author = run_git(&["log", "-1", "--format=%an <%ae>"], Some(&wt));
+    assert_eq!(author, "Local Dev <local@example.com>");
+
+    // Unused http:// origin on a local clone must not fail add_source when fetch_origin == false.
+    let http_local = dir.join("http-local");
+    init_repo(&http_local, "http-local");
+    run_git(
+        &[
+            "remote",
+            "add",
+            "origin",
+            "http://insecure.example.com/repo.git",
+        ],
+        Some(&http_local),
+    );
+    let mut http_meta = RepoMeta::draft();
+    git.add_source_report(&mut http_meta, http_local.to_str().unwrap(), false)
+        .expect("unused http origin must not fail when fetch_origin == false");
+
+    // Control characters in explicit identity fail with git.bad_arg before touching bare config.
+    let mut bad_meta = RepoMeta::draft();
+    let bad = git
+        .add_source_report_with_identity(
+            &mut bad_meta,
+            http_local.to_str().unwrap(),
+            false,
+            Some(("Bad\nName", "ok@example.com")),
+        )
+        .expect_err("control char in identity must fail");
+    assert_eq!(bad.code, "git.bad_arg");
+
+    // find_commit_with_tree validates all three OIDs.
+    let bad_oid = git
+        .find_commit_with_tree(&meta, "not-an-oid", &base, &base)
+        .expect_err("invalid oid must fail");
+    assert_eq!(bad_oid.code, "git.bad_oid");
+}

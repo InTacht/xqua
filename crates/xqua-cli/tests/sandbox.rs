@@ -361,3 +361,104 @@ fn test_build_script_cannot_write_outside_out_dir() {
     );
     assert!(!leak.exists(), "leak file");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_run_cargo_fmt_under_landlock_require() {
+    let fx = fixture("cargo-fmt-landlock");
+    fs::create_dir_all(fx.worktree.join("src")).expect("src");
+    fs::write(
+        fx.worktree.join("Cargo.toml"),
+        "[package]\nname = \"fmtcheck\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("manifest");
+    fs::write(
+        fx.worktree.join("src/lib.rs"),
+        "pub fn greet() -> &'static str {\n    \"ok\"\n}\n",
+    )
+    .expect("lib.rs");
+
+    // 1. Ambient RUSTUP_TOOLCHAIN=nightly
+    let ambient = command(&fx.home, &fx.worktree)
+        .env("RUSTUP_TOOLCHAIN", "nightly")
+        .args([
+            "run",
+            "--json",
+            "--in",
+            &fx.session,
+            "--sandbox",
+            "require",
+            "--",
+            "cargo",
+            "fmt",
+            "--all",
+            "--",
+            "--check",
+        ])
+        .output()
+        .expect("run ambient cargo fmt");
+    assert!(
+        ambient.status.success(),
+        "ambient RUSTUP_TOOLCHAIN=nightly cargo fmt failed: {}{}",
+        String::from_utf8_lossy(&ambient.stdout),
+        String::from_utf8_lossy(&ambient.stderr)
+    );
+    let ambient_json = json_stdout(&ambient);
+    assert!(
+        ambient_json["data"]["sandbox"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("landlock-v"),
+        "{ambient_json}"
+    );
+
+    // 2. Declared --env RUSTUP_TOOLCHAIN=nightly (ambient removed)
+    let declared = command(&fx.home, &fx.worktree)
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .args([
+            "run",
+            "--json",
+            "--in",
+            &fx.session,
+            "--sandbox",
+            "require",
+            "--env",
+            "RUSTUP_TOOLCHAIN=nightly",
+            "--",
+            "cargo",
+            "fmt",
+            "--all",
+            "--",
+            "--check",
+        ])
+        .output()
+        .expect("run declared cargo fmt");
+    assert!(
+        declared.status.success(),
+        "declared --env RUSTUP_TOOLCHAIN=nightly cargo fmt failed: {}{}",
+        String::from_utf8_lossy(&declared.stdout),
+        String::from_utf8_lossy(&declared.stderr)
+    );
+    let declared_json = json_stdout(&declared);
+    assert!(
+        declared_json["data"]["sandbox"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("landlock-v"),
+        "{declared_json}"
+    );
+
+    // 3. Prove ~/.cargo (or a .cargo sibling proxy dir) remains unreadable under Landlock
+    let cargo_bin = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".cargo/bin"))
+        .filter(|p| p.is_dir());
+    if let Some(cargo_bin) = cargo_bin {
+        let probe = format!("ls {:?}", cargo_bin.display());
+        let (denied, denied_json) =
+            run_json(&fx, &["--sandbox", "require", "--", "sh", "-c", &probe]);
+        assert!(
+            !denied.status.success(),
+            "~/.cargo/bin must remain unreadable under Landlock: {denied_json}"
+        );
+    }
+}

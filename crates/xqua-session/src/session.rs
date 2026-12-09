@@ -4,7 +4,7 @@ use std::{collections::BTreeSet, path::PathBuf};
 
 use serde_json::{Value, json};
 use xqua_cas::{Cas, RootId, hash::checkout_id};
-use xqua_git::{CheckoutId, Git, GitStore, RepoId, RepoMeta};
+use xqua_git::{CheckoutId, Git, GitStore, MAX_RECONCILE_SCAN, RepoId, RepoMeta};
 use xqua_home::Home;
 use xqua_os::{Error, Host, LockMode, Result, lock_with};
 use xqua_record::{
@@ -17,8 +17,8 @@ use xqua_workspace::{
 
 use crate::{
     model::{
-        Alloc, AllocEntry, Pending, RepoRecord, SessionId, SessionKind, SessionRecord,
-        SessionState, effects_for, validate_slug,
+        Alloc, AllocEntry, Effect, Pending, ReconcileMode, RepoReconcile, RepoRecord, SessionId,
+        SessionKind, SessionRecord, SessionState, effects_for, validate_slug,
     },
     record::{CreationRequest, SessionFiles},
 };
@@ -345,6 +345,103 @@ impl<'a> Sessions<'a> {
         self.load_sid(&id)
     }
 
+    /// gated -> landed after cryptographically verifying that each repository's
+    /// gated commit (via exact ancestry) or exact gated root tree (via first-parent
+    /// scan on `base_commit..target`) already reached its branch pin upstream.
+    pub fn reconcile(&self, id: &str, fetch: bool) -> Result<(SessionRecord, Vec<RepoReconcile>)> {
+        let id = SessionId::parse(id.to_string())?;
+        let record = self.load_sid(&id)?;
+        if record.state != SessionState::Gated || record.kind != SessionKind::Work {
+            return Err(invalid_transition(&record, "reconcile"));
+        }
+        let workspace = self.workspaces().load(&record.workspace)?;
+        if fetch {
+            let git = self.git();
+            for repo in &record.repos {
+                if record.landed_repos.contains(&repo.repo_id) {
+                    continue;
+                }
+                let repo_id = RepoId::parse(repo.repo_id.clone())?;
+                let meta = git.open_meta(&repo_id)?;
+                git.fetch_primary_source(&meta)?;
+            }
+        }
+        if let Err(error) = self.check_gated_heads_unlanded(&record) {
+            if is_change(&error) {
+                self.detect_change(&id, &record, &error)?;
+            }
+            return Err(error);
+        }
+        let mut checked = record.clone();
+        let min_approvals = self.approval_floor(&mut checked, &workspace)?;
+        if let Err(error) = self.verify_gates(&checked, &workspace, min_approvals) {
+            if is_change(&error) {
+                self.detect_change(&id, &record, &error)?;
+            }
+            return Err(error);
+        }
+        for repo in &checked.repos {
+            if checked.landed_repos.contains(&repo.repo_id) {
+                continue;
+            }
+            if let Err(error) = self.verify_reconciled_repo(&checked, repo, &workspace) {
+                if is_change(&error) {
+                    self.detect_change(&id, &record, &error)?;
+                }
+                return Err(error);
+            }
+        }
+        self.begin("session.reconcile", &record)?;
+        let result: Result<Vec<RepoReconcile>> = (|| {
+            self.prologue_with(
+                &id,
+                SessionState::Landed,
+                vec![Effect::Reconcile, Effect::Cleanup],
+            )?;
+            self.step("session.reconcile.1")?;
+            let mut current = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
+            self.check_gated_heads_unlanded(&current)?;
+            let min_approvals = self.approval_floor(&mut current, &workspace)?;
+            self.verify_gates(&current, &workspace, min_approvals)?;
+            let (_updated, reconciled) = self.reconcile_repos(&id, current, &workspace)?;
+            self.step("session.reconcile.2")?;
+            self.epilogue(&id, SessionState::Landed, "session.reconcile")?;
+            Ok(reconciled)
+        })();
+        match result {
+            Ok(reconciled) => {
+                self.finish_ok("session.reconcile", &id)?;
+                if self.files.has_cleanup_pending(&id) {
+                    return Err(cleanup_pending_error());
+                }
+                Ok((self.load_sid(&id)?, reconciled))
+            }
+            Err(error) => {
+                let stored = self.files.read(&id)?.unwrap_or_else(|| record.clone());
+                if !is_crash(&error) {
+                    if !stored.landed_repos.is_empty()
+                        && stored.landed_repos.len() < stored.repos.len()
+                    {
+                        let _ = self.events().append(
+                            "session.reconcile_partial",
+                            self.actor(stored.id.as_str()),
+                            self.subject(&stored),
+                            json!({"exit": error.exit, "landed": stored.landed_repos}),
+                        );
+                    }
+                    if is_change(&error) {
+                        self.detect_change(&id, &stored, &error)?;
+                    } else if stored.state != SessionState::Landed {
+                        let _lock = self.files.lock(&id)?;
+                        self.files.remove_pending(&id)?;
+                    }
+                    self.finish_failed("session.reconcile", &stored);
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// Abandon a session, cleaning up without moving refs.
     pub fn abandon(&self, id: &str) -> Result<SessionRecord> {
         let id = SessionId::parse(id.to_string())?;
@@ -462,11 +559,26 @@ impl<'a> Sessions<'a> {
                 SessionState::Landed => {
                     let mut current = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
                     let workspace = self.workspaces().load(&current.workspace)?;
-                    if current.landed_repos.is_empty() {
+                    let is_reconcile = pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.effects.contains(&Effect::Reconcile));
+                    let all_landed = !current.repos.is_empty()
+                        && current
+                            .repos
+                            .iter()
+                            .all(|repo| current.landed_repos.contains(&repo.repo_id));
+                    if current.landed_repos.is_empty() && !all_landed {
+                        if is_reconcile {
+                            self.check_gated_heads_unlanded(&current)?;
+                        }
                         let min_approvals = self.approval_floor(&mut current, &workspace)?;
                         self.verify_gates(&current, &workspace, min_approvals)?;
                     }
-                    self.land_repos(&id, current, &workspace)?;
+                    if is_reconcile {
+                        self.reconcile_repos(&id, current, &workspace)?;
+                    } else {
+                        self.land_repos(&id, current, &workspace)?;
+                    }
                     let _lock = self.files.lock(&id)?;
                     let mut stored = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
                     stored.state = SessionState::Landed;
@@ -1096,6 +1208,216 @@ impl<'a> Sessions<'a> {
         }
     }
 
+    /// Compare each un-landed worktree HEAD with the commit and tree frozen at
+    /// gate time.
+    fn check_gated_heads_unlanded(&self, record: &SessionRecord) -> Result<()> {
+        let git = self.git();
+        for repo in &record.repos {
+            if record.landed_repos.contains(&repo.repo_id) {
+                continue;
+            }
+            let path = PathBuf::from(&repo.worktree);
+            if !git.is_clean(&path)? {
+                return Err(Error::invariant(
+                    "session.dirty_worktree",
+                    format!("worktree {} has uncommitted changes", repo.worktree),
+                ));
+            }
+            let (commit, tree) = git.head(&path)?;
+            if commit != repo.commit || tree != repo.tree {
+                return Err(Error::usage(
+                    "land.stale_gate",
+                    format!(
+                        "worktree {} moved after gating; re-gate the session",
+                        repo.worktree
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_reconciled_repo(
+        &self,
+        _record: &SessionRecord,
+        repo: &RepoRecord,
+        workspace: &Workspace,
+    ) -> Result<(RepoReconcile, RepoMeta, Option<String>)> {
+        let member = workspace.member(&repo.repo_id).ok_or_else(|| {
+            Error::invariant(
+                "session.repo_not_member",
+                format!(
+                    "{} is no longer a member of {}",
+                    repo.repo_id, workspace.name
+                ),
+            )
+        })?;
+        if member.pin.starts_with("commit:") {
+            return Err(Error::invariant(
+                "land.pin_not_branch",
+                format!("member {} is pinned to a commit, not a branch", member.repo),
+            ));
+        }
+        let git = self.git();
+        let path = PathBuf::from(&repo.worktree);
+        if !git.is_clean(&path)? {
+            return Err(Error::invariant(
+                "session.dirty_worktree",
+                format!("worktree {} has uncommitted changes", repo.worktree),
+            ));
+        }
+        let (commit, tree) = git.head(&path)?;
+        if commit != repo.commit || tree != repo.tree {
+            return Err(stale_gate(&repo.worktree));
+        }
+        let repo_id = RepoId::parse(repo.repo_id.clone())?;
+        let meta = git.open_meta(&repo_id)?;
+        let pin = &member.pin;
+        let target_commit = git.resolve(&meta, pin)?;
+        if !git.is_ancestor(&meta, &repo.base_commit, &target_commit)? {
+            return Err(Error::invariant(
+                "reconcile.base_not_ancestor",
+                format!(
+                    "session base {} is not an ancestor of {pin} tip {target_commit}",
+                    repo.base_commit
+                ),
+            ));
+        }
+        let local_tip = git.branch_tip(&meta, pin)?;
+        if let Some(tip) = local_tip.as_deref()
+            && tip != target_commit
+            && !git.is_ancestor(&meta, tip, &target_commit)?
+        {
+            return Err(Error::invariant(
+                "reconcile.local_diverged",
+                format!(
+                    "local landing branch {pin} at {tip} diverged from target tip {target_commit}"
+                ),
+            ));
+        }
+        let (mode, matched_commit) = if git.is_ancestor(&meta, &commit, &target_commit)? {
+            (ReconcileMode::Ancestry, commit.clone())
+        } else if repo.base_commit != target_commit
+            && let Some(matched) =
+                git.find_commit_with_tree(&meta, &repo.base_commit, &target_commit, &tree)?
+        {
+            (ReconcileMode::RebasedTree, matched)
+        } else {
+            return Err(Error::invariant(
+                "reconcile.unverified",
+                format!(
+                    "pin {pin} ({target_commit}) has neither ancestry of {commit} \
+                     nor exact gated tree {tree} within {MAX_RECONCILE_SCAN} commits"
+                ),
+            ));
+        };
+        let verified = RepoReconcile::new(
+            repo.repo_id.clone(),
+            pin.clone(),
+            mode,
+            commit,
+            tree,
+            matched_commit,
+            target_commit,
+        );
+        Ok((verified, meta, local_tip))
+    }
+
+    fn reconcile_repos(
+        &self,
+        id: &SessionId,
+        mut record: SessionRecord,
+        workspace: &Workspace,
+    ) -> Result<(SessionRecord, Vec<RepoReconcile>)> {
+        let already_all_landed = !record.repos.is_empty()
+            && record
+                .repos
+                .iter()
+                .all(|repo| record.landed_repos.contains(&repo.repo_id));
+        let git = self.git();
+        let mut reconciled = Vec::new();
+        for repo in record.repos.clone() {
+            if record.landed_repos.contains(&repo.repo_id) {
+                continue;
+            }
+            let (verified, meta, local_tip) =
+                self.verify_reconciled_repo(&record, &repo, workspace)?;
+            // Bind to the gated commit and tree under the session lock
+            // immediately before any local landing ref moves.
+            {
+                let _lock = self.files.lock(id)?;
+                let stored = self.files.read(id)?.ok_or_else(|| not_found(id))?;
+                let gated = stored
+                    .repos
+                    .iter()
+                    .find(|entry| entry.repo_id == repo.repo_id)
+                    .ok_or_else(|| {
+                        Error::invariant(
+                            "session.record_corrupt",
+                            format!("{} is missing from the session record", repo.repo_id),
+                        )
+                    })?;
+                if verified.session_commit() != gated.commit
+                    || verified.session_tree() != gated.tree
+                {
+                    return Err(stale_gate(&repo.worktree));
+                }
+            }
+            let pin_ref = format!("refs/heads/{}", verified.pin());
+            match local_tip.as_deref() {
+                Some(tip) if tip != verified.target_commit() => {
+                    git.update_ref(&meta, &pin_ref, verified.target_commit(), tip)?;
+                }
+                None => {
+                    let zeros = "0".repeat(verified.target_commit().len());
+                    git.update_ref(&meta, &pin_ref, verified.target_commit(), &zeros)?;
+                }
+                Some(_) => {}
+            }
+            {
+                let _lock = self.files.lock(id)?;
+                let mut stored = self.files.read(id)?.ok_or_else(|| not_found(id))?;
+                if !stored.landed_repos.contains(&repo.repo_id) {
+                    stored.landed_repos.push(repo.repo_id.clone());
+                }
+                stored.updated_at = self.now();
+                self.files.write(&stored)?;
+                record = stored;
+            }
+            reconciled.push(verified);
+        }
+        if !already_all_landed {
+            let reconciled_json: Vec<Value> = reconciled
+                .iter()
+                .map(|entry| {
+                    json!({
+                        "repo_id": entry.repo_id(),
+                        "pin": entry.pin(),
+                        "verification": entry.mode().as_str(),
+                        "commit_ancestry": entry.commit_ancestry(),
+                        "session_commit": entry.session_commit(),
+                        "session_tree": entry.session_tree(),
+                        "matched_commit": entry.matched_commit(),
+                        "matched_tree": entry.session_tree(),
+                        "target_commit": entry.target_commit(),
+                    })
+                })
+                .collect();
+            self.seal(
+                "land",
+                &record,
+                0,
+                json!({
+                    "mode": "reconcile",
+                    "repos": record.landed_repos,
+                    "reconciled": reconciled_json,
+                }),
+            )?;
+        }
+        self.cleanup(&record)?;
+        Ok((record, reconciled))
+    }
+
     /// Compare each worktree HEAD with the commit and tree frozen at gate time.
     fn check_gated_heads(&self, record: &SessionRecord) -> Result<()> {
         let git = self.git();
@@ -1355,6 +1677,15 @@ impl<'a> Sessions<'a> {
     }
 
     fn prologue(&self, id: &SessionId, target: SessionState) -> Result<()> {
+        self.prologue_with(id, target, effects_for(target))
+    }
+
+    fn prologue_with(
+        &self,
+        id: &SessionId,
+        target: SessionState,
+        effects: Vec<Effect>,
+    ) -> Result<()> {
         let _lock = self.files.lock(id)?;
         let record = self.files.read(id)?.ok_or_else(|| not_found(id))?;
         self.validate_record(&record)?;
@@ -1362,7 +1693,7 @@ impl<'a> Sessions<'a> {
             id,
             &Pending {
                 target,
-                effects: effects_for(target),
+                effects,
                 started_at: self.now(),
             },
         )

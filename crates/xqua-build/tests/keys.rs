@@ -3,7 +3,10 @@
 
 use std::{collections::BTreeMap, fs, path::PathBuf, sync::Mutex};
 
-use xqua_build::{ActionSpec, Mount, RelPath, ToolId, build_key, resolve_tool};
+use xqua_build::{
+    ActionSpec, Mount, RUSTUP_PROXIED_TOOLS, RelPath, ToolId, build_key, resolve_tool,
+    resolve_tool_in_env,
+};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -124,6 +127,52 @@ fn test_action_key_toolchain_switch() {
             .unwrap()
             .key,
         "switching the toolchain changes the action key"
+    );
+}
+
+#[test]
+fn test_resolve_tool_rustfmt_and_declared_rustup_toolchain() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    for expected in [
+        "cargo",
+        "rustc",
+        "rustdoc",
+        "rustfmt",
+        "cargo-fmt",
+        "clippy-driver",
+        "cargo-clippy",
+    ] {
+        assert!(
+            RUSTUP_PROXIED_TOOLS.contains(&expected),
+            "missing rustup proxied tool {expected}"
+        );
+    }
+    let path = path_env();
+    let mut stable_env = BTreeMap::new();
+    stable_env.insert("RUSTUP_TOOLCHAIN".to_string(), "stable".to_string());
+    let mut nightly_env = BTreeMap::new();
+    nightly_env.insert("RUSTUP_TOOLCHAIN".to_string(), "nightly".to_string());
+
+    let stable_fmt =
+        resolve_tool_in_env("rustfmt", &path, &stable_env).expect("stable rustfmt resolves");
+    let nightly_fmt =
+        resolve_tool_in_env("rustfmt", &path, &nightly_env).expect("nightly rustfmt resolves");
+    assert_ne!(
+        stable_fmt.tool_path, nightly_fmt.tool_path,
+        "declared RUSTUP_TOOLCHAIN selects distinct rustfmt toolchains"
+    );
+    assert_ne!(
+        stable_fmt.version_hash, nightly_fmt.version_hash,
+        "distinct rustfmt toolchains carry distinct version hashes"
+    );
+
+    let stable_cargo =
+        resolve_tool_in_env("cargo", &path, &stable_env).expect("stable cargo resolves");
+    let nightly_cargo =
+        resolve_tool_in_env("cargo", &path, &nightly_env).expect("nightly cargo resolves");
+    assert_ne!(
+        stable_cargo.tool_path, nightly_cargo.tool_path,
+        "declared RUSTUP_TOOLCHAIN selects distinct cargo toolchains"
     );
 }
 

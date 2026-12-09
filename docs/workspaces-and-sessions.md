@@ -45,6 +45,7 @@ argv = ["xqua", "check", "--workspace", "--all-targets"]
 - **Source namespaces and landing branches**:
   - `xqua repo add` fetches each source into `refs/xqua/sources/<source_id>/heads/*` and `.../tags/*`, leaving `refs/heads/*` untouched.
   - On first add, an absent local landing branch is created create-only (`update-ref`); an existing local branch at a different tip is preserved and reported as `repo.diverged`. Nothing is ever force-updated.
+  - Bare-store config sets `remote.origin.url` create-only (with no `remote.origin.fetch` refspec so `refs/remotes/*` stays empty) and propagates `user.name`/`user.email` create-only (from `--user-name`/`--user-email`, local source config, matching-origin `cwd`, or ambient global gitconfig when `GIT_CONFIG_GLOBAL` is not null) so linked worktrees can commit and push directly without touching adopted clones.
   - Branch pins resolve to the primary source tip when present, else `refs/heads/<pin>`, and landing always targets `refs/heads/<pin>`.
 - **Hardened plumbing execution**:
   - Every `git` invocation sets `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`, a null global config (`GIT_CONFIG_GLOBAL=/dev/null`), `GIT_ALLOW_PROTOCOL=https:ssh:git:file`, `-c protocol.ext.allow=never`, and `-c uploadpack.packObjectsHook=`.
@@ -52,7 +53,7 @@ argv = ["xqua", "check", "--workspace", "--all-targets"]
 
 ## Session Lifecycle and Crash Recovery (`xqua-session`)
 
-Sessions are managed via `xqua session new|ls|open|status|gate|land|abandon|recover` and persisted under `<home>/sessions/<id>/session.toml` (`schema = 1`, `id` = 32 random hex, slug `[a-z0-9][a-z0-9-]{0,39}`).
+Sessions are managed via `xqua session new|ls|open|status|gate|land|reconcile|abandon|recover` and persisted under `<home>/sessions/<id>/session.toml` (`schema = 1`, `id` = 32 random hex, slug `[a-z0-9][a-z0-9-]{0,39}`).
 
 ### Work vs. Review Sessions
 
@@ -93,7 +94,7 @@ Every transition follows a strict lock-free git execution order:
 
 `xqua session recover <id>` never invents a target:
 
-- It reads `pending.json` (or the current `session.toml` state if `pending.json` is absent) and re-runs the idempotent effects (`record`, `alloc`, `worktrees`, `verify-worktrees`, `check-approvals`, `fast-forward`, `cleanup`).
+- It reads `pending.json` (or the current `session.toml` state if `pending.json` is absent) and re-runs the idempotent effects (`record`, `alloc`, `worktrees`, `verify-worktrees`, `check-approvals`, `fast-forward`, `reconcile`, `cleanup`).
 - Terminal states (`landed`, `abandoned`) are never resurrected.
 - A session directory left with `pending.json` and no `session.toml` appears in `session ls` as `pending-new` and is cleaned up by `recover`.
 
@@ -108,13 +109,14 @@ Landing (`xqua session land <id>`) enforces cryptographic and git preconditions:
 4. **Freshness checks**: Adding a commit after gating returns the session to `active` (`land.stale_gate`); changing required gates or argv digests in `xqua.toml` refuses (`land.gates_changed`). Changing `[scope]` after session creation refuses with `land.scope_changed`. A diff that touches a frozen `protected` glob refuses with `session.protected_path_modified` and moves no ref. A diff that touches a frozen `high_risk` glob stays gated until two distinct review sessions have approved every required gate.
 5. **Gate completion payload**: `session.gate.completed` records `high_risk_paths` and `extra_approval_required`. `session recover` toward `gated` clears `high_risk_paths` when it settles back to `active`.
 6. **Partial multi-repo landing**: If landing fails partway across multiple repositories, `landed_repos` records completed refs, `session.land_partial` is emitted, the command exits `4`, and re-running `land` resumes from remaining repos while staying `gated`.
+7. **Post-PR-merge reconciliation (`xqua session reconcile <id> [--fetch] [--json]`)**: For protected branches merged through pull requests (including rebase-merges where commit SHAs change), `reconcile` verifies all frozen gates, `[scope]` (`protected` / `high_risk` 2-reviewer floor), and clean gated worktree `HEAD`, optionally fetches each repo's primary source outside all locks (`--fetch`), confirms `base_commit` is an ancestor of target tip $T$ (`reconcile.base_not_ancestor`) and local `refs/heads/<pin>` did not diverge (`reconcile.local_diverged`), and requires either exact commit ancestry (`ancestry`) or an exact gated root tree OID match on the first-parent range `base_commit..T` capped at 256 commits (`rebased-tree`). Loose patch-ID or diff similarity is never accepted (`reconcile.unverified`, exit `4`). Verified sessions advance local `refs/heads/<pin>` via CAS, seal `land` evidence with `mode = "reconcile"` and per-repo proof metadata, clean up worktrees/roots, and transition `gated -> landed`.
 
 ## Sealed Evidence Chain and Event Log (`xqua-record`)
 
 - **Evidence chain (`EvidenceLog`)**:
   - Each `Evidence` record (`{id, seq, prev, body}`) links linearly from `prev = "0"` at `seq = 1`, where `id = BLAKE3("xqua/evidence/v1" || 0x00 || canonical_json(body))`.
   - `Approval` and `VerifiedApprovals` types have private constructors and never deserialize directly; only `EvidenceLog` verification produces them. Separation of duty is enforced between self-declared sessions.
-  - CLI: `xqua evidence ls [--session <id>] [--kind <k>]`, `show <id>`, `verify [--from <id>]`, and `approve <gate_id> --session <review_id>`.
+  - CLI: `xqua evidence ls [--session <id>] [--kind <k>]` (projects `gate_name` in JSON and `gate=<name>` in human output for `gate` records), `show <id>`, `verify [--from <id>]`, and `approve <gate_id> --session <review_id>`.
 - **Event log (`EventLog`)**:
   - Each `Event` carries `{v: 1, seq, ts, kind, actor, subject, data}` in the run journal.
   - Mutating CLI operations emit dotted events (`repo.*`, `workspace.*`, `session.*`, `fetch.*`, `build.*`, `vendor.*`, `store.*`, `journal.*`).

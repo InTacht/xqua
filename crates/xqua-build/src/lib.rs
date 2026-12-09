@@ -23,8 +23,8 @@ mod scheduler;
 mod tree;
 
 pub use action::{
-    ActionKey, ActionSpec, Budget, Mount, ProcessOutcome, RelPath, ToolId, build_key, resolve_tool,
-    tool_at,
+    ActionKey, ActionSpec, Budget, Mount, ProcessOutcome, RUSTUP_PROXIED_TOOLS, RelPath, ToolId,
+    build_key, resolve_tool, resolve_tool_in_env, tool_at,
 };
 pub use policy::{inflight_ok, replay_ok};
 pub use result::{ResultRecord, load_result, store_result};

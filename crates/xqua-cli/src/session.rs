@@ -1,11 +1,12 @@
-//! `xqua session new|ls|open|status|gate|land|abandon|recover`.
+//! `xqua session new|ls|open|status|gate|land|reconcile|abandon|recover`.
 
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use xqua_home::Home;
 use xqua_os::{Error, Host, Result};
 use xqua_session::{
-    NewSession, Recovery, SessionId, SessionKind, SessionRecord, SessionSummary, Sessions,
+    NewSession, Recovery, RepoReconcile, SessionId, SessionKind, SessionRecord, SessionSummary,
+    Sessions,
 };
 
 use crate::output::Output;
@@ -81,6 +82,17 @@ pub enum SessionCmd {
         #[arg(long)]
         json: bool,
     },
+    /// gated -> landed after verifying the gated commit or tree reached the pin.
+    Reconcile {
+        /// Session id.
+        id: String,
+        /// Fetch each repository's primary source before reconciling.
+        #[arg(long)]
+        fetch: bool,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
     /// Abandon a session and clean up.
     Abandon {
         /// Session id.
@@ -109,6 +121,7 @@ impl SessionArgs {
             SessionCmd::Status { .. } => "session.status",
             SessionCmd::Gate { .. } => "session.gate",
             SessionCmd::Land { .. } => "session.land",
+            SessionCmd::Reconcile { .. } => "session.reconcile",
             SessionCmd::Abandon { .. } => "session.abandon",
             SessionCmd::Recover { .. } => "session.recover",
         }
@@ -123,6 +136,7 @@ impl SessionArgs {
             | SessionCmd::Status { json, .. }
             | SessionCmd::Gate { json, .. }
             | SessionCmd::Land { json, .. }
+            | SessionCmd::Reconcile { json, .. }
             | SessionCmd::Abandon { json, .. }
             | SessionCmd::Recover { json, .. } => json,
         }
@@ -161,6 +175,11 @@ pub fn run(home: &Home, host: &Host<'_>, args: &SessionArgs) -> Result<Output> {
         SessionCmd::Land { id, .. } => {
             let id = SessionId::parse(id.clone())?;
             record_output(sessions.land(id.as_str())?)
+        }
+        SessionCmd::Reconcile { id, fetch, .. } => {
+            let id = SessionId::parse(id.clone())?;
+            let (record, reconciled) = sessions.reconcile(id.as_str(), *fetch)?;
+            reconcile_output(record, reconciled)
         }
         SessionCmd::Abandon { id, .. } => {
             let id = SessionId::parse(id.clone())?;
@@ -258,6 +277,45 @@ fn recover(sessions: &Sessions<'_>, id: &str) -> Result<Output> {
             format!("removed pending-new session {id}"),
         )),
     }
+}
+
+fn reconcile_output(record: SessionRecord, reconciled: Vec<RepoReconcile>) -> Result<Output> {
+    let mut data = record_json(&record);
+    let reconciled_json: Vec<Value> = reconciled
+        .iter()
+        .map(|entry| {
+            json!({
+                "repo_id": entry.repo_id(),
+                "pin": entry.pin(),
+                "verification": entry.mode().as_str(),
+                "commit_ancestry": entry.commit_ancestry(),
+                "session_commit": entry.session_commit(),
+                "session_tree": entry.session_tree(),
+                "matched_commit": entry.matched_commit(),
+                "matched_tree": entry.session_tree(),
+                "target_commit": entry.target_commit(),
+            })
+        })
+        .collect();
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("mode".to_string(), json!("reconcile"));
+        obj.insert("reconciled".to_string(), Value::Array(reconciled_json));
+    }
+    let modes: Vec<&str> = reconciled
+        .iter()
+        .map(|entry| entry.mode().as_str())
+        .collect();
+    let mut human = format!(
+        "{} {} {} repos={}",
+        record.id,
+        record.state.as_str(),
+        record.slug,
+        record.repos.len()
+    );
+    if !modes.is_empty() {
+        human.push_str(&format!(" mode={}", modes.join(",")));
+    }
+    Ok(Output::new(data, human))
 }
 
 fn record_output(record: SessionRecord) -> Result<Output> {
