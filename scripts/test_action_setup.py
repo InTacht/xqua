@@ -196,6 +196,7 @@ class SetupTestMixin:
             "RUNNER_TEMP": str(temp_dir),
             "XQUA_API_URL": f"{self.server.base_url}/api",
             "XQUA_RELEASES_URL": f"{self.server.base_url}/releases",
+            "XQUA_TEST_NO_RETRY": "1",
             "INPUT_VERSION": "latest",
             "INPUT_CACHE": "true",
             "INPUT_TOKEN": "",

@@ -25,7 +25,7 @@ env:
 jobs:
   linux:
     name: ubuntu-24.04 (full gate)
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,6 +51,15 @@ jobs:
           rustup toolchain install "$RUST_STABLE" --profile minimal --component clippy
           rustup toolchain install "$RUST_ENGINE" --profile minimal --component clippy --component rustfmt
           rustup toolchain install "$RUST_NIGHTLY" --profile minimal --component rustfmt
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "linux-full-gate"
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: nextest
       - name: Dogfood released xqua (native check and warm no-op)
         run: |
           set -euo pipefail
@@ -84,11 +93,13 @@ jobs:
           cargo "+$RUST_STABLE" check --locked -p xqua-rs --features dual_runtime --all-targets
       - name: Test
         # Every suite builds its own isolated home; no ambient XQUA_HOME.
-        run: env -u XQUA_HOME cargo "+$RUST_STABLE" test --locked --workspace
+        run: |
+          env -u XQUA_HOME cargo "+$RUST_STABLE" nextest run --locked --workspace
+          env -u XQUA_HOME cargo "+$RUST_STABLE" test --locked --workspace --doc
       - name: Test-hooks suites
         run: |
-          env -u XQUA_HOME cargo "+$RUST_STABLE" test --locked -p xqua-cli --features test-hooks --test scheduler --test journal_wal --test capacity_bench
-          env -u XQUA_HOME cargo "+$RUST_STABLE" test --locked -p xqua-daemon --features test-hooks
+          env -u XQUA_HOME cargo "+$RUST_STABLE" nextest run --locked -p xqua-cli --features test-hooks --test scheduler --test journal_wal --test capacity_bench
+          env -u XQUA_HOME cargo "+$RUST_STABLE" nextest run --locked -p xqua-daemon --features test-hooks
       - name: Simulation smoke
         run: cargo "+$RUST_STABLE" run --locked -p xqua-cli -- sim --suite all
       - name: Third-party notices are current
@@ -129,6 +140,11 @@ jobs:
       - name: Install the pinned toolchain
         shell: bash
         run: rustup toolchain install "$RUST_STABLE" --profile minimal
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "portable"
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
       - name: Build the CLI
         shell: bash
         run: cargo "+$RUST_STABLE" build --locked -p xqua-cli
