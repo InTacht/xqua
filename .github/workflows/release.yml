@@ -2,7 +2,7 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*.*.*"]
   workflow_dispatch:
     inputs:
       tag:
@@ -231,6 +231,35 @@ jobs:
             scripts/install/install.ps1 \
             --title "xqua $TAG" \
             --notes-file "$RUNNER_TEMP/notes.md"
+      - name: Update floating major tag
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$TAG" == *-* ]]; then
+            echo "skipping floating major tag for prerelease $TAG"
+            exit 0
+          fi
+          if ! [[ "$TAG" =~ ^v([0-9]+)\.[0-9]+\.[0-9]+$ ]]; then
+            echo "tag $TAG is not a stable vMAJOR.MINOR.PATCH tag" >&2
+            exit 1
+          fi
+          MAJOR="${BASH_REMATCH[1]}"
+          git fetch --tags --force origin
+          highest=$(git tag --list "v${MAJOR}.*.*" \
+            | grep -E "^v${MAJOR}\.[0-9]+\.[0-9]+$" \
+            | sort -V \
+            | tail -n 1)
+          if [ "$TAG" != "$highest" ]; then
+            echo "skipping v${MAJOR}: $TAG is behind highest stable tag $highest"
+            exit 0
+          fi
+          COMMIT=$(git rev-parse "${TAG}^{commit}")
+          git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            tag -fa "v${MAJOR}" -m "Release ${TAG}" "$COMMIT"
+          git push --force origin "refs/tags/v${MAJOR}"
+          echo "updated floating tag v${MAJOR} -> ${TAG} (${COMMIT})"
 
   website:
     name: Deploy xqua.dev
