@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 ### Changed
 
 - `install.sh` runs inside `main` so a truncated `curl | sh` stream does not execute. An optional version argument selects the release (`curl -fsSL https://xqua.dev/install.sh | sh -s -- v0.1.2`), `XQUA_VERSION` still works, and downloads use a 15 second connect timeout. The README, release notes, and xqua.dev install snippet use that pipe form.
+- `CONTRIBUTING.md` documents the verified self-session contributor workflow, including Landlock `require` gates, the `clippy --via cargo` bridge fallback, independent review approvals, and pull-request merge against protected `main`.
 
 ### Fixed
 
