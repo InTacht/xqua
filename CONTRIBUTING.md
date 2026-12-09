@@ -47,6 +47,67 @@ done
 
 Performance benchmarks live in `scripts/bench/bench.sh` and `scripts/bench/report.py`.
 
+## Self-Session Contributor Workflow
+
+On Linux `x86_64`, you can develop `xqua` inside an `xqua` work session with Landlock `require` gates and independent review approval before opening a pull request:
+
+```sh
+# 1. Initialize an isolated workspace and register the canonical repository
+xqua workspace init --name xqua-dev <ws-dir>
+xqua repo add --url https://github.com/InTacht/xqua
+(cd <ws-dir> && xqua workspace add --pin main https://github.com/InTacht/xqua)
+```
+
+Add the three required gates (`check`, `test`, and `clippy`) to `<ws-dir>/xqua.toml` with `sandbox = "require"` and `network = false`:
+
+```toml
+[gates]
+required = ["check", "test", "clippy"]
+
+[[gates.checks]]
+name = "check"
+argv = ["xqua", "check", "--workspace", "--all-targets"]
+sandbox = "require"
+network = false
+
+[[gates.checks]]
+name = "test"
+argv = ["xqua", "test", "--workspace"]
+sandbox = "require"
+network = false
+
+[[gates.checks]]
+name = "clippy"
+argv = ["xqua", "clippy", "--via", "cargo", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"]
+sandbox = "require"
+network = false
+```
+
+`xqua clippy` currently uses the `--via cargo` bridge fallback until native `xqua clippy` lands.
+
+```sh
+# 2. Open a work session and pre-fetch vendor sources for offline gates
+xqua session new --workspace xqua-dev --slug <slug>
+xqua session open <work-id>
+cd <worktree>
+xqua fetch
+
+# 3. Edit, commit inside the worktree, then run all three required gates
+xqua run --gate check --json -- xqua check --workspace --all-targets
+xqua run --gate test --json -- xqua test --workspace
+xqua run --gate clippy --json -- xqua clippy --via cargo --locked --workspace --all-targets -- -D warnings
+
+# 4. Open an independent review session, approve each gate evidence ID, and gate
+xqua session new --kind review --workspace xqua-dev --slug <review-slug> --base commit:<head>
+xqua evidence approve <evidence-id> --session <review-id>
+xqua session gate <work-id>
+
+# 5. Push to the canonical URL and open a pull request against protected main
+git push https://github.com/InTacht/xqua.git HEAD:refs/heads/session/<work-id>/<slug>
+```
+
+Because `main` is protected on GitHub and merges through pull requests, leave the local work session in the `gated` state rather than running `xqua session land`.
+
 ## Commits and Pull Requests
 
 Commit subjects and pull request titles name the area first, then state what changed as an imperative sentence:
