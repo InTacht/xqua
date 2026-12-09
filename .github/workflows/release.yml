@@ -236,5 +236,8 @@ jobs:
     name: Deploy xqua.dev
     needs: [channel, release]
     if: needs.channel.outputs.prerelease == 'false' && needs.release.outputs.latest == 'true'
+    permissions:
+      contents: read
+      pull-requests: write
     uses: ./.github/workflows/website.yml
     secrets: inherit
