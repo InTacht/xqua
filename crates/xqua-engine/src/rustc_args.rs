@@ -556,7 +556,11 @@ pub(crate) fn compile(
     }
 
     let mut env = plan.default_env.clone();
-    env.insert("CARGO".into(), cargo_exe(plan));
+    if let Some(cargo) = cargo_exe(plan) {
+        env.insert("CARGO".into(), cargo);
+    } else {
+        env.remove("CARGO");
+    }
     env.insert("CARGO_CRATE_NAME".into(), graph.crate_name(unit));
     pkg_env(graph, unit, &mut env);
     if u.primary {
@@ -630,13 +634,16 @@ fn declared_features(m: &xqua_eco_rust::build_manifest::BuildManifest) -> BTreeS
     out
 }
 
-/// `CARGO` as cargo sets it: its own executable, symlinks resolved.
-fn cargo_exe(plan: &EnginePlan) -> String {
-    let cargo = &plan.inputs.toolchain.cargo;
-    std::fs::canonicalize(cargo)
-        .unwrap_or_else(|_| cargo.clone())
-        .to_string_lossy()
-        .into_owned()
+/// `CARGO` as cargo sets it when `bin/cargo` exists in the toolchain; `None`
+/// for a Cargo-less toolchain so no nonexistent path enters the environment.
+fn cargo_exe(plan: &EnginePlan) -> Option<String> {
+    let cargo = plan.inputs.toolchain.cargo.as_ref()?;
+    Some(
+        std::fs::canonicalize(cargo)
+            .unwrap_or_else(|_| cargo.clone())
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 /// `<toolchain>/lib`, the entry rustup's proxy appends to cargo's
@@ -698,7 +705,11 @@ pub(crate) fn script_env(
     let m = &graph.pkg(run).manifest;
     let profile = &u.key.profile;
     let mut env = plan.default_env.clone();
-    env.insert("CARGO".into(), cargo_exe(plan));
+    if let Some(cargo) = cargo_exe(plan) {
+        env.insert("CARGO".into(), cargo);
+    } else {
+        env.remove("CARGO");
+    }
     pkg_env(graph, run, &mut env);
     if let Some(links) = &m.links {
         env.insert("CARGO_MANIFEST_LINKS".into(), links.clone());
@@ -811,7 +822,11 @@ pub(crate) fn test_binary_env(
         Purpose::Gate => plan.default_env.clone(),
     };
     let m = &plan.graph.packages[pkg_idx].manifest;
-    env.insert("CARGO".into(), cargo_exe(plan));
+    if let Some(cargo) = cargo_exe(plan) {
+        env.insert("CARGO".into(), cargo);
+    } else {
+        env.remove("CARGO");
+    }
     pkg_env_for(m, &mut env);
     env.insert("CARGO_CRATE_NAME".into(), crate_name.to_string());
     if is_integration_test {
@@ -971,10 +986,10 @@ mod tests {
             "x86_64-unknown-linux-gnu",
             "1.97.1",
             "abc",
-            &CargoVersion {
+            Some(&CargoVersion {
                 stdout: "cargo 1.97.1".into(),
                 stderr: String::new(),
-            },
+            }),
         );
         let root = kit.root.clone();
         let clippy_driver = (args.mode == crate::Mode::Clippy)
@@ -1011,14 +1026,14 @@ mod tests {
                     channel: "1.97.1".into(),
                     source: ToolchainSource::Rustup,
                     rustc: PathBuf::from("/toolchain/bin/rustc"),
-                    cargo: PathBuf::from("/toolchain/bin/cargo"),
+                    cargo: Some(PathBuf::from("/toolchain/bin/cargo")),
                     version: RustcVersion {
                         release: "1.97.1".into(),
                         commit_hash: "abc".into(),
                         host: "x86_64-unknown-linux-gnu".into(),
                         full: "rustc 1.97.1".into(),
                     },
-                    cargo_version: "cargo 1.97.1".into(),
+                    cargo_version: Some("cargo 1.97.1".into()),
                     identity,
                     targets: BTreeSet::new(),
                 },
@@ -1405,5 +1420,57 @@ mod tests {
         let deps = format!("{}:", layout.deps.display());
         assert!(!senv.exec["LD_LIBRARY_PATH"].starts_with(&profile));
         assert!(senv.exec["LD_LIBRARY_PATH"].starts_with(&deps));
+    }
+
+    #[test]
+    fn test_cargoless_omits_cargo_env_and_strips_caller_cargo() {
+        let (kit, mut plan, run) = script_plan("cargoless-env");
+        plan.inputs.toolchain.cargo = None;
+        plan.inputs.toolchain.cargo_version = None;
+        plan.inputs.toolchain.identity =
+            ToolchainIdentity::new("x86_64-unknown-linux-gnu", "1.97.1", "abc", None);
+        // Simulate ambient CARGO in both default_env and caller_env to verify removal.
+        plan.default_env
+            .insert("CARGO".into(), "/ambient/default/cargo".into());
+        plan.caller_env
+            .insert("CARGO".into(), "/ambient/caller/cargo".into());
+
+        let layout = Layout::new(&plan);
+        let map = build_map(&plan.graph);
+        let n = plan.graph.units.len();
+        let runs: Vec<Option<Directives>> = vec![None; n];
+        let outs: Vec<PathBuf> = vec![kit.root.join("out"); n];
+
+        let lib = (0..n)
+            .find(|&u| plan.graph.units[u].key.target == Target::Lib)
+            .unwrap();
+        let comp = compile(&plan, &layout, &map, lib, &runs, &outs);
+        assert!(
+            !comp.env.contains_key("CARGO"),
+            "compile must omit CARGO when toolchain lacks bin/cargo"
+        );
+
+        let senv = script_env(&plan, &layout, run, &runs, &outs[run], 1);
+        assert!(
+            !senv.exec.contains_key("CARGO"),
+            "script_env must omit CARGO when toolchain lacks bin/cargo"
+        );
+
+        let tenv = test_binary_env(
+            &plan,
+            &layout,
+            plan.graph.units[lib].key.pkg,
+            "app",
+            Some(run),
+            &[],
+            &runs,
+            &outs,
+            &[],
+            false,
+        );
+        assert!(
+            !tenv.contains_key("CARGO"),
+            "test_binary_env must omit CARGO when toolchain lacks bin/cargo"
+        );
     }
 }

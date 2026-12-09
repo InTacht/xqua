@@ -46,26 +46,31 @@ pub struct ToolchainIdentity {
     pub release: String,
     /// Compiler commit hash.
     pub commit_hash: String,
-    /// `cargo -V` output.
-    pub cargo_version: String,
-    /// The framed cargo version hash.
-    pub cargo_version_hash: String,
-    /// The framed toolchain id.
+    /// `cargo -V` stdout when `bin/cargo` is present; `None` for a Cargo-less toolchain.
+    pub cargo_version: Option<String>,
+    /// Framed `xqua/tool-version/v1` hash when `bin/cargo` is present; `None` otherwise.
+    pub cargo_version_hash: Option<String>,
+    /// Framed 64-hex toolchain id (`xqua/toolchain/v1` or `xqua/toolchain-nocargo/v1`).
     pub id: String,
 }
 
 impl ToolchainIdentity {
     /// Build an identity from the probed values. Both `cargo -V` streams enter
-    /// the version hash.
-    pub fn new(host: &str, release: &str, commit_hash: &str, cargo_version: &CargoVersion) -> Self {
+    /// the version hash when `cargo` is present.
+    pub fn new(
+        host: &str,
+        release: &str,
+        commit_hash: &str,
+        cargo_version: Option<&CargoVersion>,
+    ) -> Self {
         let cargo_version_hash =
-            ids::cargo_version_hash(&cargo_version.stdout, &cargo_version.stderr);
-        let id = ids::toolchain_id(host, release, commit_hash, &cargo_version_hash);
+            cargo_version.map(|cv| ids::cargo_version_hash(&cv.stdout, &cv.stderr));
+        let id = ids::toolchain_id(host, release, commit_hash, cargo_version_hash.as_deref());
         ToolchainIdentity {
             host: host.to_string(),
             release: release.to_string(),
             commit_hash: commit_hash.to_string(),
-            cargo_version: cargo_version.stdout.clone(),
+            cargo_version: cargo_version.map(|cv| cv.stdout.clone()),
             cargo_version_hash,
             id,
         }
@@ -77,7 +82,7 @@ impl ToolchainIdentity {
 pub enum ToolchainSource {
     /// A rustup-managed channel.
     Rustup,
-    /// A directory with `bin/rustc` and `bin/cargo`.
+    /// A directory with `bin/rustc` (and optional `bin/cargo`).
     Path,
 }
 
@@ -100,6 +105,9 @@ pub struct ToolchainInput {
 pub trait ToolchainProbe {
     /// Resolve a tool inside a channel.
     fn which(&self, channel: &str, tool: &str) -> Result<PathBuf>;
+    /// Resolve `cargo` inside a channel when installed (`Ok(None)` when the
+    /// channel has no `cargo` component; `Err` on probe/rustup failure).
+    fn which_cargo(&self, channel: &str) -> Result<Option<PathBuf>>;
     /// Read `rustc -vV`.
     fn rustc_version(&self, rustc: &Path) -> Result<RustcVersion>;
     /// Read `cargo -V`, capturing both streams.
@@ -121,12 +129,12 @@ pub struct ResolvedToolchain {
     pub source: ToolchainSource,
     /// The compiler binary.
     pub rustc: PathBuf,
-    /// The cargo binary.
-    pub cargo: PathBuf,
+    /// `<toolchain>/bin/cargo` when present; `None` for a Cargo-less toolchain.
+    pub cargo: Option<PathBuf>,
     /// `rustc -vV`.
     pub version: RustcVersion,
-    /// `cargo -V`.
-    pub cargo_version: String,
+    /// `cargo -V` stdout when present; `None` for a Cargo-less toolchain.
+    pub cargo_version: Option<String>,
     /// The portable identity.
     pub identity: ToolchainIdentity,
     /// Installed targets.
@@ -394,9 +402,7 @@ fn resolve_rustup(
     _host_triple: &str,
 ) -> Result<ResolvedToolchain> {
     let rustc = probe.which(channel, "rustc")?;
-    let cargo = probe.which(channel, "cargo")?;
     let version = probe.rustc_version(&rustc)?;
-    let cargo_version = probe.cargo_version(&cargo)?;
     let installed_components = probe.components(channel)?;
     let installed_targets = probe.targets(channel)?;
     if let Some(input) = input {
@@ -417,11 +423,16 @@ fn resolve_rustup(
             }
         }
     }
+    let cargo = probe.which_cargo(channel)?;
+    let cargo_version = match &cargo {
+        Some(c) => Some(probe.cargo_version(c)?),
+        None => None,
+    };
     let identity = ToolchainIdentity::new(
         &version.host,
         &version.release,
         &version.commit_hash,
-        &cargo_version,
+        cargo_version.as_ref(),
     );
     Ok(ResolvedToolchain {
         channel: channel.to_string(),
@@ -429,7 +440,7 @@ fn resolve_rustup(
         rustc,
         cargo,
         version,
-        cargo_version: cargo_version.stdout,
+        cargo_version: cargo_version.map(|cv| cv.stdout),
         identity,
         targets: installed_targets,
     })
@@ -447,20 +458,37 @@ fn resolve_path(
         root.join(path)
     };
     let rustc = dir.join("bin").join("rustc");
-    let cargo = dir.join("bin").join("cargo");
-    if host.fs.metadata(&rustc).is_err() || host.fs.metadata(&cargo).is_err() {
-        return Err(Error::operational(
-            "toolchain.path_invalid",
-            format!("{} has no bin/rustc and bin/cargo", dir.display()),
-        ));
+    match host.fs.metadata(&rustc) {
+        Ok(meta) if !meta.is_dir => {}
+        _ => {
+            return Err(Error::operational(
+                "toolchain.path_invalid",
+                format!("{} has no bin/rustc", dir.display()),
+            ));
+        }
     }
+    let cargo_candidate = dir.join("bin").join("cargo");
+    let cargo = match host.fs.metadata(&cargo_candidate) {
+        Ok(meta) if !meta.is_dir => Some(cargo_candidate),
+        Ok(_) => {
+            return Err(Error::operational(
+                "toolchain.path_invalid",
+                format!("{}/bin/cargo is a directory", dir.display()),
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(Error::from_io("toolchain.read", e)),
+    };
     let version = probe.rustc_version(&rustc)?;
-    let cargo_version = probe.cargo_version(&cargo)?;
+    let cargo_version = match &cargo {
+        Some(c) => Some(probe.cargo_version(c)?),
+        None => None,
+    };
     let identity = ToolchainIdentity::new(
         &version.host,
         &version.release,
         &version.commit_hash,
-        &cargo_version,
+        cargo_version.as_ref(),
     );
     Ok(ResolvedToolchain {
         channel: "path".to_string(),
@@ -468,7 +496,7 @@ fn resolve_path(
         rustc,
         cargo,
         version,
-        cargo_version: cargo_version.stdout,
+        cargo_version: cargo_version.map(|cv| cv.stdout),
         identity,
         targets: BTreeSet::new(),
     })
@@ -492,14 +520,15 @@ pub fn adoption_record(resolved: &ResolvedToolchain) -> String {
         "commit_hash = {}\n",
         toml_string(&resolved.identity.commit_hash)
     ));
-    out.push_str(&format!(
-        "cargo_version = {}\n",
-        toml_string(&resolved.identity.cargo_version)
-    ));
-    out.push_str(&format!(
-        "cargo_version_hash = {}\n",
-        toml_string(&resolved.identity.cargo_version_hash)
-    ));
+    if let Some(cargo_version) = &resolved.identity.cargo_version {
+        out.push_str(&format!("cargo_version = {}\n", toml_string(cargo_version)));
+    }
+    if let Some(cargo_version_hash) = &resolved.identity.cargo_version_hash {
+        out.push_str(&format!(
+            "cargo_version_hash = {}\n",
+            toml_string(cargo_version_hash)
+        ));
+    }
     out.push_str(&format!(
         "source = {}\n",
         toml_string(match resolved.source {
@@ -511,10 +540,9 @@ pub fn adoption_record(resolved: &ResolvedToolchain) -> String {
         "rustc = {}\n",
         toml_string(&path_text(&resolved.rustc))
     ));
-    out.push_str(&format!(
-        "cargo = {}\n",
-        toml_string(&path_text(&resolved.cargo))
-    ));
+    if let Some(cargo) = &resolved.cargo {
+        out.push_str(&format!("cargo = {}\n", toml_string(&path_text(cargo))));
+    }
     out.push_str(&format!(
         "targets = [{}]\n",
         resolved
@@ -558,14 +586,18 @@ fn toml_string(value: &str) -> String {
 pub struct RealProbe;
 
 impl RealProbe {
-    fn command(path: &Path, args: &[&str]) -> Result<std::process::Output> {
+    fn run_raw(path: &Path, args: &[&str]) -> Result<std::process::Output> {
         let mut cmd = Command::new(path);
         cmd.args(args)
             .env_remove("RUSTUP_TOOLCHAIN")
             .env_remove("RUSTC")
             .env_remove("CARGO");
-        let output = xqua_os::spawn_probe(&mut cmd)
-            .map_err(|e| Error::operational("toolchain.probe", e.to_string()))?;
+        xqua_os::spawn_probe(&mut cmd)
+            .map_err(|e| Error::operational("toolchain.probe", e.to_string()))
+    }
+
+    fn command(path: &Path, args: &[&str]) -> Result<std::process::Output> {
+        let output = Self::run_raw(path, args)?;
         if !output.status.success() {
             return Err(Error::operational(
                 "toolchain.probe",
@@ -581,10 +613,20 @@ impl RealProbe {
         Ok(output)
     }
 
+    fn rustup_bin() -> Result<PathBuf> {
+        which_on_path("rustup")
+            .ok_or_else(|| Error::operational("toolchain.probe", "rustup was not found on PATH"))
+    }
+
     fn rustup(args: &[&str]) -> Result<std::process::Output> {
-        let rustup = which_on_path("rustup")
-            .ok_or_else(|| Error::operational("toolchain.probe", "rustup was not found on PATH"))?;
+        let rustup = Self::rustup_bin()?;
         Self::command(&rustup, args)
+    }
+
+    fn rustup_raw(args: &[&str]) -> Result<(PathBuf, std::process::Output)> {
+        let rustup = Self::rustup_bin()?;
+        let output = Self::run_raw(&rustup, args)?;
+        Ok((rustup, output))
     }
 }
 
@@ -620,6 +662,40 @@ impl ToolchainProbe for RealProbe {
             ));
         }
         Ok(PathBuf::from(text))
+    }
+
+    fn which_cargo(&self, channel: &str) -> Result<Option<PathBuf>> {
+        let args = ["which", "--toolchain", channel, "cargo"];
+        let (rustup, output) = Self::rustup_raw(&args)?;
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if text.is_empty() {
+                return Err(Error::operational(
+                    "toolchain.probe",
+                    "rustup which cargo returned nothing",
+                ));
+            }
+            let path = PathBuf::from(text);
+            return Ok(path.is_file().then_some(path));
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lower = stderr.to_ascii_lowercase();
+        if lower.contains("not installed")
+            || lower.contains("no such file")
+            || lower.contains("does not have")
+        {
+            return Ok(None);
+        }
+        Err(Error::operational(
+            "toolchain.probe",
+            format!(
+                "{} {:?} exited {}: {}",
+                rustup.display(),
+                args,
+                output.status.code().unwrap_or(-1),
+                stderr.trim()
+            ),
+        ))
     }
 
     fn rustc_version(&self, rustc: &Path) -> Result<RustcVersion> {

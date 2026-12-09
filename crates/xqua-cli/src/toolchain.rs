@@ -264,7 +264,7 @@ fn identity_output(resolved: &ResolvedToolchain, changed: bool) -> Output {
         resolved.identity.release,
         resolved.identity.host,
         resolved.identity.commit_hash,
-        resolved.identity.cargo_version
+        resolved.identity.cargo_version.as_deref().unwrap_or("none")
     );
     Output::new(data, human)
 }
@@ -283,7 +283,7 @@ fn show_output(resolved: &ResolvedToolchain) -> Output {
             toolchain::ToolchainSource::Path => "path",
         },
         "rustc": resolved.rustc.display().to_string(),
-        "cargo": resolved.cargo.display().to_string(),
+        "cargo": resolved.cargo.as_ref().map(|path| path.display().to_string()),
         "targets": targets,
         "rustc_vv": resolved.version.full,
     });
@@ -291,7 +291,7 @@ fn show_output(resolved: &ResolvedToolchain) -> Output {
         "{}\nrustc {}\ncargo {}\ntargets {}",
         resolved.identity.id,
         resolved.version.full,
-        resolved.cargo_version,
+        resolved.cargo_version.as_deref().unwrap_or("none"),
         targets
             .iter()
             .map(|target| target.as_str())

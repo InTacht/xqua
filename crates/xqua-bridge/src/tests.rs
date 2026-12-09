@@ -1327,7 +1327,7 @@ fn fake_plan(home: &Home, root: &Path, buildkey: &str, purpose: Purpose) -> Plan
         "x86_64-unknown-linux-gnu",
         "1.97.1",
         &"0".repeat(40),
-        &cargo,
+        Some(&cargo),
     );
     Plan {
         sub: Sub::Build,
@@ -1343,9 +1343,9 @@ fn fake_plan(home: &Home, root: &Path, buildkey: &str, purpose: Purpose) -> Plan
             channel: "path".to_string(),
             source: ToolchainSource::Path,
             rustc: PathBuf::from("/bin/false"),
-            cargo: PathBuf::from("/bin/false"),
+            cargo: Some(PathBuf::from("/bin/false")),
             version,
-            cargo_version: "cargo 1.97.1".to_string(),
+            cargo_version: Some("cargo 1.97.1".to_string()),
             identity,
             targets: BTreeSet::new(),
         },

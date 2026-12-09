@@ -2450,7 +2450,11 @@ impl Coordinator<'_> {
     fn parse_run(&self, unit: usize, text: &str, pkg: &str) -> Result<script::Directives> {
         let mut directives = script::parse_directives(text, pkg)?;
         let manifest = &self.graph().pkg(unit).manifest;
-        let cargo = &self.plan.inputs.toolchain.identity.cargo_version;
+        let identity = &self.plan.inputs.toolchain.identity;
+        let nightly = match &identity.cargo_version {
+            Some(cargo) => cargo.contains("-nightly") || cargo.contains("-dev"),
+            None => identity.release.contains("-nightly") || identity.release.contains("-dev"),
+        };
         script::rustc_bootstrap(
             &mut directives,
             &format!("build script of `{} v{}`", manifest.name, manifest.version),
@@ -2459,7 +2463,7 @@ impl Coordinator<'_> {
                 .caller_env
                 .get("RUSTC_BOOTSTRAP")
                 .map(String::as_str),
-            cargo.contains("-nightly") || cargo.contains("-dev"),
+            nightly,
         );
         Ok(directives)
     }
