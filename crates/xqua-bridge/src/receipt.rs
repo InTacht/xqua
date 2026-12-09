@@ -51,21 +51,28 @@ pub struct Receipt {
 /// Materialize or verify the vendor dir and lock it (rank 21), then lock the
 /// build dir (rank 27).
 pub fn prepare(host: &Host<'_>, home: &Home, cas: &Cas<'_>, plan: Plan) -> Result<Prepared> {
+    let cargo_bin = plan.toolchain.cargo.as_ref().ok_or_else(|| {
+        Error::operational("toolchain.component_missing", "toolchain has no bin/cargo")
+    })?;
+    let cvh = plan
+        .toolchain
+        .identity
+        .cargo_version_hash
+        .as_deref()
+        .ok_or_else(|| {
+            Error::operational("toolchain.component_missing", "toolchain has no bin/cargo")
+        })?;
     let mut notes = Vec::new();
     // A clippy run executes the toolchain's `cargo-clippy` too, so its file
     // hash joins the cargo version hash in the tool identity.
     let version_hash = match &plan.clippy {
         Some(clippy) => hex_encode(&hash(
             "xqua/tool-version/v1",
-            &[
-                plan.toolchain.identity.cargo_version_hash.as_bytes(),
-                b"cargo-clippy",
-                clippy.file_hash.as_bytes(),
-            ],
+            &[cvh.as_bytes(), b"cargo-clippy", clippy.file_hash.as_bytes()],
         )),
-        None => plan.toolchain.identity.cargo_version_hash.clone(),
+        None => cvh.to_string(),
     };
-    let tool = tool_at("cargo", &plan.toolchain.cargo, version_hash)?;
+    let tool = tool_at("cargo", cargo_bin, version_hash)?;
     let vendor = vendor::ensure(
         host,
         home,

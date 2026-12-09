@@ -20,8 +20,8 @@ pub struct ToolchainPin {
     pub release: String,
     /// The compiler commit hash.
     pub commit_hash: String,
-    /// `cargo -V` output.
-    pub cargo_version: String,
+    /// `cargo -V` output when `bin/cargo` is present; `None` for a Cargo-less toolchain.
+    pub cargo_version: Option<String>,
     /// `rustup` or `path`.
     pub source: String,
 }
@@ -165,10 +165,9 @@ impl XquaLock {
                 "commit_hash = {}\n",
                 toml_string(&pin.commit_hash)
             ));
-            out.push_str(&format!(
-                "cargo_version = {}\n",
-                toml_string(&pin.cargo_version)
-            ));
+            if let Some(cargo_version) = &pin.cargo_version {
+                out.push_str(&format!("cargo_version = {}\n", toml_string(cargo_version)));
+            }
             out.push_str(&format!("source = {}\n", toml_string(&pin.source)));
         }
         out
@@ -214,12 +213,30 @@ fn parse_pin(table: &Table) -> Result<ToolchainPin> {
             format!("toolchain source must be rustup or path, found {source:?}"),
         ));
     }
+    let cargo_version = match table.get("cargo_version") {
+        None => None,
+        Some(item) => {
+            let value = item.as_str().ok_or_else(|| {
+                Error::operational(
+                    "xqua_lock.invalid",
+                    "toolchain.rust cargo_version must be a string",
+                )
+            })?;
+            if value.is_empty() {
+                return Err(Error::operational(
+                    "xqua_lock.invalid",
+                    "toolchain.rust cargo_version must not be empty",
+                ));
+            }
+            Some(value.to_string())
+        }
+    };
     Ok(ToolchainPin {
         host: field("host")?,
         channel: field("channel")?,
         release: field("release")?,
         commit_hash: field("commit_hash")?,
-        cargo_version: field("cargo_version")?,
+        cargo_version,
         source,
     })
 }

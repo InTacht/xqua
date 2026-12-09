@@ -119,6 +119,16 @@ pub fn plan(
         configs,
         ..
     } = inputs;
+    let cargo_bin = toolchain.cargo.as_ref().ok_or_else(|| {
+        Error::operational(
+            "toolchain.component_missing",
+            format!(
+                "toolchain `{}` ({}) has no bin/cargo; `--via cargo` requires cargo",
+                toolchain.channel,
+                toolchain.rustc.display()
+            ),
+        )
+    })?;
     let rustflags = std::env::var("RUSTFLAGS").ok();
     let cargo_home = home.path("build/cargo-homes").join(&ctx.checkout_id);
     let buildkey = crate::buildkey(
@@ -170,8 +180,7 @@ pub fn plan(
     // The toolchain bin dir leads PATH, so cargo's external subcommands
     // (`cargo-clippy`) come from the resolved toolchain, never from whatever
     // the caller's PATH lists first.
-    let bin = toolchain
-        .cargo
+    let bin = cargo_bin
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_default();
@@ -207,7 +216,7 @@ pub fn plan(
     env.insert("CARGO_BUILD_BUILD_DIR".to_string(), path_text(&build_dir));
     env.insert("CARGO_NET_OFFLINE".to_string(), "true".to_string());
     env.insert("CARGO_BUILD_JOBS".to_string(), jobs.to_string());
-    env.insert("CARGO".to_string(), path_text(&toolchain.cargo));
+    env.insert("CARGO".to_string(), path_text(cargo_bin));
     env.insert("RUSTC".to_string(), path_text(&toolchain.rustc));
     // The toolchain's own rustdoc, so doctests never go through a rustup
     // proxy that would resolve the workspace toolchain file again.

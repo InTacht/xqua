@@ -35,7 +35,7 @@ use crate::toolchain::{
 };
 
 const MARGIN_NS: i128 = 1_000_000_000;
-const ENTRY_VERSION: u32 = 1;
+const ENTRY_VERSION: u32 = 2;
 const MISS: &str = "toolchain.cache_miss";
 
 /// The process environment that can change what a probe answers.
@@ -90,6 +90,8 @@ type StatTuple = (u64, u64, u64, i128, i128, u32);
 struct Answers {
     /// `"<channel>\0<tool>"` to the resolved path.
     which: BTreeMap<String, PathBuf>,
+    /// channel to the resolved `cargo` path, or `None` when Cargo-less.
+    which_cargo: BTreeMap<String, Option<PathBuf>>,
     /// rustc path to `(release, commit_hash, host, full)`.
     rustc_version: BTreeMap<PathBuf, (String, String, String, String)>,
     /// cargo path to `(stdout, stderr)`.
@@ -121,6 +123,15 @@ impl ToolchainProbe for Recording<'_> {
             .borrow_mut()
             .which
             .insert(format!("{channel}\0{tool}"), path.clone());
+        Ok(path)
+    }
+
+    fn which_cargo(&self, channel: &str) -> Result<Option<PathBuf>> {
+        let path = self.inner.which_cargo(channel)?;
+        self.answers
+            .borrow_mut()
+            .which_cargo
+            .insert(channel.to_string(), path.clone());
         Ok(path)
     }
 
@@ -186,6 +197,10 @@ impl ToolchainProbe for Replay<'_> {
             .get(&format!("{channel}\0{tool}"))
             .cloned()
             .ok_or_else(miss)
+    }
+
+    fn which_cargo(&self, channel: &str) -> Result<Option<PathBuf>> {
+        self.0.which_cargo.get(channel).cloned().ok_or_else(miss)
     }
 
     fn rustc_version(&self, rustc: &Path) -> Result<RustcVersion> {
@@ -271,17 +286,32 @@ fn cache_key(
     hex_trunc(&hash("xqua/toolchain-probe/v1", &refs), 16)
 }
 
-/// Every path whose stat keys an entry: each resolved or probed binary and the
+/// Every path whose stat keys an entry: each resolved or probed binary, the
+/// expected sibling `cargo` path when Cargo-less, and the
 /// `lib/rustlib/components` list beside each resolved rustc.
 fn keyed_paths(answers: &Answers) -> BTreeSet<PathBuf> {
     let mut paths: BTreeSet<PathBuf> = answers.which.values().cloned().collect();
+    paths.extend(answers.which_cargo.values().flatten().cloned());
     paths.extend(answers.rustc_version.keys().cloned());
     paths.extend(answers.cargo_version.keys().cloned());
     for (key, path) in &answers.which {
-        if key.ends_with("\0rustc")
-            && let Some(toolchain) = path.parent().and_then(Path::parent)
-        {
-            paths.insert(toolchain.join("lib/rustlib/components"));
+        if let Some(channel) = key.strip_suffix("\0rustc") {
+            if let Some(toolchain) = path.parent().and_then(Path::parent) {
+                paths.insert(toolchain.join("lib/rustlib/components"));
+            }
+            if matches!(answers.which_cargo.get(channel), Some(None))
+                && let Some(bin_dir) = path.parent()
+            {
+                let cargo_name = if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+                {
+                    "cargo.exe"
+                } else {
+                    "cargo"
+                };
+                paths.insert(bin_dir.join(cargo_name));
+            }
         }
     }
     paths
@@ -404,6 +434,11 @@ mod tests {
         fn which(&self, _channel: &str, tool: &str) -> Result<PathBuf> {
             self.tick();
             Ok(self.toolchain.join("bin").join(tool))
+        }
+        fn which_cargo(&self, _channel: &str) -> Result<Option<PathBuf>> {
+            self.tick();
+            let cargo = self.toolchain.join("bin/cargo");
+            Ok(cargo.is_file().then_some(cargo))
         }
         fn rustc_version(&self, rustc: &Path) -> Result<RustcVersion> {
             self.tick();
@@ -551,5 +586,32 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.code, "toolchain.component_missing");
+
+        // Cargo-less rustup toolchain caches cleanly, and installing bin/cargo
+        // later invalidates the cached Cargo-less entry immediately.
+        write(
+            &root.join("rust-toolchain.toml"),
+            b"[toolchain]\nchannel = \"1.97.1\"\n",
+        );
+        std::fs::remove_file(toolchain.join("bin/cargo")).unwrap();
+        settle();
+        let (nocargo_first, source, calls) = run(&env);
+        assert_eq!((source, calls > 0), (ProbeSource::Probed, true));
+        assert_eq!(nocargo_first.cargo, None);
+        let (nocargo_cached, source, calls) = run(&env);
+        assert_eq!(
+            (source, calls),
+            (ProbeSource::Cached, 0),
+            "cargoless resolution replays from cache"
+        );
+        assert_eq!(nocargo_cached.identity, nocargo_first.identity);
+
+        // Creating bin/cargo flips stat(bin/cargo) from None to Some and misses.
+        write(&toolchain.join("bin/cargo"), b"cargo");
+        let (reappeared, source, calls) = run(&env);
+        assert_eq!(source, ProbeSource::Probed, "bin/cargo appeared");
+        assert!(calls > 0);
+        assert!(reappeared.cargo.is_some());
+        assert_ne!(reappeared.identity.id, nocargo_first.identity.id);
     }
 }

@@ -176,10 +176,13 @@ pub fn plan(
         .collect();
     check_env(&process_env, HOST_TRIPLE, args.mode)?;
     // A gate builds from the engine's fixed environment only.
-    let caller_env = match ctx.purpose {
+    let mut caller_env = match ctx.purpose {
         Purpose::Gate => BTreeMap::new(),
         Purpose::Dev => process_env,
     };
+    if inputs.toolchain.cargo.is_none() {
+        caller_env.remove("CARGO");
+    }
     let rustc_reads = caller_env
         .iter()
         .filter(|(name, _)| rustc_reads(name))
