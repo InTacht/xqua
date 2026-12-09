@@ -72,6 +72,7 @@ pub(crate) struct Facts<'a> {
     pub(crate) store_bytes_source: &'static str,
     pub(crate) shared_from: &'a [Value],
     pub(crate) tests: Option<&'a TestSummary>,
+    pub(crate) clippy_driver: Option<(&'a Path, &'a str)>,
 }
 
 /// A written receipt.
@@ -196,6 +197,12 @@ pub(crate) fn write(
         map.insert("shared_from".into(), json!(facts.shared_from));
         if let Some(tests) = facts.tests {
             map.insert("tests".into(), json!(tests));
+        }
+        if let Some((path, file_hash)) = facts.clippy_driver {
+            map.insert(
+                "clippy_driver".into(),
+                json!({"path": path.to_string_lossy(), "file_hash": file_hash}),
+            );
         }
     }
     let path = home.path("build/receipts").join(format!(

@@ -174,8 +174,8 @@ pub fn run(home: &Home, host: &Host<'_>, args: &RunArgs) -> Result<RunResult> {
     // A declared gate whose argv is `xqua <sub> --via cargo ...` never spawns
     // `xqua`: the bridge runs in this process and cargo is the gate's own
     // action, so no action ever nests inside another.
-    // Likewise a declared `xqua build|check|test ...` without `--via` runs
-    // the native engine in this process.
+    // Likewise a declared `xqua build|check|test|clippy ...` without `--via`
+    // runs the native engine in this process.
     let engine = match &gate_info {
         Some(_) => xqua_engine::parse_engine_argv(&args.command)?,
         None => None,

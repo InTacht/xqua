@@ -1,5 +1,5 @@
-//! `xqua build|check|test [ENGINE_ARG...] [TARGET_SELECTOR...]`: the exact
-//! argument set the engine accepts. Anything else refuses
+//! `xqua build|check|test|clippy [ENGINE_ARG...] [TARGET_SELECTOR...]`: the
+//! exact argument set the engine accepts. Anything else refuses
 //! `conformance.argv_unsupported` naming the token and `--via cargo`.
 
 use xqua_os::{Error, Result};
@@ -28,11 +28,13 @@ pub struct EngineArgs {
     pub(crate) no_fail_fast: bool,
     pub(crate) test_name: Option<String>,
     pub(crate) test_args: Vec<String>,
+    pub(crate) no_deps: bool,
+    pub(crate) clippy_args: Vec<String>,
     pub(crate) argv: Vec<String>,
 }
 
 impl EngineArgs {
-    /// Check, build, or test.
+    /// Check, build, test, or clippy.
     pub fn mode(&self) -> Mode {
         self.mode
     }
@@ -55,12 +57,13 @@ fn unsupported(token: &str) -> Error {
     )
 }
 
-/// Parse `xqua <build|check|test> ...`.
+/// Parse `xqua <build|check|test|clippy> ...`.
 ///
 /// `Ok(None)` means the argv is not an engine invocation: not `xqua build`,
-/// `xqua check`, or `xqua test`, or `--via` appears before `--` (the bridge
-/// owns it). `--in` and `--json` before `--` refuse `gate.bridge_argv`: the
-/// CLI strips its own flags first, so only a declared gate argv can carry them.
+/// `xqua check`, `xqua test`, or `xqua clippy`, or `--via` appears before `--`
+/// (the bridge owns it). `--in` and `--json` before `--` refuse
+/// `gate.bridge_argv`: the CLI strips its own flags first, so only a declared
+/// gate argv can carry them.
 pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
     if argv.len() < 2 || argv[0] != "xqua" {
         return Ok(None);
@@ -69,6 +72,7 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         "build" => Mode::Build,
         "check" => Mode::Check,
         "test" => Mode::Test,
+        "clippy" => Mode::Clippy,
         _ => return Ok(None),
     };
     let rest = &argv[2..];
@@ -102,6 +106,8 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         no_fail_fast: false,
         test_name: None,
         test_args: Vec::new(),
+        no_deps: false,
+        clippy_args: Vec::new(),
         argv: argv.to_vec(),
     };
     let mut index = 0;
@@ -114,10 +120,11 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
     while index < rest.len() {
         let token = rest[index].as_str();
         if token == "--" {
-            if mode != Mode::Test {
-                return Err(unsupported("--"));
+            match mode {
+                Mode::Test => args.test_args = rest[index + 1..].to_vec(),
+                Mode::Clippy => parse_clippy_tail(&rest[index + 1..], &mut args)?,
+                Mode::Build | Mode::Check => return Err(unsupported("--")),
             }
-            args.test_args = rest[index + 1..].to_vec();
             break;
         }
         if token == "--in" || token.starts_with("--in=") || token == "--json" {
@@ -136,6 +143,12 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
             "--bins" => args.bins = true,
             "--tests" => args.tests = true,
             "--all-targets" => args.all_targets = true,
+            "--no-deps" => {
+                if mode != Mode::Clippy {
+                    return Err(unsupported(token));
+                }
+                args.no_deps = true;
+            }
             "--doc" | "--no-run" | "--no-fail-fast" => {
                 if mode != Mode::Test {
                     return Err(unsupported(token));
@@ -203,6 +216,94 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
     Ok(Some(args))
 }
 
+fn is_valid_lint_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.starts_with('@')
+        && name
+            .bytes()
+            .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b':'))
+}
+
+fn parse_clippy_tail(tail: &[String], args: &mut EngineArgs) -> Result<()> {
+    let mut index = 0;
+    while index < tail.len() {
+        let token = tail[index].as_str();
+        if token == "--no-deps" {
+            args.no_deps = true;
+            index += 1;
+            continue;
+        }
+        let split_flag = match token {
+            "-D" | "--deny" => Some("--deny"),
+            "-W" | "--warn" => Some("--warn"),
+            "-A" | "--allow" => Some("--allow"),
+            "-F" | "--forbid" => Some("--forbid"),
+            "--force-warn" => Some("--force-warn"),
+            _ => None,
+        };
+        if let Some(canon) = split_flag {
+            index += 1;
+            let lint = tail
+                .get(index)
+                .map(String::as_str)
+                .ok_or_else(|| unsupported(&format!("{token} without a value")))?;
+            if !is_valid_lint_name(lint) {
+                return Err(unsupported(lint));
+            }
+            args.clippy_args.push(format!("{canon}={lint}"));
+            index += 1;
+            continue;
+        }
+        if token == "--cap-lints" {
+            index += 1;
+            let level = tail
+                .get(index)
+                .map(String::as_str)
+                .ok_or_else(|| unsupported("--cap-lints without a value"))?;
+            if !matches!(level, "allow" | "warn" | "deny" | "forbid") {
+                return Err(unsupported(level));
+            }
+            args.clippy_args.push(format!("--cap-lints={level}"));
+            index += 1;
+            continue;
+        }
+        if let Some(level) = token.strip_prefix("--cap-lints=") {
+            if !matches!(level, "allow" | "warn" | "deny" | "forbid") {
+                return Err(unsupported(token));
+            }
+            args.clippy_args.push(format!("--cap-lints={level}"));
+            index += 1;
+            continue;
+        }
+        let attached = token
+            .strip_prefix("--deny=")
+            .map(|v| ("--deny", v))
+            .or_else(|| token.strip_prefix("--warn=").map(|v| ("--warn", v)))
+            .or_else(|| token.strip_prefix("--allow=").map(|v| ("--allow", v)))
+            .or_else(|| token.strip_prefix("--forbid=").map(|v| ("--forbid", v)))
+            .or_else(|| {
+                token
+                    .strip_prefix("--force-warn=")
+                    .map(|v| ("--force-warn", v))
+            })
+            .or_else(|| token.strip_prefix("-D").map(|v| ("--deny", v)))
+            .or_else(|| token.strip_prefix("-W").map(|v| ("--warn", v)))
+            .or_else(|| token.strip_prefix("-A").map(|v| ("--allow", v)))
+            .or_else(|| token.strip_prefix("-F").map(|v| ("--forbid", v)));
+        if let Some((canon, lint)) = attached {
+            if !is_valid_lint_name(lint) {
+                return Err(unsupported(token));
+            }
+            args.clippy_args.push(format!("{canon}={lint}"));
+            index += 1;
+            continue;
+        }
+        return Err(unsupported(token));
+    }
+    Ok(())
+}
+
 fn push_features(out: &mut Vec<String>, list: &str) {
     out.extend(
         list.split([',', ' '])
@@ -243,7 +344,15 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(parse_engine_argv(&argv("xqua clippy")).unwrap().is_none());
+        let clippy = parse_engine_argv(&argv("xqua clippy")).unwrap().unwrap();
+        assert_eq!(clippy.mode, Mode::Clippy);
+        assert!(!clippy.no_deps);
+        assert!(clippy.clippy_args.is_empty());
+        assert!(
+            parse_engine_argv(&argv("xqua clippy --via cargo -- -D warnings"))
+                .unwrap()
+                .is_none()
+        );
         for bad in [
             "--target",
             "--profile",
@@ -333,6 +442,93 @@ mod tests {
         ] {
             let err = parse_engine_argv(&argv(&format!("xqua test --doc {sel}"))).unwrap_err();
             assert_eq!(err.code, "conformance.argv_unsupported", "{sel}");
+        }
+    }
+
+    #[test]
+    fn test_engine_argv_clippy() {
+        let args = parse_engine_argv(&argv(
+            "xqua clippy --workspace --all-targets --no-deps -- -D warnings -W clippy::pedantic -A clippy::needless-return -F unsafe_code --force-warn clippy::all --cap-lints=warn",
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(args.mode, Mode::Clippy);
+        assert!(args.workspace);
+        assert!(args.all_targets);
+        assert!(args.no_deps);
+        assert_eq!(
+            args.clippy_args,
+            [
+                "--deny=warnings",
+                "--warn=clippy::pedantic",
+                "--allow=clippy::needless-return",
+                "--forbid=unsafe_code",
+                "--force-warn=clippy::all",
+                "--cap-lints=warn",
+            ]
+        );
+
+        // Equivalent spellings normalize identically while preserving order.
+        let s1 = parse_engine_argv(&argv("xqua clippy -- -D warnings -A clippy::all"))
+            .unwrap()
+            .unwrap();
+        let s2 = parse_engine_argv(&argv("xqua clippy -- -Dwarnings --allow=clippy::all"))
+            .unwrap()
+            .unwrap();
+        let s3 = parse_engine_argv(&argv("xqua clippy -- --deny=warnings -Aclippy::all"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(s1.clippy_args, s2.clippy_args);
+        assert_eq!(s2.clippy_args, s3.clippy_args);
+
+        let rev = parse_engine_argv(&argv("xqua clippy -- -A clippy::all -D warnings"))
+            .unwrap()
+            .unwrap();
+        assert_ne!(s1.clippy_args, rev.clippy_args);
+
+        // --no-deps is accepted after -- too, and never enters clippy_args.
+        let post = parse_engine_argv(&argv("xqua clippy -- --no-deps -D warnings"))
+            .unwrap()
+            .unwrap();
+        assert!(post.no_deps);
+        assert_eq!(post.clippy_args, ["--deny=warnings"]);
+
+        // --no-deps is refused on build, check, and test.
+        for sub in ["build", "check", "test"] {
+            let err = parse_engine_argv(&argv(&format!("xqua {sub} --no-deps"))).unwrap_err();
+            assert_eq!(err.code, "conformance.argv_unsupported", "{sub}");
+        }
+
+        // Gate --json / --in refusal applies to clippy.
+        let err = parse_engine_argv(&argv("xqua clippy --json")).unwrap_err();
+        assert_eq!(err.code, "gate.bridge_argv");
+
+        // Refused pre-`--` and post-`--` tokens on clippy.
+        for bad in [
+            "xqua clippy --fix",
+            "xqua clippy --explain clippy::all",
+            "xqua clippy --doc",
+            "xqua clippy --no-run",
+            "xqua clippy --no-fail-fast",
+            "xqua clippy positional",
+            "xqua clippy -- --fix",
+            "xqua clippy -- --out-dir /tmp",
+            "xqua clippy -- --emit=link",
+            "xqua clippy -- -o /tmp/a",
+            "xqua clippy -- -C opt-level=2",
+            "xqua clippy -- --cfg foo",
+            "xqua clippy -- @argfile",
+            "xqua clippy -- -D -bad",
+            "xqua clippy -- -D @file",
+            "xqua clippy -- -D",
+            "xqua clippy -- --deny=",
+            "xqua clippy -- --cap-lints=bogus",
+            "xqua clippy -- --cap-lints bogus",
+            "xqua clippy -- bare",
+        ] {
+            let err = parse_engine_argv(&argv(bad)).unwrap_err();
+            assert_eq!(err.code, "conformance.argv_unsupported", "{bad}");
+            assert!(err.message.contains("--via cargo"), "{bad}");
         }
     }
 }

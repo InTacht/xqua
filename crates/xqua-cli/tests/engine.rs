@@ -2515,9 +2515,15 @@ fn test_via_routing() {
     let data = json(&bridge)["data"].clone();
     assert!(data["buildkey"].is_string(), "{data}");
     assert!(data.get("enginekey").is_none_or(Value::is_null));
+    let clippy = engine_ok(&fx, &["clippy"]);
+    assert!(clippy["enginekey"].is_string(), "{clippy}");
+    let clippy_bridge = engine(&fx, &["clippy", "--via", "cargo"]);
+    ok(&clippy_bridge, "bridge clippy");
+    let clippy_data = json(&clippy_bridge)["data"].clone();
+    assert!(clippy_data["buildkey"].is_string(), "{clippy_data}");
     for args in [
-        &["clippy", "--json"][..],
         &["build", "--json", "--via", "native"][..],
+        &["clippy", "--json", "--via", "native"][..],
     ] {
         let out = xqua(&fx.home, &fx.ws, args);
         assert_eq!(out.status.code(), Some(2), "{args:?}");

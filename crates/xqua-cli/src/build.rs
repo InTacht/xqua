@@ -1,5 +1,5 @@
-//! `xqua build|check|test` (the native engine) and `xqua build|check|test|clippy
-//! --via cargo` (the temporary cargo bridge).
+//! `xqua build|check|test|clippy` (the native engine) and
+//! `xqua build|check|test|clippy --via cargo` (the temporary cargo bridge).
 //!
 //! The CLI resolves the session, checkout, and root, hands the bridge a plain
 //! context, appends the events the bridge reports, runs the one cargo action
@@ -44,7 +44,7 @@ pub struct BridgeCliArgs {
     #[arg(long)]
     pub json: bool,
     /// `cargo` runs the temporary bridge; without `--via` the native engine
-    /// runs `build`, `check`, and `test`.
+    /// runs `build`, `check`, `test`, and `clippy`.
     #[arg(long, value_name = "ENGINE")]
     pub via: Option<String>,
     /// Arguments passed to cargo.
@@ -424,7 +424,7 @@ pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Valu
     let args = xqua_bridge::parse_bridge_argv(&cli.argv)?.ok_or_else(|| {
         Error::operational(
             "conformance.unsupported",
-            "the native engine does not run clippy; use --via cargo",
+            "unsupported build invocation; use --via cargo or drop --via for the native engine",
         )
     })?;
     let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
@@ -896,9 +896,9 @@ fn io_value() -> Value {
     json!({"fsyncs": io.fsyncs, "dirs_read": io.dirs_read})
 }
 
-/// Run `xqua build|check|test` on the native engine and seal its action evidence.
-/// This is the only production site that constructs [`xqua_os::WriteAhead`]
-/// and [`xqua_os::WalFs`].
+/// Run `xqua build|check|test|clippy` on the native engine and seal its action
+/// evidence. This is the only production site that constructs
+/// [`xqua_os::WriteAhead`] and [`xqua_os::WalFs`].
 fn run_engine(
     home: &Home,
     host: &Host<'_>,

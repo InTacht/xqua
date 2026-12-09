@@ -115,7 +115,7 @@ pub struct UnitReport {
     pub unit: String,
     /// `lib`, `bin`, `proc-macro`, `build-script`, or `run`.
     pub kind: &'static str,
-    /// `check`, `build`, or `run`.
+    /// `check`, `build`, `clippy`, or `run`.
     pub mode: &'static str,
     /// The unit's pre key.
     pub pre: String,
@@ -285,7 +285,7 @@ pub fn prepare(
     .ok_or_else(|| {
         Error::operational(
             "engine.busy",
-            "another xqua build or check is running in this checkout",
+            "another xqua build, check, test, or clippy is running in this checkout",
         )
     })?;
     crate::plan::resolve(host, home, &mut plan)?;
@@ -478,6 +478,7 @@ struct Coordinator<'r> {
     failure: Option<(i32, &'static str, Option<String>)>,
     linker: Option<String>,
     rustc_tool: ToolId,
+    clippy_tool: Option<ToolId>,
     worker_ranks: BTreeSet<u8>,
     store: &'r Store,
     /// `[jobs].cpu`: `NUM_JOBS` of every portable run.
@@ -597,6 +598,14 @@ impl PreparedEngine {
             &plan.inputs.toolchain.rustc,
             plan.inputs.toolchain.identity.id.clone(),
         )?;
+        let clippy_tool = match &plan.clippy_driver {
+            Some(driver) => Some(tool_at(
+                "clippy-driver",
+                driver,
+                plan.inputs.toolchain.identity.id.clone(),
+            )?),
+            None => None,
+        };
         let mut co = Coordinator {
             host,
             cas,
@@ -640,6 +649,7 @@ impl PreparedEngine {
             failure: None,
             linker: None,
             rustc_tool,
+            clippy_tool,
             worker_ranks: BTreeSet::new(),
             store: &store,
             home_cpu: config.jobs_cpu.max(1),
@@ -850,6 +860,10 @@ impl PreparedEngine {
                 store_bytes_source,
                 shared_from: &shared_from,
                 tests: tests.as_ref(),
+                clippy_driver: co
+                    .clippy_tool
+                    .as_ref()
+                    .map(|tool| (tool.tool_path.as_path(), tool.file_hash.as_str())),
             },
             &confirmed,
         )?;
@@ -1916,6 +1930,7 @@ impl Coordinator<'_> {
     fn static_portable(&self, unit: usize) -> bool {
         let graph = self.graph();
         graph.pkg(unit).registry.is_some()
+            && graph.units[unit].key.mode != UnitMode::Clippy
             && matches!(
                 graph.units[unit].key.target,
                 Target::Lib | Target::BuildScript | Target::Run
@@ -2150,6 +2165,42 @@ impl Coordinator<'_> {
             .and_then(|i| invocation.argv.get(i + 1))
             .cloned()
             .unwrap_or_default();
+        let wrapper_key = if u.key.mode == UnitMode::Clippy {
+            let tool = self
+                .clippy_tool
+                .as_ref()
+                .expect("clippy_tool resolved for Clippy mode");
+            let mut clippy_configs: BTreeMap<String, String> = BTreeMap::new();
+            let pkg_dir = &graph.pkg(unit).manifest.dir;
+            let ws_root = &self.plan.inputs.workspace_root;
+            for candidate in clippy_config_candidates(pkg_dir, ws_root) {
+                let digest = match clock::stat(&candidate).map_err(io("engine.hash"))? {
+                    Some(st) if !st.is_dir => self
+                        .stat
+                        .file(&candidate)
+                        .map_err(io("engine.hash"))?
+                        .map(|h| h.blob)
+                        .unwrap_or_else(|| ABSENT.to_string()),
+                    _ => ABSENT.to_string(),
+                };
+                clippy_configs.insert(self.tokens.apply(&candidate.to_string_lossy()), digest);
+            }
+            Some(keys::key(
+                keys::CLIPPY_WRAPPER,
+                &[
+                    tool.file_hash.as_bytes(),
+                    &keys::canon(&self.plan.args.clippy_args),
+                    &[u8::from(u.primary)],
+                    &keys::canon(&clippy_configs),
+                ],
+            ))
+        } else {
+            None
+        };
+        let wrapper_bytes: &[u8] = match &wrapper_key {
+            Some(k) => k.as_bytes(),
+            None => b"none",
+        };
         let pre_in = |scope: &str| {
             RustcPre {
                 toolchain_id: &self.plan.inputs.toolchain.identity.id,
@@ -2157,6 +2208,7 @@ impl Coordinator<'_> {
                 emit: u.emit,
                 argv_norm: &argv_norm,
                 env_norm: &env_norm,
+                wrapper: wrapper_bytes,
                 scope,
                 closure_digests: &closure_digests,
                 script_digests: &script_digests,
@@ -2499,7 +2551,13 @@ impl Coordinator<'_> {
             }
             let out = rustc_args::artifacts(graph, &self.layout, unit).out_dir;
             std::fs::create_dir_all(&out).map_err(io("engine.out_dir"))?;
-            self.rustc_tool.clone()
+            if graph.units[unit].key.mode == UnitMode::Clippy {
+                self.clippy_tool
+                    .clone()
+                    .expect("clippy_tool resolved for Clippy mode")
+            } else {
+                self.rustc_tool.clone()
+            }
         };
         let pipelined = graph.is_rlib(unit) && graph.units[unit].key.mode == UnitMode::Build;
         let inherit = match &self.claims[unit] {
@@ -2561,6 +2619,19 @@ impl Coordinator<'_> {
             ro.push(dir);
         }
         ro.push(self.plan.inputs.toolchain.rustc.clone());
+        if let Some(driver) = &self.plan.clippy_driver {
+            if let Some(dir) = xqua_os::toolchain_root(driver)
+                && !ro.contains(&dir)
+            {
+                ro.push(dir);
+            }
+            if let Some(dir) = xqua_os::toolchain_link_root(driver)
+                && !ro.contains(&dir)
+            {
+                ro.push(dir);
+            }
+            ro.push(driver.clone());
+        }
         for pkg in &self.plan.graph.packages {
             if pkg.registry.is_none() && !pkg.manifest.dir.starts_with(root) {
                 ro.push(pkg.manifest.dir.clone());
@@ -2804,6 +2875,17 @@ impl Coordinator<'_> {
             for name in info.env.keys() {
                 env_deps.insert(name.clone(), self.env_value(unit, name));
             }
+            if graph.units[unit].key.mode == UnitMode::Clippy {
+                let pkg_dir = &graph.pkg(unit).manifest.dir;
+                let ws_root = &self.plan.inputs.workspace_root;
+                for candidate in clippy_config_candidates(pkg_dir, ws_root) {
+                    if let Some(st) = clock::stat(&candidate).map_err(io("engine.hash"))?
+                        && window_racy(&st, t0)
+                    {
+                        racy = true;
+                    }
+                }
+            }
             let mut produced = self.produced[unit].clone().unwrap_or_default();
             for (name, path) in self.output_paths(unit) {
                 let digest = self
@@ -2989,6 +3071,23 @@ fn window_racy(stat: &Stat, t0: &[Sentinel]) -> bool {
         Some(sentinel) => clock::racy(stat, sentinel),
         None => true,
     }
+}
+
+/// Candidate `.clippy.toml` and `clippy.toml` paths along `pkg_dir..=workspace_root`
+/// (or only `pkg_dir` when `pkg_dir` is outside `workspace_root`).
+fn clippy_config_candidates(pkg_dir: &Path, workspace_root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let inside = pkg_dir.starts_with(workspace_root);
+    let mut dir = Some(pkg_dir);
+    while let Some(d) = dir {
+        out.push(d.join(".clippy.toml"));
+        out.push(d.join("clippy.toml"));
+        if !inside || d == workspace_root {
+            break;
+        }
+        dir = d.parent();
+    }
+    out
 }
 
 /// The value an env-dep name had for a rustc unit: its own environment,
