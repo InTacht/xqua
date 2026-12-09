@@ -1,0 +1,91 @@
+name: 'Setup xqua'
+description: 'Install and cache a SHA-256 verified xqua CLI binary on Linux, macOS, and Windows runners.'
+author: 'InTacht Labs'
+
+branding:
+  icon: 'package'
+  color: 'blue'
+
+inputs:
+  version:
+    description: 'Release version to install ("latest" or strict SemVer such as "0.1.4", "v0.1.4", "0.2.0-rc.1").'
+    required: false
+    default: 'latest'
+  token:
+    description: 'GitHub token sent only to the GitHub Releases API when resolving "latest".'
+    required: false
+    default: ${{ github.token }}
+  cache:
+    description: 'Cache the verified xqua binary directory with actions/cache ("true" or "false").'
+    required: false
+    default: 'true'
+
+outputs:
+  version:
+    description: 'Resolved xqua SemVer version without a leading "v".'
+    value: ${{ steps.resolve-unix.outputs.version || steps.resolve-win.outputs.version }}
+  bin-path:
+    description: 'Absolute path to the installed xqua binary.'
+    value: ${{ steps.resolve-unix.outputs.bin-path || steps.resolve-win.outputs.bin-path }}
+  cache-hit:
+    description: 'Whether the binary was reused from local tool cache or actions/cache ("true" or "false").'
+    value: ${{ steps.install-unix.outputs.cache-hit || steps.install-win.outputs.cache-hit }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Resolve xqua release (Unix)
+      id: resolve-unix
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_CACHE: ${{ inputs.cache }}
+        INPUT_TOKEN: ${{ inputs.token }}
+      run: bash "$GITHUB_ACTION_PATH/.github/actions/setup/setup.sh" resolve
+
+    - name: Resolve xqua release (Windows)
+      id: resolve-win
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_CACHE: ${{ inputs.cache }}
+        INPUT_TOKEN: ${{ inputs.token }}
+      run: '& "$env:GITHUB_ACTION_PATH/.github/actions/setup/setup.ps1" -Phase resolve'
+
+    - name: Cache xqua binary
+      id: cache-bin
+      if: inputs.cache == 'true' && (steps.resolve-unix.outputs.local-hit || steps.resolve-win.outputs.local-hit) != 'true'
+      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      with:
+        path: ${{ steps.resolve-unix.outputs.install-dir || steps.resolve-win.outputs.install-dir }}
+        key: xqua-bin-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.resolve-unix.outputs.version || steps.resolve-win.outputs.version }}
+
+    - name: Install xqua binary (Unix)
+      id: install-unix
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        RESOLVED_VERSION: ${{ steps.resolve-unix.outputs.version }}
+        TARGET_TRIPLE: ${{ steps.resolve-unix.outputs.triple }}
+        BIN_NAME: ${{ steps.resolve-unix.outputs.bin-name }}
+        INSTALL_DIR: ${{ steps.resolve-unix.outputs.install-dir }}
+        BIN_PATH: ${{ steps.resolve-unix.outputs.bin-path }}
+        LOCAL_HIT: ${{ steps.resolve-unix.outputs.local-hit }}
+        CACHE_HIT: ${{ steps.cache-bin.outputs.cache-hit }}
+      run: bash "$GITHUB_ACTION_PATH/.github/actions/setup/setup.sh" install
+
+    - name: Install xqua binary (Windows)
+      id: install-win
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        RESOLVED_VERSION: ${{ steps.resolve-win.outputs.version }}
+        TARGET_TRIPLE: ${{ steps.resolve-win.outputs.triple }}
+        BIN_NAME: ${{ steps.resolve-win.outputs.bin-name }}
+        INSTALL_DIR: ${{ steps.resolve-win.outputs.install-dir }}
+        BIN_PATH: ${{ steps.resolve-win.outputs.bin-path }}
+        LOCAL_HIT: ${{ steps.resolve-win.outputs.local-hit }}
+        CACHE_HIT: ${{ steps.cache-bin.outputs.cache-hit }}
+      run: '& "$env:GITHUB_ACTION_PATH/.github/actions/setup/setup.ps1" -Phase install'
