@@ -41,12 +41,12 @@ An installed release updates with `xqua upgrade`, which installs the newest comp
 Install a SHA-256 verified `xqua` binary on Linux (`x86_64`, `arm64`), macOS (`arm64`, `x86_64`), and Windows (`x86_64`) runners:
 
 ```yaml
-- uses: InTacht/xqua@v0.1.4
+- uses: InTacht/xqua@v0
   with:
-    version: latest # or a pinned SemVer tag such as 0.1.4
+    version: latest # or a pinned SemVer tag such as 0.1.5
 ```
 
-Pin an exact release tag (such as `InTacht/xqua@v0.1.4`) or 40-character commit SHA. Set `cache: 'false'` in security-sensitive workflows to verify the archive against `SHA256SUMS` on every run instead of restoring from `actions/cache`.
+`@v0` floats to the latest `v0.x` release; pin an exact tag (`InTacht/xqua@v0.1.5`) or a 40-character commit SHA when you need an immutable action ref. Set `cache: 'false'` in security-sensitive workflows to verify the archive against `SHA256SUMS` on every run instead of restoring from `actions/cache`.
 
 ### Build from source
 

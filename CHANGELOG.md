@@ -7,9 +7,12 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-09
+
 ### Added
 
 - Public composite GitHub Action (`action.yml`, `.github/actions/setup/setup.sh`, `.github/actions/setup/setup.ps1`) supporting Linux (`x86_64`, `arm64`), macOS (`arm64`, `x86_64`), and Windows (`x86_64`) with strict input and origin validation, mandatory `SHA256SUMS` verification on download, optional SHA-pinned `actions/cache` binary caching, and 4-platform CI dogfooding.
+- Automatic floating major tag (`v<major>`, starting with `v0`) updates in `.github/workflows/release.yml` when publishing the highest stable SemVer release on a major line, with `on.push.tags` scoped to `v*.*.*` so updating `v<major>` never re-triggers the release workflow.
 
 ## [0.1.4] - 2026-12-09
 

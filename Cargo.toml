@@ -23,7 +23,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 rust-version = "1.97"
 authors = ["InTacht Labs <https://intacht.com>"]
@@ -33,7 +33,7 @@ readme = "README.md"
 repository = "https://github.com/InTacht/xqua"
 
 [workspace.dependencies]
-xqua-rs = { path = "crates/xqua-rs", version = "0.1.4" }
+xqua-rs = { path = "crates/xqua-rs", version = "0.1.5" }
 xqua-sim = { path = "crates/xqua-sim" }
 xqua-os = { path = "crates/xqua-os" }
 xqua-os-sim = { path = "crates/xqua-os-sim" }
@@ -43,10 +43,10 @@ xqua-record = { path = "crates/xqua-record" }
 xqua-git = { path = "crates/xqua-git" }
 xqua-workspace = { path = "crates/xqua-workspace" }
 xqua-session = { path = "crates/xqua-session" }
-xqua-build = { path = "crates/xqua-build", version = "0.1.4" }
-xqua-daemon = { path = "crates/xqua-daemon", version = "0.1.4" }
-xqua-eco-rust = { path = "crates/xqua-eco-rust", version = "0.1.4" }
-xqua-fetch = { path = "crates/xqua-fetch", version = "0.1.4" }
+xqua-build = { path = "crates/xqua-build", version = "0.1.5" }
+xqua-daemon = { path = "crates/xqua-daemon", version = "0.1.5" }
+xqua-eco-rust = { path = "crates/xqua-eco-rust", version = "0.1.5" }
+xqua-fetch = { path = "crates/xqua-fetch", version = "0.1.5" }
 xqua-bridge = { path = "crates/xqua-bridge" }
 xqua-engine = { path = "crates/xqua-engine" }
 xqua-test-support = { path = "crates/xqua-test-support" }
