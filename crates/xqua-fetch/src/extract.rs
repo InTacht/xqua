@@ -158,6 +158,7 @@ pub fn extract(
             ));
         }
         let relative = rest.join("/");
+        validate_path(&relative)?;
         let mode = entry
             .header()
             .mode()
@@ -538,69 +539,8 @@ pub fn publish(
 /// Validate one tar path and return its components. Every rejection uses the
 /// spec's code.
 fn validate_path(path: &str) -> Result<Vec<&str>> {
-    if path.is_empty() {
-        return Err(Error::invariant("crate.unsafe_entry", "an empty path"));
-    }
-    if path.starts_with('/') || path.starts_with('\\') || path.starts_with("//") {
-        return Err(Error::invariant(
-            "crate.unsafe_entry",
-            format!("{path}: absolute or UNC path"),
-        ));
-    }
-    if path.contains('\\') {
-        return Err(Error::invariant(
-            "crate.unsafe_entry",
-            format!("{path}: a backslash is not allowed"),
-        ));
-    }
-    if path.contains('\0') {
-        return Err(Error::invariant(
-            "crate.unsafe_entry",
-            format!("{path}: NUL is not allowed"),
-        ));
-    }
-    let bytes = path.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return Err(Error::invariant(
-            "crate.unsafe_entry",
-            format!("{path}: a drive prefix is not allowed"),
-        ));
-    }
-    let mut components = Vec::new();
-    for component in path.split('/') {
-        if component.is_empty() || component == "." || component == ".." {
-            return Err(Error::invariant(
-                "crate.unsafe_entry",
-                format!("{path}: empty, dot, or parent component"),
-            ));
-        }
-        if component.ends_with('.') || component.ends_with(' ') {
-            return Err(Error::invariant(
-                "crate.unsafe_entry",
-                format!("{path}: a component ends in a dot or space"),
-            ));
-        }
-        if is_reserved_device(component) {
-            return Err(Error::invariant(
-                "crate.unsafe_entry",
-                format!("{path}: a reserved Windows device name"),
-            ));
-        }
-        components.push(component);
-    }
-    Ok(components)
-}
-
-fn is_reserved_device(component: &str) -> bool {
-    let stem = component.split('.').next().unwrap_or(component);
-    let upper = stem.to_ascii_uppercase();
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
-        return true;
-    }
-    let rest = upper
-        .strip_prefix("COM")
-        .or_else(|| upper.strip_prefix("LPT"));
-    matches!(rest, Some(digit) if digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit() && digit != "0")
+    xqua_cas::validate_crate_entry_path(path)
+        .map_err(|why| Error::invariant("crate.unsafe_entry", format!("{path}: {why}")))
 }
 
 /// Duplicate, case-collision, and file/directory conflict tracking.

@@ -227,14 +227,14 @@ pub fn plan(
     let target = HOST_TRIPLE.to_string();
     let (cfgs, sysroot) = host_cfg(host, home, &inputs)?;
     check_configs(&inputs, &target, &cfgs)?;
-    let root_manifest = inputs.workspace.manifest_path.clone();
-    let root = build_manifest::parse_root(host, &root_manifest)?;
-    let profile = match (args.mode, args.release) {
-        (crate::Mode::Test, false) => ProfileName::Test,
-        (crate::Mode::Test, true) => ProfileName::Bench,
-        (_, false) => ProfileName::Dev,
-        (_, true) => ProfileName::Release,
+    let (profile, profile_name) = match (args.mode, args.release) {
+        (crate::Mode::Test, false) => (ProfileName::Test, "test"),
+        (crate::Mode::Test, true) => (ProfileName::Bench, "bench"),
+        (_, false) => (ProfileName::Dev, "dev"),
+        (_, true) => (ProfileName::Release, "release"),
     };
+    let root_manifest = inputs.workspace.manifest_path.clone();
+    let root = build_manifest::parse_root_for_profile(host, &root_manifest, Some(profile_name))?;
     let enginekey = enginekey(
         &ctx.checkout_id,
         &inputs.toolchain.identity.id,

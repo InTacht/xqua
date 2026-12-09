@@ -1723,3 +1723,83 @@ fn test_links_override_refused() {
     assert_eq!(parsed.linkers.len(), 1);
     assert_eq!(parsed.rustflags.len(), 1);
 }
+
+#[test]
+fn test_vendor_materialize_dot_dot_filenames_and_rejects_unsafe_or_colliding() {
+    let dir = scratch("vendor-dot-dot");
+    let home = home_at(&dir.join("home"), "[gc]\ngrace_secs = 0\n");
+    let host = real_host();
+    let cas = Cas::new(&home, &host);
+
+    let make_tree = |entries: &[(&str, &[u8])]| -> LockedTree {
+        let mut json_entries = Vec::new();
+        for (path, bytes) in entries {
+            let blob = cas.put_blob(bytes).expect("blob");
+            json_entries.push(serde_json::json!({
+                "path": path,
+                "kind": "file",
+                "size": bytes.len() as u64,
+                "blob": blob.as_str(),
+                "exec": false,
+            }));
+        }
+        let manifest = xqua_cas::canonical_json(&serde_json::json!({
+            "v": 1,
+            "entries": json_entries,
+        }))
+        .expect("manifest");
+        LockedTree {
+            name: "rolldown".to_string(),
+            version: "1.2.13".to_string(),
+            checksum: "a".repeat(64),
+            tree: cas.put_tree(&manifest).expect("put_tree"),
+        }
+    };
+
+    // Legitimate `..y.js`, `a..b.rs`, `.cargo_vcs_info.json`, and `dir/a:b` materialize cleanly.
+    let good = make_tree(&[
+        ("Cargo.toml", b"[package]\nname = \"rolldown\"\n"),
+        (".cargo_vcs_info.json", b"{}"),
+        ("dir/a:b", b"colon"),
+        ("src/a..b.rs", b"// ok\n"),
+        (
+            "tests/rolldown/errors/preserve_modules_dot_dot_name/..y.js",
+            b"export default 1;\n",
+        ),
+    ]);
+    let (_, bytes) = vendor::materialize(&host, &home, &cas, VID, &[good]).expect("materialize");
+    assert!(bytes > 0);
+    let top = vendor::dir(&home, VID);
+    assert!(
+        top.join("rolldown-1.2.13/tests/rolldown/errors/preserve_modules_dot_dot_name/..y.js")
+            .exists()
+    );
+    assert!(top.join("rolldown-1.2.13/dir/a:b").exists());
+    assert!(vendor::verify(&host, &home, VID).expect("verify").is_some());
+
+    // Unsafe crate paths, `.cargo-checksum.json`, duplicates, and file/dir collisions in both
+    // insertion orders are all rejected with `cas.corrupt`.
+    type EntryList = &'static [(&'static str, &'static [u8])];
+    let bad_cases: &[(&str, EntryList)] = &[
+        ("checksum entry", &[(".cargo-checksum.json", b"{}")]),
+        ("reserved device", &[("CON", b"x")]),
+        ("trailing dot", &[("bad.", b"x")]),
+        ("trailing space", &[("bad ", b"x")]),
+        ("duplicate", &[("src/lib.rs", b"a"), ("src/lib.rs", b"b")]),
+        (
+            "file then dir collision",
+            &[("a", b"file"), ("a/b", b"nested")],
+        ),
+        (
+            "dir then file collision",
+            &[("a/b", b"nested"), ("a", b"file")],
+        ),
+    ];
+    for (idx, (label, entries)) in bad_cases.iter().enumerate() {
+        let vid = format!("{idx:032x}");
+        let tree = make_tree(entries);
+        let err = vendor::materialize(&host, &home, &cas, &vid, &[tree]).expect_err(label);
+        assert_eq!(err.code, "cas.corrupt", "{label}");
+        assert_eq!(err.exit, 4, "{label}");
+    }
+}

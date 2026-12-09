@@ -1830,3 +1830,147 @@ fn test_cas_io_error_is_not_corruption() {
         assert!(cas.verify(true).expect("verify").ok(), "{what}");
     }
 }
+
+#[test]
+fn test_tree_entry_path_validation_and_cas_enforcement() {
+    use xqua_cas::{TreeHash, validate_crate_entry_path, validate_tree_entry_path};
+
+    for ok_path in [
+        "tests/rolldown/errors/preserve_modules_dot_dot_name/..y.js",
+        "..y.js",
+        "src/a..b.rs",
+        ".cargo_vcs_info.json",
+        "dir/a:b",
+    ] {
+        assert!(validate_tree_entry_path(ok_path).is_ok(), "tree: {ok_path}");
+        assert!(
+            validate_crate_entry_path(ok_path).is_ok(),
+            "crate: {ok_path}"
+        );
+    }
+
+    for bad_tree_path in [
+        "",
+        "/abs",
+        "dir/",
+        "../escape",
+        "a/../b",
+        "./a",
+        "a/./b",
+        "a//b",
+        "a\\b",
+        "a\0b",
+        "a\nb",
+        "a\x1fb",
+        "a\x7fb",
+        "C:foo",
+        "C:/foo",
+    ] {
+        assert!(
+            validate_tree_entry_path(bad_tree_path).is_err(),
+            "tree must reject {bad_tree_path:?}"
+        );
+        assert!(
+            validate_crate_entry_path(bad_tree_path).is_err(),
+            "crate must reject {bad_tree_path:?}"
+        );
+    }
+
+    for bad_crate_path in [
+        ".cargo-checksum.json",
+        "x.",
+        "x ",
+        "...",
+        "CON",
+        "dir/com1.txt",
+        "dir/NUL.rs",
+    ] {
+        assert!(
+            validate_crate_entry_path(bad_crate_path).is_err(),
+            "crate must reject {bad_crate_path:?}"
+        );
+    }
+
+    let f = sim_fixture(3600);
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let cas = Cas::new(&f.home, &host);
+    let blob = cas.put_blob(b"ok").expect("blob");
+
+    // Valid manifest with `..y.js`, `a..b.rs`, `.cargo_vcs_info.json`, and `dir/a:b`.
+    let good = canonical_json(&json!({
+        "v": 1,
+        "entries": [
+            {"path": ".cargo_vcs_info.json", "kind": "file", "size": 2, "blob": blob.as_str(), "exec": false},
+            {"path": "dir/a:b", "kind": "file", "size": 2, "blob": blob.as_str(), "exec": false},
+            {"path": "src/a..b.rs", "kind": "file", "size": 2, "blob": blob.as_str(), "exec": false},
+            {"path": "tests/rolldown/errors/preserve_modules_dot_dot_name/..y.js", "kind": "file", "size": 2, "blob": blob.as_str(), "exec": false},
+        ]
+    }))
+    .expect("good manifest");
+    let good_key = cas.put_tree(&good).expect("put good tree");
+    assert_eq!(cas.get_tree(&good_key).expect("get good tree"), good);
+    assert!(cas.verify(true).expect("verify good").ok());
+
+    // Invalid entry paths are rejected before publishing or creating `.part` files.
+    for bad_path in [
+        "../escape",
+        "./a",
+        "a//b",
+        "a\\b",
+        "a\0b",
+        "a\x07b",
+        "C:foo",
+    ] {
+        let bad = canonical_json(&json!({
+            "v": 1,
+            "entries": [
+                {"path": bad_path, "kind": "file", "size": 2, "blob": blob.as_str(), "exec": false}
+            ]
+        }))
+        .expect("bad manifest");
+        let err = cas.put_tree(&bad).expect_err(bad_path);
+        assert_eq!(err.code, "cas.corrupt", "{bad_path}");
+        assert_eq!(err.exit, 4, "{bad_path}");
+        let key = tree_key(&bad);
+        assert!(f.fs.metadata(&tree_path(&f.home, &key)).is_err());
+    }
+    assert!(
+        f.fs.read_dir(&f.home.cas_tmp())
+            .unwrap_or_default()
+            .is_empty(),
+        "put_tree must reject invalid manifests before creating .part files"
+    );
+
+    // Hash-valid tree on disk with an unsafe entry path is quarantined by get_tree and verify(true).
+    let poisoned = canonical_json(&json!({
+        "v": 1,
+        "entries": [
+            {"path": "../escape", "kind": "file", "size": 2, "blob": blob.as_str(), "exec": false}
+        ]
+    }))
+    .expect("poisoned manifest");
+    let poisoned_key_str = tree_key(&poisoned);
+    let poisoned_key = TreeHash::parse(poisoned_key_str.clone()).expect("tree hash");
+    let poisoned_path = tree_path(&f.home, &poisoned_key_str);
+    f.fs.create_dir_all(poisoned_path.parent().expect("parent"))
+        .expect("dir");
+    f.fs.write_new(&poisoned_path, &poisoned, FileMode::Private)
+        .expect("write poisoned");
+    let err = cas.get_tree(&poisoned_key).expect_err("get poisoned");
+    assert_eq!(err.code, "cas.corrupt");
+    assert_eq!(err.exit, 4);
+    assert!(f.fs.metadata(&poisoned_path).is_err(), "quarantined");
+
+    f.fs.write_new(&poisoned_path, &poisoned, FileMode::Private)
+        .expect("rewrite poisoned");
+    let report = cas.verify(true).expect("verify");
+    assert_eq!(report.corrupt, vec![format!("tree:{poisoned_key_str}")]);
+    assert!(
+        f.fs.metadata(&poisoned_path).is_err(),
+        "quarantined by verify"
+    );
+}

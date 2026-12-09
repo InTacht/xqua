@@ -524,16 +524,43 @@ pub(crate) fn materialize(
                 Error::invariant("cas.corrupt", format!("tree {} has no entries", tree.tree))
             })?;
         let mut checks = BTreeMap::new();
+        let mut seen_dirs: BTreeSet<String> = BTreeSet::new();
         fs.create_dir_all(&package_dir).map_err(io)?;
         dirs.insert(package_dir.clone());
         for entry in entries {
             let path = entry.get("path").and_then(Value::as_str).unwrap_or("");
             let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
-            if kind != "file" || path.is_empty() || path.starts_with('/') || path.contains("..") {
+            if kind != "file" {
                 return Err(Error::invariant(
                     "cas.corrupt",
                     format!("tree {} has an unusable entry {path:?}", tree.tree),
                 ));
+            }
+            let components = xqua_cas::validate_crate_entry_path(path).map_err(|why| {
+                Error::invariant(
+                    "cas.corrupt",
+                    format!("tree {} has an unusable entry {path:?}: {why}", tree.tree),
+                )
+            })?;
+            if checks.contains_key(path) || seen_dirs.contains(path) {
+                return Err(Error::invariant(
+                    "cas.corrupt",
+                    format!("tree {} has a conflicting entry {path:?}", tree.tree),
+                ));
+            }
+            let mut prefix = String::new();
+            for component in &components[..components.len().saturating_sub(1)] {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(component);
+                if checks.contains_key(&prefix) {
+                    return Err(Error::invariant(
+                        "cas.corrupt",
+                        format!("tree {} has a conflicting entry {path:?}", tree.tree),
+                    ));
+                }
+                seen_dirs.insert(prefix.clone());
             }
             let blob = BlobKey::parse(
                 entry
@@ -544,7 +571,7 @@ pub(crate) fn materialize(
             )?;
             let exec = entry.get("exec").and_then(Value::as_bool).unwrap_or(false);
             let bytes = cas.get_blob(&blob)?;
-            let dest = package_dir.join(path);
+            let dest = package_dir.join(components.iter().collect::<PathBuf>());
             if let Some(parent) = dest.parent() {
                 fs.create_dir_all(parent).map_err(io)?;
                 let mut current = parent.to_path_buf();

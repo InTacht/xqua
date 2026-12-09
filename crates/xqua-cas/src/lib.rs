@@ -13,6 +13,7 @@ mod keys;
 
 pub use cas::{
     Cas, Confirmed, GcReport, Notice, PACK_HEADER_BYTES, RootConfirm, RootsGuard, VerifyReport,
+    validate_crate_entry_path, validate_tree_entry_path,
 };
 pub use hash::canonical_json;
 pub use journal::Journal;
