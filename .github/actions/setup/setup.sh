@@ -209,8 +209,12 @@ resolve_latest_version() {
   local url="${api_url}/repos/InTacht/xqua/releases/latest"
 
   local -a proto_args=()
+  local -a retry_args=(--retry 3 --retry-delay 2)
   if [ "$is_loopback" -eq 1 ]; then
     proto_args=(--proto '=http' --proto-redir '=http')
+    if [ "${XQUA_TEST_NO_RETRY:-}" = "1" ] && [[ "$url" == http://127.0.0.1:* ]]; then
+      retry_args=(--retry 0)
+    fi
   else
     proto_args=(--proto '=https' --proto-redir '=https' --tlsv1.2)
   fi
@@ -225,7 +229,7 @@ resolve_latest_version() {
         curl "${proto_args[@]}" \
           --silent --show-error --location \
           --connect-timeout 15 --max-time 120 \
-          --retry 3 --retry-delay 2 \
+          "${retry_args[@]}" \
           -H 'Accept: application/vnd.github+json' \
           -H 'X-GitHub-Api-Version: 2022-11-28' \
           -H 'User-Agent: InTacht-xqua-action' \
@@ -239,7 +243,7 @@ resolve_latest_version() {
       curl "${proto_args[@]}" \
         --silent --show-error --location \
         --connect-timeout 15 --max-time 120 \
-        --retry 3 --retry-delay 2 \
+        "${retry_args[@]}" \
         -H 'Accept: application/vnd.github+json' \
         -H 'X-GitHub-Api-Version: 2022-11-28' \
         -H 'User-Agent: InTacht-xqua-action' \
@@ -277,8 +281,12 @@ download_release_file() {
   local dest="$3"
 
   local -a proto_args=()
+  local -a retry_args=(--retry 3 --retry-delay 2)
   if [ "$is_loopback" -eq 1 ]; then
     proto_args=(--proto '=http' --proto-redir '=http')
+    if [ "${XQUA_TEST_NO_RETRY:-}" = "1" ] && [[ "$url" == http://127.0.0.1:* ]]; then
+      retry_args=(--retry 0)
+    fi
   else
     proto_args=(--proto '=https' --proto-redir '=https' --tlsv1.2)
   fi
@@ -289,7 +297,7 @@ download_release_file() {
     curl "${proto_args[@]}" \
       --silent --show-error --location \
       --connect-timeout 15 --max-time 120 \
-      --retry 3 --retry-delay 2 \
+      "${retry_args[@]}" \
       -H 'User-Agent: InTacht-xqua-action' \
       --output "$dest" \
       --write-out '%{http_code}' \
