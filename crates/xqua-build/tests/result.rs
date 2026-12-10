@@ -157,17 +157,28 @@ fn test_action_result_nonzero_replays() {
 fn test_action_result_cancelled_not_replayed() {
     let fixture = Fixture::new("cancelled");
     let counter = fixture.dir.join("counter.txt");
-    let command = format!("echo start >> {}; sleep 5", counter.to_string_lossy());
-    let action = spec(&["sh", "-c", &command]);
+    let action = spec(&["sh", "-c", "echo start >> counter.txt; sleep 5"]);
     let host = Host::real();
     let scheduler = Scheduler::new(&fixture.home, &host, budget());
 
+    let wait_for_lines = |path: PathBuf, want: usize, canceller: CancelToken| {
+        thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                let count = fs::read_to_string(&path)
+                    .map(|s| s.lines().count())
+                    .unwrap_or(0);
+                if count >= want {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            canceller.cancel();
+        })
+    };
+
     let token = CancelToken::new();
-    let canceller = token.clone();
-    let handle = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(400));
-        canceller.cancel();
-    });
+    let handle = wait_for_lines(counter.clone(), 1, token.clone());
     let first = scheduler
         .execute(RunRequest {
             spec: action.clone(),
@@ -195,11 +206,7 @@ fn test_action_result_cancelled_not_replayed() {
     }
 
     let token = CancelToken::new();
-    let canceller = token.clone();
-    let handle = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(400));
-        canceller.cancel();
-    });
+    let handle = wait_for_lines(counter.clone(), 2, token.clone());
     let second = scheduler
         .execute(RunRequest {
             spec: action,

@@ -636,7 +636,13 @@ impl Store {
             Kind::Compile => dir.join(format!("{key}.used")),
             Kind::Run => dir.join("used"),
         };
-        let _ = xqua_os::touch_mtime(&path);
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&path)
+        {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
     }
 
     /// Look up `pre`. `rekey` recomputes an entry's key against current
