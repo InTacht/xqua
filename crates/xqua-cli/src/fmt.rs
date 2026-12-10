@@ -273,7 +273,7 @@ fn is_regular_file(host: &Host<'_>, path: &Path) -> bool {
     host.fs.metadata(path).is_ok_and(|meta| !meta.is_dir)
 }
 
-fn prepend_path(env: &mut BTreeMap<String, String>, dir: &Path) {
+pub(crate) fn prepend_path(env: &mut BTreeMap<String, String>, dir: &Path) {
     let sep = if cfg!(windows) { ';' } else { ':' };
     let lead = dir.to_string_lossy().into_owned();
     let current = env.get("PATH").cloned().unwrap_or_default();
