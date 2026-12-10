@@ -1,0 +1,933 @@
+//! `xqua mcp`: synchronous single-client stdio MCP server facade.
+//!
+//! All JSON-RPC 2.0 responses are written exclusively through the single
+//! `BufWriter<StdoutLock<'_>>` owned by [`run`]. Every dispatched tool handler
+//! runs in-process with `json: true`, routing diagnostics and child stdout to
+//! `stderr`. For non-engine `Scheduler` runs (`fmt`, `--via cargo`, `run`),
+//! termination signals exit `130` once the in-flight call finishes.
+
+use std::{
+    collections::BTreeMap,
+    io::BufWriter,
+    path::{Path, PathBuf},
+};
+
+use clap::Args;
+use serde_json::{Map, Value, json};
+use xqua_cas::{BlobKey, Cas};
+use xqua_home::{Home, RealEnv};
+use xqua_mcp::{
+    DEFAULT_INTEL_SYMBOLS_LIMIT, DetailLevel, ExitReason, McpHandler, Server, ToolCallError,
+    ToolName, ToolOutcome, truncate_utf8,
+};
+use xqua_os::{Error, Host, Result};
+use xqua_session::{SessionId, SessionKind, Sessions};
+use xqua_workspace::Workspaces;
+
+use crate::{
+    build::{self, BridgeCli},
+    doctor::{self, DoctorArgs},
+    evidence::{self, EvidenceArgs, EvidenceCmd},
+    fmt::{self, FmtArgs},
+    intel::{self, IntelArgs, IntelCmd},
+    run::{self, RunArgs, path_contains},
+    session::{self, SessionArgs, SessionCmd},
+    workspace::{self, WorkspaceArgs, WorkspaceCmd},
+};
+
+/// `xqua mcp` arguments.
+#[derive(Args, Debug)]
+pub struct McpArgs {
+    /// Base working directory for tool calls (defaults to current directory).
+    #[arg(long, value_name = "DIR")]
+    pub cwd: Option<PathBuf>,
+}
+
+/// Entrypoint for `xqua mcp [--cwd <DIR>]`. Returns the process exit code.
+pub fn run(args: &McpArgs, lock_timeout_secs: u64) -> i32 {
+    let base_cwd = match resolve_startup_cwd(args.cwd.as_deref()) {
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("xqua: {}: {}", error.code, error.message);
+            return error.exit;
+        }
+    };
+
+    xqua_os::install_termination_flag();
+
+    let mut handler = CliMcpHandler {
+        base_cwd,
+        lock_timeout_secs,
+    };
+    let stdin = std::io::stdin().lock();
+    let stdout = BufWriter::new(std::io::stdout().lock());
+    let mut server = Server::new(&mut handler);
+    match server.run(stdin, stdout, &xqua_os::termination_requested) {
+        Ok(ExitReason::Eof | ExitReason::Disconnected) => 0,
+        Ok(ExitReason::Interrupted) => 130,
+        Err(error) => {
+            eprintln!("xqua mcp: transport error: {error}");
+            xqua_os::EXIT_OPERATIONAL
+        }
+    }
+}
+
+fn resolve_startup_cwd(explicit: Option<&Path>) -> Result<PathBuf> {
+    let host = Host::real();
+    let raw = match explicit {
+        Some(dir) => dir.to_path_buf(),
+        None => std::env::current_dir().map_err(|e| Error::from_io("mcp.invalid_cwd", e))?,
+    };
+    // Canonicalize before metadata because `RealFs::metadata` uses
+    // `symlink_metadata`, which reports `is_dir == false` for directory symlinks.
+    let canon = host.fs.canonicalize(&raw).map_err(|_| {
+        Error::usage(
+            "mcp.invalid_cwd",
+            format!("--cwd {} does not exist", raw.display()),
+        )
+    })?;
+    let meta = host.fs.metadata(&canon).map_err(|_| {
+        Error::usage(
+            "mcp.invalid_cwd",
+            format!("--cwd {} does not exist", raw.display()),
+        )
+    })?;
+    if !meta.is_dir {
+        return Err(Error::usage(
+            "mcp.invalid_cwd",
+            format!("--cwd {} is not a directory", raw.display()),
+        ));
+    }
+    Ok(canon)
+}
+
+struct CliMcpHandler {
+    base_cwd: PathBuf,
+    lock_timeout_secs: u64,
+}
+
+impl CliMcpHandler {
+    fn timeout_ns(&self) -> u64 {
+        self.lock_timeout_secs.saturating_mul(1_000_000_000)
+    }
+
+    fn open_home(&self, host: &Host<'_>) -> Result<Home> {
+        let timeout_ns = self.timeout_ns();
+        let deadline = Some(host.clock.mono_ns().saturating_add(timeout_ns));
+        let home = Home::resolve(&RealEnv, host)?
+            .with_lock_deadline(deadline)
+            .with_lock_timeout(Some(timeout_ns));
+        home.ensure_with(host, deadline, Some(&xqua_record::JournalUpgrade))?;
+        Ok(home)
+    }
+}
+
+impl McpHandler for CliMcpHandler {
+    fn call_tool(
+        &mut self,
+        tool: ToolName,
+        op: Option<&'static str>,
+        detail: DetailLevel,
+        arguments: &BTreeMap<String, Value>,
+    ) -> std::result::Result<ToolOutcome, ToolCallError> {
+        let host = Host::real();
+        let outcome_res = match tool {
+            ToolName::XquaDiscover => {
+                return Err(ToolCallError::Internal(
+                    "xqua_discover is served statically by xqua-mcp".to_string(),
+                ));
+            }
+            ToolName::XquaIntel => self.dispatch_intel(&host, op, arguments),
+            ToolName::XquaBuild => self.dispatch_build(&host, op, detail, arguments),
+            ToolName::XquaFmt => self.dispatch_fmt(&host, arguments),
+            ToolName::XquaSession => self.dispatch_session(&host, op, arguments),
+            ToolName::XquaGate => self.dispatch_gate(&host, op, detail, arguments),
+            ToolName::XquaWorkspace => self.dispatch_workspace(&host, op),
+        };
+        match outcome_res {
+            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Err(error)) => Ok(error_to_outcome(error)),
+            Err(proto_err) => Err(proto_err),
+        }
+    }
+}
+
+fn error_to_outcome(error: Error) -> ToolOutcome {
+    ToolOutcome::Error {
+        code: error.code,
+        message: error.message,
+        exit: error.exit,
+        detail: error.detail,
+    }
+}
+
+type DispatchResult = std::result::Result<Result<ToolOutcome>, ToolCallError>;
+
+impl CliMcpHandler {
+    fn dispatch_intel(
+        &self,
+        host: &Host<'_>,
+        op: Option<&'static str>,
+        args: &BTreeMap<String, Value>,
+    ) -> DispatchResult {
+        let op = op.ok_or_else(|| ToolCallError::InvalidParams("missing `op`".to_string()))?;
+        let session = opt_str(args, "session");
+        let explicit_cwd = opt_str(args, "cwd");
+        let cmd = match op {
+            "index" => IntelCmd::Index {
+                input: session.clone(),
+                rev: opt_str(args, "rev"),
+                rebuild: opt_bool(args, "rebuild").unwrap_or(false),
+                json: true,
+            },
+            "symbols" => IntelCmd::Symbols {
+                query: opt_str(args, "query"),
+                input: session.clone(),
+                packages: opt_str_vec(args, "packages"),
+                kinds: opt_str_vec(args, "kinds"),
+                file: opt_str(args, "file"),
+                public_only: opt_bool(args, "public_only").unwrap_or(false),
+                limit: opt_usize(args, "limit").unwrap_or(DEFAULT_INTEL_SYMBOLS_LIMIT),
+                json: true,
+            },
+            "impact" => IntelCmd::Impact {
+                input: session.clone(),
+                base: opt_str(args, "base"),
+                files: opt_str_vec_opt(args, "files"),
+                json: true,
+            },
+            other => {
+                return Err(ToolCallError::InvalidParams(format!(
+                    "unknown xqua_intel op `{other}`"
+                )));
+            }
+        };
+        Ok((|| {
+            let home = self.open_home(host)?;
+            let call_cwd = resolve_call_cwd(
+                &home,
+                host,
+                &self.base_cwd,
+                explicit_cwd.as_deref(),
+                session.as_deref(),
+            )?;
+            let output = intel::run_in(
+                &home,
+                host,
+                &IntelArgs { cmd },
+                &call_cwd,
+                explicit_cwd.is_some(),
+            )?;
+            Ok(ToolOutcome::Ok { data: output.data })
+        })())
+    }
+
+    fn dispatch_build(
+        &self,
+        host: &Host<'_>,
+        op: Option<&'static str>,
+        detail: DetailLevel,
+        args: &BTreeMap<String, Value>,
+    ) -> DispatchResult {
+        let op = op.ok_or_else(|| ToolCallError::InvalidParams("missing `op`".to_string()))?;
+        let session = opt_str(args, "session");
+        let explicit_cwd = opt_str(args, "cwd");
+        let packages = opt_str_vec(args, "packages");
+        let workspace = opt_bool(args, "workspace").unwrap_or(false);
+        let release = opt_bool(args, "release").unwrap_or(false);
+        let affected = opt_bool(args, "affected").unwrap_or(false);
+        let base = opt_str(args, "base");
+        let no_run = opt_bool(args, "no_run").unwrap_or(false);
+        let via = opt_str(args, "via").unwrap_or_else(|| "native".to_string());
+        let extra_args = opt_str_vec(args, "extra_args");
+
+        // M4: reject empty or leading-`-` package entries.
+        for pkg in &packages {
+            if pkg.is_empty() || pkg.starts_with('-') {
+                return Err(ToolCallError::InvalidParams(format!(
+                    "invalid package name `{pkg}`: must be non-empty and must not start with `-`"
+                )));
+            }
+        }
+
+        // M4 + Section 5: reject reserved flags in extra_args before `--`.
+        validate_build_extra_args(&extra_args, affected)?;
+
+        let mut argv = vec!["xqua".to_string(), op.to_string()];
+        // M4: when via == "cargo", emit ["--via", "cargo"] before all typed flags.
+        if via == "cargo" {
+            argv.push("--via".to_string());
+            argv.push("cargo".to_string());
+        }
+        for pkg in &packages {
+            argv.push("-p".to_string());
+            argv.push(pkg.clone());
+        }
+        if workspace {
+            argv.push("--workspace".to_string());
+        }
+        if release {
+            argv.push("--release".to_string());
+        }
+        if no_run {
+            argv.push("--no-run".to_string());
+        }
+        argv.extend(extra_args);
+
+        Ok((|| {
+            let home = self.open_home(host)?;
+            let call_cwd = resolve_call_cwd(
+                &home,
+                host,
+                &self.base_cwd,
+                explicit_cwd.as_deref(),
+                session.as_deref(),
+            )?;
+            let cli = BridgeCli {
+                argv,
+                input: session,
+                json: true,
+                lock_timeout: Some(self.lock_timeout_secs),
+                affected,
+                base,
+                parse_error: None,
+                cwd: Some(call_cwd),
+            };
+            let (raw_data, exit) = build::run_bridge(&home, host, &cli)?;
+            let home = home.renew_lock_deadline(host.clock.mono_ns());
+            let data = project_build_data(&home, host, raw_data, exit, detail);
+            if exit == 0 {
+                Ok(ToolOutcome::Ok { data })
+            } else {
+                Ok(ToolOutcome::NonZeroExit { exit, data })
+            }
+        })())
+    }
+
+    fn dispatch_fmt(&self, host: &Host<'_>, args: &BTreeMap<String, Value>) -> DispatchResult {
+        let check = opt_bool(args, "check").unwrap_or(true);
+        let all = opt_bool(args, "all").unwrap_or(false);
+        let session = opt_str(args, "session");
+        let explicit_cwd = opt_str(args, "cwd");
+        let toolchain = opt_str(args, "toolchain");
+
+        Ok((|| {
+            let home = self.open_home(host)?;
+            let call_cwd = resolve_call_cwd(
+                &home,
+                host,
+                &self.base_cwd,
+                explicit_cwd.as_deref(),
+                session.as_deref(),
+            )?;
+            let fmt_args = FmtArgs {
+                in_session: session,
+                toolchain,
+                check,
+                all,
+                sandbox: None,
+                json: true,
+                rustfmt_args: Vec::new(),
+            };
+            let (data, exit) = fmt::run_in(&home, host, &fmt_args, &call_cwd)?;
+            if exit == 0 {
+                Ok(ToolOutcome::Ok { data })
+            } else {
+                Ok(ToolOutcome::NonZeroExit { exit, data })
+            }
+        })())
+    }
+
+    fn dispatch_session(
+        &self,
+        host: &Host<'_>,
+        op: Option<&'static str>,
+        args: &BTreeMap<String, Value>,
+    ) -> DispatchResult {
+        let op = op.ok_or_else(|| ToolCallError::InvalidParams("missing `op`".to_string()))?;
+        let cmd = match op {
+            "ls" => SessionCmd::Ls { json: true },
+            "status" => SessionCmd::Status {
+                id: req_str(args, "id", "status")?,
+                json: true,
+            },
+            "new" => SessionCmd::New {
+                workspace: opt_str(args, "workspace"),
+                slug: req_str(args, "slug", "new")?,
+                repos: opt_str_vec(args, "repos"),
+                kind: opt_str(args, "kind").unwrap_or_else(|| "work".to_string()),
+                base: opt_str(args, "base"),
+                json: true,
+            },
+            "open" => SessionCmd::Open {
+                id: req_str(args, "id", "open")?,
+                json: true,
+            },
+            "gate" => SessionCmd::Gate {
+                id: req_str(args, "id", "gate")?,
+                json: true,
+            },
+            "land" => SessionCmd::Land {
+                id: req_str(args, "id", "land")?,
+                json: true,
+            },
+            "reconcile" => SessionCmd::Reconcile {
+                id: req_str(args, "id", "reconcile")?,
+                fetch: opt_bool(args, "fetch").unwrap_or(false),
+                json: true,
+            },
+            "abandon" => SessionCmd::Abandon {
+                id: req_str(args, "id", "abandon")?,
+                json: true,
+            },
+            "recover" => SessionCmd::Recover {
+                id: req_str(args, "id", "recover")?,
+                json: true,
+            },
+            other => {
+                return Err(ToolCallError::InvalidParams(format!(
+                    "unknown xqua_session op `{other}`"
+                )));
+            }
+        };
+        Ok((|| {
+            let home = self.open_home(host)?;
+            let output = session::run(&home, host, &SessionArgs { cmd })?;
+            Ok(ToolOutcome::Ok { data: output.data })
+        })())
+    }
+
+    fn dispatch_gate(
+        &self,
+        host: &Host<'_>,
+        op: Option<&'static str>,
+        detail: DetailLevel,
+        args: &BTreeMap<String, Value>,
+    ) -> DispatchResult {
+        let op = op.ok_or_else(|| ToolCallError::InvalidParams("missing `op`".to_string()))?;
+        match op {
+            "run" => {
+                let session = req_str(args, "session", "run")?;
+                let gate = req_str(args, "gate", "run")?;
+                let explicit_cwd = opt_str(args, "cwd");
+                let no_cache = opt_bool(args, "no_cache").unwrap_or(false);
+
+                Ok((|| {
+                    let home = self.open_home(host)?;
+                    // M5: check SessionKind::Work BEFORE loading workspace so
+                    // `gate.work_session` takes precedence over `workspace.not_found`.
+                    let session_id = SessionId::parse(session.clone())?;
+                    let status = Sessions::new(&home, host).status(session_id.as_str())?;
+                    if status.record.kind != SessionKind::Work {
+                        return Err(Error::usage(
+                            "gate.work_session",
+                            "a gate run needs a work session",
+                        ));
+                    }
+                    let call_cwd = resolve_call_cwd(
+                        &home,
+                        host,
+                        &self.base_cwd,
+                        explicit_cwd.as_deref(),
+                        Some(session_id.as_str()),
+                    )?;
+                    let workspace = Workspaces::new(&home, host).load(&status.record.workspace)?;
+                    let gate_spec = workspace.gate(&gate).ok_or_else(|| {
+                        Error::usage(
+                            "gate.undeclared",
+                            format!("the workspace does not declare gate {gate}"),
+                        )
+                    })?;
+
+                    let run_args = RunArgs {
+                        input: Some(session_id.as_str().to_string()),
+                        cwd: None,
+                        gate: Some(gate),
+                        envs: Vec::new(),
+                        inputs: Vec::new(),
+                        outs: Vec::new(),
+                        no_cache,
+                        sandbox: None,
+                        network: false,
+                        json: true,
+                        command: gate_spec.argv.clone(),
+                    };
+                    let res = run::run_in(&home, host, &run_args, &call_cwd)?;
+                    let exit = res.exit_code();
+                    let mut data = run::result_value(&res);
+                    if exit != 0 {
+                        let home = home.renew_lock_deadline(host.clock.mono_ns());
+                        let cas = Cas::new(&home, host);
+                        let blob_key = if !res.record.stderr_blob.is_empty() {
+                            res.record.stderr_blob.as_str()
+                        } else {
+                            res.record.stdout_blob.as_str()
+                        };
+                        if let Some((excerpt, omitted)) =
+                            read_cas_excerpt(&cas, blob_key, detail.excerpt_budget())
+                            && let Some(map) = data.as_object_mut()
+                        {
+                            map.insert("stderr_excerpt".to_string(), json!(excerpt));
+                            if omitted > 0 {
+                                map.insert(
+                                    "stderr_excerpt_omitted_bytes".to_string(),
+                                    json!(omitted),
+                                );
+                            }
+                        }
+                        Ok(ToolOutcome::NonZeroExit { exit, data })
+                    } else {
+                        Ok(ToolOutcome::Ok { data })
+                    }
+                })())
+            }
+            "evidence_ls" => {
+                let cmd = EvidenceCmd::Ls {
+                    session: opt_str(args, "session"),
+                    kind: opt_str(args, "kind"),
+                    json: true,
+                };
+                Ok((|| {
+                    let home = self.open_home(host)?;
+                    let output = evidence::run(&home, host, &EvidenceArgs { cmd })?;
+                    Ok(ToolOutcome::Ok { data: output.data })
+                })())
+            }
+            "evidence_show" => {
+                let cmd = EvidenceCmd::Show {
+                    id: req_str(args, "evidence_id", "evidence_show")?,
+                    json: true,
+                };
+                Ok((|| {
+                    let home = self.open_home(host)?;
+                    let output = evidence::run(&home, host, &EvidenceArgs { cmd })?;
+                    Ok(ToolOutcome::Ok { data: output.data })
+                })())
+            }
+            "evidence_verify" => {
+                let cmd = EvidenceCmd::Verify {
+                    from: opt_str(args, "from"),
+                    json: true,
+                };
+                Ok((|| {
+                    let home = self.open_home(host)?;
+                    let output = evidence::run(&home, host, &EvidenceArgs { cmd })?;
+                    Ok(ToolOutcome::Ok { data: output.data })
+                })())
+            }
+            "evidence_approve" => {
+                let cmd = EvidenceCmd::Approve {
+                    gate_id: req_str(args, "evidence_id", "evidence_approve")?,
+                    session: req_str(args, "reviewer_session", "evidence_approve")?,
+                    json: true,
+                };
+                Ok((|| {
+                    let home = self.open_home(host)?;
+                    let output = evidence::run(&home, host, &EvidenceArgs { cmd })?;
+                    Ok(ToolOutcome::Ok { data: output.data })
+                })())
+            }
+            other => Err(ToolCallError::InvalidParams(format!(
+                "unknown xqua_gate op `{other}`"
+            ))),
+        }
+    }
+
+    fn dispatch_workspace(&self, host: &Host<'_>, op: Option<&'static str>) -> DispatchResult {
+        let op = op.ok_or_else(|| ToolCallError::InvalidParams("missing `op`".to_string()))?;
+        match op {
+            "ls" => Ok((|| {
+                let home = self.open_home(host)?;
+                let output = workspace::run(
+                    &home,
+                    host,
+                    &WorkspaceArgs {
+                        cmd: WorkspaceCmd::Ls { json: true },
+                    },
+                )?;
+                Ok(ToolOutcome::Ok { data: output.data })
+            })()),
+            "status" => Ok((|| {
+                let home = self.open_home(host)?;
+                let output = workspace::run(
+                    &home,
+                    host,
+                    &WorkspaceArgs {
+                        cmd: WorkspaceCmd::Status { json: true },
+                    },
+                )?;
+                Ok(ToolOutcome::Ok { data: output.data })
+            })()),
+            "doctor" => Ok((|| {
+                let output = doctor::run_in(
+                    host,
+                    &DoctorArgs { json: true },
+                    self.timeout_ns(),
+                    Some(&self.base_cwd),
+                )?;
+                Ok(ToolOutcome::Ok { data: output.data })
+            })()),
+            other => Err(ToolCallError::InvalidParams(format!(
+                "unknown xqua_workspace op `{other}`"
+            ))),
+        }
+    }
+}
+
+/// Resolve effective `cwd` for one MCP tool call without mutating process `cwd`.
+///
+/// Enforces M1: canonicalizes `explicit_cwd` (verifying `is_dir()`) and rejects
+/// any `explicit_cwd` outside the session's canonical worktrees (even for 1-repo
+/// sessions).
+fn resolve_call_cwd(
+    home: &Home,
+    host: &Host<'_>,
+    base_cwd: &Path,
+    explicit_cwd: Option<&str>,
+    session: Option<&str>,
+) -> Result<PathBuf> {
+    if let Some(raw) = explicit_cwd {
+        let p = Path::new(raw);
+        let candidate = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            base_cwd.join(p)
+        };
+        // Canonicalize before metadata so symlinks to directories resolve to
+        // their real target directory (and outside-session symlinks fail with
+        // `run.cwd_outside_session` instead of `mcp.invalid_cwd`).
+        let canon = host.fs.canonicalize(&candidate).map_err(|_| {
+            Error::usage(
+                "mcp.invalid_cwd",
+                format!("cwd {} does not exist", candidate.display()),
+            )
+        })?;
+        let meta = host.fs.metadata(&canon).map_err(|_| {
+            Error::usage(
+                "mcp.invalid_cwd",
+                format!("cwd {} does not exist", candidate.display()),
+            )
+        })?;
+        if !meta.is_dir {
+            return Err(Error::usage(
+                "mcp.invalid_cwd",
+                format!("cwd {} is not a directory", candidate.display()),
+            ));
+        }
+        if let Some(id_str) = session {
+            let id = SessionId::parse(id_str.to_string())?;
+            let status = Sessions::new(home, host).status(id.as_str())?;
+            let inside = status
+                .record
+                .repos
+                .iter()
+                .any(|r| path_contains(host, Path::new(&r.worktree), &canon));
+            if !inside {
+                return Err(Error::usage(
+                    "run.cwd_outside_session",
+                    format!(
+                        "{} is not inside a worktree of session {}",
+                        canon.display(),
+                        status.record.id
+                    ),
+                ));
+            }
+        }
+        return Ok(canon);
+    }
+
+    if let Some(id_str) = session {
+        let id = SessionId::parse(id_str.to_string())?;
+        let status = Sessions::new(home, host).status(id.as_str())?;
+        let inside = status
+            .record
+            .repos
+            .iter()
+            .any(|r| path_contains(host, Path::new(&r.worktree), base_cwd));
+        if inside {
+            return Ok(base_cwd.to_path_buf());
+        }
+        if status.record.repos.len() == 1 {
+            let wt = Path::new(&status.record.repos[0].worktree);
+            return Ok(host
+                .fs
+                .canonicalize(wt)
+                .unwrap_or_else(|_| wt.to_path_buf()));
+        }
+        return Err(Error::usage(
+            "run.cwd_outside_session",
+            format!(
+                "{} is not inside a worktree of session {}",
+                base_cwd.display(),
+                status.record.id
+            ),
+        ));
+    }
+
+    Ok(base_cwd.to_path_buf())
+}
+
+fn validate_build_extra_args(
+    extra_args: &[String],
+    affected: bool,
+) -> std::result::Result<(), ToolCallError> {
+    const FORBIDDEN_EXACT: &[&str] = &[
+        "--json",
+        "--in",
+        "--lock-timeout",
+        "--via",
+        "--affected",
+        "--base",
+        "-h",
+        "--help",
+        "--sandbox",
+        "--network",
+        "--manifest-path",
+        "--target-dir",
+        "-V",
+        "--version",
+    ];
+    const FORBIDDEN_PREFIX: &[&str] = &[
+        "--in=",
+        "--lock-timeout=",
+        "--via=",
+        "--base=",
+        "--sandbox=",
+        "--manifest-path=",
+        "--target-dir=",
+    ];
+
+    for token in extra_args {
+        if token == "--" {
+            break;
+        }
+        if FORBIDDEN_EXACT.contains(&token.as_str())
+            || FORBIDDEN_PREFIX.iter().any(|p| token.starts_with(p))
+        {
+            return Err(ToolCallError::InvalidParams(format!(
+                "forbidden flag `{token}` in extra_args before `--`"
+            )));
+        }
+        if affected && token.starts_with("-p") && token.len() > 2 {
+            return Err(ToolCallError::InvalidParams(format!(
+                "attached package flag `{token}` is forbidden in extra_args with affected=true; use `packages`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn project_build_data(
+    home: &Home,
+    host: &Host<'_>,
+    mut raw: Value,
+    exit: i32,
+    detail: DetailLevel,
+) -> Value {
+    let is_native = raw.get("engine").and_then(Value::as_str) == Some("native");
+    let cas = Cas::new(home, host);
+    let cap = detail.excerpt_budget();
+
+    if is_native {
+        let mut failed_units = Vec::new();
+        let mut failed_keys = Vec::new();
+        if let Some(units) = raw
+            .get("receipt")
+            .and_then(|r| r.get("units"))
+            .and_then(Value::as_array)
+        {
+            for u in units {
+                if u.get("state").and_then(Value::as_str) == Some("failed") {
+                    if let Some(name) = u.get("unit").and_then(Value::as_str) {
+                        failed_units.push(name.to_string());
+                    }
+                    if let Some(key) = u.get("action_key").and_then(Value::as_str) {
+                        failed_keys.push(key.to_string());
+                    }
+                }
+            }
+        }
+        let excerpt = if exit != 0 {
+            collect_native_stderr_excerpt(&cas, &failed_keys, cap)
+        } else {
+            None
+        };
+
+        if detail == DetailLevel::Compact {
+            let mut out = Map::new();
+            for key in [
+                "engine",
+                "state",
+                "exit",
+                "evidence",
+                "enginekey",
+                "units",
+                "executed",
+                "fresh",
+                "racy",
+                "shared_hits",
+                "executed_portable",
+                "diagnosis",
+                "tests",
+                "affected",
+            ] {
+                if let Some(v) = raw.get(key) {
+                    out.insert(key.to_string(), v.clone());
+                }
+            }
+            if !failed_units.is_empty() {
+                out.insert("failed_units".to_string(), json!(failed_units));
+            }
+            if let Some((text, omitted)) = excerpt {
+                out.insert("stderr_excerpt".to_string(), json!(text));
+                if omitted > 0 {
+                    out.insert("stderr_excerpt_omitted_bytes".to_string(), json!(omitted));
+                }
+            }
+            Value::Object(out)
+        } else {
+            if let Some(map) = raw.as_object_mut() {
+                if !failed_units.is_empty() {
+                    map.insert("failed_units".to_string(), json!(failed_units));
+                }
+                if let Some((text, omitted)) = excerpt {
+                    map.insert("stderr_excerpt".to_string(), json!(text));
+                    if omitted > 0 {
+                        map.insert("stderr_excerpt_omitted_bytes".to_string(), json!(omitted));
+                    }
+                }
+            }
+            raw
+        }
+    } else {
+        let excerpt = if exit != 0 {
+            let stderr_key = raw.get("stderr_blob").and_then(Value::as_str).unwrap_or("");
+            let stdout_key = raw.get("stdout_blob").and_then(Value::as_str).unwrap_or("");
+            read_cas_excerpt(&cas, stderr_key, cap)
+                .or_else(|| read_cas_excerpt(&cas, stdout_key, cap))
+        } else {
+            None
+        };
+
+        if detail == DetailLevel::Compact {
+            let mut out = Map::new();
+            for key in [
+                "key",
+                "replayed",
+                "state",
+                "exit",
+                "session",
+                "checkout",
+                "evidence",
+                "buildkey",
+                "vendor_id",
+                "diagnosis",
+                "affected",
+            ] {
+                if let Some(v) = raw.get(key) {
+                    out.insert(key.to_string(), v.clone());
+                }
+            }
+            if let Some((text, omitted)) = excerpt {
+                out.insert("stderr_excerpt".to_string(), json!(text));
+                if omitted > 0 {
+                    out.insert("stderr_excerpt_omitted_bytes".to_string(), json!(omitted));
+                }
+            }
+            Value::Object(out)
+        } else {
+            if let Some(map) = raw.as_object_mut()
+                && let Some((text, omitted)) = excerpt
+            {
+                map.insert("stderr_excerpt".to_string(), json!(text));
+                if omitted > 0 {
+                    map.insert("stderr_excerpt_omitted_bytes".to_string(), json!(omitted));
+                }
+            }
+            raw
+        }
+    }
+}
+
+fn collect_native_stderr_excerpt(
+    cas: &Cas<'_>,
+    action_keys: &[String],
+    max_bytes: usize,
+) -> Option<(String, usize)> {
+    let mut combined = String::new();
+    for key in action_keys {
+        let Ok(Some(record)) = xqua_build::load_result(cas, key) else {
+            continue;
+        };
+        if !record.stderr_blob.is_empty()
+            && let Ok(blob_key) = BlobKey::parse(&record.stderr_blob)
+            && let Ok(bytes) = cas.get_blob(&blob_key)
+            && !bytes.is_empty()
+        {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(&String::from_utf8_lossy(&bytes));
+        }
+    }
+    if combined.is_empty() {
+        return None;
+    }
+    let (prefix, omitted) = truncate_utf8(&combined, max_bytes);
+    Some((prefix.to_string(), omitted))
+}
+
+fn read_cas_excerpt(cas: &Cas<'_>, blob_hex: &str, max_bytes: usize) -> Option<(String, usize)> {
+    if blob_hex.is_empty() {
+        return None;
+    }
+    let key = BlobKey::parse(blob_hex).ok()?;
+    let bytes = cas.get_blob(&key).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let (prefix, omitted) = truncate_utf8(&text, max_bytes);
+    Some((prefix.to_string(), omitted))
+}
+
+fn opt_str(args: &BTreeMap<String, Value>, key: &str) -> Option<String> {
+    args.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+fn req_str(
+    args: &BTreeMap<String, Value>,
+    key: &str,
+    op: &str,
+) -> std::result::Result<String, ToolCallError> {
+    match opt_str(args, key) {
+        Some(s) if !s.is_empty() => Ok(s),
+        _ => Err(ToolCallError::InvalidParams(format!(
+            "op `{op}` requires non-empty string `{key}`"
+        ))),
+    }
+}
+
+fn opt_bool(args: &BTreeMap<String, Value>, key: &str) -> Option<bool> {
+    args.get(key).and_then(Value::as_bool)
+}
+
+fn opt_usize(args: &BTreeMap<String, Value>, key: &str) -> Option<usize> {
+    args.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+}
+
+fn opt_str_vec(args: &BTreeMap<String, Value>, key: &str) -> Vec<String> {
+    opt_str_vec_opt(args, key).unwrap_or_default()
+}
+
+fn opt_str_vec_opt(args: &BTreeMap<String, Value>, key: &str) -> Option<Vec<String>> {
+    args.get(key).and_then(Value::as_array).map(|items| {
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    })
+}

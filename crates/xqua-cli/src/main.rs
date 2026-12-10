@@ -20,6 +20,7 @@ mod fmt;
 mod home;
 mod intel;
 mod lock;
+mod mcp;
 mod output;
 mod releases;
 mod repo;
@@ -98,6 +99,8 @@ enum Cmd {
     Xtask(exec::XtaskArgs),
     /// Deterministic offline Rust code intelligence and impact analysis.
     Intel(intel::IntelArgs),
+    /// Run the synchronous stdio MCP server (JSON-RPC 2.0 over stdin/stdout).
+    Mcp(mcp::McpArgs),
     /// Deterministic campaign runner (`xqua sim --suite qa|integration|security|all`).
     ///
     /// Compiled in by the default `sim` feature. Flags override `xqua.config.json`
@@ -374,6 +377,14 @@ fn main() -> anyhow::Result<()> {
                 open_home(&host, timeout_ns).and_then(|home| intel::run(&home, &host, &args));
             output::finish(command, json, result);
             Ok(())
+        }
+        Cmd::Mcp(args) => {
+            let code = mcp::run(&args, cli.lock_timeout);
+            if code == 0 {
+                Ok(())
+            } else {
+                std::process::exit(code);
+            }
         }
         #[cfg(feature = "sim")]
         Cmd::Sim(args) => {

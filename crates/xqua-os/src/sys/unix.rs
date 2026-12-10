@@ -556,6 +556,7 @@ pub fn mkfifo(path: &Path, mode: u32) -> io::Result<()> {
 }
 
 static TERMINATION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static INSTALL_TERMINATION: std::sync::Once = std::sync::Once::new();
 
 extern "C" fn note_termination(_signal: libc::c_int) {
     TERMINATION.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -563,14 +564,19 @@ extern "C" fn note_termination(_signal: libc::c_int) {
 
 /// Turn SIGINT, SIGTERM, and SIGHUP into a flag the caller polls, so a long
 /// foreground run can cancel its children and exit 130 instead of dying with
-/// locks and slots in flight. The handler only stores an atomic.
+/// locks and slots in flight. Installed once with `sa_flags = 0` (no
+/// `SA_RESTART`) so blocking reads return `EINTR` immediately; the handler
+/// only stores an atomic.
 pub fn install_termination_flag() {
-    let handler = note_termination as *const () as libc::sighandler_t;
-    unsafe {
+    INSTALL_TERMINATION.call_once(|| unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = note_termination as *const () as libc::sighandler_t;
+        libc::sigemptyset(&mut action.sa_mask);
+        action.sa_flags = 0;
         for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-            libc::signal(signal, handler);
+            let _ = libc::sigaction(signal, &action, std::ptr::null_mut());
         }
-    }
+    });
 }
 
 /// True once a termination signal arrived after [`install_termination_flag`].

@@ -33,9 +33,22 @@ fn check(name: &'static str, ok: bool, detail: impl Into<String>) -> Check {
 }
 
 /// Run `xqua doctor`.
-pub fn run(host: &Host<'_>, _args: &DoctorArgs, timeout_ns: u64) -> Result<Output> {
+pub fn run(host: &Host<'_>, args: &DoctorArgs, timeout_ns: u64) -> Result<Output> {
+    let cwd = std::env::current_dir().ok();
+    run_in(host, args, timeout_ns, cwd.as_deref())
+}
+
+/// Run `xqua doctor` with an explicit caller working directory.
+pub fn run_in(
+    host: &Host<'_>,
+    _args: &DoctorArgs,
+    timeout_ns: u64,
+    cwd: Option<&std::path::Path>,
+) -> Result<Output> {
     let deadline = Some(host.clock.mono_ns().saturating_add(timeout_ns));
-    let home = Home::resolve(&RealEnv, host)?.with_lock_deadline(deadline);
+    let home = Home::resolve(&RealEnv, host)?
+        .with_lock_deadline(deadline)
+        .with_lock_timeout(Some(timeout_ns));
     home.ensure_with(host, deadline, Some(&JournalUpgrade))?;
 
     let mut checks = Vec::new();
@@ -168,7 +181,7 @@ pub fn run(host: &Host<'_>, _args: &DoctorArgs, timeout_ns: u64) -> Result<Outpu
         ));
     }
 
-    if let Some(detail) = copy_fallback(&home) {
+    if let Some(detail) = copy_fallback(&home, cwd) {
         checks.push(check("copy_fallback", true, detail));
     }
 
@@ -200,9 +213,9 @@ fn render(checks: &[Check], all_ok: bool) -> String {
 }
 
 #[cfg(unix)]
-fn copy_fallback(home: &Home) -> Option<String> {
+fn copy_fallback(home: &Home, cwd: Option<&std::path::Path>) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
-    let cwd = std::env::current_dir().ok()?;
+    let cwd = cwd?;
     let here = std::fs::metadata(cwd).ok()?.dev();
     let root = std::fs::metadata(home.root()).ok()?.dev();
     if here != root {
@@ -213,7 +226,7 @@ fn copy_fallback(home: &Home) -> Option<String> {
 }
 
 #[cfg(not(unix))]
-fn copy_fallback(_home: &Home) -> Option<String> {
+fn copy_fallback(_home: &Home, _cwd: Option<&std::path::Path>) -> Option<String> {
     None
 }
 

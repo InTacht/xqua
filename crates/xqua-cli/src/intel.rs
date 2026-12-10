@@ -110,6 +110,7 @@ pub(crate) fn resolve_intel_target(
     host: &Host<'_>,
     session_arg: Option<&str>,
     cwd: &Path,
+    explicit_cwd: bool,
 ) -> Result<(PathBuf, Option<String>)> {
     if let Some(id_str) = session_arg {
         let id = SessionId::parse(id_str.to_string())?;
@@ -118,14 +119,14 @@ pub(crate) fn resolve_intel_target(
         if let Some(repo) = record
             .repos
             .iter()
-            .find(|r| path_contains(Path::new(&r.worktree), cwd))
+            .find(|r| path_contains(host, Path::new(&r.worktree), cwd))
         {
             return Ok((
                 PathBuf::from(&repo.worktree),
                 Some(repo.base_commit.clone()),
             ));
         }
-        if record.repos.len() == 1 {
+        if !explicit_cwd && record.repos.len() == 1 {
             let repo = &record.repos[0];
             return Ok((
                 PathBuf::from(&repo.worktree),
@@ -156,6 +157,17 @@ pub(crate) fn resolve_intel_target(
 /// Execute `xqua intel ...`.
 pub fn run(home: &Home, host: &Host<'_>, args: &IntelArgs) -> Result<Output> {
     let cwd = std::env::current_dir().map_err(|e| Error::from_io("intel.cwd", e))?;
+    run_in(home, host, args, &cwd, false)
+}
+
+/// Execute `xqua intel ...` with an explicit caller working directory.
+pub fn run_in(
+    home: &Home,
+    host: &Host<'_>,
+    args: &IntelArgs,
+    cwd: &Path,
+    explicit_cwd: bool,
+) -> Result<Output> {
     match &args.cmd {
         IntelCmd::Index {
             input,
@@ -163,7 +175,8 @@ pub fn run(home: &Home, host: &Host<'_>, args: &IntelArgs) -> Result<Output> {
             rebuild,
             json: json_mode,
         } => {
-            let (start_dir, _) = resolve_intel_target(home, host, input.as_deref(), &cwd)?;
+            let (start_dir, _) =
+                resolve_intel_target(home, host, input.as_deref(), cwd, explicit_cwd)?;
             let report = index_workspace(home, host, &start_dir, rev.as_deref(), *rebuild)?;
             if !*json_mode && report.rebuilt_from_corrupt {
                 eprintln!(
@@ -196,7 +209,8 @@ pub fn run(home: &Home, host: &Host<'_>, args: &IntelArgs) -> Result<Output> {
             for k in kinds {
                 parsed_kinds.push(SymbolKind::parse(k)?);
             }
-            let (start_dir, _) = resolve_intel_target(home, host, input.as_deref(), &cwd)?;
+            let (start_dir, _) =
+                resolve_intel_target(home, host, input.as_deref(), cwd, explicit_cwd)?;
             let report = query_symbols(
                 home,
                 host,
@@ -242,7 +256,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &IntelArgs) -> Result<Output> {
                 ));
             }
             let (start_dir, session_base) =
-                resolve_intel_target(home, host, input.as_deref(), &cwd)?;
+                resolve_intel_target(home, host, input.as_deref(), cwd, explicit_cwd)?;
             let report = compute_impact(
                 home,
                 host,

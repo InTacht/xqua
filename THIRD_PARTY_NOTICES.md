@@ -8,7 +8,7 @@ The list covers every external package in `Cargo.lock`, including packages used 
 
 ## Original Workspace Crates
 
-The 20 crates under `crates/` are original `xqua` code licensed under [Apache-2.0](LICENSE): `xqua-bridge`, `xqua-build`, `xqua-cas`, `xqua-cli`, `xqua-daemon`, `xqua-eco-rust`, `xqua-engine`, `xqua-fetch`, `xqua-git`, `xqua-home`, `xqua-intel`, `xqua-os`, `xqua-os-sim`, `xqua-record`, `xqua-rs`, `xqua-session`, `xqua-sim`, `xqua-sim-packs`, `xqua-test-support`, `xqua-workspace`.
+The 21 crates under `crates/` are original `xqua` code licensed under [Apache-2.0](LICENSE): `xqua-bridge`, `xqua-build`, `xqua-cas`, `xqua-cli`, `xqua-daemon`, `xqua-eco-rust`, `xqua-engine`, `xqua-fetch`, `xqua-git`, `xqua-home`, `xqua-intel`, `xqua-mcp`, `xqua-os`, `xqua-os-sim`, `xqua-record`, `xqua-rs`, `xqua-session`, `xqua-sim`, `xqua-sim-packs`, `xqua-test-support`, `xqua-workspace`.
 
 ## External Packages (119)
 

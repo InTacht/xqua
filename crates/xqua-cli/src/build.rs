@@ -73,6 +73,8 @@ pub struct BridgeCli {
     pub base: Option<String>,
     /// Deferred usage error detected while splitting flags before `--`.
     pub parse_error: Option<(&'static str, String)>,
+    /// Explicit caller working directory override (used by `xqua mcp`).
+    pub cwd: Option<PathBuf>,
 }
 
 /// Recognize `xqua [--lock-timeout N] <build|check|test|clippy> ...` before
@@ -194,7 +196,15 @@ pub fn split_argv(raw: &[OsString]) -> Option<BridgeCli> {
         affected,
         base,
         parse_error,
+        cwd: None,
     })
+}
+
+fn effective_cwd(cli: &BridgeCli) -> Result<PathBuf> {
+    match &cli.cwd {
+        Some(dir) => Ok(dir.clone()),
+        None => std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e)),
+    }
 }
 
 /// What one bridge run produced.
@@ -239,7 +249,7 @@ fn root_and_checkout(
         let mut best: Option<(PathBuf, String)> = None;
         for record in records {
             let path = canonical(&record.path);
-            if path_contains(&path, &cwd)
+            if path_contains(host, &path, &cwd)
                 && best.as_ref().is_none_or(|(current, _)| {
                     path.components().count() > current.components().count()
                 })
@@ -276,8 +286,8 @@ fn build_context(
     host: &Host<'_>,
     context: &Context,
     purpose: Purpose,
+    cwd: &Path,
 ) -> Result<BridgeContext> {
-    let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
     let (root, checkout_id) = match purpose {
         // A gate always runs from the repository root of the session worktree.
         Purpose::Gate => (
@@ -286,12 +296,15 @@ fn build_context(
                 .unwrap_or_else(|_| context.worktree.clone()),
             context.checkout.clone(),
         ),
-        Purpose::Dev => root_and_checkout(home, host, context, &cwd)?,
+        Purpose::Dev => root_and_checkout(home, host, context, cwd)?,
     };
     let cwd_rel = match purpose {
         Purpose::Gate => xqua_build::RelPath::parse(".")?,
         Purpose::Dev => {
-            let cwd = host.fs.canonicalize(&cwd).unwrap_or(cwd);
+            let cwd = host
+                .fs
+                .canonicalize(cwd)
+                .unwrap_or_else(|_| cwd.to_path_buf());
             crate::run::relative_cwd(&root, &cwd, None)?
         }
     };
@@ -319,8 +332,9 @@ pub fn execute_bridge(
     json: bool,
     sandbox_mode: xqua_os::SandboxMode,
     network: bool,
+    cwd: &Path,
 ) -> Result<BridgeDone> {
-    let ctx = build_context(home, host, context, purpose)?;
+    let ctx = build_context(home, host, context, purpose, cwd)?;
     let root = ctx.root.clone();
     let checkout_id = ctx.checkout_id.clone();
     let cas = Cas::new(home, host);
@@ -510,7 +524,7 @@ pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Valu
     if cli.affected {
         return run_bridge_affected(home, host, cli, &args);
     }
-    let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
+    let cwd = effective_cwd(cli)?;
     let context = resolve_context(home, host, cli.input.as_deref(), &cwd)?;
     let sandbox_mode = home.config(host)?.build_sandbox;
     let done = execute_bridge(
@@ -523,6 +537,7 @@ pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Valu
         cli.json,
         sandbox_mode,
         false,
+        &cwd,
     )?;
     let home = &home.renew_lock_deadline(host.clock.mono_ns());
     let actor = actor_for(&context);
@@ -589,6 +604,7 @@ pub fn execute_engine(
     json: bool,
     sandbox_mode: xqua_os::SandboxMode,
     network: bool,
+    cwd: &Path,
 ) -> Result<EngineDone> {
     if purpose == Purpose::Gate && host.deferred().is_some() {
         return Err(Error::invariant(
@@ -596,7 +612,7 @@ pub fn execute_engine(
             "a gate run must not use a deferring host",
         ));
     }
-    let ctx = build_context(home, host, context, purpose)?;
+    let ctx = build_context(home, host, context, purpose, cwd)?;
     let root = ctx.root.clone();
     let cas = Cas::new(home, host);
     let config = home.config(host)?;
@@ -1012,6 +1028,7 @@ pub fn run_engine_exec(
     args: &xqua_engine::EngineArgs,
     json: bool,
     sandbox_mode: xqua_os::SandboxMode,
+    cwd: &Path,
 ) -> Result<ExecBuild> {
     #[cfg(feature = "test-hooks")]
     let raw_hook_fs = WalFailFs::new(host.fs);
@@ -1034,6 +1051,7 @@ pub fn run_engine_exec(
             json,
             sandbox_mode,
             false,
+            cwd,
         )?;
         let home = &home.renew_lock_deadline(dev_host.clock.mono_ns());
         let evidence = if done.run.exit == 0 {
@@ -1086,10 +1104,10 @@ fn run_engine(
     cli: &BridgeCli,
     args: &xqua_engine::EngineArgs,
 ) -> Result<(Value, i32)> {
-    let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
+    let cwd = effective_cwd(cli)?;
     let context = resolve_context(home, host, cli.input.as_deref(), &cwd)?;
     let sandbox_mode = home.config(host)?.build_sandbox;
-    let built = run_engine_exec(home, host, &context, args, cli.json, sandbox_mode)?;
+    let built = run_engine_exec(home, host, &context, args, cli.json, sandbox_mode, &cwd)?;
     let exit = built.done.run.exit;
     Ok((built.data, exit))
 }
@@ -1163,7 +1181,7 @@ fn run_engine_affected(
     cli: &BridgeCli,
     args: &mut xqua_engine::EngineArgs,
 ) -> Result<(Value, i32)> {
-    let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
+    let cwd = effective_cwd(cli)?;
     let context = resolve_context(home, host, cli.input.as_deref(), &cwd)?;
     let session_base = if cli.base.is_none() {
         session_base_commit(&context)
@@ -1186,7 +1204,7 @@ fn run_engine_affected(
     // R10: even on empty diff, validate manifests, packages, targets, and features
     // via plan + prepare before returning exit 0 (zero rustc or test runs).
     if impact.affected_targets.is_empty() {
-        let ctx = build_context(home, host, &context, Purpose::Dev)?;
+        let ctx = build_context(home, host, &context, Purpose::Dev, &cwd)?;
         let cas = Cas::new(home, host);
         let config = home.config(host)?;
         let plan = xqua_engine::plan(host, home, &cas, &ctx, args, &config)?;
@@ -1217,7 +1235,7 @@ fn run_engine_affected(
     }
 
     let sandbox_mode = home.config(host)?.build_sandbox;
-    let built = run_engine_exec(home, host, &context, args, cli.json, sandbox_mode)?;
+    let built = run_engine_exec(home, host, &context, args, cli.json, sandbox_mode, &cwd)?;
     let selected_targets: Vec<xqua_intel::AffectedTarget> = built
         .done
         .selected_test_targets
@@ -1242,7 +1260,7 @@ fn run_bridge_affected(
     cli: &BridgeCli,
     args: &BridgeArgs,
 ) -> Result<(Value, i32)> {
-    let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
+    let cwd = effective_cwd(cli)?;
     let canon_cwd = host.fs.canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
     let context = resolve_context(home, host, cli.input.as_deref(), &cwd)?;
     let session_base = if cli.base.is_none() {
@@ -1332,6 +1350,7 @@ fn run_bridge_affected(
         cli.json,
         sandbox_mode,
         false,
+        &cwd,
     )?;
     let home = &home.renew_lock_deadline(host.clock.mono_ns());
     let actor = actor_for(&context);
@@ -1403,6 +1422,11 @@ fn rewrite_cargo_args_for_affected(
                 i += 1;
             }
         } else if let Some(val) = tok.strip_prefix("--package=") {
+            user_pkgs.push(val.to_string());
+            i += 1;
+        } else if let Some(val) = tok.strip_prefix("-p")
+            && !val.is_empty()
+        {
             user_pkgs.push(val.to_string());
             i += 1;
         } else if tok == "--exclude" {
@@ -1616,6 +1640,7 @@ mod tests {
                 affected: false,
                 base: None,
                 parse_error: None,
+                cwd: None,
             })
         );
 
@@ -1652,6 +1677,7 @@ mod tests {
                 affected: false,
                 base: None,
                 parse_error: None,
+                cwd: None,
             })
         );
 
@@ -1671,6 +1697,7 @@ mod tests {
                 affected: false,
                 base: None,
                 parse_error: None,
+                cwd: None,
             })
         );
 
@@ -1691,6 +1718,7 @@ mod tests {
                 affected: false,
                 base: None,
                 parse_error: None,
+                cwd: None,
             })
         );
 
@@ -1712,6 +1740,7 @@ mod tests {
                 affected: false,
                 base: None,
                 parse_error: None,
+                cwd: None,
             })
         );
 
@@ -1742,6 +1771,7 @@ mod tests {
                 affected: false,
                 base: None,
                 parse_error: None,
+                cwd: None,
             })
         );
 
@@ -1850,7 +1880,20 @@ mod tests {
         assert_eq!(surviving, vec!["b"]);
         assert_eq!(rewritten, vec!["-p", "b"]);
 
-        // 4. Symlinked cwd canonicalized via host.fs preserves cwd-member Subset Law.
+        // 4. Attached `-p<pkg>` form obeys the Subset Law (M4).
+        let (rewritten, surviving) = super::rewrite_cargo_args_for_affected(
+            &["-pa".into(), "-pc".into()],
+            &ws,
+            root_info.default_members.as_deref(),
+            &ws_canon,
+            &["b".into(), "c".into()],
+        )
+        .unwrap()
+        .expect("surviving packages");
+        assert_eq!(surviving, vec!["c"]);
+        assert_eq!(rewritten, vec!["-p", "c"]);
+
+        // 5. Symlinked cwd canonicalized via host.fs preserves cwd-member Subset Law.
         #[cfg(unix)]
         {
             let sym = dir.join("sym-ws");

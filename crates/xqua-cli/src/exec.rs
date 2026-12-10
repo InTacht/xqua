@@ -157,8 +157,15 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
 
     // Phase 1: native build with network = false; flushes WAL barrier and drops
     // all engine locks before returning.
-    let built =
-        build::run_engine_exec(home, host, &context, &engine_args, args.json, sandbox_mode)?;
+    let built = build::run_engine_exec(
+        home,
+        host,
+        &context,
+        &engine_args,
+        args.json,
+        sandbox_mode,
+        &cwd,
+    )?;
     if built.done.run.exit != 0 {
         let exit = built.done.run.exit;
         let data = json!({
