@@ -655,18 +655,21 @@ impl<'a> Scheduler<'a> {
         let status = tree
             .wait()
             .map_err(|e| Error::operational("run.wait", e.to_string()))?;
-        // A cancel that arrived just before the child exited may still have
-        // left descendants alive; never let them outlive a cancelled result.
-        if killed.load(Ordering::SeqCst) {
-            if !foreground {
-                let _ = xqua_os::kill_group(pid);
-            }
-            let _ = tree.try_wait();
-        }
         done.store(true, Ordering::SeqCst);
         if let Some(handle) = watcher {
             let _ = handle.join();
         }
+        // A cancel that arrived just before the child exited may still have
+        // left descendants alive; never let them outlive a cancelled result.
+        // Terminate the whole tree (Job Object on Windows) and drop `tree`
+        // before joining pipe readers so inherited grandchild pipes close.
+        if killed.load(Ordering::SeqCst) {
+            if !foreground {
+                let _ = tree.kill();
+            }
+            let _ = tree.try_wait();
+        }
+        drop(tree);
 
         let (stdout, stdout_truncated) = stdout_handle
             .map(|handle| handle.join().unwrap_or_default())

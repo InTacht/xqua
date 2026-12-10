@@ -346,9 +346,8 @@ pub fn resolve_tool_in_env(
         Error::operational("tool.unresolved", format!("{invoked} is not on PATH"))
     })?;
     let real = std::fs::canonicalize(&located).unwrap_or_else(|_| located.clone());
-    let file_hash = hash_file(&real)?;
 
-    if RUSTUP_PROXIED_TOOLS.contains(&invoked) && is_rustup_proxy(&real, &file_hash)? {
+    if RUSTUP_PROXIED_TOOLS.contains(&invoked) && is_rustup_proxy(&real) {
         // `rustup which` runs without a shell and honors declared or ambient
         // RUSTUP_TOOLCHAIN. A proxy that cannot be resolved is refused instead
         // of keying the proxy binary with an empty version, which would hide a
@@ -361,9 +360,8 @@ pub fn resolve_tool_in_env(
         })?;
         let mut cmd = Command::new(&rustup);
         cmd.arg("which");
-        if let Some(tc) = declared_env
-            .get("RUSTUP_TOOLCHAIN")
-            .filter(|value| !value.is_empty())
+        if let Some(tc) =
+            xqua_os::env_get(declared_env, "RUSTUP_TOOLCHAIN").filter(|value| !value.is_empty())
         {
             cmd.arg("--toolchain").arg(tc).env("RUSTUP_TOOLCHAIN", tc);
         }
@@ -405,6 +403,7 @@ pub fn resolve_tool_in_env(
         });
     }
 
+    let file_hash = hash_file(&real)?;
     let version_hash = hex_encode(&hash("xqua/tool-version/v1", &[b""]));
     Ok(ToolId {
         invoked: invoked.to_string(),
@@ -434,32 +433,38 @@ fn hash_file(path: &Path) -> Result<String> {
     Ok(hex_encode(&hash))
 }
 
-fn is_rustup_proxy(real: &Path, file_hash: &str) -> Result<bool> {
+fn is_rustup_proxy(real: &Path) -> bool {
     let exe = std::env::consts::EXE_SUFFIX;
-    let rustup_name = format!("rustup{exe}");
+    let names = ["rustup", "rustup-init"];
     if let Some(name) = real.file_name().and_then(|n| n.to_str())
-        && (name == rustup_name
-            || name == "rustup"
-            || (cfg!(windows) && name.eq_ignore_ascii_case(&rustup_name)))
+        && names.iter().any(|base| matches_exe_name(name, base, exe))
     {
-        return Ok(true);
+        return true;
     }
-    // Or its file hash equals the rustup binary resolved beside it.
+    // A rustup proxy also lives alongside an executable `rustup` (or
+    // `rustup-init`) in the same directory, such as `~/.cargo/bin` or
+    // Homebrew's Cellar bin dir where macOS ad-hoc codesigning gives each
+    // proxy binary a distinct file hash. A real toolchain bin dir never
+    // contains `rustup`.
     if let Some(parent) = real.parent() {
-        let beside = parent.join(&rustup_name);
-        if beside.is_file() {
-            let beside_hash = hash_file(&beside)?;
-            return Ok(beside_hash == file_hash);
-        }
-        if !exe.is_empty() {
-            let bare = parent.join("rustup");
-            if bare.is_file() {
-                let beside_hash = hash_file(&bare)?;
-                return Ok(beside_hash == file_hash);
+        for base in names {
+            if is_executable(&parent.join(format!("{base}{exe}")))
+                || (!exe.is_empty() && is_executable(&parent.join(base)))
+            {
+                return true;
             }
         }
     }
-    Ok(false)
+    false
+}
+
+fn matches_exe_name(actual: &str, base: &str, exe: &str) -> bool {
+    if cfg!(windows) {
+        actual.eq_ignore_ascii_case(base)
+            || (!exe.is_empty() && actual.eq_ignore_ascii_case(&format!("{base}{exe}")))
+    } else {
+        actual == base || (!exe.is_empty() && actual == format!("{base}{exe}"))
+    }
 }
 
 fn version_output(invoked: &str, tool_path: &Path) -> Result<(Vec<u8>, Vec<u8>)> {

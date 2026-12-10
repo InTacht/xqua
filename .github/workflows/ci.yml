@@ -140,8 +140,8 @@ jobs:
       - name: Install the pinned toolchains
         shell: bash
         run: |
-          rustup toolchain install "$RUST_STABLE" --profile minimal
-          rustup toolchain install "$RUST_ENGINE" --profile minimal --component clippy
+          rustup toolchain install "$RUST_STABLE" --profile minimal --component rustfmt
+          rustup toolchain install "$RUST_ENGINE" --profile minimal --component clippy --component rustfmt
       - name: Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -160,7 +160,7 @@ jobs:
         shell: bash
         run: |
           unset XQUA_HOME
-          cargo "+$RUST_STABLE" test --locked -p xqua-os -p xqua-eco-rust -p xqua-build -p xqua-engine
+          cargo "+$RUST_STABLE" test --locked -p xqua-os -p xqua-eco-rust -p xqua-build -p xqua-bridge -p xqua-engine
       - name: Test portable native engine CLI
         shell: bash
         run: |

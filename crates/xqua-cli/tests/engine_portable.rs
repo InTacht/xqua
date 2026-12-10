@@ -338,6 +338,17 @@ fn test_portable_engine_build_test_and_warm_noop() {
         expected_jobserver(),
         "{body1}"
     );
+    let receipt_sandbox = body1["data"]["receipt"]["sandbox"]
+        .as_str()
+        .unwrap_or_else(|| panic!("receipt missing sandbox string: {body1}"));
+    if cfg!(target_os = "linux") {
+        assert!(
+            receipt_sandbox == "unsupported" || receipt_sandbox.starts_with("landlock-v"),
+            "unexpected Linux receipt sandbox: {body1}"
+        );
+    } else {
+        assert_eq!(receipt_sandbox, "unsupported", "{body1}");
+    }
 
     // 2. Execute the uplifted binary and verify stdout.
     let bin_name = format!("app{}", std::env::consts::EXE_SUFFIX);
@@ -412,9 +423,10 @@ fn test_portable_sandbox_auto_and_require_degradation() {
     let auto_build = xqua(&home, &ws, &["build", "--json"]);
     ok(&auto_build, "xqua build --json with sandbox=auto");
     let build_body = json_stdout(&auto_build);
-    if let Some(sb) = build_body["data"]["receipt"].get("sandbox") {
-        assert_eq!(sb, "unsupported", "{build_body}");
-    }
+    assert_eq!(
+        build_body["data"]["receipt"]["sandbox"], "unsupported",
+        "{build_body}"
+    );
 
     let auto_exec = xqua(&home, &ws, &["exec", "-p", "app", "--bin", "app", "--json"]);
     ok(&auto_exec, "xqua exec with sandbox=auto");

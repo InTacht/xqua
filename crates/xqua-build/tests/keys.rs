@@ -258,6 +258,57 @@ fn test_unresolvable_rustup_proxy_is_refused() {
 }
 
 #[test]
+fn test_rustup_proxy_beside_rustup_with_distinct_bytes() {
+    // Homebrew on macOS installs rustup and its proxies side by side with
+    // distinct file hashes (e.g. separate Mach-O ad-hoc signatures).
+    let dir = scratch("rustup-homebrew-proxy");
+    let rustup = dir.join("rustup");
+    fs::write(&rustup, "#!/bin/sh\nexit 1\n").expect("write rustup");
+    set_executable(&rustup);
+    let cargo = dir.join("cargo");
+    fs::write(&cargo, "#!/bin/sh\n# distinct bytes\nexit 0\n").expect("write cargo");
+    set_executable(&cargo);
+    let path = dir.to_string_lossy().into_owned();
+    let error = resolve_tool("cargo", &path)
+        .expect_err("cargo beside rustup must be treated as a proxy even with distinct bytes");
+    assert_eq!(error.code, "tool.unresolved");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_rustup_proxy_with_distinct_bytes_resolves_through_rustup_which() {
+    let dir = scratch("rustup-homebrew-resolve");
+    let proxy_dir = dir.join("cellar-bin");
+    let tc_dir = dir.join("toolchain-bin");
+    fs::create_dir_all(&proxy_dir).expect("proxy dir");
+    fs::create_dir_all(&tc_dir).expect("tc dir");
+
+    let real_cargo = tc_dir.join("cargo");
+    fs::write(&real_cargo, "#!/bin/sh\necho 'cargo 1.97.1 (stub)'\n").expect("real cargo");
+    set_executable(&real_cargo);
+
+    let rustup = proxy_dir.join("rustup");
+    fs::write(
+        &rustup,
+        format!("#!/bin/sh\necho '{}'\n", real_cargo.display()),
+    )
+    .expect("rustup stub");
+    set_executable(&rustup);
+
+    let proxy_cargo = proxy_dir.join("cargo");
+    fs::write(
+        &proxy_cargo,
+        "#!/bin/sh\n# different binary bytes\nexit 0\n",
+    )
+    .expect("proxy cargo");
+    set_executable(&proxy_cargo);
+
+    let path = proxy_dir.to_string_lossy().into_owned();
+    let resolved = resolve_tool("cargo", &path).expect("resolves through rustup which");
+    assert_eq!(resolved.tool_path, real_cargo);
+}
+
+#[test]
 fn test_action_key_tool_replace() {
     let dir = scratch("tool-replace");
     let script = dir.join("mytool");

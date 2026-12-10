@@ -74,6 +74,7 @@ pub(crate) struct Facts<'a> {
     pub(crate) tests: Option<&'a TestSummary>,
     pub(crate) clippy_driver: Option<(&'a Path, &'a str)>,
     pub(crate) jobserver: &'static str,
+    pub(crate) sandbox: &'a str,
 }
 
 /// A written receipt.
@@ -152,6 +153,7 @@ pub(crate) fn write(
         "profile": plan.profile.dir(),
         "jobs": plan.jobs,
         "jobserver": facts.jobserver,
+        "sandbox": facts.sandbox,
         "enginekey": plan.enginekey,
         "engine_dir": plan.engine_dir.to_string_lossy(),
         "engine_bytes": bytes,
