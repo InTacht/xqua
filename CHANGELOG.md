@@ -7,9 +7,26 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-10
+
+### Added
+
+- `xqua-intel` and `xqua-cli`: add deterministic offline Rust code intelligence (`xqua intel index`, `xqua intel symbols`, `xqua intel impact`) with per-commit cached symbol indexes, live in-memory worktree overlays, conservative widening analysis, and `xqua test --affected` (with `macro_rules!` scanning, nested workspace diffs, and bridge cwd canonicalization) (#43).
+- `xqua-mcp` and `xqua-cli`: add `xqua mcp` thin stdio MCP server facade (pure deterministic `xqua-mcp` crate with `#![forbid(unsafe_code)]` and zero workspace deps) exposing 7 compact tools, progressive `xqua_discover`, canonical byte-stable JSON payloads, strict stdout purity, session worktree confinement, and non-restarting Unix signal handling (#47).
+- `xqua-loops`, `xqua-os`, `xqua-home`, and `xqua-cli`: add content-addressed loop pack storage (`xqua loops install`, `xqua loops ls`, `xqua loops verify`), byte-budget enforcement, and deterministic multi-target workspace agent projections (`xqua agents sync` for `claude`, `cursor`, `agents-md`, and `copilot`, with `--check` drift verification) (#49).
+
 ### Changed
 
-- Drop Intel macOS (`x86_64-apple-darwin`) from release builds, installers (`scripts/install/install.sh`), the GitHub Action (`.github/actions/setup/setup.sh`), and `xqua upgrade`; macOS support is Apple Silicon (`aarch64-apple-darwin`) only.
+- Drop Intel macOS (`x86_64-apple-darwin`) from release builds, installers (`scripts/install/install.sh`), the GitHub Action (`.github/actions/setup/setup.sh`), and `xqua upgrade`; macOS support is Apple Silicon (`aarch64-apple-darwin`) only (#42).
+- `.github/workflows/ci.yml` and `.github/workflows/release.yml`: use the Blacksmith `macos-15` runner for same-repo CI and release builds while keeping GitHub-hosted `macos-15` fallback for forks (#48).
+- `Makefile`, `AGENTS.md`, `CONTRIBUTING.md`, `README.md`, and `docs/`: enforce strict `xqua` self-dogfooding (`make dev`, `make test`, `make check`, `make dogfood` run via `xqua` with `make bootstrap` for one-time cold bootstrap) and update workspace documentation to 22 crates (#51).
+
+### Fixed
+
+- `xqua-engine`: key unit sharing in `graph::share` by resolved dependency closure so host and target `PreUnit` instances with identical `UnitKey` values but different transitive dependency units (such as mismatched `proc-macro2` features) are never merged (#52, fixes #46).
+- `xqua-git` and `xqua-build`: exclude unstaged deletions from worktree file listings so `xqua` no longer fails with `tree.missing` when a git-tracked file has been deleted in the working tree (#53, fixes #50).
+- `xqua-cli`: allow read-only ancestor `.cargo/config.toml` and `rustfmt.toml` files inside the `xqua fmt` Landlock sandbox for nested sub-workspaces (#54, fixes #44).
+- `xqua-engine` and `xqua-eco-rust`: emit `--cfg 'feature="<dep>"'` for implicit optional-dependency features during feature unification and rustc invocation (#55, fixes #45).
 
 ## [0.2.0] - 2026-12-10
 
