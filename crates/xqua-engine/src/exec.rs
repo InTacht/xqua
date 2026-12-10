@@ -29,7 +29,7 @@ use crate::{
     capacity::{Capacity, Grant},
     clock::{self, Sentinel, Stat},
     depinfo,
-    graph::{Target, UnitGraph, UnitMode},
+    graph::{CompileKind, Target, UnitGraph, UnitMode},
     keys::{
         self, ABSENT, BS_KEY, BsPre, ENV_UNKEYED, RUSTC_KEY, RustcPre, SCRIPT_OUT, Tokens, UNSET,
     },
@@ -283,9 +283,16 @@ pub fn prepare(
     host.fs.create_dir_all(&locks).map_err(io("engine.dir"))?;
     let lock = acquire_engine_lock(host, home, &locks.join(format!("{}.lock", plan.enginekey)))?;
     crate::plan::resolve(host, home, &mut plan)?;
-    let profile_dir = plan.engine_dir.join(plan.profile.dir());
-    for sub in ["deps", "build", "units"] {
-        std::fs::create_dir_all(profile_dir.join(sub)).map_err(io("engine.dir"))?;
+    let layout = Layout::new(&plan);
+    for dir in [
+        &layout.host_deps,
+        &layout.host_build,
+        &layout.host_units,
+        &layout.target_deps,
+        &layout.target_build,
+        &layout.target_units,
+    ] {
+        std::fs::create_dir_all(dir).map_err(io("engine.dir"))?;
     }
     // A leftover FIFO belongs to a dead run: rank 26 is ours now. The
     // FIFO itself is created on the first dispatched job.
@@ -541,6 +548,13 @@ struct Coordinator<'r> {
     observed_sandbox: Option<String>,
 }
 
+fn unit_target(plan: &EnginePlan, unit: usize) -> &str {
+    match plan.graph.units[unit].key.kind {
+        CompileKind::Host => xqua_eco_rust::HOST_TRIPLE,
+        CompileKind::Target => &plan.target,
+    }
+}
+
 fn unit_kind(graph: &UnitGraph, unit: usize) -> &'static str {
     match graph.units[unit].key.target {
         Target::Lib if graph.pkg(unit).is_proc_macro() => "proc-macro",
@@ -604,7 +618,7 @@ impl PreparedEngine {
             clock::touch(&plan.engine_dir.join("clock")).map_err(io("engine.clock"))?;
         let gate = plan.ctx.purpose == Purpose::Gate;
         let stat = StatCache::load(
-            &layout.profile_dir.join("statcache"),
+            &layout.target_profile_dir.join("statcache"),
             vec![run_sentinel, engine_sentinel],
             gate,
         );
@@ -2178,7 +2192,7 @@ impl Coordinator<'_> {
             }
         }
         let linker = if link {
-            self.linker_id(&invocation)?
+            self.linker_id(unit, &invocation)?
         } else {
             String::new()
         };
@@ -2242,10 +2256,11 @@ impl Coordinator<'_> {
             Some(k) => k.as_bytes(),
             None => b"none",
         };
+        let effective_target = unit_target(self.plan, unit);
         let pre_in = |scope: &str| {
             RustcPre {
                 toolchain_id: &self.plan.inputs.toolchain.identity.id,
-                target: &self.plan.target,
+                target: effective_target,
                 emit: u.emit,
                 argv_norm: &argv_norm,
                 env_norm: &env_norm,
@@ -2288,39 +2303,52 @@ impl Coordinator<'_> {
         Ok(())
     }
 
-    /// `linker_id`: the `cc` driver on PATH, its version, the link args, and
+    /// `linker_id`: for wasm targets, `rust-lld` + toolchain id + target + link
+    /// args; otherwise the `cc` driver on PATH, its version, the link args, and
     /// the PATH digest.
-    fn linker_id(&mut self, invocation: &Invocation) -> Result<String> {
-        let base = match &self.linker {
-            Some(base) => base.clone(),
-            None => {
-                let path = invocation.env.get("PATH").cloned().unwrap_or_default();
-                let cc = std::env::split_paths(&path)
-                    .map(|dir| dir.join("cc"))
-                    .find(|candidate| candidate.is_file());
-                let (digest, version) = match &cc {
-                    Some(cc) => {
-                        let digest = self
-                            .stat
-                            .file(cc)
-                            .map_err(io("engine.linker"))?
-                            .map(|h| h.blob)
-                            .unwrap_or_default();
-                        let mut cmd = std::process::Command::new(cc);
-                        cmd.arg("--version");
-                        let version = xqua_os::spawn_probe(&mut cmd)
-                            .map(|out| out.stdout)
-                            .unwrap_or_default();
-                        (digest, version)
-                    }
-                    None => (ABSENT.to_string(), Vec::new()),
-                };
-                let base = keys::key(
-                    keys::LINKER,
-                    &[digest.as_bytes(), &version, &keys::canon(&path)],
-                );
-                self.linker = Some(base.clone());
-                base
+    fn linker_id(&mut self, unit: usize, invocation: &Invocation) -> Result<String> {
+        let target = unit_target(self.plan, unit);
+        let base = if target.starts_with("wasm32-") || target.starts_with("wasm64-") {
+            keys::key(
+                keys::LINKER,
+                &[
+                    b"rust-lld",
+                    self.plan.inputs.toolchain.identity.id.as_bytes(),
+                    target.as_bytes(),
+                ],
+            )
+        } else {
+            match &self.linker {
+                Some(base) => base.clone(),
+                None => {
+                    let path = invocation.env.get("PATH").cloned().unwrap_or_default();
+                    let cc = std::env::split_paths(&path)
+                        .map(|dir| dir.join("cc"))
+                        .find(|candidate| candidate.is_file());
+                    let (digest, version) = match &cc {
+                        Some(cc) => {
+                            let digest = self
+                                .stat
+                                .file(cc)
+                                .map_err(io("engine.linker"))?
+                                .map(|h| h.blob)
+                                .unwrap_or_default();
+                            let mut cmd = std::process::Command::new(cc);
+                            cmd.arg("--version");
+                            let version = xqua_os::spawn_probe(&mut cmd)
+                                .map(|out| out.stdout)
+                                .unwrap_or_default();
+                            (digest, version)
+                        }
+                        None => (ABSENT.to_string(), Vec::new()),
+                    };
+                    let base = keys::key(
+                        keys::LINKER,
+                        &[digest.as_bytes(), &version, &keys::canon(&path)],
+                    );
+                    self.linker = Some(base.clone());
+                    base
+                }
             }
         };
         let link_args: Vec<&String> = invocation
@@ -2337,16 +2365,20 @@ impl Coordinator<'_> {
 
     fn slot_path(&self, unit: usize) -> PathBuf {
         let u = &self.graph().units[unit];
-        self.layout
-            .units
-            .join(format!("{}-{}.json", u.metadata, u.key.mode.as_str()))
+        self.layout.units_for(u.key.kind).join(format!(
+            "{}-{}.json",
+            u.metadata,
+            u.key.mode.as_str()
+        ))
     }
 
     fn side_path(&self, unit: usize, ext: &str) -> PathBuf {
         let u = &self.graph().units[unit];
-        self.layout
-            .units
-            .join(format!("{}-{}.{ext}", u.metadata, u.key.mode.as_str()))
+        self.layout.units_for(u.key.kind).join(format!(
+            "{}-{}.{ext}",
+            u.metadata,
+            u.key.mode.as_str()
+        ))
     }
 
     fn vendor_entry(&self, unit: usize) -> Option<(String, String)> {
@@ -2551,6 +2583,12 @@ impl Coordinator<'_> {
         if let Some(link) = art.link {
             out.insert("link".to_string(), link);
         }
+        if let Some(cdylib) = art.cdylib {
+            out.insert("cdylib".to_string(), cdylib);
+        }
+        if let Some(staticlib) = art.staticlib {
+            out.insert("staticlib".to_string(), staticlib);
+        }
         out.insert("diagnostics".to_string(), self.side_path(unit, "diag"));
         out
     }
@@ -2604,7 +2642,7 @@ impl Coordinator<'_> {
                 self.rustc_tool.clone()
             }
         };
-        let pipelined = graph.is_rlib(unit) && graph.units[unit].key.mode == UnitMode::Build;
+        let pipelined = graph.has_rlib(unit) && graph.units[unit].key.mode == UnitMode::Build;
         let inherit = match &self.claims[unit] {
             Some(claim) => vec![claim.inheritable().map_err(io("build.shared_claim"))?],
             None => Vec::new(),
@@ -2618,7 +2656,7 @@ impl Coordinator<'_> {
                 inputs: BTreeMap::new(),
                 env: invocation.env.clone(),
                 host: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
-                target: self.plan.target.clone(),
+                target: unit_target(self.plan, unit).to_string(),
                 outputs: Vec::new(),
             },
             workdir: invocation.cwd,
@@ -3071,7 +3109,7 @@ impl Coordinator<'_> {
             ),
             unit: label,
             toolchain_id: self.plan.inputs.toolchain.identity.id.clone(),
-            target: self.plan.target.clone(),
+            target: unit_target(self.plan, unit).to_string(),
             producer: self.producer.clone(),
             created_ms,
             bytes: 0,

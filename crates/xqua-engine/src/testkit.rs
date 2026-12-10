@@ -78,7 +78,8 @@ impl Kit {
                     member: *member,
                     registry: None,
                     dep_pkgs: vec![None; count],
-                    dep_platform_ok: vec![true; count],
+                    dep_platform_ok_target: vec![true; count],
+                    dep_platform_ok_host: vec![true; count],
                 }
             })
             .collect();
@@ -86,7 +87,9 @@ impl Kit {
         for pkg in &mut packages {
             for (index, entry) in pkg.manifest.deps.iter().enumerate() {
                 pkg.dep_pkgs[index] = names.iter().position(|name| *name == entry.package);
-                pkg.dep_platform_ok[index] = entry.platform.is_none();
+                let ok = entry.platform.is_none();
+                pkg.dep_platform_ok_target[index] = ok;
+                pkg.dep_platform_ok_host[index] = ok;
             }
         }
         packages
@@ -144,6 +147,7 @@ pub(crate) fn graph_args(
         args.mode == Mode::Test || args.tests || !args.test.is_empty() || args.all_targets;
     let map = features::resolve(&packages, &requests, include_dev)?;
     let selected: Vec<usize> = requests.iter().map(|(pkg, _)| *pkg).collect();
+    let target = args.target.as_deref().unwrap_or(xqua_eco_rust::HOST_TRIPLE);
     let graph = graph::build(
         packages,
         &BuildInputs {
@@ -153,6 +157,8 @@ pub(crate) fn graph_args(
             mode: args.mode,
             args,
             toolchain_id: TOOLCHAIN,
+            target,
+            explicit_target: args.target.is_some(),
             selected: &selected,
         },
     )?;
