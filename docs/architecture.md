@@ -1,6 +1,6 @@
 # Architecture
 
-`xqua` is organized as a 21-crate Rust workspace (edition 2024, MSRV 1.97) backing a single user-facing CLI (`xqua`) and an optional Unix-socket daemon (`xquad`). Every production subsystem separates pure domain logic from operating-system side effects behind a single injected seam (`xqua_os::Host`), uses one framed BLAKE3 content-ID scheme, and enforces a strict global file-lock rank order at runtime.
+`xqua` is organized as a 22-crate Rust workspace (edition 2024, MSRV 1.97) backing a single user-facing CLI (`xqua`) and an optional Unix-socket daemon (`xquad`). Every production subsystem separates pure domain logic from operating-system side effects behind a single injected seam (`xqua_os::Host`), uses one framed BLAKE3 content-ID scheme, and enforces a strict global file-lock rank order at runtime.
 
 ## Workspace Layout and Dependency DAG
 
@@ -25,6 +25,7 @@
 | `xqua-engine` | Library | `#![forbid(unsafe_code)]` | Native content-keyed build and test engine (`xqua build`, `check`, `test`): unit graph, keys, capacity grants, jobserver FIFO, stat caches, shared registry output store, doctests, and binary uplift. |
 | `xqua-intel` | Library | `#![forbid(unsafe_code)]` | Offline per-commit Rust symbol index (`<home>/intel/commits/`), pure `GitTreeFs` commit indexing, in-memory worktree overlay, and conservative affected-test impact analysis (`xqua intel`, `xqua test --affected`). |
 | `xqua-loops` | Library | `#![forbid(unsafe_code)]` | Content-addressed loop pack store (`<home>/loops/`), canonical SHA-256 hashing (`xqua/loop-pack/v1`), byte-budget enforcement, and deterministic workspace agent projections (`xqua loops`, `xqua agents sync`). |
+| `xqua-mcp` | Library | `#![forbid(unsafe_code)]` | Pure deterministic stdio MCP protocol, JSON-RPC 2.0 lifecycle, static 7-tool catalog, `xqua_discover` progressive loader, and byte-budget truncation with zero workspace dependencies (`xqua mcp`). |
 | `xqua-cli` | `xqua` binary | Safe Rust | Top-level CLI dispatch, JSON envelope (`v: 1`), supervisor entrypoint, and self-update (`xqua upgrade`). |
 | `xqua-test-support` | Test-only library | Safe Rust | Isolated target-directory homes, lock fixtures, and `std`-only HTTP/1.1 fixture registry. Zero production dependencies. |
 
@@ -37,6 +38,7 @@ xqua-cli
  ├── xqua-session ── xqua-workspace ── xqua-git ── (xqua-cas hash only)
  ├── xqua-intel ── xqua-eco-rust, xqua-git, xqua-home, (xqua-cas hash only)
  ├── xqua-loops ── xqua-home, xqua-os, (xqua-cas canonical_json/is_hex64 only)
+ ├── xqua-mcp (zero workspace deps)
  ├── xqua-engine ── xqua-bridge ── xqua-fetch ── xqua-eco-rust ── (xqua-cas hash only)
  └── xqua-record ── xqua-cas ── xqua-home ── xqua-os (libc / windows-sys)
 

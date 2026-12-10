@@ -125,15 +125,16 @@ xqua session land <session_id>
 With Rust 1.97+ installed:
 
 ```sh
-make dev                           # build debug CLI and run workspace tests
-make check                         # fmt, clippy, and feature-matrix checks
-make dogfood                       # fetch, check, build, and test xqua with release xqua
-cargo build --release -p xqua-cli  # build release binary (includes xqua sim)
+make bootstrap                     # one-time cargo build if xqua is not yet on PATH
+make dev                           # build debug CLI and run workspace tests via xqua
+make check                         # fmt, clippy, and feature-matrix checks via xqua
+make dogfood                       # fetch, fmt, clippy, check, build, and test xqua with xqua
+xqua build --release -p xqua-cli   # build release binary (includes xqua sim)
 ```
 
-Building with `--no-default-features` omits the `sim` subcommand (`cargo check -p xqua-cli --no-default-features`).
+Building with `--no-default-features` omits the `sim` subcommand (`xqua check -p xqua-cli --no-default-features`).
 
-## Workspace Layout (19 Crates)
+## Workspace Layout (22 Crates)
 
 | Crate | Purpose |
 | --- | --- |
@@ -154,7 +155,10 @@ Building with `--no-default-features` omits the `sim` subcommand (`cargo check -
 | `crates/xqua-eco-rust` | Workspace discovery, manifest scope, `Cargo.lock` v3/v4 byte-identical I/O, `xqua.lock`, toolchain adoption. |
 | `crates/xqua-fetch` | Sparse registry index client, verified crate downloads, safe tar extraction, package records. |
 | `crates/xqua-bridge` | `--via cargo` compatibility bridge: plan refusals, read-only vendor dir, per-checkout build dirs. |
-| `crates/xqua-engine` | Native `build`/`check`/`test` engine: unit graph, content keys, capacity/FIFO jobserver, stat caches, shared store. |
+| `crates/xqua-engine` | Native `build`/`check`/`test`/`clippy` engine: unit graph, content keys, capacity/FIFO jobserver, stat caches, shared store. |
+| `crates/xqua-intel` | Offline per-commit Rust symbol index, in-memory worktree overlay, and conservative affected-test analysis (`xqua intel`, `xqua test --affected`). |
+| `crates/xqua-loops` | Content-addressed loop pack store, byte-budget enforcement, and deterministic workspace agent projections (`xqua loops`, `xqua agents sync`). |
+| `crates/xqua-mcp` | Pure deterministic stdio MCP protocol, 7-tool catalog, `xqua_discover`, and byte-budget truncation (`xqua mcp`). |
 | `crates/xqua-test-support` | Test-only isolated homes, lock fixtures, and `std`-only HTTP/1.1 fixture registry. |
 
 ## Documentation

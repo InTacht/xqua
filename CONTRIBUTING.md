@@ -6,21 +6,24 @@ Keep each pull request focused on one thing, avoid unrelated refactors or reform
 
 ## Scope
 
-`xqua` comprises the `xqua` CLI (`xqua-cli`), the optional `xquad` daemon (`xqua-daemon`), the deterministic simulation crates (`xqua-rs`, `xqua-sim`, `xqua-sim-packs`), the OS seam and storage crates (`xqua-os`, `xqua-os-sim`, `xqua-home`, `xqua-cas`, `xqua-record`), workspace/session management (`xqua-git`, `xqua-workspace`, `xqua-session`), and the Rust build toolchain (`xqua-build`, `xqua-eco-rust`, `xqua-fetch`, `xqua-bridge`, `xqua-engine`, `xqua-test-support`).
+`xqua` comprises the `xqua` CLI (`xqua-cli`), the optional `xquad` daemon (`xqua-daemon`), the deterministic simulation crates (`xqua-rs`, `xqua-sim`, `xqua-sim-packs`), the OS seam and storage crates (`xqua-os`, `xqua-os-sim`, `xqua-home`, `xqua-cas`, `xqua-record`), workspace/session/loop management (`xqua-git`, `xqua-workspace`, `xqua-session`, `xqua-loops`), the Rust build and code-intelligence toolchain (`xqua-build`, `xqua-eco-rust`, `xqua-fetch`, `xqua-bridge`, `xqua-engine`, `xqua-intel`), the stdio MCP protocol crate (`xqua-mcp`), and test fixtures (`xqua-test-support`).
 
 All production dependency edges are guarded by `crates/xqua-cas/tests/dag.rs` (`test_dag_no_sim_in_production`). Any new third-party dependency must be exact-pinned in `[workspace.dependencies]` and justified against the allowlist; after any `Cargo.lock` change, run `make notices` to regenerate `THIRD_PARTY_NOTICES.md` (CI checks it with `python3 scripts/notices.py --check`). Never commit `xqua.lock` to the repository root.
 
 ## Checks
 
-Run these checks before opening a pull request:
+`InTacht/xqua` strictly dogfoods `xqua` for all self-verification gates (see [AGENTS.md](AGENTS.md) Invariant 8). Run these checks via `xqua` with an isolated `XQUA_HOME` outside `/tmp` and outside `~/.xqua`:
 
 ```sh
-cargo +nightly fmt --all -- --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo check --locked -p xqua-cli --no-default-features
-cargo check -p xqua-rs --features tokio_shim --all-targets
-cargo check -p xqua-rs --features dual_runtime --all-targets
-env -u XQUA_HOME cargo test --locked --workspace
+export XQUA_HOME=$HOME/.xqua-dev
+xqua lock --check --json
+xqua fetch
+xqua fmt --toolchain nightly --all --check
+xqua clippy --workspace --all-targets -- -D warnings
+xqua check -p xqua-cli --no-default-features
+xqua check -p xqua-rs --features tokio_shim --all-targets
+xqua check -p xqua-rs --features dual_runtime --all-targets
+xqua test --workspace
 ```
 
 The native engine and bridge suites (`engine`, `cargo_bridge`, `native_test`, `shared_cache`, `perf_budget`, `capacity_bench`, `journal_wal`, and `xqua-bridge`'s `locks`) drive the real toolchain `1.97.1` on Linux `x86_64`; install it with `rustup toolchain install 1.97.1 --component clippy --component rustfmt`. On any other target those files compile to nothing. CI pins every toolchain version it uses in `.github/workflows/ci.yml` (`RUST_STABLE`, `RUST_NIGHTLY`, `RUST_ENGINE`); move a pin there when a newer release has passed the checks above.
@@ -28,8 +31,8 @@ The native engine and bridge suites (`engine`, `cargo_bridge`, `native_test`, `s
 When touching scheduler crash windows, capacity grants, or the write-ahead barrier, also run the opt-in `test-hooks` suites:
 
 ```sh
-cargo test --locked -p xqua-cli --features test-hooks --test scheduler --test journal_wal --test capacity_bench
-cargo test --locked -p xqua-daemon --features test-hooks
+xqua test -p xqua-cli --features test-hooks --test scheduler --test journal_wal --test capacity_bench
+xqua test -p xqua-daemon --features test-hooks
 ```
 
 For end-to-end and self-dogfooding verification (using an isolated `XQUA_HOME` outside `/tmp` and `~/.xqua`):
@@ -78,12 +81,10 @@ network = false
 
 [[gates.checks]]
 name = "clippy"
-argv = ["xqua", "clippy", "--via", "cargo", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"]
+argv = ["xqua", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]
 sandbox = "require"
 network = false
 ```
-
-`xqua clippy` currently uses the `--via cargo` bridge fallback until native `xqua clippy` lands.
 
 ```sh
 # 2. Open a work session and pre-fetch vendor sources for offline gates
@@ -93,10 +94,10 @@ cd <worktree>
 xqua fetch
 
 # 3. Edit, commit inside the worktree, check formatting under Landlock, then run all three required gates
-RUSTUP_TOOLCHAIN=nightly xqua run --sandbox require -- cargo fmt --all -- --check
+xqua fmt --toolchain nightly --all --check --sandbox require
 xqua run --gate check --json -- xqua check --workspace --all-targets
 xqua run --gate test --json -- xqua test --workspace
-xqua run --gate clippy --json -- xqua clippy --via cargo --locked --workspace --all-targets -- -D warnings
+xqua run --gate clippy --json -- xqua clippy --workspace --all-targets -- -D warnings
 
 # 4. Open an independent review session, list gate evidence IDs (with gate names), approve each, and gate
 xqua session new --kind review --workspace xqua-dev --slug <review-slug> --base commit:<head>

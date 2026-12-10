@@ -6,10 +6,10 @@
 
 <!-- Tick what you ran. CONTRIBUTING.md lists the exact commands. -->
 
-- [ ] `cargo +nightly fmt --all -- --check`
-- [ ] `cargo clippy --locked --workspace --all-targets -- -D warnings`
-- [ ] Feature matrix: `cargo check --locked -p xqua-cli --no-default-features` and the two `xqua-rs` feature checks
-- [ ] `env -u XQUA_HOME cargo test --locked --workspace`
+- [ ] `xqua fmt --toolchain nightly --all --check`
+- [ ] `xqua clippy --workspace --all-targets -- -D warnings`
+- [ ] Feature matrix: `xqua check -p xqua-cli --no-default-features` and the two `xqua-rs` feature checks
+- [ ] `xqua test --workspace`
 - [ ] `test-hooks` suites, if this touches scheduler crash windows, capacity grants, or the write-ahead barrier
 - [ ] `make notices`, if `Cargo.lock` changed
 - [ ] CHANGELOG.md updated under [Unreleased] if behaviour changed
