@@ -197,22 +197,29 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
     let mut env: BTreeMap<String, String> = std::env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
         .collect();
+    #[cfg(windows)]
+    env.retain(|k, _| !k.eq_ignore_ascii_case(IN_ACTION_ENV));
+    #[cfg(not(windows))]
     env.remove(IN_ACTION_ENV);
-    env.insert(
-        "CARGO_MANIFEST_DIR".to_string(),
+    xqua_os::env_upsert(
+        &mut env,
+        "CARGO_MANIFEST_DIR",
         root_bin.manifest_dir.to_string_lossy().into_owned(),
     );
-    env.insert("CARGO_PKG_NAME".to_string(), root_bin.package.clone());
-    env.insert("CARGO_BIN_NAME".to_string(), root_bin.name.clone());
+    xqua_os::env_upsert(&mut env, "CARGO_PKG_NAME", root_bin.package.clone());
+    xqua_os::env_upsert(&mut env, "CARGO_BIN_NAME", root_bin.name.clone());
 
     let (scratch, sandbox) = if sandbox_mode == SandboxMode::Off {
         (None, None)
     } else {
         let guard = TempDirGuard::new(home, host)?;
-        env.insert(
-            "TMPDIR".to_string(),
-            guard.path().to_string_lossy().into_owned(),
-        );
+        let tmp = guard.path().to_string_lossy().into_owned();
+        #[cfg(windows)]
+        {
+            xqua_os::env_upsert(&mut env, "TEMP", tmp.clone());
+            xqua_os::env_upsert(&mut env, "TMP", tmp.clone());
+        }
+        xqua_os::env_upsert(&mut env, "TMPDIR", tmp);
         let policy = exec_sandbox(
             &built.root,
             guard.path(),

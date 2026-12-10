@@ -19,7 +19,7 @@ env:
   # rustfmt.toml uses unstable options (import grouping), so formatting runs
   # on this exact nightly.
   RUST_NIGHTLY: "nightly-2026-11-29"
-  # The toolchain the native engine and bridge suites drive on Linux x86_64.
+  # The toolchain the native engine and bridge suites drive.
   RUST_ENGINE: "1.97.1"
 
 jobs:
@@ -108,9 +108,9 @@ jobs:
         run: python3 scripts/test_action_setup.py
 
   portable:
-    # The native engine, the bridge, and their suites are Linux x86_64 only.
-    # The other platforms build the CLI and run the portable simulation
-    # crates.
+    # The portable matrix verifies the CLI, simulation crates, core engine
+    # crates, and cross-platform native engine suite on Linux arm64, macOS,
+    # and Windows.
     name: ${{ matrix.os }} (portable)
     strategy:
       fail-fast: false
@@ -137,20 +137,35 @@ jobs:
             exit 1
           fi
           xqua sim --suite all --check-determinism --json
-      - name: Install the pinned toolchain
+      - name: Install the pinned toolchains
         shell: bash
-        run: rustup toolchain install "$RUST_STABLE" --profile minimal
+        run: |
+          rustup toolchain install "$RUST_STABLE" --profile minimal
+          rustup toolchain install "$RUST_ENGINE" --profile minimal --component clippy
       - name: Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "portable"
           save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+      - name: Check CLI without default features
+        shell: bash
+        run: cargo "+$RUST_STABLE" check --locked -p xqua-cli --no-default-features
       - name: Build the CLI
         shell: bash
         run: cargo "+$RUST_STABLE" build --locked -p xqua-cli
       - name: Test the simulation crates
         shell: bash
         run: cargo "+$RUST_STABLE" test --locked -p xqua-rs -p xqua-sim -p xqua-sim-packs
+      - name: Test portable engine crates
+        shell: bash
+        run: |
+          unset XQUA_HOME
+          cargo "+$RUST_STABLE" test --locked -p xqua-os -p xqua-eco-rust -p xqua-build -p xqua-engine
+      - name: Test portable native engine CLI
+        shell: bash
+        run: |
+          unset XQUA_HOME
+          cargo "+$RUST_STABLE" test --locked -p xqua-cli --test engine_portable --test exec
       - name: Simulation smoke
         shell: bash
         run: cargo "+$RUST_STABLE" run --locked -p xqua-cli -- sim --suite all

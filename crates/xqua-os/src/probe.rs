@@ -10,5 +10,18 @@ use std::{
 /// is exempt from the write-ahead barrier; anything that builds, writes, or
 /// links goes through the scheduler instead.
 pub fn spawn_probe(command: &mut Command) -> io::Result<Output> {
-    command.output()
+    #[cfg(windows)]
+    {
+        use std::process::Stdio;
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = crate::sys::spawn_serialized(command)?;
+        child.wait_with_output()
+    }
+    #[cfg(not(windows))]
+    {
+        command.output()
+    }
 }

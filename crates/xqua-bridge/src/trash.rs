@@ -76,7 +76,17 @@ fn make_writable(path: &Path) {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return;
     };
+    if meta.file_type().is_symlink() {
+        return;
+    }
     if !meta.is_dir() {
+        #[cfg(windows)]
+        {
+            let mut permissions = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            let _ = std::fs::set_permissions(path, permissions);
+        }
         return;
     }
     #[cfg(unix)]

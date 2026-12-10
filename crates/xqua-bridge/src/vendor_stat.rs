@@ -78,26 +78,13 @@ pub(crate) fn entry_path(home: &Home, vendor_id: &str) -> PathBuf {
     dir(home).join(format!("{vendor_id}.json"))
 }
 
-#[cfg(unix)]
-fn tuple(meta: &std::fs::Metadata) -> (u64, Tuple) {
-    use std::os::unix::fs::MetadataExt;
-    let ns = |secs: i64, nanos: i64| i128::from(secs) * 1_000_000_000 + i128::from(nanos);
-    (
-        meta.dev(),
-        (
-            meta.size(),
-            ns(meta.mtime(), meta.mtime_nsec()),
-            ns(meta.ctime(), meta.ctime_nsec()),
-            meta.ino(),
-            meta.mode() & 0o7777,
-        ),
-    )
+fn tuple_of(stat: &xqua_os::FileStat) -> Tuple {
+    (stat.size, stat.mtime_ns, stat.ctime_ns, stat.ino, stat.mode)
 }
 
 /// Walk one directory `path` (relative `prefix`) and everything below it,
 /// into `stats`. `None` when anything is neither a regular file nor a
 /// directory, a device differs, a name is not UTF-8, or a read fails.
-#[cfg(unix)]
 fn walk_into(path: &Path, prefix: &str, dev: u64, stats: &mut Stats) -> Option<()> {
     let mut stack = vec![(path.to_path_buf(), prefix.to_string())];
     while let Some((path, prefix)) = stack.pop() {
@@ -109,20 +96,20 @@ fn walk_into(path: &Path, prefix: &str, dev: u64, stats: &mut Stats) -> Option<(
             } else {
                 format!("{prefix}/{name}")
             };
-            let meta = entry.metadata().ok()?;
-            let (entry_dev, tuple) = tuple(&meta);
-            if entry_dev != dev {
+            let ft = entry.file_type().ok()?;
+            if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
                 return None;
             }
-            if meta.is_dir() {
+            let stat = xqua_os::file_stat(&entry.path()).ok()??;
+            if stat.is_symlink || stat.dev != dev || stat.is_dir != ft.is_dir() {
+                return None;
+            }
+            let tuple = tuple_of(&stat);
+            if stat.is_dir {
                 stats.dirs.insert(rel.clone(), tuple);
                 stack.push((entry.path(), rel));
-            } else if meta.is_file() {
-                if !(prefix.is_empty() && name == MARKER) {
-                    stats.files.insert(rel, tuple);
-                }
-            } else {
-                return None;
+            } else if !(prefix.is_empty() && name == MARKER) {
+                stats.files.insert(rel, tuple);
             }
         }
     }
@@ -136,10 +123,13 @@ fn walk_into(path: &Path, prefix: &str, dev: u64, stats: &mut Stats) -> Option<(
 /// scoped threads and merged into the same ordered maps.
 /// A walker that cannot be spawned or that panics makes the walk `None`, so
 /// the caller runs the full rehash.
-#[cfg(unix)]
 fn stat_walk(top: &Path) -> Option<Stats> {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let (dev, _) = tuple(&std::fs::symlink_metadata(top).ok()?);
+    let top_stat = xqua_os::file_stat(top).ok()??;
+    if top_stat.is_symlink || !top_stat.is_dir {
+        return None;
+    }
+    let dev = top_stat.dev;
     let mut stats = Stats {
         dev,
         files: BTreeMap::new(),
@@ -149,20 +139,20 @@ fn stat_walk(top: &Path) -> Option<Stats> {
     for entry in std::fs::read_dir(top).ok()? {
         let entry = entry.ok()?;
         let name = entry.file_name().into_string().ok()?;
-        let meta = entry.metadata().ok()?;
-        let (entry_dev, tuple) = tuple(&meta);
-        if entry_dev != dev {
+        let ft = entry.file_type().ok()?;
+        if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
             return None;
         }
-        if meta.is_dir() {
+        let stat = xqua_os::file_stat(&entry.path()).ok()??;
+        if stat.is_symlink || stat.dev != dev || stat.is_dir != ft.is_dir() {
+            return None;
+        }
+        let tuple = tuple_of(&stat);
+        if stat.is_dir {
             stats.dirs.insert(name.clone(), tuple);
             subdirs.push(name);
-        } else if meta.is_file() {
-            if name != MARKER {
-                stats.files.insert(name, tuple);
-            }
-        } else {
-            return None;
+        } else if name != MARKER {
+            stats.files.insert(name, tuple);
         }
     }
     let walkers = std::thread::available_parallelism()
@@ -237,11 +227,6 @@ fn stat_walk(top: &Path) -> Option<Stats> {
     Some(stats)
 }
 
-#[cfg(not(unix))]
-fn stat_walk(_top: &Path) -> Option<Stats> {
-    None
-}
-
 /// Rewrite the clock file before a full verify; `None` when it cannot be
 /// written, so the verify records nothing.
 pub(crate) fn touch_clock(home: &Home) -> Option<Clock> {
@@ -249,15 +234,11 @@ pub(crate) fn touch_clock(home: &Home) -> Option<Clock> {
     std::fs::create_dir_all(&dir).ok()?;
     let clock = dir.join("clock");
     std::fs::write(&clock, b"").ok()?;
-    #[cfg(unix)]
-    {
-        let (dev, (_, mtime_ns, ..)) = tuple(&std::fs::metadata(&clock).ok()?);
-        Some(Clock { dev, mtime_ns })
-    }
-    #[cfg(not(unix))]
-    {
-        None
-    }
+    let stat = xqua_os::file_stat(&clock).ok()??;
+    Some(Clock {
+        dev: stat.dev,
+        mtime_ns: stat.mtime_ns,
+    })
 }
 
 fn trusted(tuple: &Tuple, hashed_at_ns: i128) -> bool {
@@ -285,7 +266,6 @@ pub(crate) fn verify(home: &Home, vendor_id: &str, top: &Path) -> Option<(String
 }
 
 /// One `read_dir` of an empty vendor dir: only the marker file.
-#[cfg(unix)]
 fn empty_top(top: &Path) -> Option<()> {
     let mut marker = false;
     let mut count = 0usize;
@@ -297,8 +277,12 @@ fn empty_top(top: &Path) -> Option<()> {
         if name != MARKER {
             return None;
         }
-        let meta = std::fs::symlink_metadata(entry.path()).ok()?;
-        if !meta.is_file() {
+        let ft = entry.file_type().ok()?;
+        if !ft.is_file() {
+            return None;
+        }
+        let stat = xqua_os::file_stat(&entry.path()).ok()??;
+        if stat.is_symlink || stat.is_dir {
             return None;
         }
         marker = true;
@@ -306,13 +290,11 @@ fn empty_top(top: &Path) -> Option<()> {
     (marker && count == 1).then_some(())
 }
 
-#[cfg(unix)]
 enum Child<'a> {
     File(&'a str, &'a Tuple),
     Dir(&'a str, &'a Tuple),
 }
 
-#[cfg(unix)]
 impl Child<'_> {
     fn name(&self) -> &str {
         match self {
@@ -321,7 +303,6 @@ impl Child<'_> {
     }
 }
 
-#[cfg(unix)]
 fn rest<'a>(rel: &'a str, prefix: &str) -> Option<&'a str> {
     if prefix.is_empty() {
         Some(rel)
@@ -330,7 +311,6 @@ fn rest<'a>(rel: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-#[cfg(unix)]
 fn children<'a>(
     files: &'a [(String, Tuple)],
     dirs: &'a [(String, Tuple)],
@@ -357,19 +337,16 @@ fn children<'a>(
     out
 }
 
-#[cfg(unix)]
-fn live_tuple(path: &Path, dev: u64) -> Option<Tuple> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() {
+fn live_tuple(path: &Path, dev: u64, expect_dir: bool) -> Option<Tuple> {
+    let stat = xqua_os::file_stat(path).ok()??;
+    if stat.is_symlink || stat.is_dir != expect_dir || stat.dev != dev {
         return None;
     }
-    let (entry_dev, tuple) = tuple(&meta);
-    (entry_dev == dev).then_some(tuple)
+    Some(tuple_of(&stat))
 }
 
 /// Check one directory level against the sorted slices. `prefix` is empty at
 /// the vendor root. Returns the summed file size under this directory.
-#[cfg(unix)]
 fn check_level(
     path: &Path,
     prefix: &str,
@@ -388,9 +365,16 @@ fn check_level(
     for entry in &listed {
         let name = entry.file_name();
         let name = name.to_str()?;
+        let ft = entry.file_type().ok()?;
+        if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
+            return None;
+        }
         if prefix.is_empty() && name == MARKER {
-            let meta = std::fs::symlink_metadata(entry.path()).ok()?;
-            if !meta.is_file() {
+            if !ft.is_file() {
+                return None;
+            }
+            let stat = xqua_os::file_stat(&entry.path()).ok()??;
+            if stat.is_symlink || stat.is_dir {
                 return None;
             }
             continue;
@@ -407,7 +391,8 @@ fn check_level(
             return None;
         }
         let child_path = path.join(&name);
-        let now = live_tuple(&child_path, dev)?;
+        let expect_dir = matches!(child, Child::Dir(..));
+        let now = live_tuple(&child_path, dev, expect_dir)?;
         if !trusted(&now, hashed_at_ns) {
             return None;
         }
@@ -437,16 +422,16 @@ fn check_level(
     Some(total)
 }
 
-#[cfg(unix)]
 fn verify_flat(top: &Path, entry: &Entry) -> Option<u64> {
     if entry.files.is_empty() && entry.dirs.is_empty() {
         empty_top(top)?;
         return Some(0);
     }
-    let (dev, _) = tuple(&std::fs::symlink_metadata(top).ok()?);
-    if dev != entry.dev {
+    let top_stat = xqua_os::file_stat(top).ok()??;
+    if top_stat.is_symlink || !top_stat.is_dir || top_stat.dev != entry.dev {
         return None;
     }
+    let dev = top_stat.dev;
     // Top level on this thread. Each top-level crate directory is one worker
     // slice, so an empty vendor never starts the pool.
     let mut listed: Vec<std::fs::DirEntry> = std::fs::read_dir(top)
@@ -459,9 +444,16 @@ fn verify_flat(top: &Path, entry: &Entry) -> Option<u64> {
     for entry_dir in &listed {
         let name = entry_dir.file_name();
         let name = name.to_str()?;
+        let ft = entry_dir.file_type().ok()?;
+        if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
+            return None;
+        }
         if name == MARKER {
-            let meta = std::fs::symlink_metadata(entry_dir.path()).ok()?;
-            if !meta.is_file() {
+            if !ft.is_file() {
+                return None;
+            }
+            let stat = xqua_os::file_stat(&entry_dir.path()).ok()??;
+            if stat.is_symlink || stat.is_dir {
                 return None;
             }
             continue;
@@ -478,7 +470,8 @@ fn verify_flat(top: &Path, entry: &Entry) -> Option<u64> {
             return None;
         }
         let child_path = top.join(name);
-        let now = live_tuple(&child_path, dev)?;
+        let expect_dir = matches!(child, Child::Dir(..));
+        let now = live_tuple(&child_path, dev, expect_dir)?;
         if !trusted(&now, entry.hashed_at_ns) {
             return None;
         }
@@ -552,13 +545,6 @@ fn verify_flat(top: &Path, entry: &Entry) -> Option<u64> {
         total += part;
     }
     Some(total)
-}
-
-/// Windows has no portable `(dev, inode, ctime)` tuple. A stat-cache miss
-/// sends the caller through the full rehash, as before this cache existed.
-#[cfg(not(unix))]
-fn verify_flat(_top: &Path, _entry: &Entry) -> Option<u64> {
-    None
 }
 
 /// After a full verify that passed with `files` and `digest`, record the
@@ -705,7 +691,7 @@ fn write_entry(
         "{}.tmp",
         xqua_os::random_16_hex().unwrap_or_default()
     ));
-    if std::fs::write(&temp, body).is_err() || std::fs::rename(&temp, &path).is_err() {
+    if std::fs::write(&temp, body).is_err() || xqua_os::replace_file(&temp, &path).is_err() {
         let _ = std::fs::remove_file(&temp);
     }
 }
@@ -853,10 +839,8 @@ impl<'a> Cursor<'a> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
     use crate::vendor::files_digest;
 
@@ -922,7 +906,11 @@ pub(crate) mod tests {
 
     /// The serial walk the parallel one replaced, kept as the reference.
     fn serial_walk(top: &Path) -> Option<Stats> {
-        let (dev, _) = tuple(&std::fs::symlink_metadata(top).ok()?);
+        let top_stat = xqua_os::file_stat(top).ok()??;
+        if top_stat.is_symlink || !top_stat.is_dir {
+            return None;
+        }
+        let dev = top_stat.dev;
         let mut stats = Stats {
             dev,
             files: BTreeMap::new(),
@@ -940,13 +928,18 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
+    const ODD_NAME: &str = "c d\ne-1.0.0/f g.rs";
+    #[cfg(not(unix))]
+    const ODD_NAME: &str = "c d-1.0.0/f g.rs";
+
     fn tree(tag: &str) -> PathBuf {
         let top = xqua_test_support::scratch(&format!("vendor-stat-{tag}")).join("v");
         for (rel, body) in [
             ("alpha-1.0.0/src/lib.rs", "pub fn a() {}\n"),
             ("alpha-1.0.0/Cargo.toml", "[package]\n"),
             ("beta-1.0.0/src/deep/x.rs", "x\n"),
-            ("c d\ne-1.0.0/f g.rs", "odd name\n"),
+            (ODD_NAME, "odd name\n"),
             ("top.txt", "top\n"),
             (MARKER, "{}"),
         ] {
@@ -958,8 +951,10 @@ pub(crate) mod tests {
         top
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_vendor_stat_parallel_equivalent() {
+        use std::os::unix::fs::PermissionsExt;
         let top = tree("equiv");
         let lib = top.join("alpha-1.0.0/src/lib.rs");
         type Mutation = Box<dyn Fn(&Path)>;
@@ -1030,7 +1025,7 @@ pub(crate) mod tests {
     fn test_vendor_stat_compact_round_trip() {
         let top = tree("round-trip");
         let stats = stat_walk(&top).expect("walk");
-        assert!(stats.files.contains_key("c d\ne-1.0.0/f g.rs"));
+        assert!(stats.files.contains_key(ODD_NAME));
         let mut files: Vec<(String, Tuple)> =
             stats.files.iter().map(|(k, t)| (k.clone(), *t)).collect();
         files.sort_by(|a, b| a.0.cmp(&b.0));

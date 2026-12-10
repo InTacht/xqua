@@ -55,10 +55,14 @@ impl ProbeEnv {
     /// The values of this process.
     pub fn from_process() -> Self {
         let var = |name: &str| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned());
+        #[cfg(windows)]
+        let home = var("HOME").or_else(|| var("USERPROFILE"));
+        #[cfg(not(windows))]
+        let home = var("HOME");
         ProbeEnv {
             rustup_toolchain: var("RUSTUP_TOOLCHAIN"),
             rustup_home: var("RUSTUP_HOME"),
-            home: var("HOME"),
+            home,
             path: var("PATH"),
         }
     }
@@ -232,24 +236,9 @@ impl ToolchainProbe for Replay<'_> {
     }
 }
 
-#[cfg(unix)]
 fn stat(path: &Path) -> Option<StatTuple> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path).ok()?;
-    let ns = |secs: i64, nanos: i64| i128::from(secs) * 1_000_000_000 + i128::from(nanos);
-    Some((
-        meta.dev(),
-        meta.ino(),
-        meta.size(),
-        ns(meta.mtime(), meta.mtime_nsec()),
-        ns(meta.ctime(), meta.ctime_nsec()),
-        meta.mode(),
-    ))
-}
-
-#[cfg(not(unix))]
-fn stat(_path: &Path) -> Option<StatTuple> {
-    None
+    let s = xqua_os::file_stat(path).ok()??;
+    Some((s.dev, s.ino, s.size, s.mtime_ns, s.ctime_ns, s.mode))
 }
 
 /// The cache key: host triple, toolchain files, and environment.
@@ -402,7 +391,9 @@ pub fn resolve_cached(
                     "{}.tmp",
                     xqua_os::random_16_hex().unwrap_or_default()
                 ));
-                if std::fs::write(&temp, bytes).is_ok() && std::fs::rename(&temp, &path).is_err() {
+                if std::fs::write(&temp, bytes).is_ok()
+                    && xqua_os::replace_file(&temp, &path).is_err()
+                {
                     let _ = std::fs::remove_file(&temp);
                 }
             }
@@ -411,7 +402,7 @@ pub fn resolve_cached(
     Ok((resolved, ProbeSource::Probed))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use std::{cell::Cell, time::Duration};
 

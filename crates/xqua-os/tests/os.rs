@@ -448,8 +448,10 @@ fn test_jobserver_fifo() {
     let dir = xqua_test_support::scratch("jobserver-fifo");
     let path = dir.join("jobserver.fifo");
     let jobserver = xqua_os::Jobserver::create(&path, 3).expect("create fifo");
+    assert_eq!(jobserver.kind(), "fifo");
     assert_eq!(jobserver.auth(), format!("fifo:{}", path.display()));
     assert_eq!(jobserver.path(), path.as_path());
+    assert!(xqua_os::Jobserver::create_named("unused-on-unix", 1).is_err());
     // Tokens bound concurrency: exactly the preloaded count is available.
     for _ in 0..3 {
         assert!(jobserver.try_acquire().expect("acquire"));
@@ -960,4 +962,167 @@ fn test_wal_fs_barriers_sync_only() {
         .expect("typed Error preserved");
     assert_eq!(inner.code, "journal.barrier_failed");
     assert!(raw.take().is_empty(), "inner sync_file must not run");
+}
+
+#[test]
+fn test_file_stat() {
+    let dir = scratch("file-stat");
+    let missing = dir.join("missing");
+    assert_eq!(xqua_os::file_stat(&missing).expect("missing"), None);
+
+    let file = dir.join("hello.txt");
+    fs::write(&file, b"hello").expect("write");
+    assert_eq!(
+        xqua_os::file_stat(&file.join("child")).expect("not a dir"),
+        None
+    );
+
+    let stat = xqua_os::file_stat(&file)
+        .expect("stat file")
+        .expect("file exists");
+    assert_eq!(stat.size, 5);
+    assert!(!stat.is_dir);
+    assert!(!stat.is_symlink);
+    assert!(stat.mtime_ns > 0);
+    assert!(stat.ctime_ns > 0);
+    #[cfg(unix)]
+    assert_ne!(stat.mode & 0o600, 0);
+    #[cfg(windows)]
+    assert_eq!(stat.mode, 0o644);
+
+    let sub = dir.join("subdir");
+    fs::create_dir_all(&sub).expect("mkdir");
+    let dir_stat = xqua_os::file_stat(&sub)
+        .expect("stat dir")
+        .expect("dir exists");
+    assert!(dir_stat.is_dir);
+    assert!(!dir_stat.is_symlink);
+
+    #[cfg(unix)]
+    {
+        let link = dir.join("dir-link");
+        std::os::unix::fs::symlink(&sub, &link).expect("symlink");
+        let link_stat = xqua_os::file_stat(&link)
+            .expect("stat link")
+            .expect("link exists");
+        assert!(link_stat.is_symlink);
+        assert!(!link_stat.is_dir);
+    }
+}
+
+#[test]
+fn test_replace_file_and_sync_file_path() {
+    let dir = scratch("replace-sync");
+    let src = dir.join("src");
+    let dst = dir.join("dst");
+    fs::write(&dst, b"old").expect("write dst");
+    let real_fs = RealFs;
+    real_fs.set_readonly(&dst, true).expect("readonly dst");
+
+    fs::write(&src, b"new").expect("write src");
+    let before = xqua_os::io_stats().fsyncs;
+    xqua_os::sync_file_path(&src).expect("sync_file_path");
+    assert!(
+        xqua_os::io_stats().fsyncs > before,
+        "sync_file_path must increment fsync counter"
+    );
+
+    xqua_os::replace_file(&src, &dst).expect("replace_file over readonly");
+    assert_eq!(fs::read(&dst).expect("read dst"), b"new");
+    assert!(!src.exists());
+}
+
+#[test]
+fn test_simplify_windows_verbatim() {
+    assert_eq!(
+        xqua_os::simplify_windows_verbatim(PathBuf::from(r"\\?\C:\Users\me\proj")),
+        PathBuf::from(r"C:\Users\me\proj")
+    );
+    assert_eq!(
+        xqua_os::simplify_windows_verbatim(PathBuf::from(r"\\?\C:\")),
+        PathBuf::from(r"C:\")
+    );
+    assert_eq!(
+        xqua_os::simplify_windows_verbatim(PathBuf::from(r"\\?\UNC\server\share\dir")),
+        PathBuf::from(r"\\server\share\dir")
+    );
+    let volume = PathBuf::from(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\foo");
+    assert_eq!(xqua_os::simplify_windows_verbatim(volume.clone()), volume);
+    let trailing_dot = PathBuf::from(r"\\?\C:\dir\name.");
+    assert_eq!(
+        xqua_os::simplify_windows_verbatim(trailing_dot.clone()),
+        trailing_dot
+    );
+    let trailing_space = PathBuf::from(r"\\?\C:\dir\name ");
+    assert_eq!(
+        xqua_os::simplify_windows_verbatim(trailing_space.clone()),
+        trailing_space
+    );
+    let reserved = PathBuf::from(r"\\?\C:\dir\NUL.txt");
+    assert_eq!(
+        xqua_os::simplify_windows_verbatim(reserved.clone()),
+        reserved
+    );
+    let too_long = PathBuf::from(format!(r"\\?\C:\{}", "a".repeat(257)));
+    assert_eq!(
+        xqua_os::simplify_windows_verbatim(too_long.clone()),
+        too_long
+    );
+    let unix_path = PathBuf::from("/home/user/xqua");
+    assert_eq!(
+        xqua_os::simplify_windows_verbatim(unix_path.clone()),
+        unix_path
+    );
+}
+
+#[test]
+fn test_env_helpers() {
+    use std::collections::BTreeMap;
+    let mut env = BTreeMap::new();
+    xqua_os::env_upsert(&mut env, "Path", "a".to_string());
+    xqua_os::env_upsert(&mut env, "PATH", "b".to_string());
+    assert_eq!(xqua_os::env_get(&env, "PATH"), Some("b"));
+    #[cfg(windows)]
+    {
+        assert_eq!(env.len(), 1);
+        assert_eq!(xqua_os::env_get(&env, "path"), Some("b"));
+        assert_eq!(xqua_os::env_remove(&mut env, "path").as_deref(), Some("b"));
+        assert!(env.is_empty());
+    }
+    #[cfg(not(windows))]
+    {
+        assert_eq!(env.len(), 2);
+        assert_eq!(xqua_os::env_get(&env, "Path"), Some("a"));
+        assert_eq!(xqua_os::env_remove(&mut env, "PATH").as_deref(), Some("b"));
+        assert_eq!(env.len(), 1);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn test_jobserver_semaphore() {
+    let name = format!(
+        "xqua-os-test-{}",
+        &xqua_os::random_16_hex().expect("rand")[..12]
+    );
+    let js = xqua_os::Jobserver::create_named(&name, 3).expect("create semaphore");
+    assert_eq!(js.kind(), "semaphore");
+    assert_eq!(js.auth(), name);
+    assert!(
+        xqua_os::Jobserver::create_named(&name, 1).is_err(),
+        "duplicate semaphore name must fail"
+    );
+    for _ in 0..3 {
+        assert!(js.try_acquire().expect("acquire"));
+    }
+    assert!(!js.try_acquire().expect("empty"));
+    js.release().expect("release");
+    assert!(js.try_acquire().expect("restored"));
+    assert!(!js.try_acquire().expect("empty again"));
+    assert!(!js.acquire_until(&|| true).expect("cancelled"));
+    js.release().expect("release");
+    assert!(js.acquire_until(&|| false).expect("token"));
+    drop(js);
+    let recreated = xqua_os::Jobserver::create_named(&name, 1).expect("recreate after drop");
+    assert!(recreated.try_acquire().expect("recreated token"));
 }

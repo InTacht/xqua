@@ -22,7 +22,24 @@ use crate::{
 pub(crate) enum ArtifactKind {
     Bin,
     Cdylib,
+    ProcMacro,
     Staticlib,
+}
+
+/// Environment variable controlling dynamic library search paths on the host.
+pub(crate) fn dylib_path_envvar() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "DYLD_FALLBACK_LIBRARY_PATH"
+    } else if cfg!(windows) {
+        "PATH"
+    } else {
+        "LD_LIBRARY_PATH"
+    }
+}
+
+/// Path list separator for [`dylib_path_envvar`] on the host.
+pub(crate) fn dylib_path_sep() -> &'static str {
+    if cfg!(windows) { ";" } else { ":" }
 }
 
 /// Target naming facts derived from `rustc --print=cfg`.
@@ -69,6 +86,15 @@ pub(crate) fn target_artifact_name(
             if is_wasm {
                 format!("{base}.wasm")
             } else if is_windows {
+                format!("{base}.dll")
+            } else if is_apple {
+                format!("lib{base}.dylib")
+            } else {
+                format!("lib{base}.so")
+            }
+        }
+        ArtifactKind::ProcMacro => {
+            if is_windows {
                 format!("{base}.dll")
             } else if is_apple {
                 format!("lib{base}.dylib")
@@ -127,6 +153,18 @@ impl Layout {
     }
 
     pub(crate) fn new(plan: &EnginePlan) -> Self {
+        let default_auth = if cfg!(windows) {
+            format!("-j --jobserver-auth=xqua-js-{}-pending", plan.enginekey)
+        } else {
+            format!(
+                "-j --jobserver-auth=fifo:{}",
+                plan.engine_dir.join("jobserver.fifo").display()
+            )
+        };
+        Layout::with_jobserver(plan, default_auth)
+    }
+
+    pub(crate) fn with_jobserver(plan: &EnginePlan, jobserver_auth: String) -> Self {
         let host_profile_dir = plan.engine_dir.join(plan.profile.dir());
         let target_profile_dir = if plan.explicit_target {
             plan.engine_dir.join(&plan.target).join(plan.profile.dir())
@@ -145,10 +183,7 @@ impl Layout {
             target_profile_dir,
             host_naming: TargetNaming::from_cfgs(&plan.host_cfgs),
             target_naming: TargetNaming::from_cfgs(&plan.target_cfgs),
-            jobserver_auth: format!(
-                "-j --jobserver-auth=fifo:{}",
-                plan.engine_dir.join("jobserver.fifo").display()
-            ),
+            jobserver_auth,
             store_runs: PathBuf::new(),
         }
     }
@@ -230,7 +265,10 @@ pub(crate) fn out_dir(graph: &UnitGraph, layout: &Layout, run: usize) -> PathBuf
 
 /// The build-script binary a `RunScript` executes (cargo's hard-linked name).
 pub(crate) fn script_bin(graph: &UnitGraph, layout: &Layout, compile: usize) -> PathBuf {
-    script_dir(graph, layout, compile).join("build-script-build")
+    script_dir(graph, layout, compile).join(format!(
+        "build-script-build{}",
+        std::env::consts::EXE_SUFFIX
+    ))
 }
 
 /// The files a compile unit writes.
@@ -252,7 +290,7 @@ pub(crate) fn artifacts(graph: &UnitGraph, layout: &Layout, unit: usize) -> Arti
             None,
             Some(out_dir.join(target_artifact_name(
                 &layout.host_naming,
-                ArtifactKind::Cdylib,
+                ArtifactKind::ProcMacro,
                 &stem,
             ))),
             None,
@@ -271,6 +309,16 @@ pub(crate) fn artifacts(graph: &UnitGraph, layout: &Layout, unit: usize) -> Arti
             });
             (rmeta, link, cdylib, staticlib)
         }
+        (Target::BuildScript, _) => (
+            None,
+            Some(out_dir.join(target_artifact_name(
+                &layout.host_naming,
+                ArtifactKind::Bin,
+                &stem,
+            ))),
+            None,
+            None,
+        ),
         _ => (
             None,
             Some(out_dir.join(target_artifact_name(naming, ArtifactKind::Bin, &stem))),
@@ -354,29 +402,22 @@ fn pkg_env_for(
     m: &xqua_eco_rust::build_manifest::BuildManifest,
     env: &mut BTreeMap<String, String>,
 ) {
-    env.insert(
-        "CARGO_MANIFEST_DIR".into(),
+    xqua_os::env_upsert(
+        env,
+        "CARGO_MANIFEST_DIR",
         m.dir.to_string_lossy().into_owned(),
     );
-    env.insert(
-        "CARGO_MANIFEST_PATH".into(),
+    xqua_os::env_upsert(
+        env,
+        "CARGO_MANIFEST_PATH",
         m.manifest_path.to_string_lossy().into_owned(),
     );
-    env.insert("CARGO_PKG_NAME".into(), m.name.clone());
-    env.insert("CARGO_PKG_VERSION".into(), m.version.to_string());
-    env.insert(
-        "CARGO_PKG_VERSION_MAJOR".into(),
-        m.version.major.to_string(),
-    );
-    env.insert(
-        "CARGO_PKG_VERSION_MINOR".into(),
-        m.version.minor.to_string(),
-    );
-    env.insert(
-        "CARGO_PKG_VERSION_PATCH".into(),
-        m.version.patch.to_string(),
-    );
-    env.insert("CARGO_PKG_VERSION_PRE".into(), m.version.pre.to_string());
+    xqua_os::env_upsert(env, "CARGO_PKG_NAME", m.name.clone());
+    xqua_os::env_upsert(env, "CARGO_PKG_VERSION", m.version.to_string());
+    xqua_os::env_upsert(env, "CARGO_PKG_VERSION_MAJOR", m.version.major.to_string());
+    xqua_os::env_upsert(env, "CARGO_PKG_VERSION_MINOR", m.version.minor.to_string());
+    xqua_os::env_upsert(env, "CARGO_PKG_VERSION_PATCH", m.version.patch.to_string());
+    xqua_os::env_upsert(env, "CARGO_PKG_VERSION_PRE", m.version.pre.to_string());
     for key in [
         "AUTHORS",
         "DESCRIPTION",
@@ -388,7 +429,7 @@ fn pkg_env_for(
         "RUST_VERSION",
     ] {
         let value = m.package_fields.get(key).cloned().unwrap_or_default();
-        env.insert(format!("CARGO_PKG_{key}"), value);
+        xqua_os::env_upsert(env, &format!("CARGO_PKG_{key}"), value);
     }
 }
 
@@ -446,10 +487,13 @@ fn plugin_search_paths(
     plugins: &[usize],
     runs: &[Option<Directives>],
 ) -> Vec<String> {
-    let mut search = vec![
-        layout.host_deps.to_string_lossy().into_owned(),
-        toolchain_lib(plan).to_string_lossy().into_owned(),
-    ];
+    let mut search = vec![layout.host_deps.to_string_lossy().into_owned()];
+    if cfg!(windows)
+        && let Some(bin) = toolchain_bin(plan)
+    {
+        search.push(bin.to_string_lossy().into_owned());
+    }
+    search.push(toolchain_lib(plan).to_string_lossy().into_owned());
     for &run in plugins {
         if let Some(Some(directives)) = runs.get(run) {
             for value in &directives.link_search {
@@ -500,8 +544,9 @@ fn insert_bin_exes(
             .all(|f| active_features.iter().any(|af| af == f))
         {
             let filename = target_artifact_name(&naming, ArtifactKind::Bin, &bin.name);
-            env.insert(
-                format!("CARGO_BIN_EXE_{}", bin.name),
+            xqua_os::env_upsert(
+                env,
+                &format!("CARGO_BIN_EXE_{}", bin.name),
                 bin_dir.join(filename).to_string_lossy().into_owned(),
             );
         }
@@ -754,50 +799,64 @@ pub(crate) fn compile(
 
     let mut env = plan.default_env.clone();
     if let Some(cargo) = cargo_exe(plan) {
-        env.insert("CARGO".into(), cargo);
+        xqua_os::env_upsert(&mut env, "CARGO", cargo);
     } else {
-        env.remove("CARGO");
+        xqua_os::env_remove(&mut env, "CARGO");
     }
-    env.insert("CARGO_CRATE_NAME".into(), graph.crate_name(unit));
+    xqua_os::env_upsert(&mut env, "CARGO_CRATE_NAME", graph.crate_name(unit));
     pkg_env(graph, unit, &mut env);
     if u.primary {
-        env.insert("CARGO_PRIMARY_PACKAGE".into(), "1".into());
+        xqua_os::env_upsert(&mut env, "CARGO_PRIMARY_PACKAGE", "1".into());
     }
     if let Target::Bin(index) | Target::BinTest(index) = u.key.target {
-        env.insert("CARGO_BIN_NAME".into(), m.bins[index].name.clone());
+        xqua_os::env_upsert(&mut env, "CARGO_BIN_NAME", m.bins[index].name.clone());
     }
     if matches!(u.key.target, Target::Test(_)) {
         insert_bin_exes(plan, m, &u.key.features, &mut env);
-        env.insert(
-            "CARGO_TARGET_TMPDIR".into(),
+        xqua_os::env_upsert(
+            &mut env,
+            "CARGO_TARGET_TMPDIR",
             plan.ctx
                 .root
-                .join("target/tmp")
+                .join("target")
+                .join("tmp")
                 .to_string_lossy()
                 .into_owned(),
         );
     }
     if let Some(run) = own_run {
-        env.insert("OUT_DIR".into(), outs[run].to_string_lossy().into_owned());
+        xqua_os::env_upsert(
+            &mut env,
+            "OUT_DIR",
+            outs[run].to_string_lossy().into_owned(),
+        );
     }
     if let Some(directives) = &own_directives {
         for (name, value) in &directives.envs {
-            env.insert(name.clone(), value.clone());
+            xqua_os::env_upsert(&mut env, name, value.clone());
         }
     }
     for (name, value) in &plan.config_env {
-        env.insert(name.clone(), value.clone());
+        xqua_os::env_upsert(&mut env, name, value.clone());
     }
-    let search = plugin_search_paths(plan, layout, &map.plugins[unit], runs);
-    env.insert("LD_LIBRARY_PATH".into(), search.join(":"));
-    env.insert("CARGO_MAKEFLAGS".into(), layout.jobserver_auth.clone());
+    let dylib_var = dylib_path_envvar();
+    let mut search = plugin_search_paths(plan, layout, &map.plugins[unit], runs);
+    if cfg!(windows)
+        && let Some(existing) = xqua_os::env_get(&env, dylib_var)
+        && !existing.is_empty()
+    {
+        search.push(existing.to_string());
+    }
+    xqua_os::env_upsert(&mut env, dylib_var, search.join(dylib_path_sep()));
+    xqua_os::env_upsert(&mut env, "CARGO_MAKEFLAGS", layout.jobserver_auth.clone());
     let program = if is_clippy {
         let driver = plan
             .clippy_driver
             .as_ref()
             .expect("clippy_driver resolved in plan");
-        env.insert(
-            "RUSTC_WORKSPACE_WRAPPER".into(),
+        xqua_os::env_upsert(
+            &mut env,
+            "RUSTC_WORKSPACE_WRAPPER",
             driver.to_string_lossy().into_owned(),
         );
         driver.clone()
@@ -835,16 +894,19 @@ fn declared_features(m: &xqua_eco_rust::build_manifest::BuildManifest) -> BTreeS
 /// for a Cargo-less toolchain so no nonexistent path enters the environment.
 fn cargo_exe(plan: &EnginePlan) -> Option<String> {
     let cargo = plan.inputs.toolchain.cargo.as_ref()?;
-    Some(
-        std::fs::canonicalize(cargo)
-            .unwrap_or_else(|_| cargo.clone())
-            .to_string_lossy()
-            .into_owned(),
-    )
+    let resolved = std::fs::canonicalize(cargo)
+        .map(xqua_os::simplify_windows_verbatim)
+        .unwrap_or_else(|_| cargo.clone());
+    Some(resolved.to_string_lossy().into_owned())
+}
+
+/// `<toolchain>/bin`, holding `rustc_driver-*.dll` on Windows.
+fn toolchain_bin(plan: &EnginePlan) -> Option<PathBuf> {
+    plan.inputs.toolchain.rustc.parent().map(Path::to_path_buf)
 }
 
 /// `<toolchain>/lib`, the entry rustup's proxy appends to cargo's
-/// `LD_LIBRARY_PATH` (the sysroot's for a rustup toolchain).
+/// dynamic library search path (the sysroot's for a rustup toolchain).
 fn toolchain_lib(plan: &EnginePlan) -> PathBuf {
     plan.inputs
         .toolchain
@@ -860,26 +922,26 @@ fn join_paths(paths: &[PathBuf]) -> String {
         .iter()
         .map(|path| path.to_string_lossy())
         .collect::<Vec<_>>()
-        .join(":")
+        .join(dylib_path_sep())
 }
 
 /// Execution environment of a `RunScript` unit, plus the mode-invariant
-/// `LD_LIBRARY_PATH` used to key `bs_pre`.
+/// dynamic library search path used to key `bs_pre`.
 pub(crate) struct ScriptEnv {
     /// Exact cargo 1.97.1 environment passed to the spawned build script.
     pub(crate) exec: BTreeMap<String, String>,
-    /// Mode-invariant `LD_LIBRARY_PATH` for `bs_pre` keying when xqua
-    /// synthesized `LD_LIBRARY_PATH` (`[layout.deps, host_lib, toolchain_lib]`).
-    /// `None` when `plan.config_env` explicitly sets `LD_LIBRARY_PATH`, in
-    /// which case `exec["LD_LIBRARY_PATH"]` is keyed verbatim.
-    pub(crate) keyed_ld_library_path: Option<String>,
+    /// Mode-invariant `(envvar, value)` for `bs_pre` keying when xqua
+    /// synthesized the host dynamic library search path. `None` when
+    /// `plan.config_env` explicitly sets that envvar, in which case `exec` is
+    /// keyed verbatim.
+    pub(crate) keyed_dylib_path: Option<(String, String)>,
 }
 
 impl ScriptEnv {
     pub(crate) fn keyed_norm(&self, tokens: &crate::keys::Tokens) -> BTreeMap<String, String> {
         let mut norm = tokens.env(&self.exec, crate::keys::SCRIPT_ENV_UNKEYED);
-        if let Some(ld) = &self.keyed_ld_library_path {
-            norm.insert("LD_LIBRARY_PATH".to_string(), tokens.apply(ld));
+        if let Some((var, value)) = &self.keyed_dylib_path {
+            xqua_os::env_upsert(&mut norm, var, tokens.apply(value));
         }
         norm
     }
@@ -903,16 +965,20 @@ pub(crate) fn script_env(
     let profile = &u.key.profile;
     let mut env = plan.default_env.clone();
     if let Some(cargo) = cargo_exe(plan) {
-        env.insert("CARGO".into(), cargo);
+        xqua_os::env_upsert(&mut env, "CARGO", cargo);
     } else {
-        env.remove("CARGO");
+        xqua_os::env_remove(&mut env, "CARGO");
     }
     pkg_env(graph, run, &mut env);
     if let Some(links) = &m.links {
-        env.insert("CARGO_MANIFEST_LINKS".into(), links.clone());
+        xqua_os::env_upsert(&mut env, "CARGO_MANIFEST_LINKS", links.clone());
     }
     for feature in &u.key.features {
-        env.insert(format!("CARGO_FEATURE_{}", envify(feature)), "1".into());
+        xqua_os::env_upsert(
+            &mut env,
+            &format!("CARGO_FEATURE_{}", envify(feature)),
+            "1".into(),
+        );
     }
     let is_host = u.key.kind == CompileKind::Host;
     let unit_target = if is_host {
@@ -925,11 +991,14 @@ pub(crate) fn script_env(
     } else {
         &plan.target_cfgs
     };
-    env.insert("CARGO_CFG_FEATURE".into(), u.key.features.join(","));
-    env.extend(cfg_env(cfgs, profile.debug_assertions));
-    env.insert("CARGO_ENCODED_RUSTFLAGS".into(), String::new());
-    env.insert(
-        "DEBUG".into(),
+    xqua_os::env_upsert(&mut env, "CARGO_CFG_FEATURE", u.key.features.join(","));
+    for (name, value) in cfg_env(cfgs, profile.debug_assertions) {
+        xqua_os::env_upsert(&mut env, &name, value);
+    }
+    xqua_os::env_upsert(&mut env, "CARGO_ENCODED_RUSTFLAGS", String::new());
+    xqua_os::env_upsert(
+        &mut env,
+        "DEBUG",
         if profile.debuginfo_on() {
             "true"
         } else {
@@ -937,8 +1006,8 @@ pub(crate) fn script_env(
         }
         .into(),
     );
-    env.insert("HOST".into(), HOST_TRIPLE.into());
-    env.insert("TARGET".into(), unit_target.into());
+    xqua_os::env_upsert(&mut env, "HOST", HOST_TRIPLE.into());
+    xqua_os::env_upsert(&mut env, "TARGET", unit_target.into());
     let host_lib = plan
         .sysroot
         .join("lib/rustlib")
@@ -948,27 +1017,41 @@ pub(crate) fn script_env(
     // commands (oracle probe: `check` and `clippy` omit it, `build`/`test`
     // keep it). The keyed path omits that prefix so `check`, `clippy`, and
     // `build` share one `bs_pre`.
-    let base_search = vec![layout.host_deps.clone(), host_lib, toolchain_lib(plan)];
-    let base_ld = join_paths(&base_search);
-    let exec_ld = if !matches!(plan.args.mode, crate::Mode::Check | crate::Mode::Clippy) {
-        let mut exec_search = Vec::with_capacity(base_search.len() + 1);
-        exec_search.push(layout.host_profile_dir.clone());
-        exec_search.extend(base_search);
-        join_paths(&exec_search)
+    let dylib_var = dylib_path_envvar();
+    let sep = dylib_path_sep();
+    let mut base_search = vec![layout.host_deps.clone(), host_lib];
+    if cfg!(windows)
+        && let Some(bin) = toolchain_bin(plan)
+    {
+        base_search.push(bin);
+    }
+    base_search.push(toolchain_lib(plan));
+    let mut base_dylib = join_paths(&base_search);
+    if cfg!(windows)
+        && let Some(existing) = xqua_os::env_get(&env, dylib_var)
+        && !existing.is_empty()
+    {
+        base_dylib.push_str(sep);
+        base_dylib.push_str(existing);
+    }
+    let exec_dylib = if !matches!(plan.args.mode, crate::Mode::Check | crate::Mode::Clippy) {
+        format!("{}{sep}{base_dylib}", layout.host_profile_dir.display())
     } else {
-        base_ld.clone()
+        base_dylib.clone()
     };
-    env.insert("LD_LIBRARY_PATH".into(), exec_ld);
-    env.insert("NUM_JOBS".into(), num_jobs.to_string());
-    env.insert("OPT_LEVEL".into(), profile.opt_level.clone());
-    env.insert("OUT_DIR".into(), out.to_string_lossy().into_owned());
-    env.insert("PROFILE".into(), profile.cargo_profile_env().into());
-    env.insert(
-        "RUSTC".into(),
+    xqua_os::env_upsert(&mut env, dylib_var, exec_dylib);
+    xqua_os::env_upsert(&mut env, "NUM_JOBS", num_jobs.to_string());
+    xqua_os::env_upsert(&mut env, "OPT_LEVEL", profile.opt_level.clone());
+    xqua_os::env_upsert(&mut env, "OUT_DIR", out.to_string_lossy().into_owned());
+    xqua_os::env_upsert(&mut env, "PROFILE", profile.cargo_profile_env().into());
+    xqua_os::env_upsert(
+        &mut env,
+        "RUSTC",
         plan.inputs.toolchain.rustc.to_string_lossy().into_owned(),
     );
-    env.insert(
-        "RUSTDOC".into(),
+    xqua_os::env_upsert(
+        &mut env,
+        "RUSTDOC",
         plan.rustdoc.to_string_lossy().into_owned(),
     );
     for dep in &u.deps {
@@ -981,29 +1064,33 @@ pub(crate) fn script_env(
         };
         if let Some(Some(directives)) = runs.get(d) {
             for (key, value) in &directives.metadata {
-                env.insert(
-                    format!("DEP_{}_{}", envify(links), envify(key)),
+                xqua_os::env_upsert(
+                    &mut env,
+                    &format!("DEP_{}_{}", envify(links), envify(key)),
                     value.clone(),
                 );
             }
         }
     }
     for (name, value) in &plan.config_env {
-        env.insert(name.clone(), value.clone());
+        xqua_os::env_upsert(&mut env, name, value.clone());
     }
-    env.insert("CARGO_MAKEFLAGS".into(), layout.jobserver_auth.clone());
-    let flags = format!(
-        "-ffile-prefix-map={}=/xq/pkg -ffile-prefix-map={}=/xq/out",
-        m.dir.display(),
-        out.display()
-    );
-    env.insert("CFLAGS".into(), flags.clone());
-    env.insert("CXXFLAGS".into(), flags);
-    let keyed_ld_library_path =
-        (!plan.config_env.contains_key("LD_LIBRARY_PATH")).then_some(base_ld);
+    xqua_os::env_upsert(&mut env, "CARGO_MAKEFLAGS", layout.jobserver_auth.clone());
+    if layout.naming_for(u.key.kind).env != "msvc" {
+        let flags = format!(
+            "-ffile-prefix-map={}=/xq/pkg -ffile-prefix-map={}=/xq/out",
+            m.dir.display(),
+            out.display()
+        );
+        xqua_os::env_upsert(&mut env, "CFLAGS", flags.clone());
+        xqua_os::env_upsert(&mut env, "CXXFLAGS", flags);
+    }
+    let keyed_dylib_path = xqua_os::env_get(&plan.config_env, dylib_var)
+        .is_none()
+        .then(|| (dylib_var.to_string(), base_dylib));
     ScriptEnv {
         exec: env,
-        keyed_ld_library_path,
+        keyed_dylib_path,
     }
 }
 
@@ -1024,25 +1111,27 @@ pub(crate) fn test_binary_env(
     let mut env = match plan.ctx.purpose {
         Purpose::Dev => {
             let mut base = plan.caller_env.clone();
-            base.remove(IN_ACTION_ENV);
+            xqua_os::env_remove(&mut base, IN_ACTION_ENV);
             base
         }
         Purpose::Gate => plan.default_env.clone(),
     };
     let m = &plan.graph.packages[pkg_idx].manifest;
     if let Some(cargo) = cargo_exe(plan) {
-        env.insert("CARGO".into(), cargo);
+        xqua_os::env_upsert(&mut env, "CARGO", cargo);
     } else {
-        env.remove("CARGO");
+        xqua_os::env_remove(&mut env, "CARGO");
     }
     pkg_env_for(m, &mut env);
-    env.insert("CARGO_CRATE_NAME".into(), crate_name.to_string());
+    xqua_os::env_upsert(&mut env, "CARGO_CRATE_NAME", crate_name.to_string());
     if is_integration_test {
-        env.insert(
-            "CARGO_TARGET_TMPDIR".into(),
+        xqua_os::env_upsert(
+            &mut env,
+            "CARGO_TARGET_TMPDIR",
             plan.ctx
                 .root
-                .join("target/tmp")
+                .join("target")
+                .join("tmp")
                 .to_string_lossy()
                 .into_owned(),
         );
@@ -1051,25 +1140,32 @@ pub(crate) fn test_binary_env(
     if let Some(run) = own_run
         && let Some(out) = outs.get(run)
     {
-        env.insert("OUT_DIR".into(), out.to_string_lossy().into_owned());
+        xqua_os::env_upsert(&mut env, "OUT_DIR", out.to_string_lossy().into_owned());
     }
     let own_directives = own_run.and_then(|run| runs.get(run).cloned().flatten());
     if let Some(directives) = &own_directives {
         for (name, value) in &directives.envs {
-            env.insert(name.clone(), value.clone());
+            xqua_os::env_upsert(&mut env, name, value.clone());
         }
     }
     for (name, value) in &plan.config_env {
-        env.insert(name.clone(), value.clone());
+        xqua_os::env_upsert(&mut env, name, value.clone());
     }
+    let dylib_var = dylib_path_envvar();
     let mut search = plugin_search_paths(plan, layout, plugins, runs);
-    if plan.ctx.purpose == Purpose::Dev
-        && let Some(caller_ld) = plan.caller_env.get("LD_LIBRARY_PATH")
+    if cfg!(windows) {
+        if let Some(existing) = xqua_os::env_get(&env, dylib_var)
+            && !existing.is_empty()
+        {
+            search.push(existing.to_string());
+        }
+    } else if plan.ctx.purpose == Purpose::Dev
+        && let Some(caller_ld) = xqua_os::env_get(&plan.caller_env, dylib_var)
         && !caller_ld.is_empty()
     {
-        search.push(caller_ld.clone());
+        search.push(caller_ld.to_string());
     }
-    env.insert("LD_LIBRARY_PATH".into(), search.join(":"));
+    xqua_os::env_upsert(&mut env, dylib_var, search.join(dylib_path_sep()));
     env
 }
 
@@ -1276,7 +1372,7 @@ mod tests {
             default_env: BTreeMap::from([("PATH".into(), "/bin".into())]),
             caller_env: BTreeMap::from([
                 ("CALLER_ONLY".into(), "yes".into()),
-                ("LD_LIBRARY_PATH".into(), "/caller/lib".into()),
+                (dylib_path_envvar().into(), "/caller/lib".into()),
                 (IN_ACTION_ENV.into(), "1".into()),
             ]),
             rustc_reads: BTreeMap::new(),
@@ -1402,21 +1498,30 @@ mod tests {
             inv.env.get("CARGO_BIN_EXE_my-bin").map(String::as_str),
             Some(
                 kit.root
-                    .join("target/debug/my-bin")
+                    .join("target")
+                    .join("debug")
+                    .join("my-bin")
                     .to_string_lossy()
                     .as_ref()
             )
         );
         assert_eq!(
             inv.env.get("CARGO_TARGET_TMPDIR").map(String::as_str),
-            Some(kit.root.join("target/tmp").to_string_lossy().as_ref())
+            Some(
+                kit.root
+                    .join("target")
+                    .join("tmp")
+                    .to_string_lossy()
+                    .as_ref()
+            )
         );
 
         // script_env includes layout.host_profile_dir in Mode::Test.
+        let dylib_var = dylib_path_envvar();
+        let sep = dylib_path_sep();
         let senv = script_env(&plan, &layout, run_idx, &runs, &outs[run_idx], 1);
         assert!(
-            senv.exec["LD_LIBRARY_PATH"]
-                .starts_with(layout.host_profile_dir.to_string_lossy().as_ref())
+            senv.exec[dylib_var].starts_with(layout.host_profile_dir.to_string_lossy().as_ref())
         );
 
         // rustdoc_invocation: always uses .link artifacts (never .rmeta), passes --test-args.
@@ -1448,9 +1553,9 @@ mod tests {
         assert_eq!(rinv.env.get("CFG_ENV").map(String::as_str), Some("1"));
         assert_eq!(rinv.env.get("CALLER_ONLY").map(String::as_str), Some("yes"));
         assert!(!rinv.env.contains_key(IN_ACTION_ENV));
-        assert!(rinv.env["LD_LIBRARY_PATH"].ends_with(":/caller/lib"));
+        assert!(rinv.env[dylib_var].ends_with(&format!("{sep}/caller/lib")));
 
-        // Gate mode omits caller_env and caller LD_LIBRARY_PATH.
+        // Gate mode omits caller_env and caller dynamic library search path.
         let mut gate_plan = test_plan(&kit, argv_str, plan.graph, Purpose::Gate);
         let genv = test_binary_env(
             &gate_plan,
@@ -1466,8 +1571,12 @@ mod tests {
         );
         let _ = &mut gate_plan;
         assert!(!genv.contains_key("CALLER_ONLY"));
-        assert!(!genv["LD_LIBRARY_PATH"].contains("/caller/lib"));
-        assert_eq!(genv.get("PATH").map(String::as_str), Some("/bin"));
+        assert!(!genv[dylib_var].contains("/caller/lib"));
+        if cfg!(windows) {
+            assert!(genv["PATH"].ends_with(";/bin"));
+        } else {
+            assert_eq!(genv.get("PATH").map(String::as_str), Some("/bin"));
+        }
         assert!(genv.contains_key("CARGO_BIN_EXE_my-bin"));
 
         // Check mode with --tests still passes CARGO_BIN_EXE_<bin> and CARGO_TARGET_TMPDIR.
@@ -1542,6 +1651,8 @@ mod tests {
     #[test]
     fn test_script_env_ld_library_path_mode_invariance() {
         let (_kit, mut plan, run) = script_plan("ld-mode");
+        let var = dylib_path_envvar();
+        let sep = dylib_path_sep();
         plan.args.mode = crate::Mode::Check;
         let layout = Layout::new(&plan);
         let out = _kit.root.join("out");
@@ -1550,32 +1661,66 @@ mod tests {
         plan.args.mode = crate::Mode::Build;
         let build = script_env(&plan, &layout, run, &runs, &out, 1);
         let tokens = crate::keys::Tokens::new(&[]);
-        let profile = format!("{}:", layout.host_profile_dir.display());
-        let deps = format!("{}:", layout.host_deps.display());
-        assert!(build.exec["LD_LIBRARY_PATH"].starts_with(&profile));
-        assert!(check.exec["LD_LIBRARY_PATH"].starts_with(&deps));
-        assert!(!check.exec["LD_LIBRARY_PATH"].starts_with(&profile));
+        let profile = format!("{}{sep}", layout.host_profile_dir.display());
+        let deps = format!("{}{sep}", layout.host_deps.display());
+        assert!(build.exec[var].starts_with(&profile));
+        assert!(check.exec[var].starts_with(&deps));
+        assert!(!check.exec[var].starts_with(&profile));
         assert_eq!(
-            check.keyed_norm(&tokens)["LD_LIBRARY_PATH"],
-            build.keyed_norm(&tokens)["LD_LIBRARY_PATH"]
+            check.keyed_norm(&tokens)[var],
+            build.keyed_norm(&tokens)[var]
         );
-        assert!(check.keyed_norm(&tokens)["LD_LIBRARY_PATH"].starts_with(&deps));
-        assert_eq!(check.keyed_ld_library_path, build.keyed_ld_library_path);
+        assert!(check.keyed_norm(&tokens)[var].starts_with(&deps));
+        assert_eq!(check.keyed_dylib_path, build.keyed_dylib_path);
+        if cfg!(windows) {
+            assert!(check.exec["PATH"].ends_with(";/bin"));
+            assert!(build.exec["PATH"].ends_with(";/bin"));
+        }
     }
 
     #[test]
     fn test_script_env_config_ld_library_path_keyed() {
         let (kit, mut plan, run) = script_plan("ld-config");
-        plan.config_env
-            .insert("LD_LIBRARY_PATH".into(), "/from/config".into());
+        let var = dylib_path_envvar();
+        plan.config_env.insert(var.into(), "/from/config".into());
         let layout = Layout::new(&plan);
         let out = kit.root.join("out");
         let runs = vec![None; plan.graph.units.len()];
         let env = script_env(&plan, &layout, run, &runs, &out, 1);
-        assert!(env.keyed_ld_library_path.is_none());
-        assert_eq!(env.exec["LD_LIBRARY_PATH"], "/from/config");
+        assert!(env.keyed_dylib_path.is_none());
+        assert_eq!(env.exec[var], "/from/config");
         let norm = env.keyed_norm(&crate::keys::Tokens::new(&[]));
-        assert_eq!(norm["LD_LIBRARY_PATH"], "/from/config");
+        assert_eq!(norm[var], "/from/config");
+    }
+
+    #[test]
+    fn test_script_env_omits_prefix_map_for_msvc() {
+        let (kit, mut plan, run) = script_plan("msvc-cflags");
+        let msvc_cfgs = vec![
+            Cfg::KeyPair("target_arch".into(), "x86_64".into()),
+            Cfg::KeyPair("target_os".into(), "windows".into()),
+            Cfg::KeyPair("target_env".into(), "msvc".into()),
+        ];
+        plan.host_cfgs = msvc_cfgs.clone();
+        plan.target_cfgs = msvc_cfgs;
+        let layout = Layout::new(&plan);
+        let out = kit.root.join("out");
+        let runs = vec![None; plan.graph.units.len()];
+        let msvc = script_env(&plan, &layout, run, &runs, &out, 1);
+        assert!(!msvc.exec.contains_key("CFLAGS"));
+        assert!(!msvc.exec.contains_key("CXXFLAGS"));
+
+        let gnu_cfgs = vec![
+            Cfg::KeyPair("target_arch".into(), "x86_64".into()),
+            Cfg::KeyPair("target_os".into(), "windows".into()),
+            Cfg::KeyPair("target_env".into(), "gnu".into()),
+        ];
+        plan.host_cfgs = gnu_cfgs.clone();
+        plan.target_cfgs = gnu_cfgs;
+        let gnu_layout = Layout::new(&plan);
+        let gnu = script_env(&plan, &gnu_layout, run, &runs, &out, 1);
+        assert!(gnu.exec["CFLAGS"].contains("-ffile-prefix-map="));
+        assert!(gnu.exec["CXXFLAGS"].contains("-ffile-prefix-map="));
     }
 
     #[test]
@@ -1633,10 +1778,12 @@ mod tests {
             .find(|&u| plan.graph.units[u].key.target == Target::Run)
             .unwrap();
         let senv = script_env(&plan, &layout, run, &runs, &outs[run], 1);
-        let profile = format!("{}:", layout.host_profile_dir.display());
-        let deps = format!("{}:", layout.host_deps.display());
-        assert!(!senv.exec["LD_LIBRARY_PATH"].starts_with(&profile));
-        assert!(senv.exec["LD_LIBRARY_PATH"].starts_with(&deps));
+        let var = dylib_path_envvar();
+        let sep = dylib_path_sep();
+        let profile = format!("{}{sep}", layout.host_profile_dir.display());
+        let deps = format!("{}{sep}", layout.host_deps.display());
+        assert!(!senv.exec[var].starts_with(&profile));
+        assert!(senv.exec[var].starts_with(&deps));
     }
 
     #[test]
@@ -1809,6 +1956,10 @@ mod tests {
             "libapp.so"
         );
         assert_eq!(
+            target_artifact_name(&linux, ArtifactKind::ProcMacro, "app"),
+            "libapp.so"
+        );
+        assert_eq!(
             target_artifact_name(&linux, ArtifactKind::Staticlib, "app"),
             "libapp.a"
         );
@@ -1823,6 +1974,10 @@ mod tests {
             "app.dll"
         );
         assert_eq!(
+            target_artifact_name(&win_msvc, ArtifactKind::ProcMacro, "app"),
+            "app.dll"
+        );
+        assert_eq!(
             target_artifact_name(&win_msvc, ArtifactKind::Staticlib, "app"),
             "app.lib"
         );
@@ -1833,6 +1988,10 @@ mod tests {
 
         let win_gnu = mk("x86_64", "windows", "gnu");
         assert_eq!(
+            target_artifact_name(&win_gnu, ArtifactKind::ProcMacro, "app"),
+            "app.dll"
+        );
+        assert_eq!(
             target_artifact_name(&win_gnu, ArtifactKind::Staticlib, "app"),
             "libapp.a"
         );
@@ -1840,6 +1999,10 @@ mod tests {
         let macos = mk("aarch64", "macos", "");
         assert_eq!(
             target_artifact_name(&macos, ArtifactKind::Cdylib, "app"),
+            "libapp.dylib"
+        );
+        assert_eq!(
+            target_artifact_name(&macos, ArtifactKind::ProcMacro, "app"),
             "libapp.dylib"
         );
         assert_eq!(
@@ -2002,13 +2165,45 @@ mod tests {
         }
 
         // script_env carries HOST=linux, TARGET=wasm32, PROFILE=release, CARGO_CFG_TARGET_ARCH=wasm32,
-        // and host LD_LIBRARY_PATH.
+        // and host dynamic library search path.
         let senv = script_env(&plan, &layout, run_idx, &runs, &outs[run_idx], 1);
+        let dylib_var = dylib_path_envvar();
         assert_eq!(senv.exec["HOST"], HOST_TRIPLE);
         assert_eq!(senv.exec["TARGET"], "wasm32-unknown-unknown");
         assert_eq!(senv.exec["PROFILE"], "release");
         assert_eq!(senv.exec["CARGO_CFG_TARGET_ARCH"], "wasm32");
-        assert!(senv.exec["LD_LIBRARY_PATH"].contains(HOST_TRIPLE));
-        assert!(!senv.exec["LD_LIBRARY_PATH"].contains("wasm32-unknown-unknown"));
+        assert!(senv.exec[dylib_var].contains(HOST_TRIPLE));
+        assert!(!senv.exec[dylib_var].contains("wasm32-unknown-unknown"));
+
+        // Windows host naming gives build script .exe and proc-macro .dll.
+        let mut win_layout = layout.clone();
+        win_layout.host_naming = TargetNaming {
+            arch: "x86_64".into(),
+            os: "windows".into(),
+            env: "msvc".into(),
+        };
+        assert!(
+            artifacts(&plan.graph, &win_layout, bs)
+                .link
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(".exe")
+        );
+        let pm_name = artifacts(&plan.graph, &win_layout, pm)
+            .link
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(pm_name.ends_with(".dll") && !pm_name.starts_with("lib"));
+        let expected_script_bin = format!("build-script-build{}", std::env::consts::EXE_SUFFIX);
+        assert_eq!(
+            script_bin(&plan.graph, &win_layout, bs)
+                .file_name()
+                .unwrap()
+                .to_string_lossy(),
+            expected_script_bin
+        );
     }
 }

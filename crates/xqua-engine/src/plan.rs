@@ -206,10 +206,14 @@ pub fn plan(
             ),
         ));
     }
-    if !cfg!(target_os = "linux") {
+    if !cfg!(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    )) {
         return Err(refuse(
             "conformance.platform_unsupported",
-            "the native engine runs on Linux only",
+            "the native engine runs on Linux, macOS, and Windows only",
         ));
     }
     let explicit_target = args.target.is_some();
@@ -235,9 +239,12 @@ pub fn plan(
             trees: hit.trees.clone(),
         });
     let mut inputs = xqua_bridge::plan_inputs_with(host, home, cas, ctx, reuse)?;
-    let process_env: BTreeMap<String, String> = std::env::vars_os()
-        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
-        .collect();
+    let mut process_env: BTreeMap<String, String> = BTreeMap::new();
+    for (name, value) in std::env::vars_os() {
+        if let (Ok(name), Ok(value)) = (name.into_string(), value.into_string()) {
+            xqua_os::env_upsert(&mut process_env, &name, value);
+        }
+    }
     check_env(&process_env, HOST_TRIPLE, args.mode)?;
     if target != HOST_TRIPLE {
         check_env(&process_env, &target, args.mode)?;
@@ -248,7 +255,7 @@ pub fn plan(
         Purpose::Dev => process_env,
     };
     if inputs.toolchain.cargo.is_none() {
-        caller_env.remove("CARGO");
+        xqua_os::env_remove(&mut caller_env, "CARGO");
     }
     let rustc_reads = caller_env
         .iter()
@@ -258,13 +265,18 @@ pub fn plan(
     let default_env = default_env(&BTreeMap::new());
     // The cargo home config cargo itself would load for this
     // environment, under the same deny rules as the repository's.
-    let cargo_home = caller_env
-        .get("CARGO_HOME")
+    let cargo_home = xqua_os::env_get(&caller_env, "CARGO_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
-            default_env
-                .get("HOME")
+            xqua_os::env_get(&default_env, "HOME")
+                .filter(|home| !home.is_empty())
+                .or_else(|| {
+                    cfg!(windows)
+                        .then(|| xqua_os::env_get(&default_env, "USERPROFILE"))
+                        .flatten()
+                        .filter(|home| !home.is_empty())
+                })
                 .map(|home| Path::new(home).join(".cargo"))
         });
     let home_configs = match cargo_home {
@@ -319,7 +331,10 @@ pub fn plan(
         check_clippy_env(&config_env)?;
     }
     let clippy_driver = if args.mode == crate::Mode::Clippy {
-        let driver = inputs.toolchain.rustc.with_file_name("clippy-driver");
+        let driver = inputs
+            .toolchain
+            .rustc
+            .with_file_name(format!("clippy-driver{}", std::env::consts::EXE_SUFFIX));
         if host.fs.metadata(&driver).is_err() {
             return Err(Error::operational(
                 "toolchain.component_missing",
@@ -358,7 +373,10 @@ pub fn plan(
     };
     let budget = Budget::from_config(config).max_jobs();
     let jobs = args.jobs.unwrap_or(budget).min(budget).max(1);
-    let rustdoc = inputs.toolchain.rustc.with_file_name("rustdoc");
+    let rustdoc = inputs
+        .toolchain
+        .rustc
+        .with_file_name(format!("rustdoc{}", std::env::consts::EXE_SUFFIX));
     Ok(EnginePlan {
         args: args.clone(),
         ctx: ctx.clone(),
@@ -496,7 +514,7 @@ pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Re
             continue;
         };
         let unsupported = if lib.proc_macro || lib.crate_types.iter().any(|ty| ty == "proc-macro") {
-            lib.crate_types.as_slice() != ["proc-macro"]
+            !lib.proc_macro || lib.crate_types.as_slice() != ["proc-macro"]
         } else if u.root {
             lib.crate_types.is_empty()
                 || lib
@@ -604,14 +622,34 @@ fn verify_target_std(host: &Host<'_>, sysroot: &Path, target: &str) -> Result<()
 /// dep-info `env-dep` lines. `RUSTC_BOOTSTRAP` and
 /// `RUSTC_FORCE_RUSTC_VERSION` change the rlib; `RUSTC_LOG` changes only
 /// stderr; `RUSTC_ICE` and `SOURCE_DATE_EPOCH` changed nothing on probe.
-/// All are keyed, so no forwarded name can change an output unseen.
+/// On macOS, `SDKROOT`, `DEVELOPER_DIR`, and `MACOSX_DEPLOYMENT_TARGET`
+/// affect Apple toolchain and linker selection. All are keyed, so no
+/// forwarded name can change an output unseen.
 fn rustc_reads(name: &str) -> bool {
-    name.starts_with("RUSTC_") || name == "SOURCE_DATE_EPOCH"
+    let matches_name = |key: &str| {
+        key.starts_with("RUSTC_")
+            || key == "SOURCE_DATE_EPOCH"
+            || (cfg!(target_os = "macos")
+                && matches!(
+                    key,
+                    "SDKROOT" | "DEVELOPER_DIR" | "MACOSX_DEPLOYMENT_TARGET"
+                ))
+    };
+    if cfg!(windows) {
+        matches_name(&name.to_ascii_uppercase())
+    } else {
+        matches_name(name)
+    }
 }
 
 fn check_clippy_env(env: &BTreeMap<String, String>) -> Result<()> {
     for name in env.keys() {
-        if name.starts_with("CLIPPY_") && name != "CLIPPY_TERMINAL_WIDTH" {
+        let key: std::borrow::Cow<'_, str> = if cfg!(windows) {
+            std::borrow::Cow::Owned(name.to_ascii_uppercase())
+        } else {
+            std::borrow::Cow::Borrowed(name.as_str())
+        };
+        if key.starts_with("CLIPPY_") && key != "CLIPPY_TERMINAL_WIDTH" {
             return Err(refuse(
                 "conformance.config_refused",
                 format!("{name} is set; the native engine does not apply it"),
@@ -646,8 +684,13 @@ fn check_env(env: &BTreeMap<String, String>, triple: &str, mode: crate::Mode) ->
         if value.is_empty() {
             continue;
         }
+        let key: std::borrow::Cow<'_, str> = if cfg!(windows) {
+            std::borrow::Cow::Owned(name.to_ascii_uppercase())
+        } else {
+            std::borrow::Cow::Borrowed(name.as_str())
+        };
         let code = if matches!(
-            name.as_str(),
+            key.as_ref(),
             "RUSTC"
                 | "RUSTDOC"
                 | "RUSTC_WRAPPER"
@@ -660,16 +703,16 @@ fn check_env(env: &BTreeMap<String, String>, triple: &str, mode: crate::Mode) ->
             // The engine runs the pinned toolchain's own rustc.
             "conformance.rustc_override"
         } else if matches!(
-            name.as_str(),
+            key.as_ref(),
             "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS" | "CARGO_BUILD_RUSTFLAGS"
-        ) || name.strip_prefix(&host) == Some("RUSTFLAGS")
+        ) || key.strip_prefix(&host) == Some("RUSTFLAGS")
         {
             "conformance.rustflags"
-        } else if name.strip_prefix(&host) == Some("LINKER") {
+        } else if key.strip_prefix(&host) == Some("LINKER") {
             "conformance.linker"
-        } else if name.starts_with("CARGO_PROFILE_")
-            || name == "CARGO_BUILD_TARGET"
-            || (name == "CARGO_BUILD_WARNINGS" && value != "warn")
+        } else if key.starts_with("CARGO_PROFILE_")
+            || key == "CARGO_BUILD_TARGET"
+            || (key == "CARGO_BUILD_WARNINGS" && value != "warn")
         {
             "conformance.config_refused"
         } else {
@@ -756,14 +799,14 @@ fn config_env(
     let mut out = BTreeMap::new();
     for config in configs {
         for entry in &config.env {
-            let value = match caller_env.get(&entry.name) {
-                Some(caller) => caller.clone(),
+            let value = match xqua_os::env_get(caller_env, &entry.name) {
+                Some(caller) => caller.to_string(),
                 None if entry.relative => {
                     entry.base.join(&entry.value).to_string_lossy().into_owned()
                 }
                 None => entry.value.clone(),
             };
-            out.insert(entry.name.clone(), value);
+            xqua_os::env_upsert(&mut out, &entry.name, value);
         }
     }
     out

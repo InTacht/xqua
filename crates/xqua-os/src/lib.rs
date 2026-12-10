@@ -8,7 +8,7 @@
 //! Platform-specific code (file locks, reflink, process groups, junctions) is
 //! isolated under [`sys`] and is the only place allowed `unsafe`.
 
-use std::{io, path::Path};
+use std::{collections::BTreeMap, io, path::Path};
 
 mod atomic;
 mod error;
@@ -40,7 +40,9 @@ pub use lock::{
 };
 pub use probe::spawn_probe;
 pub use process::{ProcessTree, SupervisedCommand, kill_pid};
-pub use real::{NoFailpoints, RealClock, RealFs};
+pub use real::{
+    NoFailpoints, RealClock, RealFs, replace_file, simplify_windows_verbatim, sync_file_path,
+};
 pub use sandbox::{
     SandboxMode, SandboxPolicy, SandboxStatus, dev_null, system_optional_ro, toolchain_link_root,
     toolchain_root,
@@ -51,9 +53,9 @@ pub use seam::{
 pub use sharing::{DirLink, FsCaps, Sharing, probe, share_file};
 pub use short::short_path;
 pub use sys::{
-    PreparedSandbox, inherit_in_child, install_termination_flag, kill_group, predict_status,
-    prepare_sandbox, probe_landlock_abi, require_satisfiable, run_supervisor_if_requested,
-    set_inheritable, termination_requested,
+    FileStat, PreparedSandbox, file_stat, inherit_in_child, install_termination_flag, kill_group,
+    predict_status, prepare_sandbox, probe_landlock_abi, require_satisfiable,
+    run_supervisor_if_requested, set_inheritable, termination_requested,
 };
 pub use trash::trash;
 pub use wal::{Commit, Deferred, WalFs, WriteAhead, barrier};
@@ -88,4 +90,106 @@ pub fn free_bytes(path: &Path) -> io::Result<Option<u64>> {
 /// Classify the real filesystem holding `path`.
 pub fn fs_kind(path: &Path) -> io::Result<FsKind> {
     crate::sys::fs_kind_real(path)
+}
+
+/// Insert or replace `key` in `env`. On Windows, any existing keys matching
+/// `key` ASCII-case-insensitively are removed first so `"Path"` and `"PATH"`
+/// never collide in the same environment map.
+pub fn env_upsert(env: &mut BTreeMap<String, String>, key: &str, val: String) {
+    #[cfg(windows)]
+    {
+        env_upsert_ci(env, key, val);
+    }
+    #[cfg(not(windows))]
+    {
+        env.insert(key.to_string(), val);
+    }
+}
+
+/// Look up `key` in `env` (ASCII case-insensitive on Windows, exact on Unix).
+pub fn env_get<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    #[cfg(windows)]
+    {
+        env_get_ci(env, key)
+    }
+    #[cfg(not(windows))]
+    {
+        env.get(key).map(String::as_str)
+    }
+}
+
+/// Remove `key` from `env` (ASCII case-insensitive on Windows, exact on Unix).
+pub fn env_remove(env: &mut BTreeMap<String, String>, key: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        env_remove_ci(env, key)
+    }
+    #[cfg(not(windows))]
+    {
+        env.remove(key)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn env_upsert_ci(env: &mut BTreeMap<String, String>, key: &str, val: String) {
+    let matches: Vec<String> = env
+        .keys()
+        .filter(|existing| existing.eq_ignore_ascii_case(key))
+        .cloned()
+        .collect();
+    for existing in matches {
+        env.remove(&existing);
+    }
+    env.insert(key.to_string(), val);
+}
+
+#[cfg(any(windows, test))]
+fn env_get_ci<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    if let Some(val) = env.get(key) {
+        return Some(val.as_str());
+    }
+    env.iter()
+        .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
+        .map(|(_, val)| val.as_str())
+}
+
+#[cfg(any(windows, test))]
+fn env_remove_ci(env: &mut BTreeMap<String, String>, key: &str) -> Option<String> {
+    let matches: Vec<String> = env
+        .keys()
+        .filter(|existing| existing.eq_ignore_ascii_case(key))
+        .cloned()
+        .collect();
+    let mut removed = None;
+    for existing in matches {
+        let val = env.remove(&existing);
+        if removed.is_none() || existing == key {
+            removed = val;
+        }
+    }
+    removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_env_ci_helpers() {
+        let mut env = BTreeMap::new();
+        env.insert("Path".to_string(), "C:\\Windows".to_string());
+        assert_eq!(env_get_ci(&env, "PATH"), Some("C:\\Windows"));
+        env_upsert_ci(&mut env, "PATH", "C:\\Tools;C:\\Windows".to_string());
+        assert_eq!(env.len(), 1);
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some("C:\\Tools;C:\\Windows")
+        );
+        assert!(!env.contains_key("Path"));
+        assert_eq!(
+            env_remove_ci(&mut env, "path").as_deref(),
+            Some("C:\\Tools;C:\\Windows")
+        );
+        assert!(env.is_empty());
+    }
 }

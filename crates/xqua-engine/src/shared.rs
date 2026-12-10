@@ -558,7 +558,7 @@ impl Store {
         }
         let temp = self.root.join("tmp").join(format!("ledger-{}", nonce()));
         if std::fs::write(&temp, body).is_err()
-            || std::fs::rename(&temp, self.ledger_path()).is_err()
+            || xqua_os::replace_file(&temp, &self.ledger_path()).is_err()
         {
             let _ = std::fs::remove_file(&temp);
             let _ = std::fs::remove_file(self.ledger_path());
@@ -738,8 +738,16 @@ impl Store {
                 }
                 return Err(Error::from_io("build.shared_fetch", error));
             }
-            let got = blob_of(&tmp).map_err(io("build.shared_fetch"))?;
+            let got = match blob_of(&tmp) {
+                Ok(got) => got,
+                Err(error) => {
+                    let _ = set_mode(&tmp, 0o644);
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(Error::from_io("build.shared_fetch", error));
+                }
+            };
             if got != file.blob {
+                let _ = set_mode(&tmp, 0o644);
                 let _ = std::fs::remove_file(&tmp);
                 return Ok(Some(Corrupt {
                     file: src.to_string_lossy().into_owned(),
@@ -748,11 +756,14 @@ impl Store {
                 }));
             }
             let exec = is_exec(&tmp);
-            set_mode(&tmp, if exec { 0o755 } else { 0o644 }).map_err(io("build.shared_fetch"))?;
-            File::open(&tmp)
-                .and_then(|f| xqua_os::sync_handle(&f))
-                .map_err(io("build.shared_fetch"))?;
-            std::fs::rename(&tmp, target).map_err(io("build.shared_fetch"))?;
+            let finalize = set_mode(&tmp, if exec { 0o755 } else { 0o644 })
+                .and_then(|()| xqua_os::sync_file_path(&tmp))
+                .and_then(|()| xqua_os::replace_file(&tmp, target));
+            if let Err(error) = finalize {
+                let _ = set_mode(&tmp, 0o644);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(Error::from_io("build.shared_fetch", error));
+            }
         }
         Ok(None)
     }
@@ -791,10 +802,8 @@ impl Store {
         for item in xqua_os::read_dir_counted(stage).map_err(io("build.store_write"))? {
             let path = item.map_err(io("build.store_write"))?.path();
             let exec = is_exec(&path);
+            xqua_os::sync_file_path(&path).map_err(io("build.store_write"))?;
             set_mode(&path, if exec { 0o555 } else { 0o444 }).map_err(io("build.store_write"))?;
-            File::open(&path)
-                .and_then(|f| xqua_os::sync_handle(&f))
-                .map_err(io("build.store_write"))?;
         }
         xqua_os::sync_dir_path(stage).map_err(io("build.store_write"))
     }
@@ -1254,7 +1263,9 @@ pub(crate) fn gc_try(store: &Store) -> Result<Option<GcHold>> {
 
 #[cfg(test)]
 mod tests {
-    use std::{io::Write, os::unix::fs::PermissionsExt};
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     use xqua_os::Host;
 
@@ -1329,6 +1340,7 @@ mod tests {
         format!("{n:02x}").repeat(32)
     }
 
+    #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).expect("meta").permissions().mode() & 0o777
     }
@@ -1483,12 +1495,21 @@ mod tests {
                 std::fs::read(path).unwrap(),
                 std::fs::read(&srcs[name]).unwrap()
             );
+            #[cfg(unix)]
             assert_eq!(mode(path), 0o644, "{name} is writable in the checkout");
+            #[cfg(not(unix))]
+            assert!(
+                !std::fs::metadata(path)
+                    .expect("meta")
+                    .permissions()
+                    .readonly(),
+                "{name} is writable in the checkout"
+            );
         }
         // Tamper with the published link: the destination hash refuses it
         // and nothing is renamed onto that output.
         let stored = store.pre_dir(Kind::Compile, &p).join("k/link");
-        std::fs::set_permissions(&stored, std::fs::Permissions::from_mode(0o644)).unwrap();
+        set_mode(&stored, 0o644).unwrap();
         std::fs::write(&stored, "evil").unwrap();
         let fresh_dest: BTreeMap<String, PathBuf> = ["link"]
             .iter()
@@ -1519,9 +1540,22 @@ mod tests {
             Published::New
         );
         let target = store.pre_dir(Kind::Compile, &p).join("k");
-        assert_eq!(mode(&target), 0o555);
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(&target), 0o555);
+            for name in ["entry.json", "rmeta", "link", "diagnostics"] {
+                assert_eq!(mode(&target.join(name)), 0o444, "{name}");
+            }
+        }
+        #[cfg(not(unix))]
         for name in ["entry.json", "rmeta", "link", "diagnostics"] {
-            assert_eq!(mode(&target.join(name)), 0o444, "{name}");
+            assert!(
+                std::fs::metadata(target.join(name))
+                    .expect("meta")
+                    .permissions()
+                    .readonly(),
+                "{name}"
+            );
         }
         // An equal loser discards its stage; the winner is untouched.
         let before = std::fs::read(target.join("entry.json")).unwrap();
@@ -1611,8 +1645,18 @@ mod tests {
         store
             .publish_run(&host, None, run, &directives, &out)
             .unwrap();
-        assert_eq!(mode(&out), 0o555);
-        assert_eq!(mode(&out.join("gen.rs")), 0o444);
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(&out), 0o555);
+            assert_eq!(mode(&out.join("gen.rs")), 0o444);
+        }
+        #[cfg(not(unix))]
+        assert!(
+            std::fs::metadata(out.join("gen.rs"))
+                .expect("meta")
+                .permissions()
+                .readonly()
+        );
         assert!(std::fs::write(out.join("gen.rs"), "x").is_err());
         assert!(store.in_published_root(&out.join("gen.rs")));
         // A leftover root of a dead producer (no meta/) is restored to u+w

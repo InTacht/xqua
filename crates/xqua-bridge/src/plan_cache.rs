@@ -99,23 +99,18 @@ fn file_name(vendor_id: &str, lock_blake3: &str, target: &str, cfgs_digest: &str
     format!("{vendor_id}-{lock_blake3}-{target}-{cfgs_digest}.json")
 }
 
-#[cfg(unix)]
 fn snap_meta(path: &Path) -> Option<MarkerSnap> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    let ns = |secs: i64, nanos: i64| i128::from(secs) * 1_000_000_000 + i128::from(nanos);
+    let stat = xqua_os::file_stat(path).ok()??;
+    if stat.is_symlink || stat.is_dir {
+        return None;
+    }
     Some(MarkerSnap {
-        dev: meta.dev(),
-        ino: meta.ino(),
-        size: meta.size(),
-        mtime_ns: ns(meta.mtime(), meta.mtime_nsec()),
-        ctime_ns: ns(meta.ctime(), meta.ctime_nsec()),
+        dev: stat.dev,
+        ino: stat.ino,
+        size: stat.size,
+        mtime_ns: stat.mtime_ns,
+        ctime_ns: stat.ctime_ns,
     })
-}
-
-#[cfg(not(unix))]
-fn snap_meta(_path: &Path) -> Option<MarkerSnap> {
-    None
 }
 
 fn trees_from(snaps: Vec<TreeSnap>) -> Option<Vec<LockedTree>> {

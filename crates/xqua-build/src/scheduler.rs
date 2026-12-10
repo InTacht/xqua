@@ -190,6 +190,7 @@ pub struct EphemeralOutcome {
 
 struct SpawnParams<'a> {
     tool_path: &'a Path,
+    #[cfg_attr(not(unix), allow(dead_code))]
     invoked: &'a str,
     argv: &'a [String],
     cwd: &'a Path,
@@ -254,7 +255,7 @@ impl<'a> Scheduler<'a> {
 
     /// The key of `spec`, using the PATH in its environment.
     pub fn key(&self, spec: &ActionSpec) -> Result<ActionKey> {
-        let path = spec.env.get("PATH").map(String::as_str).unwrap_or("");
+        let path = xqua_os::env_get(&spec.env, "PATH").unwrap_or("");
         build_key(spec, path)
     }
 
@@ -383,12 +384,23 @@ impl<'a> Scheduler<'a> {
             policy.rw_paths.push(scratch.clone());
         }
 
-        let mut child_env = base_env;
-        child_env.extend(spec.env.clone());
-        child_env.insert("TMPDIR".to_string(), scratch.to_string_lossy().into_owned());
+        let mut child_env = BTreeMap::new();
+        for (name, value) in base_env {
+            xqua_os::env_upsert(&mut child_env, &name, value);
+        }
+        for (name, value) in &spec.env {
+            xqua_os::env_upsert(&mut child_env, name, value.clone());
+        }
+        let scratch_str = scratch.to_string_lossy().into_owned();
+        #[cfg(windows)]
+        {
+            xqua_os::env_upsert(&mut child_env, "TEMP", scratch_str.clone());
+            xqua_os::env_upsert(&mut child_env, "TMP", scratch_str.clone());
+        }
+        xqua_os::env_upsert(&mut child_env, "TMPDIR", scratch_str);
         // Outside the key like TMPDIR. It only ever makes a nested `--via
         // cargo` bridge refuse; it grants nothing and names no path.
-        child_env.insert(IN_ACTION_ENV.to_string(), "1".to_string());
+        xqua_os::env_upsert(&mut child_env, IN_ACTION_ENV, "1".to_string());
 
         // The child and its descendants inherit this descriptor, so the OS
         // holds the action lock until the whole group is dead. It is made
@@ -589,20 +601,19 @@ impl<'a> Scheduler<'a> {
                 for (name, value) in params.env {
                     command.env(name, value);
                 }
-                for file in params.inherit {
-                    xqua_os::inherit_in_child(&mut command, file);
-                }
                 if foreground {
-                    ProcessTree::spawn_foreground(
+                    ProcessTree::spawn_foreground_with_inherit(
                         &mut command,
                         params.tool_path,
                         params.sandbox.as_ref(),
+                        params.inherit,
                     )
                 } else {
-                    ProcessTree::spawn_with_sandbox(
+                    ProcessTree::spawn_with_inherit(
                         &mut command,
                         params.tool_path,
                         params.sandbox.as_ref(),
+                        params.inherit,
                     )
                 }
             }
@@ -864,14 +875,41 @@ pub fn default_env(declared: &BTreeMap<String, String>) -> BTreeMap<String, Stri
     let mut env = BTreeMap::new();
     for name in ["PATH", "HOME", "TERM", "LANG", "LC_ALL", "TZ"] {
         if let Ok(value) = std::env::var(name) {
-            env.insert(name.to_string(), value);
+            xqua_os::env_upsert(&mut env, name, value);
+        }
+    }
+    #[cfg(windows)]
+    for name in [
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "USERPROFILE",
+        "SYSTEMDRIVE",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMDATA",
+        "PROCESSOR_ARCHITECTURE",
+        "VCINSTALLDIR",
+        "VCTOOLSINSTALLDIR",
+        "VSINSTALLDIR",
+        "WINDOWSSDKDIR",
+        "WINDOWSSDKVER",
+        "LIB",
+        "LIBPATH",
+        "INCLUDE",
+        "VSCMD_ARG_TGT_ARCH",
+        "VSCMD_ARG_HOST_ARCH",
+    ] {
+        if let Ok(value) = std::env::var(name) {
+            xqua_os::env_upsert(&mut env, name, value);
         }
     }
     for name in ["PWD", "SHLVL", "_", "RANDOM"] {
-        env.remove(name);
+        xqua_os::env_remove(&mut env, name);
     }
     for (name, value) in declared {
-        env.insert(name.clone(), value.clone());
+        xqua_os::env_upsert(&mut env, name, value.clone());
     }
     env
 }
@@ -1015,6 +1053,28 @@ mod tests {
         xqua_os::SandboxPolicy {
             mode: xqua_os::SandboxMode::Off,
             ..xqua_os::SandboxPolicy::default()
+        }
+    }
+
+    #[test]
+    fn test_default_env_merges_declared_without_case_collision() {
+        let mut declared = BTreeMap::new();
+        declared.insert("Path".to_string(), "/custom/bin".to_string());
+        declared.insert("CUSTOM_VAR".to_string(), "ok".to_string());
+        let env = default_env(&declared);
+        assert_eq!(xqua_os::env_get(&env, "CUSTOM_VAR"), Some("ok"));
+        #[cfg(windows)]
+        {
+            assert_eq!(xqua_os::env_get(&env, "PATH"), Some("/custom/bin"));
+            let path_keys = env
+                .keys()
+                .filter(|key| key.eq_ignore_ascii_case("PATH"))
+                .count();
+            assert_eq!(path_keys, 1);
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(xqua_os::env_get(&env, "Path"), Some("/custom/bin"));
         }
     }
 }

@@ -139,6 +139,8 @@ pub fn system_optional_ro(network: bool) -> Vec<PathBuf> {
 /// `toolchains/<name>` directory once `rustc` has been resolved.
 pub fn toolchain_root(tool: &Path) -> Option<PathBuf> {
     let canon = std::fs::canonicalize(tool).ok()?;
+    #[cfg(windows)]
+    let canon = crate::simplify_windows_verbatim(canon);
     let components: Vec<_> = canon.components().collect();
     let mut acc = PathBuf::new();
     for (index, component) in components.iter().enumerate() {

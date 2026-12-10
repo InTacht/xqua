@@ -47,21 +47,37 @@ fn copy_bytes(src: &Path, dst: &Path) -> io::Result<()> {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default()
     ));
-    {
-        let mut input = File::open(src)?;
-        let mut output = File::create(&tmp)?;
-        let mut buffer = vec![0u8; 1 << 16];
-        loop {
-            let n = input.read(&mut buffer)?;
-            if n == 0 {
-                break;
+    let write_res = (|| -> io::Result<()> {
+        {
+            let mut input = File::open(src)?;
+            let mut output = File::create(&tmp)?;
+            let mut buffer = vec![0u8; 1 << 16];
+            loop {
+                let n = input.read(&mut buffer)?;
+                if n == 0 {
+                    break;
+                }
+                output.write_all(&buffer[..n])?;
             }
-            output.write_all(&buffer[..n])?;
+            xqua_os::sync_handle(&output)?;
         }
-        xqua_os::sync_handle(&output)?;
-        output.set_permissions(std::fs::metadata(src)?.permissions())?;
+        std::fs::set_permissions(&tmp, std::fs::metadata(src)?.permissions())?;
+        xqua_os::replace_file(&tmp, dst)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        #[cfg(windows)]
+        if let Ok(meta) = std::fs::metadata(&tmp) {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(&tmp, perms);
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
     }
-    std::fs::rename(&tmp, dst)?;
     let _ = xqua_os::sync_dir_path(dir);
     Ok(())
 }
