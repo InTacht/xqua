@@ -1,0 +1,1724 @@
+//! Single-source-of-truth 7-tool catalog, `xqua_discover` progressive loader,
+//! static prompts, argument validation, and structural JSON byte-budgeting.
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+
+use crate::framing::{canonical_json_bytes, canonical_json_string};
+
+/// Maximum serialized JSON byte size for `tools/list`.
+pub const MAX_TOOLS_LIST_BYTES: usize = 8_192;
+
+/// Maximum canonical `structuredContent` byte size for `detail: "compact"`.
+pub const MAX_COMPACT_RESULT_BYTES: usize = 32_768;
+
+/// Maximum canonical `structuredContent` byte size for `detail: "full"`.
+pub const MAX_FULL_RESULT_BYTES: usize = 262_144;
+
+/// Maximum stderr/diagnostic excerpt size for `detail: "compact"`.
+pub const COMPACT_EXCERPT_BYTES: usize = 8_192;
+
+/// Maximum stderr/diagnostic excerpt size for `detail: "full"`.
+pub const FULL_EXCERPT_BYTES: usize = 65_536;
+
+/// Default `xqua_intel` `symbols` limit.
+pub const DEFAULT_INTEL_SYMBOLS_LIMIT: usize = 50;
+
+/// Maximum `xqua_intel` `symbols` limit.
+pub const MAX_INTEL_SYMBOLS_LIMIT: usize = 500;
+
+/// Output verbosity level for tool responses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DetailLevel {
+    #[default]
+    Compact,
+    Full,
+}
+
+impl DetailLevel {
+    /// Parse `"compact"` or `"full"`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "compact" => Some(Self::Compact),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    /// Canonical string representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Full => "full",
+        }
+    }
+
+    /// Canonical byte budget for `structuredContent`.
+    pub const fn result_budget(self) -> usize {
+        match self {
+            Self::Compact => MAX_COMPACT_RESULT_BYTES,
+            Self::Full => MAX_FULL_RESULT_BYTES,
+        }
+    }
+
+    /// Excerpt cap for CAS diagnostic blobs.
+    pub const fn excerpt_budget(self) -> usize {
+        match self {
+            Self::Compact => COMPACT_EXCERPT_BYTES,
+            Self::Full => FULL_EXCERPT_BYTES,
+        }
+    }
+}
+
+/// Closed set of 7 MCP tools exposed by `xqua mcp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ToolName {
+    XquaDiscover,
+    XquaIntel,
+    XquaBuild,
+    XquaFmt,
+    XquaSession,
+    XquaGate,
+    XquaWorkspace,
+}
+
+impl ToolName {
+    /// All 7 tools in stable catalog order.
+    pub const ALL: [Self; 7] = [
+        Self::XquaDiscover,
+        Self::XquaIntel,
+        Self::XquaBuild,
+        Self::XquaFmt,
+        Self::XquaSession,
+        Self::XquaGate,
+        Self::XquaWorkspace,
+    ];
+
+    /// Parse an exact tool name.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "xqua_discover" => Some(Self::XquaDiscover),
+            "xqua_intel" => Some(Self::XquaIntel),
+            "xqua_build" => Some(Self::XquaBuild),
+            "xqua_fmt" => Some(Self::XquaFmt),
+            "xqua_session" => Some(Self::XquaSession),
+            "xqua_gate" => Some(Self::XquaGate),
+            "xqua_workspace" => Some(Self::XquaWorkspace),
+            _ => None,
+        }
+    }
+
+    /// Canonical tool name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::XquaDiscover => "xqua_discover",
+            Self::XquaIntel => "xqua_intel",
+            Self::XquaBuild => "xqua_build",
+            Self::XquaFmt => "xqua_fmt",
+            Self::XquaSession => "xqua_session",
+            Self::XquaGate => "xqua_gate",
+            Self::XquaWorkspace => "xqua_workspace",
+        }
+    }
+}
+
+/// Closed set of 2 static prompts exposed by `xqua mcp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptName {
+    XquaWorkflow,
+    XquaGateChecklist,
+}
+
+impl PromptName {
+    /// All static prompts in stable order.
+    pub const ALL: [Self; 2] = [Self::XquaWorkflow, Self::XquaGateChecklist];
+
+    /// Parse an exact prompt name.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "xqua_workflow" => Some(Self::XquaWorkflow),
+            "xqua_gate_checklist" => Some(Self::XquaGateChecklist),
+            _ => None,
+        }
+    }
+
+    /// Canonical prompt name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::XquaWorkflow => "xqua_workflow",
+            Self::XquaGateChecklist => "xqua_gate_checklist",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PropKind {
+    Str,
+    StrEnum(&'static [&'static str]),
+    StrArray,
+    Bool,
+    IntRange { min: u64, max: u64 },
+}
+
+#[derive(Clone, Copy)]
+struct PropSpec {
+    name: &'static str,
+    kind: PropKind,
+    required: bool,
+}
+
+#[derive(Clone, Copy)]
+struct OpDoc {
+    op: &'static str,
+    summary: &'static str,
+    required_args: &'static [&'static str],
+    optional_args: &'static [&'static str],
+    defaults: &'static [(&'static str, &'static str)],
+    notes: &'static str,
+    error_codes: &'static [&'static str],
+    cli: &'static str,
+}
+
+#[derive(Clone, Copy)]
+struct ToolSpec {
+    tool: ToolName,
+    description: &'static str,
+    properties: &'static [PropSpec],
+    operations: &'static [OpDoc],
+}
+
+const TOOL_NAME_ENUM: &[&str] = &[
+    "xqua_discover",
+    "xqua_intel",
+    "xqua_build",
+    "xqua_fmt",
+    "xqua_session",
+    "xqua_gate",
+    "xqua_workspace",
+];
+const DETAIL_ENUM: &[&str] = &["compact", "full"];
+const INTEL_OP_ENUM: &[&str] = &["index", "symbols", "impact"];
+const BUILD_OP_ENUM: &[&str] = &["check", "build", "clippy", "test"];
+const BUILD_VIA_ENUM: &[&str] = &["native", "cargo"];
+const SESSION_OP_ENUM: &[&str] = &[
+    "ls",
+    "status",
+    "new",
+    "open",
+    "gate",
+    "land",
+    "reconcile",
+    "abandon",
+    "recover",
+];
+const SESSION_KIND_ENUM: &[&str] = &["work", "review"];
+const GATE_OP_ENUM: &[&str] = &[
+    "run",
+    "evidence_ls",
+    "evidence_show",
+    "evidence_verify",
+    "evidence_approve",
+];
+const WORKSPACE_OP_ENUM: &[&str] = &["ls", "status", "doctor"];
+
+const DISCOVER_PROPS: &[PropSpec] = &[
+    PropSpec {
+        name: "tool",
+        kind: PropKind::StrEnum(TOOL_NAME_ENUM),
+        required: false,
+    },
+    PropSpec {
+        name: "op",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "detail",
+        kind: PropKind::StrEnum(DETAIL_ENUM),
+        required: false,
+    },
+];
+
+const INTEL_PROPS: &[PropSpec] = &[
+    PropSpec {
+        name: "op",
+        kind: PropKind::StrEnum(INTEL_OP_ENUM),
+        required: true,
+    },
+    PropSpec {
+        name: "session",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "cwd",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "query",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "packages",
+        kind: PropKind::StrArray,
+        required: false,
+    },
+    PropSpec {
+        name: "kinds",
+        kind: PropKind::StrArray,
+        required: false,
+    },
+    PropSpec {
+        name: "file",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "public_only",
+        kind: PropKind::Bool,
+        required: false,
+    },
+    PropSpec {
+        name: "limit",
+        kind: PropKind::IntRange {
+            min: 1,
+            max: MAX_INTEL_SYMBOLS_LIMIT as u64,
+        },
+        required: false,
+    },
+    PropSpec {
+        name: "base",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "files",
+        kind: PropKind::StrArray,
+        required: false,
+    },
+    PropSpec {
+        name: "rev",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "rebuild",
+        kind: PropKind::Bool,
+        required: false,
+    },
+    PropSpec {
+        name: "detail",
+        kind: PropKind::StrEnum(DETAIL_ENUM),
+        required: false,
+    },
+];
+
+const BUILD_PROPS: &[PropSpec] = &[
+    PropSpec {
+        name: "op",
+        kind: PropKind::StrEnum(BUILD_OP_ENUM),
+        required: true,
+    },
+    PropSpec {
+        name: "session",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "cwd",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "packages",
+        kind: PropKind::StrArray,
+        required: false,
+    },
+    PropSpec {
+        name: "workspace",
+        kind: PropKind::Bool,
+        required: false,
+    },
+    PropSpec {
+        name: "release",
+        kind: PropKind::Bool,
+        required: false,
+    },
+    PropSpec {
+        name: "affected",
+        kind: PropKind::Bool,
+        required: false,
+    },
+    PropSpec {
+        name: "base",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "no_run",
+        kind: PropKind::Bool,
+        required: false,
+    },
+    PropSpec {
+        name: "via",
+        kind: PropKind::StrEnum(BUILD_VIA_ENUM),
+        required: false,
+    },
+    PropSpec {
+        name: "extra_args",
+        kind: PropKind::StrArray,
+        required: false,
+    },
+    PropSpec {
+        name: "detail",
+        kind: PropKind::StrEnum(DETAIL_ENUM),
+        required: false,
+    },
+];
+
+const FMT_PROPS: &[PropSpec] = &[
+    PropSpec {
+        name: "check",
+        kind: PropKind::Bool,
+        required: false,
+    },
+    PropSpec {
+        name: "all",
+        kind: PropKind::Bool,
+        required: false,
+    },
+    PropSpec {
+        name: "session",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "cwd",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "toolchain",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "detail",
+        kind: PropKind::StrEnum(DETAIL_ENUM),
+        required: false,
+    },
+];
+
+const SESSION_PROPS: &[PropSpec] = &[
+    PropSpec {
+        name: "op",
+        kind: PropKind::StrEnum(SESSION_OP_ENUM),
+        required: true,
+    },
+    PropSpec {
+        name: "id",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "workspace",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "slug",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "repos",
+        kind: PropKind::StrArray,
+        required: false,
+    },
+    PropSpec {
+        name: "kind",
+        kind: PropKind::StrEnum(SESSION_KIND_ENUM),
+        required: false,
+    },
+    PropSpec {
+        name: "base",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "fetch",
+        kind: PropKind::Bool,
+        required: false,
+    },
+    PropSpec {
+        name: "detail",
+        kind: PropKind::StrEnum(DETAIL_ENUM),
+        required: false,
+    },
+];
+
+const GATE_PROPS: &[PropSpec] = &[
+    PropSpec {
+        name: "op",
+        kind: PropKind::StrEnum(GATE_OP_ENUM),
+        required: true,
+    },
+    PropSpec {
+        name: "session",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "cwd",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "gate",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "evidence_id",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "kind",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "from",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "reviewer_session",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "no_cache",
+        kind: PropKind::Bool,
+        required: false,
+    },
+    PropSpec {
+        name: "detail",
+        kind: PropKind::StrEnum(DETAIL_ENUM),
+        required: false,
+    },
+];
+
+const WORKSPACE_PROPS: &[PropSpec] = &[
+    PropSpec {
+        name: "op",
+        kind: PropKind::StrEnum(WORKSPACE_OP_ENUM),
+        required: true,
+    },
+    PropSpec {
+        name: "detail",
+        kind: PropKind::StrEnum(DETAIL_ENUM),
+        required: false,
+    },
+];
+
+const DISCOVER_OPS: &[OpDoc] = &[OpDoc {
+    op: "discover",
+    summary: "Load full parameter docs, defaults, error codes, and CLI templates for one tool or operation.",
+    required_args: &[],
+    optional_args: &["tool", "op", "detail"],
+    defaults: &[("detail", "compact")],
+    notes: "Pass op only when tool is also provided; pure read-only static metadata.",
+    error_codes: &["-32602"],
+    cli: "xqua --help",
+}];
+
+const INTEL_OPS: &[OpDoc] = &[
+    OpDoc {
+        op: "index",
+        summary: "Build or refresh the offline base commit symbol index plus live worktree overlay.",
+        required_args: &["op"],
+        optional_args: &["session", "cwd", "rev", "rebuild", "detail"],
+        defaults: &[("rebuild", "false"), ("detail", "compact")],
+        notes: "Read-only repository access; takes intel locks 31/32 only.",
+        error_codes: &["run.cwd_outside_session", "intel.cwd", "manifest.not_found"],
+        cli: "xqua intel index [--in <SESSION>] [--rev <REF>] [--rebuild] --json",
+    },
+    OpDoc {
+        op: "symbols",
+        summary: "Query Rust symbols across the indexed workspace plus dirty overlay.",
+        required_args: &["op"],
+        optional_args: &[
+            "session",
+            "cwd",
+            "query",
+            "packages",
+            "kinds",
+            "file",
+            "public_only",
+            "limit",
+            "detail",
+        ],
+        defaults: &[
+            ("public_only", "false"),
+            ("limit", "50"),
+            ("detail", "compact"),
+        ],
+        notes: "limit must be in 1..=500; prefer before whole-file reads.",
+        error_codes: &["run.cwd_outside_session", "intel.bad_kind"],
+        cli: "xqua intel symbols [QUERY] [--in <SESSION>] [-p <PKG>] [--kind <KIND>] [--file <PATH>] [--public] [--limit <N>] --json",
+    },
+    OpDoc {
+        op: "impact",
+        summary: "Compute affected packages, test targets, and conservative widening reasons.",
+        required_args: &["op"],
+        optional_args: &["session", "cwd", "base", "files", "detail"],
+        defaults: &[("detail", "compact")],
+        notes: "base and files are mutually exclusive.",
+        error_codes: &["intel.conflicting_args", "run.cwd_outside_session"],
+        cli: "xqua intel impact [--in <SESSION>] [--base <REF> | --files <PATH>...] --json",
+    },
+];
+
+const BUILD_OPS: &[OpDoc] = &[
+    OpDoc {
+        op: "check",
+        summary: "Typecheck crates via the native engine or --via cargo.",
+        required_args: &["op"],
+        optional_args: &[
+            "session",
+            "cwd",
+            "packages",
+            "workspace",
+            "release",
+            "via",
+            "extra_args",
+            "detail",
+        ],
+        defaults: &[("via", "native"), ("detail", "compact")],
+        notes: "Inherits config.build_sandbox with network=false; affected is refused.",
+        error_codes: &[
+            "intel.test_only_flag",
+            "conformance.unsupported",
+            "run.cwd_outside_session",
+        ],
+        cli: "xqua check [--in <SESSION>] [--via cargo] [-p <PKG>] [--workspace] [--release] --json",
+    },
+    OpDoc {
+        op: "build",
+        summary: "Compile crates via the native engine or --via cargo.",
+        required_args: &["op"],
+        optional_args: &[
+            "session",
+            "cwd",
+            "packages",
+            "workspace",
+            "release",
+            "via",
+            "extra_args",
+            "detail",
+        ],
+        defaults: &[("via", "native"), ("detail", "compact")],
+        notes: "Inherits config.build_sandbox with network=false; affected is refused.",
+        error_codes: &[
+            "intel.test_only_flag",
+            "conformance.unsupported",
+            "run.cwd_outside_session",
+        ],
+        cli: "xqua build [--in <SESSION>] [--via cargo] [-p <PKG>] [--workspace] [--release] --json",
+    },
+    OpDoc {
+        op: "clippy",
+        summary: "Lint crates via native clippy-driver or --via cargo.",
+        required_args: &["op"],
+        optional_args: &[
+            "session",
+            "cwd",
+            "packages",
+            "workspace",
+            "release",
+            "via",
+            "extra_args",
+            "detail",
+        ],
+        defaults: &[("via", "native"), ("detail", "compact")],
+        notes: "Inherits config.build_sandbox with network=false; affected is refused.",
+        error_codes: &[
+            "intel.test_only_flag",
+            "conformance.unsupported",
+            "run.cwd_outside_session",
+        ],
+        cli: "xqua clippy [--in <SESSION>] [--via cargo] [-p <PKG>] [--workspace] [--release] --json",
+    },
+    OpDoc {
+        op: "test",
+        summary: "Run tests via the native engine or --via cargo, optionally scoped with affected=true.",
+        required_args: &["op"],
+        optional_args: &[
+            "session",
+            "cwd",
+            "packages",
+            "workspace",
+            "release",
+            "affected",
+            "base",
+            "no_run",
+            "via",
+            "extra_args",
+            "detail",
+        ],
+        defaults: &[
+            ("via", "native"),
+            ("affected", "false"),
+            ("no_run", "false"),
+            ("detail", "compact"),
+        ],
+        notes: "base requires affected=true; reserved flags in extra_args before -- return -32602.",
+        error_codes: &[
+            "intel.base_requires_affected",
+            "conformance.unsupported",
+            "run.cwd_outside_session",
+        ],
+        cli: "xqua test [--in <SESSION>] [--via cargo] [--affected] [--base <REF>] [-p <PKG>] [--workspace] [--no-run] --json",
+    },
+];
+
+const FMT_OPS: &[OpDoc] = &[OpDoc {
+    op: "fmt",
+    summary: "Check or apply Rust formatting via cargo fmt with Landlock isolation.",
+    required_args: &[],
+    optional_args: &["check", "all", "session", "cwd", "toolchain", "detail"],
+    defaults: &[("check", "true"), ("all", "false"), ("detail", "compact")],
+    notes: "Read-only by default (check=true); workspace root must stay inside active session worktree.",
+    error_codes: &[
+        "fmt.workspace_outside_session",
+        "fmt.bad_toolchain",
+        "toolchain.component_missing",
+    ],
+    cli: "xqua fmt [--in <SESSION>] [--check] [--all] [--toolchain <SPEC>] --json",
+}];
+
+const SESSION_OPS: &[OpDoc] = &[
+    OpDoc {
+        op: "ls",
+        summary: "List sessions including pending-new and alloc-only orphans.",
+        required_args: &["op"],
+        optional_args: &["detail"],
+        defaults: &[("detail", "compact")],
+        notes: "Read-only listing.",
+        error_codes: &["session.corrupt"],
+        cli: "xqua session ls --json",
+    },
+    OpDoc {
+        op: "status",
+        summary: "Inspect one session, its worktrees, dirtiness, and pending transitions.",
+        required_args: &["op", "id"],
+        optional_args: &["detail"],
+        defaults: &[("detail", "compact")],
+        notes: "Requires id.",
+        error_codes: &["session.not_found", "session.bad_id"],
+        cli: "xqua session status <ID> --json",
+    },
+    OpDoc {
+        op: "new",
+        summary: "Create a work or review session.",
+        required_args: &["op", "slug"],
+        optional_args: &["workspace", "repos", "kind", "base", "detail"],
+        defaults: &[("kind", "work"), ("detail", "compact")],
+        notes: "Work sessions require workspace.",
+        error_codes: &["session.bad_kind", "workspace.not_found"],
+        cli: "xqua session new --slug <SLUG> [--workspace <WS>] [--repo <LABEL>] [--kind work|review] [--base <REF>] --json",
+    },
+    OpDoc {
+        op: "open",
+        summary: "Transition a session from created to active.",
+        required_args: &["op", "id"],
+        optional_args: &["detail"],
+        defaults: &[("detail", "compact")],
+        notes: "Enforces session state transition table.",
+        error_codes: &["session.not_found", "session.bad_state"],
+        cli: "xqua session open <ID> --json",
+    },
+    OpDoc {
+        op: "gate",
+        summary: "Transition an active session to gated after verifying required gates and scope policy.",
+        required_args: &["op", "id"],
+        optional_args: &["detail"],
+        defaults: &[("detail", "compact")],
+        notes: "Enforces [scope] protected_globs and high_risk_globs approval rules.",
+        error_codes: &["session.missing_gate", "session.protected_path"],
+        cli: "xqua session gate <ID> --json",
+    },
+    OpDoc {
+        op: "land",
+        summary: "Fast-forward land a gated session.",
+        required_args: &["op", "id"],
+        optional_args: &["detail"],
+        defaults: &[("detail", "compact")],
+        notes: "Requires session in gated state.",
+        error_codes: &["session.bad_state", "session.non_ff"],
+        cli: "xqua session land <ID> --json",
+    },
+    OpDoc {
+        op: "reconcile",
+        summary: "Verify a gated commit or tree reached the workspace pin and mark landed.",
+        required_args: &["op", "id"],
+        optional_args: &["fetch", "detail"],
+        defaults: &[("fetch", "false"), ("detail", "compact")],
+        notes: "Set fetch=true to fetch primary source first.",
+        error_codes: &["session.bad_state", "session.not_reconciled"],
+        cli: "xqua session reconcile <ID> [--fetch] --json",
+    },
+    OpDoc {
+        op: "abandon",
+        summary: "Abandon a session and clean up its worktrees.",
+        required_args: &["op", "id"],
+        optional_args: &["detail"],
+        defaults: &[("detail", "compact")],
+        notes: "Irreversible session cleanup.",
+        error_codes: &["session.not_found", "session.bad_state"],
+        cli: "xqua session abandon <ID> --json",
+    },
+    OpDoc {
+        op: "recover",
+        summary: "Resume a pending session transition or clear a settled pending marker.",
+        required_args: &["op", "id"],
+        optional_args: &["detail"],
+        defaults: &[("detail", "compact")],
+        notes: "Recovers interrupted session transitions.",
+        error_codes: &["session.not_found"],
+        cli: "xqua session recover <ID> --json",
+    },
+];
+
+const GATE_OPS: &[OpDoc] = &[
+    OpDoc {
+        op: "run",
+        summary: "Execute a workspace-declared gate by name and seal action + gate evidence.",
+        required_args: &["op", "session", "gate"],
+        optional_args: &["cwd", "no_cache", "detail"],
+        defaults: &[("no_cache", "false"), ("detail", "compact")],
+        notes: "Loads exact argv from xqua.toml; refuses undeclared gates, dirty trees, and --affected.",
+        error_codes: &[
+            "gate.work_session",
+            "gate.undeclared",
+            "gate.dirty_worktree",
+            "gate.affected_forbidden",
+            "gate.tree_mismatch",
+            "gate.head_changed",
+        ],
+        cli: "xqua run --in <SESSION> --gate <GATE> [--no-cache] --json -- <DECLARED_ARGV...>",
+    },
+    OpDoc {
+        op: "evidence_ls",
+        summary: "List chain-present evidence records.",
+        required_args: &["op"],
+        optional_args: &["session", "kind", "detail"],
+        defaults: &[("detail", "compact")],
+        notes: "Optionally filter by session and/or kind.",
+        error_codes: &["evidence.corrupt"],
+        cli: "xqua evidence ls [--session <SESSION>] [--kind <KIND>] --json",
+    },
+    OpDoc {
+        op: "evidence_show",
+        summary: "Show one chain-present evidence record.",
+        required_args: &["op", "evidence_id"],
+        optional_args: &["detail"],
+        defaults: &[("detail", "compact")],
+        notes: "Requires evidence_id.",
+        error_codes: &["evidence.not_found"],
+        cli: "xqua evidence show <EVIDENCE_ID> --json",
+    },
+    OpDoc {
+        op: "evidence_verify",
+        summary: "Verify the evidence hash chain.",
+        required_args: &["op"],
+        optional_args: &["from", "detail"],
+        defaults: &[("detail", "compact")],
+        notes: "Optionally start checking presence from record id.",
+        error_codes: &["evidence.not_found", "evidence.corrupt"],
+        cli: "xqua evidence verify [--from <EVIDENCE_ID>] --json",
+    },
+    OpDoc {
+        op: "evidence_approve",
+        summary: "Approve a passing gate evidence record from a distinct review session.",
+        required_args: &["op", "evidence_id", "reviewer_session"],
+        optional_args: &["detail"],
+        defaults: &[("detail", "compact")],
+        notes: "Enforces separation of duty; self-approval fails with evidence.self_approval.",
+        error_codes: &[
+            "evidence.not_found",
+            "evidence.not_a_gate",
+            "evidence.self_approval",
+            "evidence.review_required",
+        ],
+        cli: "xqua evidence approve <EVIDENCE_ID> --session <REVIEWER_SESSION> --json",
+    },
+];
+
+const WORKSPACE_OPS: &[OpDoc] = &[
+    OpDoc {
+        op: "ls",
+        summary: "List registered workspaces.",
+        required_args: &["op"],
+        optional_args: &["detail"],
+        defaults: &[("detail", "compact")],
+        notes: "Read-only inspection.",
+        error_codes: &["workspace.corrupt"],
+        cli: "xqua workspace ls --json",
+    },
+    OpDoc {
+        op: "status",
+        summary: "Report workspace pins, tips, checkouts, sessions, and dirtiness.",
+        required_args: &["op"],
+        optional_args: &["detail"],
+        defaults: &[("detail", "compact")],
+        notes: "Read-only inspection.",
+        error_codes: &["workspace.corrupt"],
+        cli: "xqua workspace status --json",
+    },
+    OpDoc {
+        op: "doctor",
+        summary: "Run home health checks without writing outside the xqua home.",
+        required_args: &["op"],
+        optional_args: &["detail"],
+        defaults: &[("detail", "compact")],
+        notes: "Checks permissions, locks, CAS, journal, and copy fallback against server cwd.",
+        error_codes: &["home.invalid", "lock.timeout"],
+        cli: "xqua doctor --json",
+    },
+];
+
+const OPERATION_TABLE: &[ToolSpec] = &[
+    ToolSpec {
+        tool: ToolName::XquaDiscover,
+        description: "Load full parameter docs, error codes, and CLI equivalents for any xqua tool or op.",
+        properties: DISCOVER_PROPS,
+        operations: DISCOVER_OPS,
+    },
+    ToolSpec {
+        tool: ToolName::XquaIntel,
+        description: "Offline Rust symbol index, symbol search, and affected-target impact analysis.",
+        properties: INTEL_PROPS,
+        operations: INTEL_OPS,
+    },
+    ToolSpec {
+        tool: ToolName::XquaBuild,
+        description: "Run native or --via cargo check, build, clippy, or test (with optional affected=true).",
+        properties: BUILD_PROPS,
+        operations: BUILD_OPS,
+    },
+    ToolSpec {
+        tool: ToolName::XquaFmt,
+        description: "Check or apply Rust formatting via cargo fmt (check=true read-only by default).",
+        properties: FMT_PROPS,
+        operations: FMT_OPS,
+    },
+    ToolSpec {
+        tool: ToolName::XquaSession,
+        description: "Manage xqua sessions: ls, status, new, open, gate, land, reconcile, abandon, recover.",
+        properties: SESSION_PROPS,
+        operations: SESSION_OPS,
+    },
+    ToolSpec {
+        tool: ToolName::XquaGate,
+        description: "Run workspace-declared gates and inspect, verify, or approve sealed evidence.",
+        properties: GATE_PROPS,
+        operations: GATE_OPS,
+    },
+    ToolSpec {
+        tool: ToolName::XquaWorkspace,
+        description: "Inspect registered workspaces, status, and xqua home doctor health checks.",
+        properties: WORKSPACE_PROPS,
+        operations: WORKSPACE_OPS,
+    },
+];
+
+fn spec_for(tool: ToolName) -> &'static ToolSpec {
+    OPERATION_TABLE
+        .iter()
+        .find(|spec| spec.tool == tool)
+        .expect("all ToolName variants exist in OPERATION_TABLE")
+}
+
+fn prop_schema(prop: &PropSpec) -> Value {
+    let mut obj = Map::new();
+    match prop.kind {
+        PropKind::Str => {
+            obj.insert("type".to_string(), json!("string"));
+        }
+        PropKind::StrEnum(values) => {
+            obj.insert("type".to_string(), json!("string"));
+            obj.insert("enum".to_string(), json!(values));
+        }
+        PropKind::StrArray => {
+            obj.insert("type".to_string(), json!("array"));
+            obj.insert("items".to_string(), json!({"type": "string"}));
+        }
+        PropKind::Bool => {
+            obj.insert("type".to_string(), json!("boolean"));
+        }
+        PropKind::IntRange { min, max } => {
+            obj.insert("type".to_string(), json!("integer"));
+            obj.insert("minimum".to_string(), json!(min));
+            obj.insert("maximum".to_string(), json!(max));
+        }
+    }
+    Value::Object(obj)
+}
+
+/// Deterministic `tools/list` result payload (`<= MAX_TOOLS_LIST_BYTES`).
+pub fn tools_list_value() -> Value {
+    let tools: Vec<Value> = OPERATION_TABLE
+        .iter()
+        .map(|spec| {
+            let mut props = Map::new();
+            let mut required = Vec::new();
+            for prop in spec.properties {
+                props.insert(prop.name.to_string(), prop_schema(prop));
+                if prop.required {
+                    required.push(Value::String(prop.name.to_string()));
+                }
+            }
+            json!({
+                "description": spec.description,
+                "inputSchema": {
+                    "additionalProperties": false,
+                    "properties": Value::Object(props),
+                    "required": required,
+                    "type": "object",
+                },
+                "name": spec.tool.as_str(),
+            })
+        })
+        .collect();
+    json!({ "tools": tools })
+}
+
+/// Deterministic `prompts/list` result payload.
+pub fn prompts_list_value() -> Value {
+    json!({
+        "prompts": [
+            {
+                "arguments": [],
+                "description": "Concise 5-step agent workflow using xqua_workspace, xqua_intel, xqua_build, xqua_gate, and xqua_session.",
+                "name": PromptName::XquaWorkflow.as_str(),
+            },
+            {
+                "arguments": [],
+                "description": "Pre-landing checklist covering clean worktrees, full declared gates, and review separation of duty.",
+                "name": PromptName::XquaGateChecklist.as_str(),
+            },
+        ]
+    })
+}
+
+/// Deterministic `prompts/get` result payload for a validated [`PromptName`].
+pub fn prompts_get_value(prompt: PromptName) -> Value {
+    match prompt {
+        PromptName::XquaWorkflow => json!({
+            "description": "Concise 5-step agent workflow for offline Rust development with xqua.",
+            "messages": [
+                {
+                    "content": {
+                        "text": "Follow this 5-step xqua workflow:\n1. Inspect context with xqua_workspace (op=status) and xqua_session (op=ls or status).\n2. Explore symbols and impact with xqua_intel (op=symbols, op=impact) before reading whole files.\n3. Edit source files inside the active session worktree.\n4. Verify fast with xqua_build (op=check) and xqua_build (op=test, affected=true), plus xqua_fmt (check=true).\n5. Commit changes, run full declared gates via xqua_gate (op=run), then transition via xqua_session (op=gate and op=land).",
+                        "type": "text",
+                    },
+                    "role": "user",
+                }
+            ],
+        }),
+        PromptName::XquaGateChecklist => json!({
+            "description": "Pre-landing gate and separation-of-duty checklist.",
+            "messages": [
+                {
+                    "content": {
+                        "text": "Before transitioning a work session to gated or landed:\n1. Ensure the session worktree is clean and matches committed HEAD (no untracked or modified tracked files).\n2. Run every required declared gate in xqua.toml via xqua_gate (op=run) without --affected.\n3. Verify evidence chain integrity via xqua_gate (op=evidence_verify).\n4. Check xqua_session (op=status) for extra_approval_required (high-risk paths); if required, obtain approval from a separate review session via xqua_gate (op=evidence_approve).\n5. Confirm no protected_globs were violated, then run xqua_session (op=gate) and xqua_session (op=land).",
+                        "type": "text",
+                    },
+                    "role": "user",
+                }
+            ],
+        }),
+    }
+}
+
+/// Validated metadata extracted from a `tools/call` arguments object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedCall {
+    pub tool: ToolName,
+    pub op: Option<&'static str>,
+    pub detail: DetailLevel,
+}
+
+fn contains_nul(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s.as_bytes().contains(&0),
+        Value::Array(items) => items.iter().any(contains_nul),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.as_bytes().contains(&0) || contains_nul(v)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+/// Validate `arguments` against `tool`'s closed schema (`additionalProperties: false`).
+/// Returns a descriptive error string (mapped to JSON-RPC `-32602`) on failure.
+pub fn validate_tool_arguments(
+    tool: ToolName,
+    args: &BTreeMap<String, Value>,
+) -> Result<ValidatedCall, String> {
+    let spec = spec_for(tool);
+
+    for (key, value) in args {
+        if key.as_bytes().contains(&0) || contains_nul(value) {
+            return Err("arguments must not contain NUL bytes".to_string());
+        }
+        let Some(prop) = spec.properties.iter().find(|p| p.name == key.as_str()) else {
+            return Err(format!(
+                "unknown argument `{key}` for tool `{}`",
+                tool.as_str()
+            ));
+        };
+        validate_prop(prop, value)?;
+    }
+
+    for prop in spec.properties {
+        if prop.required && !args.contains_key(prop.name) {
+            return Err(format!(
+                "missing required argument `{}` for tool `{}`",
+                prop.name,
+                tool.as_str()
+            ));
+        }
+    }
+
+    let detail = match args.get("detail") {
+        None => DetailLevel::Compact,
+        Some(Value::String(s)) => DetailLevel::parse(s)
+            .ok_or_else(|| format!("invalid detail level `{s}`; expected compact or full"))?,
+        Some(_) => return Err("`detail` must be a string".to_string()),
+    };
+
+    let op = if let Some(Value::String(op_str)) = args.get("op") {
+        if tool == ToolName::XquaDiscover {
+            let Some(Value::String(target_tool_str)) = args.get("tool") else {
+                return Err("`op` requires `tool` on xqua_discover".to_string());
+            };
+            let target_tool = ToolName::parse(target_tool_str)
+                .ok_or_else(|| format!("unknown tool `{target_tool_str}`"))?;
+            let target_spec = spec_for(target_tool);
+            let found = target_spec
+                .operations
+                .iter()
+                .find(|entry| entry.op == op_str.as_str())
+                .ok_or_else(|| {
+                    format!("unknown op `{op_str}` for tool `{}`", target_tool.as_str())
+                })?;
+            Some(found.op)
+        } else {
+            let found = spec
+                .operations
+                .iter()
+                .find(|entry| entry.op == op_str.as_str())
+                .ok_or_else(|| format!("unknown op `{op_str}` for tool `{}`", tool.as_str()))?;
+            Some(found.op)
+        }
+    } else {
+        None
+    };
+
+    Ok(ValidatedCall { tool, op, detail })
+}
+
+fn validate_prop(prop: &PropSpec, value: &Value) -> Result<(), String> {
+    match prop.kind {
+        PropKind::Str => {
+            if !value.is_string() {
+                return Err(format!("argument `{}` must be a string", prop.name));
+            }
+        }
+        PropKind::StrEnum(allowed) => {
+            let Some(s) = value.as_str() else {
+                return Err(format!("argument `{}` must be a string", prop.name));
+            };
+            if !allowed.contains(&s) {
+                return Err(format!(
+                    "invalid value `{s}` for `{}`; allowed: {}",
+                    prop.name,
+                    allowed.join(", ")
+                ));
+            }
+        }
+        PropKind::StrArray => {
+            let Some(items) = value.as_array() else {
+                return Err(format!(
+                    "argument `{}` must be an array of strings",
+                    prop.name
+                ));
+            };
+            if !items.iter().all(Value::is_string) {
+                return Err(format!("every element of `{}` must be a string", prop.name));
+            }
+        }
+        PropKind::Bool => {
+            if !value.is_boolean() {
+                return Err(format!("argument `{}` must be a boolean", prop.name));
+            }
+        }
+        PropKind::IntRange { min, max } => {
+            let Some(n) = value.as_u64() else {
+                return Err(format!(
+                    "argument `{}` must be an integer in {min}..={max}",
+                    prop.name
+                ));
+            };
+            if n < min || n > max {
+                return Err(format!(
+                    "argument `{}` value {n} is out of range ({min}..={max})",
+                    prop.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn render_op_doc(entry: &OpDoc, detail: DetailLevel) -> Value {
+    let mut defaults = Map::new();
+    for (k, v) in entry.defaults {
+        defaults.insert((*k).to_string(), json!(v));
+    }
+    match detail {
+        DetailLevel::Compact => json!({
+            "cli": entry.cli,
+            "defaults": Value::Object(defaults),
+            "op": entry.op,
+            "optional_args": entry.optional_args,
+            "required_args": entry.required_args,
+            "summary": entry.summary,
+        }),
+        DetailLevel::Full => json!({
+            "cli": entry.cli,
+            "defaults": Value::Object(defaults),
+            "error_codes": entry.error_codes,
+            "notes": entry.notes,
+            "op": entry.op,
+            "optional_args": entry.optional_args,
+            "required_args": entry.required_args,
+            "summary": entry.summary,
+        }),
+    }
+}
+
+/// Serve pure read-only progressive discovery from `OPERATION_TABLE`.
+pub fn handle_discover(
+    args: &BTreeMap<String, Value>,
+    detail: DetailLevel,
+) -> Result<Value, String> {
+    let tool_filter = match args.get("tool") {
+        Some(Value::String(name)) => {
+            Some(ToolName::parse(name).ok_or_else(|| format!("unknown tool `{name}`"))?)
+        }
+        Some(_) => return Err("`tool` must be a string".to_string()),
+        None => None,
+    };
+    let op_filter = match args.get("op") {
+        Some(Value::String(op)) => Some(op.as_str()),
+        Some(_) => return Err("`op` must be a string".to_string()),
+        None => None,
+    };
+
+    if op_filter.is_some() && tool_filter.is_none() {
+        return Err("`op` requires `tool` on xqua_discover".to_string());
+    }
+
+    match (tool_filter, op_filter) {
+        (None, None) => {
+            let tools: Vec<Value> = OPERATION_TABLE
+                .iter()
+                .map(|spec| {
+                    let ops: Vec<&str> = spec.operations.iter().map(|o| o.op).collect();
+                    json!({
+                        "description": spec.description,
+                        "name": spec.tool.as_str(),
+                        "ops": ops,
+                    })
+                })
+                .collect();
+            Ok(json!({ "tools": tools }))
+        }
+        (Some(tool), None) => {
+            let spec = spec_for(tool);
+            let ops: Vec<Value> = spec
+                .operations
+                .iter()
+                .map(|o| render_op_doc(o, detail))
+                .collect();
+            Ok(json!({
+                "description": spec.description,
+                "operations": ops,
+                "tool": spec.tool.as_str(),
+            }))
+        }
+        (Some(tool), Some(op_name)) => {
+            let spec = spec_for(tool);
+            let entry = spec
+                .operations
+                .iter()
+                .find(|o| o.op == op_name)
+                .ok_or_else(|| format!("unknown op `{op_name}` for tool `{}`", tool.as_str()))?;
+            Ok(json!({
+                "operation": render_op_doc(entry, DetailLevel::Full),
+                "tool": spec.tool.as_str(),
+            }))
+        }
+        (None, Some(_)) => unreachable!(),
+    }
+}
+
+/// One text content item inside an MCP `tools/call` result.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct TextContent {
+    pub text: String,
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+}
+
+/// Wire shape of an MCP `tools/call` result.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct CallToolResult {
+    pub content: Vec<TextContent>,
+    #[serde(rename = "isError")]
+    pub is_error: bool,
+    #[serde(rename = "structuredContent")]
+    pub structured_content: BTreeMap<String, Value>,
+}
+
+/// Semantic outcome returned by a tool dispatcher before budgeting.
+#[derive(Clone, Debug)]
+pub enum ToolOutcome {
+    /// Successful tool execution (`isError: false`, `ok: true`).
+    Ok { data: Value },
+    /// Command returned a non-zero exit code (`isError: true`, `ok: false`).
+    NonZeroExit { exit: i32, data: Value },
+    /// Structured `xqua_os::Error` failure (`isError: true`, `ok: false`).
+    Error {
+        code: String,
+        message: String,
+        exit: i32,
+        detail: BTreeMap<String, Vec<String>>,
+    },
+}
+
+/// Truncate `text` to at most `max_bytes` on a UTF-8 char boundary.
+/// Returns `(prefix, omitted_bytes)`.
+pub fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, usize) {
+    if text.len() <= max_bytes {
+        return (text, 0);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], text.len() - end)
+}
+
+/// Build a canonical, structurally budgeted [`CallToolResult`] whose
+/// `structuredContent` canonical encoding and `content[0].text` are both valid
+/// canonical JSON strictly `<= detail.result_budget()`.
+pub fn finalize_tool_result(
+    tool: ToolName,
+    op: Option<&'static str>,
+    detail: DetailLevel,
+    outcome: ToolOutcome,
+) -> Result<CallToolResult, serde_json::Error> {
+    let budget = detail.result_budget();
+    let (is_error, mut structured) = build_structured_base(tool, op, detail, outcome);
+    apply_budget(&mut structured, budget)?;
+    let text = canonical_json_string(&Value::Object(
+        structured
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    ))?;
+    Ok(CallToolResult {
+        content: vec![TextContent { text, kind: "text" }],
+        is_error,
+        structured_content: structured,
+    })
+}
+
+fn build_structured_base(
+    tool: ToolName,
+    op: Option<&'static str>,
+    detail: DetailLevel,
+    outcome: ToolOutcome,
+) -> (bool, BTreeMap<String, Value>) {
+    let mut map = BTreeMap::new();
+    map.insert("detail".to_string(), json!(detail.as_str()));
+    map.insert("tool".to_string(), json!(tool.as_str()));
+    map.insert("truncated".to_string(), json!(false));
+    if let Some(op_name) = op {
+        map.insert("op".to_string(), json!(op_name));
+    }
+    match outcome {
+        ToolOutcome::Ok { data } => {
+            map.insert("ok".to_string(), json!(true));
+            map.insert("data".to_string(), data);
+            (false, map)
+        }
+        ToolOutcome::NonZeroExit { exit, data } => {
+            map.insert("ok".to_string(), json!(false));
+            map.insert("exit".to_string(), json!(exit));
+            map.insert("data".to_string(), data);
+            (true, map)
+        }
+        ToolOutcome::Error {
+            code,
+            message,
+            exit,
+            detail: err_detail,
+        } => {
+            let mut detail_obj = Map::new();
+            for (k, v) in err_detail {
+                detail_obj.insert(k, Value::Array(v.into_iter().map(Value::String).collect()));
+            }
+            map.insert("ok".to_string(), json!(false));
+            map.insert(
+                "error".to_string(),
+                json!({
+                    "code": code,
+                    "detail": Value::Object(detail_obj),
+                    "exit": exit,
+                    "message": message,
+                }),
+            );
+            (true, map)
+        }
+    }
+}
+
+fn structured_len(map: &BTreeMap<String, Value>) -> Result<usize, serde_json::Error> {
+    let obj: Map<String, Value> = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    Ok(canonical_json_bytes(&Value::Object(obj))?.len())
+}
+
+/// Structurally trim `structured` in place so its canonical JSON byte length
+/// never exceeds `budget`, preserving valid JSON in both `structuredContent`
+/// and `content[0].text`.
+pub fn apply_budget(
+    structured: &mut BTreeMap<String, Value>,
+    budget: usize,
+) -> Result<(), serde_json::Error> {
+    let original_total = structured_len(structured)?;
+    if original_total <= budget {
+        return Ok(());
+    }
+
+    let original_data_bytes = structured
+        .get("data")
+        .map(canonical_json_bytes)
+        .transpose()?
+        .map(|b| b.len());
+
+    structured.insert("truncated".to_string(), json!(true));
+    // Reserve space for `omitted_bytes` with a conservative placeholder.
+    structured.insert("omitted_bytes".to_string(), json!(original_total));
+
+    // Stage 1: omit large `data.receipt` first if present.
+    if let Some(Value::Object(data_map)) = structured.get_mut("data")
+        && let Some(receipt) = data_map.get("receipt")
+    {
+        let receipt_bytes = canonical_json_bytes(receipt)?.len();
+        data_map.insert(
+            "receipt".to_string(),
+            json!({ "omitted": true, "omitted_bytes": receipt_bytes }),
+        );
+    }
+    if finish_if_within(structured, budget, original_total)? {
+        return Ok(());
+    }
+
+    // Stage 2a: structurally trim large string fields inside `data` on UTF-8 boundaries.
+    if structured.get("data").is_some_and(Value::is_object) {
+        let mut string_keys: Vec<(String, usize)> = structured
+            .get("data")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.len())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        string_keys.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        for (key, _) in string_keys {
+            let current = structured_len(structured)?;
+            if current <= budget {
+                break;
+            }
+            let excess = current - budget;
+            if let Some(Value::Object(data_map)) = structured.get_mut("data")
+                && let Some(Value::String(s)) = data_map.get_mut(&key)
+                && s.len() > 64
+            {
+                let target = s.len().saturating_sub(excess.saturating_add(64));
+                let (prefix, _) = truncate_utf8(s, target);
+                *s = prefix.to_string();
+            }
+            if finish_if_within(structured, budget, original_total)? {
+                return Ok(());
+            }
+        }
+
+        // Stage 2b: structurally trim large array fields inside `data` via binary search.
+        let mut array_keys: Vec<(String, usize)> = structured
+            .get("data")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| {
+                        v.as_array().map(|arr| {
+                            (
+                                k.clone(),
+                                canonical_json_bytes(v).map(|b| b.len()).unwrap_or(0) + arr.len(),
+                            )
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        array_keys.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        for (key, _) in array_keys {
+            if structured_len(structured)? <= budget {
+                break;
+            }
+            let full_items = match structured
+                .get("data")
+                .and_then(Value::as_object)
+                .and_then(|m| m.get(&key))
+                .and_then(Value::as_array)
+            {
+                Some(arr) if !arr.is_empty() => arr.clone(),
+                _ => continue,
+            };
+
+            // Try shrinking to empty first to see if trimming this array alone can fit.
+            if let Some(Value::Object(data_map)) = structured.get_mut("data") {
+                data_map.insert(key.clone(), Value::Array(Vec::new()));
+            }
+            if structured_len(structured)? > budget {
+                // Keep empty and continue trimming other arrays.
+                continue;
+            }
+
+            // Binary search largest prefix of `full_items` that fits within `budget`.
+            let mut lo = 0usize;
+            let mut hi = full_items.len();
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                if let Some(Value::Object(data_map)) = structured.get_mut("data") {
+                    data_map.insert(key.clone(), Value::Array(full_items[..mid].to_vec()));
+                }
+                if structured_len(structured)? <= budget {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            if let Some(Value::Object(data_map)) = structured.get_mut("data") {
+                data_map.insert(key.clone(), Value::Array(full_items[..lo].to_vec()));
+            }
+            if finish_if_within(structured, budget, original_total)? {
+                return Ok(());
+            }
+        }
+    }
+
+    // Stage 3: deterministic final fallback (M7).
+    if structured.contains_key("data") {
+        let omitted = original_data_bytes.unwrap_or(original_total);
+        structured.insert(
+            "data".to_string(),
+            json!({
+                "omitted": true,
+                "omitted_bytes": omitted,
+            }),
+        );
+        structured.insert("omitted_bytes".to_string(), json!(omitted));
+        return Ok(());
+    }
+
+    // Error payload fallback: clear detail map and truncate error.message on UTF-8 boundary.
+    if let Some(Value::Object(err_map)) = structured.get_mut("error") {
+        err_map.insert("detail".to_string(), json!({}));
+    }
+    if finish_if_within(structured, budget, original_total)? {
+        return Ok(());
+    }
+    if let Some(orig_msg) = structured
+        .get("error")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("message"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
+        let mut lo = 0usize;
+        let mut hi = orig_msg.len();
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let (prefix, _) = truncate_utf8(&orig_msg, mid);
+            if let Some(Value::Object(err_map)) = structured.get_mut("error") {
+                err_map.insert("message".to_string(), Value::String(prefix.to_string()));
+            }
+            if structured_len(structured)? <= budget {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let (prefix, _) = truncate_utf8(&orig_msg, lo);
+        if let Some(Value::Object(err_map)) = structured.get_mut("error") {
+            err_map.insert("message".to_string(), Value::String(prefix.to_string()));
+        }
+        let final_len = structured_len(structured)?;
+        structured.insert(
+            "omitted_bytes".to_string(),
+            json!(original_total.saturating_sub(final_len)),
+        );
+    }
+    Ok(())
+}
+
+fn finish_if_within(
+    structured: &mut BTreeMap<String, Value>,
+    budget: usize,
+    original_total: usize,
+) -> Result<bool, serde_json::Error> {
+    let current = structured_len(structured)?;
+    if current > budget {
+        return Ok(false);
+    }
+    let omitted = original_total.saturating_sub(current).max(1);
+    structured.insert("omitted_bytes".to_string(), json!(omitted));
+    if structured_len(structured)? > budget {
+        structured.insert("omitted_bytes".to_string(), json!(original_total));
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GOLDEN_TOOLS_LIST_BYTES: &str = concat!(
+        r#"{"tools":[{"description":"Load full parameter docs, error codes, and CLI equivalents for any xqua tool or op.","inputSchema":{"additionalProperties":false,"properties":{"detail":{"enum":["compact","full"],"type":"string"},"op":{"type":"string"},"tool":{"enum":["xqua_discover","xqua_intel","xqua_build","xqua_fmt","xqua_session","xqua_gate","xqua_workspace"],"type":"string"}},"required":[],"type":"object"},"name":"xqua_discover"},"#,
+        r#"{"description":"Offline Rust symbol index, symbol search, and affected-target impact analysis.","inputSchema":{"additionalProperties":false,"properties":{"base":{"type":"string"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"file":{"type":"string"},"files":{"items":{"type":"string"},"type":"array"},"kinds":{"items":{"type":"string"},"type":"array"},"limit":{"maximum":500,"minimum":1,"type":"integer"},"op":{"enum":["index","symbols","impact"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"public_only":{"type":"boolean"},"query":{"type":"string"},"rebuild":{"type":"boolean"},"rev":{"type":"string"},"session":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_intel"},"#,
+        r#"{"description":"Run native or --via cargo check, build, clippy, or test (with optional affected=true).","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"extra_args":{"items":{"type":"string"},"type":"array"},"no_run":{"type":"boolean"},"op":{"enum":["check","build","clippy","test"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"release":{"type":"boolean"},"session":{"type":"string"},"via":{"enum":["native","cargo"],"type":"string"},"workspace":{"type":"boolean"}},"required":["op"],"type":"object"},"name":"xqua_build"},"#,
+        r#"{"description":"Check or apply Rust formatting via cargo fmt (check=true read-only by default).","inputSchema":{"additionalProperties":false,"properties":{"all":{"type":"boolean"},"check":{"type":"boolean"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"session":{"type":"string"},"toolchain":{"type":"string"}},"required":[],"type":"object"},"name":"xqua_fmt"},"#,
+        r#"{"description":"Manage xqua sessions: ls, status, new, open, gate, land, reconcile, abandon, recover.","inputSchema":{"additionalProperties":false,"properties":{"base":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"fetch":{"type":"boolean"},"id":{"type":"string"},"kind":{"enum":["work","review"],"type":"string"},"op":{"enum":["ls","status","new","open","gate","land","reconcile","abandon","recover"],"type":"string"},"repos":{"items":{"type":"string"},"type":"array"},"slug":{"type":"string"},"workspace":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_session"},"#,
+        r#"{"description":"Run workspace-declared gates and inspect, verify, or approve sealed evidence.","inputSchema":{"additionalProperties":false,"properties":{"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"evidence_id":{"type":"string"},"from":{"type":"string"},"gate":{"type":"string"},"kind":{"type":"string"},"no_cache":{"type":"boolean"},"op":{"enum":["run","evidence_ls","evidence_show","evidence_verify","evidence_approve"],"type":"string"},"reviewer_session":{"type":"string"},"session":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_gate"},"#,
+        r#"{"description":"Inspect registered workspaces, status, and xqua home doctor health checks.","inputSchema":{"additionalProperties":false,"properties":{"detail":{"enum":["compact","full"],"type":"string"},"op":{"enum":["ls","status","doctor"],"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_workspace"}]}"#,
+    );
+
+    #[test]
+    fn test_tools_list_byte_stability_and_budget() {
+        let first = canonical_json_string(&tools_list_value()).unwrap();
+        let second = canonical_json_string(&tools_list_value()).unwrap();
+        assert_eq!(first, second);
+        assert!(
+            first.len() <= MAX_TOOLS_LIST_BYTES,
+            "tools/list size {} exceeded {}",
+            first.len(),
+            MAX_TOOLS_LIST_BYTES
+        );
+        let parsed: Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(parsed["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(first, GOLDEN_TOOLS_LIST_BYTES);
+    }
+
+    #[test]
+    fn test_prompts_and_discover_byte_stability() {
+        let p1 = canonical_json_string(&prompts_list_value()).unwrap();
+        let p2 = canonical_json_string(&prompts_list_value()).unwrap();
+        assert_eq!(p1, p2);
+        for prompt in PromptName::ALL {
+            let g1 = canonical_json_string(&prompts_get_value(prompt)).unwrap();
+            let g2 = canonical_json_string(&prompts_get_value(prompt)).unwrap();
+            assert_eq!(g1, g2);
+        }
+
+        let empty = BTreeMap::new();
+        let d1 =
+            canonical_json_string(&handle_discover(&empty, DetailLevel::Compact).unwrap()).unwrap();
+        let d2 =
+            canonical_json_string(&handle_discover(&empty, DetailLevel::Compact).unwrap()).unwrap();
+        assert_eq!(d1, d2);
+
+        // M8: op without tool returns error (-32602).
+        let mut bad = BTreeMap::new();
+        bad.insert("op".to_string(), json!("symbols"));
+        assert!(validate_tool_arguments(ToolName::XquaDiscover, &bad).is_err());
+        assert!(handle_discover(&bad, DetailLevel::Compact).is_err());
+    }
+
+    #[test]
+    fn test_budget_truncation_utf8_safe() {
+        // Multi-byte UTF-8 string exceeding MAX_COMPACT_RESULT_BYTES.
+        let huge_utf8 = "\u{1F680}\u{00E9}".repeat(10_000);
+        let result = finalize_tool_result(
+            ToolName::XquaBuild,
+            Some("check"),
+            DetailLevel::Compact,
+            ToolOutcome::NonZeroExit {
+                exit: 101,
+                data: json!({
+                    "stderr_excerpt": huge_utf8,
+                    "exit": 101,
+                }),
+            },
+        )
+        .unwrap();
+
+        assert!(result.is_error);
+        assert_eq!(result.structured_content["truncated"], json!(true));
+        assert!(result.structured_content["omitted_bytes"].as_u64().unwrap() > 0);
+        assert!(
+            result.content[0].text.len() <= MAX_COMPACT_RESULT_BYTES,
+            "content length {} exceeded compact budget",
+            result.content[0].text.len()
+        );
+        // Both structuredContent and content[0].text are valid canonical JSON.
+        let parsed: Value = serde_json::from_str(&result.content[0].text).unwrap();
+        assert_eq!(parsed["ok"], json!(false));
+        assert_eq!(parsed["tool"], json!("xqua_build"));
+        assert_eq!(parsed["detail"], json!("compact"));
+        assert_eq!(parsed["truncated"], json!(true));
+
+        // Nested un-trimmable object hits deterministic M7 final fallback.
+        let huge_nested = json!({
+            "nested": {
+                "blob": "x".repeat(40_000)
+            }
+        });
+        let fallback = finalize_tool_result(
+            ToolName::XquaWorkspace,
+            Some("status"),
+            DetailLevel::Compact,
+            ToolOutcome::Ok { data: huge_nested },
+        )
+        .unwrap();
+        assert_eq!(fallback.structured_content["truncated"], json!(true));
+        assert_eq!(fallback.structured_content["data"]["omitted"], json!(true));
+        assert!(fallback.content[0].text.len() <= MAX_COMPACT_RESULT_BYTES);
+        let _: Value = serde_json::from_str(&fallback.content[0].text).unwrap();
+    }
+}

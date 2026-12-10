@@ -1008,6 +1008,7 @@ dependencies = [
  "xqua-git",
  "xqua-home",
  "xqua-intel",
+ "xqua-mcp",
  "xqua-os",
  "xqua-record",
  "xqua-session",
@@ -1115,6 +1116,14 @@ dependencies = [
  "xqua-home",
  "xqua-os",
  "xqua-test-support",
+]
+
+[[package]]
+name = "xqua-mcp"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

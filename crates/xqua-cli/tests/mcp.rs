@@ -1,0 +1,1004 @@
+//! End-to-end stdio integration and adversarial test suite for `xqua mcp`
+//! (Section E Item 11 + Binding Gate 1 Rulings M1..M11).
+
+use std::{
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio},
+    time::{Duration, Instant},
+};
+
+use serde_json::{Value, json};
+
+const BIN: &str = env!("CARGO_BIN_EXE_xqua");
+
+fn command(home: &Path, cwd: &Path) -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.current_dir(cwd)
+        .env("XQUA_HOME", home)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("XQUA_IN_ACTION")
+        .env_remove("XQUA_ACTION_KEY")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_TARGET_TMPDIR")
+        .env_remove("CARGO_BUILD_JOBS")
+        .env_remove("XQUA_TEST_HOOKS")
+        .env_remove("XQUA_TEST_WAL_FAIL")
+        .env_remove("XQUA_TEST_DEV_KILL_AFTER");
+    cmd
+}
+
+fn xqua(home: &Path, cwd: &Path, args: &[&str]) -> Output {
+    command(home, cwd).args(args).output().expect("run xqua")
+}
+
+fn ok(output: &Output, what: &str) {
+    assert!(
+        output.status.success(),
+        "{what} failed ({:?}):\nstdout: {}\nstderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn json_out(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout was not JSON ({e}):\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+fn write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+    std::fs::write(path, text).expect("write");
+}
+
+fn git(cwd: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdout(Stdio::null())
+        .status()
+        .expect("git");
+    assert!(status.success(), "git {args:?} failed in {}", cwd.display());
+}
+
+fn commit_all(cwd: &Path, message: &str) {
+    git(cwd, &["add", "-A"]);
+    git(
+        cwd,
+        &[
+            "-c",
+            "user.name=McpTest",
+            "-c",
+            "user.email=mcp@example.com",
+            "commit",
+            "-q",
+            "-m",
+            message,
+        ],
+    );
+}
+
+fn fresh_home(root: &Path) -> PathBuf {
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::write(home.join("config.toml"), "[daemon]\nenabled = false\n").expect("config");
+    home
+}
+
+fn make_cargo_git_repo(root: &Path, name: &str) -> PathBuf {
+    let ws = root.join(name);
+    write(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"b\"]\n",
+    );
+    write(&ws.join(".gitignore"), "/target\n");
+    write(
+        &ws.join("a/Cargo.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &ws.join("a/src/lib.rs"),
+        "pub fn alpha_value() -> i32 {\n    42\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn a_noisy_test() {\n        println!(\"{{not-rpc-json-line\");\n        println!(\"NOISY_TEST_STDOUT_LINE\");\n        assert_eq!(super::alpha_value(), 42);\n    }\n}\n",
+    );
+    write(
+        &ws.join("b/Cargo.toml"),
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na = { path = \"../a\" }\n",
+    );
+    write(
+        &ws.join("b/src/lib.rs"),
+        "pub fn beta_value() -> i32 {\n    a::alpha_value() + 1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn b_ok() {\n        assert_eq!(super::beta_value(), 43);\n    }\n}\n",
+    );
+    write(
+        &ws.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"b\"\nversion = \"0.1.0\"\ndependencies = [\n \"a\",\n]\n",
+    );
+    write(
+        &ws.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.97.1-x86_64-unknown-linux-gnu\"\n",
+    );
+    git(&ws, &["init", "-q", "-b", "main"]);
+    commit_all(&ws, "initial");
+    ws
+}
+
+struct McpClient {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    next_id: i64,
+}
+
+impl McpClient {
+    fn spawn(home: &Path, cwd: &Path, extra_args: &[&str]) -> Self {
+        let mut cmd = command(home, cwd);
+        cmd.arg("mcp")
+            .args(extra_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn xqua mcp");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("stdout"));
+        Self {
+            child,
+            stdin: Some(stdin),
+            stdout,
+            next_id: 1,
+        }
+    }
+
+    fn send_raw(&mut self, msg: &Value) {
+        let stdin = self.stdin.as_mut().expect("stdin open");
+        let line = serde_json::to_string(msg).expect("encode");
+        writeln!(stdin, "{line}").expect("write line");
+        stdin.flush().expect("flush");
+    }
+
+    fn read_response(&mut self) -> Value {
+        let mut line = String::new();
+        let n = self.stdout.read_line(&mut line).expect("read stdout line");
+        assert!(n > 0, "unexpected EOF waiting for JSON-RPC response");
+        assert!(line.ends_with('\n'), "frame must terminate with LF");
+        serde_json::from_str::<Value>(line.trim_end_matches('\n')).unwrap_or_else(|e| {
+            panic!("stdout purity violated (non-JSON-RPC line): {e}\nline: {line:?}")
+        })
+    }
+
+    fn request(&mut self, method: &str, params: Option<Value>) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut msg = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+        });
+        if let Some(p) = params {
+            msg.as_object_mut().unwrap().insert("params".to_string(), p);
+        }
+        self.send_raw(&msg);
+        let resp = self.read_response();
+        assert_eq!(resp["jsonrpc"], "2.0");
+        assert_eq!(resp["id"], id);
+        resp
+    }
+
+    fn initialize(&mut self) -> Value {
+        let resp = self.request(
+            "initialize",
+            Some(json!({ "protocolVersion": "2025-03-26" })),
+        );
+        assert!(resp.get("result").is_some(), "initialize failed: {resp}");
+        self.send_raw(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+        }));
+        resp
+    }
+
+    fn call_tool(&mut self, name: &str, arguments: Value) -> Value {
+        self.request(
+            "tools/call",
+            Some(json!({
+                "name": name,
+                "arguments": arguments,
+            })),
+        )
+    }
+
+    fn close_and_wait(mut self) -> (i32, String, String) {
+        drop(self.stdin.take());
+        let mut remaining = String::new();
+        while let Ok(n) = self.stdout.read_line(&mut remaining) {
+            if n == 0 {
+                break;
+            }
+        }
+        assert!(
+            remaining.is_empty(),
+            "unexpected trailing stdout after close: {remaining:?}"
+        );
+        let output = self.child.wait_with_output().expect("wait child");
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+}
+
+#[test]
+fn test_mcp_stdio_handshake_discover_and_workspace() {
+    let dir = xqua_test_support::scratch("mcp-handshake");
+    let home = fresh_home(&dir);
+    let mut client = McpClient::spawn(&home, &dir, &[]);
+
+    // Before initialize, tools/list -> -32002.
+    let pre = client.request("tools/list", None);
+    assert_eq!(pre["error"]["code"], -32002);
+
+    let init = client.initialize();
+    assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(init["result"]["serverInfo"]["name"], "xqua");
+
+    // tools/list has 7 tools and <= 8,192 bytes.
+    let listed = client.request("tools/list", None);
+    let tools_json = serde_json::to_string(&listed["result"]).unwrap();
+    assert!(
+        tools_json.len() <= 8_192,
+        "tools/list exceeded 8192 bytes: {}",
+        tools_json.len()
+    );
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 7);
+
+    // prompts/list and prompts/get.
+    let prompts = client.request("prompts/list", None);
+    assert_eq!(prompts["result"]["prompts"].as_array().unwrap().len(), 2);
+    let prompt = client.request("prompts/get", Some(json!({"name": "xqua_workflow"})));
+    assert!(prompt["result"]["messages"].is_array());
+
+    // xqua_discover index + single tool + M8 op-without-tool refusal (-32602).
+    let disc = client.call_tool("xqua_discover", json!({}));
+    assert_eq!(disc["result"]["isError"], false);
+    assert_eq!(
+        disc["result"]["structuredContent"]["data"]["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        7
+    );
+
+    let bad_disc = client.call_tool("xqua_discover", json!({"op": "symbols"}));
+    assert_eq!(bad_disc["error"]["code"], -32602);
+
+    // xqua_workspace: ls, status, doctor.
+    for op in ["ls", "status", "doctor"] {
+        let resp = client.call_tool("xqua_workspace", json!({"op": op}));
+        assert_eq!(resp["result"]["isError"], false, "workspace {op}: {resp}");
+        let sc = &resp["result"]["structuredContent"];
+        assert_eq!(sc["ok"], true);
+        assert_eq!(sc["tool"], "xqua_workspace");
+        assert_eq!(sc["op"], op);
+        assert_eq!(sc["detail"], "compact");
+        assert_eq!(sc["truncated"], false);
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).expect("valid JSON content[0].text");
+        assert_eq!(parsed, *sc);
+    }
+
+    let (code, _, _) = client.close_and_wait();
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn test_mcp_intel_symbols_and_impact() {
+    let dir = xqua_test_support::scratch("mcp-intel");
+    let home = fresh_home(&dir);
+    let ws = make_cargo_git_repo(&dir, "repo");
+
+    // Dirty overlay edit on crate `a`.
+    write(
+        &ws.join("a/src/lib.rs"),
+        "pub fn alpha_value() -> i32 {\n    42\n}\npub fn overlay_added_fn() -> i32 {\n    7\n}\n",
+    );
+
+    let mut client = McpClient::spawn(&home, &dir, &["--cwd", ws.to_str().unwrap()]);
+    client.initialize();
+
+    let idx = client.call_tool("xqua_intel", json!({"op": "index"}));
+    assert_eq!(idx["result"]["isError"], false, "index: {idx}");
+    assert_eq!(idx["result"]["structuredContent"]["data"]["packages"], 2);
+    assert_eq!(
+        idx["result"]["structuredContent"]["data"]["overlay_files"],
+        1
+    );
+
+    let syms = client.call_tool(
+        "xqua_intel",
+        json!({"op": "symbols", "query": "overlay_added_fn", "limit": 5}),
+    );
+    assert_eq!(syms["result"]["isError"], false, "symbols: {syms}");
+    let matched = syms["result"]["structuredContent"]["data"]["symbols"]
+        .as_array()
+        .unwrap();
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0]["name"], "overlay_added_fn");
+
+    // M8: limit=0 and limit=501 rejected with -32602.
+    assert_eq!(
+        client.call_tool("xqua_intel", json!({"op": "symbols", "limit": 0}))["error"]["code"],
+        -32602
+    );
+    assert_eq!(
+        client.call_tool("xqua_intel", json!({"op": "symbols", "limit": 501}))["error"]["code"],
+        -32602
+    );
+
+    let impact = client.call_tool("xqua_intel", json!({"op": "impact"}));
+    assert_eq!(impact["result"]["isError"], false, "impact: {impact}");
+    let pkgs = impact["result"]["structuredContent"]["data"]["affected_packages"]
+        .as_array()
+        .unwrap();
+    assert!(pkgs.iter().any(|p| p == "a"));
+    assert!(pkgs.iter().any(|p| p == "b"));
+
+    let (code, _, _) = client.close_and_wait();
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn test_mcp_stdout_purity_under_noisy_build_and_test() {
+    let dir = xqua_test_support::scratch("mcp-noisy-build");
+    let home = fresh_home(&dir);
+    let ws = make_cargo_git_repo(&dir, "repo");
+
+    // Modify `a/src/lib.rs` (changing content vs HEAD) so `--affected` selects `a`'s noisy test.
+    write(
+        &ws.join("a/src/lib.rs"),
+        "pub fn alpha_value() -> i32 {\n    42\n}\npub fn touched_for_affected() -> i32 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn a_noisy_test() {\n        println!(\"{{not-rpc-json-line\");\n        println!(\"NOISY_TEST_STDOUT_LINE\");\n        assert_eq!(super::alpha_value(), 42);\n    }\n}\n",
+    );
+
+    let mut client = McpClient::spawn(&home, &dir, &["--cwd", ws.to_str().unwrap()]);
+    client.initialize();
+
+    // 1. Noisy `test` with `affected: true` and `-- --nocapture` printing `{not-rpc` to stdout.
+    let test_resp = client.call_tool(
+        "xqua_build",
+        json!({
+            "op": "test",
+            "affected": true,
+            "extra_args": ["--", "--nocapture"]
+        }),
+    );
+    assert_eq!(test_resp["result"]["isError"], false, "test: {test_resp}");
+    assert_eq!(test_resp["result"]["structuredContent"]["ok"], true);
+    assert_eq!(test_resp["result"]["structuredContent"]["data"]["exit"], 0);
+    assert_eq!(
+        test_resp["result"]["structuredContent"]["data"]["affected"]["skipped_all"],
+        false
+    );
+    assert!(
+        test_resp["result"]["structuredContent"]["data"]["tests"]["passed"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+
+    // 1b. M4: `--via cargo` with typed flags (`packages`) emits `["--via", "cargo"]`
+    //     before `-p a` and stays stdout-pure.
+    let via_cargo = client.call_tool(
+        "xqua_build",
+        json!({
+            "op": "check",
+            "via": "cargo",
+            "packages": ["a"]
+        }),
+    );
+    assert_eq!(
+        via_cargo["result"]["isError"], false,
+        "via cargo: {via_cargo}"
+    );
+    assert_eq!(via_cargo["result"]["structuredContent"]["ok"], true);
+    assert_eq!(via_cargo["result"]["structuredContent"]["data"]["exit"], 0);
+
+    // 2. Deliberate compile error in `a/src/lib.rs` -> isError: true, stderr_excerpt present,
+    //    and stdout remains 100% pure JSON-RPC.
+    write(
+        &ws.join("a/src/lib.rs"),
+        "pub fn alpha_value() -> i32 { \"not_an_int\" }\n",
+    );
+    let check_err = client.call_tool(
+        "xqua_build",
+        json!({
+            "op": "check",
+            "packages": ["a"]
+        }),
+    );
+    assert_eq!(check_err["result"]["isError"], true, "check: {check_err}");
+    let sc = &check_err["result"]["structuredContent"];
+    assert_eq!(sc["ok"], false);
+    assert_eq!(sc["tool"], "xqua_build");
+    assert_eq!(sc["detail"], "compact");
+    assert!(sc["exit"].as_i64().unwrap() != 0);
+    assert!(
+        sc["data"]["stderr_excerpt"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "expected non-empty stderr_excerpt on compile failure: {sc}"
+    );
+    // Compact mode omits verbose receipt.
+    assert!(sc["data"].get("receipt").is_none());
+
+    let (code, _, stderr) = client.close_and_wait();
+    assert_eq!(code, 0);
+    assert!(
+        stderr.contains("NOISY_TEST_STDOUT_LINE"),
+        "expected noisy test stdout to route to stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn test_mcp_extra_args_and_gate_security() {
+    let dir = xqua_test_support::scratch("mcp-security");
+    let home = fresh_home(&dir);
+    let ws = make_cargo_git_repo(&dir, "repo");
+
+    // Register repo, workspace with declared gates, work session, and review session.
+    let repo_add = xqua(
+        &home,
+        &dir,
+        &["repo", "add", ws.to_str().unwrap(), "--json"],
+    );
+    ok(&repo_add, "repo add");
+    let repo_id = json_out(&repo_add)["data"]["repo_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let wsdir = dir.join("xws");
+    ok(
+        &xqua(
+            &home,
+            &dir,
+            &[
+                "workspace",
+                "init",
+                wsdir.to_str().unwrap(),
+                "--name",
+                "sec",
+            ],
+        ),
+        "workspace init",
+    );
+    let noisy_argv = if cfg!(windows) {
+        r#"["cmd", "/C", "echo {not-rpc-gate-stdout && echo NOISY_GATE_STDOUT"]"#
+    } else {
+        r#"["sh", "-c", "printf '{not-rpc-gate-stdout\\nNOISY_GATE_STDOUT\\n'"]"#
+    };
+    write(
+        &wsdir.join("xqua.toml"),
+        &format!(
+            "[workspace]\nschema = 1\nname = \"sec\"\nmembers = [{{ repo = \"{repo_id}\", pin = \"main\" }}]\n\n\
+             [sessions]\nlanding = \"gated\"\n\n\
+             [gates]\nrequired = [\"noisy_plain\"]\n\n\
+             [[gates.checks]]\nname = \"noisy_plain\"\nargv = {noisy_argv}\n\n\
+             [[gates.checks]]\nname = \"bad_affected\"\nargv = [\"xqua\", \"test\", \"--affected\"]\n"
+        ),
+    );
+
+    let sess_out = xqua(
+        &home,
+        &wsdir,
+        &[
+            "session",
+            "new",
+            "--workspace",
+            "sec",
+            "--slug",
+            "work-1",
+            "--json",
+        ],
+    );
+    ok(&sess_out, "session new work");
+    let sess_json = json_out(&sess_out);
+    let work_id = sess_json["data"]["id"].as_str().unwrap().to_string();
+    let wt_path = PathBuf::from(sess_json["data"]["repos"][0]["worktree"].as_str().unwrap());
+    ok(
+        &xqua(&home, &wt_path, &["session", "open", &work_id]),
+        "session open",
+    );
+
+    // Create a review session with no workspace to test M5 error precedence (`gate.work_session` before workspace load).
+    let rev_out = xqua(
+        &home,
+        &wsdir,
+        &[
+            "session", "new", "--slug", "rev-1", "--kind", "review", "--json",
+        ],
+    );
+    ok(&rev_out, "session new review");
+    let rev_id = json_out(&rev_out)["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut client = McpClient::spawn(&home, &dir, &["--cwd", wt_path.to_str().unwrap()]);
+    client.initialize();
+
+    // 1. Forbidden flags in extra_args before `--` -> -32602 (Section 5 + M4).
+    for flag in [
+        "--json",
+        "--sandbox=off",
+        "--network",
+        "--via",
+        "--manifest-path=/etc/passwd",
+        "--target-dir=/tmp/bad",
+        "-V",
+        "--version",
+    ] {
+        let resp = client.call_tool("xqua_build", json!({"op": "check", "extra_args": [flag]}));
+        assert_eq!(
+            resp["error"]["code"], -32602,
+            "expected -32602 for {flag}: {resp}"
+        );
+    }
+    // M4: attached -p<pkg> rejected when affected=true.
+    let attached_p = client.call_tool(
+        "xqua_build",
+        json!({"op": "test", "affected": true, "extra_args": ["-pa"]}),
+    );
+    assert_eq!(attached_p["error"]["code"], -32602);
+
+    // M4: flag-smuggling in `packages` rejected with -32602.
+    for bad_pkg in ["", "--manifest-path", "-p"] {
+        let resp = client.call_tool("xqua_build", json!({"op": "check", "packages": [bad_pkg]}));
+        assert_eq!(
+            resp["error"]["code"], -32602,
+            "expected -32602 for packages=[{bad_pkg:?}]: {resp}"
+        );
+    }
+
+    // 2. affected: true on op: "check" -> intel.test_only_flag (isError: true).
+    let bad_aff = client.call_tool("xqua_build", json!({"op": "check", "affected": true}));
+    assert_eq!(bad_aff["result"]["isError"], true);
+    assert_eq!(
+        bad_aff["result"]["structuredContent"]["error"]["code"],
+        "intel.test_only_flag"
+    );
+
+    // 3. M5: review session on xqua_gate op=run returns `gate.work_session` BEFORE workspace load.
+    let rev_gate = client.call_tool(
+        "xqua_gate",
+        json!({"op": "run", "session": rev_id, "gate": "noisy_plain"}),
+    );
+    assert_eq!(rev_gate["result"]["isError"], true);
+    assert_eq!(
+        rev_gate["result"]["structuredContent"]["error"]["code"],
+        "gate.work_session"
+    );
+
+    // 4. Undeclared gate -> gate.undeclared.
+    let und = client.call_tool(
+        "xqua_gate",
+        json!({"op": "run", "session": work_id, "gate": "does_not_exist"}),
+    );
+    assert_eq!(und["result"]["isError"], true);
+    assert_eq!(
+        und["result"]["structuredContent"]["error"]["code"],
+        "gate.undeclared"
+    );
+
+    // 5. Declared gate carrying --affected -> gate.affected_forbidden.
+    let aff_gate = client.call_tool(
+        "xqua_gate",
+        json!({"op": "run", "session": work_id, "gate": "bad_affected"}),
+    );
+    assert_eq!(aff_gate["result"]["isError"], true);
+    assert_eq!(
+        aff_gate["result"]["structuredContent"]["error"]["code"],
+        "gate.affected_forbidden"
+    );
+
+    // 6. Dirty worktree -> gate.dirty_worktree.
+    write(&wt_path.join("dirty.txt"), "dirty\n");
+    let dirty_gate = client.call_tool(
+        "xqua_gate",
+        json!({"op": "run", "session": work_id, "gate": "noisy_plain"}),
+    );
+    assert_eq!(dirty_gate["result"]["isError"], true);
+    assert_eq!(
+        dirty_gate["result"]["structuredContent"]["error"]["code"],
+        "gate.dirty_worktree"
+    );
+    std::fs::remove_file(wt_path.join("dirty.txt")).unwrap();
+
+    // 7. Clean declared plain-action gate emitting noisy stdout stays 100% pure JSON-RPC on stdout
+    //    and seals gate evidence (verifying run.rs EnvelopeSink fix).
+    let clean_gate = client.call_tool(
+        "xqua_gate",
+        json!({"op": "run", "session": work_id, "gate": "noisy_plain"}),
+    );
+    assert_eq!(clean_gate["result"]["isError"], false, "gate: {clean_gate}");
+    assert_eq!(clean_gate["result"]["structuredContent"]["data"]["exit"], 0);
+
+    let ev_ls = client.call_tool(
+        "xqua_gate",
+        json!({"op": "evidence_ls", "session": work_id, "kind": "gate"}),
+    );
+    assert_eq!(ev_ls["result"]["isError"], false);
+    assert_eq!(
+        ev_ls["result"]["structuredContent"]["data"]["records"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let ev_verify = client.call_tool("xqua_gate", json!({"op": "evidence_verify"}));
+    assert_eq!(ev_verify["result"]["isError"], false);
+    assert_eq!(ev_verify["result"]["structuredContent"]["data"]["ok"], true);
+
+    let (code, _, stderr) = client.close_and_wait();
+    assert_eq!(code, 0);
+    assert!(
+        stderr.contains("NOISY_GATE_STDOUT"),
+        "expected noisy gate stdout to route to stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn test_mcp_session_worktree_escape_refused() {
+    let dir = xqua_test_support::scratch("mcp-escape");
+    let home = fresh_home(&dir);
+    let ws = make_cargo_git_repo(&dir, "repo");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let repo_add = xqua(
+        &home,
+        &dir,
+        &["repo", "add", ws.to_str().unwrap(), "--json"],
+    );
+    ok(&repo_add, "repo add");
+    let repo_id = json_out(&repo_add)["data"]["repo_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let wsdir = dir.join("xws");
+    ok(
+        &xqua(
+            &home,
+            &dir,
+            &[
+                "workspace",
+                "init",
+                wsdir.to_str().unwrap(),
+                "--name",
+                "esc",
+            ],
+        ),
+        "workspace init",
+    );
+    write(
+        &wsdir.join("xqua.toml"),
+        &format!(
+            "[workspace]\nschema = 1\nname = \"esc\"\nmembers = [{{ repo = \"{repo_id}\", pin = \"main\" }}]\n"
+        ),
+    );
+    let sess_out = xqua(
+        &home,
+        &wsdir,
+        &[
+            "session",
+            "new",
+            "--workspace",
+            "esc",
+            "--slug",
+            "esc-1",
+            "--json",
+        ],
+    );
+    ok(&sess_out, "session new");
+    let sess_json = json_out(&sess_out);
+    let sess_id = sess_json["data"]["id"].as_str().unwrap().to_string();
+    let wt_path = PathBuf::from(sess_json["data"]["repos"][0]["worktree"].as_str().unwrap());
+
+    let mut client = McpClient::spawn(&home, &dir, &["--cwd", wt_path.to_str().unwrap()]);
+    client.initialize();
+
+    // M1: explicit cwd outside a 1-repo session must be refused on xqua_intel.
+    let intel_esc = client.call_tool(
+        "xqua_intel",
+        json!({
+            "op": "symbols",
+            "session": sess_id,
+            "cwd": outside.to_str().unwrap()
+        }),
+    );
+    assert_eq!(intel_esc["result"]["isError"], true);
+    assert_eq!(
+        intel_esc["result"]["structuredContent"]["error"]["code"],
+        "run.cwd_outside_session"
+    );
+
+    // M1: symlink inside session pointing outside must be canonicalized and refused.
+    #[cfg(unix)]
+    {
+        let sym = wt_path.join("escape_link");
+        std::os::unix::fs::symlink(&outside, &sym).unwrap();
+        let sym_esc = client.call_tool(
+            "xqua_build",
+            json!({
+                "op": "check",
+                "session": sess_id,
+                "cwd": sym.to_str().unwrap()
+            }),
+        );
+        assert_eq!(sym_esc["result"]["isError"], true);
+        assert_eq!(
+            sym_esc["result"]["structuredContent"]["error"]["code"],
+            "run.cwd_outside_session"
+        );
+        std::fs::remove_file(&sym).unwrap();
+    }
+
+    // M1: fmt.rs refuses workspace_root outside active session worktree even when check=false.
+    // Place a parent Cargo.toml above the worktree and remove the worktree's Cargo.toml so
+    // manifest discovery climbs outside the session worktree.
+    let wt_parent = wt_path.parent().expect("wt parent");
+    let parent_manifest = wt_parent.join("Cargo.toml");
+    write(
+        &parent_manifest,
+        "[workspace]\nresolver = \"2\"\nmembers = []\n",
+    );
+    std::fs::remove_file(wt_path.join("Cargo.toml")).unwrap();
+    let fmt_esc = client.call_tool(
+        "xqua_fmt",
+        json!({
+            "session": sess_id,
+            "check": false
+        }),
+    );
+    let _ = std::fs::remove_file(&parent_manifest);
+    assert_eq!(fmt_esc["result"]["isError"], true, "fmt_esc: {fmt_esc}");
+    assert_eq!(
+        fmt_esc["result"]["structuredContent"]["error"]["code"],
+        "fmt.workspace_outside_session"
+    );
+
+    let (code, _, _) = client.close_and_wait();
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn test_mcp_session_lifecycle_and_fmt_check() {
+    let dir = xqua_test_support::scratch("mcp-session-fmt");
+    let home = fresh_home(&dir);
+    let ws = make_cargo_git_repo(&dir, "repo");
+
+    let repo_add = xqua(
+        &home,
+        &dir,
+        &["repo", "add", ws.to_str().unwrap(), "--json"],
+    );
+    ok(&repo_add, "repo add");
+    let repo_id = json_out(&repo_add)["data"]["repo_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let wsdir = dir.join("xws");
+    ok(
+        &xqua(
+            &home,
+            &dir,
+            &[
+                "workspace",
+                "init",
+                wsdir.to_str().unwrap(),
+                "--name",
+                "fmtws",
+            ],
+        ),
+        "workspace init",
+    );
+    write(
+        &wsdir.join("xqua.toml"),
+        &format!(
+            "[workspace]\nschema = 1\nname = \"fmtws\"\nmembers = [{{ repo = \"{repo_id}\", pin = \"main\" }}]\n"
+        ),
+    );
+    let sess_out = xqua(
+        &home,
+        &wsdir,
+        &[
+            "session",
+            "new",
+            "--workspace",
+            "fmtws",
+            "--slug",
+            "fmt-1",
+            "--json",
+        ],
+    );
+    ok(&sess_out, "session new");
+    let sess_json = json_out(&sess_out);
+    let sess_id = sess_json["data"]["id"].as_str().unwrap().to_string();
+    let wt_path = PathBuf::from(sess_json["data"]["repos"][0]["worktree"].as_str().unwrap());
+
+    let mut client = McpClient::spawn(&home, &dir, &["--cwd", wt_path.to_str().unwrap()]);
+    client.initialize();
+
+    let ls = client.call_tool("xqua_session", json!({"op": "ls"}));
+    assert_eq!(ls["result"]["isError"], false);
+    assert_eq!(
+        ls["result"]["structuredContent"]["data"]["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let st = client.call_tool("xqua_session", json!({"op": "status", "id": sess_id}));
+    assert_eq!(st["result"]["isError"], false);
+    assert_eq!(
+        st["result"]["structuredContent"]["data"]["record"]["id"],
+        sess_id
+    );
+
+    // Default xqua_fmt runs read-only check=true.
+    let fmt_resp = client.call_tool("xqua_fmt", json!({"session": sess_id, "all": true}));
+    let sc = &fmt_resp["result"]["structuredContent"];
+    assert_eq!(sc["tool"], "xqua_fmt");
+    assert_eq!(sc["detail"], "compact");
+    // Either fmt passes (ok=true, check=true) or reports toolchain.component_missing on minimal toolchains;
+    // in either case stdout stayed pure JSON-RPC and check defaulted to true.
+    if sc["ok"] == true {
+        assert_eq!(sc["data"]["check"], true);
+    }
+
+    let (code, _, _) = client.close_and_wait();
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn test_mcp_invalid_cwd_exits_usage() {
+    let dir = xqua_test_support::scratch("mcp-bad-cwd");
+    let home = fresh_home(&dir);
+    let missing = dir.join("does-not-exist");
+    let out = xqua(&home, &dir, &["mcp", "--cwd", missing.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        out.stdout.is_empty(),
+        "expected zero stdout on invalid --cwd"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("mcp.invalid_cwd"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_mcp_sigterm_wakes_idle_server() {
+    let dir = xqua_test_support::scratch("mcp-sigterm");
+    let home = fresh_home(&dir);
+    let mut client = McpClient::spawn(&home, &dir, &[]);
+    client.initialize();
+
+    let pid = client.child.id().to_string();
+    let status = Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("send SIGTERM");
+    assert!(status.success(), "kill -TERM failed");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exit_status = loop {
+        if let Some(st) = client.child.try_wait().expect("try_wait") {
+            break st;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "xqua mcp did not wake from idle read on SIGTERM (SA_RESTART regression?)"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(exit_status.code(), Some(130));
+}
+
+#[test]
+fn test_mcp_paths_no_raw_stdout() {
+    let crates_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mcp_crate_src = crates_root.join("xqua-mcp").join("src");
+    let cli_mcp_rs = crates_root.join("xqua-cli").join("src").join("mcp.rs");
+    let cli_run_rs = crates_root.join("xqua-cli").join("src").join("run.rs");
+
+    let forbidden_macros = ["println!", "print!"];
+    let forbidden_tokens = ["output::finish", "output::print_data", "Stdio::inherit"];
+
+    let mut files = vec![cli_mcp_rs.clone()];
+    let mut stack = vec![mcp_crate_src];
+    while let Some(path) = stack.pop() {
+        if path.is_dir() {
+            for entry in std::fs::read_dir(&path).expect("read_dir").flatten() {
+                stack.push(entry.path());
+            }
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            files.push(path);
+        }
+    }
+
+    let contains_macro = |code: &str, needle: &str| -> bool {
+        let mut rest = code;
+        while let Some(pos) = rest.find(needle) {
+            let before = rest[..pos].chars().next_back();
+            if before.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_') {
+                return true;
+            }
+            rest = &rest[pos + needle.len()..];
+        }
+        false
+    };
+
+    let mut stdout_bindings = 0usize;
+    let mut offenders = Vec::new();
+    for file in &files {
+        let text = std::fs::read_to_string(file).expect("read source");
+        for (idx, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            for bad in forbidden_macros {
+                if contains_macro(code, bad) {
+                    offenders.push(format!("{}:{}: forbidden `{bad}`", file.display(), idx + 1));
+                }
+            }
+            for bad in forbidden_tokens {
+                if code.contains(bad) {
+                    offenders.push(format!("{}:{}: forbidden `{bad}`", file.display(), idx + 1));
+                }
+            }
+            if code.contains("io::stdout()") {
+                stdout_bindings += 1;
+                if file != &cli_mcp_rs {
+                    offenders.push(format!(
+                        "{}:{}: unexpected io::stdout() outside cli/src/mcp.rs",
+                        file.display(),
+                        idx + 1
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        offenders.is_empty(),
+        "stdout purity static guard failed:\n{}",
+        offenders.join("\n")
+    );
+    assert_eq!(
+        stdout_bindings, 1,
+        "expected exactly one io::stdout() binding in crates/xqua-cli/src/mcp.rs"
+    );
+
+    // Verify run.rs gates Stream::Stdout to std::io::stdout() on `!json` and uses EnvelopeSink when json == true.
+    let run_src = std::fs::read_to_string(&cli_run_rs).expect("read run.rs");
+    assert!(
+        run_src.contains("Stream::Stdout if !json") && run_src.contains("EnvelopeSink"),
+        "crates/xqua-cli/src/run.rs must route Stream::Stdout to stderr/EnvelopeSink when json == true"
+    );
+}

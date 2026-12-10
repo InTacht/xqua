@@ -80,12 +80,14 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
             "xqua-git",
             "xqua-home",
             "xqua-intel",
+            "xqua-mcp",
             "xqua-os",
             "xqua-record",
             "xqua-session",
             "xqua-sim",
             "xqua-workspace",
         ],
+        "xqua-mcp" => &["serde", "serde_json"],
         "xqua-intel" => &[
             "proc-macro2",
             "quote",
@@ -366,6 +368,27 @@ fn test_dag_allowlist_rejects_new_edges() {
         )
         .is_ok(),
         "the allowed xqua-engine edges pass"
+    );
+    // xqua-mcp stays a pure protocol/catalog crate with serde and serde_json only.
+    assert!(
+        check_crate(
+            "xqua-mcp",
+            "[dependencies]\nserde = { workspace = true }\nserde_json = { workspace = true }\n"
+        )
+        .is_ok(),
+        "the allowed xqua-mcp edges pass"
+    );
+    assert!(
+        check_crate(
+            "xqua-mcp",
+            "[dependencies]\nxqua-os = { workspace = true }\n"
+        )
+        .is_err(),
+        "xqua-mcp -> xqua-os is refused"
+    );
+    assert!(
+        check_crate("xqua-mcp", "[dependencies]\nureq = { workspace = true }\n").is_err(),
+        "xqua-mcp -> ureq is refused"
     );
     // xqua-os-sim is never a normal dependency of anything.
     assert!(

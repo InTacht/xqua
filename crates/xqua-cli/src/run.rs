@@ -110,6 +110,12 @@ impl Sink for CliSink {
 
 /// Run `xqua run`.
 pub fn run(home: &Home, host: &Host<'_>, args: &RunArgs) -> Result<RunResult> {
+    let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
+    run_in(home, host, args, &cwd)
+}
+
+/// Run `xqua run` with an explicit caller working directory.
+pub fn run_in(home: &Home, host: &Host<'_>, args: &RunArgs, cwd: &Path) -> Result<RunResult> {
     if args.command.is_empty() {
         return Err(Error::usage(
             "run.empty_command",
@@ -134,8 +140,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &RunArgs) -> Result<RunResult> {
         })?,
         None => SandboxMode::Auto,
     };
-    let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
-    let context = resolve_context(home, host, args.input.as_deref(), &cwd)?;
+    let context = resolve_context(home, host, args.input.as_deref(), cwd)?;
 
     let cas = Cas::new(home, host);
     let (inputs, gate_info) = match &args.gate {
@@ -235,7 +240,15 @@ pub fn run(home: &Home, host: &Host<'_>, args: &RunArgs) -> Result<RunResult> {
             let cwd_rel = if args.gate.is_some() {
                 RelPath::parse(".")?
             } else {
-                relative_cwd(&context.worktree, &cwd, args.cwd.as_deref())?
+                let canon_wt = host
+                    .fs
+                    .canonicalize(&context.worktree)
+                    .unwrap_or_else(|_| context.worktree.clone());
+                let canon_cwd = host
+                    .fs
+                    .canonicalize(cwd)
+                    .unwrap_or_else(|_| cwd.to_path_buf());
+                relative_cwd(&canon_wt, &canon_cwd, args.cwd.as_deref())?
             };
             let host_label = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
             let mut outputs = Vec::new();
@@ -295,6 +308,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &RunArgs) -> Result<RunResult> {
             &events,
             &args.command,
             args.json,
+            cwd,
         );
     }
     let (mode, network) = match gate_info.as_ref() {
@@ -312,6 +326,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &RunArgs) -> Result<RunResult> {
             args.json,
             mode,
             network,
+            cwd,
         )
         .map(|done| (done.spec, Outcome::Executed(done.record))),
         (None, Some(spec)) => execute(
@@ -323,6 +338,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &RunArgs) -> Result<RunResult> {
             &session_id,
             &context.checkout,
             &action_sandbox(&context.worktree, &spec.tool.tool_path, mode, network),
+            args.json,
         )
         .map(|outcome| (spec, outcome)),
         (None, None) => Err(Error::invariant(
@@ -550,6 +566,7 @@ fn run_engine_gate(
     events: &EventLog<'_>,
     argv: &[String],
     json: bool,
+    cwd: &Path,
 ) -> Result<RunResult> {
     let done = match crate::build::execute_engine(
         home,
@@ -561,6 +578,7 @@ fn run_engine_gate(
         json,
         gate.spec.sandbox,
         gate.spec.network,
+        cwd,
     ) {
         Ok(done) => done,
         Err(error) => {
@@ -671,17 +689,18 @@ fn execute(
     session: &str,
     checkout: &str,
     sandbox: &SandboxPolicy,
+    json: bool,
 ) -> Result<Outcome> {
     // Prefer a running daemon; fall back to the in-process scheduler when the
     // connection fails, never on an action error.
     if xqua_daemon::is_running(home) {
         let mut sink = |stream: Stream, bytes: &[u8]| match stream {
-            Stream::Stdout => {
+            Stream::Stdout if !json => {
                 let mut out = std::io::stdout();
                 let _ = out.write_all(bytes);
                 let _ = out.flush();
             }
-            Stream::Stderr => {
+            Stream::Stdout | Stream::Stderr => {
                 let mut err = std::io::stderr();
                 let _ = err.write_all(bytes);
                 let _ = err.flush();
@@ -724,7 +743,11 @@ fn execute(
         scratch: None,
         inherit: Vec::new(),
         sandbox: Some(sandbox.clone()),
-        sink: Box::new(CliSink),
+        sink: if json {
+            Box::new(crate::build::EnvelopeSink)
+        } else {
+            Box::new(CliSink)
+        },
     })
 }
 
@@ -915,7 +938,7 @@ fn context_from_record(
     let position = record
         .repos
         .iter()
-        .position(|repo| path_contains(Path::new(&repo.worktree), cwd))
+        .position(|repo| path_contains(host, Path::new(&repo.worktree), cwd))
         .ok_or_else(|| {
             Error::usage(
                 "run.cwd_outside_session",
@@ -985,8 +1008,14 @@ pub(crate) fn relative_cwd(worktree: &Path, cwd: &Path, declared: Option<&str>) 
     RelPath::parse(text)
 }
 
-pub(crate) fn path_contains(root: &Path, path: &Path) -> bool {
-    path == root || path.starts_with(root)
+pub(crate) fn path_contains(host: &Host<'_>, root: &Path, path: &Path) -> bool {
+    let Ok(canon_root) = host.fs.canonicalize(root) else {
+        return false;
+    };
+    let Ok(canon_path) = host.fs.canonicalize(path) else {
+        return false;
+    };
+    canon_path == canon_root || canon_path.starts_with(&canon_root)
 }
 
 pub(crate) fn actor_for(context: &Context) -> Actor {

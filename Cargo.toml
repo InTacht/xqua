@@ -20,6 +20,7 @@ members = [
     "crates/xqua-bridge",
     "crates/xqua-engine",
     "crates/xqua-intel",
+    "crates/xqua-mcp",
     "crates/xqua-test-support",
 ]
 
@@ -51,6 +52,7 @@ xqua-fetch = { path = "crates/xqua-fetch", version = "0.2.0" }
 xqua-bridge = { path = "crates/xqua-bridge" }
 xqua-engine = { path = "crates/xqua-engine" }
 xqua-intel = { path = "crates/xqua-intel" }
+xqua-mcp = { path = "crates/xqua-mcp" }
 xqua-test-support = { path = "crates/xqua-test-support" }
 # Exact dependency pins.
 blake3 = "=1.8.9"

@@ -79,6 +79,12 @@ impl Drop for TempDirGuard {
 
 /// Run `xqua fmt` and return the JSON payload and process exit code.
 pub fn run(home: &Home, host: &Host<'_>, args: &FmtArgs) -> Result<(Value, i32)> {
+    let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
+    run_in(home, host, args, &cwd)
+}
+
+/// Run `xqua fmt` with an explicit caller working directory.
+pub fn run_in(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Result<(Value, i32)> {
     let config = home.config(host)?;
     let sandbox_mode = match &args.sandbox {
         Some(text) => SandboxMode::parse(text).ok_or_else(|| {
@@ -87,17 +93,32 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FmtArgs) -> Result<(Value, i32)>
         None => config.build_sandbox,
     };
 
-    let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
-    let _context = resolve_context(home, host, args.in_session.as_deref(), &cwd)?;
-    let (discovered_root, _) = xqua_eco_rust::manifest::discover_root(host, Some(&cwd))?;
+    let context = resolve_context(home, host, args.in_session.as_deref(), cwd)?;
+    let (discovered_root, _) = xqua_eco_rust::manifest::discover_root(host, Some(cwd))?;
     let workspace_root = host
         .fs
         .canonicalize(&discovered_root)
         .unwrap_or(discovered_root);
+    // M1: when a session is active, never allow Cargo workspace discovery to
+    // escape the session worktree (critical when check == false mutates files).
+    if context.session.is_some()
+        && !crate::run::path_contains(host, &context.worktree, &workspace_root)
+    {
+        return Err(Error::usage(
+            "fmt.workspace_outside_session",
+            format!(
+                "workspace root {} is outside session worktree {}",
+                workspace_root.display(),
+                context.worktree.display()
+            ),
+        ));
+    }
     let workdir = if args.all {
         workspace_root.clone()
     } else {
-        host.fs.canonicalize(&cwd).unwrap_or(cwd)
+        host.fs
+            .canonicalize(cwd)
+            .unwrap_or_else(|_| cwd.to_path_buf())
     };
 
     let (cargo_path, toolchain_label, declared) =
