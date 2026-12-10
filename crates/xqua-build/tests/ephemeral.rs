@@ -205,14 +205,19 @@ fn test_run_ephemeral_contract() {
     let ticks = dir.join("ephemeral-ticks.txt");
     let cancel = CancelToken::new();
     let canceller = cancel.clone();
+    let ticks_wait = ticks.clone();
     let killer = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(250));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if std::fs::metadata(&ticks_wait).map(|m| m.len()).unwrap_or(0) > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
         canceller.cancel();
     });
-    let inner = format!(
-        "sh -c 'while true; do echo tick >> {}; sleep 0.05; done' & wait",
-        ticks.display()
-    );
+    let inner = "sh -c 'while true; do echo tick >> ephemeral-ticks.txt; sleep 0.05; done' & wait"
+        .to_string();
     let res = Scheduler::new(&home, &real_host, budget)
         .run_ephemeral(EphemeralRequest {
             program: sh,

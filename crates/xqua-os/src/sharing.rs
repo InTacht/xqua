@@ -82,8 +82,9 @@ fn probe_symlink(fs: &dyn Fs, dir: &Path) -> bool {
 }
 
 fn probe_case(fs: &dyn Fs, dir: &Path) -> bool {
-    let lower = dir.join(format!(".case-{}", suffix()));
-    let upper = PathBuf::from(format!("{}.UPPER", lower.to_string_lossy()));
+    let tag = suffix();
+    let lower = dir.join(format!(".case-{tag}"));
+    let upper = dir.join(format!(".CASE-{tag}"));
     if fs.create_dir_all(dir).is_err() || fs.write_new(&lower, b"x", FileMode::Private).is_err() {
         return cfg!(unix);
     }
