@@ -639,6 +639,7 @@ impl Store {
         if let Ok(file) = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
+            .truncate(false)
             .open(&path)
         {
             let _ = file.set_modified(std::time::SystemTime::now());

@@ -54,7 +54,7 @@ fn spec(marker: &std::path::Path) -> ActionSpec {
     let env = default_env(&BTreeMap::new());
     let path = env.get("PATH").cloned().unwrap_or_default();
     let tool = resolve_tool("sh", &path).expect("sh resolves");
-    let script = format!("echo ran > {}", marker.to_string_lossy());
+    let script = format!("echo ran > '{}'", marker.to_string_lossy());
     ActionSpec {
         tool,
         argv: vec!["sh".to_string(), "-c".to_string(), script],
