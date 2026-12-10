@@ -76,9 +76,27 @@ pub(crate) fn copy_into(src: &Path, dst: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Uplift every selected bin of a successful build. A destination whose
-/// digest equals the built bin's, both read through the stat cache (which a
-/// gate bypasses), is left alone without a byte compare.
+fn uplift_one(host: &Host<'_>, stat: &mut StatCache, built: &Path, target: &Path) -> Result<()> {
+    let digest = |stat: &mut StatCache, path: &Path| {
+        stat.file(path)
+            .map(|hashed| hashed.map(|h| h.blob))
+            .map_err(|e| Error::from_io("engine.uplift", e))
+    };
+    let built_digest = digest(stat, built)?;
+    if built_digest.is_some() && built_digest == digest(stat, target)? {
+        return Ok(());
+    }
+    if !same_bytes(built, target).map_err(|e| Error::from_io("engine.uplift", e))? {
+        host.barrier()?;
+        copy_bytes(built, target).map_err(|e| Error::from_io("engine.uplift", e))?;
+    }
+    Ok(())
+}
+
+/// Uplift every selected bin and root `cdylib`/`staticlib` of a successful
+/// build. A destination whose digest equals the built artifact's, both read
+/// through the stat cache (which a gate bypasses), is left alone without a
+/// byte compare.
 pub(crate) fn uplift_roots(
     host: &Host<'_>,
     plan: &EnginePlan,
@@ -86,35 +104,47 @@ pub(crate) fn uplift_roots(
     stat: &mut StatCache,
 ) -> Result<()> {
     let graph = &plan.graph;
-    let dest = plan.ctx.root.join("target").join(plan.profile.dir());
+    let dest = plan.target_profile_dir();
     for unit in 0..graph.units.len() {
         let u = &graph.units[unit];
-        let Target::Bin(index) = u.key.target else {
-            continue;
-        };
         if u.key.mode != crate::graph::UnitMode::Build {
             continue;
         }
-        if !u.root && !graph.test_bin_deps.contains(&unit) {
-            continue;
-        }
-        let Some(built) = rustc_args::artifacts(graph, layout, unit).link else {
-            continue;
-        };
-        let name = &graph.pkg(unit).manifest.bins[index].name;
-        let target = dest.join(name);
-        let digest = |stat: &mut StatCache, path: &Path| {
-            stat.file(path)
-                .map(|hashed| hashed.map(|h| h.blob))
-                .map_err(|e| Error::from_io("engine.uplift", e))
-        };
-        let built_digest = digest(stat, &built)?;
-        if built_digest.is_some() && built_digest == digest(stat, &target)? {
-            continue;
-        }
-        if !same_bytes(&built, &target).map_err(|e| Error::from_io("engine.uplift", e))? {
-            host.barrier()?;
-            copy_bytes(&built, &target).map_err(|e| Error::from_io("engine.uplift", e))?;
+        let naming = layout.naming_for(u.key.kind);
+        match u.key.target {
+            Target::Bin(index) => {
+                if !u.root && !graph.test_bin_deps.contains(&unit) {
+                    continue;
+                }
+                let Some(built) = rustc_args::artifacts(graph, layout, unit).link else {
+                    continue;
+                };
+                let name = &graph.pkg(unit).manifest.bins[index].name;
+                let filename =
+                    rustc_args::target_artifact_name(naming, rustc_args::ArtifactKind::Bin, name);
+                uplift_one(host, stat, &built, &dest.join(filename))?;
+            }
+            Target::Lib if u.root => {
+                let art = rustc_args::artifacts(graph, layout, unit);
+                let crate_name = graph.crate_name(unit);
+                if let Some(built) = art.cdylib {
+                    let filename = rustc_args::target_artifact_name(
+                        naming,
+                        rustc_args::ArtifactKind::Cdylib,
+                        &crate_name,
+                    );
+                    uplift_one(host, stat, &built, &dest.join(filename))?;
+                }
+                if let Some(built) = art.staticlib {
+                    let filename = rustc_args::target_artifact_name(
+                        naming,
+                        rustc_args::ArtifactKind::Staticlib,
+                        &crate_name,
+                    );
+                    uplift_one(host, stat, &built, &dest.join(filename))?;
+                }
+            }
+            _ => {}
         }
     }
     Ok(())

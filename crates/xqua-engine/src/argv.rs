@@ -11,6 +11,8 @@ use crate::Mode;
 pub struct EngineArgs {
     pub(crate) mode: Mode,
     pub(crate) release: bool,
+    pub(crate) profile: Option<String>,
+    pub(crate) target: Option<String>,
     pub(crate) packages: Vec<String>,
     pub(crate) workspace: bool,
     pub(crate) features: Vec<String>,
@@ -85,6 +87,8 @@ impl EngineArgs {
         Ok(EngineArgs {
             mode: Mode::Build,
             release,
+            profile: None,
+            target: None,
             packages: package.into_iter().collect(),
             workspace: false,
             features: normalized_features,
@@ -164,6 +168,8 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
     let mut args = EngineArgs {
         mode,
         release: false,
+        profile: None,
+        target: None,
         packages: Vec::new(),
         workspace: false,
         features: Vec::new(),
@@ -256,6 +262,14 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
                 let name = value(&mut index, token)?;
                 args.test.push(name);
             }
+            "--profile" => {
+                let name = value(&mut index, token)?;
+                set_profile(&mut args, &name)?;
+            }
+            "--target" => {
+                let triple = value(&mut index, token)?;
+                set_target(&mut args, &triple)?;
+            }
             _ => {
                 if let Some(name) = token.strip_prefix("--package=") {
                     args.packages.push(name.to_string());
@@ -267,6 +281,10 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
                     args.bin.push(name.to_string());
                 } else if let Some(name) = token.strip_prefix("--test=") {
                     args.test.push(name.to_string());
+                } else if let Some(name) = token.strip_prefix("--profile=") {
+                    set_profile(&mut args, name)?;
+                } else if let Some(triple) = token.strip_prefix("--target=") {
+                    set_target(&mut args, triple)?;
                 } else if !token.starts_with('-') {
                     if mode != Mode::Test || args.test_name.is_some() {
                         return Err(unsupported(token));
@@ -278,6 +296,9 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
             }
         }
         index += 1;
+    }
+    if args.release && args.profile.is_some() {
+        return Err(unsupported("--release with --profile"));
     }
     if args.doc
         && (args.lib
@@ -395,6 +416,35 @@ fn parse_jobs(text: &str) -> Result<u32> {
     }
 }
 
+fn set_profile(args: &mut EngineArgs, name: &str) -> Result<()> {
+    if args.profile.is_some() {
+        return Err(unsupported("--profile"));
+    }
+    xqua_eco_rust::build_manifest::validate_profile_name(name)?;
+    args.profile = Some(name.to_string());
+    Ok(())
+}
+
+fn set_target(args: &mut EngineArgs, triple: &str) -> Result<()> {
+    if args.target.is_some() {
+        return Err(unsupported("--target"));
+    }
+    let valid = !triple.is_empty()
+        && !triple.starts_with('-')
+        && !triple.contains('/')
+        && !triple.contains('\\')
+        && !triple.contains("..")
+        && !triple.ends_with(".json")
+        && triple
+            .bytes()
+            .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-'));
+    if !valid {
+        return Err(unsupported(&format!("--target {triple}")));
+    }
+    args.target = Some(triple.to_string());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,8 +480,6 @@ mod tests {
                 .is_none()
         );
         for bad in [
-            "--target",
-            "--profile",
             "--examples",
             "--benches",
             "--message-format",
@@ -448,6 +496,70 @@ mod tests {
         }
         let error = parse_engine_argv(&argv("xqua build --json")).unwrap_err();
         assert_eq!(error.code, "gate.bridge_argv");
+    }
+
+    #[test]
+    fn test_engine_argv_profile_and_target() {
+        let args = parse_engine_argv(&argv(
+            "xqua build --profile web --target wasm32-unknown-unknown",
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(args.profile.as_deref(), Some("web"));
+        assert_eq!(args.target.as_deref(), Some("wasm32-unknown-unknown"));
+        assert!(!args.release);
+
+        let eq = parse_engine_argv(&argv(
+            "xqua check --profile=release-lto --target=x86_64-unknown-linux-gnu",
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(eq.profile.as_deref(), Some("release-lto"));
+        assert_eq!(eq.target.as_deref(), Some("x86_64-unknown-linux-gnu"));
+
+        // Duplicate, missing value, release+profile, and malformed targets are argv_unsupported.
+        for bad in [
+            "xqua build --profile",
+            "xqua build --target",
+            "xqua build --profile web --profile other",
+            "xqua build --profile=web --profile=other",
+            "xqua build --release --profile web",
+            "xqua build -r --profile=web",
+            "xqua build --profile web --release",
+            "xqua build --target wasm32-unknown-unknown --target x86_64-unknown-linux-gnu",
+            "xqua build --target=",
+            "xqua build --target -bad",
+            "xqua build --target foo/bar",
+            "xqua build --target foo\\bar",
+            "xqua build --target a..b",
+            "xqua build --target custom.json",
+            "xqua build --target=foo.json",
+            "xqua build --target bad@triple",
+        ] {
+            let err = parse_engine_argv(&argv(bad)).unwrap_err();
+            assert_eq!(err.code, "conformance.argv_unsupported", "{bad}");
+            assert!(err.message.contains("--via cargo"), "{bad}");
+        }
+
+        // Invalid or reserved profile names return conformance.profile_key.
+        for bad_profile in [
+            "xqua build --profile=",
+            "xqua build --profile -bad",
+            "xqua build --profile debug",
+            "xqua build --profile doc",
+            "xqua build --profile build",
+            "xqua build --profile check",
+            "xqua build --profile rustc",
+            "xqua build --profile rustdoc",
+            "xqua build --profile deps",
+            "xqua build --profile examples",
+            "xqua build --profile incremental",
+            "xqua build --profile bad/name",
+            "xqua build --profile bad.name",
+        ] {
+            let err = parse_engine_argv(&argv(bad_profile)).unwrap_err();
+            assert_eq!(err.code, "conformance.profile_key", "{bad_profile}");
+        }
     }
 
     #[test]

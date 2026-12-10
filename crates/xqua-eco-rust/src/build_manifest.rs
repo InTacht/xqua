@@ -265,11 +265,11 @@ pub struct RootInfo {
     pub resolver: Option<String>,
     /// `workspace.default-members` as absolute normalized directories.
     pub default_members: Option<Vec<PathBuf>>,
-    /// `[profile.dev]`, `[profile.release]`, `[profile.test]`, and `[profile.bench]`.
+    /// Built-in and reachable custom `[profile.*]` tables.
     pub profiles: Profiles,
 }
 
-/// The built-in profiles supported by the native engine.
+/// Built-in and reachable custom profiles supported by the native engine.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Profiles {
     /// `[profile.dev]`.
@@ -280,6 +280,8 @@ pub struct Profiles {
     pub test: ProfileToml,
     /// `[profile.bench]`.
     pub bench: ProfileToml,
+    /// Reachable custom `[profile.<name>]` tables.
+    pub custom: BTreeMap<String, ProfileToml>,
 }
 
 /// `lto` values the engine supports.
@@ -298,7 +300,7 @@ pub enum Lto {
 /// One profile table as written, values normalized to rustc spellings.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProfileToml {
-    /// `"dev"`, `"release"`, `"test"`, or `"bench"`.
+    /// Inherited profile name (built-in or custom).
     pub inherits: Option<String>,
     /// `"0"` to `"3"`, `"s"`, `"z"`.
     pub opt_level: Option<String>,
@@ -1248,6 +1250,49 @@ fn parse_lints(
     Ok((lints, check_cfg))
 }
 
+const MAX_PROFILE_DEPTH: usize = 16;
+
+const RESERVED_PROFILE_NAMES: [&str; 9] = [
+    "debug",
+    "doc",
+    "build",
+    "check",
+    "rustc",
+    "rustdoc",
+    "deps",
+    "examples",
+    "incremental",
+];
+
+/// Validate a profile name for CLI `--profile` and `[profile.<name>]`.
+///
+/// Accepts non-empty ASCII `[A-Za-z0-9_-]+` names not starting with `-` and
+/// outside Cargo's reserved profile names.
+pub fn validate_profile_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(profile_refused("profile name cannot be empty"));
+    }
+    if name.starts_with('-') {
+        return Err(profile_refused(format!(
+            "profile name {name:?} cannot start with '-'"
+        )));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(profile_refused(format!(
+            "profile name {name:?} must contain only ASCII letters, digits, '_', or '-'"
+        )));
+    }
+    if RESERVED_PROFILE_NAMES.contains(&name) {
+        return Err(profile_refused(format!(
+            "profile name {name:?} is reserved"
+        )));
+    }
+    Ok(())
+}
+
 /// Parse the root manifest's resolver, `default-members`, and all built-in
 /// profiles, refusing unknown `[profile.*]` tables.
 pub fn parse_root(host: &Host<'_>, root_manifest: &Path) -> Result<RootInfo> {
@@ -1257,11 +1302,11 @@ pub fn parse_root(host: &Host<'_>, root_manifest: &Path) -> Result<RootInfo> {
 /// Parse the root manifest's resolver, `default-members`, and profiles.
 ///
 /// When `active` is `None`, every `[profile.*]` table is validated and unknown
-/// custom profiles are refused. When `active` is `Some(name)` (`dev`,
-/// `release`, `test`, or `bench`), every `[profile.*]` entry must still be a
-/// TOML table, and only the built-in profiles reachable along `name`'s
-/// `inherits` chain are validated; unreachable sibling custom profiles (such as
-/// `[profile.web]`) are ignored.
+/// custom profiles are refused. When `active` is `Some(name)`, every
+/// `[profile.*]` entry must still be a TOML table, and only the profiles
+/// reachable along `name`'s `inherits` chain are validated (built-ins and any
+/// reachable custom profiles, up to depth 16 with cycle detection, terminating
+/// in `dev` or `release`). Unreachable custom profiles are ignored.
 pub fn parse_root_for_profile(
     host: &Host<'_>,
     root_manifest: &Path,
@@ -1331,89 +1376,105 @@ pub fn parse_root_for_profile(
             validate_profile_inheritance(&profiles)?;
         }
         Some(active_name) => {
-            let mut cur = canonical_builtin_profile(active_name).ok_or_else(|| {
-                profile_refused(format!(
-                    "custom profile [profile.{active_name}] in {}",
-                    root_manifest.display()
-                ))
-            })?;
+            validate_profile_name(active_name)?;
+            let mut cur = active_name.to_string();
             let mut visited = BTreeSet::new();
             loop {
-                visited.insert(cur);
-                if let Some(table) = profile_table
-                    && let Some(item) = table.get(cur)
-                {
-                    let profile = item.as_table_like().expect("validated table");
-                    let parsed = parse_profile(profile, &format!("profile.{cur}"), Level::Top)?;
-                    match cur {
-                        "dev" => profiles.dev = parsed,
-                        "release" => profiles.release = parsed,
-                        "test" => profiles.test = parsed,
-                        "bench" => profiles.bench = parsed,
+                if !visited.insert(cur.clone()) {
+                    return Err(profile_refused(format!(
+                        "profile inheritance cycle involving `{cur}`"
+                    )));
+                }
+                if visited.len() > MAX_PROFILE_DEPTH {
+                    return Err(profile_refused(format!(
+                        "profile inheritance depth exceeds {MAX_PROFILE_DEPTH} starting from `{active_name}`"
+                    )));
+                }
+                if let Some(builtin) = canonical_builtin_profile(&cur) {
+                    if let Some(table) = profile_table
+                        && let Some(item) = table.get(builtin)
+                    {
+                        let profile = item.as_table_like().expect("validated table");
+                        let parsed =
+                            parse_profile(profile, &format!("profile.{builtin}"), Level::Top)?;
+                        match builtin {
+                            "dev" => profiles.dev = parsed,
+                            "release" => profiles.release = parsed,
+                            "test" => profiles.test = parsed,
+                            "bench" => profiles.bench = parsed,
+                            _ => unreachable!(),
+                        }
+                    }
+                    let inherits = match builtin {
+                        "dev" => profiles.dev.inherits.as_deref(),
+                        "release" => profiles.release.inherits.as_deref(),
+                        "test" => profiles.test.inherits.as_deref(),
+                        "bench" => profiles.bench.inherits.as_deref(),
+                        _ => unreachable!(),
+                    };
+                    match builtin {
+                        "dev" => {
+                            if let Some(parent) = inherits
+                                && parent != "dev"
+                            {
+                                return Err(profile_refused(format!(
+                                    "`profile.dev.inherits` cannot inherit from `{parent}`"
+                                )));
+                            }
+                            break;
+                        }
+                        "release" => {
+                            if let Some(parent) = inherits
+                                && parent != "release"
+                            {
+                                return Err(profile_refused(format!(
+                                    "`profile.release.inherits` cannot inherit from `{parent}`"
+                                )));
+                            }
+                            break;
+                        }
+                        "test" => {
+                            let parent = inherits.unwrap_or("dev");
+                            if parent == "test" {
+                                return Err(profile_refused(
+                                    "profile inheritance cycle: `profile.test.inherits` cannot inherit from itself",
+                                ));
+                            }
+                            cur = parent.to_string();
+                        }
+                        "bench" => {
+                            let parent = inherits.unwrap_or("release");
+                            if parent == "bench" {
+                                return Err(profile_refused(
+                                    "profile inheritance cycle: `profile.bench.inherits` cannot inherit from itself",
+                                ));
+                            }
+                            cur = parent.to_string();
+                        }
                         _ => unreachable!(),
                     }
-                }
-                let inherits = match cur {
-                    "dev" => profiles.dev.inherits.as_deref(),
-                    "release" => profiles.release.inherits.as_deref(),
-                    "test" => profiles.test.inherits.as_deref(),
-                    "bench" => profiles.bench.inherits.as_deref(),
-                    _ => unreachable!(),
-                };
-                match cur {
-                    "dev" => {
-                        if let Some(parent) = inherits
-                            && parent != "dev"
-                        {
-                            return Err(profile_refused(format!(
-                                "`profile.dev.inherits` cannot inherit from `{parent}`"
-                            )));
-                        }
-                        break;
+                } else {
+                    validate_profile_name(&cur)?;
+                    let Some(item) = profile_table.and_then(|table| table.get(&cur)) else {
+                        return Err(profile_refused(format!(
+                            "custom profile [profile.{cur}] is not defined in {}",
+                            root_manifest.display()
+                        )));
+                    };
+                    let profile = item.as_table_like().expect("validated table");
+                    let parsed = parse_profile(profile, &format!("profile.{cur}"), Level::Top)?;
+                    let Some(parent) = parsed.inherits.clone() else {
+                        return Err(profile_refused(format!(
+                            "custom profile [profile.{cur}] must specify `inherits`"
+                        )));
+                    };
+                    if parent == cur {
+                        return Err(profile_refused(format!(
+                            "profile inheritance cycle: `profile.{cur}.inherits` cannot inherit from itself"
+                        )));
                     }
-                    "release" => {
-                        if let Some(parent) = inherits
-                            && parent != "release"
-                        {
-                            return Err(profile_refused(format!(
-                                "`profile.release.inherits` cannot inherit from `{parent}`"
-                            )));
-                        }
-                        break;
-                    }
-                    "test" => {
-                        let parent = inherits.unwrap_or("dev");
-                        if parent == "test" {
-                            return Err(profile_refused(
-                                "`profile.test.inherits` cannot inherit from itself",
-                            ));
-                        }
-                        let parent = canonical_builtin_profile(parent)
-                            .expect("validated built-in inherits target");
-                        if visited.contains(parent) {
-                            return Err(profile_refused(
-                                "profile inheritance cycle between `test` and `bench`",
-                            ));
-                        }
-                        cur = parent;
-                    }
-                    "bench" => {
-                        let parent = inherits.unwrap_or("release");
-                        if parent == "bench" {
-                            return Err(profile_refused(
-                                "`profile.bench.inherits` cannot inherit from itself",
-                            ));
-                        }
-                        let parent = canonical_builtin_profile(parent)
-                            .expect("validated built-in inherits target");
-                        if visited.contains(parent) {
-                            return Err(profile_refused(
-                                "profile inheritance cycle between `test` and `bench`",
-                            ));
-                        }
-                        cur = parent;
-                    }
-                    _ => unreachable!(),
+                    profiles.custom.insert(cur, parsed);
+                    cur = parent;
                 }
             }
         }
@@ -1456,11 +1517,21 @@ fn validate_profile_inheritance(profiles: &Profiles) -> Result<()> {
             "`profile.test.inherits` cannot inherit from itself",
         ));
     }
+    if canonical_builtin_profile(test_parent).is_none() {
+        return Err(profile_refused(format!(
+            "`profile.test.inherits` target {test_parent:?} is not dev, release, test, or bench"
+        )));
+    }
     let bench_parent = profiles.bench.inherits.as_deref().unwrap_or("release");
     if bench_parent == "bench" {
         return Err(profile_refused(
             "`profile.bench.inherits` cannot inherit from itself",
         ));
+    }
+    if canonical_builtin_profile(bench_parent).is_none() {
+        return Err(profile_refused(format!(
+            "`profile.bench.inherits` target {bench_parent:?} is not dev, release, test, or bench"
+        )));
     }
     if test_parent == "bench" && bench_parent == "test" {
         return Err(profile_refused(
@@ -1548,11 +1619,7 @@ fn parse_profile(table: &dyn TableLike, at: &str, level: Level) -> Result<Profil
             }
             "inherits" if level == Level::Top => {
                 let value = item.as_str().ok_or_else(|| bad(key))?;
-                if !matches!(value, "dev" | "release" | "test" | "bench") {
-                    return Err(profile_refused(format!(
-                        "`{at}.inherits` target {value:?} is not dev, release, test, or bench"
-                    )));
-                }
+                validate_profile_name(value)?;
                 out.inherits = Some(value.to_string());
             }
             "build-override" if level == Level::Top => {

@@ -37,8 +37,10 @@ pub(crate) struct Package {
     pub(crate) registry: Option<RegistryPkg>,
     /// Per manifest dependency entry: the locked package, when locked.
     pub(crate) dep_pkgs: Vec<Option<usize>>,
-    /// Per manifest dependency entry: its platform matches the host.
-    pub(crate) dep_platform_ok: Vec<bool>,
+    /// Per manifest dependency entry: its platform matches the target triple.
+    pub(crate) dep_platform_ok_target: Vec<bool>,
+    /// Per manifest dependency entry: its platform matches the host triple.
+    pub(crate) dep_platform_ok_host: Vec<bool>,
     /// `path:<workspace-relative dir>` or the registry source URL.
     pub(crate) source_text: String,
 }
@@ -50,6 +52,42 @@ impl Package {
 
     pub(crate) fn has_script(&self) -> bool {
         matches!(self.manifest.build, BuildScript::Path(_))
+    }
+
+    pub(crate) fn dep_platform_ok(&self, dep: usize, host: bool) -> bool {
+        if host {
+            self.dep_platform_ok_host[dep]
+        } else {
+            self.dep_platform_ok_target[dep]
+        }
+    }
+
+    /// True when `[lib]` can be linked by downstream Rust crates (`lib`,
+    /// `rlib`, or `proc-macro`).
+    pub(crate) fn has_rust_linkable_lib(&self) -> bool {
+        self.manifest.lib.as_ref().is_some_and(|lib| {
+            lib.proc_macro
+                || lib
+                    .crate_types
+                    .iter()
+                    .any(|ty| matches!(ty.as_str(), "lib" | "rlib"))
+        })
+    }
+}
+
+/// Whether a unit compiles for the host triple or an explicit `--target`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum CompileKind {
+    Host,
+    Target,
+}
+
+impl CompileKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            CompileKind::Host => "host",
+            CompileKind::Target => "target",
+        }
     }
 }
 
@@ -90,6 +128,7 @@ impl UnitMode {
 pub(crate) struct UnitKey {
     pub(crate) pkg: usize,
     pub(crate) target: Target,
+    pub(crate) kind: CompileKind,
     pub(crate) mode: UnitMode,
     pub(crate) profile: Profile,
     pub(crate) features: Vec<String>,
@@ -224,9 +263,55 @@ impl UnitGraph {
         }
     }
 
-    /// True for an rlib (a lib that is not a proc macro).
-    pub(crate) fn is_rlib(&self, unit: usize) -> bool {
-        self.units[unit].key.target == Target::Lib && !self.pkg(unit).is_proc_macro()
+    /// True when this `Target::Lib` unit emits an rlib (non-proc-macro lib
+    /// with `lib` or `rlib` crate-type; non-root libs are always Rust-linkable).
+    pub(crate) fn has_rlib(&self, unit: usize) -> bool {
+        let u = &self.units[unit];
+        if u.key.target != Target::Lib || self.pkg(unit).is_proc_macro() {
+            return false;
+        }
+        if !u.root {
+            return true;
+        }
+        self.pkg(unit).manifest.lib.as_ref().is_some_and(|lib| {
+            lib.crate_types
+                .iter()
+                .any(|ty| matches!(ty.as_str(), "lib" | "rlib"))
+        })
+    }
+
+    /// True when this root `Target::Lib` unit emits a `cdylib`.
+    pub(crate) fn has_cdylib(&self, unit: usize) -> bool {
+        let u = &self.units[unit];
+        u.root
+            && u.key.target == Target::Lib
+            && !self.pkg(unit).is_proc_macro()
+            && self
+                .pkg(unit)
+                .manifest
+                .lib
+                .as_ref()
+                .is_some_and(|lib| lib.crate_types.iter().any(|ty| ty == "cdylib"))
+    }
+
+    /// True when this root `Target::Lib` unit emits a `staticlib`.
+    pub(crate) fn has_staticlib(&self, unit: usize) -> bool {
+        let u = &self.units[unit];
+        u.root
+            && u.key.target == Target::Lib
+            && !self.pkg(unit).is_proc_macro()
+            && self
+                .pkg(unit)
+                .manifest
+                .lib
+                .as_ref()
+                .is_some_and(|lib| lib.crate_types.iter().any(|ty| ty == "staticlib"))
+    }
+
+    /// True when this `Target::Lib` unit emits only `lib`/`rlib` (no `cdylib`,
+    /// `staticlib`, or `proc-macro`).
+    pub(crate) fn is_pure_rlib(&self, unit: usize) -> bool {
+        self.has_rlib(unit) && !self.has_cdylib(unit) && !self.has_staticlib(unit)
     }
 
     /// The `CompileScript` unit a `RunScript` executes.
@@ -261,6 +346,8 @@ pub(crate) struct BuildInputs<'a> {
     pub(crate) mode: Mode,
     pub(crate) args: &'a EngineArgs,
     pub(crate) toolchain_id: &'a str,
+    pub(crate) target: &'a str,
+    pub(crate) explicit_target: bool,
     /// The selected members.
     pub(crate) selected: &'a [usize],
 }
@@ -382,7 +469,7 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                     if lib.test {
                         pre_roots.push(builder.lib_test_unit(pkg, mode)?);
                     }
-                    if lib.doctest {
+                    if lib.doctest && packages[pkg].has_rust_linkable_lib() {
                         pre_doctests.push(builder.doctest_plan(pkg)?);
                     }
                 }
@@ -398,6 +485,7 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
             } else if args.doc {
                 if let Some(lib) = &manifest.lib
                     && lib.doctest
+                    && packages[pkg].has_rust_linkable_lib()
                 {
                     pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
                     pre_doctests.push(builder.doctest_plan(pkg)?);
@@ -495,10 +583,18 @@ impl Builder<'_> {
         (id, true)
     }
 
+    fn compile_kind(&self, for_host: bool) -> CompileKind {
+        if !self.inputs.explicit_target || for_host {
+            CompileKind::Host
+        } else {
+            CompileKind::Target
+        }
+    }
+
     fn profile(&self, pkg: usize, for_host: bool) -> Profile {
         profile::resolve(
             self.inputs.profiles,
-            self.inputs.profile,
+            &self.inputs.profile,
             &self.pkgs[pkg].manifest.name,
             self.pkgs[pkg].member,
             for_host,
@@ -600,6 +696,7 @@ impl Builder<'_> {
         let key = UnitKey {
             pkg,
             target: Target::Lib,
+            kind: self.compile_kind(for_host),
             mode,
             profile: profile.clone(),
             features: self.inputs.features.features(pkg, for_host),
@@ -628,6 +725,7 @@ impl Builder<'_> {
         let key = UnitKey {
             pkg,
             target: Target::Bin(bin),
+            kind: self.compile_kind(false),
             mode,
             profile: profile.clone(),
             features: self.inputs.features.features(pkg, false),
@@ -637,7 +735,9 @@ impl Builder<'_> {
             return Ok(id);
         }
         let mut deps = Vec::new();
-        if let Some(lib) = &self.pkgs[pkg].manifest.lib {
+        if self.pkgs[pkg].has_rust_linkable_lib()
+            && let Some(lib) = &self.pkgs[pkg].manifest.lib
+        {
             let name = lib.name.clone();
             let unit = self.own_lib_unit(pkg, mode)?;
             deps.push(UnitDep {
@@ -665,6 +765,7 @@ impl Builder<'_> {
         let key = UnitKey {
             pkg,
             target: Target::LibTest,
+            kind: self.compile_kind(false),
             mode,
             profile: profile.clone(),
             features: self.inputs.features.features(pkg, false),
@@ -694,6 +795,7 @@ impl Builder<'_> {
         let key = UnitKey {
             pkg,
             target: Target::BinTest(bin),
+            kind: self.compile_kind(false),
             mode,
             profile: profile.clone(),
             features: self.inputs.features.features(pkg, false),
@@ -703,7 +805,9 @@ impl Builder<'_> {
             return Ok(id);
         }
         let mut deps = Vec::new();
-        if let Some(lib) = &self.pkgs[pkg].manifest.lib {
+        if self.pkgs[pkg].has_rust_linkable_lib()
+            && let Some(lib) = &self.pkgs[pkg].manifest.lib
+        {
             let name = lib.name.clone();
             let unit = self.own_lib_unit(pkg, mode)?;
             deps.push(UnitDep {
@@ -738,6 +842,7 @@ impl Builder<'_> {
         let key = UnitKey {
             pkg,
             target: Target::Test(test),
+            kind: self.compile_kind(false),
             mode,
             profile: profile.clone(),
             features: self.inputs.features.features(pkg, false),
@@ -747,7 +852,9 @@ impl Builder<'_> {
             return Ok(id);
         }
         let mut deps = Vec::new();
-        if let Some(lib) = &self.pkgs[pkg].manifest.lib {
+        if self.pkgs[pkg].has_rust_linkable_lib()
+            && let Some(lib) = &self.pkgs[pkg].manifest.lib
+        {
             let name = lib.name.clone();
             let unit = self.own_lib_unit(pkg, mode)?;
             deps.push(UnitDep {
@@ -817,6 +924,7 @@ impl Builder<'_> {
         let key = UnitKey {
             pkg,
             target: Target::Run,
+            kind: self.compile_kind(for_host),
             mode: UnitMode::Run,
             profile: parent.run_subset(),
             features: features.to_vec(),
@@ -857,6 +965,7 @@ impl Builder<'_> {
         let key = UnitKey {
             pkg,
             target: Target::BuildScript,
+            kind: CompileKind::Host,
             mode: UnitMode::Build,
             profile: self.profile(pkg, true),
             features: features.to_vec(),
@@ -899,6 +1008,7 @@ impl Builder<'_> {
         let key = UnitKey {
             pkg,
             target: Target::BuildScript,
+            kind: CompileKind::Host,
             mode: UnitMode::Clippy,
             profile: self.profile(pkg, true),
             features: features.to_vec(),
@@ -1039,14 +1149,48 @@ fn share(
         selected: inputs.selected.to_vec(),
     };
     sort_deps(&mut graph);
+    validate_extern_deps(&graph)?;
     graph.order = topo(&graph);
     populate_doctest_links(&mut graph);
     for id in 0..graph.units.len() {
         graph.units[id].emit = emit(&graph, id);
     }
     lto(&mut graph, &roots)?;
-    metadata(&mut graph, inputs.toolchain_id)?;
+    metadata(&mut graph, inputs.toolchain_id, inputs.target)?;
     Ok(graph)
+}
+
+fn validate_extern_deps(graph: &UnitGraph) -> Result<()> {
+    let check_dep = |dep: &UnitDep| -> Result<()> {
+        if dep.extern_name.is_some() && !graph.pkg(dep.unit).has_rust_linkable_lib() {
+            let pkg = graph.pkg(dep.unit);
+            let types = pkg
+                .manifest
+                .lib
+                .as_ref()
+                .map(|l| l.crate_types.as_slice())
+                .unwrap_or(&[]);
+            return Err(Error::operational(
+                "conformance.target_kind",
+                format!(
+                    "`{}` builds crate-type {types:?}; use --via cargo",
+                    pkg.manifest.name
+                ),
+            ));
+        }
+        Ok(())
+    };
+    for u in &graph.units {
+        for dep in &u.deps {
+            check_dep(dep)?;
+        }
+    }
+    for dt in &graph.doctests {
+        for dep in &dt.deps {
+            check_dep(dep)?;
+        }
+    }
+    Ok(())
 }
 
 fn sort_unit_deps(packages: &[Package], units: &[Unit], deps: &mut [UnitDep]) {
@@ -1179,7 +1323,7 @@ fn emit(graph: &UnitGraph, id: usize) -> &'static str {
     match (key.target, key.mode) {
         (Target::Run, _) => "",
         (_, UnitMode::Check | UnitMode::Clippy) => "dep-info,metadata",
-        (Target::Lib, _) if graph.is_rlib(id) => "dep-info,metadata,link",
+        (Target::Lib, _) if graph.has_rlib(id) => "dep-info,metadata,link",
         _ => "dep-info,link",
     }
 }
@@ -1193,6 +1337,23 @@ fn is_test_unit(target: Target) -> bool {
 
 /// cargo 1.97.1's `lto::generate`, over the final graph.
 fn lto(graph: &mut UnitGraph, roots: &[usize]) -> Result<()> {
+    for &root in roots {
+        if graph.has_rlib(root)
+            && (graph.has_cdylib(root) || graph.has_staticlib(root))
+            && matches!(
+                graph.units[root].key.profile.lto,
+                LtoSetting::True | LtoSetting::Fat
+            )
+        {
+            return Err(Error::operational(
+                "conformance.lto_shape",
+                format!(
+                    "{} combines rlib with cdylib/staticlib under lto; use --via cargo",
+                    graph.label(root)
+                ),
+            ));
+        }
+    }
     let mut map: BTreeMap<usize, Lto> = BTreeMap::new();
     for &root in roots {
         let lto = match graph.units[root].key.profile.lto {
@@ -1238,17 +1399,22 @@ fn lto(graph: &mut UnitGraph, roots: &[usize]) -> Result<()> {
     Ok(())
 }
 
-/// A unit whose crate type needs object code: everything but an rlib.
+/// A unit whose crate type needs object code: everything except a pure rlib.
 fn needs_object(graph: &UnitGraph, id: usize) -> bool {
-    !graph.is_rlib(id)
+    !graph.is_pure_rlib(id)
 }
 
-/// Only bins (and build scripts) take part in LTO themselves.
+/// Bins, build scripts, and pure root cdylib/staticlib units take part in LTO themselves.
 fn lto_eligible(graph: &UnitGraph, id: usize) -> bool {
-    matches!(
-        graph.units[id].key.target,
-        Target::Bin(_) | Target::BuildScript
-    )
+    match graph.units[id].key.target {
+        Target::Bin(_) | Target::BuildScript => true,
+        Target::Lib => {
+            graph.units[id].root
+                && !graph.has_rlib(id)
+                && (graph.has_cdylib(id) || graph.has_staticlib(id))
+        }
+        _ => false,
+    }
 }
 
 fn calculate(graph: &UnitGraph, map: &mut BTreeMap<usize, Lto>, id: usize, parent: Lto) {
@@ -1301,9 +1467,10 @@ fn calculate(graph: &UnitGraph, map: &mut BTreeMap<usize, Lto>, id: usize, paren
 }
 
 /// `-C metadata` and `-C extra-filename`: 16 hex each over the unit's
-/// package, target, mode, resolved profile, features, toolchain, and its
-/// dependencies' metadata. Refuses a collision between distinct identities.
-fn metadata(graph: &mut UnitGraph, toolchain_id: &str) -> Result<()> {
+/// package, target, compile kind, effective triple, mode, resolved profile,
+/// features, toolchain, and its dependencies' metadata. Refuses a collision
+/// between distinct identities.
+fn metadata(graph: &mut UnitGraph, toolchain_id: &str, target_triple: &str) -> Result<()> {
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     for position in 0..graph.order.len() {
         let id = graph.order[position];
@@ -1318,6 +1485,10 @@ fn metadata(graph: &mut UnitGraph, toolchain_id: &str) -> Result<()> {
             Target::BinTest(index) => format!("bin-test:{}", pkg.manifest.bins[index].name),
             Target::Test(index) => format!("test:{}", pkg.manifest.tests[index].name),
         };
+        let effective_triple = match key.kind {
+            CompileKind::Host => xqua_eco_rust::HOST_TRIPLE,
+            CompileKind::Target => target_triple,
+        };
         let mut dep_meta: Vec<&str> = graph.units[id]
             .deps
             .iter()
@@ -1328,11 +1499,13 @@ fn metadata(graph: &mut UnitGraph, toolchain_id: &str) -> Result<()> {
         let features = key.features.join(",");
         let version = pkg.manifest.version.to_string();
         let deps = dep_meta.join(",");
-        let fields: [&[u8]; 9] = [
+        let fields: [&[u8]; 11] = [
             pkg.manifest.name.as_bytes(),
             version.as_bytes(),
             pkg.source_text.as_bytes(),
             target.as_bytes(),
+            key.kind.as_str().as_bytes(),
+            effective_triple.as_bytes(),
             key.mode.as_str().as_bytes(),
             profile.as_bytes(),
             features.as_bytes(),
@@ -1913,5 +2086,178 @@ mod tests {
             g_check.units[check_reg].metadata,
             g.units[clippy_reg].metadata
         );
+    }
+
+    #[test]
+    fn test_compile_kind_separation_and_no_collision_on_explicit_host() {
+        let kit = kit("compile-kind");
+        let parse = |text: &str| {
+            let argv: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+            crate::parse_engine_argv(&argv).unwrap().unwrap()
+        };
+
+        // Explicit --target <HOST_TRIPLE> keeps host and target copies of `shared`
+        // separate with distinct metadata (no engine.metadata_collision).
+        let (host_explicit, _) = testkit::graph_args(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &parse(&format!(
+                "xqua build --target {}",
+                xqua_eco_rust::HOST_TRIPLE
+            )),
+        )
+        .unwrap();
+        let shared = units_of(&host_explicit, "shared", Target::Lib);
+        assert_eq!(shared.len(), 2, "explicit target separates host and target");
+        let mut kinds: Vec<CompileKind> = shared
+            .iter()
+            .map(|&u| host_explicit.units[u].key.kind)
+            .collect();
+        kinds.sort();
+        assert_eq!(kinds, [CompileKind::Host, CompileKind::Target]);
+        assert_ne!(
+            host_explicit.units[shared[0]].metadata,
+            host_explicit.units[shared[1]].metadata
+        );
+
+        // Cross target: build scripts compile for Host; app lib/bin compile for Target.
+        let (wasm, _) = testkit::graph_args(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &parse("xqua build --target wasm32-unknown-unknown"),
+        )
+        .unwrap();
+        let app_lib = units_of(&wasm, "app", Target::Lib)[0];
+        let app_bs = units_of(&wasm, "app", Target::BuildScript)[0];
+        let app_run = units_of(&wasm, "app", Target::Run)[0];
+        assert_eq!(wasm.units[app_lib].key.kind, CompileKind::Target);
+        assert_eq!(wasm.units[app_bs].key.kind, CompileKind::Host);
+        assert_eq!(wasm.units[app_run].key.kind, CompileKind::Target);
+    }
+
+    #[test]
+    fn test_cdylib_staticlib_emit_lto_and_dep_validation() {
+        let mut kit = Kit::new("cdylib-staticlib");
+        kit.pkg(
+            "pure_cdylib",
+            true,
+            "[lib]\ncrate-type = [\"cdylib\"]\n[dependencies]\nhelper = { path = \"../helper\" }\n",
+            &[("src/lib.rs", ""), ("src/main.rs", "fn main() {}\n")],
+        )
+        .pkg(
+            "pure_static",
+            true,
+            "[lib]\ncrate-type = [\"staticlib\"]\n[dependencies]\nhelper = { path = \"../helper\" }\n",
+            &[("src/lib.rs", "")],
+        )
+        .pkg(
+            "mixed",
+            true,
+            "[lib]\ncrate-type = [\"cdylib\", \"rlib\"]\n[dependencies]\nhelper = { path = \"../helper\" }\n",
+            &[("src/lib.rs", ""), ("src/main.rs", "fn main() {}\n")],
+        )
+        .pkg(
+            "bad_consumer",
+            true,
+            "[dependencies]\npure_cdylib = { path = \"../pure_cdylib\" }\n",
+            &[("src/lib.rs", "")],
+        )
+        .pkg("helper", false, "", &[("src/lib.rs", "")]);
+
+        let mut lto_profiles = Profiles::default();
+        lto_profiles.release.lto = Some(xqua_eco_rust::build_manifest::Lto::True);
+
+        // Pure root cdylib + bin: lib emits dep-info,link, runs LTO, bin does NOT link own lib,
+        // doctests skipped in Test mode.
+        let (g, _) = testkit::graph(
+            kit.load(),
+            &["pure_cdylib"],
+            &lto_profiles,
+            ProfileName::Release,
+            Mode::Build,
+        )
+        .unwrap();
+        let lib = units_of(&g, "pure_cdylib", Target::Lib)[0];
+        let bin = units_of(&g, "pure_cdylib", Target::Bin(0))[0];
+        let helper = units_of(&g, "helper", Target::Lib)[0];
+        assert!(!g.has_rlib(lib));
+        assert!(g.has_cdylib(lib));
+        assert!(!g.has_staticlib(lib));
+        assert!(!g.is_pure_rlib(lib));
+        assert_eq!(g.units[lib].emit, "dep-info,link");
+        assert_eq!(g.units[lib].lto, Lto::Run(None));
+        assert_eq!(g.units[helper].lto, Lto::OnlyBitcode);
+        assert!(
+            g.units[bin].deps.iter().all(|d| d.unit != lib),
+            "bin must not link non-Rust-linkable own pure cdylib"
+        );
+
+        let (gt, _) = testkit::graph(
+            kit.load(),
+            &["pure_cdylib"],
+            &Profiles::default(),
+            ProfileName::Test,
+            Mode::Test,
+        )
+        .unwrap();
+        assert!(gt.doctests.is_empty(), "pure cdylib skips doctests");
+
+        // Pure root staticlib with LTO: runs LTO and helper is OnlyBitcode.
+        let (gs, _) = testkit::graph(
+            kit.load(),
+            &["pure_static"],
+            &lto_profiles,
+            ProfileName::Release,
+            Mode::Build,
+        )
+        .unwrap();
+        let slib = units_of(&gs, "pure_static", Target::Lib)[0];
+        assert!(gs.has_staticlib(slib));
+        assert!(!gs.has_rlib(slib));
+        assert_eq!(gs.units[slib].emit, "dep-info,link");
+        assert_eq!(gs.units[slib].lto, Lto::Run(None));
+
+        // Mixed rlib+cdylib: succeeds without LTO, emits dep-info,metadata,link, bin links own lib;
+        // refuses LTO true/fat with conformance.lto_shape.
+        let (gm, _) = testkit::graph(
+            kit.load(),
+            &["mixed"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            Mode::Build,
+        )
+        .unwrap();
+        let mlib = units_of(&gm, "mixed", Target::Lib)[0];
+        let mbin = units_of(&gm, "mixed", Target::Bin(0))[0];
+        assert!(gm.has_rlib(mlib));
+        assert!(gm.has_cdylib(mlib));
+        assert!(!gm.is_pure_rlib(mlib));
+        assert_eq!(gm.units[mlib].emit, "dep-info,metadata,link");
+        assert!(gm.units[mbin].deps.iter().any(|d| d.unit == mlib));
+
+        let err = testkit::graph(
+            kit.load(),
+            &["mixed"],
+            &lto_profiles,
+            ProfileName::Release,
+            Mode::Build,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "conformance.lto_shape");
+
+        // Workspace selecting both pure_cdylib and bad_consumer refuses conformance.target_kind.
+        let err = testkit::graph(
+            kit.load(),
+            &["pure_cdylib", "bad_consumer"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            Mode::Check,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "conformance.target_kind");
     }
 }

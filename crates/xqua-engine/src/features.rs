@@ -40,7 +40,7 @@ impl FeatureMap {
         let kind_ok = entry.kind != BuildDepKind::Dev || self.dev_roots.contains(&(pkg, host));
         pkgs[pkg].dep_pkgs[dep].is_some()
             && kind_ok
-            && pkgs[pkg].dep_platform_ok[dep]
+            && pkgs[pkg].dep_platform_ok(dep, host)
             && (!entry.optional || self.optional_on.contains(&(pkg, host, dep)))
     }
 }
@@ -171,7 +171,7 @@ impl Resolver<'_> {
         let dev_allowed = self.include_dev && self.map.dev_roots.contains(&(pkg, host));
         let Some(target) = self.pkgs[pkg].dep_pkgs[dep] else {
             if (entry.kind != BuildDepKind::Dev || dev_allowed)
-                && self.pkgs[pkg].dep_platform_ok[dep]
+                && self.pkgs[pkg].dep_platform_ok(dep, host)
             {
                 return Err(Error::operational(
                     "conformance.lock_mismatch",
@@ -183,7 +183,8 @@ impl Resolver<'_> {
             }
             return Ok(());
         };
-        if (entry.kind == BuildDepKind::Dev && !dev_allowed) || !self.pkgs[pkg].dep_platform_ok[dep]
+        if (entry.kind == BuildDepKind::Dev && !dev_allowed)
+            || !self.pkgs[pkg].dep_platform_ok(dep, host)
         {
             return Ok(());
         }
@@ -285,7 +286,7 @@ impl Resolver<'_> {
         let entry = &self.pkgs[pkg].manifest.deps[index];
         let (Some(target), true) = (
             self.pkgs[pkg].dep_pkgs[index],
-            self.pkgs[pkg].dep_platform_ok[index],
+            self.pkgs[pkg].dep_platform_ok(index, host),
         ) else {
             return Ok(());
         };
@@ -553,5 +554,83 @@ mod tests {
             .position(|d| d.kind == BuildDepKind::Dev)
             .unwrap();
         assert!(map.dep_active(&pkgs, pm, false, dev_idx));
+    }
+
+    #[test]
+    fn test_dual_platform_masks_host_vs_target() {
+        let mut kit = Kit::new("dual-platform");
+        kit.pkg(
+            "app",
+            true,
+            "[dependencies]\n\
+             target_dep = { path = \"../target_dep\" }\n\
+             host_only_dep = { path = \"../host_only_dep\" }\n\
+             pm = { path = \"../pm\" }\n\
+             [build-dependencies]\n\
+             bd = { path = \"../bd\" }\n",
+            &[("src/lib.rs", ""), ("build.rs", "fn main() {}\n")],
+        )
+        .pkg("target_dep", false, "", &[])
+        .pkg("host_only_dep", false, "", &[])
+        .pkg("bd", false, "", &[])
+        .pkg(
+            "pm",
+            false,
+            "[lib]\nproc-macro = true\n[dependencies]\nhost_only_dep = { path = \"../host_only_dep\" }\ntarget_dep = { path = \"../target_dep\" }\n",
+            &[],
+        );
+        let mut pkgs = kit.load();
+        let (app, target_dep, host_only_dep, bd, pm) = (
+            find(&pkgs, "app"),
+            find(&pkgs, "target_dep"),
+            find(&pkgs, "host_only_dep"),
+            find(&pkgs, "bd"),
+            find(&pkgs, "pm"),
+        );
+        // Simulate target = wasm32, host = linux:
+        // On `app`: `target_dep` and `bd` match target only; `host_only_dep` matches host only.
+        {
+            let p = &mut pkgs[app];
+            for (i, dep) in p.manifest.deps.iter().enumerate() {
+                match dep.name.as_str() {
+                    "target_dep" | "bd" => {
+                        p.dep_platform_ok_target[i] = true;
+                        p.dep_platform_ok_host[i] = false;
+                    }
+                    "host_only_dep" => {
+                        p.dep_platform_ok_target[i] = false;
+                        p.dep_platform_ok_host[i] = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // On `pm` (proc-macro, runs in host map): `host_only_dep` matches host only, `target_dep` matches target only.
+        {
+            let p = &mut pkgs[pm];
+            for (i, dep) in p.manifest.deps.iter().enumerate() {
+                match dep.name.as_str() {
+                    "host_only_dep" => {
+                        p.dep_platform_ok_target[i] = false;
+                        p.dep_platform_ok_host[i] = true;
+                    }
+                    "target_dep" => {
+                        p.dep_platform_ok_target[i] = true;
+                        p.dep_platform_ok_host[i] = false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let map = resolve(&pkgs, &roots(&pkgs, &["app"]), false).unwrap();
+        // `app` normal dep `target_dep` activates in target map; `host_only_dep` does not.
+        assert!(map.reached.contains(&(target_dep, false)));
+        assert!(!map.reached.contains(&(host_only_dep, false)));
+        // `[target.<cfg>.build-dependencies]` (`bd`) evaluates against target mask and activates in host map.
+        assert!(map.reached.contains(&(bd, true)));
+        // `pm` evaluates its deps against host mask: `host_only_dep` activates in host, `target_dep` does not.
+        assert!(map.reached.contains(&(host_only_dep, true)));
+        assert!(!map.reached.contains(&(target_dep, true)));
     }
 }

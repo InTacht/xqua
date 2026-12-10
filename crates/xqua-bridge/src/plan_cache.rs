@@ -148,14 +148,23 @@ fn marker_trusted(
         && live.ctime_ns < clock_ns - MARGIN_NS
 }
 
-/// Read every fresh cache file for this lock and target. `None` on a miss.
+/// Read every fresh cache file for this lock and the host target. `None` on a miss.
 pub fn load(host: &Host<'_>, home: &Home, ctx: &BridgeContext) -> Option<PlanCacheHit> {
+    load_for_target(host, home, ctx, xqua_eco_rust::HOST_TRIPLE)
+}
+
+/// Read every fresh cache file for this lock and `target`. `None` on a miss.
+pub fn load_for_target(
+    host: &Host<'_>,
+    home: &Home,
+    ctx: &BridgeContext,
+    target: &str,
+) -> Option<PlanCacheHit> {
     let cwd = ctx.root.join(ctx.cwd_rel.as_str());
     let (workspace_root, _) = manifest::discover_root(host, Some(&cwd)).ok()?;
     let lock_bytes = host.fs.read(&workspace_root.join("Cargo.lock")).ok()?;
     let vendor = vendor_id(&lock_bytes);
     let digest = lock_blake3(&lock_bytes);
-    let target = xqua_eco_rust::HOST_TRIPLE;
     let cache_dir = dir(home);
     let clock = snap_meta(&cache_dir.join("clock"))?;
     let vendor_dir = home.path("build/vendor/dirs").join(&vendor);
@@ -209,7 +218,7 @@ pub struct PlanCacheStore<'a> {
     pub vendor_id: &'a str,
     /// Exact `Cargo.lock` bytes.
     pub lock_bytes: &'a [u8],
-    /// Host target triple.
+    /// Target triple.
     pub target: &'a str,
     /// Digest of the cfg list.
     pub cfgs_digest: &'a str,

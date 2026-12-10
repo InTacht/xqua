@@ -8,22 +8,109 @@ use std::{
 
 use xqua_bridge::Purpose;
 use xqua_build::IN_ACTION_ENV;
+use xqua_eco_rust::{HOST_TRIPLE, cfg::Cfg};
 
 use crate::{
-    graph::{DoctestPlan, Lto, Target, UnitGraph, UnitMode},
+    graph::{CompileKind, DoctestPlan, Lto, Target, UnitGraph, UnitMode},
     lints::lint_flags,
     plan::EnginePlan,
     script::{Directives, LinkArgTarget, cfg_env, envify, is_artifact_path, search_path},
 };
 
-/// Fixed paths of one run.
+/// Output artifact kind for target-specific filename formatting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArtifactKind {
+    Bin,
+    Cdylib,
+    Staticlib,
+}
+
+/// Target naming facts derived from `rustc --print=cfg`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TargetNaming {
+    pub(crate) arch: String,
+    pub(crate) os: String,
+    pub(crate) env: String,
+}
+
+impl TargetNaming {
+    pub(crate) fn from_cfgs(cfgs: &[Cfg]) -> Self {
+        let mut arch = String::new();
+        let mut os = String::new();
+        let mut env = String::new();
+        for cfg in cfgs {
+            if let Cfg::KeyPair(key, value) = cfg {
+                match key.as_str() {
+                    "target_arch" => arch = value.clone(),
+                    "target_os" => os = value.clone(),
+                    "target_env" => env = value.clone(),
+                    _ => {}
+                }
+            }
+        }
+        TargetNaming { arch, os, env }
+    }
+}
+
+/// Target-specific output filename for a `cdylib`, `staticlib`, or `bin`/test.
+pub(crate) fn target_artifact_name(
+    naming: &TargetNaming,
+    kind: ArtifactKind,
+    base: &str,
+) -> String {
+    let is_wasm = matches!(naming.arch.as_str(), "wasm32" | "wasm64");
+    let is_windows = naming.os == "windows";
+    let is_apple = matches!(
+        naming.os.as_str(),
+        "macos" | "ios" | "tvos" | "watchos" | "visionos"
+    );
+    match kind {
+        ArtifactKind::Cdylib => {
+            if is_wasm {
+                format!("{base}.wasm")
+            } else if is_windows {
+                format!("{base}.dll")
+            } else if is_apple {
+                format!("lib{base}.dylib")
+            } else {
+                format!("lib{base}.so")
+            }
+        }
+        ArtifactKind::Staticlib => {
+            if is_windows && naming.env == "msvc" {
+                format!("{base}.lib")
+            } else {
+                format!("lib{base}.a")
+            }
+        }
+        ArtifactKind::Bin => {
+            if is_wasm {
+                format!("{base}.wasm")
+            } else if is_windows {
+                format!("{base}.exe")
+            } else {
+                base.to_string()
+            }
+        }
+    }
+}
+
+/// Fixed paths of one run, split between host and target when `--target` is set.
 #[derive(Clone, Debug)]
 pub(crate) struct Layout {
     pub(crate) engine_dir: PathBuf,
-    /// `<engine dir>/debug` or `<engine dir>/release`.
-    pub(crate) profile_dir: PathBuf,
-    pub(crate) deps: PathBuf,
-    pub(crate) units: PathBuf,
+    /// `<engine dir>/<profile-dir>`.
+    pub(crate) host_profile_dir: PathBuf,
+    pub(crate) host_deps: PathBuf,
+    pub(crate) host_build: PathBuf,
+    pub(crate) host_units: PathBuf,
+    /// `<engine dir>/<target>/<profile-dir>` when `explicit_target`, else `host_profile_dir`.
+    pub(crate) target_profile_dir: PathBuf,
+    pub(crate) target_deps: PathBuf,
+    pub(crate) target_build: PathBuf,
+    pub(crate) target_units: PathBuf,
+    pub(crate) host_naming: TargetNaming,
+    pub(crate) target_naming: TargetNaming,
     pub(crate) jobserver_auth: String,
     /// `<home>/build/shared/r`: shared run roots, artifact paths like the
     /// engine dir.
@@ -38,21 +125,59 @@ impl Layout {
             || (!self.store_runs.as_os_str().is_empty()
                 && is_artifact_path(value, &self.store_runs))
     }
-}
 
-impl Layout {
     pub(crate) fn new(plan: &EnginePlan) -> Self {
-        let profile_dir = plan.engine_dir.join(plan.profile.dir());
+        let host_profile_dir = plan.engine_dir.join(plan.profile.dir());
+        let target_profile_dir = if plan.explicit_target {
+            plan.engine_dir.join(&plan.target).join(plan.profile.dir())
+        } else {
+            host_profile_dir.clone()
+        };
         Layout {
             engine_dir: plan.engine_dir.clone(),
-            deps: profile_dir.join("deps"),
-            units: profile_dir.join("units"),
+            host_deps: host_profile_dir.join("deps"),
+            host_build: host_profile_dir.join("build"),
+            host_units: host_profile_dir.join("units"),
+            host_profile_dir,
+            target_deps: target_profile_dir.join("deps"),
+            target_build: target_profile_dir.join("build"),
+            target_units: target_profile_dir.join("units"),
+            target_profile_dir,
+            host_naming: TargetNaming::from_cfgs(&plan.host_cfgs),
+            target_naming: TargetNaming::from_cfgs(&plan.target_cfgs),
             jobserver_auth: format!(
                 "-j --jobserver-auth=fifo:{}",
                 plan.engine_dir.join("jobserver.fifo").display()
             ),
-            profile_dir,
             store_runs: PathBuf::new(),
+        }
+    }
+
+    pub(crate) fn deps_for(&self, kind: CompileKind) -> &Path {
+        match kind {
+            CompileKind::Host => &self.host_deps,
+            CompileKind::Target => &self.target_deps,
+        }
+    }
+
+    pub(crate) fn build_for(&self, kind: CompileKind) -> &Path {
+        match kind {
+            CompileKind::Host => &self.host_build,
+            CompileKind::Target => &self.target_build,
+        }
+    }
+
+    pub(crate) fn units_for(&self, kind: CompileKind) -> &Path {
+        match kind {
+            CompileKind::Host => &self.host_units,
+            CompileKind::Target => &self.target_units,
+        }
+    }
+
+    pub(crate) fn naming_for(&self, kind: CompileKind) -> &TargetNaming {
+        match kind {
+            CompileKind::Host => &self.host_naming,
+            CompileKind::Target => &self.target_naming,
         }
     }
 }
@@ -72,14 +197,18 @@ pub(crate) struct Invocation {
 pub(crate) struct Artifacts {
     pub(crate) out_dir: PathBuf,
     pub(crate) rmeta: Option<PathBuf>,
-    /// rlib, `.so`, bin, or build-script binary.
+    /// rlib, proc-macro `.so`, bin, test exe, or build-script binary.
     pub(crate) link: Option<PathBuf>,
+    /// Root `cdylib` output (Build mode only).
+    pub(crate) cdylib: Option<PathBuf>,
+    /// Root `staticlib` output (Build mode only).
+    pub(crate) staticlib: Option<PathBuf>,
     pub(crate) dep_info: PathBuf,
 }
 
 /// The build-script directory of a `CompileScript` unit.
 pub(crate) fn script_dir(graph: &UnitGraph, layout: &Layout, unit: usize) -> PathBuf {
-    layout.profile_dir.join("build").join(format!(
+    layout.build_for(graph.units[unit].key.kind).join(format!(
         "{}-{}",
         graph.pkg(unit).manifest.name,
         graph.units[unit].extra
@@ -90,8 +219,7 @@ pub(crate) fn script_dir(graph: &UnitGraph, layout: &Layout, unit: usize) -> Pat
 /// depth). A shared run's `OUT_DIR` is the same tail under its run root.
 pub(crate) fn out_dir(graph: &UnitGraph, layout: &Layout, run: usize) -> PathBuf {
     layout
-        .profile_dir
-        .join("build")
+        .build_for(graph.units[run].key.kind)
         .join(format!(
             "{}-{}",
             graph.pkg(run).manifest.name,
@@ -112,26 +240,50 @@ pub(crate) fn artifacts(graph: &UnitGraph, layout: &Layout, unit: usize) -> Arti
     let stem = format!("{crate_name}-{}", u.extra);
     let out_dir = match u.key.target {
         Target::BuildScript => script_dir(graph, layout, unit),
-        _ => layout.deps.clone(),
+        _ => layout.deps_for(u.key.kind).to_path_buf(),
     };
     let dep_info = out_dir.join(format!("{stem}.d"));
     let lib_meta = out_dir.join(format!("lib{stem}.rmeta"));
-    let (rmeta, link) = match (u.key.target, u.key.mode) {
-        (Target::Run, _) => (None, None),
-        (_, UnitMode::Check | UnitMode::Clippy) => (Some(lib_meta), None),
-        (Target::Lib, _) if graph.pkg(unit).is_proc_macro() => {
-            (None, Some(out_dir.join(format!("lib{stem}.so"))))
-        }
-        (Target::Lib, _) => (
-            Some(lib_meta),
-            Some(out_dir.join(format!("lib{stem}.rlib"))),
+    let naming = layout.naming_for(u.key.kind);
+    let (rmeta, link, cdylib, staticlib) = match (u.key.target, u.key.mode) {
+        (Target::Run, _) => (None, None, None, None),
+        (_, UnitMode::Check | UnitMode::Clippy) => (Some(lib_meta), None, None, None),
+        (Target::Lib, _) if graph.pkg(unit).is_proc_macro() => (
+            None,
+            Some(out_dir.join(target_artifact_name(
+                &layout.host_naming,
+                ArtifactKind::Cdylib,
+                &stem,
+            ))),
+            None,
+            None,
         ),
-        _ => (None, Some(out_dir.join(&stem))),
+        (Target::Lib, _) => {
+            let rmeta = graph.has_rlib(unit).then_some(lib_meta);
+            let link = graph
+                .has_rlib(unit)
+                .then(|| out_dir.join(format!("lib{stem}.rlib")));
+            let cdylib = graph
+                .has_cdylib(unit)
+                .then(|| out_dir.join(target_artifact_name(naming, ArtifactKind::Cdylib, &stem)));
+            let staticlib = graph.has_staticlib(unit).then(|| {
+                out_dir.join(target_artifact_name(naming, ArtifactKind::Staticlib, &stem))
+            });
+            (rmeta, link, cdylib, staticlib)
+        }
+        _ => (
+            None,
+            Some(out_dir.join(target_artifact_name(naming, ArtifactKind::Bin, &stem))),
+            None,
+            None,
+        ),
     };
     Artifacts {
         out_dir,
         rmeta,
         link,
+        cdylib,
+        staticlib,
         dep_info,
     }
 }
@@ -146,13 +298,13 @@ pub(crate) fn uses_rmeta(graph: &UnitGraph, consumer: usize, dep: usize) -> bool
         graph.units[dep].key.mode,
         UnitMode::Check | UnitMode::Clippy
     ) || matches!(c.key.mode, UnitMode::Check | UnitMode::Clippy)
-        || (graph.is_rlib(consumer) && c.key.mode == UnitMode::Build)
+        || (graph.is_pure_rlib(consumer) && c.key.mode == UnitMode::Build)
 }
 
 /// True when the unit links: it needs every transitive rlib complete.
 pub(crate) fn links(graph: &UnitGraph, unit: usize) -> bool {
     let u = &graph.units[unit];
-    u.key.target != Target::Run && u.key.mode == UnitMode::Build && !graph.is_rlib(unit)
+    u.key.target != Target::Run && u.key.mode == UnitMode::Build && !graph.is_pure_rlib(unit)
 }
 
 /// cargo's `build_map`: per unit, the `RunScript` units whose link
@@ -295,14 +447,15 @@ fn plugin_search_paths(
     runs: &[Option<Directives>],
 ) -> Vec<String> {
     let mut search = vec![
-        layout.deps.to_string_lossy().into_owned(),
+        layout.host_deps.to_string_lossy().into_owned(),
         toolchain_lib(plan).to_string_lossy().into_owned(),
     ];
     for &run in plugins {
         if let Some(Some(directives)) = runs.get(run) {
             for value in &directives.link_search {
                 let path = search_path(value);
-                if Path::new(path).starts_with(&layout.profile_dir)
+                if Path::new(path).starts_with(&layout.host_profile_dir)
+                    || Path::new(path).starts_with(&layout.target_profile_dir)
                     || (!layout.store_runs.as_os_str().is_empty()
                         && Path::new(path).starts_with(&layout.store_runs))
                 {
@@ -338,16 +491,18 @@ fn insert_bin_exes(
     active_features: &[String],
     env: &mut BTreeMap<String, String>,
 ) {
-    let bin_dir = plan.ctx.root.join("target").join(plan.profile.dir());
+    let bin_dir = plan.target_profile_dir();
+    let naming = TargetNaming::from_cfgs(&plan.target_cfgs);
     for bin in &m.bins {
         if bin
             .required_features
             .iter()
             .all(|f| active_features.iter().any(|af| af == f))
         {
+            let filename = target_artifact_name(&naming, ArtifactKind::Bin, &bin.name);
             env.insert(
                 format!("CARGO_BIN_EXE_{}", bin.name),
-                bin_dir.join(&bin.name).to_string_lossy().into_owned(),
+                bin_dir.join(filename).to_string_lossy().into_owned(),
             );
         }
     }
@@ -438,7 +593,10 @@ pub(crate) fn compile(
     if profile.opt_level != "0" {
         push(&["-C", &format!("opt-level={}", profile.opt_level)]);
     }
-    if profile.panic != "unwind" && !graph.target_for_host(unit) {
+    let omit_panic = u.host_only
+        || (plan.explicit_target && u.key.kind == CompileKind::Host)
+        || graph.target_for_host(unit);
+    if profile.panic != "unwind" && !omit_panic {
         push(&["-C", &format!("panic={}", profile.panic)]);
     }
     match &u.lto {
@@ -498,10 +656,26 @@ pub(crate) fn compile(
     push(&["-C", &format!("metadata={}", u.metadata)]);
     push(&["-C", &format!("extra-filename=-{}", u.extra)]);
     push(&["--out-dir", &art.out_dir.to_string_lossy()]);
+    if u.key.kind == CompileKind::Target {
+        push(&["--target", &plan.target]);
+    }
     if profile.strip != "none" && !profile.strip.is_empty() {
         push(&["-C", &format!("strip={}", profile.strip)]);
     }
-    push(&["-L", &format!("dependency={}", layout.deps.display())]);
+    match u.key.kind {
+        CompileKind::Target => {
+            push(&[
+                "-L",
+                &format!("dependency={}", layout.target_deps.display()),
+            ]);
+            if layout.host_deps != layout.target_deps {
+                push(&["-L", &format!("dependency={}", layout.host_deps.display())]);
+            }
+        }
+        CompileKind::Host => {
+            push(&["-L", &format!("dependency={}", layout.host_deps.display())]);
+        }
+    }
     for dep in &u.deps {
         let Some(name) = &dep.extern_name else {
             continue;
@@ -550,7 +724,10 @@ pub(crate) fn compile(
                     )
                 }
                 LinkArgTarget::Tests => matches!(u.key.target, Target::Test(_)),
-                LinkArgTarget::Cdylib | LinkArgTarget::Inert => false,
+                LinkArgTarget::Cdylib => {
+                    u.root && u.key.target == Target::Lib && graph.has_cdylib(unit)
+                }
+                LinkArgTarget::Inert => false,
             };
             if applies && own {
                 push(&["-C", &format!("link-arg={arg}")]);
@@ -737,8 +914,19 @@ pub(crate) fn script_env(
     for feature in &u.key.features {
         env.insert(format!("CARGO_FEATURE_{}", envify(feature)), "1".into());
     }
+    let is_host = u.key.kind == CompileKind::Host;
+    let unit_target = if is_host {
+        HOST_TRIPLE
+    } else {
+        plan.target.as_str()
+    };
+    let cfgs = if is_host {
+        &plan.host_cfgs
+    } else {
+        &plan.target_cfgs
+    };
     env.insert("CARGO_CFG_FEATURE".into(), u.key.features.join(","));
-    env.extend(cfg_env(&plan.cfgs, profile.debug_assertions));
+    env.extend(cfg_env(cfgs, profile.debug_assertions));
     env.insert("CARGO_ENCODED_RUSTFLAGS".into(), String::new());
     env.insert(
         "DEBUG".into(),
@@ -749,22 +937,22 @@ pub(crate) fn script_env(
         }
         .into(),
     );
-    env.insert("HOST".into(), plan.target.clone());
-    env.insert("TARGET".into(), plan.target.clone());
+    env.insert("HOST".into(), HOST_TRIPLE.into());
+    env.insert("TARGET".into(), unit_target.into());
     let host_lib = plan
         .sysroot
         .join("lib/rustlib")
-        .join(&plan.target)
+        .join(HOST_TRIPLE)
         .join("lib");
-    // cargo 1.97.1 puts the profile dir first for `build` and `test` commands
-    // (oracle probe: `check` and `clippy` omit it, `build`/`test` keep it).
-    // The keyed path omits that prefix so `check`, `clippy`, and `build` share
-    // one `bs_pre`.
-    let base_search = vec![layout.deps.clone(), host_lib, toolchain_lib(plan)];
+    // cargo 1.97.1 puts the host profile dir first for `build` and `test`
+    // commands (oracle probe: `check` and `clippy` omit it, `build`/`test`
+    // keep it). The keyed path omits that prefix so `check`, `clippy`, and
+    // `build` share one `bs_pre`.
+    let base_search = vec![layout.host_deps.clone(), host_lib, toolchain_lib(plan)];
     let base_ld = join_paths(&base_search);
     let exec_ld = if !matches!(plan.args.mode, crate::Mode::Check | crate::Mode::Clippy) {
         let mut exec_search = Vec::with_capacity(base_search.len() + 1);
-        exec_search.push(layout.profile_dir.clone());
+        exec_search.push(layout.host_profile_dir.clone());
         exec_search.extend(base_search);
         join_paths(&exec_search)
     } else {
@@ -774,7 +962,7 @@ pub(crate) fn script_env(
     env.insert("NUM_JOBS".into(), num_jobs.to_string());
     env.insert("OPT_LEVEL".into(), profile.opt_level.clone());
     env.insert("OUT_DIR".into(), out.to_string_lossy().into_owned());
-    env.insert("PROFILE".into(), plan.profile.dir().into());
+    env.insert("PROFILE".into(), profile.cargo_profile_env().into());
     env.insert(
         "RUSTC".into(),
         plan.inputs.toolchain.rustc.to_string_lossy().into_owned(),
@@ -906,7 +1094,13 @@ pub(crate) fn rustdoc_invocation(
     push(&["--crate-name", &dt.crate_name]);
     push(&["--test", &lib_src]);
     push(&["--test-run-directory", &m.dir.to_string_lossy()]);
-    push(&["-L", &format!("dependency={}", layout.deps.display())]);
+    push(&[
+        "-L",
+        &format!("dependency={}", layout.target_deps.display()),
+    ]);
+    if layout.host_deps != layout.target_deps {
+        push(&["-L", &format!("dependency={}", layout.host_deps.display())]);
+    }
     for value in sorted_native_search_paths(layout, &dt.to_link, runs) {
         push(&["-L", &value]);
     }
@@ -1072,7 +1266,9 @@ mod tests {
             graph,
             profile: ProfileName::Test,
             target: "x86_64-unknown-linux-gnu".into(),
-            cfgs: Vec::new(),
+            explicit_target: false,
+            host_cfgs: Vec::new(),
+            target_cfgs: Vec::new(),
             sysroot: PathBuf::from("/sysroot"),
             enginekey: "0".repeat(16),
             engine_dir: root.join("engine"),
@@ -1216,10 +1412,11 @@ mod tests {
             Some(kit.root.join("target/tmp").to_string_lossy().as_ref())
         );
 
-        // script_env includes layout.profile_dir in Mode::Test.
+        // script_env includes layout.host_profile_dir in Mode::Test.
         let senv = script_env(&plan, &layout, run_idx, &runs, &outs[run_idx], 1);
         assert!(
-            senv.exec["LD_LIBRARY_PATH"].starts_with(layout.profile_dir.to_string_lossy().as_ref())
+            senv.exec["LD_LIBRARY_PATH"]
+                .starts_with(layout.host_profile_dir.to_string_lossy().as_ref())
         );
 
         // rustdoc_invocation: always uses .link artifacts (never .rmeta), passes --test-args.
@@ -1353,8 +1550,8 @@ mod tests {
         plan.args.mode = crate::Mode::Build;
         let build = script_env(&plan, &layout, run, &runs, &out, 1);
         let tokens = crate::keys::Tokens::new(&[]);
-        let profile = format!("{}:", layout.profile_dir.display());
-        let deps = format!("{}:", layout.deps.display());
+        let profile = format!("{}:", layout.host_profile_dir.display());
+        let deps = format!("{}:", layout.host_deps.display());
         assert!(build.exec["LD_LIBRARY_PATH"].starts_with(&profile));
         assert!(check.exec["LD_LIBRARY_PATH"].starts_with(&deps));
         assert!(!check.exec["LD_LIBRARY_PATH"].starts_with(&profile));
@@ -1431,13 +1628,13 @@ mod tests {
         assert_eq!(bs_inv.program, PathBuf::from("/toolchain/bin/rustc"));
         assert_eq!(bs_inv.argv[0], "rustc");
         assert!(!bs_inv.env.contains_key("RUSTC_WORKSPACE_WRAPPER"));
-        // script_env omits profile_dir in Mode::Clippy, matching Mode::Check.
+        // script_env omits host_profile_dir in Mode::Clippy, matching Mode::Check.
         let run = (0..n)
             .find(|&u| plan.graph.units[u].key.target == Target::Run)
             .unwrap();
         let senv = script_env(&plan, &layout, run, &runs, &outs[run], 1);
-        let profile = format!("{}:", layout.profile_dir.display());
-        let deps = format!("{}:", layout.deps.display());
+        let profile = format!("{}:", layout.host_profile_dir.display());
+        let deps = format!("{}:", layout.host_deps.display());
         assert!(!senv.exec["LD_LIBRARY_PATH"].starts_with(&profile));
         assert!(senv.exec["LD_LIBRARY_PATH"].starts_with(&deps));
     }
@@ -1583,5 +1780,235 @@ mod tests {
         assert_eq!(crate_type_flags("dep_rlib"), ["--crate-type", "rlib"]);
         assert_eq!(crate_type_flags("dep_lib"), ["--crate-type", "lib"]);
         assert_eq!(crate_type_flags("dep_both"), ["--crate-type", "lib"]);
+    }
+
+    #[test]
+    fn test_target_artifact_name_matrix() {
+        let mk = |arch: &str, os: &str, env: &str| TargetNaming {
+            arch: arch.into(),
+            os: os.into(),
+            env: env.into(),
+        };
+        let wasm = mk("wasm32", "unknown", "");
+        assert_eq!(
+            target_artifact_name(&wasm, ArtifactKind::Cdylib, "app"),
+            "app.wasm"
+        );
+        assert_eq!(
+            target_artifact_name(&wasm, ArtifactKind::Staticlib, "app"),
+            "libapp.a"
+        );
+        assert_eq!(
+            target_artifact_name(&wasm, ArtifactKind::Bin, "app"),
+            "app.wasm"
+        );
+
+        let linux = mk("x86_64", "linux", "gnu");
+        assert_eq!(
+            target_artifact_name(&linux, ArtifactKind::Cdylib, "app"),
+            "libapp.so"
+        );
+        assert_eq!(
+            target_artifact_name(&linux, ArtifactKind::Staticlib, "app"),
+            "libapp.a"
+        );
+        assert_eq!(
+            target_artifact_name(&linux, ArtifactKind::Bin, "app"),
+            "app"
+        );
+
+        let win_msvc = mk("x86_64", "windows", "msvc");
+        assert_eq!(
+            target_artifact_name(&win_msvc, ArtifactKind::Cdylib, "app"),
+            "app.dll"
+        );
+        assert_eq!(
+            target_artifact_name(&win_msvc, ArtifactKind::Staticlib, "app"),
+            "app.lib"
+        );
+        assert_eq!(
+            target_artifact_name(&win_msvc, ArtifactKind::Bin, "app"),
+            "app.exe"
+        );
+
+        let win_gnu = mk("x86_64", "windows", "gnu");
+        assert_eq!(
+            target_artifact_name(&win_gnu, ArtifactKind::Staticlib, "app"),
+            "libapp.a"
+        );
+
+        let macos = mk("aarch64", "macos", "");
+        assert_eq!(
+            target_artifact_name(&macos, ArtifactKind::Cdylib, "app"),
+            "libapp.dylib"
+        );
+        assert_eq!(
+            target_artifact_name(&macos, ArtifactKind::Staticlib, "app"),
+            "libapp.a"
+        );
+        assert_eq!(
+            target_artifact_name(&macos, ArtifactKind::Bin, "app"),
+            "app"
+        );
+    }
+
+    #[test]
+    fn test_cross_wasm_cdylib_flags_artifacts_and_script_env() {
+        let mut kit = Kit::new("cross-wasm-args");
+        kit.pkg(
+            "web_app",
+            true,
+            "[lib]\ncrate-type = [\"cdylib\"]\n\
+             [dependencies]\npm = { path = \"../pm\" }\nhelper = { path = \"../helper\" }\n",
+            &[("src/lib.rs", ""), ("build.rs", "fn main() {}\n")],
+        )
+        .pkg("helper", false, "", &[("src/lib.rs", "")])
+        .pkg(
+            "pm",
+            false,
+            "[lib]\nproc-macro = true\n",
+            &[("src/lib.rs", "")],
+        );
+
+        let mut profiles = Profiles::default();
+        profiles.custom.insert(
+            "web".into(),
+            xqua_eco_rust::build_manifest::ProfileToml {
+                inherits: Some("release".into()),
+                opt_level: Some("z".into()),
+                panic: Some("abort".into()),
+                ..Default::default()
+            },
+        );
+        let argv_str = "xqua build -p web_app --profile web --target wasm32-unknown-unknown";
+        let argv: Vec<String> = argv_str.split_whitespace().map(str::to_string).collect();
+        let args = parse_engine_argv(&argv).unwrap().unwrap();
+        let (graph, _) = testkit::graph_args(
+            kit.load(),
+            &["web_app"],
+            &profiles,
+            ProfileName::Custom("web".into()),
+            &args,
+        )
+        .unwrap();
+        let mut plan = test_plan(&kit, argv_str, graph, Purpose::Dev);
+        plan.profile = ProfileName::Custom("web".into());
+        plan.target = "wasm32-unknown-unknown".into();
+        plan.explicit_target = true;
+        plan.host_cfgs = vec![
+            Cfg::KeyPair("target_arch".into(), "x86_64".into()),
+            Cfg::KeyPair("target_os".into(), "linux".into()),
+            Cfg::KeyPair("target_env".into(), "gnu".into()),
+        ];
+        plan.target_cfgs = vec![
+            Cfg::KeyPair("target_arch".into(), "wasm32".into()),
+            Cfg::KeyPair("target_os".into(), "unknown".into()),
+            Cfg::KeyPair("target_env".into(), String::new()),
+        ];
+        let layout = Layout::new(&plan);
+        let map = build_map(&plan.graph);
+        let n = plan.graph.units.len();
+        let mut runs: Vec<Option<Directives>> = vec![None; n];
+        let outs: Vec<PathBuf> = vec![kit.root.join("out"); n];
+        let run_idx = (0..n)
+            .find(|&u| plan.graph.units[u].key.target == Target::Run)
+            .unwrap();
+        let mut d = Directives::default();
+        d.link_args
+            .push((LinkArgTarget::Cdylib, "--export-dynamic".into()));
+        runs[run_idx] = Some(d);
+
+        let web = (0..n)
+            .find(|&u| {
+                plan.graph.pkg(u).manifest.name == "web_app"
+                    && plan.graph.units[u].key.target == Target::Lib
+            })
+            .unwrap();
+        let helper = (0..n)
+            .find(|&u| {
+                plan.graph.pkg(u).manifest.name == "helper"
+                    && plan.graph.units[u].key.target == Target::Lib
+            })
+            .unwrap();
+        let pm = (0..n)
+            .find(|&u| {
+                plan.graph.pkg(u).manifest.name == "pm"
+                    && plan.graph.units[u].key.target == Target::Lib
+            })
+            .unwrap();
+        let bs = (0..n)
+            .find(|&u| plan.graph.units[u].key.target == Target::BuildScript)
+            .unwrap();
+
+        // Artifacts & linking invariants for pure root cdylib on wasm32.
+        assert!(links(&plan.graph, web));
+        assert!(!links(&plan.graph, helper));
+        assert!(!uses_rmeta(&plan.graph, web, helper));
+        let web_art = artifacts(&plan.graph, &layout, web);
+        assert!(web_art.rmeta.is_none());
+        assert!(web_art.link.is_none());
+        assert!(web_art.staticlib.is_none());
+        assert!(
+            web_art
+                .cdylib
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(".wasm")
+        );
+        // Host build script keeps Linux host binary naming (no .wasm suffix).
+        let bs_art = artifacts(&plan.graph, &layout, bs);
+        assert!(
+            !bs_art
+                .link
+                .as_ref()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(".wasm")
+        );
+
+        // Target unit passes --target, dual -L dependency, -C panic=abort, and Cdylib link arg.
+        let web_inv = compile(&plan, &layout, &map, web, &runs, &outs);
+        assert!(
+            web_inv
+                .argv
+                .windows(2)
+                .any(|w| w == ["--target", "wasm32-unknown-unknown"])
+        );
+        assert!(
+            web_inv
+                .argv
+                .contains(&format!("dependency={}", layout.target_deps.display()))
+        );
+        assert!(
+            web_inv
+                .argv
+                .contains(&format!("dependency={}", layout.host_deps.display()))
+        );
+        assert!(web_inv.argv.contains(&"panic=abort".to_string()));
+        assert!(
+            web_inv
+                .argv
+                .contains(&"link-arg=--export-dynamic".to_string())
+        );
+
+        // Host proc-macro and build script omit --target and omit -C panic=abort.
+        for host_unit in [pm, bs] {
+            let inv = compile(&plan, &layout, &map, host_unit, &runs, &outs);
+            assert!(!inv.argv.contains(&"--target".to_string()));
+            assert!(!inv.argv.contains(&"panic=abort".to_string()));
+        }
+
+        // script_env carries HOST=linux, TARGET=wasm32, PROFILE=release, CARGO_CFG_TARGET_ARCH=wasm32,
+        // and host LD_LIBRARY_PATH.
+        let senv = script_env(&plan, &layout, run_idx, &runs, &outs[run_idx], 1);
+        assert_eq!(senv.exec["HOST"], HOST_TRIPLE);
+        assert_eq!(senv.exec["TARGET"], "wasm32-unknown-unknown");
+        assert_eq!(senv.exec["PROFILE"], "release");
+        assert_eq!(senv.exec["CARGO_CFG_TARGET_ARCH"], "wasm32");
+        assert!(senv.exec["LD_LIBRARY_PATH"].contains(HOST_TRIPLE));
+        assert!(!senv.exec["LD_LIBRARY_PATH"].contains("wasm32-unknown-unknown"));
     }
 }

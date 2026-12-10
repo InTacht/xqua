@@ -49,7 +49,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup toolchain install "$RUST_STABLE" --profile minimal --component clippy
-          rustup toolchain install "$RUST_ENGINE" --profile minimal --component clippy --component rustfmt
+          rustup toolchain install "$RUST_ENGINE" --profile minimal --component clippy --component rustfmt --target wasm32-unknown-unknown
           rustup toolchain install "$RUST_NIGHTLY" --profile minimal --component rustfmt
       - name: Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

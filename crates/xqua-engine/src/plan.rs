@@ -14,7 +14,7 @@ use xqua_bridge::{BridgeContext, ConfigFile, PlanInputs, Purpose};
 use xqua_build::{Budget, IN_ACTION_ENV, default_env};
 use xqua_cas::{
     Cas,
-    hash::{hash, hex_trunc},
+    hash::{hash, hex_encode, hex_trunc},
 };
 use xqua_eco_rust::{
     HOST_TRIPLE, LockSource,
@@ -55,7 +55,9 @@ pub struct EnginePlan {
     pub(crate) graph: UnitGraph,
     pub(crate) profile: ProfileName,
     pub(crate) target: String,
-    pub(crate) cfgs: Vec<Cfg>,
+    pub(crate) explicit_target: bool,
+    pub(crate) host_cfgs: Vec<Cfg>,
+    pub(crate) target_cfgs: Vec<Cfg>,
     pub(crate) sysroot: PathBuf,
     pub(crate) enginekey: String,
     pub(crate) engine_dir: PathBuf,
@@ -124,9 +126,21 @@ impl EnginePlan {
         &self.args
     }
 
+    /// Uplift directory: `<root>/target/<target>/<profile-dir>` when `--target`
+    /// was explicitly passed, else `<root>/target/<profile-dir>`.
+    pub fn target_profile_dir(&self) -> PathBuf {
+        let target_dir = self.ctx.root.join("target");
+        if self.explicit_target {
+            target_dir.join(&self.target).join(self.profile.dir())
+        } else {
+            target_dir.join(self.profile.dir())
+        }
+    }
+
     /// Root binary targets selected by this plan, in graph order.
     pub fn root_bins(&self) -> Vec<RootBin> {
-        let dest = self.ctx.root.join("target").join(self.profile.dir());
+        let dest = self.target_profile_dir();
+        let naming = rustc_args::TargetNaming::from_cfgs(&self.target_cfgs);
         let mut out = Vec::new();
         for u in &self.graph.units {
             if !u.root || u.key.mode != graph::UnitMode::Build {
@@ -137,10 +151,12 @@ impl EnginePlan {
             };
             let manifest = &self.graph.packages[u.key.pkg].manifest;
             let bin = &manifest.bins[index];
+            let filename =
+                rustc_args::target_artifact_name(&naming, rustc_args::ArtifactKind::Bin, &bin.name);
             out.push(RootBin {
                 package: manifest.name.clone(),
                 name: bin.name.clone(),
-                path: dest.join(&bin.name),
+                path: dest.join(filename),
                 manifest_dir: manifest.dir.clone(),
             });
         }
@@ -196,8 +212,19 @@ pub fn plan(
             "the native engine runs on Linux only",
         ));
     }
+    let explicit_target = args.target.is_some();
+    let target = args
+        .target
+        .clone()
+        .unwrap_or_else(|| HOST_TRIPLE.to_string());
+    if args.mode == crate::Mode::Test && target != HOST_TRIPLE && (!args.no_run || args.doc) {
+        return Err(refuse(
+            "conformance.cross_test_unsupported",
+            format!("cannot execute tests for non-host target `{target}`"),
+        ));
+    }
     let cached = if ctx.purpose == Purpose::Dev {
-        xqua_bridge::plan_cache::load(host, home, ctx)
+        xqua_bridge::plan_cache::load_for_target(host, home, ctx, &target)
     } else {
         None
     };
@@ -212,6 +239,9 @@ pub fn plan(
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
         .collect();
     check_env(&process_env, HOST_TRIPLE, args.mode)?;
+    if target != HOST_TRIPLE {
+        check_env(&process_env, &target, args.mode)?;
+    }
     // A gate builds from the engine's fixed environment only.
     let mut caller_env = match ctx.purpose {
         Purpose::Gate => BTreeMap::new(),
@@ -261,17 +291,22 @@ pub fn plan(
                 .collect::<Vec<_>>(),
         );
     }
-    let target = HOST_TRIPLE.to_string();
-    let (cfgs, sysroot) = host_cfg(host, home, &inputs)?;
-    check_configs(&inputs, &target, &cfgs)?;
-    let (profile, profile_name) = match (args.mode, args.release) {
-        (crate::Mode::Test, false) => (ProfileName::Test, "test"),
-        (crate::Mode::Test, true) => (ProfileName::Bench, "bench"),
-        (_, false) => (ProfileName::Dev, "dev"),
-        (_, true) => (ProfileName::Release, "release"),
+    let (host_cfgs, sysroot) = probe_cfg(host, home, &inputs, None)?;
+    let target_cfgs = if target == HOST_TRIPLE {
+        host_cfgs.clone()
+    } else {
+        let (cfgs, _) = probe_cfg(host, home, &inputs, Some(&target))?;
+        verify_target_std(host, &sysroot, &target)?;
+        cfgs
     };
+    check_configs(&inputs, HOST_TRIPLE, &host_cfgs)?;
+    if target != HOST_TRIPLE {
+        check_configs(&inputs, &target, &target_cfgs)?;
+    }
+    let profile = ProfileName::from_cli(args.mode, args.release, args.profile.as_deref());
     let root_manifest = inputs.workspace.manifest_path.clone();
-    let root = build_manifest::parse_root_for_profile(host, &root_manifest, Some(profile_name))?;
+    let root =
+        build_manifest::parse_root_for_profile(host, &root_manifest, Some(profile.as_str()))?;
     let enginekey = enginekey(
         &ctx.checkout_id,
         &inputs.toolchain.identity.id,
@@ -299,7 +334,16 @@ pub fn plan(
     } else {
         None
     };
-    let cfgs_digest = xqua_bridge::plan_cache::cfgs_digest(&cfgs);
+    let cfgs_digest = if target == HOST_TRIPLE {
+        xqua_bridge::plan_cache::cfgs_digest(&host_cfgs)
+    } else {
+        let host_d = xqua_bridge::plan_cache::cfgs_digest(&host_cfgs);
+        let target_d = xqua_bridge::plan_cache::cfgs_digest(&target_cfgs);
+        hex_encode(&hash(
+            "xqua/cfgs-cross/v1",
+            &[host_d.as_bytes(), target_d.as_bytes()],
+        ))
+    };
     let (registry_manifests, write_plan_cache) = match cached {
         Some(hit) if hit.manifests.contains_key(&cfgs_digest) => {
             (hit.manifests.get(&cfgs_digest).cloned(), false)
@@ -323,7 +367,9 @@ pub fn plan(
         graph: UnitGraph::pending(),
         profile,
         target,
-        cfgs,
+        explicit_target,
+        host_cfgs,
+        target_cfgs,
         sysroot,
         enginekey,
         engine_dir,
@@ -351,7 +397,9 @@ pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Re
         host,
         inputs,
         &plan.target,
-        &plan.cfgs,
+        &plan.target_cfgs,
+        HOST_TRIPLE,
+        &plan.host_cfgs,
         include_dev,
         plan.registry_manifests.as_ref(),
     )?;
@@ -404,10 +452,12 @@ pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Re
         &BuildInputs {
             features: &feature_map,
             profiles: &root.profiles,
-            profile: plan.profile,
+            profile: plan.profile.clone(),
             mode: args.mode,
             args,
             toolchain_id: &inputs.toolchain.identity.id,
+            target: &plan.target,
+            explicit_target: plan.explicit_target,
             selected: &selected,
         },
     )?;
@@ -442,49 +492,69 @@ pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Re
             continue;
         }
         let pkg = &plan.graph.packages[u.key.pkg];
-        if pkg.is_proc_macro() {
+        let Some(lib) = &pkg.manifest.lib else {
             continue;
-        }
-        if let Some(lib) = &pkg.manifest.lib {
-            let unsupported = if u.root {
-                lib.crate_types
+        };
+        let unsupported = if lib.proc_macro || lib.crate_types.iter().any(|ty| ty == "proc-macro") {
+            lib.crate_types.as_slice() != ["proc-macro"]
+        } else if u.root {
+            lib.crate_types.is_empty()
+                || lib
+                    .crate_types
                     .iter()
-                    .any(|ty| !matches!(ty.as_str(), "lib" | "rlib" | "proc-macro"))
-            } else {
-                rustc_args::rust_linkable_crate_type(&lib.crate_types).is_none()
-            };
-            if unsupported {
-                return Err(refuse(
-                    "conformance.target_kind",
-                    format!(
-                        "`{}` builds crate-type {:?}",
-                        pkg.manifest.name, lib.crate_types
-                    ),
-                ));
-            }
+                    .any(|ty| !matches!(ty.as_str(), "lib" | "rlib" | "cdylib" | "staticlib"))
+        } else {
+            rustc_args::rust_linkable_crate_type(&lib.crate_types).is_none()
+        };
+        if unsupported {
+            return Err(refuse(
+                "conformance.target_kind",
+                format!(
+                    "`{}` builds crate-type {:?}",
+                    pkg.manifest.name, lib.crate_types
+                ),
+            ));
         }
     }
     Ok(())
 }
 
-/// `rustc --print=sysroot --print=cfg`, cached per toolchain and target with
-/// `debug_assertions` removed (it is profile dependent).
-fn host_cfg(host: &Host<'_>, home: &Home, inputs: &PlanInputs) -> Result<(Vec<Cfg>, PathBuf)> {
-    let cache = home.path("build/engine/cfg").join(format!(
-        "{}-{}.txt",
-        inputs.toolchain.identity.id, HOST_TRIPLE
-    ));
+/// `rustc --print=sysroot --print=cfg [--target <triple>]`, cached per
+/// toolchain and target with `debug_assertions` removed (it is profile
+/// dependent).
+fn probe_cfg(
+    host: &Host<'_>,
+    home: &Home,
+    inputs: &PlanInputs,
+    triple: Option<&str>,
+) -> Result<(Vec<Cfg>, PathBuf)> {
+    let effective = triple.unwrap_or(HOST_TRIPLE);
+    let cache = home
+        .path("build/engine/cfg")
+        .join(format!("{}-{effective}.txt", inputs.toolchain.identity.id));
     let text = match host.fs.read(&cache) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(_) => {
             let mut cmd = std::process::Command::new(&inputs.toolchain.rustc);
-            cmd.args(["--print=sysroot", "--print=cfg"])
-                .env_clear()
+            cmd.args(["--print=sysroot", "--print=cfg"]);
+            if let Some(target) = triple {
+                cmd.args(["--target", target]);
+            }
+            cmd.env_clear()
                 .envs(default_env(&BTreeMap::new()))
                 .current_dir(&inputs.workspace_root);
             let output = xqua_os::spawn_probe(&mut cmd)
                 .map_err(|e| Error::from_io("engine.rustc_cfg", e))?;
             if !output.status.success() {
+                if triple.is_some() {
+                    return Err(Error::operational(
+                        "toolchain.target_missing",
+                        format!(
+                            "rustc --target {effective} failed: {}",
+                            String::from_utf8_lossy(&output.stderr).trim()
+                        ),
+                    ));
+                }
                 return Err(Error::operational(
                     "engine.rustc_cfg",
                     format!(
@@ -507,6 +577,27 @@ fn host_cfg(host: &Host<'_>, home: &Home, inputs: &PlanInputs) -> Result<(Vec<Cf
         .filter(|cfg| !matches!(cfg, Cfg::Name(name) if name == "debug_assertions"))
         .collect();
     Ok((cfgs, sysroot))
+}
+
+/// Fail closed when `<sysroot>/lib/rustlib/<target>/lib` has no `.rlib`
+/// (installed `rust-std` target component), even on a cfg-cache hit.
+fn verify_target_std(host: &Host<'_>, sysroot: &Path, target: &str) -> Result<()> {
+    let lib_dir = sysroot.join("lib/rustlib").join(target).join("lib");
+    let has_rlib = host.fs.read_dir(&lib_dir).ok().is_some_and(|entries| {
+        entries
+            .iter()
+            .any(|entry| !entry.is_dir && entry.name.ends_with(".rlib"))
+    });
+    if !has_rlib {
+        return Err(Error::operational(
+            "toolchain.target_missing",
+            format!(
+                "rust-std for target `{target}` is missing at {}; install it with `rustup target add {target}`",
+                lib_dir.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Names rustc 1.97.1 reads from its environment without recording them as
@@ -613,7 +704,7 @@ fn check_configs(inputs: &PlanInputs, triple: &str, cfgs: &[Cfg]) -> Result<()> 
             if refused {
                 return Err(refuse(
                     "conformance.rustflags",
-                    format!("{}: `{line}` applies to the host", config.path.display()),
+                    format!("{}: `{line}` applies to `{triple}`", config.path.display()),
                 ));
             }
         }
@@ -621,7 +712,7 @@ fn check_configs(inputs: &PlanInputs, triple: &str, cfgs: &[Cfg]) -> Result<()> 
             if target_name(line, "linker").is_some_and(|name| applies(&name)) {
                 return Err(refuse(
                     "conformance.linker",
-                    format!("{}: `{line}` applies to the host", config.path.display()),
+                    format!("{}: `{line}` applies to `{triple}`", config.path.display()),
                 ));
             }
         }
@@ -701,13 +792,17 @@ fn check_resolver(resolver: &Option<String>, packages: &[Package], root: &Path) 
     }
 }
 
-/// Every package reachable from the members through active host-matching
-/// edges, each manifest dependency mapped to exactly one lock entry.
+/// Every package reachable from the members through active host- or
+/// target-matching edges, each manifest dependency mapped to exactly one lock
+/// entry.
+#[allow(clippy::too_many_arguments)]
 fn load_packages(
     host: &Host<'_>,
     inputs: &PlanInputs,
-    triple: &str,
-    cfgs: &[Cfg],
+    target_triple: &str,
+    target_cfgs: &[Cfg],
+    host_triple: &str,
+    host_cfgs: &[Cfg],
     include_dev: bool,
     cached: Option<&BTreeMap<String, BuildManifest>>,
 ) -> Result<Vec<Package>> {
@@ -792,7 +887,8 @@ fn load_packages(
             member,
             registry,
             dep_pkgs: vec![None; count],
-            dep_platform_ok: vec![true; count],
+            dep_platform_ok_target: vec![true; count],
+            dep_platform_ok_host: vec![true; count],
             source_text,
         })
     };
@@ -815,13 +911,22 @@ fn load_packages(
         let lock_deps = &lock.packages[lidx].dependencies;
         for index in 0..packages[p].manifest.deps.len() {
             let entry = packages[p].manifest.deps[index].clone();
-            let platform_ok = entry
+            let ok_target = entry
                 .platform
                 .as_ref()
-                .is_none_or(|platform| platform.matches(triple, cfgs));
-            packages[p].dep_platform_ok[index] = platform_ok;
+                .is_none_or(|platform| platform.matches(target_triple, target_cfgs));
+            let ok_host = if target_triple == host_triple {
+                ok_target
+            } else {
+                entry
+                    .platform
+                    .as_ref()
+                    .is_none_or(|platform| platform.matches(host_triple, host_cfgs))
+            };
+            packages[p].dep_platform_ok_target[index] = ok_target;
+            packages[p].dep_platform_ok_host[index] = ok_host;
             let allow_dev = include_dev && packages[p].member;
-            if (entry.kind == BuildDepKind::Dev && !allow_dev) || !platform_ok {
+            if (entry.kind == BuildDepKind::Dev && !allow_dev) || !(ok_target || ok_host) {
                 continue;
             }
             let mut candidates: Vec<usize> = lock_deps

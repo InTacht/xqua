@@ -9,6 +9,7 @@ use std::{
 use xqua_eco_rust::{
     build_manifest::{
         BuildDepKind, BuildScript, FeatureValue, Lto, parse_build_manifest, parse_root,
+        parse_root_for_profile, validate_profile_name,
     },
     cfg::{Cfg, CfgExpr, Platform, parse_cfg, parse_cfg_list},
     manifest,
@@ -753,8 +754,6 @@ codegen-units = 2
 
 #[test]
 fn test_parse_root_for_profile_ignores_unreachable_custom_profiles() {
-    use xqua_eco_rust::build_manifest::parse_root_for_profile;
-
     let host = Host::real();
     let dir = xqua_test_support::scratch("profiles-active-chain");
     let manifest = dir.join("Cargo.toml");
@@ -790,6 +789,7 @@ lto = "thin"
     // Every built-in active profile succeeds while ignoring unreachable `[profile.web]`.
     for active in ["dev", "release", "test", "bench"] {
         let root = parse_root_for_profile(&host, &manifest, Some(active)).expect(active);
+        assert!(root.profiles.custom.is_empty(), "active={active}");
         if matches!(active, "dev" | "test") {
             assert_eq!(
                 root.profiles
@@ -803,11 +803,11 @@ lto = "thin"
         }
     }
 
-    // Unknown active profile is refused.
+    // Active `web` hits its unsupported `lto = "thin"` and is refused.
     let err = parse_root_for_profile(&host, &manifest, Some("web")).expect_err("active web");
     assert_eq!(err.code, "conformance.profile_key");
 
-    // Active `test` inheriting a custom profile is refused; `dev` still succeeds.
+    // Active `test` inheriting a valid custom profile resolves it; `dev` still ignores both.
     let dir2 = xqua_test_support::scratch("profiles-active-inherits-custom");
     let manifest2 = dir2.join("Cargo.toml");
     write(
@@ -824,13 +824,45 @@ inherits = "web"
 
 [profile.web]
 inherits = "release"
+opt-level = "z"
 "#,
     );
-    parse_root_for_profile(&host, &manifest2, Some("dev")).expect("dev ignores test");
-    let err = parse_root_for_profile(&host, &manifest2, Some("test"))
-        .expect_err("test inherits custom web");
+    let dev_root =
+        parse_root_for_profile(&host, &manifest2, Some("dev")).expect("dev ignores test");
+    assert!(dev_root.profiles.custom.is_empty());
+    let test_root =
+        parse_root_for_profile(&host, &manifest2, Some("test")).expect("test inherits custom web");
+    assert_eq!(test_root.profiles.test.inherits.as_deref(), Some("web"));
+    assert_eq!(
+        test_root.profiles.custom["web"].opt_level.as_deref(),
+        Some("z")
+    );
+    assert_eq!(
+        test_root.profiles.custom["web"].inherits.as_deref(),
+        Some("release")
+    );
+
+    // Active `test` inheriting a missing custom profile fails while `dev` ignores it.
+    let dir2b = xqua_test_support::scratch("profiles-active-inherits-missing");
+    let manifest2b = dir2b.join("Cargo.toml");
+    write(
+        &dir2b,
+        "Cargo.toml",
+        r#"[workspace]
+members = []
+
+[profile.dev]
+opt-level = 0
+
+[profile.test]
+inherits = "missing"
+"#,
+    );
+    parse_root_for_profile(&host, &manifest2b, Some("dev")).expect("dev ignores test");
+    let err = parse_root_for_profile(&host, &manifest2b, Some("test"))
+        .expect_err("test inherits missing");
     assert_eq!(err.code, "conformance.profile_key");
-    assert!(err.message.contains("web"), "{}", err.message);
+    assert!(err.message.contains("missing"), "{}", err.message);
 
     // Active `test` inheriting `bench` inheriting `test` fails with cycle.
     let dir3 = xqua_test_support::scratch("profiles-active-cycle");
@@ -864,4 +896,236 @@ inherits = "test"
     );
     let err = parse_root_for_profile(&host, &manifest4, Some("dev")).expect_err("non-table");
     assert_eq!(err.code, "manifest.parse");
+}
+
+#[test]
+fn test_validate_profile_name() {
+    for ok in [
+        "dev",
+        "release",
+        "test",
+        "bench",
+        "web",
+        "release-lto",
+        "fast_dev",
+        "A1_b-2",
+        "_leading",
+        "0num",
+    ] {
+        validate_profile_name(ok).unwrap_or_else(|e| panic!("expected {ok:?} ok: {e:?}"));
+    }
+
+    for bad in [
+        "",
+        "-",
+        "-web",
+        "web/wasm",
+        "web.1",
+        "web space",
+        "web@1",
+        "caf\u{00e9}",
+        "debug",
+        "doc",
+        "build",
+        "check",
+        "rustc",
+        "rustdoc",
+        "deps",
+        "examples",
+        "incremental",
+    ] {
+        let err = validate_profile_name(bad).expect_err(bad);
+        assert_eq!(err.code, "conformance.profile_key", "{bad:?}");
+    }
+}
+
+#[test]
+fn test_parse_root_for_profile_custom_profiles() {
+    let host = Host::real();
+
+    // 1. Valid custom profile inheriting release, chained custom profiles, and
+    // unreachable broken custom profile ignored.
+    let dir = xqua_test_support::scratch("profiles-custom-valid");
+    let manifest = dir.join("Cargo.toml");
+    write(
+        &dir,
+        "Cargo.toml",
+        r#"[workspace]
+members = []
+
+[profile.release]
+codegen-units = 1
+
+[profile.web]
+inherits = "release"
+opt-level = "z"
+lto = true
+strip = true
+panic = "abort"
+
+[profile.web.package."*"]
+opt-level = "s"
+
+[profile.web.build-override]
+opt-level = 1
+
+[profile.web-min]
+inherits = "web"
+debug = false
+
+[profile.broken]
+opt-level = "z"
+lto = "thin"
+dir-name = "bad"
+"#,
+    );
+
+    let web = parse_root_for_profile(&host, &manifest, Some("web")).expect("web");
+    assert_eq!(web.profiles.release.codegen_units, Some(1));
+    assert_eq!(web.profiles.custom.len(), 1);
+    let web_toml = &web.profiles.custom["web"];
+    assert_eq!(web_toml.inherits.as_deref(), Some("release"));
+    assert_eq!(web_toml.opt_level.as_deref(), Some("z"));
+    assert_eq!(web_toml.lto, Some(Lto::True));
+    assert_eq!(web_toml.strip.as_deref(), Some("symbols"));
+    assert_eq!(web_toml.panic.as_deref(), Some("abort"));
+    assert_eq!(web_toml.package["*"].opt_level.as_deref(), Some("s"));
+    assert_eq!(
+        web_toml
+            .build_override
+            .as_ref()
+            .and_then(|o| o.opt_level.as_deref()),
+        Some("1")
+    );
+    assert!(!web.profiles.custom.contains_key("broken"));
+    assert!(!web.profiles.custom.contains_key("web-min"));
+
+    let web_min = parse_root_for_profile(&host, &manifest, Some("web-min")).expect("web-min");
+    assert_eq!(web_min.profiles.custom.len(), 2);
+    assert_eq!(
+        web_min.profiles.custom["web-min"].inherits.as_deref(),
+        Some("web")
+    );
+    assert_eq!(
+        web_min.profiles.custom["web-min"].debug.as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        web_min.profiles.custom["web"].inherits.as_deref(),
+        Some("release")
+    );
+    assert!(!web_min.profiles.custom.contains_key("broken"));
+
+    // 2. Missing custom profile (active or intermediate parent).
+    let err = parse_root_for_profile(&host, &manifest, Some("nope")).expect_err("missing active");
+    assert_eq!(err.code, "conformance.profile_key");
+    assert!(err.message.contains("nope"), "{}", err.message);
+
+    let dir_missing = xqua_test_support::scratch("profiles-custom-missing-parent");
+    write(
+        &dir_missing,
+        "Cargo.toml",
+        "[workspace]\nmembers = []\n\n[profile.web]\ninherits = \"ghost\"\n",
+    );
+    let err = parse_root_for_profile(&host, &dir_missing.join("Cargo.toml"), Some("web"))
+        .expect_err("missing parent");
+    assert_eq!(err.code, "conformance.profile_key");
+    assert!(err.message.contains("ghost"), "{}", err.message);
+
+    // 3. Custom profile missing `inherits`.
+    let dir_no_inherits = xqua_test_support::scratch("profiles-custom-no-inherits");
+    write(
+        &dir_no_inherits,
+        "Cargo.toml",
+        "[workspace]\nmembers = []\n\n[profile.web]\nopt-level = \"z\"\n",
+    );
+    let err = parse_root_for_profile(&host, &dir_no_inherits.join("Cargo.toml"), Some("web"))
+        .expect_err("missing inherits");
+    assert_eq!(err.code, "conformance.profile_key");
+    assert!(err.message.contains("inherits"), "{}", err.message);
+
+    // 4. Cycles: self, mutual, 3-node, and built-in/custom.
+    for (body, active) in [
+        ("[profile.a]\ninherits = \"a\"\n", "a"),
+        (
+            "[profile.a]\ninherits = \"b\"\n[profile.b]\ninherits = \"a\"\n",
+            "a",
+        ),
+        (
+            "[profile.a]\ninherits = \"b\"\n[profile.b]\ninherits = \"c\"\n[profile.c]\ninherits = \"a\"\n",
+            "a",
+        ),
+        (
+            "[profile.test]\ninherits = \"a\"\n[profile.a]\ninherits = \"test\"\n",
+            "a",
+        ),
+    ] {
+        let d = xqua_test_support::scratch("profiles-custom-cycle");
+        write(
+            &d,
+            "Cargo.toml",
+            &format!("[workspace]\nmembers = []\n\n{body}"),
+        );
+        let err =
+            parse_root_for_profile(&host, &d.join("Cargo.toml"), Some(active)).expect_err(body);
+        assert_eq!(err.code, "conformance.profile_key", "{body}");
+        assert!(err.message.contains("cycle"), "{body}: {}", err.message);
+    }
+
+    // 5. Depth cap: 15 custom + release = 16 ok; 16 custom + release = 17 refused.
+    let mut chain_ok = String::from("[workspace]\nmembers = []\n\n");
+    for i in 1..=15 {
+        let parent = if i == 15 {
+            "release".to_string()
+        } else {
+            format!("p{}", i + 1)
+        };
+        chain_ok.push_str(&format!("[profile.p{i}]\ninherits = \"{parent}\"\n"));
+    }
+    let dir_depth_ok = xqua_test_support::scratch("profiles-custom-depth-16");
+    write(&dir_depth_ok, "Cargo.toml", &chain_ok);
+    let ok_root = parse_root_for_profile(&host, &dir_depth_ok.join("Cargo.toml"), Some("p1"))
+        .expect("depth 16 ok");
+    assert_eq!(ok_root.profiles.custom.len(), 15);
+
+    let mut chain_too_deep = String::from("[workspace]\nmembers = []\n\n");
+    for i in 1..=16 {
+        let parent = if i == 16 {
+            "release".to_string()
+        } else {
+            format!("p{}", i + 1)
+        };
+        chain_too_deep.push_str(&format!("[profile.p{i}]\ninherits = \"{parent}\"\n"));
+    }
+    let dir_depth_bad = xqua_test_support::scratch("profiles-custom-depth-17");
+    write(&dir_depth_bad, "Cargo.toml", &chain_too_deep);
+    let err = parse_root_for_profile(&host, &dir_depth_bad.join("Cargo.toml"), Some("p1"))
+        .expect_err("depth > 16");
+    assert_eq!(err.code, "conformance.profile_key");
+    assert!(err.message.contains("depth"), "{}", err.message);
+
+    // 6. Reserved names rejected as active profile and as `inherits` target.
+    for reserved in [
+        "debug",
+        "doc",
+        "build",
+        "check",
+        "rustc",
+        "rustdoc",
+        "deps",
+        "examples",
+        "incremental",
+    ] {
+        let err = parse_root_for_profile(&host, &manifest, Some(reserved)).expect_err(reserved);
+        assert_eq!(err.code, "conformance.profile_key", "{reserved}");
+    }
+    let dir_res_parent = xqua_test_support::scratch("profiles-custom-reserved-parent");
+    write(
+        &dir_res_parent,
+        "Cargo.toml",
+        "[workspace]\nmembers = []\n\n[profile.web]\ninherits = \"debug\"\n",
+    );
+    let err = parse_root_for_profile(&host, &dir_res_parent.join("Cargo.toml"), Some("web"))
+        .expect_err("reserved parent");
+    assert_eq!(err.code, "conformance.profile_key");
 }
