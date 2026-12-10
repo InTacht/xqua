@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-10
+
 ### Added
 
+- `xqua-os`, `xqua-engine`, `xqua-build`, `xqua-bridge`, `xqua-eco-rust`, and `xqua-cli`: enable the native build engine on macOS and Windows alongside Linux, adding Win32 named-semaphore jobserver, Job Object process-tree cancellation, symlink-safe file metadata, NTFS/APFS mtime and case-sensitivity probes, Homebrew `rustup` proxy detection, `xcrun`/MSVC linker identity, `DYLD_FALLBACK_LIBRARY_PATH`/`PATH` dylib handling, and portable integration tests (#32).
+- `xqua-engine`, `xqua-eco-rust`, and `xqua-bridge`: support custom Cargo profiles (`--profile <name>`), root `cdylib`/`staticlib` library targets, and `--target <triple>` cross-compilation (including `wasm32-unknown-unknown` with host proc-macros and build scripts) (#34).
+- `xqua-cli`: add `xqua lock --update` to resolve and update `Cargo.lock` via the adopted toolchain's `cargo` inside an isolated ephemeral `CARGO_HOME` and Landlock sandbox, keeping `xqua.lock` read-only and rolling back atomically on failure (#31).
 - `xqua-cli`: add `xqua fmt` wrapping `cargo fmt` with `--toolchain`, `--check`, `--all`, `--in`, `--sandbox`, `--json`, and pass-through `-- <rustfmt-args>...`, resolving toolchains without mutating `xqua.lock`, enforcing read-only vs read-write workspace Landlock mounts, and bypassing the action cache (#27).
 - `xqua-cli`, `xqua-engine`, `xqua-build`, and `xqua-os`: add `xqua exec` and shorthand `xqua xtask` to build a single workspace binary on the native engine and execute it lock-free with forwarded arguments, stdio, Landlock sandbox (`--sandbox`, `--network`), signal cancellation, and `--json` envelope reporting (#28).
 
