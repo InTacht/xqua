@@ -114,8 +114,29 @@ pub trait Fs: Send + Sync {
     }
     /// List a directory.
     fn read_dir(&self, p: &Path) -> io::Result<Vec<DirEntry>>;
+    /// List a directory, rejecting non-UTF-8 filenames with `InvalidData`.
+    fn read_dir_strict(&self, p: &Path) -> io::Result<Vec<DirEntry>> {
+        self.read_dir(p)
+    }
     /// Metadata for a path.
     fn metadata(&self, p: &Path) -> io::Result<Meta>;
+    /// True when `p` exists and is a symlink or Windows reparse point.
+    /// Defaults fail-closed (`Unsupported`) so seams cannot silently bypass
+    /// symlink checks.
+    fn is_symlink(&self, _p: &Path) -> io::Result<bool> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this seam cannot check symlinks",
+        ))
+    }
+    /// True when `p` exists and is a regular file (never a symlink, directory,
+    /// FIFO, socket, or device node). Defaults fail-closed (`Unsupported`).
+    fn is_regular_file(&self, _p: &Path) -> io::Result<bool> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this seam cannot check file kind",
+        ))
+    }
     /// Create a directory and all missing parents.
     fn create_dir_all(&self, p: &Path) -> io::Result<()>;
     /// Create a brand new file. Fails when the path exists.
@@ -153,6 +174,14 @@ pub trait Fs: Send + Sync {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
     /// Remove one file.
     fn remove_file(&self, p: &Path) -> io::Result<()>;
+    /// Remove a directory tree, clearing read-only attributes without following
+    /// symlinks or junctions.
+    fn remove_dir_all(&self, _p: &Path) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this seam cannot remove directories",
+        ))
+    }
     /// Hard link `from` to `to`.
     fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()>;
     /// Toggle the read-only attribute.

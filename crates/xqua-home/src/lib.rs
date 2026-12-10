@@ -70,6 +70,9 @@ pub const HOME_DIRS: &[&str] = &[
     "intel/commits",
     "intel/locks",
     "intel/used",
+    "loops/packs",
+    "loops/staging",
+    "loops/locks",
     "run",
 ];
 

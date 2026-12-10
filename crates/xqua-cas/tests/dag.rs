@@ -80,6 +80,7 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
             "xqua-git",
             "xqua-home",
             "xqua-intel",
+            "xqua-loops",
             "xqua-mcp",
             "xqua-os",
             "xqua-record",
@@ -88,6 +89,16 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
             "xqua-workspace",
         ],
         "xqua-mcp" => &["serde", "serde_json"],
+        "xqua-loops" => &[
+            "hex",
+            "serde",
+            "serde_json",
+            "sha2",
+            "toml_edit",
+            "xqua-cas",
+            "xqua-home",
+            "xqua-os",
+        ],
         "xqua-intel" => &[
             "proc-macro2",
             "quote",
@@ -398,5 +409,30 @@ fn test_dag_allowlist_rejects_new_edges() {
         )
         .is_err(),
         "xqua-os-sim must stay dev-only"
+    );
+    // xqua-loops stays offline, independent of xqua-workspace and xqua-os-sim.
+    assert!(
+        check_crate(
+            "xqua-loops",
+            "[dependencies]\nureq = { workspace = true }\n"
+        )
+        .is_err(),
+        "xqua-loops -> ureq is refused"
+    );
+    assert!(
+        check_crate(
+            "xqua-loops",
+            "[dependencies]\nxqua-workspace = { workspace = true }\n"
+        )
+        .is_err(),
+        "xqua-loops -> xqua-workspace is refused"
+    );
+    assert!(
+        check_crate(
+            "xqua-loops",
+            "[dependencies]\nxqua-os-sim = { workspace = true }\n"
+        )
+        .is_err(),
+        "xqua-loops -> xqua-os-sim is refused"
     );
 }

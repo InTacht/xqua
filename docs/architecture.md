@@ -1,6 +1,6 @@
 # Architecture
 
-`xqua` is organized as a 20-crate Rust workspace (edition 2024, MSRV 1.97) backing a single user-facing CLI (`xqua`) and an optional Unix-socket daemon (`xquad`). Every production subsystem separates pure domain logic from operating-system side effects behind a single injected seam (`xqua_os::Host`), uses one framed BLAKE3 content-ID scheme, and enforces a strict global file-lock rank order at runtime.
+`xqua` is organized as a 21-crate Rust workspace (edition 2024, MSRV 1.97) backing a single user-facing CLI (`xqua`) and an optional Unix-socket daemon (`xquad`). Every production subsystem separates pure domain logic from operating-system side effects behind a single injected seam (`xqua_os::Host`), uses one framed BLAKE3 content-ID scheme, and enforces a strict global file-lock rank order at runtime.
 
 ## Workspace Layout and Dependency DAG
 
@@ -24,6 +24,7 @@
 | `xqua-bridge` | Library | Safe Rust | `--via cargo` compatibility bridge: plan/refusal checks, read-only vendor directory, per-checkout cargo build directory, GC, and receipts. |
 | `xqua-engine` | Library | `#![forbid(unsafe_code)]` | Native content-keyed build and test engine (`xqua build`, `check`, `test`): unit graph, keys, capacity grants, jobserver FIFO, stat caches, shared registry output store, doctests, and binary uplift. |
 | `xqua-intel` | Library | `#![forbid(unsafe_code)]` | Offline per-commit Rust symbol index (`<home>/intel/commits/`), pure `GitTreeFs` commit indexing, in-memory worktree overlay, and conservative affected-test impact analysis (`xqua intel`, `xqua test --affected`). |
+| `xqua-loops` | Library | `#![forbid(unsafe_code)]` | Content-addressed loop pack store (`<home>/loops/`), canonical SHA-256 hashing (`xqua/loop-pack/v1`), byte-budget enforcement, and deterministic workspace agent projections (`xqua loops`, `xqua agents sync`). |
 | `xqua-cli` | `xqua` binary | Safe Rust | Top-level CLI dispatch, JSON envelope (`v: 1`), supervisor entrypoint, and self-update (`xqua upgrade`). |
 | `xqua-test-support` | Test-only library | Safe Rust | Isolated target-directory homes, lock fixtures, and `std`-only HTTP/1.1 fixture registry. Zero production dependencies. |
 
@@ -35,6 +36,7 @@ xqua-cli
  ├── xqua-daemon ── xqua-build
  ├── xqua-session ── xqua-workspace ── xqua-git ── (xqua-cas hash only)
  ├── xqua-intel ── xqua-eco-rust, xqua-git, xqua-home, (xqua-cas hash only)
+ ├── xqua-loops ── xqua-home, xqua-os, (xqua-cas canonical_json/is_hex64 only)
  ├── xqua-engine ── xqua-bridge ── xqua-fetch ── xqua-eco-rust ── (xqua-cas hash only)
  └── xqua-record ── xqua-cas ── xqua-home ── xqua-os (libc / windows-sys)
 
@@ -163,6 +165,7 @@ Canonical JSON (`canonical_json`) encodes UTF-8 with lexicographically sorted ke
 | `xqua/intel-payload/v1` | 64 | Canonical JSON integrity hash for `BaseIndexFile` |
 | `xqua/intel-file/v1` | 64 | Source file content digest in `FileIndex` |
 | `xqua/intel-nontest/v1` | 64 | Span-independent non-`#[cfg(test)]` AST digest |
+| `xqua/loop-pack/v1` | 64 | Canonical loop pack content digest (SHA-256) |
 
 `session_id` is 16 OS-random bytes encoded as 32 lowercase hex characters.
 
@@ -189,6 +192,8 @@ Contended blocking waits (`lock_with`) block in the kernel on a duplicate file d
 | `30` | `cas/gc.lock` | CAS mark-and-sweep garbage collection |
 | `31` | `intel/locks/gc.lock` | Code-intelligence base index LRU eviction |
 | `32` | `intel/locks/<2-hex>.lock` | Per-shard code-intelligence base index read/build/heal |
+| `33` | `loops/locks/store.lock` | Loop pack store `index.json` updates and `loops/staging/` orphan sweep |
+| `34` | `loops/locks/<2-hex>.lock` | Per-shard loop pack publish, verify, and read lock |
 | `35` | `run/slots/<n>.lock` | Cross-process job concurrency slot |
 | `50` | `cas/locks/<k[0..2]>/<k>` | CAS blob or tree publish/verify lock |
 | `60` | `cas/packs/<pack_id>.lock` | CAS record pack append/truncate/quarantine |

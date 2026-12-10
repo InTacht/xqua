@@ -1008,6 +1008,7 @@ dependencies = [
  "xqua-git",
  "xqua-home",
  "xqua-intel",
+ "xqua-loops",
  "xqua-mcp",
  "xqua-os",
  "xqua-record",
@@ -1115,6 +1116,22 @@ dependencies = [
  "xqua-git",
  "xqua-home",
  "xqua-os",
+ "xqua-test-support",
+]
+
+[[package]]
+name = "xqua-loops"
+version = "0.2.0"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "toml_edit",
+ "xqua-cas",
+ "xqua-home",
+ "xqua-os",
+ "xqua-os-sim",
  "xqua-test-support",
 ]
 
