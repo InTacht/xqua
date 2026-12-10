@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use xqua_eco_rust::build_manifest::{BuildDepKind, FeatureValue};
+use xqua_eco_rust::build_manifest::{BuildDepKind, BuildManifest, FeatureValue};
 use xqua_os::{Error, Result};
 
 use crate::graph::Package;
@@ -98,14 +98,18 @@ pub(crate) fn resolve(
             }
             for entry in &pkgs[*pkg].manifest.deps {
                 if entry.optional && (entry.kind != BuildDepKind::Dev || include_dev) {
-                    values.push(FeatureValue::Dep(entry.name.clone()));
+                    if is_implicit_optional_feature(&pkgs[*pkg].manifest, &entry.name) {
+                        values.push(FeatureValue::Feature(entry.name.clone()));
+                    } else {
+                        values.push(FeatureValue::Dep(entry.name.clone()));
+                    }
                 }
             }
         }
         for value in &values {
             if let FeatureValue::Feature(name) = value
                 && !pkgs[*pkg].manifest.features.contains_key(name)
-                && !is_optional_dep_name(&pkgs[*pkg], name)
+                && !is_implicit_optional_feature(&pkgs[*pkg].manifest, name)
             {
                 return Err(Error::operational(
                     "build.feature_unknown",
@@ -124,11 +128,18 @@ pub(crate) fn resolve(
     Ok(resolver.map)
 }
 
-fn is_optional_dep_name(pkg: &Package, name: &str) -> bool {
-    pkg.manifest
+/// True when `name` is an optional dependency with an implicit feature
+/// (no entry in `[features]` names `dep:<name>`).
+pub(crate) fn is_implicit_optional_feature(manifest: &BuildManifest, name: &str) -> bool {
+    manifest
         .deps
         .iter()
-        .any(|entry| entry.optional && entry.name == name)
+        .any(|entry| entry.optional && entry.kind != BuildDepKind::Dev && entry.name == name)
+        && !manifest
+            .features
+            .values()
+            .flatten()
+            .any(|v| matches!(v, FeatureValue::Dep(dep) if dep == name))
 }
 
 impl Resolver<'_> {
@@ -221,7 +232,12 @@ impl Resolver<'_> {
             FeatureValue::Feature(name) => {
                 if self.pkgs[pkg].manifest.features.contains_key(name) {
                     self.activate_feature(pkg, host, name)
-                } else if is_optional_dep_name(&self.pkgs[pkg], name) {
+                } else if is_implicit_optional_feature(&self.pkgs[pkg].manifest, name) {
+                    self.map
+                        .feats
+                        .entry((pkg, host))
+                        .or_default()
+                        .insert(name.clone());
                     self.activate_dep(pkg, host, name)
                 } else {
                     Err(Error::operational(
@@ -253,6 +269,12 @@ impl Resolver<'_> {
                         if !*weak {
                             if self.pkgs[pkg].manifest.features.contains_key(dep) {
                                 self.activate_feature(pkg, host, dep)?;
+                            } else if is_implicit_optional_feature(&self.pkgs[pkg].manifest, dep) {
+                                self.map
+                                    .feats
+                                    .entry((pkg, host))
+                                    .or_default()
+                                    .insert(dep.clone());
                             }
                             self.activate_dep(pkg, host, dep)?;
                         }
@@ -632,5 +654,157 @@ mod tests {
         // `pm` evaluates its deps against host mask: `host_only_dep` activates in host, `target_dep` does not.
         assert!(map.reached.contains(&(host_only_dep, true)));
         assert!(!map.reached.contains(&(target_dep, true)));
+    }
+
+    #[test]
+    fn test_implicit_optional_dep_features_across_editions() {
+        for edition in ["2021", "2024"] {
+            let mut kit = Kit::new(&format!("implicit-opt-ed{edition}"));
+            kit.pkg_edition(
+                "consumer",
+                edition,
+                true,
+                "[dependencies]\n\
+                 hb = { path = \"../hb\", default-features = false, features = [\"inline-more\", \"allocator-api2\"] }\n\
+                 der = { path = \"../der\", features = [\"pem\"] }\n",
+                &[],
+            )
+            .pkg_edition(
+                "hb",
+                edition,
+                true,
+                "[features]\n\
+                 inline-more = []\n\
+                 via-sub = [\"allocator-api2/subf\"]\n\
+                 via-weak = [\"allocator-api2?/subf\"]\n\
+                 via-dep = [\"dep:suppressed\"]\n\
+                 via-suppressed-sub = [\"suppressed/subf\"]\n\
+                 [dependencies]\n\
+                 allocator-api2 = { path = \"../allocator-api2\", optional = true }\n\
+                 suppressed = { path = \"../suppressed\", optional = true }\n",
+                &[],
+            )
+            .pkg_edition(
+                "der",
+                edition,
+                true,
+                "[features]\n\
+                 alloc = []\n\
+                 pem = [\"dep:pem-dep\", \"alloc\", \"zeroize\"]\n\
+                 [dependencies]\n\
+                 pem-dep = { path = \"../pem-dep\", optional = true }\n\
+                 zeroize = { path = \"../zeroize\", optional = true }\n",
+                &[],
+            )
+            .pkg_edition("allocator-api2", edition, false, "[features]\nsubf = []\n", &[])
+            .pkg_edition("suppressed", edition, false, "[features]\nsubf = []\n", &[])
+            .pkg_edition("pem-dep", edition, false, "", &[])
+            .pkg_edition("zeroize", edition, false, "", &[]);
+
+            let pkgs = kit.load();
+            let (_consumer, hb, der, alloc_api, suppressed, pem_dep, zeroize) = (
+                find(&pkgs, "consumer"),
+                find(&pkgs, "hb"),
+                find(&pkgs, "der"),
+                find(&pkgs, "allocator-api2"),
+                find(&pkgs, "suppressed"),
+                find(&pkgs, "pem-dep"),
+                find(&pkgs, "zeroize"),
+            );
+            let hb_alloc_dep = pkgs[hb]
+                .manifest
+                .deps
+                .iter()
+                .position(|d| d.name == "allocator-api2")
+                .unwrap();
+            let hb_sup_dep = pkgs[hb]
+                .manifest
+                .deps
+                .iter()
+                .position(|d| d.name == "suppressed")
+                .unwrap();
+
+            // Consumer activates `allocator-api2` on `hb` and `pem` -> `zeroize` on `der`.
+            let map = resolve(&pkgs, &roots(&pkgs, &["consumer"]), false).unwrap();
+            assert_eq!(
+                map.features(hb, false),
+                ["allocator-api2", "inline-more"],
+                "edition {edition}: consumer features=['allocator-api2'] must emit feature"
+            );
+            assert!(map.dep_active(&pkgs, hb, false, hb_alloc_dep));
+            assert!(map.reached.contains(&(alloc_api, false)));
+            assert_eq!(
+                map.features(der, false),
+                ["alloc", "pem", "zeroize"],
+                "edition {edition}: pem=['dep:pem-dep','alloc','zeroize'] must emit zeroize but not pem-dep"
+            );
+            assert!(map.reached.contains(&(pem_dep, false)));
+            assert!(map.reached.contains(&(zeroize, false)));
+
+            let req_hb = |features: &[&str], all: bool| {
+                vec![(
+                    hb,
+                    Request {
+                        features: features.iter().map(|f| parse_feature(f)).collect(),
+                        default: false,
+                        all,
+                    },
+                )]
+            };
+
+            // Non-weak `allocator-api2/subf` activates both the implicit feature and dep feature.
+            let map = resolve(&pkgs, &req_hb(&["via-sub"], false), false).unwrap();
+            assert_eq!(map.features(hb, false), ["allocator-api2", "via-sub"]);
+            assert_eq!(map.features(alloc_api, false), ["subf"]);
+
+            // Weak `allocator-api2?/subf` alone activates neither the implicit feature nor the dep.
+            let map = resolve(&pkgs, &req_hb(&["via-weak"], false), false).unwrap();
+            assert_eq!(map.features(hb, false), ["via-weak"]);
+            assert!(!map.dep_active(&pkgs, hb, false, hb_alloc_dep));
+
+            // `dep:suppressed` suppresses the implicit feature: `via-dep` and `via-suppressed-sub`
+            // activate the dep edge without emitting `suppressed`, and requesting `suppressed`
+            // directly fails with `build.feature_unknown`.
+            let map = resolve(&pkgs, &req_hb(&["via-dep"], false), false).unwrap();
+            assert_eq!(map.features(hb, false), ["via-dep"]);
+            assert!(map.dep_active(&pkgs, hb, false, hb_sup_dep));
+            assert!(map.reached.contains(&(suppressed, false)));
+
+            let map = resolve(&pkgs, &req_hb(&["via-suppressed-sub"], false), false).unwrap();
+            assert_eq!(map.features(hb, false), ["via-suppressed-sub"]);
+            assert_eq!(map.features(suppressed, false), ["subf"]);
+
+            let err = resolve(&pkgs, &req_hb(&["suppressed"], false), false).unwrap_err();
+            assert_eq!(err.code, "build.feature_unknown");
+
+            // `--all-features` emits implicit `allocator-api2`, never `suppressed`.
+            let map = resolve(&pkgs, &req_hb(&[], true), false).unwrap();
+            assert!(
+                map.features(hb, false)
+                    .contains(&"allocator-api2".to_string())
+            );
+            assert!(!map.features(hb, false).contains(&"suppressed".to_string()));
+            assert!(map.dep_active(&pkgs, hb, false, hb_alloc_dep));
+            assert!(map.dep_active(&pkgs, hb, false, hb_sup_dep));
+
+            // Defense-in-depth: even if `manifest.features` was not pre-populated with implicit
+            // features, `features::resolve` still emits them for direct, non-weak dep/feat, and --all.
+            let mut stripped = pkgs.clone();
+            stripped[hb].manifest.features.remove("allocator-api2");
+            let map = resolve(&stripped, &req_hb(&["allocator-api2"], false), false).unwrap();
+            assert_eq!(map.features(hb, false), ["allocator-api2"]);
+            assert!(map.dep_active(&stripped, hb, false, hb_alloc_dep));
+
+            let map = resolve(&stripped, &req_hb(&["via-sub"], false), false).unwrap();
+            assert_eq!(map.features(hb, false), ["allocator-api2", "via-sub"]);
+            assert_eq!(map.features(alloc_api, false), ["subf"]);
+
+            let map = resolve(&stripped, &req_hb(&[], true), false).unwrap();
+            assert!(
+                map.features(hb, false)
+                    .contains(&"allocator-api2".to_string())
+            );
+            assert!(!map.features(hb, false).contains(&"suppressed".to_string()));
+        }
     }
 }

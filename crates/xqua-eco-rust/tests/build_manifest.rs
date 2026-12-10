@@ -209,8 +209,13 @@ fn test_build_manifest_parse() {
     assert_eq!(lib.name, "lib_a");
     assert_eq!(lib.crate_types, vec!["lib".to_string()]);
     assert!(lib_a.bins.is_empty());
-    // Edition 2024: no implicit feature for the optional deps.
-    assert!(!lib_a.features.contains_key("weak"));
+    // Edition 2024: `opt-x` is suppressed by `dep:opt-x`; `weak` (named only via
+    // `weak?/f2`, never `dep:weak`) still gets an implicit feature matching Cargo.
+    assert!(!lib_a.features.contains_key("opt-x"));
+    assert_eq!(
+        lib_a.features["weak"],
+        vec![FeatureValue::Dep("weak".to_string())]
+    );
     assert_eq!(
         lib_a.features["two"],
         vec![

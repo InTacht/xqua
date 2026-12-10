@@ -875,15 +875,9 @@ pub(crate) fn compile(
 /// plus the implicit feature of each optional dependency that no feature
 /// names as `dep:<name>`.
 fn declared_features(m: &xqua_eco_rust::build_manifest::BuildManifest) -> BTreeSet<String> {
-    let explicit_dep = |name: &str| {
-        m.features
-            .values()
-            .flatten()
-            .any(|value| matches!(value, xqua_eco_rust::build_manifest::FeatureValue::Dep(dep) if dep == name))
-    };
     let mut out: BTreeSet<String> = m.features.keys().cloned().collect();
     for entry in m.deps.iter().filter(|entry| entry.optional) {
-        if !explicit_dep(&entry.name) {
+        if crate::features::is_implicit_optional_feature(m, &entry.name) {
             out.insert(entry.name.clone());
         }
     }
@@ -2204,6 +2198,110 @@ mod tests {
                 .unwrap()
                 .to_string_lossy(),
             expected_script_bin
+        );
+    }
+
+    #[test]
+    fn test_implicit_optional_dep_emits_cfg_feature_and_script_env() {
+        let mut kit = Kit::new("implicit-opt-rustc-args");
+        kit.pkg_edition(
+            "app",
+            "2024",
+            true,
+            "[features]\n\
+             via-dep = [\"dep:hidden\"]\n\
+             [dependencies]\n\
+             allocator-api2 = { path = \"../allocator-api2\", optional = true }\n\
+             hidden = { path = \"../hidden\", optional = true }\n",
+            &[("src/lib.rs", ""), ("build.rs", "fn main() {}\n")],
+        )
+        .pkg_edition("allocator-api2", "2024", false, "", &[])
+        .pkg_edition("hidden", "2024", false, "", &[]);
+
+        let argv_str = "xqua check -p app --features allocator-api2,via-dep";
+        let argv: Vec<String> = argv_str.split_whitespace().map(str::to_string).collect();
+        let args = parse_engine_argv(&argv).unwrap().unwrap();
+        let pkgs = kit.load();
+        let app_idx = testkit::find(&pkgs, "app");
+        let requests = vec![(
+            app_idx,
+            crate::features::Request {
+                features: vec![
+                    crate::features::parse_feature("allocator-api2"),
+                    crate::features::parse_feature("via-dep"),
+                ],
+                default: true,
+                all: false,
+            },
+        )];
+        let fmap = crate::features::resolve(&pkgs, &requests, false).unwrap();
+        let graph = crate::graph::build(
+            pkgs,
+            &crate::graph::BuildInputs {
+                features: &fmap,
+                profiles: &Profiles::default(),
+                profile: ProfileName::Dev,
+                mode: args.mode,
+                args: &args,
+                toolchain_id: testkit::TOOLCHAIN,
+                target: HOST_TRIPLE,
+                explicit_target: false,
+                selected: &[app_idx],
+            },
+        )
+        .unwrap();
+        let plan = test_plan(&kit, argv_str, graph, Purpose::Dev);
+        let layout = Layout::new(&plan);
+        let map = build_map(&plan.graph);
+        let n = plan.graph.units.len();
+        let runs: Vec<Option<Directives>> = vec![None; n];
+        let outs: Vec<PathBuf> = vec![kit.root.join("out"); n];
+        let lib = (0..n)
+            .find(|&u| {
+                plan.graph.pkg(u).manifest.name == "app"
+                    && plan.graph.units[u].key.target == Target::Lib
+            })
+            .unwrap();
+        let run = (0..n)
+            .find(|&u| {
+                plan.graph.pkg(u).manifest.name == "app"
+                    && plan.graph.units[u].key.target == Target::Run
+            })
+            .unwrap();
+
+        let inv = compile(&plan, &layout, &map, lib, &runs, &outs);
+        assert!(
+            inv.argv
+                .windows(2)
+                .any(|w| w == ["--cfg", "feature=\"allocator-api2\""])
+        );
+        assert!(
+            inv.argv
+                .windows(2)
+                .any(|w| w == ["--cfg", "feature=\"via-dep\""])
+        );
+        assert!(
+            !inv.argv
+                .windows(2)
+                .any(|w| w == ["--cfg", "feature=\"hidden\""])
+        );
+        assert!(inv.argv.windows(2).any(|w| w
+            == [
+                "--check-cfg",
+                "cfg(feature, values(\"allocator-api2\", \"via-dep\"))"
+            ]));
+
+        let senv = script_env(&plan, &layout, run, &runs, &outs[run], 1);
+        assert_eq!(
+            senv.exec
+                .get("CARGO_FEATURE_ALLOCATOR_API2")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert!(!senv.exec.contains_key("CARGO_FEATURE_HIDDEN"));
+        assert_eq!(
+            senv.exec.get("CARGO_CFG_FEATURE").map(String::as_str),
+            Some("allocator-api2,via-dep")
         );
     }
 }
