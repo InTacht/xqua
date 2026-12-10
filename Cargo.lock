@@ -940,7 +940,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xqua-bridge"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "hex",
  "serde",
@@ -960,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "xqua-build"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "blake3",
  "serde",
@@ -974,7 +974,7 @@ dependencies = [
 
 [[package]]
 name = "xqua-cas"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "blake3",
  "serde",
@@ -986,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "xqua-cli"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "clap",
@@ -1017,7 +1017,7 @@ dependencies = [
 
 [[package]]
 name = "xqua-daemon"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -1031,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "xqua-eco-rust"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "semver",
  "serde",
@@ -1044,7 +1044,7 @@ dependencies = [
 
 [[package]]
 name = "xqua-engine"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "hex",
  "semver",
@@ -1062,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "xqua-fetch"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "flate2",
  "hex",
@@ -1081,7 +1081,7 @@ dependencies = [
 
 [[package]]
 name = "xqua-git"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "toml_edit",
  "xqua-cas",
@@ -1092,7 +1092,7 @@ dependencies = [
 
 [[package]]
 name = "xqua-home"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "toml_edit",
  "xqua-os",
@@ -1101,7 +1101,7 @@ dependencies = [
 
 [[package]]
 name = "xqua-os"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "libc",
  "windows-sys 0.101.0",
@@ -1110,7 +1110,7 @@ dependencies = [
 
 [[package]]
 name = "xqua-os-sim"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "xqua-os",
  "xqua-rs",
@@ -1118,7 +1118,7 @@ dependencies = [
 
 [[package]]
 name = "xqua-record"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -1130,11 +1130,11 @@ dependencies = [
 
 [[package]]
 name = "xqua-rs"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "xqua-session"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "serde_json",
  "toml_edit",
@@ -1149,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "xqua-sim"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "clap",
  "serde",
@@ -1159,7 +1159,7 @@ dependencies = [
 
 [[package]]
 name = "xqua-sim-packs"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "xqua-rs",
  "xqua-sim",
@@ -1167,11 +1167,11 @@ dependencies = [
 
 [[package]]
 name = "xqua-test-support"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "xqua-workspace"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "serde",
  "toml_edit",

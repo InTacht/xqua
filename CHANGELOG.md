@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-10
+
 ### Fixed
 
 - `xqua-engine`: allow non-root `[lib]` dependencies declaring multiple `crate-type` values (such as `["cdylib", "rlib"]` or `["lib", "cdylib"]`) by selecting the Rust-linkable crate type (`"lib"` over `"rlib"`) in both `plan::resolve` and `rustc_args::compile`, while keeping strict refusal on root `[lib]` units and pure non-Rust-linkable dependencies (#24).
