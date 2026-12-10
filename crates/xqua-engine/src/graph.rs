@@ -1,12 +1,12 @@
 //! The unit graph. [`build`] is the only constructor and returns an error
 //! rather than a partial graph.
 //!
-//! Identity is (package, target, mode, resolved profile, features); for_host
-//! is not part of it. Units are first built per side (target or host), then
-//! a sharing pass resolves deferred debuginfo exactly as cargo 1.97.1 does: a
-//! host unit whose only difference from a unit in the graph is its deferred
-//! debuginfo takes that unit's value and becomes it; any other host unit gets
-//! debuginfo 0.
+//! Unit identity is `(UnitKey, resolved direct deps)` (equivalently, `UnitKey`
+//! plus transitive dependency closure); `for_host` is not part of it. Units
+//! are first built per side (target or host), then a height-stratified sharing
+//! pass resolves deferred debuginfo: a deferred host unit adopts an explicit
+//! unit's debuginfo and merges into it only when both `UnitKey` and resolved
+//! dependency closure match; otherwise it gets debuginfo 0.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -1186,6 +1186,77 @@ fn dedup_deps(deps: impl Iterator<Item = UnitDep>) -> Vec<UnitDep> {
     out
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ShareKey {
+    key: UnitKey,
+    deps: Vec<(usize, Option<String>)>,
+}
+
+fn pre_heights(pre: &[PreUnit]) -> Result<Vec<usize>> {
+    let mut heights = vec![0usize; pre.len()];
+    let mut state = vec![0u8; pre.len()];
+    for start in 0..pre.len() {
+        if state.get(start).copied() != Some(0) {
+            continue;
+        }
+        let mut stack = vec![(start, 0usize)];
+        while let Some((id, next)) = stack.pop() {
+            let Some(unit) = pre.get(id) else {
+                return Err(Error::invariant(
+                    "engine.unit_cycle",
+                    format!("out-of-range pre-unit {id}"),
+                ));
+            };
+            if next == 0 {
+                if state.get(id).copied() == Some(2) {
+                    continue;
+                }
+                state[id] = 1;
+            }
+            if let Some(dep) = unit.deps.get(next) {
+                stack.push((id, next + 1));
+                match state.get(dep.unit).copied() {
+                    None => {
+                        return Err(Error::invariant(
+                            "engine.unit_cycle",
+                            format!("out-of-range pre-unit {}", dep.unit),
+                        ));
+                    }
+                    Some(0) => stack.push((dep.unit, 0)),
+                    Some(1) => {
+                        return Err(Error::invariant(
+                            "engine.unit_cycle",
+                            format!("cyclic unit dependency at pre-unit {}", dep.unit),
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            } else {
+                let mut height = 0usize;
+                for dep in &unit.deps {
+                    let Some(&dep_height) = heights.get(dep.unit) else {
+                        return Err(Error::invariant(
+                            "engine.unit_cycle",
+                            format!("out-of-range pre-unit {}", dep.unit),
+                        ));
+                    };
+                    height = height.max(dep_height.saturating_add(1));
+                }
+                heights[id] = height;
+                state[id] = 2;
+            }
+        }
+    }
+    Ok(heights)
+}
+
+fn resolve_id(map: &[Option<usize>], pre_id: usize) -> Result<usize> {
+    map.get(pre_id)
+        .copied()
+        .flatten()
+        .ok_or_else(|| Error::invariant("engine.unit_cycle", format!("unmapped pre-unit {pre_id}")))
+}
+
 /// The sharing pass, then emit, LTO, metadata, and order.
 fn share(
     packages: Vec<Package>,
@@ -1195,89 +1266,106 @@ fn share(
     pre_test_bin_deps: &BTreeSet<usize>,
     inputs: &BuildInputs<'_>,
 ) -> Result<UnitGraph> {
-    let explicit: BTreeSet<&UnitKey> = pre
-        .iter()
-        .filter(|unit| !unit.key.profile.debuginfo_deferred)
-        .map(|unit| &unit.key)
-        .collect();
-    let final_keys: Vec<UnitKey> = pre
-        .iter()
-        .map(|unit| {
-            let mut key = unit.key.clone();
-            if key.profile.debuginfo_deferred {
-                key.profile.debuginfo_deferred = false;
-                if !explicit.contains(&key) {
-                    key.profile.debuginfo = "0".to_string();
-                }
-            }
-            key
-        })
-        .collect();
-    // Target units first, so a merged unit keeps the target side's edges.
+    let heights = pre_heights(&pre)?;
     let mut visit: Vec<usize> = (0..pre.len()).collect();
-    visit.sort_by_key(|&id| pre[id].for_host);
-    let mut ids: BTreeMap<UnitKey, usize> = BTreeMap::new();
-    let mut map = vec![usize::MAX; pre.len()];
+    visit.sort_by_key(|&id| {
+        (
+            heights[id],
+            pre[id].key.profile.debuginfo_deferred,
+            pre[id].for_host,
+            id,
+        )
+    });
+    let mut explicit: BTreeSet<ShareKey> = BTreeSet::new();
+    let mut ids: BTreeMap<ShareKey, usize> = BTreeMap::new();
+    let mut map: Vec<Option<usize>> = vec![None; pre.len()];
     let mut units: Vec<Unit> = Vec::new();
     for &id in &visit {
-        let key = &final_keys[id];
-        match ids.get(key) {
-            Some(&existing) => {
-                map[id] = existing;
-                units[existing].host_only &= pre[id].for_host;
-            }
-            None => {
-                let new = units.len();
-                ids.insert(key.clone(), new);
-                map[id] = new;
-                units.push(Unit {
-                    key: key.clone(),
-                    host_only: pre[id].for_host,
-                    deps: Vec::new(),
-                    emit: "",
-                    lto: Lto::OnlyObject,
-                    metadata: String::new(),
-                    extra: String::new(),
-                    primary: inputs.selected.contains(&key.pkg),
-                    root: false,
-                });
-            }
-        }
-    }
-    let mut filled = vec![false; units.len()];
-    for &id in &visit {
-        let target = map[id];
-        if filled[target] {
-            continue;
-        }
-        filled[target] = true;
-        units[target].deps = dedup_deps(pre[id].deps.iter().map(|dep| UnitDep {
-            unit: map[dep.unit],
-            extern_name: dep.extern_name.clone(),
-        }));
-    }
-    let roots: Vec<usize> = pre_roots.iter().map(|&id| map[id]).collect();
-    for &root in &roots {
-        units[root].root = true;
-    }
-    let test_bin_deps: BTreeSet<usize> = pre_test_bin_deps.iter().map(|&id| map[id]).collect();
-    let doctests: Vec<DoctestPlan> = pre_doctests
-        .into_iter()
-        .map(|dt| DoctestPlan {
-            pkg: dt.pkg,
-            lib_unit: map[dt.lib_unit],
-            deps: dedup_deps(dt.deps.iter().map(|dep| UnitDep {
-                unit: map[dep.unit],
+        let mut remapped = Vec::with_capacity(pre[id].deps.len());
+        for dep in &pre[id].deps {
+            remapped.push(UnitDep {
+                unit: resolve_id(&map, dep.unit)?,
                 extern_name: dep.extern_name.clone(),
-            })),
+            });
+        }
+        let resolved_deps = dedup_deps(remapped.into_iter());
+        let mut dep_key: Vec<(usize, Option<String>)> = resolved_deps
+            .iter()
+            .map(|d| (d.unit, d.extern_name.clone()))
+            .collect();
+        dep_key.sort();
+
+        let mut key = pre[id].key.clone();
+        let deferred = key.profile.debuginfo_deferred;
+        if deferred {
+            key.profile.debuginfo_deferred = false;
+            let probe = ShareKey {
+                key: key.clone(),
+                deps: dep_key.clone(),
+            };
+            if !explicit.contains(&probe) {
+                key.profile.debuginfo = "0".to_string();
+            }
+        }
+        let share_key = ShareKey { key, deps: dep_key };
+        if !deferred {
+            explicit.insert(share_key.clone());
+        }
+
+        if let Some(&existing) = ids.get(&share_key) {
+            map[id] = Some(existing);
+            units[existing].host_only &= pre[id].for_host;
+        } else {
+            let new = units.len();
+            let primary = inputs.selected.contains(&share_key.key.pkg);
+            let unit_key = share_key.key.clone();
+            ids.insert(share_key, new);
+            map[id] = Some(new);
+            units.push(Unit {
+                key: unit_key,
+                host_only: pre[id].for_host,
+                deps: resolved_deps,
+                emit: "",
+                lto: Lto::OnlyObject,
+                metadata: String::new(),
+                extra: String::new(),
+                primary,
+                root: false,
+            });
+        }
+    }
+    let mut roots = Vec::with_capacity(pre_roots.len());
+    for &id in pre_roots {
+        let root = resolve_id(&map, id)?;
+        units[root].root = true;
+        roots.push(root);
+    }
+    let mut test_bin_deps = BTreeSet::new();
+    for &id in pre_test_bin_deps {
+        test_bin_deps.insert(resolve_id(&map, id)?);
+    }
+    let mut doctests = Vec::with_capacity(pre_doctests.len());
+    for dt in pre_doctests {
+        let lib_unit = resolve_id(&map, dt.lib_unit)?;
+        let mut deps = Vec::with_capacity(dt.deps.len());
+        for dep in &dt.deps {
+            deps.push(UnitDep {
+                unit: resolve_id(&map, dep.unit)?,
+                extern_name: dep.extern_name.clone(),
+            });
+        }
+        doctests.push(DoctestPlan {
+            pkg: dt.pkg,
+            lib_unit,
+            deps: dedup_deps(deps.into_iter()),
             to_link: Vec::new(),
             plugins: Vec::new(),
             features: dt.features,
             edition: dt.edition,
             crate_name: dt.crate_name,
             crate_types: dt.crate_types,
-        })
-        .collect();
+        });
+    }
     let mut graph = UnitGraph {
         packages,
         units,
@@ -1337,12 +1425,22 @@ fn sort_unit_deps(packages: &[Package], units: &[Unit], deps: &mut [UnitDep]) {
         let kb = &units[b.unit].key;
         let pa = &packages[ka.pkg];
         let pb = &packages[kb.pkg];
-        (&pa.manifest.name, &pa.manifest.version, &pa.source_text, ka).cmp(&(
-            &pb.manifest.name,
-            &pb.manifest.version,
-            &pb.source_text,
-            kb,
-        ))
+        (
+            &pa.manifest.name,
+            &pa.manifest.version,
+            &pa.source_text,
+            ka,
+            &a.extern_name,
+            a.unit,
+        )
+            .cmp(&(
+                &pb.manifest.name,
+                &pb.manifest.version,
+                &pb.source_text,
+                kb,
+                &b.extern_name,
+                b.unit,
+            ))
     });
 }
 
@@ -2479,5 +2577,404 @@ mod tests {
         assert!(g_empty.is_empty());
         assert!(g_empty.doctests.is_empty());
         assert!(g_empty.selected_test_targets().is_empty());
+    }
+
+    #[test]
+    fn test_share_splits_identical_unitkey_on_divergent_dep_features() {
+        let mut kit = Kit::new("share-divergent-dep-features");
+        kit.pkg(
+            "app",
+            true,
+            "[dependencies]\n\
+             mid = { path = \"../mid\" }\n\
+             leaf = { path = \"../leaf\", features = [\"extra\"] }\n\
+             pm = { path = \"../pm\" }\n",
+            &[("src/lib.rs", "")],
+        )
+        .pkg(
+            "pm",
+            true,
+            "[lib]\nproc-macro = true\n\
+             [dependencies]\n\
+             mid = { path = \"../mid\" }\n\
+             leaf = { path = \"../leaf\" }\n",
+            &[("src/lib.rs", "")],
+        )
+        .pkg(
+            "mid",
+            false,
+            "[dependencies]\nleaf = { path = \"../leaf\" }\n",
+            &[("src/lib.rs", "")],
+        )
+        .pkg(
+            "leaf",
+            false,
+            "[features]\nextra = []\n",
+            &[("src/lib.rs", "")],
+        );
+
+        let (graph, _) = testkit::graph(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            Mode::Build,
+        )
+        .unwrap();
+
+        let mids = units_of(&graph, "mid", Target::Lib);
+        assert_eq!(mids.len(), 2, "mid must split on divergent leaf features");
+        let normal_mid = mids
+            .iter()
+            .copied()
+            .find(|&u| !graph.units[u].host_only)
+            .expect("normal mid");
+        let host_mid = mids
+            .iter()
+            .copied()
+            .find(|&u| graph.units[u].host_only)
+            .expect("host mid");
+        assert_ne!(normal_mid, host_mid);
+        assert_ne!(
+            graph.units[normal_mid].metadata,
+            graph.units[host_mid].metadata
+        );
+        assert_ne!(graph.units[normal_mid].extra, graph.units[host_mid].extra);
+        assert_eq!(graph.units[normal_mid].key.profile.debuginfo, "2");
+        assert_eq!(graph.units[host_mid].key.profile.debuginfo, "0");
+
+        let mut normalized_host_key = graph.units[host_mid].key.clone();
+        normalized_host_key.profile.debuginfo = "2".to_string();
+        assert_eq!(graph.units[normal_mid].key, normalized_host_key);
+
+        let normal_leaf = graph.units[normal_mid]
+            .deps
+            .iter()
+            .find(|d| graph.pkg(d.unit).manifest.name == "leaf")
+            .expect("normal mid leaf dep")
+            .unit;
+        let host_leaf = graph.units[host_mid]
+            .deps
+            .iter()
+            .find(|d| graph.pkg(d.unit).manifest.name == "leaf")
+            .expect("host mid leaf dep")
+            .unit;
+        assert_ne!(normal_leaf, host_leaf);
+        assert_eq!(graph.units[normal_leaf].key.features, ["extra"]);
+        assert!(graph.units[host_leaf].key.features.is_empty());
+
+        let pm = units_of(&graph, "pm", Target::Lib)[0];
+        assert!(graph.units[pm].deps.iter().any(|d| d.unit == host_mid));
+        assert!(graph.units[pm].deps.iter().any(|d| d.unit == host_leaf));
+    }
+
+    #[test]
+    fn test_share_splits_multihop_and_explicit_debuginfo() {
+        let mut kit = Kit::new("share-multihop-split");
+        kit.pkg(
+            "app",
+            true,
+            "[dependencies]\n\
+             top = { path = \"../top\" }\n\
+             leaf = { path = \"../leaf\", features = [\"extra\"] }\n\
+             common = { path = \"../common\" }\n\
+             pm = { path = \"../pm\" }\n",
+            &[("src/lib.rs", "")],
+        )
+        .pkg(
+            "pm",
+            true,
+            "[lib]\nproc-macro = true\n\
+             [dependencies]\n\
+             top = { path = \"../top\" }\n\
+             common = { path = \"../common\" }\n",
+            &[("src/lib.rs", "")],
+        )
+        .pkg(
+            "top",
+            false,
+            "[dependencies]\n\
+             mid = { path = \"../mid\" }\n\
+             common = { path = \"../common\" }\n",
+            &[("src/lib.rs", "")],
+        )
+        .pkg(
+            "mid",
+            false,
+            "[dependencies]\nleaf = { path = \"../leaf\" }\n",
+            &[("src/lib.rs", "")],
+        )
+        .pkg(
+            "leaf",
+            false,
+            "[features]\nextra = []\n",
+            &[("src/lib.rs", "")],
+        )
+        .pkg("common", false, "", &[("src/lib.rs", "")]);
+
+        let (graph, _) = testkit::graph(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            Mode::Build,
+        )
+        .unwrap();
+
+        let commons = units_of(&graph, "common", Target::Lib);
+        assert_eq!(commons.len(), 1, "identical-closure common merges");
+        assert!(!graph.units[commons[0]].host_only);
+        assert_eq!(graph.units[commons[0]].key.profile.debuginfo, "2");
+
+        let mids = units_of(&graph, "mid", Target::Lib);
+        assert_eq!(mids.len(), 2, "mid splits at height 1");
+        let normal_mid = mids
+            .iter()
+            .copied()
+            .find(|&u| !graph.units[u].host_only)
+            .unwrap();
+        let host_mid = mids
+            .iter()
+            .copied()
+            .find(|&u| graph.units[u].host_only)
+            .unwrap();
+        assert_eq!(graph.units[normal_mid].key.profile.debuginfo, "2");
+        assert_eq!(graph.units[host_mid].key.profile.debuginfo, "0");
+
+        let tops = units_of(&graph, "top", Target::Lib);
+        assert_eq!(
+            tops.len(),
+            2,
+            "top splits at height 2 without accidental re-merge"
+        );
+        let normal_top = tops
+            .iter()
+            .copied()
+            .find(|&u| !graph.units[u].host_only)
+            .unwrap();
+        let host_top = tops
+            .iter()
+            .copied()
+            .find(|&u| graph.units[u].host_only)
+            .unwrap();
+        assert_ne!(
+            graph.units[normal_top].metadata,
+            graph.units[host_top].metadata
+        );
+        assert_eq!(graph.units[normal_top].key.profile.debuginfo, "2");
+        assert_eq!(graph.units[host_top].key.profile.debuginfo, "0");
+        assert!(
+            graph.units[normal_top]
+                .deps
+                .iter()
+                .any(|d| d.unit == normal_mid)
+        );
+        assert!(
+            graph.units[normal_top]
+                .deps
+                .iter()
+                .any(|d| d.unit == commons[0])
+        );
+        assert!(
+            graph.units[host_top]
+                .deps
+                .iter()
+                .any(|d| d.unit == host_mid)
+        );
+        assert!(
+            graph.units[host_top]
+                .deps
+                .iter()
+                .any(|d| d.unit == commons[0])
+        );
+
+        // When the full ShareKey matches across hops, explicit debuginfo is adopted everywhere.
+        let mut matched_kit = Kit::new("share-multihop-matched");
+        matched_kit
+            .pkg(
+                "app",
+                true,
+                "[dependencies]\n\
+                 top = { path = \"../top\" }\n\
+                 common = { path = \"../common\" }\n\
+                 pm = { path = \"../pm\" }\n",
+                &[("src/lib.rs", "")],
+            )
+            .pkg(
+                "pm",
+                true,
+                "[lib]\nproc-macro = true\n\
+                 [dependencies]\n\
+                 top = { path = \"../top\" }\n\
+                 common = { path = \"../common\" }\n",
+                &[("src/lib.rs", "")],
+            )
+            .pkg(
+                "top",
+                false,
+                "[dependencies]\n\
+                 mid = { path = \"../mid\" }\n\
+                 common = { path = \"../common\" }\n",
+                &[("src/lib.rs", "")],
+            )
+            .pkg(
+                "mid",
+                false,
+                "[dependencies]\nleaf = { path = \"../leaf\" }\n",
+                &[("src/lib.rs", "")],
+            )
+            .pkg(
+                "leaf",
+                false,
+                "[features]\nextra = []\n",
+                &[("src/lib.rs", "")],
+            )
+            .pkg("common", false, "", &[("src/lib.rs", "")]);
+
+        let (matched, _) = testkit::graph(
+            matched_kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            Mode::Build,
+        )
+        .unwrap();
+        for name in ["leaf", "mid", "top", "common"] {
+            let units = units_of(&matched, name, Target::Lib);
+            assert_eq!(units.len(), 1, "{name} merges when full closure matches");
+            assert!(!matched.units[units[0]].host_only);
+            assert_eq!(matched.units[units[0]].key.profile.debuginfo, "2");
+        }
+    }
+
+    #[test]
+    fn test_share_splits_run_unit_on_divergent_links_dep() {
+        let mut kit = Kit::new("share-run-links-split");
+        kit.pkg(
+            "app",
+            true,
+            "[dependencies]\n\
+             bridge = { path = \"../bridge\" }\n\
+             sys = { path = \"../sys\", features = [\"extra\"] }\n\
+             pm = { path = \"../pm\" }\n",
+            &[("src/lib.rs", "")],
+        )
+        .pkg(
+            "pm",
+            true,
+            "[lib]\nproc-macro = true\n\
+             [dependencies]\n\
+             bridge = { path = \"../bridge\" }\n",
+            &[("src/lib.rs", "")],
+        )
+        .pkg(
+            "bridge",
+            false,
+            "[dependencies]\nsys = { path = \"../sys\" }\n",
+            &[("src/lib.rs", ""), ("build.rs", "fn main() {}\n")],
+        )
+        .pkg(
+            "sys",
+            false,
+            "links = \"sys\"\n[features]\nextra = []\n",
+            &[("src/lib.rs", ""), ("build.rs", "fn main() {}\n")],
+        );
+
+        let (graph, _) = testkit::graph(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            Mode::Build,
+        )
+        .unwrap();
+
+        let bridge_runs = units_of(&graph, "bridge", Target::Run);
+        assert_eq!(
+            bridge_runs.len(),
+            2,
+            "Target::Run must split when links dependency Run unit diverges"
+        );
+        let normal_run = bridge_runs
+            .iter()
+            .copied()
+            .find(|&u| !graph.units[u].host_only)
+            .expect("normal bridge run");
+        let host_run = bridge_runs
+            .iter()
+            .copied()
+            .find(|&u| graph.units[u].host_only)
+            .expect("host bridge run");
+        assert_ne!(
+            graph.units[normal_run].metadata,
+            graph.units[host_run].metadata
+        );
+
+        let sys_dep = |run: usize| {
+            graph.units[run]
+                .deps
+                .iter()
+                .find(|d| {
+                    graph.pkg(d.unit).manifest.name == "sys"
+                        && graph.units[d.unit].key.target == Target::Run
+                })
+                .expect("links sys Run dep")
+                .unit
+        };
+        let normal_sys_run = sys_dep(normal_run);
+        let host_sys_run = sys_dep(host_run);
+        assert_ne!(normal_sys_run, host_sys_run);
+        assert_eq!(graph.units[normal_sys_run].key.features, ["extra"]);
+        assert!(graph.units[host_sys_run].key.features.is_empty());
+    }
+
+    #[test]
+    fn test_share_rejects_pre_unit_cycle() {
+        let profile = profile::resolve(&Profiles::default(), &ProfileName::Dev, "a", true, false);
+        let make_key = |pkg: usize| UnitKey {
+            pkg,
+            target: Target::Lib,
+            kind: CompileKind::Host,
+            mode: UnitMode::Build,
+            profile: profile.clone(),
+            features: Vec::new(),
+        };
+        let cyclic = vec![
+            PreUnit {
+                key: make_key(0),
+                for_host: false,
+                deps: vec![UnitDep {
+                    unit: 1,
+                    extern_name: None,
+                }],
+            },
+            PreUnit {
+                key: make_key(1),
+                for_host: false,
+                deps: vec![UnitDep {
+                    unit: 0,
+                    extern_name: None,
+                }],
+            },
+        ];
+        let err = pre_heights(&cyclic).unwrap_err();
+        assert_eq!(err.code, "engine.unit_cycle");
+        assert_eq!(err.exit, 4);
+
+        let out_of_range = vec![PreUnit {
+            key: make_key(0),
+            for_host: false,
+            deps: vec![UnitDep {
+                unit: 99,
+                extern_name: None,
+            }],
+        }];
+        let err = pre_heights(&out_of_range).unwrap_err();
+        assert_eq!(err.code, "engine.unit_cycle");
+        assert_eq!(err.exit, 4);
+
+        let err = resolve_id(&[Some(0)], 5).unwrap_err();
+        assert_eq!(err.code, "engine.unit_cycle");
+        assert_eq!(err.exit, 4);
     }
 }
