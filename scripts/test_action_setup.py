@@ -330,6 +330,7 @@ class SetupTestMixin:
             ("disallowed_api_origin", {"XQUA_API_URL": "https://evil.example.com"}),
             ("disallowed_rel_query", {"XQUA_RELEASES_URL": f"{self.server.base_url}/releases?x=1"}),
             ("unsupported_platform", {"RUNNER_OS": "FreeBSD", "RUNNER_ARCH": "X64"}),
+            ("unsupported_macos_x64", {"RUNNER_OS": "macOS", "RUNNER_ARCH": "X64"}),
         ]
         for label, overrides in bad_cases:
             with self.subTest(case=label):
@@ -555,8 +556,9 @@ class TestSetupUnix(SetupTestMixin, unittest.TestCase):
                 cls.runner_arch = "ARM64"
                 cls.triple = "aarch64-apple-darwin"
             else:
-                cls.runner_arch = "X64"
-                cls.triple = "x86_64-apple-darwin"
+                raise unittest.SkipTest(
+                    "macOS x86_64 (Intel) is not supported; Apple Silicon (arm64) is required"
+                )
         else:
             cls.runner_os = "Linux"
             if platform.machine() in ("arm64", "aarch64"):
@@ -592,6 +594,37 @@ class TestSetupUnix(SetupTestMixin, unittest.TestCase):
         outputs = parse_kv_file(out_file)
         paths = [p for p in path_file.read_text(encoding="utf-8").splitlines() if p]
         return proc, outputs, paths
+
+    def test_3b_intel_macos_rejected_with_clear_message(self) -> None:
+        self.server.clear()
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td).resolve()
+            env = self.make_env(wd, RUNNER_OS="macOS", RUNNER_ARCH="X64")
+            res, _, _ = self.run_phase("resolve", env, wd)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn(
+                "macOS x86_64 (Intel) is not supported; Apple Silicon (arm64) is required",
+                res.stderr,
+            )
+            self.assertEqual(len(self.server.requests), 0)
+
+            install_dir = wd / "toolcache" / "xqua" / "0.2.0" / "X64" / "bin"
+            install_env = dict(env)
+            install_env.update(
+                {
+                    "RESOLVED_VERSION": "0.2.0",
+                    "TARGET_TRIPLE": "x86_64-apple-darwin",
+                    "BIN_NAME": "xqua",
+                    "INSTALL_DIR": str(install_dir),
+                    "BIN_PATH": str(install_dir / "xqua"),
+                    "LOCAL_HIT": "false",
+                    "CACHE_HIT": "false",
+                }
+            )
+            res2, _, _ = self.run_phase("install", install_env, wd)
+            self.assertEqual(res2.returncode, 1)
+            self.assertIn("unsupported TARGET_TRIPLE", res2.stderr)
+            self.assertEqual(len(self.server.requests), 0)
 
 
 PWSH_BIN = shutil.which("pwsh")

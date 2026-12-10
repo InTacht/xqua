@@ -218,9 +218,15 @@ fn version_of_tag(location: &str) -> anyhow::Result<Version> {
 /// Rust target triple of this binary. Published artifact names use the same
 /// string.
 pub fn host_triple() -> anyhow::Result<&'static str> {
-    Ok(match (std::env::consts::OS, std::env::consts::ARCH) {
+    host_triple_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn host_triple_for(os: &str, arch: &str) -> anyhow::Result<&'static str> {
+    Ok(match (os, arch) {
         ("macos", "aarch64") => "aarch64-apple-darwin",
-        ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("macos", "x86_64") => {
+            bail!("macOS x86_64 (Intel) is not supported; Apple Silicon (arm64) is required")
+        }
         ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
         ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
         ("windows", "x86_64") => "x86_64-pc-windows-msvc",
@@ -460,6 +466,34 @@ mod tests {
         let name = archive_name().unwrap();
         assert!(name.starts_with("xqua-"), "{name}");
         assert!(name.ends_with(".tar.gz"), "{name}");
+    }
+
+    #[test]
+    fn host_triple_for_rejects_intel_macos_and_maps_supported_targets() {
+        assert_eq!(
+            host_triple_for("macos", "aarch64").unwrap(),
+            "aarch64-apple-darwin"
+        );
+        assert_eq!(
+            host_triple_for("linux", "x86_64").unwrap(),
+            "x86_64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            host_triple_for("linux", "aarch64").unwrap(),
+            "aarch64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            host_triple_for("windows", "x86_64").unwrap(),
+            "x86_64-pc-windows-msvc"
+        );
+        let err = host_triple_for("macos", "x86_64").unwrap_err().to_string();
+        assert!(
+            err.contains(
+                "macOS x86_64 (Intel) is not supported; Apple Silicon (arm64) is required"
+            ),
+            "{err}"
+        );
+        assert!(host_triple_for("freebsd", "x86_64").is_err());
     }
 
     #[test]

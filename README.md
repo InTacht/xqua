@@ -16,11 +16,11 @@
 
 ## Platforms
 
-Linux `x86_64` is the supported platform. The test suites verify the native engine and the `--via cargo` bridge there against the Rust `1.97.1` toolchain; the self-build (`make dogfood`) runs on the current stable toolchain. The release workflow also packages macOS and Windows binaries, but on those systems `xqua build`, `xqua check`, and `xqua test` refuse with `conformance.platform_unsupported`, and the other commands are not verified yet.
+Prebuilt releases and CI cover Linux (`x86_64`, `aarch64`), macOS (Apple Silicon, `aarch64-apple-darwin`), and Windows (`x86_64`). Intel macOS (`x86_64-apple-darwin`) is not supported. The full test suite and self-build (`make dogfood`) run on Linux `x86_64`, and the portable native engine suite runs on Linux `aarch64`, macOS Apple Silicon (`macos-15`), and Windows (`windows-2022`) against the Rust `1.97.1` toolchain.
 
 ## Install
 
-Install the latest release on Linux or macOS:
+Install the latest release on Linux or macOS (Apple Silicon):
 
 ```sh
 curl -fsSL https://xqua.dev/install.sh | sh
@@ -38,7 +38,7 @@ An installed release updates with `xqua upgrade`, which installs the newest comp
 
 ### GitHub Actions
 
-Install a SHA-256 verified `xqua` binary on Linux (`x86_64`, `arm64`), macOS (`arm64`, `x86_64`), and Windows (`x86_64`) runners:
+Install a SHA-256 verified `xqua` binary on Linux (`x86_64`, `arm64`), macOS (`arm64`, Apple Silicon), and Windows (`x86_64`) runners:
 
 ```yaml
 - uses: InTacht/xqua@v0

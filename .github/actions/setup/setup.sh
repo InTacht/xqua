@@ -353,8 +353,7 @@ phase_resolve() {
       bin_name='xqua'
       ;;
     macOS:X64)
-      triple='x86_64-apple-darwin'
-      bin_name='xqua'
+      die "macOS x86_64 (Intel) is not supported; Apple Silicon (arm64) is required"
       ;;
     *)
       die "unsupported runner platform (${runner_os:-unset}/${runner_arch:-unset})"
@@ -413,7 +412,7 @@ phase_install() {
 
   validate_semver "RESOLVED_VERSION" "$version"
   case "$triple" in
-    x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu | aarch64-apple-darwin | x86_64-apple-darwin) ;;
+    x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu | aarch64-apple-darwin) ;;
     *) die "unsupported TARGET_TRIPLE '${triple}'" ;;
   esac
   if [ "$bin_name" != "xqua" ]; then

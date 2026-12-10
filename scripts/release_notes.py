@@ -116,7 +116,7 @@ def notes(version):
     out += [body, "", "### Install", ""]
     if parsed[3] is None:
         out += [
-            "macOS and Linux:",
+            "macOS (Apple Silicon) and Linux:",
             "",
             "```sh",
             f"curl -fsSL {SITE}/install.sh | sh",
