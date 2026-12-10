@@ -649,8 +649,10 @@ fn test_run_signal_death_is_not_success() {
         String::from_utf8_lossy(&first.stderr)
     );
     let value: Value = serde_json::from_slice(&first.stdout).expect("json envelope");
+    assert_eq!(value["ok"], false, "{value}");
     assert_eq!(value["data"]["state"].as_str(), Some("signaled"));
-    assert_eq!(value["data"]["exit"].as_i64(), Some(137));
+    assert_eq!(value["data"]["exit"], 137, "{value}");
+    assert!(value.get("error").is_none(), "{value}");
     assert_eq!(value["data"]["replayed"].as_bool(), Some(false));
 
     let second = try_run(&fixture, &argv);

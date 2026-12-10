@@ -1660,7 +1660,7 @@ until [ -e "$B/ctl/started" ]; do
   sleep 0.05
 done
 BUSY_START=$(date +%s%N)
-engine "$NEG" check
+engine "$NEG" check --lock-timeout 0
 BUSY_MS=$(( ($(date +%s%N) - BUSY_START) / 1000000 ))
 touch "$B/ctl/go"
 wait "$HELD" || fail "the held run failed"

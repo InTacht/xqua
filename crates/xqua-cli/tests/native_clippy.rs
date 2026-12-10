@@ -265,6 +265,10 @@ fn test_native_clippy_catches_clippy_only_warning() {
         &["clippy", "--json", "--", "-D", "warnings"],
     );
     assert_eq!(linted.status.code(), Some(101), "{}", stderr(&linted));
+    let env = json(&linted);
+    assert_eq!(env["ok"], false, "{env}");
+    assert_eq!(env["data"]["exit"], 101, "{env}");
+    assert!(env.get("error").is_none(), "{env}");
     let err = stderr(&linted);
     assert!(
         err.contains("clippy::bool_comparison") || err.contains("bool-comparison"),

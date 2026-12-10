@@ -185,18 +185,13 @@ fn main() -> anyhow::Result<()> {
                 open_home(&host, timeout_ns).and_then(|home| run::run(&home, &host, &args));
             match result {
                 Ok(result) => {
+                    let exit = result.exit_code();
                     if json {
-                        let envelope = serde_json::json!({
-                            "v": 1,
-                            "ok": true,
-                            "command": "run",
-                            "data": run::result_value(&result),
-                        });
-                        println!("{}", serde_json::to_string(&envelope).expect("encode"));
+                        output::print_data("run", exit == 0, run::result_value(&result));
                     } else {
                         eprintln!("{}", run::human_summary(&result));
                     }
-                    std::process::exit(result.exit_code());
+                    std::process::exit(exit);
                 }
                 Err(error) => {
                     output::finish("run", json, Err(error));
@@ -298,13 +293,7 @@ fn run_bridge_cli(bridge: &build::BridgeCli) -> ! {
     match result {
         Ok((data, exit)) => {
             if bridge.json {
-                let envelope = serde_json::json!({
-                    "v": 1,
-                    "ok": true,
-                    "command": command,
-                    "data": data,
-                });
-                println!("{}", serde_json::to_string(&envelope).expect("encode"));
+                output::print_data(&command, exit == 0, data);
             } else if data["engine"] == "native" {
                 eprintln!(
                     "exit={exit} enginekey={} units={} executed={} fresh={} racy={}",

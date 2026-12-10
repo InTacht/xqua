@@ -21,18 +21,27 @@ impl Output {
     }
 }
 
+fn data_envelope(command: &str, ok: bool, data: Value) -> Value {
+    json!({
+        "v": 1,
+        "ok": ok,
+        "command": command,
+        "data": data,
+    })
+}
+
+/// Print one `--json` data envelope to stdout.
+pub fn print_data(command: &str, ok: bool, data: Value) {
+    let envelope = data_envelope(command, ok, data);
+    println!("{}", serde_json::to_string(&envelope).expect("encode"));
+}
+
 /// Print the result and exit nonzero on failure.
 pub fn finish(command: &str, json: bool, result: xqua_os::Result<Output>) {
     match result {
         Ok(output) => {
             if json {
-                let envelope = json!({
-                    "v": 1,
-                    "ok": true,
-                    "command": command,
-                    "data": output.data,
-                });
-                println!("{}", serde_json::to_string(&envelope).expect("encode"));
+                print_data(command, true, output.data);
             } else {
                 println!("{}", output.human);
             }
@@ -71,4 +80,24 @@ pub fn event_after_change(error: Error) -> Error {
         "event.append_failed",
         format!("change kept, event failed: {}", error.message),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::data_envelope;
+
+    #[test]
+    fn data_envelope_sets_ok_without_error_key() {
+        for ok in [true, false] {
+            let data = json!({ "exit": if ok { 0 } else { 101 } });
+            let env = data_envelope("test", ok, data.clone());
+            assert_eq!(env["v"], 1);
+            assert_eq!(env["ok"], ok);
+            assert_eq!(env["command"], "test");
+            assert_eq!(env["data"], data);
+            assert!(env.get("error").is_none());
+        }
+    }
 }
