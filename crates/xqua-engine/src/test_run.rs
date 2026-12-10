@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use xqua_build::{CancelToken, EphemeralRequest, ProcessOutcome, Scheduler, Sink, Stream};
+use xqua_build::{
+    CancelToken, EphemeralRequest, EphemeralStdio, ProcessOutcome, Scheduler, Sink, Stream,
+};
 use xqua_os::{Error, Host, Result};
 
 use crate::{
@@ -273,6 +275,8 @@ pub(crate) fn run(
             env,
             cancel: Some(cancel.clone()),
             sink: Box::new(TestSink { json_output }),
+            sandbox: None,
+            stdio: EphemeralStdio::PipedNullStdin,
         })?;
         let parsed = parse_test_output(&outcome.stdout);
         summary.suites += 1;
@@ -354,6 +358,8 @@ fn run_doctest(
         env: inv.env,
         cancel: Some(cancel.clone()),
         sink: Box::new(TestSink { json_output }),
+        sandbox: None,
+        stdio: EphemeralStdio::PipedNullStdin,
     })?;
     let parsed = parse_test_output(&outcome.stdout);
     summary.suites += 1;

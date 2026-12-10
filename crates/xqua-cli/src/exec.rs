@@ -1,0 +1,370 @@
+//! `xqua exec` and `xqua xtask`: build one workspace binary on the native
+//! engine (Phase 1) and execute it lock-free via `Scheduler::run_ephemeral`
+//! (Phase 2).
+
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use clap::Args;
+use serde_json::{Value, json};
+use xqua_build::{
+    Budget, CancelToken, EphemeralRequest, EphemeralStdio, IN_ACTION_ENV, Scheduler, Sink, Stream,
+};
+use xqua_home::Home;
+use xqua_os::{Error, Host, Result, SandboxMode, SandboxPolicy};
+
+use crate::{build, fmt::TempDirGuard, run::resolve_context};
+
+/// `xqua exec` arguments.
+#[derive(Args, Debug)]
+pub struct ExecArgs {
+    /// Session to build and run in; defaults to the session whose worktree
+    /// contains the working directory.
+    #[arg(long = "in")]
+    pub in_session: Option<String>,
+    /// Package containing the binary to build and execute.
+    #[arg(short = 'p', long = "package")]
+    pub package: Option<String>,
+    /// Binary target name to build and execute.
+    #[arg(long = "bin")]
+    pub bin: Option<String>,
+    /// Build in release mode.
+    #[arg(short = 'r', long = "release")]
+    pub release: bool,
+    /// Space- or comma-separated features to activate.
+    #[arg(short = 'F', long = "features")]
+    pub features: Vec<String>,
+    /// Do not activate the `default` feature.
+    #[arg(long = "no-default-features")]
+    pub no_default_features: bool,
+    /// Activate all available features.
+    #[arg(long = "all-features")]
+    pub all_features: bool,
+    /// Number of parallel build jobs.
+    #[arg(short = 'j', long = "jobs")]
+    pub jobs: Option<u32>,
+    /// Sandbox mode: auto, require, or off.
+    #[arg(long, value_name = "MODE")]
+    pub sandbox: Option<String>,
+    /// Allow TCP bind and connect during Phase 2 execution.
+    #[arg(long)]
+    pub network: bool,
+    /// Print the JSON envelope.
+    #[arg(long)]
+    pub json: bool,
+    /// Arguments passed through to the executed binary after `--`.
+    #[arg(last = true, allow_hyphen_values = true, value_name = "ARG")]
+    pub args: Vec<String>,
+}
+
+/// `xqua xtask` arguments: shorthand for `xqua exec -p xtask --bin xtask -- <args>...`.
+#[derive(Args, Debug)]
+pub struct XtaskArgs {
+    /// Session to build and run in; defaults to the session whose worktree
+    /// contains the working directory.
+    #[arg(long = "in")]
+    pub in_session: Option<String>,
+    /// Build in release mode.
+    #[arg(short = 'r', long = "release")]
+    pub release: bool,
+    /// Space- or comma-separated features to activate.
+    #[arg(short = 'F', long = "features")]
+    pub features: Vec<String>,
+    /// Do not activate the `default` feature.
+    #[arg(long = "no-default-features")]
+    pub no_default_features: bool,
+    /// Activate all available features.
+    #[arg(long = "all-features")]
+    pub all_features: bool,
+    /// Number of parallel build jobs.
+    #[arg(short = 'j', long = "jobs")]
+    pub jobs: Option<u32>,
+    /// Sandbox mode: auto, require, or off.
+    #[arg(long, value_name = "MODE")]
+    pub sandbox: Option<String>,
+    /// Allow TCP bind and connect during Phase 2 execution.
+    #[arg(long)]
+    pub network: bool,
+    /// Print the JSON envelope.
+    #[arg(long)]
+    pub json: bool,
+    /// Arguments forwarded to the `xtask` binary.
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "ARG"
+    )]
+    pub args: Vec<String>,
+}
+
+impl XtaskArgs {
+    /// Lower `xqua xtask` arguments into `ExecArgs` for `-p xtask --bin xtask`.
+    pub fn into_exec(self) -> ExecArgs {
+        ExecArgs {
+            in_session: self.in_session,
+            package: Some("xtask".to_string()),
+            bin: Some("xtask".to_string()),
+            release: self.release,
+            features: self.features,
+            no_default_features: self.no_default_features,
+            all_features: self.all_features,
+            jobs: self.jobs,
+            sandbox: self.sandbox,
+            network: self.network,
+            json: self.json,
+            args: self.args,
+        }
+    }
+}
+
+struct NullSink;
+
+impl Sink for NullSink {
+    fn data(&mut self, _stream: Stream, _bytes: &[u8]) {}
+}
+
+/// Run `xqua exec` (and lowered `xqua xtask`), returning the JSON payload and
+/// process exit code.
+pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)> {
+    let config = home.config(host)?;
+    let cli_sandbox = match &args.sandbox {
+        Some(text) => Some(SandboxMode::parse(text).ok_or_else(|| {
+            Error::usage("exec.bad_sandbox", "sandbox must be auto, require, or off")
+        })?),
+        None => None,
+    };
+    let sandbox_mode = cli_sandbox.unwrap_or(config.build_sandbox);
+
+    let engine_args = xqua_engine::EngineArgs::for_exec(
+        args.package.clone(),
+        args.bin.clone(),
+        args.release,
+        &args.features,
+        args.no_default_features,
+        args.all_features,
+        args.jobs,
+    )?;
+
+    let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
+    let context = resolve_context(home, host, args.in_session.as_deref(), &cwd)?;
+
+    // Phase 1: native build with network = false; flushes WAL barrier and drops
+    // all engine locks before returning.
+    let built =
+        build::run_engine_exec(home, host, &context, &engine_args, args.json, sandbox_mode)?;
+    if built.done.run.exit != 0 {
+        let exit = built.done.run.exit;
+        let data = json!({
+            "exit": exit,
+            "phase": "build",
+            "build": built.data,
+        });
+        return Ok((data, exit));
+    }
+
+    let root_bin = match built.done.run.uplifted_bins.as_slice() {
+        [only] => only.clone(),
+        [] => {
+            return Err(Error::operational(
+                "exec.no_bin",
+                "build succeeded but produced no uplifted binary to execute",
+            ));
+        }
+        many => {
+            let names: Vec<String> = many
+                .iter()
+                .map(|bin| format!("{}:{}", bin.package, bin.name))
+                .collect();
+            return Err(Error::operational(
+                "exec.ambiguous_bin",
+                format!(
+                    "build selected multiple binaries ({}); pass -p/--package or --bin",
+                    names.join(", ")
+                ),
+            ));
+        }
+    };
+
+    // Phase 2: lock-free execution from caller `cwd` with caller env minus
+    // `XQUA_IN_ACTION`.
+    let mut env: BTreeMap<String, String> = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
+    env.remove(IN_ACTION_ENV);
+    env.insert(
+        "CARGO_MANIFEST_DIR".to_string(),
+        root_bin.manifest_dir.to_string_lossy().into_owned(),
+    );
+    env.insert("CARGO_PKG_NAME".to_string(), root_bin.package.clone());
+    env.insert("CARGO_BIN_NAME".to_string(), root_bin.name.clone());
+
+    let (scratch, sandbox) = if sandbox_mode == SandboxMode::Off {
+        (None, None)
+    } else {
+        let guard = TempDirGuard::new(home, host)?;
+        env.insert(
+            "TMPDIR".to_string(),
+            guard.path().to_string_lossy().into_owned(),
+        );
+        let policy = exec_sandbox(
+            &built.root,
+            guard.path(),
+            &built.done.run.rustc,
+            sandbox_mode,
+            args.network,
+        );
+        (Some(guard), Some(policy))
+    };
+
+    let mut argv = Vec::with_capacity(1 + args.args.len());
+    argv.push(root_bin.path.to_string_lossy().into_owned());
+    argv.extend(args.args.iter().cloned());
+
+    let stdio = if args.json {
+        EphemeralStdio::PipedInheritStdin
+    } else {
+        EphemeralStdio::InheritForeground
+    };
+
+    // Phase 1 installed the global termination flag; bridge it into Phase 2's
+    // CancelToken so SIGINT/SIGTERM cleanly cancels the child instead of hanging.
+    let cancel = CancelToken::new();
+    if xqua_os::termination_requested() {
+        cancel.cancel();
+    }
+    let stop_poll = Arc::new(AtomicBool::new(false));
+    let poll_handle = {
+        let cancel = cancel.clone();
+        let stop = Arc::clone(&stop_poll);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                if xqua_os::termination_requested() {
+                    cancel.cancel();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+    };
+
+    let scheduler = Scheduler::new(home, host, Budget::from_config(&config));
+    let outcome_res = scheduler.run_ephemeral(EphemeralRequest {
+        program: root_bin.path.clone(),
+        argv,
+        workdir: cwd,
+        env,
+        cancel: Some(cancel),
+        sandbox,
+        stdio,
+        sink: Box::new(NullSink),
+    });
+
+    stop_poll.store(true, Ordering::SeqCst);
+    let _ = poll_handle.join();
+    drop(scratch);
+
+    let outcome = outcome_res?;
+    let exit = outcome.outcome.exit_code();
+    let data = json!({
+        "exit": exit,
+        "phase": "exec",
+        "package": root_bin.package,
+        "bin": root_bin.name,
+        "bin_path": root_bin.path.to_string_lossy(),
+        "sandbox": outcome.sandbox,
+        "network": args.network,
+        "duration_ms": outcome.duration_ms,
+        "stdout": String::from_utf8_lossy(&outcome.stdout),
+        "stderr": String::from_utf8_lossy(&outcome.stderr),
+        "stdout_truncated": outcome.stdout_truncated,
+        "stderr_truncated": outcome.stderr_truncated,
+        "build": built.data,
+    });
+    Ok((data, exit))
+}
+
+/// Phase 2 Landlock policy for `xqua exec` and `xqua xtask`.
+///
+/// `ceiling: default sandbox keeps $XQUA_HOME and $HOME outside rw_paths; xtasks invoking nested xqua pass --sandbox off, revisit: scoped nested-xqua RPC`.
+fn exec_sandbox(
+    workspace_root: &Path,
+    scratch_tmp: &Path,
+    rustc: &Path,
+    mode: SandboxMode,
+    network: bool,
+) -> SandboxPolicy {
+    let mut ro_paths = Vec::new();
+    if let Some(dir) = xqua_os::toolchain_root(rustc) {
+        ro_paths.push(dir);
+    }
+    if let Some(dir) = xqua_os::toolchain_link_root(rustc) {
+        ro_paths.push(dir);
+    }
+    SandboxPolicy {
+        mode,
+        ro_paths,
+        rw_paths: vec![workspace_root.to_path_buf(), scratch_tmp.to_path_buf()],
+        optional_ro_paths: xqua_os::system_optional_ro(network),
+        rw_files: vec![xqua_os::dev_null()],
+        network,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn test_xtask_lowers_to_exec() {
+        let xtask = XtaskArgs {
+            in_session: Some("sess-1".into()),
+            release: true,
+            features: vec!["a,b".into()],
+            no_default_features: true,
+            all_features: false,
+            jobs: Some(2),
+            sandbox: Some("off".into()),
+            network: true,
+            json: true,
+            args: vec!["check".into(), "--flag".into()],
+        };
+        let lowered = xtask.into_exec();
+        assert_eq!(lowered.in_session.as_deref(), Some("sess-1"));
+        assert_eq!(lowered.package.as_deref(), Some("xtask"));
+        assert_eq!(lowered.bin.as_deref(), Some("xtask"));
+        assert!(lowered.release);
+        assert_eq!(lowered.features, ["a,b"]);
+        assert!(lowered.no_default_features);
+        assert!(!lowered.all_features);
+        assert_eq!(lowered.jobs, Some(2));
+        assert_eq!(lowered.sandbox.as_deref(), Some("off"));
+        assert!(lowered.network);
+        assert!(lowered.json);
+        assert_eq!(lowered.args, ["check", "--flag"]);
+    }
+
+    #[test]
+    fn test_exec_sandbox_policy() {
+        let ws = PathBuf::from("/tmp/ws");
+        let tmp = PathBuf::from("/tmp/scratch");
+        let rustc = PathBuf::from("/nonexistent/rustc");
+        let pol = exec_sandbox(&ws, &tmp, &rustc, SandboxMode::Require, false);
+        assert!(!pol.network);
+        assert_eq!(pol.mode, SandboxMode::Require);
+        assert_eq!(pol.rw_paths, [ws.clone(), tmp.clone()]);
+        assert_eq!(pol.rw_files, [xqua_os::dev_null()]);
+
+        let net_pol = exec_sandbox(&ws, &tmp, &rustc, SandboxMode::Auto, true);
+        assert!(net_pol.network);
+        assert_eq!(net_pol.mode, SandboxMode::Auto);
+    }
+}

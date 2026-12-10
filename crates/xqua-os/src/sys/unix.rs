@@ -69,6 +69,9 @@ pub struct SysChild {
     /// supervisor to kill the action's whole process group. Held only for its
     /// drop side effect.
     _death: Option<File>,
+    /// True when the child leads its own process group (`process_group(0)`).
+    /// False for a foreground child sharing the caller's process group.
+    own_pgrp: bool,
 }
 
 impl SysChild {
@@ -76,6 +79,26 @@ impl SysChild {
         // The child leads its own process group so a group kill reaches every
         // descendant.
         cmd.process_group(0);
+        Self::install_pdeathsig(cmd);
+        Ok(Self {
+            child: cmd.spawn()?,
+            _death: None,
+            own_pgrp: true,
+        })
+    }
+
+    /// Spawn in the caller's foreground process group without calling
+    /// `process_group(0)`. Applies `PR_SET_PDEATHSIG(SIGKILL)` on Linux.
+    pub fn spawn_foreground(cmd: &mut Command) -> io::Result<Self> {
+        Self::install_pdeathsig(cmd);
+        Ok(Self {
+            child: cmd.spawn()?,
+            _death: None,
+            own_pgrp: false,
+        })
+    }
+
+    fn install_pdeathsig(cmd: &mut Command) {
         // PDEATHSIG is Linux-only (`prctl(2)`). On other unix targets the
         // supervisor-held action lock plus `kill_group` on the supervisor exit
         // path is the fallback.
@@ -90,10 +113,8 @@ impl SysChild {
                 Ok(())
             });
         }
-        Ok(Self {
-            child: cmd.spawn()?,
-            _death: None,
-        })
+        #[cfg(not(target_os = "linux"))]
+        let _ = cmd;
     }
 
     /// Spawn the action behind an intermediate supervisor process that is the
@@ -155,6 +176,7 @@ impl SysChild {
             Self {
                 child,
                 _death: Some(write),
+                own_pgrp: true,
             },
             status,
         ))
@@ -181,6 +203,9 @@ impl SysChild {
     }
 
     pub fn kill_tree(&mut self) -> io::Result<()> {
+        if !self.own_pgrp {
+            return self.child.kill();
+        }
         let pid = self.child.id() as i32;
         let rc = unsafe { libc::kill(-pid, libc::SIGKILL) };
         if rc != 0 {
@@ -238,6 +263,27 @@ pub fn set_inheritable(file: &File, inheritable: bool) -> io::Result<()> {
 /// group leader.
 pub fn kill_group(pid: u32) -> io::Result<()> {
     let rc = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+/// Signal a single process by id, for a foreground child that shares the
+/// caller's process group.
+pub fn kill_pid(pid: u32) -> io::Result<()> {
+    let Ok(pid) = i32::try_from(pid) else {
+        return Ok(());
+    };
+    if pid <= 0 {
+        return Ok(());
+    }
+    let rc = unsafe { libc::kill(pid, libc::SIGKILL) };
     if rc == 0 {
         return Ok(());
     }

@@ -435,15 +435,28 @@ fn hash_file(path: &Path) -> Result<String> {
 }
 
 fn is_rustup_proxy(real: &Path, file_hash: &str) -> Result<bool> {
-    if real.file_name().and_then(|n| n.to_str()) == Some("rustup") {
+    let exe = std::env::consts::EXE_SUFFIX;
+    let rustup_name = format!("rustup{exe}");
+    if let Some(name) = real.file_name().and_then(|n| n.to_str())
+        && (name == rustup_name
+            || name == "rustup"
+            || (cfg!(windows) && name.eq_ignore_ascii_case(&rustup_name)))
+    {
         return Ok(true);
     }
     // Or its file hash equals the rustup binary resolved beside it.
     if let Some(parent) = real.parent() {
-        let beside = parent.join("rustup");
+        let beside = parent.join(&rustup_name);
         if beside.is_file() {
             let beside_hash = hash_file(&beside)?;
             return Ok(beside_hash == file_hash);
+        }
+        if !exe.is_empty() {
+            let bare = parent.join("rustup");
+            if bare.is_file() {
+                let beside_hash = hash_file(&bare)?;
+                return Ok(beside_hash == file_hash);
+            }
         }
     }
     Ok(false)

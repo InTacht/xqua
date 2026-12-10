@@ -31,9 +31,84 @@ pub struct EngineArgs {
     pub(crate) no_deps: bool,
     pub(crate) clippy_args: Vec<String>,
     pub(crate) argv: Vec<String>,
+    /// Enforce that the resolved build graph selects exactly one root binary.
+    pub single_bin: bool,
 }
 
 impl EngineArgs {
+    /// Build engine arguments for `xqua exec` / `xqua xtask`, compiling a
+    /// single binary target in `Mode::Build`.
+    pub fn for_exec(
+        package: Option<String>,
+        bin: Option<String>,
+        release: bool,
+        features: impl IntoIterator<Item = impl AsRef<str>>,
+        no_default_features: bool,
+        all_features: bool,
+        jobs: Option<u32>,
+    ) -> Result<Self> {
+        if jobs == Some(0) {
+            return Err(Error::usage("exec.bad_jobs", "--jobs must be at least 1"));
+        }
+        let mut normalized_features = Vec::new();
+        for item in features {
+            push_features(&mut normalized_features, item.as_ref());
+        }
+        let mut argv = vec!["xqua".to_string(), "build".to_string()];
+        if release {
+            argv.push("--release".to_string());
+        }
+        if let Some(pkg) = &package {
+            argv.push("-p".to_string());
+            argv.push(pkg.clone());
+        }
+        if let Some(name) = &bin {
+            argv.push("--bin".to_string());
+            argv.push(name.clone());
+        } else {
+            argv.push("--bins".to_string());
+        }
+        if no_default_features {
+            argv.push("--no-default-features".to_string());
+        }
+        if all_features {
+            argv.push("--all-features".to_string());
+        }
+        if !normalized_features.is_empty() {
+            argv.push("--features".to_string());
+            argv.push(normalized_features.join(","));
+        }
+        if let Some(n) = jobs {
+            argv.push("-j".to_string());
+            argv.push(n.to_string());
+        }
+        Ok(EngineArgs {
+            mode: Mode::Build,
+            release,
+            packages: package.into_iter().collect(),
+            workspace: false,
+            features: normalized_features,
+            no_default_features,
+            all_features,
+            jobs,
+            lib: false,
+            bins: bin.is_none(),
+            bin: bin.into_iter().collect(),
+            tests: false,
+            test: Vec::new(),
+            doc: false,
+            all_targets: false,
+            no_run: false,
+            no_fail_fast: false,
+            test_name: None,
+            test_args: Vec::new(),
+            no_deps: false,
+            clippy_args: Vec::new(),
+            argv,
+            single_bin: true,
+        })
+    }
+
     /// Check, build, test, or clippy.
     pub fn mode(&self) -> Mode {
         self.mode
@@ -109,6 +184,7 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         no_deps: false,
         clippy_args: Vec::new(),
         argv: argv.to_vec(),
+        single_bin: false,
     };
     let mut index = 0;
     let value = |index: &mut usize, token: &str| -> Result<String> {
@@ -530,5 +606,60 @@ mod tests {
             assert_eq!(err.code, "conformance.argv_unsupported", "{bad}");
             assert!(err.message.contains("--via cargo"), "{bad}");
         }
+    }
+
+    #[test]
+    fn test_engine_args_for_exec() {
+        let err = EngineArgs::for_exec(
+            None,
+            None,
+            false,
+            Vec::<String>::new(),
+            false,
+            false,
+            Some(0),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "exec.bad_jobs");
+
+        let default_bins = EngineArgs::for_exec(
+            Some("app".to_string()),
+            None,
+            true,
+            ["a,b", "c d"],
+            true,
+            false,
+            Some(4),
+        )
+        .unwrap();
+        assert_eq!(default_bins.mode, Mode::Build);
+        assert!(default_bins.release);
+        assert_eq!(default_bins.packages, ["app"]);
+        assert!(default_bins.bins);
+        assert!(default_bins.bin.is_empty());
+        assert!(default_bins.single_bin);
+        assert_eq!(default_bins.features, ["a", "b", "c", "d"]);
+        assert!(default_bins.no_default_features);
+        assert!(!default_bins.all_features);
+        assert_eq!(default_bins.jobs, Some(4));
+        assert!(!default_bins.argv.is_empty());
+        assert_eq!(default_bins.argv[0], "xqua");
+        assert_eq!(default_bins.argv[1], "build");
+
+        let explicit_bin = EngineArgs::for_exec(
+            None,
+            Some("tool".to_string()),
+            false,
+            Vec::<String>::new(),
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(!explicit_bin.bins);
+        assert_eq!(explicit_bin.bin, ["tool"]);
+        assert!(explicit_bin.single_bin);
+        assert!(explicit_bin.all_features);
+        assert!(!explicit_bin.argv.is_empty());
     }
 }

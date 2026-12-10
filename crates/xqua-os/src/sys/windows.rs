@@ -127,6 +127,10 @@ impl SysChild {
         Ok(Self { child, job })
     }
 
+    pub fn spawn_foreground(cmd: &mut Command) -> io::Result<Self> {
+        Self::spawn(cmd)
+    }
+
     pub fn id(&self) -> u32 {
         self.child.id()
     }
@@ -199,6 +203,11 @@ pub fn kill_group(pid: u32) -> io::Result<()> {
     } else {
         Ok(())
     }
+}
+
+/// Terminate a single process by id.
+pub fn kill_pid(pid: u32) -> io::Result<()> {
+    kill_group(pid)
 }
 
 pub fn random_16() -> io::Result<[u8; 16]> {

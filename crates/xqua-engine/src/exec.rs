@@ -33,7 +33,7 @@ use crate::{
     keys::{
         self, ABSENT, BS_KEY, BsPre, ENV_UNKEYED, RUSTC_KEY, RustcPre, SCRIPT_OUT, Tokens, UNSET,
     },
-    plan::EnginePlan,
+    plan::{EnginePlan, RootBin},
     receipt,
     rustc_args::{self, BuildMap, Invocation, Layout},
     script::{self, Directives},
@@ -187,6 +187,10 @@ pub struct EngineRun {
     pub tests: Option<TestSummary>,
     /// `landlock-vN`, `unsupported`, or `off`.
     pub sandbox: String,
+    /// Root binaries uplifted when `exit == 0`; empty otherwise.
+    pub uplifted_bins: Vec<RootBin>,
+    /// Resolved `rustc` path used for this run.
+    pub rustc: PathBuf,
 }
 
 /// An engine run holding its vendor dir (21 shared) and its engine dir
@@ -904,6 +908,12 @@ impl PreparedEngine {
         drop(lock);
         drop(hold);
         notes.extend(written.notes);
+        let uplifted_bins = if exit == 0 {
+            plan.root_bins()
+        } else {
+            Vec::new()
+        };
+        let rustc = plan.inputs.toolchain.rustc.clone();
         Ok(EngineRun {
             exit,
             state,
@@ -926,6 +936,8 @@ impl PreparedEngine {
                 .observed_sandbox
                 .clone()
                 .unwrap_or_else(|| predicted.label()),
+            uplifted_bins,
+            rustc,
         })
     }
 }
