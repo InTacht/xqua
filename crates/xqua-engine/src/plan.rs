@@ -1118,10 +1118,7 @@ fn select(
             let manifest = &packages[*pkg].manifest;
             let declares = |name: &str| {
                 manifest.features.contains_key(name)
-                    || manifest
-                        .deps
-                        .iter()
-                        .any(|dep| dep.optional && dep.name == name)
+                    || features::is_implicit_optional_feature(manifest, name)
             };
             let taken = match &value {
                 FeatureValue::Feature(name) if declares(name) => Some(value.clone()),

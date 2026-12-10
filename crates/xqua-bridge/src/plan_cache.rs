@@ -25,7 +25,7 @@ use xqua_os::{Host, replace_unsynced};
 
 use crate::{BridgeContext, vendor::MARKER, vendor_id};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MARGIN_NS: i128 = 1_000_000_000;
 
 /// Parsed registry inputs reused by [`crate::plan_inputs_with`].

@@ -40,6 +40,18 @@ impl Kit {
         body: &str,
         files: &[(&str, &str)],
     ) -> &mut Self {
+        self.pkg_edition(name, "2021", member, body, files)
+    }
+
+    /// Package `name` 0.1.0 with an explicit Rust `edition`.
+    pub(crate) fn pkg_edition(
+        &mut self,
+        name: &str,
+        edition: &str,
+        member: bool,
+        body: &str,
+        files: &[(&str, &str)],
+    ) -> &mut Self {
         let dir = self.root.join(name);
         let write = |rel: &str, text: &str| {
             let path = dir.join(rel);
@@ -49,7 +61,7 @@ impl Kit {
         write(
             "Cargo.toml",
             &format!(
-                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{body}"
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n{body}"
             ),
         );
         if files.is_empty() {

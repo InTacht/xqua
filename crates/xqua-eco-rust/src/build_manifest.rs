@@ -555,9 +555,7 @@ pub fn parse_build_manifest(
 
     let deps = parse_deps(&doc, &dir, root, &manifest_path)?;
     let mut features = parse_features(&doc, &manifest_path)?;
-    if edition_before_2024(&edition) {
-        add_implicit_features(&mut features, &deps);
-    }
+    add_implicit_features(&mut features, &deps);
     let (lints, check_cfg) = parse_lints(&doc, root, &manifest_path)?;
     let build = parse_build_script(host, package, &dir, &manifest_path)?;
     let lib = parse_lib(host, &doc, package, &name, &edition, &dir, &manifest_path)?;
@@ -600,10 +598,6 @@ fn infer_readme(host: &Host<'_>, dir: &Path) -> String {
         .find(|name| exists_file(host, &dir.join(name)))
         .map(str::to_string)
         .unwrap_or_default()
-}
-
-fn edition_before_2024(edition: &str) -> bool {
-    matches!(edition, "2015" | "2018" | "2021")
 }
 
 fn parse_build_script(
@@ -974,8 +968,8 @@ fn parse_feature_value(text: &str) -> FeatureValue {
     FeatureValue::Feature(text.to_string())
 }
 
-/// Before edition 2024, an optional dependency never named as `dep:<name>`
-/// gets an implicit feature `<name> = ["dep:<name>"]`.
+/// An optional dependency never named as `dep:<name>` in `[features]` gets
+/// an implicit feature `<name> = ["dep:<name>"]` across all Rust editions.
 fn add_implicit_features(features: &mut BTreeMap<String, Vec<FeatureValue>>, deps: &[BuildDep]) {
     let named: BTreeSet<String> = features
         .values()
@@ -985,7 +979,10 @@ fn add_implicit_features(features: &mut BTreeMap<String, Vec<FeatureValue>>, dep
             _ => None,
         })
         .collect();
-    for dep in deps.iter().filter(|dep| dep.optional) {
+    for dep in deps
+        .iter()
+        .filter(|dep| dep.optional && dep.kind != BuildDepKind::Dev)
+    {
         if named.contains(&dep.name) || features.contains_key(&dep.name) {
             continue;
         }
