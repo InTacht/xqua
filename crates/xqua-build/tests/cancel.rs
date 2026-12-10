@@ -61,11 +61,8 @@ fn spec(argv: &[&str]) -> ActionSpec {
 fn test_scheduler_cancel_tree() {
     let (dir, home) = fixture("cancel-tree");
     let ticks = dir.join("ticks.txt");
-    let inner = format!(
-        "sh -c 'while true; do echo tick >> {ticks}; sleep 0.05; done' & wait",
-        ticks = ticks.to_string_lossy()
-    );
-    let action = spec(&["sh", "-c", &inner]);
+    let inner = "sh -c 'while true; do echo tick >> ticks.txt; sleep 0.05; done' & wait";
+    let action = spec(&["sh", "-c", inner]);
     let host = Host::real();
     let scheduler = Scheduler::new(
         &home,
@@ -79,8 +76,15 @@ fn test_scheduler_cancel_tree() {
     );
     let token = CancelToken::new();
     let canceller = token.clone();
+    let ticks_wait = ticks.clone();
     let handle = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(400));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if fs::metadata(&ticks_wait).map(|m| m.len()).unwrap_or(0) > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
         canceller.cancel();
     });
     let outcome = scheduler
