@@ -26,8 +26,6 @@ jobs:
   linux:
     name: ubuntu-24.04 (full gate)
     runs-on: ubuntu-24.04
-    env:
-      XQUA_HOME: ${{ runner.workspace }}/.xqua-ci
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -55,6 +53,8 @@ jobs:
       - name: Dogfood released xqua (native check and warm no-op)
         run: |
           set -euo pipefail
+          export XQUA_HOME="$RUNNER_WORKSPACE/.xqua-ci"
+          echo "XQUA_HOME=$XQUA_HOME" >> "$GITHUB_ENV"
           chmod -R u+w "$XQUA_HOME" 2>/dev/null || true
           rm -rf "$XQUA_HOME"
           xqua lock --check --json
@@ -96,8 +96,8 @@ jobs:
       - name: Clean up xqua home
         if: always()
         run: |
-          chmod -R u+w "$XQUA_HOME" 2>/dev/null || true
-          rm -rf "$XQUA_HOME"
+          chmod -R u+w "$RUNNER_WORKSPACE/.xqua-ci" 2>/dev/null || true
+          rm -rf "$RUNNER_WORKSPACE/.xqua-ci"
 
   portable:
     # The portable matrix verifies the CLI, simulation crates, core engine
