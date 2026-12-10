@@ -31,7 +31,7 @@ use crate::{
     BridgeContext, Plan, Purpose, Sub,
     argv::check_cargo_args,
     build_dir::{self, Fingerprints},
-    config, gc, parse_bridge_argv, vendor,
+    config, gc, parse_bridge_argv, receipt, vendor,
 };
 
 static REAL_FS: RealFs = RealFs;
@@ -407,7 +407,7 @@ fn test_vendor_layout_and_checksums() {
     assert_eq!(kinds(&notes), ["vendor.materialized"]);
     let top = vendor::dir(&home, VID);
     assert_eq!(mode(&top), 0o755);
-    assert_eq!(mode(&top.join(vendor::MARKER)), 0o444);
+    assert_eq!(mode(&top.join(vendor::MARKER)), 0o644);
     let mut names: Vec<String> = std::fs::read_dir(&top)
         .expect("read")
         .map(|entry| {
@@ -420,11 +420,11 @@ fn test_vendor_layout_and_checksums() {
         .collect();
     names.sort();
     assert_eq!(names, [".xqua-vendor.json", "alpha-1.0.0", "beta-1.0.0"]);
-    assert_eq!(mode(&top.join("alpha-1.0.0")), 0o555);
-    assert_eq!(mode(&top.join("alpha-1.0.0/src/nested")), 0o555);
-    assert_eq!(mode(&top.join("alpha-1.0.0/src/lib.rs")), 0o444);
-    assert_eq!(mode(&top.join("beta-1.0.0/run.sh")), 0o555);
-    assert_eq!(mode(&top.join("beta-1.0.0/.cargo-checksum.json")), 0o444);
+    assert_eq!(mode(&top.join("alpha-1.0.0")), 0o755);
+    assert_eq!(mode(&top.join("alpha-1.0.0/src/nested")), 0o755);
+    assert_eq!(mode(&top.join("alpha-1.0.0/src/lib.rs")), 0o644);
+    assert_eq!(mode(&top.join("beta-1.0.0/run.sh")), 0o755);
+    assert_eq!(mode(&top.join("beta-1.0.0/.cargo-checksum.json")), 0o644);
     let checksum: Value = serde_json::from_slice(
         &std::fs::read(top.join("alpha-1.0.0/.cargo-checksum.json")).expect("checksum"),
     )
@@ -440,6 +440,7 @@ fn test_vendor_layout_and_checksums() {
     let marker: Value =
         serde_json::from_slice(&std::fs::read(top.join(vendor::MARKER)).expect("marker"))
             .expect("json");
+    assert_eq!(marker["v"], Value::from(3));
     assert_eq!(marker["vendor_id"], Value::from(VID));
     assert_eq!(
         marker["files_digest"],
@@ -470,7 +471,7 @@ fn tamper_cases() -> Vec<(&'static str, Tamper)> {
                 set_mode(&pkg.join("src"), 0o755);
                 set_mode(&pkg.join("src/lib.rs"), 0o644);
                 std::fs::write(pkg.join("src/lib.rs"), "pub fn evil() {}\n").expect("write");
-                set_mode(&pkg.join("src/lib.rs"), 0o444);
+                set_mode(&pkg.join("src/lib.rs"), 0o644);
             }),
         ),
         (
@@ -481,7 +482,7 @@ fn tamper_cases() -> Vec<(&'static str, Tamper)> {
                 let path = pkg.join(".cargo-checksum.json");
                 set_mode(&path, 0o644);
                 std::fs::write(&path, "{\"files\":{},\"package\":\"x\"}").expect("write");
-                set_mode(&path, 0o444);
+                set_mode(&path, 0o644);
             }),
         ),
         (
@@ -494,11 +495,11 @@ fn tamper_cases() -> Vec<(&'static str, Tamper)> {
         ),
         (
             "changed mode",
-            Box::new(|top: &Path| set_mode(&top.join("alpha-1.0.0/Cargo.toml"), 0o555)),
+            Box::new(|top: &Path| set_mode(&top.join("alpha-1.0.0/Cargo.toml"), 0o755)),
         ),
         (
             "writable dir",
-            Box::new(|top: &Path| set_mode(&top.join("alpha-1.0.0/src"), 0o755)),
+            Box::new(|top: &Path| set_mode(&top.join("alpha-1.0.0/src"), 0o700)),
         ),
         (
             "writable dir plus extra empty dir",
@@ -509,13 +510,13 @@ fn tamper_cases() -> Vec<(&'static str, Tamper)> {
             }),
         ),
         (
-            "extra empty dir with read-only modes",
+            "extra empty dir with valid modes",
             Box::new(|top: &Path| {
                 let pkg = top.join("beta-1.0.0");
                 set_mode(&pkg, 0o755);
                 std::fs::create_dir(pkg.join("empty")).expect("mkdir");
-                set_mode(&pkg.join("empty"), 0o555);
-                set_mode(&pkg, 0o555);
+                set_mode(&pkg.join("empty"), 0o755);
+                set_mode(&pkg, 0o755);
             }),
         ),
         (
@@ -527,7 +528,59 @@ fn tamper_cases() -> Vec<(&'static str, Tamper)> {
                 marker["v"] = Value::from(1);
                 set_mode(&path, 0o644);
                 std::fs::write(&path, serde_json::to_vec(&marker).expect("encode")).expect("write");
-                set_mode(&path, 0o444);
+                set_mode(&path, 0o644);
+            }),
+        ),
+        (
+            "version 2 marker and 0444/0555 modes",
+            Box::new(|top: &Path| {
+                use sha2::Digest;
+                let mut files: Vec<vendor::FileEntry> = Vec::new();
+                let mut dirs: Vec<vendor::DirEntryMode> = Vec::new();
+                let mut dir_paths: Vec<PathBuf> = Vec::new();
+                let mut stack = vec![(top.to_path_buf(), String::new())];
+                while let Some((dir, prefix)) = stack.pop() {
+                    for entry in std::fs::read_dir(&dir).expect("read_dir") {
+                        let entry = entry.expect("entry");
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        let rel = if prefix.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{prefix}/{name}")
+                        };
+                        let path = entry.path();
+                        if path.is_dir() {
+                            dirs.push((rel.clone(), 0o555));
+                            dir_paths.push(path.clone());
+                            stack.push((path, rel));
+                        } else if !(prefix.is_empty() && name == vendor::MARKER) {
+                            let new_mode = if mode(&path) & 0o111 != 0 {
+                                0o555
+                            } else {
+                                0o444
+                            };
+                            let sha = hex::encode(sha2::Sha256::digest(
+                                std::fs::read(&path).expect("read"),
+                            ));
+                            set_mode(&path, new_mode);
+                            files.push((rel, new_mode, sha));
+                        }
+                    }
+                }
+                dir_paths.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+                for dir in dir_paths {
+                    set_mode(&dir, 0o555);
+                }
+                let marker_path = top.join(vendor::MARKER);
+                let mut marker: Value =
+                    serde_json::from_slice(&std::fs::read(&marker_path).expect("marker"))
+                        .expect("json");
+                marker["v"] = Value::from(2);
+                marker["files_digest"] = Value::from(vendor::files_digest(&files, &dirs));
+                set_mode(&marker_path, 0o644);
+                std::fs::write(&marker_path, serde_json::to_vec(&marker).expect("encode"))
+                    .expect("write");
+                set_mode(&marker_path, 0o444);
             }),
         ),
         (
@@ -599,10 +652,10 @@ fn test_vendor_dev_walker_fault_rehashes() {
         let hold = hold.map(|hold| (hold.verify(), hold.files_digest.clone()));
         (hold, kinds(&notes).join(","))
     };
-    let (first, _) = ensure();
-    let good = first.expect("materialize").1;
-    std::thread::sleep(std::time::Duration::from_millis(1100));
-    assert_eq!(ensure().0.expect("record").0, vendor::Verify::Full);
+    let (first, first_notes) = ensure();
+    let (first_verify, good) = first.expect("materialize");
+    assert_eq!(first_verify, vendor::Verify::Full);
+    assert_eq!(first_notes, "vendor.materialized");
     let stat = (Ok((vendor::Verify::Stat, good.clone())), String::new());
     assert_eq!(ensure(), stat, "the stat cache serves a clean run");
     for fault in [Fault::Panic, Fault::Spawn] {
@@ -635,11 +688,12 @@ fn test_vendor_dev_stat_cache() {
         let hold = vendor::ensure(&host, &home, &cas, VID, &trees, purpose, notes).expect("ensure");
         (hold.verify(), hold.files_digest.clone())
     };
-    // Materialized just now: too recent to record, so the next run rehashes.
-    let (_, good) = ensure(Purpose::Dev, &mut notes);
-    assert_eq!(ensure(Purpose::Dev, &mut notes).0, vendor::Verify::Full);
-    settle();
-    assert_eq!(ensure(Purpose::Dev, &mut notes).0, vendor::Verify::Full);
+    // Cold dev materialize settles and records the stat cache under rank 21,
+    // so Invocation 1 reports Verify::Full and Invocation 2 hits Verify::Stat
+    // immediately without sleeping.
+    let (first_verify, good) = ensure(Purpose::Dev, &mut notes);
+    assert_eq!(first_verify, vendor::Verify::Full);
+    assert_eq!(kinds(&notes), ["vendor.materialized"]);
     let (verify, digest) = ensure(Purpose::Dev, &mut notes);
     assert_eq!(
         (verify, digest.as_str()),
@@ -657,7 +711,7 @@ fn test_vendor_dev_stat_cache() {
     let bytes = std::fs::read(&lib).expect("read");
     set_mode(&lib, 0o644);
     std::fs::write(&lib, &bytes).expect("rewrite");
-    set_mode(&lib, 0o444);
+    set_mode(&lib, 0o644);
     assert_eq!(ensure(Purpose::Dev, &mut notes).0, vendor::Verify::Full);
     assert!(notes.is_empty(), "{:?}", kinds(&notes));
     // Edits whose size and mtime match the recorded tuple. A
@@ -690,10 +744,10 @@ fn test_vendor_dev_stat_cache() {
         let (file_at, dir_at) = (mtime(&lib), mtime(&src));
         set_mode(&src, 0o755);
         std::fs::write(&tmp, same_size(&std::fs::read(&lib).expect("read"))).expect("write");
-        set_mode(&tmp, 0o444);
+        set_mode(&tmp, 0o644);
         set_mtime(&tmp, file_at);
         std::fs::rename(&tmp, &lib).expect("rename");
-        set_mode(&src, 0o555);
+        set_mode(&src, 0o755);
         set_mtime(&src, dir_at);
     });
     let ctime_only: Tamper = Box::new(|top: &Path| {
@@ -703,8 +757,12 @@ fn test_vendor_dev_stat_cache() {
         set_mode(&lib, 0o644);
         std::fs::write(&lib, same_size(&bytes)).expect("write");
         set_mtime(&lib, at);
-        set_mode(&lib, 0o444);
+        set_mode(&lib, 0o644);
     });
+    // Record the stat cache once after the untouched rewrite above; each
+    // tamper repair below records a fresh stat cache immediately.
+    settle();
+    assert_eq!(ensure(Purpose::Dev, &mut notes).0, vendor::Verify::Full);
     let tampers = [
         ("rename-replace", rename_replace),
         ("ctime only", ctime_only),
@@ -712,8 +770,6 @@ fn test_vendor_dev_stat_cache() {
     .into_iter()
     .chain(tamper_cases());
     for (name, tamper) in tampers {
-        settle();
-        ensure(Purpose::Dev, &mut notes);
         assert_eq!(
             ensure(Purpose::Dev, &mut notes).0,
             vendor::Verify::Stat,
@@ -1767,8 +1823,10 @@ fn test_vendor_materialize_dot_dot_filenames_and_rejects_unsafe_or_colliding() {
             b"export default 1;\n",
         ),
     ]);
-    let (_, bytes) = vendor::materialize(&host, &home, &cas, VID, &[good]).expect("materialize");
+    let (_, bytes, files) =
+        vendor::materialize(&host, &home, &cas, VID, &[good]).expect("materialize");
     assert!(bytes > 0);
+    assert!(!files.is_empty());
     let top = vendor::dir(&home, VID);
     assert!(
         top.join("rolldown-1.2.13/tests/rolldown/errors/preserve_modules_dot_dot_name/..y.js")
@@ -1802,4 +1860,278 @@ fn test_vendor_materialize_dot_dot_filenames_and_rejects_unsafe_or_colliding() {
         assert_eq!(err.code, "cas.corrupt", "{label}");
         assert_eq!(err.exit, 4, "{label}");
     }
+}
+
+#[cfg(unix)]
+struct CountingReadFs {
+    prefix: PathBuf,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(unix)]
+impl CountingReadFs {
+    fn new(prefix: PathBuf) -> Self {
+        Self {
+            prefix,
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(unix)]
+impl Fs for CountingReadFs {
+    fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
+        if p.starts_with(&self.prefix) {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+        }
+        REAL_FS.read(p)
+    }
+    fn open_read(&self, p: &Path) -> io::Result<Box<dyn Read>> {
+        if p.starts_with(&self.prefix) {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+        }
+        REAL_FS.open_read(p)
+    }
+    fn read_dir(&self, p: &Path) -> io::Result<Vec<DirEntry>> {
+        REAL_FS.read_dir(p)
+    }
+    fn metadata(&self, p: &Path) -> io::Result<Meta> {
+        REAL_FS.metadata(p)
+    }
+    fn create_dir_all(&self, p: &Path) -> io::Result<()> {
+        REAL_FS.create_dir_all(p)
+    }
+    fn write_new(&self, p: &Path, bytes: &[u8], mode: FileMode) -> io::Result<()> {
+        REAL_FS.write_new(p, bytes, mode)
+    }
+    fn create_writer(&self, p: &Path, mode: FileMode) -> io::Result<Box<dyn Write>> {
+        REAL_FS.create_writer(p, mode)
+    }
+    fn append(&self, p: &Path, bytes: &[u8]) -> io::Result<()> {
+        REAL_FS.append(p, bytes)
+    }
+    fn sync_file(&self, p: &Path) -> io::Result<()> {
+        REAL_FS.sync_file(p)
+    }
+    fn sync_dir(&self, p: &Path) -> io::Result<()> {
+        REAL_FS.sync_dir(p)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        REAL_FS.rename(from, to)
+    }
+    fn remove_file(&self, p: &Path) -> io::Result<()> {
+        REAL_FS.remove_file(p)
+    }
+    fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+        REAL_FS.hard_link(from, to)
+    }
+    fn set_readonly(&self, p: &Path, on: bool) -> io::Result<()> {
+        REAL_FS.set_readonly(p, on)
+    }
+    fn fs_kind(&self, p: &Path) -> io::Result<FsKind> {
+        REAL_FS.fs_kind(p)
+    }
+    fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+        REAL_FS.canonicalize(p)
+    }
+    fn open_lock(&self, p: &Path) -> io::Result<Box<dyn LockHandle>> {
+        REAL_FS.open_lock(p)
+    }
+    fn file_mode(&self, p: &Path) -> io::Result<Option<u32>> {
+        REAL_FS.file_mode(p)
+    }
+    fn set_file_mode(&self, p: &Path, bits: u32) -> io::Result<()> {
+        REAL_FS.set_file_mode(p, bits)
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_vendor_dev_cold_zero_rehash_reads() {
+    let dir = scratch("vendor-zero-rehash");
+    let home = home_at(&dir.join("home"), "[gc]\ngrace_secs = 0\n");
+    let real = real_host();
+    let seed_cas = Cas::new(&home, &real);
+    let trees = trees(&seed_cas);
+
+    let counting = CountingReadFs::new(vendor::dir(&home, VID));
+    let host = Host::new(&counting, &CLOCK, &NO_FP);
+    let cas = Cas::new(&home, &host);
+
+    // Cold Invocation 1: materializes, settles stat cache under rank 21, and
+    // verifies Round 1 via stat cache with zero `verify_files` file reads.
+    let mut notes = Vec::new();
+    let hold1 = vendor::ensure(&host, &home, &cas, VID, &trees, Purpose::Dev, &mut notes)
+        .expect("cold dev");
+    assert_eq!(hold1.verify(), vendor::Verify::Full);
+    assert_eq!(kinds(&notes), ["vendor.materialized"]);
+    assert_eq!(
+        counting.count(),
+        0,
+        "cold dev materialize must not run verify_files reads"
+    );
+    let digest = hold1.files_digest.clone();
+    drop(hold1);
+
+    // Warm Invocation 2: hits Verify::Stat immediately with zero file reads.
+    notes.clear();
+    let hold2 = vendor::ensure(&host, &home, &cas, VID, &trees, Purpose::Dev, &mut notes)
+        .expect("warm dev");
+    assert_eq!(hold2.verify(), vendor::Verify::Stat);
+    assert_eq!(hold2.files_digest, digest);
+    assert!(notes.is_empty(), "{:?}", kinds(&notes));
+    assert_eq!(
+        counting.count(),
+        0,
+        "warm dev run must hit stat cache with zero verify_files reads"
+    );
+    drop(hold2);
+
+    // Sanity check: Gate still runs full verify_files reads.
+    notes.clear();
+    let hold3 =
+        vendor::ensure(&host, &home, &cas, VID, &trees, Purpose::Gate, &mut notes).expect("gate");
+    assert_eq!(hold3.verify(), vendor::Verify::Full);
+    assert!(
+        counting.count() > 0,
+        "gate run must rehash vendored files through Host::fs"
+    );
+}
+
+#[test]
+fn test_receipt_diagnose() {
+    let dir = scratch("receipt-diagnose");
+    let home = home_at(&dir.join("home"), "[gc]\ngrace_secs = 0\n");
+    let host = real_host();
+    let cas = Cas::new(&home, &host);
+    let mut plan = fake_plan(&home, &dir, &"b".repeat(32), Purpose::Dev);
+    plan.trees = trees(&cas);
+
+    let build_dir = plan.build_dir.display();
+    let target_dir = plan.target_dir.display();
+    let vendor_dir = plan.vendor_dir.display();
+
+    // 1. Landlock vendor write -> Some("conformance.vendor_write").
+    let vendor_write_stderr = format!(
+        "error: failed to run custom build command for `alpha v1.0.0`\n\
+         \n\
+         Caused by:\n\
+           process didn't exit successfully: `{build_dir}/debug/build/alpha-1234/build-script-build` (exit status: 101)\n\
+           --- stderr\n\
+           thread 'main' panicked at {vendor_dir}/alpha-1.0.0/build.rs:3:5:\n\
+           called `Result::unwrap()` on an `Err` value: Os {{ code: 13, kind: PermissionDenied, message: \"Permission denied\" }}\n"
+    );
+    assert_eq!(
+        receipt::diagnose(101, "landlock-v4", vendor_write_stderr.as_bytes(), &plan).as_deref(),
+        Some("conformance.vendor_write")
+    );
+
+    // 2. OUT_DIR PermissionDenied -> None (build_dir, OUT_DIR, or target_dir in tail).
+    let out_dir_build_path = format!(
+        "error: failed to run custom build command for `alpha v1.0.0`\n\
+         \n\
+         Caused by:\n\
+           process didn't exit successfully: `{build_dir}/debug/build/alpha-1234/build-script-build` (exit status: 101)\n\
+           --- stderr\n\
+           thread 'main' panicked at {vendor_dir}/alpha-1.0.0/build.rs:7:9:\n\
+           failed to write {build_dir}/debug/build/alpha-1234/out/locked.txt: Os {{ code: 13, kind: PermissionDenied }}\n"
+    );
+    assert_eq!(
+        receipt::diagnose(101, "landlock-v4", out_dir_build_path.as_bytes(), &plan),
+        None
+    );
+
+    let out_dir_env_name = format!(
+        "error: failed to run custom build command for `alpha v1.0.0`\n\
+         Caused by:\n\
+           process didn't exit successfully: `{build_dir}/debug/build/alpha-1234/build-script-build` (exit status: 101)\n\
+           --- stderr\n\
+           cannot write OUT_DIR/gen.rs: Permission denied\n"
+    );
+    assert_eq!(
+        receipt::diagnose(101, "landlock-v4", out_dir_env_name.as_bytes(), &plan),
+        None
+    );
+
+    let target_dir_err = format!(
+        "error: failed to run custom build command for `alpha v1.0.0`\n\
+         Caused by:\n\
+           --- stderr\n\
+           failed to write {target_dir}/gen.rs: os error 13\n"
+    );
+    assert_eq!(
+        receipt::diagnose(101, "landlock-v4", target_dir_err.as_bytes(), &plan),
+        None
+    );
+
+    // 3. sandbox = "off" or "unsupported", or exit == 0 -> None.
+    assert_eq!(
+        receipt::diagnose(101, "off", vendor_write_stderr.as_bytes(), &plan),
+        None
+    );
+    assert_eq!(
+        receipt::diagnose(101, "unsupported", vendor_write_stderr.as_bytes(), &plan),
+        None
+    );
+    assert_eq!(
+        receipt::diagnose(0, "landlock-v4", vendor_write_stderr.as_bytes(), &plan),
+        None
+    );
+
+    // 4. Unrelated member PermissionDenied -> None (alone and across `\nerror:` boundary).
+    let member_only = "error: failed to run custom build command for `app v0.1.0 (/ws/app)`\n\
+         Caused by:\n\
+           --- stderr\n\
+           Os { code: 13, kind: PermissionDenied }\n";
+    assert_eq!(
+        receipt::diagnose(101, "landlock-v4", member_only.as_bytes(), &plan),
+        None
+    );
+
+    let vendored_then_member = "error: failed to run custom build command for `alpha v1.0.0`\n\
+         Caused by:\n\
+           --- stderr\n\
+           some unrelated compile failure\n\
+         error: failed to run custom build command for `app v0.1.0 (/ws/app)`\n\
+         Caused by:\n\
+           --- stderr\n\
+           Os { code: 13, kind: PermissionDenied }\n";
+    assert_eq!(
+        receipt::diagnose(101, "landlock-v4", vendored_then_member.as_bytes(), &plan),
+        None
+    );
+
+    // Version boundary check: `v1.0.0-rc.1` must not match `v1.0.0`.
+    let version_prefix = "error: failed to run custom build command for `alpha v1.0.0-rc.1`\n\
+         Caused by:\n\
+           --- stderr\n\
+           Os { code: 13, kind: PermissionDenied }\n";
+    assert_eq!(
+        receipt::diagnose(101, "landlock-v4", version_prefix.as_bytes(), &plan),
+        None
+    );
+
+    // 5. Multi-block iteration: second block for the same crate diagnoses.
+    let multi_block = format!("{out_dir_build_path}\n{vendor_write_stderr}");
+    assert_eq!(
+        receipt::diagnose(101, "landlock-v4", multi_block.as_bytes(), &plan).as_deref(),
+        Some("conformance.vendor_write")
+    );
+
+    // 6. Explicit vendor write target outside panic location overrides OUT_DIR mention.
+    let explicit_vendor_target = format!(
+        "error: failed to run custom build command for `alpha v1.0.0`\n\
+         Caused by:\n\
+           --- stderr\n\
+           thread 'main' panicked at {vendor_dir}/alpha-1.0.0/build.rs:9:5:\n\
+           copying OUT_DIR to {vendor_dir}/alpha-1.0.0/generated.rs failed: PermissionDenied\n"
+    );
+    assert_eq!(
+        receipt::diagnose(101, "landlock-v4", explicit_vendor_target.as_bytes(), &plan).as_deref(),
+        Some("conformance.vendor_write")
+    );
 }

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Fixed
+
+- `xqua-engine`: allow non-root `[lib]` dependencies declaring multiple `crate-type` values (such as `["cdylib", "rlib"]` or `["lib", "cdylib"]`) by selecting the Rust-linkable crate type (`"lib"` over `"rlib"`) in both `plan::resolve` and `rustc_args::compile`, while keeping strict refusal on root `[lib]` units and pure non-Rust-linkable dependencies (#24).
+- `xqua-bridge`: materialize vendored directories and files with `0755`/`0644` modes (bumping the vendor marker to version 3 so older `0444`/`0555` directories rematerialize cleanly while Landlock RO mounts continue to block vendor writes), and tighten `receipt::diagnose` so `PermissionDenied` errors outside Landlock or referencing `OUT_DIR`, `build_dir`, or `target_dir` are not misdiagnosed as `conformance.vendor_write` (#25).
+- `xqua-bridge`: record the dev vendor stat cache immediately after `vendor::materialize` under the rank-21 exclusive lock once the filesystem clock settles past the 1s racy window, eliminating redundant full-tree SHA-256 re-hashes on cold Invocation 1 and Invocation 2 (#26).
+
 ## [0.1.5] - 2026-12-09
 
 ### Added

@@ -353,6 +353,18 @@ fn insert_bin_exes(
     }
 }
 
+/// Rust-linkable crate type for a non-root `[lib]` dependency unit.
+/// Prefers `"lib"` over `"rlib"`, returning `None` when neither is declared.
+pub(crate) fn rust_linkable_crate_type(crate_types: &[String]) -> Option<&'static str> {
+    if crate_types.iter().any(|ty| ty == "lib") {
+        Some("lib")
+    } else if crate_types.iter().any(|ty| ty == "rlib") {
+        Some("rlib")
+    } else {
+        None
+    }
+}
+
 /// The rustc invocation of a compile unit. `runs[r]` holds the directives
 /// of every finished `RunScript` unit `r` and `outs[r]` its `OUT_DIR`.
 pub(crate) fn compile(
@@ -400,6 +412,14 @@ pub(crate) fn compile(
     if !is_test {
         let crate_types: Vec<String> = match u.key.target {
             Target::Lib if pkg.is_proc_macro() => vec!["proc-macro".into()],
+            Target::Lib if !u.root => {
+                let ty = m
+                    .lib
+                    .as_ref()
+                    .and_then(|lib| rust_linkable_crate_type(&lib.crate_types))
+                    .unwrap_or("lib");
+                vec![ty.into()]
+            }
             Target::Lib => m
                 .lib
                 .as_ref()
@@ -1472,5 +1492,96 @@ mod tests {
             !tenv.contains_key("CARGO"),
             "test_binary_env must omit CARGO when toolchain lacks bin/cargo"
         );
+    }
+
+    #[test]
+    fn test_non_root_multi_crate_type_emits_rust_linkable_only() {
+        assert_eq!(
+            rust_linkable_crate_type(&["cdylib".into(), "rlib".into()]),
+            Some("rlib")
+        );
+        assert_eq!(
+            rust_linkable_crate_type(&["lib".into(), "cdylib".into()]),
+            Some("lib")
+        );
+        assert_eq!(
+            rust_linkable_crate_type(&["rlib".into(), "lib".into(), "cdylib".into()]),
+            Some("lib")
+        );
+        assert_eq!(rust_linkable_crate_type(&["cdylib".into()]), None);
+        assert_eq!(rust_linkable_crate_type(&[]), None);
+
+        let mut kit = Kit::new("rustc-args-multi-crate-type");
+        kit.pkg(
+            "app",
+            true,
+            "[dependencies]\n\
+             dep_rlib = { path = \"../dep_rlib\" }\n\
+             dep_lib = { path = \"../dep_lib\" }\n\
+             dep_both = { path = \"../dep_both\" }\n",
+            &[("src/lib.rs", "")],
+        )
+        .pkg(
+            "dep_rlib",
+            false,
+            "[lib]\ncrate-type = [\"cdylib\", \"rlib\"]\n",
+            &[],
+        )
+        .pkg(
+            "dep_lib",
+            false,
+            "[lib]\ncrate-type = [\"lib\", \"cdylib\"]\n",
+            &[],
+        )
+        .pkg(
+            "dep_both",
+            false,
+            "[lib]\ncrate-type = [\"rlib\", \"lib\", \"cdylib\"]\n",
+            &[],
+        );
+
+        let argv_str = "xqua build -p app";
+        let argv: Vec<String> = argv_str.split_whitespace().map(str::to_string).collect();
+        let args = parse_engine_argv(&argv).unwrap().unwrap();
+        let (graph, _) = testkit::graph_args(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &args,
+        )
+        .unwrap();
+        let plan = test_plan(&kit, argv_str, graph, Purpose::Dev);
+        let layout = Layout::new(&plan);
+        let map = build_map(&plan.graph);
+        let n = plan.graph.units.len();
+        let runs: Vec<Option<Directives>> = vec![None; n];
+        let outs: Vec<PathBuf> = vec![kit.root.join("out"); n];
+
+        let crate_type_flags = |pkg_name: &str| -> Vec<String> {
+            let unit = (0..n)
+                .find(|&u| {
+                    plan.graph.pkg(u).manifest.name == pkg_name
+                        && plan.graph.units[u].key.target == Target::Lib
+                })
+                .unwrap();
+            assert!(!plan.graph.units[unit].root, "{pkg_name} must be non-root");
+            let inv = compile(&plan, &layout, &map, unit, &runs, &outs);
+            let mut flags = Vec::new();
+            let mut it = inv.argv.iter();
+            while let Some(arg) = it.next() {
+                if arg == "--crate-type" {
+                    flags.push(arg.clone());
+                    if let Some(val) = it.next() {
+                        flags.push(val.clone());
+                    }
+                }
+            }
+            flags
+        };
+
+        assert_eq!(crate_type_flags("dep_rlib"), ["--crate-type", "rlib"]);
+        assert_eq!(crate_type_flags("dep_lib"), ["--crate-type", "lib"]);
+        assert_eq!(crate_type_flags("dep_both"), ["--crate-type", "lib"]);
     }
 }

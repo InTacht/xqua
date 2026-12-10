@@ -151,7 +151,7 @@ impl Prepared {
         let stderr = BlobKey::parse(record.stderr_blob.clone())
             .and_then(|key| cas.get_blob(&key))
             .unwrap_or_default();
-        let diagnosis = diagnose(record.outcome.exit_code(), &stderr, &plan);
+        let diagnosis = diagnose(record.outcome.exit_code(), &record.sandbox, &stderr, &plan);
         let config = home.config(host)?;
         let build_bytes = build_dir::tree_bytes(&plan.build_dir);
         build_dir::write_owner(
@@ -242,21 +242,64 @@ impl Prepared {
     }
 }
 
-/// `conformance.vendor_write` when cargo failed because a vendored package's
-/// build script could not write into its read-only source directory.
-pub(crate) fn diagnose(exit: i32, stderr: &[u8], plan: &Plan) -> Option<String> {
-    if exit == 0 {
+/// `conformance.vendor_write` when cargo failed under Landlock because a
+/// vendored package's build script could not write into its read-only source
+/// directory.
+///
+/// `ceiling: bare std::fs::write(out_dir.join(...)).unwrap() omits the path
+/// from io::Error stderr, so rule (e) suppresses OUT_DIR PermissionDenied only
+/// when the failing path or OUT_DIR appears in stderr, revisit: structured
+/// build-script error capture`.
+pub(crate) fn diagnose(exit: i32, sandbox: &str, stderr: &[u8], plan: &Plan) -> Option<String> {
+    if exit == 0 || !sandbox.starts_with("landlock-") {
         return None;
     }
     let text = String::from_utf8_lossy(stderr);
-    if !(text.contains("PermissionDenied") || text.contains("os error 13")) {
-        return None;
-    }
-    let named = plan.trees.iter().any(|tree| {
-        text.contains(&format!(
+    let build_dir = plan.build_dir.to_string_lossy();
+    let target_dir = plan.target_dir.to_string_lossy();
+    let vendor_dir = plan.vendor_dir.to_string_lossy();
+    let panic_vendor = (!vendor_dir.is_empty()).then(|| format!("panicked at {vendor_dir}"));
+    for tree in &plan.trees {
+        let header = format!(
             "failed to run custom build command for `{} v{}",
             tree.name, tree.version
-        ))
-    });
-    named.then(|| VENDOR_WRITE.to_string())
+        );
+        let mut from = 0;
+        while let Some(rel) = text[from..].find(&header) {
+            let after = from + rel + header.len();
+            from = after;
+            if !matches!(text.as_bytes().get(after), Some(b'`' | b' ')) {
+                continue;
+            }
+            let rest = &text[after..];
+            let block = match rest.find("\nerror:") {
+                Some(end) => &rest[..end],
+                None => rest,
+            };
+            let Some(stderr_at) = block.find("--- stderr") else {
+                continue;
+            };
+            let tail = &block[stderr_at + "--- stderr".len()..];
+            if !(tail.contains("PermissionDenied")
+                || tail.contains("os error 13")
+                || tail.contains("Permission denied"))
+            {
+                continue;
+            }
+            let names_out = tail.contains("OUT_DIR")
+                || (!build_dir.is_empty() && tail.contains(build_dir.as_ref()))
+                || (!target_dir.is_empty() && tail.contains(target_dir.as_ref()));
+            let names_vendor_target = !vendor_dir.is_empty()
+                && tail.lines().any(|line| {
+                    line.contains(vendor_dir.as_ref())
+                        && panic_vendor
+                            .as_deref()
+                            .is_none_or(|prefix| !line.contains(prefix))
+                });
+            if !names_out || names_vendor_target {
+                return Some(VENDOR_WRITE.to_string());
+            }
+        }
+    }
+    None
 }

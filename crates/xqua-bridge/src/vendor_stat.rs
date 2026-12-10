@@ -31,6 +31,9 @@ const VERSION: u32 = 3;
 /// Walk threads: `min(8, available_parallelism)`.
 const MAX_WALKERS: usize = 8;
 const MARGIN_NS: i128 = 1_000_000_000;
+const MAX_SETTLE_ATTEMPTS: usize = 4;
+const SETTLE_SLACK_NS: i128 = 15_000_000;
+const MAX_SETTLE_SLEEP_NS: i128 = 2 * MARGIN_NS;
 
 /// `(size, mtime_ns, ctime_ns, inode, mode)`.
 type Tuple = (u64, i128, i128, u64, u32);
@@ -52,6 +55,7 @@ struct Entry {
 }
 
 /// What a stat walk found below the top, the root marker excluded.
+#[derive(PartialEq, Eq)]
 struct Stats {
     dev: u64,
     files: BTreeMap<String, Tuple>,
@@ -574,6 +578,91 @@ pub(crate) fn record(
     let Some(stats) = stat_walk(top) else {
         return;
     };
+    write_entry(home, vendor_id, stats, clock, files, digest);
+}
+
+/// Immediately after `vendor::materialize` finishes under the exclusive lock
+/// on a dev run, settle the same-filesystem clock past `MARGIN_NS` and record
+/// the stat cache entry without re-reading any file contents. Any failure
+/// (cross-device clock, frozen clock after bounded retries, or external
+/// mutation observed by `post != pre`) aborts silently so the caller falls
+/// back to a full rehash.
+pub(crate) fn record_after_materialize(
+    home: &Home,
+    vendor_id: &str,
+    top: &Path,
+    files: &[FileEntry],
+    digest: &str,
+) {
+    let Some(pre) = stat_walk(top) else {
+        return;
+    };
+    if pre.files.len() != files.len() {
+        return;
+    }
+    let max_ts = pre
+        .files
+        .values()
+        .chain(pre.dirs.values())
+        .map(|t| t.1.max(t.2))
+        .max();
+    let clock = match max_ts {
+        None => {
+            let Some(clock) = touch_clock(home) else {
+                return;
+            };
+            if clock.dev != pre.dev {
+                return;
+            }
+            clock
+        }
+        Some(max_ts) => {
+            let target = max_ts.saturating_add(MARGIN_NS);
+            let mut slept_ns: i128 = 0;
+            let mut settled = None;
+            for attempt in 0..MAX_SETTLE_ATTEMPTS {
+                let Some(clock) = touch_clock(home) else {
+                    return;
+                };
+                if clock.dev != pre.dev {
+                    return;
+                }
+                if clock.mtime_ns > target {
+                    settled = Some(clock);
+                    break;
+                }
+                if attempt + 1 == MAX_SETTLE_ATTEMPTS || slept_ns >= MAX_SETTLE_SLEEP_NS {
+                    break;
+                }
+                let remaining = target.saturating_sub(clock.mtime_ns);
+                let wait_ns = (remaining.clamp(1_000_000, MARGIN_NS) + SETTLE_SLACK_NS)
+                    .min(MAX_SETTLE_SLEEP_NS - slept_ns);
+                std::thread::sleep(std::time::Duration::from_nanos(wait_ns.max(1) as u64));
+                slept_ns += wait_ns;
+            }
+            let Some(clock) = settled else {
+                return;
+            };
+            clock
+        }
+    };
+    let Some(post) = stat_walk(top) else {
+        return;
+    };
+    if post != pre {
+        return;
+    }
+    write_entry(home, vendor_id, post, clock, files, digest);
+}
+
+fn write_entry(
+    home: &Home,
+    vendor_id: &str,
+    stats: Stats,
+    clock: Clock,
+    files: &[FileEntry],
+    digest: &str,
+) {
     if stats.dev != clock.dev || stats.files.len() != files.len() {
         return;
     }

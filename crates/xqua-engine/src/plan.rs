@@ -29,6 +29,7 @@ use crate::{
     features::{self, Request},
     graph::{self, BuildInputs, Package, RegistryPkg, UnitGraph},
     profile::ProfileName,
+    rustc_args,
 };
 
 /// Everything an engine run needs, resolved and refused before any lock.
@@ -382,19 +383,23 @@ pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Re
         if pkg.is_proc_macro() {
             continue;
         }
-        if let Some(lib) = &pkg.manifest.lib
-            && lib
-                .crate_types
-                .iter()
-                .any(|ty| !matches!(ty.as_str(), "lib" | "rlib" | "proc-macro"))
-        {
-            return Err(refuse(
-                "conformance.target_kind",
-                format!(
-                    "`{}` builds crate-type {:?}",
-                    pkg.manifest.name, lib.crate_types
-                ),
-            ));
+        if let Some(lib) = &pkg.manifest.lib {
+            let unsupported = if u.root {
+                lib.crate_types
+                    .iter()
+                    .any(|ty| !matches!(ty.as_str(), "lib" | "rlib" | "proc-macro"))
+            } else {
+                rustc_args::rust_linkable_crate_type(&lib.crate_types).is_none()
+            };
+            if unsupported {
+                return Err(refuse(
+                    "conformance.target_kind",
+                    format!(
+                        "`{}` builds crate-type {:?}",
+                        pkg.manifest.name, lib.crate_types
+                    ),
+                ));
+            }
         }
     }
     plan.graph = graph;
