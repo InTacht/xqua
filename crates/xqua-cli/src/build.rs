@@ -1243,6 +1243,7 @@ fn run_bridge_affected(
     args: &BridgeArgs,
 ) -> Result<(Value, i32)> {
     let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
+    let canon_cwd = host.fs.canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
     let context = resolve_context(home, host, cli.input.as_deref(), &cwd)?;
     let session_base = if cli.base.is_none() {
         session_base_commit(&context)
@@ -1272,18 +1273,29 @@ fn run_bridge_affected(
         return Ok((skipped_json(&impact), 0));
     }
 
-    let effective_args = if impact.widened == xqua_intel::WideningScope::Workspace {
-        args.clone()
-    } else {
-        let ws_root = PathBuf::from(&impact.workspace_root);
-        let root_manifest = ws_root.join("Cargo.toml");
-        let ws = xqua_eco_rust::manifest::load_workspace(host, &root_manifest)?;
-        let root_info = xqua_eco_rust::build_manifest::parse_root(host, &root_manifest)?;
-        let Some(rewritten) = rewrite_cargo_args_for_affected(
+    let ws_root = PathBuf::from(&impact.workspace_root);
+    let root_manifest = ws_root.join("Cargo.toml");
+    let ws = xqua_eco_rust::manifest::load_workspace(host, &root_manifest)?;
+    let root_info = xqua_eco_rust::build_manifest::parse_root(host, &root_manifest)?;
+
+    let (effective_args, surviving_pkgs) = if impact.widened == xqua_intel::WideningScope::Workspace
+    {
+        let surviving = rewrite_cargo_args_for_affected(
             args.cargo_args(),
             &ws,
             root_info.default_members.as_deref(),
-            &cwd,
+            &canon_cwd,
+            &impact.affected_packages,
+        )?
+        .map(|(_, pkgs)| pkgs)
+        .unwrap_or_default();
+        (args.clone(), surviving)
+    } else {
+        let Some((rewritten, surviving)) = rewrite_cargo_args_for_affected(
+            args.cargo_args(),
+            &ws,
+            root_info.default_members.as_deref(),
+            &canon_cwd,
             &impact.affected_packages,
         )?
         else {
@@ -1296,9 +1308,18 @@ fn run_bridge_affected(
             "cargo".to_string(),
         ];
         full.extend(rewritten);
-        xqua_bridge::parse_bridge_argv(&full)?
-            .ok_or_else(|| Error::invariant("intel.bridge_rewrite", "bridge rewrite failed"))?
+        let parsed = xqua_bridge::parse_bridge_argv(&full)?
+            .ok_or_else(|| Error::invariant("intel.bridge_rewrite", "bridge rewrite failed"))?;
+        (parsed, surviving)
     };
+
+    let surviving_set: BTreeSet<&str> = surviving_pkgs.iter().map(String::as_str).collect();
+    let selected_targets: Vec<xqua_intel::AffectedTarget> = impact
+        .affected_targets
+        .iter()
+        .filter(|t| surviving_set.contains(t.package.as_str()))
+        .cloned()
+        .collect();
 
     let sandbox_mode = home.config(host)?.build_sandbox;
     let done = execute_bridge(
@@ -1337,7 +1358,7 @@ fn run_bridge_affected(
         "affected": affected_metadata_json(
             &impact,
             "package",
-            &impact.affected_targets,
+            &selected_targets,
             false,
         ),
     });
@@ -1347,13 +1368,14 @@ fn run_bridge_affected(
 /// R10 Subset Law for `--via cargo`: compute user scope (`-p`, `--workspace`, `cwd`,
 /// `default-members`), subtract `--exclude`, intersect with `affected_packages`, and
 /// rewrite cargo args before `--` to pass `-p <pkg>` for each surviving package.
+/// Returns `(rewritten_cargo_args, surviving_packages)` when at least one package survives.
 fn rewrite_cargo_args_for_affected(
     cargo_args: &[String],
     ws: &xqua_eco_rust::manifest::Workspace,
     default_members: Option<&[PathBuf]>,
     cwd: &Path,
     affected_packages: &[String],
-) -> Result<Option<Vec<String>>> {
+) -> Result<Option<(Vec<String>, Vec<String>)>> {
     let sep_pos = cargo_args
         .iter()
         .position(|t| t == "--")
@@ -1440,12 +1462,12 @@ fn rewrite_cargo_args_for_affected(
     }
 
     let mut out = stripped_before;
-    for pkg in surviving {
+    for pkg in &surviving {
         out.push("-p".to_string());
-        out.push(pkg);
+        out.push(pkg.clone());
     }
     out.extend(after.iter().cloned());
-    Ok(Some(out))
+    Ok(Some((out, surviving)))
 }
 
 #[cfg(feature = "test-hooks")]
@@ -1750,5 +1772,102 @@ mod tests {
         let via_guard = split_argv(&os(&["xqua", "test", "--via", "--affected"])).unwrap();
         assert!(!via_guard.affected);
         assert_eq!(via_guard.argv, vec!["xqua", "test", "--via", "--affected"]);
+    }
+
+    #[test]
+    fn test_rewrite_cargo_args_subset_law_defaults_exclude_and_symlink_cwd() {
+        let dir = xqua_test_support::scratch("bridge-subset-law");
+        let ws_dir = dir.join("real-ws");
+        std::fs::create_dir_all(ws_dir.join("a/src")).unwrap();
+        std::fs::create_dir_all(ws_dir.join("b/src")).unwrap();
+        std::fs::create_dir_all(ws_dir.join("c/src")).unwrap();
+        std::fs::write(
+            ws_dir.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"b\", \"c\"]\ndefault-members = [\"a\", \"b\"]\n",
+        )
+        .unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(
+                ws_dir.join(format!("{name}/Cargo.toml")),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            )
+            .unwrap();
+            std::fs::write(ws_dir.join(format!("{name}/src/lib.rs")), "").unwrap();
+        }
+
+        let fs = xqua_os::RealFs;
+        let clock = xqua_os::RealClock;
+        let fp = xqua_os::NoFailpoints;
+        let host = xqua_os::Host::new(&fs, &clock, &fp);
+        let ws_canon = host.fs.canonicalize(&ws_dir).unwrap();
+        let root_manifest = ws_canon.join("Cargo.toml");
+        let ws = xqua_eco_rust::manifest::load_workspace(&host, &root_manifest).unwrap();
+        let root_info = xqua_eco_rust::build_manifest::parse_root(&host, &root_manifest).unwrap();
+        let affected = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+
+        // 1. default-members restricts root invocation to ["a", "b"] (excludes "c").
+        let (rewritten, surviving) = super::rewrite_cargo_args_for_affected(
+            &[],
+            &ws,
+            root_info.default_members.as_deref(),
+            &ws_canon,
+            &affected,
+        )
+        .unwrap()
+        .expect("surviving packages");
+        assert_eq!(surviving, vec!["a", "b"]);
+        assert_eq!(rewritten, vec!["-p", "a", "-p", "b"]);
+
+        // 2. --workspace --exclude b removes "b" and preserves flags after `--`.
+        let (rewritten, surviving) = super::rewrite_cargo_args_for_affected(
+            &[
+                "--workspace".into(),
+                "--exclude".into(),
+                "b".into(),
+                "--".into(),
+                "--nocapture".into(),
+            ],
+            &ws,
+            root_info.default_members.as_deref(),
+            &ws_canon,
+            &affected,
+        )
+        .unwrap()
+        .expect("surviving packages");
+        assert_eq!(surviving, vec!["a", "c"]);
+        assert_eq!(rewritten, vec!["-p", "a", "-p", "c", "--", "--nocapture"]);
+
+        // 3. cwd inside member `b` restricts to `b` alone (even when default-members includes `a`).
+        let (rewritten, surviving) = super::rewrite_cargo_args_for_affected(
+            &[],
+            &ws,
+            root_info.default_members.as_deref(),
+            &ws_canon.join("b"),
+            &affected,
+        )
+        .unwrap()
+        .expect("surviving packages");
+        assert_eq!(surviving, vec!["b"]);
+        assert_eq!(rewritten, vec!["-p", "b"]);
+
+        // 4. Symlinked cwd canonicalized via host.fs preserves cwd-member Subset Law.
+        #[cfg(unix)]
+        {
+            let sym = dir.join("sym-ws");
+            std::os::unix::fs::symlink(&ws_dir, &sym).unwrap();
+            let sym_cwd = sym.join("c");
+            let canon_cwd = host.fs.canonicalize(&sym_cwd).unwrap();
+            let (rewritten, surviving) = super::rewrite_cargo_args_for_affected(
+                &[],
+                &ws,
+                root_info.default_members.as_deref(),
+                &canon_cwd,
+                &affected,
+            )
+            .unwrap()
+            .expect("surviving packages");
+            assert_eq!(surviving, vec!["c"]);
+            assert_eq!(rewritten, vec!["-p", "c"]);
+        }
     }
 }

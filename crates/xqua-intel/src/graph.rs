@@ -3,7 +3,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use xqua_eco_rust::{
@@ -57,8 +57,28 @@ pub fn refresh_target_ownership(
 }
 
 fn dir_key(ws_root: &Path, dir: &Path) -> String {
-    to_workspace_rel(ws_root, dir)
-        .unwrap_or_else(|| normalize_fs_path(dir).to_string_lossy().replace('\\', "/"))
+    if let Some(rel) = to_workspace_rel(ws_root, dir) {
+        return rel;
+    }
+    let ws_norm = normalize_fs_path(ws_root);
+    let dir_norm = normalize_fs_path(dir);
+    let ws_comps: Vec<Component<'_>> = ws_norm.components().collect();
+    let dir_comps: Vec<Component<'_>> = dir_norm.components().collect();
+    let common = ws_comps
+        .iter()
+        .zip(dir_comps.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if common > 0 {
+        let mut parts: Vec<String> = vec!["..".to_string(); ws_comps.len() - common];
+        for comp in &dir_comps[common..] {
+            parts.push(comp.as_os_str().to_string_lossy().into_owned());
+        }
+        if !parts.is_empty() {
+            return parts.join("/");
+        }
+    }
+    dir_norm.to_string_lossy().replace('\\', "/")
 }
 
 fn build_packages_and_externals(
@@ -889,14 +909,14 @@ fn deepest_enclosing_external<'a>(
         .max_by_key(|ext| ext.dir.len())
 }
 
-fn path_inside_dir(path: &str, dir: &str) -> bool {
+pub(crate) fn path_inside_dir(path: &str, dir: &str) -> bool {
     if dir == "." || dir.is_empty() {
         return !path.starts_with('/') && !path.starts_with("../");
     }
     path == dir || path.starts_with(&format!("{dir}/"))
 }
 
-fn is_workspace_config_file(path: &str) -> bool {
+pub(crate) fn is_workspace_config_file(path: &str) -> bool {
     matches!(
         path,
         "xqua.toml"
@@ -907,6 +927,14 @@ fn is_workspace_config_file(path: &str) -> bool {
             | "clippy.toml"
             | ".clippy.toml"
     )
+}
+
+fn is_workspace_or_ancestor_config_file(path: &str) -> bool {
+    let mut trimmed = path;
+    while let Some(rest) = trimmed.strip_prefix("../") {
+        trimmed = rest;
+    }
+    is_workspace_config_file(trimmed)
 }
 
 /// R6: ONLY `.github/**` is exempt from Row 15 when unreferenced and no target has dynamic includes.
@@ -1123,8 +1151,8 @@ pub fn evaluate_impact(
             continue;
         }
 
-        // Row 3: Workspace config files.
-        if is_workspace_config_file(p) {
+        // Row 3: Workspace and ancestor config files.
+        if is_workspace_or_ancestor_config_file(p) {
             widen(
                 WideningScope::Workspace,
                 "workspace_config",
@@ -1324,16 +1352,18 @@ pub fn evaluate_impact(
                         }
                     }
                 }
-            } else if !matched_static_include && enclosing_ext.is_none() {
+            } else if enclosing_ext.is_none() {
                 if let Some(pkg) = enclosing_pkg {
-                    widen(
-                        WideningScope::Package,
-                        "file_deleted",
-                        &mut widened,
-                        &mut fallback_reasons,
-                    );
-                    rev_cur.propagate_pkg_name(&pkg.name, &mut affected_targets);
-                } else if !is_row15_safe_exempt(p) {
+                    if !inc_owners.iter().any(|o| o.package == pkg.name) {
+                        widen(
+                            WideningScope::Package,
+                            "file_deleted",
+                            &mut widened,
+                            &mut fallback_reasons,
+                        );
+                        rev_cur.propagate_pkg_name(&pkg.name, &mut affected_targets);
+                    }
+                } else if !matched_static_include && !is_row15_safe_exempt(p) {
                     widen(
                         WideningScope::Workspace,
                         "unmapped_root_file",
@@ -1433,17 +1463,19 @@ pub fn evaluate_impact(
                     }
                 }
             }
-        } else if !matched_static_include && enclosing_ext.is_none() {
+        } else if enclosing_ext.is_none() {
             // R5 / Row 12 / Row 13 / Row 15: unowned file inside package or outside.
             if let Some(pkg) = enclosing_pkg {
-                widen(
-                    WideningScope::Package,
-                    "unmapped_package_file",
-                    &mut widened,
-                    &mut fallback_reasons,
-                );
-                rev_cur.propagate_pkg_name(&pkg.name, &mut affected_targets);
-            } else if !is_row15_safe_exempt(p) {
+                if !inc_owners.iter().any(|o| o.package == pkg.name) {
+                    widen(
+                        WideningScope::Package,
+                        "unmapped_package_file",
+                        &mut widened,
+                        &mut fallback_reasons,
+                    );
+                    rev_cur.propagate_pkg_name(&pkg.name, &mut affected_targets);
+                }
+            } else if !matched_static_include && !is_row15_safe_exempt(p) {
                 widen(
                     WideningScope::Workspace,
                     "unmapped_root_file",
