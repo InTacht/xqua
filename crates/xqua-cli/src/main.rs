@@ -77,7 +77,7 @@ enum Cmd {
     Daemon(daemon::DaemonArgs),
     /// Validate the lock and fetch every locked registry crate.
     Fetch(fetch::FetchArgs),
-    /// Serialize Cargo.lock byte for byte, or check it.
+    /// Serialize, check, or update Cargo.lock.
     Lock(lock::LockArgs),
     /// Adopt an installed Rust toolchain and pin it in xqua.lock.
     Toolchain(toolchain::ToolchainArgs),
@@ -249,11 +249,31 @@ fn main() -> anyhow::Result<()> {
         }
         Cmd::Lock(args) => {
             let json = args.json;
-            let host = Host::real();
-            let result =
-                open_home(&host, timeout_ns).and_then(|home| lock::run(&home, &host, &args));
-            output::finish("lock", json, result);
-            Ok(())
+            let exit = {
+                let host = Host::real();
+                let result =
+                    open_home(&host, timeout_ns).and_then(|home| lock::run(&home, &host, &args));
+                match result {
+                    Ok(lock::LockResult::Output(output)) => {
+                        output::finish("lock", json, Ok(output));
+                        return Ok(());
+                    }
+                    Ok(lock::LockResult::Exit { data, human, exit }) => {
+                        if json {
+                            output::print_data("lock", exit == 0, data);
+                        } else if !human.is_empty() {
+                            println!("{human}");
+                        }
+                        exit
+                    }
+                    Err(error) => {
+                        output::finish("lock", json, Err(error));
+                        return Ok(());
+                    }
+                }
+            };
+            drop(args);
+            std::process::exit(exit);
         }
         Cmd::Toolchain(args) => {
             let json = args.json();
