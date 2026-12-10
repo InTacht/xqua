@@ -443,7 +443,7 @@ pub fn sync_agents(home: &Home, host: &Host<'_>, req: &SyncRequest) -> Result<Sy
                     to_write.insert(rel.clone(), expected_bytes.clone());
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e) if is_missing_path(&e) => {
                 drift.push(DriftEntry {
                     kind: DriftKind::Missing,
                     path: rel.clone(),
@@ -471,7 +471,7 @@ pub fn sync_agents(home: &Home, host: &Host<'_>, req: &SyncRequest) -> Result<Sy
             Ok(_) => {
                 unchanged += 1;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e) if is_missing_path(&e) => {
                 drift.push(DriftEntry {
                     kind: DriftKind::Missing,
                     path: rel.clone(),
@@ -498,7 +498,7 @@ pub fn sync_agents(home: &Home, host: &Host<'_>, req: &SyncRequest) -> Result<Sy
                 });
                 dirs_to_create.push(dir_rel.clone());
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e) if is_missing_path(&e) => {
                 drift.push(DriftEntry {
                     kind: DriftKind::Missing,
                     path: dir_rel.clone(),
@@ -554,6 +554,7 @@ pub fn sync_agents(home: &Home, host: &Host<'_>, req: &SyncRequest) -> Result<Sy
     // Write mode: create required dirs and write all missing/modified files atomically first.
     for dir_rel in &dirs_to_create {
         let abs = workspace_root.join(dir_rel);
+        clear_file_blocking_ancestors(host, &workspace_root, dir_rel)?;
         if let Ok(m) = host.fs.metadata(&abs)
             && !m.is_dir
         {
@@ -594,7 +595,9 @@ pub fn sync_agents(home: &Home, host: &Host<'_>, req: &SyncRequest) -> Result<Sy
     extra_files.sort();
     for rel in extra_files {
         let abs = workspace_root.join(&rel);
-        if host.fs.metadata(&abs).is_ok() {
+        if let Ok(m) = host.fs.metadata(&abs)
+            && !m.is_dir
+        {
             let _ = host.fs.set_readonly(&abs, false);
             host.fs
                 .remove_file(&abs)
@@ -700,7 +703,7 @@ fn scan_tree_no_symlinks_or_special(
     }
     let meta = match host.fs.metadata(&root_abs) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if is_missing_path(&e) => return Ok(()),
         Err(e) => return Err(Error::from_io("loops.io", e)),
     };
     if !meta.is_dir {
@@ -765,7 +768,7 @@ fn collect_stale_in_root(
     let root_abs = workspace_root.join(strict_root);
     let meta = match host.fs.metadata(&root_abs) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if is_missing_path(&e) => return Ok(()),
         Err(e) => return Err(Error::from_io("loops.io", e)),
     };
     if !meta.is_dir {
@@ -1018,4 +1021,141 @@ fn render_copilot_instructions() -> String {
         "",
     ]
     .join("\n")
+}
+
+fn is_missing_path(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use xqua_home::MapEnv;
+    use xqua_os::{NoFailpoints, RealClock, RealFs};
+
+    use super::*;
+    use crate::store::{InstallRequest, install};
+
+    #[test]
+    fn test_real_fs_file_replacing_dir_under_check_and_sync() {
+        let dir = xqua_test_support::scratch("loops-sync-file-vs-dir");
+        let home_dir = dir.join("home");
+        let ws = dir.join("ws");
+        let pack = dir.join("pack");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(pack.join("rules")).unwrap();
+        std::fs::write(
+            pack.join("loop.toml"),
+            b"schema = 1\nname = \"swaptest\"\nversion = \"1.0.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pack.join("rules/core.md"),
+            b"---\ntrigger: always_on\ndescription: Core rule\n---\n\n# Core\n",
+        )
+        .unwrap();
+
+        let fs = RealFs;
+        let clock = RealClock;
+        let fp = NoFailpoints;
+        let host = Host::new(&fs, &clock, &fp);
+        let env = MapEnv::new().with_var("XQUA_HOME", home_dir.to_string_lossy().into_owned());
+        let home = Home::resolve(&env, &host).expect("resolve");
+        home.ensure(&host).expect("ensure");
+
+        install(
+            &home,
+            &host,
+            &InstallRequest {
+                source_path: pack,
+                name_override: None,
+                workspace: Some(ws.clone()),
+                no_pin: false,
+            },
+        )
+        .expect("install");
+
+        let targets = vec![
+            ProjectionTarget::Claude,
+            ProjectionTarget::Cursor,
+            ProjectionTarget::AgentsMd,
+        ];
+        let base_req = |check| SyncRequest {
+            workspace: ws.clone(),
+            targets: targets.clone(),
+            pack: None,
+            profile: None,
+            agents_md_mode: None,
+            check,
+        };
+
+        // Initial clean sync.
+        let r0 = sync_agents(&home, &host, &base_req(false)).expect("initial sync");
+        assert!(r0.in_sync);
+
+        // 1. Replace leaf managed dir `.claude/rules` with a regular file (triggers ENOTDIR on children).
+        std::fs::remove_dir_all(ws.join(".claude/rules")).unwrap();
+        std::fs::write(ws.join(".claude/rules"), b"blocking-file").unwrap();
+
+        let chk1 = sync_agents(&home, &host, &base_req(true)).expect("check leaf file-vs-dir");
+        assert!(!chk1.in_sync);
+        assert_eq!(chk1.code.as_deref(), Some("loops.sync_drift"));
+        assert!(
+            chk1.drift
+                .iter()
+                .any(|d| d.kind == DriftKind::Missing && d.path == ".claude/rules/core.md")
+        );
+        assert!(
+            chk1.drift
+                .iter()
+                .any(|d| d.kind == DriftKind::Extra && d.path == ".claude/rules")
+        );
+        assert!(ws.join(".claude/rules").is_file(), "--check must not write");
+
+        let heal1 = sync_agents(&home, &host, &base_req(false)).expect("sync heals leaf swap");
+        assert!(heal1.in_sync);
+        assert!(ws.join(".claude/rules").is_dir());
+        assert!(ws.join(".claude/rules/core.md").is_file());
+        let ok1 = sync_agents(&home, &host, &base_req(true)).expect("re-check after leaf heal");
+        assert!(ok1.in_sync);
+
+        // 2. Replace top-level ancestor dirs `.claude` and `.agents` with regular files
+        //    (triggers ENOTDIR across desired_files, seed_files, required_dirs, scan_tree, collect_stale).
+        std::fs::remove_dir_all(ws.join(".claude")).unwrap();
+        std::fs::write(ws.join(".claude"), b"blocking-claude").unwrap();
+        std::fs::remove_dir_all(ws.join(".agents")).unwrap();
+        std::fs::write(ws.join(".agents"), b"blocking-agents").unwrap();
+
+        let chk2 = sync_agents(&home, &host, &base_req(true)).expect("check ancestor file-vs-dir");
+        assert!(!chk2.in_sync);
+        assert_eq!(chk2.code.as_deref(), Some("loops.sync_drift"));
+        assert!(
+            chk2.drift
+                .iter()
+                .any(|d| d.kind == DriftKind::Missing && d.path == ".claude/rules/core.md")
+        );
+        assert!(
+            chk2.drift
+                .iter()
+                .any(|d| d.kind == DriftKind::Missing && d.path == ".agents/state/.gitignore")
+        );
+        assert!(
+            chk2.drift
+                .iter()
+                .any(|d| d.kind == DriftKind::Missing && d.path == ".agents/specs")
+        );
+        assert!(ws.join(".claude").is_file(), "--check must not write");
+        assert!(ws.join(".agents").is_file(), "--check must not write");
+
+        let heal2 = sync_agents(&home, &host, &base_req(false)).expect("sync heals ancestor swap");
+        assert!(heal2.in_sync);
+        assert!(ws.join(".claude/rules/core.md").is_file());
+        assert!(ws.join(".agents/specs").is_dir());
+        assert!(ws.join(".agents/state/.gitignore").is_file());
+        let ok2 = sync_agents(&home, &host, &base_req(true)).expect("re-check after ancestor heal");
+        assert!(ok2.in_sync);
+        assert!(ok2.drift.is_empty());
+    }
 }

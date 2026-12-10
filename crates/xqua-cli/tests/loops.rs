@@ -1039,3 +1039,153 @@ fn test_pack_without_agents_md_skips_projecting_agents_md() {
         Some(0)
     );
 }
+
+#[test]
+fn test_file_replacing_dir_swap_under_check_and_sync() {
+    let dir = xqua_test_support::scratch("loops-cli-file-vs-dir");
+    let home = dir.join("home");
+    let ws = dir.join("ws");
+    let pack = dir.join("pack");
+    std::fs::create_dir_all(&ws).unwrap();
+    build_standard_pack(&pack, false);
+
+    assert_eq!(
+        xqua(
+            &home,
+            &ws,
+            &["loops", "install", pack.to_str().unwrap(), "--json"]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        xqua(
+            &home,
+            &ws,
+            &[
+                "agents",
+                "sync",
+                "--target",
+                "claude,cursor,agents-md",
+                "--json"
+            ]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+
+    // Replace managed dir `.claude/rules` and ancestor dir `.agents` with regular files (ENOTDIR on Unix).
+    std::fs::remove_dir_all(ws.join(".claude/rules")).unwrap();
+    write_file(&ws.join(".claude/rules"), b"not-a-dir");
+    std::fs::remove_dir_all(ws.join(".agents")).unwrap();
+    write_file(&ws.join(".agents"), b"not-a-dir");
+
+    let chk = xqua(
+        &home,
+        &ws,
+        &[
+            "agents",
+            "sync",
+            "--target",
+            "claude,cursor,agents-md",
+            "--check",
+            "--json",
+        ],
+    );
+    assert_eq!(chk.status.code(), Some(2));
+    let chk_j = parse_json(&chk);
+    assert_eq!(chk_j["ok"], false);
+    assert_eq!(chk_j["data"]["code"], "loops.sync_drift");
+    assert!(ws.join(".claude/rules").is_file());
+    assert!(ws.join(".agents").is_file());
+
+    // Sync heals both file-vs-dir swaps cleanly and subsequent --check exits 0.
+    let heal = xqua(
+        &home,
+        &ws,
+        &[
+            "agents",
+            "sync",
+            "--target",
+            "claude,cursor,agents-md",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        heal.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&heal.stderr)
+    );
+    assert!(ws.join(".claude/rules").is_dir());
+    assert!(ws.join(".claude/rules/core-loop.md").is_file());
+    assert!(ws.join(".agents/specs").is_dir());
+    assert!(ws.join(".agents/state/.gitignore").is_file());
+
+    let ok = xqua(
+        &home,
+        &ws,
+        &[
+            "agents",
+            "sync",
+            "--target",
+            "claude,cursor,agents-md",
+            "--check",
+            "--json",
+        ],
+    );
+    assert_eq!(ok.status.code(), Some(0));
+    assert_eq!(parse_json(&ok)["data"]["in_sync"], true);
+}
+
+#[test]
+fn test_plugin_json_only_pack_tamper_attribution() {
+    let dir = xqua_test_support::scratch("loops-plugin-json-tamper");
+    let home = dir.join("home");
+    let ws = dir.join("ws");
+    let pack = dir.join("pack");
+    std::fs::create_dir_all(&ws).unwrap();
+    write_file(
+        &pack.join("plugin.json"),
+        br#"{"name":"loops","version":"1.0.0","description":"Plugin only"}"#,
+    );
+    write_file(
+        &pack.join("rules/core-loop.md"),
+        b"---\ntrigger: always_on\ndescription: Core\n---\n\n# Core\n",
+    );
+
+    let inst = xqua(
+        &home,
+        &ws,
+        &["loops", "install", pack.to_str().unwrap(), "--json"],
+    );
+    assert_eq!(inst.status.code(), Some(0));
+    let sha = parse_json(&inst)["data"]["sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let plugin_path = home
+        .join("loops/packs")
+        .join(&sha)
+        .join("files/plugin.json");
+    let mut perms = std::fs::metadata(&plugin_path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(&plugin_path, perms).unwrap();
+    std::fs::write(
+        &plugin_path,
+        br#"{"name":"loops","version":"9.9.9","description":"Tampered"}"#,
+    )
+    .unwrap();
+
+    let ver = xqua(&home, &ws, &["loops", "verify", "--json"]);
+    assert_eq!(ver.status.code(), Some(4));
+    let vj = parse_json(&ver);
+    assert_eq!(
+        vj["data"]["results"][0]["tampered_files"],
+        serde_json::json!(["plugin.json"])
+    );
+}

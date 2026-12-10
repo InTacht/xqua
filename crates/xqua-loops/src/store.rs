@@ -971,8 +971,9 @@ fn verify_pack_on_disk(
     }
 
     // L1: re-derive PackManifest from files/ and assert exact equality with pack.json.
-    // Only blame pack.json when files/ itself is intact or when metadata derived from an
-    // untampered loop.toml disagrees with pack.json.
+    // Only blame pack.json when files/ itself is intact, when pack.json lacks any manifest
+    // source entry, or when metadata derived from an untampered active manifest source
+    // (loop.toml or plugin.json) disagrees with pack.json.
     let loaded = if saw_files_dir && symlinks.is_empty() {
         match validate_and_build_pack(disk_files, &BTreeSet::new()) {
             Ok(derived) => {
@@ -980,15 +981,39 @@ fn verify_pack_on_disk(
                     let files_intact = tampered_files.is_empty()
                         && missing_files.is_empty()
                         && extra_files.is_empty();
-                    let loop_toml_intact = !tampered_files.iter().any(|f| f == "loop.toml")
-                        && !missing_files.iter().any(|f| f == "loop.toml");
-                    let metadata_mismatch = loop_toml_intact
+                    let loop_toml_key = RelPosixPath::parse("loop.toml").expect("loop.toml");
+                    let plugin_json_key = RelPosixPath::parse("plugin.json").expect("plugin.json");
+                    let expected_manifest_src = if manifest.files.contains_key(&loop_toml_key) {
+                        Some("loop.toml")
+                    } else if manifest.files.contains_key(&plugin_json_key) {
+                        Some("plugin.json")
+                    } else {
+                        None
+                    };
+                    let derived_manifest_src = if derived.files.contains_key(&loop_toml_key) {
+                        Some("loop.toml")
+                    } else if derived.files.contains_key(&plugin_json_key) {
+                        Some("plugin.json")
+                    } else {
+                        None
+                    };
+                    let manifest_src_intact = expected_manifest_src.is_some()
+                        && expected_manifest_src == derived_manifest_src
+                        && expected_manifest_src.is_some_and(|src| {
+                            !tampered_files.iter().any(|f| f == src)
+                                && !missing_files.iter().any(|f| f == src)
+                                && !extra_files.iter().any(|f| f == src)
+                        });
+                    let metadata_mismatch = manifest_src_intact
                         && (derived.manifest.schema != manifest.schema
                             || derived.manifest.name != manifest.name
                             || derived.manifest.version != manifest.version
                             || derived.manifest.description != manifest.description
                             || derived.manifest.budgets != manifest.budgets);
-                    if (files_intact && &derived.manifest != manifest) || metadata_mismatch {
+                    if (files_intact && &derived.manifest != manifest)
+                        || metadata_mismatch
+                        || expected_manifest_src.is_none()
+                    {
                         integrity_ok = false;
                         tampered_files.push("pack.json".to_string());
                     }
@@ -1283,5 +1308,137 @@ mod tests {
         )
         .expect("verify after reconcile");
         assert_eq!(ok.exit_code(), 0);
+    }
+
+    #[test]
+    fn test_plugin_json_only_pack_tamper_does_not_falsely_blame_pack_json() {
+        let fs = SimFs::new();
+        let clock = SimClock::new();
+        let faults = SimFaults::new();
+        let host = Host::new(&fs, &clock, &faults);
+        let env = MapEnv::new().with_var("XQUA_HOME", "/xqua-home");
+        let home = Home::resolve(&env, &host).expect("resolve");
+        home.ensure(&host).expect("ensure");
+
+        let src = PathBuf::from("/src-plugin-only");
+        fs.write_new(
+            &src.join("plugin.json"),
+            br#"{"name":"demo","version":"1.0.0","description":"Demo pack"}"#,
+            FileMode::Private,
+        )
+        .unwrap();
+        fs.write_new(
+            &src.join("rules/core.md"),
+            b"---\ntrigger: always_on\ndescription: Core rule\n---\n\n# Core\n",
+            FileMode::Private,
+        )
+        .unwrap();
+
+        let installed = install(
+            &home,
+            &host,
+            &InstallRequest {
+                source_path: src,
+                name_override: None,
+                workspace: None,
+                no_pin: true,
+            },
+        )
+        .expect("install plugin-only pack");
+
+        let pack_dir = packs_dir(&home).join(&installed.sha256);
+        let plugin_path = pack_dir.join("files/plugin.json");
+        let orig_plugin = fs.read(&plugin_path).unwrap();
+
+        // 1. Tamper files/plugin.json metadata only: must blame plugin.json, NOT pack.json.
+        fs.set_readonly(&plugin_path, false).unwrap();
+        fs.remove_file(&plugin_path).unwrap();
+        fs.write_new(
+            &plugin_path,
+            br#"{"name":"demo","version":"9.9.9","description":"Tampered"}"#,
+            FileMode::Private,
+        )
+        .unwrap();
+
+        let v1 = verify(
+            &home,
+            &host,
+            &VerifyRequest {
+                target: Some(installed.sha256.clone()),
+                workspace: None,
+                all: false,
+            },
+        )
+        .expect("verify tampered plugin.json");
+        assert_eq!(v1.exit_code(), xqua_os::EXIT_INVARIANT);
+        assert_eq!(v1.results[0].tampered_files, vec!["plugin.json"]);
+
+        // Restore plugin.json.
+        fs.remove_file(&plugin_path).unwrap();
+        fs.write_new(&plugin_path, &orig_plugin, FileMode::ReadOnly)
+            .unwrap();
+
+        // 2. Plant an extra rogue loop.toml alongside untampered plugin.json: must NOT blame pack.json.
+        let rogue_loop = pack_dir.join("files/loop.toml");
+        fs.write_new(
+            &rogue_loop,
+            b"schema = 1\nname = \"demo\"\nversion = \"2.0.0\"\n",
+            FileMode::Private,
+        )
+        .unwrap();
+        let v2 = verify(
+            &home,
+            &host,
+            &VerifyRequest {
+                target: Some(installed.sha256.clone()),
+                workspace: None,
+                all: false,
+            },
+        )
+        .expect("verify extra loop.toml");
+        assert_eq!(v2.exit_code(), xqua_os::EXIT_INVARIANT);
+        assert_eq!(v2.results[0].extra_files, vec!["loop.toml"]);
+        assert!(v2.results[0].tampered_files.is_empty());
+        fs.remove_file(&rogue_loop).unwrap();
+
+        // 3. Tamper both rules/core.md and pack.json metadata while plugin.json is intact:
+        //    must blame BOTH pack.json and rules/core.md.
+        let rule_path = pack_dir.join("files/rules/core.md");
+        fs.set_readonly(&rule_path, false).unwrap();
+        fs.remove_file(&rule_path).unwrap();
+        fs.write_new(
+            &rule_path,
+            b"---\ntrigger: always_on\ndescription: Core rule\n---\n\n# Tampered\n",
+            FileMode::Private,
+        )
+        .unwrap();
+        let pj_path = pack_dir.join("pack.json");
+        let orig_pj = fs.read(&pj_path).unwrap();
+        let mut pj_val: serde_json::Value = serde_json::from_slice(&orig_pj).unwrap();
+        pj_val["version"] = serde_json::json!("9.9.9");
+        fs.set_readonly(&pj_path, false).unwrap();
+        fs.remove_file(&pj_path).unwrap();
+        fs.write_new(
+            &pj_path,
+            &serde_json::to_vec(&pj_val).unwrap(),
+            FileMode::Private,
+        )
+        .unwrap();
+
+        let v3 = verify(
+            &home,
+            &host,
+            &VerifyRequest {
+                target: Some(installed.sha256),
+                workspace: None,
+                all: false,
+            },
+        )
+        .expect("verify tampered rule + pack.json");
+        assert_eq!(v3.exit_code(), xqua_os::EXIT_INVARIANT);
+        assert_eq!(
+            v3.results[0].tampered_files,
+            vec!["pack.json", "rules/core.md"]
+        );
     }
 }
