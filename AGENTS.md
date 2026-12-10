@@ -106,11 +106,10 @@ XQUA_HOME=$HOME/.xqua-e2e/bench XQUA_BIN=./target/release/xqua scripts/bench/ben
 ```
 
 Active dogfood ceilings (tracked, never silent):
-- `ceiling: xqua 0.2.0 native build/test on crates depending on xqua-intel (including xqua-cli) hits graph.rs::share() merging Host quote with Normal quote despite mismatched proc-macro2 features (span-locations vs default), revisit: dedicated xqua-engine share() closure-key fix PR and release`.
 - `ceiling: xqua fmt delegates internally to the resolved toolchain cargo-fmt/rustfmt under Landlock isolation because xqua does not re-implement rustfmt, revisit: if xqua ever embeds a native Rust formatter`.
-- `ceiling: .github/workflows/ci.yml keeps cargo-nextest / cargo release-build legs until the xqua-engine share() fix ships in a published xqua binary, revisit: post-v0.2.1 CI dogfood migration`.
+- `ceiling: .github/workflows/ci.yml portable matrix (ubuntu-24.04-arm, macos-15, windows-2022), .github/workflows/release.yml archive builds, and scripts/notices.py (cargo metadata) still invoke cargo, revisit: when cross-platform CI dogfood and native notice generation are migrated`.
 
-Exit codes across CLI commands: `0` ok, `1` usage, `2` operational, `3` home refusal, `4` invariant violation. The workspace builds with stable Rust (CI pins the exact release in `.github/workflows/ci.yml`). The native engine and the `--via cargo` bridge are verified on Linux `x86_64` against the `1.97.1` toolchain; on macOS and Windows `xqua build|check|test` refuse with `conformance.platform_unsupported`, and the remaining commands are unverified there.
+Exit codes across CLI commands: `0` ok, `1` usage, `2` operational, `3` home refusal, `4` invariant violation. The workspace builds with stable Rust (CI pins the exact release in `.github/workflows/ci.yml`). The full native engine and `--via cargo` oracle suites are verified on Linux `x86_64` against the `1.97.1` toolchain, and the portable CLI, simulation, and native engine suites run on CI across Linux `aarch64`, macOS Apple Silicon (`aarch64-apple-darwin`), and Windows (`x86_64-pc-windows-msvc`); unsupported hosts fail closed with `conformance.platform_unsupported`.
 
 ## Documentation
 

@@ -26,6 +26,8 @@ jobs:
   linux:
     name: ubuntu-24.04 (full gate)
     runs-on: ubuntu-24.04
+    env:
+      XQUA_HOME: ${{ runner.workspace }}/.xqua-ci
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -47,29 +49,14 @@ jobs:
           xqua sim --suite all --check-determinism --json
       - name: Install the pinned toolchains
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup toolchain install "$RUST_STABLE" --profile minimal --component clippy
+          rustup toolchain install stable --profile minimal --component clippy
           rustup toolchain install "$RUST_ENGINE" --profile minimal --component clippy --component rustfmt --target wasm32-unknown-unknown
           rustup toolchain install "$RUST_NIGHTLY" --profile minimal --component rustfmt
-      - name: Rust cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: "linux-full-gate"
-          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
-        with:
-          tool: nextest
       - name: Dogfood released xqua (native check and warm no-op)
         run: |
           set -euo pipefail
-          export XQUA_HOME="$RUNNER_WORKSPACE/.xqua-dogfood"
-          cleanup() {
-            chmod -R u+w "$XQUA_HOME" 2>/dev/null || true
-            rm -rf "$XQUA_HOME"
-          }
-          trap cleanup EXIT
-          cleanup
+          chmod -R u+w "$XQUA_HOME" 2>/dev/null || true
+          rm -rf "$XQUA_HOME"
           xqua lock --check --json
           xqua fetch
           xqua check --workspace --all-targets --json
@@ -83,29 +70,34 @@ jobs:
           assert executed == 0, f"expected warm no-op data.executed == 0, got {executed}"
           '
       - name: Format
-        run: cargo "+$RUST_NIGHTLY" fmt --all -- --check
+        run: xqua fmt --toolchain "$RUST_NIGHTLY" --all --check
       - name: Clippy
-        run: cargo "+$RUST_STABLE" clippy --locked --workspace --all-targets -- -D warnings
+        run: xqua clippy --workspace --all-targets -- -D warnings
       - name: Feature matrix checks
         run: |
-          cargo "+$RUST_STABLE" check --locked -p xqua-cli --no-default-features
-          cargo "+$RUST_STABLE" check --locked -p xqua-rs --features tokio_shim --all-targets
-          cargo "+$RUST_STABLE" check --locked -p xqua-rs --features dual_runtime --all-targets
+          xqua check -p xqua-cli --no-default-features
+          xqua check -p xqua-rs --features tokio_shim --all-targets
+          xqua check -p xqua-rs --features dual_runtime --all-targets
       - name: Test
-        # Every suite builds its own isolated home; no ambient XQUA_HOME.
-        run: |
-          env -u XQUA_HOME cargo "+$RUST_STABLE" nextest run --locked --workspace
-          env -u XQUA_HOME cargo "+$RUST_STABLE" test --locked --workspace --doc
+        run: xqua test --workspace
       - name: Test-hooks suites
         run: |
-          env -u XQUA_HOME cargo "+$RUST_STABLE" nextest run --locked -p xqua-cli --features test-hooks --test scheduler --test journal_wal --test capacity_bench
-          env -u XQUA_HOME cargo "+$RUST_STABLE" nextest run --locked -p xqua-daemon --features test-hooks
+          xqua test -p xqua-cli --features test-hooks --test scheduler --test journal_wal --test capacity_bench
+          xqua test -p xqua-daemon --features test-hooks
       - name: Simulation smoke
-        run: cargo "+$RUST_STABLE" run --locked -p xqua-cli -- sim --suite all
+        run: xqua exec -p xqua-cli --bin xqua -- sim --suite all
       - name: Third-party notices are current
-        run: python3 scripts/notices.py --check
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          python3 scripts/notices.py --check
       - name: Setup action unit tests
         run: python3 scripts/test_action_setup.py
+      - name: Clean up xqua home
+        if: always()
+        run: |
+          chmod -R u+w "$XQUA_HOME" 2>/dev/null || true
+          rm -rf "$XQUA_HOME"
 
   portable:
     # The portable matrix verifies the CLI, simulation crates, core engine
