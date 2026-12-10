@@ -19,18 +19,35 @@ pub fn atomic_write(
         fs.create_dir_all(parent)?;
     }
     let temp = tmp_dir.join(format!("{}.part", crate::random_16_hex()?));
-    fs.write_new(&temp, bytes, FileMode::Private)?;
-    fs.sync_file(&temp)?;
-    if mode.is_readonly() {
-        fs.set_readonly(&temp, true)?;
+    let cleanup = |fs: &dyn Fs, path: &Path| {
+        let _ = fs.set_readonly(path, false);
+        let _ = fs.remove_file(path);
+    };
+    if let Err(err) = fs.write_new(&temp, bytes, FileMode::Private) {
+        cleanup(fs, &temp);
+        return Err(err);
+    }
+    if let Err(err) = fs.sync_file(&temp) {
+        cleanup(fs, &temp);
+        return Err(err);
+    }
+    if mode.is_readonly()
+        && let Err(err) = fs.set_readonly(&temp, true)
+    {
+        cleanup(fs, &temp);
+        return Err(err);
     }
     if let Err(first) = fs.rename(&temp, dst) {
         // Windows cannot rename over a read-only file; clear it and retry once.
         if fs.metadata(dst).is_ok() {
             let _ = fs.set_readonly(dst, false);
             let _ = fs.remove_file(dst);
-            fs.rename(&temp, dst)?;
+            if let Err(second) = fs.rename(&temp, dst) {
+                cleanup(fs, &temp);
+                return Err(second);
+            }
         } else {
+            cleanup(fs, &temp);
             return Err(first);
         }
     }
@@ -60,15 +77,32 @@ pub fn atomic_write_mode(
         _ => default_mode,
     };
     let temp = tmp_dir.join(format!("{}.part", crate::random_16_hex()?));
-    fs.write_new(&temp, bytes, FileMode::Private)?;
-    fs.sync_file(&temp)?;
-    fs.set_file_mode(&temp, bits)?;
+    let cleanup = |fs: &dyn Fs, path: &Path| {
+        let _ = fs.set_readonly(path, false);
+        let _ = fs.remove_file(path);
+    };
+    if let Err(err) = fs.write_new(&temp, bytes, FileMode::Private) {
+        cleanup(fs, &temp);
+        return Err(err);
+    }
+    if let Err(err) = fs.sync_file(&temp) {
+        cleanup(fs, &temp);
+        return Err(err);
+    }
+    if let Err(err) = fs.set_file_mode(&temp, bits) {
+        cleanup(fs, &temp);
+        return Err(err);
+    }
     if let Err(first) = fs.rename(&temp, dst) {
         if fs.metadata(dst).is_ok() {
             let _ = fs.set_readonly(dst, false);
             let _ = fs.remove_file(dst);
-            fs.rename(&temp, dst)?;
+            if let Err(second) = fs.rename(&temp, dst) {
+                cleanup(fs, &temp);
+                return Err(second);
+            }
         } else {
+            cleanup(fs, &temp);
             return Err(first);
         }
     }
@@ -88,10 +122,92 @@ pub fn replace_unsynced(fs: &dyn Fs, tmp_dir: &Path, dst: &Path, bytes: &[u8]) -
         fs.create_dir_all(parent)?;
     }
     let temp = tmp_dir.join(format!("{}.part", crate::random_16_hex()?));
-    fs.write_new(&temp, bytes, FileMode::Private)?;
+    if let Err(error) = fs.write_new(&temp, bytes, FileMode::Private) {
+        let _ = fs.remove_file(&temp);
+        return Err(error);
+    }
     if let Err(error) = fs.rename(&temp, dst) {
         let _ = fs.remove_file(&temp);
         return Err(error);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::*;
+    use crate::seam::{DirEntry, FsKind, LockHandle, Meta};
+
+    struct FailRenameFs {
+        inner: crate::RealFs,
+    }
+
+    impl Fs for FailRenameFs {
+        fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
+            self.inner.read(p)
+        }
+        fn open_read(&self, p: &Path) -> io::Result<Box<dyn io::Read>> {
+            self.inner.open_read(p)
+        }
+        fn read_dir(&self, p: &Path) -> io::Result<Vec<DirEntry>> {
+            self.inner.read_dir(p)
+        }
+        fn metadata(&self, p: &Path) -> io::Result<Meta> {
+            self.inner.metadata(p)
+        }
+        fn create_dir_all(&self, p: &Path) -> io::Result<()> {
+            self.inner.create_dir_all(p)
+        }
+        fn write_new(&self, p: &Path, bytes: &[u8], mode: FileMode) -> io::Result<()> {
+            self.inner.write_new(p, bytes, mode)
+        }
+        fn create_writer(&self, p: &Path, mode: FileMode) -> io::Result<Box<dyn io::Write>> {
+            self.inner.create_writer(p, mode)
+        }
+        fn append(&self, p: &Path, bytes: &[u8]) -> io::Result<()> {
+            self.inner.append(p, bytes)
+        }
+        fn sync_file(&self, p: &Path) -> io::Result<()> {
+            self.inner.sync_file(p)
+        }
+        fn sync_dir(&self, p: &Path) -> io::Result<()> {
+            self.inner.sync_dir(p)
+        }
+        fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+            Err(io::Error::other("injected rename failure"))
+        }
+        fn remove_file(&self, p: &Path) -> io::Result<()> {
+            self.inner.remove_file(p)
+        }
+        fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.inner.hard_link(from, to)
+        }
+        fn set_readonly(&self, p: &Path, on: bool) -> io::Result<()> {
+            self.inner.set_readonly(p, on)
+        }
+        fn fs_kind(&self, p: &Path) -> io::Result<FsKind> {
+            self.inner.fs_kind(p)
+        }
+        fn open_lock(&self, p: &Path) -> io::Result<Box<dyn LockHandle>> {
+            self.inner.open_lock(p)
+        }
+    }
+
+    #[test]
+    fn test_atomic_write_cleans_staging_on_rename_failure() {
+        let dir = xqua_test_support::scratch("atomic-cleanup");
+        let tmp = dir.join("tmp");
+        let dst = dir.join("out.json");
+        let fs = FailRenameFs {
+            inner: crate::RealFs,
+        };
+        assert!(atomic_write(&fs, &tmp, &dst, b"hello", FileMode::ReadOnly).is_err());
+        let leftover = std::fs::read_dir(&tmp).expect("read tmp").count();
+        assert_eq!(
+            leftover, 0,
+            "staging .part file must be unlinked on failure"
+        );
+    }
 }

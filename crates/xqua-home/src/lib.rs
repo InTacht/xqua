@@ -67,6 +67,9 @@ pub const HOME_DIRS: &[&str] = &[
     "state/roots",
     "state/trash",
     "state/quarantine",
+    "intel/commits",
+    "intel/locks",
+    "intel/used",
     "run",
 ];
 

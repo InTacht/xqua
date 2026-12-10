@@ -121,6 +121,11 @@ impl EnginePlan {
         self.graph.len()
     }
 
+    /// Runnable test targets selected in this plan's graph.
+    pub fn selected_test_targets(&self) -> Vec<crate::AffectedTarget> {
+        self.graph.selected_test_targets()
+    }
+
     /// The parsed arguments.
     pub fn args(&self) -> &EngineArgs {
         &self.args

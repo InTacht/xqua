@@ -18,6 +18,7 @@ mod exec;
 mod fetch;
 mod fmt;
 mod home;
+mod intel;
 mod lock;
 mod output;
 mod releases;
@@ -95,6 +96,8 @@ enum Cmd {
     Exec(exec::ExecArgs),
     /// Build and run the workspace `xtask` binary (`xqua exec -p xtask --bin xtask`).
     Xtask(exec::XtaskArgs),
+    /// Deterministic offline Rust code intelligence and impact analysis.
+    Intel(intel::IntelArgs),
     /// Deterministic campaign runner (`xqua sim --suite qa|integration|security|all`).
     ///
     /// Compiled in by the default `sim` feature. Flags override `xqua.config.json`
@@ -363,6 +366,15 @@ fn main() -> anyhow::Result<()> {
             };
             std::process::exit(exit);
         }
+        Cmd::Intel(args) => {
+            let json = args.json();
+            let command = args.command();
+            let host = Host::real();
+            let result =
+                open_home(&host, timeout_ns).and_then(|home| intel::run(&home, &host, &args));
+            output::finish(command, json, result);
+            Ok(())
+        }
         #[cfg(feature = "sim")]
         Cmd::Sim(args) => {
             let code = xqua_sim::cli::execute(args);
@@ -388,6 +400,13 @@ fn run_bridge_cli(bridge: &build::BridgeCli) -> ! {
         Ok((data, exit)) => {
             if bridge.json {
                 output::print_data(&command, exit == 0, data);
+            } else if data
+                .get("affected")
+                .and_then(|a| a.get("skipped_all"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                eprintln!("affected: 0 targets (nothing to test)");
             } else if data["engine"] == "native" {
                 eprintln!(
                     "exit={exit} enginekey={} units={} executed={} fresh={} racy={}",

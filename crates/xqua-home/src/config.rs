@@ -69,6 +69,14 @@ pub struct Config {
     pub build_shared_gc_interval_secs: u64,
     /// Sandbox mode for `xqua build`, `check`, and `test`.
     pub build_sandbox: SandboxMode,
+    /// Intel commit-index disk budget in bytes (0 disables caching).
+    pub intel_budget_bytes: u64,
+    /// Maximum cached commit indexes (0 disables caching).
+    pub intel_max_commits: u32,
+    /// Maximum single `.rs` file size parsed by `xqua-intel`.
+    pub intel_max_file_bytes: u64,
+    /// Maximum `.rs` files indexed in one workspace.
+    pub intel_max_files: u32,
 }
 
 impl Default for Config {
@@ -105,6 +113,10 @@ impl Default for Config {
             build_shared_gc_busy_skips: 3,
             build_shared_gc_interval_secs: 3600,
             build_sandbox: SandboxMode::Auto,
+            intel_budget_bytes: 512 * 1024 * 1024,
+            intel_max_commits: 64,
+            intel_max_file_bytes: 4 * 1024 * 1024,
+            intel_max_files: 50_000,
         }
     }
 }
@@ -118,7 +130,10 @@ impl Config {
             .map_err(|e| Error::operational("config.parse", e.to_string()))?;
         let mut warnings = Vec::new();
         for (key, _) in doc.iter() {
-            if !matches!(key, "jobs" | "gc" | "daemon" | "registry" | "build") {
+            if !matches!(
+                key,
+                "jobs" | "gc" | "daemon" | "registry" | "build" | "intel"
+            ) {
                 warnings.push(format!("unknown config key [{key}]"));
             }
         }
@@ -128,6 +143,7 @@ impl Config {
         let daemon = table(&doc, "daemon", &mut warnings)?;
         let registry = table(&doc, "registry", &mut warnings)?;
         let build = table(&doc, "build", &mut warnings)?;
+        let intel = table(&doc, "intel", &mut warnings)?;
 
         let mut config = defaults;
         if let Some(jobs) = jobs {
@@ -316,6 +332,34 @@ impl Config {
                 &mut warnings,
             );
         }
+        if let Some(intel) = intel {
+            config.intel_budget_bytes = u64_field(
+                intel,
+                "budget_bytes",
+                defaults.intel_budget_bytes,
+                &mut warnings,
+            )?;
+            config.intel_max_commits = u32_field(
+                intel,
+                "max_commits",
+                defaults.intel_max_commits,
+                &mut warnings,
+            )?;
+            config.intel_max_file_bytes = u64_field(
+                intel,
+                "max_file_bytes",
+                defaults.intel_max_file_bytes,
+                &mut warnings,
+            )?;
+            config.intel_max_files =
+                u32_field(intel, "max_files", defaults.intel_max_files, &mut warnings)?;
+            unknown_keys(
+                intel,
+                &["budget_bytes", "max_commits", "max_file_bytes", "max_files"],
+                "intel",
+                &mut warnings,
+            );
+        }
         Ok((config, warnings))
     }
 
@@ -334,7 +378,9 @@ impl Config {
              shared_budget_bytes = {}\nshared_claim_wait_secs = {}\n\
              shared_gc_wait_secs = {}\nshared_gc_busy_skips = {}\n\
              shared_gc_interval_secs = {}\n\
-             sandbox = \"{}\"\n",
+             sandbox = \"{}\"\n\n\
+             [intel]\nbudget_bytes = {}\nmax_commits = {}\n\
+             max_file_bytes = {}\nmax_files = {}\n",
             self.jobs_cpu,
             self.mem_bytes,
             self.mem_per_job,
@@ -362,7 +408,11 @@ impl Config {
             self.build_shared_gc_wait_secs,
             self.build_shared_gc_busy_skips,
             self.build_shared_gc_interval_secs,
-            self.build_sandbox.as_str()
+            self.build_sandbox.as_str(),
+            self.intel_budget_bytes,
+            self.intel_max_commits,
+            self.intel_max_file_bytes,
+            self.intel_max_files,
         )
     }
 }
@@ -473,5 +523,28 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(rendered, defaults);
         assert!(Config::parse(b"[build]\nshared_budget_bytes = -1\n").is_err());
+    }
+
+    #[test]
+    fn test_home_config_intel_keys() {
+        let defaults = Config::default();
+        assert_eq!(defaults.intel_budget_bytes, 512 * 1024 * 1024);
+        assert_eq!(defaults.intel_max_commits, 64);
+        assert_eq!(defaults.intel_max_file_bytes, 4 * 1024 * 1024);
+        assert_eq!(defaults.intel_max_files, 50_000);
+        let (config, warnings) = Config::parse(
+            b"[intel]\nbudget_bytes = 0\nmax_commits = 2\nmax_file_bytes = 1024\nmax_files = 100\n",
+        )
+        .expect("parse");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(config.intel_budget_bytes, 0);
+        assert_eq!(config.intel_max_commits, 2);
+        assert_eq!(config.intel_max_file_bytes, 1024);
+        assert_eq!(config.intel_max_files, 100);
+        let (rendered, warnings) = Config::parse(defaults.render().as_bytes()).expect("render");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(rendered, defaults);
+        assert!(Config::parse(b"[intel]\nbudget_bytes = -1\n").is_err());
+        assert!(Config::parse(b"[intel]\nmax_commits = \"two\"\n").is_err());
     }
 }

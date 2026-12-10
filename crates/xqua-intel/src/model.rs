@@ -1,0 +1,633 @@
+//! Data shapes, constants, and cross-platform POSIX path normalization for `xqua-intel`.
+
+use std::{
+    collections::BTreeMap,
+    path::{Component, Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+use xqua_git::DiffStatus;
+use xqua_os::{Error, Result};
+
+/// On-disk base index schema version.
+pub const INDEX_SCHEMA: u32 = 1;
+/// Parser version tag included in base index keys.
+pub const PARSER_VERSION: &str = "syn-3.0.10-v1";
+/// Maximum serialized base index size accepted on read (64 MiB).
+pub const MAX_INDEX_FILE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum `mod` recursion depth before conservative widening.
+pub const MAX_MOD_DEPTH: usize = 64;
+/// Default `xqua intel symbols --limit`.
+pub const DEFAULT_SYMBOLS_LIMIT: usize = 200;
+/// Maximum `xqua intel symbols --limit`.
+pub const MAX_SYMBOLS_LIMIT: usize = 10_000;
+
+/// Hash domain for base index cache keys (`32` lowercase hex).
+pub const DOMAIN_INTEL_BASE: &str = "xqua/intel-base/v1";
+/// Hash domain for base index payload integrity digests (`64` lowercase hex).
+pub const DOMAIN_INTEL_PAYLOAD: &str = "xqua/intel-payload/v1";
+/// Hash domain for raw source file content digests (`64` lowercase hex).
+pub const DOMAIN_INTEL_FILE: &str = "xqua/intel-file/v1";
+/// Hash domain for non-`#[cfg(test)]` AST fingerprints (`64` lowercase hex).
+pub const DOMAIN_INTEL_NONTEST: &str = "xqua/intel-nontest/v1";
+
+/// On-disk immutable base index file under `<home>/intel/commits/<key>.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseIndexFile {
+    pub schema: u32,
+    pub parser: String,
+    pub key: String,
+    pub commit_oid: String,
+    pub tree_oid: String,
+    pub workspace_rel: String,
+    pub payload_hash: String,
+    pub payload: BaseIndexPayload,
+}
+
+/// Canonical indexed workspace payload for one commit tree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseIndexPayload {
+    pub packages: Vec<IndexedPackage>,
+    pub external_deps: Vec<IndexedExternalDep>,
+    pub files: BTreeMap<String, FileIndex>,
+}
+
+/// One workspace member package in the index.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedPackage {
+    pub name: String,
+    pub version: String,
+    /// Workspace-relative POSIX directory, `"."` for the root package.
+    pub dir: String,
+    /// Workspace-relative POSIX path to `Cargo.toml`.
+    pub manifest_path: String,
+    pub proc_macro: bool,
+    pub build_script: Option<String>,
+    pub targets: Vec<IndexedTarget>,
+    /// Direct workspace member normal dependencies (sorted, deduped).
+    pub normal_deps: Vec<String>,
+    /// Direct workspace member dev dependencies (sorted, deduped).
+    pub dev_deps: Vec<String>,
+    /// Direct workspace member build dependencies (sorted, deduped).
+    pub build_deps: Vec<String>,
+    /// Direct path dependency directories (members and non-member external path deps).
+    pub normal_dep_dirs: Vec<String>,
+    /// Direct dev path dependency directories.
+    pub dev_dep_dirs: Vec<String>,
+    /// Direct build path dependency directories.
+    pub build_dep_dirs: Vec<String>,
+}
+
+/// A reachable non-member path dependency recorded as an intermediate graph node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedExternalDep {
+    pub name: String,
+    /// Workspace-relative POSIX directory if inside workspace, else normalized POSIX path.
+    pub dir: String,
+    pub manifest_path: String,
+    pub normal_dep_dirs: Vec<String>,
+    pub dev_dep_dirs: Vec<String>,
+    pub build_dep_dirs: Vec<String>,
+}
+
+/// Kind of indexed Cargo target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetKind {
+    Lib,
+    Bin,
+    Test,
+    BuildScript,
+}
+
+/// One Cargo target inside a workspace member.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedTarget {
+    pub kind: TargetKind,
+    pub name: String,
+    pub root_path: String,
+    pub test: bool,
+    pub doctest: bool,
+    pub rust_linkable: bool,
+    pub owned_files: Vec<String>,
+    /// Module path prefix for each owned `.rs` file (empty for target root).
+    pub file_mod_paths: BTreeMap<String, Vec<String>>,
+    pub conservative_wide: bool,
+    pub wide_reasons: Vec<String>,
+}
+
+/// Outcome of parsing a `.rs` file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParseStatus {
+    Ok,
+    SyntaxError,
+    NonUtf8,
+    TooLarge,
+    Symlink,
+}
+
+impl ParseStatus {
+    /// Stable lowercase spelling for JSON output.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ParseStatus::Ok => "ok",
+            ParseStatus::SyntaxError => "syntax_error",
+            ParseStatus::NonUtf8 => "non_utf8",
+            ParseStatus::TooLarge => "too_large",
+            ParseStatus::Symlink => "symlink",
+        }
+    }
+}
+
+/// One enclosing inline `mod a { ... }` step, preserving any `#[path = "..."]` attribute.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineModStep {
+    pub name: String,
+    pub explicit_path: Option<String>,
+    pub non_literal_path: bool,
+}
+
+/// One out-of-line `mod foo;` declaration inside a `.rs` file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModDecl {
+    pub name: String,
+    pub explicit_path: Option<String>,
+    pub non_literal_path: bool,
+    pub inline_steps: Vec<InlineModStep>,
+    pub in_cfg_test: bool,
+}
+
+/// Per-file parsed metadata (package-agnostic so shared files project cleanly).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileIndex {
+    pub content_hash: String,
+    pub parse_status: ParseStatus,
+    pub symbols: Vec<FileSymbol>,
+    pub mod_decls: Vec<ModDecl>,
+    pub static_includes: Vec<String>,
+    pub has_dynamic_include: bool,
+    pub non_test_hash: Option<String>,
+}
+
+/// Symbol category.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SymbolKind {
+    Fn,
+    Method,
+    Struct,
+    Enum,
+    Trait,
+    Impl,
+    TypeAlias,
+    Const,
+    Static,
+    Mod,
+    Macro,
+}
+
+impl SymbolKind {
+    /// Parse a CLI `--kind` value.
+    pub fn parse(text: &str) -> Result<Self> {
+        match text {
+            "fn" => Ok(SymbolKind::Fn),
+            "method" => Ok(SymbolKind::Method),
+            "struct" => Ok(SymbolKind::Struct),
+            "enum" => Ok(SymbolKind::Enum),
+            "trait" => Ok(SymbolKind::Trait),
+            "impl" => Ok(SymbolKind::Impl),
+            "type_alias" => Ok(SymbolKind::TypeAlias),
+            "const" => Ok(SymbolKind::Const),
+            "static" => Ok(SymbolKind::Static),
+            "mod" => Ok(SymbolKind::Mod),
+            "macro" => Ok(SymbolKind::Macro),
+            other => Err(Error::usage(
+                "intel.bad_kind",
+                format!(
+                    "unknown symbol kind {other:?}; expected one of fn, method, struct, enum, trait, impl, type_alias, const, static, mod, macro"
+                ),
+            )),
+        }
+    }
+
+    /// Stable lowercase spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SymbolKind::Fn => "fn",
+            SymbolKind::Method => "method",
+            SymbolKind::Struct => "struct",
+            SymbolKind::Enum => "enum",
+            SymbolKind::Trait => "trait",
+            SymbolKind::Impl => "impl",
+            SymbolKind::TypeAlias => "type_alias",
+            SymbolKind::Const => "const",
+            SymbolKind::Static => "static",
+            SymbolKind::Mod => "mod",
+            SymbolKind::Macro => "macro",
+        }
+    }
+}
+
+/// Rust visibility tier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Visibility {
+    Public,
+    Restricted,
+    Private,
+}
+
+/// Package-agnostic symbol stored inside `FileIndex`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct FileSymbol {
+    pub qualified_name: String,
+    pub name: String,
+    pub kind: SymbolKind,
+    pub visibility: Visibility,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub is_test: bool,
+    pub is_test_fn: bool,
+    /// Span-independent 16-hex token fingerprint of this item for symbol diffing.
+    pub token_hash: String,
+}
+
+/// Projected symbol entry emitted by `xqua intel symbols`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SymbolEntry {
+    pub package: String,
+    pub qualified_name: String,
+    pub name: String,
+    pub kind: SymbolKind,
+    pub visibility: Visibility,
+    pub file: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub is_test: bool,
+    pub is_test_fn: bool,
+    /// `"base"` or `"overlay"`.
+    pub source: String,
+}
+
+/// One parse error entry reported by `xqua intel index`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ParseErrorEntry {
+    pub file: String,
+    pub status: ParseStatus,
+}
+
+/// Report returned by `index_workspace`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexReport {
+    pub workspace_root: String,
+    pub base_commit: Option<String>,
+    pub base_tree: Option<String>,
+    pub index_key: Option<String>,
+    pub schema: u32,
+    pub parser: String,
+    pub cached: bool,
+    pub rebuilt_from_corrupt: bool,
+    pub packages: usize,
+    pub files: usize,
+    pub overlay_files: usize,
+    pub symbols: usize,
+    pub parse_errors: Vec<ParseErrorEntry>,
+    pub fallback_reasons: Vec<String>,
+}
+
+/// Query parameters for `query_symbols`.
+#[derive(Clone, Debug, Default)]
+pub struct SymbolQuery {
+    pub query: Option<String>,
+    pub packages: Vec<String>,
+    pub kinds: Vec<SymbolKind>,
+    pub file: Option<String>,
+    pub public_only: bool,
+    pub limit: usize,
+}
+
+/// Report returned by `query_symbols`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolsReport {
+    pub base_commit: Option<String>,
+    pub overlay_files: usize,
+    pub total_matched: usize,
+    pub truncated: bool,
+    pub symbols: Vec<SymbolEntry>,
+}
+
+/// How the impact diff base was selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BaseSource {
+    Flag,
+    Session,
+    Head,
+    Files,
+    None,
+}
+
+impl BaseSource {
+    /// Stable lowercase spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BaseSource::Flag => "flag",
+            BaseSource::Session => "session",
+            BaseSource::Head => "head",
+            BaseSource::Files => "files",
+            BaseSource::None => "none",
+        }
+    }
+}
+
+/// Conservative widening tier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WideningScope {
+    None,
+    Package,
+    Workspace,
+}
+
+impl WideningScope {
+    /// Stable lowercase spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WideningScope::None => "none",
+            WideningScope::Package => "package",
+            WideningScope::Workspace => "workspace",
+        }
+    }
+}
+
+/// Kind of affected test target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AffectedTargetKind {
+    Lib,
+    Bin,
+    Test,
+    Doctest,
+}
+
+/// One affected Cargo test target.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AffectedTarget {
+    pub package: String,
+    pub kind: AffectedTargetKind,
+    pub name: String,
+}
+
+/// One changed file in `ImpactReport`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangedFile {
+    pub path: String,
+    pub status: String,
+    pub cfg_test_only: bool,
+}
+
+/// One changed symbol in `ImpactReport`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ChangedSymbol {
+    pub package: String,
+    pub qualified_name: String,
+    pub kind: SymbolKind,
+    pub change: String,
+    pub file: String,
+}
+
+/// Request options for `compute_impact`.
+#[derive(Clone, Debug, Default)]
+pub struct ImpactRequest {
+    /// Explicit `--base <ref>`.
+    pub base_ref: Option<String>,
+    /// Active session's `RepoRecord.base_commit`, when inside a session worktree.
+    pub session_base_commit: Option<String>,
+    /// Explicit `--files <path>...` what-if list.
+    pub files: Option<Vec<String>>,
+}
+
+/// Report returned by `compute_impact`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImpactReport {
+    pub workspace_root: String,
+    pub base_commit: Option<String>,
+    pub base_source: BaseSource,
+    pub widened: WideningScope,
+    pub fallback_reasons: Vec<String>,
+    pub changed_files: Vec<ChangedFile>,
+    pub changed_symbols: Vec<ChangedSymbol>,
+    pub affected_packages: Vec<String>,
+    pub affected_targets: Vec<AffectedTarget>,
+}
+
+/// Normalize a filesystem path lexically, stripping Windows verbatim prefixes.
+pub fn normalize_fs_path(path: &Path) -> PathBuf {
+    let simplified = xqua_os::simplify_windows_verbatim(path.to_path_buf());
+    let mut out = PathBuf::new();
+    for component in simplified.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
+/// Convert a path string (supporting Windows `\\?\` verbatim and `\` separators)
+/// into a normalized workspace-relative POSIX path, or `None` if it escapes `ws_root`.
+pub fn normalize_posix_rel(ws_root: &str, path: &str) -> Option<String> {
+    let strip_verbatim = |raw: &str| -> String {
+        let p = xqua_os::simplify_windows_verbatim(PathBuf::from(raw));
+        let s = p.to_string_lossy().replace('\\', "/");
+        if let Some(rest) = s.strip_prefix("//?/") {
+            rest.to_string()
+        } else {
+            s
+        }
+    };
+    let root_norm = collapse_posix(&strip_verbatim(ws_root))?;
+    let path_clean = strip_verbatim(path);
+    let is_abs = path_clean.starts_with('/')
+        || (path_clean.len() >= 2
+            && path_clean.as_bytes()[0].is_ascii_alphabetic()
+            && path_clean.as_bytes()[1] == b':');
+    let rel = if is_abs {
+        let abs = collapse_posix(&path_clean)?;
+        let root_trim = root_norm.trim_end_matches('/');
+        if abs == root_trim {
+            return Some(".".to_string());
+        }
+        let prefix = format!("{root_trim}/");
+        abs.strip_prefix(&prefix)?.to_string()
+    } else {
+        collapse_rel_posix(&path_clean)?
+    };
+    if rel.is_empty() {
+        Some(".".to_string())
+    } else {
+        Some(rel)
+    }
+}
+
+/// Convert an absolute or relative `Path` to a workspace-relative POSIX string.
+pub fn to_workspace_rel(ws_root: &Path, path: &Path) -> Option<String> {
+    let ws = normalize_fs_path(ws_root);
+    let p = normalize_fs_path(path);
+    normalize_posix_rel(&ws.to_string_lossy(), &p.to_string_lossy())
+}
+
+/// Validate a user-supplied `--files` workspace-relative path (R13).
+pub fn validate_rel_input(raw: &str) -> Result<String> {
+    if raw.is_empty() {
+        return Err(Error::usage(
+            "intel.bad_path",
+            "file path must not be empty",
+        ));
+    }
+    let posix = raw.replace('\\', "/");
+    if posix.starts_with('/')
+        || (posix.len() >= 2
+            && posix.as_bytes()[0].is_ascii_alphabetic()
+            && posix.as_bytes()[1] == b':')
+    {
+        return Err(Error::usage(
+            "intel.bad_path",
+            format!("file path {raw:?} must be workspace-relative, not absolute"),
+        ));
+    }
+    let Some(rel) = collapse_rel_posix(&posix) else {
+        return Err(Error::usage(
+            "intel.bad_path",
+            format!("file path {raw:?} escapes the workspace root"),
+        ));
+    };
+    if rel.is_empty() || rel == "." {
+        return Err(Error::usage(
+            "intel.bad_path",
+            format!("file path {raw:?} must name a file inside the workspace"),
+        ));
+    }
+    Ok(rel)
+}
+
+/// Join a workspace-relative POSIX directory and a relative subpath, rejecting escapes above root.
+pub fn join_rel_posix(base_dir: &str, rel: &str) -> Option<String> {
+    let rel_clean = rel.replace('\\', "/");
+    if rel_clean.starts_with('/')
+        || (rel_clean.len() >= 2
+            && rel_clean.as_bytes()[0].is_ascii_alphabetic()
+            && rel_clean.as_bytes()[1] == b':')
+    {
+        return None;
+    }
+    let combined = if base_dir.is_empty() || base_dir == "." {
+        rel_clean
+    } else {
+        format!("{base_dir}/{rel_clean}")
+    };
+    collapse_rel_posix(&combined)
+}
+
+/// Parent directory of a workspace-relative POSIX path (`""` for top-level files).
+pub fn parent_rel_posix(path: &str) -> &str {
+    match path.rsplit_once('/') {
+        Some((parent, _)) => parent,
+        None => "",
+    }
+}
+
+/// Collapse an absolute POSIX path (`/` or drive-letter prefixed), normalizing `.` and `..`.
+fn collapse_posix(path: &str) -> Option<String> {
+    let (prefix, rest) = if path.len() >= 2
+        && path.as_bytes()[0].is_ascii_alphabetic()
+        && path.as_bytes()[1] == b':'
+    {
+        let drive = path[..2].to_ascii_uppercase();
+        let tail = path[2..].trim_start_matches('/');
+        (format!("{drive}/"), tail)
+    } else if let Some(tail) = path.strip_prefix('/') {
+        ("/".to_string(), tail)
+    } else {
+        return collapse_rel_posix(path);
+    };
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            stack.pop();
+        } else {
+            stack.push(seg);
+        }
+    }
+    Some(format!("{prefix}{}", stack.join("/")))
+}
+
+/// Collapse a relative POSIX path; returns `None` if `..` escapes above the root.
+pub fn collapse_rel_posix(path: &str) -> Option<String> {
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            stack.pop()?;
+        } else {
+            stack.push(seg);
+        }
+    }
+    Some(stack.join("/"))
+}
+
+/// Map a `DiffStatus` to its stable JSON status string.
+pub fn diff_status_str(status: DiffStatus) -> &'static str {
+    status.as_str()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_windows_verbatim_and_backslash_normalization() {
+        assert_eq!(
+            normalize_posix_rel(r"\\?\C:\repo", r"\\?\C:\repo\crates\a\src\lib.rs").as_deref(),
+            Some("crates/a/src/lib.rs")
+        );
+        assert_eq!(
+            normalize_posix_rel(r"C:\repo", r"crates\a\src\lib.rs").as_deref(),
+            Some("crates/a/src/lib.rs")
+        );
+        assert_eq!(
+            normalize_posix_rel("/repo", "/repo/crates/a/./src/../src/lib.rs").as_deref(),
+            Some("crates/a/src/lib.rs")
+        );
+        assert_eq!(normalize_posix_rel("/repo", "/other/lib.rs"), None);
+        assert_eq!(normalize_posix_rel("/repo", "../escape.rs"), None);
+        assert_eq!(
+            validate_rel_input(r"crates\a\src\lib.rs").expect("rel"),
+            "crates/a/src/lib.rs"
+        );
+        assert_eq!(
+            validate_rel_input("/abs/path.rs").expect_err("abs").code,
+            "intel.bad_path"
+        );
+        assert_eq!(
+            validate_rel_input("../escape.rs").expect_err("escape").code,
+            "intel.bad_path"
+        );
+        assert_eq!(
+            validate_rel_input("").expect_err("empty").code,
+            "intel.bad_path"
+        );
+    }
+}

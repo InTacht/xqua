@@ -15,7 +15,7 @@ use xqua_eco_rust::build_manifest::{BuildDepKind, BuildManifest, BuildScript, Pr
 use xqua_os::{Error, Result};
 
 use crate::{
-    EngineArgs, Mode,
+    AffectedTarget, AffectedTargetKind, EngineArgs, Mode,
     features::FeatureMap,
     profile::{self, LtoSetting, Profile, ProfileName},
 };
@@ -216,6 +216,56 @@ impl UnitGraph {
     /// True for a graph without units.
     pub fn is_empty(&self) -> bool {
         self.units.is_empty()
+    }
+
+    /// Runnable test targets (`LibTest`, `BinTest`, `Test`, `Doctest`) present in this graph.
+    pub fn selected_test_targets(&self) -> Vec<AffectedTarget> {
+        let mut out = BTreeSet::new();
+        for unit in &self.units {
+            if !unit.root {
+                continue;
+            }
+            let pkg = &self.packages[unit.key.pkg].manifest;
+            match unit.key.target {
+                Target::LibTest => {
+                    if let Some(lib) = &pkg.lib {
+                        out.insert(AffectedTarget {
+                            package: pkg.name.clone(),
+                            kind: AffectedTargetKind::Lib,
+                            name: lib.name.clone(),
+                        });
+                    }
+                }
+                Target::BinTest(index) => {
+                    if let Some(bin) = pkg.bins.get(index) {
+                        out.insert(AffectedTarget {
+                            package: pkg.name.clone(),
+                            kind: AffectedTargetKind::Bin,
+                            name: bin.name.clone(),
+                        });
+                    }
+                }
+                Target::Test(index) => {
+                    if let Some(test) = pkg.tests.get(index) {
+                        out.insert(AffectedTarget {
+                            package: pkg.name.clone(),
+                            kind: AffectedTargetKind::Test,
+                            name: test.name.clone(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        for dt in &self.doctests {
+            let pkg = &self.packages[dt.pkg].manifest;
+            out.insert(AffectedTarget {
+                package: pkg.name.clone(),
+                kind: AffectedTargetKind::Doctest,
+                name: dt.crate_name.clone(),
+            });
+        }
+        out.into_iter().collect()
     }
 
     pub(crate) fn pkg(&self, unit: usize) -> &Package {
@@ -463,7 +513,95 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
         let host = packages[pkg].is_proc_macro();
 
         if inputs.mode == Mode::Test {
-            if !any_selector {
+            if let Some(filter) = &args.affected_filter {
+                // R8: gate test-target insertion BEFORE interning into builder.pre so
+                // unaffected targets and their exclusive dependencies are never compiled.
+                if !any_selector {
+                    if let Some(lib) = &manifest.lib {
+                        if lib.test
+                            && filter.contains(&manifest.name, AffectedTargetKind::Lib, &lib.name)
+                        {
+                            pre_roots.push(builder.lib_test_unit(pkg, mode)?);
+                        }
+                        if lib.doctest
+                            && packages[pkg].has_rust_linkable_lib()
+                            && filter.contains(
+                                &manifest.name,
+                                AffectedTargetKind::Doctest,
+                                &lib.name,
+                            )
+                        {
+                            pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
+                            pre_doctests.push(builder.doctest_plan(pkg)?);
+                        }
+                    }
+                    for &index in &active_bins {
+                        if manifest.bins[index].test
+                            && filter.contains(
+                                &manifest.name,
+                                AffectedTargetKind::Bin,
+                                &manifest.bins[index].name,
+                            )
+                        {
+                            pre_roots.push(builder.bin_test_unit(pkg, index, mode)?);
+                        }
+                    }
+                    for &index in &active_tests {
+                        if filter.contains(
+                            &manifest.name,
+                            AffectedTargetKind::Test,
+                            &manifest.tests[index].name,
+                        ) {
+                            pre_roots.push(builder.test_unit(pkg, index, mode, &active_bins)?);
+                        }
+                    }
+                } else if args.doc {
+                    if let Some(lib) = &manifest.lib
+                        && lib.doctest
+                        && packages[pkg].has_rust_linkable_lib()
+                        && filter.contains(&manifest.name, AffectedTargetKind::Doctest, &lib.name)
+                    {
+                        pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
+                        pre_doctests.push(builder.doctest_plan(pkg)?);
+                    }
+                } else {
+                    if (args.lib || args.tests || args.all_targets)
+                        && let Some(lib) = &manifest.lib
+                        && lib.test
+                        && filter.contains(&manifest.name, AffectedTargetKind::Lib, &lib.name)
+                    {
+                        pre_roots.push(builder.lib_test_unit(pkg, mode)?);
+                    }
+                    for &index in &active_bins {
+                        let bin_selected = args.bins
+                            || args.all_targets
+                            || args.bin.contains(&manifest.bins[index].name);
+                        if (bin_selected || args.tests)
+                            && manifest.bins[index].test
+                            && filter.contains(
+                                &manifest.name,
+                                AffectedTargetKind::Bin,
+                                &manifest.bins[index].name,
+                            )
+                        {
+                            pre_roots.push(builder.bin_test_unit(pkg, index, mode)?);
+                        }
+                    }
+                    for &index in &active_tests {
+                        if (args.tests
+                            || args.all_targets
+                            || args.test.contains(&manifest.tests[index].name))
+                            && filter.contains(
+                                &manifest.name,
+                                AffectedTargetKind::Test,
+                                &manifest.tests[index].name,
+                            )
+                        {
+                            pre_roots.push(builder.test_unit(pkg, index, mode, &active_bins)?);
+                        }
+                    }
+                }
+            } else if !any_selector {
                 if let Some(lib) = &manifest.lib {
                     pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
                     if lib.test {
@@ -2259,5 +2397,87 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "conformance.target_kind");
+    }
+
+    #[test]
+    fn test_affected_filter_prunes_unaffected_units_and_keeps_validation() {
+        let mut kit = Kit::new("affected-filter");
+        kit.pkg(
+            "a",
+            true,
+            "",
+            &[
+                ("src/lib.rs", ""),
+                ("src/main.rs", "fn main() {}\n"),
+                ("tests/it_a.rs", ""),
+            ],
+        )
+        .pkg("b", true, "", &[("src/lib.rs", ""), ("tests/it_b.rs", "")]);
+
+        let parse = |text: &str| {
+            let argv: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+            crate::parse_engine_argv(&argv).unwrap().unwrap()
+        };
+
+        // Only (a, Lib) affected: zero units for package `b`, zero doctests, zero bin/test for `a`.
+        let mut args = parse("xqua test --workspace");
+        let mut targets = BTreeSet::new();
+        targets.insert(AffectedTarget {
+            package: "a".to_string(),
+            kind: AffectedTargetKind::Lib,
+            name: "a".to_string(),
+        });
+        args.affected_filter = Some(crate::AffectedFilter { targets });
+        let (g, _) = testkit::graph_args(
+            kit.load(),
+            &["a", "b"],
+            &Profiles::default(),
+            ProfileName::Test,
+            &args,
+        )
+        .unwrap();
+        assert_eq!(units_of(&g, "a", Target::LibTest).len(), 1);
+        assert!(units_of(&g, "a", Target::Lib).is_empty());
+        assert!(units_of(&g, "a", Target::Bin(0)).is_empty());
+        assert!(units_of(&g, "a", Target::Test(0)).is_empty());
+        assert!(units_of(&g, "b", Target::Lib).is_empty());
+        assert!(units_of(&g, "b", Target::LibTest).is_empty());
+        assert!(g.doctests.is_empty());
+        assert_eq!(
+            g.selected_test_targets(),
+            vec![AffectedTarget {
+                package: "a".to_string(),
+                kind: AffectedTargetKind::Lib,
+                name: "a".to_string(),
+            }]
+        );
+
+        // Empty filter still fails on nonexistent --test target.
+        let mut bad = parse("xqua test --workspace --test nonexistent");
+        bad.affected_filter = Some(crate::AffectedFilter::default());
+        let err = testkit::graph_args(
+            kit.load(),
+            &["a", "b"],
+            &Profiles::default(),
+            ProfileName::Test,
+            &bad,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "build.target_not_found");
+
+        // Empty filter with valid selectors yields empty graph (0 units).
+        let mut empty = parse("xqua test --workspace");
+        empty.affected_filter = Some(crate::AffectedFilter::default());
+        let (g_empty, _) = testkit::graph_args(
+            kit.load(),
+            &["a", "b"],
+            &Profiles::default(),
+            ProfileName::Test,
+            &empty,
+        )
+        .unwrap();
+        assert!(g_empty.is_empty());
+        assert!(g_empty.doctests.is_empty());
+        assert!(g_empty.selected_test_targets().is_empty());
     }
 }

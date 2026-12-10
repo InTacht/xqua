@@ -1,0 +1,538 @@
+//! In-memory `WorktreeOverlay`, `GitTreeFs`-backed commit indexing (R2),
+//! `diff_base` resolution (R3), and worktree symlink/file scanning.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
+
+use xqua_git::{DiffEntry, DiffStatus, Git, HeadFile};
+use xqua_home::{Config, Home};
+use xqua_os::{Error, Host, Result};
+
+use crate::{
+    graph,
+    model::{BaseIndexPayload, FileIndex, normalize_fs_path, to_workspace_rel},
+    parse::{parse_rust_bytes, symlink_file_index, too_large_file_index},
+    store::{self, BaseLoad},
+    tree_fs::GitTreeFs,
+};
+
+/// Resolved git context for a Cargo workspace root.
+pub struct WorkspaceGit {
+    pub ws_root: PathBuf,
+    /// Git worktree toplevel if inside a git repository.
+    pub repo_root: Option<PathBuf>,
+    /// Repo-relative POSIX path from `repo_root` to `ws_root` (`"."` when equal).
+    pub workspace_rel: String,
+    /// `(commit_oid, tree_oid)` for `HEAD` when present.
+    pub head: Option<(String, String)>,
+}
+
+/// Discover Cargo workspace root and read-only git metadata.
+pub fn resolve_workspace_git(
+    home: &Home,
+    host: &Host<'_>,
+    start_dir: &Path,
+) -> Result<WorkspaceGit> {
+    let (ws_root_raw, _) = xqua_eco_rust::manifest::discover_root(host, Some(start_dir))
+        .map_err(|e| Error::operational("intel.not_workspace", e.message))?;
+    let ws_root = normalize_fs_path(&host.fs.canonicalize(&ws_root_raw).unwrap_or(ws_root_raw));
+    let git = Git::new(home, host);
+    let repo_root = git
+        .toplevel(&ws_root)?
+        .map(|p| normalize_fs_path(&host.fs.canonicalize(&p).unwrap_or(p)));
+    let workspace_rel = match &repo_root {
+        Some(top) => to_workspace_rel(top, &ws_root).unwrap_or_else(|| ".".to_string()),
+        None => ".".to_string(),
+    };
+    let head = if let Some(top) = &repo_root {
+        git.rev_parse_commit(top, "HEAD")?
+    } else {
+        None
+    };
+    Ok(WorkspaceGit {
+        ws_root,
+        repo_root,
+        workspace_rel,
+        head,
+    })
+}
+
+/// Result of building a commit's [`BaseIndexPayload`] purely from `GitTreeFs` (R2).
+pub enum CommitPayloadOutcome {
+    Built(BaseIndexPayload),
+    FileCapExceeded,
+}
+
+/// Build a [`BaseIndexPayload`] strictly from a git commit's tree blobs via `GitTreeFs` (R2).
+#[allow(clippy::too_many_arguments)]
+pub fn build_commit_payload(
+    git: &Git<'_>,
+    host: &Host<'_>,
+    repo_root: &Path,
+    ws_root: &Path,
+    workspace_rel: &str,
+    commit_oid: &str,
+    config: &Config,
+    fail_on_file_cap: bool,
+) -> Result<CommitPayloadOutcome> {
+    let entries = git
+        .ls_tree(repo_root, commit_oid)
+        .map_err(|e| Error::operational("intel.git_failed", e.message))?;
+
+    // Identify workspace .rs files and check file cap before reading blobs.
+    let mut ws_rs_entries: Vec<(&HeadFile, String)> = Vec::new();
+    let mut blob_targets: Vec<(String, String)> = Vec::new();
+    for entry in &entries {
+        if entry.mode == "160000" {
+            continue;
+        }
+        let ws_rel = repo_path_to_workspace_rel(&entry.path, workspace_rel);
+        let is_cargo_toml = entry.path == "Cargo.toml" || entry.path.ends_with("/Cargo.toml");
+        let is_ws_rs = ws_rel.as_deref().is_some_and(|p| p.ends_with(".rs"));
+
+        if is_ws_rs {
+            ws_rs_entries.push((entry, ws_rel.expect("checked")));
+        }
+        if entry.mode != "120000" && (is_cargo_toml || is_ws_rs) {
+            blob_targets.push((entry.path.clone(), entry.oid.clone()));
+        }
+    }
+
+    if ws_rs_entries.len() > config.intel_max_files as usize {
+        if fail_on_file_cap {
+            return Err(Error::operational(
+                "intel.workspace_too_large",
+                format!(
+                    "workspace has {} .rs files, exceeding intel.max_files ({})",
+                    ws_rs_entries.len(),
+                    config.intel_max_files
+                ),
+            ));
+        }
+        return Ok(CommitPayloadOutcome::FileCapExceeded);
+    }
+
+    let oids: Vec<String> = blob_targets.iter().map(|(_, oid)| oid.clone()).collect();
+    let raw_blobs = git
+        .blobs(repo_root, &oids)
+        .map_err(|e| Error::operational("intel.git_failed", e.message))?;
+    if raw_blobs.len() != blob_targets.len() {
+        return Err(Error::operational(
+            "intel.git_failed",
+            "git cat-file returned an unexpected blob count",
+        ));
+    }
+
+    let mut blobs_by_repo_path: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for ((repo_path, _), bytes) in blob_targets.into_iter().zip(raw_blobs) {
+        blobs_by_repo_path.insert(repo_path, bytes);
+    }
+
+    let mut files: BTreeMap<String, FileIndex> = BTreeMap::new();
+    for (entry, ws_rel) in ws_rs_entries {
+        if entry.mode == "120000" {
+            // R7: git symlink blob is never parsed as Rust.
+            files.insert(ws_rel, symlink_file_index(entry.oid.as_bytes()));
+            continue;
+        }
+        if let Some(bytes) = blobs_by_repo_path.get(&entry.path) {
+            let parsed = parse_rust_bytes(&ws_rel, bytes, config.intel_max_file_bytes);
+            files.insert(ws_rel, parsed);
+        }
+    }
+
+    // R2: construct GitTreeFs backed solely by commit tree blobs.
+    let tree_fs = GitTreeFs::from_tree(repo_root, &entries, blobs_by_repo_path);
+    let tree_host = Host::new(&tree_fs, host.clock, host.fp);
+    let payload = graph::build_payload_from_fs(&tree_host, ws_root, files)?;
+    Ok(CommitPayloadOutcome::Built(payload))
+}
+
+/// Load or build a commit's cached [`BaseIndexFile`] via `store` + `GitTreeFs`.
+#[allow(clippy::too_many_arguments)]
+pub fn load_commit_index(
+    home: &Home,
+    host: &Host<'_>,
+    config: &Config,
+    repo_root: &Path,
+    ws_root: &Path,
+    workspace_rel: &str,
+    commit_oid: &str,
+    tree_oid: &str,
+    rebuild: bool,
+    fail_on_file_cap: bool,
+) -> Result<Option<BaseLoad>> {
+    let git = Git::new(home, host);
+    let mut cap_exceeded = false;
+    let res = store::load_or_build_base(
+        home,
+        host,
+        config,
+        commit_oid,
+        tree_oid,
+        workspace_rel,
+        rebuild,
+        || match build_commit_payload(
+            &git,
+            host,
+            repo_root,
+            ws_root,
+            workspace_rel,
+            commit_oid,
+            config,
+            fail_on_file_cap,
+        )? {
+            CommitPayloadOutcome::Built(payload) => Ok(payload),
+            CommitPayloadOutcome::FileCapExceeded => {
+                cap_exceeded = true;
+                Err(Error::operational(
+                    "intel.file_cap_sentinel",
+                    "file cap exceeded",
+                ))
+            }
+        },
+    );
+    match res {
+        Ok(loaded) => Ok(Some(loaded)),
+        Err(err) if cap_exceeded && err.code == "intel.file_cap_sentinel" => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Effective workspace state combining an optional immutable base index with
+/// in-memory worktree edits.
+pub struct EffectiveWorkspace {
+    pub payload: BaseIndexPayload,
+    pub base_commit: Option<String>,
+    pub base_tree: Option<String>,
+    pub index_key: Option<String>,
+    pub cached: bool,
+    pub rebuilt_from_corrupt: bool,
+    pub overlay_replaced: BTreeSet<String>,
+    pub worktree_symlinks: BTreeSet<String>,
+    pub file_cap_exceeded: bool,
+}
+
+/// Load the effective workspace view (`HEAD` base index + live in-memory overlay,
+/// or live worktree scan when no git `HEAD` exists).
+pub fn load_effective_workspace(
+    home: &Home,
+    host: &Host<'_>,
+    config: &Config,
+    ws_git: &WorkspaceGit,
+    rebuild: bool,
+    fail_on_file_cap: bool,
+) -> Result<EffectiveWorkspace> {
+    let git = Git::new(home, host);
+    let (Some(repo_root), Some((head_commit, head_tree))) = (&ws_git.repo_root, &ws_git.head)
+    else {
+        // No git repo or unborn HEAD: scan live worktree in memory.
+        let (files, symlinks, cap_exceeded) =
+            scan_worktree_rs_files(host, &ws_git.ws_root, config, fail_on_file_cap)?;
+        if cap_exceeded {
+            let empty_payload =
+                graph::build_payload_from_fs(host, &ws_git.ws_root, BTreeMap::new())?;
+            return Ok(EffectiveWorkspace {
+                payload: empty_payload,
+                base_commit: None,
+                base_tree: None,
+                index_key: None,
+                cached: false,
+                rebuilt_from_corrupt: false,
+                overlay_replaced: BTreeSet::new(),
+                worktree_symlinks: symlinks,
+                file_cap_exceeded: true,
+            });
+        }
+        let overlay_replaced: BTreeSet<String> = files.keys().cloned().collect();
+        let payload = graph::build_payload_from_fs(host, &ws_git.ws_root, files)?;
+        return Ok(EffectiveWorkspace {
+            payload,
+            base_commit: None,
+            base_tree: None,
+            index_key: None,
+            cached: false,
+            rebuilt_from_corrupt: false,
+            overlay_replaced,
+            worktree_symlinks: symlinks,
+            file_cap_exceeded: false,
+        });
+    };
+
+    let Some(base_load) = load_commit_index(
+        home,
+        host,
+        config,
+        repo_root,
+        &ws_git.ws_root,
+        &ws_git.workspace_rel,
+        head_commit,
+        head_tree,
+        rebuild,
+        fail_on_file_cap,
+    )?
+    else {
+        let empty_payload = graph::build_payload_from_fs(host, &ws_git.ws_root, BTreeMap::new())?;
+        return Ok(EffectiveWorkspace {
+            payload: empty_payload,
+            base_commit: Some(head_commit.clone()),
+            base_tree: Some(head_tree.clone()),
+            index_key: Some(store::base_index_key(head_tree, &ws_git.workspace_rel)),
+            cached: false,
+            rebuilt_from_corrupt: false,
+            overlay_replaced: BTreeSet::new(),
+            worktree_symlinks: BTreeSet::new(),
+            file_cap_exceeded: true,
+        });
+    };
+
+    // Compute in-memory worktree overlay relative to HEAD.
+    let head_diff = git
+        .worktree_diff_status(repo_root, head_commit)
+        .map_err(|e| Error::operational("intel.git_failed", e.message))?;
+
+    let mut files = base_load.file.payload.files.clone();
+    let mut overlay_replaced = BTreeSet::new();
+    let mut worktree_symlinks = BTreeSet::new();
+    let mut need_manifest_reload = false;
+    let mut need_module_rewalk = false;
+
+    for entry in &head_diff {
+        let Some(ws_rel) = repo_path_to_workspace_rel(&entry.path, &ws_git.workspace_rel) else {
+            continue;
+        };
+        if ws_rel == "Cargo.toml" || ws_rel.ends_with("/Cargo.toml") {
+            need_manifest_reload = true;
+            continue;
+        }
+        let abs = join_ws_path(&ws_git.ws_root, &ws_rel);
+        if entry.status != DiffStatus::Deleted && is_worktree_symlink(host, &abs) {
+            worktree_symlinks.insert(ws_rel.clone());
+        }
+        if !ws_rel.ends_with(".rs") {
+            continue;
+        }
+        match entry.status {
+            DiffStatus::Deleted => {
+                files.remove(&ws_rel);
+                need_manifest_reload = true;
+            }
+            DiffStatus::Added | DiffStatus::Untracked | DiffStatus::TypeChanged => {
+                let parsed = read_and_parse_worktree_rs(host, &abs, &ws_rel, config);
+                files.insert(ws_rel.clone(), parsed);
+                overlay_replaced.insert(ws_rel);
+                need_manifest_reload = true;
+            }
+            DiffStatus::Modified => {
+                let parsed = read_and_parse_worktree_rs(host, &abs, &ws_rel, config);
+                files.insert(ws_rel.clone(), parsed);
+                overlay_replaced.insert(ws_rel);
+                need_module_rewalk = true;
+            }
+        }
+    }
+
+    if files.len() > config.intel_max_files as usize {
+        if fail_on_file_cap {
+            return Err(Error::operational(
+                "intel.workspace_too_large",
+                format!(
+                    "workspace has {} .rs files, exceeding intel.max_files ({})",
+                    files.len(),
+                    config.intel_max_files
+                ),
+            ));
+        }
+        let empty_payload = graph::build_payload_from_fs(host, &ws_git.ws_root, BTreeMap::new())?;
+        return Ok(EffectiveWorkspace {
+            payload: empty_payload,
+            base_commit: Some(head_commit.clone()),
+            base_tree: Some(head_tree.clone()),
+            index_key: Some(base_load.file.key),
+            cached: base_load.cached,
+            rebuilt_from_corrupt: base_load.rebuilt_from_corrupt,
+            overlay_replaced,
+            worktree_symlinks,
+            file_cap_exceeded: true,
+        });
+    }
+
+    let payload = if need_manifest_reload {
+        graph::build_payload_from_fs(host, &ws_git.ws_root, files)?
+    } else {
+        let mut p = base_load.file.payload;
+        p.files = files;
+        if need_module_rewalk {
+            graph::refresh_target_ownership(&mut p.packages, &p.files);
+        }
+        p
+    };
+
+    Ok(EffectiveWorkspace {
+        payload,
+        base_commit: Some(head_commit.clone()),
+        base_tree: Some(head_tree.clone()),
+        index_key: Some(base_load.file.key),
+        cached: base_load.cached,
+        rebuilt_from_corrupt: base_load.rebuilt_from_corrupt,
+        overlay_replaced,
+        worktree_symlinks,
+        file_cap_exceeded: false,
+    })
+}
+
+/// Convert repo-relative git diff entries into workspace-relative entries,
+/// also detecting worktree symlinks on non-deleted paths.
+pub fn relativize_diff_entries(
+    host: &Host<'_>,
+    ws_root: &Path,
+    workspace_rel: &str,
+    entries: &[DiffEntry],
+    symlinks: &mut BTreeSet<String>,
+) -> Vec<DiffEntry> {
+    let mut out = Vec::new();
+    for entry in entries {
+        if let Some(ws_rel) = repo_path_to_workspace_rel(&entry.path, workspace_rel) {
+            if entry.status != DiffStatus::Deleted {
+                let abs = join_ws_path(ws_root, &ws_rel);
+                if is_worktree_symlink(host, &abs) {
+                    symlinks.insert(ws_rel.clone());
+                }
+            }
+            out.push(DiffEntry {
+                path: ws_rel,
+                status: entry.status,
+            });
+        }
+    }
+    out
+}
+
+/// Convert a repo-relative POSIX path to a workspace-relative POSIX path.
+pub fn repo_path_to_workspace_rel(repo_path: &str, workspace_rel: &str) -> Option<String> {
+    let clean = repo_path.replace('\\', "/");
+    if workspace_rel == "." || workspace_rel.is_empty() {
+        return Some(clean);
+    }
+    let prefix = format!("{}/", workspace_rel.trim_end_matches('/'));
+    clean.strip_prefix(&prefix).map(str::to_string)
+}
+
+/// Join a workspace-relative POSIX path onto `ws_root`.
+pub fn join_ws_path(ws_root: &Path, ws_rel: &str) -> PathBuf {
+    let mut out = ws_root.to_path_buf();
+    for seg in ws_rel.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        out.push(seg);
+    }
+    out
+}
+
+/// Detect whether a live worktree path is a symlink purely through `host.fs`.
+pub fn is_worktree_symlink(host: &Host<'_>, abs: &Path) -> bool {
+    if host.fs.metadata(abs).is_err() {
+        return false;
+    }
+    let Ok(canon_file) = host.fs.canonicalize(abs) else {
+        // metadata() uses symlink_metadata so a dangling symlink succeeds metadata()
+        // but fails canonicalize().
+        return true;
+    };
+    let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) else {
+        return false;
+    };
+    let Ok(canon_parent) = host.fs.canonicalize(parent) else {
+        return false;
+    };
+    normalize_fs_path(&canon_file) != normalize_fs_path(&canon_parent.join(name))
+}
+
+fn read_and_parse_worktree_rs(
+    host: &Host<'_>,
+    abs: &Path,
+    ws_rel: &str,
+    config: &Config,
+) -> FileIndex {
+    if is_worktree_symlink(host, abs) {
+        return symlink_file_index(ws_rel.as_bytes());
+    }
+    if let Ok(meta) = host.fs.metadata(abs)
+        && meta.len > config.intel_max_file_bytes
+    {
+        return too_large_file_index(&meta.len.to_le_bytes());
+    }
+    match host.fs.read(abs) {
+        Ok(bytes) => parse_rust_bytes(ws_rel, &bytes, config.intel_max_file_bytes),
+        Err(_) => parse_rust_bytes(ws_rel, &[], config.intel_max_file_bytes),
+    }
+}
+
+/// Scan all `.rs` files in a live worktree (used when no git repository or unborn `HEAD`).
+fn scan_worktree_rs_files(
+    host: &Host<'_>,
+    ws_root: &Path,
+    config: &Config,
+    fail_on_file_cap: bool,
+) -> Result<(BTreeMap<String, FileIndex>, BTreeSet<String>, bool)> {
+    let mut files = BTreeMap::new();
+    let mut symlinks = BTreeSet::new();
+    let mut stack = vec![ws_root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = host.fs.read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            if entry.name == ".git" || entry.name == "target" {
+                continue;
+            }
+            let path = dir.join(&entry.name);
+            let is_link = is_worktree_symlink(host, &path);
+            if entry.is_dir && !is_link {
+                stack.push(path);
+                continue;
+            }
+            let Some(ws_rel) = to_workspace_rel(ws_root, &path) else {
+                continue;
+            };
+            if is_link {
+                symlinks.insert(ws_rel.clone());
+                if ws_rel.ends_with(".rs") {
+                    if files.len() >= config.intel_max_files as usize {
+                        if fail_on_file_cap {
+                            return Err(Error::operational(
+                                "intel.workspace_too_large",
+                                format!(
+                                    "workspace exceeds intel.max_files ({})",
+                                    config.intel_max_files
+                                ),
+                            ));
+                        }
+                        return Ok((files, symlinks, true));
+                    }
+                    files.insert(ws_rel.clone(), symlink_file_index(ws_rel.as_bytes()));
+                }
+                continue;
+            }
+            if ws_rel.ends_with(".rs") {
+                if files.len() >= config.intel_max_files as usize {
+                    if fail_on_file_cap {
+                        return Err(Error::operational(
+                            "intel.workspace_too_large",
+                            format!(
+                                "workspace exceeds intel.max_files ({})",
+                                config.intel_max_files
+                            ),
+                        ));
+                    }
+                    return Ok((files, symlinks, true));
+                }
+                let parsed = read_and_parse_worktree_rs(host, &path, &ws_rel, config);
+                files.insert(ws_rel, parsed);
+            }
+        }
+    }
+
+    Ok((files, symlinks, false))
+}

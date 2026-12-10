@@ -29,7 +29,7 @@ mod test_run;
 mod testkit;
 mod uplift;
 
-pub use argv::{EngineArgs, parse_engine_argv};
+pub use argv::{AffectedFilter, AffectedTarget, AffectedTargetKind, EngineArgs, parse_engine_argv};
 pub use exec::{EngineRun, PreparedEngine, UnitReport, prepare};
 pub use gc::preflight_gc;
 pub use graph::UnitGraph;

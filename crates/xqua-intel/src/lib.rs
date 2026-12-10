@@ -1,0 +1,362 @@
+#![forbid(unsafe_code)]
+//! Deterministic, offline Rust code intelligence and affected-test analysis for `xqua`.
+//!
+//! - Immutable per-commit base indexes live under `<home>/intel/commits/<key>.json`
+//!   with LRU sidecars under `<home>/intel/used/<key>` and ranked locks (`31` GC,
+//!   `32` shard).
+//! - Worktree edits live strictly in an in-memory overlay and never mutate the
+//!   repository or cached base indexes.
+//! - Conservative widening guarantees zero false negatives for `xqua test --affected`.
+
+mod graph;
+mod model;
+mod overlay;
+mod parse;
+mod store;
+mod tree_fs;
+
+use std::{collections::BTreeSet, path::Path};
+
+pub use model::{
+    AffectedTarget, AffectedTargetKind, BaseIndexFile, BaseIndexPayload, BaseSource, ChangedFile,
+    ChangedSymbol, DEFAULT_SYMBOLS_LIMIT, DOMAIN_INTEL_BASE, DOMAIN_INTEL_FILE,
+    DOMAIN_INTEL_NONTEST, DOMAIN_INTEL_PAYLOAD, FileIndex, FileSymbol, INDEX_SCHEMA, ImpactReport,
+    ImpactRequest, IndexReport, IndexedExternalDep, IndexedPackage, IndexedTarget,
+    MAX_INDEX_FILE_BYTES, MAX_MOD_DEPTH, MAX_SYMBOLS_LIMIT, ModDecl, PARSER_VERSION,
+    ParseErrorEntry, ParseStatus, SymbolEntry, SymbolKind, SymbolQuery, SymbolsReport, TargetKind,
+    Visibility, WideningScope, normalize_fs_path, normalize_posix_rel, to_workspace_rel,
+    validate_rel_input,
+};
+pub use store::base_index_key;
+use xqua_git::{DiffEntry, DiffStatus, Git};
+use xqua_home::Home;
+use xqua_os::{Error, Host, Result};
+
+/// Index the workspace (commit base index + in-memory overlay, or explicit `--rev`).
+pub fn index_workspace(
+    home: &Home,
+    host: &Host<'_>,
+    start_dir: &Path,
+    rev: Option<&str>,
+    rebuild: bool,
+) -> Result<IndexReport> {
+    let config = home.config(host)?;
+    let ws_git = overlay::resolve_workspace_git(home, host, start_dir)?;
+    let ws_root_str = ws_git.ws_root.to_string_lossy().into_owned();
+
+    if let Some(spec) = rev {
+        let Some(repo_root) = &ws_git.repo_root else {
+            return Err(Error::usage(
+                "intel.bad_base_ref",
+                format!("cannot resolve --rev {spec:?} outside a git repository"),
+            ));
+        };
+        let git = Git::new(home, host);
+        let Some((commit_oid, tree_oid)) = git
+            .rev_parse_commit(repo_root, spec)
+            .map_err(|_| Error::usage("intel.bad_base_ref", format!("invalid git ref {spec:?}")))?
+        else {
+            return Err(Error::usage(
+                "intel.bad_base_ref",
+                format!("git ref {spec:?} does not resolve to a commit"),
+            ));
+        };
+        let loaded = overlay::load_commit_index(
+            home,
+            host,
+            &config,
+            repo_root,
+            &ws_git.ws_root,
+            &ws_git.workspace_rel,
+            &commit_oid,
+            &tree_oid,
+            rebuild,
+            true,
+        )?
+        .expect("fail_on_file_cap=true returns Err on cap");
+
+        let parse_errors = collect_parse_errors(&loaded.file.payload);
+        let symbols = graph::count_projected_symbols(&loaded.file.payload);
+        return Ok(IndexReport {
+            workspace_root: ws_root_str,
+            base_commit: Some(commit_oid),
+            base_tree: Some(tree_oid),
+            index_key: Some(loaded.file.key),
+            schema: INDEX_SCHEMA,
+            parser: PARSER_VERSION.to_string(),
+            cached: loaded.cached,
+            rebuilt_from_corrupt: loaded.rebuilt_from_corrupt,
+            packages: loaded.file.payload.packages.len(),
+            files: loaded.file.payload.files.len(),
+            overlay_files: 0,
+            symbols,
+            parse_errors,
+            fallback_reasons: Vec::new(),
+        });
+    }
+
+    let eff = overlay::load_effective_workspace(home, host, &config, &ws_git, rebuild, true)?;
+    let parse_errors = collect_parse_errors(&eff.payload);
+    let symbols = graph::count_projected_symbols(&eff.payload);
+    let fallback_reasons = if eff.base_commit.is_none() {
+        vec!["no_git_head".to_string()]
+    } else {
+        Vec::new()
+    };
+
+    Ok(IndexReport {
+        workspace_root: ws_root_str,
+        base_commit: eff.base_commit,
+        base_tree: eff.base_tree,
+        index_key: eff.index_key,
+        schema: INDEX_SCHEMA,
+        parser: PARSER_VERSION.to_string(),
+        cached: eff.cached,
+        rebuilt_from_corrupt: eff.rebuilt_from_corrupt,
+        packages: eff.payload.packages.len(),
+        files: eff.payload.files.len(),
+        overlay_files: eff.overlay_replaced.len(),
+        symbols,
+        parse_errors,
+        fallback_reasons,
+    })
+}
+
+/// Query symbols across the effective workspace view (`HEAD` base + live overlay).
+pub fn query_symbols(
+    home: &Home,
+    host: &Host<'_>,
+    start_dir: &Path,
+    query: &SymbolQuery,
+) -> Result<SymbolsReport> {
+    if query.limit == 0 {
+        return Err(Error::usage(
+            "intel.bad_limit",
+            "--limit must be at least 1",
+        ));
+    }
+    let mut clamped = query.clone();
+    clamped.limit = clamped.limit.min(MAX_SYMBOLS_LIMIT);
+
+    let config = home.config(host)?;
+    let ws_git = overlay::resolve_workspace_git(home, host, start_dir)?;
+    let eff = overlay::load_effective_workspace(home, host, &config, &ws_git, false, true)?;
+
+    Ok(graph::project_symbols(
+        &eff.payload,
+        &eff.overlay_replaced,
+        eff.base_commit,
+        &clamped,
+    ))
+}
+
+/// Compute affected packages, test targets, and conservative widening reasons.
+///
+/// All intel locks (`31`/`32`) are released before this function returns.
+pub fn compute_impact(
+    home: &Home,
+    host: &Host<'_>,
+    start_dir: &Path,
+    request: &ImpactRequest,
+) -> Result<ImpactReport> {
+    if request.base_ref.is_some() && request.files.is_some() {
+        return Err(Error::usage(
+            "intel.conflicting_args",
+            "--base and --files are mutually exclusive",
+        ));
+    }
+
+    let config = home.config(host)?;
+    let ws_git = overlay::resolve_workspace_git(home, host, start_dir)?;
+    let ws_root_str = ws_git.ws_root.to_string_lossy().into_owned();
+    let git = Git::new(home, host);
+
+    // Explicit --files what-if mode (R13).
+    if let Some(raw_files) = &request.files {
+        let mut validated = BTreeSet::new();
+        for raw in raw_files {
+            validated.insert(validate_rel_input(raw)?);
+        }
+        let eff = overlay::load_effective_workspace(home, host, &config, &ws_git, false, false)?;
+        if eff.file_cap_exceeded {
+            return Ok(graph::evaluate_impact(
+                ws_root_str,
+                eff.base_commit,
+                BaseSource::Files,
+                &eff.payload,
+                None,
+                &[],
+                &eff.worktree_symlinks,
+                true,
+                Some((WideningScope::Workspace, "file_cap_exceeded")),
+            ));
+        }
+        let mut symlinks = eff.worktree_symlinks.clone();
+        let diff_entries: Vec<DiffEntry> = validated
+            .into_iter()
+            .map(|path| {
+                let abs = overlay::join_ws_path(&ws_git.ws_root, &path);
+                if overlay::is_worktree_symlink(host, &abs) {
+                    symlinks.insert(path.clone());
+                }
+                DiffEntry {
+                    path,
+                    status: DiffStatus::Modified,
+                }
+            })
+            .collect();
+        return Ok(graph::evaluate_impact(
+            ws_root_str,
+            eff.base_commit,
+            BaseSource::Files,
+            &eff.payload,
+            None,
+            &diff_entries,
+            &symlinks,
+            true,
+            None,
+        ));
+    }
+
+    // Resolve diff_base with strict precedence: Explicit --base > Session > HEAD > NoGitHead.
+    let (base_source, resolved_base, initial_widening) = if let Some(spec) = &request.base_ref {
+        let Some(repo_root) = &ws_git.repo_root else {
+            return Err(Error::usage(
+                "intel.bad_base_ref",
+                format!("cannot resolve --base {spec:?} outside a git repository"),
+            ));
+        };
+        let parsed = git
+            .rev_parse_commit(repo_root, spec)
+            .map_err(|_| Error::usage("intel.bad_base_ref", format!("invalid git ref {spec:?}")))?;
+        let Some(pair) = parsed else {
+            return Err(Error::usage(
+                "intel.bad_base_ref",
+                format!("--base {spec:?} does not resolve to a commit"),
+            ));
+        };
+        (BaseSource::Flag, Some(pair), None)
+    } else if let Some(session_commit) = &request.session_base_commit {
+        match &ws_git.repo_root {
+            Some(repo_root) => match git.rev_parse_commit(repo_root, session_commit)? {
+                Some(pair) => (BaseSource::Session, Some(pair), None),
+                None => (
+                    BaseSource::Session,
+                    None,
+                    Some((WideningScope::Workspace, "base_commit_unavailable")),
+                ),
+            },
+            None => (
+                BaseSource::None,
+                None,
+                Some((WideningScope::Workspace, "no_git_head")),
+            ),
+        }
+    } else if let Some(head_pair) = &ws_git.head {
+        (BaseSource::Head, Some(head_pair.clone()), None)
+    } else {
+        (
+            BaseSource::None,
+            None,
+            Some((WideningScope::Workspace, "no_git_head")),
+        )
+    };
+
+    let eff = overlay::load_effective_workspace(home, host, &config, &ws_git, false, false)?;
+    if eff.file_cap_exceeded {
+        return Ok(graph::evaluate_impact(
+            ws_root_str,
+            resolved_base.as_ref().map(|(c, _)| c.clone()),
+            base_source,
+            &eff.payload,
+            None,
+            &[],
+            &eff.worktree_symlinks,
+            false,
+            Some((WideningScope::Workspace, "file_cap_exceeded")),
+        ));
+    }
+
+    let Some((base_commit, base_tree)) = resolved_base else {
+        return Ok(graph::evaluate_impact(
+            ws_root_str,
+            None,
+            base_source,
+            &eff.payload,
+            None,
+            &[],
+            &eff.worktree_symlinks,
+            false,
+            initial_widening,
+        ));
+    };
+
+    let repo_root = ws_git
+        .repo_root
+        .as_ref()
+        .expect("resolved_base implies repo_root");
+
+    // R3: load diff_base's BaseIndexFile through the exact same store path (works for HEAD and diff_base != HEAD).
+    let Some(base_load) = overlay::load_commit_index(
+        home,
+        host,
+        &config,
+        repo_root,
+        &ws_git.ws_root,
+        &ws_git.workspace_rel,
+        &base_commit,
+        &base_tree,
+        false,
+        false,
+    )?
+    else {
+        return Ok(graph::evaluate_impact(
+            ws_root_str,
+            Some(base_commit),
+            base_source,
+            &eff.payload,
+            None,
+            &[],
+            &eff.worktree_symlinks,
+            false,
+            Some((WideningScope::Workspace, "file_cap_exceeded")),
+        ));
+    };
+
+    let raw_diff = git
+        .worktree_diff_status(repo_root, &base_commit)
+        .map_err(|e| Error::operational("intel.git_failed", e.message))?;
+    let mut symlinks = eff.worktree_symlinks.clone();
+    let diff_entries = overlay::relativize_diff_entries(
+        host,
+        &ws_git.ws_root,
+        &ws_git.workspace_rel,
+        &raw_diff,
+        &mut symlinks,
+    );
+
+    Ok(graph::evaluate_impact(
+        ws_root_str,
+        Some(base_commit),
+        base_source,
+        &eff.payload,
+        Some(&base_load.file.payload),
+        &diff_entries,
+        &symlinks,
+        false,
+        initial_widening,
+    ))
+}
+
+fn collect_parse_errors(payload: &BaseIndexPayload) -> Vec<ParseErrorEntry> {
+    let mut out = Vec::new();
+    for (file, idx) in &payload.files {
+        if idx.parse_status != ParseStatus::Ok {
+            out.push(ParseErrorEntry {
+                file: file.clone(),
+                status: idx.parse_status,
+            });
+        }
+    }
+    out
+}
