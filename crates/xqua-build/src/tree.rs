@@ -114,12 +114,6 @@ fn path_entry(
     rel: &RelPath,
 ) -> Result<Option<serde_json::Value>> {
     let absolute = root.join(rel.as_str());
-    let meta = fs
-        .metadata(&absolute)
-        .map_err(|e| Error::operational("tree.missing", format!("{}: {}", rel.as_str(), e)))?;
-    if meta.is_dir {
-        return Ok(None);
-    }
     let symlink = std::fs::symlink_metadata(&absolute)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false);
@@ -133,6 +127,12 @@ fn path_entry(
             "target": target.to_string_lossy(),
             "exec": false,
         })));
+    }
+    let meta = fs
+        .metadata(&absolute)
+        .map_err(|e| Error::operational("tree.missing", format!("{}: {}", rel.as_str(), e)))?;
+    if meta.is_dir {
+        return Ok(None);
     }
     let bytes = fs
         .read(&absolute)
