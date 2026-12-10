@@ -102,14 +102,28 @@ fn trees(cas: &Cas<'_>) -> Vec<LockedTree> {
     ]
 }
 
+#[cfg(unix)]
 fn mode(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).expect("meta").permissions().mode() & 0o777
 }
 
+#[cfg(not(unix))]
+fn mode(path: &Path) -> u32 {
+    if path.is_dir() { 0o755 } else { 0o644 }
+}
+
+#[cfg(unix)]
 fn set_mode(path: &Path, bits: u32) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).expect("chmod");
+}
+
+#[cfg(not(unix))]
+fn set_mode(path: &Path, bits: u32) {
+    let mut perms = std::fs::metadata(path).expect("meta").permissions();
+    perms.set_readonly(bits & 0o200 == 0);
+    std::fs::set_permissions(path, perms).expect("set_permissions");
 }
 
 const VID: &str = "0123456789abcdef0123456789abcdef";
@@ -423,6 +437,7 @@ fn test_vendor_layout_and_checksums() {
     assert_eq!(mode(&top.join("alpha-1.0.0")), 0o755);
     assert_eq!(mode(&top.join("alpha-1.0.0/src/nested")), 0o755);
     assert_eq!(mode(&top.join("alpha-1.0.0/src/lib.rs")), 0o644);
+    #[cfg(unix)]
     assert_eq!(mode(&top.join("beta-1.0.0/run.sh")), 0o755);
     assert_eq!(mode(&top.join("beta-1.0.0/.cargo-checksum.json")), 0o644);
     let checksum: Value = serde_json::from_slice(
@@ -493,10 +508,12 @@ fn tamper_cases() -> Vec<(&'static str, Tamper)> {
                 std::fs::write(pkg.join("extra.rs"), "").expect("write");
             }),
         ),
+        #[cfg(unix)]
         (
             "changed mode",
             Box::new(|top: &Path| set_mode(&top.join("alpha-1.0.0/Cargo.toml"), 0o755)),
         ),
+        #[cfg(unix)]
         (
             "writable dir",
             Box::new(|top: &Path| set_mode(&top.join("alpha-1.0.0/src"), 0o700)),
@@ -717,58 +734,62 @@ fn test_vendor_dev_stat_cache() {
     // Edits whose size and mtime match the recorded tuple. A
     // rename-replace changes only the inode (and ctimes), with the parent's
     // mtime restored too; a same-size in-place edit changes only the ctime.
-    fn mtime(path: &Path) -> std::time::SystemTime {
-        std::fs::metadata(path)
-            .expect("meta")
-            .modified()
-            .expect("mtime")
-    }
-    fn set_mtime(path: &Path, at: std::time::SystemTime) {
-        std::fs::File::open(path)
-            .expect("open")
-            .set_modified(at)
-            .expect("set mtime");
-    }
-    fn same_size(bytes: &[u8]) -> Vec<u8> {
-        let mut out = bytes.to_vec();
-        let last = out
-            .iter()
-            .rposition(|b| b.is_ascii_alphabetic())
-            .expect("a letter");
-        out[last] = if out[last] == b'x' { b'y' } else { b'x' };
-        out
-    }
-    let rename_replace: Tamper = Box::new(|top: &Path| {
-        let src = top.join("alpha-1.0.0/src");
-        let (lib, tmp) = (src.join("lib.rs"), src.join("lib.rs.new"));
-        let (file_at, dir_at) = (mtime(&lib), mtime(&src));
-        set_mode(&src, 0o755);
-        std::fs::write(&tmp, same_size(&std::fs::read(&lib).expect("read"))).expect("write");
-        set_mode(&tmp, 0o644);
-        set_mtime(&tmp, file_at);
-        std::fs::rename(&tmp, &lib).expect("rename");
-        set_mode(&src, 0o755);
-        set_mtime(&src, dir_at);
-    });
-    let ctime_only: Tamper = Box::new(|top: &Path| {
-        let lib = top.join("alpha-1.0.0/src/lib.rs");
-        let at = mtime(&lib);
-        let bytes = std::fs::read(&lib).expect("read");
-        set_mode(&lib, 0o644);
-        std::fs::write(&lib, same_size(&bytes)).expect("write");
-        set_mtime(&lib, at);
-        set_mode(&lib, 0o644);
-    });
+    #[cfg(unix)]
+    let unix_tampers: Vec<(&'static str, Tamper)> = {
+        fn mtime(path: &Path) -> std::time::SystemTime {
+            std::fs::metadata(path)
+                .expect("meta")
+                .modified()
+                .expect("mtime")
+        }
+        fn set_mtime(path: &Path, at: std::time::SystemTime) {
+            std::fs::File::open(path)
+                .expect("open")
+                .set_modified(at)
+                .expect("set mtime");
+        }
+        fn same_size(bytes: &[u8]) -> Vec<u8> {
+            let mut out = bytes.to_vec();
+            let last = out
+                .iter()
+                .rposition(|b| b.is_ascii_alphabetic())
+                .expect("a letter");
+            out[last] = if out[last] == b'x' { b'y' } else { b'x' };
+            out
+        }
+        let rename_replace: Tamper = Box::new(|top: &Path| {
+            let src = top.join("alpha-1.0.0/src");
+            let (lib, tmp) = (src.join("lib.rs"), src.join("lib.rs.new"));
+            let (file_at, dir_at) = (mtime(&lib), mtime(&src));
+            set_mode(&src, 0o755);
+            std::fs::write(&tmp, same_size(&std::fs::read(&lib).expect("read"))).expect("write");
+            set_mode(&tmp, 0o644);
+            set_mtime(&tmp, file_at);
+            std::fs::rename(&tmp, &lib).expect("rename");
+            set_mode(&src, 0o755);
+            set_mtime(&src, dir_at);
+        });
+        let ctime_only: Tamper = Box::new(|top: &Path| {
+            let lib = top.join("alpha-1.0.0/src/lib.rs");
+            let at = mtime(&lib);
+            let bytes = std::fs::read(&lib).expect("read");
+            set_mode(&lib, 0o644);
+            std::fs::write(&lib, same_size(&bytes)).expect("write");
+            set_mtime(&lib, at);
+            set_mode(&lib, 0o644);
+        });
+        vec![
+            ("rename-replace", rename_replace),
+            ("ctime only", ctime_only),
+        ]
+    };
+    #[cfg(not(unix))]
+    let unix_tampers: Vec<(&'static str, Tamper)> = Vec::new();
     // Record the stat cache once after the untouched rewrite above; each
     // tamper repair below records a fresh stat cache immediately.
     settle();
     assert_eq!(ensure(Purpose::Dev, &mut notes).0, vendor::Verify::Full);
-    let tampers = [
-        ("rename-replace", rename_replace),
-        ("ctime only", ctime_only),
-    ]
-    .into_iter()
-    .chain(tamper_cases());
+    let tampers = unix_tampers.into_iter().chain(tamper_cases());
     for (name, tamper) in tampers {
         assert_eq!(
             ensure(Purpose::Dev, &mut notes).0,

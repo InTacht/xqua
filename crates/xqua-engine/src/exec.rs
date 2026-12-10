@@ -885,6 +885,10 @@ impl PreparedEngine {
             Some(bytes) => (bytes, "ledger"),
             None => (store.bytes(), "walk"),
         };
+        let sandbox = co
+            .observed_sandbox
+            .clone()
+            .unwrap_or_else(|| predicted.label());
         let ended_at = host.clock.wall_ms();
         let confirmed = root_confirm.join()?;
         let written = receipt::write(
@@ -917,6 +921,7 @@ impl PreparedEngine {
                     .as_ref()
                     .map(|tool| (tool.tool_path.as_path(), tool.file_hash.as_str())),
                 jobserver: co.capacity.kind(),
+                sandbox: &sandbox,
             },
             &confirmed,
         )?;
@@ -952,10 +957,7 @@ impl PreparedEngine {
             shared_from,
             confirmed,
             tests,
-            sandbox: co
-                .observed_sandbox
-                .clone()
-                .unwrap_or_else(|| predicted.label()),
+            sandbox,
             uplifted_bins,
             rustc,
         })
@@ -2057,7 +2059,7 @@ impl Coordinator<'_> {
                     self.home_cpu,
                 );
                 let mut norm = env.keyed_norm(&self.tokens.with(&checkout_out, "<OUT_DIR>"));
-                norm.remove("OUT_DIR");
+                xqua_os::env_remove(&mut norm, "OUT_DIR");
                 let meta16 = u.metadata.clone();
                 let profile_dir = self.plan.profile.dir();
                 let shared_pre = BsPre {
@@ -2453,30 +2455,38 @@ impl Coordinator<'_> {
                     candidates.push(cand);
                 }
             }
-            if let Some(vs_link) = find_msvc_link_via_vswhere(pf86, host_arch, target_arch, env) {
-                candidates.push(vs_link);
-            }
-            let mut found = None;
-            for cand in candidates {
+            let mut probe_candidate = |cand: &Path| -> Result<Option<(String, Vec<u8>)>> {
                 if !cand.is_file() {
-                    continue;
+                    return Ok(None);
                 }
-                let mut cmd = std::process::Command::new(&cand);
+                let mut cmd = std::process::Command::new(cand);
                 cmd.env_clear().envs(env);
                 if let Ok(out) = xqua_os::spawn_probe(&mut cmd)
                     && is_msvc_linker_banner(&out.stdout, &out.stderr)
                 {
                     let digest = self
                         .stat
-                        .file(&cand)
+                        .file(cand)
                         .map_err(io("engine.linker"))?
                         .map(|h| h.blob)
                         .unwrap_or_default();
                     let mut banner = out.stdout;
                     banner.extend_from_slice(&out.stderr);
-                    found = Some((digest, banner));
+                    return Ok(Some((digest, banner)));
+                }
+                Ok(None)
+            };
+            let mut found = None;
+            for cand in candidates {
+                if let Some(hit) = probe_candidate(&cand)? {
+                    found = Some(hit);
                     break;
                 }
+            }
+            if found.is_none()
+                && let Some(vs_link) = find_msvc_link_via_vswhere(pf86, host_arch, target_arch, env)
+            {
+                found = probe_candidate(&vs_link)?;
             }
             let (digest, banner) = found.unwrap_or_else(|| (ABSENT.to_string(), Vec::new()));
             let base = keys::key(
