@@ -112,6 +112,8 @@ impl SimFs {
         for path in pending {
             if self.files.lock().expect("files").contains(&path) {
                 let _ = self.remove_file(&path);
+            } else if self.dirs.lock().expect("dirs").contains(&path) {
+                let _ = self.remove_dir_all(&path);
             }
         }
         self.pending.lock().expect("pending").clear();
@@ -192,6 +194,18 @@ impl SimFs {
         self.dirs.lock().expect("dirs").contains(&vp)
             || self.files.lock().expect("files").contains(&vp)
             || self.symlinks.lock().expect("links").contains_key(&vp)
+    }
+
+    /// Insert a simulated symlink entry for tests.
+    pub fn add_symlink(&self, link: &Path, target: &Path) -> io::Result<()> {
+        let vp = vpath(link);
+        self.ensure_parent(&vp)?;
+        self.symlinks
+            .lock()
+            .expect("links")
+            .insert(vp.clone(), target.to_path_buf());
+        self.touch(&vp);
+        Ok(())
     }
 
     fn ensure_parent(&self, vp: &Path) -> io::Result<()> {
@@ -307,6 +321,14 @@ impl Fs for SimFs {
         })
     }
 
+    fn is_symlink(&self, p: &Path) -> io::Result<bool> {
+        Ok(self.symlinks.lock().expect("links").contains_key(&vpath(p)))
+    }
+
+    fn is_regular_file(&self, p: &Path) -> io::Result<bool> {
+        Ok(self.files.lock().expect("files").contains(&vpath(p)))
+    }
+
     fn create_dir_all(&self, p: &Path) -> io::Result<()> {
         let vp = vpath(p);
         let mut dirs = self.dirs.lock().expect("dirs");
@@ -419,12 +441,83 @@ impl Fs for SimFs {
         let from_v = vpath(from);
         let to_v = vpath(to);
         self.ensure_parent(&to_v)?;
+        if self.dirs.lock().expect("dirs").contains(&from_v) {
+            if from_v == to_v {
+                return Ok(());
+            }
+            let child_files: Vec<PathBuf> = self
+                .files
+                .lock()
+                .expect("files")
+                .iter()
+                .filter(|p| p.starts_with(&from_v))
+                .cloned()
+                .collect();
+            for old_f in &child_files {
+                let rel = old_f.strip_prefix(&from_v).expect("prefix");
+                let new_f = to_v.join(rel);
+                self.inner.rename(&self.node, &key(old_f)?, &key(&new_f)?)?;
+            }
+            {
+                let mut files = self.files.lock().expect("files");
+                for old_f in &child_files {
+                    let rel = old_f.strip_prefix(&from_v).expect("prefix");
+                    let new_f = to_v.join(rel);
+                    files.remove(old_f);
+                    files.insert(new_f);
+                }
+            }
+            let child_dirs: Vec<PathBuf> = self
+                .dirs
+                .lock()
+                .expect("dirs")
+                .iter()
+                .filter(|p| *p == &from_v || p.starts_with(&from_v))
+                .cloned()
+                .collect();
+            {
+                let mut dirs = self.dirs.lock().expect("dirs");
+                for old_d in &child_dirs {
+                    let rel = old_d.strip_prefix(&from_v).expect("prefix");
+                    let new_d = if rel.as_os_str().is_empty() {
+                        to_v.clone()
+                    } else {
+                        to_v.join(rel)
+                    };
+                    dirs.remove(old_d);
+                    dirs.insert(new_d);
+                }
+            }
+            let child_links: Vec<(PathBuf, PathBuf)> = self
+                .symlinks
+                .lock()
+                .expect("links")
+                .iter()
+                .filter(|(p, _)| p.starts_with(&from_v))
+                .map(|(p, t)| (p.clone(), t.clone()))
+                .collect();
+            {
+                let mut links = self.symlinks.lock().expect("links");
+                for (old_l, target) in child_links {
+                    let rel = old_l.strip_prefix(&from_v).expect("prefix");
+                    links.remove(&old_l);
+                    links.insert(to_v.join(rel), target);
+                }
+            }
+            rekey_set(&mut self.readonly.lock().expect("ro"), &from_v, &to_v);
+            rekey_map(&mut self.mtimes.lock().expect("mtimes"), &from_v, &to_v);
+            rekey_map(&mut self.synced.lock().expect("synced"), &from_v, &to_v);
+            {
+                let mut pending = self.pending.lock().expect("pending");
+                rekey_set(&mut pending, &from_v, &to_v);
+                pending.insert(to_v.clone());
+            }
+            self.touch(&to_v);
+            return Ok(());
+        }
         self.inner.rename(&self.node, &key(from)?, &key(to)?)?;
         if self.files.lock().expect("files").remove(&from_v) {
             self.files.lock().expect("files").insert(to_v.clone());
-        }
-        if self.dirs.lock().expect("dirs").remove(&from_v) {
-            self.dirs.lock().expect("dirs").insert(to_v.clone());
         }
         if let Some(target) = self.symlinks.lock().expect("links").remove(&from_v) {
             self.symlinks
@@ -463,6 +556,56 @@ impl Fs for SimFs {
         Ok(())
     }
 
+    fn remove_dir_all(&self, p: &Path) -> io::Result<()> {
+        let vp = vpath(p);
+        if !self.dirs.lock().expect("dirs").contains(&vp) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "directory not found",
+            ));
+        }
+        let child_files: Vec<PathBuf> = self
+            .files
+            .lock()
+            .expect("files")
+            .iter()
+            .filter(|f| f.starts_with(&vp))
+            .cloned()
+            .collect();
+        for f in &child_files {
+            let _ = self.inner.remove_file(&self.node, &key(f)?);
+        }
+        self.files
+            .lock()
+            .expect("files")
+            .retain(|f| !f.starts_with(&vp));
+        self.dirs
+            .lock()
+            .expect("dirs")
+            .retain(|d| d != &vp && !d.starts_with(&vp));
+        self.symlinks
+            .lock()
+            .expect("links")
+            .retain(|l, _| !l.starts_with(&vp));
+        self.readonly
+            .lock()
+            .expect("ro")
+            .retain(|r| r != &vp && !r.starts_with(&vp));
+        self.mtimes
+            .lock()
+            .expect("mtimes")
+            .retain(|m, _| m != &vp && !m.starts_with(&vp));
+        self.pending
+            .lock()
+            .expect("pending")
+            .retain(|e| e != &vp && !e.starts_with(&vp));
+        self.synced
+            .lock()
+            .expect("synced")
+            .retain(|s, _| s != &vp && !s.starts_with(&vp));
+        Ok(())
+    }
+
     fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
         let bytes = self.read(from)?;
         self.write_new(to, &bytes, FileMode::Private)
@@ -492,6 +635,43 @@ impl Fs for SimFs {
             id,
             held: false,
         }))
+    }
+}
+
+fn rekey_set(set: &mut BTreeSet<PathBuf>, from: &Path, to: &Path) {
+    let matched: Vec<PathBuf> = set
+        .iter()
+        .filter(|p| *p == from || p.starts_with(from))
+        .cloned()
+        .collect();
+    for old in matched {
+        set.remove(&old);
+        let rel = old.strip_prefix(from).expect("prefix");
+        let next = if rel.as_os_str().is_empty() {
+            to.to_path_buf()
+        } else {
+            to.join(rel)
+        };
+        set.insert(next);
+    }
+}
+
+fn rekey_map<V>(map: &mut BTreeMap<PathBuf, V>, from: &Path, to: &Path) {
+    let keys: Vec<PathBuf> = map
+        .keys()
+        .filter(|p| *p == from || p.starts_with(from))
+        .cloned()
+        .collect();
+    for old in keys {
+        if let Some(val) = map.remove(&old) {
+            let rel = old.strip_prefix(from).expect("prefix");
+            let next = if rel.as_os_str().is_empty() {
+                to.to_path_buf()
+            } else {
+                to.join(rel)
+            };
+            map.insert(next, val);
+        }
     }
 }
 

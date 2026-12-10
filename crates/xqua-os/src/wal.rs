@@ -225,8 +225,17 @@ impl Fs for WalFs<'_> {
     fn read_dir(&self, p: &Path) -> io::Result<Vec<DirEntry>> {
         self.raw.read_dir(p)
     }
+    fn read_dir_strict(&self, p: &Path) -> io::Result<Vec<DirEntry>> {
+        self.raw.read_dir_strict(p)
+    }
     fn metadata(&self, p: &Path) -> io::Result<Meta> {
         self.raw.metadata(p)
+    }
+    fn is_symlink(&self, p: &Path) -> io::Result<bool> {
+        self.raw.is_symlink(p)
+    }
+    fn is_regular_file(&self, p: &Path) -> io::Result<bool> {
+        self.raw.is_regular_file(p)
     }
     fn create_dir_all(&self, p: &Path) -> io::Result<()> {
         self.raw.create_dir_all(p)
@@ -261,6 +270,9 @@ impl Fs for WalFs<'_> {
     }
     fn remove_file(&self, p: &Path) -> io::Result<()> {
         self.raw.remove_file(p)
+    }
+    fn remove_dir_all(&self, p: &Path) -> io::Result<()> {
+        self.raw.remove_dir_all(p)
     }
     fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.raw.hard_link(from, to)

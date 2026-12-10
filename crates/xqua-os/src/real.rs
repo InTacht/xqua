@@ -52,6 +52,23 @@ impl Fs for RealFs {
         Ok(out)
     }
 
+    fn read_dir_strict(&self, p: &Path) -> io::Result<Vec<DirEntry>> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(p)? {
+            let entry = entry?;
+            let name = entry.file_name().into_string().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "directory contains a non-UTF-8 filename",
+                )
+            })?;
+            let is_dir = entry.file_type()?.is_dir();
+            out.push(DirEntry { name, is_dir });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
     fn metadata(&self, p: &Path) -> io::Result<Meta> {
         let meta = fs::symlink_metadata(p)?;
         let modified_ms = meta
@@ -65,6 +82,28 @@ impl Fs for RealFs {
             readonly: meta.permissions().readonly(),
             modified_ms,
         })
+    }
+
+    fn is_symlink(&self, p: &Path) -> io::Result<bool> {
+        crate::file_stat(p).map(|opt| opt.is_some_and(|s| s.is_symlink))
+    }
+
+    fn is_regular_file(&self, p: &Path) -> io::Result<bool> {
+        if self.is_symlink(p)? {
+            return Ok(false);
+        }
+        match fs::symlink_metadata(p) {
+            Ok(meta) => Ok(meta.file_type().is_file()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn create_dir_all(&self, p: &Path) -> io::Result<()> {
@@ -119,6 +158,11 @@ impl Fs for RealFs {
 
     fn remove_file(&self, p: &Path) -> io::Result<()> {
         fs::remove_file(p)
+    }
+
+    fn remove_dir_all(&self, p: &Path) -> io::Result<()> {
+        clear_readonly_top_down(p)?;
+        fs::remove_dir_all(p)
     }
 
     fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -269,6 +313,40 @@ fn set_readonly_platform(p: &Path, on: bool) -> io::Result<()> {
 fn set_readonly_platform(p: &Path, on: bool) -> io::Result<()> {
     let mut perms = fs::metadata(p)?.permissions();
     perms.set_readonly(on);
+    fs::set_permissions(p, perms)
+}
+
+fn clear_readonly_top_down(p: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(p)?;
+    let is_link = crate::file_stat(p)?.is_some_and(|s| s.is_symlink);
+    if is_link || meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.permissions().readonly() {
+        clear_readonly_entry(p, meta.file_type().is_dir(), &meta)?;
+    }
+    if meta.file_type().is_dir() {
+        for entry in fs::read_dir(p)? {
+            let entry = entry?;
+            clear_readonly_top_down(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn clear_readonly_entry(p: &Path, is_dir: bool, meta: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = meta.permissions().mode();
+    let updated = if is_dir { mode | 0o300 } else { mode | 0o200 };
+    fs::set_permissions(p, fs::Permissions::from_mode(updated))
+}
+
+#[cfg(not(unix))]
+fn clear_readonly_entry(p: &Path, _is_dir: bool, meta: &fs::Metadata) -> io::Result<()> {
+    let mut perms = meta.permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
     fs::set_permissions(p, perms)
 }
 

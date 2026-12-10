@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand};
 use xqua_home::{Home, RealEnv};
 use xqua_os::Host;
 
+mod agents;
 mod build;
 mod daemon;
 mod doctor;
@@ -20,6 +21,7 @@ mod fmt;
 mod home;
 mod intel;
 mod lock;
+mod loops;
 mod mcp;
 mod output;
 mod releases;
@@ -101,6 +103,10 @@ enum Cmd {
     Intel(intel::IntelArgs),
     /// Run the synchronous stdio MCP server (JSON-RPC 2.0 over stdin/stdout).
     Mcp(mcp::McpArgs),
+    /// Manage content-addressed loop packs under `<home>/loops/`.
+    Loops(loops::LoopsArgs),
+    /// Project canonical loop skills, agents, and rules into a workspace.
+    Agents(agents::AgentsArgs),
     /// Deterministic campaign runner (`xqua sim --suite qa|integration|security|all`).
     ///
     /// Compiled in by the default `sim` feature. Flags override `xqua.config.json`
@@ -385,6 +391,68 @@ fn main() -> anyhow::Result<()> {
             } else {
                 std::process::exit(code);
             }
+        }
+        Cmd::Loops(args) => {
+            let json = args.json();
+            let command = args.command();
+            let exit = {
+                let host = Host::real();
+                let result =
+                    open_home(&host, timeout_ns).and_then(|home| loops::run(&home, &host, &args));
+                match result {
+                    Ok(loops::LoopsResult::Output(output)) => {
+                        output::finish(command, json, Ok(output));
+                        return Ok(());
+                    }
+                    Ok(loops::LoopsResult::Exit { data, human, exit }) => {
+                        if json {
+                            output::print_data(command, exit == 0, data);
+                        } else if !human.is_empty() {
+                            if exit == 0 {
+                                println!("{human}");
+                            } else {
+                                eprintln!("{human}");
+                            }
+                        }
+                        exit
+                    }
+                    Err(error) => {
+                        output::finish(command, json, Err(error));
+                        return Ok(());
+                    }
+                }
+            };
+            drop(args);
+            std::process::exit(exit);
+        }
+        Cmd::Agents(args) => {
+            let json = args.json();
+            let command = args.command();
+            let exit = {
+                let host = Host::real();
+                let result =
+                    open_home(&host, timeout_ns).and_then(|home| agents::run(&home, &host, &args));
+                match result {
+                    Ok(agents::AgentsResult::Exit { data, human, exit }) => {
+                        if json {
+                            output::print_data(command, exit == 0, data);
+                        } else if !human.is_empty() {
+                            if exit == 0 {
+                                println!("{human}");
+                            } else {
+                                eprintln!("{human}");
+                            }
+                        }
+                        exit
+                    }
+                    Err(error) => {
+                        output::finish(command, json, Err(error));
+                        return Ok(());
+                    }
+                }
+            };
+            drop(args);
+            std::process::exit(exit);
         }
         #[cfg(feature = "sim")]
         Cmd::Sim(args) => {

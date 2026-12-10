@@ -34,6 +34,7 @@ xqua-fetch = { workspace = true }
 xqua-git = { workspace = true }
 xqua-home = { workspace = true }
 xqua-intel = { workspace = true }
+xqua-loops = { workspace = true }
 xqua-mcp = { workspace = true }
 xqua-os = { workspace = true }
 xqua-record = { workspace = true }
