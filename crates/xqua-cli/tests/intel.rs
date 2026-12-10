@@ -825,6 +825,16 @@ fn test_intel_corrupt_recovery_cache_disable_and_lru_gc() {
     ok(&healed2, "heal tampered hash");
     assert_eq!(json(&healed2)["data"]["rebuilt_from_corrupt"], true);
 
+    // Human mode emits a concise one-line stderr warning on corrupt recovery.
+    std::fs::write(&p1, b"{corrupt_human_mode").unwrap();
+    let healed_human = xqua(&home, &ws, &["intel", "index", "--rev", &c1]);
+    ok(&healed_human, "heal corrupt index in human mode");
+    let stderr = String::from_utf8_lossy(&healed_human.stderr);
+    assert!(
+        stderr.contains("corrupt intel base index"),
+        "expected stderr warning in human mode, got: {stderr:?}"
+    );
+
     // Confirm zero leftover .part files in cas/tmp (R14).
     if let Ok(entries) = std::fs::read_dir(home.join("cas/tmp")) {
         let parts: Vec<_> = entries
@@ -1166,4 +1176,365 @@ fn test_affected_e2e_native_via_cargo_session_and_gate_refusal() {
     );
     assert_eq!(g_cargo.status.code(), Some(1));
     assert_eq!(error_code(&g_cargo), "gate.affected_forbidden");
+}
+
+/// 6. R5 regression: `macro_rules!` expanding to `include_str!` or `mod` invoked with empty args
+///    (`gen!();`) sets `has_dynamic_include = true` and widens conservatively.
+#[test]
+fn test_intel_macro_rules_empty_args_widens() {
+    let dir = xqua_test_support::scratch("intel-macro-rules");
+    let home = fresh_home(&dir, "[daemon]\nenabled = false\n");
+    let ws = dir.join("ws");
+
+    write(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"gen_inc\", \"gen_mod\", \"consumer\"]\n",
+    );
+    write(
+        &ws.join("gen_inc/Cargo.toml"),
+        "[package]\nname = \"gen_inc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &ws.join("gen_inc/src/lib.rs"),
+        "macro_rules! gen_inc {\n    () => { pub const DATA: &str = include_str!(\"../data.txt\"); };\n}\ngen_inc!();\n",
+    );
+    write(&ws.join("gen_inc/data.txt"), "v1\n");
+
+    write(
+        &ws.join("gen_mod/Cargo.toml"),
+        "[package]\nname = \"gen_mod\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &ws.join("gen_mod/src/lib.rs"),
+        "macro_rules! gen_mod {\n    () => { pub mod hidden; };\n}\ngen_mod!();\n",
+    );
+    write(
+        &ws.join("gen_mod/src/hidden.rs"),
+        "pub fn h() -> u32 { 1 }\n",
+    );
+
+    write(
+        &ws.join("consumer/Cargo.toml"),
+        "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ngen_inc = { path = \"../gen_inc\" }\n",
+    );
+    write(
+        &ws.join("consumer/src/lib.rs"),
+        "pub fn use_data() -> &'static str { gen_inc::DATA }\n",
+    );
+    write(&ws.join(".github/workflows/ci.yml"), "name: ci\n");
+
+    git(&ws, &["init", "-q", "-b", "main"]);
+    commit_all(&ws, "init");
+
+    // Any diff (even an otherwise exempt .github file) triggers Row 9 widening on both crates.
+    write(&ws.join(".github/workflows/ci.yml"), "name: ci-v2\n");
+    let out = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    ok(&out, "macro_rules widening");
+    let data = &json(&out)["data"];
+    assert_widening_invariant(data);
+    assert!(reasons(data).contains("dynamic_include_or_path_attr"));
+    let pkgs = affected_pkgs(data);
+    assert!(pkgs.contains("gen_inc"));
+    assert!(pkgs.contains("gen_mod"));
+    assert!(pkgs.contains("consumer"));
+}
+
+/// 7. R7 regression: nested workspace (`workspace_rel != "."`) with sibling external path dep
+///    (`../ext`) and ancestor `.cargo/config.toml` widens/propagates properly instead of dropping.
+#[test]
+fn test_intel_nested_workspace_external_dep_and_ancestor_config() {
+    let dir = xqua_test_support::scratch("intel-nested-ws");
+    let home = fresh_home(&dir, "[daemon]\nenabled = false\n");
+    let repo = dir.join("repo");
+    let ws = repo.join("ws");
+
+    write(&repo.join(".cargo/config.toml"), "[build]\njobs = 2\n");
+    write(&repo.join("docs/notes.md"), "# unrelated monorepo doc\n");
+    write(
+        &repo.join("ext/Cargo.toml"),
+        "[package]\nname = \"ext\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &repo.join("ext/src/lib.rs"),
+        "pub fn ext_val() -> i32 { 1 }\n",
+    );
+
+    write(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"app\", \"indep\"]\n",
+    );
+    write(
+        &ws.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\next = { path = \"../../ext\" }\n",
+    );
+    write(
+        &ws.join("app/src/lib.rs"),
+        "pub fn run() -> i32 { ext::ext_val() }\n",
+    );
+    write(
+        &ws.join("indep/Cargo.toml"),
+        "[package]\nname = \"indep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&ws.join("indep/src/lib.rs"), "pub fn solo() -> i32 { 9 }\n");
+
+    git(&repo, &["init", "-q", "-b", "main"]);
+    commit_all(&repo, "init");
+
+    // 1. Editing sibling external path dep ../ext propagates to app (NOT indep).
+    write(
+        &repo.join("ext/src/lib.rs"),
+        "pub fn ext_val() -> i32 { 2 }\n",
+    );
+    let out = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    ok(&out, "nested ws external path dep edit");
+    let data = &json(&out)["data"];
+    assert_widening_invariant(data);
+    assert_eq!(data["widened"], "package");
+    assert!(reasons(data).contains("external_path_dep"));
+    assert_eq!(affected_pkgs(data), BTreeSet::from(["app".to_string()]));
+    git(&repo, &["checkout", "--", "ext/src/lib.rs"]);
+
+    // 2. Editing ancestor .cargo/config.toml widens entire nested workspace.
+    write(&repo.join(".cargo/config.toml"), "[build]\njobs = 4\n");
+    let out = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    ok(&out, "nested ws ancestor config edit");
+    let data = &json(&out)["data"];
+    assert_widening_invariant(data);
+    assert_eq!(data["widened"], "workspace");
+    assert!(reasons(data).contains("workspace_config"));
+    assert_eq!(
+        affected_pkgs(data),
+        BTreeSet::from(["app".to_string(), "indep".to_string()])
+    );
+    git(&repo, &["checkout", "--", ".cargo/config.toml"]);
+
+    // 3. Unrelated monorepo sibling outside workspace does not falsely widen.
+    write(&repo.join("docs/notes.md"), "# updated unrelated doc\n");
+    let out = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    ok(&out, "nested ws unrelated sibling edit");
+    let data = &json(&out)["data"];
+    assert_widening_invariant(data);
+    assert_eq!(data["widened"], "none");
+    assert!(affected_targets(data).is_empty());
+}
+
+/// 8. Multi-owner `#[cfg(test)]` union and cross-package `static_include` covering
+///    both the includer and the enclosing package.
+#[test]
+fn test_intel_multi_owner_cfg_test_union_and_cross_package_static_include() {
+    let dir = xqua_test_support::scratch("intel-multi-owner-inc");
+    let home = fresh_home(&dir, "[daemon]\nenabled = false\n");
+    let ws = dir.join("ws");
+
+    write(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"b\", \"c\", \"d\"]\n",
+    );
+    write(
+        &ws.join("a/Cargo.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&ws.join("a/src/lib.rs"), "pub mod shared;\n");
+    write(
+        &ws.join("a/src/main.rs"),
+        "mod shared;\nfn main() { let _ = shared::v(); }\n",
+    );
+    write(
+        &ws.join("a/src/shared.rs"),
+        "pub fn v() -> i32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn shared_ok() { assert_eq!(super::v(), 1); }\n}\n",
+    );
+    write(&ws.join("a/fixture.txt"), "fixture-v1\n");
+
+    // b statically includes a file inside crate a, while crate a does NOT statically include it.
+    write(
+        &ws.join("b/Cargo.toml"),
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &ws.join("b/src/lib.rs"),
+        "pub const FIXTURE: &str = include_str!(\"../../a/fixture.txt\");\n",
+    );
+
+    // c depends on a; d depends on b.
+    write(
+        &ws.join("c/Cargo.toml"),
+        "[package]\nname = \"c\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\na = { path = \"../a\" }\n",
+    );
+    write(
+        &ws.join("c/src/lib.rs"),
+        "pub fn use_a() -> i32 { a::shared::v() }\n",
+    );
+    write(
+        &ws.join("d/Cargo.toml"),
+        "[package]\nname = \"d\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nb = { path = \"../b\" }\n",
+    );
+    write(
+        &ws.join("d/src/lib.rs"),
+        "pub fn use_b() -> &'static str { b::FIXTURE }\n",
+    );
+
+    git(&ws, &["init", "-q", "-b", "main"]);
+    commit_all(&ws, "init");
+
+    // 1. Multi-owner #[cfg(test)] edit on a/src/shared.rs -> exact union of lib + bin tests in a.
+    write(
+        &ws.join("a/src/shared.rs"),
+        "pub fn v() -> i32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn shared_ok() { assert_eq!(super::v(), 1); assert!(true); }\n}\n",
+    );
+    let out = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    ok(&out, "multi-owner cfg(test) edit");
+    let data = &json(&out)["data"];
+    assert_widening_invariant(data);
+    assert_eq!(data["widened"], "none");
+    assert_eq!(data["changed_files"][0]["cfg_test_only"], true);
+    assert_eq!(
+        affected_targets(data),
+        BTreeSet::from([
+            ("a".into(), "lib".into(), "a".into()),
+            ("a".into(), "bin".into(), "a".into()),
+        ])
+    );
+    git(&ws, &["checkout", "--", "a/src/shared.rs"]);
+
+    // 2. Cross-package static_include on a/fixture.txt covers BOTH b+d AND enclosing package a+c.
+    write(&ws.join("a/fixture.txt"), "fixture-v2\n");
+    let out = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    ok(&out, "cross-package static include edit");
+    let data = &json(&out)["data"];
+    assert_widening_invariant(data);
+    assert_eq!(data["widened"], "package");
+    assert!(reasons(data).contains("unmapped_package_file"));
+    assert_eq!(
+        affected_pkgs(data),
+        BTreeSet::from([
+            "a".to_string(),
+            "b".to_string(),
+            "c".to_string(),
+            "d".to_string(),
+        ])
+    );
+}
+
+/// 9. R10 `--via cargo` Subset Law E2E: `default-members`, `--exclude`, `cwd`-member
+///    (including symlinked `cwd`), and `affected.selected_targets` filtering.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn test_affected_via_cargo_subset_law_defaults_exclude_and_symlink_cwd() {
+    const TOOLCHAIN: &str = "1.97.1-x86_64-unknown-linux-gnu";
+
+    let dir = xqua_test_support::scratch("intel-bridge-subset");
+    let home = fresh_home(&dir, "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n");
+    let ws = dir.join("ws");
+
+    write(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"b\", \"c\"]\ndefault-members = [\"a\"]\n",
+    );
+    write(
+        &ws.join("a/Cargo.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &ws.join("a/src/lib.rs"),
+        "pub fn val() -> i32 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn a_ok() { assert_eq!(super::val(), 1); } }\n",
+    );
+    write(
+        &ws.join("b/Cargo.toml"),
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\na = { path = \"../a\" }\n",
+    );
+    write(
+        &ws.join("b/src/lib.rs"),
+        "pub fn val_b() -> i32 { a::val() + 1 }\n#[cfg(test)]\nmod tests { #[test] fn b_ok() { assert_eq!(super::val_b(), 2); } }\n",
+    );
+    write(
+        &ws.join("c/Cargo.toml"),
+        "[package]\nname = \"c\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &ws.join("c/src/lib.rs"),
+        "pub fn val_c() -> i32 { 9 }\n#[cfg(test)]\nmod tests { #[test] fn c_ok() { assert_eq!(super::val_c(), 9); } }\n",
+    );
+    write(
+        &ws.join("Cargo.lock"),
+        "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n\n\
+         [[package]]\nname = \"a\"\nversion = \"0.1.0\"\n\n\
+         [[package]]\nname = \"b\"\nversion = \"0.1.0\"\ndependencies = [\n \"a\",\n]\n\n\
+         [[package]]\nname = \"c\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &ws.join("rust-toolchain.toml"),
+        &format!("[toolchain]\nchannel = \"{TOOLCHAIN}\"\n"),
+    );
+    write(&ws.join(".gitignore"), "/target\n");
+
+    git(&ws, &["init", "-q", "-b", "main"]);
+    commit_all(&ws, "init");
+
+    // Edit `a` so both `a` and `b` are affected while `c` is unaffected.
+    write(
+        &ws.join("a/src/lib.rs"),
+        "pub fn val() -> i32 { 1 }\npub fn extra() -> i32 { 2 }\n#[cfg(test)]\nmod tests { #[test] fn a_ok() { assert_eq!(super::val(), 1); } }\n",
+    );
+
+    let selected_pkgs = |val: &Value| -> BTreeSet<String> {
+        val["data"]["affected"]["selected_targets"]
+            .as_array()
+            .expect("selected_targets")
+            .iter()
+            .map(|t| t["package"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // 1. From workspace root with default-members = ["a"]: only `a` selected (NOT `b`).
+    let def_out = xqua(
+        &home,
+        &ws,
+        &["test", "--affected", "--via", "cargo", "--json"],
+    );
+    ok(&def_out, "via cargo default-members");
+    let def_val = json(&def_out);
+    assert_eq!(def_val["data"]["affected"]["skipped_all"], false);
+    assert_eq!(selected_pkgs(&def_val), BTreeSet::from(["a".to_string()]));
+
+    // 2. --workspace --exclude b: only `a` selected.
+    let excl_out = xqua(
+        &home,
+        &ws,
+        &[
+            "test",
+            "--affected",
+            "--via",
+            "cargo",
+            "--workspace",
+            "--exclude",
+            "b",
+            "--json",
+        ],
+    );
+    ok(&excl_out, "via cargo --exclude b");
+    let excl_val = json(&excl_out);
+    assert_eq!(excl_val["data"]["affected"]["skipped_all"], false);
+    assert_eq!(selected_pkgs(&excl_val), BTreeSet::from(["a".to_string()]));
+
+    // 3. Symlinked cwd pointing to member `b`: Subset Law restricts to `b` alone (NOT `a`).
+    let sym = dir.join("sym-ws");
+    std::os::unix::fs::symlink(&ws, &sym).unwrap();
+    let sym_b = xqua(
+        &home,
+        &sym.join("b"),
+        &["test", "--affected", "--via", "cargo", "--json"],
+    );
+    ok(&sym_b, "via cargo symlinked cwd member b");
+    let sym_b_val = json(&sym_b);
+    assert_eq!(sym_b_val["data"]["affected"]["skipped_all"], false);
+    assert_eq!(selected_pkgs(&sym_b_val), BTreeSet::from(["b".to_string()]));
+
+    // 4. Symlinked cwd pointing to unaffected member `c`: skipped_all = true.
+    let sym_c = xqua(
+        &home,
+        &sym.join("c"),
+        &["test", "--affected", "--via", "cargo", "--json"],
+    );
+    ok(&sym_c, "via cargo symlinked cwd unaffected member c");
+    assert_eq!(json(&sym_c)["data"]["affected"]["skipped_all"], true);
 }

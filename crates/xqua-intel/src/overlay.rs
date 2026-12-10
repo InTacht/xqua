@@ -12,7 +12,7 @@ use xqua_os::{Error, Host, Result};
 
 use crate::{
     graph,
-    model::{BaseIndexPayload, FileIndex, normalize_fs_path, to_workspace_rel},
+    model::{BaseIndexPayload, FileIndex, IndexedExternalDep, normalize_fs_path, to_workspace_rel},
     parse::{parse_rust_bytes, symlink_file_index, too_large_file_index},
     store::{self, BaseLoad},
     tree_fs::GitTreeFs,
@@ -300,13 +300,14 @@ pub fn load_effective_workspace(
     let mut need_module_rewalk = false;
 
     for entry in &head_diff {
-        let Some(ws_rel) = repo_path_to_workspace_rel(&entry.path, &ws_git.workspace_rel) else {
-            continue;
-        };
-        if ws_rel == "Cargo.toml" || ws_rel.ends_with("/Cargo.toml") {
+        let clean_repo = entry.path.replace('\\', "/");
+        if clean_repo == "Cargo.toml" || clean_repo.ends_with("/Cargo.toml") {
             need_manifest_reload = true;
             continue;
         }
+        let Some(ws_rel) = repo_path_to_workspace_rel(&entry.path, &ws_git.workspace_rel) else {
+            continue;
+        };
         let abs = join_ws_path(&ws_git.ws_root, &ws_rel);
         if entry.status != DiffStatus::Deleted && is_worktree_symlink(host, &abs) {
             worktree_symlinks.insert(ws_rel.clone());
@@ -384,11 +385,16 @@ pub fn load_effective_workspace(
 }
 
 /// Convert repo-relative git diff entries into workspace-relative entries,
-/// also detecting worktree symlinks on non-deleted paths.
+/// matching paths outside `workspace_rel` against ancestor config files and
+/// reachable `external_deps` (R7), and detecting worktree symlinks.
+#[allow(clippy::too_many_arguments)]
 pub fn relativize_diff_entries(
     host: &Host<'_>,
+    repo_root: &Path,
     ws_root: &Path,
     workspace_rel: &str,
+    current_externals: &[IndexedExternalDep],
+    base_externals: &[IndexedExternalDep],
     entries: &[DiffEntry],
     symlinks: &mut BTreeSet<String>,
 ) -> Vec<DiffEntry> {
@@ -405,6 +411,29 @@ pub fn relativize_diff_entries(
                 path: ws_rel,
                 status: entry.status,
             });
+            continue;
+        }
+
+        // R7: when `workspace_rel != "."`, match paths outside the workspace
+        // against ancestor config files and reachable non-member path deps.
+        let rel_from_ws = repo_path_to_ws_relative(&entry.path, workspace_rel);
+        let is_ancestor_cfg = is_ancestor_config_for_workspace(&entry.path, workspace_rel);
+        let matches_ext = current_externals
+            .iter()
+            .chain(base_externals.iter())
+            .any(|ext| graph::path_inside_dir(&rel_from_ws, &ext.dir));
+
+        if is_ancestor_cfg || matches_ext {
+            if entry.status != DiffStatus::Deleted {
+                let abs = join_ws_path(repo_root, &entry.path);
+                if is_worktree_symlink(host, &abs) {
+                    symlinks.insert(rel_from_ws.clone());
+                }
+            }
+            out.push(DiffEntry {
+                path: rel_from_ws,
+                status: entry.status,
+            });
         }
     }
     out
@@ -418,6 +447,62 @@ pub fn repo_path_to_workspace_rel(repo_path: &str, workspace_rel: &str) -> Optio
     }
     let prefix = format!("{}/", workspace_rel.trim_end_matches('/'));
     clean.strip_prefix(&prefix).map(str::to_string)
+}
+
+/// Convert any repo-relative POSIX path to a workspace-relative POSIX path,
+/// emitting leading `../` segments when the path lies outside `workspace_rel`.
+pub fn repo_path_to_ws_relative(repo_path: &str, workspace_rel: &str) -> String {
+    let clean = repo_path.replace('\\', "/");
+    if workspace_rel == "." || workspace_rel.is_empty() {
+        return clean;
+    }
+    let ws_segs: Vec<&str> = workspace_rel
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let path_segs: Vec<&str> = clean
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let common = ws_segs
+        .iter()
+        .zip(path_segs.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut parts: Vec<&str> =
+        Vec::with_capacity((ws_segs.len() - common) + (path_segs.len() - common));
+    parts.resize(ws_segs.len() - common, "..");
+    parts.extend_from_slice(&path_segs[common..]);
+    if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
+/// True when `repo_path` is a workspace config file in a strict ancestor
+/// directory of `workspace_rel`.
+pub fn is_ancestor_config_for_workspace(repo_path: &str, workspace_rel: &str) -> bool {
+    if workspace_rel == "." || workspace_rel.is_empty() {
+        return false;
+    }
+    let clean = repo_path.replace('\\', "/");
+    if graph::is_workspace_config_file(&clean) {
+        return true;
+    }
+    let ws_segs: Vec<&str> = workspace_rel
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    for depth in 1..ws_segs.len() {
+        let prefix = format!("{}/", ws_segs[..depth].join("/"));
+        if let Some(rest) = clean.strip_prefix(&prefix)
+            && graph::is_workspace_config_file(rest)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Join a workspace-relative POSIX path onto `ws_root`.

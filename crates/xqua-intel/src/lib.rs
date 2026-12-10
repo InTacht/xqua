@@ -329,8 +329,11 @@ pub fn compute_impact(
     let mut symlinks = eff.worktree_symlinks.clone();
     let diff_entries = overlay::relativize_diff_entries(
         host,
+        repo_root,
         &ws_git.ws_root,
         &ws_git.workspace_rel,
+        &eff.payload.external_deps,
+        &base_load.file.payload.external_deps,
         &raw_diff,
         &mut symlinks,
     );

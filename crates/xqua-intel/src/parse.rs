@@ -283,18 +283,12 @@ impl<'ast> Visit<'ast> for FileVisitor {
                 false,
                 item,
             );
-            // `macro_rules! foo { ... }` definitions do not invoke `mod` or `include*!` at
-            // definition site unless another macro expands them; still visit attributes.
-            for attr in &item.attrs {
-                self.visit_attribute(attr);
-            }
-        } else {
-            // Unlabelled item macro invocation: scan tokens for `mod`/`include*!` (R5).
-            for attr in &item.attrs {
-                self.visit_attribute(attr);
-            }
-            self.inspect_macro(&item.mac);
         }
+        for attr in &item.attrs {
+            self.visit_attribute(attr);
+        }
+        // R5: always scan item macro tokens (including `macro_rules!` bodies) for `mod`/`include*!`.
+        self.inspect_macro(&item.mac);
         if is_cfg_test {
             self.cfg_test_depth -= 1;
         }
@@ -1024,5 +1018,44 @@ mod tests {
 
         let big = parse_rust_bytes("src/lib.rs", b"pub fn x() {}", 4);
         assert_eq!(big.parse_status, ParseStatus::TooLarge);
+    }
+
+    #[test]
+    fn test_parse_macro_rules_body_scan_for_mod_and_include() {
+        let mac_inc = r#"
+macro_rules! gen_inc {
+    () => {
+        pub const DATA: &str = include_str!("../data.txt");
+    };
+}
+gen_inc!();
+"#;
+        let idx_inc = parse_rust_bytes("crates/a/src/lib.rs", mac_inc.as_bytes(), 1024 * 1024);
+        assert_eq!(idx_inc.parse_status, ParseStatus::Ok);
+        assert!(idx_inc.has_dynamic_include);
+
+        let mac_mod = r#"
+macro_rules! gen_mod {
+    () => {
+        mod hidden;
+    };
+}
+gen_mod!();
+"#;
+        let idx_mod = parse_rust_bytes("crates/a/src/lib.rs", mac_mod.as_bytes(), 1024 * 1024);
+        assert_eq!(idx_mod.parse_status, ParseStatus::Ok);
+        assert!(idx_mod.has_dynamic_include);
+
+        let mac_plain = r#"
+macro_rules! gen_fn {
+    () => {
+        pub fn answer() -> u32 { 42 }
+    };
+}
+gen_fn!();
+"#;
+        let idx_plain = parse_rust_bytes("crates/a/src/lib.rs", mac_plain.as_bytes(), 1024 * 1024);
+        assert_eq!(idx_plain.parse_status, ParseStatus::Ok);
+        assert!(!idx_plain.has_dynamic_include);
     }
 }

@@ -161,10 +161,16 @@ pub fn run(home: &Home, host: &Host<'_>, args: &IntelArgs) -> Result<Output> {
             input,
             rev,
             rebuild,
-            ..
+            json: json_mode,
         } => {
             let (start_dir, _) = resolve_intel_target(home, host, input.as_deref(), &cwd)?;
             let report = index_workspace(home, host, &start_dir, rev.as_deref(), *rebuild)?;
+            if !*json_mode && report.rebuilt_from_corrupt {
+                eprintln!(
+                    "warning: corrupt intel base index {} was rebuilt",
+                    report.index_key.as_deref().unwrap_or("unknown"),
+                );
+            }
             let human = format!(
                 "indexed {} packages, {} files ({} overlay), {} symbols (cached={}, commit={})",
                 report.packages,
