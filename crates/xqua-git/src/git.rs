@@ -658,9 +658,12 @@ impl<'a> Git<'a> {
             .collect())
     }
 
-    /// The default input set of a worktree: every tracked, untracked, and
-    /// non-ignored file, NUL separated by git. Used by `xqua run` so the only
-    /// place a git process is built stays this module.
+    /// The default input set of a worktree: every existing tracked, untracked,
+    /// and non-ignored file, NUL separated by git. Tracked files with unstaged
+    /// deletions (`R`) and missing `skip-worktree` entries (`S`) are excluded
+    /// so working-tree snapshots match what is present on disk. Used by
+    /// `xqua run` and `xqua build|check|clippy|test` so the only place a git
+    /// process is built stays this module.
     pub fn list_files(&self, worktree: &Path) -> Result<Vec<String>> {
         let output = self.run_ok(
             &[
@@ -668,17 +671,24 @@ impl<'a> Git<'a> {
                 safe_path_arg(worktree)?,
                 "ls-files".to_string(),
                 "-z".to_string(),
+                "-t".to_string(),
                 "--cached".to_string(),
                 "--others".to_string(),
+                "--deleted".to_string(),
                 "--exclude-standard".to_string(),
             ],
             None,
         )?;
-        Ok(output
-            .split('\0')
-            .filter(|path| !path.is_empty())
-            .map(str::to_string)
-            .collect())
+        let (mut paths, skip_worktree) = parse_ls_files_tagged(&output);
+        for path in skip_worktree {
+            let full = worktree.join(path);
+            if self.host.fs.metadata(&full).is_ok()
+                || self.host.fs.is_symlink(&full).unwrap_or(false)
+            {
+                paths.insert(path);
+            }
+        }
+        Ok(paths.into_iter().map(str::to_string).collect())
     }
 
     /// Every file in HEAD's tree, recursive, with its git mode and blob id.
@@ -1524,6 +1534,37 @@ fn read_batch_blobs(
     Ok(out)
 }
 
+/// Parse `git ls-files -z -t --cached --others --deleted --exclude-standard`.
+/// Returns `(present_paths, skip_worktree_paths)` with unstaged deletions (`R`)
+/// excluded and duplicate index stages deduplicated.
+fn parse_ls_files_tagged(output: &str) -> (BTreeSet<&str>, BTreeSet<&str>) {
+    let mut paths = BTreeSet::new();
+    let mut deleted = BTreeSet::new();
+    let mut skip_worktree = BTreeSet::new();
+    for entry in output.split('\0').filter(|entry| !entry.is_empty()) {
+        let Some((tag, path)) = entry.split_once(' ') else {
+            continue;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        match tag {
+            "R" => {
+                deleted.insert(path);
+            }
+            "S" => {
+                skip_worktree.insert(path);
+            }
+            _ => {
+                paths.insert(path);
+            }
+        }
+    }
+    paths.retain(|path| !deleted.contains(path));
+    skip_worktree.retain(|path| !deleted.contains(path));
+    (paths, skip_worktree)
+}
+
 /// Parse `git diff --name-status -z` bytes. Non-UTF-8 paths fail closed.
 pub(crate) fn parse_diff_name_status(stdout: &[u8]) -> Result<Vec<String>> {
     if stdout.is_empty() {
@@ -2143,5 +2184,77 @@ mod diff_paths_tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn parse_ls_files_tagged_filters_deleted_and_deduplicates_stages() {
+        let raw = "H keep.txt\0H  leading.txt\0H gone.txt\0R gone.txt\0M conflict.txt\0M conflict.txt\0M conflict_gone.txt\0R conflict_gone.txt\0S sparse.txt\0? new.txt\0";
+        let (paths, skip_worktree) = super::parse_ls_files_tagged(raw);
+        let paths: Vec<&str> = paths.into_iter().collect();
+        let skip: Vec<&str> = skip_worktree.into_iter().collect();
+        assert_eq!(
+            paths,
+            vec![" leading.txt", "conflict.txt", "keep.txt", "new.txt"]
+        );
+        assert_eq!(skip, vec!["sparse.txt"]);
+    }
+
+    #[test]
+    fn list_files_excludes_unstaged_deletions_and_missing_skip_worktree() {
+        let dir = xqua_test_support::scratch("list-files-deleted");
+        let home_dir = dir.join("home");
+        fs::create_dir_all(&home_dir).expect("home");
+        let env = MapEnv::new().with_var("XQUA_HOME", home_dir.to_string_lossy().into_owned());
+        let host = Host::real();
+        let home = Home::resolve(&env, &host).expect("home");
+        home.ensure(&host).expect("ensure");
+        let git_store = Git::new(&home, &host);
+
+        let repo = dir.join("repo");
+        fs::create_dir_all(repo.join("sub")).expect("repo");
+        git(&["init", "-b", "main"], Some(&repo));
+        fs::write(repo.join(".gitignore"), "ignored.txt\n").expect("gitignore");
+        fs::write(repo.join("keep.txt"), "keep\n").expect("keep");
+        fs::write(repo.join(" leading.txt"), "space\n").expect("leading");
+        fs::write(repo.join("sub/doc.md"), "doc\n").expect("doc");
+        fs::write(repo.join("sub/stay.md"), "stay\n").expect("stay");
+        fs::write(repo.join("staged_del.txt"), "staged\n").expect("staged_del");
+        fs::write(repo.join("skip_missing.txt"), "sm\n").expect("skip_missing");
+        fs::write(repo.join("skip_present.txt"), "sp\n").expect("skip_present");
+        git(&["add", "-A"], Some(&repo));
+        git(&["commit", "-m", "init"], Some(&repo));
+
+        // Unstaged deletion, staged deletion, skip-worktree missing/present, untracked, ignored.
+        fs::remove_file(repo.join("sub/doc.md")).expect("rm doc");
+        git(&["rm", "staged_del.txt"], Some(&repo));
+        git(
+            &["update-index", "--skip-worktree", "skip_missing.txt"],
+            Some(&repo),
+        );
+        fs::remove_file(repo.join("skip_missing.txt")).expect("rm skip_missing");
+        git(
+            &["update-index", "--skip-worktree", "skip_present.txt"],
+            Some(&repo),
+        );
+        fs::write(repo.join("untracked.txt"), "u\n").expect("untracked");
+        fs::write(repo.join("ignored.txt"), "i\n").expect("ignored");
+
+        let files = git_store.list_files(&repo).expect("list_files");
+        assert_eq!(
+            files,
+            vec![
+                " leading.txt".to_string(),
+                ".gitignore".to_string(),
+                "keep.txt".to_string(),
+                "skip_present.txt".to_string(),
+                "sub/stay.md".to_string(),
+                "untracked.txt".to_string(),
+            ]
+        );
+
+        let sub_files = git_store
+            .list_files(&repo.join("sub"))
+            .expect("list_files subdir");
+        assert_eq!(sub_files, vec!["stay.md".to_string()]);
     }
 }
