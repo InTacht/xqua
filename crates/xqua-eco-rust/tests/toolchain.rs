@@ -14,6 +14,18 @@ use xqua_eco_rust::{
 };
 use xqua_os::{Host, Result};
 
+fn host_channel() -> String {
+    format!("stable-{}", xqua_eco_rust::HOST_TRIPLE)
+}
+
+fn other_triple(host: &str) -> &'static str {
+    if host == "x86_64-pc-windows-msvc" {
+        "aarch64-apple-darwin"
+    } else {
+        "x86_64-pc-windows-msvc"
+    }
+}
+
 struct FakeProbe {
     installed: BTreeSet<String>,
     components: BTreeSet<String>,
@@ -26,11 +38,9 @@ struct FakeProbe {
 impl FakeProbe {
     fn new() -> Self {
         FakeProbe {
-            installed: ["stable-x86_64-unknown-linux-gnu".to_string()]
-                .into_iter()
-                .collect(),
+            installed: [host_channel()].into_iter().collect(),
             components: ["rustfmt".to_string()].into_iter().collect(),
-            targets: ["x86_64-unknown-linux-gnu".to_string()]
+            targets: [xqua_eco_rust::HOST_TRIPLE.to_string()]
                 .into_iter()
                 .collect(),
             release: "1.97.1".to_string(),
@@ -48,11 +58,12 @@ impl ToolchainProbe for FakeProbe {
         Ok(self.has_cargo.then(|| PathBuf::from("/fake/cargo")))
     }
     fn rustc_version(&self, _rustc: &Path) -> Result<RustcVersion> {
+        let host = xqua_eco_rust::HOST_TRIPLE;
         Ok(RustcVersion {
             release: self.release.clone(),
             commit_hash: "8bab26f4".to_string(),
-            host: "x86_64-unknown-linux-gnu".to_string(),
-            full: "release: 1.97.1\nhost: x86_64-unknown-linux-gnu".to_string(),
+            host: host.to_string(),
+            full: format!("release: 1.97.1\nhost: {host}"),
         })
     }
     fn cargo_version(&self, _cargo: &Path) -> Result<CargoVersion> {
@@ -84,20 +95,23 @@ fn write(dir: &Path, rel: &str, text: &str) -> PathBuf {
 #[test]
 fn test_toolchain_identity() {
     let probe = FakeProbe::new();
+    let triple = xqua_eco_rust::HOST_TRIPLE;
+    let channel = host_channel();
     let root = xqua_test_support::scratch("toolchain-identity");
     write(
         &root,
         "rust-toolchain.toml",
-        "[toolchain]\nchannel = \"stable-x86_64-unknown-linux-gnu\"\ncomponents = [\"rustfmt\"]\ntargets = [\"x86_64-unknown-linux-gnu\"]\nprofile = \"minimal\"\n",
+        &format!(
+            "[toolchain]\nchannel = \"{channel}\"\ncomponents = [\"rustfmt\"]\ntargets = [\"{triple}\"]\nprofile = \"minimal\"\n"
+        ),
     );
     let host = Host::real();
-    let resolved =
-        resolve(&host, &probe, &root, None, xqua_eco_rust::HOST_TRIPLE).expect("resolve");
+    let resolved = resolve(&host, &probe, &root, None, triple).expect("resolve");
     assert_eq!(resolved.identity.release, "1.97.1");
     assert_eq!(
         resolved.identity.id,
         xqua_eco_rust::ids::toolchain_id(
-            "x86_64-unknown-linux-gnu",
+            triple,
             "1.97.1",
             "8bab26f4",
             Some(&xqua_eco_rust::ids::cargo_version_hash(
@@ -108,7 +122,7 @@ fn test_toolchain_identity() {
     );
     let pin = resolved.pin();
     assert_eq!(pin.source, "rustup");
-    assert_eq!(pin.channel, "stable-x86_64-unknown-linux-gnu");
+    assert_eq!(pin.channel, channel);
 }
 
 #[test]
@@ -118,8 +132,8 @@ fn test_toolchain_refusals() {
     let triple = xqua_eco_rust::HOST_TRIPLE;
     let leading = validate_channel(&probe, "-stable", triple).expect_err("leading dash");
     assert_eq!(leading.code, "toolchain.channel_invalid");
-    let unknown = validate_channel(&probe, "stable-x86_64-pc-windows-msvc", triple)
-        .expect_err("host mismatch");
+    let foreign_channel = format!("stable-{}", other_triple(triple));
+    let unknown = validate_channel(&probe, &foreign_channel, triple).expect_err("host mismatch");
     assert_eq!(unknown.code, "toolchain.host_mismatch");
     let not_installed = validate_channel(&probe, "1.99.0", triple).expect_err("not installed");
     assert_eq!(not_installed.code, "toolchain.not_installed");
@@ -152,14 +166,17 @@ fn test_toolchain_refusals() {
 fn test_toolchain_components_and_targets() {
     let probe = FakeProbe::new();
     let host = Host::real();
+    let triple = xqua_eco_rust::HOST_TRIPLE;
+    let channel = host_channel();
+    let missing_target = other_triple(triple);
     let root = xqua_test_support::scratch("toolchain-components");
     write(
         &root,
         "rust-toolchain.toml",
-        "[toolchain]\nchannel = \"stable-x86_64-unknown-linux-gnu\"\ncomponents = [\"clippy\"]\n",
+        &format!("[toolchain]\nchannel = \"{channel}\"\ncomponents = [\"clippy\"]\n"),
     );
     assert_eq!(
-        resolve(&host, &probe, &root, None, xqua_eco_rust::HOST_TRIPLE)
+        resolve(&host, &probe, &root, None, triple)
             .expect_err("component")
             .code,
         "toolchain.component_missing"
@@ -167,10 +184,10 @@ fn test_toolchain_components_and_targets() {
     write(
         &root,
         "rust-toolchain.toml",
-        "[toolchain]\nchannel = \"stable-x86_64-unknown-linux-gnu\"\ntargets = [\"aarch64-unknown-linux-gnu\"]\n",
+        &format!("[toolchain]\nchannel = \"{channel}\"\ntargets = [\"{missing_target}\"]\n"),
     );
     assert_eq!(
-        resolve(&host, &probe, &root, None, xqua_eco_rust::HOST_TRIPLE)
+        resolve(&host, &probe, &root, None, triple)
             .expect_err("target")
             .code,
         "toolchain.target_missing"
@@ -203,10 +220,11 @@ fn test_toolchain_cargo_version_hash_frames_stderr() {
     // The spec frames `cargo -V` stdout and stderr into the version hash, so
     // a cargo that differs only on stderr is a different toolchain id.
     let root = xqua_test_support::scratch("toolchain-stderr");
+    let channel = host_channel();
     write(
         &root,
         "rust-toolchain.toml",
-        "[toolchain]\nchannel = \"stable-x86_64-unknown-linux-gnu\"\n",
+        &format!("[toolchain]\nchannel = \"{channel}\"\n"),
     );
     let host = Host::real();
     let quiet = resolve(
@@ -276,27 +294,21 @@ fn test_toolchain_recorded_channel() {
     let probe = FakeProbe::new();
     let host = Host::real();
     let triple = xqua_eco_rust::HOST_TRIPLE;
+    let channel = host_channel();
     let root = xqua_test_support::scratch("toolchain-recorded");
 
     // `toolchain resolve --channel` on a project with no toolchain file
     // records the channel; a later plain resolve finds it again.
-    let adopted = resolve(
-        &host,
-        &probe,
-        &root,
-        Some("stable-x86_64-unknown-linux-gnu"),
-        triple,
-    )
-    .expect("explicit channel");
+    let adopted = resolve(&host, &probe, &root, Some(&channel), triple).expect("explicit channel");
     let mut lock = XquaLock::empty();
     lock.upsert(adopted.pin());
     assert_eq!(recorded_channel(&host, &root, None, triple).unwrap(), None);
     let recorded = recorded_channel(&host, &root, Some(&lock), triple).unwrap();
-    assert_eq!(recorded.as_deref(), Some("stable-x86_64-unknown-linux-gnu"));
+    assert_eq!(recorded.as_deref(), Some(channel.as_str()));
     let again = resolve(&host, &probe, &root, recorded.as_deref(), triple).expect("recorded");
     assert_eq!(again.identity.id, adopted.identity.id);
     assert_eq!(
-        recorded_channel(&host, &root, Some(&lock), "aarch64-apple-darwin").unwrap(),
+        recorded_channel(&host, &root, Some(&lock), other_triple(triple)).unwrap(),
         None,
         "a pin for another host selects nothing"
     );
@@ -420,13 +432,14 @@ fn test_toolchain_rustup_cargoless_vs_requested_component() {
     probe.has_cargo = false;
     let host = Host::real();
     let triple = xqua_eco_rust::HOST_TRIPLE;
+    let channel = host_channel();
     let root = xqua_test_support::scratch("toolchain-rustup-cargoless");
 
     // Without components = ["cargo"], a Cargo-less rustup channel resolves cleanly.
     write(
         &root,
         "rust-toolchain.toml",
-        "[toolchain]\nchannel = \"stable-x86_64-unknown-linux-gnu\"\ncomponents = []\n",
+        &format!("[toolchain]\nchannel = \"{channel}\"\ncomponents = []\n"),
     );
     let resolved = resolve(&host, &probe, &root, None, triple).expect("cargoless rustup");
     assert_eq!(resolved.cargo, None);
@@ -437,7 +450,7 @@ fn test_toolchain_rustup_cargoless_vs_requested_component() {
     write(
         &root,
         "rust-toolchain.toml",
-        "[toolchain]\nchannel = \"stable-x86_64-unknown-linux-gnu\"\ncomponents = [\"cargo\"]\n",
+        &format!("[toolchain]\nchannel = \"{channel}\"\ncomponents = [\"cargo\"]\n"),
     );
     assert_eq!(
         resolve(&host, &probe, &root, None, triple)

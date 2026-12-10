@@ -232,7 +232,7 @@ pub fn store(host: &Host<'_>, home: &Home, cached: &PlanCacheStore<'_>) {
         return;
     }
     let clock_path = cache_dir.join("clock");
-    if std::fs::write(&clock_path, b"").is_err() {
+    if xqua_os::touch_mtime(&clock_path).is_err() {
         return;
     }
     let Some(clock) = snap_meta(&clock_path) else {

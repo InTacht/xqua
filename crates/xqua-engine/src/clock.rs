@@ -72,13 +72,7 @@ pub(crate) fn touch(path: &Path) -> io::Result<Sentinel> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut stamp = [0u8; 16];
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-    stamp.copy_from_slice(&now.to_le_bytes());
-    std::fs::write(path, stamp)?;
+    xqua_os::touch_mtime(path)?;
     let meta = stat(path)?.ok_or_else(|| io::Error::other("sentinel vanished"))?;
     Ok(Sentinel {
         dev: meta.dev,

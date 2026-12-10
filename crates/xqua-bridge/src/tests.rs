@@ -1833,17 +1833,20 @@ fn test_vendor_materialize_dot_dot_filenames_and_rejects_unsafe_or_colliding() {
         }
     };
 
-    // Legitimate `..y.js`, `a..b.rs`, `.cargo_vcs_info.json`, and `dir/a:b` materialize cleanly.
-    let good = make_tree(&[
+    // Legitimate `..y.js`, `a..b.rs`, `.cargo_vcs_info.json`, and (on Unix) `dir/a:b`
+    // materialize cleanly. Colons are forbidden in Windows filenames.
+    let mut good_entries: Vec<(&str, &[u8])> = vec![
         ("Cargo.toml", b"[package]\nname = \"rolldown\"\n"),
         (".cargo_vcs_info.json", b"{}"),
-        ("dir/a:b", b"colon"),
         ("src/a..b.rs", b"// ok\n"),
         (
             "tests/rolldown/errors/preserve_modules_dot_dot_name/..y.js",
             b"export default 1;\n",
         ),
-    ]);
+    ];
+    #[cfg(unix)]
+    good_entries.push(("dir/a:b", b"colon"));
+    let good = make_tree(&good_entries);
     let (_, bytes, files) =
         vendor::materialize(&host, &home, &cas, VID, &[good]).expect("materialize");
     assert!(bytes > 0);
@@ -1853,6 +1856,7 @@ fn test_vendor_materialize_dot_dot_filenames_and_rejects_unsafe_or_colliding() {
         top.join("rolldown-1.2.13/tests/rolldown/errors/preserve_modules_dot_dot_name/..y.js")
             .exists()
     );
+    #[cfg(unix)]
     assert!(top.join("rolldown-1.2.13/dir/a:b").exists());
     assert!(vendor::verify(&host, &home, VID).expect("verify").is_some());
 

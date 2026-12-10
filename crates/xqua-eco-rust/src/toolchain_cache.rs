@@ -310,7 +310,7 @@ fn keyed_paths(answers: &Answers) -> BTreeSet<PathBuf> {
 fn touch_clock(dir: &Path) -> Option<(u64, i128)> {
     std::fs::create_dir_all(dir).ok()?;
     let clock = dir.join("clock");
-    std::fs::write(&clock, b"").ok()?;
+    xqua_os::touch_mtime(&clock).ok()?;
     let (dev, _, _, mtime, _, _) = stat(&clock)?;
     Some((dev, mtime))
 }

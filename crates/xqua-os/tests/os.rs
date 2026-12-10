@@ -1076,6 +1076,37 @@ fn test_simplify_windows_verbatim() {
 }
 
 #[test]
+fn test_free_bytes_and_touch_mtime() {
+    let dir = scratch("free-and-touch");
+    let dir_free = xqua_os::free_bytes(&dir)
+        .expect("free_bytes on dir")
+        .expect("free_bytes measured on host");
+    assert!(dir_free > 0, "expected positive free bytes");
+
+    let clock = dir.join("clock");
+    xqua_os::touch_mtime(&clock).expect("initial touch");
+    let first = xqua_os::file_stat(&clock)
+        .expect("stat first")
+        .expect("clock exists");
+    let file_free = xqua_os::free_bytes(&clock)
+        .expect("free_bytes on file")
+        .expect("free_bytes measured on file");
+    assert!(file_free > 0, "expected positive free bytes for file");
+
+    std::thread::sleep(Duration::from_millis(50));
+    xqua_os::touch_mtime(&clock).expect("second touch");
+    let second = xqua_os::file_stat(&clock)
+        .expect("stat second")
+        .expect("clock exists");
+    assert!(
+        second.mtime_ns > first.mtime_ns,
+        "touch_mtime must advance mtime_ns: first={} second={}",
+        first.mtime_ns,
+        second.mtime_ns
+    );
+}
+
+#[test]
 fn test_env_helpers() {
     use std::collections::BTreeMap;
     let mut env = BTreeMap::new();
