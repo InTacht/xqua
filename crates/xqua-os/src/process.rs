@@ -51,13 +51,37 @@ impl ProcessTree {
         tool_path: &Path,
         sandbox: Option<&crate::sandbox::SandboxPolicy>,
     ) -> io::Result<Self> {
+        Self::spawn_inner(cmd, tool_path, sandbox, false)
+    }
+
+    /// Spawn `cmd` in the caller's foreground process group under `sandbox`,
+    /// without creating a new process group on Unix. `tool_path` is the file
+    /// the child executes.
+    pub fn spawn_foreground(
+        cmd: &mut Command,
+        tool_path: &Path,
+        sandbox: Option<&crate::sandbox::SandboxPolicy>,
+    ) -> io::Result<Self> {
+        Self::spawn_inner(cmd, tool_path, sandbox, true)
+    }
+
+    fn spawn_inner(
+        cmd: &mut Command,
+        tool_path: &Path,
+        sandbox: Option<&crate::sandbox::SandboxPolicy>,
+        foreground: bool,
+    ) -> io::Result<Self> {
         let prepared = match sandbox {
             Some(policy) => crate::sys::prepare_sandbox(policy, tool_path, None)?,
             None => crate::sys::PreparedSandbox::inactive(),
         };
         prepared.install(cmd);
         let status = prepared.status();
-        let inner = crate::sys::SysChild::spawn(cmd)?;
+        let inner = if foreground {
+            crate::sys::SysChild::spawn_foreground(cmd)?
+        } else {
+            crate::sys::SysChild::spawn(cmd)?
+        };
         drop(prepared);
         Ok(Self {
             inner,
@@ -137,4 +161,10 @@ impl ProcessTree {
     pub fn kill(&mut self) -> io::Result<()> {
         self.inner.kill_tree()
     }
+}
+
+/// Signal a single process by id, for a foreground child that shares the
+/// caller's process group.
+pub fn kill_pid(pid: u32) -> io::Result<()> {
+    crate::sys::kill_pid(pid)
 }

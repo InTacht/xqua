@@ -32,6 +32,19 @@ use crate::{
     rustc_args,
 };
 
+/// One selected root binary target produced by a build.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootBin {
+    /// Owning package name.
+    pub package: String,
+    /// Binary target name.
+    pub name: String,
+    /// Uplifted path under `<root>/target/<profile>/<name>`.
+    pub path: PathBuf,
+    /// Owning package's manifest directory.
+    pub manifest_dir: PathBuf,
+}
+
 /// Everything an engine run needs, resolved and refused before any lock.
 pub struct EnginePlan {
     pub(crate) args: EngineArgs,
@@ -109,6 +122,29 @@ impl EnginePlan {
     /// The parsed arguments.
     pub fn args(&self) -> &EngineArgs {
         &self.args
+    }
+
+    /// Root binary targets selected by this plan, in graph order.
+    pub fn root_bins(&self) -> Vec<RootBin> {
+        let dest = self.ctx.root.join("target").join(self.profile.dir());
+        let mut out = Vec::new();
+        for u in &self.graph.units {
+            if !u.root || u.key.mode != graph::UnitMode::Build {
+                continue;
+            }
+            let graph::Target::Bin(index) = u.key.target else {
+                continue;
+            };
+            let manifest = &self.graph.packages[u.key.pkg].manifest;
+            let bin = &manifest.bins[index];
+            out.push(RootBin {
+                package: manifest.name.clone(),
+                name: bin.name.clone(),
+                path: dest.join(&bin.name),
+                manifest_dir: manifest.dir.clone(),
+            });
+        }
+        out
     }
 }
 
@@ -375,11 +411,37 @@ pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Re
             selected: &selected,
         },
     )?;
-    for u in &graph.units {
+    plan.graph = graph;
+    if plan.args.single_bin {
+        let bins = plan.root_bins();
+        match bins.len() {
+            0 => {
+                return Err(Error::operational(
+                    "exec.no_bin",
+                    "no binary target found in the selected package(s); pass -p <pkg> or --bin <name>",
+                ));
+            }
+            1 => {}
+            _ => {
+                let names: Vec<String> = bins
+                    .iter()
+                    .map(|b| format!("{}:{}", b.package, b.name))
+                    .collect();
+                return Err(Error::operational(
+                    "exec.ambiguous_bin",
+                    format!(
+                        "multiple binary targets match ({}); pass -p <pkg> and/or --bin <name>",
+                        names.join(", ")
+                    ),
+                ));
+            }
+        }
+    }
+    for u in &plan.graph.units {
         if u.key.target != graph::Target::Lib {
             continue;
         }
-        let pkg = &graph.packages[u.key.pkg];
+        let pkg = &plan.graph.packages[u.key.pkg];
         if pkg.is_proc_macro() {
             continue;
         }
@@ -402,7 +464,6 @@ pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Re
             }
         }
     }
-    plan.graph = graph;
     Ok(())
 }
 

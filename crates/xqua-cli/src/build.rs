@@ -216,7 +216,7 @@ fn root_and_checkout(
 
 /// Cargo's output under `--json`: stdout is reserved for the envelope, so
 /// cargo's stdout (test output, `--message-format=json`) goes to stderr.
-struct EnvelopeSink;
+pub(crate) struct EnvelopeSink;
 
 impl Sink for EnvelopeSink {
     fn data(&mut self, _stream: Stream, bytes: &[u8]) {
@@ -493,6 +493,18 @@ pub struct EngineDone {
     pub inputs: BTreeMap<Mount, TreeHash>,
     /// The enginekey.
     pub enginekey: String,
+    /// The canonical workspace root.
+    pub root: PathBuf,
+}
+
+/// Result of a native engine build invoked by `xqua exec` or `xqua xtask`.
+pub struct ExecBuild {
+    /// The engine run details.
+    pub done: EngineDone,
+    /// The envelope payload for `--json`.
+    pub data: Value,
+    /// The canonical workspace root.
+    pub root: PathBuf,
 }
 
 /// Plan, collect, prepare, and execute one engine run, appending its events.
@@ -693,6 +705,7 @@ pub fn execute_engine(
         run,
         inputs,
         enginekey,
+        root,
     })
 }
 
@@ -919,17 +932,18 @@ fn io_value() -> Value {
     json!({"fsyncs": io.fsyncs, "dirs_read": io.dirs_read})
 }
 
-/// Run `xqua build|check|test|clippy` on the native engine and seal its action
-/// evidence. This is the only production site that constructs
+/// Run the native engine and seal its action evidence, flushing the
+/// write-ahead barrier and dropping all engine locks before returning.
+/// This is the only production site that constructs
 /// [`xqua_os::WriteAhead`] and [`xqua_os::WalFs`].
-fn run_engine(
+pub fn run_engine_exec(
     home: &Home,
     host: &Host<'_>,
-    cli: &BridgeCli,
+    context: &Context,
     args: &xqua_engine::EngineArgs,
-) -> Result<(Value, i32)> {
-    let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
-    let context = resolve_context(home, host, cli.input.as_deref(), &cwd)?;
+    json: bool,
+    sandbox_mode: xqua_os::SandboxMode,
+) -> Result<ExecBuild> {
     #[cfg(feature = "test-hooks")]
     let raw_hook_fs = WalFailFs::new(host.fs);
     #[cfg(feature = "test-hooks")]
@@ -940,16 +954,15 @@ fn run_engine(
     let wal = xqua_os::WriteAhead::new();
     let wal_fs = xqua_os::WalFs::new(base_fs, &wal);
     let dev_host = Host::new(&wal_fs, host.clock, host.fp);
-    let finish = (|| -> Result<(Value, i32)> {
-        let sandbox_mode = home.config(&dev_host)?.build_sandbox;
+    let finish = (|| -> Result<ExecBuild> {
         let done = execute_engine(
             home,
             &dev_host,
-            &context,
+            context,
             args,
             Purpose::Dev,
             None,
-            cli.json,
+            json,
             sandbox_mode,
             false,
         )?;
@@ -958,8 +971,8 @@ fn run_engine(
             seal_dev_success(
                 home,
                 &dev_host,
-                &actor_for(&context),
-                &subject_for(&context),
+                &actor_for(context),
+                &subject_for(context),
                 args.argv(),
                 &done,
             )?
@@ -967,15 +980,17 @@ fn run_engine(
             seal_engine_run(
                 home,
                 &dev_host,
-                &actor_for(&context),
-                &subject_for(&context),
+                &actor_for(context),
+                &subject_for(context),
                 args.argv(),
                 &done,
             )?
         };
         #[cfg(feature = "test-hooks")]
         maybe_dev_kill_after("f5");
-        Ok((engine_value(&done, &evidence), done.run.exit))
+        let data = engine_value(&done, &evidence);
+        let root = done.root.clone();
+        Ok(ExecBuild { done, data, root })
     })();
     if !wal.is_unarmed() {
         let _ = dev_host.barrier();
@@ -992,6 +1007,22 @@ fn run_engine(
         let _ = EventLog::new(home, host).drain_notices_if_any();
     }
     result
+}
+
+/// Run `xqua build|check|test|clippy` on the native engine and seal its action
+/// evidence.
+fn run_engine(
+    home: &Home,
+    host: &Host<'_>,
+    cli: &BridgeCli,
+    args: &xqua_engine::EngineArgs,
+) -> Result<(Value, i32)> {
+    let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
+    let context = resolve_context(home, host, cli.input.as_deref(), &cwd)?;
+    let sandbox_mode = home.config(host)?.build_sandbox;
+    let built = run_engine_exec(home, host, &context, args, cli.json, sandbox_mode)?;
+    let exit = built.done.run.exit;
+    Ok((built.data, exit))
 }
 
 #[cfg(feature = "test-hooks")]

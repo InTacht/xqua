@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Added
+
+- `xqua-cli`: add `xqua fmt` wrapping `cargo fmt` with `--toolchain`, `--check`, `--all`, `--in`, `--sandbox`, `--json`, and pass-through `-- <rustfmt-args>...`, resolving toolchains without mutating `xqua.lock`, enforcing read-only vs read-write workspace Landlock mounts, and bypassing the action cache (#27).
+- `xqua-cli`, `xqua-engine`, `xqua-build`, and `xqua-os`: add `xqua exec` and shorthand `xqua xtask` to build a single workspace binary on the native engine and execute it lock-free with forwarded arguments, stdio, Landlock sandbox (`--sandbox`, `--network`), signal cancellation, and `--json` envelope reporting (#28).
+
 ### Fixed
 
 - `xqua-cli`: set top-level `"ok": false` in `--json` envelopes whenever `build`, `check`, `test`, `clippy`, or `run` exits nonzero while preserving `"data"` (including `"exit"`, `"receipt"`, `"tests"`, and `"diagnosis"`) and omitting `"error"` (#33).

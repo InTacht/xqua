@@ -134,8 +134,20 @@ pub struct RunRequest {
     pub sandbox: Option<SandboxPolicy>,
 }
 
+/// Standard I/O and process-group wiring for an ephemeral child process.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EphemeralStdio {
+    /// Null stdin; piped stdout/stderr captured into the outcome and sink.
+    #[default]
+    PipedNullStdin,
+    /// Inherit caller stdin; piped stdout/stderr captured into the outcome and sink.
+    PipedInheritStdin,
+    /// Inherit stdin/stdout/stderr in the caller's foreground process group.
+    InheritForeground,
+}
+
 /// One request to run an ephemeral (non-cached, lock-free) process such as a
-/// compiled test binary or `rustdoc --test`.
+/// compiled test binary, `rustdoc --test`, `cargo fmt`, or `xqua exec`.
 pub struct EphemeralRequest {
     /// Executable path.
     pub program: PathBuf,
@@ -150,6 +162,10 @@ pub struct EphemeralRequest {
     pub cancel: Option<CancelToken>,
     /// Live output consumer.
     pub sink: Box<dyn Sink>,
+    /// Optional Landlock policy for this spawn.
+    pub sandbox: Option<SandboxPolicy>,
+    /// Standard I/O and process-group wiring.
+    pub stdio: EphemeralStdio,
 }
 
 /// Captured result of an ephemeral execution.
@@ -167,6 +183,9 @@ pub struct EphemeralOutcome {
     pub stderr_truncated: bool,
     /// Elapsed monotonic milliseconds.
     pub duration_ms: u64,
+    /// `"off"` when `sandbox` was `None`, `"cancelled"` if cancelled pre-spawn
+    /// with a sandbox policy, else [`SandboxStatus::label`].
+    pub sandbox: String,
 }
 
 struct SpawnParams<'a> {
@@ -177,6 +196,8 @@ struct SpawnParams<'a> {
     env: &'a BTreeMap<String, String>,
     inherit: &'a [&'a std::fs::File],
     sandbox: Option<SandboxPolicy>,
+    use_supervisor: bool,
+    stdio: EphemeralStdio,
 }
 
 struct Collected {
@@ -386,6 +407,8 @@ impl<'a> Scheduler<'a> {
                 env: &child_env,
                 inherit: &inherited,
                 sandbox: sandbox.clone(),
+                use_supervisor: true,
+                stdio: EphemeralStdio::PipedNullStdin,
             },
             cancel,
             sink,
@@ -462,8 +485,9 @@ impl<'a> Scheduler<'a> {
         Ok(Outcome::Executed(record))
     }
 
-    /// Run a non-cached, lock-free child process (e.g. a compiled test binary
-    /// or `rustdoc --test`) after enforcing the write-ahead barrier.
+    /// Run a non-cached, lock-free child process (e.g. a compiled test binary,
+    /// `rustdoc --test`, `cargo fmt`, or `xqua exec`) after enforcing the
+    /// write-ahead barrier. Always bypasses `self.supervisor`.
     pub fn run_ephemeral(&self, request: EphemeralRequest) -> Result<EphemeralOutcome> {
         self.host.barrier()?;
         let Some(invoked) = request.argv.first() else {
@@ -484,6 +508,11 @@ impl<'a> Scheduler<'a> {
                 stdout_truncated: false,
                 stderr_truncated: false,
                 duration_ms: 0,
+                sandbox: if request.sandbox.is_none() {
+                    "off".to_string()
+                } else {
+                    "cancelled".to_string()
+                },
             });
         }
         Ok(self
@@ -495,7 +524,9 @@ impl<'a> Scheduler<'a> {
                     cwd: &request.workdir,
                     env: &request.env,
                     inherit: &[],
-                    sandbox: None,
+                    sandbox: request.sandbox,
+                    use_supervisor: false,
+                    stdio: request.stdio,
                 },
                 request.cancel,
                 request.sink,
@@ -510,8 +541,9 @@ impl<'a> Scheduler<'a> {
         sink: Box<dyn Sink>,
     ) -> Result<Collected> {
         let started_ns = self.host.clock.mono_ns();
-        let mut tree = match &self.supervisor {
-            Some(supervisor) => {
+        let foreground = params.stdio == EphemeralStdio::InheritForeground;
+        let mut tree = match (&self.supervisor, params.use_supervisor) {
+            (Some(supervisor), true) => {
                 let supervised = xqua_os::SupervisedCommand {
                     argv: params.argv,
                     tool_path: params.tool_path,
@@ -523,7 +555,7 @@ impl<'a> Scheduler<'a> {
                 };
                 ProcessTree::spawn_supervised(&supervised)
             }
-            None => {
+            _ => {
                 let mut command = Command::new(params.tool_path);
                 #[cfg(unix)]
                 {
@@ -533,23 +565,46 @@ impl<'a> Scheduler<'a> {
                 if params.argv.len() > 1 {
                     command.args(&params.argv[1..]);
                 }
-                command
-                    .current_dir(params.cwd)
-                    .env_clear()
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
+                command.current_dir(params.cwd).env_clear();
+                match params.stdio {
+                    EphemeralStdio::PipedNullStdin => {
+                        command
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped());
+                    }
+                    EphemeralStdio::PipedInheritStdin => {
+                        command
+                            .stdin(Stdio::inherit())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped());
+                    }
+                    EphemeralStdio::InheritForeground => {
+                        command
+                            .stdin(Stdio::inherit())
+                            .stdout(Stdio::inherit())
+                            .stderr(Stdio::inherit());
+                    }
+                }
                 for (name, value) in params.env {
                     command.env(name, value);
                 }
                 for file in params.inherit {
                     xqua_os::inherit_in_child(&mut command, file);
                 }
-                ProcessTree::spawn_with_sandbox(
-                    &mut command,
-                    params.tool_path,
-                    params.sandbox.as_ref(),
-                )
+                if foreground {
+                    ProcessTree::spawn_foreground(
+                        &mut command,
+                        params.tool_path,
+                        params.sandbox.as_ref(),
+                    )
+                } else {
+                    ProcessTree::spawn_with_sandbox(
+                        &mut command,
+                        params.tool_path,
+                        params.sandbox.as_ref(),
+                    )
+                }
             }
         }
         .map_err(map_spawn)?;
@@ -573,7 +628,11 @@ impl<'a> Scheduler<'a> {
             thread::spawn(move || {
                 while !done.load(Ordering::SeqCst) {
                     if token.is_cancelled() {
-                        let _ = xqua_os::kill_group(pid);
+                        if foreground {
+                            let _ = xqua_os::kill_pid(pid);
+                        } else {
+                            let _ = xqua_os::kill_group(pid);
+                        }
                         killed.store(true, Ordering::SeqCst);
                         break;
                     }
@@ -588,7 +647,9 @@ impl<'a> Scheduler<'a> {
         // A cancel that arrived just before the child exited may still have
         // left descendants alive; never let them outlive a cancelled result.
         if killed.load(Ordering::SeqCst) {
-            let _ = xqua_os::kill_group(pid);
+            if !foreground {
+                let _ = xqua_os::kill_group(pid);
+            }
             let _ = tree.try_wait();
         }
         done.store(true, Ordering::SeqCst);
@@ -608,6 +669,11 @@ impl<'a> Scheduler<'a> {
             exit_outcome(&status)
         };
         let duration_ms = self.host.clock.mono_ns().saturating_sub(started_ns) / 1_000_000;
+        let sandbox = if params.sandbox.is_some() {
+            sandbox_status.label()
+        } else {
+            "off".to_string()
+        };
         Ok(Collected {
             outcome: EphemeralOutcome {
                 outcome,
@@ -616,6 +682,7 @@ impl<'a> Scheduler<'a> {
                 stdout_truncated,
                 stderr_truncated,
                 duration_ms,
+                sandbox,
             },
             sandbox: sandbox_status,
         })

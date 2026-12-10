@@ -33,7 +33,7 @@ pub use argv::{EngineArgs, parse_engine_argv};
 pub use exec::{EngineRun, PreparedEngine, UnitReport, prepare};
 pub use gc::preflight_gc;
 pub use graph::UnitGraph;
-pub use plan::{EnginePlan, enginekey, plan};
+pub use plan::{EnginePlan, RootBin, enginekey, plan};
 pub use test_run::TestSummary;
 
 /// Check, build, test, or clippy.

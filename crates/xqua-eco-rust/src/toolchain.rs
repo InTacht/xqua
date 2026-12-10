@@ -446,6 +446,38 @@ fn resolve_rustup(
     })
 }
 
+fn resolve_path_bin(host: &Host<'_>, dir: &Path, name: &str) -> Result<Option<PathBuf>> {
+    let exe = std::env::consts::EXE_SUFFIX;
+    let bin_dir = dir.join("bin");
+    let primary = bin_dir.join(format!("{name}{exe}"));
+    match host.fs.metadata(&primary) {
+        Ok(meta) if !meta.is_dir => return Ok(Some(primary)),
+        Ok(_) => {
+            return Err(Error::operational(
+                "toolchain.path_invalid",
+                format!("{}/bin/{name}{exe} is a directory", dir.display()),
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(Error::from_io("toolchain.read", e)),
+    }
+    if !exe.is_empty() {
+        let bare = bin_dir.join(name);
+        match host.fs.metadata(&bare) {
+            Ok(meta) if !meta.is_dir => return Ok(Some(bare)),
+            Ok(_) => {
+                return Err(Error::operational(
+                    "toolchain.path_invalid",
+                    format!("{}/bin/{name} is a directory", dir.display()),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::from_io("toolchain.read", e)),
+        }
+    }
+    Ok(None)
+}
+
 fn resolve_path(
     host: &Host<'_>,
     probe: &dyn ToolchainProbe,
@@ -457,28 +489,13 @@ fn resolve_path(
     } else {
         root.join(path)
     };
-    let rustc = dir.join("bin").join("rustc");
-    match host.fs.metadata(&rustc) {
-        Ok(meta) if !meta.is_dir => {}
-        _ => {
-            return Err(Error::operational(
-                "toolchain.path_invalid",
-                format!("{} has no bin/rustc", dir.display()),
-            ));
-        }
-    }
-    let cargo_candidate = dir.join("bin").join("cargo");
-    let cargo = match host.fs.metadata(&cargo_candidate) {
-        Ok(meta) if !meta.is_dir => Some(cargo_candidate),
-        Ok(_) => {
-            return Err(Error::operational(
-                "toolchain.path_invalid",
-                format!("{}/bin/cargo is a directory", dir.display()),
-            ));
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(Error::from_io("toolchain.read", e)),
-    };
+    let rustc = resolve_path_bin(host, &dir, "rustc")?.ok_or_else(|| {
+        Error::operational(
+            "toolchain.path_invalid",
+            format!("{} has no bin/rustc", dir.display()),
+        )
+    })?;
+    let cargo = resolve_path_bin(host, &dir, "cargo")?;
     let version = probe.rustc_version(&rustc)?;
     let cargo_version = match &cargo {
         Some(c) => Some(probe.cargo_version(c)?),
@@ -632,10 +649,18 @@ impl RealProbe {
 
 fn which_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
+    let exe = std::env::consts::EXE_SUFFIX;
+    let exe_name = format!("{name}{exe}");
     for dir in std::env::split_paths(&path) {
-        let candidate = dir.join(name);
+        let candidate = dir.join(&exe_name);
         if candidate.is_file() {
             return Some(candidate);
+        }
+        if !exe.is_empty() {
+            let bare = dir.join(name);
+            if bare.is_file() {
+                return Some(bare);
+            }
         }
     }
     None

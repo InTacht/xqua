@@ -39,7 +39,7 @@ pub use lock::{
     rank_floor, try_lock, try_lock_file, try_lock_with,
 };
 pub use probe::spawn_probe;
-pub use process::{ProcessTree, SupervisedCommand};
+pub use process::{ProcessTree, SupervisedCommand, kill_pid};
 pub use real::{NoFailpoints, RealClock, RealFs};
 pub use sandbox::{
     SandboxMode, SandboxPolicy, SandboxStatus, dev_null, system_optional_ro, toolchain_link_root,

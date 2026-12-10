@@ -29,8 +29,9 @@ pub use action::{
 pub use policy::{inflight_ok, replay_ok};
 pub use result::{ResultRecord, load_result, store_result};
 pub use scheduler::{
-    CancelToken, EphemeralOutcome, EphemeralRequest, IN_ACTION_ENV, Outcome, RUN_CANCELLED,
-    RunRequest, Scheduler, Sink, SlotWait, Stream, default_env, parse_env, parse_input,
+    CancelToken, EphemeralOutcome, EphemeralRequest, EphemeralStdio, IN_ACTION_ENV, Outcome,
+    RUN_CANCELLED, RunRequest, Scheduler, Sink, SlotWait, Stream, default_env, parse_env,
+    parse_input,
 };
 pub use tree::{TreeInput, outputs_tree, tree_from_inputs, tree_from_paths};
 /// The crate's stable failure codes are constructed with [`xqua_os::Error`].

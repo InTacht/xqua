@@ -14,7 +14,9 @@ mod daemon;
 mod doctor;
 mod events;
 mod evidence;
+mod exec;
 mod fetch;
+mod fmt;
 mod home;
 mod lock;
 mod output;
@@ -87,6 +89,12 @@ enum Cmd {
     Test(build::BridgeCliArgs),
     /// Lint on the native engine via `clippy-driver`, or run `cargo clippy` (`--via cargo`).
     Clippy(build::BridgeCliArgs),
+    /// Format Rust sources via `cargo fmt` with toolchain and Landlock isolation.
+    Fmt(fmt::FmtArgs),
+    /// Build one workspace binary on the native engine and execute it.
+    Exec(exec::ExecArgs),
+    /// Build and run the workspace `xtask` binary (`xqua exec -p xtask --bin xtask`).
+    Xtask(exec::XtaskArgs),
     /// Deterministic campaign runner (`xqua sim --suite qa|integration|security|all`).
     ///
     /// Compiled in by the default `sim` feature. Flags override `xqua.config.json`
@@ -268,6 +276,72 @@ fn main() -> anyhow::Result<()> {
                 )),
             );
             Ok(())
+        }
+        Cmd::Fmt(args) => {
+            let json = args.json;
+            let exit = {
+                let host = Host::real();
+                let result =
+                    open_home(&host, timeout_ns).and_then(|home| fmt::run(&home, &host, &args));
+                match result {
+                    Ok((data, exit)) => {
+                        if json {
+                            output::print_data("fmt", exit == 0, data);
+                        }
+                        exit
+                    }
+                    Err(error) => {
+                        output::finish("fmt", json, Err(error));
+                        return Ok(());
+                    }
+                }
+            };
+            drop(args);
+            std::process::exit(exit);
+        }
+        Cmd::Exec(args) => {
+            let json = args.json;
+            let exit = {
+                let host = Host::real();
+                let result =
+                    open_home(&host, timeout_ns).and_then(|home| exec::run(&home, &host, &args));
+                match result {
+                    Ok((data, exit)) => {
+                        if json {
+                            output::print_data("exec", exit == 0, data);
+                        }
+                        exit
+                    }
+                    Err(error) => {
+                        output::finish("exec", json, Err(error));
+                        return Ok(());
+                    }
+                }
+            };
+            drop(args);
+            std::process::exit(exit);
+        }
+        Cmd::Xtask(args) => {
+            let json = args.json;
+            let exit = {
+                let exec_args = args.into_exec();
+                let host = Host::real();
+                let result = open_home(&host, timeout_ns)
+                    .and_then(|home| exec::run(&home, &host, &exec_args));
+                match result {
+                    Ok((data, exit)) => {
+                        if json {
+                            output::print_data("xtask", exit == 0, data);
+                        }
+                        exit
+                    }
+                    Err(error) => {
+                        output::finish("xtask", json, Err(error));
+                        return Ok(());
+                    }
+                }
+            };
+            std::process::exit(exit);
         }
         #[cfg(feature = "sim")]
         Cmd::Sim(args) => {

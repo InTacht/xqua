@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -9,11 +10,13 @@ use std::{
 };
 
 use xqua_build::{
-    Budget, CancelToken, EphemeralRequest, ProcessOutcome, Scheduler, Sink, Stream, default_env,
-    resolve_tool,
+    Budget, CancelToken, EphemeralRequest, EphemeralStdio, ProcessOutcome, Scheduler, Sink, Stream,
+    default_env, resolve_tool,
 };
 use xqua_home::{Home, MapEnv};
-use xqua_os::{Host, LockMode, NoFailpoints, RealClock, RealFs, WalFs, WriteAhead};
+use xqua_os::{
+    Host, LockMode, NoFailpoints, RealClock, RealFs, SandboxMode, SandboxPolicy, WalFs, WriteAhead,
+};
 
 struct CaptureSink {
     stdout: Arc<Mutex<Vec<u8>>>,
@@ -73,6 +76,8 @@ fn test_run_ephemeral_contract() {
                 stdout: Arc::default(),
                 stderr: Arc::default(),
             }),
+            sandbox: None,
+            stdio: EphemeralStdio::PipedNullStdin,
         })
         .expect_err("unarmed barrier must fail");
     assert_eq!(err.code, "journal.barrier_unarmed");
@@ -125,6 +130,8 @@ fn test_run_ephemeral_contract() {
                 stdout: Arc::default(),
                 stderr: Arc::default(),
             }),
+            sandbox: None,
+            stdio: EphemeralStdio::PipedNullStdin,
         })
         .expect("ephemeral env check");
     assert!(
@@ -139,6 +146,7 @@ fn test_run_ephemeral_contract() {
         "the write-ahead barrier must commit"
     );
     assert_eq!(res.outcome, ProcessOutcome::Exited { exit: 0 });
+    assert_eq!(res.sandbox, "off");
     assert_eq!(
         String::from_utf8_lossy(&res.stdout),
         "unset|/custom/ephemeral-tmp"
@@ -181,6 +189,8 @@ fn test_run_ephemeral_contract() {
                 stdout: Arc::clone(&stream_out),
                 stderr: Arc::clone(&stream_err),
             }),
+            sandbox: None,
+            stdio: EphemeralStdio::PipedNullStdin,
         })
         .expect("ephemeral cap check");
     assert_eq!(res.outcome, ProcessOutcome::Exited { exit: 0 });
@@ -214,6 +224,8 @@ fn test_run_ephemeral_contract() {
                 stdout: Arc::default(),
                 stderr: Arc::default(),
             }),
+            sandbox: None,
+            stdio: EphemeralStdio::PipedNullStdin,
         })
         .expect("ephemeral cancel");
     killer.join().expect("killer");
@@ -229,4 +241,206 @@ fn test_run_ephemeral_contract() {
         .lines()
         .count();
     assert_eq!(after, before, "grandchild must stop after cancel");
+}
+
+#[test]
+fn test_run_ephemeral_sandbox_and_stdio() {
+    let dir = xqua_test_support::scratch("run-ephemeral-stdio");
+    let home_dir = dir.join("home");
+    std::fs::create_dir_all(&home_dir).expect("home dir");
+    let env_map = MapEnv::new().with_var("XQUA_HOME", home_dir.to_string_lossy().into_owned());
+    let real_host = Host::real();
+    let home = Home::resolve(&env_map, &real_host).expect("resolve home");
+    home.ensure(&real_host).expect("ensure home");
+
+    let sh = resolve_tool("sh", &std::env::var("PATH").unwrap_or_default())
+        .expect("sh resolves")
+        .tool_path;
+    let budget = Budget {
+        cpu: 1,
+        mem_bytes: 1024 * 1024 * 1024,
+        mem_per_job: 1024 * 1024 * 1024,
+        output_bytes: 4096,
+    };
+    // Deliberately point the supervisor at a nonexistent path: run_ephemeral
+    // must always bypass self.supervisor.
+    let sched = Scheduler::new(&home, &real_host, budget)
+        .with_supervisor(PathBuf::from("/nonexistent/xqua-supervisor"));
+
+    // 1. SandboxPolicy::Off reports "off".
+    let off_policy = SandboxPolicy {
+        mode: SandboxMode::Off,
+        ..SandboxPolicy::default()
+    };
+    let res = sched
+        .run_ephemeral(EphemeralRequest {
+            program: sh.clone(),
+            argv: vec!["sh".to_string(), "-c".to_string(), "printf ok".to_string()],
+            workdir: dir.clone(),
+            env: default_env(&BTreeMap::new()),
+            cancel: None,
+            sink: Box::new(CaptureSink {
+                stdout: Arc::default(),
+                stderr: Arc::default(),
+            }),
+            sandbox: Some(off_policy),
+            stdio: EphemeralStdio::PipedNullStdin,
+        })
+        .expect("sandbox off");
+    assert_eq!(res.outcome, ProcessOutcome::Exited { exit: 0 });
+    assert_eq!(res.sandbox, "off");
+
+    // 2. SandboxMode::Auto reports landlock-vN on Landlock kernels, else "unsupported".
+    let auto_policy = SandboxPolicy {
+        mode: SandboxMode::Auto,
+        ro_paths: Vec::new(),
+        rw_paths: vec![dir.clone()],
+        optional_ro_paths: xqua_os::system_optional_ro(false),
+        rw_files: vec![xqua_os::dev_null()],
+        network: false,
+    };
+    let res = sched
+        .run_ephemeral(EphemeralRequest {
+            program: sh.clone(),
+            argv: vec!["sh".to_string(), "-c".to_string(), "printf sb".to_string()],
+            workdir: dir.clone(),
+            env: default_env(&BTreeMap::new()),
+            cancel: None,
+            sink: Box::new(CaptureSink {
+                stdout: Arc::default(),
+                stderr: Arc::default(),
+            }),
+            sandbox: Some(auto_policy.clone()),
+            stdio: EphemeralStdio::PipedNullStdin,
+        })
+        .expect("sandbox auto");
+    assert_eq!(res.outcome, ProcessOutcome::Exited { exit: 0 });
+    if xqua_os::probe_landlock_abi().is_some() {
+        assert!(
+            res.sandbox.starts_with("landlock-v"),
+            "expected landlock-vN, got {}",
+            res.sandbox
+        );
+    } else {
+        assert_eq!(res.sandbox, "unsupported");
+    }
+
+    // 3. Pre-spawn cancellation reports "cancelled" when sandbox is Some and
+    // "off" when sandbox is None.
+    let pre_cancel = CancelToken::new();
+    pre_cancel.cancel();
+    let res = sched
+        .run_ephemeral(EphemeralRequest {
+            program: sh.clone(),
+            argv: vec!["sh".to_string(), "-c".to_string(), "exit 0".to_string()],
+            workdir: dir.clone(),
+            env: default_env(&BTreeMap::new()),
+            cancel: Some(pre_cancel.clone()),
+            sink: Box::new(CaptureSink {
+                stdout: Arc::default(),
+                stderr: Arc::default(),
+            }),
+            sandbox: Some(auto_policy),
+            stdio: EphemeralStdio::PipedNullStdin,
+        })
+        .expect("pre-cancelled sandboxed");
+    assert_eq!(res.outcome, ProcessOutcome::Cancelled);
+    assert_eq!(res.sandbox, "cancelled");
+
+    let res = sched
+        .run_ephemeral(EphemeralRequest {
+            program: sh.clone(),
+            argv: vec!["sh".to_string(), "-c".to_string(), "exit 0".to_string()],
+            workdir: dir.clone(),
+            env: default_env(&BTreeMap::new()),
+            cancel: Some(pre_cancel),
+            sink: Box::new(CaptureSink {
+                stdout: Arc::default(),
+                stderr: Arc::default(),
+            }),
+            sandbox: None,
+            stdio: EphemeralStdio::PipedNullStdin,
+        })
+        .expect("pre-cancelled unsandboxed");
+    assert_eq!(res.outcome, ProcessOutcome::Cancelled);
+    assert_eq!(res.sandbox, "off");
+
+    // 4. PipedInheritStdin captures stdout/stderr and bypasses supervisor.
+    let sink_out = Arc::new(Mutex::new(Vec::new()));
+    let sink_err = Arc::new(Mutex::new(Vec::new()));
+    let res = sched
+        .run_ephemeral(EphemeralRequest {
+            program: sh.clone(),
+            argv: vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "printf out-data; printf err-data >&2".to_string(),
+            ],
+            workdir: dir.clone(),
+            env: default_env(&BTreeMap::new()),
+            cancel: None,
+            sink: Box::new(CaptureSink {
+                stdout: Arc::clone(&sink_out),
+                stderr: Arc::clone(&sink_err),
+            }),
+            sandbox: None,
+            stdio: EphemeralStdio::PipedInheritStdin,
+        })
+        .expect("piped inherit stdin");
+    assert_eq!(res.outcome, ProcessOutcome::Exited { exit: 0 });
+    assert_eq!(res.stdout, b"out-data");
+    assert_eq!(res.stderr, b"err-data");
+    assert_eq!(*sink_out.lock().expect("out"), b"out-data");
+    assert_eq!(*sink_err.lock().expect("err"), b"err-data");
+
+    // 5. InheritForeground propagates exit code, leaves captured buffers empty,
+    // and cancels cleanly via kill_pid.
+    let res = sched
+        .run_ephemeral(EphemeralRequest {
+            program: sh.clone(),
+            argv: vec!["sh".to_string(), "-c".to_string(), "exit 7".to_string()],
+            workdir: dir.clone(),
+            env: default_env(&BTreeMap::new()),
+            cancel: None,
+            sink: Box::new(CaptureSink {
+                stdout: Arc::default(),
+                stderr: Arc::default(),
+            }),
+            sandbox: None,
+            stdio: EphemeralStdio::InheritForeground,
+        })
+        .expect("inherit foreground exit");
+    assert_eq!(res.outcome, ProcessOutcome::Exited { exit: 7 });
+    assert!(res.stdout.is_empty());
+    assert!(res.stderr.is_empty());
+    assert!(!res.stdout_truncated);
+    assert!(!res.stderr_truncated);
+
+    let cancel = CancelToken::new();
+    let canceller = cancel.clone();
+    let killer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(150));
+        canceller.cancel();
+    });
+    let res = sched
+        .run_ephemeral(EphemeralRequest {
+            program: sh,
+            argv: vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "exec sleep 30".to_string(),
+            ],
+            workdir: dir,
+            env: default_env(&BTreeMap::new()),
+            cancel: Some(cancel),
+            sink: Box::new(CaptureSink {
+                stdout: Arc::default(),
+                stderr: Arc::default(),
+            }),
+            sandbox: None,
+            stdio: EphemeralStdio::InheritForeground,
+        })
+        .expect("inherit foreground cancel");
+    killer.join().expect("killer");
+    assert_eq!(res.outcome, ProcessOutcome::Cancelled);
 }
