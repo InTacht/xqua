@@ -47,6 +47,20 @@ pub fn parse_bridge_argv(argv: &[String]) -> Result<Option<BridgeArgs>> {
         return Ok(None);
     };
     let is_via = |token: &String| token == "--via" || token.starts_with("--via=");
+    let before_sep: Vec<&String> = argv
+        .iter()
+        .skip(2)
+        .take_while(|token| token.as_str() != "--")
+        .collect();
+    // R9: reject --affected / --base in declared gate argvs (even with --via cargo).
+    if before_sep.iter().any(|token| {
+        token.as_str() == "--affected" || token.as_str() == "--base" || token.starts_with("--base=")
+    }) {
+        return Err(Error::usage(
+            "gate.affected_forbidden",
+            "a gate run never accepts --affected or --base; gates must test the full declared scope",
+        ));
+    }
     // A literal `--` ends the xqua flags; a `--via` after it is not ours.
     let index = argv
         .iter()

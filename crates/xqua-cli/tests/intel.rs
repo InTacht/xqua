@@ -1,0 +1,1169 @@
+//! Integration, soundness, and adversarial test suite for `xqua intel` and
+//! `xqua test --affected` (Section E, Rulings R1..R14).
+
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    time::Duration,
+};
+
+use serde_json::Value;
+
+const BIN: &str = env!("CARGO_BIN_EXE_xqua");
+
+fn command(home: &Path, cwd: &Path) -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.current_dir(cwd)
+        .env("XQUA_HOME", home)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("XQUA_IN_ACTION")
+        .env_remove("XQUA_ACTION_KEY")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_TARGET_TMPDIR")
+        .env_remove("CARGO_BUILD_JOBS")
+        .env_remove("XQUA_TEST_HOOKS")
+        .env_remove("XQUA_TEST_WAL_FAIL")
+        .env_remove("XQUA_TEST_DEV_KILL_AFTER");
+    cmd
+}
+
+fn xqua(home: &Path, cwd: &Path, args: &[&str]) -> Output {
+    command(home, cwd).args(args).output().expect("run xqua")
+}
+
+fn ok(output: &Output, what: &str) {
+    assert!(
+        output.status.success(),
+        "{what} failed ({:?}):\nstdout: {}\nstderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn json(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout was not JSON ({e}):\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+fn error_code(output: &Output) -> String {
+    let val: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    val["error"]["code"].as_str().unwrap_or("").to_string()
+}
+
+fn write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+    std::fs::write(path, text).expect("write");
+}
+
+fn git(cwd: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdout(Stdio::null())
+        .status()
+        .expect("git");
+    assert!(status.success(), "git {args:?} failed in {}", cwd.display());
+}
+
+fn git_stdout(cwd: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .expect("git");
+    assert!(out.status.success(), "git {args:?} failed");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn commit_all(cwd: &Path, message: &str) {
+    git(cwd, &["add", "-A"]);
+    git(
+        cwd,
+        &[
+            "-c",
+            "user.name=IntelTest",
+            "-c",
+            "user.email=intel@example.com",
+            "commit",
+            "-q",
+            "-m",
+            message,
+        ],
+    );
+}
+
+fn fresh_home(root: &Path, config: &str) -> PathBuf {
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::write(home.join("config.toml"), config).expect("config");
+    home
+}
+
+fn assert_widening_invariant(data: &Value) {
+    let widened = data["widened"].as_str().expect("widened str");
+    let reasons = data["fallback_reasons"].as_array().expect("reasons array");
+    assert_eq!(
+        widened != "none",
+        !reasons.is_empty(),
+        "R13 strict invariant violated: widened={widened}, reasons={reasons:?}"
+    );
+}
+
+fn affected_pkgs(data: &Value) -> BTreeSet<String> {
+    data["affected_packages"]
+        .as_array()
+        .expect("affected_packages")
+        .iter()
+        .map(|v| v.as_str().expect("pkg").to_string())
+        .collect()
+}
+
+fn affected_targets(data: &Value) -> BTreeSet<(String, String, String)> {
+    data["affected_targets"]
+        .as_array()
+        .expect("affected_targets")
+        .iter()
+        .map(|v| {
+            (
+                v["package"].as_str().unwrap().to_string(),
+                v["kind"].as_str().unwrap().to_string(),
+                v["name"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn reasons(data: &Value) -> BTreeSet<String> {
+    data["fallback_reasons"]
+        .as_array()
+        .expect("fallback_reasons")
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect()
+}
+
+/// 1. Cold/warm/rebuild index, R1 sidecar LRU (commit json untouched), R2 GitTreeFs purity,
+///    sibling git worktree overlay isolation, and `xqua intel symbols` filters + errors.
+#[test]
+fn test_intel_index_cold_warm_rebuild_worktree_isolation_and_symbols() {
+    let dir = xqua_test_support::scratch("intel-index-iso");
+    let home = fresh_home(&dir, "[daemon]\nenabled = false\n");
+    let repo = dir.join("wt1");
+    write(
+        &repo.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"alpha\", \"beta\"]\n",
+    );
+    write(
+        &repo.join("alpha/Cargo.toml"),
+        "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &repo.join("alpha/src/lib.rs"),
+        "pub mod sub;\n\npub struct AlphaStruct;\nfn private_helper() {}\nimpl AlphaStruct {\n    pub fn ping(&self) -> u32 { 1 }\n}\n",
+    );
+    write(
+        &repo.join("alpha/src/sub.rs"),
+        "pub fn sub_work() -> u32 { 42 }\n",
+    );
+    write(
+        &repo.join("beta/Cargo.toml"),
+        "[package]\nname = \"beta\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nalpha = { path = \"../alpha\" }\n",
+    );
+    write(
+        &repo.join("beta/src/lib.rs"),
+        "pub fn beta_run() -> u32 { alpha::sub::sub_work() }\n",
+    );
+
+    git(&repo, &["init", "-q", "-b", "main"]);
+    commit_all(&repo, "init");
+
+    // R2: Dirty the worktree Cargo.toml BEFORE the very first cold index so we prove
+    // GitTreeFs never lets worktree edits contaminate <home>/intel/commits/<key>.json.
+    write(
+        &repo.join("alpha/Cargo.toml"),
+        "THIS IS BROKEN TOML IN THE WORKTREE",
+    );
+    let rev_cold = xqua(&home, &repo, &["intel", "index", "--rev", "HEAD", "--json"]);
+    ok(&rev_cold, "cold --rev HEAD with broken worktree manifest");
+    let rev_val = json(&rev_cold);
+    assert_eq!(rev_val["command"], "intel.index");
+    assert_eq!(rev_val["data"]["cached"], false);
+    assert_eq!(rev_val["data"]["packages"], 2);
+    let key = rev_val["data"]["index_key"].as_str().unwrap().to_string();
+
+    // Restore clean manifest in wt1.
+    git(&repo, &["checkout", "--", "alpha/Cargo.toml"]);
+
+    let commit_json = home.join("intel/commits").join(format!("{key}.json"));
+    let used_sidecar = home.join("intel/used").join(&key);
+    assert!(commit_json.exists());
+    assert!(used_sidecar.exists());
+    let before_bytes = std::fs::read(&commit_json).unwrap();
+    let before_mtime = std::fs::metadata(&commit_json).unwrap().modified().unwrap();
+
+    // Warm hit must NOT modify <key>.json bytes or mtime (R1).
+    std::thread::sleep(Duration::from_millis(20));
+    let warm = xqua(&home, &repo, &["intel", "index", "--json"]);
+    ok(&warm, "warm index");
+    let warm_val = json(&warm);
+    assert_eq!(warm_val["data"]["cached"], true);
+    assert_eq!(warm_val["data"]["rebuilt_from_corrupt"], false);
+    assert_eq!(std::fs::read(&commit_json).unwrap(), before_bytes);
+    assert_eq!(
+        std::fs::metadata(&commit_json).unwrap().modified().unwrap(),
+        before_mtime
+    );
+
+    // Explicit --rebuild rewrites cached: false.
+    let rebuilt = xqua(&home, &repo, &["intel", "index", "--rebuild", "--json"]);
+    ok(&rebuilt, "rebuild index");
+    assert_eq!(json(&rebuilt)["data"]["cached"], false);
+
+    // Create sibling git worktree wt2 on the same HEAD commit sharing XQUA_HOME.
+    let wt2 = dir.join("wt2");
+    git(
+        &repo,
+        &["worktree", "add", "--detach", wt2.to_str().unwrap(), "HEAD"],
+    );
+
+    // Edit alpha/src/lib.rs ONLY in wt1.
+    write(
+        &repo.join("alpha/src/lib.rs"),
+        "pub mod sub;\n\npub struct AlphaStruct;\npub fn wt1_only_fn() -> u32 { 7 }\n",
+    );
+
+    let sym_wt1 = xqua(
+        &home,
+        &repo,
+        &["intel", "symbols", "wt1_only_fn", "--public", "--json"],
+    );
+    ok(&sym_wt1, "symbols in wt1");
+    let sym_wt1_val = json(&sym_wt1);
+    assert_eq!(sym_wt1_val["command"], "intel.symbols");
+    assert_eq!(sym_wt1_val["data"]["overlay_files"], 1);
+    let syms1 = sym_wt1_val["data"]["symbols"].as_array().unwrap();
+    assert_eq!(syms1.len(), 1);
+    assert_eq!(syms1[0]["name"], "wt1_only_fn");
+    assert_eq!(syms1[0]["package"], "alpha");
+    assert_eq!(syms1[0]["source"], "overlay");
+
+    // wt2 must NOT see wt1's uncommitted symbol, and base cache bytes remain identical.
+    let sym_wt2 = xqua(&home, &wt2, &["intel", "symbols", "wt1_only_fn", "--json"]);
+    ok(&sym_wt2, "symbols in wt2");
+    let sym_wt2_val = json(&sym_wt2);
+    assert_eq!(sym_wt2_val["data"]["overlay_files"], 0);
+    assert_eq!(sym_wt2_val["data"]["symbols"].as_array().unwrap().len(), 0);
+    assert_eq!(std::fs::read(&commit_json).unwrap(), before_bytes);
+
+    // Query filters: -p, --kind, --file, --limit.
+    let filtered = xqua(
+        &home,
+        &wt2,
+        &[
+            "intel",
+            "symbols",
+            "-p",
+            "alpha",
+            "--kind",
+            "method",
+            "--file",
+            "alpha/src/lib.rs",
+            "--limit",
+            "1",
+            "--json",
+        ],
+    );
+    ok(&filtered, "filtered symbols");
+    let fval = json(&filtered);
+    let fsyms = fval["data"]["symbols"].as_array().unwrap();
+    assert_eq!(fsyms.len(), 1);
+    assert_eq!(fsyms[0]["name"], "ping");
+    assert_eq!(fsyms[0]["kind"], "method");
+    assert_eq!(fsyms[0]["source"], "base");
+
+    // Error codes: intel.bad_kind and intel.bad_limit.
+    let bad_kind = xqua(
+        &home,
+        &wt2,
+        &["intel", "symbols", "--kind", "bogus", "--json"],
+    );
+    assert_eq!(bad_kind.status.code(), Some(1));
+    assert_eq!(error_code(&bad_kind), "intel.bad_kind");
+
+    let bad_limit = xqua(&home, &wt2, &["intel", "symbols", "--limit", "0", "--json"]);
+    assert_eq!(bad_limit.status.code(), Some(1));
+    assert_eq!(error_code(&bad_limit), "intel.bad_limit");
+}
+
+/// 2. Reverse-dep transitivity, Dev-dep non-transitivity, Build-dep transitivity,
+///    external path dep intermediate nodes (R7), exact #[cfg(test)] isolation,
+///    bin vs lib vs integration-test scoping, and `--files` contract (R13).
+#[test]
+fn test_intel_impact_revdep_dev_nontransitivity_external_dep_and_files_mode() {
+    let dir = xqua_test_support::scratch("intel-revdep");
+    let home = fresh_home(&dir, "[daemon]\nenabled = false\n");
+    let ws = dir.join("ws");
+
+    write(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\"]\n",
+    );
+    write(
+        &ws.join("a/Cargo.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &ws.join("a/src/lib.rs"),
+        "pub fn val() -> i32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t_a() { assert_eq!(super::val(), 1); }\n}\n",
+    );
+    write(
+        &ws.join("a/src/main.rs"),
+        "fn main() { println!(\"{}\", a::val()); }\n",
+    );
+    write(
+        &ws.join("a/tests/it1.rs"),
+        "#[test] fn it1() { assert_eq!(a::val(), 1); }\n",
+    );
+    write(
+        &ws.join("a/tests/it2.rs"),
+        "#[test] fn it2() { assert_eq!(a::val(), 1); }\n",
+    );
+
+    // b -> a (Normal); c -> b (Normal)
+    write(
+        &ws.join("b/Cargo.toml"),
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\na = { path = \"../a\" }\n",
+    );
+    write(&ws.join("b/src/lib.rs"), "pub fn b() -> i32 { a::val() }\n");
+    write(
+        &ws.join("c/Cargo.toml"),
+        "[package]\nname = \"c\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nb = { path = \"../b\" }\n",
+    );
+    write(&ws.join("c/src/lib.rs"), "pub fn c() -> i32 { b::b() }\n");
+
+    // d -> a (Dev); e -> d (Normal) -- editing a must reach d, NOT e!
+    write(
+        &ws.join("d/Cargo.toml"),
+        "[package]\nname = \"d\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dev-dependencies]\na = { path = \"../a\" }\n",
+    );
+    write(&ws.join("d/src/lib.rs"), "pub fn d() -> i32 { 2 }\n");
+    write(
+        &ws.join("e/Cargo.toml"),
+        "[package]\nname = \"e\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nd = { path = \"../d\" }\n",
+    );
+    write(&ws.join("e/src/lib.rs"), "pub fn e() -> i32 { d::d() }\n");
+
+    // f -> a (Build)
+    write(
+        &ws.join("f/Cargo.toml"),
+        "[package]\nname = \"f\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[build-dependencies]\na = { path = \"../a\" }\n",
+    );
+    write(&ws.join("f/src/lib.rs"), "pub fn f() -> i32 { 3 }\n");
+
+    // R7: non-member external path dep `ext_mid` depends on `a`, and member `g` depends on `ext_mid`.
+    write(
+        &ws.join("ext_mid/Cargo.toml"),
+        "[package]\nname = \"ext_mid\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\na = { path = \"../a\" }\n",
+    );
+    write(
+        &ws.join("ext_mid/src/lib.rs"),
+        "pub fn mid() -> i32 { a::val() }\n",
+    );
+    write(
+        &ws.join("g/Cargo.toml"),
+        "[package]\nname = \"g\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\next_mid = { path = \"../ext_mid\" }\n",
+    );
+    write(
+        &ws.join("g/src/lib.rs"),
+        "pub fn g() -> i32 { ext_mid::mid() }\n",
+    );
+
+    git(&ws, &["init", "-q", "-b", "main"]);
+    commit_all(&ws, "init");
+
+    // 1. Edit non-test code in a/src/lib.rs -> affects a, b, c, d, f, g; does NOT affect e!
+    write(
+        &ws.join("a/src/lib.rs"),
+        "pub fn val() -> i32 { 2 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t_a() { assert_eq!(super::val(), 2); }\n}\n",
+    );
+    let out = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    ok(&out, "impact non-test lib edit");
+    let data = &json(&out)["data"];
+    assert_widening_invariant(data);
+    assert_eq!(data["widened"], "none");
+    let pkgs = affected_pkgs(data);
+    for expected in ["a", "b", "c", "d", "f", "g"] {
+        assert!(pkgs.contains(expected), "missing {expected} in {pkgs:?}");
+    }
+    assert!(
+        !pkgs.contains("e"),
+        "dev-dep edge must NOT be transitive into e: {pkgs:?}"
+    );
+    assert_eq!(data["changed_files"][0]["cfg_test_only"], false);
+    assert!(!data["changed_symbols"].as_array().unwrap().is_empty());
+
+    // 2. Edit strictly inside #[cfg(test)] in a/src/lib.rs -> ONLY (a, lib, a).
+    write(
+        &ws.join("a/src/lib.rs"),
+        "pub fn val() -> i32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t_a() { assert_eq!(super::val(), 1); assert!(true); }\n}\n",
+    );
+    let out = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    ok(&out, "impact cfg(test) edit");
+    let data = &json(&out)["data"];
+    assert_widening_invariant(data);
+    assert_eq!(data["widened"], "none");
+    assert_eq!(data["changed_files"][0]["cfg_test_only"], true);
+    assert_eq!(
+        affected_targets(data),
+        BTreeSet::from([("a".into(), "lib".into(), "a".into())])
+    );
+
+    git(&ws, &["checkout", "--", "a/src/lib.rs"]);
+
+    // 3. Edit bin-only a/src/main.rs -> affects (a, bin, a), (a, test, it1), (a, test, it2), NOT lib/doctest/b.
+    write(
+        &ws.join("a/src/main.rs"),
+        "fn main() { println!(\"changed {}\", a::val()); }\n",
+    );
+    let out = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    ok(&out, "impact bin edit");
+    let data = &json(&out)["data"];
+    assert_widening_invariant(data);
+    assert_eq!(
+        affected_targets(data),
+        BTreeSet::from([
+            ("a".into(), "bin".into(), "a".into()),
+            ("a".into(), "test".into(), "it1".into()),
+            ("a".into(), "test".into(), "it2".into()),
+        ])
+    );
+    git(&ws, &["checkout", "--", "a/src/main.rs"]);
+
+    // 4. Edit integration test a/tests/it1.rs -> ONLY (a, test, it1).
+    write(
+        &ws.join("a/tests/it1.rs"),
+        "#[test] fn it1() { assert_eq!(a::val(), 1); let _ = 0; }\n",
+    );
+    let out = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    ok(&out, "impact it1 edit");
+    let data = &json(&out)["data"];
+    assert_eq!(
+        affected_targets(data),
+        BTreeSet::from([("a".into(), "test".into(), "it1".into())])
+    );
+    git(&ws, &["checkout", "--", "a/tests/it1.rs"]);
+
+    // 5. Edit external path dep ext_mid/src/lib.rs -> widens package external_path_dep -> reaches g!
+    write(
+        &ws.join("ext_mid/src/lib.rs"),
+        "pub fn mid() -> i32 { a::val() + 1 }\n",
+    );
+    let out = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    ok(&out, "impact external path dep");
+    let data = &json(&out)["data"];
+    assert_widening_invariant(data);
+    assert!(reasons(data).contains("external_path_dep"));
+    assert!(affected_pkgs(data).contains("g"));
+    git(&ws, &["checkout", "--", "ext_mid/src/lib.rs"]);
+
+    // 6. R13: --files mode contract & error codes.
+    let files_out = xqua(
+        &home,
+        &ws,
+        &[
+            "intel",
+            "impact",
+            "--files",
+            "a/src/lib.rs",
+            "e/future_file.txt",
+            "--json",
+        ],
+    );
+    ok(&files_out, "impact --files");
+    let fdata = &json(&files_out)["data"];
+    assert_widening_invariant(fdata);
+    assert_eq!(fdata["base_source"], "files");
+    assert!(fdata["changed_symbols"].as_array().unwrap().is_empty());
+    for cf in fdata["changed_files"].as_array().unwrap() {
+        assert_eq!(cf["cfg_test_only"], false);
+    }
+    assert!(affected_pkgs(fdata).contains("a"));
+    assert!(affected_pkgs(fdata).contains("e"));
+
+    let bad_path = xqua(
+        &home,
+        &ws,
+        &["intel", "impact", "--files", "../escape.rs", "--json"],
+    );
+    assert_eq!(bad_path.status.code(), Some(1));
+    assert_eq!(error_code(&bad_path), "intel.bad_path");
+
+    let conflict = xqua(
+        &home,
+        &ws,
+        &[
+            "intel",
+            "impact",
+            "--base",
+            "HEAD",
+            "--files",
+            "a/src/lib.rs",
+            "--json",
+        ],
+    );
+    assert_eq!(conflict.status.code(), Some(1));
+    assert_eq!(error_code(&conflict), "intel.conflicting_args");
+
+    let bad_base = xqua(
+        &home,
+        &ws,
+        &[
+            "intel",
+            "impact",
+            "--base",
+            "definitely-not-a-ref",
+            "--json",
+        ],
+    );
+    assert_eq!(bad_base.status.code(), Some(1));
+    assert_eq!(error_code(&bad_base), "intel.bad_base_ref");
+}
+
+/// 3. Exhaustive conservative widening matrix (Rows 1..18 + R3..R7 + R13).
+#[test]
+fn test_intel_impact_conservative_widening_matrix() {
+    let dir = xqua_test_support::scratch("intel-widening");
+    let home = fresh_home(&dir, "[daemon]\nenabled = false\n");
+    let ws = dir.join("ws");
+
+    write(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"core\", \"consumer\", \"pm\"]\n",
+    );
+    write(
+        &ws.join("core/Cargo.toml"),
+        "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &ws.join("core/src/lib.rs"),
+        "#![doc = include_str!(\"../README.md\")]\npub const DATA: &str = include_str!(\"../data.txt\");\npub fn core_fn() -> u32 { 1 }\n",
+    );
+    write(&ws.join("core/README.md"), "# Core docs\n");
+    write(&ws.join("core/data.txt"), "hello\n");
+    write(&ws.join("core/build.rs"), "fn main() {}\n");
+    write(&ws.join("core/tests/gone.rs"), "#[test] fn gone() {}\n");
+
+    write(
+        &ws.join("consumer/Cargo.toml"),
+        "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncore = { path = \"../core\" }\npm = { path = \"../pm\" }\n",
+    );
+    write(
+        &ws.join("consumer/src/lib.rs"),
+        "pub fn use_core() -> u32 { core::core_fn() }\n",
+    );
+
+    write(
+        &ws.join("pm/Cargo.toml"),
+        "[package]\nname = \"pm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n",
+    );
+    write(&ws.join("pm/src/lib.rs"), "pub fn pm_helper() {}\n");
+    write(&ws.join(".github/workflows/ci.yml"), "name: ci\n");
+
+    git(&ws, &["init", "-q", "-b", "main"]);
+    commit_all(&ws, "c1");
+
+    // R6: .github/** unreferenced with no dynamic includes -> 0 affected targets!
+    write(&ws.join(".github/workflows/ci.yml"), "name: ci-v2\n");
+    let out = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    ok(&out, "github exempt");
+    let data = &json(&out)["data"];
+    assert_widening_invariant(data);
+    assert_eq!(data["widened"], "none");
+    assert!(affected_targets(data).is_empty());
+    git(&ws, &["checkout", "--", ".github/workflows/ci.yml"]);
+
+    // R6: Root doc file (notes/foo.md) is NOT exempt from Row 15 -> widens workspace!
+    write(&ws.join("notes/foo.md"), "# Note\n");
+    let out = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    ok(&out, "unmapped root file");
+    let data = &json(&out)["data"];
+    assert_widening_invariant(data);
+    assert_eq!(data["widened"], "workspace");
+    assert!(reasons(data).contains("unmapped_root_file"));
+    std::fs::remove_dir_all(ws.join("notes")).unwrap();
+
+    // R6 + R13: Static include_str! in #![doc = include_str!("../README.md")] and body data.txt
+    // targets core + consumer WITHOUT widening (no "static_include" in fallback_reasons!).
+    write(&ws.join("core/README.md"), "# Updated docs\n");
+    let out = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    ok(&out, "attr doc include_str");
+    let data = &json(&out)["data"];
+    assert_widening_invariant(data);
+    assert_eq!(data["widened"], "none");
+    assert!(affected_pkgs(data).contains("core"));
+    assert!(affected_pkgs(data).contains("consumer"));
+    git(&ws, &["checkout", "--", "core/README.md"]);
+
+    // R4: Member Cargo.toml widens to workspace (`member_manifest`).
+    write(
+        &ws.join("consumer/Cargo.toml"),
+        "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n# comment\n[dependencies]\ncore = { path = \"../core\" }\npm = { path = \"../pm\" }\n",
+    );
+    let out = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    ok(&out, "member Cargo.toml");
+    let data = &json(&out)["data"];
+    assert_widening_invariant(data);
+    assert_eq!(data["widened"], "workspace");
+    assert!(reasons(data).contains("member_manifest"));
+    git(&ws, &["checkout", "--", "consumer/Cargo.toml"]);
+
+    // Row 6: build.rs widens to core + consumer (`build_script`).
+    write(
+        &ws.join("core/build.rs"),
+        "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); }\n",
+    );
+    let out = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    ok(&out, "build.rs");
+    let data = &json(&out)["data"];
+    assert_widening_invariant(data);
+    assert_eq!(data["widened"], "package");
+    assert!(reasons(data).contains("build_script"));
+    assert!(affected_pkgs(data).contains("consumer"));
+    git(&ws, &["checkout", "--", "core/build.rs"]);
+
+    // Row 7: proc-macro crate edit widens (`proc_macro_crate`) to pm + consumer.
+    write(
+        &ws.join("pm/src/lib.rs"),
+        "pub fn pm_helper() { let _ = 1; }\n",
+    );
+    let out = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    ok(&out, "proc-macro");
+    let data = &json(&out)["data"];
+    assert_widening_invariant(data);
+    assert!(reasons(data).contains("proc_macro_crate"));
+    assert!(affected_pkgs(data).contains("consumer"));
+    git(&ws, &["checkout", "--", "pm/src/lib.rs"]);
+
+    // Row 10: Syntax error -> `parse_error`.
+    write(&ws.join("core/src/lib.rs"), "pub fn broken( { }\n");
+    let out = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    ok(&out, "parse error");
+    let data = &json(&out)["data"];
+    assert_widening_invariant(data);
+    assert!(reasons(data).contains("parse_error"));
+    assert!(affected_pkgs(data).contains("consumer"));
+    git(&ws, &["checkout", "--", "core/src/lib.rs"]);
+
+    // Row 11: Deleting standalone tests/gone.rs drops cleanly without widening!
+    std::fs::remove_file(ws.join("core/tests/gone.rs")).unwrap();
+    let out = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    ok(&out, "deleted standalone test");
+    let data = &json(&out)["data"];
+    assert_widening_invariant(data);
+    assert_eq!(data["widened"], "none");
+    assert!(affected_targets(data).is_empty());
+    git(&ws, &["checkout", "--", "core/tests/gone.rs"]);
+
+    // Row 12 / R5: Untracked tests/new_it.rs -> targeted; untracked orphan src/orphan.rs -> unmapped_package_file.
+    write(&ws.join("core/tests/new_it.rs"), "#[test] fn new_it() {}\n");
+    let out = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    ok(&out, "untracked new_it.rs");
+    let data = &json(&out)["data"];
+    assert_widening_invariant(data);
+    assert_eq!(data["widened"], "none");
+    assert_eq!(
+        affected_targets(data),
+        BTreeSet::from([("core".into(), "test".into(), "new_it".into())])
+    );
+    std::fs::remove_file(ws.join("core/tests/new_it.rs")).unwrap();
+
+    write(&ws.join("core/src/orphan.rs"), "pub fn orphan() {}\n");
+    let out = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    ok(&out, "untracked orphan.rs");
+    let data = &json(&out)["data"];
+    assert_widening_invariant(data);
+    assert!(reasons(data).contains("unmapped_package_file"));
+    assert!(affected_pkgs(data).contains("consumer"));
+    std::fs::remove_file(ws.join("core/src/orphan.rs")).unwrap();
+
+    // R6: Row 9 fires on ANY changed file when a target has dynamic include!
+    write(
+        &ws.join("core/src/lib.rs"),
+        "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\npub fn core_fn() -> u32 { 1 }\n",
+    );
+    commit_all(&ws, "c2-dynamic");
+    write(&ws.join(".github/workflows/ci.yml"), "name: ci-v3\n");
+    let out = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    ok(&out, "Row 9 dynamic include fires on any changed file");
+    let data = &json(&out)["data"];
+    assert_widening_invariant(data);
+    assert!(reasons(data).contains("dynamic_include_or_path_attr"));
+    assert!(affected_pkgs(data).contains("core"));
+    assert!(affected_pkgs(data).contains("consumer"));
+    git(&ws, &["checkout", "--", ".github/workflows/ci.yml"]);
+
+    // R3: Explicit --base HEAD~1 loads HEAD~1's BaseIndexFile and computes multi-commit diff.
+    let out = xqua(
+        &home,
+        &ws,
+        &["intel", "impact", "--base", "HEAD~1", "--json"],
+    );
+    ok(&out, "diff_base != HEAD");
+    let data = &json(&out)["data"];
+    assert_eq!(data["base_source"], "flag");
+    assert_eq!(
+        data["base_commit"],
+        git_stdout(&ws, &["rev-parse", "HEAD~1"])
+    );
+    assert!(affected_pkgs(data).contains("core"));
+
+    // R7: Symlink in worktree -> `symlink` fallback_reason (Unix).
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(ws.join("core/data.txt"), ws.join("consumer/src/link.rs"))
+            .unwrap();
+        let out = xqua(&home, &ws, &["intel", "impact", "--json"]);
+        ok(&out, "worktree symlink");
+        let data = &json(&out)["data"];
+        assert_widening_invariant(data);
+        assert!(reasons(data).contains("symlink"));
+        std::fs::remove_file(ws.join("consumer/src/link.rs")).unwrap();
+    }
+
+    // Row 16: Non-git directory -> `no_git_head` widens workspace.
+    let nongit = dir.join("nongit");
+    write(
+        &nongit.join("Cargo.toml"),
+        "[package]\nname = \"solo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&nongit.join("src/lib.rs"), "pub fn solo() {}\n");
+    let out = xqua(&home, &nongit, &["intel", "impact", "--json"]);
+    ok(&out, "no git repo");
+    let data = &json(&out)["data"];
+    assert_widening_invariant(data);
+    assert_eq!(data["base_source"], "none");
+    assert_eq!(data["widened"], "workspace");
+    assert!(reasons(data).contains("no_git_head"));
+    assert!(affected_pkgs(data).contains("solo"));
+}
+
+/// 4. Corrupt index recovery (R11/R14), cache-disabled config (R11), and LRU auto-GC (R1/R11).
+#[test]
+fn test_intel_corrupt_recovery_cache_disable_and_lru_gc() {
+    let dir = xqua_test_support::scratch("intel-gc-corrupt");
+    let ws = dir.join("ws");
+    write(
+        &ws.join("Cargo.toml"),
+        "[package]\nname = \"solo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&ws.join("src/lib.rs"), "pub fn v() -> u32 { 1 }\n");
+    git(&ws, &["init", "-q", "-b", "main"]);
+    commit_all(&ws, "c1");
+    let c1 = git_stdout(&ws, &["rev-parse", "HEAD"]);
+
+    write(&ws.join("src/lib.rs"), "pub fn v() -> u32 { 2 }\n");
+    commit_all(&ws, "c2");
+    let c2 = git_stdout(&ws, &["rev-parse", "HEAD"]);
+
+    write(&ws.join("src/lib.rs"), "pub fn v() -> u32 { 3 }\n");
+    commit_all(&ws, "c3");
+    let c3 = git_stdout(&ws, &["rev-parse", "HEAD"]);
+
+    // Part A: R11 cache disabled when max_commits = 0 (no commit json written).
+    let disabled_home = fresh_home(&dir.join("disabled"), "[intel]\nmax_commits = 0\n");
+    let out = xqua(&disabled_home, &ws, &["intel", "index", "--json"]);
+    ok(&out, "cache disabled index");
+    assert_eq!(json(&out)["data"]["cached"], false);
+    let disabled_entries: Vec<_> = std::fs::read_dir(disabled_home.join("intel/commits"))
+        .unwrap()
+        .collect();
+    assert!(
+        disabled_entries.is_empty(),
+        "max_commits = 0 must not write any base index files"
+    );
+
+    // Part B: Corrupt recovery (both truncated JSON and tampered payload_hash) + zero .part leaks.
+    let home = fresh_home(&dir.join("gc"), "[intel]\nmax_commits = 2\n");
+    let idx1 = xqua(&home, &ws, &["intel", "index", "--rev", &c1, "--json"]);
+    ok(&idx1, "index c1");
+    let k1 = json(&idx1)["data"]["index_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let p1 = home.join("intel/commits").join(format!("{k1}.json"));
+    std::fs::write(&p1, b"{truncated_corrupt_json").unwrap();
+
+    let healed = xqua(&home, &ws, &["intel", "index", "--rev", &c1, "--json"]);
+    ok(&healed, "heal truncated json");
+    assert_eq!(json(&healed)["data"]["rebuilt_from_corrupt"], true);
+    assert_eq!(json(&healed)["data"]["cached"], false);
+
+    // Tamper payload_hash inside valid JSON.
+    let mut parsed: Value = serde_json::from_slice(&std::fs::read(&p1).unwrap()).unwrap();
+    parsed["payload_hash"] = Value::String("0".repeat(64));
+    std::fs::write(&p1, serde_json::to_vec(&parsed).unwrap()).unwrap();
+
+    let healed2 = xqua(&home, &ws, &["intel", "index", "--rev", &c1, "--json"]);
+    ok(&healed2, "heal tampered hash");
+    assert_eq!(json(&healed2)["data"]["rebuilt_from_corrupt"], true);
+
+    // Confirm zero leftover .part files in cas/tmp (R14).
+    if let Ok(entries) = std::fs::read_dir(home.join("cas/tmp")) {
+        let parts: Vec<_> = entries
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(parts.is_empty(), "stale .part files leaked: {parts:?}");
+    }
+
+    // Part C: LRU eviction with max_commits = 2.
+    // Index c2, sleep, warm-read c1 (updates intel/used/<k1> so c2 becomes LRU), then index c3.
+    std::thread::sleep(Duration::from_millis(30));
+    let idx2 = xqua(&home, &ws, &["intel", "index", "--rev", &c2, "--json"]);
+    ok(&idx2, "index c2");
+    let k2 = json(&idx2)["data"]["index_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    std::thread::sleep(Duration::from_millis(30));
+    let touch1 = xqua(&home, &ws, &["intel", "index", "--rev", &c1, "--json"]);
+    ok(&touch1, "warm read c1 to refresh LRU sidecar");
+    assert_eq!(json(&touch1)["data"]["cached"], true);
+
+    std::thread::sleep(Duration::from_millis(30));
+    let idx3 = xqua(&home, &ws, &["intel", "index", "--rev", &c3, "--json"]);
+    ok(&idx3, "index c3 triggers auto-GC");
+    let k3 = json(&idx3)["data"]["index_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        home.join("intel/commits")
+            .join(format!("{k1}.json"))
+            .exists(),
+        "c1 kept (recently used)"
+    );
+    assert!(
+        home.join("intel/commits")
+            .join(format!("{k3}.json"))
+            .exists(),
+        "c3 kept (just written)"
+    );
+    assert!(
+        !home
+            .join("intel/commits")
+            .join(format!("{k2}.json"))
+            .exists(),
+        "c2 evicted (LRU)"
+    );
+    assert!(
+        !home.join("intel/used").join(&k2).exists(),
+        "c2 LRU sidecar also removed (R1)"
+    );
+}
+
+/// 5. End-to-end `xqua test --affected` on native engine + `--via cargo` Subset Law,
+///    empty-diff validation (R10), flag refusals, gate refusal (R9), and session default base.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn test_affected_e2e_native_via_cargo_session_and_gate_refusal() {
+    const TOOLCHAIN: &str = "1.97.1-x86_64-unknown-linux-gnu";
+
+    let dir = xqua_test_support::scratch("intel-e2e");
+    let home = fresh_home(&dir, "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n");
+    let ws = dir.join("ws");
+
+    write(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"b\", \"c\"]\n",
+    );
+    write(
+        &ws.join("a/Cargo.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &ws.join("a/src/lib.rs"),
+        "pub fn value() -> i32 { 10 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn a_ok() { assert_eq!(super::value(), 10); }\n}\n",
+    );
+    write(
+        &ws.join("b/Cargo.toml"),
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\na = { path = \"../a\" }\n",
+    );
+    write(
+        &ws.join("b/src/lib.rs"),
+        "pub fn doubled() -> i32 { a::value() * 2 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn b_ok() { assert_eq!(super::doubled(), 20); }\n}\n",
+    );
+    write(
+        &ws.join("c/Cargo.toml"),
+        "[package]\nname = \"c\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &ws.join("c/src/lib.rs"),
+        "pub fn independent() -> i32 { 99 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn c_ok() { assert_eq!(super::independent(), 99); }\n}\n",
+    );
+    write(
+        &ws.join("Cargo.lock"),
+        "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n\n\
+         [[package]]\nname = \"a\"\nversion = \"0.1.0\"\n\n\
+         [[package]]\nname = \"b\"\nversion = \"0.1.0\"\ndependencies = [\n \"a\",\n]\n\n\
+         [[package]]\nname = \"c\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &ws.join("rust-toolchain.toml"),
+        &format!("[toolchain]\nchannel = \"{TOOLCHAIN}\"\n"),
+    );
+    write(&ws.join(".gitignore"), "/target\n");
+
+    git(&ws, &["init", "-q", "-b", "main"]);
+    commit_all(&ws, "init");
+
+    // 1. Flag validation errors (exit 1).
+    let non_test = xqua(&home, &ws, &["build", "--affected", "--json"]);
+    assert_eq!(non_test.status.code(), Some(1));
+    assert_eq!(error_code(&non_test), "intel.test_only_flag");
+
+    let base_only = xqua(&home, &ws, &["test", "--base", "HEAD", "--json"]);
+    assert_eq!(base_only.status.code(), Some(1));
+    assert_eq!(error_code(&base_only), "intel.base_requires_affected");
+
+    let missing_base = xqua(&home, &ws, &["test", "--affected", "--base", "--json"]);
+    assert_eq!(missing_base.status.code(), Some(1));
+    assert_eq!(error_code(&missing_base), "intel.bad_base_ref");
+
+    // 2. Empty diff: valid run exits 0 with skipped_all: true, 0 units, 0 suites.
+    let clean = xqua(&home, &ws, &["test", "--affected", "--json"]);
+    ok(&clean, "clean test --affected");
+    let clean_val = json(&clean);
+    assert_eq!(clean_val["data"]["units"], 0);
+    assert_eq!(clean_val["data"]["tests"]["suites"], 0);
+    assert_eq!(clean_val["data"]["affected"]["skipped_all"], true);
+    assert_eq!(clean_val["data"]["affected"]["granularity"], "target");
+
+    // R10: Empty diff MUST still fail on nonexistent --test and invalid flags!
+    let bad_target = xqua(
+        &home,
+        &ws,
+        &["test", "--affected", "--test", "nonexistent", "--json"],
+    );
+    assert!(!bad_target.status.success());
+    assert_eq!(error_code(&bad_target), "build.target_not_found");
+
+    let bad_flag = xqua(
+        &home,
+        &ws,
+        &["test", "--affected", "--bogus-flag", "--json"],
+    );
+    assert!(!bad_flag.status.success());
+    assert_eq!(error_code(&bad_flag), "conformance.argv_unsupported");
+
+    // 3. Introduce regression in `a` that breaks `b`'s test while `c` is independent.
+    write(
+        &ws.join("a/src/lib.rs"),
+        "pub fn value() -> i32 { 11 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn a_ok() { assert_eq!(super::value(), 11); }\n}\n",
+    );
+    let fail_run = xqua(&home, &ws, &["test", "--affected", "--json"]);
+    assert_eq!(
+        fail_run.status.code(),
+        Some(101),
+        "regression in b must be caught"
+    );
+    let fail_val = json(&fail_run);
+    assert_eq!(fail_val["data"]["affected"]["skipped_all"], false);
+    let selected_pkgs: BTreeSet<&str> = fail_val["data"]["affected"]["selected_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["package"].as_str().unwrap())
+        .collect();
+    assert!(selected_pkgs.contains("a"));
+    assert!(selected_pkgs.contains("b"));
+    assert!(
+        !selected_pkgs.contains("c"),
+        "unaffected crate c must NOT be tested"
+    );
+
+    // 4. Disjoint `-p c` while only `a` changed -> skipped_all: true, exit 0.
+    let disjoint = xqua(&home, &ws, &["test", "--affected", "-p", "c", "--json"]);
+    ok(&disjoint, "disjoint -p c");
+    assert_eq!(json(&disjoint)["data"]["affected"]["skipped_all"], true);
+
+    // 5. Fix `b` so both `a` and `b` pass cleanly.
+    write(
+        &ws.join("b/src/lib.rs"),
+        "pub fn doubled() -> i32 { a::value() * 2 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn b_ok() { assert_eq!(super::doubled(), 22); }\n}\n",
+    );
+    let pass_run = xqua(&home, &ws, &["test", "--affected", "--json"]);
+    ok(&pass_run, "passing affected native test");
+    let pass_val = json(&pass_run);
+    assert_eq!(pass_val["data"]["affected"]["skipped_all"], false);
+    assert!(pass_val["data"]["tests"]["passed"].as_u64().unwrap() >= 2);
+    let pass_selected: BTreeSet<&str> = pass_val["data"]["affected"]["selected_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["package"].as_str().unwrap())
+        .collect();
+    assert!(!pass_selected.contains("c"));
+
+    // 6. `--via cargo` with `--affected` runs package-granular subset without c.
+    let via_cargo = xqua(
+        &home,
+        &ws,
+        &[
+            "test",
+            "--affected",
+            "--via",
+            "cargo",
+            "--workspace",
+            "--json",
+        ],
+    );
+    ok(&via_cargo, "test --affected --via cargo");
+    let vc_val = json(&via_cargo);
+    assert_eq!(vc_val["data"]["affected"]["granularity"], "package");
+    assert_eq!(vc_val["data"]["affected"]["skipped_all"], false);
+
+    // Reset clean for session + gate checks.
+    git(&ws, &["checkout", "--", "a/src/lib.rs", "b/src/lib.rs"]);
+
+    // 7. Session default base + R9 gate refusal (both native and --via cargo).
+    let repo_add = xqua(
+        &home,
+        &dir,
+        &["repo", "add", ws.to_str().unwrap(), "--json"],
+    );
+    ok(&repo_add, "repo add");
+    let repo_id = json(&repo_add)["data"]["repo_id"]
+        .as_str()
+        .expect("repo_id")
+        .to_string();
+    let wsdir = dir.join("xws");
+    ok(
+        &xqua(
+            &home,
+            &dir,
+            &[
+                "workspace",
+                "init",
+                wsdir.to_str().unwrap(),
+                "--name",
+                "demo",
+            ],
+        ),
+        "workspace init",
+    );
+    write(
+        &wsdir.join("xqua.toml"),
+        &format!(
+            "[workspace]\nschema = 1\nname = \"demo\"\nmembers = [{{ repo = \"{repo_id}\", pin = \"main\" }}]\n\n\
+             [sessions]\nlanding = \"gated\"\n\n\
+             [gates]\nrequired = [\"bad_native\"]\n\n\
+             [[gates.checks]]\nname = \"bad_native\"\nargv = [\"xqua\", \"test\", \"--affected\"]\n\n\
+             [[gates.checks]]\nname = \"bad_cargo\"\nargv = [\"xqua\", \"test\", \"--via\", \"cargo\", \"--affected\"]\n"
+        ),
+    );
+    let sess_out = xqua(
+        &home,
+        &wsdir,
+        &[
+            "session",
+            "new",
+            "--workspace",
+            "demo",
+            "--repo",
+            "ws",
+            "--slug",
+            "intel-sess",
+            "--json",
+        ],
+    );
+    ok(&sess_out, "session new");
+    let sess_val = json(&sess_out);
+    let sess_id = sess_val["data"]["id"].as_str().unwrap().to_string();
+    let wt_path = PathBuf::from(sess_val["data"]["repos"][0]["worktree"].as_str().unwrap());
+    let base_commit = sess_val["data"]["repos"][0]["base_commit"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ok(
+        &xqua(&home, &wt_path, &["session", "open", &sess_id]),
+        "session open",
+    );
+
+    // Commit a change inside the session worktree: diff vs HEAD is empty,
+    // but default diff_base in a session is RepoRecord.base_commit!
+    write(
+        &wt_path.join("a/src/lib.rs"),
+        "pub fn value() -> i32 { 10 }\npub fn added_in_session() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn a_ok() { assert_eq!(super::value(), 10); }\n}\n",
+    );
+    commit_all(&wt_path, "session-commit");
+
+    let sess_imp = xqua(&home, &wt_path, &["intel", "impact", "--json"]);
+    ok(&sess_imp, "session default base impact");
+    let sess_data = &json(&sess_imp)["data"];
+    assert_eq!(sess_data["base_source"], "session");
+    assert_eq!(sess_data["base_commit"], base_commit);
+    assert!(affected_pkgs(sess_data).contains("a"));
+    assert!(affected_pkgs(sess_data).contains("b"));
+
+    // R9: Both native and --via cargo gates with --affected refuse gate.affected_forbidden (exit 1).
+    let g_native = xqua(
+        &home,
+        &wt_path,
+        &[
+            "run",
+            "--in",
+            &sess_id,
+            "--gate",
+            "bad_native",
+            "--json",
+            "--",
+            "xqua",
+            "test",
+            "--affected",
+        ],
+    );
+    assert_eq!(g_native.status.code(), Some(1));
+    assert_eq!(error_code(&g_native), "gate.affected_forbidden");
+
+    let g_cargo = xqua(
+        &home,
+        &wt_path,
+        &[
+            "run",
+            "--in",
+            &sess_id,
+            "--gate",
+            "bad_cargo",
+            "--json",
+            "--",
+            "xqua",
+            "test",
+            "--via",
+            "cargo",
+            "--affected",
+        ],
+    );
+    assert_eq!(g_cargo.status.code(), Some(1));
+    assert_eq!(error_code(&g_cargo), "gate.affected_forbidden");
+}

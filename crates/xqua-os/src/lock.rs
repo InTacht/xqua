@@ -123,6 +123,19 @@ fn lock_rank(path: &Path) -> Option<u8> {
     if path.ends_with("cas/gc.lock") {
         return Some(30);
     }
+    if path.ends_with("intel/locks/gc.lock") {
+        return Some(31);
+    }
+    // rank 32: intel/locks/<2 lowercase hex>.lock
+    if let Some(stem) = name.strip_suffix(".lock")
+        && stem.len() == 2
+        && stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && path
+            .parent()
+            .is_some_and(|parent| parent.ends_with("intel/locks"))
+    {
+        return Some(32);
+    }
     if path.ends_with("evidence/log.lock") {
         return Some(80);
     }
@@ -617,5 +630,49 @@ mod tests {
         assert_eq!(lock_rank(Path::new("/x/state/registry.lock")), Some(25));
         assert_eq!(lock_rank(Path::new("/x/build/actions/abc/lock")), Some(28));
         assert_eq!(lock_rank(Path::new("/x/run/slots/0.lock")), Some(35));
+    }
+
+    #[test]
+    fn test_lock_rank_mapping_intel() {
+        assert_eq!(lock_rank(Path::new("/x/intel/locks/gc.lock")), Some(31));
+        assert_eq!(lock_rank(Path::new("/x/intel/locks/00.lock")), Some(32));
+        assert_eq!(lock_rank(Path::new("/x/intel/locks/0a.lock")), Some(32));
+        assert_eq!(lock_rank(Path::new("/x/intel/locks/ff.lock")), Some(32));
+        // Non-hex, uppercase, wrong length, or neighbour directories must not map.
+        assert_eq!(lock_rank(Path::new("/x/intel/locks/0A.lock")), None);
+        assert_eq!(lock_rank(Path::new("/x/intel/locks/0.lock")), None);
+        assert_eq!(lock_rank(Path::new("/x/intel/locks/0ab.lock")), None);
+        assert_eq!(lock_rank(Path::new("/x/intel/locks/other.lock")), None);
+        assert_eq!(lock_rank(Path::new("/x/intel/locks/0a")), None);
+        assert_eq!(lock_rank(Path::new("/x/intel/commits/0a.lock")), None);
+        assert_eq!(lock_rank(Path::new("/x/intel/used/gc.lock")), None);
+    }
+
+    #[test]
+    fn test_lock_rank_order_intel_gc_and_shard() {
+        let dir = xqua_test_support::scratch("intel-lock-order");
+        let gc = dir.join("intel/locks/gc.lock");
+        let shard = dir.join("intel/locks/0a.lock");
+        let fs = crate::RealFs;
+        let clock = crate::RealClock;
+
+        // Ascending 31 -> 32 succeeds.
+        let g31 = super::lock_with(&fs, &gc, crate::seam::LockMode::Exclusive, None, &clock)
+            .expect("rank 31");
+        let g32 = super::try_lock_with(&fs, &shard, crate::seam::LockMode::Exclusive)
+            .expect("rank 32 after 31")
+            .expect("uncontended");
+        drop(g32);
+        drop(g31);
+
+        // Descending 32 -> 31 fails with lock.order (exit 4).
+        let g32 = super::lock_with(&fs, &shard, crate::seam::LockMode::Exclusive, None, &clock)
+            .expect("rank 32");
+        let err = super::try_lock_with(&fs, &gc, crate::seam::LockMode::Exclusive)
+            .err()
+            .expect("rank 31 after 32 must fail");
+        assert_eq!(err.code, "lock.order");
+        assert_eq!(err.exit, crate::EXIT_INVARIANT);
+        drop(g32);
     }
 }

@@ -16,7 +16,9 @@ mod ids;
 mod meta;
 mod origin;
 
-pub use git::{AddReport, Git, GitStore, HeadFile, MAX_RECONCILE_SCAN, ResolvedSource};
+pub use git::{
+    AddReport, DiffEntry, DiffStatus, Git, GitStore, HeadFile, MAX_RECONCILE_SCAN, ResolvedSource,
+};
 pub use ids::{
     CheckoutId, GitRef, RepoId, safe_path_arg, validate_fetch_target, validate_oid,
     validate_oid_or_zero, validate_plain_arg, validate_ref_full,

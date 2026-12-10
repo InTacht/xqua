@@ -1,0 +1,25 @@
+[package]
+name = "xqua-intel"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+description = "Deterministic offline Rust code intelligence and affected-test analysis for xqua."
+
+[dependencies]
+proc-macro2 = { workspace = true }
+quote = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+syn = { workspace = true }
+xqua-cas = { workspace = true }
+xqua-eco-rust = { workspace = true }
+xqua-git = { workspace = true }
+xqua-home = { workspace = true }
+xqua-os = { workspace = true }
+
+[dev-dependencies]
+xqua-test-support = { workspace = true }

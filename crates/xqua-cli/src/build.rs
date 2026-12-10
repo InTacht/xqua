@@ -9,7 +9,7 @@
 //! (`ceiling: bridge runs are foreground only, revisit: build engine slice`).
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     io::Write,
     path::{Path, PathBuf},
@@ -67,6 +67,12 @@ pub struct BridgeCli {
     pub json: bool,
     /// `--lock-timeout` seconds, when given.
     pub lock_timeout: Option<u64>,
+    /// `--affected` (valid on `xqua test` only).
+    pub affected: bool,
+    /// `--base <ref>` (valid with `--affected` only).
+    pub base: Option<String>,
+    /// Deferred usage error detected while splitting flags before `--`.
+    pub parse_error: Option<(&'static str, String)>,
 }
 
 /// Recognize `xqua [--lock-timeout N] <build|check|test|clippy> ...` before
@@ -99,6 +105,9 @@ pub fn split_argv(raw: &[OsString]) -> Option<BridgeCli> {
     let mut argv = vec!["xqua".to_string(), sub.clone()];
     let mut input = None;
     let mut json = false;
+    let mut affected = false;
+    let mut base = None;
+    let mut parse_error: Option<(&'static str, String)> = None;
     let mut seen_via = false;
     index += 1;
     while index < raw.len() {
@@ -140,6 +149,37 @@ pub fn split_argv(raw: &[OsString]) -> Option<BridgeCli> {
         } else if let Some(value) = token.strip_prefix("--in=") {
             input = Some(value.to_string());
             index += 1;
+        } else if token == "--affected" {
+            affected = true;
+            index += 1;
+        } else if token == "--base" {
+            match raw.get(index + 1) {
+                Some(next) if next != "--" && !next.is_empty() && !next.starts_with('-') => {
+                    base = Some(next.clone());
+                    index += 2;
+                }
+                _ => {
+                    if parse_error.is_none() {
+                        parse_error = Some((
+                            "intel.bad_base_ref",
+                            "--base requires a git ref value".to_string(),
+                        ));
+                    }
+                    index += 1;
+                }
+            }
+        } else if let Some(value) = token.strip_prefix("--base=") {
+            if value.is_empty() {
+                if parse_error.is_none() {
+                    parse_error = Some((
+                        "intel.bad_base_ref",
+                        "--base requires a non-empty git ref".to_string(),
+                    ));
+                }
+            } else {
+                base = Some(value.to_string());
+            }
+            index += 1;
         } else {
             argv.push(token.to_string());
             index += 1;
@@ -151,6 +191,9 @@ pub fn split_argv(raw: &[OsString]) -> Option<BridgeCli> {
         input,
         json,
         lock_timeout,
+        affected,
+        base,
+        parse_error,
     })
 }
 
@@ -436,7 +479,26 @@ pub fn execute_bridge(
 /// Run `xqua <sub> --via cargo` for the developer and seal its action
 /// evidence. Returns the envelope payload and the exit code.
 pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Value, i32)> {
-    if let Some(engine) = xqua_engine::parse_engine_argv(&cli.argv)? {
+    if let Some((code, msg)) = &cli.parse_error {
+        return Err(Error::usage(*code, msg.clone()));
+    }
+    let sub = cli.argv.get(1).map(String::as_str).unwrap_or("");
+    if cli.affected && sub != "test" {
+        return Err(Error::usage(
+            "intel.test_only_flag",
+            "--affected is only supported on `xqua test`",
+        ));
+    }
+    if cli.base.is_some() && !cli.affected {
+        return Err(Error::usage(
+            "intel.base_requires_affected",
+            "--base requires --affected",
+        ));
+    }
+    if let Some(mut engine) = xqua_engine::parse_engine_argv(&cli.argv)? {
+        if cli.affected {
+            return run_engine_affected(home, host, cli, &mut engine);
+        }
         return run_engine(home, host, cli, &engine);
     }
     let args = xqua_bridge::parse_bridge_argv(&cli.argv)?.ok_or_else(|| {
@@ -445,6 +507,9 @@ pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Valu
             "unsupported build invocation; use --via cargo or drop --via for the native engine",
         )
     })?;
+    if cli.affected {
+        return run_bridge_affected(home, host, cli, &args);
+    }
     let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
     let context = resolve_context(home, host, cli.input.as_deref(), &cwd)?;
     let sandbox_mode = home.config(host)?.build_sandbox;
@@ -495,6 +560,8 @@ pub struct EngineDone {
     pub enginekey: String,
     /// The canonical workspace root.
     pub root: PathBuf,
+    /// Runnable test targets selected in the unit graph (for `xqua test --affected`).
+    pub selected_test_targets: Vec<xqua_engine::AffectedTarget>,
 }
 
 /// Result of a native engine build invoked by `xqua exec` or `xqua xtask`.
@@ -611,6 +678,7 @@ pub fn execute_engine(
         (prepared, hashed)
     });
     let mut prepared = prepared.map_err(&failed)?;
+    let selected_test_targets = prepared.plan().selected_test_targets();
     let home = &home.renew_lock_deadline(host.clock.mono_ns());
     let cas = Cas::new(home, host);
     let events = EventLog::new(home, host);
@@ -706,6 +774,7 @@ pub fn execute_engine(
         inputs,
         enginekey,
         root,
+        selected_test_targets,
     })
 }
 
@@ -1025,6 +1094,360 @@ fn run_engine(
     Ok((built.data, exit))
 }
 
+fn session_base_commit(context: &Context) -> Option<String> {
+    context.session.as_ref().and_then(|record| {
+        record
+            .repos
+            .iter()
+            .find(|r| r.repo_id == context.repo_id)
+            .map(|r| r.base_commit.clone())
+    })
+}
+
+fn to_engine_affected_filter(
+    targets: &[xqua_intel::AffectedTarget],
+) -> xqua_engine::AffectedFilter {
+    let set = targets
+        .iter()
+        .map(|t| xqua_engine::AffectedTarget {
+            package: t.package.clone(),
+            kind: match t.kind {
+                xqua_intel::AffectedTargetKind::Lib => xqua_engine::AffectedTargetKind::Lib,
+                xqua_intel::AffectedTargetKind::Bin => xqua_engine::AffectedTargetKind::Bin,
+                xqua_intel::AffectedTargetKind::Test => xqua_engine::AffectedTargetKind::Test,
+                xqua_intel::AffectedTargetKind::Doctest => xqua_engine::AffectedTargetKind::Doctest,
+            },
+            name: t.name.clone(),
+        })
+        .collect();
+    xqua_engine::AffectedFilter { targets: set }
+}
+
+fn engine_target_to_intel(t: &xqua_engine::AffectedTarget) -> xqua_intel::AffectedTarget {
+    xqua_intel::AffectedTarget {
+        package: t.package.clone(),
+        kind: match t.kind {
+            xqua_engine::AffectedTargetKind::Lib => xqua_intel::AffectedTargetKind::Lib,
+            xqua_engine::AffectedTargetKind::Bin => xqua_intel::AffectedTargetKind::Bin,
+            xqua_engine::AffectedTargetKind::Test => xqua_intel::AffectedTargetKind::Test,
+            xqua_engine::AffectedTargetKind::Doctest => xqua_intel::AffectedTargetKind::Doctest,
+        },
+        name: t.name.clone(),
+    }
+}
+
+fn affected_metadata_json(
+    impact: &xqua_intel::ImpactReport,
+    granularity: &str,
+    selected_targets: &[xqua_intel::AffectedTarget],
+    skipped_all: bool,
+) -> Value {
+    json!({
+        "base_commit": impact.base_commit,
+        "base_source": impact.base_source,
+        "granularity": granularity,
+        "widened": impact.widened,
+        "fallback_reasons": impact.fallback_reasons,
+        "changed_files": impact.changed_files.len(),
+        "affected_packages": impact.affected_packages,
+        "affected_targets": impact.affected_targets,
+        "selected_targets": selected_targets,
+        "skipped_all": skipped_all,
+    })
+}
+
+/// Run `xqua test --affected` on the native engine (R8, R10).
+fn run_engine_affected(
+    home: &Home,
+    host: &Host<'_>,
+    cli: &BridgeCli,
+    args: &mut xqua_engine::EngineArgs,
+) -> Result<(Value, i32)> {
+    let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
+    let context = resolve_context(home, host, cli.input.as_deref(), &cwd)?;
+    let session_base = if cli.base.is_none() {
+        session_base_commit(&context)
+    } else {
+        None
+    };
+    let impact = xqua_intel::compute_impact(
+        home,
+        host,
+        &cwd,
+        &xqua_intel::ImpactRequest {
+            base_ref: cli.base.clone(),
+            session_base_commit: session_base,
+            files: None,
+        },
+    )?;
+
+    args.affected_filter = Some(to_engine_affected_filter(&impact.affected_targets));
+
+    // R10: even on empty diff, validate manifests, packages, targets, and features
+    // via plan + prepare before returning exit 0 (zero rustc or test runs).
+    if impact.affected_targets.is_empty() {
+        let ctx = build_context(home, host, &context, Purpose::Dev)?;
+        let cas = Cas::new(home, host);
+        let config = home.config(host)?;
+        let plan = xqua_engine::plan(host, home, &cas, &ctx, args, &config)?;
+        let prepared = xqua_engine::prepare(host, home, &cas, plan)?;
+        drop(prepared);
+
+        let no_run = args.argv().iter().any(|t| t == "--no-run");
+        let data = json!({
+            "engine": "native",
+            "state": "exited",
+            "exit": 0,
+            "units": 0,
+            "executed": 0,
+            "fresh": 0,
+            "racy": 0,
+            "tests": {
+                "suites": 0,
+                "passed": 0,
+                "failed": 0,
+                "ignored": 0,
+                "doctests_passed": 0,
+                "doctests_failed": 0,
+                "no_run": no_run,
+            },
+            "affected": affected_metadata_json(&impact, "target", &[], true),
+        });
+        return Ok((data, 0));
+    }
+
+    let sandbox_mode = home.config(host)?.build_sandbox;
+    let built = run_engine_exec(home, host, &context, args, cli.json, sandbox_mode)?;
+    let selected_targets: Vec<xqua_intel::AffectedTarget> = built
+        .done
+        .selected_test_targets
+        .iter()
+        .map(engine_target_to_intel)
+        .collect();
+    let skipped_all = selected_targets.is_empty();
+    let mut data = built.data;
+    if let Some(map) = data.as_object_mut() {
+        map.insert(
+            "affected".to_string(),
+            affected_metadata_json(&impact, "target", &selected_targets, skipped_all),
+        );
+    }
+    Ok((data, built.done.run.exit))
+}
+
+/// Run `xqua test --affected --via cargo` enforcing the R10 Subset Law.
+fn run_bridge_affected(
+    home: &Home,
+    host: &Host<'_>,
+    cli: &BridgeCli,
+    args: &BridgeArgs,
+) -> Result<(Value, i32)> {
+    let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
+    let context = resolve_context(home, host, cli.input.as_deref(), &cwd)?;
+    let session_base = if cli.base.is_none() {
+        session_base_commit(&context)
+    } else {
+        None
+    };
+    let impact = xqua_intel::compute_impact(
+        home,
+        host,
+        &cwd,
+        &xqua_intel::ImpactRequest {
+            base_ref: cli.base.clone(),
+            session_base_commit: session_base,
+            files: None,
+        },
+    )?;
+
+    let skipped_json = |impact: &xqua_intel::ImpactReport| -> Value {
+        json!({
+            "state": "exited",
+            "exit": 0,
+            "affected": affected_metadata_json(impact, "package", &[], true),
+        })
+    };
+
+    if impact.affected_targets.is_empty() {
+        return Ok((skipped_json(&impact), 0));
+    }
+
+    let effective_args = if impact.widened == xqua_intel::WideningScope::Workspace {
+        args.clone()
+    } else {
+        let ws_root = PathBuf::from(&impact.workspace_root);
+        let root_manifest = ws_root.join("Cargo.toml");
+        let ws = xqua_eco_rust::manifest::load_workspace(host, &root_manifest)?;
+        let root_info = xqua_eco_rust::build_manifest::parse_root(host, &root_manifest)?;
+        let Some(rewritten) = rewrite_cargo_args_for_affected(
+            args.cargo_args(),
+            &ws,
+            root_info.default_members.as_deref(),
+            &cwd,
+            &impact.affected_packages,
+        )?
+        else {
+            return Ok((skipped_json(&impact), 0));
+        };
+        let mut full = vec![
+            "xqua".to_string(),
+            args.sub().as_str().to_string(),
+            "--via".to_string(),
+            "cargo".to_string(),
+        ];
+        full.extend(rewritten);
+        xqua_bridge::parse_bridge_argv(&full)?
+            .ok_or_else(|| Error::invariant("intel.bridge_rewrite", "bridge rewrite failed"))?
+    };
+
+    let sandbox_mode = home.config(host)?.build_sandbox;
+    let done = execute_bridge(
+        home,
+        host,
+        &context,
+        &effective_args,
+        Purpose::Dev,
+        None,
+        cli.json,
+        sandbox_mode,
+        false,
+    )?;
+    let home = &home.renew_lock_deadline(host.clock.mono_ns());
+    let actor = actor_for(&context);
+    let subject = subject_for(&context);
+    let evidence = seal_action(home, host, &actor, &subject, &done.spec, &done.record)?;
+    let exit = done.record.outcome.exit_code();
+    let data = json!({
+        "key": done.record.key,
+        "replayed": false,
+        "state": done.record.outcome.as_str(),
+        "exit": exit,
+        "stdout_blob": done.record.stdout_blob,
+        "stderr_blob": done.record.stderr_blob,
+        "stdout_truncated": done.record.stdout_truncated,
+        "stderr_truncated": done.record.stderr_truncated,
+        "session": done.record.session,
+        "checkout": done.record.checkout,
+        "evidence": evidence,
+        "receipt": done.receipt,
+        "receipt_path": done.receipt_path,
+        "buildkey": done.receipt.get("buildkey"),
+        "vendor_id": done.receipt.get("vendor_id"),
+        "diagnosis": done.diagnosis,
+        "affected": affected_metadata_json(
+            &impact,
+            "package",
+            &impact.affected_targets,
+            false,
+        ),
+    });
+    Ok((data, exit))
+}
+
+/// R10 Subset Law for `--via cargo`: compute user scope (`-p`, `--workspace`, `cwd`,
+/// `default-members`), subtract `--exclude`, intersect with `affected_packages`, and
+/// rewrite cargo args before `--` to pass `-p <pkg>` for each surviving package.
+fn rewrite_cargo_args_for_affected(
+    cargo_args: &[String],
+    ws: &xqua_eco_rust::manifest::Workspace,
+    default_members: Option<&[PathBuf]>,
+    cwd: &Path,
+    affected_packages: &[String],
+) -> Result<Option<Vec<String>>> {
+    let sep_pos = cargo_args
+        .iter()
+        .position(|t| t == "--")
+        .unwrap_or(cargo_args.len());
+    let before = &cargo_args[..sep_pos];
+    let after = &cargo_args[sep_pos..];
+
+    let mut user_pkgs: Vec<String> = Vec::new();
+    let mut user_workspace = false;
+    let mut excludes: BTreeSet<String> = BTreeSet::new();
+    let mut stripped_before: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < before.len() {
+        let tok = before[i].as_str();
+        if tok == "--workspace" || tok == "--all" {
+            user_workspace = true;
+            i += 1;
+        } else if tok == "-p" || tok == "--package" {
+            if let Some(val) = before.get(i + 1) {
+                user_pkgs.push(val.clone());
+                i += 2;
+            } else {
+                stripped_before.push(tok.to_string());
+                i += 1;
+            }
+        } else if let Some(val) = tok.strip_prefix("--package=") {
+            user_pkgs.push(val.to_string());
+            i += 1;
+        } else if tok == "--exclude" {
+            if let Some(val) = before.get(i + 1) {
+                excludes.insert(val.clone());
+                i += 2;
+            } else {
+                stripped_before.push(tok.to_string());
+                i += 1;
+            }
+        } else if let Some(val) = tok.strip_prefix("--exclude=") {
+            excludes.insert(val.to_string());
+            i += 1;
+        } else {
+            stripped_before.push(tok.to_string());
+            i += 1;
+        }
+    }
+
+    let norm_cwd = xqua_intel::normalize_fs_path(cwd);
+    let all_members: Vec<String> = ws.members.iter().map(|m| m.name.clone()).collect();
+    let cwd_member = ws
+        .members
+        .iter()
+        .filter(|m| norm_cwd.starts_with(xqua_intel::normalize_fs_path(&m.dir)))
+        .max_by_key(|m| m.dir.components().count())
+        .map(|m| m.name.clone());
+
+    let base_scope: BTreeSet<String> = if !user_pkgs.is_empty() {
+        user_pkgs.into_iter().collect()
+    } else if user_workspace {
+        all_members.into_iter().collect()
+    } else if let Some(member) = cwd_member {
+        BTreeSet::from([member])
+    } else if let Some(defaults) = default_members {
+        let norm_defaults: BTreeSet<PathBuf> = defaults
+            .iter()
+            .map(|p| xqua_intel::normalize_fs_path(p))
+            .collect();
+        ws.members
+            .iter()
+            .filter(|m| norm_defaults.contains(&xqua_intel::normalize_fs_path(&m.dir)))
+            .map(|m| m.name.clone())
+            .collect()
+    } else {
+        all_members.into_iter().collect()
+    };
+
+    let affected_set: BTreeSet<&str> = affected_packages.iter().map(String::as_str).collect();
+    let surviving: Vec<String> = base_scope
+        .into_iter()
+        .filter(|pkg| !excludes.contains(pkg) && affected_set.contains(pkg.as_str()))
+        .collect();
+
+    if surviving.is_empty() {
+        return Ok(None);
+    }
+
+    let mut out = stripped_before;
+    for pkg in surviving {
+        out.push("-p".to_string());
+        out.push(pkg);
+    }
+    out.extend(after.iter().cloned());
+    Ok(Some(out))
+}
+
 #[cfg(feature = "test-hooks")]
 fn maybe_dev_kill_after(stage: &str) {
     if std::env::var("XQUA_TEST_HOOKS").ok().as_deref() == Some("1")
@@ -1168,6 +1591,9 @@ mod tests {
                 input: None,
                 json: true,
                 lock_timeout: None,
+                affected: false,
+                base: None,
+                parse_error: None,
             })
         );
 
@@ -1201,6 +1627,9 @@ mod tests {
                 input: Some("sess1".into()),
                 json: true,
                 lock_timeout: Some(5),
+                affected: false,
+                base: None,
+                parse_error: None,
             })
         );
 
@@ -1217,6 +1646,9 @@ mod tests {
                 input: None,
                 json: false,
                 lock_timeout: None,
+                affected: false,
+                base: None,
+                parse_error: None,
             })
         );
 
@@ -1234,6 +1666,9 @@ mod tests {
                 input: None,
                 json: false,
                 lock_timeout: None,
+                affected: false,
+                base: None,
+                parse_error: None,
             })
         );
 
@@ -1252,6 +1687,9 @@ mod tests {
                 input: None,
                 json: false,
                 lock_timeout: None,
+                affected: false,
+                base: None,
+                parse_error: None,
             })
         );
 
@@ -1279,7 +1717,38 @@ mod tests {
                 input: None,
                 json: false,
                 lock_timeout: None,
+                affected: false,
+                base: None,
+                parse_error: None,
             })
         );
+
+        // R10: --affected, --base <ref>, --base=<ref>, and missing --base value.
+        let aff = split_argv(&os(&[
+            "xqua",
+            "test",
+            "--affected",
+            "--base=HEAD~1",
+            "--json",
+            "--",
+            "--affected",
+        ]))
+        .unwrap();
+        assert!(aff.affected);
+        assert_eq!(aff.base.as_deref(), Some("HEAD~1"));
+        assert!(aff.json);
+        assert_eq!(aff.parse_error, None);
+        assert_eq!(aff.argv, vec!["xqua", "test", "--", "--affected"]);
+
+        let missing_base = split_argv(&os(&["xqua", "test", "--affected", "--base"])).unwrap();
+        assert_eq!(
+            missing_base.parse_error.as_ref().map(|(c, _)| *c),
+            Some("intel.bad_base_ref")
+        );
+
+        // --via --affected treats --affected as --via's value.
+        let via_guard = split_argv(&os(&["xqua", "test", "--via", "--affected"])).unwrap();
+        assert!(!via_guard.affected);
+        assert_eq!(via_guard.argv, vec!["xqua", "test", "--via", "--affected"]);
     }
 }

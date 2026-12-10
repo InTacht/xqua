@@ -4,14 +4,14 @@ Repository law for `InTacht/xqua`. Zero em dashes (`\u2014`) in prose, comments,
 
 ## Repository Role
 
-`xqua` is InTacht's developer toolchain (`xqua` CLI, optional `xquad` daemon, and 19 workspace crates). Public binaries ship via GitHub Releases of `InTacht/xqua`; there is no hosted control plane or package registry, and no hosting credentials belong in this repository.
+`xqua` is InTacht's developer toolchain (`xqua` CLI, optional `xquad` daemon, and 20 workspace crates). Public binaries ship via GitHub Releases of `InTacht/xqua`; there is no hosted control plane or package registry, and no hosting credentials belong in this repository.
 
 ## Workspace Crates
 
 - **Simulation**: `xqua-rs` (zero-dep deterministic primitives), `xqua-sim` (campaign runner), `xqua-sim-packs` (simulated service packs).
 - **Platform and Storage**: `xqua-os` (single OS seam, ranked locks, process supervision, write-ahead barrier), `xqua-os-sim` (dev-only deterministic seam), `xqua-home` (home layout v2, `config.toml`), `xqua-cas` (BLAKE3 CAS, record packs, run journal), `xqua-record` (evidence chain, event log, receipts).
 - **Workspaces and Sessions**: `xqua-git` (canonical repo IDs, bare mirrors), `xqua-workspace` (`xqua.toml`, checkouts), `xqua-session` (worktrees, total transition table, gated landing).
-- **Execution and Rust Toolchain**: `xqua-build` (action keys, scheduler, ephemeral runner), `xqua-daemon` (`xquad` Unix-socket scheduler), `xqua-eco-rust` (manifests, `Cargo.lock` v3/v4, `xqua.lock`, toolchains), `xqua-fetch` (sparse registry fetch, safe tar extraction), `xqua-bridge` (`--via cargo` bridge), `xqua-engine` (native `build`/`check`/`test` engine + shared registry store).
+- **Execution and Rust Toolchain**: `xqua-build` (action keys, scheduler, ephemeral runner), `xqua-daemon` (`xquad` Unix-socket scheduler), `xqua-eco-rust` (manifests, `Cargo.lock` v3/v4, `xqua.lock`, toolchains), `xqua-fetch` (sparse registry fetch, safe tar extraction), `xqua-bridge` (`--via cargo` bridge), `xqua-engine` (native `build`/`check`/`test` engine + shared registry store), `xqua-intel` (offline per-commit Rust symbol index, in-memory overlay, and conservative affected-test analysis).
 - **CLI and Fixtures**: `xqua-cli` (`xqua` binary), `xqua-test-support` (test-only homes and HTTP/1.1 fixture registry).
 
 See [docs/architecture.md](docs/architecture.md) for the complete crate table and dependency graph.
@@ -26,7 +26,7 @@ See [docs/architecture.md](docs/architecture.md) for the complete crate table an
    - Production fsyncs go through `sync_handle`, `sync_dir_path`, or `Fs` (`test_fsync_only_through_os`). Read-only probes go through `xqua_os::spawn_probe` (`test_spawn_sites_enumerated`).
 3. **Global lock rank order (`10`..`90`)**:
    - Ranked locks (`std::fs::File`) are derived from path in `crates/xqua-os/src/lock.rs` and acquired in strictly ascending order:
-     `10` `.migrate.lock`, `15` `registry/locks/crate/*`, `19` `build/shared/turnstile.lock`, `20` `state/roots.lock`, `21` `build/vendor/locks/*`, `22` `state/xqua-lock.lock`, `23` `build/shared/store.lock`, `24` `registry/locks/index/*`, `25` `state/registry.lock`, `26` `build/engine/locks/*`, `27` `build/cargo/locks/*`, `28` `build/actions/*/lock`, `30` `cas/gc.lock`, `35` `run/slots/*`, `50` `cas/locks/*/*`, `60` `cas/packs/*.lock`, `70` `sessions/*/.lock`, `80` `evidence/log.lock`, `90` `events/log.lock`.
+     `10` `.migrate.lock`, `15` `registry/locks/crate/*`, `19` `build/shared/turnstile.lock`, `20` `state/roots.lock`, `21` `build/vendor/locks/*`, `22` `state/xqua-lock.lock`, `23` `build/shared/store.lock`, `24` `registry/locks/index/*`, `25` `state/registry.lock`, `26` `build/engine/locks/*`, `27` `build/cargo/locks/*`, `28` `build/actions/*/lock`, `30` `cas/gc.lock`, `31` `intel/locks/gc.lock`, `32` `intel/locks/<2-hex>.lock`, `35` `run/slots/*`, `50` `cas/locks/*/*`, `60` `cas/packs/*.lock`, `70` `sessions/*/.lock`, `80` `evidence/log.lock`, `90` `events/log.lock`.
    - Engine worker threads enforce `rank_floor(28)`. Shared claims and daemon locks (`run/xquad.instance.lock`, `run/xquad.lock`) are unranked try-only locks.
 4. **Dependency DAG guard (`crates/xqua-cas/tests/dag.rs`)**:
    - `test_dag_no_sim_in_production` verifies every crate's `Cargo.toml` against a closed allowlist: `xqua-rs` has zero dependencies, `xqua-os-sim` is dev-only, `xqua-fetch` is the only library crate with a network client (`xqua-cli` also uses `ureq`, for `xqua upgrade` alone), and `xqua-git`/`xqua-eco-rust` use `xqua-cas` only for hashing.

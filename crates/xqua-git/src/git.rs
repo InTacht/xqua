@@ -6,7 +6,7 @@
 //! written.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::{self, BufRead, BufReader, BufWriter, Read, Write},
     path::{Component, Path, PathBuf},
     process::{ChildStdout, Command, Output, Stdio},
@@ -19,7 +19,7 @@ use xqua_os::{Error, FileMode, Fs, Host, Result, atomic_write};
 use crate::{
     ids::{
         GitRef, RepoId, safe_path_arg, validate_fetch_target, validate_oid, validate_oid_or_zero,
-        validate_ref_full,
+        validate_plain_arg, validate_ref_full,
     },
     meta::{RepoKind, RepoMeta, SourceRef},
     origin::{SourceInput, canonical_origin_key, parse_source},
@@ -29,7 +29,7 @@ use crate::{
 /// `base_commit` when verifying a rebased root tree during `session reconcile`.
 pub const MAX_RECONCILE_SCAN: usize = 256;
 
-/// One file in HEAD's tree, as `git ls-tree -r` reports it.
+/// One file in a git tree, as `git ls-tree -r` reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeadFile {
     /// Relative path, `/` separated.
@@ -38,6 +38,43 @@ pub struct HeadFile {
     pub mode: String,
     /// Blob object id.
     pub oid: String,
+}
+
+/// Worktree change kind relative to a base commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DiffStatus {
+    /// Added relative to base (committed or staged).
+    Added,
+    /// Modified relative to base (committed, staged, or unstaged).
+    Modified,
+    /// Deleted relative to base.
+    Deleted,
+    /// File type changed (for example regular file to symlink).
+    TypeChanged,
+    /// Untracked non-ignored file in the working tree.
+    Untracked,
+}
+
+impl DiffStatus {
+    /// Stable lowercase spelling for JSON output.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DiffStatus::Added => "added",
+            DiffStatus::Modified => "modified",
+            DiffStatus::Deleted => "deleted",
+            DiffStatus::TypeChanged => "type_changed",
+            DiffStatus::Untracked => "untracked",
+        }
+    }
+}
+
+/// One changed path in a worktree relative to a base commit.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DiffEntry {
+    /// Repo-relative POSIX path (`/` separated).
+    pub path: String,
+    /// Change kind.
+    pub status: DiffStatus,
 }
 
 /// What one `add_source` did beyond the metadata update.
@@ -436,6 +473,191 @@ impl<'a> Git<'a> {
         Ok((commit.trim().to_string(), tree.trim().to_string()))
     }
 
+    /// Resolve the git worktree toplevel directory (`rev-parse --show-toplevel`),
+    /// returning `None` when `worktree` is not inside a git repository.
+    pub fn toplevel(&self, worktree: &Path) -> Result<Option<PathBuf>> {
+        let output = self.run(
+            &[
+                "-C".to_string(),
+                safe_path_arg(worktree)?,
+                "rev-parse".to_string(),
+                "--show-toplevel".to_string(),
+            ],
+            None,
+        )?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let text = std::str::from_utf8(&output.stdout)
+            .map_err(|_| Error::invariant("repo.git_failed", "git toplevel path is not UTF-8"))?;
+        let trimmed = text.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(xqua_os::simplify_windows_verbatim(PathBuf::from(
+            trimmed,
+        ))))
+    }
+
+    /// Resolve a git revision `spec` in `worktree` to `(commit_oid, tree_oid)`,
+    /// returning `Ok(None)` when `spec` does not resolve to a commit (including
+    /// an unborn `HEAD` or a non-git directory).
+    pub fn rev_parse_commit(
+        &self,
+        worktree: &Path,
+        spec: &str,
+    ) -> Result<Option<(String, String)>> {
+        validate_plain_arg(spec)?;
+        let worktree_arg = safe_path_arg(worktree)?;
+        let commit_out = self.run(
+            &[
+                "-C".to_string(),
+                worktree_arg.clone(),
+                "rev-parse".to_string(),
+                "--verify".to_string(),
+                "--quiet".to_string(),
+                format!("{spec}^{{commit}}"),
+            ],
+            None,
+        )?;
+        if !commit_out.status.success() {
+            return Ok(None);
+        }
+        let commit = String::from_utf8_lossy(&commit_out.stdout)
+            .trim()
+            .to_string();
+        if commit.is_empty() || validate_oid(&commit).is_err() {
+            return Ok(None);
+        }
+        let tree_out = self.run(
+            &[
+                "-C".to_string(),
+                worktree_arg,
+                "rev-parse".to_string(),
+                "--verify".to_string(),
+                "--quiet".to_string(),
+                format!("{commit}^{{tree}}"),
+            ],
+            None,
+        )?;
+        if !tree_out.status.success() {
+            return Ok(None);
+        }
+        let tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+        if tree.is_empty() || validate_oid(&tree).is_err() {
+            return Ok(None);
+        }
+        Ok(Some((commit, tree)))
+    }
+
+    /// Every file in `rev`'s tree, recursive, with its git mode and blob id.
+    /// `rev` must be `"HEAD"` or a validated 40- or 64-hex object id.
+    pub fn ls_tree(&self, worktree: &Path, rev: &str) -> Result<Vec<HeadFile>> {
+        if rev != "HEAD" {
+            validate_oid(rev)?;
+        }
+        let args = [
+            "-C".to_string(),
+            safe_path_arg(worktree)?,
+            "ls-tree".to_string(),
+            "-r".to_string(),
+            "-z".to_string(),
+            rev.to_string(),
+        ];
+        let output = self.run(&args, None)?;
+        if !output.status.success() {
+            return Err(self.command_error(&args, &output));
+        }
+        let text = std::str::from_utf8(&output.stdout).map_err(|_| {
+            Error::invariant("repo.git_failed", "git ls-tree emitted non-UTF-8 output")
+        })?;
+        let mut files = Vec::new();
+        for entry in text.split('\0').filter(|entry| !entry.is_empty()) {
+            let Some((meta, path)) = entry.split_once('\t') else {
+                return Err(Error::invariant(
+                    "repo.git_failed",
+                    "git ls-tree emitted a malformed entry",
+                ));
+            };
+            let mut fields = meta.split(' ');
+            let (Some(mode), Some(_kind), Some(oid)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                return Err(Error::invariant(
+                    "repo.git_failed",
+                    "git ls-tree emitted a malformed header",
+                ));
+            };
+            files.push(HeadFile {
+                path: path.to_string(),
+                mode: mode.to_string(),
+                oid: oid.to_string(),
+            });
+        }
+        Ok(files)
+    }
+
+    /// Changed tracked files (`git diff --name-status -z --no-ext-diff --no-textconv --no-renames <base_oid>`)
+    /// plus untracked non-ignored files (`git ls-files -z --others --exclude-standard`).
+    /// Returned entries are sorted by repo-relative POSIX path with no duplicates.
+    pub fn worktree_diff_status(&self, worktree: &Path, base_oid: &str) -> Result<Vec<DiffEntry>> {
+        validate_oid(base_oid)?;
+        let worktree_arg = safe_path_arg(worktree)?;
+        let diff_args = [
+            "-C".to_string(),
+            worktree_arg.clone(),
+            "diff".to_string(),
+            "--name-status".to_string(),
+            "-z".to_string(),
+            "--no-ext-diff".to_string(),
+            "--no-textconv".to_string(),
+            "--no-renames".to_string(),
+            base_oid.to_string(),
+        ];
+        let diff_out = self.run(&diff_args, None)?;
+        if !diff_out.status.success() {
+            return Err(self.command_error(&diff_args, &diff_out));
+        }
+        let mut map: BTreeMap<String, DiffStatus> = BTreeMap::new();
+        for entry in parse_worktree_diff_name_status(&diff_out.stdout)? {
+            map.insert(entry.path, entry.status);
+        }
+
+        let ls_args = [
+            "-C".to_string(),
+            worktree_arg,
+            "ls-files".to_string(),
+            "-z".to_string(),
+            "--others".to_string(),
+            "--exclude-standard".to_string(),
+        ];
+        let ls_out = self.run(&ls_args, None)?;
+        if !ls_out.status.success() {
+            return Err(self.command_error(&ls_args, &ls_out));
+        }
+        for raw in ls_out.stdout.split(|byte| *byte == 0) {
+            if raw.is_empty() {
+                continue;
+            }
+            let path = String::from_utf8(raw.to_vec()).map_err(|_| {
+                Error::invariant("repo.git_failed", "git ls-files path is not UTF-8")
+            })?;
+            match map.get(&path).copied() {
+                Some(DiffStatus::Deleted) => {
+                    map.insert(path, DiffStatus::Modified);
+                }
+                Some(_) => {}
+                None => {
+                    map.insert(path, DiffStatus::Untracked);
+                }
+            }
+        }
+        Ok(map
+            .into_iter()
+            .map(|(path, status)| DiffEntry { path, status })
+            .collect())
+    }
+
     /// The default input set of a worktree: every tracked, untracked, and
     /// non-ignored file, NUL separated by git. Used by `xqua run` so the only
     /// place a git process is built stays this module.
@@ -461,41 +683,7 @@ impl<'a> Git<'a> {
 
     /// Every file in HEAD's tree, recursive, with its git mode and blob id.
     pub fn head_files(&self, worktree: &Path) -> Result<Vec<HeadFile>> {
-        let output = self.run_ok(
-            &[
-                "-C".to_string(),
-                safe_path_arg(worktree)?,
-                "ls-tree".to_string(),
-                "-r".to_string(),
-                "-z".to_string(),
-                "HEAD".to_string(),
-            ],
-            None,
-        )?;
-        let mut files = Vec::new();
-        for entry in output.split('\0').filter(|entry| !entry.is_empty()) {
-            let Some((meta, path)) = entry.split_once('\t') else {
-                return Err(Error::invariant(
-                    "repo.git_failed",
-                    "git ls-tree emitted a malformed entry",
-                ));
-            };
-            let mut fields = meta.split(' ');
-            let (Some(mode), Some(_kind), Some(oid)) =
-                (fields.next(), fields.next(), fields.next())
-            else {
-                return Err(Error::invariant(
-                    "repo.git_failed",
-                    "git ls-tree emitted a malformed header",
-                ));
-            };
-            files.push(HeadFile {
-                path: path.to_string(),
-                mode: mode.to_string(),
-                oid: oid.to_string(),
-            });
-        }
-        Ok(files)
+        self.ls_tree(worktree, "HEAD")
     }
 
     /// Blob contents for `oids`, read with one `git cat-file --batch`.
@@ -1387,6 +1575,72 @@ fn diff_path(bytes: &[u8]) -> Result<String> {
         .map_err(|_| Error::invariant("session.diff_non_utf8", "git diff path is not UTF-8"))
 }
 
+/// Parse `git diff --name-status -z --no-renames` into typed status entries.
+pub(crate) fn parse_worktree_diff_name_status(stdout: &[u8]) -> Result<Vec<DiffEntry>> {
+    if stdout.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut parts: Vec<&[u8]> = stdout.split(|byte| *byte == 0).collect();
+    if parts.last().is_some_and(|part| part.is_empty()) {
+        parts.pop();
+    }
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < parts.len() {
+        let status = std::str::from_utf8(parts[index]).map_err(|_| {
+            Error::invariant("repo.git_failed", "git diff status token is not UTF-8")
+        })?;
+        let kind = status.as_bytes().first().copied().unwrap_or(0);
+        let scored = status.len() > 1
+            && status.as_bytes()[1..]
+                .iter()
+                .all(|byte| byte.is_ascii_digit());
+        let one = matches!(kind, b'A' | b'M' | b'D' | b'T' | b'U' | b'X') && status.len() == 1;
+        let two = matches!(kind, b'R' | b'C') && scored;
+        if !one && !two {
+            return Err(Error::invariant(
+                "repo.git_failed",
+                format!("unexpected git diff status {status:?}"),
+            ));
+        }
+        let needed = if two { 2 } else { 1 };
+        if index + needed >= parts.len() {
+            return Err(Error::invariant(
+                "repo.git_failed",
+                "git diff name-status record was truncated",
+            ));
+        }
+        if two {
+            let old = diff_path(parts[index + 1])?;
+            let new = diff_path(parts[index + 2])?;
+            if kind == b'R' {
+                out.push(DiffEntry {
+                    path: old,
+                    status: DiffStatus::Deleted,
+                });
+            }
+            out.push(DiffEntry {
+                path: new,
+                status: DiffStatus::Added,
+            });
+        } else {
+            let path = diff_path(parts[index + 1])?;
+            let mapped = match kind {
+                b'A' => DiffStatus::Added,
+                b'D' => DiffStatus::Deleted,
+                b'T' => DiffStatus::TypeChanged,
+                _ => DiffStatus::Modified,
+            };
+            out.push(DiffEntry {
+                path,
+                status: mapped,
+            });
+        }
+        index += 1 + needed;
+    }
+    Ok(out)
+}
+
 impl GitStore for Git<'_> {
     fn add_source(&self, meta: &mut RepoMeta, path_or_url: &str, fetch_origin: bool) -> Result<()> {
         self.add_source_report(meta, path_or_url, fetch_origin)
@@ -1781,6 +2035,113 @@ mod diff_paths_tests {
                 .expect_err("too long")
                 .code,
             "git.bad_arg"
+        );
+    }
+
+    #[test]
+    fn intel_git_helpers_cover_toplevel_rev_parse_ls_tree_and_worktree_diff() {
+        let dir = xqua_test_support::scratch("intel-git-helpers");
+        let home_dir = dir.join("home");
+        fs::create_dir_all(&home_dir).expect("home");
+        let env = MapEnv::new().with_var("XQUA_HOME", home_dir.to_string_lossy().into_owned());
+        let host = Host::real();
+        let home = Home::resolve(&env, &host).expect("home");
+        home.ensure(&host).expect("ensure");
+        let git_store = Git::new(&home, &host);
+
+        // Non-git directory returns None for toplevel and rev_parse_commit.
+        let non_git = dir.join("not-a-repo");
+        fs::create_dir_all(&non_git).expect("non_git");
+        assert_eq!(git_store.toplevel(&non_git).expect("toplevel"), None);
+        assert_eq!(
+            git_store.rev_parse_commit(&non_git, "HEAD").expect("rev"),
+            None
+        );
+
+        // Unborn repo has toplevel but HEAD resolves to None.
+        let repo = dir.join("repo");
+        fs::create_dir_all(&repo).expect("repo");
+        git(&["init", "-b", "main"], Some(&repo));
+        assert!(git_store.toplevel(&repo).expect("toplevel").is_some());
+        assert_eq!(
+            git_store.rev_parse_commit(&repo, "HEAD").expect("unborn"),
+            None
+        );
+
+        // First commit.
+        fs::write(repo.join(".gitignore"), "ignored.txt\n").expect("gitignore");
+        fs::write(repo.join("keep.rs"), "pub fn a() {}\n").expect("keep");
+        fs::write(repo.join("mod_me.rs"), "pub fn b() {}\n").expect("mod");
+        fs::write(repo.join("del_me.rs"), "pub fn c() {}\n").expect("del");
+        fs::write(repo.join("mv_old.rs"), "pub fn d() {}\n").expect("mv");
+        git(&["add", "-A"], Some(&repo));
+        git(&["commit", "-m", "c1"], Some(&repo));
+        let (c1, t1) = git_store
+            .rev_parse_commit(&repo, "HEAD")
+            .expect("rev c1")
+            .expect("some c1");
+        assert_eq!(c1.len(), 40);
+        assert_eq!(t1.len(), 40);
+
+        // Bad ref fails cleanly to None; option injection fails with git.bad_arg.
+        assert_eq!(
+            git_store
+                .rev_parse_commit(&repo, "nonexistent_ref")
+                .expect("missing"),
+            None
+        );
+        assert_eq!(
+            git_store
+                .rev_parse_commit(&repo, "--all")
+                .expect_err("option")
+                .code,
+            "git.bad_arg"
+        );
+
+        let tree_files = git_store.ls_tree(&repo, &c1).expect("ls_tree");
+        assert!(tree_files.iter().any(|f| f.path == "keep.rs"));
+
+        // Dirty edits: modify, delete, git mv (rename split into D+A), staged add, untracked, ignored.
+        fs::write(repo.join("mod_me.rs"), "pub fn b() -> i32 { 1 }\n").expect("edit");
+        fs::remove_file(repo.join("del_me.rs")).expect("rm");
+        git(&["mv", "mv_old.rs", "mv_new.rs"], Some(&repo));
+        fs::write(repo.join("staged_new.rs"), "pub fn s() {}\n").expect("staged");
+        git(&["add", "staged_new.rs"], Some(&repo));
+        fs::write(repo.join("untracked.rs"), "pub fn u() {}\n").expect("untracked");
+        fs::write(repo.join("ignored.txt"), "skip\n").expect("ignored");
+
+        let diff = git_store
+            .worktree_diff_status(&repo, &c1)
+            .expect("worktree_diff_status");
+        use super::{DiffEntry, DiffStatus};
+        assert_eq!(
+            diff,
+            vec![
+                DiffEntry {
+                    path: "del_me.rs".into(),
+                    status: DiffStatus::Deleted
+                },
+                DiffEntry {
+                    path: "mod_me.rs".into(),
+                    status: DiffStatus::Modified
+                },
+                DiffEntry {
+                    path: "mv_new.rs".into(),
+                    status: DiffStatus::Added
+                },
+                DiffEntry {
+                    path: "mv_old.rs".into(),
+                    status: DiffStatus::Deleted
+                },
+                DiffEntry {
+                    path: "staged_new.rs".into(),
+                    status: DiffStatus::Added
+                },
+                DiffEntry {
+                    path: "untracked.rs".into(),
+                    status: DiffStatus::Untracked
+                },
+            ]
         );
     }
 }

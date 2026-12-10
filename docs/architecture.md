@@ -1,6 +1,6 @@
 # Architecture
 
-`xqua` is organized as a 19-crate Rust workspace (edition 2024, MSRV 1.97) backing a single user-facing CLI (`xqua`) and an optional Unix-socket daemon (`xquad`). Every production subsystem separates pure domain logic from operating-system side effects behind a single injected seam (`xqua_os::Host`), uses one framed BLAKE3 content-ID scheme, and enforces a strict global file-lock rank order at runtime.
+`xqua` is organized as a 20-crate Rust workspace (edition 2024, MSRV 1.97) backing a single user-facing CLI (`xqua`) and an optional Unix-socket daemon (`xquad`). Every production subsystem separates pure domain logic from operating-system side effects behind a single injected seam (`xqua_os::Host`), uses one framed BLAKE3 content-ID scheme, and enforces a strict global file-lock rank order at runtime.
 
 ## Workspace Layout and Dependency DAG
 
@@ -23,6 +23,7 @@
 | `xqua-fetch` | Library | `#![forbid(unsafe_code)]` | Sole crate permitted network access: sparse crates.io index client, verified tarball download, safe extraction into CAS trees, package records, and fetch roots. |
 | `xqua-bridge` | Library | Safe Rust | `--via cargo` compatibility bridge: plan/refusal checks, read-only vendor directory, per-checkout cargo build directory, GC, and receipts. |
 | `xqua-engine` | Library | `#![forbid(unsafe_code)]` | Native content-keyed build and test engine (`xqua build`, `check`, `test`): unit graph, keys, capacity grants, jobserver FIFO, stat caches, shared registry output store, doctests, and binary uplift. |
+| `xqua-intel` | Library | `#![forbid(unsafe_code)]` | Offline per-commit Rust symbol index (`<home>/intel/commits/`), pure `GitTreeFs` commit indexing, in-memory worktree overlay, and conservative affected-test impact analysis (`xqua intel`, `xqua test --affected`). |
 | `xqua-cli` | `xqua` binary | Safe Rust | Top-level CLI dispatch, JSON envelope (`v: 1`), supervisor entrypoint, and self-update (`xqua upgrade`). |
 | `xqua-test-support` | Test-only library | Safe Rust | Isolated target-directory homes, lock fixtures, and `std`-only HTTP/1.1 fixture registry. Zero production dependencies. |
 
@@ -33,6 +34,7 @@ xqua-cli
  ├── xqua-sim ── xqua-rs (zero deps)
  ├── xqua-daemon ── xqua-build
  ├── xqua-session ── xqua-workspace ── xqua-git ── (xqua-cas hash only)
+ ├── xqua-intel ── xqua-eco-rust, xqua-git, xqua-home, (xqua-cas hash only)
  ├── xqua-engine ── xqua-bridge ── xqua-fetch ── xqua-eco-rust ── (xqua-cas hash only)
  └── xqua-record ── xqua-cas ── xqua-home ── xqua-os (libc / windows-sys)
 
@@ -157,6 +159,10 @@ Canonical JSON (`canonical_json`) encodes UTF-8 with lexicographically sorted ke
 | `xqua/script-out/v1` | 64 | Build script directives + `OUT_DIR` digest |
 | `xqua/engine-tree/v1` | 64 | Directory tree digest for engine inputs |
 | `xqua/shared-outputs/v1` | 64 | Shared compile output digest |
+| `xqua/intel-base/v1` | 32 | Per-commit base index cache key (`<home>/intel/commits/<key>.json`) |
+| `xqua/intel-payload/v1` | 64 | Canonical JSON integrity hash for `BaseIndexFile` |
+| `xqua/intel-file/v1` | 64 | Source file content digest in `FileIndex` |
+| `xqua/intel-nontest/v1` | 64 | Span-independent non-`#[cfg(test)]` AST digest |
 
 `session_id` is 16 OS-random bytes encoded as 32 lowercase hex characters.
 
@@ -181,6 +187,8 @@ Contended blocking waits (`lock_with`) block in the kernel on a duplicate file d
 | `27` | `build/cargo/locks/<buildkey>.lock` | `--via cargo` per-checkout build directory |
 | `28` | `build/actions/<key>/lock` | Single action key execution and result publication (inherited by supervisor group) |
 | `30` | `cas/gc.lock` | CAS mark-and-sweep garbage collection |
+| `31` | `intel/locks/gc.lock` | Code-intelligence base index LRU eviction |
+| `32` | `intel/locks/<2-hex>.lock` | Per-shard code-intelligence base index read/build/heal |
 | `35` | `run/slots/<n>.lock` | Cross-process job concurrency slot |
 | `50` | `cas/locks/<k[0..2]>/<k>` | CAS blob or tree publish/verify lock |
 | `60` | `cas/packs/<pack_id>.lock` | CAS record pack append/truncate/quarantine |

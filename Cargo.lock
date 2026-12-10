@@ -1007,6 +1007,7 @@ dependencies = [
  "xqua-fetch",
  "xqua-git",
  "xqua-home",
+ "xqua-intel",
  "xqua-os",
  "xqua-record",
  "xqua-session",
@@ -1097,6 +1098,23 @@ dependencies = [
  "toml_edit",
  "xqua-os",
  "xqua-os-sim",
+]
+
+[[package]]
+name = "xqua-intel"
+version = "0.2.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_json",
+ "syn",
+ "xqua-cas",
+ "xqua-eco-rust",
+ "xqua-git",
+ "xqua-home",
+ "xqua-os",
+ "xqua-test-support",
 ]
 
 [[package]]

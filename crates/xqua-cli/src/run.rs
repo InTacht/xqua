@@ -740,6 +740,19 @@ struct PreparedGate {
     head_tree: xqua_cas::TreeHash,
 }
 
+fn gate_argv_carries_affected(argv: &[String]) -> bool {
+    if argv.len() < 2 || argv[0] != "xqua" {
+        return false;
+    }
+    if !matches!(argv[1].as_str(), "build" | "check" | "test" | "clippy") {
+        return false;
+    }
+    argv[2..]
+        .iter()
+        .take_while(|token| token.as_str() != "--")
+        .any(|token| token == "--affected" || token == "--base" || token.starts_with("--base="))
+}
+
 fn prepare_gate(
     home: &Home,
     host: &Host<'_>,
@@ -780,6 +793,13 @@ fn prepare_gate(
                 "gate {name} is declared as {:?}, not {:?}",
                 gate.argv, args.command
             ),
+        ));
+    }
+    // R9: centrally refuse --affected or --base before `--` on any declared gate argv.
+    if gate_argv_carries_affected(&gate.argv) {
+        return Err(Error::usage(
+            "gate.affected_forbidden",
+            "a gate run never accepts --affected or --base; gates must test the full declared scope",
         ));
     }
     let git = Git::new(home, host);

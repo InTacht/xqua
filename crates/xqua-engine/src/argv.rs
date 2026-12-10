@@ -2,9 +2,43 @@
 //! exact argument set the engine accepts. Anything else refuses
 //! `conformance.argv_unsupported` naming the token and `--via cargo`.
 
+use std::collections::BTreeSet;
+
 use xqua_os::{Error, Result};
 
 use crate::Mode;
+
+/// Target kind for affected-test filtering in `Mode::Test`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AffectedTargetKind {
+    Lib,
+    Bin,
+    Test,
+    Doctest,
+}
+
+/// One runnable test target allowed by `xqua test --affected`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AffectedTarget {
+    pub package: String,
+    pub kind: AffectedTargetKind,
+    pub name: String,
+}
+
+/// Filter applied to `Mode::Test` root targets before interning into the unit graph (R8).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AffectedFilter {
+    pub targets: BTreeSet<AffectedTarget>,
+}
+
+impl AffectedFilter {
+    /// True if `(package, kind, name)` is included in the affected target set.
+    pub fn contains(&self, package: &str, kind: AffectedTargetKind, name: &str) -> bool {
+        self.targets
+            .iter()
+            .any(|target| target.package == package && target.kind == kind && target.name == name)
+    }
+}
 
 /// A parsed engine invocation. Built only by [`parse_engine_argv`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +69,8 @@ pub struct EngineArgs {
     pub(crate) argv: Vec<String>,
     /// Enforce that the resolved build graph selects exactly one root binary.
     pub single_bin: bool,
+    /// Optional affected-test filter attached by `xqua test --affected` (R8).
+    pub affected_filter: Option<AffectedFilter>,
 }
 
 impl EngineArgs {
@@ -110,6 +146,7 @@ impl EngineArgs {
             clippy_args: Vec::new(),
             argv,
             single_bin: true,
+            affected_filter: None,
         })
     }
 
@@ -159,6 +196,16 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         Some(pos) => &rest[..pos],
         None => rest,
     };
+    // R9: reject --affected / --base in declared gate argvs before the --via early return.
+    if before_sep
+        .iter()
+        .any(|token| token == "--affected" || token == "--base" || token.starts_with("--base="))
+    {
+        return Err(Error::usage(
+            "gate.affected_forbidden",
+            "a gate run never accepts --affected or --base; gates must test the full declared scope",
+        ));
+    }
     if before_sep
         .iter()
         .any(|token| token == "--via" || token.starts_with("--via="))
@@ -191,6 +238,7 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         clippy_args: Vec::new(),
         argv: argv.to_vec(),
         single_bin: false,
+        affected_filter: None,
     };
     let mut index = 0;
     let value = |index: &mut usize, token: &str| -> Result<String> {
@@ -496,6 +544,25 @@ mod tests {
         }
         let error = parse_engine_argv(&argv("xqua build --json")).unwrap_err();
         assert_eq!(error.code, "gate.bridge_argv");
+
+        // R9: --affected and --base before -- are forbidden in gate argvs (even with --via cargo).
+        for bad in [
+            "xqua test --affected",
+            "xqua test --base HEAD",
+            "xqua test --base=HEAD",
+            "xqua test --via cargo --affected",
+            "xqua test --affected --via cargo",
+        ] {
+            let err = parse_engine_argv(&argv(bad)).unwrap_err();
+            assert_eq!(err.code, "gate.affected_forbidden", "{bad}");
+            assert_eq!(err.exit, 1);
+        }
+        // After `--`, --affected / --base belong to the test harness, not xqua.
+        assert!(
+            parse_engine_argv(&argv("xqua test -- --affected --base HEAD"))
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
