@@ -69,7 +69,9 @@ jobs:
   build:
     name: Build ${{ matrix.triple }}
     needs: channel
-    runs-on: ${{ matrix.os }}
+    # Same-repo macOS release builds use Blacksmith to avoid GitHub macos-15
+    # queue timeouts; forks fall back to GitHub-hosted macos-15.
+    runs-on: ${{ matrix.os == 'macos-15' && github.repository == 'InTacht/xqua' && 'blacksmith-6vcpu-macos-15' || matrix.os }}
     permissions:
       contents: read
     strategy:
