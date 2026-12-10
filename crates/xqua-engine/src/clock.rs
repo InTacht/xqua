@@ -16,41 +16,48 @@ pub(crate) struct Stat {
     pub(crate) executable: bool,
 }
 
-/// `stat` without following a final symlink's absence: a missing path is
+/// `stat` following a final symlink when present: a missing path is
 /// `Ok(None)`, and so is a path through a regular file (`ENOTDIR`, as for a
 /// script's `../.git/HEAD` in a linked worktree whose `.git` is a file).
-#[cfg(unix)]
 pub(crate) fn stat(path: &Path) -> io::Result<Option<Stat>> {
-    use std::os::unix::fs::MetadataExt;
-    match std::fs::metadata(path) {
-        Ok(meta) => Ok(Some(Stat {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            size: meta.size(),
-            mtime_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
-            ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
-            is_dir: meta.is_dir(),
-            executable: meta.mode() & 0o111 != 0,
-        })),
-        Err(error) if absent(&error) => Ok(None),
-        Err(error) => Err(error),
+    let Some(mut st) = xqua_os::file_stat(path)? else {
+        return Ok(None);
+    };
+    if st.is_symlink {
+        match std::fs::canonicalize(path) {
+            Ok(target) => match xqua_os::file_stat(&target)? {
+                Some(target_st) => st = target_st,
+                None => return Ok(None),
+            },
+            Err(error) if absent(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        }
     }
+    Ok(Some(Stat {
+        dev: st.dev,
+        ino: st.ino,
+        size: st.size,
+        mtime_ns: st.mtime_ns,
+        ctime_ns: st.ctime_ns,
+        is_dir: st.is_dir,
+        executable: st.mode & 0o111 != 0,
+    }))
 }
 
 /// The path does not exist: not found, or a component is not a directory.
 pub(crate) fn absent(error: &io::Error) -> bool {
-    matches!(
+    let common = matches!(
         error.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-    )
-}
-
-#[cfg(not(unix))]
-pub(crate) fn stat(_path: &Path) -> io::Result<Option<Stat>> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "the native engine runs on Linux only",
-    ))
+    );
+    #[cfg(windows)]
+    {
+        common || matches!(error.raw_os_error(), Some(2 | 3 | 123 | 267))
+    }
+    #[cfg(not(windows))]
+    {
+        common
+    }
 }
 
 /// A rewritten sentinel: its device and its fresh mtime.

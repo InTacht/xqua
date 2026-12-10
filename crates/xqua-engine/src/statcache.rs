@@ -76,7 +76,7 @@ impl StatCache {
         }
         let tmp = self.path.with_extension("tmp");
         std::fs::write(&tmp, keys::canon(&self.entries))?;
-        std::fs::rename(&tmp, &self.path)
+        xqua_os::replace_file(&tmp, &self.path)
     }
 
     fn sentinel(&self, dev: u64) -> Option<&Sentinel> {
@@ -200,7 +200,7 @@ impl StatCache {
                         .strip_prefix(root)
                         .unwrap_or(&path)
                         .to_string_lossy()
-                        .into_owned();
+                        .replace('\\', "/");
                     files.push((rel, hashed.stat.executable, hashed.blob));
                 }
             }

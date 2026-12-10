@@ -1,0 +1,481 @@
+//! Cross-platform integration tests for the native build and test engine
+//! across Linux, macOS, and Windows.
+
+#![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    time::Duration,
+};
+
+use serde_json::Value;
+
+const BIN: &str = env!("CARGO_BIN_EXE_xqua");
+
+enum HostToolchain {
+    Channel(String),
+    Path(PathBuf),
+}
+
+fn unique(tag: &str) -> PathBuf {
+    let dir = xqua_test_support::scratch(tag);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("scratch");
+    dir
+}
+
+fn write_home_config(home: &Path, sandbox: &str) {
+    fs::create_dir_all(home).expect("home");
+    fs::write(
+        home.join("config.toml"),
+        format!(
+            "[jobs]\ncpu = 2\nmem_bytes = 1073741824\nmem_per_job = 268435456\n\n\
+             [gc]\nbudget_bytes = 10737418240\ngrace_secs = 0\n\n\
+             [daemon]\nenabled = false\n\n\
+             [build]\nsandbox = \"{sandbox}\"\n"
+        ),
+    )
+    .expect("config");
+}
+
+fn write_file(path: &Path, body: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent");
+    }
+    fs::write(path, body).expect("write file");
+}
+
+fn command(home: &Path, cwd: &Path) -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.current_dir(cwd)
+        .env("XQUA_HOME", home)
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("XQUA_IN_ACTION")
+        .env_remove("XQUA_ACTION_KEY")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env_remove("RUSTC")
+        .env_remove("RUSTDOC")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_TARGET_TMPDIR")
+        .env_remove("CARGO_BUILD_JOBS")
+        .env_remove("CARGO_BUILD_TARGET")
+        .env_remove("CARGO_BUILD_WARNINGS");
+    cmd
+}
+
+fn xqua(home: &Path, cwd: &Path, args: &[&str]) -> Output {
+    command(home, cwd).args(args).output().expect("run xqua")
+}
+
+fn ok(output: &Output, what: &str) {
+    assert!(
+        output.status.success(),
+        "{what} failed ({:?}):\nstdout: {}\nstderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn json_stdout(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout was not JSON ({e}):\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+fn rustup_has_rustc(toolchain: &str) -> bool {
+    let Ok(out) = Command::new("rustup")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .args(["which", "--toolchain", toolchain, "rustc"])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let resolved = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    !resolved.is_empty() && Path::new(&resolved).is_file()
+}
+
+fn discover_host_toolchain() -> HostToolchain {
+    for var in ["RUST_ENGINE", "RUSTUP_TOOLCHAIN"] {
+        if let Ok(value) = std::env::var(var) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() && rustup_has_rustc(trimmed) {
+                return HostToolchain::Channel(trimmed.to_string());
+            }
+        }
+    }
+
+    if let Ok(out) = Command::new("rustup")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .args(["toolchain", "list"])
+        .output()
+        && out.status.success()
+    {
+        let mut entries: Vec<(String, bool)> = Vec::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some(name) = trimmed.split_whitespace().next() else {
+                continue;
+            };
+            let is_default = trimmed.contains("(default)");
+            if !entries.iter().any(|(seen, _)| seen == name) {
+                entries.push((name.to_string(), is_default));
+            }
+        }
+        let picked = entries
+            .iter()
+            .find(|(name, _)| name.starts_with("1.97.1") && rustup_has_rustc(name))
+            .or_else(|| {
+                entries
+                    .iter()
+                    .find(|(name, is_default)| *is_default && rustup_has_rustc(name))
+            })
+            .or_else(|| {
+                entries
+                    .iter()
+                    .find(|(name, _)| name.starts_with("stable") && rustup_has_rustc(name))
+            })
+            .or_else(|| entries.iter().find(|(name, _)| rustup_has_rustc(name)));
+        if let Some((name, _)) = picked {
+            return HostToolchain::Channel(name.clone());
+        }
+    }
+
+    if let Ok(out) = Command::new("rustup")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .args(["which", "rustc"])
+        .output()
+        && out.status.success()
+    {
+        let rustc = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        if let Some(sysroot) = rustc.parent().and_then(Path::parent)
+            && sysroot.is_dir()
+        {
+            return HostToolchain::Path(sysroot.to_path_buf());
+        }
+    }
+
+    if let Ok(out) = Command::new("rustc").args(["--print", "sysroot"]).output()
+        && out.status.success()
+    {
+        let sysroot = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        if sysroot.is_dir() {
+            return HostToolchain::Path(sysroot);
+        }
+    }
+
+    panic!("could not discover an installed host Rust toolchain via RUST_ENGINE, rustup, or PATH");
+}
+
+fn adopt_toolchain(home: &Path, ws: &Path) {
+    match discover_host_toolchain() {
+        HostToolchain::Channel(channel) => {
+            let out = xqua(
+                home,
+                ws,
+                &["toolchain", "resolve", "--channel", &channel, "--json"],
+            );
+            ok(&out, "xqua toolchain resolve --channel");
+        }
+        HostToolchain::Path(sysroot) => {
+            let escaped = serde_json::to_string(sysroot.to_string_lossy().as_ref())
+                .expect("escape sysroot path");
+            write_file(
+                &ws.join("rust-toolchain.toml"),
+                &format!("[toolchain]\npath = {escaped}\n"),
+            );
+            let out = xqua(home, ws, &["toolchain", "resolve", "--json"]);
+            ok(&out, "xqua toolchain resolve (path)");
+        }
+    }
+    assert!(ws.join("xqua.lock").is_file(), "xqua.lock must be created");
+}
+
+fn setup_portable_workspace(ws: &Path) {
+    write_file(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"macros\", \"corelib\", \"app\"]\n",
+    );
+
+    write_file(
+        &ws.join("macros/Cargo.toml"),
+        "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [lib]\nproc-macro = true\n",
+    );
+    write_file(
+        &ws.join("macros/src/lib.rs"),
+        "extern crate proc_macro;\n\n\
+         use proc_macro::TokenStream;\n\n\
+         #[proc_macro]\n\
+         pub fn answer(_input: TokenStream) -> TokenStream {\n    \
+             \"42u32\".parse().unwrap()\n\
+         }\n",
+    );
+
+    write_file(
+        &ws.join("corelib/Cargo.toml"),
+        "[package]\nname = \"corelib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\nmacros = { path = \"../macros\" }\n",
+    );
+    write_file(
+        &ws.join("corelib/build.rs"),
+        "use std::{env, fs, path::Path};\n\n\
+         fn main() {\n    \
+             let out_dir = env::var(\"OUT_DIR\").expect(\"OUT_DIR\");\n    \
+             let generated = Path::new(&out_dir).join(\"generated.rs\");\n    \
+             fs::write(&generated, \"pub const GREETING: &str = \\\"hello-portable\\\";\\n\")\n        \
+                 .expect(\"write generated.rs\");\n    \
+             println!(\"cargo:rustc-env=PORTABLE_BUILD_TAG=built-by-script\");\n    \
+             println!(\"cargo:rerun-if-changed=build.rs\");\n\
+         }\n",
+    );
+    write_file(
+        &ws.join("corelib/src/lib.rs"),
+        "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n\n\
+         pub fn value() -> u32 {\n    \
+             macros::answer!()\n\
+         }\n\n\
+         pub fn banner() -> String {\n    \
+             format!(\"{}:{}:{}\", GREETING, env!(\"PORTABLE_BUILD_TAG\"), value())\n\
+         }\n\n\
+         #[cfg(test)]\n\
+         mod tests {\n    \
+             use super::*;\n\n    \
+             #[test]\n    \
+             fn test_corelib_combines_macro_and_build_script() {\n        \
+                 assert_eq!(value(), 42);\n        \
+                 assert_eq!(banner(), \"hello-portable:built-by-script:42\");\n    \
+             }\n\
+         }\n",
+    );
+
+    write_file(
+        &ws.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\ncorelib = { path = \"../corelib\" }\n",
+    );
+    write_file(
+        &ws.join("app/src/main.rs"),
+        "fn main() {\n    \
+             println!(\"PORTABLE_OUT={}\", corelib::banner());\n\
+         }\n\n\
+         #[cfg(test)]\n\
+         mod tests {\n    \
+             #[test]\n    \
+             fn test_app_banner() {\n        \
+                 assert_eq!(corelib::banner(), \"hello-portable:built-by-script:42\");\n    \
+             }\n\
+         }\n",
+    );
+
+    write_file(
+        &ws.join("Cargo.lock"),
+        "# This file is automatically @generated by Cargo.\n\
+         # It is not intended for manual editing.\n\
+         version = 4\n\n\
+         [[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
+         dependencies = [\n \"corelib\",\n]\n\n\
+         [[package]]\nname = \"corelib\"\nversion = \"0.1.0\"\n\
+         dependencies = [\n \"macros\",\n]\n\n\
+         [[package]]\nname = \"macros\"\nversion = \"0.1.0\"\n",
+    );
+}
+
+fn settle() {
+    std::thread::sleep(Duration::from_millis(1200));
+}
+
+fn expected_jobserver() -> &'static str {
+    if cfg!(windows) { "semaphore" } else { "fifo" }
+}
+
+#[test]
+fn test_portable_engine_build_test_and_warm_noop() {
+    let dir = unique("engine-portable");
+    let home = dir.join("home");
+    write_home_config(&home, "auto");
+    let ws = dir.join("ws");
+    setup_portable_workspace(&ws);
+    adopt_toolchain(&home, &ws);
+    settle();
+
+    // 1. Cold build compiles proc-macro, build.rs, lib, and bin, and uplifts binary.
+    let build1 = xqua(&home, &ws, &["build", "--json"]);
+    ok(&build1, "cold xqua build --json");
+    let body1 = json_stdout(&build1);
+    assert_eq!(body1["v"], 1);
+    assert_eq!(body1["ok"], true);
+    assert_eq!(body1["data"]["engine"], "native");
+    assert_eq!(body1["data"]["exit"], 0);
+    assert!(
+        body1["data"]["executed"].as_u64().unwrap_or(0) > 0,
+        "expected cold build to execute units: {body1}"
+    );
+    assert_eq!(body1["data"]["racy"], 0, "unexpected racy units: {body1}");
+    assert_eq!(
+        body1["data"]["receipt"]["jobserver"],
+        expected_jobserver(),
+        "{body1}"
+    );
+
+    // 2. Execute the uplifted binary and verify stdout.
+    let bin_name = format!("app{}", std::env::consts::EXE_SUFFIX);
+    let bin_path = ws.join("target").join("debug").join(&bin_name);
+    assert!(
+        bin_path.is_file(),
+        "uplifted binary missing at {}",
+        bin_path.display()
+    );
+    let ran = Command::new(&bin_path)
+        .output()
+        .expect("execute uplifted binary");
+    assert!(
+        ran.status.success(),
+        "uplifted binary failed: {}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout).trim(),
+        "PORTABLE_OUT=hello-portable:built-by-script:42"
+    );
+
+    // 3. Warm repeat build achieves executed == 0 and reports platform jobserver.
+    let build2 = xqua(&home, &ws, &["build", "--json"]);
+    ok(&build2, "warm xqua build --json");
+    let body2 = json_stdout(&build2);
+    assert_eq!(body2["ok"], true);
+    assert_eq!(body2["data"]["exit"], 0);
+    assert_eq!(
+        body2["data"]["executed"], 0,
+        "warm build must not re-execute units: {body2}"
+    );
+    assert!(
+        body2["data"]["fresh"].as_u64().unwrap_or(0) > 0,
+        "expected fresh units on warm build: {body2}"
+    );
+    assert_eq!(
+        body2["data"]["receipt"]["jobserver"],
+        expected_jobserver(),
+        "{body2}"
+    );
+
+    // 4. Native `xqua test --json` compiles and runs workspace unit tests.
+    let tested = xqua(&home, &ws, &["test", "--json"]);
+    ok(&tested, "xqua test --json");
+    let tbody = json_stdout(&tested);
+    assert_eq!(tbody["ok"], true);
+    assert_eq!(tbody["data"]["engine"], "native");
+    assert_eq!(tbody["data"]["exit"], 0);
+    let tests = &tbody["data"]["tests"];
+    assert_eq!(tests["failed"], 0, "{tbody}");
+    assert_eq!(tests["doctests_failed"], 0, "{tbody}");
+    assert_eq!(tests["no_run"], false, "{tbody}");
+    assert!(
+        tests["passed"].as_u64().unwrap_or(0) >= 2,
+        "expected corelib and app unit tests to pass: {tbody}"
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn test_portable_sandbox_auto_and_require_degradation() {
+    let dir = unique("engine-portable-sandbox");
+    let home = dir.join("home");
+    write_home_config(&home, "auto");
+    let ws = dir.join("ws");
+    setup_portable_workspace(&ws);
+    adopt_toolchain(&home, &ws);
+    settle();
+
+    // 1. `[build] sandbox = "auto"` degrades to `"unsupported"` and succeeds.
+    let auto_build = xqua(&home, &ws, &["build", "--json"]);
+    ok(&auto_build, "xqua build --json with sandbox=auto");
+    let build_body = json_stdout(&auto_build);
+    if let Some(sb) = build_body["data"]["receipt"].get("sandbox") {
+        assert_eq!(sb, "unsupported", "{build_body}");
+    }
+
+    let auto_exec = xqua(&home, &ws, &["exec", "-p", "app", "--bin", "app", "--json"]);
+    ok(&auto_exec, "xqua exec with sandbox=auto");
+    let exec_body = json_stdout(&auto_exec);
+    assert_eq!(exec_body["ok"], true);
+    assert_eq!(exec_body["data"]["sandbox"], "unsupported", "{exec_body}");
+    assert_eq!(
+        exec_body["data"]["stdout"].as_str().unwrap_or("").trim(),
+        "PORTABLE_OUT=hello-portable:built-by-script:42"
+    );
+
+    // 2. `xqua exec --sandbox require` fails closed with exit 2 and `sandbox.unsupported`.
+    let req_exec = xqua(
+        &home,
+        &ws,
+        &[
+            "exec",
+            "--sandbox",
+            "require",
+            "-p",
+            "app",
+            "--bin",
+            "app",
+            "--json",
+        ],
+    );
+    assert_eq!(req_exec.status.code(), Some(2), "{req_exec:?}");
+    let req_exec_body = json_stdout(&req_exec);
+    assert_eq!(req_exec_body["ok"], false);
+    assert_eq!(
+        req_exec_body["error"]["code"], "sandbox.unsupported",
+        "{req_exec_body}"
+    );
+
+    // 3. `[build] sandbox = "require"` fails closed on `xqua build` with exit 2 and `sandbox.unsupported`.
+    write_home_config(&home, "require");
+    let req_build = xqua(&home, &ws, &["build", "--json"]);
+    assert_eq!(req_build.status.code(), Some(2), "{req_build:?}");
+    let req_build_body = json_stdout(&req_build);
+    assert_eq!(req_build_body["ok"], false);
+    assert_eq!(
+        req_build_body["error"]["code"], "sandbox.unsupported",
+        "{req_build_body}"
+    );
+
+    // 4. Explicit `--sandbox off` reports `"off"` and succeeds.
+    let off_exec = xqua(
+        &home,
+        &ws,
+        &[
+            "exec",
+            "--sandbox",
+            "off",
+            "-p",
+            "app",
+            "--bin",
+            "app",
+            "--json",
+        ],
+    );
+    ok(&off_exec, "xqua exec --sandbox off");
+    let off_body = json_stdout(&off_exec);
+    assert_eq!(off_body["data"]["sandbox"], "off", "{off_body}");
+}

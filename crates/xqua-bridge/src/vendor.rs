@@ -608,7 +608,13 @@ pub(crate) fn materialize(
                     }
                 }
             }
+            #[cfg(unix)]
             let mode = if exec { EXEC_FILE_MODE } else { FILE_MODE };
+            #[cfg(not(unix))]
+            let mode = {
+                let _ = exec;
+                FILE_MODE
+            };
             write_file(host, &dest, &bytes, mode)?;
             let sha = sha256_hex(&bytes);
             total += bytes.len() as u64;

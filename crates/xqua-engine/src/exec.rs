@@ -296,8 +296,11 @@ pub fn prepare(
     }
     // A leftover FIFO belongs to a dead run: rank 26 is ours now. The
     // FIFO itself is created on the first dispatched job.
-    let fifo = plan.engine_dir.join("jobserver.fifo");
-    let _ = std::fs::remove_file(&fifo);
+    #[cfg(not(windows))]
+    {
+        let fifo = plan.engine_dir.join("jobserver.fifo");
+        let _ = std::fs::remove_file(&fifo);
+    }
     Ok(PreparedEngine {
         plan,
         vendor,
@@ -516,7 +519,7 @@ struct Coordinator<'r> {
     /// `jobs` at dispatch.
     publishing: u32,
     failure: Option<(i32, &'static str, Option<String>)>,
-    linker: Option<String>,
+    linker: BTreeMap<(String, String), String>,
     rustc_tool: ToolId,
     clippy_tool: Option<ToolId>,
     worker_ranks: BTreeSet<u8>,
@@ -610,9 +613,10 @@ impl PreparedEngine {
             ..SandboxPolicy::default()
         })
         .map_err(sandbox_error)?;
-        let layout = Layout::new(&plan);
+        let capacity = Capacity::pending(&plan.engine_dir, &plan.enginekey, plan.jobs);
+        let mut layout = Layout::with_jobserver(&plan, capacity.auth_flags());
         let root = plan.ctx.root.clone();
-        let clock_dir = root.join("target/.xqua-engine/clock");
+        let clock_dir = root.join("target").join(".xqua-engine").join("clock");
         let run_sentinel = clock::touch(&clock_dir.join("run")).map_err(io("engine.clock"))?;
         let engine_sentinel =
             clock::touch(&plan.engine_dir.join("clock")).map_err(io("engine.clock"))?;
@@ -622,7 +626,6 @@ impl PreparedEngine {
             vec![run_sentinel, engine_sentinel],
             gate,
         );
-        let mut layout = layout;
         layout.store_runs = store.root().join("r");
         let toolchain_root = plan
             .inputs
@@ -690,11 +693,11 @@ impl PreparedEngine {
                 })
                 .collect(),
             remaining: remaining_path(&plan.graph),
-            capacity: Capacity::pending(&plan.engine_dir.join("jobserver.fifo"), plan.jobs),
+            capacity,
             grants: (0..n).map(|_| None).collect(),
             publishing: 0,
             failure: None,
-            linker: None,
+            linker: BTreeMap::new(),
             rustc_tool,
             clippy_tool,
             worker_ranks: BTreeSet::new(),
@@ -753,7 +756,9 @@ impl PreparedEngine {
                     return Ok(());
                 }
                 let ev_tx = ev_tx.take().expect("event sender");
-                capacity.ensure_fifo().map_err(io("engine.jobserver"))?;
+                capacity
+                    .ensure_jobserver()
+                    .map_err(io("engine.jobserver"))?;
                 for worker in 0..plan.jobs {
                     let job_rx = Arc::clone(&job_rx);
                     let ev_tx = ev_tx.clone();
@@ -911,6 +916,7 @@ impl PreparedEngine {
                     .clippy_tool
                     .as_ref()
                     .map(|tool| (tool.tool_path.as_path(), tool.file_hash.as_str())),
+                jobserver: co.capacity.kind(),
             },
             &confirmed,
         )?;
@@ -1925,7 +1931,7 @@ impl Coordinator<'_> {
         let path = self.slot_path(unit);
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, keys::canon(slot)).map_err(io("engine.slot"))?;
-        std::fs::rename(&tmp, &path).map_err(io("engine.slot"))
+        xqua_os::replace_file(&tmp, &path).map_err(io("engine.slot"))
     }
 
     /// The value an env-dep or `rerun-if-env-changed` name has for a unit. A
@@ -1938,7 +1944,9 @@ impl Coordinator<'_> {
             .map(|i| &i.env)
             .unwrap_or(&empty);
         if self.scope[unit] == Scope::Portable {
-            return env.get(name).cloned().unwrap_or_else(|| UNSET.to_string());
+            return xqua_os::env_get(env, name)
+                .map(str::to_string)
+                .unwrap_or_else(|| UNSET.to_string());
         }
         if self.graph().units[unit].key.target == Target::Run {
             rerun_env(self.plan, name)
@@ -2209,7 +2217,7 @@ impl Coordinator<'_> {
             self.plan
                 .rustc_reads
                 .iter()
-                .filter(|(name, _)| !invocation.env.contains_key(*name))
+                .filter(|(name, _)| xqua_os::env_get(&invocation.env, name).is_none())
                 .map(|(name, value)| (name.clone(), self.tokens.apply(value)))
                 .collect()
         };
@@ -2304,8 +2312,10 @@ impl Coordinator<'_> {
     }
 
     /// `linker_id`: for wasm targets, `rust-lld` + toolchain id + target + link
-    /// args; otherwise the `cc` driver on PATH, its version, the link args, and
-    /// the PATH digest.
+    /// args; on Linux, `cc` on PATH; on macOS, `cc`/`clang` + `xcrun` SDK info
+    /// using `invocation.env`; on Windows MSVC, `link.exe` via `VCTOOLSINSTALLDIR`,
+    /// PATH (excluding Git/MSYS `usr/bin/link.exe`), or `vswhere.exe` + MSVC env;
+    /// on Windows GNU, `gcc.exe`/`cc.exe` on PATH.
     fn linker_id(&mut self, unit: usize, invocation: &Invocation) -> Result<String> {
         let target = unit_target(self.plan, unit);
         let base = if target.starts_with("wasm32-") || target.starts_with("wasm64-") {
@@ -2318,38 +2328,7 @@ impl Coordinator<'_> {
                 ],
             )
         } else {
-            match &self.linker {
-                Some(base) => base.clone(),
-                None => {
-                    let path = invocation.env.get("PATH").cloned().unwrap_or_default();
-                    let cc = std::env::split_paths(&path)
-                        .map(|dir| dir.join("cc"))
-                        .find(|candidate| candidate.is_file());
-                    let (digest, version) = match &cc {
-                        Some(cc) => {
-                            let digest = self
-                                .stat
-                                .file(cc)
-                                .map_err(io("engine.linker"))?
-                                .map(|h| h.blob)
-                                .unwrap_or_default();
-                            let mut cmd = std::process::Command::new(cc);
-                            cmd.arg("--version");
-                            let version = xqua_os::spawn_probe(&mut cmd)
-                                .map(|out| out.stdout)
-                                .unwrap_or_default();
-                            (digest, version)
-                        }
-                        None => (ABSENT.to_string(), Vec::new()),
-                    };
-                    let base = keys::key(
-                        keys::LINKER,
-                        &[digest.as_bytes(), &version, &keys::canon(&path)],
-                    );
-                    self.linker = Some(base.clone());
-                    base
-                }
-            }
+            self.probe_host_linker(target, &invocation.env)?
         };
         let link_args: Vec<&String> = invocation
             .argv
@@ -2361,6 +2340,225 @@ impl Coordinator<'_> {
             keys::LINKER,
             &[base.as_bytes(), &keys::canon(&link_args)],
         ))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn probe_host_linker(
+        &mut self,
+        target: &str,
+        env: &BTreeMap<String, String>,
+    ) -> Result<String> {
+        let path = xqua_os::env_get(env, "PATH").unwrap_or_default();
+        let sdkroot = xqua_os::env_get(env, "SDKROOT").unwrap_or_default();
+        let dev_dir = xqua_os::env_get(env, "DEVELOPER_DIR").unwrap_or_default();
+        let deploy = xqua_os::env_get(env, "MACOSX_DEPLOYMENT_TARGET").unwrap_or_default();
+        let env_fp = keys::key(
+            keys::LINKER,
+            &[
+                path.as_bytes(),
+                sdkroot.as_bytes(),
+                dev_dir.as_bytes(),
+                deploy.as_bytes(),
+            ],
+        );
+        let cache_key = (target.to_string(), env_fp);
+        if let Some(base) = self.linker.get(&cache_key) {
+            return Ok(base.clone());
+        }
+        let cc = find_in_path(path, &["cc", "clang"]);
+        let (digest, version) = match &cc {
+            Some(cc) => {
+                let digest = self
+                    .stat
+                    .file(cc)
+                    .map_err(io("engine.linker"))?
+                    .map(|h| h.blob)
+                    .unwrap_or_default();
+                let mut cmd = std::process::Command::new(cc);
+                cmd.arg("--version").env_clear().envs(env);
+                let version = xqua_os::spawn_probe(&mut cmd)
+                    .map(|out| out.stdout)
+                    .unwrap_or_default();
+                (digest, version)
+            }
+            None => (ABSENT.to_string(), Vec::new()),
+        };
+        let xcrun =
+            find_in_path(path, &["xcrun"]).unwrap_or_else(|| PathBuf::from("/usr/bin/xcrun"));
+        let sdk_path = probe_xcrun(&xcrun, "--show-sdk-path", env);
+        let sdk_version = probe_xcrun(&xcrun, "--show-sdk-version", env);
+        let base = keys::key(
+            keys::LINKER,
+            &[
+                digest.as_bytes(),
+                &version,
+                &sdk_path,
+                &sdk_version,
+                sdkroot.as_bytes(),
+                dev_dir.as_bytes(),
+                deploy.as_bytes(),
+                &keys::canon(&path),
+            ],
+        );
+        self.linker.insert(cache_key, base.clone());
+        Ok(base)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn probe_host_linker(
+        &mut self,
+        target: &str,
+        env: &BTreeMap<String, String>,
+    ) -> Result<String> {
+        let path = xqua_os::env_get(env, "PATH").unwrap_or_default();
+        if target.ends_with("-msvc") {
+            let vc_tools = xqua_os::env_get(env, "VCTOOLSINSTALLDIR").unwrap_or_default();
+            let lib = xqua_os::env_get(env, "LIB").unwrap_or_default();
+            let libpath = xqua_os::env_get(env, "LIBPATH").unwrap_or_default();
+            let sdk_dir = xqua_os::env_get(env, "WINDOWSSDKDIR").unwrap_or_default();
+            let sdk_ver = xqua_os::env_get(env, "WINDOWSSDKVER").unwrap_or_default();
+            let pf86 =
+                xqua_os::env_get(env, "ProgramFiles(x86)").unwrap_or(r"C:\Program Files (x86)");
+            let env_fp = keys::key(
+                keys::LINKER,
+                &[
+                    path.as_bytes(),
+                    vc_tools.as_bytes(),
+                    lib.as_bytes(),
+                    libpath.as_bytes(),
+                    sdk_dir.as_bytes(),
+                    sdk_ver.as_bytes(),
+                    pf86.as_bytes(),
+                ],
+            );
+            let cache_key = (target.to_string(), env_fp);
+            if let Some(base) = self.linker.get(&cache_key) {
+                return Ok(base.clone());
+            }
+            let host_arch = msvc_arch(xqua_eco_rust::HOST_TRIPLE);
+            let target_arch = msvc_arch(target);
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if !vc_tools.is_empty() {
+                candidates.push(
+                    Path::new(vc_tools)
+                        .join("bin")
+                        .join(format!("Host{host_arch}"))
+                        .join(target_arch)
+                        .join("link.exe"),
+                );
+            }
+            for dir in std::env::split_paths(path) {
+                let cand = dir.join("link.exe");
+                if !is_git_usr_bin_link(&cand) {
+                    candidates.push(cand);
+                }
+            }
+            if let Some(vs_link) = find_msvc_link_via_vswhere(pf86, host_arch, target_arch, env) {
+                candidates.push(vs_link);
+            }
+            let mut found = None;
+            for cand in candidates {
+                if !cand.is_file() {
+                    continue;
+                }
+                let mut cmd = std::process::Command::new(&cand);
+                cmd.env_clear().envs(env);
+                if let Ok(out) = xqua_os::spawn_probe(&mut cmd)
+                    && is_msvc_linker_banner(&out.stdout, &out.stderr)
+                {
+                    let digest = self
+                        .stat
+                        .file(&cand)
+                        .map_err(io("engine.linker"))?
+                        .map(|h| h.blob)
+                        .unwrap_or_default();
+                    let mut banner = out.stdout;
+                    banner.extend_from_slice(&out.stderr);
+                    found = Some((digest, banner));
+                    break;
+                }
+            }
+            let (digest, banner) = found.unwrap_or_else(|| (ABSENT.to_string(), Vec::new()));
+            let base = keys::key(
+                keys::LINKER,
+                &[
+                    digest.as_bytes(),
+                    &banner,
+                    lib.as_bytes(),
+                    libpath.as_bytes(),
+                    sdk_dir.as_bytes(),
+                    sdk_ver.as_bytes(),
+                    &keys::canon(&path),
+                ],
+            );
+            self.linker.insert(cache_key, base.clone());
+            return Ok(base);
+        }
+        let cache_key = (target.to_string(), path.to_string());
+        if let Some(base) = self.linker.get(&cache_key) {
+            return Ok(base.clone());
+        }
+        let cc = find_in_path(path, &["gcc.exe", "cc.exe"]);
+        let (digest, version) = match &cc {
+            Some(cc) => {
+                let digest = self
+                    .stat
+                    .file(cc)
+                    .map_err(io("engine.linker"))?
+                    .map(|h| h.blob)
+                    .unwrap_or_default();
+                let mut cmd = std::process::Command::new(cc);
+                cmd.arg("--version").env_clear().envs(env);
+                let version = xqua_os::spawn_probe(&mut cmd)
+                    .map(|out| out.stdout)
+                    .unwrap_or_default();
+                (digest, version)
+            }
+            None => (ABSENT.to_string(), Vec::new()),
+        };
+        let base = keys::key(
+            keys::LINKER,
+            &[digest.as_bytes(), &version, &keys::canon(&path)],
+        );
+        self.linker.insert(cache_key, base.clone());
+        Ok(base)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    fn probe_host_linker(
+        &mut self,
+        target: &str,
+        env: &BTreeMap<String, String>,
+    ) -> Result<String> {
+        let path = xqua_os::env_get(env, "PATH").unwrap_or_default();
+        let cache_key = (target.to_string(), path.to_string());
+        if let Some(base) = self.linker.get(&cache_key) {
+            return Ok(base.clone());
+        }
+        let cc = find_in_path(path, &["cc"]);
+        let (digest, version) = match &cc {
+            Some(cc) => {
+                let digest = self
+                    .stat
+                    .file(cc)
+                    .map_err(io("engine.linker"))?
+                    .map(|h| h.blob)
+                    .unwrap_or_default();
+                let mut cmd = std::process::Command::new(cc);
+                cmd.arg("--version");
+                let version = xqua_os::spawn_probe(&mut cmd)
+                    .map(|out| out.stdout)
+                    .unwrap_or_default();
+                (digest, version)
+            }
+            None => (ABSENT.to_string(), Vec::new()),
+        };
+        let base = keys::key(
+            keys::LINKER,
+            &[digest.as_bytes(), &version, &keys::canon(&path)],
+        );
+        self.linker.insert(cache_key, base.clone());
+        Ok(base)
     }
 
     fn slot_path(&self, unit: usize) -> PathBuf {
@@ -2532,10 +2730,7 @@ impl Coordinator<'_> {
             &mut directives,
             &format!("build script of `{} v{}`", manifest.name, manifest.version),
             manifest.lib.as_ref().map(|lib| lib.name.as_str()),
-            self.plan
-                .caller_env
-                .get("RUSTC_BOOTSTRAP")
-                .map(String::as_str),
+            xqua_os::env_get(&self.plan.caller_env, "RUSTC_BOOTSTRAP"),
             nightly,
         );
         Ok(directives)
@@ -2685,7 +2880,7 @@ impl Coordinator<'_> {
         } else {
             rw.push(rustc_args::artifacts(self.graph(), &self.layout, unit).out_dir);
             if matches!(self.graph().units[unit].key.target, Target::Test(_)) {
-                rw.push(root.join("target/tmp"));
+                rw.push(root.join("target").join("tmp"));
             }
         }
         let mut ro = vec![
@@ -2722,15 +2917,19 @@ impl Coordinator<'_> {
         }
         let mut optional = xqua_os::system_optional_ro(self.sandbox_network);
         optional.push(self.plan.inputs.vendor_dir.clone());
+        #[cfg(not(windows))]
+        let rw_files = vec![
+            xqua_os::dev_null(),
+            self.layout.engine_dir.join("jobserver.fifo"),
+        ];
+        #[cfg(windows)]
+        let rw_files = vec![xqua_os::dev_null()];
         SandboxPolicy {
             mode: self.sandbox_mode,
             ro_paths: ro,
             rw_paths: rw,
             optional_ro_paths: optional,
-            rw_files: vec![
-                xqua_os::dev_null(),
-                self.layout.engine_dir.join("jobserver.fifo"),
-            ],
+            rw_files,
             network: self.sandbox_network,
         }
     }
@@ -3173,12 +3372,125 @@ fn clippy_config_candidates(pkg_dir: &Path, workspace_root: &Path) -> Vec<PathBu
     out
 }
 
+fn find_in_path(path_var: &str, names: &[&str]) -> Option<PathBuf> {
+    for name in names {
+        if let Some(found) = std::env::split_paths(path_var)
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn probe_xcrun(xcrun: &Path, flag: &str, env: &BTreeMap<String, String>) -> Vec<u8> {
+    let mut cmd = std::process::Command::new(xcrun);
+    cmd.arg(flag).env_clear().envs(env);
+    match xqua_os::spawn_probe(&mut cmd) {
+        Ok(out) if out.status.success() => out.stdout,
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn msvc_arch(triple: &str) -> &'static str {
+    if triple.starts_with("aarch64-") {
+        "arm64"
+    } else if triple.starts_with("i686-") || triple.starts_with("i586-") {
+        "x86"
+    } else {
+        "x64"
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_git_usr_bin_link(path: &Path) -> bool {
+    let norm = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    norm.ends_with("/usr/bin/link.exe") || norm == "usr/bin/link.exe"
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_msvc_linker_banner(stdout: &[u8], stderr: &[u8]) -> bool {
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(stdout),
+        String::from_utf8_lossy(stderr)
+    );
+    let lower = text.to_ascii_lowercase();
+    lower.contains("microsoft") && lower.contains("linker")
+}
+
+#[cfg(target_os = "windows")]
+fn find_msvc_link_via_vswhere(
+    program_files_x86: &str,
+    host_arch: &str,
+    target_arch: &str,
+    env: &BTreeMap<String, String>,
+) -> Option<PathBuf> {
+    let vswhere = Path::new(program_files_x86)
+        .join("Microsoft Visual Studio")
+        .join("Installer")
+        .join("vswhere.exe");
+    if !vswhere.is_file() {
+        return None;
+    }
+    let component = if target_arch == "arm64" {
+        "Microsoft.VisualStudio.Component.VC.Tools.ARM64"
+    } else {
+        "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+    };
+    let mut cmd = std::process::Command::new(&vswhere);
+    cmd.args([
+        "-latest",
+        "-products",
+        "*",
+        "-requires",
+        component,
+        "-property",
+        "installationPath",
+    ])
+    .env_clear()
+    .envs(env);
+    let out = xqua_os::spawn_probe(&mut cmd).ok()?;
+    let install_dir = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?
+        .to_string();
+    let ver_file = Path::new(&install_dir)
+        .join("VC")
+        .join("Auxiliary")
+        .join("Build")
+        .join("Microsoft.VCToolsVersion.default.txt");
+    let ver = std::fs::read_to_string(ver_file).ok()?;
+    let ver = ver.trim();
+    if ver.is_empty() {
+        return None;
+    }
+    Some(
+        Path::new(&install_dir)
+            .join("VC")
+            .join("Tools")
+            .join("MSVC")
+            .join(ver)
+            .join("bin")
+            .join(format!("Host{host_arch}"))
+            .join(target_arch)
+            .join("link.exe"),
+    )
+}
+
 /// The value an env-dep name had for a rustc unit: its own environment,
 /// else the caller's (which the unit inherited), else `UNSET`.
 fn env_dep(plan: &EnginePlan, env: &BTreeMap<String, String>, name: &str) -> String {
-    env.get(name)
-        .or_else(|| plan.caller_env.get(name))
-        .cloned()
+    xqua_os::env_get(env, name)
+        .or_else(|| xqua_os::env_get(&plan.caller_env, name))
+        .map(str::to_string)
         .unwrap_or_else(|| UNSET.to_string())
 }
 
@@ -3186,10 +3498,9 @@ fn env_dep(plan: &EnginePlan, env: &BTreeMap<String, String>, name: &str) -> Str
 /// `[env]` entry, else the forwarded caller environment (none for a gate),
 /// else `UNSET`.
 fn rerun_env(plan: &EnginePlan, name: &str) -> String {
-    plan.config_env
-        .get(name)
-        .or_else(|| plan.caller_env.get(name))
-        .cloned()
+    xqua_os::env_get(&plan.config_env, name)
+        .or_else(|| xqua_os::env_get(&plan.caller_env, name))
+        .map(str::to_string)
         .unwrap_or_else(|| UNSET.to_string())
 }
 
@@ -3293,5 +3604,31 @@ mod tests {
         finished.disarm();
         drop(finished);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn test_msvc_linker_helpers() {
+        assert_eq!(msvc_arch("x86_64-pc-windows-msvc"), "x64");
+        assert_eq!(msvc_arch("aarch64-pc-windows-msvc"), "arm64");
+        assert_eq!(msvc_arch("i686-pc-windows-msvc"), "x86");
+
+        assert!(is_git_usr_bin_link(Path::new(
+            r"C:\Program Files\Git\usr\bin\link.exe"
+        )));
+        assert!(is_git_usr_bin_link(Path::new(
+            r"C:\msys64\USR\BIN\LINK.EXE"
+        )));
+        assert!(!is_git_usr_bin_link(Path::new(
+            r"C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.40.33807\bin\Hostx64\x64\link.exe"
+        )));
+
+        assert!(is_msvc_linker_banner(
+            b"Microsoft (R) Incremental Linker Version 14.40.33811.0\r\n",
+            b""
+        ));
+        assert!(!is_msvc_linker_banner(
+            b"link: missing operand\nTry 'link --help' for more information.\n",
+            b""
+        ));
     }
 }

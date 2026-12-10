@@ -51,7 +51,19 @@ impl ProcessTree {
         tool_path: &Path,
         sandbox: Option<&crate::sandbox::SandboxPolicy>,
     ) -> io::Result<Self> {
-        Self::spawn_inner(cmd, tool_path, sandbox, false)
+        Self::spawn_inner(cmd, tool_path, sandbox, &[], false)
+    }
+
+    /// Spawn `cmd` under `sandbox`, letting the child inherit `inherit`.
+    /// On Windows handle inheritance is serialized under `SPAWN_INHERIT_LOCK`
+    /// and reset before the lock is released.
+    pub fn spawn_with_inherit(
+        cmd: &mut Command,
+        tool_path: &Path,
+        sandbox: Option<&crate::sandbox::SandboxPolicy>,
+        inherit: &[&std::fs::File],
+    ) -> io::Result<Self> {
+        Self::spawn_inner(cmd, tool_path, sandbox, inherit, false)
     }
 
     /// Spawn `cmd` in the caller's foreground process group under `sandbox`,
@@ -62,13 +74,25 @@ impl ProcessTree {
         tool_path: &Path,
         sandbox: Option<&crate::sandbox::SandboxPolicy>,
     ) -> io::Result<Self> {
-        Self::spawn_inner(cmd, tool_path, sandbox, true)
+        Self::spawn_inner(cmd, tool_path, sandbox, &[], true)
+    }
+
+    /// Spawn `cmd` in the caller's foreground process group under `sandbox`,
+    /// letting the child inherit `inherit`.
+    pub fn spawn_foreground_with_inherit(
+        cmd: &mut Command,
+        tool_path: &Path,
+        sandbox: Option<&crate::sandbox::SandboxPolicy>,
+        inherit: &[&std::fs::File],
+    ) -> io::Result<Self> {
+        Self::spawn_inner(cmd, tool_path, sandbox, inherit, true)
     }
 
     fn spawn_inner(
         cmd: &mut Command,
         tool_path: &Path,
         sandbox: Option<&crate::sandbox::SandboxPolicy>,
+        inherit: &[&std::fs::File],
         foreground: bool,
     ) -> io::Result<Self> {
         let prepared = match sandbox {
@@ -77,11 +101,7 @@ impl ProcessTree {
         };
         prepared.install(cmd);
         let status = prepared.status();
-        let inner = if foreground {
-            crate::sys::SysChild::spawn_foreground(cmd)?
-        } else {
-            crate::sys::SysChild::spawn(cmd)?
-        };
+        let inner = crate::sys::SysChild::spawn_with_inherit(cmd, inherit, foreground)?;
         drop(prepared);
         Ok(Self {
             inner,
@@ -124,10 +144,7 @@ impl ProcessTree {
             for (name, value) in spec.env {
                 cmd.env(name, value);
             }
-            for file in spec.inherit {
-                crate::sys::inherit_in_child(&mut cmd, file);
-            }
-            Self::spawn_with_sandbox(&mut cmd, spec.tool_path, spec.sandbox)
+            Self::spawn_with_inherit(&mut cmd, spec.tool_path, spec.sandbox, spec.inherit)
         }
     }
 

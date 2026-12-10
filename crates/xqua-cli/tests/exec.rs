@@ -96,7 +96,7 @@ fn test_exec_bad_sandbox_and_zero_jobs() {
     assert_eq!(body["error"]["code"], "exec.bad_jobs");
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 #[test]
 fn test_exec_non_linux_reports_platform_unsupported() {
     let dir = unique("exec-non-linux");

@@ -98,6 +98,21 @@ impl SysChild {
         })
     }
 
+    pub fn spawn_with_inherit(
+        cmd: &mut Command,
+        inherit: &[&File],
+        foreground: bool,
+    ) -> io::Result<Self> {
+        for file in inherit {
+            inherit_in_child(cmd, file);
+        }
+        if foreground {
+            Self::spawn_foreground(cmd)
+        } else {
+            Self::spawn(cmd)
+        }
+    }
+
     fn install_pdeathsig(cmd: &mut Command) {
         // PDEATHSIG is Linux-only (`prctl(2)`). On other unix targets the
         // supervisor-held action lock plus `kill_group` on the supervisor exit
@@ -561,4 +576,34 @@ pub fn install_termination_flag() {
 /// True once a termination signal arrived after [`install_termination_flag`].
 pub fn termination_requested() -> bool {
     TERMINATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Symlink-safe metadata with nanosecond timestamps. Returns `Ok(None)` when
+/// the path does not exist or traverses a non-directory component.
+pub fn file_stat(path: &Path) -> io::Result<Option<super::FileStat>> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let ft = meta.file_type();
+            Ok(Some(super::FileStat {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                size: meta.size(),
+                mtime_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+                ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+                is_dir: ft.is_dir(),
+                is_symlink: ft.is_symlink(),
+                mode: meta.mode() & 0o7777,
+            }))
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }

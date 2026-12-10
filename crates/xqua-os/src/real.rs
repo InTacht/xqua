@@ -100,7 +100,7 @@ impl Fs for RealFs {
     }
 
     fn sync_file(&self, p: &Path) -> io::Result<()> {
-        crate::sync_handle(&File::open(p)?)
+        sync_file_path(p)
     }
 
     #[cfg(unix)]
@@ -114,7 +114,7 @@ impl Fs for RealFs {
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        fs::rename(from, to)
+        replace_file(from, to)
     }
 
     fn remove_file(&self, p: &Path) -> io::Result<()> {
@@ -134,7 +134,10 @@ impl Fs for RealFs {
     }
 
     fn canonicalize(&self, p: &Path) -> io::Result<std::path::PathBuf> {
-        fs::canonicalize(p)
+        let canon = fs::canonicalize(p)?;
+        #[cfg(windows)]
+        let canon = simplify_windows_verbatim(canon);
+        Ok(canon)
     }
 
     fn open_lock(&self, p: &Path) -> io::Result<Box<dyn LockHandle>> {
@@ -296,4 +299,122 @@ impl Failpoints for NoFailpoints {
     fn check(&self, _point: &str) -> std::result::Result<(), Fault> {
         Ok(())
     }
+}
+
+/// Open `path` and flush its data and metadata durably.
+///
+/// On Windows `FlushFileBuffers` requires write access, so the file is opened
+/// writable there; callers must sync before marking a file read-only.
+pub fn sync_file_path(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    let file = OpenOptions::new().write(true).open(path)?;
+    #[cfg(not(windows))]
+    let file = File::open(path)?;
+    crate::sync_handle(&file)
+}
+
+/// Rename `from` onto `to`, replacing an existing destination.
+///
+/// On Windows, renaming over a read-only file fails with `PermissionDenied`;
+/// this clears the destination's read-only attribute once and retries once.
+pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        match fs::rename(from, to) {
+            Ok(()) => Ok(()),
+            Err(first) if first.kind() == io::ErrorKind::PermissionDenied => {
+                if let Ok(meta) = fs::symlink_metadata(to)
+                    && !meta.file_type().is_symlink()
+                    && meta.permissions().readonly()
+                {
+                    let mut perms = meta.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(to, perms);
+                    return fs::rename(from, to);
+                }
+                Err(first)
+            }
+            Err(error) => Err(error),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
+}
+
+fn is_windows_reserved_name(component: &str) -> bool {
+    let stem = component.split('.').next().unwrap_or(component);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Strip a Windows `\\?\` verbatim prefix when the simplified drive or UNC
+/// path fits within `MAX_PATH` (`<= 259` UTF-16 code units) and has no
+/// components that Win32 path normalization would alter (trailing `.` or
+/// space, `.`/`..`, or reserved device names).
+pub fn simplify_windows_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    let (candidate, components_tail) = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        if rest.is_empty() || rest.starts_with('\\') {
+            return path;
+        }
+        (format!(r"\\{rest}"), rest)
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if !(bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\')
+        {
+            return path;
+        }
+        (rest.to_string(), &rest[3..])
+    } else {
+        return path;
+    };
+    if candidate.encode_utf16().count() > 259 {
+        return path;
+    }
+    for segment in components_tail.split('\\') {
+        if segment.is_empty() {
+            continue;
+        }
+        if segment == "."
+            || segment == ".."
+            || segment.ends_with('.')
+            || segment.ends_with(' ')
+            || is_windows_reserved_name(segment)
+        {
+            return path;
+        }
+    }
+    std::path::PathBuf::from(candidate)
 }

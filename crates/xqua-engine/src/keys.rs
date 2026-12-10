@@ -103,7 +103,13 @@ impl Tokens {
         drop: &[&str],
     ) -> BTreeMap<String, String> {
         env.iter()
-            .filter(|(name, _)| !drop.contains(&name.as_str()))
+            .filter(|(name, _)| {
+                if cfg!(windows) {
+                    !drop.iter().any(|d| name.eq_ignore_ascii_case(d))
+                } else {
+                    !drop.contains(&name.as_str())
+                }
+            })
             .map(|(name, value)| (name.clone(), self.apply(value)))
             .collect()
     }
@@ -187,11 +193,19 @@ impl BsPre<'_> {
 pub(crate) const ENV_UNKEYED: &[&str] = &[
     "CARGO_MAKEFLAGS",
     "CARGO_PRIMARY_PACKAGE",
+    "TEMP",
+    "TMP",
     "TMPDIR",
     "XQUA_IN_ACTION",
 ];
-pub(crate) const SCRIPT_ENV_UNKEYED: &[&str] =
-    &["CARGO_MAKEFLAGS", "TMPDIR", "XQUA_IN_ACTION", "NUM_JOBS"];
+pub(crate) const SCRIPT_ENV_UNKEYED: &[&str] = &[
+    "CARGO_MAKEFLAGS",
+    "NUM_JOBS",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "XQUA_IN_ACTION",
+];
 
 #[cfg(test)]
 mod tests {
@@ -361,12 +375,16 @@ mod tests {
             ("CARGO_PKG_NAME", "a"),
             ("CARGO_MAKEFLAGS", "-j --jobserver-auth=fifo:/e/one.fifo"),
             ("TMPDIR", "/t/1"),
+            ("TEMP", "/t/1"),
+            ("TMP", "/t/1"),
             ("XQUA_IN_ACTION", "1"),
         ]);
         let env_two = map(&[
             ("CARGO_PKG_NAME", "a"),
             ("CARGO_MAKEFLAGS", "-j --jobserver-auth=fifo:/e/two.fifo"),
             ("TMPDIR", "/t/2"),
+            ("TEMP", "/t/2"),
+            ("TMP", "/t/2"),
         ]);
         let mut one = base.clone();
         one.argv_norm = tokens.argv(&argv_one);
@@ -394,11 +412,15 @@ mod tests {
         let env = map(&[
             ("OPT_LEVEL", "0"),
             ("NUM_JOBS", "6"),
+            ("TEMP", "/t/1"),
+            ("TMP", "/t/1"),
             ("CARGO_MAKEFLAGS", "-j --jobserver-auth=fifo:/a"),
         ]);
         let env_jobs = map(&[
             ("OPT_LEVEL", "0"),
             ("NUM_JOBS", "2"),
+            ("TEMP", "/t/2"),
+            ("TMP", "/t/2"),
             ("CARGO_MAKEFLAGS", "-j --jobserver-auth=fifo:/b"),
         ]);
         let base_bs = bs("d", &env, "s", "");
