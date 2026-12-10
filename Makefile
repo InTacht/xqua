@@ -1,42 +1,54 @@
 # Maintainer commands. Users do not need this file:
 # they build from source or install from a GitHub Release.
 #
-#   make dev            build the CLI (debug) and run the tests
-#   make check          format, clippy, and feature-matrix checks
-#   make dogfood        build release xqua and run fetch, check, build, test on this repo
+#   make bootstrap      one-time cargo build of release xqua when no xqua binary is on PATH
+#   make dev            build the CLI (debug) and run workspace tests via xqua
+#   make check          format, native clippy, and feature-matrix checks via xqua
+#   make dogfood        run fetch, fmt, clippy, check, build, test on this repo via xqua
 #   make notices        regenerate THIRD_PARTY_NOTICES.md from cargo metadata
 #   make release        bump, tag, build in dist/ (no upload)
 #
 # DRY_RUN=1 with bump, tag, or release prints the plan and changes nothing.
 
 BUMP ?= patch
+XQUA ?= xqua
+XQUA_HOME ?= $(CURDIR)/target/xqua-home
+FMT_TOOLCHAIN ?= nightly
 
-.PHONY: dev build test check dogfood notices clean version bump tag release release-dry cli
+.PHONY: bootstrap dev build test check dogfood notices clean version bump tag release release-dry cli
+
+bootstrap:
+	env -u CARGO_TARGET_DIR cargo build --release -p xqua-cli --bin xqua
 
 dev: build test
 
 build:
-	env -u CARGO_TARGET_DIR cargo build -p xqua-cli
+	mkdir -p $(XQUA_HOME)
+	XQUA_HOME=$(XQUA_HOME) $(XQUA) build -p xqua-cli
 
 test:
 	# The whole workspace, the default `sim` feature included.
-	cargo test --workspace
+	mkdir -p $(XQUA_HOME)
+	XQUA_HOME=$(XQUA_HOME) $(XQUA) test --workspace
 
 check:
-	cargo +nightly fmt --all -- --check
-	cargo clippy --workspace --all-targets -- -D warnings
-	cargo check -p xqua-cli --no-default-features
-	cargo check -p xqua-rs --features tokio_shim --all-targets
-	cargo check -p xqua-rs --features dual_runtime --all-targets
+	mkdir -p $(XQUA_HOME)
+	XQUA_HOME=$(XQUA_HOME) $(XQUA) fmt --toolchain $(FMT_TOOLCHAIN) --all --check
+	XQUA_HOME=$(XQUA_HOME) $(XQUA) clippy --workspace --all-targets -- -D warnings
+	XQUA_HOME=$(XQUA_HOME) $(XQUA) check -p xqua-cli --no-default-features
+	XQUA_HOME=$(XQUA_HOME) $(XQUA) check -p xqua-rs --features tokio_shim --all-targets
+	XQUA_HOME=$(XQUA_HOME) $(XQUA) check -p xqua-rs --features dual_runtime --all-targets
 
 dogfood:
-	env -u CARGO_TARGET_DIR cargo build --release -p xqua-cli --bin xqua
 	rm -rf $(CURDIR)/target/dogfood-home
 	mkdir -p $(CURDIR)/target/dogfood-home
-	XQUA_HOME=$(CURDIR)/target/dogfood-home $(CURDIR)/target/release/xqua fetch && \
-	XQUA_HOME=$(CURDIR)/target/dogfood-home $(CURDIR)/target/release/xqua check --workspace --all-targets && \
-	XQUA_HOME=$(CURDIR)/target/dogfood-home $(CURDIR)/target/release/xqua build --workspace && \
-	XQUA_HOME=$(CURDIR)/target/dogfood-home $(CURDIR)/target/release/xqua test --workspace; \
+	XQUA_HOME=$(CURDIR)/target/dogfood-home $(XQUA) lock --check && \
+	XQUA_HOME=$(CURDIR)/target/dogfood-home $(XQUA) fetch && \
+	XQUA_HOME=$(CURDIR)/target/dogfood-home $(XQUA) fmt --toolchain $(FMT_TOOLCHAIN) --all --check && \
+	XQUA_HOME=$(CURDIR)/target/dogfood-home $(XQUA) clippy --workspace --all-targets -- -D warnings && \
+	XQUA_HOME=$(CURDIR)/target/dogfood-home $(XQUA) check --workspace --all-targets && \
+	XQUA_HOME=$(CURDIR)/target/dogfood-home $(XQUA) build --workspace && \
+	XQUA_HOME=$(CURDIR)/target/dogfood-home $(XQUA) test --workspace; \
 	status=$$?; \
 	chmod -R u+w $(CURDIR)/target/dogfood-home 2>/dev/null || true; \
 	rm -rf $(CURDIR)/target/dogfood-home; \

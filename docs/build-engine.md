@@ -88,10 +88,13 @@ For unsupported target kinds, flags, or projects requiring stock Cargo, `xqua bu
 
 ### Self-Dogfooding (`make dogfood`)
 
-`xqua` validates its native engine by building the release CLI and running `fetch`, `check`, `build`, and `test` over its own 19-crate workspace using an isolated `target/dogfood-home` (`make dogfood`):
+`xqua` validates its native engine by running `lock --check`, `fetch`, `fmt --check`, `clippy`, `check`, `build`, and `test` over its own 22-crate workspace using an isolated `target/dogfood-home` (`make dogfood`):
 
 ```sh
+xqua lock --check
 xqua fetch
+xqua fmt --toolchain nightly --all --check
+xqua clippy --workspace --all-targets -- -D warnings
 xqua check --workspace --all-targets
 xqua build --workspace
 xqua test --workspace

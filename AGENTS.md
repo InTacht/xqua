@@ -4,15 +4,15 @@ Repository law for `InTacht/xqua`. Zero em dashes (`\u2014`) in prose, comments,
 
 ## Repository Role
 
-`xqua` is InTacht's developer toolchain (`xqua` CLI, optional `xquad` daemon, and 21 workspace crates). Public binaries ship via GitHub Releases of `InTacht/xqua`; there is no hosted control plane or package registry, and no hosting credentials belong in this repository.
+`xqua` is InTacht's developer toolchain (`xqua` CLI, optional `xquad` daemon, and 22 workspace crates). Public binaries ship via GitHub Releases of `InTacht/xqua`; there is no hosted control plane or package registry, and no hosting credentials belong in this repository.
 
 ## Workspace Crates
 
 - **Simulation**: `xqua-rs` (zero-dep deterministic primitives), `xqua-sim` (campaign runner), `xqua-sim-packs` (simulated service packs).
 - **Platform and Storage**: `xqua-os` (single OS seam, ranked locks, process supervision, write-ahead barrier), `xqua-os-sim` (dev-only deterministic seam), `xqua-home` (home layout v2, `config.toml`), `xqua-cas` (BLAKE3 CAS, record packs, run journal), `xqua-record` (evidence chain, event log, receipts).
 - **Workspaces and Sessions**: `xqua-git` (canonical repo IDs, bare mirrors), `xqua-workspace` (`xqua.toml`, checkouts), `xqua-session` (worktrees, total transition table, gated landing), `xqua-loops` (content-addressed loop pack store, byte-budget enforcement, deterministic workspace agent projections).
-- **Execution and Rust Toolchain**: `xqua-build` (action keys, scheduler, ephemeral runner), `xqua-daemon` (`xquad` Unix-socket scheduler), `xqua-eco-rust` (manifests, `Cargo.lock` v3/v4, `xqua.lock`, toolchains), `xqua-fetch` (sparse registry fetch, safe tar extraction), `xqua-bridge` (`--via cargo` bridge), `xqua-engine` (native `build`/`check`/`test` engine + shared registry store), `xqua-intel` (offline per-commit Rust symbol index, in-memory overlay, and conservative affected-test analysis).
-- **CLI and Fixtures**: `xqua-cli` (`xqua` binary), `xqua-test-support` (test-only homes and HTTP/1.1 fixture registry).
+- **Execution and Rust Toolchain**: `xqua-build` (action keys, scheduler, ephemeral runner), `xqua-daemon` (`xquad` Unix-socket scheduler), `xqua-eco-rust` (manifests, `Cargo.lock` v3/v4, `xqua.lock`, toolchains), `xqua-fetch` (sparse registry fetch, safe tar extraction), `xqua-bridge` (`--via cargo` bridge), `xqua-engine` (native `build`/`check`/`test`/`clippy` engine + shared registry store), `xqua-intel` (offline per-commit Rust symbol index, in-memory overlay, and conservative affected-test analysis).
+- **Agent Protocol, CLI, and Fixtures**: `xqua-mcp` (pure deterministic stdio MCP protocol/catalog crate, `#![forbid(unsafe_code)]`, zero workspace deps), `xqua-cli` (`xqua` binary), `xqua-test-support` (test-only homes and HTTP/1.1 fixture registry).
 
 See [docs/architecture.md](docs/architecture.md) for the complete crate table and dependency graph.
 
@@ -40,37 +40,54 @@ See [docs/architecture.md](docs/architecture.md) for the complete crate table an
    - The release workflow, `scripts/release.sh`, and `test_release_build_ignores_result_window_hook` reject any release binary containing those hook names.
 7. **No `xqua.lock` at repository root**:
    - Never commit `xqua.lock` to the root of `InTacht/xqua` (`.gitignore` lists it).
+8. **Strict self-dogfooding (`xqua` only for self-gates)**:
+   - Hard ban on raw `cargo` for self-verification: contributors, agents, builders, reviewers, and self-gates on `InTacht/xqua` MUST run `xqua` (`xqua lock --check`, `xqua fetch`, `xqua fmt`, `xqua clippy`, `xqua check`, `xqua build`, `xqua test`, `xqua sim`). Never prescribe or execute raw `cargo test`, `cargo clippy`, `cargo check`, `cargo build`, or `cargo fmt` as normal verification gates for `xqua` itself.
+   - Raw `cargo` is permitted ONLY for: (a) paired benchmark and Cargo-oracle comparison scripts and tests that explicitly measure or compare against Cargo (`scripts/bench/bench.sh`, `scripts/e2e/toolchain.sh` oracle steps, `corpus_oracle*` tests), (b) one-time cold bootstrap on a host where no `xqua` binary exists yet (install from GitHub Releases or run `make bootstrap` once, then switch immediately to `xqua`), or (c) an explicitly documented ceiling below where `xqua` itself cannot yet execute the command (never a silent fallback).
+   - Never set `RUSTC_WRAPPER` (such as `sccache`) or `RUSTC` when running `xqua` native engine gates (`xqua` refuses both with `conformance.rustc_override`).
 
 ## Build, Test, E2E, Bench, and Dogfood Commands
 
-Run commands in the foreground with bounded timeouts. Integration and e2e suites require an isolated `XQUA_HOME` outside `/tmp` and outside `~/.xqua` (for example `$HOME/.xqua-e2e/<run>`):
+Run commands in the foreground with bounded timeouts. Every self-gate uses `xqua` with an isolated `XQUA_HOME` outside `/tmp` and outside `~/.xqua` (for example `$HOME/.xqua-dev` or `/home/utt/igi-target/xqua-dogfood-home`):
 
 ```sh
-# Maintainer fast loop and static checks
+# One-time cold bootstrap ONLY if no `xqua` binary exists on PATH
+# (prefer installing the latest release via https://xqua.dev/install.sh)
+make bootstrap
+
+# Prepare isolated home and validate Cargo.lock
+export XQUA_HOME=/home/utt/igi-target/xqua-dogfood-home
+xqua lock --check --json
+xqua fetch
+
+# Maintainer fast loop and static checks (all via xqua)
 make dev
 make test
 make check
 
-# Formatting, lints, and feature checks (included in `make check`)
-cargo +nightly fmt --all -- --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo check --locked -p xqua-cli --no-default-features
-cargo check -p xqua-rs --features tokio_shim --all-targets
-cargo check -p xqua-rs --features dual_runtime --all-targets
+# Formatting, native clippy, and feature checks (included in `make check`)
+xqua fmt --toolchain nightly --all --check
+xqua clippy --workspace --all-targets -- -D warnings
+xqua check --workspace --all-targets
+xqua check -p xqua-cli --no-default-features
+xqua check -p xqua-rs --features tokio_shim --all-targets
+xqua check -p xqua-rs --features dual_runtime --all-targets
 
-# Workspace tests and opt-in test-hooks crash/barrier suites
-env -u XQUA_HOME cargo test --locked --workspace
-cargo test --locked -p xqua-cli --features test-hooks --test scheduler --test journal_wal --test capacity_bench
-cargo test --locked -p xqua-daemon --features test-hooks
+# Workspace tests and opt-in test-hooks crash/barrier suites (via xqua)
+xqua test --workspace
+xqua test -p xqua-cli --features test-hooks --test scheduler --test journal_wal --test capacity_bench
+xqua test -p xqua-daemon --features test-hooks
+
+# Third-party notices check (python) and deterministic simulation (xqua)
+python3 scripts/notices.py --check
+xqua sim --suite all --check-determinism --json
 
 # Integration test suites under crates/xqua-cli/tests/:
-# cli, scheduler, fetch_lock, cargo_bridge, engine, shared_cache,
-# perf_budget, capacity_bench, journal_wal, native_test
+# cli, scheduler, fetch_lock, cargo_bridge, engine, engine_portable,
+# shared_cache, perf_budget, capacity_bench, journal_wal, native_test,
+# native_clippy, cargoless_toolchain, ergonomics, exec, fmt, intel,
+# lock_update, loops, mcp, sandbox, scope_gate
 
-# Deterministic simulation (defaults from nearest xqua.config.json)
-cargo run -p xqua-cli -- sim --suite all --json
-
-# Self-dogfooding (native check, build, test, and warm no-op on xqua itself)
+# Full self-dogfood pass (native fetch, fmt, clippy, check, build, test)
 make dogfood
 
 # End-to-end suites (cumulative slices; a fresh isolated XQUA_HOME per invocation)
@@ -87,6 +104,11 @@ done
 # writes $XQUA_HOME/results/bench-<utc>.json; report.py is its helper)
 XQUA_HOME=$HOME/.xqua-e2e/bench XQUA_BIN=./target/release/xqua scripts/bench/bench.sh
 ```
+
+Active dogfood ceilings (tracked, never silent):
+- `ceiling: xqua 0.2.0 native build/test on crates depending on xqua-intel (including xqua-cli) hits graph.rs::share() merging Host quote with Normal quote despite mismatched proc-macro2 features (span-locations vs default), revisit: dedicated xqua-engine share() closure-key fix PR and release`.
+- `ceiling: xqua fmt delegates internally to the resolved toolchain cargo-fmt/rustfmt under Landlock isolation because xqua does not re-implement rustfmt, revisit: if xqua ever embeds a native Rust formatter`.
+- `ceiling: .github/workflows/ci.yml keeps cargo-nextest / cargo release-build legs until the xqua-engine share() fix ships in a published xqua binary, revisit: post-v0.2.1 CI dogfood migration`.
 
 Exit codes across CLI commands: `0` ok, `1` usage, `2` operational, `3` home refusal, `4` invariant violation. The workspace builds with stable Rust (CI pins the exact release in `.github/workflows/ci.yml`). The native engine and the `--via cargo` bridge are verified on Linux `x86_64` against the `1.97.1` toolchain; on macOS and Windows `xqua build|check|test` refuse with `conformance.platform_unsupported`, and the remaining commands are unverified there.
 
