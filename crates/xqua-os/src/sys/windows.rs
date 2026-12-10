@@ -23,10 +23,10 @@ use windows_sys::Win32::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, CreateSymbolicLinkW, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FileBasicInfo, GetDriveTypeW, GetFileInformationByHandle,
-        GetFileInformationByHandleEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
-        LockFileEx, OPEN_EXISTING, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
-        SYMBOLIC_LINK_FLAG_DIRECTORY, UnlockFileEx,
+        FILE_SHARE_WRITE, FileBasicInfo, GetDiskFreeSpaceExW, GetDriveTypeW,
+        GetFileInformationByHandle, GetFileInformationByHandleEx, LOCKFILE_EXCLUSIVE_LOCK,
+        LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, OPEN_EXISTING,
+        SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY, UnlockFileEx,
     },
     System::{
         Console::{
@@ -334,9 +334,30 @@ pub fn dir_link(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
-/// Free space is not measured on Windows yet; callers skip the low-disk check.
-pub fn free_bytes(_path: &Path) -> io::Result<Option<u64>> {
-    Ok(None)
+/// Bytes available to an unprivileged writer on the filesystem holding `path`.
+pub fn free_bytes(path: &Path) -> io::Result<Option<u64>> {
+    let dir = if path.is_file() {
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    } else {
+        path
+    };
+    let wide_path = wide(dir);
+    let mut available: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide_path.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 {
+        Ok(Some(available))
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Owned named Win32 semaphore backing `Jobserver` on Windows.

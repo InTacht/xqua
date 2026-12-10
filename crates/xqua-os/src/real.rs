@@ -313,6 +313,19 @@ pub fn sync_file_path(path: &Path) -> io::Result<()> {
     crate::sync_handle(&file)
 }
 
+/// Rewrite `path` with a non-empty timestamp payload so the filesystem updates
+/// `mtime` reliably across platforms. On Windows NTFS, overwriting an existing
+/// zero-byte file with zero bytes leaves `LastWriteTime` unchanged.
+pub fn touch_mtime(path: &Path) -> io::Result<()> {
+    let mut stamp = [0u8; 16];
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    stamp.copy_from_slice(&now.to_le_bytes());
+    fs::write(path, stamp)
+}
+
 /// Rename `from` onto `to`, replacing an existing destination.
 ///
 /// On Windows, renaming over a read-only file fails with `PermissionDenied`;

@@ -1220,7 +1220,7 @@ pub(crate) fn gc_passes(
     let left = gc_evict(host, store, _hold, reason, notes, &|bytes| bytes <= budget)?;
     // Nothing can mark pending while 23x is held, so the pass covered it.
     let _ = std::fs::remove_file(store.pending_path());
-    let _ = std::fs::write(store.last_full_path(), b"");
+    let _ = xqua_os::touch_mtime(&store.last_full_path());
     Ok(left)
 }
 

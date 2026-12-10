@@ -233,7 +233,7 @@ pub(crate) fn touch_clock(home: &Home) -> Option<Clock> {
     let dir = dir(home);
     std::fs::create_dir_all(&dir).ok()?;
     let clock = dir.join("clock");
-    std::fs::write(&clock, b"").ok()?;
+    xqua_os::touch_mtime(&clock).ok()?;
     let stat = xqua_os::file_stat(&clock).ok()??;
     Some(Clock {
         dev: stat.dev,

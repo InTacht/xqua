@@ -42,6 +42,7 @@ pub use probe::spawn_probe;
 pub use process::{ProcessTree, SupervisedCommand, kill_pid};
 pub use real::{
     NoFailpoints, RealClock, RealFs, replace_file, simplify_windows_verbatim, sync_file_path,
+    touch_mtime,
 };
 pub use sandbox::{
     SandboxMode, SandboxPolicy, SandboxStatus, dev_null, system_optional_ro, toolchain_link_root,
