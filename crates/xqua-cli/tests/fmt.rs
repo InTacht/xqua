@@ -453,3 +453,183 @@ fn test_fmt_landlock_require_check_ro_and_edit_rw() {
     );
     assert!(ws.join("wrote-in-ws.txt").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_fmt_nested_workspace_ancestor_cargo_config() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(tc) = discover_fmt_toolchain() else {
+        return;
+    };
+    let dir = unique("fmt-nested-ancestor-cfg");
+    let home = init_home(&dir);
+    let repo = dir.join("repo");
+    let sub = repo.join("crates/sub");
+    fs::create_dir_all(repo.join(".git")).expect("git dir");
+    write_file(
+        &repo.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = []\nexclude = [\"crates/sub\"]\n",
+    );
+    write_file(&repo.join(".cargo/config.toml"), "[build]\njobs = 2\n");
+    write_file(&repo.join(".rustfmt.toml"), "edition = \"2021\"\n");
+    write_file(&repo.join("secret.txt"), "top-secret\n");
+    write_file(
+        &sub.join("Cargo.toml"),
+        "[workspace]\n\n[package]\nname = \"sub\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let lib_rs = sub.join("src/lib.rs");
+    write_file(&lib_rs, "pub fn   nested(x:i32)->i32{x+1}\n");
+
+    // 1. `--check` on unformatted nested sub-workspace fails on diff, not Landlock EACCES.
+    let check_unfmt = command(&home, &sub)
+        .args([
+            "fmt",
+            "--toolchain",
+            &tc,
+            "--all",
+            "--check",
+            "--sandbox",
+            "require",
+            "--json",
+        ])
+        .output()
+        .expect("nested fmt check unformatted");
+    assert!(!check_unfmt.status.success());
+    let stderr = String::from_utf8_lossy(&check_unfmt.stderr);
+    assert!(
+        !stderr.contains("Permission denied")
+            && !stderr.contains("could not load Cargo configuration"),
+        "ancestor config should be readable under Landlock; stderr:\n{stderr}"
+    );
+
+    // 2. Edit mode formats the nested workspace under Landlock `require`.
+    let edit = command(&home, &sub)
+        .args([
+            "fmt",
+            "--toolchain",
+            &tc,
+            "--all",
+            "--sandbox",
+            "require",
+            "--json",
+        ])
+        .output()
+        .expect("nested fmt edit");
+    assert!(
+        edit.status.success(),
+        "nested fmt edit failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&edit.stdout),
+        String::from_utf8_lossy(&edit.stderr)
+    );
+    let edit_json = json_stdout(&edit);
+    assert!(
+        edit_json["data"]["sandbox"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("landlock-v"),
+        "{edit_json}"
+    );
+    assert!(
+        fs::read_to_string(&lib_rs)
+            .expect("read formatted")
+            .contains("pub fn nested(x: i32) -> i32")
+    );
+
+    // 3. `--check` now passes under Landlock `require`.
+    let check_ok = command(&home, &sub)
+        .args([
+            "fmt",
+            "--toolchain",
+            &tc,
+            "--all",
+            "--check",
+            "--sandbox",
+            "require",
+            "--json",
+        ])
+        .output()
+        .expect("nested fmt check ok");
+    assert!(
+        check_ok.status.success(),
+        "nested fmt check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check_ok.stdout),
+        String::from_utf8_lossy(&check_ok.stderr)
+    );
+
+    // 4. Legacy `.cargo/config` and a linked-worktree `.git` file also succeed.
+    fs::remove_file(repo.join(".cargo/config.toml")).expect("rm config.toml");
+    write_file(&repo.join(".cargo/config"), "[build]\njobs = 2\n");
+    fs::remove_dir_all(repo.join(".git")).expect("rm .git dir");
+    write_file(&repo.join(".git"), "gitdir: /nonexistent/worktrees/sub\n");
+    let check_legacy = command(&home, &sub)
+        .args([
+            "fmt",
+            "--toolchain",
+            &tc,
+            "--all",
+            "--check",
+            "--sandbox",
+            "require",
+            "--json",
+        ])
+        .output()
+        .expect("nested fmt legacy config");
+    assert!(
+        check_legacy.status.success(),
+        "nested fmt with .cargo/config and .git file failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check_legacy.stdout),
+        String::from_utf8_lossy(&check_legacy.stderr)
+    );
+
+    // 5. Security boundary: ancestor config stays read-only even in edit mode,
+    // sibling files in the repo stay blocked, and configs outside `.git` stay blocked.
+    write_file(&dir.join(".cargo/config.toml"), "[build]\njobs = 9\n");
+    let write_exec = |path: &Path, body: &str| {
+        write_file(path, body);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    };
+    let tc_dir = dir.join("probe-tc");
+    write_exec(
+        &tc_dir.join("bin/rustc"),
+        &format!(
+            "#!/bin/sh\necho 'rustc 1.97.1 (000000000 2026-01-01)'\necho 'binary: rustc'\necho 'commit-hash: 000000000'\necho 'commit-date: 2026-01-01'\necho 'host: {}'\necho 'release: 1.97.1'\n",
+            xqua_eco_rust::HOST_TRIPLE
+        ),
+    );
+    let repo_cfg = repo.join(".cargo/config");
+    let repo_secret = repo.join("secret.txt");
+    let outer_cfg = dir.join(".cargo/config.toml");
+    write_exec(
+        &tc_dir.join("bin/cargo"),
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"-V\" ]; then echo 'cargo 1.97.1 (000000000 2026-01-01)'; exit 0; fi\n\
+             cat \"{repo_cfg}\" >/dev/null || exit 11\n\
+             if echo mutated >> \"{repo_cfg}\" 2>/dev/null; then exit 12; fi\n\
+             if cat \"{repo_secret}\" >/dev/null 2>&1; then exit 13; fi\n\
+             if cat \"{outer_cfg}\" >/dev/null 2>&1; then exit 14; fi\n\
+             exit 0\n",
+            repo_cfg = repo_cfg.display(),
+            repo_secret = repo_secret.display(),
+            outer_cfg = outer_cfg.display(),
+        ),
+    );
+    write_exec(&tc_dir.join("bin/cargo-fmt"), "#!/bin/sh\nexit 0\n");
+    write_exec(&tc_dir.join("bin/rustfmt"), "#!/bin/sh\nexit 0\n");
+    write_file(
+        &sub.join("rust-toolchain.toml"),
+        &format!("[toolchain]\npath = \"{}\"\n", tc_dir.display()),
+    );
+
+    let probe = command(&home, &sub)
+        .args(["fmt", "--sandbox", "require", "--json"])
+        .output()
+        .expect("nested fmt boundary probe");
+    assert!(
+        probe.status.success(),
+        "boundary probe failed (11=cfg unreadable, 12=cfg writable, 13=secret readable, 14=outer cfg readable):\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&probe.stdout),
+        String::from_utf8_lossy(&probe.stderr)
+    );
+}
