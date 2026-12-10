@@ -1,5 +1,5 @@
 name: 'Setup xqua'
-description: 'Install and cache a SHA-256 verified xqua CLI binary on Linux, macOS, and Windows runners.'
+description: 'Install and cache a SHA-256 verified xqua CLI binary on Linux, macOS (Apple Silicon), and Windows runners.'
 author: 'InTacht Labs'
 
 branding:

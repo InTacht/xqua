@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Changed
+
+- Drop Intel macOS (`x86_64-apple-darwin`) from release builds, installers (`scripts/install/install.sh`), the GitHub Action (`.github/actions/setup/setup.sh`), and `xqua upgrade`; macOS support is Apple Silicon (`aarch64-apple-darwin`) only.
+
 ## [0.2.0] - 2026-12-10
 
 ### Added

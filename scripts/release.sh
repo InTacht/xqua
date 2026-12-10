@@ -220,13 +220,12 @@ tag_taken() {
   git rev-parse -q --verify "refs/tags/v$1" >/dev/null
 }
 
-# Every release CLI, built on this Mac. Apple targets use the macOS SDK.
+# Every release CLI, built on this Mac. Apple Silicon uses the macOS SDK.
 # Linux and Windows use zig as the linker (cargo-zigbuild). Windows here is
 # the GNU target, so a local build needs no Visual Studio; the published
 # Windows archive is the MSVC build from the release automation.
 CLI_TRIPLES=(
   aarch64-apple-darwin
-  x86_64-apple-darwin
   x86_64-unknown-linux-gnu
   aarch64-unknown-linux-gnu
   x86_64-pc-windows-gnu

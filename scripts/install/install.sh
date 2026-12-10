@@ -32,7 +32,10 @@ main() {
   arch=$(uname -m)
   case "$os:$arch" in
     Darwin:arm64) triple=aarch64-apple-darwin ;;
-    Darwin:x86_64) triple=x86_64-apple-darwin ;;
+    Darwin:x86_64)
+      echo "xqua install: macOS x86_64 (Intel) is not supported; Apple Silicon (arm64) is required" >&2
+      exit 1
+      ;;
     Linux:x86_64) triple=x86_64-unknown-linux-gnu ;;
     Linux:aarch64 | Linux:arm64) triple=aarch64-unknown-linux-gnu ;;
     *)
