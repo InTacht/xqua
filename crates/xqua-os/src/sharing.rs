@@ -1,10 +1,7 @@
 //! Cheap file sharing. Reflink is claimed only after a write to the copy proves
 //! the source is untouched; the achieved level is returned, never upgraded.
 
-use std::{
-    io,
-    path::{Path, PathBuf},
-};
+use std::{io, path::Path};
 
 use crate::seam::{FileMode, Fs};
 
