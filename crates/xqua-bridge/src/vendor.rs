@@ -1,10 +1,10 @@
-//! The read-only cargo directory source, one per `Cargo.lock` digest.
+//! The cargo directory source, one per `Cargo.lock` digest.
 //!
 //! ```text
 //! <home>/build/vendor/dirs/<vendor_id>/          0755, only what is listed here
-//!     .xqua-vendor.json                          0444, written last
-//!     <name>-<version>/                          0555, files 0444 or 0555
-//!         .cargo-checksum.json                   0444
+//!     .xqua-vendor.json                          0644, written last
+//!     <name>-<version>/                          0755, files 0644 or 0755
+//!         .cargo-checksum.json                   0644
 //! <home>/build/vendor/staging/<vendor_id>/       0700 while being written
 //! <home>/build/vendor/locks/<vendor_id>.lock     rank 21
 //! <home>/build/vendor/used/<vendor_id>           last use and byte size
@@ -16,6 +16,11 @@
 //! stat mismatch falls back to the full rehash. A directory that fails
 //! verification is moved to trash under the exclusive lock and
 //! rematerialized; it is never repaired in place.
+//!
+//! `ceiling: vendor_dir write protection relies on Landlock RO under
+//! sandbox=auto|require; under sandbox=off or non-Landlock kernels, 0644/0755
+//! permits same-UID writes caught and repaired on next verify (gate or
+//! stat-miss), revisit: read-only bind mount or separate UID`.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -167,11 +172,16 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// The marker format. Version 2 folds every directory's mode into the digest;
-/// a version 1 marker never verifies, so its directory is rematerialized.
-pub(crate) const MARKER_VERSION: u64 = 2;
+/// The marker format. Version 3 uses `0644`/`0755` modes and folds every
+/// directory's mode into the digest; older markers never verify, so their
+/// directories are rematerialized.
+pub(crate) const MARKER_VERSION: u64 = 3;
 /// Mode of every directory below the top.
-const DIR_MODE: u32 = 0o555;
+const DIR_MODE: u32 = 0o755;
+/// Mode of every non-executable vendored file and metadata file.
+const FILE_MODE: u32 = 0o644;
+/// Mode of every executable vendored file.
+const EXEC_FILE_MODE: u32 = 0o755;
 
 /// One vendored file: relative path, permission bits, sha256 hex.
 pub(crate) type FileEntry = (String, u32, String);
@@ -209,7 +219,7 @@ pub(crate) fn files_digest(files: &[FileEntry], dirs: &[DirEntryMode]) -> String
 
 /// What `walk` found below the top: files except the root marker, every
 /// directory, the summed file size, and whether every mode is one the
-/// materializer writes (directories 0555, files 0444 or 0555).
+/// materializer writes (directories 0755, files 0644 or 0755).
 struct Walked {
     files: Vec<FileEntry>,
     dirs: Vec<DirEntryMode>,
@@ -264,7 +274,7 @@ fn walk(host: &Host<'_>, top: &Path) -> Result<Walked> {
                     part.iter()
                         .map(|(rel, path)| {
                             let data = host.fs.read(path).map_err(read)?;
-                            let mode = host.fs.file_mode(path).map_err(read)?.unwrap_or(0o444);
+                            let mode = host.fs.file_mode(path).map_err(read)?.unwrap_or(FILE_MODE);
                             Ok(((rel.clone(), mode, sha256_hex(&data)), data.len() as u64))
                         })
                         .collect::<Result<Vec<_>>>()
@@ -285,7 +295,7 @@ fn walk(host: &Host<'_>, top: &Path) -> Result<Walked> {
     });
     for part in hashed {
         for (entry, len) in part? {
-            found.modes_ok &= entry.1 == 0o444 || entry.1 == 0o555;
+            found.modes_ok &= entry.1 == FILE_MODE || entry.1 == EXEC_FILE_MODE;
             found.bytes += len;
             found.files.push(entry);
         }
@@ -374,8 +384,10 @@ fn ensure_inner(
             error
         }
     };
+    let mut home = home.clone();
     let mut confirm = None;
     let empty = keys.is_empty();
+    let mut just_materialized = false;
     for _round in 0..ROUNDS {
         // 1. Protect the trees under a root; rank 20 is taken and released
         // inside. An empty vendor set references no CAS object, so the root
@@ -407,27 +419,31 @@ fn ensure_inner(
         // 3. Verify. A good directory is used as is. A dev run first tries
         // the stat cache; a gate, or any stat mismatch, rehashes every file.
         let started = host.clock.mono_ns();
-        let top = dir(home, vendor_id);
-        if dev && let Some((files_digest, bytes)) = vendor_stat::verify(home, vendor_id, &top) {
+        let top = dir(&home, vendor_id);
+        if dev && let Some((files_digest, bytes)) = vendor_stat::verify(&home, vendor_id, &top) {
             return Ok((
                 VendorHold {
                     _lock: shared,
                     files_digest,
                     bytes,
                     verify_ms: host.clock.mono_ns().saturating_sub(started) / 1_000_000,
-                    verify: Verify::Stat,
+                    verify: if just_materialized {
+                        Verify::Full
+                    } else {
+                        Verify::Stat
+                    },
                 },
                 confirm,
             ));
         }
         let clock = if dev {
-            vendor_stat::touch_clock(home)
+            vendor_stat::touch_clock(&home)
         } else {
             None
         };
-        if let Some((files_digest, bytes, files)) = verify_files(host, home, vendor_id)? {
+        if let Some((files_digest, bytes, files)) = verify_files(host, &home, vendor_id)? {
             if let Some(clock) = clock {
-                vendor_stat::record(home, vendor_id, &top, clock, &files, &files_digest);
+                vendor_stat::record(&home, vendor_id, &top, clock, &files, &files_digest);
             }
             return Ok((
                 VendorHold {
@@ -458,18 +474,18 @@ fn ensure_inner(
             drop(exclusive);
             continue;
         }
-        if verify(host, home, vendor_id)?.is_none() {
+        if verify(host, &home, vendor_id)?.is_none() {
             // 5. Never used or repaired in place: a bad or markerless
             // directory goes to trash, then a fresh staging is published.
-            let top = dir(home, vendor_id);
+            let top = dir(&home, vendor_id);
             if host.fs.metadata(&top).is_ok() {
-                trash::trash(host, home, &top, &format!("vendor-{vendor_id}"))?;
+                trash::trash(host, &home, &top, &format!("vendor-{vendor_id}"))?;
                 notes.push(Note {
                     kind: "vendor.repaired",
                     data: json!({"vendor_id": vendor_id}),
                 });
             }
-            let (files_digest, bytes) = materialize(host, home, cas, vendor_id, trees)?;
+            let (files_digest, bytes, files) = materialize(host, &home, cas, vendor_id, trees)?;
             notes.push(Note {
                 kind: "vendor.materialized",
                 data: json!({
@@ -479,9 +495,20 @@ fn ensure_inner(
                     "packages": trees.len(),
                 }),
             });
+            if dev {
+                vendor_stat::record_after_materialize(
+                    &home,
+                    vendor_id,
+                    &top,
+                    &files,
+                    &files_digest,
+                );
+            }
+            just_materialized = true;
         }
         // 6. "Downgrade": release and return to the full re-check.
         drop(exclusive);
+        home = home.renew_lock_deadline(host.clock.mono_ns());
     }
     Err(Error::operational(
         "vendor.contended",
@@ -497,7 +524,7 @@ pub(crate) fn materialize(
     cas: &Cas<'_>,
     vendor_id: &str,
     trees: &[LockedTree],
-) -> Result<(String, u64)> {
+) -> Result<(String, u64, Vec<FileEntry>)> {
     let fs = host.fs;
     let io = |e: std::io::Error| Error::from_io("vendor.write", e);
     let stage = staging(home, vendor_id);
@@ -581,7 +608,7 @@ pub(crate) fn materialize(
                     }
                 }
             }
-            let mode = if exec { 0o555 } else { 0o444 };
+            let mode = if exec { EXEC_FILE_MODE } else { FILE_MODE };
             write_file(host, &dest, &bytes, mode)?;
             let sha = sha256_hex(&bytes);
             total += bytes.len() as u64;
@@ -594,12 +621,12 @@ pub(crate) fn materialize(
             host,
             &package_dir.join(".cargo-checksum.json"),
             &checksum,
-            0o444,
+            FILE_MODE,
         )?;
         total += checksum.len() as u64;
         files.push((
             format!("{package}/.cargo-checksum.json"),
-            0o444,
+            FILE_MODE,
             sha256_hex(&checksum),
         ));
         packages.push(json!({
@@ -609,7 +636,7 @@ pub(crate) fn materialize(
             "tree": tree.tree.as_str(),
         }));
     }
-    // Directories read-only and durable, deepest first.
+    // Directories normalized to DIR_MODE and durable, deepest first.
     let mut ordered: Vec<&PathBuf> = dirs.iter().collect();
     ordered.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
     for dir in ordered {
@@ -639,12 +666,12 @@ pub(crate) fn materialize(
     let marker_path = stage.join(MARKER);
     fs.write_new(&marker_path, &marker, FileMode::Private)
         .map_err(io)?;
-    fs.set_file_mode(&marker_path, 0o444).map_err(io)?;
+    fs.set_file_mode(&marker_path, FILE_MODE).map_err(io)?;
     step(host, "marker")?;
     fs.sync_file(&marker_path).map_err(io)?;
     step(host, "marker_sync")?;
     // The top stays owner-writable so it can move between parents.
-    fs.set_file_mode(&stage, 0o755).map_err(io)?;
+    fs.set_file_mode(&stage, DIR_MODE).map_err(io)?;
     fs.sync_dir(&stage).map_err(io)?;
     step(host, "staging_sync")?;
     let final_dir = dir(home, vendor_id);
@@ -654,7 +681,7 @@ pub(crate) fn materialize(
         fs.sync_dir(parent).map_err(io)?;
     }
     step(host, "parents_sync")?;
-    Ok((files_digest, total))
+    Ok((files_digest, total, files))
 }
 
 fn write_file(host: &Host<'_>, path: &Path, bytes: &[u8], mode: u32) -> Result<()> {

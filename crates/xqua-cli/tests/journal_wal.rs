@@ -411,10 +411,10 @@ fn test_wal_no_effect_before_requested_durable() {
             .expect("chmod");
         std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o644)).expect("chmod");
         std::fs::write(&lib, b"pub fn seven() -> u32 { 99 }\n").expect("tamper");
-        std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o444)).expect("chmod");
-        std::fs::set_permissions(pkg.join("src"), std::fs::Permissions::from_mode(0o555))
+        std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        std::fs::set_permissions(pkg.join("src"), std::fs::Permissions::from_mode(0o755))
             .expect("chmod");
-        std::fs::set_permissions(&pkg, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+        std::fs::set_permissions(&pkg, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         assert_wal_fail_leaves_no_effect(&fx.home, &fx.ws, "damaged_vendor_file");
     }
 

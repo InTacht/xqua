@@ -250,6 +250,44 @@ impl RegCrate {
             ],
         )
     }
+
+    /// A registry crate whose build script copies a file from
+    /// `CARGO_MANIFEST_DIR` into `OUT_DIR` and overwrites the copy.
+    fn copyout() -> Self {
+        Self::new(
+            "copyout",
+            "0.1.0",
+            &[
+                ("Cargo.toml", &Self::manifest("copyout", "0.1.0", "")),
+                ("template.txt", "initial\n"),
+                (
+                    "src/lib.rs",
+                    "pub fn copied() -> &'static str {\n    include_str!(concat!(env!(\"OUT_DIR\"), \"/template.txt\"))\n}\n",
+                ),
+                (
+                    "build.rs",
+                    "fn main() {\n    let manifest = std::path::PathBuf::from(std::env::var(\"CARGO_MANIFEST_DIR\").unwrap());\n    let out = std::path::PathBuf::from(std::env::var(\"OUT_DIR\").unwrap());\n    let dst = out.join(\"template.txt\");\n    std::fs::copy(manifest.join(\"template.txt\"), &dst).unwrap();\n    std::fs::write(&dst, \"overwritten\\n\").unwrap();\n}\n",
+                ),
+            ],
+        )
+    }
+
+    /// A registry crate whose build script fails with `PermissionDenied` on an
+    /// `OUT_DIR` path and formats that path into its error output.
+    fn outperm() -> Self {
+        Self::new(
+            "outperm",
+            "0.1.0",
+            &[
+                ("Cargo.toml", &Self::manifest("outperm", "0.1.0", "")),
+                ("src/lib.rs", "pub fn outperm() {}\n"),
+                (
+                    "build.rs",
+                    "use std::os::unix::fs::PermissionsExt;\nfn main() {\n    let out = std::path::PathBuf::from(std::env::var(\"OUT_DIR\").unwrap());\n    let locked = out.join(\"locked.txt\");\n    std::fs::write(&locked, \"v1\").unwrap();\n    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o444)).unwrap();\n    if let Err(err) = std::fs::write(&locked, \"v2\") {\n        panic!(\"failed to write {}: {err:?}\", locked.display());\n    }\n}\n",
+                ),
+            ],
+        )
+    }
 }
 
 fn registry(crates: &[&RegCrate]) -> RegistryServer {
@@ -927,6 +965,46 @@ fn test_bridge_vendor_write_named() {
         .collect();
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0]["data"]["diagnosis"], "conformance.vendor_write");
+}
+
+#[test]
+fn test_bridge_vendor_copy_to_out_dir_writable() {
+    let fx = fixture(
+        "b2b-vendor-copy-out",
+        Opts {
+            extra: vec![RegCrate::copyout()],
+            ..Opts::default()
+        },
+    );
+    let out = build(&fx, &fx.ws, &[]);
+    ok(&out, "copy from vendor to OUT_DIR and overwrite");
+}
+
+#[test]
+fn test_bridge_vendor_out_dir_permission_denied_not_misdiagnosed() {
+    let fx = fixture(
+        "b2b-vendor-out-perm",
+        Opts {
+            extra: vec![RegCrate::outperm()],
+            ..Opts::default()
+        },
+    );
+    let out = build(&fx, &fx.ws, &[]);
+    assert_eq!(out.status.code(), Some(101), "{}", stderr(&out));
+    let data = &json(&out)["data"];
+    assert!(
+        data["diagnosis"].is_null(),
+        "expected null diagnosis, got: {data}"
+    );
+    assert!(
+        data["receipt"]["diagnosis"].is_null(),
+        "expected null receipt diagnosis, got: {data}"
+    );
+    assert!(
+        !stderr(&out).contains("conformance.vendor_write"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 // ---- refusals
