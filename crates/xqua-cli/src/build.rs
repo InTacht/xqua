@@ -559,6 +559,8 @@ pub fn execute_engine(
     #[cfg(feature = "test-hooks")]
     maybe_dev_kill_after("f2");
     let failed = |error: Error| {
+        let renewed = home.renew_lock_deadline(host.clock.mono_ns());
+        let events = EventLog::new(&renewed, host);
         let _ = events.append(
             "build.failed",
             actor.clone(),
@@ -597,6 +599,9 @@ pub fn execute_engine(
         (prepared, hashed)
     });
     let mut prepared = prepared.map_err(&failed)?;
+    let home = &home.renew_lock_deadline(host.clock.mono_ns());
+    let cas = Cas::new(home, host);
+    let events = EventLog::new(home, host);
     prepared.set_json_output(json);
     emit_engine_notes(&events, host, &actor, &subject, prepared.take_notes());
     let inputs = match (inputs, hashed) {

@@ -234,8 +234,8 @@ fn io(code: &'static str) -> impl Fn(std::io::Error) -> Error {
 
 /// Pass the store turnstile (rank 19 shared), hold the vendor dir shared
 /// (rank 21), hold the store shared (rank 23) and release 19, then this
-/// enginekey exclusive (rank 26, try-lock: `engine.busy` at once), then
-/// create the jobserver.
+/// enginekey exclusive (rank 26, waiting up to `--lock-timeout` before
+/// returning `engine.busy`), then create the jobserver.
 pub fn prepare(
     host: &Host<'_>,
     home: &Home,
@@ -277,17 +277,7 @@ pub fn prepare(
     let hold = store.enter(turnstile, deadline, host.clock)?;
     let locks = home.path("build/engine/locks");
     host.fs.create_dir_all(&locks).map_err(io("engine.dir"))?;
-    let lock = xqua_os::try_lock_with(
-        host.fs,
-        &locks.join(format!("{}.lock", plan.enginekey)),
-        LockMode::Exclusive,
-    )?
-    .ok_or_else(|| {
-        Error::operational(
-            "engine.busy",
-            "another xqua build, check, test, or clippy is running in this checkout",
-        )
-    })?;
+    let lock = acquire_engine_lock(host, home, &locks.join(format!("{}.lock", plan.enginekey)))?;
     crate::plan::resolve(host, home, &mut plan)?;
     let profile_dir = plan.engine_dir.join(plan.profile.dir());
     for sub in ["deps", "build", "units"] {
@@ -308,6 +298,45 @@ pub fn prepare(
         started_at,
         root_confirm,
         json_output: false,
+    })
+}
+
+fn engine_busy() -> Error {
+    Error::operational(
+        "engine.busy",
+        "another xqua build, check, test, or clippy is running in this checkout",
+    )
+}
+
+fn acquire_engine_lock(
+    host: &Host<'_>,
+    home: &Home,
+    lock_path: &Path,
+) -> Result<Box<dyn LockHandle>> {
+    if let Some(lock) = xqua_os::try_lock_with(host.fs, lock_path, LockMode::Exclusive)? {
+        return Ok(lock);
+    }
+    let now = host.clock.mono_ns();
+    let deadline = home.renew_lock_deadline(now).lock_deadline_ns();
+    if deadline.is_some_and(|d| d <= now) {
+        return Err(engine_busy());
+    }
+    eprintln!(
+        "  Blocking waiting for checkout build lock (another xqua build, check, test, or clippy is running)"
+    );
+    xqua_os::lock_with(
+        host.fs,
+        lock_path,
+        LockMode::Exclusive,
+        deadline,
+        host.clock,
+    )
+    .map_err(|e| {
+        if e.code == "lock.timeout" {
+            engine_busy()
+        } else {
+            e
+        }
     })
 }
 

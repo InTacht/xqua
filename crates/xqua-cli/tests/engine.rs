@@ -10,10 +10,11 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Write,
+    io::{BufRead, BufReader, Write},
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -1527,8 +1528,8 @@ fn touch_old(path: &Path) {
 
 /// A hook toolchain: `bin/rustc` reacts to marker files in `<dir>/ctl` when
 /// compiling crate `util`: `kill` (dies by SIGKILL), `sleep` (touches
-/// `started`, then sleeps), `race` (edits `util/src/lib.rs` once, then
-/// compiles).
+/// `started`, then sleeps), `hold` (touches `started`, then waits for `go`),
+/// `race` (edits `util/src/lib.rs` once, then compiles).
 fn hook_toolchain(fx: &Fx) -> (PathBuf, PathBuf) {
     // The stand-in rustc touches control files beside the workspace, then
     // execs the real compiler.
@@ -1536,7 +1537,7 @@ fn hook_toolchain(fx: &Fx) -> (PathBuf, PathBuf) {
     let ctl = fx.dir.join("ctl");
     std::fs::create_dir_all(&ctl).expect("ctl");
     let body = format!(
-        "#!/bin/sh\nctl={ctl}\ncase \" $* \" in *\" --crate-name util \"*)\n  if [ -e $ctl/kill ]; then kill -9 $$; fi\n  if [ -e $ctl/sleep ]; then touch $ctl/started; sleep 60; fi\n  if [ -e $ctl/race ]; then rm -f $ctl/race; printf '\\n// raced\\n' >> {ws}/util/src/lib.rs; fi\n;;\nesac\nexec {real} \"$@\"\n",
+        "#!/bin/sh\nctl={ctl}\ncase \" $* \" in *\" --crate-name util \"*)\n  if [ -e $ctl/kill ]; then kill -9 $$; fi\n  if [ -e $ctl/sleep ]; then touch $ctl/started; sleep 60; fi\n  if [ -e $ctl/hold ]; then touch $ctl/started; while [ ! -e $ctl/go ]; do sleep 0.02; done; fi\n  if [ -e $ctl/race ]; then rm -f $ctl/race; printf '\\n// raced\\n' >> {ws}/util/src/lib.rs; fi\n;;\nesac\nexec {real} \"$@\"\n",
         ctl = ctl.display(),
         ws = fx.ws.display(),
         real = real_tool("rustc").display()
@@ -1881,7 +1882,11 @@ fn test_engine_failure_and_signals() {
     settle();
     let failed = engine(&fx, &["build"]);
     assert_eq!(failed.status.code(), Some(101), "{}", stderr(&failed));
-    let failed_units: Vec<String> = json(&failed)["data"]["receipt"]["units"]
+    let failed_env = json(&failed);
+    assert_eq!(failed_env["ok"], false, "{failed_env}");
+    assert_eq!(failed_env["data"]["exit"], 101, "{failed_env}");
+    assert!(failed_env.get("error").is_none(), "{failed_env}");
+    let failed_units: Vec<String> = failed_env["data"]["receipt"]["units"]
         .as_array()
         .expect("units")
         .iter()
@@ -1889,12 +1894,27 @@ fn test_engine_failure_and_signals() {
         .map(|u| u["unit"].as_str().unwrap_or("").to_string())
         .collect();
     assert_eq!(failed_units, [UTIL_LIB_U]);
+    let failed_check = engine(&fx, &["check"]);
+    assert_eq!(
+        failed_check.status.code(),
+        Some(101),
+        "{}",
+        stderr(&failed_check)
+    );
+    let check_env = json(&failed_check);
+    assert_eq!(check_env["ok"], false, "{check_env}");
+    assert_eq!(check_env["data"]["exit"], 101, "{check_env}");
+    assert!(check_env.get("error").is_none(), "{check_env}");
     write(&lib, UTIL_LIB);
     settle();
     // A signal death of rustc exits 128 + 9.
     write(&ctl.join("kill"), "");
     let killed = engine(&fx, &["build"]);
     assert_eq!(killed.status.code(), Some(137), "{}", stderr(&killed));
+    let killed_env = json(&killed);
+    assert_eq!(killed_env["ok"], false, "{killed_env}");
+    assert_eq!(killed_env["data"]["exit"], 137, "{killed_env}");
+    assert!(killed_env.get("error").is_none(), "{killed_env}");
     std::fs::remove_file(ctl.join("kill")).expect("rm kill");
     // SIGINT to xqua cancels the running unit and exits 130.
     write(&ctl.join("sleep"), "");
@@ -1908,6 +1928,10 @@ fn test_engine_failure_and_signals() {
     let started = Instant::now();
     let out = child.wait_with_output().expect("wait");
     assert_eq!(out.status.code(), Some(130), "{}", stderr(&out));
+    let cancelled_env = json(&out);
+    assert_eq!(cancelled_env["ok"], false, "{cancelled_env}");
+    assert_eq!(cancelled_env["data"]["exit"], 130, "{cancelled_env}");
+    assert!(cancelled_env.get("error").is_none(), "{cancelled_env}");
     assert!(
         started.elapsed() < Duration::from_secs(30),
         "the sleeping rustc was not killed"
@@ -1927,15 +1951,41 @@ fn test_engine_busy() {
     settle();
     let child = spawn_engine(&fx, &["build"]);
     wait_for(&ctl.join("started"));
+
     let started = Instant::now();
-    let busy = engine(&fx, &["check"]);
+    let fast = engine(&fx, &["check", "--lock-timeout", "0"]);
     let elapsed = started.elapsed();
-    assert_eq!(busy.status.code(), Some(2));
+    assert_eq!(fast.status.code(), Some(2), "{}", stderr(&fast));
     assert!(
         elapsed < Duration::from_secs(15),
-        "engine.busy took {elapsed:?}"
+        "engine.busy (--lock-timeout 0) took {elapsed:?}"
     );
-    assert_eq!(error_code(&busy), "engine.busy", "{}", stderr(&busy));
+    let fast_env = json(&fast);
+    assert_eq!(fast_env["ok"], false, "{fast_env}");
+    assert_eq!(error_code(&fast), "engine.busy", "{}", stderr(&fast));
+    assert!(
+        !stderr(&fast).contains("Blocking waiting"),
+        "unexpected wait notice on --lock-timeout 0: {}",
+        stderr(&fast)
+    );
+
+    let wait_started = Instant::now();
+    let waited = engine(&fx, &["check", "--lock-timeout", "1"]);
+    let wait_elapsed = wait_started.elapsed();
+    assert_eq!(waited.status.code(), Some(2), "{}", stderr(&waited));
+    assert!(
+        wait_elapsed >= Duration::from_secs(1),
+        "expected >= 1 s wait, got {wait_elapsed:?}"
+    );
+    let waited_env = json(&waited);
+    assert_eq!(waited_env["ok"], false, "{waited_env}");
+    assert_eq!(error_code(&waited), "engine.busy", "{}", stderr(&waited));
+    assert!(
+        stderr(&waited).contains("Blocking waiting for checkout build lock"),
+        "missing wait notice: {}",
+        stderr(&waited)
+    );
+
     let _ = Command::new("kill")
         .args(["-INT", &child.id().to_string()])
         .status();
@@ -1944,6 +1994,52 @@ fn test_engine_busy() {
     std::fs::remove_file(ctl.join("sleep")).expect("rm sleep");
     // Released: the next run proceeds.
     engine_ok(&fx, &["check"]);
+}
+
+#[test]
+fn test_engine_busy_waits_and_succeeds() {
+    let fx = fixture("e2d-busy-wait");
+    let (_tc, ctl) = hook_toolchain(&fx);
+    write(&ctl.join("hold"), "");
+    settle();
+    let child1 = spawn_engine(&fx, &["build"]);
+    wait_for(&ctl.join("started"));
+    let mut child2 = spawn_engine(&fx, &["--lock-timeout", "30", "check"]);
+    let child2_stderr = child2.stderr.take().expect("child2 stderr");
+    let (tx, rx) = mpsc::channel();
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let mut signaled = false;
+        let mut reader = BufReader::new(child2_stderr);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).expect("read stderr");
+            if n == 0 {
+                break;
+            }
+            if !signaled && line.contains("Blocking waiting for checkout build lock") {
+                signaled = true;
+                let _ = tx.send(());
+            }
+            buf.push_str(&line);
+        }
+        buf
+    });
+    let noticed = rx.recv_timeout(Duration::from_secs(30)).is_ok();
+    write(&ctl.join("go"), "");
+    let out1 = child1.wait_with_output().expect("wait child1");
+    let out2 = child2.wait_with_output().expect("wait child2");
+    let err2 = stderr_reader.join().expect("join stderr reader");
+    assert!(noticed, "child2 never logged wait notice; stderr:\n{err2}");
+    assert_eq!(out1.status.code(), Some(0), "{}", stderr(&out1));
+    let env1 = json(&out1);
+    assert_eq!(env1["ok"], true, "{env1}");
+    assert_eq!(env1["data"]["exit"], 0, "{env1}");
+    assert_eq!(out2.status.code(), Some(0), "{err2}");
+    let env2 = json(&out2);
+    assert_eq!(env2["ok"], true, "{env2}");
+    assert_eq!(env2["data"]["exit"], 0, "{env2}");
 }
 
 /// `--lock-timeout` bounds each wait, never the run. One unit
@@ -2877,7 +2973,11 @@ exit 0
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     // The run itself ends: exit 2 with the code as its diagnosis, and the
     // consumers of `sys` never started.
-    let data = json(&out)["data"].clone();
+    let env = json(&out);
+    assert_eq!(env["ok"], false, "{env}");
+    assert_eq!(env["data"]["exit"], 2, "{env}");
+    assert!(env.get("error").is_none(), "{env}");
+    let data = env["data"].clone();
     assert_eq!(data["diagnosis"], "conformance.script_directive", "{data}");
     assert_eq!(unit(&data, APP_BIN)["action_key"], Value::Null);
     assert_eq!(unit(&data, SYS_LIB)["action_key"], Value::Null);

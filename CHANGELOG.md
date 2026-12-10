@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Fixed
+
+- `xqua-cli`: set top-level `"ok": false` in `--json` envelopes whenever `build`, `check`, `test`, `clippy`, or `run` exits nonzero while preserving `"data"` (including `"exit"`, `"receipt"`, `"tests"`, and `"diagnosis"`) and omitting `"error"` (#33).
+- `xqua-engine` and `xqua-cli`: honor `--lock-timeout` (default 120 s) on the per-checkout rank-26 native engine lock (`build/engine/locks/<enginekey>.lock`) instead of failing immediately with `engine.busy`, writing a single stderr wait notice when contended while keeping `--lock-timeout 0` silent fast-fail and renewing downstream lock deadlines after the wait (#35).
+
 ## [0.1.6] - 2026-12-10
 
 ### Fixed

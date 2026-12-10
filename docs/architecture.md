@@ -177,7 +177,7 @@ Contended blocking waits (`lock_with`) block in the kernel on a duplicate file d
 | `23` | `build/shared/store.lock` | Shared registry output store (`build/shared`) readers/publishers (`Shared`) and GC (`Exclusive`) |
 | `24` | `registry/locks/index/<host>[...].lock` | Sparse index `config.json` and per-crate index cache |
 | `25` | `state/registry.lock` | Workspace registration, checkout registry, and git repo metadata |
-| `26` | `build/engine/locks/<enginekey>.lock` | Native engine build directory (`engine.busy` if held) |
+| `26` | `build/engine/locks/<enginekey>.lock` | Native engine build directory (waits up to `--lock-timeout`, default `120` s, `0` fails fast, then `engine.busy`) |
 | `27` | `build/cargo/locks/<buildkey>.lock` | `--via cargo` per-checkout build directory |
 | `28` | `build/actions/<key>/lock` | Single action key execution and result publication (inherited by supervisor group) |
 | `30` | `cas/gc.lock` | CAS mark-and-sweep garbage collection |

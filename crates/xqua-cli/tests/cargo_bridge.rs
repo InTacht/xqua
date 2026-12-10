@@ -955,7 +955,11 @@ fn test_bridge_vendor_write_named() {
     let out = build(&fx, &fx.ws, &[]);
     assert_ne!(out.status.code(), Some(0));
     assert_eq!(out.status.code(), Some(101), "{}", stderr(&out));
-    let data = &json(&out)["data"];
+    let env = json(&out);
+    assert_eq!(env["ok"], false, "{env}");
+    assert_eq!(env["data"]["exit"], 101, "{env}");
+    assert!(env.get("error").is_none(), "{env}");
+    let data = &env["data"];
     assert_eq!(data["diagnosis"], "conformance.vendor_write");
     assert_eq!(data["receipt"]["diagnosis"], "conformance.vendor_write");
     assert!(stderr(&out).contains("error[conformance.vendor_write]"));

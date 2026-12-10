@@ -500,7 +500,11 @@ fn test_native_test_targets_and_doctests() {
         ],
     );
     assert_eq!(fail_doc.status.code(), Some(101), "{}", stderr(&fail_doc));
-    let fail_doc_data = json(&fail_doc)["data"].clone();
+    let fail_doc_env = json(&fail_doc);
+    assert_eq!(fail_doc_env["ok"], false, "{fail_doc_env}");
+    assert_eq!(fail_doc_env["data"]["exit"], 101, "{fail_doc_env}");
+    assert!(fail_doc_env.get("error").is_none(), "{fail_doc_env}");
+    let fail_doc_data = fail_doc_env["data"].clone();
     assert!(
         fail_doc_data["tests"]["doctests_failed"]
             .as_u64()
@@ -641,7 +645,11 @@ fn test_native_test_targets_and_doctests() {
         ],
     );
     assert_eq!(fail_fast.status.code(), Some(101), "{}", stderr(&fail_fast));
-    assert_eq!(json(&fail_fast)["data"]["tests"]["failed"], 1);
+    let fail_fast_env = json(&fail_fast);
+    assert_eq!(fail_fast_env["ok"], false, "{fail_fast_env}");
+    assert_eq!(fail_fast_env["data"]["exit"], 101, "{fail_fast_env}");
+    assert!(fail_fast_env.get("error").is_none(), "{fail_fast_env}");
+    assert_eq!(fail_fast_env["data"]["tests"]["failed"], 1);
 
     let no_fail_fast = xqua(
         &fx.home,
@@ -829,7 +837,10 @@ fn test_test_gate_and_write_ahead_barrier() {
         ],
     );
     assert_eq!(fail_gate.status.code(), Some(101), "{}", stderr(&fail_gate));
-    let _ = json(&fail_gate);
+    let fail_gate_env = json(&fail_gate);
+    assert_eq!(fail_gate_env["ok"], false, "{fail_gate_env}");
+    assert_eq!(fail_gate_env["data"]["exit"], 101, "{fail_gate_env}");
+    assert!(fail_gate_env.get("error").is_none(), "{fail_gate_env}");
     assert_eq!(
         gate_records().len(),
         1,
