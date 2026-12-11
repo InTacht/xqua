@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use xqua_os::{Error, Result};
 
-use crate::Mode;
+use crate::{Mode, progress::ProgressMode};
 
 /// Target kind for affected-test filtering in `Mode::Test`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -66,6 +66,8 @@ pub struct EngineArgs {
     pub(crate) test_args: Vec<String>,
     pub(crate) no_deps: bool,
     pub(crate) clippy_args: Vec<String>,
+    pub(crate) quiet: bool,
+    pub(crate) progress: ProgressMode,
     pub(crate) argv: Vec<String>,
     /// Enforce that the resolved build graph selects exactly one root binary.
     pub single_bin: bool,
@@ -144,6 +146,8 @@ impl EngineArgs {
             test_args: Vec::new(),
             no_deps: false,
             clippy_args: Vec::new(),
+            quiet: false,
+            progress: ProgressMode::Auto,
             argv,
             single_bin: true,
             affected_filter: None,
@@ -158,6 +162,22 @@ impl EngineArgs {
     /// `--release`.
     pub fn release(&self) -> bool {
         self.release
+    }
+
+    /// `-q` / `--quiet`.
+    pub fn quiet(&self) -> bool {
+        self.quiet
+    }
+
+    /// `--progress <auto|plain|off>`.
+    pub fn progress(&self) -> ProgressMode {
+        self.progress
+    }
+
+    /// Override presentation flags (used by `xqua exec` / `xqua xtask`).
+    pub fn set_presentation(&mut self, quiet: bool, progress: ProgressMode) {
+        self.quiet = quiet;
+        self.progress = progress;
     }
 
     /// The argv as given, `xqua` first.
@@ -236,10 +256,13 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         test_args: Vec::new(),
         no_deps: false,
         clippy_args: Vec::new(),
+        quiet: false,
+        progress: ProgressMode::Auto,
         argv: argv.to_vec(),
         single_bin: false,
         affected_filter: None,
     };
+    let mut progress_set = false;
     let mut index = 0;
     let value = |index: &mut usize, token: &str| -> Result<String> {
         *index += 1;
@@ -269,6 +292,18 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
             "--no-default-features" => args.no_default_features = true,
             "--all-features" => args.all_features = true,
             "--locked" | "--offline" | "--frozen" => {}
+            "-q" | "--quiet" => args.quiet = true,
+            "--progress" => {
+                if progress_set {
+                    return Err(unsupported(token));
+                }
+                let raw = value(&mut index, token)?;
+                let Some(parsed) = ProgressMode::parse(&raw) else {
+                    return Err(unsupported(&format!("--progress {raw}")));
+                };
+                args.progress = parsed;
+                progress_set = true;
+            }
             "--lib" => args.lib = true,
             "--bins" => args.bins = true,
             "--tests" => args.tests = true,
@@ -333,6 +368,15 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
                     set_profile(&mut args, name)?;
                 } else if let Some(triple) = token.strip_prefix("--target=") {
                     set_target(&mut args, triple)?;
+                } else if let Some(raw) = token.strip_prefix("--progress=") {
+                    if progress_set {
+                        return Err(unsupported("--progress"));
+                    }
+                    let Some(parsed) = ProgressMode::parse(raw) else {
+                        return Err(unsupported(token));
+                    };
+                    args.progress = parsed;
+                    progress_set = true;
                 } else if !token.starts_with('-') {
                     if mode != Mode::Test || args.test_name.is_some() {
                         return Err(unsupported(token));
@@ -840,5 +884,45 @@ mod tests {
         assert!(explicit_bin.single_bin);
         assert!(explicit_bin.all_features);
         assert!(!explicit_bin.argv.is_empty());
+    }
+
+    #[test]
+    fn test_argv_progress_quiet_and_verbose_refused() {
+        let default = parse_engine_argv(&argv("xqua build")).unwrap().unwrap();
+        assert!(!default.quiet());
+        assert_eq!(default.progress(), ProgressMode::Auto);
+
+        let q = parse_engine_argv(&argv("xqua build -q --quiet --progress plain"))
+            .unwrap()
+            .unwrap();
+        assert!(q.quiet());
+        assert_eq!(q.progress(), ProgressMode::Plain);
+
+        let off = parse_engine_argv(&argv("xqua check --progress=off"))
+            .unwrap()
+            .unwrap();
+        assert!(!off.quiet());
+        assert_eq!(off.progress(), ProgressMode::Off);
+
+        let auto = parse_engine_argv(&argv("xqua clippy --progress=auto"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(auto.progress(), ProgressMode::Auto);
+
+        for bad in [
+            "xqua build -v",
+            "xqua check --verbose",
+            "xqua test -vv",
+            "xqua build --progress",
+            "xqua build --progress=bar",
+            "xqua build --progress bar",
+            "xqua build --progress=plain --progress=off",
+            "xqua build --progress plain --progress auto",
+            "xqua build --progress=auto --progress plain",
+        ] {
+            let err = parse_engine_argv(&argv(bad)).unwrap_err();
+            assert_eq!(err.code, "conformance.argv_unsupported", "{bad}");
+            assert!(err.message.contains("--via cargo"), "{bad}");
+        }
     }
 }
