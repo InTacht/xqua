@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-11
+
 ### Fixed
 
 - `xqua-os`: walk to the deepest existing ancestor in macOS `fs_kind_real` on `ENOENT` so fresh non-existent `XQUA_HOME` paths resolve cleanly.
