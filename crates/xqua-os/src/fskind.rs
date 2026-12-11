@@ -69,3 +69,24 @@ fn unescape(field: &str) -> PathBuf {
 pub fn fs_kind_real(path: &Path) -> std::io::Result<FsKind> {
     crate::sys::fs_kind_real(path)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fs_kind_real_nonexistent_child() {
+        let base = std::env::temp_dir();
+        let probe = base
+            .join("xqua-nonexistent-fskind-probe")
+            .join("nested")
+            .join("home");
+        assert!(
+            !probe.exists(),
+            "probe path must not exist: {}",
+            probe.display()
+        );
+        let kind = fs_kind_real(&probe).expect("fs_kind_real on non-existent child");
+        assert_eq!(kind, FsKind::Local);
+    }
+}

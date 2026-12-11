@@ -467,20 +467,32 @@ pub fn fs_kind_real(path: &Path) -> io::Result<FsKind> {
 #[cfg(target_os = "macos")]
 pub fn fs_kind_real(path: &Path) -> io::Result<FsKind> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul in path"))?;
-    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let fstype = unsafe { std::ffi::CStr::from_ptr(stat.f_fstypename.as_ptr()) }
-        .to_string_lossy()
-        .into_owned();
-    if crate::fskind::is_network_fs(&fstype) {
-        Ok(FsKind::Network)
-    } else {
-        Ok(FsKind::Local)
+    let mut cur = path;
+    loop {
+        let c_path = CString::new(cur.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul in path"))?;
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
+        if rc == 0 {
+            let fstype = unsafe { std::ffi::CStr::from_ptr(stat.f_fstypename.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            return Ok(if crate::fskind::is_network_fs(&fstype) {
+                FsKind::Network
+            } else {
+                FsKind::Local
+            });
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound
+            && let Some(parent) = cur.parent()
+            && !parent.as_os_str().is_empty()
+            && parent != cur
+        {
+            cur = parent;
+            continue;
+        }
+        return Err(err);
     }
 }
 
