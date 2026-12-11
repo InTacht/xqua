@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Fixed
+
+- `xqua-os`: walk to the deepest existing ancestor in macOS `fs_kind_real` on `ENOENT` so fresh non-existent `XQUA_HOME` paths resolve cleanly.
+- `xqua-engine`: filter Cargo-only `[lints.cargo]` entries out of `rustc` lint flags so crates declaring `[lints.cargo]` (such as `windows-link` and `windows-sys`) build cleanly without `E0602`.
+
 ## [0.3.1] - 2026-12-11
 
 ### Added
