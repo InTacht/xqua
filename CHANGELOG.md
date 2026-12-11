@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-11
+
+### Added
+
+- `xqua-engine`, `xqua-fetch`, `xqua-bridge`, and `xqua-cli`: add live pure-ASCII progress reporting on stderr across native `build`, `check`, `clippy`, `test`, `exec`/`xtask`, vendor materialization and verification, and sparse registry `fetch`, with `--progress <auto|plain|off>` and `-q`/`--quiet` controls while preserving stdout purity, `--json` contracts, lock ordering, and the warm no-op fsync budget (#58).
+- `scripts/bench`: add paired, interleaved promotion benchmark suite (`promote.sh`, `promote_report.py`, and `test_promote_report.py`) covering scenarios `S0`-`S5` against stock `cargo` over an offline vendor snapshot, with quiet-gating, semantic verification, fail-closed bare-metal Linux publishability checks, and immutable JSON v2 artifacts (#59).
+
+### Changed
+
+- `.github/workflows/ci.yml` and `AGENTS.md`: migrate the Ubuntu full CI gate from `cargo`/`cargo-nextest` to released `xqua` (sharing one isolated `XQUA_HOME` across formatting, clippy, feature-matrix checks, workspace and `test-hooks` tests, and simulation smoke) and update documented dogfood ceilings and platform support notes (#57).
+
 ## [0.3.0] - 2026-12-10
 
 ### Added
