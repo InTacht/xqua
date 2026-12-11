@@ -202,6 +202,7 @@ impl<'c, W: Write> ProgressReporter<'c, W> {
         let now = self.clock.mono_ns();
         match ev.phase {
             VendorPhase::Materializing => {
+                self.verify_emitted = false;
                 if ev.finished {
                     let elapsed = format_duration_ms(ev.elapsed_ms);
                     self.write_line(&format!(
@@ -672,5 +673,65 @@ mod tests {
         assert_eq!(reporter.writer.writes.load(Ordering::SeqCst), 1);
         reporter.on_unit_finish(1, 1, u, UnitOutcome::Ok, 10);
         assert_eq!(reporter.writer.writes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_vendor_materialize_resets_verify_emitted() {
+        let clock = MockClock::new(10_000_000_000);
+        let level = ProgressLevel::Line {
+            throttle_ns: PLAIN_THROTTLE_NS,
+        };
+        let mut reporter = ProgressReporter::with_writer(level, &clock, Vec::<u8>::new());
+
+        // Failed verifying round emits a Verifying line without a terminal finished event.
+        reporter.on_vendor(VendorProgress {
+            phase: VendorPhase::Verifying,
+            done: 64,
+            total: 128,
+            crate_label: None,
+            elapsed_ms: 1100,
+            finished: false,
+        });
+
+        // Fallback materialization resets verify_emitted.
+        clock.set(12_000_000_000);
+        reporter.on_vendor(VendorProgress {
+            phase: VendorPhase::Materializing,
+            done: 0,
+            total: 2,
+            crate_label: None,
+            elapsed_ms: 0,
+            finished: false,
+        });
+        reporter.on_vendor(VendorProgress {
+            phase: VendorPhase::Materializing,
+            done: 2,
+            total: 2,
+            crate_label: None,
+            elapsed_ms: 500,
+            finished: true,
+        });
+
+        // Subsequent fast verifying round under throttle must not emit a lone Verified line.
+        clock.set(13_000_000_000);
+        reporter.on_vendor(VendorProgress {
+            phase: VendorPhase::Verifying,
+            done: 128,
+            total: 128,
+            crate_label: None,
+            elapsed_ms: 200,
+            finished: true,
+        });
+
+        let text = String::from_utf8(reporter.writer).expect("utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "   Verifying vendor [64/128 files]",
+                "   Vendoring [0/2] crates",
+                "    Vendored 2 crates in 0.50s",
+            ]
+        );
     }
 }
