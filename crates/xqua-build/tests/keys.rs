@@ -14,6 +14,21 @@ fn path_env() -> String {
     std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string())
 }
 
+fn rustup_proxy_path_env() -> String {
+    let raw = path_env();
+    let rustup_exe = format!("rustup{}", std::env::consts::EXE_SUFFIX);
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&raw).collect();
+    if let Some(pos) = dirs.iter().position(|dir| dir.join(&rustup_exe).is_file())
+        && pos > 0
+    {
+        let proxy_dir = dirs.remove(pos);
+        dirs.insert(0, proxy_dir);
+    }
+    std::env::join_paths(dirs)
+        .map(|joined| joined.to_string_lossy().into_owned())
+        .unwrap_or(raw)
+}
+
 fn spec(tool: ToolId, argv: &[&str]) -> ActionSpec {
     ActionSpec {
         tool,
@@ -149,9 +164,9 @@ fn test_action_key_vector_framing() {
 
 #[test]
 fn test_action_key_toolchain_switch() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let original = std::env::var_os("RUSTUP_TOOLCHAIN");
-    let path = path_env();
+    let path = rustup_proxy_path_env();
     let (first_tc, second_tc) = two_installed_toolchains(&["cargo"]);
     unsafe {
         std::env::set_var("RUSTUP_TOOLCHAIN", &first_tc);
@@ -165,6 +180,7 @@ fn test_action_key_toolchain_switch() {
         Some(value) => unsafe { std::env::set_var("RUSTUP_TOOLCHAIN", value) },
         None => unsafe { std::env::remove_var("RUSTUP_TOOLCHAIN") },
     }
+    drop(guard);
     let first = first.unwrap_or_else(|e| panic!("cargo resolves for {first_tc}: {e}"));
     let second = second.unwrap_or_else(|e| panic!("cargo resolves for {second_tc}: {e}"));
 
@@ -186,7 +202,7 @@ fn test_action_key_toolchain_switch() {
 
 #[test]
 fn test_resolve_tool_rustfmt_and_declared_rustup_toolchain() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for expected in [
         "cargo",
         "rustc",
@@ -201,7 +217,7 @@ fn test_resolve_tool_rustfmt_and_declared_rustup_toolchain() {
             "missing rustup proxied tool {expected}"
         );
     }
-    let path = path_env();
+    let path = rustup_proxy_path_env();
     let (first_tc, second_tc) = two_installed_toolchains(&["rustfmt", "cargo"]);
     let mut first_env = BTreeMap::new();
     first_env.insert("RUSTUP_TOOLCHAIN".to_string(), first_tc.clone());

@@ -486,9 +486,11 @@ fn plugin_search_paths(
     layout: &Layout,
     plugins: &[usize],
     runs: &[Option<Directives>],
+    include_toolchain_bin: bool,
 ) -> Vec<String> {
     let mut search = vec![layout.host_deps.to_string_lossy().into_owned()];
-    if cfg!(windows)
+    if include_toolchain_bin
+        && cfg!(windows)
         && let Some(bin) = toolchain_bin(plan)
     {
         search.push(bin.to_string_lossy().into_owned());
@@ -840,7 +842,7 @@ pub(crate) fn compile(
         xqua_os::env_upsert(&mut env, name, value.clone());
     }
     let dylib_var = dylib_path_envvar();
-    let mut search = plugin_search_paths(plan, layout, &map.plugins[unit], runs);
+    let mut search = plugin_search_paths(plan, layout, &map.plugins[unit], runs, true);
     if cfg!(windows)
         && let Some(existing) = xqua_os::env_get(&env, dylib_var)
         && !existing.is_empty()
@@ -1146,12 +1148,17 @@ pub(crate) fn test_binary_env(
         xqua_os::env_upsert(&mut env, name, value.clone());
     }
     let dylib_var = dylib_path_envvar();
-    let mut search = plugin_search_paths(plan, layout, plugins, runs);
+    let mut search = plugin_search_paths(plan, layout, plugins, runs, false);
     if cfg!(windows) {
         if let Some(existing) = xqua_os::env_get(&env, dylib_var)
             && !existing.is_empty()
         {
             search.push(existing.to_string());
+        }
+        // Append `<toolchain>/bin` after caller `PATH` so Windows test binaries
+        // locate toolchain DLLs without shadowing `~/.cargo/bin` rustup proxies.
+        if let Some(bin) = toolchain_bin(plan) {
+            search.push(bin.to_string_lossy().into_owned());
         }
     } else if plan.ctx.purpose == Purpose::Dev
         && let Some(caller_ld) = xqua_os::env_get(&plan.caller_env, dylib_var)
@@ -1547,7 +1554,15 @@ mod tests {
         assert_eq!(rinv.env.get("CFG_ENV").map(String::as_str), Some("1"));
         assert_eq!(rinv.env.get("CALLER_ONLY").map(String::as_str), Some("yes"));
         assert!(!rinv.env.contains_key(IN_ACTION_ENV));
-        assert!(rinv.env[dylib_var].ends_with(&format!("{sep}/caller/lib")));
+        if cfg!(windows) {
+            assert!(
+                rinv.env[dylib_var].ends_with(";/caller/lib;/toolchain/bin"),
+                "{}",
+                rinv.env[dylib_var]
+            );
+        } else {
+            assert!(rinv.env[dylib_var].ends_with(&format!("{sep}/caller/lib")));
+        }
 
         // Gate mode omits caller_env and caller dynamic library search path.
         let mut gate_plan = test_plan(&kit, argv_str, plan.graph, Purpose::Gate);
@@ -1567,7 +1582,11 @@ mod tests {
         assert!(!genv.contains_key("CALLER_ONLY"));
         assert!(!genv[dylib_var].contains("/caller/lib"));
         if cfg!(windows) {
-            assert!(genv["PATH"].ends_with(";/bin"));
+            assert!(
+                genv["PATH"].ends_with(";/bin;/toolchain/bin"),
+                "{}",
+                genv["PATH"]
+            );
         } else {
             assert_eq!(genv.get("PATH").map(String::as_str), Some("/bin"));
         }
