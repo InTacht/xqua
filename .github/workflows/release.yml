@@ -96,6 +96,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
+      - name: Setup xqua (released binary)
+        uses: ./
+        with:
+          version: latest
       - name: Install the pinned toolchain
         shell: bash
         run: |
@@ -105,11 +109,23 @@ jobs:
             exit 1
           fi
           rustup toolchain install "$RUST_STABLE" --profile minimal --target "${{ matrix.triple }}"
+          rustup default "$RUST_STABLE"
       - name: Build the CLI
         shell: bash
-        run: >-
-          cargo "+$RUST_STABLE" build --locked --release
-          -p xqua-cli --target "${{ matrix.triple }}"
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            home_path="$(cygpath -w "$RUNNER_WORKSPACE/.xqua-rel")"
+          else
+            home_path="$RUNNER_WORKSPACE/.xqua-rel"
+          fi
+          export XQUA_HOME="$home_path"
+          echo "XQUA_HOME=$XQUA_HOME" >> "$GITHUB_ENV"
+          chmod -R u+w "$RUNNER_WORKSPACE/.xqua-rel" 2>/dev/null || true
+          rm -rf "$RUNNER_WORKSPACE/.xqua-rel"
+          xqua lock --check --json
+          xqua fetch
+          xqua build --release -p xqua-cli --target "${{ matrix.triple }}"
       - name: Refuse a binary that names a test hook
         shell: bash
         run: |
@@ -157,6 +173,12 @@ jobs:
           name: xqua-${{ matrix.triple }}
           path: dist/xqua-${{ matrix.triple }}.tar.gz
           if-no-files-found: error
+      - name: Clean up xqua home
+        if: always()
+        shell: bash
+        run: |
+          chmod -R u+w "$RUNNER_WORKSPACE/.xqua-rel" 2>/dev/null || true
+          rm -rf "$RUNNER_WORKSPACE/.xqua-rel"
 
   release:
     name: Publish the GitHub Release
@@ -184,8 +206,18 @@ jobs:
       - name: Check the third-party notices are current
         run: |
           set -euo pipefail
-          cargo fetch --locked
+          bin_dir="$RUNNER_TEMP/xqua-release-bin"
+          home_dir="$RUNNER_WORKSPACE/.xqua-release-notices"
+          rm -rf "$bin_dir"
+          chmod -R u+w "$home_dir" 2>/dev/null || true
+          rm -rf "$home_dir"
+          mkdir -p "$bin_dir"
+          tar -C "$bin_dir" -xzf dist/xqua-x86_64-unknown-linux-gnu.tar.gz xqua
+          export XQUA_HOME="$home_dir"
+          "$bin_dir/xqua" fetch
           python3 scripts/notices.py --check
+          chmod -R u+w "$home_dir" 2>/dev/null || true
+          rm -rf "$bin_dir" "$home_dir"
       - name: Write SHA256SUMS
         run: |
           set -euo pipefail

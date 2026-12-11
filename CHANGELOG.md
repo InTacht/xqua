@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Changed
+
+- `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/notices.py`, `Makefile`, and `AGENTS.md`: migrate the portable CI matrix (`ubuntu-24.04-arm`, `macos-15`, `windows-2022`), release archive builds and notice checks, `THIRD_PARTY_NOTICES.md` generation (from `Cargo.lock` and `xqua` CAS, with `scripts/test_notices.py`), and `Makefile` targets off raw `cargo` to released `xqua`.
+
 ## [0.3.2] - 2026-12-11
 
 ### Fixed
