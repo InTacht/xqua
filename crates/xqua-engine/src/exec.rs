@@ -34,6 +34,7 @@ use crate::{
         self, ABSENT, BS_KEY, BsPre, ENV_UNKEYED, RUSTC_KEY, RustcPre, SCRIPT_OUT, Tokens, UNSET,
     },
     plan::{EnginePlan, RootBin},
+    progress::{ProgressLevel, ProgressReporter, SyncProgressReporter, UnitDisplay, UnitOutcome},
     receipt,
     rustc_args::{self, BuildMap, Invocation, Layout},
     script::{self, Directives},
@@ -208,6 +209,7 @@ pub struct PreparedEngine {
     started_at: u64,
     root_confirm: RootConfirm,
     json_output: bool,
+    progress: ProgressLevel,
 }
 
 impl PreparedEngine {
@@ -245,6 +247,7 @@ pub fn prepare(
     home: &Home,
     cas: &Cas<'_>,
     mut plan: EnginePlan,
+    progress: ProgressLevel,
 ) -> Result<PreparedEngine> {
     let started_at = host.clock.wall_ms();
     let mut notes = Vec::new();
@@ -253,13 +256,23 @@ pub fn prepare(
         .renew_lock_deadline(host.clock.mono_ns())
         .lock_deadline_ns();
     let turnstile = store.turnstile(deadline, host.clock)?;
-    let (vendor, root_confirm) = xqua_bridge::hold_vendor_deferred(
+    let vendor_reporter = (progress != ProgressLevel::Off)
+        .then(|| SyncProgressReporter::stderr(progress, host.clock));
+    let on_vendor = |ev: xqua_bridge::VendorProgress<'_>| {
+        if let Some(ref reporter) = vendor_reporter {
+            reporter.on_vendor(ev);
+        }
+    };
+    let vendor_cb: Option<&(dyn Fn(xqua_bridge::VendorProgress<'_>) + Send + Sync)> =
+        vendor_reporter.is_some().then_some(&on_vendor);
+    let (vendor, root_confirm) = xqua_bridge::hold_vendor_deferred_with_progress(
         host,
         home,
         cas,
         &plan.inputs,
         plan.ctx.purpose,
         &mut notes,
+        vendor_cb,
     )?;
     if plan.registry_manifests.is_some() && vendor.verify() != xqua_bridge::VendorVerify::Stat {
         plan.registry_manifests = None;
@@ -312,6 +325,7 @@ pub fn prepare(
         started_at,
         root_confirm,
         json_output: false,
+        progress,
     })
 }
 
@@ -549,6 +563,28 @@ struct Coordinator<'r> {
     sandbox_mode: SandboxMode,
     sandbox_network: bool,
     observed_sandbox: Option<String>,
+    progress: ProgressReporter<'r, std::io::Stderr>,
+    completed: usize,
+    dispatched_at_ns: Vec<Option<u64>>,
+}
+
+fn is_terminal(state: State) -> bool {
+    matches!(state, State::Done | State::Failed | State::Cancelled)
+}
+
+fn unit_target_kind(graph: &UnitGraph, unit: usize) -> String {
+    let key = &graph.units[unit].key;
+    let pkg = &graph.packages[key.pkg].manifest;
+    match key.target {
+        Target::Lib if graph.pkg(unit).is_proc_macro() => "proc-macro".to_string(),
+        Target::Lib => "lib".to_string(),
+        Target::Bin(index) => format!("bin {}", pkg.bins[index].name),
+        Target::BuildScript => "build-script".to_string(),
+        Target::Run => "build-script run".to_string(),
+        Target::LibTest => "lib-test".to_string(),
+        Target::BinTest(index) => format!("bin-test {}", pkg.bins[index].name),
+        Target::Test(index) => format!("test {}", pkg.tests[index].name),
+    }
 }
 
 fn unit_target(plan: &EnginePlan, unit: usize) -> &str {
@@ -606,6 +642,7 @@ impl PreparedEngine {
             started_at,
             root_confirm,
             json_output,
+            progress,
         } = self;
         let predicted = xqua_os::predict_status(&SandboxPolicy {
             mode: sandbox_mode,
@@ -729,6 +766,9 @@ impl PreparedEngine {
             sandbox_mode,
             sandbox_network,
             observed_sandbox: Some(predicted.label()),
+            progress: ProgressReporter::stderr(progress, host.clock),
+            completed: 0,
+            dispatched_at_ns: vec![None; n],
             plan: &plan,
         };
         let noop_start = host.clock.mono_ns();
@@ -818,6 +858,24 @@ impl PreparedEngine {
         save.map_err(io("engine.statcache"))?;
         let noop_ms = (host.clock.mono_ns().saturating_sub(noop_start)) / 1_000_000;
         let (mut exit, mut state, diagnosis) = co.failure.clone().unwrap_or((0, "exited", None));
+        if exit == 0 {
+            let compiled = co.reports.iter().filter(|r| r.action_key.is_some()).count();
+            let fresh = co.reports.iter().filter(|r| r.fresh).count();
+            let cached = co
+                .facts
+                .iter()
+                .filter(|f| f.result.as_deref() == Some("hit"))
+                .count();
+            if compiled + cached > 0 {
+                co.progress.on_build_finished(
+                    plan.profile.as_str(),
+                    compiled,
+                    cached,
+                    fresh,
+                    noop_ms,
+                );
+            }
+        }
         let tests = if plan.args.mode == Mode::Test {
             if plan.args.no_run || exit != 0 {
                 Some(TestSummary {
@@ -1196,8 +1254,79 @@ impl Coordinator<'_> {
         &self.plan.graph
     }
 
+    fn emit_unit_start(&mut self, unit: usize) {
+        let graph = &self.plan.graph;
+        let u = &graph.units[unit];
+        let manifest = &graph.packages[u.key.pkg].manifest;
+        let version = manifest.version.to_string();
+        let target_kind = unit_target_kind(graph, unit);
+        let display = UnitDisplay {
+            name: &manifest.name,
+            version: &version,
+            target_kind: &target_kind,
+            host_only: u.host_only,
+            mode: u.key.mode,
+        };
+        let total = self.states.len();
+        self.progress.on_unit_start(self.completed, total, display);
+    }
+
+    fn emit_unit_finish(&mut self, unit: usize, outcome: UnitOutcome<'_>, duration_ms: u64) {
+        let graph = &self.plan.graph;
+        let u = &graph.units[unit];
+        let manifest = &graph.packages[u.key.pkg].manifest;
+        let version = manifest.version.to_string();
+        let target_kind = unit_target_kind(graph, unit);
+        let display = UnitDisplay {
+            name: &manifest.name,
+            version: &version,
+            target_kind: &target_kind,
+            host_only: u.host_only,
+            mode: u.key.mode,
+        };
+        let total = self.states.len();
+        self.progress
+            .on_unit_finish(self.completed, total, display, outcome, duration_ms);
+    }
+
+    fn take_elapsed_ms(&mut self, unit: usize) -> u64 {
+        match self.dispatched_at_ns[unit].take() {
+            Some(start_ns) => self.host.clock.mono_ns().saturating_sub(start_ns) / 1_000_000,
+            None => 0,
+        }
+    }
+
     fn set(&mut self, unit: usize, ev: Ev) -> Result<()> {
-        self.states[unit] = transition(self.states[unit], ev)?;
+        let prev = self.states[unit];
+        let next = transition(prev, ev)?;
+        self.states[unit] = next;
+        if !is_terminal(prev) && is_terminal(next) {
+            self.completed += 1;
+        }
+        match ev {
+            Ev::ExitOk => {
+                self.dispatched_at_ns[unit] = None;
+                let ms = self.reports[unit].duration_ms;
+                self.emit_unit_finish(unit, UnitOutcome::Ok, ms);
+            }
+            Ev::SharedHit => {
+                let ms = self.take_elapsed_ms(unit);
+                self.emit_unit_finish(unit, UnitOutcome::Cached, ms);
+            }
+            Ev::ClaimBusy => {
+                self.dispatched_at_ns[unit] = None;
+            }
+            Ev::Cancel if matches!(prev, State::Running | State::MetaReady) => {
+                let elapsed = self.take_elapsed_ms(unit);
+                let ms = if self.reports[unit].action_key.is_some() {
+                    self.reports[unit].duration_ms
+                } else {
+                    elapsed
+                };
+                self.emit_unit_finish(unit, UnitOutcome::Cancelled, ms);
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -1359,12 +1488,16 @@ impl Coordinator<'_> {
                         ));
                     }
                     self.set(unit, Ev::Dispatched)?;
+                    self.dispatched_at_ns[unit] = Some(self.host.clock.mono_ns());
                     let job = match lookup {
                         Some(found) => self.resolve(unit, found)?,
                         None => Some(self.job(unit)?),
                     };
                     match job {
                         Some(job) => {
+                            if matches!(job, Job::Exec(_)) {
+                                self.emit_unit_start(unit);
+                            }
                             ensure()?;
                             if jobs.send(job).is_err() {
                                 return Err(Error::invariant(
@@ -1496,16 +1629,21 @@ impl Coordinator<'_> {
                     }
                     Err(error) => {
                         self.claims[unit] = None;
+                        let code = error.code;
+                        self.fail(
+                            unit,
+                            error.exit,
+                            "exited",
+                            Some(code.clone()),
+                            UnitOutcome::FailedCode(&code),
+                            None,
+                        )?;
                         eprintln!(
                             "error[{}]: {}: {}",
-                            error.code,
+                            code,
                             self.graph().label(unit),
                             error.message
                         );
-                        self.set(unit, Ev::ExitFailed)?;
-                        if self.failure.is_none() {
-                            self.failure = Some((error.exit, "exited", Some(error.code)));
-                        }
                         return Ok(());
                     }
                 };
@@ -1532,17 +1670,24 @@ impl Coordinator<'_> {
                     }
                     outcome => {
                         self.claims[unit] = None;
+                        let (exit, state, unit_outcome) = match outcome {
+                            ProcessOutcome::Signaled { signal } => {
+                                (128 + signal, "signaled", UnitOutcome::FailedSignal(signal))
+                            }
+                            ProcessOutcome::Cancelled => (130, "cancelled", UnitOutcome::Cancelled),
+                            ProcessOutcome::Exited { exit } => {
+                                (101, "exited", UnitOutcome::FailedExit(exit))
+                            }
+                        };
+                        self.fail(
+                            unit,
+                            exit,
+                            state,
+                            None,
+                            unit_outcome,
+                            Some(record.duration_ms),
+                        )?;
                         self.print_output(unit, &record, true);
-                        self.set(unit, Ev::ExitFailed)?;
-                        if self.failure.is_none() {
-                            self.failure = Some(match outcome {
-                                ProcessOutcome::Signaled { signal } => {
-                                    (128 + signal, "signaled", None)
-                                }
-                                ProcessOutcome::Cancelled => (130, "cancelled", None),
-                                ProcessOutcome::Exited { .. } => (101, "exited", None),
-                            });
-                        }
                         Ok(())
                     }
                 }
@@ -1559,6 +1704,8 @@ impl Coordinator<'_> {
                         // checkout instead.
                         self.corrupt(unit, Kind::Compile, &corrupt)?;
                         let job = self.job(unit)?;
+                        self.dispatched_at_ns[unit] = Some(self.host.clock.mono_ns());
+                        self.emit_unit_start(unit);
                         self.send(jobs, job, ensure)
                     }
                     (Ok(None), None) => Err(Error::invariant(
@@ -1567,13 +1714,22 @@ impl Coordinator<'_> {
                     )),
                     (Err(error), _) => {
                         self.end_dispatch(unit)?;
+                        let code = error.code;
+                        self.fail(
+                            unit,
+                            error.exit,
+                            "exited",
+                            Some(code.clone()),
+                            UnitOutcome::FailedCode(&code),
+                            None,
+                        )?;
                         eprintln!(
                             "error[{}]: {}: {}",
-                            error.code,
+                            code,
                             self.graph().label(unit),
                             error.message
                         );
-                        self.fail(unit, error.exit, Some(error.code))
+                        Ok(())
                     }
                 }
             }
@@ -1584,17 +1740,33 @@ impl Coordinator<'_> {
                 let outcome = match *result {
                     Ok(outcome) => outcome,
                     Err(error) => {
+                        let code = error.code;
+                        if run {
+                            let ms = self.reports[unit].duration_ms;
+                            self.fail(
+                                unit,
+                                error.exit,
+                                "exited",
+                                Some(code.clone()),
+                                UnitOutcome::FailedCode(&code),
+                                Some(ms),
+                            )?;
+                            eprintln!(
+                                "error[{}]: {}: {}",
+                                code,
+                                self.graph().label(unit),
+                                error.message
+                            );
+                            return Ok(());
+                        }
                         eprintln!(
                             "error[{}]: {}: {}",
-                            error.code,
+                            code,
                             self.graph().label(unit),
                             error.message
                         );
-                        if run {
-                            return self.fail(unit, error.exit, Some(error.code));
-                        }
                         if self.failure.is_none() {
-                            self.failure = Some((error.exit, "exited", Some(error.code)));
+                            self.failure = Some((error.exit, "exited", Some(code)));
                         }
                         return Ok(());
                     }
@@ -1827,6 +1999,7 @@ impl Coordinator<'_> {
     /// stat cache, the directives are copied to the checkout side path, and the
     /// slot records the shared `out_dir`.
     fn run_hit(&mut self, unit: usize, entry: RunEntry) -> Result<Option<Job>> {
+        self.dispatched_at_ns[unit].get_or_insert_with(|| self.host.clock.mono_ns());
         let out = self.run_out[unit].clone();
         let tree = self
             .stat
@@ -2751,12 +2924,23 @@ impl Coordinator<'_> {
         if directives.errors.is_empty() {
             return Ok(false);
         }
+        self.claims[unit] = None;
+        let duration_ms = self.reports[unit]
+            .action_key
+            .is_some()
+            .then_some(self.reports[unit].duration_ms);
+        self.fail(
+            unit,
+            101,
+            "exited",
+            None,
+            UnitOutcome::FailedExit(101),
+            duration_ms,
+        )?;
         let manifest = &self.graph().pkg(unit).manifest;
         for error in &directives.errors {
             eprintln!("error: {}@{}: {error}", manifest.name, manifest.version);
         }
-        self.claims[unit] = None;
-        self.fail(unit, 101, None)?;
         Ok(true)
     }
 
@@ -3010,10 +3194,24 @@ impl Coordinator<'_> {
             .unwrap_or_default()
     }
 
-    fn fail(&mut self, unit: usize, exit: i32, code: Option<String>) -> Result<()> {
+    fn fail(
+        &mut self,
+        unit: usize,
+        exit: i32,
+        state: &'static str,
+        code: Option<String>,
+        outcome: UnitOutcome<'_>,
+        duration_ms: Option<u64>,
+    ) -> Result<()> {
+        let prev = self.states[unit];
         self.set(unit, Ev::ExitFailed)?;
+        let elapsed = self.take_elapsed_ms(unit);
+        if matches!(prev, State::Running | State::MetaReady) {
+            let ms = duration_ms.unwrap_or(elapsed);
+            self.emit_unit_finish(unit, outcome, ms);
+        }
         if self.failure.is_none() {
-            self.failure = Some((exit, "exited", code));
+            self.failure = Some((exit, state, code));
         }
         Ok(())
     }
@@ -3063,9 +3261,17 @@ impl Coordinator<'_> {
             let directives = match self.parse_run(unit, &text, &pkg.name) {
                 Ok(d) => d,
                 Err(error) => {
-                    eprintln!("error[{}]: {}", error.code, error.message);
                     self.claims[unit] = None;
-                    self.fail(unit, error.exit, Some(error.code))?;
+                    let code = error.code;
+                    self.fail(
+                        unit,
+                        error.exit,
+                        "exited",
+                        Some(code.clone()),
+                        UnitOutcome::FailedCode(&code),
+                        Some(record.duration_ms),
+                    )?;
+                    eprintln!("error[{code}]: {}", error.message);
                     return Ok(None);
                 }
             };

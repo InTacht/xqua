@@ -78,6 +78,27 @@ pub struct FetchReport {
 const DEFAULT_REGISTRY: &str = "https://index.crates.io/";
 const CONFIG_CAP: u64 = 1024 * 1024;
 
+/// Progress snapshot emitted during `xqua fetch` crate download/extraction.
+#[derive(Clone, Copy, Debug)]
+pub struct FetchProgress<'a> {
+    /// Crates completed so far.
+    pub done: usize,
+    /// Total crates planned for download/extraction in this run.
+    pub total: usize,
+    /// `"<name> <version>"` of the crate that just completed, or `None` on start/final summary.
+    pub crate_label: Option<&'a str>,
+    /// Elapsed milliseconds since the fetch work phase started.
+    pub elapsed_ms: u64,
+    /// True on the final summary event after all crates finish.
+    pub finished: bool,
+}
+
+type FetchProgressCb<'a> = &'a (dyn Fn(FetchProgress<'_>) + Send + Sync);
+
+fn elapsed_ms(host: &Host<'_>, start_ns: u64) -> u64 {
+    host.clock.mono_ns().saturating_sub(start_ns) / 1_000_000
+}
+
 /// Run `xqua fetch` with the production TLS transport.
 pub fn run(host: &Host<'_>, home: &Home, options: &FetchOptions) -> Result<FetchReport> {
     let changed = AtomicBool::new(false);
@@ -87,6 +108,7 @@ pub fn run(host: &Host<'_>, home: &Home, options: &FetchOptions) -> Result<Fetch
         options,
         &|net| Arc::new(UreqTransport::new(net)) as Arc<dyn Transport>,
         &changed,
+        None,
     )
 }
 
@@ -98,6 +120,17 @@ pub fn run_tracked(
     home: &Home,
     options: &FetchOptions,
 ) -> (Result<FetchReport>, bool) {
+    run_tracked_with_progress(host, home, options, None)
+}
+
+/// Run [`run_tracked`] with an optional progress callback invoked as crates
+/// start, complete, and finish.
+pub fn run_tracked_with_progress(
+    host: &Host<'_>,
+    home: &Home,
+    options: &FetchOptions,
+    on_progress: Option<FetchProgressCb<'_>>,
+) -> (Result<FetchReport>, bool) {
     let changed = AtomicBool::new(false);
     let result = execute(
         host,
@@ -105,6 +138,7 @@ pub fn run_tracked(
         options,
         &|net| Arc::new(UreqTransport::new(net)) as Arc<dyn Transport>,
         &changed,
+        on_progress,
     );
     (result, changed.load(Ordering::SeqCst))
 }
@@ -124,6 +158,7 @@ pub fn run_with_transport(
         options,
         &|_net| Arc::clone(&transport),
         &changed,
+        None,
     )
 }
 
@@ -133,6 +168,7 @@ fn execute(
     options: &FetchOptions,
     make_transport: &dyn Fn(&NetworkConfig) -> Arc<dyn Transport>,
     changed_flag: &AtomicBool,
+    on_progress: Option<FetchProgressCb<'_>>,
 ) -> Result<FetchReport> {
     let config = home.config(host)?;
     let mut net = NetworkConfig::from_config(&config);
@@ -247,11 +283,25 @@ fn execute(
         validate_name_version(&item.package.name, &item.package.version.to_string())?;
     }
 
+    let mut phase_start = None;
     if any_work {
         let dl = dl.as_deref().ok_or_else(|| {
             Error::operational("registry.malformed", "no download base was loaded")
         })?;
+        let started = host.clock.mono_ns();
+        phase_start = Some(started);
+        let total = work.len();
+        if let Some(cb) = on_progress {
+            cb(FetchProgress {
+                done: 0,
+                total,
+                crate_label: None,
+                elapsed_ms: 0,
+                finished: false,
+            });
+        }
         let next = AtomicUsize::new(0);
+        let completed = AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
         // A bounded pool: at most `jobs` workers pull from one shared queue
         // index, and each package holds its own rank-15 crate lock across
@@ -284,7 +334,21 @@ fn execute(
                             &root_path,
                             changed_flag,
                         ) {
-                            Ok(outcome) => partial.merge(outcome),
+                            Ok(outcome) => {
+                                partial.merge(outcome);
+                                if let Some(cb) = on_progress {
+                                    let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                                    let label =
+                                        format!("{} {}", item.package.name, item.package.version);
+                                    cb(FetchProgress {
+                                        done,
+                                        total,
+                                        crate_label: Some(&label),
+                                        elapsed_ms: elapsed_ms(host, started),
+                                        finished: false,
+                                    });
+                                }
+                            }
                             Err(error) => {
                                 stop.store(true, Ordering::SeqCst);
                                 return Err(error);
@@ -336,6 +400,16 @@ fn execute(
             report.changed = true;
             changed_flag.store(true, Ordering::SeqCst);
         }
+    }
+
+    if let (Some(started), Some(cb)) = (phase_start, on_progress) {
+        cb(FetchProgress {
+            done: work.len(),
+            total: work.len(),
+            crate_label: None,
+            elapsed_ms: elapsed_ms(host, started),
+            finished: true,
+        });
     }
 
     report.trees = report.records;

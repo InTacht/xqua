@@ -1,7 +1,31 @@
 //! One JSON envelope for every `--json` command, plus human text.
 
+use clap::ValueEnum;
 use serde_json::{Map, Value, json};
 use xqua_os::Error;
+
+/// Shared `--progress <auto|plain|off>` CLI flag for `fetch`, `exec`, and `xtask`.
+#[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProgressArg {
+    /// Emit progress on stderr unless `--json` is active.
+    #[default]
+    Auto,
+    /// Always emit newline-delimited progress on stderr (unless `-q`/`--quiet`).
+    Plain,
+    /// Suppress progress output.
+    Off,
+}
+
+impl ProgressArg {
+    /// Convert to [`xqua_engine::ProgressMode`].
+    pub fn into_mode(self) -> xqua_engine::ProgressMode {
+        match self {
+            ProgressArg::Auto => xqua_engine::ProgressMode::Auto,
+            ProgressArg::Plain => xqua_engine::ProgressMode::Plain,
+            ProgressArg::Off => xqua_engine::ProgressMode::Off,
+        }
+    }
+}
 
 /// What a command prints.
 pub struct Output {
@@ -42,7 +66,7 @@ pub fn finish(command: &str, json: bool, result: xqua_os::Result<Output>) {
         Ok(output) => {
             if json {
                 print_data(command, true, output.data);
-            } else {
+            } else if !output.human.is_empty() {
                 println!("{}", output.human);
             }
         }

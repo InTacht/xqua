@@ -19,6 +19,7 @@ mod keys;
 mod lints;
 mod plan;
 mod profile;
+mod progress;
 mod receipt;
 mod rustc_args;
 mod script;
@@ -34,6 +35,9 @@ pub use exec::{EngineRun, PreparedEngine, UnitReport, prepare};
 pub use gc::preflight_gc;
 pub use graph::UnitGraph;
 pub use plan::{EnginePlan, RootBin, enginekey, plan};
+pub use progress::{
+    ProgressLevel, ProgressMode, ProgressReporter, SyncProgressReporter, resolve_progress_level,
+};
 pub use test_run::TestSummary;
 
 /// Check, build, test, or clippy.

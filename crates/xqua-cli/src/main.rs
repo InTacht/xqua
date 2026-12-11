@@ -485,40 +485,46 @@ fn run_bridge_cli(bridge: &build::BridgeCli) -> ! {
                 .and_then(serde_json::Value::as_bool)
                 == Some(true)
             {
-                eprintln!("affected: 0 targets (nothing to test)");
+                let quiet = build::is_quiet_argv(&bridge.argv);
+                if !(quiet && exit == 0) {
+                    eprintln!("affected: 0 targets (nothing to test)");
+                }
             } else if data["engine"] == "native" {
-                eprintln!(
-                    "exit={exit} enginekey={} units={} executed={} fresh={} racy={}",
-                    data["enginekey"].as_str().unwrap_or(""),
-                    data["units"],
-                    data["executed"],
-                    data["fresh"],
-                    data["racy"]
-                );
-                if let Some(tests) = data.get("tests").and_then(serde_json::Value::as_object) {
-                    let suites = tests.get("suites").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let passed = tests.get("passed").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let failed = tests.get("failed").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let ignored = tests.get("ignored").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let doc_passed = tests
-                        .get("doctests_passed")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let doc_failed = tests
-                        .get("doctests_failed")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let no_run = tests
-                        .get("no_run")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    if no_run {
-                        eprintln!("tests: no-run (0 suites executed)");
-                    } else {
-                        eprintln!(
-                            "tests: suites={suites} passed={passed} failed={failed} ignored={ignored} doctests={doc_passed}/{}",
-                            doc_passed + doc_failed
-                        );
+                let quiet = build::is_quiet_argv(&bridge.argv);
+                if !(quiet && exit == 0) {
+                    eprintln!(
+                        "exit={exit} enginekey={} units={} executed={} fresh={} racy={}",
+                        data["enginekey"].as_str().unwrap_or(""),
+                        data["units"],
+                        data["executed"],
+                        data["fresh"],
+                        data["racy"]
+                    );
+                    if let Some(tests) = data.get("tests").and_then(serde_json::Value::as_object) {
+                        let suites = tests.get("suites").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let passed = tests.get("passed").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let failed = tests.get("failed").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let ignored = tests.get("ignored").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let doc_passed = tests
+                            .get("doctests_passed")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let doc_failed = tests
+                            .get("doctests_failed")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let no_run = tests
+                            .get("no_run")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        if no_run {
+                            eprintln!("tests: no-run (0 suites executed)");
+                        } else {
+                            eprintln!(
+                                "tests: suites={suites} passed={passed} failed={failed} ignored={ignored} doctests={doc_passed}/{}",
+                                doc_passed + doc_failed
+                            );
+                        }
                     }
                 }
             } else {

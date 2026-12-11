@@ -1,15 +1,15 @@
 //! `xqua fetch`: validate the lock and fetch every locked registry crate.
 
-use std::path::PathBuf;
+use std::{io::IsTerminal, path::PathBuf};
 
 use clap::Args;
 use serde_json::json;
-use xqua_fetch::{FetchOptions, fetch};
+use xqua_fetch::{FetchOptions, FetchProgress, fetch};
 use xqua_home::Home;
 use xqua_os::{Error, Host, Result};
 use xqua_record::{Actor, EventLog, Subject};
 
-use crate::output::{Output, event_after_change};
+use crate::output::{Output, ProgressArg, event_after_change};
 
 /// `xqua fetch` arguments.
 #[derive(Args, Debug)]
@@ -32,6 +32,12 @@ pub struct FetchArgs {
     /// Registry base URL; the crates.io allowlist or a literal loopback URL.
     #[arg(long, value_name = "URL")]
     pub registry: Option<String>,
+    /// Progress output mode: auto, plain, or off.
+    #[arg(long, value_enum, default_value_t = ProgressArg::Auto)]
+    pub progress: ProgressArg,
+    /// Suppress progress and summary output.
+    #[arg(short = 'q', long)]
+    pub quiet: bool,
     /// Print the JSON envelope.
     #[arg(long)]
     pub json: bool,
@@ -64,7 +70,22 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
         no_retain: args.no_retain,
     };
     let events = EventLog::new(home, host);
-    let (result, changed) = fetch::run_tracked(host, home, &options);
+    let level = xqua_engine::resolve_progress_level(
+        args.progress.into_mode(),
+        args.quiet,
+        args.json,
+        std::io::stderr().is_terminal(),
+    );
+    let reporter = (level != xqua_engine::ProgressLevel::Off)
+        .then(|| xqua_engine::SyncProgressReporter::stderr(level, host.clock));
+    let on_progress = |ev: FetchProgress<'_>| {
+        if let Some(ref rep) = reporter {
+            rep.on_fetch(ev);
+        }
+    };
+    let progress_cb: Option<&(dyn Fn(FetchProgress<'_>) + Send + Sync)> =
+        reporter.is_some().then_some(&on_progress);
+    let (result, changed) = fetch::run_tracked_with_progress(host, home, &options, progress_cb);
     let report = match result {
         Ok(report) => report,
         Err(error) => {
@@ -136,7 +157,9 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
         "lock_path": report.lock_path.display().to_string(),
         "jobs": report.jobs,
     });
-    let human = if report.changed {
+    let human = if args.quiet && !args.json {
+        String::new()
+    } else if report.changed {
         format!(
             "packages={} downloaded={} records={} trees={} blobs={} bytes={} root={}",
             report.packages,

@@ -47,7 +47,10 @@ pub use config::{ConfigFile, EnvEntry, LinksOverride, scan_cargo_home};
 pub use gc::{Keep, build_dir_bytes, preflight as gc_preflight, preflight_gc, trash_dir};
 pub use plan::{ClippyTool, Plan, PlanInputs, plan, plan_inputs, plan_inputs_with};
 pub use receipt::{Prepared, Receipt, prepare};
-pub use vendor::{VendorHold, Verify as VendorVerify, hold_vendor, hold_vendor_deferred};
+pub use vendor::{
+    VendorHold, VendorPhase, VendorProgress, Verify as VendorVerify, hold_vendor,
+    hold_vendor_deferred, hold_vendor_deferred_with_progress,
+};
 
 /// The cargo subcommand a bridge run drives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
