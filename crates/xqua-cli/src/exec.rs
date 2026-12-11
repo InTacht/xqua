@@ -20,7 +20,7 @@ use xqua_build::{
 use xqua_home::Home;
 use xqua_os::{Error, Host, Result, SandboxMode, SandboxPolicy};
 
-use crate::{build, fmt::TempDirGuard, run::resolve_context};
+use crate::{build, fmt::TempDirGuard, output::ProgressArg, run::resolve_context};
 
 /// `xqua exec` arguments.
 #[derive(Args, Debug)]
@@ -56,6 +56,12 @@ pub struct ExecArgs {
     /// Allow TCP bind and connect during Phase 2 execution.
     #[arg(long)]
     pub network: bool,
+    /// Progress output mode: auto, plain, or off.
+    #[arg(long, value_enum, default_value_t = ProgressArg::Auto)]
+    pub progress: ProgressArg,
+    /// Suppress progress output.
+    #[arg(short = 'q', long)]
+    pub quiet: bool,
     /// Print the JSON envelope.
     #[arg(long)]
     pub json: bool,
@@ -92,6 +98,12 @@ pub struct XtaskArgs {
     /// Allow TCP bind and connect during Phase 2 execution.
     #[arg(long)]
     pub network: bool,
+    /// Progress output mode: auto, plain, or off.
+    #[arg(long, value_enum, default_value_t = ProgressArg::Auto)]
+    pub progress: ProgressArg,
+    /// Suppress progress output.
+    #[arg(short = 'q', long)]
+    pub quiet: bool,
     /// Print the JSON envelope.
     #[arg(long)]
     pub json: bool,
@@ -118,6 +130,8 @@ impl XtaskArgs {
             jobs: self.jobs,
             sandbox: self.sandbox,
             network: self.network,
+            progress: self.progress,
+            quiet: self.quiet,
             json: self.json,
             args: self.args,
         }
@@ -142,7 +156,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
     };
     let sandbox_mode = cli_sandbox.unwrap_or(config.build_sandbox);
 
-    let engine_args = xqua_engine::EngineArgs::for_exec(
+    let mut engine_args = xqua_engine::EngineArgs::for_exec(
         args.package.clone(),
         args.bin.clone(),
         args.release,
@@ -151,6 +165,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
         args.all_features,
         args.jobs,
     )?;
+    engine_args.set_presentation(args.quiet, args.progress.into_mode());
 
     let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
     let context = resolve_context(home, host, args.in_session.as_deref(), &cwd)?;
@@ -348,6 +363,8 @@ mod tests {
             jobs: Some(2),
             sandbox: Some("off".into()),
             network: true,
+            progress: ProgressArg::Plain,
+            quiet: true,
             json: true,
             args: vec!["check".into(), "--flag".into()],
         };
@@ -362,6 +379,8 @@ mod tests {
         assert_eq!(lowered.jobs, Some(2));
         assert_eq!(lowered.sandbox.as_deref(), Some("off"));
         assert!(lowered.network);
+        assert_eq!(lowered.progress, ProgressArg::Plain);
+        assert!(lowered.quiet);
         assert!(lowered.json);
         assert_eq!(lowered.args, ["check", "--flag"]);
     }

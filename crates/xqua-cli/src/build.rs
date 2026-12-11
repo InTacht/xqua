@@ -11,7 +11,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
-    io::Write,
+    io::{IsTerminal, Write},
     path::{Path, PathBuf},
 };
 
@@ -75,6 +75,19 @@ pub struct BridgeCli {
     pub parse_error: Option<(&'static str, String)>,
     /// Explicit caller working directory override (used by `xqua mcp`).
     pub cwd: Option<PathBuf>,
+}
+
+/// True when `-q` or `--quiet` appears in `argv` before `--`.
+pub fn is_quiet_argv(argv: &[String]) -> bool {
+    for token in argv {
+        if token == "--" {
+            break;
+        }
+        if matches!(token.as_str(), "-q" | "--quiet") {
+            return true;
+        }
+    }
+    false
 }
 
 /// Recognize `xqua [--lock-timeout N] <build|check|test|clippy> ...` before
@@ -664,6 +677,12 @@ pub fn execute_engine(
         );
         error
     };
+    let progress = xqua_engine::resolve_progress_level(
+        args.progress(),
+        args.quiet(),
+        json,
+        std::io::stderr().is_terminal(),
+    );
     // A dev run's input tree (worktree file list, hashed into the CAS for the
     // evidence record) is computed on its own thread while GC, the vendor
     // verify, and the graph run on this one; a gate brings HEAD's tree.
@@ -678,7 +697,7 @@ pub fn execute_engine(
         let prepared =
             xqua_engine::preflight_gc(host, home, &cas, &plan, &config).and_then(|notes| {
                 emit_engine_notes(&events, host, &actor, &subject, notes.clone());
-                xqua_engine::prepare(host, home, &cas, plan).map(|mut prepared| {
+                xqua_engine::prepare(host, home, &cas, plan, progress).map(|mut prepared| {
                     prepared.record_preflight(notes);
                     prepared
                 })
@@ -1208,7 +1227,13 @@ fn run_engine_affected(
         let cas = Cas::new(home, host);
         let config = home.config(host)?;
         let plan = xqua_engine::plan(host, home, &cas, &ctx, args, &config)?;
-        let prepared = xqua_engine::prepare(host, home, &cas, plan)?;
+        let progress = xqua_engine::resolve_progress_level(
+            args.progress(),
+            args.quiet(),
+            cli.json,
+            std::io::stderr().is_terminal(),
+        );
+        let prepared = xqua_engine::prepare(host, home, &cas, plan, progress)?;
         drop(prepared);
 
         let no_run = args.argv().iter().any(|t| t == "--no-run");

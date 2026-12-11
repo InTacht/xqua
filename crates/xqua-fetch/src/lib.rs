@@ -13,6 +13,9 @@ pub mod index;
 pub mod registry_url;
 pub mod transport;
 
-pub use fetch::{FetchOptions, FetchReport, LockedTree, locked_registry_trees, run, run_tracked};
+pub use fetch::{
+    FetchOptions, FetchProgress, FetchReport, LockedTree, locked_registry_trees, run, run_tracked,
+    run_tracked_with_progress,
+};
 pub use registry_url::RegistryUrl;
 pub use transport::{HttpResponse, Transport, UreqTransport};

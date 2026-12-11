@@ -25,6 +25,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use serde_json::{Value, json};
@@ -102,6 +103,38 @@ impl VendorHold {
     }
 }
 
+/// Which vendor phase is reporting progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VendorPhase {
+    /// Full file-hash verification (`walk` in `verify_files`).
+    Verifying,
+    /// Fresh staging materialization (`materialize`).
+    Materializing,
+}
+
+/// Progress snapshot emitted during vendor verification or materialization.
+#[derive(Clone, Copy, Debug)]
+pub struct VendorProgress<'a> {
+    /// Verification or materialization phase.
+    pub phase: VendorPhase,
+    /// Units completed so far (files for verifying, crates for materializing).
+    pub done: usize,
+    /// Total units in this phase.
+    pub total: usize,
+    /// `"<name>-<version>"` during `Materializing`, `None` for start/finish or `Verifying`.
+    pub crate_label: Option<&'a str>,
+    /// Elapsed milliseconds since this phase began.
+    pub elapsed_ms: u64,
+    /// True on the final summary event for this phase.
+    pub finished: bool,
+}
+
+type VendorProgressCb<'a> = &'a (dyn Fn(VendorProgress<'_>) + Send + Sync);
+
+fn elapsed_ms(host: &Host<'_>, start_ns: u64) -> u64 {
+    host.clock.mono_ns().saturating_sub(start_ns) / 1_000_000
+}
+
 /// Verify or materialize the vendor dir for `inputs` and hold it shared
 /// (rank 21), deferring the `state/roots` directory confirm when the root
 /// bytes already match (the confirm overlaps the run).
@@ -113,6 +146,20 @@ pub fn hold_vendor_deferred(
     purpose: Purpose,
     notes: &mut Vec<Note>,
 ) -> Result<(VendorHold, RootConfirm)> {
+    hold_vendor_deferred_with_progress(host, home, cas, inputs, purpose, notes, None)
+}
+
+/// [`hold_vendor_deferred`] with an optional progress callback invoked during
+/// full verification or materialization.
+pub fn hold_vendor_deferred_with_progress(
+    host: &Host<'_>,
+    home: &Home,
+    cas: &Cas<'_>,
+    inputs: &crate::PlanInputs,
+    purpose: Purpose,
+    notes: &mut Vec<Note>,
+    on_progress: Option<VendorProgressCb<'_>>,
+) -> Result<(VendorHold, RootConfirm)> {
     let (hold, confirm) = ensure_inner(
         host,
         home,
@@ -122,6 +169,7 @@ pub fn hold_vendor_deferred(
         purpose,
         notes,
         true,
+        on_progress,
     )?;
     let confirm = confirm
         .ok_or_else(|| Error::invariant("cas.root_write", "deferred retain returned no confirm"))?;
@@ -227,7 +275,7 @@ struct Walked {
     modes_ok: bool,
 }
 
-fn walk(host: &Host<'_>, top: &Path) -> Result<Walked> {
+fn walk(host: &Host<'_>, top: &Path, on_progress: Option<VendorProgressCb<'_>>) -> Result<Walked> {
     let read = |e: std::io::Error| Error::from_io("vendor.read", e);
     let mut found = Walked {
         files: Vec::new(),
@@ -261,6 +309,9 @@ fn walk(host: &Host<'_>, top: &Path) -> Result<Walked> {
     }
     // Every file is read and hashed in full, by up to eight threads; the
     // digest folds the sorted list, so the result equals a serial walk.
+    let total = pending.len();
+    let phase_start = host.clock.mono_ns();
+    let done = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -270,12 +321,27 @@ fn walk(host: &Host<'_>, top: &Path) -> Result<Walked> {
         let handles: Vec<_> = pending
             .chunks(chunk)
             .map(|part| {
+                let done = &done;
                 scope.spawn(move || {
                     part.iter()
                         .map(|(rel, path)| {
                             let data = host.fs.read(path).map_err(read)?;
                             let mode = host.fs.file_mode(path).map_err(read)?.unwrap_or(FILE_MODE);
-                            Ok(((rel.clone(), mode, sha256_hex(&data)), data.len() as u64))
+                            let entry = ((rel.clone(), mode, sha256_hex(&data)), data.len() as u64);
+                            if let Some(cb) = on_progress {
+                                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                                if n.is_multiple_of(64) || n == total {
+                                    cb(VendorProgress {
+                                        phase: VendorPhase::Verifying,
+                                        done: n,
+                                        total,
+                                        crate_label: None,
+                                        elapsed_ms: elapsed_ms(host, phase_start),
+                                        finished: false,
+                                    });
+                                }
+                            }
+                            Ok(entry)
                         })
                         .collect::<Result<Vec<_>>>()
                 })
@@ -300,6 +366,18 @@ fn walk(host: &Host<'_>, top: &Path) -> Result<Walked> {
             found.files.push(entry);
         }
     }
+    if total > 0
+        && let Some(cb) = on_progress
+    {
+        cb(VendorProgress {
+            phase: VendorPhase::Verifying,
+            done: total,
+            total,
+            crate_label: None,
+            elapsed_ms: elapsed_ms(host, phase_start),
+            finished: true,
+        });
+    }
     Ok(found)
 }
 
@@ -311,7 +389,7 @@ pub(crate) fn verify(
     home: &Home,
     vendor_id: &str,
 ) -> Result<Option<(String, u64)>> {
-    Ok(verify_files(host, home, vendor_id)?.map(|(digest, bytes, _)| (digest, bytes)))
+    Ok(verify_files(host, home, vendor_id, None)?.map(|(digest, bytes, _)| (digest, bytes)))
 }
 
 /// [`verify`] plus the hashed file list.
@@ -319,6 +397,7 @@ fn verify_files(
     host: &Host<'_>,
     home: &Home,
     vendor_id: &str,
+    on_progress: Option<VendorProgressCb<'_>>,
 ) -> Result<Option<(String, u64, Vec<FileEntry>)>> {
     let top = dir(home, vendor_id);
     if host.fs.metadata(&top).is_err() {
@@ -330,7 +409,7 @@ fn verify_files(
     let Ok(marker) = serde_json::from_slice::<Value>(&marker) else {
         return Ok(None);
     };
-    let walked = match walk(host, &top) {
+    let walked = match walk(host, &top, on_progress) {
         Ok(found) => found,
         Err(_) => return Ok(None),
     };
@@ -353,7 +432,10 @@ pub(crate) fn ensure(
     purpose: Purpose,
     notes: &mut Vec<Note>,
 ) -> Result<VendorHold> {
-    ensure_inner(host, home, cas, vendor_id, trees, purpose, notes, false).map(|(hold, _)| hold)
+    ensure_inner(
+        host, home, cas, vendor_id, trees, purpose, notes, false, None,
+    )
+    .map(|(hold, _)| hold)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -366,6 +448,7 @@ fn ensure_inner(
     purpose: Purpose,
     notes: &mut Vec<Note>,
     defer_retain: bool,
+    on_progress: Option<VendorProgressCb<'_>>,
 ) -> Result<(VendorHold, Option<RootConfirm>)> {
     let dev = purpose == Purpose::Dev;
     let root = root_id(vendor_id)?;
@@ -441,7 +524,9 @@ fn ensure_inner(
         } else {
             None
         };
-        if let Some((files_digest, bytes, files)) = verify_files(host, &home, vendor_id)? {
+        if let Some((files_digest, bytes, files)) =
+            verify_files(host, &home, vendor_id, on_progress)?
+        {
             if let Some(clock) = clock {
                 vendor_stat::record(&home, vendor_id, &top, clock, &files, &files_digest);
             }
@@ -485,7 +570,8 @@ fn ensure_inner(
                     data: json!({"vendor_id": vendor_id}),
                 });
             }
-            let (files_digest, bytes, files) = materialize(host, &home, cas, vendor_id, trees)?;
+            let (files_digest, bytes, files) =
+                materialize_with_progress(host, &home, cas, vendor_id, trees, on_progress)?;
             notes.push(Note {
                 kind: "vendor.materialized",
                 data: json!({
@@ -518,12 +604,24 @@ fn ensure_inner(
 
 /// Materialize every tree into staging, fsync bottom-up, write the marker
 /// last, and rename into place. Called only under the exclusive lock.
+#[cfg(test)]
 pub(crate) fn materialize(
     host: &Host<'_>,
     home: &Home,
     cas: &Cas<'_>,
     vendor_id: &str,
     trees: &[LockedTree],
+) -> Result<(String, u64, Vec<FileEntry>)> {
+    materialize_with_progress(host, home, cas, vendor_id, trees, None)
+}
+
+fn materialize_with_progress(
+    host: &Host<'_>,
+    home: &Home,
+    cas: &Cas<'_>,
+    vendor_id: &str,
+    trees: &[LockedTree],
+    on_progress: Option<VendorProgressCb<'_>>,
 ) -> Result<(String, u64, Vec<FileEntry>)> {
     let fs = host.fs;
     let io = |e: std::io::Error| Error::from_io("vendor.write", e);
@@ -539,7 +637,21 @@ pub(crate) fn materialize(
     let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let mut total = 0u64;
     let mut packages = Vec::new();
-    for tree in trees {
+    let total_crates = trees.len();
+    let phase_start = host.clock.mono_ns();
+    if total_crates > 0
+        && let Some(cb) = on_progress
+    {
+        cb(VendorProgress {
+            phase: VendorPhase::Materializing,
+            done: 0,
+            total: total_crates,
+            crate_label: None,
+            elapsed_ms: 0,
+            finished: false,
+        });
+    }
+    for (idx, tree) in trees.iter().enumerate() {
         let package = format!("{}-{}", tree.name, tree.version);
         let package_dir = stage.join(&package);
         let manifest: Value = serde_json::from_slice(&cas.get_tree(&tree.tree)?)
@@ -641,6 +753,16 @@ pub(crate) fn materialize(
             "checksum": tree.checksum,
             "tree": tree.tree.as_str(),
         }));
+        if let Some(cb) = on_progress {
+            cb(VendorProgress {
+                phase: VendorPhase::Materializing,
+                done: idx + 1,
+                total: total_crates,
+                crate_label: Some(&package),
+                elapsed_ms: elapsed_ms(host, phase_start),
+                finished: false,
+            });
+        }
     }
     // Directories normalized to DIR_MODE and durable, deepest first.
     let mut ordered: Vec<&PathBuf> = dirs.iter().collect();
@@ -687,6 +809,18 @@ pub(crate) fn materialize(
         fs.sync_dir(parent).map_err(io)?;
     }
     step(host, "parents_sync")?;
+    if total_crates > 0
+        && let Some(cb) = on_progress
+    {
+        cb(VendorProgress {
+            phase: VendorPhase::Materializing,
+            done: total_crates,
+            total: total_crates,
+            crate_label: None,
+            elapsed_ms: elapsed_ms(host, phase_start),
+            finished: true,
+        });
+    }
     Ok((files_digest, total, files))
 }
 
