@@ -5,7 +5,7 @@
 #   make dev            build the CLI (debug) and run workspace tests via xqua
 #   make check          format, native clippy, and feature-matrix checks via xqua
 #   make dogfood        run fetch, fmt, clippy, check, build, test on this repo via xqua
-#   make notices        regenerate THIRD_PARTY_NOTICES.md from cargo metadata
+#   make notices        regenerate THIRD_PARTY_NOTICES.md from Cargo.lock and xqua CAS
 #   make release        bump, tag, build in dist/ (no upload)
 #
 # DRY_RUN=1 with bump, tag, or release prints the plan and changes nothing.
@@ -55,11 +55,12 @@ dogfood:
 	exit $$status
 
 notices:
-	python3 scripts/notices.py
+	mkdir -p $(XQUA_HOME)
+	XQUA_HOME=$(XQUA_HOME) $(XQUA) fetch
+	XQUA_HOME=$(XQUA_HOME) python3 scripts/notices.py
 
 clean:
-	cargo clean
-	rm -rf dist
+	rm -rf target dist
 
 version:
 	./scripts/release.sh version

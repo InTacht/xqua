@@ -87,10 +87,9 @@ jobs:
       - name: Simulation smoke
         run: xqua exec -p xqua-cli --bin xqua -- sim --suite all
       - name: Third-party notices are current
-        run: |
-          set -euo pipefail
-          cargo fetch --locked
-          python3 scripts/notices.py --check
+        run: python3 scripts/notices.py --check
+      - name: Notices script unit tests
+        run: python3 -I -m unittest discover -s scripts -p 'test_notices.py' -v
       - name: Setup action unit tests
         run: python3 scripts/test_action_setup.py
       - name: Clean up xqua home
@@ -136,31 +135,44 @@ jobs:
         shell: bash
         run: |
           rustup toolchain install "$RUST_STABLE" --profile minimal --component rustfmt
+          rustup default "$RUST_STABLE"
           rustup toolchain install "$RUST_ENGINE" --profile minimal --component clippy --component rustfmt
-      - name: Rust cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: "portable"
-          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+      - name: Prepare isolated xqua home
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            home_path="$(cygpath -w "$RUNNER_WORKSPACE/.xqua-ci")"
+          else
+            home_path="$RUNNER_WORKSPACE/.xqua-ci"
+          fi
+          export XQUA_HOME="$home_path"
+          echo "XQUA_HOME=$XQUA_HOME" >> "$GITHUB_ENV"
+          chmod -R u+w "$RUNNER_WORKSPACE/.xqua-ci" 2>/dev/null || true
+          rm -rf "$RUNNER_WORKSPACE/.xqua-ci"
+          xqua lock --check --json
+          xqua fetch
       - name: Check CLI without default features
         shell: bash
-        run: cargo "+$RUST_STABLE" check --locked -p xqua-cli --no-default-features
+        run: xqua check -p xqua-cli --no-default-features
       - name: Build the CLI
         shell: bash
-        run: cargo "+$RUST_STABLE" build --locked -p xqua-cli
+        run: xqua build -p xqua-cli
       - name: Test the simulation crates
         shell: bash
-        run: cargo "+$RUST_STABLE" test --locked -p xqua-rs -p xqua-sim -p xqua-sim-packs
+        run: xqua test -p xqua-rs -p xqua-sim -p xqua-sim-packs
       - name: Test portable engine crates
         shell: bash
-        run: |
-          unset XQUA_HOME
-          cargo "+$RUST_STABLE" test --locked -p xqua-os -p xqua-eco-rust -p xqua-build -p xqua-bridge -p xqua-engine
+        run: xqua test -p xqua-os -p xqua-eco-rust -p xqua-build -p xqua-bridge -p xqua-engine
       - name: Test portable native engine CLI
         shell: bash
-        run: |
-          unset XQUA_HOME
-          cargo "+$RUST_STABLE" test --locked -p xqua-cli --test engine_portable --test exec
+        run: xqua test -p xqua-cli --test engine_portable --test exec
       - name: Simulation smoke
         shell: bash
-        run: cargo "+$RUST_STABLE" run --locked -p xqua-cli -- sim --suite all
+        run: xqua exec -p xqua-cli --bin xqua -- sim --suite all
+      - name: Clean up xqua home
+        if: always()
+        shell: bash
+        run: |
+          chmod -R u+w "$RUNNER_WORKSPACE/.xqua-ci" 2>/dev/null || true
+          rm -rf "$RUNNER_WORKSPACE/.xqua-ci"
