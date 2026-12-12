@@ -12,10 +12,10 @@ All production dependency edges are guarded by `crates/xqua-cas/tests/dag.rs` (`
 
 ## Checks
 
-`InTacht/xqua` strictly dogfoods `xqua` for all self-verification gates (see [AGENTS.md](AGENTS.md) Invariant 8). Run these checks via `xqua` with an isolated `XQUA_HOME` outside `/tmp` and outside `~/.xqua`:
+`InTacht/xqua` strictly dogfoods `xqua` for all self-verification gates against your single `~/.xqua` home (see [AGENTS.md](AGENTS.md) Invariants 8 and 9):
 
 ```sh
-export XQUA_HOME=$HOME/.xqua-dev
+unset XQUA_HOME
 xqua lock --check --json
 xqua fetch
 xqua fmt --toolchain nightly --all --check
@@ -35,17 +35,19 @@ xqua test -p xqua-cli --features test-hooks --test scheduler --test journal_wal 
 xqua test -p xqua-daemon --features test-hooks
 ```
 
-For end-to-end and self-dogfooding verification (using an isolated `XQUA_HOME` outside `/tmp` and `~/.xqua`):
+For destructive end-to-end and crash-test suites (which intentionally corrupt journals or reset state), use an ephemeral directory under `$HOME/.cache/` and delete it immediately afterward:
 
 ```sh
 make dogfood
-XQUA_HOME=$HOME/.xqua-e2e/run1-a scripts/e2e/foundation.sh --slice a
-XQUA_HOME=$HOME/.xqua-e2e/run1-b scripts/e2e/foundation.sh --slice b
-XQUA_HOME=$HOME/.xqua-e2e/run1-c scripts/e2e/foundation.sh --slice c --daemon down
-XQUA_HOME=$HOME/.xqua-e2e/run1-cd scripts/e2e/foundation.sh --slice c --daemon up
+E2E=$(mktemp -d "$HOME/.cache/xqua-e2e-XXXXXX")
+XQUA_HOME="$E2E/run1-a" scripts/e2e/foundation.sh --slice a
+XQUA_HOME="$E2E/run1-b" scripts/e2e/foundation.sh --slice b
+XQUA_HOME="$E2E/run1-c" scripts/e2e/foundation.sh --slice c --daemon down
+XQUA_HOME="$E2E/run1-cd" scripts/e2e/foundation.sh --slice c --daemon up
 for s in lock bridge engine shared test; do
-  XQUA_HOME=$HOME/.xqua-e2e/run2 scripts/e2e/toolchain.sh --slice "$s"
+  XQUA_HOME="$E2E/run2" scripts/e2e/toolchain.sh --slice "$s"
 done
+chmod -R u+w "$E2E" 2>/dev/null || true && rm -rf "$E2E"
 ```
 
 Performance benchmarks live in `scripts/bench/bench.sh` and `scripts/bench/report.py`.
@@ -137,6 +139,10 @@ Each pull request that changes behaviour adds its entries to [CHANGELOG.md](CHAN
 - **prerelease** (`0.2.0-rc.1`, `0.2.0-preview.1`): a preview of the next version. It sorts before that version.
 
 Release tags are `vMAJOR.MINOR.PATCH` with an optional `-<prerelease>`, never build metadata (`+...`), and must equal `v` plus the crate version exactly. The release workflow rejects anything else before it builds. Record each release in [CHANGELOG.md](CHANGELOG.md).
+
+### Compatibility, home adoption, and breaking changes
+
+Every `xqua` release must remain maximally backward-compatible and adopt an existing `~/.xqua` home directory from any prior release without conflicts. When a breaking change cannot be avoided, `CHANGELOG.md` MUST contain a `### Breaking Changes` section for that version with explicit **Impact**, **Mitigation / Migration**, and **Rollback** guidance (`scripts/release_notes.py` enforces this before publishing GitHub Release notes).
 
 ### Cutting a release
 
