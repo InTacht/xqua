@@ -795,6 +795,12 @@ pub(crate) fn compile(
             push(&["--check-cfg", cfg]);
         }
     }
+    if pkg.registry.is_none() && m.dir.starts_with(&plan.inputs.workspace_root) {
+        push(&[
+            "--remap-path-prefix",
+            &format!("{}=/xq/ws", plan.inputs.workspace_root.display()),
+        ]);
+    }
     if is_clippy {
         a.extend(plan.args.clippy_args.iter().cloned());
     }
