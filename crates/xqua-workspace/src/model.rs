@@ -1,6 +1,6 @@
-//! Workspace, member, gate, and checkout shapes.
+//! Workspace, member, gate, task, and checkout shapes.
 
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use serde::{Serialize, Serializer};
 use xqua_os::SandboxMode;
@@ -22,12 +22,19 @@ pub struct Workspace {
     pub required: Vec<String>,
     /// Path policy frozen into work sessions at creation.
     pub scope: ScopePolicy,
+    /// Declared typed tasks.
+    pub tasks: Vec<TaskSpec>,
 }
 
 impl Workspace {
     /// The check declared for `name`, if any.
     pub fn gate(&self, name: &str) -> Option<&GateSpec> {
         self.gates.iter().find(|gate| gate.name == name)
+    }
+
+    /// The task declared for `name`, if any.
+    pub fn task(&self, name: &str) -> Option<&TaskSpec> {
+        self.tasks.iter().find(|task| task.name == name)
     }
 
     /// The member whose repository id is `repo`.
@@ -39,6 +46,70 @@ impl Workspace {
     pub fn gate_names(&self) -> Vec<String> {
         self.gates.iter().map(|gate| gate.name.clone()).collect()
     }
+}
+
+/// Supported parameter types for typed `[[tasks]]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskParamType {
+    /// Arbitrary UTF-8 string without NUL bytes.
+    String,
+    /// Canonical `"true"` or `"false"`.
+    Bool,
+    /// Signed 64-bit integer.
+    Int,
+    /// Exact membership in `TaskParamSpec::values`.
+    Enum,
+}
+
+/// One typed parameter declared under `[[tasks.params]]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TaskParamSpec {
+    /// Parameter identifier (`[A-Za-z0-9_-]+`).
+    pub name: String,
+    /// Declared value type.
+    #[serde(rename = "type")]
+    pub kind: TaskParamType,
+    /// Allowed values when `kind == TaskParamType::Enum`.
+    pub values: Vec<String>,
+    /// Canonical default value when optional.
+    pub default: Option<String>,
+    /// Whether callers must supply a value.
+    pub required: bool,
+}
+
+/// One `[[tasks]]` entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TaskSpec {
+    /// Unique task identifier.
+    pub name: String,
+    /// Optional human summary.
+    pub description: Option<String>,
+    /// Argument vector, executed without a shell.
+    pub argv: Vec<String>,
+    /// Prerequisite task names (deduplicated, acyclic).
+    pub depends_on: Vec<String>,
+    /// Repo-relative input globs.
+    pub inputs: Vec<String>,
+    /// Repo-relative concrete output paths or directory prefixes.
+    pub outputs: Vec<String>,
+    /// Optional relative working directory template.
+    pub cwd: Option<String>,
+    /// Declared static or templated environment variables.
+    pub env: BTreeMap<String, String>,
+    /// Caller environment variable names injected ephemerally at runtime.
+    pub secrets: Vec<String>,
+    /// Whether CAS caching is enabled.
+    pub cache: bool,
+    /// Whether the task has external side effects.
+    pub side_effect: bool,
+    /// Allow TCP bind and connect for this task. Default false.
+    pub network: bool,
+    /// Sandbox mode for this task. Default `auto`.
+    #[serde(serialize_with = "serialize_sandbox_mode")]
+    pub sandbox: SandboxMode,
+    /// Typed parameters accepted by this task.
+    pub params: Vec<TaskParamSpec>,
 }
 
 /// One `[workspace].members` entry.

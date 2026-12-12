@@ -14,10 +14,12 @@ mod scope;
 mod service;
 
 pub use config::{
-    RESERVED_TABLES, WorkspaceConfig, init_text, insert_member, parse as parse_toml, parse_document,
+    RESERVED_TABLES, WorkspaceConfig, init_text, insert_member, parse as parse_toml,
+    parse_document, render_task_template, validate_task_param_value,
 };
 pub use model::{
-    CheckoutKind, CheckoutRecord, GateSpec, Member, MemberStatus, Workspace, WorkspaceStatus,
+    CheckoutKind, CheckoutRecord, GateSpec, Member, MemberStatus, TaskParamSpec, TaskParamType,
+    TaskSpec, Workspace, WorkspaceStatus,
 };
 pub use registry::{CheckoutStore, Registration, Registry};
 pub use scope::{ScopeClassification, ScopePolicy, classify_paths, glob_match, validate_glob};

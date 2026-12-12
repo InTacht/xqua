@@ -31,6 +31,7 @@ mod repo;
 mod run;
 mod session;
 mod store;
+mod task;
 mod toolchain;
 mod upgrade;
 mod workspace;
@@ -77,6 +78,8 @@ enum Cmd {
     Session(session::SessionArgs),
     /// Run an action through the scheduler and seal evidence.
     Run(run::RunArgs),
+    /// List and run typed tasks declared in xqua.toml.
+    Task(task::TaskArgs),
     /// Inspect and approve sealed evidence.
     Evidence(evidence::EvidenceArgs),
     /// Replay the durable event log.
@@ -232,6 +235,35 @@ fn main() -> anyhow::Result<()> {
                     Ok(())
                 }
             }
+        }
+        Cmd::Task(args) => {
+            let json = args.json();
+            let command = args.command();
+            let exit = {
+                let host = Host::real();
+                let result =
+                    open_home(&host, timeout_ns).and_then(|home| task::run(&home, &host, &args));
+                match result {
+                    Ok(task::TaskRunOutput::List(output)) => {
+                        output::finish(command, json, Ok(output));
+                        return Ok(());
+                    }
+                    Ok(task::TaskRunOutput::Run { data, human, exit }) => {
+                        if json {
+                            output::print_data(command, exit == 0, data);
+                        } else if !human.is_empty() {
+                            eprintln!("{human}");
+                        }
+                        exit
+                    }
+                    Err(error) => {
+                        output::finish(command, json, Err(error));
+                        return Ok(());
+                    }
+                }
+            };
+            drop(args);
+            std::process::exit(exit);
         }
         Cmd::Evidence(args) => {
             let json = args.json();

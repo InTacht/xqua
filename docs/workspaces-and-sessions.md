@@ -30,9 +30,71 @@ argv = ["xqua", "check", "--workspace", "--all-targets"]
   - `[sessions]`: `landing` must be `"gated"`.
   - `[gates]`: `required` names a list of gate checks; each required gate must match exactly one `[[gates.checks]]` entry with a unique `name` and non-empty `argv` (hashed into `argv_digest` via `xqua/argv/v1`). Optional `network` (bool, default false) and `sandbox` (`auto`, `require`, or `off`, default `auto`) are part of the gate. `xqua run --gate` refuses `--sandbox` and `--network`.
   - `[scope]` (optional): `protected` and `high_risk` are arrays of repo-relative globs. `*` and `?` stay inside one path segment. `**` is only valid as a whole segment and matches zero or more segments. A trailing slash (`dir/`) matches `dir` itself and every path under `dir/`. Patterns must not start with `/`, contain `\`, `//`, `.`, or `..`, or mix `**` into a larger segment. `protected` paths are refused at `session gate` and `session land` (`session.protected_path_modified`, exit `4`, `detail.paths`) and cannot be approved. `high_risk` paths still gate with one review approval, then `session land` requires two distinct review sessions per required gate and repository (`session.high_risk_approval_missing`, exit `4`). `high_risk` with an empty `required` list is refused at parse time (`workspace.high_risk_needs_gate`). Work sessions freeze both lists into `session.toml` at creation; editing `xqua.toml` afterward is `land.scope_changed` (exit `1`) and does not weaken the frozen globs. Workspaces without `[scope]` behave as before.
+  - `[[tasks]]` and `[[tasks.params]]` (optional): declarative task pipelines with typed parameters, `WAIT` dependency waves, CAS-restored outputs, and ephemeral secret isolation (see [Typed Tasks](#typed-tasks-tasks-and-xqua-task)). Existing `xqua.toml` files without `[[tasks]]` parse identically.
 - **Reserved tables**: `[toolchains]`, `[build]`, `[packages]`, `[loops]`, `[intel]`, and `[sim]` are accepted and preserved verbatim through `toml_edit` without modifying comments or formatting.
 - **Strict validation**: Unknown top-level tables (`workspace.unknown_table`) and unknown keys inside defined tables are refused. If `xqua.toml` is absent, `xqua.config.json` is read for simulation defaults with a deprecation warning.
 - **Home registrations**: `xqua workspace init|add|ls|status|remove` writes registrations to `<home>/workspaces/<name>.toml` and checkout records to `<home>/checkouts/<checkout_id>.toml` under lock rank `25` (`state/registry.lock`). `checkout_id` is 32 hex of `hash("xqua/checkout/v1", repo_id, canonical_path)`. Registrations are idempotent, so multiple workspaces referencing the same repository share one bare store and one checkout record.
+
+## Typed Tasks (`[[tasks]]` and `xqua task`)
+
+`xqua.toml` supports declarative multi-step task pipelines via `[[tasks]]` and typed `[[tasks.params]]`, exposed through `xqua task ls|run` and the `xqua_workspace` MCP tool (`op = "task_ls"` and `op = "task_run"`). `xqua task` runs local/session workflows and does not seal gate evidence (`[[gates.checks]]` via `xqua run --gate` remains separate).
+
+```toml
+[[tasks]]
+name = "codegen"
+description = "Generate bindings"
+argv = ["codegen-tool", "--mode", "{{target}}"]
+inputs = ["proto/**"]
+outputs = ["gen/"]
+
+[[tasks.params]]
+name = "target"
+type = "enum"
+values = ["dev", "prod"]
+default = "dev"
+
+[[tasks]]
+name = "deploy"
+depends_on = ["codegen"]
+argv = ["deploy-tool", "--cfg", '{"env":"{{target}}"}']
+secrets = ["DEPLOY_TOKEN"]
+side_effect = true
+```
+
+### Task Schema, Typed Parameters, and Templates
+
+- **Fields on `[[tasks]]`**:
+  - `name`: required unique ASCII identifier matching `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}` (`workspace.task_duplicate` on duplicate).
+  - `argv`: required non-empty array of strings (`!argv[0].is_empty()`); executes directly with zero shell interpolation.
+  - `description` (optional string), `depends_on` (optional list of declared task names, deduplicated preserving order; `workspace.task_unknown_dep`, `workspace.task_cycle`), `cwd` (optional repo-relative path without leading `/`, `\`, `..`, or ASCII control characters), `env` (optional string map), `network` (bool, default `false`), and `sandbox` (`"auto"`, `"require"`, or `"off"`, default `"auto"`).
+  - `inputs`: optional array of repo-relative globs (`workspace.invalid_glob`).
+  - `outputs`: optional array of concrete `RelPath`-safe file or directory paths (trailing `/` allowed; `*`, `?`, and `**` are refused at parse time with `workspace.invalid_schema` so `build_key` can hash declared outputs pre-execution). Overlapping segment-prefix `outputs` across DAG-unordered tasks are rejected statically (`workspace.task_output_conflict`).
+  - `secrets` and `cache`: `secrets` lists environment variable names (unique, disjoint from `env`, and disallowed from colliding with `default_env` keys `HOME`, `PATH`, `TERM`, `LANG`, `LC_ALL`, `TZ`, `CARGO_HOME`, `RUSTUP_HOME`). When `cache` is omitted, it defaults to `secrets.is_empty() && !side_effect`. Explicit `cache = true` fails statically with `workspace.task_secret_cache_forbidden` when `secrets` is non-empty or `workspace.task_side_effect_cache_forbidden` when `side_effect = true`.
+- **Typed `[[tasks.params]]`**:
+  - Each parameter declares `name` (`[A-Za-z0-9_-]+`, unique per task via `workspace.task_param_duplicate`), `type` (`"string"`, `"bool"`, `"int"`, or `"enum"`), `values` (required non-empty deduplicated array for `enum`, forbidden for other types), `default` (optional TOML string, bool, or `i64` integer validated against `type`), and `required` (optional bool defaulting to `default.is_none()`; `required = false` requires `default`, and `required = true` forbids `default`).
+- **Single-pass `{{param}}` templates**:
+  - `argv[*]`, `env` values, and `cwd` expand `{{param}}` in a single pass without re-scanning substituted values.
+  - Single `{`, single `}`, and unmatched `}}` are treated as literals so JSON CLI flags pass through cleanly; unclosed `{{`, empty `{{}}`, nested `{{{`, malformed identifiers, or undeclared `{{param}}` fail at parse time (`workspace.task_unknown_param`).
+  - CLI `--param K=V` (or MCP `params` object values of `string | bool | int`) are validated before wave `0` (`task.missing_param`, `task.bad_param`, `task.unknown_param`, `task.duplicate_param`), rejecting empty rendered `argv[0]` or invalid rendered `cwd`.
+
+### `WAIT` Wave Barriers, CAS Outputs, and Ephemeral Secrets
+
+- **CLI and MCP**:
+  - `xqua task ls [--in <session>] [--json]` lists tasks from the enclosing `xqua.toml` or `--in <session>` workspace.
+  - `xqua task run <NAME> [--in <session>] [--param K=V]... [--no-cache] [--dry-run] [-j|--jobs <N>] [--json]` resolves the reachable `depends_on` closure of `<NAME>`, bounded by `1 <= jobs <= 256` (`task.bad_jobs`).
+  - `xqua mcp` provides matching operations on `xqua_workspace`: `op = "task_ls"` (`session`, `cwd`, `detail`) and `op = "task_run"` (required `task`, optional `params`, `dry_run`, `no_cache`, `session`, `cwd`, `jobs`, `detail`) within the fixed 7-tool, `8_192`-byte `tools/list` budget, preserving stdout purity and session/symlink `cwd` containment.
+- **Topological `WAIT` barriers**:
+  - The reachable closure is partitioned into topological waves (`wave 0` leaves through `wave k` root `<NAME>`). Tasks within a wave run in parallel up to `jobs`; wave `w + 1` starts only after every task in wave `w` exits `0`.
+  - Any task failure cancels active siblings in the same wave, joins worker threads, preserves the primary failing exit code over sibling cancellation (`130`), and skips waves `w + 1..`. `SIGINT`/`SIGTERM` propagates cleanly through `CancelToken`.
+- **CAS caching, output restoration, and `[scope].protected`**:
+  - Pre-run `[scope].protected` checks (using `session.protected_globs` inside a session, or `xqua.toml` `[scope].protected` outside) fail closed before wave `0` if any declared output matches (`task.protected_output`, exit `4`).
+  - Cached tasks (`secrets.is_empty() && cache && !side_effect`) run via `Scheduler::execute`, mounting `"worktree"` inputs plus upstream `dep.<name>` `output_tree` hashes, and seal `action` evidence in `EvidenceLog`.
+  - On a cache hit (`replayed = true`) with exit `0` and non-empty `output_tree`, every entry and destination path is validated against `validate_tree_entry_path` (`task.output_escape`), non-symlink containment under the workspace root (`task.output_symlink_forbidden`, exit `4`), and `[scope].protected` before atomic restoration via `xqua_os::atomic_write_mode` with `0o755`/`0o644` modes.
+  - `--no-cache` bypasses cache replay for the run; if an upstream uncached or secret task produces no `output_tree`, downstream cached tasks automatically skip cache replay.
+- **Ephemeral secret isolation**:
+  - Tasks with non-empty `secrets`, `side_effect = true`, or `cache = false` run via `Scheduler::run_ephemeral` with an ephemeral `TMPDIR` (reclaimed on drop) and configured sandbox/network policy.
+  - Required secret environment variables are verified in the caller process environment before wave `0` (including `--dry-run`, failing with `task.missing_secret` without printing values), injected only into the child process environment, never persisted to `ActionSpec`, `~/.xqua/cas`, `~/.xqua/events`, `~/.xqua/evidence`, or `~/.xqua/journal`, and scrubbed to `"[REDACTED]"` in a streaming sliding-tail sink before truncation or `--json`/MCP emission.
+  - Run lifecycle events (`task.requested`, `task.completed`, `task.failed`) are recorded in `EventLog` (skipped on `--dry-run`).
 
 ## Git Bare Stores and Canonical Identity (`xqua-git`)
 
@@ -119,5 +181,5 @@ Landing (`xqua session land <id>`) enforces cryptographic and git preconditions:
   - CLI: `xqua evidence ls [--session <id>] [--kind <k>]` (projects `gate_name` in JSON and `gate=<name>` in human output for `gate` records), `show <id>`, `verify [--from <id>]`, and `approve <gate_id> --session <review_id>`.
 - **Event log (`EventLog`)**:
   - Each `Event` carries `{v: 1, seq, ts, kind, actor, subject, data}` in the run journal.
-  - Mutating CLI operations emit dotted events (`repo.*`, `workspace.*`, `session.*`, `fetch.*`, `build.*`, `vendor.*`, `store.*`, `journal.*`).
+  - Mutating CLI operations emit dotted events (`repo.*`, `workspace.*`, `session.*`, `task.*`, `fetch.*`, `build.*`, `vendor.*`, `store.*`, `journal.*`).
   - CLI: `xqua events [--since v1:<seq>] [--follow] [--kind <k>]` replays events deterministically from the `v1:<seq>` cursor.
