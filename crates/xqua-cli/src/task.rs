@@ -1,0 +1,2020 @@
+//! `xqua task`: declarative typed task pipelines with `WAIT` wave barriers,
+//! CAS-restored outputs, `[scope].protected` enforcement, and ephemeral secrets.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use clap::{Args, Subcommand};
+use serde_json::{Map, Value, json};
+use xqua_build::{
+    ActionSpec, Budget, CancelToken, EphemeralRequest, EphemeralStdio, Mount, Outcome,
+    ProcessOutcome, RelPath, RunRequest, Scheduler, Sink, SlotWait, Stream, default_env,
+    outputs_tree, tree_from_paths,
+};
+use xqua_cas::{BlobKey, Cas, TreeHash, validate_tree_entry_path};
+use xqua_home::Home;
+use xqua_mcp::truncate_utf8;
+use xqua_os::{Error, Host, Result};
+use xqua_record::EventLog;
+use xqua_workspace::{
+    TaskSpec, Workspaces, glob_match, render_task_template, validate_task_param_value,
+};
+
+use crate::{
+    fmt::TempDirGuard,
+    output::Output,
+    run::{
+        Context, action_sandbox, actor_for, list_files, resolve_action_tool, resolve_context,
+        seal_action, subject_for, validate_paths,
+    },
+};
+
+const MAX_TASK_JOBS: u32 = 256;
+const DEFAULT_EXCERPT_CAP_BYTES: usize = 65_536;
+
+/// `xqua task` arguments.
+#[derive(Args, Debug)]
+pub struct TaskArgs {
+    /// Subcommand.
+    #[command(subcommand)]
+    pub cmd: TaskCmd,
+}
+
+/// `xqua task` subcommands.
+#[derive(Subcommand, Debug)]
+pub enum TaskCmd {
+    /// List typed tasks declared in xqua.toml.
+    Ls {
+        /// Session (or checkout) whose workspace xqua.toml to inspect.
+        #[arg(long = "in")]
+        in_session: Option<String>,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a typed task and its dependency waves (WAIT barriers).
+    Run {
+        /// Task name declared in xqua.toml.
+        name: String,
+        /// Session (or checkout) to run in.
+        #[arg(long = "in")]
+        in_session: Option<String>,
+        /// Parameter override, `K=V`.
+        #[arg(long = "param", value_name = "K=V")]
+        params: Vec<String>,
+        /// Validate, resolve parameters, and plan waves without executing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Ignore cached CAS results for this run.
+        #[arg(long)]
+        no_cache: bool,
+        /// Maximum parallel tasks per wave (1..=256).
+        #[arg(short = 'j', long = "jobs", value_name = "N")]
+        jobs: Option<u32>,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+impl TaskArgs {
+    /// The dotted command name for the JSON envelope.
+    pub fn command(&self) -> &'static str {
+        match self.cmd {
+            TaskCmd::Ls { .. } => "task.ls",
+            TaskCmd::Run { .. } => "task.run",
+        }
+    }
+
+    /// Whether JSON output was requested.
+    pub fn json(&self) -> bool {
+        match self.cmd {
+            TaskCmd::Ls { json, .. } | TaskCmd::Run { json, .. } => json,
+        }
+    }
+}
+
+/// Outcome returned to `main.rs` for CLI rendering and exit handling.
+pub enum TaskRunOutput {
+    /// Output from `xqua task ls`.
+    List(Output),
+    /// Output from `xqua task run`.
+    Run {
+        /// JSON `data` payload.
+        data: Value,
+        /// Human summary line for stderr when `--json` is off.
+        human: String,
+        /// Process exit code (primary failing task exit code on failure).
+        exit: i32,
+    },
+}
+
+/// Input parameters for programmatic/MCP `task run` invocation.
+pub struct TaskRunRequest<'a> {
+    pub name: &'a str,
+    pub in_session: Option<&'a str>,
+    pub params: BTreeMap<String, String>,
+    pub dry_run: bool,
+    pub no_cache: bool,
+    pub jobs: Option<u32>,
+    pub json: bool,
+    pub excerpt_budget: usize,
+}
+
+/// Detailed result returned to MCP `xqua_workspace` `task_run`.
+pub struct TaskRunDetail {
+    pub data: Value,
+    pub human: String,
+    pub exit: i32,
+    pub primary_stderr_excerpt: Option<(String, usize)>,
+}
+
+struct TaskContext {
+    workspace_name: String,
+    ws_root: PathBuf,
+    tasks: Vec<TaskSpec>,
+    protected_globs: Vec<String>,
+    context: Context,
+}
+
+#[derive(Clone, Debug)]
+struct RenderedTask {
+    argv: Vec<String>,
+    env: BTreeMap<String, String>,
+    cwd_str: String,
+    cwd_rel: RelPath,
+    output_rels: Vec<RelPath>,
+}
+
+/// Run `xqua task` from the current process directory.
+pub fn run(home: &Home, host: &Host<'_>, args: &TaskArgs) -> Result<TaskRunOutput> {
+    let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
+    match &args.cmd {
+        TaskCmd::Ls { in_session, .. } => Ok(TaskRunOutput::List(run_ls_in(
+            home,
+            host,
+            in_session.as_deref(),
+            &cwd,
+        )?)),
+        TaskCmd::Run {
+            name,
+            in_session,
+            params,
+            dry_run,
+            no_cache,
+            jobs,
+            json,
+        } => {
+            let parsed_params = resolve_cli_params(params)?;
+            let detail = run_task_in(
+                home,
+                host,
+                TaskRunRequest {
+                    name,
+                    in_session: in_session.as_deref(),
+                    params: parsed_params,
+                    dry_run: *dry_run,
+                    no_cache: *no_cache,
+                    jobs: *jobs,
+                    json: *json,
+                    excerpt_budget: DEFAULT_EXCERPT_CAP_BYTES,
+                },
+                &cwd,
+            )?;
+            Ok(TaskRunOutput::Run {
+                data: detail.data,
+                human: detail.human,
+                exit: detail.exit,
+            })
+        }
+    }
+}
+
+/// Execute `task ls` rooted at `cwd`.
+pub fn run_ls_in(
+    home: &Home,
+    host: &Host<'_>,
+    in_session: Option<&str>,
+    cwd: &Path,
+) -> Result<Output> {
+    let tc = resolve_task_workspace(home, host, in_session, cwd)?;
+    let tasks_json: Vec<Value> = tc
+        .tasks
+        .iter()
+        .map(|t| {
+            json!({
+                "name": t.name,
+                "description": t.description,
+                "depends_on": t.depends_on,
+                "inputs": t.inputs,
+                "outputs": t.outputs,
+                "secrets": t.secrets,
+                "cache": t.cache,
+                "side_effect": t.side_effect,
+                "network": t.network,
+                "sandbox": t.sandbox.as_str(),
+                "params": t.params,
+            })
+        })
+        .collect();
+    let data = json!({
+        "workspace": tc.workspace_name,
+        "root": tc.ws_root.to_string_lossy(),
+        "tasks": tasks_json,
+    });
+    let human = if tc.tasks.is_empty() {
+        format!("workspace {} (0 tasks)", tc.workspace_name)
+    } else {
+        tc.tasks
+            .iter()
+            .map(|t| {
+                let deps = if t.depends_on.is_empty() {
+                    "-".to_string()
+                } else {
+                    t.depends_on.join(",")
+                };
+                let desc = t.description.as_deref().unwrap_or("");
+                if desc.is_empty() {
+                    format!("{}\tdeps=[{}]\tcache={}", t.name, deps, t.cache)
+                } else {
+                    format!("{}\tdeps=[{}]\tcache={}\t{}", t.name, deps, t.cache, desc)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    Ok(Output::new(data, human))
+}
+
+fn resolve_task_workspace(
+    home: &Home,
+    host: &Host<'_>,
+    in_session: Option<&str>,
+    cwd: &Path,
+) -> Result<TaskContext> {
+    let context = resolve_context(home, host, in_session, cwd)?;
+    if let Some(rec) = &context.session {
+        if rec.workspace.is_empty() {
+            return Err(Error::usage(
+                "workspace.no_workspace",
+                format!("session {} is not bound to a workspace", rec.id),
+            ));
+        }
+        let ws = Workspaces::new(home, host).load(&rec.workspace)?;
+        let ws_root = host
+            .fs
+            .canonicalize(&context.worktree)
+            .unwrap_or_else(|_| context.worktree.clone());
+        return Ok(TaskContext {
+            workspace_name: ws.name,
+            ws_root,
+            tasks: ws.tasks,
+            protected_globs: rec.protected_globs.clone(),
+            context,
+        });
+    }
+
+    let mut dir = host
+        .fs
+        .canonicalize(cwd)
+        .unwrap_or_else(|_| cwd.to_path_buf());
+    loop {
+        let candidate = dir.join("xqua.toml");
+        if host
+            .fs
+            .is_symlink(&candidate)
+            .map_err(|e| Error::from_io("workspace.read", e))?
+        {
+            return Err(Error::operational(
+                "workspace.invalid_schema",
+                format!("{} must not be a symlink", candidate.display()),
+            ));
+        }
+        match host.fs.read(&candidate) {
+            Ok(bytes) => {
+                let text = std::str::from_utf8(&bytes).map_err(|_| {
+                    Error::operational("workspace.utf8", "xqua.toml is not valid UTF-8")
+                })?;
+                let cfg = xqua_workspace::parse_toml(text)?;
+                return Ok(TaskContext {
+                    workspace_name: cfg.name,
+                    ws_root: dir,
+                    tasks: cfg.tasks,
+                    protected_globs: cfg.scope.protected,
+                    context,
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !dir.pop() {
+                    break;
+                }
+            }
+            Err(e) => return Err(Error::from_io("workspace.read", e)),
+        }
+    }
+
+    Err(Error::usage(
+        "workspace.no_workspace",
+        "no active session workspace or xqua.toml found",
+    ))
+}
+
+/// Partition the reachable dependency closure of `root_name` into topological
+/// `WAIT` waves (`wave 0` leaves .. `wave k` root), sorted deterministically by
+/// task name within each wave.
+pub(crate) fn build_waves<'a>(
+    tasks: &'a [TaskSpec],
+    root_name: &str,
+) -> Result<Vec<Vec<&'a TaskSpec>>> {
+    let mut by_name: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, t) in tasks.iter().enumerate() {
+        by_name.insert(t.name.as_str(), idx);
+    }
+    let Some(&root_idx) = by_name.get(root_name) else {
+        return Err(Error::usage(
+            "task.unknown_task",
+            format!("unknown task {root_name:?}"),
+        ));
+    };
+
+    let mut closure_set = BTreeSet::new();
+    let mut stack = vec![root_idx];
+    while let Some(idx) = stack.pop() {
+        if closure_set.insert(idx) {
+            for dep in &tasks[idx].depends_on {
+                let Some(&dep_idx) = by_name.get(dep.as_str()) else {
+                    return Err(Error::operational(
+                        "workspace.task_unknown_dep",
+                        format!("task {} depends on unknown task {dep}", tasks[idx].name),
+                    ));
+                };
+                stack.push(dep_idx);
+            }
+        }
+    }
+
+    let mut in_deg: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut dependents: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &idx in &closure_set {
+        let mut uniq_deps = BTreeSet::new();
+        for dep in &tasks[idx].depends_on {
+            let dep_idx = by_name[dep.as_str()];
+            if dep_idx == idx {
+                return Err(Error::operational(
+                    "workspace.task_cycle",
+                    format!("task {} depends on itself", tasks[idx].name),
+                ));
+            }
+            if uniq_deps.insert(dep_idx) {
+                dependents.entry(dep_idx).or_default().push(idx);
+            }
+        }
+        in_deg.insert(idx, uniq_deps.len());
+    }
+
+    let mut current: Vec<usize> = in_deg
+        .iter()
+        .filter_map(|(&idx, &deg)| (deg == 0).then_some(idx))
+        .collect();
+    current.sort_by(|&a, &b| tasks[a].name.cmp(&tasks[b].name));
+
+    let mut waves = Vec::new();
+    let mut placed = 0usize;
+    while !current.is_empty() {
+        placed += current.len();
+        let wave_specs: Vec<&'a TaskSpec> = current.iter().map(|&idx| &tasks[idx]).collect();
+        waves.push(wave_specs);
+
+        let mut next = Vec::new();
+        for idx in current {
+            if let Some(children) = dependents.get(&idx) {
+                for &child in children {
+                    if let Some(deg) = in_deg.get_mut(&child) {
+                        *deg -= 1;
+                        if *deg == 0 {
+                            next.push(child);
+                        }
+                    }
+                }
+            }
+        }
+        next.sort_by(|&a, &b| tasks[a].name.cmp(&tasks[b].name));
+        current = next;
+    }
+
+    if placed != closure_set.len() {
+        return Err(Error::operational(
+            "workspace.task_cycle",
+            "task dependency graph contains a cycle",
+        ));
+    }
+
+    Ok(waves)
+}
+
+/// Parse CLI `--param K=V` pairs, failing on bad syntax, NUL bytes, or
+/// duplicate keys.
+pub(crate) fn resolve_cli_params(raw_params: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    for raw in raw_params {
+        if raw.as_bytes().contains(&0) {
+            return Err(Error::usage(
+                "task.bad_param",
+                "parameter must not contain NUL bytes",
+            ));
+        }
+        let Some((key, val)) = raw.split_once('=') else {
+            return Err(Error::usage(
+                "task.bad_param",
+                format!("parameter {raw:?} must have form K=V"),
+            ));
+        };
+        if key.is_empty() {
+            return Err(Error::usage(
+                "task.bad_param",
+                format!("parameter {raw:?} has an empty key"),
+            ));
+        }
+        if map.contains_key(key) {
+            return Err(Error::usage(
+                "task.duplicate_param",
+                format!("duplicate parameter {key:?}"),
+            ));
+        }
+        map.insert(key.to_string(), val.to_string());
+    }
+    Ok(map)
+}
+
+fn resolve_closure_params(
+    closure: &[&TaskSpec],
+    provided: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, RenderedTask>> {
+    for key in provided.keys() {
+        let declared = closure
+            .iter()
+            .any(|t| t.params.iter().any(|p| &p.name == key));
+        if !declared {
+            return Err(Error::usage(
+                "task.unknown_param",
+                format!("parameter {key:?} is not declared by any task in closure"),
+            ));
+        }
+    }
+
+    let mut rendered_by_task = BTreeMap::new();
+    for &task in closure {
+        let mut resolved = BTreeMap::new();
+        for p in &task.params {
+            let val = if let Some(raw) = provided.get(&p.name) {
+                validate_task_param_value(p, raw)?
+            } else if let Some(def) = &p.default {
+                def.clone()
+            } else {
+                return Err(Error::usage(
+                    "task.missing_param",
+                    format!("task {} requires parameter {}", task.name, p.name),
+                ));
+            };
+            resolved.insert(p.name.clone(), val);
+        }
+
+        let mut argv = Vec::with_capacity(task.argv.len());
+        for arg in &task.argv {
+            let r = render_task_template(arg, &resolved)?;
+            if r.as_bytes().contains(&0) {
+                return Err(Error::usage(
+                    "task.bad_param",
+                    format!("task {} rendered NUL byte in argv", task.name),
+                ));
+            }
+            argv.push(r);
+        }
+        if argv.is_empty() || argv[0].is_empty() {
+            return Err(Error::usage(
+                "task.bad_param",
+                format!("task {} rendered empty program argv[0]", task.name),
+            ));
+        }
+
+        let mut env = BTreeMap::new();
+        for (k, v) in &task.env {
+            let r = render_task_template(v, &resolved)?;
+            if r.as_bytes().contains(&0) {
+                return Err(Error::usage(
+                    "task.bad_param",
+                    format!("task {} rendered NUL byte in env {k}", task.name),
+                ));
+            }
+            env.insert(k.clone(), r);
+        }
+
+        let cwd_str = match &task.cwd {
+            Some(c) => render_task_template(c, &resolved)?,
+            None => ".".to_string(),
+        };
+        if cwd_str.is_empty()
+            || cwd_str.starts_with('/')
+            || cwd_str.contains('\\')
+            || cwd_str.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return Err(Error::usage(
+                "task.bad_param",
+                format!(
+                    "task {} rendered invalid cwd {:?}: must be non-empty relative path without control chars",
+                    task.name, cwd_str
+                ),
+            ));
+        }
+        let cwd_rel = RelPath::parse(&cwd_str).map_err(|e| {
+            Error::usage(
+                "task.bad_param",
+                format!(
+                    "task {} rendered invalid cwd {:?}: {}",
+                    task.name, cwd_str, e.message
+                ),
+            )
+        })?;
+
+        let mut output_rels = Vec::with_capacity(task.outputs.len());
+        for out in &task.outputs {
+            let trimmed = out.strip_suffix('/').unwrap_or(out);
+            output_rels.push(RelPath::parse(trimmed)?);
+        }
+
+        rendered_by_task.insert(
+            task.name.clone(),
+            RenderedTask {
+                argv,
+                env,
+                cwd_str,
+                cwd_rel,
+                output_rels,
+            },
+        );
+    }
+
+    Ok(rendered_by_task)
+}
+
+fn check_declared_protected_outputs(
+    closure: &[&TaskSpec],
+    protected_globs: &[String],
+) -> Result<()> {
+    if protected_globs.is_empty() {
+        return Ok(());
+    }
+    let mut hits = Vec::new();
+    for &task in closure {
+        for out in &task.outputs {
+            let trimmed = out.strip_suffix('/').unwrap_or(out);
+            let dir_form = format!("{trimmed}/");
+            if protected_globs
+                .iter()
+                .any(|g| glob_match(g, trimmed) || glob_match(g, &dir_form))
+            {
+                hits.push(out.clone());
+            }
+        }
+    }
+    if !hits.is_empty() {
+        hits.sort();
+        hits.dedup();
+        return Err(Error::invariant(
+            "task.protected_output",
+            format!(
+                "declared task outputs match [scope].protected: {}",
+                hits.join(", ")
+            ),
+        )
+        .with_detail_list("paths", hits));
+    }
+    Ok(())
+}
+
+fn collect_closure_secrets(
+    closure: &[&TaskSpec],
+) -> Result<(BTreeMap<String, String>, Vec<String>)> {
+    let mut names = BTreeSet::new();
+    for &task in closure {
+        for s in &task.secrets {
+            names.insert(s.clone());
+        }
+    }
+    let mut secret_map = BTreeMap::new();
+    for name in names {
+        let val = std::env::var(&name).map_err(|_| {
+            Error::usage(
+                "task.missing_secret",
+                format!("required secret environment variable {name} is not set"),
+            )
+        })?;
+        secret_map.insert(name, val);
+    }
+    let mut redact_values: Vec<String> = secret_map
+        .values()
+        .filter(|v| !v.is_empty())
+        .cloned()
+        .collect();
+    redact_values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    redact_values.dedup();
+    Ok((secret_map, redact_values))
+}
+
+fn validate_jobs(requested: Option<u32>, config_max: u32) -> Result<u32> {
+    match requested {
+        Some(0) => Err(Error::usage(
+            "task.bad_jobs",
+            "jobs must be between 1 and 256",
+        )),
+        Some(n) if n > MAX_TASK_JOBS => Err(Error::usage(
+            "task.bad_jobs",
+            format!("jobs {n} exceeds maximum 256"),
+        )),
+        Some(n) => Ok(n),
+        None => Ok(config_max.clamp(1, MAX_TASK_JOBS)),
+    }
+}
+
+/// Sliding-tail secret redactor buffering stdout/stderr independently up to
+/// `budget` bytes AFTER scrubbing exact secret matches across chunk
+/// boundaries.
+struct StreamRedactor {
+    pending: Vec<u8>,
+    out: Vec<u8>,
+    truncated: bool,
+    budget: usize,
+}
+
+impl StreamRedactor {
+    fn new(budget: usize) -> Self {
+        Self {
+            pending: Vec::new(),
+            out: Vec::new(),
+            truncated: false,
+            budget,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8], secrets: &[String]) {
+        if self.out.len() >= self.budget && self.truncated {
+            return;
+        }
+        self.pending.extend_from_slice(bytes);
+        self.drain(false, secrets);
+    }
+
+    fn finish(&mut self, secrets: &[String]) {
+        if !(self.out.len() >= self.budget && self.truncated) {
+            self.drain(true, secrets);
+        }
+        self.pending.clear();
+    }
+
+    fn drain(&mut self, final_flush: bool, secrets: &[String]) {
+        let max_len = secrets.first().map_or(0, String::len);
+        let mut i = 0usize;
+        while i < self.pending.len() {
+            if max_len > 0 {
+                if let Some(matched) = secrets
+                    .iter()
+                    .find(|s| self.pending[i..].starts_with(s.as_bytes()))
+                {
+                    self.push_out(b"[REDACTED]");
+                    i += matched.len();
+                    continue;
+                }
+                if !final_flush && self.pending.len() - i < max_len {
+                    break;
+                }
+            }
+            let byte = self.pending[i];
+            self.push_out(&[byte]);
+            i += 1;
+            if self.out.len() >= self.budget && self.truncated {
+                i = self.pending.len();
+                break;
+            }
+        }
+        self.pending.drain(..i);
+    }
+
+    fn push_out(&mut self, bytes: &[u8]) {
+        if self.out.len() < self.budget {
+            let room = self.budget - self.out.len();
+            let take = bytes.len().min(room);
+            self.out.extend_from_slice(&bytes[..take]);
+            if take < bytes.len() {
+                self.truncated = true;
+            }
+        } else if !bytes.is_empty() {
+            self.truncated = true;
+        }
+    }
+}
+
+struct RedactingBufferState {
+    secrets: Vec<String>,
+    stdout: StreamRedactor,
+    stderr: StreamRedactor,
+}
+
+impl RedactingBufferState {
+    fn new(secrets: Vec<String>, budget: usize) -> Self {
+        Self {
+            secrets,
+            stdout: StreamRedactor::new(budget),
+            stderr: StreamRedactor::new(budget),
+        }
+    }
+
+    fn finish(&mut self) {
+        self.stdout.finish(&self.secrets);
+        self.stderr.finish(&self.secrets);
+    }
+}
+
+struct RedactingBufferSink {
+    state: Arc<Mutex<RedactingBufferState>>,
+}
+
+impl RedactingBufferSink {
+    fn new(secrets: Vec<String>, budget: usize) -> (Self, Arc<Mutex<RedactingBufferState>>) {
+        let state = Arc::new(Mutex::new(RedactingBufferState::new(secrets, budget)));
+        (
+            Self {
+                state: Arc::clone(&state),
+            },
+            state,
+        )
+    }
+}
+
+impl Sink for RedactingBufferSink {
+    fn data(&mut self, stream: Stream, bytes: &[u8]) {
+        if let Ok(mut guard) = self.state.lock() {
+            let RedactingBufferState {
+                secrets,
+                stdout,
+                stderr,
+            } = &mut *guard;
+            match stream {
+                Stream::Stdout => stdout.push(bytes, secrets),
+                Stream::Stderr => stderr.push(bytes, secrets),
+            }
+        }
+    }
+}
+
+fn scrub_bytes_slice(bytes: &[u8], secrets: &[String], budget: usize) -> Vec<u8> {
+    let mut redactor = StreamRedactor::new(budget);
+    redactor.push(bytes, secrets);
+    redactor.finish(secrets);
+    redactor.out
+}
+
+struct SignalBridge {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SignalBridge {
+    fn new(cancel: CancelToken) -> Self {
+        if xqua_os::termination_requested() {
+            cancel.cancel();
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let poll_stop = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !poll_stop.load(Ordering::SeqCst) {
+                if xqua_os::termination_requested() {
+                    cancel.cancel();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for SignalBridge {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct WorkerPanicGuard<'a> {
+    armed: bool,
+    cancel: &'a CancelToken,
+}
+
+impl Drop for WorkerPanicGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancel.cancel();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct TaskExecutionResult {
+    name: String,
+    json_entry: Value,
+    exit: i32,
+    cancelled: bool,
+    output_tree: String,
+    executed_without_output_tree: bool,
+    redacted_stdout: Vec<u8>,
+    redacted_stderr: Vec<u8>,
+    streamed_live: bool,
+}
+
+/// Execute `task run` rooted at `cwd`.
+pub fn run_task_in(
+    home: &Home,
+    host: &Host<'_>,
+    req: TaskRunRequest<'_>,
+    cwd: &Path,
+) -> Result<TaskRunDetail> {
+    let tc = resolve_task_workspace(home, host, req.in_session, cwd)?;
+    let waves = build_waves(&tc.tasks, req.name)?;
+    let closure: Vec<&TaskSpec> = waves.iter().flat_map(|w| w.iter().copied()).collect();
+    let rendered = resolve_closure_params(&closure, &req.params)?;
+    check_declared_protected_outputs(&closure, &tc.protected_globs)?;
+    let (secret_map, redact_values) = collect_closure_secrets(&closure)?;
+
+    let config = home.config(host)?;
+    let budget = Budget::from_config(&config);
+    let jobs = validate_jobs(req.jobs, budget.max_jobs())?;
+
+    if req.dry_run {
+        let mut wave_json = Vec::with_capacity(waves.len());
+        for (w_idx, wave) in waves.iter().enumerate() {
+            let mut tasks_json = Vec::with_capacity(wave.len());
+            for &t in wave {
+                let r = &rendered[&t.name];
+                let cached = t.secrets.is_empty() && t.cache && !t.side_effect;
+                tasks_json.push(json!({
+                    "name": t.name,
+                    "mode": if cached { "cached" } else { "ephemeral" },
+                    "argv": r.argv,
+                    "cwd": r.cwd_str,
+                    "depends_on": t.depends_on,
+                    "outputs": t.outputs,
+                    "sandbox": t.sandbox.as_str(),
+                    "network": t.network,
+                    "state": "dry_run",
+                }));
+            }
+            wave_json.push(json!({
+                "wave": w_idx,
+                "tasks": tasks_json,
+            }));
+        }
+        let data = json!({
+            "task": req.name,
+            "dry_run": true,
+            "exit": 0,
+            "waves": wave_json,
+        });
+        let human = format!(
+            "task={} dry_run=true waves={} jobs={jobs}",
+            req.name,
+            waves.len()
+        );
+        return Ok(TaskRunDetail {
+            data,
+            human,
+            exit: 0,
+            primary_stderr_excerpt: None,
+        });
+    }
+
+    xqua_os::install_termination_flag();
+    let cancel = CancelToken::new();
+    let _signal_bridge = SignalBridge::new(cancel.clone());
+
+    let actor = actor_for(&tc.context);
+    let subject = subject_for(&tc.context);
+    let home_req = home.renew_lock_deadline(host.clock.mono_ns());
+    let events = EventLog::new(&home_req, host);
+    events
+        .append(
+            "task.requested",
+            actor.clone(),
+            subject.clone(),
+            json!({"task": req.name, "waves": waves.len()}),
+        )
+        .map_err(|error| {
+            Error::operational(
+                "event.append_failed",
+                format!("task aborted, requested event failed: {}", error.message),
+            )
+        })?;
+
+    let session_id = tc
+        .context
+        .session
+        .as_ref()
+        .map(|s| s.id.clone())
+        .unwrap_or_else(|| "cli".to_string());
+    let mut dep_output_trees: BTreeMap<String, String> = BTreeMap::new();
+    let mut dep_no_output_tree: BTreeSet<String> = BTreeSet::new();
+    let mut wave_json = Vec::with_capacity(waves.len());
+    let mut final_exit = 0i32;
+    let mut primary_excerpt: Option<(String, usize)> = None;
+    let mut fatal_err: Option<Error> = None;
+
+    'waves: for (w_idx, wave) in waves.iter().enumerate() {
+        if cancel.is_cancelled() || xqua_os::termination_requested() {
+            final_exit = 130;
+            break;
+        }
+        let wave_home = home.renew_lock_deadline(host.clock.mono_ns());
+        let wave_len = wave.len();
+        let workers = jobs.min(wave_len as u32).max(1) as usize;
+        let queue = Mutex::new((0..wave_len).collect::<VecDeque<usize>>());
+        let results: Mutex<Vec<Option<Result<TaskExecutionResult>>>> =
+            Mutex::new(vec![None; wave_len]);
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        let next_idx = match queue.lock() {
+                            Ok(mut q) => q.pop_front(),
+                            Err(_) => break,
+                        };
+                        let Some(idx) = next_idx else {
+                            break;
+                        };
+                        let task = wave[idx];
+                        let task_rendered = &rendered[&task.name];
+                        let res = run_worker_guarded(
+                            &wave_home,
+                            host,
+                            &tc,
+                            task,
+                            task_rendered,
+                            wave_len,
+                            &req,
+                            &budget,
+                            &session_id,
+                            &actor,
+                            &subject,
+                            &secret_map,
+                            &redact_values,
+                            &dep_output_trees,
+                            &dep_no_output_tree,
+                            &cancel,
+                        );
+                        let trigger_cancel = match &res {
+                            Ok(r) => r.exit != 0,
+                            Err(_) => true,
+                        };
+                        if trigger_cancel {
+                            cancel.cancel();
+                        }
+                        if let Ok(mut guard) = results.lock() {
+                            guard[idx] = Some(res);
+                        }
+                    }
+                });
+            }
+        });
+
+        let slots = results
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut tasks_json = Vec::new();
+        let mut wave_primary_err: Option<Error> = None;
+        let mut wave_cancelled_err: Option<Error> = None;
+        let mut wave_primary_exit: Option<(i32, Option<(String, usize)>)> = None;
+        let mut wave_had_cancelled = false;
+
+        for slot in slots.into_iter().flatten() {
+            match slot {
+                Ok(done) => {
+                    if !done.streamed_live {
+                        flush_redacted_output(
+                            req.json,
+                            &done.redacted_stdout,
+                            &done.redacted_stderr,
+                        );
+                    }
+                    if done.exit == 0 {
+                        if !done.output_tree.is_empty() {
+                            dep_output_trees.insert(done.name.clone(), done.output_tree.clone());
+                        }
+                        if done.executed_without_output_tree {
+                            dep_no_output_tree.insert(done.name.clone());
+                        }
+                    } else if done.cancelled {
+                        wave_had_cancelled = true;
+                    } else if wave_primary_exit.is_none() {
+                        let ex = excerpt_from_redacted(
+                            &done.redacted_stderr,
+                            &done.redacted_stdout,
+                            req.excerpt_budget,
+                        );
+                        wave_primary_exit = Some((done.exit, ex));
+                    }
+                    tasks_json.push(done.json_entry);
+                }
+                Err(err) => {
+                    if err.code == xqua_build::RUN_CANCELLED {
+                        wave_had_cancelled = true;
+                        if wave_cancelled_err.is_none() {
+                            wave_cancelled_err = Some(err);
+                        }
+                    } else if wave_primary_err.is_none() {
+                        wave_primary_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if !tasks_json.is_empty() {
+            wave_json.push(json!({
+                "wave": w_idx,
+                "tasks": tasks_json,
+            }));
+        }
+
+        if let Some(err) = wave_primary_err {
+            fatal_err = Some(err);
+            break 'waves;
+        }
+        if let Some((exit_code, ex)) = wave_primary_exit {
+            final_exit = exit_code;
+            primary_excerpt = ex;
+            break 'waves;
+        }
+        if wave_had_cancelled || wave_cancelled_err.is_some() {
+            final_exit = 130;
+            break 'waves;
+        }
+    }
+
+    let home_end = home.renew_lock_deadline(host.clock.mono_ns());
+    let events = EventLog::new(&home_end, host);
+    if let Some(err) = fatal_err {
+        let _ = events.append(
+            "task.failed",
+            actor,
+            subject,
+            json!({"task": req.name, "code": err.code, "exit": err.exit}),
+        );
+        return Err(err);
+    }
+
+    if final_exit == 0 {
+        events
+            .append(
+                "task.completed",
+                actor,
+                subject,
+                json!({"task": req.name, "exit": 0, "waves": waves.len()}),
+            )
+            .map_err(crate::output::event_after_change)?;
+    } else {
+        events
+            .append(
+                "task.failed",
+                actor,
+                subject,
+                json!({"task": req.name, "exit": final_exit}),
+            )
+            .map_err(crate::output::event_after_change)?;
+    }
+
+    let data = json!({
+        "task": req.name,
+        "dry_run": false,
+        "exit": final_exit,
+        "waves": wave_json,
+    });
+    let human = format!(
+        "task={} exit={} waves={}",
+        req.name,
+        final_exit,
+        wave_json.len()
+    );
+    Ok(TaskRunDetail {
+        data,
+        human,
+        exit: final_exit,
+        primary_stderr_excerpt: primary_excerpt,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_worker_guarded(
+    home: &Home,
+    host: &Host<'_>,
+    tc: &TaskContext,
+    task: &TaskSpec,
+    rendered: &RenderedTask,
+    wave_len: usize,
+    req: &TaskRunRequest<'_>,
+    budget: &Budget,
+    session_id: &str,
+    actor: &xqua_record::Actor,
+    subject: &xqua_record::Subject,
+    secret_map: &BTreeMap<String, String>,
+    redact_values: &[String],
+    dep_output_trees: &BTreeMap<String, String>,
+    dep_no_output_tree: &BTreeSet<String>,
+    cancel: &CancelToken,
+) -> Result<TaskExecutionResult> {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut guard = WorkerPanicGuard {
+            armed: true,
+            cancel,
+        };
+        let res = execute_single_task(
+            home,
+            host,
+            tc,
+            task,
+            rendered,
+            wave_len,
+            req,
+            budget,
+            session_id,
+            actor,
+            subject,
+            secret_map,
+            redact_values,
+            dep_output_trees,
+            dep_no_output_tree,
+            cancel,
+        );
+        guard.armed = false;
+        res
+    }));
+    match outcome {
+        Ok(res) => res,
+        Err(_) => {
+            cancel.cancel();
+            Err(Error::invariant(
+                "task.worker_panic",
+                format!("worker panicked while running task {}", task.name),
+            ))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_single_task(
+    home: &Home,
+    host: &Host<'_>,
+    tc: &TaskContext,
+    task: &TaskSpec,
+    rendered: &RenderedTask,
+    wave_len: usize,
+    req: &TaskRunRequest<'_>,
+    budget: &Budget,
+    session_id: &str,
+    actor: &xqua_record::Actor,
+    subject: &xqua_record::Subject,
+    secret_map: &BTreeMap<String, String>,
+    redact_values: &[String],
+    dep_output_trees: &BTreeMap<String, String>,
+    dep_no_output_tree: &BTreeSet<String>,
+    cancel: &CancelToken,
+) -> Result<TaskExecutionResult> {
+    let use_cache = task.secrets.is_empty() && task.cache && !task.side_effect;
+    let buffer_output = wave_len > 1 || req.json || !task.secrets.is_empty();
+    let cwd_abs = tc.ws_root.join(rendered.cwd_rel.as_str());
+
+    let mut env = default_env(&rendered.env);
+    let tool = resolve_action_tool(&rendered.argv[0], &cwd_abs, &mut env, &rendered.env)?;
+    let sandbox = action_sandbox(&tc.ws_root, &tool.tool_path, task.sandbox, task.network);
+
+    let mut scheduler = Scheduler::new(home, host, *budget);
+    if let Ok(exe) = std::env::current_exe() {
+        scheduler = scheduler.with_supervisor(exe);
+    }
+
+    let cap = budget.output_bytes.min(usize::MAX as u64) as usize;
+    let (sink_box, sink_state): (Box<dyn Sink>, Option<Arc<Mutex<RedactingBufferState>>>) =
+        if buffer_output {
+            let (sink, state) = RedactingBufferSink::new(redact_values.to_vec(), cap);
+            (Box::new(sink), Some(state))
+        } else {
+            (Box::new(crate::run::CliSink), None)
+        };
+
+    if use_cache {
+        let cas = Cas::new(home, host);
+        let inputs = collect_task_inputs(home, host, &cas, &tc.ws_root, task, dep_output_trees)?;
+        let any_dep_without_tree = task
+            .depends_on
+            .iter()
+            .any(|d| dep_no_output_tree.contains(d));
+        let effective_no_cache = req.no_cache || any_dep_without_tree;
+        let host_label = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+        let spec = ActionSpec {
+            tool,
+            argv: rendered.argv.clone(),
+            cwd: rendered.cwd_rel.clone(),
+            inputs,
+            env,
+            host: host_label.clone(),
+            target: host_label,
+            outputs: rendered.output_rels.clone(),
+        };
+
+        let outcome = scheduler.execute(RunRequest {
+            spec: spec.clone(),
+            workdir: tc.ws_root.clone(),
+            session: session_id.to_string(),
+            checkout: tc.context.checkout.clone(),
+            no_cache: effective_no_cache,
+            cancel: Some(cancel.clone()),
+            slot_wait: SlotWait::UntilCancelled,
+            base_env: BTreeMap::new(),
+            scratch: None,
+            inherit: Vec::new(),
+            sink: sink_box,
+            sandbox,
+        })?;
+
+        let (mut redacted_stdout, mut redacted_stderr) = finish_sink_state(sink_state);
+        let replayed = matches!(outcome, Outcome::Replayed(_));
+        let record = outcome.record().clone();
+        let exit = record.outcome.exit_code();
+        let cancelled = matches!(record.outcome, ProcessOutcome::Cancelled);
+
+        // If a failing cached action replayed from CAS, read its excerpt from CAS
+        // (secrets is empty) and scrub through StreamRedactor.
+        if exit != 0 && replayed && redacted_stderr.is_empty() && redacted_stdout.is_empty() {
+            if !record.stderr_blob.is_empty()
+                && let Ok(key) = BlobKey::parse(&record.stderr_blob)
+                && let Ok(bytes) = cas.get_blob(&key)
+            {
+                redacted_stderr = scrub_bytes_slice(&bytes, redact_values, cap);
+            }
+            if !record.stdout_blob.is_empty()
+                && let Ok(key) = BlobKey::parse(&record.stdout_blob)
+                && let Ok(bytes) = cas.get_blob(&key)
+            {
+                redacted_stdout = scrub_bytes_slice(&bytes, redact_values, cap);
+            }
+        }
+
+        let mut restored_outputs = false;
+        if matches!(record.outcome, ProcessOutcome::Exited { exit: 0 })
+            && !record.output_tree.is_empty()
+        {
+            if replayed {
+                restore_output_tree(
+                    home,
+                    host,
+                    &cas,
+                    &tc.ws_root,
+                    &record.output_tree,
+                    &tc.protected_globs,
+                )?;
+                restored_outputs = true;
+            } else {
+                validate_cas_output_tree(
+                    &cas,
+                    &tc.ws_root,
+                    host.fs,
+                    &record.output_tree,
+                    &tc.protected_globs,
+                )?;
+            }
+        }
+
+        let seal_home = home.renew_lock_deadline(host.clock.mono_ns());
+        let evidence_id = seal_action(&seal_home, host, actor, subject, &spec, &record)?;
+        let sandbox_label = if record.sandbox.is_empty() {
+            "off".to_string()
+        } else {
+            record.sandbox.clone()
+        };
+        let executed_without_output_tree =
+            matches!(record.outcome, ProcessOutcome::Exited { exit: 0 })
+                && !task.outputs.is_empty()
+                && record.output_tree.is_empty();
+
+        let json_entry = json!({
+            "name": task.name,
+            "mode": "cached",
+            "exit": exit,
+            "state": record.outcome.as_str(),
+            "replayed": replayed,
+            "restored_outputs": restored_outputs,
+            "key": record.key,
+            "output_tree": record.output_tree,
+            "evidence": evidence_id,
+            "duration_ms": record.duration_ms,
+            "sandbox": sandbox_label,
+            "stdout_blob": record.stdout_blob,
+            "stderr_blob": record.stderr_blob,
+        });
+
+        return Ok(TaskExecutionResult {
+            name: task.name.clone(),
+            json_entry,
+            exit,
+            cancelled,
+            output_tree: record.output_tree,
+            executed_without_output_tree,
+            redacted_stdout,
+            redacted_stderr,
+            streamed_live: !buffer_output,
+        });
+    }
+
+    // Ephemeral path: `!task.secrets.is_empty() || !task.cache || task.side_effect`.
+    for secret_name in &task.secrets {
+        if let Some(secret_val) = secret_map.get(secret_name) {
+            xqua_os::env_upsert(&mut env, secret_name, secret_val.clone());
+        }
+    }
+
+    let temp_dir = TempDirGuard::new(home, host)?;
+    let tmp_str = temp_dir.path().to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        xqua_os::env_upsert(&mut env, "TEMP", tmp_str.clone());
+        xqua_os::env_upsert(&mut env, "TMP", tmp_str.clone());
+    }
+    xqua_os::env_upsert(&mut env, "TMPDIR", tmp_str);
+    let mut eph_sandbox = sandbox;
+    if let Some(ref mut sb) = eph_sandbox {
+        sb.rw_paths.push(temp_dir.path().to_path_buf());
+    }
+
+    let eph_res = scheduler.run_ephemeral(EphemeralRequest {
+        program: tool.tool_path,
+        argv: rendered.argv.clone(),
+        workdir: cwd_abs,
+        env,
+        cancel: Some(cancel.clone()),
+        sink: sink_box,
+        sandbox: eph_sandbox,
+        stdio: EphemeralStdio::PipedNullStdin,
+    });
+    drop(temp_dir);
+    let eph = eph_res?;
+
+    // Read captured output EXCLUSIVELY from RedactingBufferSink, never `eph.stdout`/`eph.stderr`.
+    let (redacted_stdout, redacted_stderr) = finish_sink_state(sink_state);
+    let exit = eph.outcome.exit_code();
+    let cancelled = matches!(eph.outcome, ProcessOutcome::Cancelled);
+
+    let mut output_tree_hex = String::new();
+    let mut executed_without_output_tree = false;
+
+    if matches!(eph.outcome, ProcessOutcome::Exited { exit: 0 }) {
+        if !task.secrets.is_empty() {
+            if !rendered.output_rels.is_empty() {
+                validate_ephemeral_outputs(
+                    host.fs,
+                    &tc.ws_root,
+                    &rendered.output_rels,
+                    &tc.protected_globs,
+                )?;
+            }
+            executed_without_output_tree = true;
+        } else if !rendered.output_rels.is_empty() {
+            validate_ephemeral_outputs(
+                host.fs,
+                &tc.ws_root,
+                &rendered.output_rels,
+                &tc.protected_globs,
+            )?;
+            let cas = Cas::new(home, host);
+            let hash = outputs_tree(host.fs, &cas, &tc.ws_root, &rendered.output_rels)?;
+            output_tree_hex = hash.as_str().to_string();
+            if output_tree_hex.is_empty() {
+                executed_without_output_tree = true;
+            }
+        } else {
+            executed_without_output_tree = true;
+        }
+    }
+
+    let mut entry = Map::new();
+    entry.insert("name".to_string(), json!(task.name));
+    entry.insert("mode".to_string(), json!("ephemeral"));
+    entry.insert("exit".to_string(), json!(exit));
+    entry.insert("state".to_string(), json!(eph.outcome.as_str()));
+    entry.insert("restored_outputs".to_string(), json!(false));
+    entry.insert("output_tree".to_string(), json!(output_tree_hex));
+    entry.insert("duration_ms".to_string(), json!(eph.duration_ms));
+    entry.insert("sandbox".to_string(), json!(eph.sandbox));
+    if exit != 0 {
+        let stdout_lossy = String::from_utf8_lossy(&redacted_stdout);
+        let (out_ex, _) = truncate_utf8(&stdout_lossy, req.excerpt_budget);
+        if !out_ex.is_empty() {
+            entry.insert("stdout_excerpt".to_string(), json!(out_ex));
+        }
+        let stderr_lossy = String::from_utf8_lossy(&redacted_stderr);
+        let (err_ex, _) = truncate_utf8(&stderr_lossy, req.excerpt_budget);
+        if !err_ex.is_empty() {
+            entry.insert("stderr_excerpt".to_string(), json!(err_ex));
+        }
+    }
+
+    Ok(TaskExecutionResult {
+        name: task.name.clone(),
+        json_entry: Value::Object(entry),
+        exit,
+        cancelled,
+        output_tree: output_tree_hex,
+        executed_without_output_tree,
+        redacted_stdout,
+        redacted_stderr,
+        streamed_live: !buffer_output,
+    })
+}
+
+fn finish_sink_state(state: Option<Arc<Mutex<RedactingBufferState>>>) -> (Vec<u8>, Vec<u8>) {
+    let Some(state) = state else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut guard = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.finish();
+    (guard.stdout.out.clone(), guard.stderr.out.clone())
+}
+
+fn flush_redacted_output(json: bool, stdout_bytes: &[u8], stderr_bytes: &[u8]) {
+    if json {
+        if !stdout_bytes.is_empty() || !stderr_bytes.is_empty() {
+            let mut err = std::io::stderr().lock();
+            if !stdout_bytes.is_empty() {
+                let _ = err.write_all(stdout_bytes);
+            }
+            if !stderr_bytes.is_empty() {
+                let _ = err.write_all(stderr_bytes);
+            }
+            let _ = err.flush();
+        }
+    } else {
+        if !stdout_bytes.is_empty() {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(stdout_bytes);
+            let _ = out.flush();
+        }
+        if !stderr_bytes.is_empty() {
+            let mut err = std::io::stderr().lock();
+            let _ = err.write_all(stderr_bytes);
+            let _ = err.flush();
+        }
+    }
+}
+
+fn excerpt_from_redacted(
+    stderr_bytes: &[u8],
+    stdout_bytes: &[u8],
+    max_bytes: usize,
+) -> Option<(String, usize)> {
+    let source = if !stderr_bytes.is_empty() {
+        stderr_bytes
+    } else if !stdout_bytes.is_empty() {
+        stdout_bytes
+    } else {
+        return None;
+    };
+    let text = String::from_utf8_lossy(source);
+    let (prefix, omitted) = truncate_utf8(&text, max_bytes);
+    Some((prefix.to_string(), omitted))
+}
+
+fn collect_task_inputs(
+    home: &Home,
+    host: &Host<'_>,
+    cas: &Cas<'_>,
+    ws_root: &Path,
+    task: &TaskSpec,
+    dep_output_trees: &BTreeMap<String, String>,
+) -> Result<BTreeMap<Mount, TreeHash>> {
+    let mut inputs = BTreeMap::new();
+    let tracked = list_files(home, host, ws_root);
+    let mut files = if task.inputs.is_empty() {
+        tracked
+            .into_iter()
+            .filter(|f| !is_excluded_output(f, &task.outputs))
+            .collect::<Vec<_>>()
+    } else {
+        let mut selected: Vec<String> = tracked
+            .into_iter()
+            .filter(|f| {
+                task.inputs.iter().any(|pat| glob_match(pat, f))
+                    && !is_excluded_output(f, &task.outputs)
+            })
+            .collect();
+        walk_matching_inputs(host.fs, ws_root, &task.inputs, &task.outputs, &mut selected)?;
+        selected
+    };
+    files.sort();
+    files.dedup();
+    let rels = validate_paths(&files)?;
+    let worktree_tree = tree_from_paths(host.fs, cas, ws_root, &rels)?;
+    inputs.insert(Mount::parse("worktree")?, worktree_tree);
+
+    for dep in &task.depends_on {
+        if let Some(tree_hex) = dep_output_trees.get(dep)
+            && !tree_hex.is_empty()
+        {
+            inputs.insert(
+                Mount::parse(format!("dep.{dep}"))?,
+                TreeHash::parse(tree_hex.clone())?,
+            );
+        }
+    }
+    Ok(inputs)
+}
+
+fn is_excluded_output(rel: &str, outputs: &[String]) -> bool {
+    outputs.iter().any(|out| {
+        let body = out.strip_suffix('/').unwrap_or(out);
+        rel == body
+            || (rel.len() > body.len()
+                && rel.as_bytes()[body.len()] == b'/'
+                && rel.starts_with(body))
+    })
+}
+
+fn walk_matching_inputs(
+    fs: &dyn xqua_os::Fs,
+    ws_root: &Path,
+    input_globs: &[String],
+    outputs: &[String],
+    out: &mut Vec<String>,
+) -> Result<()> {
+    let mut stack = vec![(ws_root.to_path_buf(), String::new())];
+    while let Some((dir, rel_dir)) = stack.pop() {
+        let entries = match fs.read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::from_io("task.inputs_walk", e)),
+        };
+        for entry in entries {
+            if entry.name == ".git" {
+                continue;
+            }
+            let abs = dir.join(&entry.name);
+            if fs.is_symlink(&abs).unwrap_or(true) {
+                continue;
+            }
+            let rel = if rel_dir.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{rel_dir}/{}", entry.name)
+            };
+            if entry.is_dir {
+                stack.push((abs, rel));
+            } else if fs.is_regular_file(&abs).unwrap_or(false)
+                && input_globs.iter().any(|pat| glob_match(pat, &rel))
+                && !is_excluded_output(&rel, outputs)
+            {
+                out.push(rel);
+            }
+        }
+    }
+    Ok(())
+}
+
+struct ValidatedTreeEntry {
+    path: String,
+    blob: BlobKey,
+    exec: bool,
+}
+
+fn parse_and_validate_tree_entries(
+    cas: &Cas<'_>,
+    ws_root: &Path,
+    fs: &dyn xqua_os::Fs,
+    tree_hex: &str,
+    protected_globs: &[String],
+    require_existing_files: bool,
+) -> Result<Vec<ValidatedTreeEntry>> {
+    let tree_hash = TreeHash::parse(tree_hex.to_string())?;
+    let manifest_bytes = cas.get_tree(&tree_hash)?;
+    let manifest: Value = serde_json::from_slice(&manifest_bytes).map_err(|e| {
+        Error::invariant("cas.corrupt", format!("invalid output tree manifest: {e}"))
+    })?;
+    let entries = manifest
+        .get("entries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Error::invariant("cas.corrupt", "output tree missing entries array"))?;
+
+    let canon_root = fs
+        .canonicalize(ws_root)
+        .map_err(|e| Error::from_io("task.ws_root", e))?;
+    let mut validated = Vec::with_capacity(entries.len());
+
+    for entry in entries {
+        let path = entry
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::invariant("cas.corrupt", "output tree entry missing path"))?;
+        let kind = entry
+            .get("kind")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::invariant("cas.corrupt", "output tree entry missing kind"))?;
+
+        if let Err(reason) = validate_tree_entry_path(path) {
+            return Err(Error::invariant(
+                "task.output_escape",
+                format!("output tree entry {path:?} rejected: {reason}"),
+            ));
+        }
+        if kind != "file" {
+            return Err(Error::invariant(
+                "task.output_symlink_forbidden",
+                format!("non-file output entry {path:?} (kind={kind}) is forbidden"),
+            ));
+        }
+        if is_path_protected(path, protected_globs) {
+            return Err(Error::invariant(
+                "task.protected_output",
+                format!("output {path:?} matches [scope].protected"),
+            )
+            .with_detail_list("paths", vec![path.to_string()]));
+        }
+
+        check_rel_path_symlinks_and_containment(
+            fs,
+            ws_root,
+            &canon_root,
+            path,
+            require_existing_files,
+        )?;
+
+        let blob_hex = entry
+            .get("blob")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::invariant("cas.corrupt", "output tree entry missing blob"))?;
+        let exec = entry.get("exec").and_then(Value::as_bool).unwrap_or(false);
+        validated.push(ValidatedTreeEntry {
+            path: path.to_string(),
+            blob: BlobKey::parse(blob_hex.to_string())?,
+            exec,
+        });
+    }
+
+    Ok(validated)
+}
+
+fn validate_cas_output_tree(
+    cas: &Cas<'_>,
+    ws_root: &Path,
+    fs: &dyn xqua_os::Fs,
+    tree_hex: &str,
+    protected_globs: &[String],
+) -> Result<()> {
+    let _ = parse_and_validate_tree_entries(cas, ws_root, fs, tree_hex, protected_globs, true)?;
+    Ok(())
+}
+
+fn restore_output_tree(
+    home: &Home,
+    host: &Host<'_>,
+    cas: &Cas<'_>,
+    ws_root: &Path,
+    tree_hex: &str,
+    protected_globs: &[String],
+) -> Result<()> {
+    let entries =
+        parse_and_validate_tree_entries(cas, ws_root, host.fs, tree_hex, protected_globs, false)?;
+    for entry in entries {
+        let bytes = cas.get_blob(&entry.blob)?;
+        let dst = ws_root.join(&entry.path);
+        let mode = if entry.exec { 0o755 } else { 0o644 };
+        xqua_os::atomic_write_mode(host.fs, &home.cas_tmp(), &dst, &bytes, mode)
+            .map_err(|e| Error::from_io("task.restore", e))?;
+        host.fs
+            .set_file_mode(&dst, mode)
+            .map_err(|e| Error::from_io("task.restore_mode", e))?;
+    }
+    Ok(())
+}
+
+fn validate_ephemeral_outputs(
+    fs: &dyn xqua_os::Fs,
+    ws_root: &Path,
+    output_rels: &[RelPath],
+    protected_globs: &[String],
+) -> Result<()> {
+    let canon_root = fs
+        .canonicalize(ws_root)
+        .map_err(|e| Error::from_io("task.ws_root", e))?;
+
+    for rel in output_rels {
+        let rel_str = rel.as_str();
+        check_rel_path_symlinks_and_containment(fs, ws_root, &canon_root, rel_str, true)?;
+
+        let abs = ws_root.join(rel_str);
+        let meta = fs
+            .metadata(&abs)
+            .map_err(|e| Error::operational("run.output_missing", format!("{rel_str}: {e}")))?;
+        if meta.is_dir {
+            let mut stack = vec![(abs, rel_str.to_string())];
+            while let Some((dir, cur_rel)) = stack.pop() {
+                let entries = fs
+                    .read_dir(&dir)
+                    .map_err(|e| Error::from_io("run.output_dir", e))?;
+                for entry in entries {
+                    let child_rel = format!("{cur_rel}/{}", entry.name);
+                    let child_abs = dir.join(&entry.name);
+                    match fs.is_symlink(&child_abs) {
+                        Ok(true) => {
+                            return Err(Error::invariant(
+                                "task.output_symlink_forbidden",
+                                format!("output {child_rel:?} is a symlink"),
+                            ));
+                        }
+                        Ok(false) => {}
+                        Err(e) => return Err(Error::from_io("task.output_check", e)),
+                    }
+                    let canon_child = fs.canonicalize(&child_abs).map_err(|_| {
+                        Error::invariant(
+                            "task.output_escape",
+                            format!("failed to canonicalize output {child_rel:?}"),
+                        )
+                    })?;
+                    if !canon_child.starts_with(&canon_root) {
+                        return Err(Error::invariant(
+                            "task.output_escape",
+                            format!("output {child_rel:?} escapes workspace root"),
+                        ));
+                    }
+                    if entry.is_dir {
+                        stack.push((child_abs, child_rel));
+                    } else if is_path_protected(&child_rel, protected_globs) {
+                        return Err(Error::invariant(
+                            "task.protected_output",
+                            format!("output {child_rel:?} matches [scope].protected"),
+                        )
+                        .with_detail_list("paths", vec![child_rel]));
+                    }
+                }
+            }
+        } else if is_path_protected(rel_str, protected_globs) {
+            return Err(Error::invariant(
+                "task.protected_output",
+                format!("output {rel_str:?} matches [scope].protected"),
+            )
+            .with_detail_list("paths", vec![rel_str.to_string()]));
+        }
+    }
+    Ok(())
+}
+
+fn check_rel_path_symlinks_and_containment(
+    fs: &dyn xqua_os::Fs,
+    ws_root: &Path,
+    canon_root: &Path,
+    rel: &str,
+    require_target_exists: bool,
+) -> Result<()> {
+    let mut cur = ws_root.to_path_buf();
+    let mut deepest_existing = ws_root.to_path_buf();
+    let parts: Vec<&str> = rel.split('/').collect();
+    for (idx, part) in parts.iter().enumerate() {
+        cur.push(part);
+        let is_last = idx + 1 == parts.len();
+        if fs
+            .is_symlink(&cur)
+            .map_err(|e| Error::from_io("task.output_check", e))?
+        {
+            return Err(Error::invariant(
+                "task.output_symlink_forbidden",
+                format!(
+                    "output path {rel:?} traverses or targets symlink {}",
+                    cur.display()
+                ),
+            ));
+        }
+        match fs.metadata(&cur) {
+            Ok(_) => {
+                deepest_existing = cur.clone();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if is_last && require_target_exists {
+                    return Err(Error::operational(
+                        "run.output_missing",
+                        format!("declared output {rel:?} is missing"),
+                    ));
+                }
+                break;
+            }
+            Err(e) => return Err(Error::from_io("task.output_check", e)),
+        }
+    }
+    let canon_existing = fs.canonicalize(&deepest_existing).map_err(|_| {
+        Error::invariant(
+            "task.output_escape",
+            format!("failed to canonicalize ancestor of {rel:?}"),
+        )
+    })?;
+    if !canon_existing.starts_with(canon_root) {
+        return Err(Error::invariant(
+            "task.output_escape",
+            format!("output {rel:?} escapes workspace root"),
+        ));
+    }
+    Ok(())
+}
+
+fn is_path_protected(path: &str, protected_globs: &[String]) -> bool {
+    let trimmed = path.strip_suffix('/').unwrap_or(path);
+    protected_globs.iter().any(|g| glob_match(g, trimmed))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use xqua_build::{CancelToken, Sink, Stream};
+    use xqua_os::SandboxMode;
+    use xqua_workspace::{TaskParamSpec, TaskParamType, TaskSpec};
+
+    use super::{
+        RedactingBufferSink, StreamRedactor, WorkerPanicGuard, build_waves, finish_sink_state,
+        resolve_cli_params, resolve_closure_params,
+    };
+
+    fn task(name: &str, deps: &[&str]) -> TaskSpec {
+        TaskSpec {
+            name: name.to_string(),
+            description: None,
+            argv: vec!["true".to_string()],
+            depends_on: deps.iter().map(|s| (*s).to_string()).collect(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            secrets: Vec::new(),
+            cache: true,
+            side_effect: false,
+            network: false,
+            sandbox: SandboxMode::Auto,
+            params: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn redacting_buffer_sink_handles_split_chunks_overlap_and_budget() {
+        let mut secrets = vec!["SECRET123".to_string(), "SEC".to_string()];
+        secrets.sort_by_key(|a| std::cmp::Reverse(a.len()));
+        let (mut sink, state) = RedactingBufferSink::new(secrets, 28);
+        sink.data(Stream::Stdout, b"prefix SECR");
+        sink.data(Stream::Stdout, b"ET123 mid SEC tail");
+        sink.data(Stream::Stderr, b"err SEC");
+        sink.data(Stream::Stderr, b"RET123 end");
+        let (out, err) = finish_sink_state(Some(state));
+        let out_str = String::from_utf8(out).unwrap();
+        let err_str = String::from_utf8(err).unwrap();
+        assert!(!out_str.contains("SECRET123"), "{out_str}");
+        assert!(!out_str.contains("SEC"), "{out_str}");
+        assert!(
+            out_str.starts_with("prefix [REDACTED] mid [REDAC"),
+            "{out_str}"
+        );
+        assert!(out_str.len() <= 28);
+        assert_eq!(err_str, "err [REDACTED] end");
+    }
+
+    #[test]
+    fn stream_redactor_never_leaks_partial_secret_at_cap() {
+        let secrets = vec!["ABCD".to_string()];
+        let mut redactor = StreamRedactor::new(8);
+        redactor.push(b"123456AB", &secrets);
+        redactor.push(b"CD78", &secrets);
+        redactor.finish(&secrets);
+        let text = String::from_utf8(redactor.out).unwrap();
+        assert!(redactor.truncated);
+        assert_eq!(text, "123456[R");
+        assert!(!text.contains("ABCD"));
+        assert!(!text.contains("AB"));
+    }
+
+    #[test]
+    fn build_waves_orders_diamond_dag() {
+        let tasks = vec![
+            task("root", &["left", "right"]),
+            task("right", &["leaf"]),
+            task("left", &["leaf"]),
+            task("leaf", &[]),
+            task("unrelated", &[]),
+        ];
+        let waves = build_waves(&tasks, "root").unwrap();
+        let names: Vec<Vec<&str>> = waves
+            .iter()
+            .map(|w| w.iter().map(|t| t.name.as_str()).collect())
+            .collect();
+        assert_eq!(
+            names,
+            vec![vec!["leaf"], vec!["left", "right"], vec!["root"]]
+        );
+        assert_eq!(
+            build_waves(&tasks, "missing").unwrap_err().code,
+            "task.unknown_task"
+        );
+    }
+
+    #[test]
+    fn resolve_params_and_post_render_guards() {
+        let cli = resolve_cli_params(&["a=1".to_string(), "b=x=y".to_string()]).unwrap();
+        assert_eq!(cli.get("a").map(String::as_str), Some("1"));
+        assert_eq!(cli.get("b").map(String::as_str), Some("x=y"));
+        assert_eq!(
+            resolve_cli_params(&["a=1".to_string(), "a=2".to_string()])
+                .unwrap_err()
+                .code,
+            "task.duplicate_param"
+        );
+
+        let mut t = task("build", &[]);
+        t.argv = vec!["{{bin}}".to_string()];
+        t.cwd = Some("{{dir}}".to_string());
+        t.params = vec![
+            TaskParamSpec {
+                name: "bin".to_string(),
+                kind: TaskParamType::String,
+                values: Vec::new(),
+                default: Some("echo".to_string()),
+                required: false,
+            },
+            TaskParamSpec {
+                name: "dir".to_string(),
+                kind: TaskParamType::String,
+                values: Vec::new(),
+                default: Some(".".to_string()),
+                required: false,
+            },
+        ];
+
+        let mut bad_argv = BTreeMap::new();
+        bad_argv.insert("bin".to_string(), String::new());
+        assert_eq!(
+            resolve_closure_params(&[&t], &bad_argv).unwrap_err().code,
+            "task.bad_param"
+        );
+
+        let mut bad_cwd = BTreeMap::new();
+        bad_cwd.insert("dir".to_string(), "../escape".to_string());
+        assert_eq!(
+            resolve_closure_params(&[&t], &bad_cwd).unwrap_err().code,
+            "task.bad_param"
+        );
+
+        let mut ctrl_cwd = BTreeMap::new();
+        ctrl_cwd.insert("dir".to_string(), "sub\ndir".to_string());
+        assert_eq!(
+            resolve_closure_params(&[&t], &ctrl_cwd).unwrap_err().code,
+            "task.bad_param"
+        );
+    }
+
+    #[test]
+    fn worker_panic_guard_cancels_only_when_armed() {
+        let c1 = CancelToken::new();
+        {
+            let _g = WorkerPanicGuard {
+                armed: true,
+                cancel: &c1,
+            };
+        }
+        assert!(c1.is_cancelled());
+
+        let c2 = CancelToken::new();
+        {
+            let mut g = WorkerPanicGuard {
+                armed: true,
+                cancel: &c2,
+            };
+            g.armed = false;
+        }
+        assert!(!c2.is_cancelled());
+    }
+}

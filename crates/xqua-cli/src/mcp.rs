@@ -37,6 +37,7 @@ use crate::{
     intel::{self, IntelArgs, IntelCmd},
     run::{self, RunArgs, path_contains},
     session::{self, SessionArgs, SessionCmd},
+    task::{self, TaskRunRequest},
     workspace::{self, WorkspaceArgs, WorkspaceCmd},
 };
 
@@ -147,7 +148,7 @@ impl McpHandler for CliMcpHandler {
             ToolName::XquaFmt => self.dispatch_fmt(&host, arguments),
             ToolName::XquaSession => self.dispatch_session(&host, op, arguments),
             ToolName::XquaGate => self.dispatch_gate(&host, op, detail, arguments),
-            ToolName::XquaWorkspace => self.dispatch_workspace(&host, op),
+            ToolName::XquaWorkspace => self.dispatch_workspace(&host, op, detail, arguments),
         };
         match outcome_res {
             Ok(Ok(outcome)) => Ok(outcome),
@@ -629,40 +630,137 @@ impl CliMcpHandler {
         }
     }
 
-    fn dispatch_workspace(&self, host: &Host<'_>, op: Option<&'static str>) -> DispatchResult {
+    fn dispatch_workspace(
+        &self,
+        host: &Host<'_>,
+        op: Option<&'static str>,
+        detail: DetailLevel,
+        args: &BTreeMap<String, Value>,
+    ) -> DispatchResult {
         let op = op.ok_or_else(|| ToolCallError::InvalidParams("missing `op`".to_string()))?;
         match op {
-            "ls" => Ok((|| {
-                let home = self.open_home(host)?;
-                let output = workspace::run(
-                    &home,
-                    host,
-                    &WorkspaceArgs {
-                        cmd: WorkspaceCmd::Ls { json: true },
-                    },
-                )?;
-                Ok(ToolOutcome::Ok { data: output.data })
-            })()),
-            "status" => Ok((|| {
-                let home = self.open_home(host)?;
-                let output = workspace::run(
-                    &home,
-                    host,
-                    &WorkspaceArgs {
-                        cmd: WorkspaceCmd::Status { json: true },
-                    },
-                )?;
-                Ok(ToolOutcome::Ok { data: output.data })
-            })()),
-            "doctor" => Ok((|| {
-                let output = doctor::run_in(
-                    host,
-                    &DoctorArgs { json: true },
-                    self.timeout_ns(),
-                    Some(&self.base_cwd),
-                )?;
-                Ok(ToolOutcome::Ok { data: output.data })
-            })()),
+            "ls" | "status" | "doctor" => {
+                for key in [
+                    "task", "params", "dry_run", "no_cache", "session", "cwd", "jobs",
+                ] {
+                    if args.contains_key(key) {
+                        return Err(ToolCallError::InvalidParams(format!(
+                            "`{key}` is not supported for xqua_workspace op `{op}`"
+                        )));
+                    }
+                }
+                match op {
+                    "ls" => Ok((|| {
+                        let home = self.open_home(host)?;
+                        let output = workspace::run(
+                            &home,
+                            host,
+                            &WorkspaceArgs {
+                                cmd: WorkspaceCmd::Ls { json: true },
+                            },
+                        )?;
+                        Ok(ToolOutcome::Ok { data: output.data })
+                    })()),
+                    "status" => Ok((|| {
+                        let home = self.open_home(host)?;
+                        let output = workspace::run(
+                            &home,
+                            host,
+                            &WorkspaceArgs {
+                                cmd: WorkspaceCmd::Status { json: true },
+                            },
+                        )?;
+                        Ok(ToolOutcome::Ok { data: output.data })
+                    })()),
+                    "doctor" => Ok((|| {
+                        let output = doctor::run_in(
+                            host,
+                            &DoctorArgs { json: true },
+                            self.timeout_ns(),
+                            Some(&self.base_cwd),
+                        )?;
+                        Ok(ToolOutcome::Ok { data: output.data })
+                    })()),
+                    _ => unreachable!(),
+                }
+            }
+            "task_ls" => {
+                for key in ["task", "params", "dry_run", "no_cache", "jobs"] {
+                    if args.contains_key(key) {
+                        return Err(ToolCallError::InvalidParams(format!(
+                            "`{key}` is not supported for xqua_workspace op `task_ls`"
+                        )));
+                    }
+                }
+                let session = opt_str(args, "session");
+                let explicit_cwd = opt_str(args, "cwd");
+                Ok((|| {
+                    let home = self.open_home(host)?;
+                    let call_cwd = resolve_call_cwd(
+                        &home,
+                        host,
+                        &self.base_cwd,
+                        explicit_cwd.as_deref(),
+                        session.as_deref(),
+                    )?;
+                    let output = task::run_ls_in(&home, host, session.as_deref(), &call_cwd)?;
+                    Ok(ToolOutcome::Ok { data: output.data })
+                })())
+            }
+            "task_run" => {
+                let task_name = req_str(args, "task", "task_run")?;
+                let session = opt_str(args, "session");
+                let explicit_cwd = opt_str(args, "cwd");
+                let dry_run = opt_bool(args, "dry_run").unwrap_or(false);
+                let no_cache = opt_bool(args, "no_cache").unwrap_or(false);
+                let jobs = opt_usize(args, "jobs").map(|j| j as u32);
+                let parsed_params = parse_mcp_task_params(args.get("params"))?;
+
+                Ok((|| {
+                    let home = self.open_home(host)?;
+                    let call_cwd = resolve_call_cwd(
+                        &home,
+                        host,
+                        &self.base_cwd,
+                        explicit_cwd.as_deref(),
+                        session.as_deref(),
+                    )?;
+                    let mut res = task::run_task_in(
+                        &home,
+                        host,
+                        TaskRunRequest {
+                            name: &task_name,
+                            in_session: session.as_deref(),
+                            params: parsed_params,
+                            dry_run,
+                            no_cache,
+                            jobs,
+                            json: true,
+                            excerpt_budget: detail.excerpt_budget(),
+                        },
+                        &call_cwd,
+                    )?;
+                    if res.exit != 0 {
+                        if let Some((excerpt, omitted)) = res.primary_stderr_excerpt
+                            && let Some(map) = res.data.as_object_mut()
+                        {
+                            map.insert("stderr_excerpt".to_string(), json!(excerpt));
+                            if omitted > 0 {
+                                map.insert(
+                                    "stderr_excerpt_omitted_bytes".to_string(),
+                                    json!(omitted),
+                                );
+                            }
+                        }
+                        Ok(ToolOutcome::NonZeroExit {
+                            exit: res.exit,
+                            data: res.data,
+                        })
+                    } else {
+                        Ok(ToolOutcome::Ok { data: res.data })
+                    }
+                })())
+            }
             other => Err(ToolCallError::InvalidParams(format!(
                 "unknown xqua_workspace op `{other}`"
             ))),
@@ -1054,6 +1152,46 @@ fn opt_u8(args: &BTreeMap<String, Value>, key: &str) -> Option<u8> {
 
 fn opt_str_vec(args: &BTreeMap<String, Value>, key: &str) -> Vec<String> {
     opt_str_vec_opt(args, key).unwrap_or_default()
+}
+
+fn parse_mcp_task_params(
+    value: Option<&Value>,
+) -> std::result::Result<BTreeMap<String, String>, ToolCallError> {
+    let mut out = BTreeMap::new();
+    let Some(val) = value else {
+        return Ok(out);
+    };
+    let Some(map) = val.as_object() else {
+        return Err(ToolCallError::InvalidParams(
+            "`params` must be a JSON object".to_string(),
+        ));
+    };
+    for (k, v) in map {
+        if k.is_empty() || k.contains('=') || k.as_bytes().contains(&0) {
+            return Err(ToolCallError::InvalidParams(format!(
+                "invalid parameter name `{k}`"
+            )));
+        }
+        let s = match v {
+            Value::String(s) => s.clone(),
+            Value::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+            Value::Number(n) => {
+                let Some(i) = n.as_i64() else {
+                    return Err(ToolCallError::InvalidParams(format!(
+                        "parameter `{k}` must be a signed 64-bit integer"
+                    )));
+                };
+                i.to_string()
+            }
+            _ => {
+                return Err(ToolCallError::InvalidParams(format!(
+                    "parameter `{k}` must be a string, boolean, or signed 64-bit integer"
+                )));
+            }
+        };
+        out.insert(k.clone(), s);
+    }
+    Ok(out)
 }
 
 fn opt_str_vec_opt(args: &BTreeMap<String, Value>, key: &str) -> Option<Vec<String>> {

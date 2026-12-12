@@ -175,6 +175,7 @@ enum PropKind {
     StrArray,
     Bool,
     IntRange { min: u64, max: u64 },
+    ParamMap,
 }
 
 #[derive(Clone, Copy)]
@@ -236,7 +237,7 @@ const GATE_OP_ENUM: &[&str] = &[
     "evidence_verify",
     "evidence_approve",
 ];
-const WORKSPACE_OP_ENUM: &[&str] = &["ls", "status", "doctor"];
+const WORKSPACE_OP_ENUM: &[&str] = &["ls", "status", "doctor", "task_ls", "task_run"];
 
 const DISCOVER_PROPS: &[PropSpec] = &[
     PropSpec {
@@ -570,6 +571,41 @@ const WORKSPACE_PROPS: &[PropSpec] = &[
         name: "op",
         kind: PropKind::StrEnum(WORKSPACE_OP_ENUM),
         required: true,
+    },
+    PropSpec {
+        name: "task",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "params",
+        kind: PropKind::ParamMap,
+        required: false,
+    },
+    PropSpec {
+        name: "dry_run",
+        kind: PropKind::Bool,
+        required: false,
+    },
+    PropSpec {
+        name: "no_cache",
+        kind: PropKind::Bool,
+        required: false,
+    },
+    PropSpec {
+        name: "session",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "cwd",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "jobs",
+        kind: PropKind::IntRange { min: 1, max: 256 },
+        required: false,
     },
     PropSpec {
         name: "detail",
@@ -1022,6 +1058,45 @@ const WORKSPACE_OPS: &[OpDoc] = &[
         error_codes: &["home.invalid", "lock.timeout"],
         cli: "xqua doctor --json",
     },
+    OpDoc {
+        op: "task_ls",
+        summary: "List typed tasks declared in xqua.toml.",
+        required_args: &["op"],
+        optional_args: &["session", "cwd", "detail"],
+        defaults: &[("detail", "compact")],
+        notes: "Read-only inspection of [[tasks]] in the active session or workspace xqua.toml.",
+        error_codes: &[
+            "workspace.no_workspace",
+            "workspace.invalid_schema",
+            "run.cwd_outside_session",
+        ],
+        cli: "xqua task ls [--in <SESSION>] --json",
+    },
+    OpDoc {
+        op: "task_run",
+        summary: "Run a typed task and its dependency waves (WAIT barriers).",
+        required_args: &["op", "task"],
+        optional_args: &[
+            "params", "dry_run", "no_cache", "session", "cwd", "jobs", "detail",
+        ],
+        defaults: &[
+            ("dry_run", "false"),
+            ("no_cache", "false"),
+            ("detail", "compact"),
+        ],
+        notes: "jobs in 1..=256; secrets come from caller env only, are redacted from excerpts, and never hit CAS.",
+        error_codes: &[
+            "workspace.no_workspace",
+            "task.unknown_task",
+            "task.bad_param",
+            "task.missing_param",
+            "task.unknown_param",
+            "task.missing_secret",
+            "task.protected_output",
+            "run.cwd_outside_session",
+        ],
+        cli: "xqua task run <NAME> [--in <SESSION>] [--param <K=V>...] [--dry-run] [--no-cache] [-j <N>] --json",
+    },
 ];
 
 const OPERATION_TABLE: &[ToolSpec] = &[
@@ -1063,7 +1138,7 @@ const OPERATION_TABLE: &[ToolSpec] = &[
     },
     ToolSpec {
         tool: ToolName::XquaWorkspace,
-        description: "Inspect registered workspaces, status, and xqua home doctor health checks.",
+        description: "Inspect registered workspaces, status, doctor health checks, and list or run typed tasks.",
         properties: WORKSPACE_PROPS,
         operations: WORKSPACE_OPS,
     },
@@ -1097,6 +1172,9 @@ fn prop_schema(prop: &PropSpec) -> Value {
             obj.insert("type".to_string(), json!("integer"));
             obj.insert("minimum".to_string(), json!(min));
             obj.insert("maximum".to_string(), json!(max));
+        }
+        PropKind::ParamMap => {
+            obj.insert("type".to_string(), json!("object"));
         }
     }
     Value::Object(obj)
@@ -1313,6 +1391,24 @@ fn validate_prop(prop: &PropSpec, value: &Value) -> Result<(), String> {
                     "argument `{}` value {n} is out of range ({min}..={max})",
                     prop.name
                 ));
+            }
+        }
+        PropKind::ParamMap => {
+            let Some(map) = value.as_object() else {
+                return Err(format!("argument `{}` must be an object", prop.name));
+            };
+            for (k, v) in map {
+                let valid = match v {
+                    Value::String(_) | Value::Bool(_) => true,
+                    Value::Number(n) => n.as_i64().is_some(),
+                    Value::Null | Value::Array(_) | Value::Object(_) => false,
+                };
+                if !valid {
+                    return Err(format!(
+                        "argument `{}` entry `{k}` must be a string, boolean, or signed 64-bit integer",
+                        prop.name
+                    ));
+                }
             }
         }
     }
@@ -1756,7 +1852,7 @@ mod tests {
         r#"{"description":"Check or apply Rust formatting via cargo fmt (check=true read-only by default).","inputSchema":{"additionalProperties":false,"properties":{"all":{"type":"boolean"},"check":{"type":"boolean"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"session":{"type":"string"},"toolchain":{"type":"string"}},"required":[],"type":"object"},"name":"xqua_fmt"},"#,
         r#"{"description":"Manage xqua sessions: ls, status, new, open, gate, land, reconcile, abandon, recover.","inputSchema":{"additionalProperties":false,"properties":{"base":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"fetch":{"type":"boolean"},"id":{"type":"string"},"kind":{"enum":["work","review"],"type":"string"},"op":{"enum":["ls","status","new","open","gate","land","reconcile","abandon","recover"],"type":"string"},"repos":{"items":{"type":"string"},"type":"array"},"slug":{"type":"string"},"workspace":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_session"},"#,
         r#"{"description":"Run workspace-declared gates and inspect, verify, or approve sealed evidence.","inputSchema":{"additionalProperties":false,"properties":{"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"evidence_id":{"type":"string"},"from":{"type":"string"},"gate":{"type":"string"},"kind":{"type":"string"},"no_cache":{"type":"boolean"},"op":{"enum":["run","evidence_ls","evidence_show","evidence_verify","evidence_approve"],"type":"string"},"reviewer_session":{"type":"string"},"session":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_gate"},"#,
-        r#"{"description":"Inspect registered workspaces, status, and xqua home doctor health checks.","inputSchema":{"additionalProperties":false,"properties":{"detail":{"enum":["compact","full"],"type":"string"},"op":{"enum":["ls","status","doctor"],"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_workspace"}]}"#,
+        r#"{"description":"Inspect registered workspaces, status, doctor health checks, and list or run typed tasks.","inputSchema":{"additionalProperties":false,"properties":{"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"dry_run":{"type":"boolean"},"jobs":{"maximum":256,"minimum":1,"type":"integer"},"no_cache":{"type":"boolean"},"op":{"enum":["ls","status","doctor","task_ls","task_run"],"type":"string"},"params":{"type":"object"},"session":{"type":"string"},"task":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_workspace"}]}"#,
     );
 
     #[test]
@@ -1968,5 +2064,82 @@ mod tests {
                 .unwrap()
                 .contains(&json!("fix.rolled_back"))
         );
+    }
+
+    #[test]
+    fn test_workspace_task_catalog_and_param_map() {
+        let mut valid = BTreeMap::new();
+        valid.insert("op".to_string(), json!("task_run"));
+        valid.insert("task".to_string(), json!("build"));
+        valid.insert(
+            "params".to_string(),
+            json!({
+                "str_val": "dev",
+                "bool_val": true,
+                "zero": 0,
+                "neg": -42,
+                "max_i64": i64::MAX,
+                "min_i64": i64::MIN,
+            }),
+        );
+        valid.insert("dry_run".to_string(), json!(true));
+        valid.insert("no_cache".to_string(), json!(false));
+        valid.insert("session".to_string(), json!("s1"));
+        valid.insert("cwd".to_string(), json!("sub"));
+        valid.insert("jobs".to_string(), json!(256));
+        let call = validate_tool_arguments(ToolName::XquaWorkspace, &valid).unwrap();
+        assert_eq!(call.op, Some("task_run"));
+
+        let mut empty_params = BTreeMap::new();
+        empty_params.insert("op".to_string(), json!("task_run"));
+        empty_params.insert("task".to_string(), json!("build"));
+        empty_params.insert("params".to_string(), json!({}));
+        empty_params.insert("jobs".to_string(), json!(1));
+        assert!(validate_tool_arguments(ToolName::XquaWorkspace, &empty_params).is_ok());
+
+        let mut task_ls = BTreeMap::new();
+        task_ls.insert("op".to_string(), json!("task_ls"));
+        task_ls.insert("session".to_string(), json!("s1"));
+        task_ls.insert("cwd".to_string(), json!("sub"));
+        let ls_call = validate_tool_arguments(ToolName::XquaWorkspace, &task_ls).unwrap();
+        assert_eq!(ls_call.op, Some("task_ls"));
+
+        for bad_params in [
+            json!("a=b"),
+            json!(["a"]),
+            json!(123),
+            json!(null),
+            json!(true),
+            json!({"f": 1.5}),
+            json!({"f": 1.0}),
+            json!({"n": null}),
+            json!({"a": ["x"]}),
+            json!({"o": {"nested": "v"}}),
+            json!({"u": u64::MAX}),
+            json!({"bad\0key": "v"}),
+            json!({"k": "bad\0val"}),
+        ] {
+            let mut bad = BTreeMap::new();
+            bad.insert("op".to_string(), json!("task_run"));
+            bad.insert("task".to_string(), json!("build"));
+            bad.insert("params".to_string(), bad_params);
+            assert!(validate_tool_arguments(ToolName::XquaWorkspace, &bad).is_err());
+        }
+
+        for bad_jobs in [json!(0), json!(257), json!(-1), json!("4")] {
+            let mut bad = BTreeMap::new();
+            bad.insert("op".to_string(), json!("task_run"));
+            bad.insert("task".to_string(), json!("build"));
+            bad.insert("jobs".to_string(), bad_jobs);
+            assert!(validate_tool_arguments(ToolName::XquaWorkspace, &bad).is_err());
+        }
+
+        let mut disc = BTreeMap::new();
+        disc.insert("tool".to_string(), json!("xqua_workspace"));
+        for op in ["task_ls", "task_run"] {
+            disc.insert("op".to_string(), json!(op));
+            let doc = handle_discover(&disc, DetailLevel::Full).unwrap();
+            assert_eq!(doc["operation"]["op"], json!(op));
+        }
     }
 }

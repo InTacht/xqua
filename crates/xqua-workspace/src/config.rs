@@ -4,22 +4,57 @@
 //! `toml_edit`; unknown top-level tables and unknown keys in defined tables are
 //! refused. Editing a member never rewrites comments or reserved tables.
 
-use std::str::FromStr;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    str::FromStr,
+};
 
-use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value, value};
+use toml_edit::{
+    Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike, Value, value,
+};
 use xqua_cas::hash::argv_digest;
 use xqua_git::{GitRef, RepoId, validate_oid};
 use xqua_os::{Error, Result, SandboxMode};
 
 use crate::{
-    model::{GateSpec, Member},
+    model::{GateSpec, Member, TaskParamSpec, TaskParamType, TaskSpec},
     scope::{ScopePolicy, validate_glob},
 };
 
 /// Tables xqua parses with types.
-const DEFINED_TABLES: &[&str] = &["workspace", "sessions", "gates", "scope"];
+const DEFINED_TABLES: &[&str] = &["workspace", "sessions", "gates", "scope", "tasks"];
 /// Tables xqua accepts and preserves but does not interpret.
 pub const RESERVED_TABLES: &[&str] = &["toolchains", "build", "packages", "loops", "intel", "sim"];
+/// Task table keys accepted in `[[tasks]]`.
+const TASK_KEYS: &[&str] = &[
+    "name",
+    "description",
+    "argv",
+    "depends_on",
+    "inputs",
+    "outputs",
+    "cwd",
+    "env",
+    "secrets",
+    "cache",
+    "side_effect",
+    "network",
+    "sandbox",
+    "params",
+];
+/// Param table keys accepted in `[[tasks.params]]`.
+const TASK_PARAM_KEYS: &[&str] = &["name", "type", "values", "default", "required"];
+/// `default_env` keys that cannot be declared as task secrets.
+const RESERVED_SECRET_ENV_KEYS: &[&str] = &[
+    "HOME",
+    "PATH",
+    "TERM",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+];
 
 /// The typed content of one `xqua.toml`, without a root.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +69,8 @@ pub struct WorkspaceConfig {
     pub required: Vec<String>,
     /// `[scope]`, empty when the table is absent.
     pub scope: ScopePolicy,
+    /// Declared typed tasks.
+    pub tasks: Vec<TaskSpec>,
 }
 
 /// Parse a document that has already been read.
@@ -162,6 +199,7 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
             "scope.high_risk needs at least one [gates].required entry",
         ));
     }
+    let tasks = parse_tasks(doc.get("tasks"))?;
 
     Ok(WorkspaceConfig {
         name,
@@ -169,6 +207,7 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
         gates,
         required,
         scope,
+        tasks,
     })
 }
 
@@ -291,7 +330,7 @@ pub fn insert_member(doc: &mut DocumentMut, repo: &str, pin: &str) -> Result<()>
     Ok(())
 }
 
-fn check_keys(table: &Table, allowed: &[&str], section: &str) -> Result<()> {
+fn check_keys(table: &dyn TableLike, allowed: &[&str], section: &str) -> Result<()> {
     for (key, _) in table.iter() {
         if !allowed.contains(&key) {
             return Err(Error::operational(
@@ -577,9 +616,679 @@ fn member_table(repo: &str, pin: &str) -> Table {
     table
 }
 
+fn invalid_schema(message: impl Into<String>) -> Error {
+    Error::operational("workspace.invalid_schema", message.into())
+}
+
+fn unknown_param(message: String) -> Error {
+    Error::operational("workspace.task_unknown_param", message)
+}
+
+fn optional_bool(item: Option<&Item>, what: &str) -> Result<bool> {
+    match item {
+        None => Ok(false),
+        Some(item) => item
+            .as_bool()
+            .ok_or_else(|| invalid_schema(format!("{what} must be a boolean"))),
+    }
+}
+
+fn optional_sandbox(item: Option<&Item>, what: &str) -> Result<SandboxMode> {
+    match item {
+        None => Ok(SandboxMode::Auto),
+        Some(item) => {
+            let text = item
+                .as_str()
+                .ok_or_else(|| invalid_schema(format!("{what} must be auto, require, or off")))?;
+            SandboxMode::parse(text)
+                .ok_or_else(|| invalid_schema(format!("{what} must be auto, require, or off")))
+        }
+    }
+}
+
+fn is_valid_task_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn is_valid_ident(ident: &str) -> bool {
+    !ident.is_empty()
+        && ident
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_rel_path_safe(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.contains("//")
+        && !path.chars().any(|ch| (ch as u32) < 0x20 || ch == '\u{7f}')
+        && !path.split('/').any(|seg| seg == "." || seg == "..")
+}
+
+fn validate_cwd(cwd: &str) -> Result<()> {
+    if cwd.is_empty()
+        || cwd.starts_with('/')
+        || cwd.contains('\\')
+        || cwd.chars().any(|ch| (ch as u32) < 0x20 || ch == '\u{7f}')
+        || cwd.split('/').any(|seg| seg == "..")
+    {
+        return Err(invalid_schema(format!(
+            "task cwd {cwd:?} must be a non-empty relative path without `..` or control chars"
+        )));
+    }
+    Ok(())
+}
+
+fn env_key_eq(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        a.eq_ignore_ascii_case(b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Validate and normalize one typed task parameter value.
+pub fn validate_task_param_value(spec: &TaskParamSpec, raw: &str) -> Result<String> {
+    match spec.kind {
+        TaskParamType::String => {
+            if raw.contains('\0') {
+                return Err(Error::usage(
+                    "task.bad_param",
+                    format!("param {} must not contain NUL", spec.name),
+                ));
+            }
+            Ok(raw.to_string())
+        }
+        TaskParamType::Bool => match raw {
+            "true" => Ok("true".to_string()),
+            "false" => Ok("false".to_string()),
+            _ => Err(Error::usage(
+                "task.bad_param",
+                format!(
+                    "param {} expects \"true\" or \"false\", got {raw:?}",
+                    spec.name
+                ),
+            )),
+        },
+        TaskParamType::Int => raw.parse::<i64>().map(|n| n.to_string()).map_err(|_| {
+            Error::usage(
+                "task.bad_param",
+                format!(
+                    "param {} expects signed 64-bit integer, got {raw:?}",
+                    spec.name
+                ),
+            )
+        }),
+        TaskParamType::Enum => {
+            if spec.values.iter().any(|v| v == raw) {
+                Ok(raw.to_string())
+            } else {
+                Err(Error::usage(
+                    "task.bad_param",
+                    format!(
+                        "param {} must be one of {:?}, got {raw:?}",
+                        spec.name, spec.values
+                    ),
+                ))
+            }
+        }
+    }
+}
+
+fn scan_template(
+    template: &str,
+    mut on_part: impl FnMut(&str, bool) -> Result<()>,
+    bad_syntax: fn(String) -> Error,
+) -> Result<()> {
+    let bytes = template.as_bytes();
+    let mut lit_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"{{") {
+            if i > lit_start {
+                on_part(&template[lit_start..i], false)?;
+            }
+            let start = i + 2;
+            if bytes.get(start) == Some(&b'{') {
+                return Err(bad_syntax(format!(
+                    "nested `{{{{{{` in template {template:?}"
+                )));
+            }
+            let mut j = start;
+            let mut found_close = None;
+            while j < bytes.len() {
+                if bytes[j] == b'{' {
+                    return Err(bad_syntax(format!(
+                        "nested `{{` inside placeholder in template {template:?}"
+                    )));
+                }
+                if bytes[j..].starts_with(b"}}") {
+                    found_close = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            let Some(end) = found_close else {
+                return Err(bad_syntax(format!(
+                    "unclosed `{{{{` in template {template:?}"
+                )));
+            };
+            let ident = &template[start..end];
+            if ident.is_empty() {
+                return Err(bad_syntax(format!(
+                    "empty `{{{{}}}}` placeholder in template {template:?}"
+                )));
+            }
+            if !is_valid_ident(ident) {
+                return Err(bad_syntax(format!(
+                    "malformed placeholder `{{{{{ident}}}}}` in template {template:?}"
+                )));
+            }
+            on_part(ident, true)?;
+            i = end + 2;
+            lit_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if lit_start < bytes.len() {
+        on_part(&template[lit_start..], false)?;
+    }
+    Ok(())
+}
+
+fn validate_task_template(template: &str, param_names: &BTreeSet<&str>) -> Result<()> {
+    scan_template(
+        template,
+        |part, is_param| {
+            if !is_param || param_names.contains(part) {
+                Ok(())
+            } else {
+                Err(unknown_param(format!(
+                    "template {template:?} references unknown param {part:?}"
+                )))
+            }
+        },
+        unknown_param,
+    )
+}
+
+/// Render a task template in a single pass without re-scanning substituted values.
+pub fn render_task_template(template: &str, resolved: &BTreeMap<String, String>) -> Result<String> {
+    let mut out = String::with_capacity(template.len());
+    scan_template(
+        template,
+        |part, is_param| {
+            if !is_param {
+                out.push_str(part);
+                return Ok(());
+            }
+            let value = resolved.get(part).ok_or_else(|| {
+                Error::usage(
+                    "task.bad_param",
+                    format!("missing resolved param {part:?} for template {template:?}"),
+                )
+            })?;
+            out.push_str(value);
+            Ok(())
+        },
+        |msg| Error::usage("task.bad_param", msg),
+    )?;
+    Ok(out)
+}
+
+fn table_array<'a>(item: Option<&'a Item>, what: &str) -> Result<Vec<&'a dyn TableLike>> {
+    let Some(item) = item else {
+        return Ok(Vec::new());
+    };
+    let mut tables: Vec<&dyn TableLike> = Vec::new();
+    match item {
+        Item::ArrayOfTables(array) => {
+            for table in array.iter() {
+                tables.push(table);
+            }
+        }
+        Item::Value(Value::Array(array)) => {
+            for value in array.iter() {
+                let table = value
+                    .as_inline_table()
+                    .ok_or_else(|| invalid_schema(format!("{what} entries must be tables")))?;
+                tables.push(table);
+            }
+        }
+        _ => return Err(invalid_schema(format!("{what} must be an array of tables"))),
+    }
+    Ok(tables)
+}
+
+fn parse_tasks(item: Option<&Item>) -> Result<Vec<TaskSpec>> {
+    let tables = table_array(item, "[[tasks]]")?;
+    if tables.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut seen_names = BTreeSet::new();
+    let mut tasks = Vec::with_capacity(tables.len());
+    for table in tables {
+        tasks.push(parse_task(table, &mut seen_names)?);
+    }
+
+    for task in &mut tasks {
+        let mut seen_deps = BTreeSet::new();
+        task.depends_on.retain(|dep| seen_deps.insert(dep.clone()));
+    }
+    let mut name_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, task) in tasks.iter().enumerate() {
+        name_to_idx.insert(task.name.as_str(), idx);
+    }
+    for task in &tasks {
+        for dep in &task.depends_on {
+            if !name_to_idx.contains_key(dep.as_str()) {
+                return Err(Error::operational(
+                    "workspace.task_unknown_dep",
+                    format!("task {} depends on unknown task {dep}", task.name),
+                ));
+            }
+        }
+    }
+
+    let n = tasks.len();
+    let mut color = vec![0u8; n];
+    for idx in 0..n {
+        if color[idx] == 0 {
+            check_task_cycles(idx, &tasks, &name_to_idx, &mut color)?;
+        }
+    }
+
+    let mut reach = vec![vec![false; n]; n];
+    for (u, reach_u) in reach.iter_mut().enumerate() {
+        let mut stack: Vec<usize> = tasks[u]
+            .depends_on
+            .iter()
+            .map(|dep| name_to_idx[dep.as_str()])
+            .collect();
+        while let Some(v) = stack.pop() {
+            if !reach_u[v] {
+                reach_u[v] = true;
+                for dep in &tasks[v].depends_on {
+                    stack.push(name_to_idx[dep.as_str()]);
+                }
+            }
+        }
+    }
+
+    for (a, task_a) in tasks.iter().enumerate() {
+        for (b, task_b) in tasks.iter().enumerate().skip(a + 1) {
+            if !reach[a][b] && !reach[b][a] {
+                for p in &task_a.outputs {
+                    for q in &task_b.outputs {
+                        if outputs_overlap(p, q) {
+                            return Err(Error::operational(
+                                "workspace.task_output_conflict",
+                                format!(
+                                    "tasks {} and {} declare overlapping outputs {p:?} and {q:?}",
+                                    task_a.name, task_b.name
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(tasks)
+}
+
+fn parse_task(table: &dyn TableLike, seen_names: &mut BTreeSet<String>) -> Result<TaskSpec> {
+    check_keys(table, TASK_KEYS, "tasks")?;
+
+    let name = table
+        .get("name")
+        .and_then(Item::as_str)
+        .filter(|s| is_valid_task_name(s))
+        .ok_or_else(|| invalid_schema("task name must match [A-Za-z0-9][A-Za-z0-9_.-]{0,63}"))?
+        .to_string();
+    if !seen_names.insert(name.clone()) {
+        return Err(Error::operational(
+            "workspace.task_duplicate",
+            format!("task {name} is declared more than once"),
+        ));
+    }
+
+    let description = match table.get("description") {
+        None => None,
+        Some(item) => Some(
+            item.as_str()
+                .ok_or_else(|| invalid_schema("task description must be a string"))?
+                .to_string(),
+        ),
+    };
+
+    let argv_item = table
+        .get("argv")
+        .ok_or_else(|| invalid_schema(format!("task {name} requires argv")))?;
+    let argv_array = argv_item
+        .as_array()
+        .ok_or_else(|| invalid_schema("task argv must be an array of strings"))?;
+    let mut argv = Vec::with_capacity(argv_array.len());
+    for value in argv_array.iter() {
+        argv.push(
+            value
+                .as_str()
+                .ok_or_else(|| invalid_schema("task argv must contain only strings"))?
+                .to_string(),
+        );
+    }
+    if argv.is_empty() || argv[0].is_empty() {
+        return Err(invalid_schema(
+            "task argv must be non-empty with a non-empty program",
+        ));
+    }
+
+    let params = parse_task_params(table.get("params"))?;
+    let depends_on = optional_strings(table.get("depends_on"), "task depends_on")?;
+
+    let inputs = optional_strings(table.get("inputs"), "task inputs")?;
+    for pattern in &inputs {
+        validate_glob(pattern)?;
+    }
+
+    let outputs = optional_strings(table.get("outputs"), "task outputs")?;
+    for out in &outputs {
+        validate_glob(out)?;
+        if out.contains('*') || out.contains('?') {
+            return Err(invalid_schema(format!(
+                "task output {out:?} must not contain wildcards"
+            )));
+        }
+        let trimmed = out.strip_suffix('/').unwrap_or(out);
+        if !is_rel_path_safe(trimmed) {
+            return Err(invalid_schema(format!(
+                "task output {out:?} is not a valid relative path"
+            )));
+        }
+    }
+
+    let cwd = match table.get("cwd") {
+        None => None,
+        Some(item) => {
+            let s = item
+                .as_str()
+                .ok_or_else(|| invalid_schema("task cwd must be a string"))?;
+            validate_cwd(s)?;
+            Some(s.to_string())
+        }
+    };
+
+    let mut env = BTreeMap::new();
+    if let Some(env_item) = table.get("env") {
+        let env_table = env_item
+            .as_table_like()
+            .ok_or_else(|| invalid_schema("task env must be a table"))?;
+        for (key, value_item) in env_table.iter() {
+            if key.is_empty() || key.contains('=') || key.contains('\0') {
+                return Err(invalid_schema(format!(
+                    "task env key {key:?} must be non-empty without '=' or NUL"
+                )));
+            }
+            let val = value_item
+                .as_str()
+                .ok_or_else(|| invalid_schema("task env values must be strings"))?;
+            env.insert(key.to_string(), val.to_string());
+        }
+    }
+
+    let secrets = optional_strings(table.get("secrets"), "task secrets")?;
+    let mut seen_secrets: Vec<&str> = Vec::with_capacity(secrets.len());
+    for secret in &secrets {
+        if secret.is_empty() || secret.contains('=') || secret.contains('\0') {
+            return Err(invalid_schema(format!(
+                "task secret {secret:?} must be non-empty without '=' or NUL"
+            )));
+        }
+        if seen_secrets
+            .iter()
+            .any(|existing| env_key_eq(existing, secret))
+        {
+            return Err(invalid_schema(format!(
+                "task secret {secret:?} is declared more than once"
+            )));
+        }
+        if RESERVED_SECRET_ENV_KEYS
+            .iter()
+            .any(|reserved| env_key_eq(secret, reserved))
+        {
+            return Err(invalid_schema(format!(
+                "task secret {secret:?} collides with reserved default_env key"
+            )));
+        }
+        if env.keys().any(|env_key| env_key_eq(secret, env_key)) {
+            return Err(invalid_schema(format!(
+                "task secret {secret:?} collides with declared env key"
+            )));
+        }
+        seen_secrets.push(secret.as_str());
+    }
+
+    let side_effect = optional_bool(table.get("side_effect"), "task side_effect")?;
+    let explicit_cache = match table.get("cache") {
+        None => None,
+        Some(item) => Some(
+            item.as_bool()
+                .ok_or_else(|| invalid_schema("task cache must be a boolean"))?,
+        ),
+    };
+    let cache = match explicit_cache {
+        Some(true) if !secrets.is_empty() => {
+            return Err(Error::operational(
+                "workspace.task_secret_cache_forbidden",
+                format!("task {name} cannot enable cache with secrets"),
+            ));
+        }
+        Some(true) if side_effect => {
+            return Err(Error::operational(
+                "workspace.task_side_effect_cache_forbidden",
+                format!("task {name} cannot enable cache with side_effect = true"),
+            ));
+        }
+        Some(val) => val,
+        None => secrets.is_empty() && !side_effect,
+    };
+
+    let network = optional_bool(table.get("network"), "task network")?;
+    let sandbox = optional_sandbox(table.get("sandbox"), "task sandbox")?;
+
+    let param_names: BTreeSet<&str> = params.iter().map(|p| p.name.as_str()).collect();
+    for arg in &argv {
+        validate_task_template(arg, &param_names)?;
+    }
+    for val in env.values() {
+        validate_task_template(val, &param_names)?;
+    }
+    if let Some(ref cwd_str) = cwd {
+        validate_task_template(cwd_str, &param_names)?;
+    }
+
+    Ok(TaskSpec {
+        name,
+        description,
+        argv,
+        depends_on,
+        inputs,
+        outputs,
+        cwd,
+        env,
+        secrets,
+        cache,
+        side_effect,
+        network,
+        sandbox,
+        params,
+    })
+}
+
+fn parse_task_params(item: Option<&Item>) -> Result<Vec<TaskParamSpec>> {
+    let tables = table_array(item, "task params")?;
+    if tables.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut seen_names = BTreeSet::new();
+    let mut params = Vec::with_capacity(tables.len());
+    for table in tables {
+        check_keys(table, TASK_PARAM_KEYS, "tasks.params")?;
+        let param_name = table
+            .get("name")
+            .and_then(Item::as_str)
+            .filter(|s| is_valid_ident(s))
+            .ok_or_else(|| invalid_schema("task param name must match [A-Za-z0-9_-]+"))?
+            .to_string();
+        if !seen_names.insert(param_name.clone()) {
+            return Err(Error::operational(
+                "workspace.task_param_duplicate",
+                format!("task param {param_name} is declared more than once"),
+            ));
+        }
+
+        let kind = match table.get("type").and_then(Item::as_str) {
+            Some("string") => TaskParamType::String,
+            Some("bool") => TaskParamType::Bool,
+            Some("int") => TaskParamType::Int,
+            Some("enum") => TaskParamType::Enum,
+            _ => {
+                return Err(invalid_schema(format!(
+                    "task param {param_name} type must be string, bool, int, or enum"
+                )));
+            }
+        };
+
+        let values = optional_strings(table.get("values"), "task param values")?;
+        if kind == TaskParamType::Enum {
+            if values.is_empty() {
+                return Err(invalid_schema(format!(
+                    "enum task param {param_name} requires non-empty values"
+                )));
+            }
+            let mut seen_values = BTreeSet::new();
+            for value in &values {
+                if !seen_values.insert(value.as_str()) {
+                    return Err(invalid_schema(format!(
+                        "enum task param {param_name} has duplicate value {value:?}"
+                    )));
+                }
+            }
+        } else if !values.is_empty() {
+            return Err(invalid_schema(format!(
+                "non-enum task param {param_name} must not declare values"
+            )));
+        }
+
+        let probe_spec = TaskParamSpec {
+            name: param_name.clone(),
+            kind,
+            values: values.clone(),
+            default: None,
+            required: false,
+        };
+        let default = match table.get("default") {
+            None => None,
+            Some(def_item) => {
+                let raw = if let Some(s) = def_item.as_str() {
+                    s.to_string()
+                } else if kind == TaskParamType::Bool
+                    && let Some(b) = def_item.as_bool()
+                {
+                    if b { "true" } else { "false" }.to_string()
+                } else if kind == TaskParamType::Int
+                    && let Some(i) = def_item.as_integer()
+                {
+                    i.to_string()
+                } else {
+                    return Err(invalid_schema(format!(
+                        "task param {param_name} default has incompatible type"
+                    )));
+                };
+                let normalized = validate_task_param_value(&probe_spec, &raw)
+                    .map_err(|err| invalid_schema(err.message))?;
+                Some(normalized)
+            }
+        };
+
+        let required = match table.get("required") {
+            None => default.is_none(),
+            Some(req_item) => req_item
+                .as_bool()
+                .ok_or_else(|| invalid_schema("task param required must be a boolean"))?,
+        };
+        if (required && default.is_some()) || (!required && default.is_none()) {
+            return Err(invalid_schema(format!(
+                "task param {param_name} required={required} conflicts with default"
+            )));
+        }
+
+        params.push(TaskParamSpec {
+            name: param_name,
+            kind,
+            values,
+            default,
+            required,
+        });
+    }
+    Ok(params)
+}
+
+fn check_task_cycles(
+    node: usize,
+    tasks: &[TaskSpec],
+    name_to_idx: &BTreeMap<&str, usize>,
+    color: &mut [u8],
+) -> Result<()> {
+    color[node] = 1;
+    for dep in &tasks[node].depends_on {
+        let next = name_to_idx[dep.as_str()];
+        match color[next] {
+            1 => {
+                return Err(Error::operational(
+                    "workspace.task_cycle",
+                    format!("task dependency cycle involving {}", tasks[next].name),
+                ));
+            }
+            0 => check_task_cycles(next, tasks, name_to_idx, color)?,
+            _ => {}
+        }
+    }
+    color[node] = 2;
+    Ok(())
+}
+
+fn outputs_overlap(a: &str, b: &str) -> bool {
+    let a = a.strip_suffix('/').unwrap_or(a);
+    let b = b.strip_suffix('/').unwrap_or(b);
+    a == b
+        || (b.len() > a.len() && b.as_bytes()[a.len()] == b'/' && b.starts_with(a))
+        || (a.len() > b.len() && a.as_bytes()[b.len()] == b'/' && a.starts_with(b))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use std::{collections::BTreeMap, path::PathBuf};
+
+    use super::{init_text, parse, render_task_template, validate_task_param_value};
+    use crate::{
+        model::{TaskParamSpec, TaskParamType, Workspace},
+        scope::ScopePolicy,
+    };
 
     fn with_scope(scope: &str) -> String {
         format!(
@@ -587,6 +1296,10 @@ mod tests {
              [gates]\nrequired = [\"check\"]\n\
              [[gates.checks]]\nname = \"check\"\nargv = [\"true\"]\n{scope}"
         )
+    }
+
+    fn with_tasks(tasks: &str) -> String {
+        format!("[workspace]\nschema = 1\nname = \"g\"\nmembers = []\n\n{tasks}")
     }
 
     #[test]
@@ -625,5 +1338,461 @@ mod tests {
         let absent = parse(&with_scope("")).expect("no scope table");
         assert!(absent.scope.protected.is_empty());
         assert!(absent.scope.high_risk.is_empty());
+        assert!(absent.tasks.is_empty());
+    }
+
+    #[test]
+    fn backward_compatible_init_text_and_unknown_table() {
+        let parsed = parse(&init_text("app")).expect("init_text parses");
+        assert!(parsed.tasks.is_empty());
+
+        let err = parse(&with_tasks("[bogus]\na = 1\n")).expect_err("unknown table");
+        assert_eq!(err.code, "workspace.unknown_table");
+
+        let bad_tasks_type =
+            parse(&with_tasks("[tasks]\nname = \"a\"\n")).expect_err("tasks table not array");
+        assert_eq!(bad_tasks_type.code, "workspace.invalid_schema");
+    }
+
+    #[test]
+    fn task_parsing_params_defaults_and_workspace_lookup() {
+        let doc = with_tasks(
+            "[[tasks]]\n\
+             name = \"build\"\n\
+             description = \"Compile\"\n\
+             argv = [\"cargo\", \"build\", \"--jobs\", \"{{jobs}}\", \"--flag\", \"{{flag}}\", \"{{target}}\", \"{\\\"a\\\":1}\"]\n\
+             depends_on = [\"gen\", \"gen\"]\n\
+             inputs = [\"src/**\"]\n\
+             outputs = [\"dist/\"]\n\
+             cwd = \"crates/{{pkg}}\"\n\
+             sandbox = \"require\"\n\
+             network = false\n\
+             [tasks.env]\n\
+             TARGET = \"{{target}}\"\n\
+             LITERAL = \"a}}b\"\n\
+             [[tasks.params]]\n\
+             name = \"target\"\n\
+             type = \"enum\"\n\
+             values = [\"dev\", \"prod\"]\n\
+             default = \"dev\"\n\
+             [[tasks.params]]\n\
+             name = \"jobs\"\n\
+             type = \"int\"\n\
+             default = 4\n\
+             [[tasks.params]]\n\
+             name = \"flag\"\n\
+             type = \"bool\"\n\
+             default = true\n\
+             [[tasks.params]]\n\
+             name = \"pkg\"\n\
+             type = \"string\"\n\
+             \n\
+             [[tasks]]\n\
+             name = \"gen\"\n\
+             argv = [\"echo\", \"ok\"]\n\
+             outputs = [\"dist/gen.rs\"]\n",
+        );
+        let cfg = parse(&doc).expect("valid tasks");
+        assert_eq!(cfg.tasks.len(), 2);
+        let build = &cfg.tasks[0];
+        assert!(build.cache);
+        assert!(!build.side_effect);
+        assert_eq!(build.depends_on, vec!["gen".to_string()]);
+        assert_eq!(build.params[0].kind, TaskParamType::Enum);
+        assert_eq!(build.params[0].default.as_deref(), Some("dev"));
+        assert!(!build.params[0].required);
+        assert_eq!(build.params[1].kind, TaskParamType::Int);
+        assert_eq!(build.params[1].default.as_deref(), Some("4"));
+        assert_eq!(build.params[2].kind, TaskParamType::Bool);
+        assert_eq!(build.params[2].default.as_deref(), Some("true"));
+        assert_eq!(build.params[3].kind, TaskParamType::String);
+        assert!(build.params[3].required);
+        assert_eq!(build.params[3].default, None);
+
+        let ws = Workspace {
+            name: cfg.name,
+            root: PathBuf::from("/tmp/ws"),
+            members: cfg.members,
+            gates: cfg.gates,
+            required: cfg.required,
+            scope: ScopePolicy::default(),
+            tasks: cfg.tasks,
+        };
+        assert_eq!(ws.task("build").map(|t| t.name.as_str()), Some("build"));
+        assert_eq!(ws.task("missing"), None);
+    }
+
+    #[test]
+    fn task_inline_syntax_and_param_validation_helpers() {
+        let doc = "tasks = [{ name = \"t1\", argv = [\"echo\", \"{{n}}\"], env = { K = \"v\" }, \
+             params = [{ name = \"n\", type = \"int\", default = \"+42\" }] }]\n\n\
+             [workspace]\nschema = 1\nname = \"g\"\nmembers = []\n";
+        let cfg = parse(doc).expect("inline tasks");
+        assert_eq!(cfg.tasks[0].params[0].default.as_deref(), Some("42"));
+
+        let str_spec = TaskParamSpec {
+            name: "s".to_string(),
+            kind: TaskParamType::String,
+            values: vec![],
+            default: None,
+            required: true,
+        };
+        assert_eq!(
+            validate_task_param_value(&str_spec, "ok").expect("str"),
+            "ok"
+        );
+        assert_eq!(
+            validate_task_param_value(&str_spec, "a\0b")
+                .expect_err("nul")
+                .code,
+            "task.bad_param"
+        );
+
+        let bool_spec = TaskParamSpec {
+            name: "b".to_string(),
+            kind: TaskParamType::Bool,
+            values: vec![],
+            default: None,
+            required: true,
+        };
+        assert_eq!(
+            validate_task_param_value(&bool_spec, "false").expect("bool"),
+            "false"
+        );
+        assert_eq!(
+            validate_task_param_value(&bool_spec, "yes")
+                .expect_err("bad bool")
+                .code,
+            "task.bad_param"
+        );
+
+        let int_spec = TaskParamSpec {
+            name: "i".to_string(),
+            kind: TaskParamType::Int,
+            values: vec![],
+            default: None,
+            required: true,
+        };
+        assert_eq!(
+            validate_task_param_value(&int_spec, "-007").expect("int"),
+            "-7"
+        );
+        assert_eq!(
+            validate_task_param_value(&int_spec, "1.5")
+                .expect_err("bad int")
+                .code,
+            "task.bad_param"
+        );
+
+        let enum_spec = TaskParamSpec {
+            name: "e".to_string(),
+            kind: TaskParamType::Enum,
+            values: vec!["dev".to_string(), "prod".to_string()],
+            default: None,
+            required: true,
+        };
+        assert_eq!(
+            validate_task_param_value(&enum_spec, "prod").expect("enum"),
+            "prod"
+        );
+        assert_eq!(
+            validate_task_param_value(&enum_spec, "stage")
+                .expect_err("bad enum")
+                .code,
+            "task.bad_param"
+        );
+    }
+
+    #[test]
+    fn task_param_schema_errors() {
+        let empty_enum = parse(&with_tasks(
+            "[[tasks]]\nname = \"t\"\nargv = [\"true\"]\n\
+             [[tasks.params]]\nname = \"e\"\ntype = \"enum\"\n",
+        ))
+        .expect_err("empty enum values");
+        assert_eq!(empty_enum.code, "workspace.invalid_schema");
+
+        let dup_enum = parse(&with_tasks(
+            "[[tasks]]\nname = \"t\"\nargv = [\"true\"]\n\
+             [[tasks.params]]\nname = \"e\"\ntype = \"enum\"\nvalues = [\"a\", \"a\"]\n",
+        ))
+        .expect_err("duplicate enum values");
+        assert_eq!(dup_enum.code, "workspace.invalid_schema");
+
+        let non_enum_values = parse(&with_tasks(
+            "[[tasks]]\nname = \"t\"\nargv = [\"true\"]\n\
+             [[tasks.params]]\nname = \"s\"\ntype = \"string\"\nvalues = [\"a\"]\n",
+        ))
+        .expect_err("values on non-enum");
+        assert_eq!(non_enum_values.code, "workspace.invalid_schema");
+
+        let bad_default = parse(&with_tasks(
+            "[[tasks]]\nname = \"t\"\nargv = [\"true\"]\n\
+             [[tasks.params]]\nname = \"n\"\ntype = \"int\"\ndefault = \"abc\"\n",
+        ))
+        .expect_err("bad int default");
+        assert_eq!(bad_default.code, "workspace.invalid_schema");
+
+        let wrong_toml_default = parse(&with_tasks(
+            "[[tasks]]\nname = \"t\"\nargv = [\"true\"]\n\
+             [[tasks.params]]\nname = \"s\"\ntype = \"string\"\ndefault = true\n",
+        ))
+        .expect_err("bool default on string param");
+        assert_eq!(wrong_toml_default.code, "workspace.invalid_schema");
+
+        let req_mismatch = parse(&with_tasks(
+            "[[tasks]]\nname = \"t\"\nargv = [\"true\"]\n\
+             [[tasks.params]]\nname = \"s\"\ntype = \"string\"\nrequired = false\n",
+        ))
+        .expect_err("required=false without default");
+        assert_eq!(req_mismatch.code, "workspace.invalid_schema");
+
+        let req_with_default = parse(&with_tasks(
+            "[[tasks]]\nname = \"t\"\nargv = [\"true\"]\n\
+             [[tasks.params]]\nname = \"s\"\ntype = \"string\"\ndefault = \"x\"\nrequired = true\n",
+        ))
+        .expect_err("required=true with default");
+        assert_eq!(req_with_default.code, "workspace.invalid_schema");
+
+        let dup_param = parse(&with_tasks(
+            "[[tasks]]\nname = \"t\"\nargv = [\"true\"]\n\
+             [[tasks.params]]\nname = \"x\"\ntype = \"string\"\n\
+             [[tasks.params]]\nname = \"x\"\ntype = \"int\"\n",
+        ))
+        .expect_err("duplicate param");
+        assert_eq!(dup_param.code, "workspace.task_param_duplicate");
+
+        let unknown_param_key = parse(&with_tasks(
+            "[[tasks]]\nname = \"t\"\nargv = [\"true\"]\n\
+             [[tasks.params]]\nname = \"x\"\ntype = \"string\"\nextra = 1\n",
+        ))
+        .expect_err("unknown param key");
+        assert_eq!(unknown_param_key.code, "workspace.unknown_key");
+    }
+
+    #[test]
+    fn task_cache_side_effect_and_secret_rules() {
+        let secret_cache = parse(&with_tasks(
+            "[[tasks]]\nname = \"t\"\nargv = [\"true\"]\nsecrets = [\"API_KEY\"]\ncache = true\n",
+        ))
+        .expect_err("cache=true with secrets");
+        assert_eq!(secret_cache.code, "workspace.task_secret_cache_forbidden");
+
+        let side_effect_cache = parse(&with_tasks(
+            "[[tasks]]\nname = \"t\"\nargv = [\"true\"]\nside_effect = true\ncache = true\n",
+        ))
+        .expect_err("cache=true with side_effect");
+        assert_eq!(
+            side_effect_cache.code,
+            "workspace.task_side_effect_cache_forbidden"
+        );
+
+        let auto_defaults = parse(&with_tasks(
+            "[[tasks]]\nname = \"a\"\nargv = [\"true\"]\nsecrets = [\"API_KEY\"]\n\
+             [[tasks]]\nname = \"b\"\nargv = [\"true\"]\nside_effect = true\n\
+             [[tasks]]\nname = \"c\"\nargv = [\"true\"]\n",
+        ))
+        .expect("auto cache defaults");
+        assert!(!auto_defaults.tasks[0].cache);
+        assert!(!auto_defaults.tasks[1].cache);
+        assert!(auto_defaults.tasks[2].cache);
+
+        // R2: duplicate secret, default_env collision, env collision
+        let dup_secret = parse(&with_tasks(
+            "[[tasks]]\nname = \"t\"\nargv = [\"true\"]\nsecrets = [\"TOK\", \"TOK\"]\n",
+        ))
+        .expect_err("duplicate secret");
+        assert_eq!(dup_secret.code, "workspace.invalid_schema");
+
+        for reserved in [
+            "HOME",
+            "PATH",
+            "TERM",
+            "LANG",
+            "LC_ALL",
+            "TZ",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+        ] {
+            let err = parse(&with_tasks(&format!(
+                "[[tasks]]\nname = \"t\"\nargv = [\"true\"]\nsecrets = [{reserved:?}]\n"
+            )))
+            .expect_err("reserved default_env secret");
+            assert_eq!(err.code, "workspace.invalid_schema");
+        }
+
+        let env_overlap = parse(&with_tasks(
+            "[[tasks]]\nname = \"t\"\nargv = [\"true\"]\nsecrets = [\"TOKEN\"]\n\
+             [tasks.env]\nTOKEN = \"x\"\n",
+        ))
+        .expect_err("env/secrets overlap");
+        assert_eq!(env_overlap.code, "workspace.invalid_schema");
+    }
+
+    #[test]
+    fn task_templates_r1_literals_validation_and_single_pass_render() {
+        let valid = parse(&with_tasks(
+            "[[tasks]]\nname = \"t\"\n\
+             argv = [\"cmd\", \"{\\\"a\\\":{\\\"b\\\":1}}\", \"{{x}}}\", \"a}}b\", \"c}d{e\"]\n\
+             cwd = \"sub/{{x}}\"\n\
+             [tasks.env]\nJSON = \"{\\\"k\\\":\\\"{{x}}\\\"}\"\n\
+             [[tasks.params]]\nname = \"x\"\ntype = \"string\"\n",
+        ))
+        .expect("valid R1 literals and placeholders");
+        assert_eq!(valid.tasks.len(), 1);
+
+        for bad in [
+            "\"{{\"",
+            "\"{{unclosed\"",
+            "\"{{}}\"",
+            "\"{{{x}}}\"",
+            "\"{{a{b}}}\"",
+            "\"{{foo bar}}\"",
+            "\"{{foo.bar}}\"",
+            "\"{{foo}bar}}\"",
+            "\"{{unknown}}\"",
+        ] {
+            let err = parse(&with_tasks(&format!(
+                "[[tasks]]\nname = \"t\"\nargv = [\"cmd\", {bad}]\n\
+                 [[tasks.params]]\nname = \"x\"\ntype = \"string\"\n"
+            )))
+            .expect_err("invalid template");
+            assert_eq!(err.code, "workspace.task_unknown_param", "template {bad}");
+        }
+
+        let env_bad = parse(&with_tasks(
+            "[[tasks]]\nname = \"t\"\nargv = [\"cmd\"]\n[tasks.env]\nK = \"{{missing}}\"\n",
+        ))
+        .expect_err("unknown param in env");
+        assert_eq!(env_bad.code, "workspace.task_unknown_param");
+
+        let cwd_bad = parse(&with_tasks(
+            "[[tasks]]\nname = \"t\"\nargv = [\"cmd\"]\ncwd = \"{{missing}}\"\n",
+        ))
+        .expect_err("unknown param in cwd");
+        assert_eq!(cwd_bad.code, "workspace.task_unknown_param");
+
+        let mut resolved = BTreeMap::new();
+        resolved.insert("a".to_string(), "{{b}}".to_string());
+        resolved.insert("b".to_string(), "BOOM".to_string());
+        let rendered = render_task_template("{\"v\":\"{{a}}\"}}}", &resolved).expect("render");
+        assert_eq!(rendered, "{\"v\":\"{{b}}\"}}}");
+
+        assert_eq!(
+            render_task_template("{{missing}}", &resolved)
+                .expect_err("missing key")
+                .code,
+            "task.bad_param"
+        );
+        assert_eq!(
+            render_task_template("{{bad", &resolved)
+                .expect_err("unclosed")
+                .code,
+            "task.bad_param"
+        );
+    }
+
+    #[test]
+    fn task_schema_paths_duplicates_deps_cycles_and_output_conflicts_r3() {
+        let dup = parse(&with_tasks(
+            "[[tasks]]\nname = \"a\"\nargv = [\"true\"]\n\
+             [[tasks]]\nname = \"a\"\nargv = [\"true\"]\n",
+        ))
+        .expect_err("duplicate task");
+        assert_eq!(dup.code, "workspace.task_duplicate");
+
+        let unknown_key = parse(&with_tasks(
+            "[[tasks]]\nname = \"a\"\nargv = [\"true\"]\nunknown = 1\n",
+        ))
+        .expect_err("unknown task key");
+        assert_eq!(unknown_key.code, "workspace.unknown_key");
+
+        let bad_name = parse(&with_tasks(
+            "[[tasks]]\nname = \"-bad\"\nargv = [\"true\"]\n",
+        ))
+        .expect_err("bad task name");
+        assert_eq!(bad_name.code, "workspace.invalid_schema");
+
+        let empty_argv =
+            parse(&with_tasks("[[tasks]]\nname = \"a\"\nargv = []\n")).expect_err("empty argv");
+        assert_eq!(empty_argv.code, "workspace.invalid_schema");
+
+        let empty_prog = parse(&with_tasks("[[tasks]]\nname = \"a\"\nargv = [\"\"]\n"))
+            .expect_err("empty argv[0]");
+        assert_eq!(empty_prog.code, "workspace.invalid_schema");
+
+        for bad_out in ["\"dist/*\"", "\"dist/**\"", "\"dist/?\""] {
+            let err = parse(&with_tasks(&format!(
+                "[[tasks]]\nname = \"a\"\nargv = [\"true\"]\noutputs = [{bad_out}]\n"
+            )))
+            .expect_err("wildcard output");
+            assert_eq!(err.code, "workspace.invalid_schema");
+        }
+
+        let bad_glob_out = parse(&with_tasks(
+            "[[tasks]]\nname = \"a\"\nargv = [\"true\"]\noutputs = [\"../out\"]\n",
+        ))
+        .expect_err("traversal output");
+        assert_eq!(bad_glob_out.code, "workspace.invalid_glob");
+
+        for bad_cwd in ["\"\"", "\"/abs\"", "\"a\\\\b\"", "\"a/../b\"", "\"a\\nb\""] {
+            let err = parse(&with_tasks(&format!(
+                "[[tasks]]\nname = \"a\"\nargv = [\"true\"]\ncwd = {bad_cwd}\n"
+            )))
+            .expect_err("bad cwd");
+            assert_eq!(err.code, "workspace.invalid_schema");
+        }
+
+        let unknown_dep = parse(&with_tasks(
+            "[[tasks]]\nname = \"a\"\nargv = [\"true\"]\ndepends_on = [\"nope\"]\n",
+        ))
+        .expect_err("unknown dep");
+        assert_eq!(unknown_dep.code, "workspace.task_unknown_dep");
+
+        let self_cycle = parse(&with_tasks(
+            "[[tasks]]\nname = \"a\"\nargv = [\"true\"]\ndepends_on = [\"a\"]\n",
+        ))
+        .expect_err("self cycle");
+        assert_eq!(self_cycle.code, "workspace.task_cycle");
+
+        let three_cycle = parse(&with_tasks(
+            "[[tasks]]\nname = \"a\"\nargv = [\"true\"]\ndepends_on = [\"b\"]\n\
+             [[tasks]]\nname = \"b\"\nargv = [\"true\"]\ndepends_on = [\"c\"]\n\
+             [[tasks]]\nname = \"c\"\nargv = [\"true\"]\ndepends_on = [\"a\"]\n",
+        ))
+        .expect_err("3-node cycle");
+        assert_eq!(three_cycle.code, "workspace.task_cycle");
+
+        // R3: unordered tasks with overlapping outputs -> conflict
+        let conflict_exact = parse(&with_tasks(
+            "[[tasks]]\nname = \"a\"\nargv = [\"true\"]\noutputs = [\"dist\"]\n\
+             [[tasks]]\nname = \"b\"\nargv = [\"true\"]\noutputs = [\"dist/\"]\n",
+        ))
+        .expect_err("exact output conflict");
+        assert_eq!(conflict_exact.code, "workspace.task_output_conflict");
+
+        let conflict_prefix = parse(&with_tasks(
+            "[[tasks]]\nname = \"a\"\nargv = [\"true\"]\noutputs = [\"dist/\"]\n\
+             [[tasks]]\nname = \"b\"\nargv = [\"true\"]\noutputs = [\"dist/app\"]\n",
+        ))
+        .expect_err("prefix output conflict");
+        assert_eq!(conflict_prefix.code, "workspace.task_output_conflict");
+
+        // Sibling prefix ("dist" vs "dist2") is NOT a segment-prefix overlap
+        let sibling_ok = parse(&with_tasks(
+            "[[tasks]]\nname = \"a\"\nargv = [\"true\"]\noutputs = [\"dist\"]\n\
+             [[tasks]]\nname = \"b\"\nargv = [\"true\"]\noutputs = [\"dist2/app\"]\n",
+        ))
+        .expect("non-overlapping sibling prefix");
+        assert_eq!(sibling_ok.tasks.len(), 2);
+
+        // DAG-ordered tasks (transitive dependency) may overlap outputs
+        let ordered_ok = parse(&with_tasks(
+            "[[tasks]]\nname = \"a\"\nargv = [\"true\"]\noutputs = [\"dist/gen.rs\"]\n\
+             [[tasks]]\nname = \"b\"\nargv = [\"true\"]\ndepends_on = [\"a\"]\n\
+             [[tasks]]\nname = \"c\"\nargv = [\"true\"]\ndepends_on = [\"b\"]\noutputs = [\"dist/\"]\n",
+        ))
+        .expect("transitively ordered tasks allowed");
+        assert_eq!(ordered_ok.tasks.len(), 3);
     }
 }

@@ -208,33 +208,8 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &RunArgs, cwd: &Path) -> Resul
                 declared.insert(name, value);
             }
             let mut env = default_env(&declared);
-            let path = env.get("PATH").cloned().unwrap_or_default();
-            let tool = resolve_tool_in_env(&args.command[0], &path, &declared)?;
-            if RUSTUP_PROXIED_TOOLS.contains(&tool.invoked.as_str())
-                && let Some(tc_root) = xqua_os::toolchain_root(&tool.tool_path)
-            {
-                let canon_tool = std::fs::canonicalize(&tool.tool_path)
-                    .unwrap_or_else(|_| tool.tool_path.clone());
-                if let Some(tc_bin) = canon_tool.parent()
-                    && tc_bin.starts_with(&tc_root)
-                {
-                    let sep = if cfg!(windows) { ';' } else { ':' };
-                    let lead = tc_bin.to_string_lossy().into_owned();
-                    let current = env.get("PATH").cloned().unwrap_or_default();
-                    let already_leading =
-                        current.split(sep).next().is_some_and(|first| first == lead);
-                    if !already_leading {
-                        env.insert(
-                            "PATH".to_string(),
-                            if current.is_empty() {
-                                lead
-                            } else {
-                                format!("{lead}{sep}{current}")
-                            },
-                        );
-                    }
-                }
-            }
+            let tool =
+                resolve_action_tool(&args.command[0], &context.worktree, &mut env, &declared)?;
             // A gate always runs from the repository root of the session
             // worktree.
             let cwd_rel = if args.gate.is_some() {
@@ -329,18 +304,26 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &RunArgs, cwd: &Path) -> Resul
             cwd,
         )
         .map(|done| (done.spec, Outcome::Executed(done.record))),
-        (None, Some(spec)) => execute(
-            home,
-            host,
-            &spec,
-            &context,
-            args.no_cache,
-            &session_id,
-            &context.checkout,
-            &action_sandbox(&context.worktree, &spec.tool.tool_path, mode, network),
-            args.json,
-        )
-        .map(|outcome| (spec, outcome)),
+        (None, Some(spec)) => {
+            let policy = action_sandbox(&context.worktree, &spec.tool.tool_path, mode, network)
+                .unwrap_or(SandboxPolicy {
+                    mode: SandboxMode::Off,
+                    network,
+                    ..SandboxPolicy::default()
+                });
+            execute(
+                home,
+                host,
+                &spec,
+                &context,
+                args.no_cache,
+                &session_id,
+                &context.checkout,
+                &policy,
+                args.json,
+            )
+            .map(|outcome| (spec, outcome))
+        }
         (None, None) => Err(Error::invariant(
             "run.no_spec",
             "a plain run resolved no action spec",
@@ -1077,7 +1060,67 @@ pub fn human_summary(result: &RunResult) -> String {
     )
 }
 
-fn action_sandbox(workdir: &Path, tool: &Path, mode: SandboxMode, network: bool) -> SandboxPolicy {
+pub(crate) fn resolve_action_tool(
+    invoked: &str,
+    cwd_abs: &Path,
+    env: &mut BTreeMap<String, String>,
+    declared: &BTreeMap<String, String>,
+) -> Result<ToolId> {
+    let path = xqua_os::env_get(env, "PATH").unwrap_or("").to_string();
+    let mut tool = match resolve_tool_in_env(invoked, &path, declared) {
+        Ok(tool) => tool,
+        Err(first_err) => {
+            if (invoked.contains('/') || invoked.contains('\\')) && Path::new(invoked).is_relative()
+            {
+                let candidate = cwd_abs.join(invoked);
+                let mut resolved =
+                    resolve_tool_in_env(&candidate.to_string_lossy(), &path, declared)
+                        .map_err(|_| first_err)?;
+                resolved.invoked = invoked.to_string();
+                resolved
+            } else {
+                return Err(first_err);
+            }
+        }
+    };
+    if RUSTUP_PROXIED_TOOLS.contains(&tool.invoked.as_str())
+        && let Some(tc_root) = xqua_os::toolchain_root(&tool.tool_path)
+    {
+        let canon_tool =
+            std::fs::canonicalize(&tool.tool_path).unwrap_or_else(|_| tool.tool_path.clone());
+        if let Some(tc_bin) = canon_tool.parent()
+            && tc_bin.starts_with(&tc_root)
+        {
+            let sep = if cfg!(windows) { ';' } else { ':' };
+            let lead = tc_bin.to_string_lossy().into_owned();
+            let current = xqua_os::env_get(env, "PATH").unwrap_or("").to_string();
+            let already_leading = current.split(sep).next().is_some_and(|first| first == lead);
+            if !already_leading {
+                xqua_os::env_upsert(
+                    env,
+                    "PATH",
+                    if current.is_empty() {
+                        lead
+                    } else {
+                        format!("{lead}{sep}{current}")
+                    },
+                );
+            }
+        }
+    }
+    tool.invoked = invoked.to_string();
+    Ok(tool)
+}
+
+pub(crate) fn action_sandbox(
+    workdir: &Path,
+    tool: &Path,
+    mode: SandboxMode,
+    network: bool,
+) -> Option<SandboxPolicy> {
+    if mode == SandboxMode::Off {
+        return None;
+    }
     let mut ro = Vec::new();
     if let Some(dir) = xqua_os::toolchain_root(tool) {
         ro.push(dir);
@@ -1085,12 +1128,12 @@ fn action_sandbox(workdir: &Path, tool: &Path, mode: SandboxMode, network: bool)
     if let Some(dir) = xqua_os::toolchain_link_root(tool) {
         ro.push(dir);
     }
-    SandboxPolicy {
+    Some(SandboxPolicy {
         mode,
         ro_paths: ro,
         rw_paths: vec![workdir.to_path_buf()],
         optional_ro_paths: xqua_os::system_optional_ro(network),
         rw_files: vec![xqua_os::dev_null()],
         network,
-    }
+    })
 }

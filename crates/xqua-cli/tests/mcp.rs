@@ -144,12 +144,19 @@ struct McpClient {
 
 impl McpClient {
     fn spawn(home: &Path, cwd: &Path, extra_args: &[&str]) -> Self {
+        Self::spawn_env(home, cwd, extra_args, &[])
+    }
+
+    fn spawn_env(home: &Path, cwd: &Path, extra_args: &[&str], env: &[(&str, &str)]) -> Self {
         let mut cmd = command(home, cwd);
         cmd.arg("mcp")
             .args(extra_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
         let mut child = cmd.spawn().expect("spawn xqua mcp");
         let stdin = child.stdin.take().expect("stdin");
         let stdout = BufReader::new(child.stdout.take().expect("stdout"));
@@ -1253,4 +1260,180 @@ pub fn alpha_value() -> i32 {
 
     let (code, _, _) = client.close_and_wait();
     assert_eq!(code, 0);
+}
+
+#[test]
+fn test_mcp_workspace_tasks_and_secret_redaction() {
+    let dir = xqua_test_support::scratch("mcp-workspace-tasks");
+    let home = fresh_home(&dir);
+    let ws = dir.join("ws");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let secret = "mcp_secret_value_xyzzy_999";
+    write(
+        &ws.join("xqua.toml"),
+        r#"[workspace]
+schema = 1
+name = "mcp-tasks"
+members = []
+
+[[tasks]]
+name = "noisy_ok"
+argv = ["sh", "-c", "printf '{not-rpc-task-line\nNOISY_TASK_STDOUT\n%s\n' \"$1\"", "--", "{{msg}}"]
+cache = false
+
+[[tasks.params]]
+name = "msg"
+type = "string"
+default = "hello"
+
+[[tasks]]
+name = "secret_fail"
+secrets = ["MCP_API_TOKEN"]
+argv = ["sh", "-c", "printf 'STDERR_SECRET=%s\n' \"$MCP_API_TOKEN\" >&2; exit 6"]
+"#,
+    );
+
+    let repo = make_cargo_git_repo(&dir, "repo");
+    let repo_add = xqua(
+        &home,
+        &dir,
+        &["repo", "add", repo.to_str().unwrap(), "--json"],
+    );
+    ok(&repo_add, "repo add");
+    let repo_id = json_out(&repo_add)["data"]["repo_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let wsdir = dir.join("sess_ws");
+    ok(
+        &xqua(
+            &home,
+            &dir,
+            &[
+                "workspace",
+                "init",
+                wsdir.to_str().unwrap(),
+                "--name",
+                "sess-ws",
+            ],
+        ),
+        "workspace init",
+    );
+    write(
+        &wsdir.join("xqua.toml"),
+        &format!(
+            "[workspace]\nschema = 1\nname = \"sess-ws\"\nmembers = [{{ repo = \"{repo_id}\", pin = \"main\" }}]\n\n\
+             [[tasks]]\nname = \"ping\"\nargv = [\"true\"]\n"
+        ),
+    );
+    let sess_out = xqua(
+        &home,
+        &wsdir,
+        &[
+            "session",
+            "new",
+            "--workspace",
+            "sess-ws",
+            "--slug",
+            "t1",
+            "--json",
+        ],
+    );
+    ok(&sess_out, "session new");
+    let sess_id = json_out(&sess_out)["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut client = McpClient::spawn_env(
+        &home,
+        &ws,
+        &["--cwd", ws.to_str().unwrap()],
+        &[("MCP_API_TOKEN", secret)],
+    );
+    client.initialize();
+
+    // 1. xqua_discover for xqua_workspace task_ls and task_run.
+    for op in ["task_ls", "task_run"] {
+        let disc = client.call_tool("xqua_discover", json!({"tool": "xqua_workspace", "op": op}));
+        assert_eq!(disc["result"]["isError"], false, "discover {op}: {disc}");
+        assert_eq!(
+            disc["result"]["structuredContent"]["data"]["operation"]["op"],
+            op
+        );
+    }
+
+    // 2. Op prop guards (-32602).
+    for bad in [
+        json!({"op": "ls", "task": "x"}),
+        json!({"op": "status", "params": {"a": "b"}}),
+        json!({"op": "doctor", "jobs": 2}),
+        json!({"op": "task_ls", "task": "x"}),
+        json!({"op": "task_ls", "dry_run": true}),
+        json!({"op": "task_run"}),
+        json!({"op": "task_run", "task": ""}),
+        json!({"op": "task_run", "task": "noisy_ok", "params": {"bad": null}}),
+        json!({"op": "task_run", "task": "noisy_ok", "jobs": 0}),
+    ] {
+        let resp = client.call_tool("xqua_workspace", bad.clone());
+        assert_eq!(
+            resp["error"]["code"], -32602,
+            "expected -32602 for {bad}: {resp}"
+        );
+    }
+
+    // 3. task_ls via MCP.
+    let ls = client.call_tool("xqua_workspace", json!({"op": "task_ls"}));
+    assert_eq!(ls["result"]["isError"], false, "task_ls: {ls}");
+    let tasks = ls["result"]["structuredContent"]["data"]["tasks"]
+        .as_array()
+        .unwrap();
+    assert_eq!(tasks.len(), 2);
+
+    // 4. resolve_call_cwd session containment on task_ls/task_run.
+    let escape = client.call_tool(
+        "xqua_workspace",
+        json!({"op": "task_ls", "session": sess_id, "cwd": outside.to_str().unwrap()}),
+    );
+    assert_eq!(escape["result"]["isError"], true);
+    assert_eq!(
+        escape["result"]["structuredContent"]["error"]["code"],
+        "run.cwd_outside_session"
+    );
+
+    // 5. task_run with noisy stdout stays pure JSON-RPC on stdout.
+    let ok_run = client.call_tool(
+        "xqua_workspace",
+        json!({"op": "task_run", "task": "noisy_ok", "params": {"msg": "param-ok"}}),
+    );
+    assert_eq!(ok_run["result"]["isError"], false, "task_run: {ok_run}");
+    assert_eq!(ok_run["result"]["structuredContent"]["data"]["exit"], 0);
+
+    // 6. task_run on secret failure redacts secret from stderr_excerpt and waves excerpt.
+    let fail_run = client.call_tool(
+        "xqua_workspace",
+        json!({"op": "task_run", "task": "secret_fail"}),
+    );
+    assert_eq!(
+        fail_run["result"]["isError"], true,
+        "secret_fail: {fail_run}"
+    );
+    let sc = &fail_run["result"]["structuredContent"];
+    assert_eq!(sc["exit"], 6);
+    assert_eq!(sc["data"]["stderr_excerpt"], "STDERR_SECRET=[REDACTED]\n");
+    let full_json = serde_json::to_string(&fail_run).unwrap();
+    assert!(!full_json.contains(secret), "secret leaked in MCP response");
+
+    let (code, _, stderr) = client.close_and_wait();
+    assert_eq!(code, 0);
+    assert!(
+        stderr.contains("NOISY_TASK_STDOUT"),
+        "expected noisy task stdout routed to stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains(secret),
+        "secret leaked to MCP server stderr: {stderr}"
+    );
 }
