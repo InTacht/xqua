@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-12
+
 ### Added
 
 - `xqua-intel`, `xqua-engine`, `xqua-mcp`, and `xqua-cli`: add `xqua check --affected` and `xqua clippy --affected` (native pre-interning `CheckTargetKind::{Lib, LibTest, Bin, BinTest, Test}` filtering and `--via cargo` Subset Law, including `test = false` crates, `#[cfg(test)]`-only skipping without `--tests`/`--all-targets`, R10 empty-diff validation, and `xqua_build` MCP support).
@@ -17,6 +19,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 - `xqua-intel` and `xqua-cli`: bump `PARSER_VERSION` to `"syn-3.0.10-v2"` with `#[serde(default)]` backward-safe `FileSymbol` deserialization for existing `~/.xqua` homes, and add `affected_check_packages` and `affected_check_targets` to `xqua intel impact --json`.
 - `xqua-engine`: execute compiled test binaries in parallel by default up to `-j`/CPU count (with `--sequential` opt-out, coordinator-buffered non-interleaved atomic suite output, `RUST_TEST_THREADS` oversubscription budgeting, fail-fast sibling cancellation preserving primary exit codes, and sequential `rustdoc --test` doctests after binary suites).
+- `.github/workflows`, `scripts/release_notes.py`, and docs: move all CI/release jobs onto free GitHub-hosted public-repo runners with `$XQUA_HOME` `actions/cache` and docs/website fast paths, standardize on Option A single `~/.xqua` self-dogfooding and seamless home adoption, and enforce `Impact`/`Mitigation`/`Rollback` release notes on breaking changes.
 
 ### Breaking Changes
 
