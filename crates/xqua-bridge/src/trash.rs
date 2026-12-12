@@ -14,10 +14,50 @@ pub(crate) fn trash_root(home: &Home) -> PathBuf {
     home.path("state/trash/build")
 }
 
-/// Move `path` into the bridge trash. A missing path is success.
-pub(crate) fn trash(host: &Host<'_>, home: &Home, path: &Path, label: &str) -> Result<()> {
+/// Summed size of regular files under `path` (symlinks not followed).
+pub fn tree_bytes(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if !meta.is_dir() {
+        return if meta.file_type().is_symlink() {
+            0
+        } else {
+            meta.len()
+        };
+    }
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if !kind.is_symlink()
+                && let Ok(m) = entry.metadata()
+            {
+                total += m.len();
+            }
+        }
+    }
+    total
+}
+
+/// Move `path` into the bridge trash and return the staged trash path, or
+/// `None` if `path` did not exist.
+pub fn trash_now(
+    host: &Host<'_>,
+    home: &Home,
+    path: &Path,
+    label: &str,
+) -> Result<Option<PathBuf>> {
     if host.fs.metadata(path).is_err() {
-        return Ok(());
+        return Ok(None);
     }
     host.barrier()?;
     let root = trash_root(home);
@@ -28,17 +68,29 @@ pub(crate) fn trash(host: &Host<'_>, home: &Home, path: &Path, label: &str) -> R
     let dst = root.join(format!("{}-{label}-{}", host.clock.wall_ms(), &stamp[..8]));
     host.fs
         .rename(path, &dst)
-        .map_err(|e| Error::from_io("build.trash", e))
+        .map_err(|e| Error::from_io("build.trash", e))?;
+    Ok(Some(dst))
 }
 
-/// Delete trashed bridge entries older than `grace_ms`. Read-only vendor trees
-/// are made writable first.
-pub(crate) fn purge(host: &Host<'_>, home: &Home, grace_ms: u64) -> Result<()> {
+/// Move `path` into the bridge trash. A missing path is success.
+pub(crate) fn trash(host: &Host<'_>, home: &Home, path: &Path, label: &str) -> Result<()> {
+    trash_now(host, home, path, label).map(|_| ())
+}
+
+/// Delete trashed bridge entries older than `grace_ms`. Returns `(count, bytes)`.
+pub fn purge_trash(
+    host: &Host<'_>,
+    home: &Home,
+    grace_ms: u64,
+    dry_run: bool,
+) -> Result<(usize, u64)> {
     let root = trash_root(home);
     let Ok(entries) = host.fs.read_dir(&root) else {
-        return Ok(());
+        return Ok((0, 0));
     };
     let now = host.clock.wall_ms();
+    let mut removed = 0usize;
+    let mut bytes = 0u64;
     for entry in entries {
         let Some(ms) = entry
             .name
@@ -55,15 +107,25 @@ pub(crate) fn purge(host: &Host<'_>, home: &Home, grace_ms: u64) -> Result<()> {
         if !path.starts_with(&root) {
             continue;
         }
-        host.barrier()?;
-        remove_tree(&path);
+        bytes = bytes.saturating_add(tree_bytes(&path));
+        removed += 1;
+        if !dry_run {
+            host.barrier()?;
+            remove_tree(&path);
+        }
     }
-    Ok(())
+    Ok((removed, bytes))
+}
+
+/// Delete trashed bridge entries older than `grace_ms`. Read-only vendor trees
+/// are made writable first.
+pub(crate) fn purge(host: &Host<'_>, home: &Home, grace_ms: u64) -> Result<()> {
+    purge_trash(host, home, grace_ms, false).map(|_| ())
 }
 
 /// Make a tree owner-writable and remove it. Errors are ignored: a leftover is
 /// retried on the next pass.
-pub(crate) fn remove_tree(path: &Path) {
+pub fn remove_tree(path: &Path) {
     make_writable(path);
     if path.is_dir() {
         let _ = std::fs::remove_dir_all(path);

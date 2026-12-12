@@ -46,7 +46,7 @@
 - **Blobs** are addressed by `BLAKE3("xqua/blob/v1" || 0x00 || bytes)` (64 lowercase hex).
 - **Trees** are canonical sorted manifests of entries (path, blob key, executable flag) addressed by `BLAKE3("xqua/tree/v1" || 0x00 || manifest)`.
 - **Publishing**: `put_blob` and `put_tree` write into `cas/tmp`, take the rank-50 lock `cas/locks/<k[0..2]>/<k>`, check if the target already exists (returning early with zero writes if present, or rehashing and quarantining to `state/quarantine/` on mismatch), and rename into `cas/blobs/` or `cas/trees/`.
-- **Roots and GC**: Key-returning operations register roots under `state/roots/` (written via `Cas::retain` or `Cas::retain_deferred`). `xqua store gc` acquires `(20, 30, 50, 60)` in order, marks reachable roots, tree blobs, evidence-referenced keys (both legacy records and journal frames), and active packs, and moves aged unreachable objects (past `[gc].grace_secs`, default 3600 s) into `state/trash/`.
+- **Roots and GC**: Key-returning operations register roots under `state/roots/` (written via `Cas::retain` or `Cas::retain_deferred`). `xqua store gc` acquires `(20, 30, 50, 60)` in order, marks frozen roots and reachable tree manifests once under Shared rank 20 and incrementally checks newly appended `evidence/records/*` and `Kind::Evidence` journal frames (resuming via `Journal::peek(cursor, ...)`) under candidate locks, and moves aged unreachable objects (past `[gc].grace_secs`, default 3600 s) into `state/trash/`.
 
 ### Record Packs and Durable Floor
 

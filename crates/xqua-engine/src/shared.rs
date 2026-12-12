@@ -1115,7 +1115,7 @@ pub(crate) fn gc_enter(
     // A missing ledger is a full pass; its over-budget test walks once.
     let ledger = store.ledger_bytes();
     let bytes = ledger.unwrap_or_else(|| store.bytes());
-    let over = bytes > config.build_shared_budget_bytes;
+    let over = bytes > config.effective_shared_budget_bytes();
     let forced = skips >= config.build_shared_gc_busy_skips || over;
     let due = forced
         || ledger.is_none()
@@ -1266,6 +1266,45 @@ pub(crate) fn gc_try(store: &Store) -> Result<Option<GcHold>> {
         xqua_os::try_lock_file(&store.store_lock_path(), LockMode::Exclusive)?
             .map(|held| GcHold { _held: held }),
     )
+}
+
+/// Estimate `(removed_count, removed_bytes)` for cleaning `build/shared` down
+/// to `budget` without locking or mutating disk.
+pub(crate) fn preview_clean(root: &Path, budget: u64) -> (usize, u64) {
+    if !root.is_dir() {
+        return (0, 0);
+    }
+    let store = Store {
+        root: root.to_path_buf(),
+    };
+    let mut removed = 0usize;
+    let mut reclaimed = 0u64;
+    for sub in ["tmp", "scratch", "trash"] {
+        if let Ok(entries) = std::fs::read_dir(root.join(sub)) {
+            for entry in entries.flatten() {
+                removed += 1;
+                reclaimed = reclaimed.saturating_add(xqua_bridge::tree_bytes(&entry.path()));
+            }
+        }
+    }
+    let by_use = store.entries_by_use();
+    let entries_with_sizes: Vec<(PathBuf, u64)> = by_use
+        .into_iter()
+        .map(|(_, path, _)| {
+            let size = xqua_bridge::tree_bytes(&path);
+            (path, size)
+        })
+        .collect();
+    let mut remaining: u64 = entries_with_sizes.iter().map(|(_, s)| *s).sum();
+    for (_, size) in entries_with_sizes {
+        if remaining <= budget {
+            break;
+        }
+        remaining = remaining.saturating_sub(size);
+        removed += 1;
+        reclaimed = reclaimed.saturating_add(size);
+    }
+    (removed, reclaimed)
 }
 
 #[cfg(test)]

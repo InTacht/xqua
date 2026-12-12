@@ -122,6 +122,26 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Effective native engine dir budget, capped by `[gc] budget_bytes`.
+    pub fn effective_engine_dir_budget_bytes(&self) -> u64 {
+        self.build_engine_dir_budget_bytes.min(self.gc_budget_bytes)
+    }
+
+    /// Effective shared build store budget, capped by `[gc] budget_bytes`.
+    pub fn effective_shared_budget_bytes(&self) -> u64 {
+        self.build_shared_budget_bytes.min(self.gc_budget_bytes)
+    }
+
+    /// Effective bridge build dir budget, capped by `[gc] budget_bytes`.
+    pub fn effective_build_dir_budget_bytes(&self) -> u64 {
+        self.build_dir_budget_bytes.min(self.gc_budget_bytes)
+    }
+
+    /// Effective joint engine + bridge + shared budget, capped by `[gc] budget_bytes`.
+    pub fn effective_joint_dir_budget_bytes(&self) -> u64 {
+        self.build_joint_dir_budget_bytes.min(self.gc_budget_bytes)
+    }
+
     /// Parse `config.toml`. Returns the config plus warnings for unknown keys.
     pub fn parse(bytes: &[u8]) -> Result<(Self, Vec<String>)> {
         let text = std::str::from_utf8(bytes)
@@ -546,5 +566,23 @@ mod tests {
         assert_eq!(rendered, defaults);
         assert!(Config::parse(b"[intel]\nbudget_bytes = -1\n").is_err());
         assert!(Config::parse(b"[intel]\nmax_commits = \"two\"\n").is_err());
+    }
+
+    #[test]
+    fn test_effective_budgets_capped_by_gc_budget() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.effective_engine_dir_budget_bytes(), 10 * GIB);
+        assert_eq!(cfg.effective_shared_budget_bytes(), 10 * GIB);
+        assert_eq!(cfg.effective_build_dir_budget_bytes(), 10 * GIB);
+        assert_eq!(cfg.effective_joint_dir_budget_bytes(), 10 * GIB);
+
+        let (small_gc, _) = Config::parse(b"[gc]\nbudget_bytes = 512\n").expect("parse");
+        assert_eq!(small_gc.effective_engine_dir_budget_bytes(), 512);
+        assert_eq!(small_gc.effective_shared_budget_bytes(), 512);
+        assert_eq!(small_gc.effective_build_dir_budget_bytes(), 512);
+        assert_eq!(small_gc.effective_joint_dir_budget_bytes(), 512);
+
+        cfg.build_engine_dir_budget_bytes = 128;
+        assert_eq!(cfg.effective_engine_dir_budget_bytes(), 128);
     }
 }

@@ -949,6 +949,27 @@ impl PreparedEngine {
             .unwrap_or_else(|| predicted.label());
         let ended_at = host.clock.wall_ms();
         let confirmed = root_confirm.join()?;
+        let engine_budget = config.effective_engine_dir_budget_bytes();
+        let over_budget = receipt::read_owner_bytes(home, &plan.enginekey)
+            .is_some_and(|bytes| bytes > engine_budget);
+        let pruned = if executed > 0 || shared_hits > 0 || over_budget {
+            let done: Vec<bool> = co.states.iter().map(|s| *s == State::Done).collect();
+            let (did_prune, prune_notes) = crate::generations::record_and_prune(
+                host,
+                home,
+                &plan,
+                &layout,
+                &done,
+                executed,
+                shared_hits,
+                ended_at,
+                engine_budget,
+            )?;
+            notes.extend(prune_notes);
+            did_prune
+        } else {
+            false
+        };
         let written = receipt::write(
             host,
             home,
@@ -959,6 +980,7 @@ impl PreparedEngine {
                 executed,
                 fresh,
                 racy,
+                pruned,
                 noop_ms,
                 started_at,
                 ended_at,

@@ -27,6 +27,13 @@ pub(crate) fn owner_path(home: &Home, enginekey: &str) -> PathBuf {
         .join(format!("{enginekey}.json"))
 }
 
+pub(crate) fn read_owner_bytes(home: &Home, enginekey: &str) -> Option<u64> {
+    std::fs::read(owner_path(home, enginekey))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Owner>(&bytes).ok())
+        .map(|owner| owner.bytes)
+}
+
 /// Summed file bytes below `dir` (symlinks not followed).
 pub(crate) fn tree_bytes(dir: &Path) -> u64 {
     let mut total = 0;
@@ -57,6 +64,7 @@ pub(crate) struct Facts<'a> {
     pub(crate) executed: usize,
     pub(crate) fresh: usize,
     pub(crate) racy: usize,
+    pub(crate) pruned: bool,
     pub(crate) noop_ms: u64,
     pub(crate) started_at: u64,
     pub(crate) ended_at: u64,
@@ -111,7 +119,7 @@ pub(crate) fn write(
     // takes the later of `last_used_ms` and the mtime). Anything else, or a
     // failed refresh, rewrites it durably.
     let refreshed = match previous {
-        Some(prev) if facts.executed == 0 => {
+        Some(prev) if facts.executed == 0 && !facts.pruned => {
             owner.bytes = prev.bytes;
             owner.last_used_ms = prev.last_used_ms;
             prev == owner
@@ -124,7 +132,7 @@ pub(crate) fn write(
         _ => false,
     };
     if !refreshed {
-        if facts.executed > 0 || owner.bytes == 0 {
+        if facts.executed > 0 || facts.pruned || owner.bytes == 0 {
             owner.bytes = tree_bytes(&plan.engine_dir);
         }
         owner.last_used_ms = facts.ended_at;

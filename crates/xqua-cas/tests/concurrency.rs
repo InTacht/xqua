@@ -661,3 +661,85 @@ fn test_cas_wait_renews_lock_deadline() {
     result.expect("the wait renews its deadline");
     assert_eq!(cas.get_record(&key).expect("record"), b"payload");
 }
+
+#[test]
+fn test_campaign_evidence_append_vs_gc() {
+    let f = sim_fixture(0);
+    let payload = b"evidence-raced-blob";
+    let key = blob_key(payload);
+    {
+        let host = Host {
+            fs: &f.fs,
+            clock: &f.clock,
+            fp: &f.faults,
+        };
+        Cas::new(&f.home, &host).put_blob(payload).expect("blob");
+    }
+    let shared = pause_state();
+    // Pause right after mark_initial() finishes, when GC starts listing blobs.
+    let hook = HookFs {
+        inner: &f.fs,
+        pause: Pause::ReadDir(f.home.path("cas/blobs")),
+        shared: Arc::clone(&shared),
+    };
+    let hook_ref = &hook;
+    let fs_ref = &f.fs;
+    let home = &f.home;
+    let clock = &f.clock;
+    let faults = &f.faults;
+    std::thread::scope(|scope| {
+        let gc = scope.spawn(move || {
+            let host = Host {
+                fs: hook_ref,
+                clock,
+                fp: faults,
+            };
+            Cas::new(home, &host).gc(false).expect("gc")
+        });
+        wait_paused(&shared);
+        // Append a durable evidence frame referencing `key` while GC holds rank 20/30.
+        let host = Host {
+            fs: fs_ref,
+            clock,
+            fp: faults,
+        };
+        let journal = xqua_cas::journal::Journal::new(home, &host);
+        let mut drafted = false;
+        let appended = journal
+            .append(&mut |tail| {
+                if drafted {
+                    return Ok(None);
+                }
+                drafted = true;
+                let seq = tail.vs + 1;
+                Ok(Some(xqua_cas::journal::Draft::evidence(
+                    "ev-race",
+                    serde_json::json!({
+                        "id": "ev-race",
+                        "seq": seq,
+                        "prev": tail.vid,
+                        "body": {"blob": key.as_str()}
+                    }),
+                )))
+            })
+            .expect("append evidence");
+        xqua_cas::journal::commit(fs_ref, &appended).expect("commit evidence");
+        release_pause(&shared);
+        let report = gc.join().expect("gc thread");
+        assert!(
+            !report.removed.iter().any(|e| e.contains(key.as_str())),
+            "GC must retain a blob whose evidence frame appended mid-sweep: {report:?}"
+        );
+    });
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let cas = Cas::new(&f.home, &host);
+    assert_eq!(
+        cas.get_blob(&xqua_cas::BlobKey::parse(key).expect("key"))
+            .expect("blob kept"),
+        payload
+    );
+}
