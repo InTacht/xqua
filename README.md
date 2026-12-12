@@ -6,13 +6,14 @@
 
 `xqua` is InTacht's developer toolchain for the AI era: a content-addressed workspace, session, action, and Rust build/test toolchain backed by deterministic simulation and a tamper-evident journal.
 
-## Capabilities (v0.1.0)
+## Capabilities (v0.3.3)
 
-- **Native Rust build & test (`build`, `check`, `test`, `clippy --via cargo`)**: Content-keyed compilation, build-script caching, pipelined rustc execution, FIFO jobserver scheduling, doctests, sequential test execution, cross-checkout shared registry output store (`build/shared/`), and a `--via cargo` compatibility bridge.
-- **Rust lock & registry (`fetch`, `lock`, `toolchain`)**: Byte-identical `Cargo.lock` v3/v4 serialization, parallel sparse crates.io fetching with dual SHA-256 verification and safe tar extraction into CAS trees, and `xqua.lock` toolchain pinning.
-- **Workspaces & gated sessions (`workspace`, `repo`, `session`)**: Multi-repo `xqua.toml` workspaces, isolated bare git mirrors, crash-recoverable session state machine (`pending.json`), and fast-forward landing gated by required checks and separate review-session approvals.
-- **Action runner, evidence & daemon (`run`, `evidence`, `events`, `daemon`)**: Framed BLAKE3 action caching, process-tree supervision, sealed hash-chained evidence records, replayable event logs (`v1:<seq>`), and an optional Unix-socket scheduler daemon (`xquad`) with per-session fairness.
-- **Home, CAS & simulation (`home`, `store`, `doctor`, `sim`, `upgrade`, `version`)**: Version-2 home layout, BLAKE3 blobs/trees/record packs, unified append-only run journal with a write-ahead barrier and prefix-preserving repair (`store verify --repair-journal`), deterministic simulation (`xqua sim`), and self-update via GitHub Releases (`xqua upgrade`).
+- **Native Rust build, clippy, fmt, exec & test (`build`, `check`, `test`, `clippy`, `fmt`, `exec`, `xtask`, `clean`)**: Content-keyed compilation across Linux, macOS Apple Silicon, and Windows; native `clippy-driver` linting, Landlock-isolated `cargo fmt`, custom profiles and `--target` cross-compilation (`cdylib`/`staticlib`/WASM), build-script caching, pipelined rustc execution, FIFO/Win32 jobserver scheduling, doctests, live stderr `--progress`, cross-checkout shared registry output store (`build/shared/`), `[gc].budget_bytes` enforcement with per-slot generation pruning and `xqua clean`, plus a `--via cargo` compatibility bridge.
+- **Rust lock & registry (`fetch`, `lock`, `toolchain`)**: Byte-identical `Cargo.lock` v3/v4 serialization (`lock --check` and sandboxed `lock --update`), parallel sparse crates.io fetching with dual SHA-256 verification and safe tar extraction into CAS trees, and Cargo-optional `xqua.lock` toolchain pinning.
+- **Workspaces & gated sessions (`workspace`, `repo`, `session`)**: Multi-repo `xqua.toml` workspaces, isolated bare git mirrors, `[scope]` `protected` and `high_risk` path globs (requiring 2 distinct review sessions for high-risk diffs), crash-recoverable session state machine (`pending.json`), `session reconcile` for PR-merged branches, and fast-forward gated landing.
+- **Agentic intelligence, MCP & loop packs (`intel`, `mcp`, `loops`, `agents`)**: Offline per-commit Rust `syn` symbol index with live worktree overlay (`xqua intel {index,symbols,impact}`) and `xqua test --affected`; pure stdio MCP server (`xqua mcp`) with a `8,192`-byte 7-tool progressive `xqua_discover` catalog, `32,768`-byte compact JSON responses, CAS log offload, and session confinement; content-addressed loop packs (`xqua loops {install,ls,verify}`) and byte-budgeted projections for `claude`, `cursor`, `agents-md`, and `copilot` (`xqua agents sync`).
+- **Action runner, sandbox, evidence & daemon (`run`, `evidence`, `events`, `daemon`)**: Framed BLAKE3 action caching, Linux Landlock default-deny filesystem and `network=false` sandboxing, host-wide `[jobs]` CPU/RAM slots, process-tree supervision, sealed hash-chained evidence records, replayable event logs (`v1:<seq>`), and an optional Unix-socket scheduler daemon (`xquad`) with per-session fairness.
+- **Home, CAS & simulation (`home`, `store`, `doctor`, `sim`, `upgrade`, `version`)**: Version-2 home layout, BLAKE3 blobs/trees/record packs, O(N) `store gc`, unified append-only run journal with a write-ahead barrier (`2` fsyncs on warm no-op) and prefix-preserving repair (`store verify --repair-journal`), deterministic simulation (`xqua sim`), and self-update via GitHub Releases (`xqua upgrade`).
 
 ## Platforms
 
@@ -43,10 +44,10 @@ Install a SHA-256 verified `xqua` binary on Linux (`x86_64`, `arm64`), macOS (`a
 ```yaml
 - uses: InTacht/xqua@v0
   with:
-    version: latest # or a pinned SemVer tag such as 0.1.5
+    version: latest # or a pinned SemVer tag such as 0.3.3
 ```
 
-`@v0` floats to the latest `v0.x` release; pin an exact tag (`InTacht/xqua@v0.1.5`) or a 40-character commit SHA when you need an immutable action ref. Set `cache: 'false'` in security-sensitive workflows to verify the archive against `SHA256SUMS` on every run instead of restoring from `actions/cache`.
+`@v0` floats to the latest `v0.x` release; pin an exact tag (`InTacht/xqua@v0.3.3`) or a 40-character commit SHA when you need an immutable action ref. Set `cache: 'false'` in security-sensitive workflows to verify the archive against `SHA256SUMS` on every run instead of restoring from `actions/cache`.
 
 ### Build from source
 
@@ -54,7 +55,7 @@ With a stable Rust toolchain (1.97 or newer) installed through rustup:
 
 ```sh
 git clone https://github.com/InTacht/xqua && cd xqua
-cargo build --release -p xqua-cli
+make bootstrap
 ./target/release/xqua version
 ```
 
@@ -76,12 +77,27 @@ xqua sim --suite all --json
 xqua lock --check                         # verify canonical Cargo.lock v3/v4 formatting
 xqua fetch                                # fetch locked crates.io sources into CAS
 xqua toolchain resolve --channel stable   # adopt an installed toolchain and pin it in xqua.lock
+xqua fmt --toolchain nightly --all --check # check formatting under toolchain and Landlock isolation
+xqua clippy --workspace --all-targets -- -D warnings # native lint via clippy-driver
 xqua check --workspace                    # native content-keyed check
 xqua build --workspace                    # native content-keyed build + bin uplift
-xqua test --workspace                     # native unit, integration, and doctests
+xqua test --workspace --affected          # native unit, integration, and doctests (AST-pruned)
+xqua clean                                # reclaim unused workspace and shared build generations
 ```
 
 Run these in a Cargo workspace that has a `Cargo.lock` (`cargo generate-lockfile` creates one after `cargo new`). A project with a `rust-toolchain.toml` can drop `--channel`; without one, the channel recorded in `xqua.lock` by `--channel` is what `check`, `build`, and `test` use. Commit `xqua.lock` with `Cargo.lock`: a session worktree is checked out from committed history, so a pin that is not committed is not there. Nothing is downloaded: the channel must already be installed with rustup.
+
+### Agentic intelligence, MCP, and loop packs
+
+```sh
+xqua intel index                          # build per-commit symbol index + live worktree overlay
+xqua intel symbols --public --limit 50    # query workspace Rust symbols deterministically
+xqua intel impact --json                  # compute affected packages and test targets
+xqua agents sync --target claude,cursor,agents-md --check # verify byte-budgeted agent projections
+xqua mcp                                  # start the stdio MCP server (7 tools, progressive discovery)
+```
+
+`xqua mcp` exposes a closed 7-tool catalog capped at `8,192` bytes with `xqua_discover`, canonical sorted JSON (`32,768`-byte compact result cap, `8,192`-byte diagnostic excerpt cap with raw logs offloaded to CAS), and session worktree confinement.
 
 ### Workspaces and gated sessions
 
@@ -160,6 +176,15 @@ Building with `--no-default-features` omits the `sim` subcommand (`xqua check -p
 | `crates/xqua-loops` | Content-addressed loop pack store, byte-budget enforcement, and deterministic workspace agent projections (`xqua loops`, `xqua agents sync`). |
 | `crates/xqua-mcp` | Pure deterministic stdio MCP protocol, 7-tool catalog, `xqua_discover`, and byte-budget truncation (`xqua mcp`). |
 | `crates/xqua-test-support` | Test-only isolated homes, lock fixtures, and `std`-only HTTP/1.1 fixture registry. |
+
+## Planned Ecosystems (Not Yet Shipped)
+
+`xqua` currently ships for **Rust**. Its OS seam (`xqua-os`), CAS and run journal (`xqua-cas`, `xqua-record`), git bare stores and gated sessions (`xqua-git`, `xqua-session`), action scheduler (`xqua-build`, `xquad`), MCP facade (`xqua-mcp`), and loop packs (`xqua-loops`) are language-agnostic by design, and the following ecosystem integrations are **planned (not yet shipped)**:
+
+- **TypeScript and JavaScript**: `package.json` and `pnpm-lock.yaml` verification, CAS hardlinked package trees, Node/Bun toolchain adoption, content-keyed build/test/lint actions, and TS/JS parsing in `xqua-intel`.
+- **Python**: `pyproject.toml` and standard lockfile (`pylock.toml` / `uv.lock`) CAS wheel/source storage, hardlinked isolated virtualenvs per lock digest, hermetic test/lint execution, and Python parsing in `xqua-intel`.
+- **Go**: `go.mod` / `go.sum` CAS module stores (`network=false` compatible), adopted Go toolchain pins, content-keyed build/test actions, and Go parsing in `xqua-intel`.
+- **Cross-language workspace graph**: typed `[[tasks]]` in `xqua.toml` (`inputs` / `outputs`) connecting Rust, TypeScript, Python, and Go build/test targets in one `--affected` dependency graph, alongside cross-worktree path-crate sharing, macOS/Windows sandboxing, signed approvals, CAS session snapshots, and remote shared CAS.
 
 ## Documentation
 

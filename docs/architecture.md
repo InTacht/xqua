@@ -225,3 +225,7 @@ Additional rules:
 - **Requests and responses**: Requests are `submit_action`, `cancel_action`, `subscribe_events {since}`, `status`, and `shutdown`. Responses are `queued`, `attached`, `stdout`, `stderr`, `result`, `event`, `status`, and `error {code, message}`. Live `stdout`/`stderr` chunks are transmitted as `data_hex` so arbitrary byte splits and non-UTF-8 output remain exact.
 - **Fairness and fallback**: `xquad` queues actions FIFO per session and schedules round-robin across active sessions, capping any single session at `max(1, max_jobs / active_sessions)` while another session waits. `xqua run` uses `xquad` when running and falls back to the local file-lock scheduler on connection failure. If `xquad` dies mid-action, the closed death pipe causes each action supervisor to terminate its process group and release its rank-28 lock so callers can retry locally.
 - **Availability**: Unix only (`daemon.unsupported` on non-Unix platforms).
+
+## Planned Ecosystems (Not Yet Shipped)
+
+Rust (`xqua-eco-rust`, `xqua-fetch`, `xqua-bridge`, `xqua-engine`) is the sole shipped language ecosystem today. The underlying OS seam, BLAKE3 CAS, run journal, bare git mirrors, gated sessions, action scheduler, MCP protocol (`xqua-mcp`), and loop pack store (`xqua-loops`) are language-agnostic, and **TypeScript/JavaScript, Python, and Go** ecosystem crates plus multi-language `xqua-intel` frontends are planned atop the same core (none are shipped yet).
