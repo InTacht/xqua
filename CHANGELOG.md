@@ -7,16 +7,20 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-12
+
 ### Added
 
 - `xqua-build`, `xqua-engine`, and `xqua-cli`: add deterministic compiler diagnostic cascade compression (`DiagnosticsReport` with conservation-preserving deduplication across `lib`/`lib --test`, root-cause error priority ranking, noise stripping, and per-`(file, code)` cascade caps) in `--json` envelopes and build receipts, while skipping `.diag` reads on clean warm no-ops (`EMPTY_DIAG_BLOB`).
 - `xqua-build` and `xqua-engine`: extract structured `TestFailureDiff` (`left`, `right`, `panic_location`, `message`) from parallel/sequential `libtest` suites and `rustdoc --test` doctest failures while keeping `TestSummary` fields unchanged.
 - `xqua-engine`, `xqua-mcp`, and `xqua-cli`: add transactional `xqua fix --machine-applicable` (CLI and `xqua_build(op="fix")` with `clippy` and `dry_run` options), supporting `--affected`/`--base`, `[scope].protected` enforcement (session `protected_globs` and `xqua.toml`), symlink/macro/UTF-8/conflict filtering, bounded 4-iteration convergence, `EventLog` recording, and atomic byte-and-mode snapshot rollback on regression (`fix.rolled_back`), apply failure, or cancellation.
-- `xqua-workspace`, `xqua-mcp`, and `xqua-cli`: add declarative `[[tasks]]` and typed `[[tasks.params]]` pipelines in `xqua.toml` with `xqua task ls|run` and `xqua_workspace` MCP (`task_ls`, `task_run`) parity, featuring single-pass `{{param}}` substitution, topological `WAIT` wave barriers with parallel execution and fail-fast cancellation, CAS caching with symlink-safe and `[scope].protected`-checked atomic output restoration, and ephemeral non-persisted secret execution with streaming redaction.
+- `xqua-workspace`, `xqua-mcp`, and `xqua-cli`: add declarative `[[tasks]]` and typed `[[tasks.params]]` pipelines in `xqua.toml` with `xqua task ls|run` and `xqua_workspace` MCP (`task_ls`, `task_run`) parity, featuring single-pass `{{param}}` substitution preserving literal single braces, topological `WAIT` wave barriers with parallel execution and fail-fast cancellation, CAS caching with symlink-safe and `[scope].protected`-checked atomic output restoration, and ephemeral non-persisted secret execution with streaming sliding-tail redaction.
 
 ### Changed
 
 - `xqua-cli` (`xqua mcp`): project `diagnostics` directly in compact `xqua_build` responses and restrict `stderr_excerpt` to ANSI-stripped non-JSON stderr (such as linker errors, `build.rs` panics, or diff-less test aborts) instead of dumping raw `rustc` JSONL lines.
+- `website/public/index.html`, `README.md`, and `docs/`: refresh site and documentation to reflect shipped `v0.4.0` Wave 1 features (`F.15` path-crate sharing, parallel `xqua test`, `check|clippy --affected`, `xqua intel context`, diagnostic compression + `xqua fix`, and `F.17` `[[tasks]]`) and the Wave 2-4 roadmap.
+- Compatibility & Home Adoption: backward compatible with existing `v0.3.x` `~/.xqua` homes (`xqua.toml` without `[[tasks]]` parses unchanged and cached homes adopt without migration conflicts; `xqua upgrade --major` crosses the `0.3.x -> 0.4.0` minor boundary).
 
 ## [0.3.4] - 2026-12-12
 
