@@ -261,21 +261,21 @@ xqua session land &lt;session_id&gt;</code></pre>
     <div class="cards3">
       <article data-r>
         <span class="mono">xqua-intel</span>
-        <h3>Offline symbol graph and <code>--affected</code> testing.</h3>
-        <p>Per-commit <code>syn</code> symbol indexes under <code>&lt;home&gt;/intel/commits/</code> combine with an in-memory live worktree overlay so <code>xqua intel symbols</code> and <code>impact</code> answer blast-radius queries in one call. Span-independent non-test AST hashing (<code>xqua/intel-nontest/v1</code>) lets <code>xqua test --affected</code> skip unaffected crates and binaries while conservatively widening on macros and build scripts.</p>
-        <span class="chip a">xqua test --affected</span>
+        <h3>Offline symbol graph and <code>--affected</code> builds.</h3>
+        <p>Per-commit <code>syn</code> symbol indexes under <code>&lt;home&gt;/intel/commits/</code> combine with an in-memory live worktree overlay. <code>xqua intel context &lt;symbol&gt;</code> extracts byte-budgeted 1-hop caller/callee cones, while <code>check</code>, <code>clippy</code>, and <code>test --affected</code> skip unaffected crates cleanly.</p>
+        <span class="chip a">--affected &amp; context</span>
       </article>
       <article data-r style="--d:100ms">
-        <span class="mono">xqua-mcp</span>
-        <h3>7 tools in an 8 KiB catalog, zero stdout noise.</h3>
-        <p><code>xqua mcp</code> serves JSON-RPC 2.0 over stdio from a pure <code>#![forbid(unsafe_code)]</code> protocol crate. <code>tools/list</code> stays capped at <code>8,192</code> bytes via progressive <code>xqua_discover</code> schema loading. Compact tool responses cap at <code>32,768</code> bytes (<code>8,192</code>-byte log excerpts) while raw diagnostics remain content-addressed in CAS, confined to the active session worktree.</p>
-        <span class="chip c">progressive discovery</span>
+        <span class="mono">xqua-mcp &amp; fix</span>
+        <h3>7-tool 8 KiB catalog, compressed diffs &amp; fixes.</h3>
+        <p><code>xqua mcp</code> serves pure <code>#![forbid(unsafe_code)]</code> JSON-RPC over stdio with <code>tools/list</code> capped at <code>8,192</code> bytes and CAS log offload. Root-cause diagnostic compression, <code>TestFailureDiff</code> parsing, and transactional <code>xqua fix --machine-applicable</code> reduce cascade token noise cleanly.</p>
+        <span class="chip c">compress &amp; fix</span>
       </article>
       <article data-r style="--d:200ms">
-        <span class="mono">xqua-loops</span>
-        <h3>Content-addressed loop packs and byte budgets.</h3>
-        <p><code>xqua loops install|ls|verify</code> stores agent workflows under SHA-256 pack digests (<code>xqua/loop-pack/v1</code>) and enforces explicit byte budgets across prompts, skills, agents, rules, and <code>AGENTS.md</code>. <code>xqua agents sync --check</code> keeps projections in sync across <code>claude</code>, <code>cursor</code>, <code>agents-md</code>, and <code>copilot</code>.</p>
-        <span class="chip">xqua agents sync</span>
+        <span class="mono">xqua loops &amp; tasks</span>
+        <h3>Loop packs &amp; typed <code>[[tasks]]</code> pipelines.</h3>
+        <p><code>xqua loops</code> stores instruction packs under SHA-256 digests with strict byte budgets (<code>xqua agents sync</code>). Typed <code>[[tasks]]</code> in <code>xqua.toml</code> run parallel DAG waves behind <code>WAIT</code> barriers, restore declared CAS outputs with containment checks, and scrub ephemeral secrets live.</p>
+        <span class="chip">WAIT barriers &amp; sync</span>
       </article>
     </div>
     <div class="split gap">
@@ -295,21 +295,19 @@ xqua session land &lt;session_id&gt;</code></pre>
           <span class="win-title">intelligence, affected tests, sync, and MCP</span>
           <button class="copybtn" type="button" data-copy="codeAgent">Copy</button>
         </div>
-<pre class="code" tabindex="0" role="region" aria-label="Agentic CLI and MCP commands"><code id="codeAgent"><span class="c"># index commit HEAD + live worktree edits and query impact</span>
-xqua intel index
-xqua intel symbols --public --limit 50
+<pre class="code" tabindex="0" role="region" aria-label="Agentic CLI and MCP commands"><code id="codeAgent"><span class="c"># query offline symbol graph, byte-budgeted cone, and impact</span>
+xqua intel context compute_impact --budget-bytes 2048 --json
 xqua intel impact --json
 
-<span class="c"># compile and run only targets affected by current edits</span>
+<span class="c"># check, lint, auto-fix, or test only targets affected by edits</span>
+xqua check --workspace --affected
+xqua fix --machine-applicable --affected
 xqua test --workspace --affected
 
-<span class="c"># verify instruction byte budgets and projection drift</span>
-xqua loops verify
-xqua agents sync --target claude,cursor,agents-md --check
-
-<span class="c"># launch token-budgeted stdio MCP server pinned to a session</span>
+<span class="c"># run typed [[tasks]] pipelines with WAIT barriers and MCP</span>
+xqua task run build --param target=prod
 xqua mcp --in &lt;session_id&gt;</code></pre>
-        <div class="code-note"><span>Section E · v0.3.0+</span><span>#![forbid(unsafe_code)] MCP facade</span></div>
+        <div class="code-note"><span>v0.4.0+ Agentic Stack</span><span>#![forbid(unsafe_code)] MCP facade</span></div>
       </div>
     </div>
   </div>
@@ -337,13 +335,13 @@ xqua mcp --in &lt;session_id&gt;</code></pre>
       <div class="copy" data-r>
         <span class="figtag"><i>cache</i> one store per home</span>
         <h3>The cache belongs to the home, not the checkout.</h3>
-        <p>Compiled registry libraries, proc-macros, build-script binaries, and build-script outputs are shared in <code>&lt;home&gt;/build/shared/</code> across every checkout and session sharing a home and <code>Cargo.lock</code> bytes. Path packages and test targets currently stay scoped to their checkout.</p>
+        <p>Compiled registry libraries, proc-macros, path packages (libraries, binaries, and build scripts), build-script binaries, and build-script outputs are shared in <code>&lt;home&gt;/build/shared/</code> across checkouts and sessions sharing one home. Compile-time workspace paths normalize cleanly via <code>--remap-path-prefix</code>, and bounded parallel <code>xqua test</code> executes compiled binaries concurrently.</p>
         <ul class="facts">
-          <li><b>01</b><span><strong>Native build, check, test, clippy &amp; exec</strong>: <code>clippy-driver</code> lints natively with <code>clippy.toml</code> keying; <code>exec</code> and <code>xtask</code> build one binary and run it lock-free.</span></li>
-          <li><b>02</b><span><strong>Custom profiles, crate types &amp; cross targets</strong>: supports <code>--profile &lt;name&gt;</code>, root <code>cdylib</code>/<code>staticlib</code>, and single-target <code>--target &lt;triple&gt;</code> such as <code>wasm32-unknown-unknown</code>.</span></li>
+          <li><b>01</b><span><strong>Native check, clippy, fix, test &amp; exec</strong>: <code>clippy-driver</code> lints natively; <code>xqua fix --machine-applicable</code> rolls back automatically on regression; <code>test</code> runs suites in parallel by default.</span></li>
+          <li><b>02</b><span><strong>Affected checks, custom profiles &amp; cross targets</strong>: <code>check|clippy|test --affected</code> skip untouched crates; supports custom profiles, <code>cdylib</code>/<code>staticlib</code>, and <code>--target</code> WASM.</span></li>
           <li><b>03</b><span><strong>Sandboxed fmt, lock update &amp; <code>--via cargo</code></strong>: <code>xqua fmt</code> and <code>xqua lock --update</code> run under Landlock isolation; <code>--via cargo</code> covers unsupported Cargo surfaces.</span></li>
           <li><b>04</b><span><strong>Cargo-less toolchain adoption &amp; sparse fetch</strong>: <code>xqua fetch</code> checks dual SHA-256 hashes into CAS trees; <code>xqua toolchain resolve</code> adopts <code>bin/rustc</code> even when <code>bin/cargo</code> is absent.</span></li>
-          <li><b>05</b><span><strong>Live progress &amp; bounded disk</strong>: throttled pure-ASCII <code>--progress</code> on stderr, <code>[gc].budget_bytes</code> ceiling enforcement, per-slot <code>generations.json</code> pruning, and <code>xqua clean</code>.</span></li>
+          <li><b>05</b><span><strong>Live progress, diff compression &amp; bounded disk</strong>: pure-ASCII <code>--progress</code>, deduplicated cascade errors, <code>TestFailureDiff</code> summaries, and <code>[gc].budget_bytes</code> pruning via <code>xqua clean</code>.</span></li>
         </ul>
       </div>
       <div class="window" data-r style="--d:140ms">
@@ -523,21 +521,21 @@ xqua clean --keep-latest 2          <span class="c"># trim old engine build gene
   <div class="sec-body">
     <div class="cards3">
       <article data-r>
-        <span class="mono">planned</span>
-        <h3>Path-crate sharing &amp; deeper agent speed.</h3>
-        <p>Share eligible path-package builds across worktrees alongside registry crates, expand <code>--affected</code> to <code>check</code> and <code>clippy</code>, add byte-budgeted <code>xqua intel context</code> slicing, and compress cascading compiler errors with transactional <code>xqua fix</code>.</p>
+        <span class="mono">wave 2 · planned</span>
+        <h3>Cross-platform sandboxes, signed approvals &amp; verification.</h3>
+        <p>Add native macOS Seatbelt and Windows AppContainer/Job sandboxing to match Linux Landlock, Ed25519-signed review approvals, and two-phase user-space build input verification.</p>
         <span class="chip a">planned · not shipped</span>
       </article>
       <article data-r style="--d:100ms">
-        <span class="mono">planned</span>
-        <h3>Cross-platform sandboxes, signed approvals &amp; tasks.</h3>
-        <p>Add native macOS Seatbelt and Windows sandboxing to match Linux Landlock, Ed25519-signed review approvals, typed <code>xqua.toml</code> tasks, user-space input verification, and O(1) CAS session snapshots.</p>
+        <span class="mono">wave 3 · planned</span>
+        <h3><code>xqua &#123;test, sim, prove&#125;</code>, CAS snapshots &amp; remote cache.</h3>
+        <p>Unify Rust correctness around O(1) CAS session snapshots, hot graph daemonization, remote shared CAS, and <code>xqua prove</code> combining CAS-cached fuzzing, simulation harnesses, and Lean proof checks.</p>
         <span class="chip">planned · not shipped</span>
       </article>
       <article data-r style="--d:200ms">
-        <span class="mono">planned</span>
-        <h3>TypeScript/JS, Python, Go &amp; remote cache.</h3>
-        <p>Bring content-addressed package stores, isolated session builds, and multi-language <code>xqua-intel</code> frontends for TypeScript/JavaScript (<code>pnpm</code>), Python (<code>pyproject</code> / PEP 751), and Go (<code>go.mod</code>) onto the same core, paired with a native Rust resolver and remote shared CAS.</p>
+        <span class="mono">wave 4 · planned</span>
+        <h3>TypeScript/JS, Python, Go &amp; native resolver.</h3>
+        <p>Carry the same CAS, gated session, <code>[[tasks]]</code>, <code>&#123;test, sim, prove&#125;</code>, and <code>xqua-intel</code> core to TypeScript/JavaScript (<code>pnpm</code>), Python (<code>pyproject</code> / PEP 751), and Go (<code>go.mod</code>), alongside a native Rust resolver.</p>
         <span class="chip c">planned · not shipped</span>
       </article>
     </div>
@@ -605,7 +603,8 @@ xqua clean --keep-latest 2          <span class="c"># trim old engine build gene
           <div><dt>xqua version</dt><dd>Prints the version of the CLI.</dd></div>
           <div><dt>xqua sim --suite all</dt><dd>Runs the deterministic simulation campaigns.</dd></div>
           <div><dt>xqua check --workspace</dt><dd>Checks a Rust workspace on the native engine.</dd></div>
-          <div><dt>xqua intel index</dt><dd>Builds the offline per-commit AST symbol index.</dd></div>
+          <div><dt>xqua intel context &lt;sym&gt;</dt><dd>Extracts a byte-budgeted AST cone around the symbol.</dd></div>
+          <div><dt>xqua task ls</dt><dd>Lists typed [[tasks]] pipelines declared in xqua.toml.</dd></div>
           <div><dt>xqua mcp</dt><dd>Starts the token-budgeted stdio MCP server.</dd></div>
           <div><dt>make dogfood</dt><dd>In the xqua repository: fetch, fmt, clippy, check, build and test xqua with xqua.</dd></div>
         </dl>

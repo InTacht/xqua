@@ -15,7 +15,7 @@
 | `xqua-cas` | Library | Safe Rust | Content-addressed store (BLAKE3 blobs, trees, record packs, roots, GC, verify), canonical hash helpers, and the append-only run journal (`<home>/journal/`). |
 | `xqua-record` | Library | Safe Rust | Sealed evidence hash chain (`EvidenceLog`), durable event log (`EventLog`), engine/bridge receipts (`Receipts`), and v1-to-v2 `JournalUpgrade`. |
 | `xqua-git` | Library | `#![forbid(unsafe_code)]` | Canonical repository identity, per-source bare mirrors (`<home>/git/<repo_id>.git`), and hardened `git` plumbing execution. |
-| `xqua-workspace` | Library | Safe Rust | `xqua.toml` schema parsing/editing (`toml_edit`), workspace registrations, and checkout records. |
+| `xqua-workspace` | Library | Safe Rust | `xqua.toml` schema parsing/editing (`toml_edit`), typed `[[tasks]]` / `[[tasks.params]]`, template rendering, workspace registrations, and checkout records. |
 | `xqua-session` | Library | Safe Rust | Work and review sessions, total transition table, crash recovery (`pending.json`), and fast-forward gated landing. |
 | `xqua-build` | Library | `#![forbid(unsafe_code)]` | Action model, tool identity, framed action keys, CAS result records, process-tree scheduler, ephemeral test runner, and language-agnostic diagnostic compression (`diag`). |
 | `xqua-daemon` | Library + `xquad` binary | `#![forbid(unsafe_code)]` | Optional Unix-socket scheduler daemon (`xquad`) with per-session fairness and live output streaming. |
@@ -26,7 +26,7 @@
 | `xqua-intel` | Library | `#![forbid(unsafe_code)]` | Offline per-commit Rust symbol index (`<home>/intel/commits/`), pure `GitTreeFs` commit indexing, in-memory worktree overlay, byte-budgeted context cones (`xqua intel context`), and conservative affected-target impact analysis (`xqua intel`, `xqua check|clippy|test --affected`). |
 | `xqua-loops` | Library | `#![forbid(unsafe_code)]` | Content-addressed loop pack store (`<home>/loops/`), canonical SHA-256 hashing (`xqua/loop-pack/v1`), byte-budget enforcement, and deterministic workspace agent projections (`xqua loops`, `xqua agents sync`). |
 | `xqua-mcp` | Library | `#![forbid(unsafe_code)]` | Pure deterministic stdio MCP protocol, JSON-RPC 2.0 lifecycle, static 7-tool catalog, `xqua_discover` progressive loader, and byte-budget truncation with zero workspace dependencies (`xqua mcp`). |
-| `xqua-cli` | `xqua` binary | Safe Rust | Top-level CLI dispatch, JSON envelope (`v: 1`), supervisor entrypoint, and self-update (`xqua upgrade`). |
+| `xqua-cli` | `xqua` binary | Safe Rust | Top-level CLI dispatch (including `xqua task`, `xqua fix`, `xqua intel`), JSON envelope (`v: 1`), supervisor entrypoint, and self-update (`xqua upgrade`). |
 | `xqua-test-support` | Test-only library | Safe Rust | Isolated target-directory homes, lock fixtures, and `std`-only HTTP/1.1 fixture registry. Zero production dependencies. |
 
 The dependency graph is enforced by `crates/xqua-cas/tests/dag.rs` (`test_dag_no_sim_in_production`), which parses every workspace manifest against a closed production allowlist:
