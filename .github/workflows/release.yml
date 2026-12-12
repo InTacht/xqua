@@ -69,9 +69,7 @@ jobs:
   build:
     name: Build ${{ matrix.triple }}
     needs: channel
-    # Same-repo macOS release builds use Blacksmith to avoid GitHub macos-15
-    # queue timeouts; forks fall back to GitHub-hosted macos-15.
-    runs-on: ${{ matrix.os == 'macos-15' && github.repository == 'InTacht/xqua' && 'blacksmith-6vcpu-macos-15' || matrix.os }}
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
     strategy:
@@ -110,6 +108,13 @@ jobs:
           fi
           rustup toolchain install "$RUST_STABLE" --profile minimal --target "${{ matrix.triple }}"
           rustup default "$RUST_STABLE"
+      - name: Restore xqua release cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.workspace }}/.xqua-rel
+          key: xqua-rel-v1-${{ matrix.triple }}-${{ env.RUST_STABLE }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            xqua-rel-v1-${{ matrix.triple }}-${{ env.RUST_STABLE }}-
       - name: Build the CLI
         shell: bash
         run: |
@@ -121,8 +126,7 @@ jobs:
           fi
           export XQUA_HOME="$home_path"
           echo "XQUA_HOME=$XQUA_HOME" >> "$GITHUB_ENV"
-          chmod -R u+w "$RUNNER_WORKSPACE/.xqua-rel" 2>/dev/null || true
-          rm -rf "$RUNNER_WORKSPACE/.xqua-rel"
+          mkdir -p "$RUNNER_WORKSPACE/.xqua-rel"
           xqua lock --check --json
           xqua fetch
           xqua build --release -p xqua-cli --target "${{ matrix.triple }}"
@@ -173,12 +177,14 @@ jobs:
           name: xqua-${{ matrix.triple }}
           path: dist/xqua-${{ matrix.triple }}.tar.gz
           if-no-files-found: error
-      - name: Clean up xqua home
-        if: always()
+      - name: Prune transient release state before cache save
+        if: success()
         shell: bash
         run: |
-          chmod -R u+w "$RUNNER_WORKSPACE/.xqua-rel" 2>/dev/null || true
-          rm -rf "$RUNNER_WORKSPACE/.xqua-rel"
+          for sub in build/engine build/cargo build/actions build/scratch build/receipts state/trash run; do
+            chmod -R u+w "$RUNNER_WORKSPACE/.xqua-rel/$sub" 2>/dev/null || true
+            rm -rf "$RUNNER_WORKSPACE/.xqua-rel/$sub"
+          done
 
   release:
     name: Publish the GitHub Release
