@@ -4,6 +4,17 @@ on:
   pull_request:
   push:
     branches: [main]
+    paths-ignore:
+      - 'website/**'
+      - 'docs/**'
+      - 'README.md'
+      - 'CHANGELOG.md'
+      - 'AGENTS.md'
+      - 'CONTRIBUTING.md'
+      - 'SECURITY.md'
+      - 'LICENSE'
+      - 'THIRD_PARTY_NOTICES.md'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -23,18 +34,68 @@ env:
   RUST_ENGINE: "1.97.1"
 
 jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+    steps:
+      - name: Classify changes
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files" --jq '.[].filename' \
+            | python3 -c '
+          import os, re, sys
+          files = [line.strip() for line in sys.stdin if line.strip()]
+          doc_only = re.compile(r"^(website/|docs/|README\.md$|CHANGELOG\.md$|AGENTS\.md$|CONTRIBUTING\.md$|SECURITY\.md$|LICENSE$|THIRD_PARTY_NOTICES\.md$)")
+          needs_rust = (not files) or any(not doc_only.match(f) for f in files)
+          print(f"Changed files ({len(files)}): needs_rust={needs_rust}", file=sys.stderr)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write("rust=" + ("true" if needs_rust else "false") + "\n")
+          '
+
   linux:
     name: ubuntu-24.04 (full gate)
+    needs: changes
     runs-on: ubuntu-24.04
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Docs/website-only fast path
+        if: needs.changes.outputs.rust != 'true'
+        run: |
+          set -euo pipefail
+          echo "Docs/website-only PR: skipping Rust build and test gate."
+          python3 - <<'PY'
+          from pathlib import Path
+          targets = [Path("website/public/index.html"), Path("README.md"), Path("CHANGELOG.md"), Path("AGENTS.md"), Path("CONTRIBUTING.md")]
+          targets.extend(sorted(Path("docs").glob("*.md")))
+          for p in targets:
+              if p.exists():
+                  assert "\u2014" not in p.read_text(encoding="utf-8"), f"em dash found in {p}"
+          print("Docs em-dash check passed across", len(targets), "files")
+          PY
       - name: Setup xqua (released binary)
         id: setup-xqua
+        if: needs.changes.outputs.rust == 'true'
         uses: ./
         with:
           version: latest
       - name: Verify action-installed xqua
+        if: needs.changes.outputs.rust == 'true'
         env:
           EXPECTED_VERSION: ${{ steps.setup-xqua.outputs.version }}
         run: |
@@ -46,17 +107,26 @@ jobs:
           fi
           xqua sim --suite all --check-determinism --json
       - name: Install the pinned toolchains
+        if: needs.changes.outputs.rust == 'true'
         run: |
           rustup toolchain install stable --profile minimal --component clippy
           rustup toolchain install "$RUST_ENGINE" --profile minimal --component clippy --component rustfmt --target wasm32-unknown-unknown
           rustup toolchain install "$RUST_NIGHTLY" --profile minimal --component rustfmt
+      - name: Restore xqua home cache
+        if: needs.changes.outputs.rust == 'true'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.workspace }}/.xqua-ci
+          key: xqua-ci-v1-linux-${{ runner.arch }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            xqua-ci-v1-linux-${{ runner.arch }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-
       - name: Dogfood released xqua (native check and warm no-op)
+        if: needs.changes.outputs.rust == 'true'
         run: |
           set -euo pipefail
           export XQUA_HOME="$RUNNER_WORKSPACE/.xqua-ci"
           echo "XQUA_HOME=$XQUA_HOME" >> "$GITHUB_ENV"
-          chmod -R u+w "$XQUA_HOME" 2>/dev/null || true
-          rm -rf "$XQUA_HOME"
+          mkdir -p "$XQUA_HOME"
           xqua lock --check --json
           xqua fetch
           xqua check --workspace --all-targets --json
@@ -70,56 +140,70 @@ jobs:
           assert executed == 0, f"expected warm no-op data.executed == 0, got {executed}"
           '
       - name: Format
+        if: needs.changes.outputs.rust == 'true'
         run: xqua fmt --toolchain "$RUST_NIGHTLY" --all --check
       - name: Clippy
+        if: needs.changes.outputs.rust == 'true'
         run: xqua clippy --workspace --all-targets -- -D warnings
       - name: Feature matrix checks
+        if: needs.changes.outputs.rust == 'true'
         run: |
           xqua check -p xqua-cli --no-default-features
           xqua check -p xqua-rs --features tokio_shim --all-targets
           xqua check -p xqua-rs --features dual_runtime --all-targets
       - name: Test
+        if: needs.changes.outputs.rust == 'true'
         run: xqua test --workspace
       - name: Test-hooks suites
+        if: needs.changes.outputs.rust == 'true'
         run: |
           xqua test -p xqua-cli --features test-hooks --test scheduler --test journal_wal --test capacity_bench
           xqua test -p xqua-daemon --features test-hooks
       - name: Simulation smoke
+        if: needs.changes.outputs.rust == 'true'
         run: xqua exec -p xqua-cli --bin xqua -- sim --suite all
       - name: Third-party notices are current
+        if: needs.changes.outputs.rust == 'true'
         run: python3 scripts/notices.py --check
       - name: Script unit tests
+        if: needs.changes.outputs.rust == 'true'
         run: python3 -I -m unittest discover -s scripts -p 'test_*.py' -v
-      - name: Setup action unit tests
-        run: python3 scripts/test_action_setup.py
-      - name: Clean up xqua home
-        if: always()
+      - name: Prune transient CI state before cache save
+        if: success() && needs.changes.outputs.rust == 'true'
         run: |
-          chmod -R u+w "$RUNNER_WORKSPACE/.xqua-ci" 2>/dev/null || true
-          rm -rf "$RUNNER_WORKSPACE/.xqua-ci"
+          for sub in build/engine build/cargo build/actions build/scratch build/receipts state/trash run; do
+            chmod -R u+w "$RUNNER_WORKSPACE/.xqua-ci/$sub" 2>/dev/null || true
+            rm -rf "$RUNNER_WORKSPACE/.xqua-ci/$sub"
+          done
 
   portable:
     # The portable matrix verifies the CLI, simulation crates, core engine
-    # crates, and cross-platform native engine suite on Linux arm64, macOS,
-    # and Windows. Same-repo macOS runs use Blacksmith to avoid GitHub
-    # macos-15 queue timeouts; external fork PRs and forks fall back to
-    # GitHub-hosted macos-15. Keep name as `${{ matrix.os }} (portable)` so
-    # branch ruleset 28877774 matches `macos-15 (portable)`.
+    # crates, and cross-platform native engine suite on free GitHub-hosted
+    # public-repo runners across Linux arm64, macOS, and Windows. Keep name
+    # as `${{ matrix.os }} (portable)` so ruleset 28877774 matches.
     name: ${{ matrix.os }} (portable)
+    needs: changes
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04-arm, macos-15, windows-2022]
-    runs-on: ${{ matrix.os == 'macos-15' && github.repository == 'InTacht/xqua' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'blacksmith-6vcpu-macos-15' || matrix.os }}
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Docs/website-only fast path
+        if: needs.changes.outputs.rust != 'true'
+        shell: bash
+        run: |
+          echo "Docs/website-only PR: skipping Rust portable gate."
       - name: Setup xqua (released binary)
         id: setup-xqua
+        if: needs.changes.outputs.rust == 'true'
         uses: ./
         with:
           version: latest
       - name: Verify action-installed xqua
+        if: needs.changes.outputs.rust == 'true'
         shell: bash
         env:
           EXPECTED_VERSION: ${{ steps.setup-xqua.outputs.version }}
@@ -132,12 +216,22 @@ jobs:
           fi
           xqua sim --suite all --check-determinism --json
       - name: Install the pinned toolchains
+        if: needs.changes.outputs.rust == 'true'
         shell: bash
         run: |
           rustup toolchain install "$RUST_STABLE" --profile minimal --component rustfmt
           rustup default "$RUST_STABLE"
           rustup toolchain install "$RUST_ENGINE" --profile minimal --component clippy --component rustfmt
+      - name: Restore xqua home cache
+        if: needs.changes.outputs.rust == 'true'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.workspace }}/.xqua-ci
+          key: xqua-ci-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            xqua-ci-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-
       - name: Prepare isolated xqua home
+        if: needs.changes.outputs.rust == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -148,31 +242,38 @@ jobs:
           fi
           export XQUA_HOME="$home_path"
           echo "XQUA_HOME=$XQUA_HOME" >> "$GITHUB_ENV"
-          chmod -R u+w "$RUNNER_WORKSPACE/.xqua-ci" 2>/dev/null || true
-          rm -rf "$RUNNER_WORKSPACE/.xqua-ci"
+          mkdir -p "$RUNNER_WORKSPACE/.xqua-ci"
           xqua lock --check --json
           xqua fetch
       - name: Check CLI without default features
+        if: needs.changes.outputs.rust == 'true'
         shell: bash
         run: xqua check -p xqua-cli --no-default-features
       - name: Build the CLI
+        if: needs.changes.outputs.rust == 'true'
         shell: bash
         run: xqua build -p xqua-cli
       - name: Test the simulation crates
+        if: needs.changes.outputs.rust == 'true'
         shell: bash
         run: xqua test -p xqua-rs -p xqua-sim -p xqua-sim-packs
       - name: Test portable engine crates
+        if: needs.changes.outputs.rust == 'true'
         shell: bash
         run: xqua test -p xqua-os -p xqua-eco-rust -p xqua-build -p xqua-bridge -p xqua-engine
       - name: Test portable native engine CLI
+        if: needs.changes.outputs.rust == 'true'
         shell: bash
         run: xqua test -p xqua-cli --test engine_portable --test exec
       - name: Simulation smoke
+        if: needs.changes.outputs.rust == 'true'
         shell: bash
         run: xqua exec -p xqua-cli --bin xqua -- sim --suite all
-      - name: Clean up xqua home
-        if: always()
+      - name: Prune transient CI state before cache save
+        if: success() && needs.changes.outputs.rust == 'true'
         shell: bash
         run: |
-          chmod -R u+w "$RUNNER_WORKSPACE/.xqua-ci" 2>/dev/null || true
-          rm -rf "$RUNNER_WORKSPACE/.xqua-ci"
+          for sub in build/engine build/cargo build/actions build/scratch build/receipts state/trash run; do
+            chmod -R u+w "$RUNNER_WORKSPACE/.xqua-ci/$sub" 2>/dev/null || true
+            rm -rf "$RUNNER_WORKSPACE/.xqua-ci/$sub"
+          done
