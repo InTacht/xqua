@@ -55,7 +55,30 @@ def changelog_body(version):
     body = (rest[: following.start()] if following else rest).strip("\n")
     if not body.strip():
         raise SystemExit(f"error: the CHANGELOG.md section for {version} is empty. Add its entries before releasing.")
+    validate_breaking_changes(version, body)
     return body
+
+
+def validate_breaking_changes(version, body):
+    """Require Impact/Mitigation/Rollback notes when CHANGELOG declares Breaking Changes."""
+    heading = re.search(r"(?im)^###\s+Breaking(?:\s+Changes)?[ \t]*$", body)
+    if not heading:
+        return
+    rest = body[heading.end() :]
+    next_sub = re.search(r"(?m)^###\s+", rest)
+    section = rest[: next_sub.start()] if next_sub else rest
+    has_migration = bool(re.search(r"(?i)\b(mitigat\w*|migrat\w*)\b", section))
+    has_rollback = bool(re.search(r"(?i)\brollback\b", section))
+    missing = []
+    if not has_migration:
+        missing.append("Mitigation/Migration")
+    if not has_rollback:
+        missing.append("Rollback")
+    if missing:
+        joined = " and ".join(missing)
+        raise SystemExit(
+            f"error: CHANGELOG.md section for {version} has a Breaking Changes section missing {joined} guidance."
+        )
 
 
 def previous_tag(parsed):

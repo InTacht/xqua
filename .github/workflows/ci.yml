@@ -88,8 +88,8 @@ jobs:
         run: xqua exec -p xqua-cli --bin xqua -- sim --suite all
       - name: Third-party notices are current
         run: python3 scripts/notices.py --check
-      - name: Notices script unit tests
-        run: python3 -I -m unittest discover -s scripts -p 'test_notices.py' -v
+      - name: Script unit tests
+        run: python3 -I -m unittest discover -s scripts -p 'test_*.py' -v
       - name: Setup action unit tests
         run: python3 scripts/test_action_setup.py
       - name: Clean up xqua home

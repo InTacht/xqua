@@ -40,22 +40,26 @@ See [docs/architecture.md](docs/architecture.md) for the complete crate table an
    - The release workflow, `scripts/release.sh`, and `test_release_build_ignores_result_window_hook` reject any release binary containing those hook names.
 7. **No `xqua.lock` at repository root**:
    - Never commit `xqua.lock` to the root of `InTacht/xqua` (`.gitignore` lists it).
-8. **Strict self-dogfooding (`xqua` only for self-gates)**:
-   - Hard ban on raw `cargo` for self-verification: contributors, agents, builders, reviewers, and self-gates on `InTacht/xqua` MUST run `xqua` (`xqua lock --check`, `xqua fetch`, `xqua fmt`, `xqua clippy`, `xqua check`, `xqua build`, `xqua test`, `xqua sim`). Never prescribe or execute raw `cargo test`, `cargo clippy`, `cargo check`, `cargo build`, or `cargo fmt` as normal verification gates for `xqua` itself.
+8. **Strict self-dogfooding (`xqua` only for self-gates) & Option A single home (`~/.xqua`)**:
+   - Hard ban on raw `cargo` for self-verification: contributors, agents, builders, reviewers, and self-gates on `InTacht/xqua` MUST run `xqua` (`xqua lock --check`, `xqua fetch`, `xqua fmt`, `xqua clippy`, `xqua check`, `xqua build`, `xqua test`, `xqua sim`) directly against the default `~/.xqua` home (`env -u RUSTC_WRAPPER -u RUSTC`). Never prescribe or execute raw `cargo test`, `cargo clippy`, `cargo check`, `cargo build`, or `cargo fmt` as normal verification gates for `xqua` itself, and do not scatter `igi-target/xqua-*` or persistent `.xqua-e2e` homes.
+   - Short-lived ephemeral directories under `$HOME/.cache/xqua-*` (deleted immediately afterward) are permitted ONLY for destructive E2E/crash-test suites (`scripts/e2e/*.sh`) and detached Gate 2 checkouts.
    - Raw `cargo` is permitted ONLY for: (a) paired benchmark and Cargo-oracle comparison scripts and tests that explicitly measure or compare against Cargo (`scripts/bench/bench.sh`, `scripts/e2e/toolchain.sh` oracle steps, `corpus_oracle*` tests), (b) one-time cold bootstrap on a host where no `xqua` binary exists yet (install from GitHub Releases or run `make bootstrap` once, then switch immediately to `xqua`), or (c) an explicitly documented ceiling below where `xqua` itself cannot yet execute the command (never a silent fallback).
    - Never set `RUSTC_WRAPPER` (such as `sccache`) or `RUSTC` when running `xqua` native engine gates (`xqua` refuses both with `conformance.rustc_override`).
+9. **Backward compatibility, `~/.xqua` adoption, and breaking-change release notes**:
+   - Every `xqua` release must stay maximally backward-compatible and adopt an existing `~/.xqua` home from any prior release without conflict.
+   - Any unavoidable breaking change MUST include a `### Breaking Changes` section under `## [Unreleased]` in `CHANGELOG.md` explicitly documenting **Impact**, **Mitigation / Migration**, and **Rollback** guidance (`scripts/release_notes.py` enforces this before release packaging).
 
 ## Build, Test, E2E, Bench, and Dogfood Commands
 
-Run commands in the foreground with bounded timeouts. Every self-gate uses `xqua` with an isolated `XQUA_HOME` outside `/tmp` and outside `~/.xqua` (for example `$HOME/.xqua-dev` or `/home/utt/igi-target/xqua-dogfood-home`):
+Run commands in the foreground with bounded timeouts (`env -u RUSTC_WRAPPER -u RUSTC`). Self-gates run directly against the default `~/.xqua` home:
 
 ```sh
 # One-time cold bootstrap ONLY if no `xqua` binary exists on PATH
 # (prefer installing the latest release via https://xqua.dev/install.sh)
 make bootstrap
 
-# Prepare isolated home and validate Cargo.lock
-export XQUA_HOME=/home/utt/igi-target/xqua-dogfood-home
+# Prepare default ~/.xqua home and validate Cargo.lock
+unset XQUA_HOME
 xqua lock --check --json
 xqua fetch
 
@@ -79,6 +83,7 @@ xqua test -p xqua-daemon --features test-hooks
 
 # Third-party notices check (from Cargo.lock and xqua CAS) and deterministic simulation (xqua)
 python3 scripts/notices.py --check
+python3 -m unittest scripts/test_release_notes.py
 xqua sim --suite all --check-determinism --json
 
 # Integration test suites under crates/xqua-cli/tests/:
@@ -87,22 +92,24 @@ xqua sim --suite all --check-determinism --json
 # native_clippy, cargoless_toolchain, ergonomics, exec, fmt, intel,
 # lock_update, loops, mcp, sandbox, scope_gate
 
-# Full self-dogfood pass (native fetch, fmt, clippy, check, build, test)
+# Full fresh-home dogfood pass (self-cleaning ephemeral dir)
 make dogfood
 
-# End-to-end suites (cumulative slices; a fresh isolated XQUA_HOME per invocation)
-XQUA_HOME=$HOME/.xqua-e2e/run1-a scripts/e2e/foundation.sh --slice a
-XQUA_HOME=$HOME/.xqua-e2e/run1-b scripts/e2e/foundation.sh --slice b
-XQUA_HOME=$HOME/.xqua-e2e/run1-c scripts/e2e/foundation.sh --slice c --daemon down
-XQUA_HOME=$HOME/.xqua-e2e/run1-cd scripts/e2e/foundation.sh --slice c --daemon up
-# toolchain.sh slices continue one home in order
+# Destructive end-to-end suites (run inside an ephemeral scratch dir under $HOME/.cache/ and remove right after)
+E2E=$(mktemp -d "$HOME/.cache/xqua-e2e-XXXXXX")
+XQUA_HOME="$E2E/run1-a" scripts/e2e/foundation.sh --slice a
+XQUA_HOME="$E2E/run1-b" scripts/e2e/foundation.sh --slice b
+XQUA_HOME="$E2E/run1-c" scripts/e2e/foundation.sh --slice c --daemon down
+XQUA_HOME="$E2E/run1-cd" scripts/e2e/foundation.sh --slice c --daemon up
 for s in lock bridge engine shared test; do
-  XQUA_HOME=$HOME/.xqua-e2e/run2 scripts/e2e/toolchain.sh --slice "$s"
+  XQUA_HOME="$E2E/run2" scripts/e2e/toolchain.sh --slice "$s"
 done
+chmod -R u+w "$E2E" 2>/dev/null || true && rm -rf "$E2E"
 
-# Benchmark harness (paired runs of xqua and cargo; prints verdicts and
-# writes $XQUA_HOME/results/bench-<utc>.json; report.py is its helper)
-XQUA_HOME=$HOME/.xqua-e2e/bench XQUA_BIN=./target/release/xqua scripts/bench/bench.sh
+# Benchmark harness (paired runs of xqua and cargo; ephemeral scratch home deleted after archiving)
+BENCH_HOME=$(mktemp -d "$HOME/.cache/xqua-bench-XXXXXX")
+XQUA_HOME="$BENCH_HOME" XQUA_BIN=./target/release/xqua scripts/bench/bench.sh
+chmod -R u+w "$BENCH_HOME" 2>/dev/null || true && rm -rf "$BENCH_HOME"
 ```
 
 Active dogfood ceilings (tracked, never silent):

@@ -12,7 +12,7 @@
 
 BUMP ?= patch
 XQUA ?= xqua
-XQUA_HOME ?= $(CURDIR)/target/xqua-home
+XQUA_HOME ?= $(HOME)/.xqua
 FMT_TOOLCHAIN ?= nightly
 
 .PHONY: bootstrap dev build test check dogfood notices clean version bump tag release release-dry cli
