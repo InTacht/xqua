@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>xqua · The developer toolchain for the AI era</title>
-<meta name="description" content="xqua is InTacht's developer toolchain for the AI era: a content-addressed workspace, session, action, and Rust build and test toolchain backed by deterministic simulation and a tamper-evident journal.">
+<meta name="description" content="xqua is InTacht's developer toolchain for the AI era: gated parallel sessions, offline AST code intelligence, a token-budgeted MCP server, loop packs, and a content-keyed Rust build and test engine backed by a BLAKE3 CAS and tamper-evident journal.">
 <meta name="theme-color" content="#09090B">
 <link rel="canonical" href="https://xqua.dev/">
 <meta property="og:site_name" content="xqua">
 <meta property="og:title" content="xqua · The developer toolchain for the AI era">
-<meta property="og:description" content="Workspaces, gated sessions, a content-keyed Rust build and test engine, a BLAKE3 store and a tamper-evident journal, in one CLI. Open source, Apache-2.0.">
+<meta property="og:description" content="Parallel sessions, offline AST intelligence, a token-budgeted MCP server, a content-keyed Rust build/test/clippy engine, a BLAKE3 store, and deterministic simulation in one CLI. Open source, Apache-2.0.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://xqua.dev/">
 <meta name="twitter:card" content="summary">
@@ -37,6 +37,7 @@
     </a>
     <nav class="links" id="navlinks" aria-label="Primary">
       <a href="#sessions" data-spy="sessions">Sessions</a>
+      <a href="#agents" data-spy="agents">Agents</a>
       <a href="#rust" data-spy="rust">Rust</a>
       <a href="#storage" data-spy="storage">Storage</a>
       <a href="#sim" data-spy="sim">Simulation</a>
@@ -71,7 +72,7 @@
         <span class="line">toolchain for</span>
         <span class="line">the <span class="acc">AI era.</span></span>
       </h1>
-      <p class="lead" data-r style="--d:220ms">xqua is a content-addressed workspace, session, action, and Rust build and test toolchain, backed by deterministic simulation and a tamper-evident journal. One CLI, with all of its state in one home directory.</p>
+      <p class="lead" data-r style="--d:220ms">xqua is a content-addressed workspace, session, agent intelligence, and Rust build and test toolchain, backed by deterministic simulation and a tamper-evident journal. One CLI, with all of its state in one home directory.</p>
       <div class="btns" data-r style="--d:320ms">
         <a class="btn btn-solid" href="#install">Install xqua
           <svg aria-hidden="true" width="8" height="11" viewBox="0 0 9 12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 1l5 5-5 5"/></svg>
@@ -79,8 +80,8 @@
         <a class="btn btn-line" href="https://github.com/InTacht/xqua">Source on GitHub</a>
       </div>
       <div class="meta" data-r style="--d:420ms">
-        <span>one CLI</span>
-        <span>Rust build and test</span>
+        <span>one CLI + MCP</span>
+        <span>Rust build, clippy &amp; test</span>
         <span>BLAKE3 content IDs</span>
         <span>Apache-2.0</span>
       </div>
@@ -96,9 +97,11 @@
 ├─ <b>sessions/</b>    <span class="d"># session state, worktrees</span>
 ├─ <b>pkgs/</b>        <span class="d"># fetched crate records</span>
 ├─ <b>toolchains/</b>  <span class="d"># adopted Rust toolchains</span>
-├─ <b>build/</b>       <span class="d"># engine and shared store</span>
-└─ <b>run/</b>         <span class="d"># slots, daemon socket</span></pre>
-      <span class="mono">Abridged from docs/storage-and-journal.md</span>
+├─ <b>build/</b>       <span class="d"># engine, shared store, receipts</span>
+├─ <span class="hl"><b>intel/</b></span>       <span class="d"># per-commit AST symbol indexes</span>
+├─ <span class="hl"><b>loops/</b></span>       <span class="d"># content-addressed loop packs</span>
+└─ <b>run/</b>         <span class="d"># capacity slots, daemon socket</span></pre>
+      <span class="mono">From docs/storage-and-journal.md and xqua-home</span>
     </div>
   </div>
 
@@ -106,12 +109,12 @@
     <div class="stat">
       <span class="mono">Version</span>
       <div class="v acc">__XQUA_VERSION__</div>
-      <span class="mono">19 crates behind one CLI, plus an optional daemon.</span>
+      <span class="mono">22 crates behind one CLI, plus an optional daemon.</span>
     </div>
     <div class="stat">
-      <span class="mono">Verified on</span>
-      <div class="v">Linux x86_64</div>
-      <span class="mono">With Rust 1.97.1. Other platforms are listed under limits.</span>
+      <span class="mono">Platforms</span>
+      <div class="v">4 OS targets</div>
+      <span class="mono">Linux (x86_64, arm64), macOS (Apple Silicon), Windows (x86_64).</span>
     </div>
     <div class="stat">
       <span class="mono">License</span>
@@ -129,11 +132,11 @@
       <h2 data-split>Many agents, many checkouts, one landing rule.</h2>
     </div>
     <div class="side">
-      <p class="lead" data-r style="--d:150ms">Agents working in parallel each need a checkout of their own and a rule for landing that none of them can skip. xqua gives each piece of work a session, and a session lands only when sealed evidence shows its gates passed and a separate review session approved them.</p>
+      <p class="lead" data-r style="--d:150ms">Agents working in parallel each need an isolated checkout, bounded CPU and memory concurrency, OS sandboxing, and a landing rule none of them can skip. A session lands only when sealed evidence, path scopes, and separate review approvals all agree.</p>
       <div class="chips" data-r style="--d:260ms">
         <span class="chip a">xqua.toml</span>
-        <span class="chip">work and review sessions</span>
-        <span class="chip c">fast-forward only</span>
+        <span class="chip">[scope] globs</span>
+        <span class="chip c">Landlock sandbox</span>
       </div>
     </div>
   </div>
@@ -142,26 +145,26 @@
       <div class="lrow">
         <span class="n">01</span>
         <h3>Workspace<span>xqua.toml, one or more repositories</span></h3>
-        <p>Members, pins and required gates live in <code>xqua.toml</code>. Each repository gets one bare git store under the home directory, and xqua never writes to your <code>.git</code> directory.</p>
+        <p>Members, pins, required gates, and optional <code>[scope]</code> <code>protected</code> and <code>high_risk</code> path globs live in <code>xqua.toml</code>. Each repo gets one bare git store under home; xqua never writes to your <code>.git</code> directory.</p>
         <span class="where">xqua workspace</span>
       </div>
       <div class="lrow">
         <span class="n">02</span>
-        <h3>Session<span>worktrees and a branch per session</span></h3>
-        <p>A work session materializes linked worktrees for each repository on its own session branch, and records the required gates at creation time.</p>
+        <h3>Session<span>isolated worktrees and frozen scopes</span></h3>
+        <p>A work session creates linked worktrees per repository, freezes required gates and scope globs onto the session, and prevents concurrent agents from clobbering each other's working trees or git indexes.</p>
         <span class="where">xqua session new</span>
       </div>
       <div class="lrow">
         <span class="n">03</span>
-        <h3>Gate<span>the declared command, on the committed tree</span></h3>
-        <p><code>xqua run --gate</code> runs the exact argv declared in <code>xqua.toml</code> against the committed HEAD tree and forwards no caller environment. A failed or signaled run never seals gate evidence.</p>
+        <h3>Gate<span>sandboxed command on committed HEAD</span></h3>
+        <p><code>xqua run --gate</code> runs the declared argv against the committed HEAD tree with zero caller env forwarded. On Linux, Landlock restricts writes to build scratch and sets <code>network = false</code>.</p>
         <span class="where">xqua run --gate</span>
       </div>
       <div class="lrow">
         <span class="n">04</span>
-        <h3>Land<span>evidence first, then a separate approval</span></h3>
-        <p>Landing is fast-forward only. Every required gate needs evidence in the chain and an approval authored by a different review session. Self-approval is refused.</p>
-        <span class="where">xqua session land</span>
+        <h3>Land &amp; reconcile<span>scope checks, approvals, fast-forward</span></h3>
+        <p>Protected diffs refuse; <code>high_risk</code> diffs require two distinct review sessions. Local merges fast-forward by compare-and-swap, while <code>session reconcile</code> verifies ancestry or exact <code>rebased-tree</code> OIDs on PR merges.</p>
+        <span class="where">xqua session land<br>session reconcile</span>
       </div>
     </div>
     <div class="duo">
@@ -171,39 +174,42 @@
         <dl>
           <div><dt>created</dt><dd>After <code>session new</code>.</dd></div>
           <div><dt>active</dt><dd>After <code>session open</code>. A commit added after gating returns the session here.</dd></div>
-          <div><dt>gated</dt><dd>After <code>session gate</code>, ready to land.</dd></div>
+          <div><dt>gated</dt><dd>After <code>session gate</code>, ready to land or reconcile.</dd></div>
           <div><dt>landed</dt><dd>Terminal. Never resurrected by recovery.</dd></div>
           <div><dt>abandoned</dt><dd>Terminal. Never resurrected by recovery.</dd></div>
           <div><dt>interrupted</dt><dd>After a crash. <code>session recover</code> re-runs the pending transition and never invents a target.</dd></div>
         </dl>
       </article>
       <article data-r style="--d:120ms">
-        <span class="figtag"><i>xquad</i> optional daemon</span>
-        <h3>Fair scheduling across sessions.</h3>
-        <p><code>xquad</code> is an opt-in Unix-socket scheduler. It queues actions per session and schedules round-robin across the active ones. <code>xqua run</code> uses it when it is running and falls back to the local scheduler when it is not.</p>
-        <p>Every transition is written to <code>pending.json</code> before any git operation runs, so an interrupted transition can be finished rather than guessed at.</p>
+        <span class="figtag"><i>scheduler</i> xquad &amp; [jobs] slots</span>
+        <h3>Bounded concurrency and zero orphan processes.</h3>
+        <p>When parallel agents run simultaneously, host-wide <code>[jobs]</code> CPU and memory slot locks cap concurrent compiler work across processes, while opt-in Unix daemon <code>xquad</code> schedules queued actions round-robin across active sessions.</p>
+        <p>Unix death-pipe process groups and Windows Job Objects terminate child trees automatically on cancel or crash, preventing leaked <code>rustc</code> or test processes.</p>
         <div class="chips">
           <span class="chip c">xqua daemon ensure</span>
           <span class="chip">per-session fairness</span>
-          <span class="chip a">opt-in</span>
+          <span class="chip a">process-tree supervision</span>
         </div>
       </article>
     </div>
     <div class="split flip gap">
       <div class="window" data-r>
         <div class="win-top">
-          <span class="win-title">from workspace to landed</span>
+          <span class="win-title">from workspace to gated or reconciled</span>
           <button class="copybtn" type="button" data-copy="codeSession">Copy</button>
         </div>
 <pre class="code" tabindex="0" role="region" aria-label="Session commands from the README"><code id="codeSession"># in a repo on main with Cargo.lock and xqua.lock committed
 xqua workspace init --name demo
 xqua workspace add . --pin main
-# declare the gate in xqua.toml:
+# in xqua.toml:
 #   [gates]
 #   required = ["check"]
 #   [[gates.checks]]
 #   name = "check"
 #   argv = ["xqua", "check", "--workspace", "--all-targets"]
+#   [scope]
+#   protected = ["Cargo.lock"]
+#   high_risk = ["crates/xqua-os/**"]
 xqua session new --workspace demo --slug feat-x
 xqua session open &lt;session_id&gt;
 cd "$(xqua home path)/sessions/&lt;session_id&gt;/&lt;repo_dir&gt;"
@@ -220,14 +226,14 @@ xqua session land &lt;session_id&gt;</code></pre>
         <div class="code-note"><span>README.md · quickstart</span><span>exit 4 on an invariant violation</span></div>
       </div>
       <div class="copy" data-r style="--d:140ms">
-        <span class="figtag"><i>land</i> what is checked</span>
-        <h3>Evidence you can verify afterwards.</h3>
-        <p>Gate evidence and approvals are records in a hash chain. <code>xqua evidence verify</code> checks that chain.</p>
+        <span class="figtag"><i>land</i> what is verified</span>
+        <h3>Evidence you can audit afterwards.</h3>
+        <p>Gate runs, scope checks, and review approvals seal into a linked BLAKE3 evidence chain checked by <code>xqua evidence verify</code>.</p>
         <ul class="facts">
-          <li><b>01</b><span>Gate evidence must match the declared argv and the HEAD tree, with exit code 0.</span></li>
-          <li><b>02</b><span>The landing branch moves by compare-and-swap, and only forward.</span></li>
-          <li><b>03</b><span>Changing the required gates in <code>xqua.toml</code> after the session started refuses the landing.</span></li>
-          <li><b>04</b><span>A landing that fails partway across several repositories is recorded, and the next run resumes it.</span></li>
+          <li><b>01</b><span>Gate evidence matches the exact declared <code>argv</code>, committed HEAD tree, sandbox policy, and exit code <code>0</code>.</span></li>
+          <li><b>02</b><span>Any diff touching a frozen <code>protected</code> glob fails with <code>session.protected_path_modified</code> and moves no ref.</span></li>
+          <li><b>03</b><span><code>high_risk</code> paths require approvals from two separate review sessions per gate and repository before landing.</span></li>
+          <li><b>04</b><span>A multi-repo landing that fails partway resumes cleanly from the remaining repositories while staying <code>gated</code>.</span></li>
         </ul>
       </div>
     </div>
@@ -235,18 +241,93 @@ xqua session land &lt;session_id&gt;</code></pre>
   <div class="rule-note mono"><span>States: created, active, gated, landed, abandoned, interrupted</span><span>An invalid transition exits 4</span></div>
 </section>
 
-<!-- ============ 02 RUST ============ -->
+<!-- ============ 02 AGENTS ============ -->
+<section class="sec" id="agents" data-nav="agents">
+  <div class="sec-head">
+    <div>
+      <span class="idx mono" data-r><i>02</i>Agentic layer</span>
+      <h2 data-split>Built for coding agents, budgeted for context.</h2>
+    </div>
+    <div class="side">
+      <p class="lead" data-r style="--d:150ms">Coding agents burn tokens and wall time re-reading repositories, parsing terminal progress noise, and running full test suites for one-file edits. xqua cuts waste at the toolchain boundary with offline AST intelligence, progressive MCP discovery, and bounded instruction packs.</p>
+      <div class="chips" data-r style="--d:260ms">
+        <span class="chip a">xqua-intel</span>
+        <span class="chip c">xqua mcp</span>
+        <span class="chip">xqua loops</span>
+      </div>
+    </div>
+  </div>
+  <div class="sec-body">
+    <div class="cards3">
+      <article data-r>
+        <span class="mono">xqua-intel</span>
+        <h3>Offline symbol graph and <code>--affected</code> testing.</h3>
+        <p>Per-commit <code>syn</code> symbol indexes under <code>&lt;home&gt;/intel/commits/</code> combine with an in-memory live worktree overlay so <code>xqua intel symbols</code> and <code>impact</code> answer blast-radius queries in one call. Span-independent non-test AST hashing (<code>xqua/intel-nontest/v1</code>) lets <code>xqua test --affected</code> skip unaffected crates and binaries while conservatively widening on macros and build scripts.</p>
+        <span class="chip a">xqua test --affected</span>
+      </article>
+      <article data-r style="--d:100ms">
+        <span class="mono">xqua-mcp</span>
+        <h3>7 tools in an 8 KiB catalog, zero stdout noise.</h3>
+        <p><code>xqua mcp</code> serves JSON-RPC 2.0 over stdio from a pure <code>#![forbid(unsafe_code)]</code> protocol crate. <code>tools/list</code> stays capped at <code>8,192</code> bytes via progressive <code>xqua_discover</code> schema loading. Compact tool responses cap at <code>32,768</code> bytes (<code>8,192</code>-byte log excerpts) while raw diagnostics remain content-addressed in CAS, confined to the active session worktree.</p>
+        <span class="chip c">progressive discovery</span>
+      </article>
+      <article data-r style="--d:200ms">
+        <span class="mono">xqua-loops</span>
+        <h3>Content-addressed loop packs and byte budgets.</h3>
+        <p><code>xqua loops install|ls|verify</code> stores agent workflows under SHA-256 pack digests (<code>xqua/loop-pack/v1</code>) and enforces explicit byte budgets across prompts, skills, agents, rules, and <code>AGENTS.md</code>. <code>xqua agents sync --check</code> keeps projections in sync across <code>claude</code>, <code>cursor</code>, <code>agents-md</code>, and <code>copilot</code>.</p>
+        <span class="chip">xqua agents sync</span>
+      </article>
+    </div>
+    <div class="split gap">
+      <div class="copy" data-r>
+        <span class="figtag"><i>tokens</i> why agents run cleaner on xqua</span>
+        <h3>Deterministic payloads protect your KV-cache and context budget.</h3>
+        <p>Every JSON envelope and MCP payload serializes keys in strict lexicographical order without randomized maps or stderr chatter leaking into stdout.</p>
+        <ul class="facts">
+          <li><b>01</b><span><strong>One-call impact instead of grep chains</strong>: query symbols and affected tests straight from the cached AST index + live overlay.</span></li>
+          <li><b>02</b><span><strong>KV-cache-friendly canonical JSON</strong>: unchanged state emits byte-identical sorted JSON, and <code>--json</code> auto-silences stderr progress bars.</span></li>
+          <li><b>03</b><span><strong>Hard truncation + CAS offload</strong>: huge build logs never flood the prompt; excerpts stay within budget while CAS holds the full trace.</span></li>
+          <li><b>04</b><span><strong>Multi-agent resource safety</strong>: registry caches share across worktrees while <code>[jobs]</code> limits prevent OOM thrashing under parallel runs.</span></li>
+        </ul>
+      </div>
+      <div class="window" data-r style="--d:140ms">
+        <div class="win-top">
+          <span class="win-title">intelligence, affected tests, sync, and MCP</span>
+          <button class="copybtn" type="button" data-copy="codeAgent">Copy</button>
+        </div>
+<pre class="code" tabindex="0" role="region" aria-label="Agentic CLI and MCP commands"><code id="codeAgent"><span class="c"># index commit HEAD + live worktree edits and query impact</span>
+xqua intel index
+xqua intel symbols --public --limit 50
+xqua intel impact --json
+
+<span class="c"># compile and run only targets affected by current edits</span>
+xqua test --workspace --affected
+
+<span class="c"># verify instruction byte budgets and projection drift</span>
+xqua loops verify
+xqua agents sync --target claude,cursor,agents-md --check
+
+<span class="c"># launch token-budgeted stdio MCP server pinned to a session</span>
+xqua mcp --in &lt;session_id&gt;</code></pre>
+        <div class="code-note"><span>Section E · v0.3.0+</span><span>#![forbid(unsafe_code)] MCP facade</span></div>
+      </div>
+    </div>
+  </div>
+  <div class="rule-note mono"><span>8,192 B MCP catalog cap · 32,768 B compact result cap</span><span>Conservative widening avoids false-negative test skips</span></div>
+</section>
+
+<!-- ============ 03 RUST ============ -->
 <section class="sec" id="rust" data-nav="rust">
   <div class="sec-head">
     <div>
-      <span class="idx mono" data-r><i>02</i>Rust today</span>
-      <h2 data-split>Rust build, check and test, keyed by content.</h2>
+      <span class="idx mono" data-r><i>03</i>Rust today</span>
+      <h2 data-split>Rust build, clippy and test, keyed by content.</h2>
     </div>
     <div class="side">
-      <p class="lead" data-r style="--d:150ms"><code>xqua build</code>, <code>check</code> and <code>test</code> run on a native engine. It plans a unit graph from your Cargo workspace and <code>Cargo.lock</code>, then invokes rustc, build scripts and rustdoc directly. Every unit has a content key.</p>
+      <p class="lead" data-r style="--d:150ms"><code>xqua build</code>, <code>check</code>, <code>test</code>, <code>clippy</code>, and <code>exec</code> run on the native engine across Linux, macOS Apple Silicon, and Windows. It plans a unit graph from your Cargo workspace and <code>Cargo.lock</code>, then drives rustc, clippy-driver, build scripts, and rustdoc directly.</p>
       <div class="chips" data-r style="--d:260ms">
-        <span class="chip a">build · check · test</span>
-        <span class="chip">--via cargo</span>
+        <span class="chip a">build · check · test · clippy</span>
+        <span class="chip">fmt · exec · lock --update</span>
         <span class="chip c">shared across checkouts</span>
       </div>
     </div>
@@ -256,13 +337,13 @@ xqua session land &lt;session_id&gt;</code></pre>
       <div class="copy" data-r>
         <span class="figtag"><i>cache</i> one store per home</span>
         <h3>The cache belongs to the home, not the checkout.</h3>
-        <p>Compiled registry libraries, proc-macros, build-script binaries and build-script outputs are shared across every checkout and session that uses the same home and the same <code>Cargo.lock</code> bytes. Your own path packages and test targets stay scoped to their checkout.</p>
+        <p>Compiled registry libraries, proc-macros, build-script binaries, and build-script outputs are shared in <code>&lt;home&gt;/build/shared/</code> across every checkout and session sharing a home and <code>Cargo.lock</code> bytes. Path packages and test targets currently stay scoped to their checkout.</p>
         <ul class="facts">
-          <li><b>01</b><span><strong>xqua build, check, test</strong> run natively. <strong>xqua clippy</strong> currently requires <code>--via cargo</code>.</span></li>
-          <li><b>02</b><span><strong>--via cargo</strong> runs stock Cargo as one foreground action against a read-only vendor directory, for what the native engine does not cover.</span></li>
-          <li><b>03</b><span><strong>xqua lock</strong> reads and writes <code>Cargo.lock</code> v3 and v4 byte for byte. <code>--check</code> verifies without writing.</span></li>
-          <li><b>04</b><span><strong>xqua fetch</strong> downloads the locked crates.io packages over the sparse index, checks each against the index and the lockfile SHA-256, and extracts it into the store.</span></li>
-          <li><b>05</b><span><strong>xqua toolchain resolve</strong> adopts the Rust toolchain you have installed and pins it in <code>xqua.lock</code>. A project with no <code>rust-toolchain.toml</code> names one with <code>--channel stable</code>. It does not download toolchains.</span></li>
+          <li><b>01</b><span><strong>Native build, check, test, clippy &amp; exec</strong>: <code>clippy-driver</code> lints natively with <code>clippy.toml</code> keying; <code>exec</code> and <code>xtask</code> build one binary and run it lock-free.</span></li>
+          <li><b>02</b><span><strong>Custom profiles, crate types &amp; cross targets</strong>: supports <code>--profile &lt;name&gt;</code>, root <code>cdylib</code>/<code>staticlib</code>, and single-target <code>--target &lt;triple&gt;</code> such as <code>wasm32-unknown-unknown</code>.</span></li>
+          <li><b>03</b><span><strong>Sandboxed fmt, lock update &amp; <code>--via cargo</code></strong>: <code>xqua fmt</code> and <code>xqua lock --update</code> run under Landlock isolation; <code>--via cargo</code> covers unsupported Cargo surfaces.</span></li>
+          <li><b>04</b><span><strong>Cargo-less toolchain adoption &amp; sparse fetch</strong>: <code>xqua fetch</code> checks dual SHA-256 hashes into CAS trees; <code>xqua toolchain resolve</code> adopts <code>bin/rustc</code> even when <code>bin/cargo</code> is absent.</span></li>
+          <li><b>05</b><span><strong>Live progress &amp; bounded disk</strong>: throttled pure-ASCII <code>--progress</code> on stderr, <code>[gc].budget_bytes</code> ceiling enforcement, per-slot <code>generations.json</code> pruning, and <code>xqua clean</code>.</span></li>
         </ul>
       </div>
       <div class="window" data-r style="--d:140ms">
@@ -270,33 +351,33 @@ xqua session land &lt;session_id&gt;</code></pre>
           <span class="win-title">a Rust workspace, natively</span>
           <button class="copybtn" type="button" data-copy="codeRust">Copy</button>
         </div>
-<pre class="code" tabindex="0" role="region" aria-label="Rust commands from the README"><code id="codeRust">xqua lock --check          <span class="c"># verify canonical Cargo.lock v3/v4 formatting</span>
-xqua fetch                 <span class="c"># fetch locked crates.io sources into the store</span>
-xqua toolchain resolve     <span class="c"># adopt the toolchain and pin it in xqua.lock</span>
-xqua check --workspace     <span class="c"># native content-keyed check</span>
-xqua build --workspace     <span class="c"># native content-keyed build, binaries uplifted</span>
-xqua test --workspace      <span class="c"># native unit, integration and doc tests</span>
-
-<span class="c"># stock Cargo, for anything outside the native surface</span>
-xqua clippy --via cargo</code></pre>
-        <div class="code-note"><span>README.md · quickstart</span><span>exit 101 on a failed unit</span></div>
+<pre class="code" tabindex="0" role="region" aria-label="Rust commands from the README"><code id="codeRust">xqua lock --check                   <span class="c"># verify canonical Cargo.lock v3/v4</span>
+xqua fetch                          <span class="c"># fetch crates.io tarballs into CAS</span>
+xqua toolchain resolve --channel stable
+xqua fmt --toolchain nightly --all --check
+xqua clippy --workspace --all-targets -- -D warnings
+xqua check --workspace --all-targets
+xqua build --workspace              <span class="c"># native build + root binary uplift</span>
+xqua test --workspace               <span class="c"># unit, integration, and doc tests</span>
+xqua clean --keep-latest 2          <span class="c"># trim old engine build generations</span></code></pre>
+        <div class="code-note"><span>README.md &amp; docs/build-engine.md</span><span>exit 101 on a failed unit</span></div>
       </div>
     </div>
     <div class="cards3 gap">
       <article data-r>
         <span class="mono">scheduling</span>
-        <h3>Pipelined rustc, one job budget.</h3>
-        <p>A library's consumers start as soon as its metadata is ready. A FIFO jobserver shares the job budget between rustc and jobserver-aware build scripts.</p>
+        <h3>Pipelined rustc and cross-OS jobservers.</h3>
+        <p>Dependent libraries start as soon as metadata (<code>.rmeta</code>) is emitted. A FIFO jobserver on Linux/macOS and a named semaphore on Windows coordinate the job budget across <code>rustc</code> and build scripts.</p>
       </article>
       <article data-r style="--d:100ms">
         <span class="mono">build scripts</span>
-        <h3>Script results are cached.</h3>
-        <p>Dependent units key on what a build script produced. A script that produces identical output does not trigger rebuilds downstream.</p>
+        <h3>Early cutoff across modes.</h3>
+        <p>Dependent crates key on tokenized <code>xqua/script-out/v1</code> directives and <code>OUT_DIR</code> contents. Switching between <code>check</code>, <code>clippy</code>, <code>build</code>, and <code>test</code> keeps both active modes warm.</p>
       </article>
       <article data-r style="--d:200ms">
-        <span class="mono">gates</span>
-        <h3>Gate runs re-verify.</h3>
-        <p>A gate run checks every artifact it takes from the shared store byte for byte, bypasses the stat caches, and runs build scripts locally against the committed tree.</p>
+        <span class="mono">gates &amp; gc</span>
+        <h3>Byte-verified gates, self-pruning caches.</h3>
+        <p>Gate runs bypass stat caches, verify shared artifacts byte-for-byte, and re-run scripts locally on committed HEAD. Active build directories auto-prune superseded generations under <code>[gc].budget_bytes</code>.</p>
       </article>
     </div>
     <div class="subhead gap" data-r>
@@ -304,20 +385,20 @@ xqua clippy --via cargo</code></pre>
       <span class="mono">from docs/build-engine.md</span>
     </div>
     <div class="trust" data-r>
-      <div><span class="mono">platform</span><span>Verified on Linux x86_64 with Rust 1.97.1. The native engine reports macOS and Windows as unsupported.</span></div>
-      <div><span class="mono">not native</span><span><code>[patch]</code>, <code>[replace]</code>, git dependencies, alternate registries, <code>--examples</code>, <code>--benches</code> and clippy.</span></div>
-      <div><span class="mono">cross-compilation</span><span><code>--target</code> is deferred to <code>--via cargo</code>.</span></div>
-      <div><span class="mono">sandboxing</span><span>Environment allowlists and read-only vendor directories. There is no filesystem or network sandbox.</span></div>
+      <div><span class="mono">platforms</span><span>Verified on Linux (<code>x86_64</code>, <code>aarch64</code>), macOS Apple Silicon (<code>aarch64</code>), and Windows (<code>x86_64</code> MSVC). Intel macOS unsupported.</span></div>
+      <div><span class="mono">not native</span><span><code>[patch]</code>, <code>[replace]</code>, git deps, alternate registries, <code>--examples</code>, <code>--benches</code>, <code>dylib</code> roots, and <code>xqua clippy --fix</code> stay on <code>--via cargo</code>.</span></div>
+      <div><span class="mono">cross targets</span><span>Single <code>--target</code> works with <code>rust-lld</code> (including WASM) or host linkers; custom cross linkers stay on <code>--via cargo</code>.</span></div>
+      <div><span class="mono">sandboxing</span><span>Default-deny filesystem and TCP Landlock sandbox on Linux. Native macOS Seatbelt and Windows sandboxing are planned.</span></div>
     </div>
   </div>
-  <div class="rule-note mono"><span>No performance numbers on this page</span><span>The bars are still being verified</span></div>
+  <div class="rule-note mono"><span>No performance numbers on this page</span><span>Promotional benchmarks await bare-metal Linux</span></div>
 </section>
 
-<!-- ============ 03 STORAGE ============ -->
+<!-- ============ 04 STORAGE ============ -->
 <section class="sec" id="storage" data-nav="storage">
   <div class="sec-head">
     <div>
-      <span class="idx mono" data-r><i>03</i>Storage and journal</span>
+      <span class="idx mono" data-r><i>04</i>Storage and journal</span>
       <h2 data-split>A content-addressed store, and a journal that fails closed.</h2>
     </div>
     <div class="side">
@@ -332,13 +413,13 @@ xqua clippy --via cargo</code></pre>
   <div class="sec-body">
     <div class="duo">
       <article data-r>
-        <span class="figtag"><i>store</i> xqua store</span>
+        <span class="figtag"><i>store</i> xqua store &amp; clean</span>
         <h3>Every object is named by its content.</h3>
         <dl>
           <div><dt>Blobs</dt><dd>Immutable. The key is 64 hex characters of BLAKE3 over a domain tag and the bytes.</dd></div>
           <div><dt>Trees</dt><dd>Canonical sorted manifests of path, blob key and executable flag.</dd></div>
-          <div><dt>Packs</dt><dd>Small records are packed into append-only files that roll at 64 MiB.</dd></div>
-          <div><dt>GC</dt><dd><code>xqua store gc</code> marks from the roots and moves aged unreachable objects to trash.</dd></div>
+          <div><dt>Packs</dt><dd>Small records pack into append-only files that roll at 64 MiB with random incarnation nonces.</dd></div>
+          <div><dt>GC &amp; clean</dt><dd><code>xqua store gc</code> marks roots once and streams evidence increments; <code>xqua clean</code> trims caches immediately.</dd></div>
         </dl>
       </article>
       <article data-r style="--d:120ms">
@@ -348,7 +429,7 @@ xqua clippy --via cargo</code></pre>
           <div><dt>Frames</dt><dd>Each frame carries a BLAKE3 checksum over the segment nonce, its offset, its key and its payload.</dd></div>
           <div><dt>Evidence</dt><dd>Each record has a BLAKE3 ID over its canonical JSON body and links to the record before it.</dd></div>
           <div><dt>Events</dt><dd>Replayable from a cursor with <code class="wrap">xqua events --since v1:&lt;seq&gt;</code>.</dd></div>
-          <div><dt>Crash tail</dt><dd>An incomplete write past the durable floor is cut by the next appender, and the cut is recorded.</dd></div>
+          <div><dt>Crash tail</dt><dd>An incomplete write past the durable floor is cut in place by the next appender, and the cut is recorded.</dd></div>
         </dl>
       </article>
     </div>
@@ -378,15 +459,15 @@ xqua clippy --via cargo</code></pre>
   <div class="rule-note mono"><span>Readers fail closed</span><span>A repair leaves an audited gap, not a rewrite</span></div>
 </section>
 
-<!-- ============ 04 SIM ============ -->
+<!-- ============ 05 SIM ============ -->
 <section class="sec" id="sim" data-nav="sim">
   <div class="sec-head">
     <div>
-      <span class="idx mono" data-r><i>04</i>Simulation</span>
+      <span class="idx mono" data-r><i>05</i>Simulation</span>
       <h2 data-split>Deterministic simulation, in the same CLI.</h2>
     </div>
     <div class="side">
-      <p class="lead" data-r style="--d:150ms"><code>xqua sim</code> runs three small built-in smoke campaigns, <code>qa</code>, <code>integration</code> and <code>security</code>, each from a seed. They check the simulator itself, not your project. The same primitives sit under the simulated filesystem, clock and faults that xqua's own tests use to exercise crashes and I/O errors.</p>
+      <p class="lead" data-r style="--d:150ms"><code>xqua sim</code> runs three built-in smoke campaigns, <code>qa</code>, <code>integration</code> and <code>security</code>, each from a seed. They check the simulator itself, not your project. The same primitives sit under the simulated filesystem, clock and faults that xqua's own tests use to exercise crashes and I/O errors.</p>
       <div class="chips" data-r style="--d:260ms">
         <span class="chip a">xqua sim</span>
         <span class="chip c">seeded</span>
@@ -398,11 +479,11 @@ xqua clippy --via cargo</code></pre>
     <div class="sim-grid" data-r>
       <div class="sim-left">
         <span class="figtag"><i>CLI</i> campaign run</span>
-        <pre class="sim-cmd" tabindex="0" role="region" aria-label="Simulation command and options"><span class="p">$</span> xqua sim <span class="k">--suite</span> all <span class="k">--json</span>
+        <pre class="sim-cmd" tabindex="0" role="region" aria-label="Simulation command and options"><span class="p">$</span> xqua sim <span class="k">--suite</span> all <span class="k">--check-determinism</span> <span class="k">--json</span>
 <span class="c">suite    qa | integration | security | all</span>
 <span class="c">config   nearest xqua.config.json, else built-in defaults</span>
 <span class="c">keys     seeds, ticks, tick_ns, nodes, backend, seed</span>
-<span class="c">check    --check-determinism (each seed twice, compare RNG draws)</span></pre>
+<span class="c">check    each seed twice, compare RNG draws and digest</span></pre>
         <p class="small">The default build of the CLI includes it. Building with <code>--no-default-features</code> leaves the <code>sim</code> subcommand out.</p>
         <div class="chips">
           <span class="chip">qa</span>
@@ -428,54 +509,54 @@ xqua clippy --via cargo</code></pre>
   <div class="rule-note mono"><span>Production code reaches the OS through one seam</span><span>Tests swap in a simulated one</span></div>
 </section>
 
-<!-- ============ 05 NEXT ============ -->
+<!-- ============ 06 NEXT ============ -->
 <section class="sec" id="next" data-nav="next">
   <div class="sec-head">
     <div>
-      <span class="idx mono" data-r><i>05</i>What is next</span>
-      <h2 data-split>Rust first. The rest is labelled as it stands.</h2>
+      <span class="idx mono" data-r><i>06</i>What is next</span>
+      <h2 data-split>Rust today. Polyglot by design.</h2>
     </div>
     <div class="side">
-      <p class="lead" data-r style="--d:150ms">xqua builds and tests Rust today. Nothing in this section is shipped. Each item is marked as planned, or as not yet covered by the native engine.</p>
+      <p class="lead" data-r style="--d:150ms">xqua builds, lints, indexes, and tests Rust across Linux, macOS Apple Silicon, and Windows today. Everything in this section is on the planned roadmap and is not yet shipped.</p>
     </div>
   </div>
   <div class="sec-body">
     <div class="cards3">
       <article data-r>
         <span class="mono">planned</span>
-        <h3>TypeScript and JavaScript.</h3>
-        <p>Support for the TypeScript and JavaScript ecosystem is planned. It is not shipped, and nothing above depends on it.</p>
+        <h3>Path-crate sharing &amp; deeper agent speed.</h3>
+        <p>Share eligible path-package builds across worktrees alongside registry crates, expand <code>--affected</code> to <code>check</code> and <code>clippy</code>, add byte-budgeted <code>xqua intel context</code> slicing, and compress cascading compiler errors with transactional <code>xqua fix</code>.</p>
         <span class="chip a">planned · not shipped</span>
       </article>
       <article data-r style="--d:100ms">
-        <span class="mono">not yet verified</span>
-        <h3>macOS and Windows.</h3>
-        <p>The native build engine is verified on Linux x86_64 only. On macOS and Windows it reports the platform as unsupported.</p>
-        <span class="chip">unverified</span>
+        <span class="mono">planned</span>
+        <h3>Cross-platform sandboxes, signed approvals &amp; tasks.</h3>
+        <p>Add native macOS Seatbelt and Windows sandboxing to match Linux Landlock, Ed25519-signed review approvals, typed <code>xqua.toml</code> tasks, user-space input verification, and O(1) CAS session snapshots.</p>
+        <span class="chip">planned · not shipped</span>
       </article>
       <article data-r style="--d:200ms">
-        <span class="mono">not native yet</span>
-        <h3>More of Cargo's surface.</h3>
-        <p>Native clippy, cross-compilation, git dependencies, <code>[patch]</code> and alternate registries are not on the native engine. Where it is supported, <code>--via cargo</code> covers them today.</p>
-        <span class="chip c">--via cargo today</span>
+        <span class="mono">planned</span>
+        <h3>TypeScript/JS, Python, Go &amp; remote cache.</h3>
+        <p>Bring content-addressed package stores, isolated session builds, and multi-language <code>xqua-intel</code> frontends for TypeScript/JavaScript (<code>pnpm</code>), Python (<code>pyproject</code> / PEP 751), and Go (<code>go.mod</code>) onto the same core, paired with a native Rust resolver and remote shared CAS.</p>
+        <span class="chip c">planned · not shipped</span>
       </article>
     </div>
   </div>
   <div class="rule-note mono"><span>Planned means planned</span><span>See CHANGELOG.md for what has shipped</span></div>
 </section>
 
-<!-- ============ 06 INSTALL ============ -->
+<!-- ============ 07 INSTALL ============ -->
 <section class="sec" id="install" data-nav="install">
   <div class="sec-head">
     <div>
-      <span class="idx mono" data-r><i>06</i>Install</span>
+      <span class="idx mono" data-r><i>07</i>Install</span>
       <h2 data-split>Install the release.</h2>
     </div>
     <div class="side">
-      <p class="lead" data-r style="--d:150ms">One command installs a prebuilt <code>xqua</code> from the latest GitHub Release, checked against its <code>SHA256SUMS</code>. With Rust 1.97 or newer, one cargo command builds the same binary from source.</p>
+      <p class="lead" data-r style="--d:150ms">One command installs a prebuilt <code>xqua</code> from the latest GitHub Release, checked against its <code>SHA256SUMS</code>, or use <code>InTacht/xqua@v0</code> in GitHub Actions.</p>
       <div class="chips" data-r style="--d:260ms">
         <span class="chip a">SHA256SUMS</span>
-        <span class="chip">one binary</span>
+        <span class="chip">InTacht/xqua@v0</span>
         <span class="chip c">Apache-2.0</span>
       </div>
     </div>
@@ -483,7 +564,7 @@ xqua clippy --via cargo</code></pre>
   <div class="sec-body">
     <div class="install" data-r>
       <div class="install-cmds">
-        <span class="figtag"><i>release</i> install script</span>
+        <span class="figtag"><i>release</i> install script &amp; CI action</span>
         <div class="cmdrow">
           <span class="lab">sh</span>
           <code class="wrap" id="cmdInstallSh">curl -fsSL https://xqua.dev/install.sh <span class="nb">| sh</span></code>
@@ -494,33 +575,39 @@ xqua clippy --via cargo</code></pre>
           <code class="wrap" id="cmdInstallPs">irm https://xqua.dev/install.ps1 <span class="nb">| iex</span></code>
           <button class="copybtn" type="button" data-copy="cmdInstallPs" aria-label="Copy the install command for Windows PowerShell">Copy</button>
         </div>
-        <p class="small">The <code>sh</code> script runs on Linux (<code>x86_64</code>, <code>arm64</code>) and macOS (Apple Silicon, <code>arm64</code>), installs into <code>~/.local/bin</code> and, if that is not on <code>PATH</code>, prints the line to add to your shell startup file. The PowerShell one installs into <code>%LOCALAPPDATA%\xqua\bin</code> and adds it to your user <code>PATH</code>, so <code>xqua</code> runs in the same window. Both check the archive against the release <code>SHA256SUMS</code> before installing. The Linux binaries need glibc 2.35 or newer; <code>install.sh</code> checks first and says so. On older or musl-based systems, build from source. An installed release updates with <code>xqua upgrade</code>, which installs the newest compatible release (same major from 1.0, same 0.y before it) unless you pass <code>--major</code>.</p>
-        <span class="figtag"><i>source</i> clone, build, run</span>
+        <div class="cmdrow">
+          <span class="lab">action</span>
+          <code class="wrap" id="cmdAction">- uses: InTacht/xqua@v0</code>
+          <button class="copybtn" type="button" data-copy="cmdAction" aria-label="Copy the GitHub Action step">Copy</button>
+        </div>
+        <p class="small"><code>install.sh</code> targets Linux (<code>x86_64</code>, <code>arm64</code>; glibc 2.35+) and macOS Apple Silicon (<code>arm64</code>) into <code>~/.local/bin</code>; <code>install.ps1</code> installs into <code>%LOCALAPPDATA%\xqua\bin</code> and updates user <code>PATH</code>. Both check <code>SHA256SUMS</code> before installing. Updates run via <code>xqua upgrade</code> (or <code>--major</code>).</p>
+        <span class="figtag"><i>source</i> clone, bootstrap, dogfood</span>
         <div class="cmdrow">
           <span class="lab">clone</span>
           <code id="cmdClone">git clone https://github.com/InTacht/xqua &amp;&amp; cd xqua</code>
           <button class="copybtn" type="button" data-copy="cmdClone" aria-label="Copy the clone command">Copy</button>
         </div>
         <div class="cmdrow">
-          <span class="lab">build</span>
-          <code id="cmdBuild">cargo build --release -p xqua-cli</code>
-          <button class="copybtn" type="button" data-copy="cmdBuild" aria-label="Copy the build command">Copy</button>
+          <span class="lab">boot</span>
+          <code id="cmdBuild">make bootstrap</code>
+          <button class="copybtn" type="button" data-copy="cmdBuild" aria-label="Copy the bootstrap command">Copy</button>
         </div>
         <div class="cmdrow">
           <span class="lab">run</span>
           <code id="cmdRun">./target/release/xqua version</code>
           <button class="copybtn" type="button" data-copy="cmdRun" aria-label="Copy the run command">Copy</button>
         </div>
-        <p class="small">Building from source needs a stable Rust toolchain, 1.97 or newer, installed through rustup. Copy <code>target/release/xqua</code> to a directory on your <code>PATH</code>.</p>
+        <p class="small"><code>make bootstrap</code> runs a one-time cold build using Rust 1.97 or newer. Once <code>xqua</code> is on <code>PATH</code>, every build, check, clippy, and test pass runs through <code>xqua</code> itself (<code>make dogfood</code>).</p>
       </div>
       <div class="install-next">
         <span class="figtag"><i>next</i> first commands</span>
         <dl class="nextlist">
           <div><dt>xqua version</dt><dd>Prints the version of the CLI.</dd></div>
-          <div><dt>xqua home path</dt><dd>Prints the home directory in use.</dd></div>
-          <div><dt>xqua sim --suite all</dt><dd>Runs the simulation campaigns.</dd></div>
+          <div><dt>xqua sim --suite all</dt><dd>Runs the deterministic simulation campaigns.</dd></div>
           <div><dt>xqua check --workspace</dt><dd>Checks a Rust workspace on the native engine.</dd></div>
-          <div><dt>make dogfood</dt><dd>In the xqua repository: fetch, check, build and test xqua with xqua.</dd></div>
+          <div><dt>xqua intel index</dt><dd>Builds the offline per-commit AST symbol index.</dd></div>
+          <div><dt>xqua mcp</dt><dd>Starts the token-budgeted stdio MCP server.</dd></div>
+          <div><dt>make dogfood</dt><dd>In the xqua repository: fetch, fmt, clippy, check, build and test xqua with xqua.</dd></div>
         </dl>
       </div>
       <div class="install-foot">
@@ -529,7 +616,7 @@ xqua clippy --via cargo</code></pre>
       </div>
     </div>
   </div>
-  <div class="rule-note mono"><span>No hosted control plane, no package registry</span><span>Verified on Linux x86_64</span></div>
+  <div class="rule-note mono"><span>No hosted control plane, no package registry</span><span>CI verified on Linux, macOS (Apple Silicon), and Windows</span></div>
 </section>
 
 <!-- ============ CTA ============ -->
@@ -569,6 +656,7 @@ xqua clippy --via cargo</code></pre>
     <nav aria-label="Toolchain">
       <span class="mono">Toolchain</span>
       <a href="#sessions">Sessions and gates</a>
+      <a href="#agents">Agents and MCP</a>
       <a href="#rust">Rust build and test</a>
       <a href="#storage">Storage and journal</a>
       <a href="#sim">Simulation</a>
