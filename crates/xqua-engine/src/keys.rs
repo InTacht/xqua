@@ -90,6 +90,19 @@ impl Tokens {
                 index += 2;
                 continue;
             }
+            if token == "--remap-path-prefix"
+                && let Some(val) = argv.get(index + 1)
+            {
+                out.push(token.clone());
+                let applied = self.apply(val);
+                if applied == "<WS>=/xq/ws" {
+                    out.push("<REMAP_WS>=/xq/ws".to_string());
+                } else {
+                    out.push(applied);
+                }
+                index += 2;
+                continue;
+            }
             out.push(self.apply(token));
             index += 1;
         }
@@ -552,5 +565,25 @@ mod tests {
         }
         .key();
         assert_ne!(portable(&one, None), checkout);
+    }
+
+    #[test]
+    fn test_tokens_remap_ws_prefix_normalized() {
+        let wt_a = PathBuf::from("/worktrees/alpha");
+        let wt_b = PathBuf::from("/sessions/beta/repo");
+        let norm = |root: &Path, val: &str| {
+            let tokens = Tokens::new(&[(root, "<WS>")]);
+            tokens.argv(&["--remap-path-prefix".to_string(), val.to_string()])
+        };
+        let a_norm = norm(&wt_a, "/worktrees/alpha=/xq/ws");
+        let b_norm = norm(&wt_b, "/sessions/beta/repo=/xq/ws");
+        assert_eq!(a_norm, ["--remap-path-prefix", "<REMAP_WS>=/xq/ws"]);
+        assert_eq!(a_norm, b_norm);
+        assert!(!a_norm.iter().any(|s| s.contains("<WS>")));
+        // Strict equality: a subpath or custom destination keeps <WS> / raw prefix.
+        let sub = norm(&wt_a, "/worktrees/alpha/sub=/xq/ws");
+        assert_eq!(sub, ["--remap-path-prefix", "<WS>/sub=/xq/ws"]);
+        let custom = norm(&wt_a, "/other=/custom");
+        assert_eq!(custom, ["--remap-path-prefix", "/other=/custom"]);
     }
 }

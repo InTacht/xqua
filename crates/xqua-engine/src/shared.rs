@@ -451,9 +451,9 @@ impl Store {
         Ok(StoreHold { _held: held })
     }
 
-    /// Exclusive try-lock of `claims/<pre>.lock`. `None` when busy.
-    pub(crate) fn try_claim(&self, pre: &str) -> Result<Option<Claim>> {
-        let path = self.root.join("claims").join(format!("{pre}.lock"));
+    /// Exclusive try-lock of `claims/<claim_key>.lock`. `None` when busy.
+    pub(crate) fn try_claim_keyed(&self, claim_key: &str) -> Result<Option<Claim>> {
+        let path = self.root.join("claims").join(format!("{claim_key}.lock"));
         Ok(xqua_os::try_lock(&path, LockMode::Exclusive)?.map(Claim))
     }
 
@@ -607,6 +607,13 @@ impl Store {
         self.pre_dir(kind, pre).join("poisoned").exists()
     }
 
+    /// True when `pre` or `(pre, key)` carries a `poisoned` marker.
+    pub(crate) fn poisoned_key(&self, kind: Kind, pre: &str, key: &str) -> bool {
+        let dir = self.pre_dir(kind, pre);
+        dir.join("poisoned").exists()
+            || (kind == Kind::Compile && dir.join(format!("{key}.poisoned")).exists())
+    }
+
     /// True when a run carries a `local` marker.
     pub(crate) fn local(&self, bs_pre: &str) -> bool {
         self.pre_dir(Kind::Run, bs_pre).join("local").exists()
@@ -619,6 +626,18 @@ impl Store {
         let dir = self.pre_dir(kind, pre);
         std::fs::create_dir_all(&dir).map_err(io("build.store_write"))?;
         std::fs::write(dir.join("poisoned"), b"").map_err(io("build.store_write"))
+    }
+
+    /// Mark `(pre, key)` poisoned for `Kind::Compile` (leaving sibling keys
+    /// under `pre` intact); for `Kind::Run`, poisons `pre`.
+    pub(crate) fn poison_key(&self, kind: Kind, pre: &str, key: &str) -> Result<()> {
+        if kind == Kind::Run {
+            return self.poison(kind, pre);
+        }
+        self.mark_pending();
+        let dir = self.pre_dir(kind, pre);
+        std::fs::create_dir_all(&dir).map_err(io("build.store_write"))?;
+        std::fs::write(dir.join(format!("{key}.poisoned")), b"").map_err(io("build.store_write"))
     }
 
     /// Mark a run local: an absent `rerun-if-changed` path is always stale.
@@ -680,13 +699,21 @@ impl Store {
                 let Ok(read) = xqua_os::read_dir_counted(&dir) else {
                     return Ok(Lookup::Miss);
                 };
-                let mut keys: Vec<String> = read
+                let mut candidates: Vec<(i128, String)> = read
                     .flatten()
                     .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .map(|e| {
+                        let key = e.file_name().to_string_lossy().into_owned();
+                        let used = crate::clock::stat(&dir.join(format!("{key}.used")))
+                            .ok()
+                            .flatten()
+                            .map(|s| s.mtime_ns)
+                            .unwrap_or(0);
+                        (used, key)
+                    })
                     .collect();
-                keys.sort();
-                for key in keys {
+                candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                for (_, key) in candidates {
                     let Ok(bytes) = std::fs::read(dir.join(&key).join("entry.json")) else {
                         continue;
                     };
@@ -698,6 +725,9 @@ impl Store {
                     }
                     let entry = Entry::Compile(Box::new(entry));
                     if rekey(&entry)? == key {
+                        if dir.join(format!("{key}.poisoned")).exists() {
+                            return Ok(Lookup::Poisoned);
+                        }
                         return Ok(Lookup::Hit(entry));
                     }
                 }
@@ -879,7 +909,7 @@ impl Store {
             return Err(error);
         }
         let dir = self.pre_dir(Kind::Compile, &entry.pre);
-        if self.poisoned(Kind::Compile, &entry.pre) {
+        if self.poisoned_key(Kind::Compile, &entry.pre, &entry.key) {
             self.discard(host, &stage);
             return Ok(Published::Discarded);
         }
@@ -907,7 +937,7 @@ impl Store {
         if ours == theirs {
             return Ok(Published::Discarded);
         }
-        self.poison(Kind::Compile, &entry.pre)?;
+        self.poison_key(Kind::Compile, &entry.pre, &entry.key)?;
         Ok(Published::Divergent { ours, theirs })
     }
 
@@ -1044,10 +1074,11 @@ impl Store {
                             }
                             let name = item.file_name().to_string_lossy().into_owned();
                             let used_path = pre_dir.join(format!("{name}.used"));
+                            let poisoned_path = pre_dir.join(format!("{name}.poisoned"));
                             let used = mtime(&used_path)
                                 .or_else(|| mtime(&item.path()))
                                 .unwrap_or(0);
-                            out.push((used, item.path(), vec![used_path]));
+                            out.push((used, item.path(), vec![used_path, poisoned_path]));
                         }
                     }
                 }
@@ -1209,18 +1240,63 @@ pub(crate) fn gc_passes(
     }
     for half in ["u", "r"] {
         for pre_dir in two_level(&store.root.join(half)) {
-            let why = if pre_dir.join("poisoned").exists() {
-                Some("poisoned")
-            } else if half == "r" && pre_dir.join("local").exists() {
-                Some("local")
-            } else if half == "r" && !pre_dir.join("meta/entry.json").is_file() {
-                Some("orphan")
-            } else {
-                None
-            };
-            if let Some(why) = why {
+            if pre_dir.join("poisoned").exists() {
                 store.trash(host, &pre_dir, "build.store_gc")?;
-                notes.push(evicted(why, &pre_dir));
+                notes.push(evicted("poisoned", &pre_dir));
+                continue;
+            }
+            if half == "r" {
+                let why = if pre_dir.join("local").exists() {
+                    Some("local")
+                } else if !pre_dir.join("meta/entry.json").is_file() {
+                    Some("orphan")
+                } else {
+                    None
+                };
+                if let Some(why) = why {
+                    store.trash(host, &pre_dir, "build.store_gc")?;
+                    notes.push(evicted(why, &pre_dir));
+                }
+                continue;
+            }
+            // Per-key poisoning and orphan sidecars under `u/<pre2>/<pre>/`.
+            if let Ok(read) = xqua_os::read_dir_counted(&pre_dir) {
+                let mut poisoned_keys = Vec::new();
+                let mut used_keys = Vec::new();
+                for entry in read.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if let Some(key) = name.strip_suffix(".poisoned")
+                        && !key.is_empty()
+                    {
+                        poisoned_keys.push(key.to_string());
+                    } else if let Some(key) = name.strip_suffix(".used")
+                        && !key.is_empty()
+                    {
+                        used_keys.push(key.to_string());
+                    }
+                }
+                for key in poisoned_keys {
+                    let key_dir = pre_dir.join(&key);
+                    let poisoned_path = pre_dir.join(format!("{key}.poisoned"));
+                    if key_dir.exists() {
+                        store.trash(host, &key_dir, "build.store_gc")?;
+                        notes.push(evicted("poisoned", &key_dir));
+                    } else {
+                        notes.push(evicted("poisoned", &poisoned_path));
+                    }
+                    let _ = std::fs::remove_file(pre_dir.join(format!("{key}.used")));
+                    let _ = std::fs::remove_file(&poisoned_path);
+                }
+                for key in used_keys {
+                    if !pre_dir.join(&key).exists()
+                        && !pre_dir.join(format!("{key}.poisoned")).exists()
+                    {
+                        let _ = std::fs::remove_file(pre_dir.join(format!("{key}.used")));
+                    }
+                }
+            }
+            if xqua_os::read_dir_counted(&pre_dir).is_ok_and(|mut r| r.next().is_none()) {
+                let _ = std::fs::remove_dir(&pre_dir);
             }
         }
     }
@@ -1245,6 +1321,7 @@ pub(crate) fn gc_evict(
     if done(bytes) {
         return Ok(store.rewrite_ledger(_hold));
     }
+    let u_root = store.root.join("u");
     for (_, path, extra) in store.entries_by_use() {
         if done(bytes) {
             break;
@@ -1253,6 +1330,12 @@ pub(crate) fn gc_evict(
         store.trash(host, &path, "build.store_gc")?;
         for side in extra {
             let _ = std::fs::remove_file(side);
+        }
+        if path.starts_with(&u_root)
+            && let Some(pre_dir) = path.parent()
+            && xqua_os::read_dir_counted(pre_dir).is_ok_and(|mut r| r.next().is_none())
+        {
+            let _ = std::fs::remove_dir(pre_dir);
         }
         bytes = bytes.saturating_sub(size);
         notes.push(evicted(reason, &path));
@@ -1641,20 +1724,29 @@ mod tests {
             store.publish_compile(&host, None, entry, &srcs).unwrap(),
             Published::Divergent { .. }
         ));
-        assert!(store.poisoned(Kind::Compile, &p));
+        assert!(store.poisoned_key(Kind::Compile, &p, "k"));
+        assert!(!store.poisoned_key(Kind::Compile, &p, "k2"));
         assert_eq!(
             store
                 .lookup(Kind::Compile, &p, &mut |_| Ok("k".to_string()))
                 .unwrap(),
             Lookup::Poisoned
         );
-        // Forward-only: a later producer under the pre publishes nothing.
+        // Forward-only per key: re-publishing "k" discards, while a sibling key
+        // "k2" under the same pre still publishes cleanly.
+        let (entry_k, srcs_k) = outputs(&dir.join("c-k"), &p, "k", "later-k");
+        assert_eq!(
+            store
+                .publish_compile(&host, None, entry_k, &srcs_k)
+                .unwrap(),
+            Published::Discarded
+        );
         let (entry, srcs) = outputs(&dir.join("c"), &p, "k2", "later");
         assert_eq!(
             store.publish_compile(&host, None, entry, &srcs).unwrap(),
-            Published::Discarded
+            Published::New
         );
-        assert!(!store.pre_dir(Kind::Compile, &p).join("k2").exists());
+        assert!(store.pre_dir(Kind::Compile, &p).join("k2").exists());
         // Runs: another directives or OUT_DIR under one meta poisons too.
         let bs = pre(8);
         let (run, directives, out) = run_fixture(&store, &dir, &bs, "rk", "one");
@@ -1752,17 +1844,17 @@ mod tests {
     fn test_shared_claim_try_only() {
         let (_dir, store) = store("claim");
         let p = pre(13);
-        let held = store.try_claim(&p).unwrap().expect("free");
+        let held = store.try_claim_keyed(&p).unwrap().expect("free");
         assert!(
-            store.try_claim(&p).unwrap().is_none(),
+            store.try_claim_keyed(&p).unwrap().is_none(),
             "a second claim was granted"
         );
         let inherited = held.inheritable().unwrap();
         drop(held);
         // The duplicate descriptor still holds the lock.
-        assert!(store.try_claim(&p).unwrap().is_none());
+        assert!(store.try_claim_keyed(&p).unwrap().is_none());
         drop(inherited);
-        assert!(store.try_claim(&p).unwrap().is_some());
+        assert!(store.try_claim_keyed(&p).unwrap().is_some());
     }
 
     #[test]
@@ -2045,5 +2137,78 @@ mod tests {
             assert!(!path.exists(), "{marker} trashed");
             assert!(!store.pending_path().exists());
         }
+    }
+
+    #[test]
+    fn test_shared_per_key_poison_isolates_sibling_keys() {
+        let (dir, store) = store("per-key-poison");
+        let host = Host::real();
+        let p = pre(50);
+        let (e1, s1) = outputs(&dir.join("k1"), &p, "k1", "one");
+        let (e2, s2) = outputs(&dir.join("k2"), &p, "k2", "two");
+        assert_eq!(
+            store.publish_compile(&host, None, e1, &s1).unwrap(),
+            Published::New
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(
+            store.publish_compile(&host, None, e2, &s2).unwrap(),
+            Published::New
+        );
+
+        // Poison only k1; k2 remains healthy and k3 is Miss (never OtherKey).
+        store.poison_key(Kind::Compile, &p, "k1").unwrap();
+        assert!(store.poisoned_key(Kind::Compile, &p, "k1"));
+        assert!(!store.poisoned_key(Kind::Compile, &p, "k2"));
+        assert!(!store.poisoned(Kind::Compile, &p));
+        assert_eq!(
+            store
+                .lookup(Kind::Compile, &p, &mut |e| Ok(if e.key() == "k1" {
+                    "k1".to_string()
+                } else {
+                    "other".to_string()
+                }))
+                .unwrap(),
+            Lookup::Poisoned
+        );
+        assert!(matches!(
+            store
+                .lookup(Kind::Compile, &p, &mut |_| Ok("k2".to_string()))
+                .unwrap(),
+            Lookup::Hit(Entry::Compile(ref e)) if e.key == "k2"
+        ));
+        assert_eq!(
+            store
+                .lookup(Kind::Compile, &p, &mut |_| Ok("k3".to_string()))
+                .unwrap(),
+            Lookup::Miss
+        );
+
+        // Also seed an orphan .poisoned + .used without a <key>/ dir.
+        let pre_dir = store.pre_dir(Kind::Compile, &p);
+        std::fs::write(pre_dir.join("k_orphan.poisoned"), b"").unwrap();
+        std::fs::write(pre_dir.join("k_orphan.used"), b"").unwrap();
+
+        let mut notes = Vec::new();
+        let hold = gc_enter(&host, &store, &config(u64::MAX, 3), &mut notes)
+            .unwrap()
+            .expect("23x free");
+        gc_passes(&host, &store, &hold, u64::MAX, "over_budget", &mut notes).unwrap();
+        drop(hold);
+        assert!(!pre_dir.join("k1").exists());
+        assert!(!pre_dir.join("k1.used").exists());
+        assert!(!pre_dir.join("k1.poisoned").exists());
+        assert!(!pre_dir.join("k_orphan.poisoned").exists());
+        assert!(!pre_dir.join("k_orphan.used").exists());
+        assert!(pre_dir.join("k2").exists(), "sibling k2 survived GC");
+
+        // Poisoning the remaining k2 causes GC to sweep the now-empty pre_dir.
+        store.poison_key(Kind::Compile, &p, "k2").unwrap();
+        let hold = gc_enter(&host, &store, &config(u64::MAX, 3), &mut notes)
+            .unwrap()
+            .expect("23x free");
+        gc_passes(&host, &store, &hold, u64::MAX, "over_budget", &mut notes).unwrap();
+        drop(hold);
+        assert!(!pre_dir.exists(), "empty pre_dir swept after all keys GCed");
     }
 }

@@ -1721,10 +1721,11 @@ impl Coordinator<'_> {
                         self.end_dispatch(unit)?;
                         self.compile_hit(unit, &entry)
                     }
-                    (Ok(Some(corrupt)), _) => {
+                    (Ok(Some(corrupt)), entry) => {
                         // The unit keeps its worker slot and executes in its
                         // checkout instead.
-                        self.corrupt(unit, Kind::Compile, &corrupt)?;
+                        let entry_key = entry.map(|e| e.key);
+                        self.corrupt(unit, Kind::Compile, entry_key.as_deref(), &corrupt)?;
                         let job = self.job(unit)?;
                         self.dispatched_at_ns[unit] = Some(self.host.clock.mono_ns());
                         self.emit_unit_start(unit);
@@ -1892,15 +1893,25 @@ impl Coordinator<'_> {
         self.prepare_placed(unit, Some(why))
     }
 
-    /// Poison a pre after a destination or root failed its hash, and fall
-    /// back.
-    fn corrupt(&mut self, unit: usize, kind: Kind, corrupt: &Corrupt) -> Result<()> {
+    /// Poison a `(pre, key)` or `pre` after a destination or root failed its
+    /// hash, and fall back.
+    fn corrupt(
+        &mut self,
+        unit: usize,
+        kind: Kind,
+        entry_key: Option<&str>,
+        corrupt: &Corrupt,
+    ) -> Result<()> {
         let pre = self.pre[unit].clone();
-        self.store.poison(kind, &pre)?;
+        match entry_key {
+            Some(key) => self.store.poison_key(kind, &pre, key)?,
+            None => self.store.poison(kind, &pre)?,
+        }
         self.notes.push(Note {
             kind: "build.shared_corrupt",
             data: json!({
                 "pre": pre,
+                "key": entry_key,
                 "unit": self.graph().label(unit),
                 "file": corrupt.file,
                 "want": corrupt.want,
@@ -1916,6 +1927,16 @@ impl Coordinator<'_> {
         self.fall_back(unit, FallbackWhy::Corrupt)
     }
 
+    fn claim_key(&mut self, unit: usize) -> Result<String> {
+        if self.graph().pkg(unit).registry.is_some() || self.kind(unit) == Kind::Run {
+            return Ok(self.pre[unit].clone());
+        }
+        let tree = self.package_tree(unit, &mut |_, _| {})?;
+        let fp16 = tree.strip_prefix("t:").unwrap_or(&tree);
+        let fp16 = &fp16[..16.min(fp16.len())];
+        Ok(format!("{}-{fp16}", self.pre[unit]))
+    }
+
     /// Continue a dispatched shared unit after its first lookup: fetch a
     /// hit, or claim the pre, look up again under the claim, and execute.
     /// `None` when the unit finished here or was deferred.
@@ -1924,8 +1945,8 @@ impl Coordinator<'_> {
             return self.hit(unit, entry);
         }
         let now = self.host.clock.mono_ns();
-        let pre = self.pre[unit].clone();
-        match self.store.try_claim(&pre)? {
+        let claim_key = self.claim_key(unit)?;
+        match self.store.try_claim_keyed(&claim_key)? {
             Some(claim) => {
                 if let Some(defer) = self.deferred[unit].take() {
                     self.facts[unit].claim_wait_ms = now.saturating_sub(defer.since_ns) / 1_000_000;
@@ -2051,7 +2072,7 @@ impl Coordinator<'_> {
             None
         };
         if let Some(corrupt) = corrupt {
-            self.corrupt(unit, Kind::Run, &corrupt)?;
+            self.corrupt(unit, Kind::Run, None, &corrupt)?;
             return self.job(unit).map(Some);
         }
         let text = std::fs::read(&side).unwrap_or_default();
@@ -2096,6 +2117,7 @@ impl Coordinator<'_> {
     fn compile_hit(&mut self, unit: usize, entry: &CompileEntry) -> Result<()> {
         let (key, manifest, env_deps) =
             self.rekey(unit, &Entry::Compile(Box::new(entry.clone())))?;
+        let stable = self.stable_eligible(unit, &manifest);
         let mut outputs: BTreeMap<String, String> = entry
             .outputs
             .iter()
@@ -2116,9 +2138,11 @@ impl Coordinator<'_> {
             rmeta: entry.outputs.get("rmeta").map(|f| f.blob.clone()),
             link: entry.outputs.get("link").map(|f| f.blob.clone()),
         });
+        self.replay_diagnostics(unit);
         self.store.touch_used(Kind::Compile, &entry.pre, &key);
         self.key[unit] = key.clone();
         self.reports[unit].key = key.clone();
+        self.reports[unit].stable_path_eligible = stable;
         self.facts[unit].result = Some("hit".to_string());
         self.facts[unit].from = Some(self.shared_from(unit, &key, &entry.producer));
         self.set(unit, Ev::SharedHit)
@@ -2184,17 +2208,25 @@ impl Coordinator<'_> {
         out.into_iter().collect()
     }
 
-    /// Rules 1 and 3: a registry lib, proc macro, script compile, or run
-    /// whose every read run is portable. Rule 2 is checked on the tokenized
-    /// invocation by the caller.
+    /// Static portability: registry units (non-clippy `Lib`, `BuildScript`,
+    /// `Run`) and path compile units (`Lib`, `Bin`, `BuildScript` across
+    /// `Check`, `Build`, `Clippy`) whose every read run is portable.
     fn static_portable(&self, unit: usize) -> bool {
         let graph = self.graph();
-        graph.pkg(unit).registry.is_some()
-            && graph.units[unit].key.mode != UnitMode::Clippy
-            && matches!(
-                graph.units[unit].key.target,
-                Target::Lib | Target::BuildScript | Target::Run
+        let u = &graph.units[unit];
+        let target_ok = if graph.pkg(unit).registry.is_some() {
+            u.key.mode != UnitMode::Clippy
+                && matches!(
+                    u.key.target,
+                    Target::Lib | Target::BuildScript | Target::Run
+                )
+        } else {
+            matches!(
+                u.key.target,
+                Target::Lib | Target::Bin(_) | Target::BuildScript
             )
+        };
+        target_ok
             && self
                 .reads(unit)
                 .iter()
@@ -2403,9 +2435,24 @@ impl Coordinator<'_> {
         };
         let argv_norm = self.tokens.argv(&invocation.argv[1..]);
         let env_norm = self.tokens.env(&invocation.env, ENV_UNKEYED);
-        let portable = static_portable
-            && !argv_norm.iter().any(|a| a.contains("<WS>"))
-            && !env_norm.values().any(|v| v.contains("<WS>"));
+        let pkg = graph.pkg(unit);
+        let is_path = pkg.registry.is_none();
+        let manifest_dir = pkg.manifest.dir.to_string_lossy();
+        let manifest_path = pkg.manifest.manifest_path.to_string_lossy();
+        let has_ws_env = env_norm.iter().any(|(k, v)| {
+            if !v.contains("<WS>") {
+                return false;
+            }
+            if is_path && k.eq_ignore_ascii_case("CARGO_MANIFEST_DIR") {
+                return xqua_os::env_get(&invocation.env, k) != Some(manifest_dir.as_ref());
+            }
+            if is_path && k.eq_ignore_ascii_case("CARGO_MANIFEST_PATH") {
+                return xqua_os::env_get(&invocation.env, k) != Some(manifest_path.as_ref());
+            }
+            true
+        });
+        let portable =
+            static_portable && !argv_norm.iter().any(|a| a.contains("<WS>")) && !has_ws_env;
         // A portable unit's process sees no caller name, so its key folds
         // none; a checkout unit folds the caller names it reads (none in a gate).
         let caller_reads: BTreeMap<String, String> = if portable {
@@ -2802,8 +2849,39 @@ impl Coordinator<'_> {
         if name == "<package-tree>" {
             return self.package_tree(unit, &mut |_, _| {});
         }
+        let path = if name == "<PKG>" {
+            self.graph().pkg(unit).manifest.dir.clone()
+        } else if let Some(rel) = name.strip_prefix("<PKG>/") {
+            if rel.is_empty()
+                || rel
+                    .split('/')
+                    .any(|p| p.is_empty() || p == "." || p == "..")
+            {
+                return Ok(ABSENT.to_string());
+            }
+            let mut out = self.graph().pkg(unit).manifest.dir.clone();
+            for part in rel.split('/') {
+                out.push(part);
+            }
+            out
+        } else if let Some(rel) = name.strip_prefix("<WS>/") {
+            if rel.is_empty()
+                || rel
+                    .split('/')
+                    .any(|p| p.is_empty() || p == "." || p == "..")
+            {
+                return Ok(ABSENT.to_string());
+            }
+            let mut out = self.plan.inputs.workspace_root.clone();
+            for part in rel.split('/') {
+                out.push(part);
+            }
+            out
+        } else {
+            PathBuf::from(name)
+        };
         self.stat
-            .path(Path::new(name), &mut |_, _| {})
+            .path(&path, &mut |_, _| {})
             .map_err(io("engine.hash"))
     }
 
@@ -2974,8 +3052,19 @@ impl Coordinator<'_> {
         {
             return false;
         }
-        let dir = &pkg.manifest.dir;
-        manifest.keys().all(|path| Path::new(path).starts_with(dir))
+        let canon_pkg = xqua_os::simplify_windows_verbatim(
+            std::fs::canonicalize(&pkg.manifest.dir).unwrap_or_else(|_| pkg.manifest.dir.clone()),
+        );
+        manifest.keys().all(|key| {
+            key == "<PKG>"
+                || key.strip_prefix("<PKG>/").is_some_and(|rel| {
+                    !rel.is_empty()
+                        && !rel
+                            .split('/')
+                            .any(|part| part.is_empty() || part == "." || part == "..")
+                })
+                || resolve_within_pkg(Path::new(key), &canon_pkg).is_some()
+        })
     }
 
     /// The files a unit's slot outputs name.
@@ -3274,6 +3363,8 @@ impl Coordinator<'_> {
         let mut manifest: BTreeMap<String, String> = BTreeMap::new();
         let mut env_deps: BTreeMap<String, String> = BTreeMap::new();
         let mut outputs: BTreeMap<String, String> = BTreeMap::new();
+        let mut outside_pkg = false;
+        let mut env_checkout_leak = false;
         if is_run {
             let stdout = self.blob(&record.stdout_blob);
             let text = String::from_utf8_lossy(&stdout).into_owned();
@@ -3367,6 +3458,24 @@ impl Coordinator<'_> {
                 )
             })?;
             let info = depinfo::parse(&text, &invocation.cwd, &art.dep_info)?;
+            let is_path_pkg = graph.pkg(unit).registry.is_none();
+            let is_clippy = graph.units[unit].key.mode == UnitMode::Clippy;
+            let canon_pkg = if shared && is_path_pkg {
+                xqua_os::simplify_windows_verbatim(
+                    std::fs::canonicalize(&graph.pkg(unit).manifest.dir)
+                        .unwrap_or_else(|_| graph.pkg(unit).manifest.dir.clone()),
+                )
+            } else {
+                PathBuf::new()
+            };
+            let canon_ws = if shared && is_path_pkg && is_clippy {
+                xqua_os::simplify_windows_verbatim(
+                    std::fs::canonicalize(&self.plan.inputs.workspace_root)
+                        .unwrap_or_else(|_| self.plan.inputs.workspace_root.clone()),
+                )
+            } else {
+                PathBuf::new()
+            };
             for path in &info.paths {
                 if let Some(vendor) = &vendor_dir
                     && path.starts_with(vendor)
@@ -3390,10 +3499,32 @@ impl Coordinator<'_> {
                     .stat
                     .path(path, &mut window)
                     .map_err(io("engine.hash"))?;
-                manifest.insert(path.to_string_lossy().into_owned(), digest);
+                let key_name = if shared && is_path_pkg {
+                    match resolve_within_pkg(path, &canon_pkg).or_else(|| {
+                        is_clippy
+                            .then(|| resolve_within_ws_clippy(path, &canon_pkg, &canon_ws))
+                            .flatten()
+                    }) {
+                        Some(pkg_rel) => pkg_rel,
+                        None => {
+                            outside_pkg = true;
+                            path.to_string_lossy().into_owned()
+                        }
+                    }
+                } else {
+                    path.to_string_lossy().into_owned()
+                };
+                manifest.insert(key_name, digest);
             }
             for name in info.env.keys() {
                 env_deps.insert(name.clone(), self.env_value(unit, name));
+            }
+            if shared && is_path_pkg {
+                env_checkout_leak = env_deps.iter().any(|(k, v)| {
+                    k.eq_ignore_ascii_case("CARGO_MANIFEST_DIR")
+                        || k.eq_ignore_ascii_case("CARGO_MANIFEST_PATH")
+                        || self.tokens.apply(v).contains("<WS>")
+                });
             }
             if graph.units[unit].key.mode == UnitMode::Clippy {
                 let pkg_dir = &graph.pkg(unit).manifest.dir;
@@ -3464,6 +3595,10 @@ impl Coordinator<'_> {
             Some("withheld:racy")
         } else if racy_vendor {
             Some("withheld:racy_vendor")
+        } else if outside_pkg {
+            Some("withheld:outside_pkg")
+        } else if env_checkout_leak {
+            Some("withheld:checkout_env")
         } else if absent {
             Some("local")
         } else {
@@ -3591,6 +3726,78 @@ fn window_racy(stat: &Stat, t0: &[Sentinel]) -> bool {
         Some(sentinel) => clock::racy(stat, sentinel),
         None => true,
     }
+}
+
+/// Collapse `.` and `..` components lexically without resolving symlinks.
+fn lexical_clean(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir | Component::CurDir) => out.push(comp.as_os_str()),
+            },
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+/// Normalize `path` as `<PKG>` or `<PKG>/<rel>` iff it resolves inside
+/// `canon_pkg` and its canonical resolution matches its lexical cleanup
+/// (blocking `..` escapes and symlinks inside or leaving the package).
+fn resolve_within_pkg(path: &Path, canon_pkg: &Path) -> Option<String> {
+    let canon_pkg = xqua_os::simplify_windows_verbatim(canon_pkg.to_path_buf());
+    let lexical_resolved = xqua_os::simplify_windows_verbatim(lexical_clean(path));
+    let canon_resolved = std::fs::canonicalize(&lexical_resolved)
+        .map(xqua_os::simplify_windows_verbatim)
+        .ok()?;
+    if canon_resolved != lexical_resolved {
+        return None;
+    }
+    let rel = canon_resolved.strip_prefix(&canon_pkg).ok()?;
+    if rel.as_os_str().is_empty() {
+        return Some("<PKG>".to_string());
+    }
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    Some(format!("<PKG>/{}", parts.join("/")))
+}
+
+/// Normalize workspace-level `Cargo.toml` or `clippy.toml`/`.clippy.toml`
+/// inputs implicitly emitted into `.d` by `clippy-driver`.
+fn resolve_within_ws_clippy(path: &Path, canon_pkg: &Path, canon_ws: &Path) -> Option<String> {
+    let canon_ws = xqua_os::simplify_windows_verbatim(canon_ws.to_path_buf());
+    let lexical_resolved = xqua_os::simplify_windows_verbatim(lexical_clean(path));
+    let canon_resolved = std::fs::canonicalize(&lexical_resolved)
+        .map(xqua_os::simplify_windows_verbatim)
+        .ok()?;
+    if canon_resolved != lexical_resolved {
+        return None;
+    }
+    let mut allowed = vec![canon_ws.join("Cargo.toml")];
+    allowed.extend(clippy_config_candidates(canon_pkg, &canon_ws));
+    if !allowed.iter().any(|cand| cand == &canon_resolved) {
+        return None;
+    }
+    let rel = canon_resolved.strip_prefix(&canon_ws).ok()?;
+    if rel.as_os_str().is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    Some(format!("<WS>/{}", parts.join("/")))
 }
 
 /// Candidate `.clippy.toml` and `clippy.toml` paths along `pkg_dir..=workspace_root`
@@ -3868,5 +4075,54 @@ mod tests {
             b"link: missing operand\nTry 'link --help' for more information.\n",
             b""
         ));
+    }
+
+    #[test]
+    fn test_resolve_within_pkg_rejects_dotdot_and_symlink() {
+        let dir = xqua_test_support::scratch("resolve-within-pkg");
+        let pkg = dir.join("ws/crates/a");
+        let outside = dir.join("ws/outside.rs");
+        std::fs::create_dir_all(pkg.join("src/sub")).unwrap();
+        std::fs::write(pkg.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(pkg.join("src/sub/mod.rs"), "pub fn b() {}\n").unwrap();
+        std::fs::write(&outside, "pub fn out() {}\n").unwrap();
+        let canon_pkg = xqua_os::simplify_windows_verbatim(std::fs::canonicalize(&pkg).unwrap());
+        let canon_ws = canon_pkg.parent().unwrap().parent().unwrap().to_path_buf();
+
+        // Package root and nested paths (including internal `..` staying inside).
+        assert_eq!(
+            resolve_within_pkg(&canon_pkg, &canon_pkg).as_deref(),
+            Some("<PKG>")
+        );
+        assert_eq!(
+            resolve_within_pkg(&canon_pkg.join("src/lib.rs"), &canon_pkg).as_deref(),
+            Some("<PKG>/src/lib.rs")
+        );
+        assert_eq!(
+            resolve_within_pkg(&canon_pkg.join("src/sub/../sub/mod.rs"), &canon_pkg).as_deref(),
+            Some("<PKG>/src/sub/mod.rs")
+        );
+
+        // `..` escaping the package directory is rejected.
+        assert_eq!(
+            resolve_within_pkg(&canon_pkg.join("src/../../outside.rs"), &canon_pkg),
+            None
+        );
+        assert_eq!(
+            resolve_within_pkg(&canon_ws.join("outside.rs"), &canon_pkg),
+            None
+        );
+
+        // Both escaping symlinks and internal-aliasing symlinks are rejected.
+        #[cfg(unix)]
+        {
+            let escape_link = canon_pkg.join("src/escape.rs");
+            std::os::unix::fs::symlink(canon_ws.join("outside.rs"), &escape_link).unwrap();
+            assert_eq!(resolve_within_pkg(&escape_link, &canon_pkg), None);
+
+            let internal_link = canon_pkg.join("src/alias.rs");
+            std::os::unix::fs::symlink(canon_pkg.join("src/lib.rs"), &internal_link).unwrap();
+            assert_eq!(resolve_within_pkg(&internal_link, &canon_pkg), None);
+        }
     }
 }
