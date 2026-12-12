@@ -62,6 +62,7 @@ pub struct EngineArgs {
     pub(crate) all_targets: bool,
     pub(crate) no_run: bool,
     pub(crate) no_fail_fast: bool,
+    pub(crate) sequential: bool,
     pub(crate) test_name: Option<String>,
     pub(crate) test_args: Vec<String>,
     pub(crate) no_deps: bool,
@@ -142,6 +143,7 @@ impl EngineArgs {
             all_targets: false,
             no_run: false,
             no_fail_fast: false,
+            sequential: false,
             test_name: None,
             test_args: Vec::new(),
             no_deps: false,
@@ -172,6 +174,11 @@ impl EngineArgs {
     /// `--progress <auto|plain|off>`.
     pub fn progress(&self) -> ProgressMode {
         self.progress
+    }
+
+    /// `--sequential` (run test suites one at a time; `Mode::Test` only).
+    pub fn sequential(&self) -> bool {
+        self.sequential
     }
 
     /// Override presentation flags (used by `xqua exec` / `xqua xtask`).
@@ -252,6 +259,7 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         all_targets: false,
         no_run: false,
         no_fail_fast: false,
+        sequential: false,
         test_name: None,
         test_args: Vec::new(),
         no_deps: false,
@@ -314,7 +322,7 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
                 }
                 args.no_deps = true;
             }
-            "--doc" | "--no-run" | "--no-fail-fast" => {
+            "--doc" | "--no-run" | "--no-fail-fast" | "--sequential" => {
                 if mode != Mode::Test {
                     return Err(unsupported(token));
                 }
@@ -322,6 +330,7 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
                     "--doc" => args.doc = true,
                     "--no-run" => args.no_run = true,
                     "--no-fail-fast" => args.no_fail_fast = true,
+                    "--sequential" => args.sequential = true,
                     _ => unreachable!(),
                 }
             }
@@ -923,6 +932,38 @@ mod tests {
             let err = parse_engine_argv(&argv(bad)).unwrap_err();
             assert_eq!(err.code, "conformance.argv_unsupported", "{bad}");
             assert!(err.message.contains("--via cargo"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn test_argv_sequential_flag() {
+        let default = parse_engine_argv(&argv("xqua test")).unwrap().unwrap();
+        assert!(!default.sequential());
+
+        let seq = parse_engine_argv(&argv(
+            "xqua test --sequential --doc --no-run --no-fail-fast -j 2 my_test -- --nocapture",
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(seq.sequential());
+        assert!(seq.doc);
+        assert!(seq.no_run);
+        assert!(seq.no_fail_fast);
+        assert_eq!(seq.jobs, Some(2));
+        assert_eq!(seq.test_name.as_deref(), Some("my_test"));
+        assert_eq!(seq.test_args, ["--nocapture"]);
+
+        assert!(
+            parse_engine_argv(&argv("xqua test --sequential --via cargo"))
+                .unwrap()
+                .is_none()
+        );
+
+        for sub in ["build", "check", "clippy"] {
+            let err = parse_engine_argv(&argv(&format!("xqua {sub} --sequential"))).unwrap_err();
+            assert_eq!(err.code, "conformance.argv_unsupported", "{sub}");
+            assert_eq!(err.exit, 2, "{sub}");
+            assert!(err.message.contains("--via cargo"), "{sub}");
         }
     }
 }
