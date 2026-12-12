@@ -413,6 +413,10 @@ fn test_native_clippy_and_check_slot_isolation() {
         "clippy must reuse dep check/build/run slots: {l1_data}"
     );
     settle();
+    // Warm clippy once to settle shared-store GC pending from portable clippy scratch.
+    let l_warm = xqua(&fx.home, &fx.ws, &["clippy", "--workspace", "--json"]);
+    ok(&l_warm, "warm clippy settle");
+    assert_eq!(json(&l_warm)["data"]["executed"], 0);
 
     // 3. Alternating check -> clippy -> check -> clippy does not cross-invalidate
     //    and hits the 2-fsync warm no-op budget!
