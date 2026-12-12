@@ -17,6 +17,7 @@
 //! `ceiling: fixed per-job reservation, revisit: when jobs need unequal shares`.
 
 mod action;
+mod diag;
 mod policy;
 mod result;
 mod scheduler;
@@ -25,6 +26,12 @@ mod tree;
 pub use action::{
     ActionKey, ActionSpec, Budget, Mount, ProcessOutcome, RUSTUP_PROXIED_TOOLS, RelPath, ToolId,
     build_key, resolve_tool, resolve_tool_in_env, tool_at,
+};
+pub use diag::{
+    DiagnosticLevel, DiagnosticSpan, DiagnosticSummary, DiagnosticsReport, MAX_DIAGNOSTIC_ITEMS,
+    MAX_DIFF_SIDE_BYTES, MAX_PER_FILE_CODE_CASCADE, MAX_PRIMARY_MESSAGE_BYTES,
+    MAX_SUGGESTION_BYTES, TestFailureDiff, compress_diagnostics, compress_diagnostics_ranked,
+    parse_libtest_failure_diffs, strip_ansi_escapes, truncate_utf8_bytes,
 };
 pub use policy::{inflight_ok, replay_ok};
 pub use result::{ResultRecord, load_result, store_result};

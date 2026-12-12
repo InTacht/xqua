@@ -188,6 +188,96 @@ impl EngineArgs {
         })
     }
 
+    /// Build engine arguments for `xqua fix`, running `Mode::Clippy` or `Mode::Check`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_fix(
+        clippy: bool,
+        packages: Vec<String>,
+        workspace: bool,
+        all_targets: bool,
+        lib: bool,
+        bins: bool,
+        tests: bool,
+        affected_filter: Option<AffectedFilter>,
+        quiet: bool,
+        progress: ProgressMode,
+    ) -> Result<Self> {
+        for pkg in &packages {
+            if pkg.is_empty() || pkg.starts_with('-') {
+                return Err(Error::usage(
+                    "fix.bad_arg",
+                    "package name must not be empty or start with '-'",
+                ));
+            }
+        }
+        let mode = if clippy { Mode::Clippy } else { Mode::Check };
+        let mut argv = vec!["xqua".to_string(), mode.as_str().to_string()];
+        if workspace {
+            argv.push("--workspace".to_string());
+        }
+        for pkg in &packages {
+            argv.push("-p".to_string());
+            argv.push(pkg.clone());
+        }
+        if all_targets {
+            argv.push("--all-targets".to_string());
+        }
+        if lib {
+            argv.push("--lib".to_string());
+        }
+        if bins {
+            argv.push("--bins".to_string());
+        }
+        if tests {
+            argv.push("--tests".to_string());
+        }
+        if quiet {
+            argv.push("-q".to_string());
+        }
+        match progress {
+            ProgressMode::Auto => {}
+            ProgressMode::Plain => {
+                argv.push("--progress".to_string());
+                argv.push("plain".to_string());
+            }
+            ProgressMode::Off => {
+                argv.push("--progress".to_string());
+                argv.push("off".to_string());
+            }
+        }
+        Ok(EngineArgs {
+            mode,
+            release: false,
+            profile: None,
+            target: None,
+            packages,
+            workspace,
+            features: Vec::new(),
+            no_default_features: false,
+            all_features: false,
+            jobs: None,
+            lib,
+            bins,
+            bin: Vec::new(),
+            tests,
+            test: Vec::new(),
+            doc: false,
+            all_targets,
+            no_run: false,
+            no_fail_fast: false,
+            sequential: false,
+            test_name: None,
+            test_args: Vec::new(),
+            no_deps: false,
+            clippy_args: Vec::new(),
+            quiet,
+            progress,
+            argv,
+            single_bin: false,
+            affected_filter,
+        })
+    }
+
     /// Check, build, test, or clippy.
     pub fn mode(&self) -> Mode {
         self.mode
@@ -1023,5 +1113,86 @@ mod tests {
             assert_eq!(err.exit, 2, "{sub}");
             assert!(err.message.contains("--via cargo"), "{sub}");
         }
+    }
+
+    #[test]
+    fn test_engine_args_for_fix() {
+        let err = EngineArgs::for_fix(
+            false,
+            vec!["".to_string()],
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            ProgressMode::Auto,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "fix.bad_arg");
+        assert_eq!(err.exit, 1);
+
+        let check = EngineArgs::for_fix(
+            false,
+            vec!["a".to_string()],
+            false,
+            true,
+            false,
+            false,
+            false,
+            None,
+            true,
+            ProgressMode::Off,
+        )
+        .unwrap();
+        assert_eq!(check.mode, Mode::Check);
+        assert_eq!(check.packages, ["a"]);
+        assert!(check.all_targets);
+        assert!(check.quiet);
+        assert_eq!(check.progress, ProgressMode::Off);
+        assert_eq!(
+            check.argv,
+            [
+                "xqua",
+                "check",
+                "-p",
+                "a",
+                "--all-targets",
+                "-q",
+                "--progress",
+                "off"
+            ]
+        );
+
+        let clippy = EngineArgs::for_fix(
+            true,
+            Vec::new(),
+            true,
+            false,
+            true,
+            false,
+            true,
+            None,
+            false,
+            ProgressMode::Plain,
+        )
+        .unwrap();
+        assert_eq!(clippy.mode, Mode::Clippy);
+        assert!(clippy.workspace);
+        assert!(clippy.lib);
+        assert!(clippy.tests);
+        assert_eq!(
+            clippy.argv,
+            [
+                "xqua",
+                "clippy",
+                "--workspace",
+                "--lib",
+                "--tests",
+                "--progress",
+                "plain"
+            ]
+        );
     }
 }

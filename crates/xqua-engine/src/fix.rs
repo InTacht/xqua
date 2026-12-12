@@ -1,0 +1,1259 @@
+//! Transactional `xqua fix --machine-applicable` execution engine.
+//!
+//! Runs check/clippy passes via caller-injected `pass_runner` (which owns WAL
+//! framing and lock-deadline renewal), validates and applies non-overlapping
+//! `MachineApplicable` edits atomically, verifies the result, and rolls back
+//! from `initial_snapshot` on any regression, apply error, pass failure, or
+//! cancellation.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+use xqua_build::DiagnosticsReport;
+use xqua_os::{Error, Host, Result, SandboxMode};
+
+use crate::{
+    diag::{FixCandidate, FixSkipReason, SpanEdit},
+    exec::EngineRun,
+};
+
+/// Maximum edit batches per `xqua fix` invocation (plus at most one final
+/// verification check pass).
+pub const MAX_FIX_ITERATIONS: usize = 4;
+
+/// Final report returned by [`run_fix`] and serialized into `--json` / MCP.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FixReport {
+    pub dry_run: bool,
+    pub clippy: bool,
+    pub iterations: usize,
+    pub pre_errors: usize,
+    pub pre_warnings: usize,
+    pub post_errors: usize,
+    pub post_warnings: usize,
+    pub fixes_applied: usize,
+    pub planned_fixes: usize,
+    pub files_modified: Vec<String>,
+    pub planned_files: Vec<String>,
+    pub skipped_protected: usize,
+    pub skipped_conflicts: usize,
+    pub skipped_macro: usize,
+    pub skipped_invalid: usize,
+    pub rolled_back: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    pub exit: i32,
+    pub diagnostics: DiagnosticsReport,
+}
+
+/// Options controlling transactional [`run_fix`].
+#[derive(Clone, Debug)]
+pub struct FixOptions {
+    pub machine_applicable: bool,
+    pub clippy: bool,
+    pub dry_run: bool,
+    pub json_output: bool,
+    pub sandbox_mode: SandboxMode,
+}
+
+#[derive(Clone, Debug)]
+struct FileSnapshot {
+    bytes: Vec<u8>,
+    unix_mode: u32,
+}
+
+#[derive(Clone, Debug)]
+struct CachedFile {
+    abs_path: PathBuf,
+    bytes: Vec<u8>,
+    unix_mode: u32,
+    protected: bool,
+}
+
+fn restore_snapshot(host: &Host<'_>, snapshot: &BTreeMap<PathBuf, FileSnapshot>) -> Result<()> {
+    for (abs_path, snap) in snapshot {
+        let tmp_dir = abs_path.parent().unwrap_or_else(|| Path::new("."));
+        xqua_os::atomic_write_mode(host.fs, tmp_dir, abs_path, &snap.bytes, snap.unix_mode)
+            .map_err(|e| {
+                Error::invariant(
+                    "fix.rollback_failed",
+                    format!("failed to restore {}: {e}", abs_path.display()),
+                )
+            })?;
+    }
+    Ok(())
+}
+
+fn intervals_conflict(s1: usize, e1: usize, s2: usize, e2: usize) -> bool {
+    if s1 == e1 && s2 == e2 {
+        s1 == s2
+    } else if s1 == e1 {
+        s2 <= s1 && s1 <= e2
+    } else if s2 == e2 {
+        s1 <= s2 && s2 <= e1
+    } else {
+        s1 < e2 && s2 < e1
+    }
+}
+
+fn is_valid_rel_posix(rel: &str) -> bool {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\0')
+        || rel.contains('\\')
+        || (rel.len() >= 2 && rel.as_bytes()[0].is_ascii_alphabetic() && rel.as_bytes()[1] == b':')
+    {
+        return false;
+    }
+    !rel.split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
+fn join_rel(base: &Path, rel: &str) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for seg in rel.split('/') {
+        out.push(seg);
+    }
+    out
+}
+
+fn path_rel_posix(rel: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                parts.push(seg.to_str()?.to_string());
+            }
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn reject_rank(reason: FixSkipReason) -> u8 {
+    match reason {
+        FixSkipReason::Protected => 3,
+        FixSkipReason::InvalidSpan | FixSkipReason::Symlink | FixSkipReason::OutsideWorkspace => 2,
+        FixSkipReason::Conflict => 1,
+        FixSkipReason::MacroExpansion => 0,
+    }
+}
+
+fn pick_higher_reject(
+    current: Option<FixSkipReason>,
+    next: FixSkipReason,
+) -> Option<FixSkipReason> {
+    match current {
+        Some(existing) if reject_rank(existing) >= reject_rank(next) => Some(existing),
+        _ => Some(next),
+    }
+}
+
+fn cancelled_err(rolled_back: bool) -> Error {
+    if rolled_back {
+        Error::new(
+            "run.cancelled",
+            130,
+            "cancelled during xqua fix; workspace changes rolled back",
+        )
+    } else {
+        Error::new("run.cancelled", 130, "cancelled during xqua fix")
+    }
+}
+
+fn run_checked_pass(
+    host: &Host<'_>,
+    initial_snapshot: &BTreeMap<PathBuf, FileSnapshot>,
+    pass_runner: &mut dyn FnMut() -> Result<EngineRun>,
+) -> Result<EngineRun> {
+    match pass_runner() {
+        Ok(run) => {
+            if run.state == "cancelled" {
+                let had_changes = !initial_snapshot.is_empty();
+                if had_changes {
+                    restore_snapshot(host, initial_snapshot)?;
+                }
+                return Err(cancelled_err(had_changes));
+            }
+            if run.state == "signaled" {
+                if !initial_snapshot.is_empty() {
+                    restore_snapshot(host, initial_snapshot)?;
+                }
+                return Err(Error::new(
+                    "run.signaled",
+                    run.exit,
+                    format!("check pass terminated with signal exit {}", run.exit),
+                ));
+            }
+            Ok(run)
+        }
+        Err(err) => {
+            if !initial_snapshot.is_empty() {
+                restore_snapshot(host, initial_snapshot)?;
+            }
+            Err(err)
+        }
+    }
+}
+
+type CandidateDedupKey = (Vec<(String, usize, usize, String)>, Option<String>, String);
+
+fn dedup_and_sort_candidates(raw: Vec<FixCandidate>) -> Vec<FixCandidate> {
+    let mut seen: BTreeSet<CandidateDedupKey> = BTreeSet::new();
+    let mut unique = Vec::with_capacity(raw.len());
+    for cand in raw {
+        let key = (
+            cand.edits
+                .iter()
+                .map(|e| {
+                    (
+                        e.file.clone(),
+                        e.byte_start,
+                        e.byte_end,
+                        e.replacement.clone(),
+                    )
+                })
+                .collect(),
+            cand.code.clone(),
+            cand.message.clone(),
+        );
+        if seen.insert(key) {
+            unique.push(cand);
+        }
+    }
+    unique.sort_by(|a, b| {
+        let a_key = a
+            .edits
+            .first()
+            .map(|e| {
+                (
+                    e.file.as_str(),
+                    e.byte_start,
+                    e.byte_end,
+                    e.replacement.as_str(),
+                )
+            })
+            .unwrap_or(("", 0, 0, ""));
+        let b_key = b
+            .edits
+            .first()
+            .map(|e| {
+                (
+                    e.file.as_str(),
+                    e.byte_start,
+                    e.byte_end,
+                    e.replacement.as_str(),
+                )
+            })
+            .unwrap_or(("", 0, 0, ""));
+        a_key
+            .cmp(&b_key)
+            .then_with(|| a.message.cmp(&b.message))
+            .then_with(|| a.code.cmp(&b.code))
+    });
+    unique
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_cached_file<'a>(
+    host: &Host<'_>,
+    ws_root: &Path,
+    canon_ws_root: &Path,
+    canon_scope_root: &Path,
+    protected_checker: &dyn Fn(&str) -> bool,
+    file_cache: &'a mut BTreeMap<String, std::result::Result<CachedFile, FixSkipReason>>,
+    rel: &str,
+) -> std::result::Result<&'a CachedFile, FixSkipReason> {
+    if !file_cache.contains_key(rel) {
+        let loaded = (|| -> std::result::Result<CachedFile, FixSkipReason> {
+            if !is_valid_rel_posix(rel) {
+                return Err(FixSkipReason::InvalidSpan);
+            }
+            let abs_path = join_rel(ws_root, rel);
+            match host.fs.is_symlink(&abs_path) {
+                Ok(true) => return Err(FixSkipReason::Symlink),
+                Ok(false) => {}
+                Err(_) => return Err(FixSkipReason::InvalidSpan),
+            }
+            match host.fs.is_regular_file(&abs_path) {
+                Ok(true) => {}
+                Ok(false) | Err(_) => return Err(FixSkipReason::InvalidSpan),
+            }
+            let canon_abs = host
+                .fs
+                .canonicalize(&abs_path)
+                .map(xqua_os::simplify_windows_verbatim)
+                .map_err(|_| FixSkipReason::InvalidSpan)?;
+            let expected_canon = xqua_os::simplify_windows_verbatim(join_rel(canon_ws_root, rel));
+            if canon_abs != expected_canon {
+                return Err(FixSkipReason::OutsideWorkspace);
+            }
+            let Ok(scope_rel_path) = canon_abs.strip_prefix(canon_scope_root) else {
+                return Err(FixSkipReason::OutsideWorkspace);
+            };
+            let Some(scope_rel) = path_rel_posix(scope_rel_path) else {
+                return Err(FixSkipReason::OutsideWorkspace);
+            };
+            let meta = host
+                .fs
+                .metadata(&abs_path)
+                .map_err(|_| FixSkipReason::InvalidSpan)?;
+            if meta.readonly {
+                return Err(FixSkipReason::InvalidSpan);
+            }
+            let protected = protected_checker(&scope_rel);
+            let bytes = host
+                .fs
+                .read(&abs_path)
+                .map_err(|_| FixSkipReason::InvalidSpan)?;
+            let unix_mode = host.fs.file_mode(&abs_path).ok().flatten().unwrap_or(0o644);
+            Ok(CachedFile {
+                abs_path,
+                bytes,
+                unix_mode,
+                protected,
+            })
+        })();
+        file_cache.insert(rel.to_string(), loaded);
+    }
+    file_cache
+        .get(rel)
+        .expect("cached entry inserted")
+        .as_ref()
+        .map_err(|r| *r)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_rollback_report(
+    opts: &FixOptions,
+    iterations: usize,
+    pre_errors: usize,
+    pre_warnings: usize,
+    post_errors: usize,
+    post_warnings: usize,
+    skipped_protected: usize,
+    skipped_conflicts: usize,
+    skipped_macro: usize,
+    skipped_invalid: usize,
+    reason: &'static str,
+    error_code: &'static str,
+    diagnostics: DiagnosticsReport,
+) -> FixReport {
+    FixReport {
+        dry_run: opts.dry_run,
+        clippy: opts.clippy,
+        iterations,
+        pre_errors,
+        pre_warnings,
+        post_errors,
+        post_warnings,
+        fixes_applied: 0,
+        planned_fixes: 0,
+        files_modified: Vec::new(),
+        planned_files: Vec::new(),
+        skipped_protected,
+        skipped_conflicts,
+        skipped_macro,
+        skipped_invalid,
+        rolled_back: true,
+        rollback_reason: Some(reason.to_string()),
+        error_code: Some(error_code.to_string()),
+        exit: 2,
+        diagnostics,
+    }
+}
+
+/// Execute transactional `xqua fix` over `pass_runner` (`Mode::Check` or `Mode::Clippy`).
+///
+/// Lock-ordering invariant:
+/// - Caller must hold zero intel (`31`/`32`) or engine (`19..26`) locks on entry.
+/// - Each check/clippy phase drops all engine locks inside `PreparedEngine::run` before
+///   any workspace file is read for patching, snapshotted, written, or rolled back.
+/// - `protected_checker` receives a path normalized relative to `scope_root` (the session
+///   worktree root or `ws_root`) using POSIX `/` separators.
+pub fn run_fix(
+    host: &Host<'_>,
+    ws_root: &Path,
+    scope_root: &Path,
+    opts: &FixOptions,
+    protected_checker: &dyn Fn(&str) -> bool,
+    pass_runner: &mut dyn FnMut() -> Result<EngineRun>,
+) -> Result<FixReport> {
+    if !opts.machine_applicable {
+        return Err(Error::usage(
+            "fix.mode_unsupported",
+            "xqua fix requires --machine-applicable in this release",
+        ));
+    }
+    xqua_os::install_termination_flag();
+    let canon_ws_root = xqua_os::simplify_windows_verbatim(
+        host.fs
+            .canonicalize(ws_root)
+            .map_err(|e| Error::from_io("fix.ws_root", e))?,
+    );
+    let canon_scope_root = xqua_os::simplify_windows_verbatim(
+        host.fs
+            .canonicalize(scope_root)
+            .map_err(|e| Error::from_io("fix.scope_root", e))?,
+    );
+
+    let mut initial_snapshot: BTreeMap<PathBuf, FileSnapshot> = BTreeMap::new();
+    let mut modified_rel_set: BTreeSet<String> = BTreeSet::new();
+    let mut pre_errors = 0usize;
+    let mut prev_errors = 0usize;
+    let mut pre_warnings = 0usize;
+    let mut fixes_applied = 0usize;
+    let mut planned_fixes = 0usize;
+    let mut planned_files: Vec<String> = Vec::new();
+    let mut applied_iterations = 0usize;
+    let mut skipped_protected = 0usize;
+    let mut skipped_conflicts = 0usize;
+    let mut skipped_macro = 0usize;
+    let mut skipped_invalid = 0usize;
+    let mut last_run: Option<EngineRun> = None;
+
+    for iter in 1..=MAX_FIX_ITERATIONS {
+        if xqua_os::termination_requested() {
+            let had_changes = !initial_snapshot.is_empty();
+            if had_changes {
+                restore_snapshot(host, &initial_snapshot)?;
+            }
+            return Err(cancelled_err(had_changes));
+        }
+
+        let mut run = run_checked_pass(host, &initial_snapshot, pass_runner)?;
+        if iter == 1 {
+            pre_errors = run.diagnostics.errors;
+            prev_errors = pre_errors;
+            pre_warnings = run.diagnostics.warnings;
+        } else {
+            if run.diagnostics.errors > pre_errors || run.diagnostics.errors > prev_errors {
+                restore_snapshot(host, &initial_snapshot)?;
+                return Ok(build_rollback_report(
+                    opts,
+                    applied_iterations,
+                    pre_errors,
+                    pre_warnings,
+                    run.diagnostics.errors,
+                    run.diagnostics.warnings,
+                    skipped_protected,
+                    skipped_conflicts,
+                    skipped_macro,
+                    skipped_invalid,
+                    "fix_introduced_errors",
+                    "fix.rolled_back",
+                    run.diagnostics,
+                ));
+            }
+            prev_errors = run.diagnostics.errors;
+        }
+
+        let candidates = dedup_and_sort_candidates(std::mem::take(&mut run.fix_candidates));
+        let mut file_cache: BTreeMap<String, std::result::Result<CachedFile, FixSkipReason>> =
+            BTreeMap::new();
+        let mut accepted_intervals: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
+        let mut accepted: Vec<FixCandidate> = Vec::new();
+
+        for candidate in candidates {
+            match candidate.unsafe_reason {
+                Some(FixSkipReason::MacroExpansion) => {
+                    skipped_macro += 1;
+                    continue;
+                }
+                Some(FixSkipReason::Protected) => {
+                    skipped_protected += 1;
+                    continue;
+                }
+                Some(FixSkipReason::Conflict) => {
+                    skipped_conflicts += 1;
+                    continue;
+                }
+                Some(
+                    FixSkipReason::OutsideWorkspace
+                    | FixSkipReason::Symlink
+                    | FixSkipReason::InvalidSpan,
+                ) => {
+                    skipped_invalid += 1;
+                    continue;
+                }
+                None => {}
+            }
+            if candidate.edits.is_empty() {
+                skipped_invalid += 1;
+                continue;
+            }
+
+            let mut scratch_intervals: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
+            let mut reject_reason: Option<FixSkipReason> = None;
+
+            for edit in &candidate.edits {
+                let cached = match load_cached_file(
+                    host,
+                    ws_root,
+                    &canon_ws_root,
+                    &canon_scope_root,
+                    protected_checker,
+                    &mut file_cache,
+                    &edit.file,
+                ) {
+                    Ok(c) => c,
+                    Err(reason) => {
+                        reject_reason = pick_higher_reject(reject_reason, reason);
+                        continue;
+                    }
+                };
+                if cached.protected {
+                    reject_reason = pick_higher_reject(reject_reason, FixSkipReason::Protected);
+                }
+                let Ok(text) = std::str::from_utf8(&cached.bytes) else {
+                    reject_reason = pick_higher_reject(reject_reason, FixSkipReason::InvalidSpan);
+                    continue;
+                };
+                if edit.byte_start > edit.byte_end
+                    || edit.byte_end > cached.bytes.len()
+                    || !text.is_char_boundary(edit.byte_start)
+                    || !text.is_char_boundary(edit.byte_end)
+                {
+                    reject_reason = pick_higher_reject(reject_reason, FixSkipReason::InvalidSpan);
+                    continue;
+                }
+                let conflicts_accepted = accepted_intervals.get(&edit.file).is_some_and(|spans| {
+                    spans
+                        .iter()
+                        .any(|&(s, e)| intervals_conflict(s, e, edit.byte_start, edit.byte_end))
+                });
+                let conflicts_scratch = scratch_intervals.get(&edit.file).is_some_and(|spans| {
+                    spans
+                        .iter()
+                        .any(|&(s, e)| intervals_conflict(s, e, edit.byte_start, edit.byte_end))
+                });
+                if conflicts_accepted || conflicts_scratch {
+                    reject_reason = pick_higher_reject(reject_reason, FixSkipReason::Conflict);
+                }
+                scratch_intervals
+                    .entry(edit.file.clone())
+                    .or_default()
+                    .push((edit.byte_start, edit.byte_end));
+            }
+
+            if let Some(reason) = reject_reason {
+                match reason {
+                    FixSkipReason::Protected => skipped_protected += 1,
+                    FixSkipReason::Conflict => skipped_conflicts += 1,
+                    FixSkipReason::MacroExpansion => skipped_macro += 1,
+                    FixSkipReason::OutsideWorkspace
+                    | FixSkipReason::Symlink
+                    | FixSkipReason::InvalidSpan => skipped_invalid += 1,
+                }
+                continue;
+            }
+
+            for (file, spans) in scratch_intervals {
+                accepted_intervals.entry(file).or_default().extend(spans);
+            }
+            accepted.push(candidate);
+        }
+
+        if accepted.is_empty() {
+            last_run = Some(run);
+            break;
+        }
+        if opts.dry_run {
+            planned_fixes = accepted.len();
+            let mut files = BTreeSet::new();
+            for cand in &accepted {
+                for edit in &cand.edits {
+                    files.insert(edit.file.clone());
+                }
+            }
+            planned_files = files.into_iter().collect();
+            last_run = Some(run);
+            break;
+        }
+
+        let mut edits_by_file: BTreeMap<String, Vec<&SpanEdit>> = BTreeMap::new();
+        for cand in &accepted {
+            for edit in &cand.edits {
+                edits_by_file
+                    .entry(edit.file.clone())
+                    .or_default()
+                    .push(edit);
+            }
+        }
+
+        for (file_rel, mut edits) in edits_by_file {
+            let cached = file_cache
+                .get(&file_rel)
+                .and_then(|res| res.as_ref().ok())
+                .expect("accepted edit file must be cached");
+            let mut text = String::from_utf8(cached.bytes.clone())
+                .expect("accepted file bytes already validated as UTF-8");
+            edits.sort_by(|a, b| {
+                b.byte_start
+                    .cmp(&a.byte_start)
+                    .then_with(|| b.byte_end.cmp(&a.byte_end))
+            });
+            for edit in edits {
+                text.replace_range(edit.byte_start..edit.byte_end, &edit.replacement);
+            }
+            initial_snapshot
+                .entry(cached.abs_path.clone())
+                .or_insert_with(|| FileSnapshot {
+                    bytes: cached.bytes.clone(),
+                    unix_mode: cached.unix_mode,
+                });
+            let tmp_dir = cached.abs_path.parent().unwrap_or(ws_root);
+            if xqua_os::atomic_write_mode(
+                host.fs,
+                tmp_dir,
+                &cached.abs_path,
+                text.as_bytes(),
+                cached.unix_mode,
+            )
+            .is_err()
+            {
+                restore_snapshot(host, &initial_snapshot)?;
+                return Ok(build_rollback_report(
+                    opts,
+                    applied_iterations,
+                    pre_errors,
+                    pre_warnings,
+                    run.diagnostics.errors,
+                    run.diagnostics.warnings,
+                    skipped_protected,
+                    skipped_conflicts,
+                    skipped_macro,
+                    skipped_invalid,
+                    "apply_failed",
+                    "fix.apply_failed",
+                    run.diagnostics,
+                ));
+            }
+            modified_rel_set.insert(file_rel);
+        }
+
+        applied_iterations = iter;
+        fixes_applied += accepted.len();
+        last_run = Some(run);
+    }
+
+    if applied_iterations == MAX_FIX_ITERATIONS {
+        if xqua_os::termination_requested() {
+            let had_changes = !initial_snapshot.is_empty();
+            if had_changes {
+                restore_snapshot(host, &initial_snapshot)?;
+            }
+            return Err(cancelled_err(had_changes));
+        }
+        let verify_run = run_checked_pass(host, &initial_snapshot, pass_runner)?;
+        if verify_run.diagnostics.errors > pre_errors || verify_run.diagnostics.errors > prev_errors
+        {
+            restore_snapshot(host, &initial_snapshot)?;
+            return Ok(build_rollback_report(
+                opts,
+                applied_iterations,
+                pre_errors,
+                pre_warnings,
+                verify_run.diagnostics.errors,
+                verify_run.diagnostics.warnings,
+                skipped_protected,
+                skipped_conflicts,
+                skipped_macro,
+                skipped_invalid,
+                "fix_introduced_errors",
+                "fix.rolled_back",
+                verify_run.diagnostics,
+            ));
+        }
+        last_run = Some(verify_run);
+    }
+
+    let final_run = last_run.expect("at least one check pass");
+    let exit = if final_run.diagnostics.errors > 0 {
+        101
+    } else if final_run.exit != 0 {
+        final_run.exit
+    } else {
+        0
+    };
+    Ok(FixReport {
+        dry_run: opts.dry_run,
+        clippy: opts.clippy,
+        iterations: applied_iterations,
+        pre_errors,
+        pre_warnings,
+        post_errors: final_run.diagnostics.errors,
+        post_warnings: final_run.diagnostics.warnings,
+        fixes_applied,
+        planned_fixes,
+        files_modified: modified_rel_set.into_iter().collect(),
+        planned_files,
+        skipped_protected,
+        skipped_conflicts,
+        skipped_macro,
+        skipped_invalid,
+        rolled_back: false,
+        rollback_reason: None,
+        error_code: None,
+        exit,
+        diagnostics: final_run.diagnostics,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use serde_json::json;
+    use xqua_build::{DiagnosticLevel, DiagnosticSummary};
+    use xqua_cas::RootConfirm;
+
+    use super::*;
+
+    fn mock_run(errors: usize, warnings: usize, fix_candidates: Vec<FixCandidate>) -> EngineRun {
+        let mut items = Vec::new();
+        for idx in 0..errors {
+            items.push(DiagnosticSummary {
+                level: DiagnosticLevel::Error,
+                code: Some("E0425".to_string()),
+                primary_span: None,
+                primary_message: format!("err {idx}"),
+                fix_applicability: None,
+                suggested_replacement: None,
+                secondary_count: 0,
+                duplicate_count: 1,
+                unit: None,
+                test_diff: None,
+            });
+        }
+        for idx in 0..warnings {
+            items.push(DiagnosticSummary {
+                level: DiagnosticLevel::Warning,
+                code: Some("unused_variables".to_string()),
+                primary_span: None,
+                primary_message: format!("warn {idx}"),
+                fix_applicability: None,
+                suggested_replacement: None,
+                secondary_count: 0,
+                duplicate_count: 1,
+                unit: None,
+                test_diff: None,
+            });
+        }
+        EngineRun {
+            exit: if errors > 0 { 101 } else { 0 },
+            state: "exited",
+            units: Vec::new(),
+            executed: 0,
+            fresh: 0,
+            racy: 0,
+            receipt: json!({}),
+            receipt_path: PathBuf::new(),
+            diagnosis: None,
+            started_at: 0,
+            ended_at: 0,
+            notes: Vec::new(),
+            shared_hits: 0,
+            executed_portable: 0,
+            shared_from: Vec::new(),
+            confirmed: RootConfirm::empty().join().unwrap(),
+            tests: None,
+            sandbox: "off".to_string(),
+            uplifted_bins: Vec::new(),
+            rustc: PathBuf::new(),
+            diagnostics: DiagnosticsReport {
+                total_raw: errors + warnings,
+                errors,
+                warnings,
+                deduplicated: 0,
+                suppressed_cascade: 0,
+                machine_applicable_fixes: fix_candidates.len(),
+                items,
+            },
+            fallback_stderr: None,
+            fix_candidates,
+        }
+    }
+
+    fn default_opts(dry_run: bool) -> FixOptions {
+        FixOptions {
+            machine_applicable: true,
+            clippy: false,
+            dry_run,
+            json_output: true,
+            sandbox_mode: SandboxMode::Off,
+        }
+    }
+
+    #[test]
+    fn test_requires_machine_applicable_mode() {
+        let dir = xqua_test_support::scratch("fix-mode");
+        let host = Host::real();
+        let mut opts = default_opts(false);
+        opts.machine_applicable = false;
+        let err = run_fix(&host, &dir, &dir, &opts, &|_| false, &mut || {
+            Ok(mock_run(0, 0, Vec::new()))
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "fix.mode_unsupported");
+        assert_eq!(err.exit, 1);
+    }
+
+    #[test]
+    fn test_descending_utf8_apply_and_clean_convergence() {
+        let dir = xqua_test_support::scratch("fix-utf8");
+        let file = dir.join("src/lib.rs");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let initial = "pub fn f() -> &'static str {\n    let x = \"caf\u{00E9}\";\n    let y = \"hi\";\n    y\n}\n";
+        std::fs::write(&file, initial).unwrap();
+        let x_pos = initial.find("x =").unwrap();
+        let y_pos = initial.find("y =").unwrap();
+
+        let host = Host::real();
+        let mut pass = 0usize;
+        let report = run_fix(
+            &host,
+            &dir,
+            &dir,
+            &default_opts(false),
+            &|_| false,
+            &mut || {
+                pass += 1;
+                if pass == 1 {
+                    Ok(mock_run(
+                        0,
+                        2,
+                        vec![
+                            FixCandidate {
+                                code: Some("unused_variables".to_string()),
+                                message: "prefix x".to_string(),
+                                edits: vec![SpanEdit {
+                                    file: "src/lib.rs".to_string(),
+                                    byte_start: x_pos,
+                                    byte_end: x_pos + 1,
+                                    replacement: "_x".to_string(),
+                                }],
+                                unsafe_reason: None,
+                            },
+                            FixCandidate {
+                                code: Some("unused_variables".to_string()),
+                                message: "prefix y".to_string(),
+                                edits: vec![SpanEdit {
+                                    file: "src/lib.rs".to_string(),
+                                    byte_start: y_pos,
+                                    byte_end: y_pos + 1,
+                                    replacement: "_y".to_string(),
+                                }],
+                                unsafe_reason: None,
+                            },
+                        ],
+                    ))
+                } else {
+                    Ok(mock_run(0, 0, Vec::new()))
+                }
+            },
+        )
+        .unwrap();
+
+        assert!(!report.rolled_back);
+        assert_eq!(report.exit, 0);
+        assert_eq!(report.iterations, 1);
+        assert_eq!(report.pre_warnings, 2);
+        assert_eq!(report.post_warnings, 0);
+        assert_eq!(report.fixes_applied, 2);
+        assert_eq!(report.files_modified, vec!["src/lib.rs"]);
+        let updated = std::fs::read_to_string(&file).unwrap();
+        assert!(updated.contains("let _x = \"caf\u{00E9}\";"));
+        assert!(updated.contains("let _y = \"hi\";"));
+    }
+
+    #[test]
+    fn test_conflict_intervals_scratch_isolation_and_utf8_boundaries() {
+        let dir = xqua_test_support::scratch("fix-conflicts");
+        let file = dir.join("src/lib.rs");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let initial = "let \u{00E9} = 12345;\n";
+        std::fs::write(&file, initial).unwrap();
+        let e_byte = initial.find('\u{00E9}').unwrap();
+        let num_byte = initial.find("12345").unwrap();
+
+        let host = Host::real();
+        let mut pass = 0usize;
+        let report = run_fix(
+            &host,
+            &dir,
+            &dir,
+            &default_opts(false),
+            &|_| false,
+            &mut || {
+                pass += 1;
+                if pass == 1 {
+                    Ok(mock_run(
+                        0,
+                        1,
+                        vec![
+                            // Invalid mid-UTF-8 byte boundary
+                            FixCandidate {
+                                code: None,
+                                message: "bad utf8".to_string(),
+                                edits: vec![SpanEdit {
+                                    file: "src/lib.rs".to_string(),
+                                    byte_start: e_byte + 1,
+                                    byte_end: e_byte + 2,
+                                    replacement: "a".to_string(),
+                                }],
+                                unsafe_reason: None,
+                            },
+                            // Multi-span candidate: first edit valid at num_byte, second invalid -> must NOT poison num_byte!
+                            FixCandidate {
+                                code: None,
+                                message: "partial invalid".to_string(),
+                                edits: vec![
+                                    SpanEdit {
+                                        file: "src/lib.rs".to_string(),
+                                        byte_start: num_byte,
+                                        byte_end: num_byte + 2,
+                                        replacement: "99".to_string(),
+                                    },
+                                    SpanEdit {
+                                        file: "src/lib.rs".to_string(),
+                                        byte_start: 9999,
+                                        byte_end: 10000,
+                                        replacement: "x".to_string(),
+                                    },
+                                ],
+                                unsafe_reason: None,
+                            },
+                            // Valid candidate at num_byte..num_byte+5 (would conflict if scratch leaked!)
+                            FixCandidate {
+                                code: None,
+                                message: "replace 12345".to_string(),
+                                edits: vec![SpanEdit {
+                                    file: "src/lib.rs".to_string(),
+                                    byte_start: num_byte,
+                                    byte_end: num_byte + 5,
+                                    replacement: "42".to_string(),
+                                }],
+                                unsafe_reason: None,
+                            },
+                            // Conflicting zero-width insertion inside accepted [num_byte, num_byte+5)
+                            FixCandidate {
+                                code: None,
+                                message: "zero width inside".to_string(),
+                                edits: vec![SpanEdit {
+                                    file: "src/lib.rs".to_string(),
+                                    byte_start: num_byte + 2,
+                                    byte_end: num_byte + 2,
+                                    replacement: "0".to_string(),
+                                }],
+                                unsafe_reason: None,
+                            },
+                        ],
+                    ))
+                } else {
+                    Ok(mock_run(0, 0, Vec::new()))
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(report.fixes_applied, 1);
+        assert_eq!(report.skipped_invalid, 2);
+        assert_eq!(report.skipped_conflicts, 1);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "let \u{00E9} = 42;\n"
+        );
+    }
+
+    #[test]
+    fn test_protected_globs_and_scope_containment() {
+        let root = xqua_test_support::scratch("fix-protected");
+        let ws = root.join("sub");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        std::fs::write(ws.join("src/protected.rs"), "let x = 1;\n").unwrap();
+        std::fs::write(ws.join("src/open.rs"), "let y = 1;\n").unwrap();
+        std::fs::write(root.join("outside/leak.rs"), "let z = 1;\n").unwrap();
+
+        let host = Host::real();
+        let mut pass = 0usize;
+        let report = run_fix(
+            &host,
+            &ws,
+            &root,
+            &default_opts(false),
+            &|scope_rel| scope_rel == "sub/src/protected.rs",
+            &mut || {
+                pass += 1;
+                if pass == 1 {
+                    Ok(mock_run(
+                        0,
+                        1,
+                        vec![
+                            FixCandidate {
+                                code: None,
+                                message: "protected".to_string(),
+                                edits: vec![SpanEdit {
+                                    file: "src/protected.rs".to_string(),
+                                    byte_start: 4,
+                                    byte_end: 5,
+                                    replacement: "_x".to_string(),
+                                }],
+                                unsafe_reason: None,
+                            },
+                            FixCandidate {
+                                code: None,
+                                message: "escape ws".to_string(),
+                                edits: vec![SpanEdit {
+                                    file: "../outside/leak.rs".to_string(),
+                                    byte_start: 4,
+                                    byte_end: 5,
+                                    replacement: "_z".to_string(),
+                                }],
+                                unsafe_reason: None,
+                            },
+                            FixCandidate {
+                                code: None,
+                                message: "open".to_string(),
+                                edits: vec![SpanEdit {
+                                    file: "src/open.rs".to_string(),
+                                    byte_start: 4,
+                                    byte_end: 5,
+                                    replacement: "_y".to_string(),
+                                }],
+                                unsafe_reason: None,
+                            },
+                        ],
+                    ))
+                } else {
+                    Ok(mock_run(0, 0, Vec::new()))
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(report.skipped_protected, 1);
+        assert_eq!(report.skipped_invalid, 1);
+        assert_eq!(report.fixes_applied, 1);
+        assert_eq!(
+            std::fs::read_to_string(ws.join("src/protected.rs")).unwrap(),
+            "let x = 1;\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("src/open.rs")).unwrap(),
+            "let _y = 1;\n"
+        );
+
+        // If scope_root is narrower than ws_root, files outside scope_root are rejected.
+        let narrow_scope = ws.join("src");
+        let report2 = run_fix(
+            &host,
+            &root,
+            &narrow_scope,
+            &default_opts(true),
+            &|_| false,
+            &mut || {
+                Ok(mock_run(
+                    0,
+                    1,
+                    vec![FixCandidate {
+                        code: None,
+                        message: "outside scope".to_string(),
+                        edits: vec![SpanEdit {
+                            file: "outside/leak.rs".to_string(),
+                            byte_start: 4,
+                            byte_end: 5,
+                            replacement: "_z".to_string(),
+                        }],
+                        unsafe_reason: None,
+                    }],
+                ))
+            },
+        )
+        .unwrap();
+        assert_eq!(report2.skipped_invalid, 1);
+        assert_eq!(report2.planned_fixes, 0);
+    }
+
+    #[test]
+    fn test_non_monotonic_regression_rollback_preserves_bytes_and_mode() {
+        let dir = xqua_test_support::scratch("fix-rollback-regression");
+        let file = dir.join("src/lib.rs");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let original = "fn main() { let a = 1; let b = 2; }\n";
+        std::fs::write(&file, original).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o750)).unwrap();
+        }
+
+        let host = Host::real();
+        let mut pass = 0usize;
+        // R6: pre_errors = 2 -> iter 2 errors = 1 -> iter 3 errors = 2 (regression vs prev_errors = 1!)
+        let report = run_fix(
+            &host,
+            &dir,
+            &dir,
+            &default_opts(false),
+            &|_| false,
+            &mut || {
+                pass += 1;
+                match pass {
+                    1 => Ok(mock_run(
+                        2,
+                        0,
+                        vec![FixCandidate {
+                            code: Some("E0001".to_string()),
+                            message: "fix 1".to_string(),
+                            edits: vec![SpanEdit {
+                                file: "src/lib.rs".to_string(),
+                                byte_start: 16,
+                                byte_end: 17,
+                                replacement: "_a".to_string(),
+                            }],
+                            unsafe_reason: None,
+                        }],
+                    )),
+                    2 => Ok(mock_run(
+                        1,
+                        0,
+                        vec![FixCandidate {
+                            code: Some("E0002".to_string()),
+                            message: "fix 2".to_string(),
+                            edits: vec![SpanEdit {
+                                file: "src/lib.rs".to_string(),
+                                byte_start: 28,
+                                byte_end: 29,
+                                replacement: "_b".to_string(),
+                            }],
+                            unsafe_reason: None,
+                        }],
+                    )),
+                    _ => Ok(mock_run(2, 0, Vec::new())),
+                }
+            },
+        )
+        .unwrap();
+
+        assert!(report.rolled_back);
+        assert_eq!(
+            report.rollback_reason.as_deref(),
+            Some("fix_introduced_errors")
+        );
+        assert_eq!(report.error_code.as_deref(), Some("fix.rolled_back"));
+        assert_eq!(report.exit, 2);
+        assert_eq!(report.iterations, 2);
+        assert_eq!(report.pre_errors, 2);
+        assert_eq!(report.post_errors, 2);
+        assert_eq!(report.fixes_applied, 0);
+        assert!(report.files_modified.is_empty());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o750);
+        }
+    }
+
+    #[test]
+    fn test_post_edit_err_triggers_snapshot_rollback() {
+        let dir = xqua_test_support::scratch("fix-post-edit-err");
+        let file = dir.join("src/lib.rs");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let original = "let x = 1;\n";
+        std::fs::write(&file, original).unwrap();
+
+        let host = Host::real();
+        let mut pass = 0usize;
+        let err = run_fix(
+            &host,
+            &dir,
+            &dir,
+            &default_opts(false),
+            &|_| false,
+            &mut || {
+                pass += 1;
+                if pass == 1 {
+                    Ok(mock_run(
+                        0,
+                        1,
+                        vec![FixCandidate {
+                            code: None,
+                            message: "fix".to_string(),
+                            edits: vec![SpanEdit {
+                                file: "src/lib.rs".to_string(),
+                                byte_start: 4,
+                                byte_end: 5,
+                                replacement: "_x".to_string(),
+                            }],
+                            unsafe_reason: None,
+                        }],
+                    ))
+                } else {
+                    Err(Error::operational("engine.busy", "busy on verify pass"))
+                }
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(err.code, "engine.busy");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    }
+
+    #[test]
+    fn test_max_fix_iterations_and_final_verify_pass() {
+        let dir = xqua_test_support::scratch("fix-max-iters");
+        let file = dir.join("src/lib.rs");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "let x = 0;\n").unwrap();
+
+        let host = Host::real();
+        let mut pass = 0usize;
+        let report = run_fix(
+            &host,
+            &dir,
+            &dir,
+            &default_opts(false),
+            &|_| false,
+            &mut || {
+                pass += 1;
+                if pass <= MAX_FIX_ITERATIONS {
+                    Ok(mock_run(
+                        0,
+                        1,
+                        vec![FixCandidate {
+                            code: None,
+                            message: format!("iter {pass}"),
+                            edits: vec![SpanEdit {
+                                file: "src/lib.rs".to_string(),
+                                byte_start: 8,
+                                byte_end: 9,
+                                replacement: pass.to_string(),
+                            }],
+                            unsafe_reason: None,
+                        }],
+                    ))
+                } else {
+                    Ok(mock_run(0, 0, Vec::new()))
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(pass, MAX_FIX_ITERATIONS + 1);
+        assert_eq!(report.iterations, MAX_FIX_ITERATIONS);
+        assert_eq!(report.fixes_applied, MAX_FIX_ITERATIONS);
+        assert!(!report.rolled_back);
+        assert_eq!(report.exit, 0);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "let x = 4;\n");
+    }
+}

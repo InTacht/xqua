@@ -294,7 +294,7 @@ impl Sink for EnvelopeSink {
 
 /// The bridge or engine context: a gate always runs from the repository root
 /// of the session worktree; a dev run from the working directory.
-fn build_context(
+pub(crate) fn build_context(
     home: &Home,
     host: &Host<'_>,
     context: &Context,
@@ -985,6 +985,7 @@ pub fn engine_value(done: &EngineDone, evidence: &str) -> Value {
         "shared_hits": run.shared_hits,
         "executed_portable": run.executed_portable,
         "diagnosis": run.diagnosis,
+        "diagnostics": run.diagnostics,
         // The whole process so far: every durable write of the run,
         // including the events and evidence after the receipt (the 2-fsync warm no-op budget).
         "io": io_value(),
@@ -993,6 +994,11 @@ pub fn engine_value(done: &EngineDone, evidence: &str) -> Value {
         && let Some(map) = data.as_object_mut()
     {
         map.insert("tests".to_string(), json!(tests));
+    }
+    if let Some(fallback) = &run.fallback_stderr
+        && let Some(map) = data.as_object_mut()
+    {
+        map.insert("fallback_stderr".to_string(), json!(fallback));
     }
     data
 }
@@ -1135,7 +1141,7 @@ fn run_engine(
     Ok((built.data, exit))
 }
 
-fn session_base_commit(context: &Context) -> Option<String> {
+pub(crate) fn session_base_commit(context: &Context) -> Option<String> {
     context.session.as_ref().and_then(|record| {
         record
             .repos
@@ -1184,7 +1190,7 @@ fn engine_check_kind_to_intel(kind: xqua_engine::CheckTargetKind) -> xqua_intel:
     }
 }
 
-fn to_engine_affected_check_filter(
+pub(crate) fn to_engine_affected_check_filter(
     targets: &[xqua_intel::AffectedCheckTarget],
 ) -> xqua_engine::AffectedFilter {
     let set = targets
@@ -1211,7 +1217,7 @@ fn engine_target_to_intel(t: &xqua_engine::AffectedTarget) -> xqua_intel::Affect
     }
 }
 
-fn engine_check_target_to_intel(
+pub(crate) fn engine_check_target_to_intel(
     t: &xqua_engine::AffectedCheckTarget,
 ) -> xqua_intel::AffectedCheckTarget {
     xqua_intel::AffectedCheckTarget {
@@ -1221,12 +1227,12 @@ fn engine_check_target_to_intel(
     }
 }
 
-enum SelectedAffectedTargets<'a> {
+pub(crate) enum SelectedAffectedTargets<'a> {
     Test(&'a [xqua_intel::AffectedTarget]),
     Check(&'a [xqua_intel::AffectedCheckTarget]),
 }
 
-fn affected_metadata_json(
+pub(crate) fn affected_metadata_json(
     impact: &xqua_intel::ImpactReport,
     granularity: &str,
     selected_targets: SelectedAffectedTargets<'_>,
@@ -1258,7 +1264,7 @@ fn affected_metadata_json(
     })
 }
 
-fn relevant_engine_check_targets(
+pub(crate) fn relevant_engine_check_targets(
     argv: &[String],
     targets: &[xqua_intel::AffectedCheckTarget],
 ) -> Vec<xqua_intel::AffectedCheckTarget> {
@@ -1361,6 +1367,7 @@ fn run_engine_affected(
                 "executed": 0,
                 "fresh": 0,
                 "racy": 0,
+                "diagnostics": xqua_build::DiagnosticsReport::default(),
                 "affected": affected_metadata_json(
                     &impact,
                     "target",
@@ -1378,6 +1385,7 @@ fn run_engine_affected(
                 "executed": 0,
                 "fresh": 0,
                 "racy": 0,
+                "diagnostics": xqua_build::DiagnosticsReport::default(),
                 "tests": {
                     "suites": 0,
                     "passed": 0,

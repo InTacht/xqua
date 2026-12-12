@@ -1,0 +1,783 @@
+//! End-to-end integration tests for diagnostic cascade compression,
+//! `TestFailureDiff` extraction, warm `.diag` replay, and transactional
+//! `xqua fix --machine-applicable`.
+
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use std::{
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    time::Duration,
+};
+
+use serde_json::Value;
+
+const BIN: &str = env!("CARGO_BIN_EXE_xqua");
+const TOOLCHAIN: &str = "1.97.1-x86_64-unknown-linux-gnu";
+
+fn command(home: &Path, cwd: &Path) -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.current_dir(cwd)
+        .env("XQUA_HOME", home)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("XQUA_IN_ACTION")
+        .env_remove("XQUA_ACTION_KEY")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_TARGET_TMPDIR")
+        .env_remove("CARGO_BUILD_JOBS")
+        .env_remove("XQUA_TEST_HOOKS")
+        .env_remove("XQUA_TEST_WAL_FAIL")
+        .env_remove("XQUA_TEST_DEV_KILL_AFTER");
+    cmd
+}
+
+fn xqua(home: &Path, cwd: &Path, args: &[&str]) -> Output {
+    command(home, cwd).args(args).output().expect("run xqua")
+}
+
+fn json_out(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout was not JSON ({e}):\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+fn ok_data(output: &Output, what: &str) -> Value {
+    assert!(
+        output.status.success(),
+        "{what} failed ({:?}):\nstdout: {}\nstderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    json_out(output)["data"].clone()
+}
+
+fn write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+    std::fs::write(path, text).expect("write");
+}
+
+fn git(cwd: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdout(Stdio::null())
+        .status()
+        .expect("git");
+    assert!(status.success(), "git {args:?} failed in {}", cwd.display());
+}
+
+fn commit_all(cwd: &Path, msg: &str) {
+    git(cwd, &["add", "-A"]);
+    git(
+        cwd,
+        &[
+            "-c",
+            "user.name=DiagFixTest",
+            "-c",
+            "user.email=diag@example.com",
+            "commit",
+            "-q",
+            "-m",
+            msg,
+        ],
+    );
+}
+
+fn settle() {
+    std::thread::sleep(Duration::from_millis(1100));
+}
+
+fn fresh_home(root: &Path, name: &str) -> PathBuf {
+    let home = root.join(name);
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::write(
+        home.join("config.toml"),
+        "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n",
+    )
+    .expect("config");
+    home
+}
+
+fn make_two_crate_repo(root: &Path, name: &str) -> PathBuf {
+    let ws = root.join(name);
+    write(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"b\"]\n",
+    );
+    write(&ws.join(".gitignore"), "/target\n/xqua.lock\n");
+    write(
+        &ws.join("a/Cargo.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &ws.join("a/src/lib.rs"),
+        "pub fn alpha() -> i32 {\n    42\n}\n",
+    );
+    write(
+        &ws.join("b/Cargo.toml"),
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na = { path = \"../a\" }\n",
+    );
+    write(
+        &ws.join("b/src/lib.rs"),
+        "pub fn beta() -> i32 {\n    a::alpha() + 1\n}\n",
+    );
+    write(
+        &ws.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"b\"\nversion = \"0.1.0\"\ndependencies = [\n \"a\",\n]\n",
+    );
+    write(
+        &ws.join("rust-toolchain.toml"),
+        &format!("[toolchain]\nchannel = \"{TOOLCHAIN}\"\n"),
+    );
+    git(&ws, &["init", "-q", "-b", "main"]);
+    commit_all(&ws, "initial");
+    ws
+}
+
+#[test]
+fn test_check_and_clippy_compressed_diagnostics() {
+    let dir = xqua_test_support::scratch("diag-compress");
+    let home = fresh_home(&dir, "home");
+    let ws = make_two_crate_repo(&dir, "ws");
+
+    // 1. Emit >3 E0308 cascade errors BEFORE a later root E0425 error, plus a warning shared across lib and lib-test.
+    write(
+        &ws.join("a/src/lib.rs"),
+        "\
+pub fn warn_once() {
+    let unused_shared = 1;
+}
+pub fn c1() -> i32 { \"1\" }
+pub fn c2() -> i32 { \"2\" }
+pub fn c3() -> i32 { \"3\" }
+pub fn c4() -> i32 { \"4\" }
+pub fn c5() -> i32 { \"5\" }
+pub fn root_err() -> i32 { missing_symbol_xyz }
+",
+    );
+
+    let out = xqua(&home, &ws, &["check", "-p", "a", "--all-targets", "--json"]);
+    assert_eq!(out.status.code(), Some(101));
+    let env = json_out(&out);
+    assert_eq!(env["ok"], false);
+    let diag = &env["data"]["diagnostics"];
+
+    let total_raw = diag["total_raw"].as_u64().unwrap();
+    let errors = diag["errors"].as_u64().unwrap();
+    let warnings = diag["warnings"].as_u64().unwrap();
+    let deduplicated = diag["deduplicated"].as_u64().unwrap();
+    let suppressed_cascade = diag["suppressed_cascade"].as_u64().unwrap();
+
+    assert_eq!(
+        total_raw,
+        errors + warnings + deduplicated,
+        "conservation failed: {diag}"
+    );
+    assert!(
+        deduplicated >= 1,
+        "expected dedup across lib + lib-test: {diag}"
+    );
+    assert!(
+        suppressed_cascade >= 2,
+        "expected >3 E0308 cascade collapse: {diag}"
+    );
+    assert_eq!(env["data"]["receipt"]["diagnostics"], *diag);
+
+    let items = diag["items"].as_array().unwrap();
+    assert!(!items.is_empty());
+    assert_eq!(
+        items[0]["code"].as_str(),
+        Some("E0425"),
+        "expected root E0425 ranked before E0308 cascades: {items:?}"
+    );
+    for item in items {
+        let msg = item["primary_message"].as_str().unwrap();
+        assert!(!msg.starts_with("aborting due to "), "noise leaked: {msg}");
+        assert!(
+            !msg.starts_with("For more information about "),
+            "noise leaked: {msg}"
+        );
+        assert!(!msg.ends_with("warnings emitted"), "noise leaked: {msg}");
+    }
+    assert!(
+        items
+            .iter()
+            .any(|i| i["duplicate_count"].as_u64().unwrap_or(0) >= 2),
+        "expected duplicate_count >= 2 across lib and lib-test: {items:?}"
+    );
+
+    // 2. Clippy compressed diagnostic with MachineApplicable suggestion.
+    write(
+        &ws.join("a/src/lib.rs"),
+        "pub fn alpha() -> bool {\n    let x = true;\n    if x == true { true } else { false }\n}\n",
+    );
+    let clip_out = xqua(&home, &ws, &["clippy", "-p", "a", "--json"]);
+    let clip_data = ok_data(&clip_out, "clippy");
+    let clip_diag = &clip_data["diagnostics"];
+    assert_eq!(clip_diag["errors"], 0);
+    assert!(clip_diag["warnings"].as_u64().unwrap() >= 1);
+    assert!(clip_diag["machine_applicable_fixes"].as_u64().unwrap() >= 1);
+    assert!(clip_diag["items"].as_array().unwrap().iter().any(|i| {
+        i["code"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("clippy::"))
+    }));
+}
+
+#[test]
+fn test_test_failure_diffs_parallel_sequential_and_doctest() {
+    let dir = xqua_test_support::scratch("diag-test-diffs");
+    let home = fresh_home(&dir, "home");
+    let ws = make_two_crate_repo(&dir, "ws");
+
+    write(
+        &ws.join("a/src/lib.rs"),
+        "\
+/// ```
+/// assert_eq!(a::alpha(), 99);
+/// ```
+pub fn alpha() -> i32 {
+    42
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn eq_fail() {
+        assert_eq!(super::alpha(), 99);
+    }
+
+    #[test]
+    fn custom_fail() {
+        panic!(\"custom boom message\");
+    }
+}
+",
+    );
+    write(
+        &ws.join("b/src/lib.rs"),
+        "\
+pub fn beta() -> i32 {
+    a::alpha() + 1
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn b_eq_fail() {
+        assert_eq!(super::beta(), 100);
+    }
+}
+",
+    );
+
+    // 1. Parallel execution (--no-fail-fast so both a and b suites report).
+    let par = xqua(&home, &ws, &["test", "--no-fail-fast", "--json"]);
+    assert_eq!(par.status.code(), Some(101));
+    let par_env = json_out(&par);
+    let par_data = &par_env["data"];
+    assert_eq!(par_data["tests"]["failed"], 3);
+    let par_items = par_data["diagnostics"]["items"].as_array().unwrap();
+    let eq_item = par_items
+        .iter()
+        .find(|i| {
+            i.get("test_diff")
+                .and_then(|d| d["test"].as_str())
+                .is_some_and(|t| t.contains("eq_fail"))
+        })
+        .expect("expected eq_fail TestFailureDiff in parallel mode");
+    assert_eq!(eq_item["test_diff"]["left"], "42");
+    assert_eq!(eq_item["test_diff"]["right"], "99");
+    assert!(
+        eq_item["test_diff"]["panic_location"]
+            .as_str()
+            .is_some_and(|loc| loc.contains("a/src/lib.rs"))
+    );
+
+    // 2. Sequential execution (--sequential --no-fail-fast).
+    let seq = xqua(
+        &home,
+        &ws,
+        &["test", "--sequential", "--no-fail-fast", "--json"],
+    );
+    assert_eq!(seq.status.code(), Some(101));
+    let seq_data = json_out(&seq)["data"].clone();
+    assert_eq!(seq_data["tests"]["failed"], 3);
+    assert!(
+        seq_data["diagnostics"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["test_diff"]["test"] == "tests::b_eq_fail"
+                && i["test_diff"]["left"] == "43"
+                && i["test_diff"]["right"] == "100")
+    );
+
+    // 3. Doctest failure (--doc).
+    let doc = xqua(&home, &ws, &["test", "-p", "a", "--doc", "--json"]);
+    assert_eq!(doc.status.code(), Some(101));
+    let doc_data = json_out(&doc)["data"].clone();
+    assert_eq!(doc_data["tests"]["doctests_failed"], 1);
+    let doc_items = doc_data["diagnostics"]["items"].as_array().unwrap();
+    assert!(
+        doc_items.iter().any(|i| {
+            i.get("test_diff").is_some_and(|d| {
+                d["suite"].as_str().is_some_and(|s| s.contains("doctest"))
+                    && d["left"] == "42"
+                    && d["right"] == "99"
+            })
+        }),
+        "expected doctest TestFailureDiff: {doc_items:?}"
+    );
+}
+
+#[test]
+fn test_fix_dry_run_apply_clippy_affected_and_r10() {
+    let dir = xqua_test_support::scratch("fix-e2e-flow");
+    let home = fresh_home(&dir, "home");
+    let ws = make_two_crate_repo(&dir, "ws");
+    // Make `b` independent of `a` so editing `b` under `--affected` does not compile `a`.
+    write(
+        &ws.join("b/Cargo.toml"),
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &ws.join("b/src/lib.rs"),
+        "pub fn beta() -> i32 {\n    43\n}\n",
+    );
+    write(
+        &ws.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"b\"\nversion = \"0.1.0\"\n",
+    );
+    commit_all(&ws, "independent crates");
+
+    // 1. Flag validation: --base without --affected, bad -p.
+    let bad_base = xqua(&home, &ws, &["fix", "--base", "HEAD", "--json"]);
+    assert_eq!(bad_base.status.code(), Some(1));
+    assert_eq!(
+        json_out(&bad_base)["error"]["code"],
+        "intel.base_requires_affected"
+    );
+    let bad_pkg = xqua(&home, &ws, &["fix", "-p", "", "--json"]);
+    assert_eq!(bad_pkg.status.code(), Some(1));
+    assert_eq!(json_out(&bad_pkg)["error"]["code"], "fix.bad_arg");
+
+    // 2. R10 empty selection on clean repo with --affected.
+    let clean_aff = xqua(
+        &home,
+        &ws,
+        &["fix", "--machine-applicable", "--affected", "--json"],
+    );
+    let clean_data = ok_data(&clean_aff, "fix affected clean");
+    assert_eq!(clean_data["iterations"], 0);
+    assert_eq!(clean_data["fixes_applied"], 0);
+    assert_eq!(clean_data["affected"]["skipped_all"], true);
+
+    // 3. Multi-file / multi-edit fix with --dry-run, then apply.
+    let a_dirty = "\
+pub fn alpha() -> i32 {
+    let first_unused = 1;
+    let second_unused = 2;
+    42
+}
+";
+    let b_dirty = "\
+pub fn beta() -> i32 {
+    let b_unused = 3;
+    43
+}
+";
+    write(&ws.join("a/src/lib.rs"), a_dirty);
+    write(&ws.join("b/src/lib.rs"), b_dirty);
+
+    let dry = xqua(
+        &home,
+        &ws,
+        &[
+            "fix",
+            "--machine-applicable",
+            "--workspace",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    let dry_data = ok_data(&dry, "fix dry-run");
+    assert_eq!(dry_data["dry_run"], true);
+    assert!(dry_data["planned_fixes"].as_u64().unwrap() >= 3);
+    assert_eq!(
+        dry_data["planned_files"],
+        serde_json::json!(["a/src/lib.rs", "b/src/lib.rs"])
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("a/src/lib.rs")).unwrap(),
+        a_dirty
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("b/src/lib.rs")).unwrap(),
+        b_dirty
+    );
+
+    // 4. Commit `a_dirty`, then make an uncommitted edit ONLY in `b/src/lib.rs` so `--affected`
+    // fixes ONLY `b` and leaves `a`'s warning untouched.
+    write(&ws.join("a/src/lib.rs"), a_dirty);
+    write(
+        &ws.join("b/src/lib.rs"),
+        "pub fn beta() -> i32 {\n    43\n}\n",
+    );
+    commit_all(&ws, "clean b with warning a baseline");
+    write(&ws.join("b/src/lib.rs"), b_dirty);
+    let aff_b_only = xqua(
+        &home,
+        &ws,
+        &["fix", "--machine-applicable", "--affected", "--json"],
+    );
+    let aff_b_data = ok_data(&aff_b_only, "fix affected b only");
+    assert_eq!(aff_b_data["affected"]["skipped_all"], false);
+    assert_eq!(
+        aff_b_data["files_modified"],
+        serde_json::json!(["b/src/lib.rs"])
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("a/src/lib.rs")).unwrap(),
+        a_dirty,
+        "unaffected crate a must stay untouched"
+    );
+
+    // 5. Full workspace fix converges to post_warnings == 0.
+    let full_fix = xqua(
+        &home,
+        &ws,
+        &["fix", "--machine-applicable", "--workspace", "--json"],
+    );
+    let full_data = ok_data(&full_fix, "fix workspace");
+    assert_eq!(full_data["post_errors"], 0);
+    assert_eq!(full_data["post_warnings"], 0);
+    assert!(full_data["fixes_applied"].as_u64().unwrap() >= 2);
+    assert_eq!(
+        full_data["files_modified"],
+        serde_json::json!(["a/src/lib.rs"])
+    );
+
+    // 6. Clippy fix (`--clippy`).
+    write(
+        &ws.join("a/src/lib.rs"),
+        "pub fn alpha() -> bool {\n    let x = true;\n    x == true\n}\n",
+    );
+    let clip_fix = xqua(
+        &home,
+        &ws,
+        &[
+            "fix",
+            "--machine-applicable",
+            "--clippy",
+            "-p",
+            "a",
+            "--json",
+        ],
+    );
+    let clip_data = ok_data(&clip_fix, "fix clippy");
+    assert!(clip_data["fixes_applied"].as_u64().unwrap() >= 1);
+    assert_eq!(clip_data["post_warnings"], 0);
+
+    // Verify fix.requested and fix.completed landed in EventLog.
+    let ev = ok_data(&xqua(&home, &ws, &["events", "--json"]), "events");
+    let kinds: Vec<&str> = ev["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"fix.requested"), "events: {kinds:?}");
+    assert!(kinds.contains(&"fix.completed"), "events: {kinds:?}");
+}
+
+#[test]
+fn test_fix_nested_root_xqua_toml_protected_symlink_and_rollback() {
+    let dir = xqua_test_support::scratch("fix-r3-rb");
+    let home = fresh_home(&dir, "home");
+    let repo = dir.join("repo");
+
+    // Nested repo: `repo/xqua.toml` at root, Cargo workspace at `repo/sub/Cargo.toml`.
+    write(
+        &repo.join("sub/Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"a\"]\n",
+    );
+    write(&repo.join(".gitignore"), "/sub/target\n/sub/xqua.lock\n");
+    write(
+        &repo.join("sub/a/Cargo.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let protected_src = "pub fn prot() -> i32 {\n    let prot_unused = 1;\n    1\n}\n";
+    let open_src = "mod prot;\nmod sym_mod;\npub fn open() -> i32 {\n    let open_unused = 2;\n    prot::prot() + sym_mod::sym_fn()\n}\n";
+    write(&repo.join("sub/a/src/prot.rs"), protected_src);
+    write(&repo.join("sub/a/src/lib.rs"), open_src);
+
+    // In-workspace symlink target (readable under Landlock, still refused by `xqua fix` symlink check).
+    let sym_target_src = "pub fn sym_fn() -> i32 {\n    let sym_unused = 9;\n    9\n}\n";
+    write(&repo.join("sub/a/src/sym_target.rs"), sym_target_src);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("sym_target.rs", repo.join("sub/a/src/sym_mod.rs")).unwrap();
+
+    write(
+        &repo.join("sub/Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &repo.join("rust-toolchain.toml"),
+        &format!("[toolchain]\nchannel = \"{TOOLCHAIN}\"\n"),
+    );
+    git(&repo, &["init", "-q", "-b", "main"]);
+    commit_all(&repo, "init nested");
+
+    let repo_add = ok_data(
+        &xqua(
+            &home,
+            &dir,
+            &["repo", "add", repo.to_str().unwrap(), "--json"],
+        ),
+        "repo add",
+    );
+    let repo_id = repo_add["repo_id"].as_str().unwrap().to_string();
+
+    let wsdir = dir.join("xws");
+    ok_data(
+        &xqua(
+            &home,
+            &dir,
+            &[
+                "workspace",
+                "init",
+                wsdir.to_str().unwrap(),
+                "--name",
+                "nestedws",
+                "--json",
+            ],
+        ),
+        "workspace init",
+    );
+    write(
+        &wsdir.join("xqua.toml"),
+        &format!(
+            "[workspace]\nschema = 1\nname = \"nestedws\"\nmembers = [{{ repo = \"{repo_id}\", pin = \"main\" }}]\n\n\
+             [scope]\nprotected = [\"sub/a/src/prot.rs\"]\n"
+        ),
+    );
+    let sess = ok_data(
+        &xqua(
+            &home,
+            &wsdir,
+            &[
+                "session",
+                "new",
+                "--workspace",
+                "nestedws",
+                "--slug",
+                "s1",
+                "--json",
+            ],
+        ),
+        "session new",
+    );
+    let sess_id = sess["id"].as_str().unwrap().to_string();
+    let wt = PathBuf::from(sess["repos"][0]["worktree"].as_str().unwrap());
+    ok_data(
+        &xqua(&home, &wt, &["session", "open", &sess_id, "--json"]),
+        "session open",
+    );
+    // Verify symlink is present in session worktree.
+    if !wt.join("sub/a/src/sym_mod.rs").exists() {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("sym_target.rs", wt.join("sub/a/src/sym_mod.rs")).unwrap();
+    }
+
+    // Run `xqua fix` inside `wt/sub` (nested Cargo workspace under `wt/xqua.toml` `[scope].protected`).
+    let nested_cwd = wt.join("sub");
+    let fix_out = xqua(
+        &home,
+        &nested_cwd,
+        &["fix", "--in", &sess_id, "--machine-applicable", "--json"],
+    );
+    let fix_data = ok_data(&fix_out, "nested protected fix");
+    assert!(
+        fix_data["skipped_protected"].as_u64().unwrap() >= 1,
+        "expected protected skip for sub/a/src/prot.rs: {fix_data}"
+    );
+    assert!(
+        fix_data["skipped_invalid"].as_u64().unwrap() >= 1,
+        "expected symlink skip for sym_mod.rs: {fix_data}"
+    );
+    assert_eq!(fix_data["fixes_applied"], 1, "{fix_data}");
+    assert_eq!(
+        fix_data["files_modified"],
+        serde_json::json!(["a/src/lib.rs"])
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("sub/a/src/prot.rs")).unwrap(),
+        protected_src
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("sub/a/src/sym_target.rs")).unwrap(),
+        sym_target_src
+    );
+    assert!(
+        std::fs::read_to_string(wt.join("sub/a/src/lib.rs"))
+            .unwrap()
+            .contains("_open_unused")
+    );
+
+    // Rollback E2E with real rustc: removing `;` passes typeck and unmasks 2 borrowck errors
+    // (post_errors 2 > pre_errors 1) and preserves exact file bytes + Unix mode 0o750.
+    let rollback_src = "\
+pub fn bad() -> i32 {
+    let s1 = String::new();
+    drop(s1);
+    drop(s1);
+    let s2 = String::new();
+    drop(s2);
+    drop(s2);
+    42;
+}
+";
+    let lib_path = wt.join("sub/a/src/lib.rs");
+    write(&lib_path, rollback_src);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&lib_path, std::fs::Permissions::from_mode(0o750)).unwrap();
+    }
+    let rb_out = xqua(
+        &home,
+        &nested_cwd,
+        &["fix", "--in", &sess_id, "--machine-applicable", "--json"],
+    );
+    assert_eq!(rb_out.status.code(), Some(2), "rb: {rb_out:?}");
+    let rb_env = json_out(&rb_out);
+    assert_eq!(rb_env["ok"], false);
+    assert_eq!(rb_env["data"]["rolled_back"], true);
+    assert_eq!(rb_env["data"]["rollback_reason"], "fix_introduced_errors");
+    assert_eq!(rb_env["data"]["error_code"], "fix.rolled_back");
+    assert_eq!(rb_env["data"]["pre_errors"], 1);
+    assert_eq!(rb_env["data"]["post_errors"], 2);
+    assert_eq!(rb_env["data"]["fixes_applied"], 0);
+    assert_eq!(rb_env["data"]["files_modified"], serde_json::json!([]));
+    assert_eq!(std::fs::read_to_string(&lib_path).unwrap(), rollback_src);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&lib_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o750);
+    }
+
+    let ev = ok_data(&xqua(&home, &nested_cwd, &["events", "--json"]), "events");
+    let kinds: Vec<&str> = ev["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"fix.rolled_back"), "events: {kinds:?}");
+
+    // Non-session root/xqua.toml [scope].protected enforcement and fail-closed invalid xqua.toml.
+    let direct_ws = make_two_crate_repo(&dir, "direct");
+    let direct_prot = "pub fn alpha() -> i32 {\n    let prot_var = 1;\n    42\n}\n";
+    let direct_open = "pub fn beta() -> i32 {\n    let open_var = 2;\n    a::alpha() + 1\n}\n";
+    write(&direct_ws.join("a/src/lib.rs"), direct_prot);
+    write(&direct_ws.join("b/src/lib.rs"), direct_open);
+    write(
+        &direct_ws.join("xqua.toml"),
+        "[workspace]\nschema = 1\nname = \"direct\"\nmembers = []\n\n[scope]\nprotected = [\"a/**\"]\n",
+    );
+    let direct_fix = ok_data(
+        &xqua(
+            &home,
+            &direct_ws,
+            &["fix", "--machine-applicable", "--workspace", "--json"],
+        ),
+        "direct root/xqua.toml protected",
+    );
+    assert!(
+        direct_fix["skipped_protected"].as_u64().unwrap() >= 1,
+        "{direct_fix}"
+    );
+    assert_eq!(direct_fix["fixes_applied"], 1, "{direct_fix}");
+    assert_eq!(
+        direct_fix["files_modified"],
+        serde_json::json!(["b/src/lib.rs"])
+    );
+    assert_eq!(
+        std::fs::read_to_string(direct_ws.join("a/src/lib.rs")).unwrap(),
+        direct_prot
+    );
+
+    // Invalid root/xqua.toml must fail closed rather than silently skipping protection.
+    write(&direct_ws.join("xqua.toml"), "[unknown_table]\nfoo = 1\n");
+    let bad_toml = xqua(
+        &home,
+        &direct_ws,
+        &["fix", "--machine-applicable", "--workspace", "--json"],
+    );
+    assert!(!bad_toml.status.success());
+    assert_eq!(
+        json_out(&bad_toml)["error"]["code"],
+        "workspace.unknown_table"
+    );
+}
+
+#[test]
+fn test_warm_slot_matches_and_shared_hit_preserve_warning_diagnostics() {
+    let dir = xqua_test_support::scratch("diag-warm-hits");
+    let home = fresh_home(&dir, "home");
+    let ws1 = make_two_crate_repo(&dir, "ws1");
+    let ws2 = make_two_crate_repo(&dir, "ws2");
+
+    let warn_src = "pub fn alpha() -> i32 {\n    let warn_preserved = 42;\n    42\n}\n";
+    write(&ws1.join("a/src/lib.rs"), warn_src);
+    write(&ws2.join("a/src/lib.rs"), warn_src);
+    commit_all(&ws1, "warn");
+    commit_all(&ws2, "warn");
+
+    // 1. Cold check in ws1 publishes shared entry for `a` with non-empty `.diag`.
+    let cold = ok_data(&xqua(&home, &ws1, &["check", "-p", "a", "--json"]), "cold");
+    assert!(cold["executed"].as_u64().unwrap() >= 1);
+    assert_eq!(cold["diagnostics"]["warnings"], 1);
+
+    // 2. Settle & warm SlotMatches hit in ws1 must still surface the warning from `.diag`.
+    settle();
+    let _ = ok_data(&xqua(&home, &ws1, &["check", "-p", "a", "--json"]), "prime");
+    settle();
+    let warm = ok_data(&xqua(&home, &ws1, &["check", "-p", "a", "--json"]), "warm");
+    assert_eq!(warm["executed"], 0);
+    assert_eq!(warm["fresh"], 1);
+    assert_eq!(
+        warm["diagnostics"]["warnings"], 1,
+        "warm SlotMatches must preserve warning diagnostics: {warm}"
+    );
+
+    // 3. Separate checkout `ws2` hitting SharedHit must still surface the warning from `.diag`.
+    let shared = ok_data(
+        &xqua(&home, &ws2, &["check", "-p", "a", "--json"]),
+        "shared",
+    );
+    assert_eq!(shared["executed"], 0);
+    assert!(
+        shared["shared_hits"].as_u64().unwrap() >= 1,
+        "expected SharedHit in ws2: {shared}"
+    );
+    assert_eq!(
+        shared["diagnostics"]["warnings"], 1,
+        "SharedHit must preserve warning diagnostics: {shared}"
+    );
+}

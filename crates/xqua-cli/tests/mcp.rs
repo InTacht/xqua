@@ -519,8 +519,8 @@ fn test_mcp_stdout_purity_under_noisy_build_and_test() {
         false
     );
 
-    // 2. Deliberate compile error in `a/src/lib.rs` -> isError: true, stderr_excerpt present,
-    //    and stdout remains 100% pure JSON-RPC.
+    // 2. Deliberate compile error in `a/src/lib.rs` -> isError: true, structured diagnostics.errors == 1,
+    //    no raw JSONL dumped into stderr_excerpt, and stdout remains 100% pure JSON-RPC.
     write(
         &ws.join("a/src/lib.rs"),
         "pub fn alpha_value() -> i32 { \"not_an_int\" }\n",
@@ -538,11 +538,13 @@ fn test_mcp_stdout_purity_under_noisy_build_and_test() {
     assert_eq!(sc["tool"], "xqua_build");
     assert_eq!(sc["detail"], "compact");
     assert!(sc["exit"].as_i64().unwrap() != 0);
+    assert_eq!(
+        sc["data"]["diagnostics"]["errors"], 1,
+        "expected 1 structured error in diagnostics: {sc}"
+    );
     assert!(
-        sc["data"]["stderr_excerpt"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty()),
-        "expected non-empty stderr_excerpt on compile failure: {sc}"
+        sc["data"].get("stderr_excerpt").is_none(),
+        "pure rustc JSONL error must not emit stderr_excerpt: {sc}"
     );
     // Compact mode omits verbose receipt.
     assert!(sc["data"].get("receipt").is_none());
@@ -1124,4 +1126,131 @@ fn test_mcp_paths_no_raw_stdout() {
         run_src.contains("Stream::Stdout if !json") && run_src.contains("EnvelopeSink"),
         "crates/xqua-cli/src/run.rs must route Stream::Stdout to stderr/EnvelopeSink when json == true"
     );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn test_mcp_non_json_stderr_excerpt_and_build_fix() {
+    let dir = xqua_test_support::scratch("mcp-fix-and-excerpt");
+    let home = fresh_home(&dir);
+    let ws = make_cargo_git_repo(&dir, "repo");
+
+    let mut client = McpClient::spawn(&home, &dir, &["--cwd", ws.to_str().unwrap()]);
+    client.initialize();
+
+    // 1. Parameter validation for clippy/dry_run on non-fix ops and forbidden args on op="fix".
+    for bad in [
+        json!({"op": "check", "clippy": true}),
+        json!({"op": "check", "dry_run": false}),
+        json!({"op": "fix", "no_run": true}),
+        json!({"op": "fix", "release": true}),
+        json!({"op": "fix", "extra_args": ["--lib"]}),
+    ] {
+        let resp = client.call_tool("xqua_build", bad.clone());
+        assert_eq!(
+            resp["error"]["code"], -32602,
+            "expected -32602 for {bad}: {resp}"
+        );
+    }
+
+    // 2. xqua_build(op="fix", via="cargo") -> conformance.unsupported.
+    let via_cargo = client.call_tool("xqua_build", json!({"op": "fix", "via": "cargo"}));
+    assert_eq!(via_cargo["result"]["isError"], true);
+    assert_eq!(
+        via_cargo["result"]["structuredContent"]["error"]["code"],
+        "conformance.unsupported"
+    );
+
+    // 3. Dry-run and apply on a clean fixable warning in `a/src/lib.rs`.
+    let fixable_src = "pub fn alpha_value() -> i32 {\n    let unused_var = 42;\n    42\n}\n";
+    write(&ws.join("a/src/lib.rs"), fixable_src);
+
+    let dry = client.call_tool(
+        "xqua_build",
+        json!({"op": "fix", "packages": ["a"], "dry_run": true}),
+    );
+    assert_eq!(dry["result"]["isError"], false, "dry_run: {dry}");
+    let dry_data = &dry["result"]["structuredContent"]["data"];
+    assert_eq!(dry_data["dry_run"], true);
+    assert!(dry_data["planned_fixes"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(
+        dry_data["planned_files"],
+        json!(["a/src/lib.rs"]),
+        "dry_data: {dry_data}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("a/src/lib.rs")).unwrap(),
+        fixable_src
+    );
+
+    let applied = client.call_tool(
+        "xqua_build",
+        json!({"op": "fix", "packages": ["a"], "dry_run": false}),
+    );
+    assert_eq!(applied["result"]["isError"], false, "apply: {applied}");
+    let app_data = &applied["result"]["structuredContent"]["data"];
+    assert_eq!(app_data["dry_run"], false);
+    assert!(app_data["fixes_applied"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(app_data["post_warnings"], 0);
+    assert_eq!(app_data["post_errors"], 0);
+    assert_eq!(app_data["rolled_back"], false);
+    assert!(
+        std::fs::read_to_string(ws.join("a/src/lib.rs"))
+            .unwrap()
+            .contains("_unused_var")
+    );
+
+    // 4. Rollback via MCP when a real MachineApplicable typeck fix unmasks 2 borrowck errors.
+    let rollback_src = "\
+pub fn alpha_value() -> i32 {
+    let s1 = String::new();
+    drop(s1);
+    drop(s1);
+    let s2 = String::new();
+    drop(s2);
+    drop(s2);
+    42;
+}
+";
+    write(&ws.join("a/src/lib.rs"), rollback_src);
+    let rb = client.call_tool("xqua_build", json!({"op": "fix", "packages": ["a"]}));
+    assert_eq!(rb["result"]["isError"], true, "rollback: {rb}");
+    let rb_sc = &rb["result"]["structuredContent"];
+    assert_eq!(rb_sc["ok"], false);
+    assert_eq!(rb_sc["exit"], 2);
+    assert_eq!(rb_sc["data"]["rolled_back"], true);
+    assert_eq!(rb_sc["data"]["error_code"], "fix.rolled_back");
+    assert_eq!(rb_sc["data"]["rollback_reason"], "fix_introduced_errors");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("a/src/lib.rs")).unwrap(),
+        rollback_src
+    );
+
+    // 5. Non-JSON build.rs panic failure emits non-empty stderr_excerpt without JSONL.
+    write(
+        &ws.join("a/Cargo.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n",
+    );
+    write(
+        &ws.join("a/build.rs"),
+        "fn main() { panic!(\"BOOM_BUILD_SCRIPT_PANIC\"); }\n",
+    );
+    write(
+        &ws.join("a/src/lib.rs"),
+        "pub fn alpha_value() -> i32 { 42 }\n",
+    );
+    let bs_fail = client.call_tool("xqua_build", json!({"op": "check", "packages": ["a"]}));
+    assert_eq!(bs_fail["result"]["isError"], true, "bs_fail: {bs_fail}");
+    let bs_sc = &bs_fail["result"]["structuredContent"];
+    let excerpt = bs_sc["data"]["stderr_excerpt"]
+        .as_str()
+        .expect("non-empty stderr_excerpt on build.rs panic");
+    assert!(
+        excerpt.contains("BOOM_BUILD_SCRIPT_PANIC"),
+        "excerpt: {excerpt}"
+    );
+    assert!(!excerpt.contains("$message_type"), "excerpt: {excerpt}");
+
+    let (code, _, _) = client.close_and_wait();
+    assert_eq!(code, 0);
 }

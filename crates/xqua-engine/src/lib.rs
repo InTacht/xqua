@@ -11,8 +11,10 @@ mod argv;
 mod capacity;
 mod clock;
 mod depinfo;
+mod diag;
 mod exec;
 mod features;
+pub mod fix;
 mod gc;
 mod generations;
 mod graph;
@@ -36,6 +38,7 @@ pub use argv::{
     EngineArgs, parse_engine_argv,
 };
 pub use exec::{EngineRun, PreparedEngine, UnitReport, prepare};
+pub use fix::{FixOptions, FixReport, MAX_FIX_ITERATIONS, run_fix};
 pub use gc::{CleanAreaReport, CleanOptions, CleanReport, CleanScope, clean, preflight_gc};
 pub use graph::UnitGraph;
 pub use plan::{EnginePlan, RootBin, enginekey, plan};

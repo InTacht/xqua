@@ -83,6 +83,7 @@ pub(crate) struct Facts<'a> {
     pub(crate) clippy_driver: Option<(&'a Path, &'a str)>,
     pub(crate) jobserver: &'static str,
     pub(crate) sandbox: &'a str,
+    pub(crate) diagnostics: &'a xqua_build::DiagnosticsReport,
 }
 
 /// A written receipt.
@@ -209,6 +210,7 @@ pub(crate) fn write(
         if let Some(tests) = facts.tests {
             map.insert("tests".into(), json!(tests));
         }
+        map.insert("diagnostics".into(), json!(facts.diagnostics));
         if let Some((path, file_hash)) = facts.clippy_driver {
             map.insert(
                 "clippy_driver".into(),
