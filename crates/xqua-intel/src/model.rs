@@ -12,7 +12,7 @@ use xqua_os::{Error, Result};
 /// On-disk base index schema version.
 pub const INDEX_SCHEMA: u32 = 1;
 /// Parser version tag included in base index keys.
-pub const PARSER_VERSION: &str = "syn-3.0.10-v1";
+pub const PARSER_VERSION: &str = "syn-3.0.10-v2";
 /// Maximum serialized base index size accepted on read (64 MiB).
 pub const MAX_INDEX_FILE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum `mod` recursion depth before conservative widening.
@@ -21,6 +21,20 @@ pub const MAX_MOD_DEPTH: usize = 64;
 pub const DEFAULT_SYMBOLS_LIMIT: usize = 200;
 /// Maximum `xqua intel symbols --limit`.
 pub const MAX_SYMBOLS_LIMIT: usize = 10_000;
+/// Default byte budget for `build_context`.
+pub const DEFAULT_CONTEXT_BUDGET_BYTES: usize = 16_384;
+/// Minimum byte budget for `build_context`.
+pub const MIN_CONTEXT_BUDGET_BYTES: usize = 1_024;
+/// Maximum byte budget for `build_context`.
+pub const MAX_CONTEXT_BUDGET_BYTES: usize = 65_536;
+/// Default reference cone hop depth for `build_context`.
+pub const DEFAULT_CONTEXT_HOPS: u8 = 1;
+/// Maximum reference cone hop depth for `build_context`.
+pub const MAX_CONTEXT_HOPS: u8 = 2;
+/// Maximum extracted symbol references retained per [`FileSymbol`].
+pub const MAX_SYMBOL_REFS: usize = 128;
+/// Maximum lines emitted for data/value `Signature` items before truncation marker.
+pub const MAX_TYPE_SIG_LINES: u32 = 40;
 
 /// Hash domain for base index cache keys (`32` lowercase hex).
 pub const DOMAIN_INTEL_BASE: &str = "xqua/intel-base/v1";
@@ -251,6 +265,12 @@ pub struct FileSymbol {
     pub is_test_fn: bool,
     /// Span-independent 16-hex token fingerprint of this item for symbol diffing.
     pub token_hash: String,
+    /// Last 1-based line of the symbol header/signature (`start_line..=end_line`).
+    #[serde(default)]
+    pub sig_end_line: u32,
+    /// Deduplicated, bounded identifier/path references extracted from this symbol.
+    #[serde(default)]
+    pub refs: Vec<String>,
 }
 
 /// Projected symbol entry emitted by `xqua intel symbols`.
@@ -379,6 +399,25 @@ pub struct AffectedTarget {
     pub name: String,
 }
 
+/// Kind of affected Cargo check/clippy target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckTargetKind {
+    Lib,
+    LibTest,
+    Bin,
+    BinTest,
+    Test,
+}
+
+/// One affected Cargo check/clippy target.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AffectedCheckTarget {
+    pub package: String,
+    pub kind: CheckTargetKind,
+    pub name: String,
+}
+
 /// One changed file in `ImpactReport`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangedFile {
@@ -420,6 +459,73 @@ pub struct ImpactReport {
     pub changed_symbols: Vec<ChangedSymbol>,
     pub affected_packages: Vec<String>,
     pub affected_targets: Vec<AffectedTarget>,
+    pub affected_check_packages: Vec<String>,
+    pub affected_check_targets: Vec<AffectedCheckTarget>,
+}
+
+/// Role of an item in a [`ContextReport`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextRole {
+    Primary,
+    Dependency,
+    Caller,
+}
+
+/// Source representation mode for a [`ContextItem`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextRepresentation {
+    Full,
+    Signature,
+}
+
+/// Request options for `build_context`.
+#[derive(Clone, Debug, Default)]
+pub struct ContextRequest {
+    pub query: Option<String>,
+    pub packages: Vec<String>,
+    pub file: Option<String>,
+    pub affected: bool,
+    pub base_ref: Option<String>,
+    pub session_base_commit: Option<String>,
+    pub budget_bytes: usize,
+    pub hops: u8,
+    pub include_tests: bool,
+}
+
+/// One packed symbol item inside [`ContextReport`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextItem {
+    pub package: String,
+    pub qualified_name: String,
+    pub kind: SymbolKind,
+    pub visibility: Visibility,
+    pub file: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub sig_end_line: u32,
+    pub role: ContextRole,
+    pub representation: ContextRepresentation,
+    pub hop: u8,
+    pub source: String,
+    pub content: String,
+    pub content_bytes: usize,
+}
+
+/// Byte-budgeted context cone report returned by `build_context`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextReport {
+    pub workspace_root: String,
+    pub base_commit: Option<String>,
+    pub overlay_files: usize,
+    pub budget_bytes: usize,
+    pub used_bytes: usize,
+    pub hops: u8,
+    pub include_tests: bool,
+    pub truncated: bool,
+    pub omitted_items: usize,
+    pub items: Vec<ContextItem>,
 }
 
 /// Normalize a filesystem path lexically, stripping Windows verbatim prefixes.
@@ -629,5 +735,55 @@ mod tests {
             validate_rel_input("").expect_err("empty").code,
             "intel.bad_path"
         );
+        assert_eq!(
+            validate_rel_input("crates/a/").expect("trailing slash"),
+            "crates/a"
+        );
+    }
+
+    #[test]
+    fn test_v1_base_index_deserializes_with_defaults() {
+        let v1_json = r#"{
+            "schema": 1,
+            "parser": "syn-3.0.10-v1",
+            "key": "0123456789abcdef0123456789abcdef",
+            "commit_oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "tree_oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "workspace_rel": ".",
+            "payload_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "payload": {
+                "packages": [],
+                "external_deps": [],
+                "files": {
+                    "src/lib.rs": {
+                        "content_hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                        "parse_status": "ok",
+                        "symbols": [
+                            {
+                                "qualified_name": "alpha",
+                                "name": "alpha",
+                                "kind": "fn",
+                                "visibility": "public",
+                                "start_line": 1,
+                                "end_line": 3,
+                                "is_test": false,
+                                "is_test_fn": false,
+                                "token_hash": "0123456789abcdef"
+                            }
+                        ],
+                        "mod_decls": [],
+                        "static_includes": [],
+                        "has_dynamic_include": false,
+                        "non_test_hash": null
+                    }
+                }
+            }
+        }"#;
+        let parsed: BaseIndexFile = serde_json::from_str(v1_json)
+            .expect("v1 BaseIndexFile deserializes via serde(default)");
+        let sym = &parsed.payload.files["src/lib.rs"].symbols[0];
+        assert_eq!(sym.sig_end_line, 0);
+        assert!(sym.refs.is_empty());
+        assert_eq!(PARSER_VERSION, "syn-3.0.10-v2");
     }
 }

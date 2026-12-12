@@ -18,7 +18,11 @@ use xqua_cas::{BlobKey, Cas};
 use xqua_home::{Home, RealEnv};
 use xqua_mcp::{
     DEFAULT_INTEL_SYMBOLS_LIMIT, DetailLevel, ExitReason, McpHandler, Server, ToolCallError,
-    ToolName, ToolOutcome, truncate_utf8,
+    ToolName, ToolOutcome,
+    catalog::{
+        DEFAULT_INTEL_CONTEXT_BUDGET_BYTES, DEFAULT_INTEL_CONTEXT_HOPS, MAX_INTEL_CONTEXT_HOPS,
+    },
+    truncate_utf8,
 };
 use xqua_os::{Error, Host, Result};
 use xqua_session::{SessionId, SessionKind, Sessions};
@@ -196,6 +200,35 @@ impl CliMcpHandler {
                 files: opt_str_vec_opt(args, "files"),
                 json: true,
             },
+            "context" => {
+                let hops = match opt_u8(args, "hops") {
+                    Some(h) if h <= MAX_INTEL_CONTEXT_HOPS => h,
+                    Some(h) => {
+                        return Err(ToolCallError::InvalidParams(format!(
+                            "hops must be between 0 and {MAX_INTEL_CONTEXT_HOPS}, got {h}"
+                        )));
+                    }
+                    None if args.contains_key("hops") => {
+                        return Err(ToolCallError::InvalidParams(format!(
+                            "hops must be an integer between 0 and {MAX_INTEL_CONTEXT_HOPS}"
+                        )));
+                    }
+                    None => DEFAULT_INTEL_CONTEXT_HOPS,
+                };
+                IntelCmd::Context {
+                    query: opt_str(args, "query"),
+                    input: session.clone(),
+                    file: opt_str(args, "file"),
+                    packages: opt_str_vec(args, "packages"),
+                    affected: opt_bool(args, "affected").unwrap_or(false),
+                    base: opt_str(args, "base"),
+                    budget_bytes: opt_usize(args, "budget_bytes")
+                        .unwrap_or(DEFAULT_INTEL_CONTEXT_BUDGET_BYTES),
+                    hops,
+                    include_tests: opt_bool(args, "include_tests").unwrap_or(false),
+                    json: true,
+                }
+            }
             other => {
                 return Err(ToolCallError::InvalidParams(format!(
                     "unknown xqua_intel op `{other}`"
@@ -918,6 +951,12 @@ fn opt_usize(args: &BTreeMap<String, Value>, key: &str) -> Option<usize> {
     args.get(key)
         .and_then(Value::as_u64)
         .and_then(|v| usize::try_from(v).ok())
+}
+
+fn opt_u8(args: &BTreeMap<String, Value>, key: &str) -> Option<u8> {
+    args.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|v| u8::try_from(v).ok())
 }
 
 fn opt_str_vec(args: &BTreeMap<String, Value>, key: &str) -> Vec<String> {

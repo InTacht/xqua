@@ -25,18 +25,50 @@ pub struct AffectedTarget {
     pub name: String,
 }
 
-/// Filter applied to `Mode::Test` root targets before interning into the unit graph (R8).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AffectedFilter {
-    pub targets: BTreeSet<AffectedTarget>,
+/// Target kind for affected-target filtering in `Mode::Check` and `Mode::Clippy`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CheckTargetKind {
+    Lib,
+    LibTest,
+    Bin,
+    BinTest,
+    Test,
+}
+
+/// One checkable target allowed by `xqua check --affected` or `xqua clippy --affected`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AffectedCheckTarget {
+    pub package: String,
+    pub kind: CheckTargetKind,
+    pub name: String,
+}
+
+/// Filter applied to root targets before interning into the unit graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AffectedFilter {
+    Test(BTreeSet<AffectedTarget>),
+    Check(BTreeSet<AffectedCheckTarget>),
 }
 
 impl AffectedFilter {
-    /// True if `(package, kind, name)` is included in the affected target set.
-    pub fn contains(&self, package: &str, kind: AffectedTargetKind, name: &str) -> bool {
-        self.targets
-            .iter()
-            .any(|target| target.package == package && target.kind == kind && target.name == name)
+    /// True if `(package, kind, name)` is included in a `Mode::Test` affected target set.
+    pub fn contains_test(&self, package: &str, kind: AffectedTargetKind, name: &str) -> bool {
+        match self {
+            Self::Test(targets) => targets.iter().any(|target| {
+                target.package == package && target.kind == kind && target.name == name
+            }),
+            Self::Check(_) => false,
+        }
+    }
+
+    /// True if `(package, kind, name)` is included in a `Mode::Check` / `Mode::Clippy` affected target set.
+    pub fn contains_check(&self, package: &str, kind: CheckTargetKind, name: &str) -> bool {
+        match self {
+            Self::Check(targets) => targets.iter().any(|target| {
+                target.package == package && target.kind == kind && target.name == name
+            }),
+            Self::Test(_) => false,
+        }
     }
 }
 
@@ -72,7 +104,7 @@ pub struct EngineArgs {
     pub(crate) argv: Vec<String>,
     /// Enforce that the resolved build graph selects exactly one root binary.
     pub single_bin: bool,
-    /// Optional affected-test filter attached by `xqua test --affected` (R8).
+    /// Optional affected-target filter attached by `xqua check|clippy|test --affected`.
     pub affected_filter: Option<AffectedFilter>,
 }
 
@@ -599,16 +631,18 @@ mod tests {
         assert_eq!(error.code, "gate.bridge_argv");
 
         // R9: --affected and --base before -- are forbidden in gate argvs (even with --via cargo).
-        for bad in [
-            "xqua test --affected",
-            "xqua test --base HEAD",
-            "xqua test --base=HEAD",
-            "xqua test --via cargo --affected",
-            "xqua test --affected --via cargo",
-        ] {
-            let err = parse_engine_argv(&argv(bad)).unwrap_err();
-            assert_eq!(err.code, "gate.affected_forbidden", "{bad}");
-            assert_eq!(err.exit, 1);
+        for sub in ["build", "check", "clippy", "test"] {
+            for bad in [
+                format!("xqua {sub} --affected"),
+                format!("xqua {sub} --base HEAD"),
+                format!("xqua {sub} --base=HEAD"),
+                format!("xqua {sub} --via cargo --affected"),
+                format!("xqua {sub} --affected --via cargo"),
+            ] {
+                let err = parse_engine_argv(&argv(&bad)).unwrap_err();
+                assert_eq!(err.code, "gate.affected_forbidden", "{bad}");
+                assert_eq!(err.exit, 1);
+            }
         }
         // After `--`, --affected / --base belong to the test harness, not xqua.
         assert!(
@@ -616,6 +650,30 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn test_affected_filter_contains_is_mode_disjoint() {
+        let mut test_set = BTreeSet::new();
+        test_set.insert(AffectedTarget {
+            package: "a".to_string(),
+            kind: AffectedTargetKind::Lib,
+            name: "a".to_string(),
+        });
+        let test_filter = AffectedFilter::Test(test_set);
+        assert!(test_filter.contains_test("a", AffectedTargetKind::Lib, "a"));
+        assert!(!test_filter.contains_check("a", CheckTargetKind::Lib, "a"));
+
+        let mut check_set = BTreeSet::new();
+        check_set.insert(AffectedCheckTarget {
+            package: "a".to_string(),
+            kind: CheckTargetKind::LibTest,
+            name: "a".to_string(),
+        });
+        let check_filter = AffectedFilter::Check(check_set);
+        assert!(check_filter.contains_check("a", CheckTargetKind::LibTest, "a"));
+        assert!(!check_filter.contains_check("a", CheckTargetKind::Lib, "a"));
+        assert!(!check_filter.contains_test("a", AffectedTargetKind::Lib, "a"));
     }
 
     #[test]

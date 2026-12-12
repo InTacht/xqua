@@ -29,6 +29,21 @@ pub const DEFAULT_INTEL_SYMBOLS_LIMIT: usize = 50;
 /// Maximum `xqua_intel` `symbols` limit.
 pub const MAX_INTEL_SYMBOLS_LIMIT: usize = 500;
 
+/// Default `xqua_intel` `context` byte budget.
+pub const DEFAULT_INTEL_CONTEXT_BUDGET_BYTES: usize = 16_384;
+
+/// Minimum `xqua_intel` `context` byte budget.
+pub const MIN_INTEL_CONTEXT_BUDGET_BYTES: usize = 1_024;
+
+/// Maximum `xqua_intel` `context` byte budget.
+pub const MAX_INTEL_CONTEXT_BUDGET_BYTES: usize = 65_536;
+
+/// Default `xqua_intel` `context` reference hop depth.
+pub const DEFAULT_INTEL_CONTEXT_HOPS: u8 = 1;
+
+/// Maximum `xqua_intel` `context` reference hop depth.
+pub const MAX_INTEL_CONTEXT_HOPS: u8 = 2;
+
 /// Output verbosity level for tool responses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DetailLevel {
@@ -199,7 +214,7 @@ const TOOL_NAME_ENUM: &[&str] = &[
     "xqua_workspace",
 ];
 const DETAIL_ENUM: &[&str] = &["compact", "full"];
-const INTEL_OP_ENUM: &[&str] = &["index", "symbols", "impact"];
+const INTEL_OP_ENUM: &[&str] = &["index", "symbols", "impact", "context"];
 const BUILD_OP_ENUM: &[&str] = &["check", "build", "clippy", "test"];
 const BUILD_VIA_ENUM: &[&str] = &["native", "cargo"];
 const SESSION_OP_ENUM: &[&str] = &[
@@ -307,6 +322,32 @@ const INTEL_PROPS: &[PropSpec] = &[
     },
     PropSpec {
         name: "rebuild",
+        kind: PropKind::Bool,
+        required: false,
+    },
+    PropSpec {
+        name: "affected",
+        kind: PropKind::Bool,
+        required: false,
+    },
+    PropSpec {
+        name: "budget_bytes",
+        kind: PropKind::IntRange {
+            min: MIN_INTEL_CONTEXT_BUDGET_BYTES as u64,
+            max: MAX_INTEL_CONTEXT_BUDGET_BYTES as u64,
+        },
+        required: false,
+    },
+    PropSpec {
+        name: "hops",
+        kind: PropKind::IntRange {
+            min: 0,
+            max: MAX_INTEL_CONTEXT_HOPS as u64,
+        },
+        required: false,
+    },
+    PropSpec {
+        name: "include_tests",
         kind: PropKind::Bool,
         required: false,
     },
@@ -583,12 +624,47 @@ const INTEL_OPS: &[OpDoc] = &[
         error_codes: &["intel.conflicting_args", "run.cwd_outside_session"],
         cli: "xqua intel impact [--in <SESSION>] [--base <REF> | --files <PATH>...] --json",
     },
+    OpDoc {
+        op: "context",
+        summary: "Pack a byte-budgeted symbol context slice with optional dependency and caller cones.",
+        required_args: &["op"],
+        optional_args: &[
+            "session",
+            "cwd",
+            "query",
+            "packages",
+            "file",
+            "affected",
+            "base",
+            "budget_bytes",
+            "hops",
+            "include_tests",
+            "detail",
+        ],
+        defaults: &[
+            ("affected", "false"),
+            ("budget_bytes", "16384"),
+            ("hops", "1"),
+            ("include_tests", "false"),
+            ("detail", "compact"),
+        ],
+        notes: "Requires at least one of query, file, packages, or affected=true; base requires affected=true; budget_bytes in 1024..=65536; hops in 0..=2.",
+        error_codes: &[
+            "intel.missing_selector",
+            "intel.base_requires_affected",
+            "intel.bad_hops",
+            "intel.bad_path",
+            "intel.workspace_too_large",
+            "run.cwd_outside_session",
+        ],
+        cli: "xqua intel context [QUERY] [--in <SESSION>] [-p <PKG>] [--file <PATH>] [--affected] [--base <REF>] [--budget-bytes <N>] [--hops <0..=2>] [--include-tests] --json",
+    },
 ];
 
 const BUILD_OPS: &[OpDoc] = &[
     OpDoc {
         op: "check",
-        summary: "Typecheck crates via the native engine or --via cargo.",
+        summary: "Typecheck crates via the native engine or --via cargo, optionally scoped with affected=true.",
         required_args: &["op"],
         optional_args: &[
             "session",
@@ -596,18 +672,24 @@ const BUILD_OPS: &[OpDoc] = &[
             "packages",
             "workspace",
             "release",
+            "affected",
+            "base",
             "via",
             "extra_args",
             "detail",
         ],
-        defaults: &[("via", "native"), ("detail", "compact")],
-        notes: "Inherits config.build_sandbox with network=false; affected is refused.",
+        defaults: &[
+            ("via", "native"),
+            ("affected", "false"),
+            ("detail", "compact"),
+        ],
+        notes: "Inherits config.build_sandbox with network=false; base requires affected=true; reserved flags in extra_args before -- return -32602.",
         error_codes: &[
-            "intel.test_only_flag",
+            "intel.base_requires_affected",
             "conformance.unsupported",
             "run.cwd_outside_session",
         ],
-        cli: "xqua check [--in <SESSION>] [--via cargo] [-p <PKG>] [--workspace] [--release] --json",
+        cli: "xqua check [--in <SESSION>] [--via cargo] [--affected] [--base <REF>] [-p <PKG>] [--workspace] [--release] --json",
     },
     OpDoc {
         op: "build",
@@ -626,7 +708,7 @@ const BUILD_OPS: &[OpDoc] = &[
         defaults: &[("via", "native"), ("detail", "compact")],
         notes: "Inherits config.build_sandbox with network=false; affected is refused.",
         error_codes: &[
-            "intel.test_only_flag",
+            "intel.unsupported_affected_subcommand",
             "conformance.unsupported",
             "run.cwd_outside_session",
         ],
@@ -634,7 +716,7 @@ const BUILD_OPS: &[OpDoc] = &[
     },
     OpDoc {
         op: "clippy",
-        summary: "Lint crates via native clippy-driver or --via cargo.",
+        summary: "Lint crates via native clippy-driver or --via cargo, optionally scoped with affected=true.",
         required_args: &["op"],
         optional_args: &[
             "session",
@@ -642,18 +724,24 @@ const BUILD_OPS: &[OpDoc] = &[
             "packages",
             "workspace",
             "release",
+            "affected",
+            "base",
             "via",
             "extra_args",
             "detail",
         ],
-        defaults: &[("via", "native"), ("detail", "compact")],
-        notes: "Inherits config.build_sandbox with network=false; affected is refused.",
+        defaults: &[
+            ("via", "native"),
+            ("affected", "false"),
+            ("detail", "compact"),
+        ],
+        notes: "Inherits config.build_sandbox with network=false; base requires affected=true; reserved flags in extra_args before -- return -32602.",
         error_codes: &[
-            "intel.test_only_flag",
+            "intel.base_requires_affected",
             "conformance.unsupported",
             "run.cwd_outside_session",
         ],
-        cli: "xqua clippy [--in <SESSION>] [--via cargo] [-p <PKG>] [--workspace] [--release] --json",
+        cli: "xqua clippy [--in <SESSION>] [--via cargo] [--affected] [--base <REF>] [-p <PKG>] [--workspace] [--release] --json",
     },
     OpDoc {
         op: "test",
@@ -1621,7 +1709,7 @@ mod tests {
 
     const GOLDEN_TOOLS_LIST_BYTES: &str = concat!(
         r#"{"tools":[{"description":"Load full parameter docs, error codes, and CLI equivalents for any xqua tool or op.","inputSchema":{"additionalProperties":false,"properties":{"detail":{"enum":["compact","full"],"type":"string"},"op":{"type":"string"},"tool":{"enum":["xqua_discover","xqua_intel","xqua_build","xqua_fmt","xqua_session","xqua_gate","xqua_workspace"],"type":"string"}},"required":[],"type":"object"},"name":"xqua_discover"},"#,
-        r#"{"description":"Offline Rust symbol index, symbol search, and affected-target impact analysis.","inputSchema":{"additionalProperties":false,"properties":{"base":{"type":"string"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"file":{"type":"string"},"files":{"items":{"type":"string"},"type":"array"},"kinds":{"items":{"type":"string"},"type":"array"},"limit":{"maximum":500,"minimum":1,"type":"integer"},"op":{"enum":["index","symbols","impact"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"public_only":{"type":"boolean"},"query":{"type":"string"},"rebuild":{"type":"boolean"},"rev":{"type":"string"},"session":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_intel"},"#,
+        r#"{"description":"Offline Rust symbol index, symbol search, and affected-target impact analysis.","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"budget_bytes":{"maximum":65536,"minimum":1024,"type":"integer"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"file":{"type":"string"},"files":{"items":{"type":"string"},"type":"array"},"hops":{"maximum":2,"minimum":0,"type":"integer"},"include_tests":{"type":"boolean"},"kinds":{"items":{"type":"string"},"type":"array"},"limit":{"maximum":500,"minimum":1,"type":"integer"},"op":{"enum":["index","symbols","impact","context"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"public_only":{"type":"boolean"},"query":{"type":"string"},"rebuild":{"type":"boolean"},"rev":{"type":"string"},"session":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_intel"},"#,
         r#"{"description":"Run native or --via cargo check, build, clippy, or test (with optional affected=true).","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"extra_args":{"items":{"type":"string"},"type":"array"},"no_run":{"type":"boolean"},"op":{"enum":["check","build","clippy","test"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"release":{"type":"boolean"},"session":{"type":"string"},"via":{"enum":["native","cargo"],"type":"string"},"workspace":{"type":"boolean"}},"required":["op"],"type":"object"},"name":"xqua_build"},"#,
         r#"{"description":"Check or apply Rust formatting via cargo fmt (check=true read-only by default).","inputSchema":{"additionalProperties":false,"properties":{"all":{"type":"boolean"},"check":{"type":"boolean"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"session":{"type":"string"},"toolchain":{"type":"string"}},"required":[],"type":"object"},"name":"xqua_fmt"},"#,
         r#"{"description":"Manage xqua sessions: ls, status, new, open, gate, land, reconcile, abandon, recover.","inputSchema":{"additionalProperties":false,"properties":{"base":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"fetch":{"type":"boolean"},"id":{"type":"string"},"kind":{"enum":["work","review"],"type":"string"},"op":{"enum":["ls","status","new","open","gate","land","reconcile","abandon","recover"],"type":"string"},"repos":{"items":{"type":"string"},"type":"array"},"slug":{"type":"string"},"workspace":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_session"},"#,
@@ -1720,5 +1808,82 @@ mod tests {
         assert_eq!(fallback.structured_content["data"]["omitted"], json!(true));
         assert!(fallback.content[0].text.len() <= MAX_COMPACT_RESULT_BYTES);
         let _: Value = serde_json::from_str(&fallback.content[0].text).unwrap();
+    }
+
+    #[test]
+    fn test_intel_context_and_build_affected_validation() {
+        // Valid context arguments at min/max bounds pass validation.
+        for (budget, hops) in [
+            (MIN_INTEL_CONTEXT_BUDGET_BYTES, 0),
+            (
+                DEFAULT_INTEL_CONTEXT_BUDGET_BYTES,
+                DEFAULT_INTEL_CONTEXT_HOPS,
+            ),
+            (MAX_INTEL_CONTEXT_BUDGET_BYTES, MAX_INTEL_CONTEXT_HOPS),
+        ] {
+            let mut args = BTreeMap::new();
+            args.insert("op".to_string(), json!("context"));
+            args.insert("affected".to_string(), json!(true));
+            args.insert("budget_bytes".to_string(), json!(budget));
+            args.insert("hops".to_string(), json!(hops));
+            args.insert("include_tests".to_string(), json!(true));
+            let call = validate_tool_arguments(ToolName::XquaIntel, &args).unwrap();
+            assert_eq!(call.op, Some("context"));
+        }
+
+        // Out-of-range budget_bytes and hops are rejected.
+        for (key, bad_val) in [
+            ("budget_bytes", json!(MIN_INTEL_CONTEXT_BUDGET_BYTES - 1)),
+            ("budget_bytes", json!(MAX_INTEL_CONTEXT_BUDGET_BYTES + 1)),
+            ("budget_bytes", json!(-1)),
+            ("hops", json!(MAX_INTEL_CONTEXT_HOPS + 1)),
+            ("hops", json!(-1)),
+            ("affected", json!("true")),
+            ("include_tests", json!(1)),
+        ] {
+            let mut args = BTreeMap::new();
+            args.insert("op".to_string(), json!("context"));
+            args.insert(key.to_string(), bad_val);
+            assert!(validate_tool_arguments(ToolName::XquaIntel, &args).is_err());
+        }
+
+        // Discovery docs reflect context, check/clippy affected, and build error code.
+        let mut disc = BTreeMap::new();
+        disc.insert("tool".to_string(), json!("xqua_intel"));
+        disc.insert("op".to_string(), json!("context"));
+        let ctx_doc = handle_discover(&disc, DetailLevel::Full).unwrap();
+        assert_eq!(ctx_doc["operation"]["op"], json!("context"));
+        assert!(
+            ctx_doc["operation"]["optional_args"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("budget_bytes"))
+        );
+
+        disc.insert("tool".to_string(), json!("xqua_build"));
+        disc.insert("op".to_string(), json!("build"));
+        let build_doc = handle_discover(&disc, DetailLevel::Full).unwrap();
+        assert!(
+            build_doc["operation"]["error_codes"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("intel.unsupported_affected_subcommand"))
+        );
+        for op in ["check", "clippy"] {
+            disc.insert("op".to_string(), json!(op));
+            let op_doc = handle_discover(&disc, DetailLevel::Full).unwrap();
+            assert!(
+                op_doc["operation"]["optional_args"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("affected"))
+            );
+            assert!(
+                op_doc["operation"]["error_codes"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("intel.base_requires_affected"))
+            );
+        }
     }
 }

@@ -1,4 +1,4 @@
-//! `xqua intel {index, symbols, impact}`: deterministic offline Rust code intelligence.
+//! `xqua intel {index, symbols, impact, context}`: deterministic offline Rust code intelligence.
 
 use std::path::{Path, PathBuf};
 
@@ -6,7 +6,8 @@ use clap::{Args, Subcommand};
 use serde_json::json;
 use xqua_home::Home;
 use xqua_intel::{
-    DEFAULT_SYMBOLS_LIMIT, ImpactRequest, SymbolKind, SymbolQuery, compute_impact, index_workspace,
+    ContextRequest, DEFAULT_CONTEXT_BUDGET_BYTES, DEFAULT_CONTEXT_HOPS, DEFAULT_SYMBOLS_LIMIT,
+    ImpactRequest, SymbolKind, SymbolQuery, build_context, compute_impact, index_workspace,
     query_symbols,
 };
 use xqua_os::{Error, Host, Result};
@@ -82,6 +83,38 @@ pub enum IntelCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Assemble a byte-budgeted code context cone around a query, file, package, or affected diff.
+    Context {
+        /// Optional symbol name or qualified_name query.
+        query: Option<String>,
+        /// Session to analyze.
+        #[arg(long = "in")]
+        input: Option<String>,
+        /// Restrict to a normalized POSIX file path or prefix.
+        #[arg(long)]
+        file: Option<String>,
+        /// Restrict to package(s).
+        #[arg(short = 'p', long = "package")]
+        packages: Vec<String>,
+        /// Seed context from affected symbols (git diff vs base).
+        #[arg(long)]
+        affected: bool,
+        /// Diff base git ref (requires --affected).
+        #[arg(long)]
+        base: Option<String>,
+        /// Maximum context content byte budget (clamped to 1024..=65536).
+        #[arg(long = "budget-bytes", default_value_t = DEFAULT_CONTEXT_BUDGET_BYTES)]
+        budget_bytes: usize,
+        /// Dependency hop depth (0..=2).
+        #[arg(long, default_value_t = DEFAULT_CONTEXT_HOPS)]
+        hops: u8,
+        /// Include test symbols and dev-dependency edges.
+        #[arg(long = "include-tests")]
+        include_tests: bool,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 impl IntelArgs {
@@ -90,7 +123,8 @@ impl IntelArgs {
         match &self.cmd {
             IntelCmd::Index { json, .. }
             | IntelCmd::Symbols { json, .. }
-            | IntelCmd::Impact { json, .. } => *json,
+            | IntelCmd::Impact { json, .. }
+            | IntelCmd::Context { json, .. } => *json,
         }
     }
 
@@ -100,6 +134,7 @@ impl IntelArgs {
             IntelCmd::Index { .. } => "intel.index",
             IntelCmd::Symbols { .. } => "intel.symbols",
             IntelCmd::Impact { .. } => "intel.impact",
+            IntelCmd::Context { .. } => "intel.context",
         }
     }
 }
@@ -285,8 +320,78 @@ pub fn run_in(
                 "changed_symbols": report.changed_symbols,
                 "affected_packages": report.affected_packages,
                 "affected_targets": report.affected_targets,
+                "affected_check_packages": report.affected_check_packages,
+                "affected_check_targets": report.affected_check_targets,
             });
             Ok(Output::new(data, human))
+        }
+        IntelCmd::Context {
+            query,
+            input,
+            file,
+            packages,
+            affected,
+            base,
+            budget_bytes,
+            hops,
+            include_tests,
+            ..
+        } => {
+            let (start_dir, session_base) =
+                resolve_intel_target(home, host, input.as_deref(), cwd, explicit_cwd)?;
+            let report = build_context(
+                home,
+                host,
+                &start_dir,
+                &ContextRequest {
+                    query: query.clone(),
+                    packages: packages.clone(),
+                    file: file.clone(),
+                    affected: *affected,
+                    base_ref: base.clone(),
+                    session_base_commit: if base.is_none() && *affected {
+                        session_base
+                    } else {
+                        None
+                    },
+                    budget_bytes: *budget_bytes,
+                    hops: *hops,
+                    include_tests: *include_tests,
+                },
+            )?;
+            let mut lines = Vec::new();
+            for item in &report.items {
+                let role = match item.role {
+                    xqua_intel::ContextRole::Primary => "primary",
+                    xqua_intel::ContextRole::Dependency => "dependency",
+                    xqua_intel::ContextRole::Caller => "caller",
+                };
+                let rep = match item.representation {
+                    xqua_intel::ContextRepresentation::Full => "full",
+                    xqua_intel::ContextRepresentation::Signature => "signature",
+                };
+                lines.push(format!(
+                    "=== {role} {rep} {} {} ({}:{}-{}) [hop={}, bytes={}] ===",
+                    item.package,
+                    item.qualified_name,
+                    item.file,
+                    item.start_line,
+                    item.end_line,
+                    item.hop,
+                    item.content_bytes,
+                ));
+                lines.push(item.content.clone());
+            }
+            lines.push(format!(
+                "context: {} items, {}/{} bytes (hops={}, truncated={}, omitted={})",
+                report.items.len(),
+                report.used_bytes,
+                report.budget_bytes,
+                report.hops,
+                report.truncated,
+                report.omitted_items,
+            ));
+            Ok(Output::new(json!(report), lines.join("\n")))
         }
     }
 }
