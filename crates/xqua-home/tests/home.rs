@@ -460,6 +460,7 @@ fn test_home_ensure_engine_dirs() {
         "build/engine/locks",
         "build/engine/owners",
         "build/engine/cfg",
+        "keys",
         "journal",
         "journal/index",
     ] {
@@ -469,6 +470,11 @@ fn test_home_ensure_engine_dirs() {
             "{dir} exists"
         );
     }
+
+    // Option A fast-path: pre-existing v2 home without `keys/` opens without error.
+    fs.remove_dir_all(&home.path("keys")).expect("rm keys");
+    home.ensure(&host).expect("fast-path skips missing keys/");
+    assert!(!fs.exists(&home.path("keys")));
 }
 
 struct NoopUpgrade;

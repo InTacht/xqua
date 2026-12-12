@@ -205,7 +205,14 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
         // xqua-git shares only the hash function with xqua-cas; AGENTS.md names
         // that as the one deliberate edge beyond the foundation DAG.
         "xqua-git" => &["toml_edit", "xqua-cas", "xqua-home", "xqua-os"],
-        "xqua-record" => &["serde", "serde_json", "xqua-cas", "xqua-home", "xqua-os"],
+        "xqua-record" => &[
+            "ring",
+            "serde",
+            "serde_json",
+            "xqua-cas",
+            "xqua-home",
+            "xqua-os",
+        ],
         "xqua-cas" => &["blake3", "serde", "serde_json", "xqua-home", "xqua-os"],
         "xqua-home" => &["toml_edit", "xqua-os"],
         "xqua-os" => &["libc", "windows-sys"],

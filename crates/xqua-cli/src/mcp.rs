@@ -502,6 +502,15 @@ impl CliMcpHandler {
         args: &BTreeMap<String, Value>,
     ) -> DispatchResult {
         let op = op.ok_or_else(|| ToolCallError::InvalidParams("missing `op`".to_string()))?;
+        if matches!(
+            op,
+            "run" | "evidence_ls" | "evidence_show" | "evidence_verify"
+        ) && args.contains_key("sign_key")
+        {
+            return Err(ToolCallError::InvalidParams(
+                "`sign_key` is only supported for op `evidence_approve`".to_string(),
+            ));
+        }
         match op {
             "run" => {
                 let session = req_str(args, "session", "run")?;
@@ -616,6 +625,7 @@ impl CliMcpHandler {
                 let cmd = EvidenceCmd::Approve {
                     gate_id: req_str(args, "evidence_id", "evidence_approve")?,
                     session: req_str(args, "reviewer_session", "evidence_approve")?,
+                    sign_key: opt_str(args, "sign_key"),
                     json: true,
                 };
                 Ok((|| {
@@ -638,6 +648,15 @@ impl CliMcpHandler {
         args: &BTreeMap<String, Value>,
     ) -> DispatchResult {
         let op = op.ok_or_else(|| ToolCallError::InvalidParams("missing `op`".to_string()))?;
+        if matches!(
+            op,
+            "run" | "evidence_ls" | "evidence_show" | "evidence_verify"
+        ) && args.contains_key("sign_key")
+        {
+            return Err(ToolCallError::InvalidParams(
+                "`sign_key` is only supported for op `evidence_approve`".to_string(),
+            ));
+        }
         match op {
             "ls" | "status" | "doctor" => {
                 for key in [

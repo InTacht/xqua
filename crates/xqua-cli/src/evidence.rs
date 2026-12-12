@@ -8,7 +8,7 @@ use serde_json::json;
 use xqua_home::Home;
 use xqua_os::{Error, Host, Result};
 use xqua_record::{
-    Actor, Approval, CommandSpec, EventLog, Evidence, EvidenceBody, EvidenceLog, Gate,
+    Actor, Approval, CommandSpec, EventLog, Evidence, EvidenceBody, EvidenceLog, Gate, KeyStore,
 };
 use xqua_session::{SessionId, SessionKind, SessionState, Sessions};
 
@@ -61,6 +61,9 @@ pub enum EvidenceCmd {
         /// Review session id.
         #[arg(long)]
         session: String,
+        /// Optional 16 lowercase hex local signing key id.
+        #[arg(long = "sign-key", value_name = "KEY_ID")]
+        sign_key: Option<String>,
         /// Print the JSON envelope.
         #[arg(long)]
         json: bool,
@@ -97,8 +100,11 @@ pub fn run(home: &Home, host: &Host<'_>, args: &EvidenceArgs) -> Result<Output> 
         EvidenceCmd::Show { id, .. } => show(&log, id),
         EvidenceCmd::Verify { from, .. } => verify(&log, from.as_deref()),
         EvidenceCmd::Approve {
-            gate_id, session, ..
-        } => approve(home, host, &log, gate_id, session),
+            gate_id,
+            session,
+            sign_key,
+            ..
+        } => approve(home, host, &log, gate_id, session, sign_key.as_deref()),
     }
 }
 
@@ -188,14 +194,16 @@ fn verify(log: &EvidenceLog<'_>, from: Option<&str>) -> Result<Output> {
         "orphans": report.orphans,
         "journal_segments": report.journal_segments,
         "journal_gaps": report.journal_gaps,
+        "signatures_verified": report.signatures_verified,
         "ok": report.orphans.is_empty(),
     });
     let human = format!(
-        "checked={} orphans={} journal_segments={} journal_gaps={}",
+        "checked={} orphans={} journal_segments={} journal_gaps={} signatures_verified={}",
         report.checked,
         report.orphans.len(),
         report.journal_segments,
         report.journal_gaps,
+        report.signatures_verified,
     );
     Ok(Output::new(data, human))
 }
@@ -206,6 +214,7 @@ fn approve(
     log: &EvidenceLog<'_>,
     gate_id: &str,
     reviewer: &str,
+    sign_key: Option<&str>,
 ) -> Result<Output> {
     let reviewer = SessionId::parse(reviewer.to_string())?;
     let records = log.records()?;
@@ -292,6 +301,17 @@ fn approve(
         }
     }
 
+    // Sign with KeyStore before acquiring event/evidence locks (ranks 80/90).
+    let signature = match sign_key {
+        Some(key_id) => Some(KeyStore::new(home, host).sign_approval(
+            key_id,
+            gate_id,
+            reviewer.as_str(),
+            &gate.body.subject,
+        )?),
+        None => None,
+    };
+
     let actor = Actor {
         user: std::env::var("USER").unwrap_or_else(|_| "unknown".to_string()),
         session: reviewer.as_str().to_string(),
@@ -316,6 +336,19 @@ fn approve(
             )
         })?;
 
+    let mut argv = vec![
+        "evidence".to_string(),
+        "approve".to_string(),
+        gate_id.to_string(),
+    ];
+    let body_payload = match &signature {
+        Some(sig) => {
+            argv.push("--sign-key".to_string());
+            argv.push(sig.key_id.clone());
+            json!({"gate": gate_id, "signature": sig})
+        }
+        None => json!({"gate": gate_id}),
+    };
     let now = host.clock.wall_ms();
     let body = EvidenceBody {
         v: 1,
@@ -324,11 +357,7 @@ fn approve(
         subject: gate.body.subject.clone(),
         command: CommandSpec {
             tool: "xqua".to_string(),
-            argv: vec![
-                "evidence".to_string(),
-                "approve".to_string(),
-                gate_id.to_string(),
-            ],
+            argv,
             cwd: String::new(),
         },
         inputs: json!({"gate": gate_id}),
@@ -336,21 +365,34 @@ fn approve(
         exit: 0,
         started_at: now,
         ended_at: now,
-        body: json!({"gate": gate_id}),
+        body: body_payload,
+        proof: None,
     };
     let approval = log.append(body)?;
+    let (completed_data, data, human) = match &signature {
+        Some(sig) => (
+            json!({"gate": gate_id, "approval": approval.id, "key_id": sig.key_id}),
+            json!({"gate": gate_id, "approval": approval.id, "key_id": sig.key_id}),
+            format!(
+                "approved {gate_id} by {} key={}",
+                reviewer.as_str(),
+                sig.key_id
+            ),
+        ),
+        None => (
+            json!({"gate": gate_id, "approval": approval.id}),
+            json!({"gate": gate_id, "approval": approval.id}),
+            format!("approved {gate_id} by {}", reviewer.as_str()),
+        ),
+    };
     events
         .append(
             "evidence.approve.completed",
             actor,
             gate.body.subject.clone(),
-            json!({"gate": gate_id, "approval": approval.id}),
+            completed_data,
         )
         .map_err(crate::output::event_after_change)?;
 
-    let data = json!({"gate": gate_id, "approval": approval.id});
-    Ok(Output::new(
-        data,
-        format!("approved {gate_id} by {}", reviewer.as_str()),
-    ))
+    Ok(Output::new(data, human))
 }

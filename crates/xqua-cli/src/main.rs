@@ -22,6 +22,7 @@ mod fix;
 mod fmt;
 mod home;
 mod intel;
+mod key;
 mod lock;
 mod loops;
 mod mcp;
@@ -82,6 +83,8 @@ enum Cmd {
     Task(task::TaskArgs),
     /// Inspect and approve sealed evidence.
     Evidence(evidence::EvidenceArgs),
+    /// Manage local Ed25519 approval signing keys.
+    Key(key::KeyArgs),
     /// Replay the durable event log.
     Events(events::EventsArgs),
     /// Control the optional scheduler daemon.
@@ -271,6 +274,15 @@ fn main() -> anyhow::Result<()> {
             let host = Host::real();
             let result =
                 open_home(&host, timeout_ns).and_then(|home| evidence::run(&home, &host, &args));
+            output::finish(command, json, result);
+            Ok(())
+        }
+        Cmd::Key(args) => {
+            let json = args.json();
+            let command = args.command();
+            let host = Host::real();
+            let result =
+                open_home(&host, timeout_ns).and_then(|home| key::run(&home, &host, &args));
             output::finish(command, json, result);
             Ok(())
         }
@@ -526,11 +538,26 @@ fn main() -> anyhow::Result<()> {
         }
         #[cfg(feature = "sim")]
         Cmd::Sim(args) => {
-            let code = xqua_sim::cli::execute(args);
-            if code == 0 {
+            let raw_argv: Vec<String> = raw
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let host = Host::real();
+            let started_at = host.clock.wall_ms();
+            let outcome = xqua_sim::cli::execute_with_report(args);
+            let ended_at = host.clock.wall_ms();
+            if outcome.check_determinism
+                && !outcome.suites.is_empty()
+                && std::env::var_os(xqua_build::IN_ACTION_ENV).is_none()
+                && let Err(error) =
+                    seal_sim_evidence(&host, timeout_ns, &raw_argv, &outcome, started_at, ended_at)
+            {
+                output::finish("sim", false, Err(error));
+            }
+            if outcome.exit == 0 {
                 Ok(())
             } else {
-                std::process::exit(code);
+                std::process::exit(outcome.exit);
             }
         }
     }
@@ -626,4 +653,121 @@ fn open_home(host: &Host<'_>, timeout_ns: u64) -> xqua_os::Result<Home> {
     let home = resolve_home(host, timeout_ns)?;
     home.ensure_with(host, deadline, Some(&xqua_record::JournalUpgrade))?;
     Ok(home)
+}
+
+#[cfg(feature = "sim")]
+fn sim_proof_summary(outcome: &xqua_sim::SimOutcome) -> xqua_record::VerificationSummary {
+    let executed = outcome
+        .suites
+        .iter()
+        .map(|suite| format!("sim:{}:check_determinism", suite.suite))
+        .collect();
+    let assumptions = vec![
+        format!("backend:{}", outcome.backend),
+        format!("seeds:{}", outcome.seeds),
+        format!("ticks:{}", outcome.ticks),
+        format!("nodes:{}", outcome.nodes),
+    ];
+    let unverified = if outcome.exit == 0 {
+        Vec::new()
+    } else {
+        vec![format!("sim:failed_exit={}", outcome.exit)]
+    };
+    let mut witnesses = std::collections::BTreeMap::new();
+    witnesses.insert("root_seed".to_string(), outcome.root_seed_hex.clone());
+    for suite in &outcome.suites {
+        witnesses.insert(
+            format!("suite:{}:passed", suite.suite),
+            suite.passed.to_string(),
+        );
+        for (seed_hex, digest) in &suite.rng_trace_digests {
+            witnesses.insert(
+                format!("rng_trace:{}:{seed_hex}", suite.suite),
+                digest.clone(),
+            );
+        }
+    }
+    xqua_record::VerificationSummary {
+        executed,
+        replayed_verified: Vec::new(),
+        assumptions,
+        unverified,
+        witnesses,
+    }
+}
+
+#[cfg(feature = "sim")]
+fn seal_sim_evidence(
+    host: &Host<'_>,
+    timeout_ns: u64,
+    raw_argv: &[String],
+    outcome: &xqua_sim::SimOutcome,
+    started_at: u64,
+    ended_at: u64,
+) -> xqua_os::Result<()> {
+    let explicit_home = std::env::var_os("XQUA_HOME").is_some();
+    let home = if explicit_home {
+        open_home(host, timeout_ns)?
+    } else {
+        let Ok(resolved) = resolve_home(host, timeout_ns) else {
+            return Ok(());
+        };
+        if host.fs.metadata(resolved.root()).is_err() {
+            return Ok(());
+        }
+        let deadline = Some(host.clock.mono_ns().saturating_add(timeout_ns));
+        if resolved
+            .ensure_with(host, deadline, Some(&xqua_record::JournalUpgrade))
+            .is_err()
+        {
+            return Ok(());
+        }
+        resolved
+    };
+
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let body = xqua_record::EvidenceBody {
+        v: 1,
+        kind: "action".to_string(),
+        actor: xqua_record::Actor {
+            user: std::env::var("USER").unwrap_or_else(|_| "unknown".to_string()),
+            session: String::new(),
+            role: "sim".to_string(),
+            tool: "xqua".to_string(),
+        },
+        subject: xqua_record::Subject::default(),
+        command: xqua_record::CommandSpec {
+            tool: "xqua".to_string(),
+            argv: raw_argv.to_vec(),
+            cwd,
+        },
+        inputs: serde_json::json!({
+            "backend": outcome.backend,
+            "nodes": outcome.nodes,
+            "root_seed": outcome.root_seed_hex,
+            "seeds": outcome.seeds,
+            "ticks": outcome.ticks,
+        }),
+        outputs: serde_json::json!({
+            "passed": outcome.exit == 0,
+            "suites": outcome.suites.iter().map(|s| &s.suite).collect::<Vec<_>>(),
+        }),
+        exit: outcome.exit,
+        started_at,
+        ended_at,
+        body: serde_json::json!({
+            "check_determinism": true,
+            "sim": true,
+        }),
+        proof: Some(sim_proof_summary(outcome)),
+    };
+
+    if explicit_home {
+        xqua_record::EvidenceLog::new(&home, host).append(body)?;
+    } else {
+        let _ = xqua_record::EvidenceLog::new(&home, host).append(body);
+    }
+    Ok(())
 }

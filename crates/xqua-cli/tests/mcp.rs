@@ -1437,3 +1437,178 @@ argv = ["sh", "-c", "printf 'STDERR_SECRET=%s\n' \"$MCP_API_TOKEN\" >&2; exit 6"
         "secret leaked to MCP server stderr: {stderr}"
     );
 }
+
+#[test]
+fn test_mcp_gate_signed_approval_and_sign_key_guard() {
+    let dir = xqua_test_support::scratch("mcp-gate-signing");
+    let home = fresh_home(&dir);
+    let repo = make_cargo_git_repo(&dir, "repo");
+
+    let key = json_out(&xqua(&home, &dir, &["key", "keygen", "--json"]));
+    let key_id = key["data"]["id"].as_str().unwrap().to_string();
+    let key_pub = key["data"]["public"].as_str().unwrap().to_string();
+
+    let repo_add = xqua(
+        &home,
+        &dir,
+        &["repo", "add", repo.to_str().unwrap(), "--json"],
+    );
+    ok(&repo_add, "repo add");
+    let repo_id = json_out(&repo_add)["data"]["repo_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let ws_dir = dir.join("ws");
+    ok(
+        &xqua(
+            &home,
+            &dir,
+            &[
+                "workspace",
+                "init",
+                ws_dir.to_str().unwrap(),
+                "--name",
+                "mcp-sign",
+            ],
+        ),
+        "workspace init",
+    );
+    write(
+        &ws_dir.join("xqua.toml"),
+        &format!(
+            "[workspace]\nschema = 1\nname = \"mcp-sign\"\n\
+             members = [{{ repo = \"{repo_id}\", pin = \"main\" }}]\n\n\
+             [sessions]\nlanding = \"gated\"\n\n\
+             [gates]\nrequired = [\"check\"]\n\
+             [[gates.checks]]\nname = \"check\"\nargv = [\"true\"]\n\n\
+             [gates.signing]\nrequired = true\n\
+             [[gates.signing.trusted_keys]]\nid = \"{key_id}\"\npublic = \"{key_pub}\"\nlabel = \"mcp\"\n"
+        ),
+    );
+
+    let work = json_out(&xqua(
+        &home,
+        &ws_dir,
+        &[
+            "session",
+            "new",
+            "--workspace",
+            "mcp-sign",
+            "--slug",
+            "s1",
+            "--json",
+        ],
+    ));
+    let work_id = work["data"]["id"].as_str().unwrap().to_string();
+    let work_wt = PathBuf::from(work["data"]["repos"][0]["worktree"].as_str().unwrap());
+    ok(
+        &xqua(&home, &work_wt, &["session", "open", &work_id, "--json"]),
+        "session open",
+    );
+    write(&work_wt.join("README.md"), "signed\n");
+    commit_all(&work_wt, "signed edit");
+    let head = {
+        let out = Command::new("git")
+            .current_dir(&work_wt)
+            .args(["rev-parse", "HEAD"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let rev = json_out(&xqua(
+        &home,
+        &ws_dir,
+        &[
+            "session",
+            "new",
+            "--kind",
+            "review",
+            "--workspace",
+            "mcp-sign",
+            "--slug",
+            "r1",
+            "--base",
+            &format!("commit:{head}"),
+            "--json",
+        ],
+    ));
+    let rev_id = rev["data"]["id"].as_str().unwrap().to_string();
+
+    let mut client = McpClient::spawn(&home, &ws_dir, &["--cwd", ws_dir.to_str().unwrap()]);
+    client.initialize();
+
+    // tools/list stays <= 8192 bytes across exact 7 tools and exposes sign_key on xqua_gate.
+    let listed = client.request("tools/list", None);
+    let tools_json = serde_json::to_string(&listed["result"]).unwrap();
+    assert!(tools_json.len() <= 8_192);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 7);
+    let gate_tool = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "xqua_gate")
+        .unwrap();
+    assert!(gate_tool["inputSchema"]["properties"]["sign_key"].is_object());
+
+    let gate_run = client.call_tool(
+        "xqua_gate",
+        json!({"op": "run", "session": work_id, "gate": "check"}),
+    );
+    assert_eq!(gate_run["result"]["isError"], false, "gate_run: {gate_run}");
+
+    let ev_ls = client.call_tool(
+        "xqua_gate",
+        json!({"op": "evidence_ls", "session": work_id, "kind": "gate"}),
+    );
+    let gate_id = ev_ls["result"]["structuredContent"]["data"]["records"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // sign_key is rejected with -32602 on non-approve xqua_gate ops.
+    for bad_op in [
+        json!({"op": "run", "session": work_id, "gate": "check", "sign_key": key_id}),
+        json!({"op": "evidence_ls", "sign_key": key_id}),
+        json!({"op": "evidence_show", "evidence_id": gate_id, "sign_key": key_id}),
+        json!({"op": "evidence_verify", "sign_key": key_id}),
+    ] {
+        let resp = client.call_tool("xqua_gate", bad_op.clone());
+        assert_eq!(
+            resp["error"]["code"], -32602,
+            "expected -32602 for {bad_op}: {resp}"
+        );
+    }
+
+    // xqua_gate(op="evidence_approve", sign_key=...) succeeds and unlocks session gate.
+    let app = client.call_tool(
+        "xqua_gate",
+        json!({
+            "op": "evidence_approve",
+            "evidence_id": gate_id,
+            "reviewer_session": rev_id,
+            "sign_key": key_id,
+        }),
+    );
+    assert_eq!(app["result"]["isError"], false, "approve: {app}");
+    assert_eq!(app["result"]["structuredContent"]["data"]["key_id"], key_id);
+
+    let ver = client.call_tool("xqua_gate", json!({"op": "evidence_verify"}));
+    assert_eq!(ver["result"]["isError"], false);
+    assert_eq!(
+        ver["result"]["structuredContent"]["data"]["signatures_verified"],
+        1
+    );
+
+    let gated = client.call_tool("xqua_session", json!({"op": "gate", "id": work_id}));
+    assert_eq!(gated["result"]["isError"], false, "gate: {gated}");
+    assert_eq!(
+        gated["result"]["structuredContent"]["data"]["state"],
+        "gated"
+    );
+
+    let (code, _, _) = client.close_and_wait();
+    assert_eq!(code, 0);
+}

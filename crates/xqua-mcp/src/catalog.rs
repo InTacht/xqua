@@ -525,6 +525,11 @@ const GATE_PROPS: &[PropSpec] = &[
         required: false,
     },
     PropSpec {
+        name: "sign_key",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
         name: "cwd",
         kind: PropKind::Str,
         required: false,
@@ -1014,16 +1019,20 @@ const GATE_OPS: &[OpDoc] = &[
         op: "evidence_approve",
         summary: "Approve a passing gate evidence record from a distinct review session.",
         required_args: &["op", "evidence_id", "reviewer_session"],
-        optional_args: &["detail"],
+        optional_args: &["sign_key", "detail"],
         defaults: &[("detail", "compact")],
-        notes: "Enforces separation of duty; self-approval fails with evidence.self_approval.",
+        notes: "Enforces separation of duty; self-approval fails with evidence.self_approval. Pass sign_key (16-hex key id) when [gates.signing].required = true.",
         error_codes: &[
             "evidence.not_found",
             "evidence.not_a_gate",
             "evidence.self_approval",
             "evidence.review_required",
+            "key.bad_id",
+            "key.not_found",
+            "key.insecure_perms",
+            "key.corrupt",
         ],
-        cli: "xqua evidence approve <EVIDENCE_ID> --session <REVIEWER_SESSION> --json",
+        cli: "xqua evidence approve <EVIDENCE_ID> --session <REVIEWER_SESSION> [--sign-key <KEY_ID>] --json",
     },
 ];
 
@@ -1851,7 +1860,7 @@ mod tests {
         r#"{"description":"Run native or --via cargo check, build, clippy, test, or fix (with optional affected=true).","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"clippy":{"type":"boolean"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"dry_run":{"type":"boolean"},"extra_args":{"items":{"type":"string"},"type":"array"},"no_run":{"type":"boolean"},"op":{"enum":["check","build","clippy","test","fix"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"release":{"type":"boolean"},"session":{"type":"string"},"via":{"enum":["native","cargo"],"type":"string"},"workspace":{"type":"boolean"}},"required":["op"],"type":"object"},"name":"xqua_build"},"#,
         r#"{"description":"Check or apply Rust formatting via cargo fmt (check=true read-only by default).","inputSchema":{"additionalProperties":false,"properties":{"all":{"type":"boolean"},"check":{"type":"boolean"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"session":{"type":"string"},"toolchain":{"type":"string"}},"required":[],"type":"object"},"name":"xqua_fmt"},"#,
         r#"{"description":"Manage xqua sessions: ls, status, new, open, gate, land, reconcile, abandon, recover.","inputSchema":{"additionalProperties":false,"properties":{"base":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"fetch":{"type":"boolean"},"id":{"type":"string"},"kind":{"enum":["work","review"],"type":"string"},"op":{"enum":["ls","status","new","open","gate","land","reconcile","abandon","recover"],"type":"string"},"repos":{"items":{"type":"string"},"type":"array"},"slug":{"type":"string"},"workspace":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_session"},"#,
-        r#"{"description":"Run workspace-declared gates and inspect, verify, or approve sealed evidence.","inputSchema":{"additionalProperties":false,"properties":{"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"evidence_id":{"type":"string"},"from":{"type":"string"},"gate":{"type":"string"},"kind":{"type":"string"},"no_cache":{"type":"boolean"},"op":{"enum":["run","evidence_ls","evidence_show","evidence_verify","evidence_approve"],"type":"string"},"reviewer_session":{"type":"string"},"session":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_gate"},"#,
+        r#"{"description":"Run workspace-declared gates and inspect, verify, or approve sealed evidence.","inputSchema":{"additionalProperties":false,"properties":{"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"evidence_id":{"type":"string"},"from":{"type":"string"},"gate":{"type":"string"},"kind":{"type":"string"},"no_cache":{"type":"boolean"},"op":{"enum":["run","evidence_ls","evidence_show","evidence_verify","evidence_approve"],"type":"string"},"reviewer_session":{"type":"string"},"session":{"type":"string"},"sign_key":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_gate"},"#,
         r#"{"description":"Inspect registered workspaces, status, doctor health checks, and list or run typed tasks.","inputSchema":{"additionalProperties":false,"properties":{"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"dry_run":{"type":"boolean"},"jobs":{"maximum":256,"minimum":1,"type":"integer"},"no_cache":{"type":"boolean"},"op":{"enum":["ls","status","doctor","task_ls","task_run"],"type":"string"},"params":{"type":"object"},"session":{"type":"string"},"task":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_workspace"}]}"#,
     );
 
@@ -2141,5 +2150,59 @@ mod tests {
             let doc = handle_discover(&disc, DetailLevel::Full).unwrap();
             assert_eq!(doc["operation"]["op"], json!(op));
         }
+    }
+
+    #[test]
+    fn test_gate_sign_key_catalog_and_validation() {
+        let mut valid = BTreeMap::new();
+        valid.insert("op".to_string(), json!("evidence_approve"));
+        valid.insert("evidence_id".to_string(), json!("ev-123"));
+        valid.insert("reviewer_session".to_string(), json!("rev-1"));
+        valid.insert("sign_key".to_string(), json!("0123456789abcdef"));
+        let call = validate_tool_arguments(ToolName::XquaGate, &valid).unwrap();
+        assert_eq!(call.op, Some("evidence_approve"));
+
+        for bad_sign_key in [
+            json!(123),
+            json!(true),
+            json!(null),
+            json!(["k"]),
+            json!("bad\0key"),
+        ] {
+            let mut bad = BTreeMap::new();
+            bad.insert("op".to_string(), json!("evidence_approve"));
+            bad.insert("evidence_id".to_string(), json!("ev-123"));
+            bad.insert("reviewer_session".to_string(), json!("rev-1"));
+            bad.insert("sign_key".to_string(), bad_sign_key);
+            assert!(validate_tool_arguments(ToolName::XquaGate, &bad).is_err());
+        }
+
+        let mut disc = BTreeMap::new();
+        disc.insert("tool".to_string(), json!("xqua_gate"));
+        disc.insert("op".to_string(), json!("evidence_approve"));
+        let doc = handle_discover(&disc, DetailLevel::Full).unwrap();
+        let op_doc = &doc["operation"];
+        assert_eq!(op_doc["op"], json!("evidence_approve"));
+        assert!(
+            op_doc["optional_args"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("sign_key"))
+        );
+        for code in [
+            "key.bad_id",
+            "key.not_found",
+            "key.insecure_perms",
+            "key.corrupt",
+        ] {
+            assert!(
+                op_doc["error_codes"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(code))
+            );
+        }
+        assert!(op_doc["cli"].as_str().unwrap().contains("--sign-key"));
+        assert!(op_doc["notes"].as_str().unwrap().contains("sign_key"));
     }
 }

@@ -31,6 +31,7 @@
 ├── workspaces/<name>.toml   # Workspace registrations
 ├── checkouts/<id>.toml      # Checkout records
 ├── sessions/<id>/           # Session state, pending.json, alloc.json, worktrees/
+├── keys/<key_id>.key        # Ed25519 signing seeds (0700 dir, 0600 files; lazy on keygen)
 ├── pkgs/<k[0..2]>/<k>       # Fetched crate package records
 ├── registry/                # Sparse index cache, config.json, tmp, locks
 ├── toolchains/rust/         # Adopted toolchain metadata and probe caches
@@ -38,6 +39,8 @@
 ├── state/                   # roots/, trash/, quarantine/, registry.lock, roots.lock, xqua-lock.lock
 └── run/                     # slots/, xquad.sock, xquad.lock, xquad.instance.lock
 ```
+
+`HOME_VERSION` remains `2` across `v0.4.0+` releases. Pre-existing `~/.xqua` homes without `<home>/keys/` open on the `Home::ensure_with` fast path without migration: `xqua key ls` treats an absent `keys/` directory as empty, `xqua key show` and `approve --sign-key` return `key.not_found`, and `xqua key keygen` creates `<home>/keys/` lazily (`0o700` on Unix) and publishes each 32-byte Ed25519 seed locklessly via `cas/tmp/<rand>.part` (`0o600`) and `hard_link`, refusing symlinks or group/world permissions (`key.insecure_perms`, exit `4`).
 
 ## Content-Addressed Store (`xqua-cas`)
 
@@ -88,6 +91,7 @@ Small structured records (such as action `ResultRecord`s up to 1 MiB) are packed
   `len` is bounded below `16 MiB` (`MAX_FRAME = 16 MiB - 1`), ensuring the leading byte of `u32_be(len)` is always `0x00` (which canonical JSON never contains, preventing false frame alignments inside payloads).
   Payloads are canonical JSON:
   `{"j":1,"k":"event|evidence|receipt|base|cut","es":<u64>,"vs":<u64>,"vid":"<id>","se":<u64>,"body":{...}}`.
+  On `"evidence"` frames, `EvidenceBody.proof` (`Option<VerificationSummary>`) is omitted when `None`, preserving byte-identical canonical JSON and BLAKE3 `evidence_id` hashes for all existing `v0.4.0` and earlier records.
 - **Segment header and durable floor**:
   - Every segment starts with two frames written durably together: a header frame (`"XQJ1" || u32_be(seg) || nonce[16]`, all-zero key) and a `base` frame recording `(es, vs, vid)`, ending at `H > 0`.
   - On scan, the durable floor `F` is `max(H, S, max se)` across verified frames (including a verified `.end`-located final frame), where `S` is the `.synced` end when its check and header nonce match.

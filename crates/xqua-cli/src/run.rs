@@ -22,7 +22,9 @@ use xqua_cas::Cas;
 use xqua_git::Git;
 use xqua_home::Home;
 use xqua_os::{Error, Host, Result, SandboxMode, SandboxPolicy};
-use xqua_record::{Actor, CommandSpec, EventLog, EvidenceBody, EvidenceLog, Subject};
+use xqua_record::{
+    Actor, CommandSpec, EventLog, EvidenceBody, EvidenceLog, Subject, VerificationSummary,
+};
 use xqua_session::{
     GateEvidenceBody, SessionId, SessionKind, SessionRecord, Sessions, repo_subject,
 };
@@ -347,7 +349,7 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &RunArgs, cwd: &Path) -> Resul
     let home = &home.renew_lock_deadline(host.clock.mono_ns());
     let events = EventLog::new(home, host);
 
-    let action_evidence = seal_action(home, host, &actor, &subject, &spec, &record)?;
+    let action_evidence = seal_action(home, host, &actor, &subject, &spec, &record, replayed)?;
 
     if let Some(gate) = gate_info {
         let command = GateCommand {
@@ -387,6 +389,79 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &RunArgs, cwd: &Path) -> Resul
     Ok(RunResult { record, replayed })
 }
 
+fn action_proof_summary(
+    spec: &ActionSpec,
+    record: &xqua_build::ResultRecord,
+    replayed: bool,
+) -> VerificationSummary {
+    let sandbox = if record.sandbox.is_empty() {
+        "off"
+    } else {
+        record.sandbox.as_str()
+    };
+    let (executed, replayed_verified) = if replayed {
+        (
+            Vec::new(),
+            vec![format!("action:cas_replay:{}", spec.tool.invoked)],
+        )
+    } else {
+        (vec![format!("action:{}", spec.tool.invoked)], Vec::new())
+    };
+    let assumptions = vec![
+        format!("sandbox:{sandbox}"),
+        format!("network:{}", record.network),
+    ];
+    let mut unverified = Vec::new();
+    let exit = record.outcome.evidence_exit();
+    if exit != 0 {
+        unverified.push(format!("exit:{exit}"));
+    }
+    if sandbox == "off" || sandbox == "unsupported" {
+        unverified.push("sandbox:unenforced".to_string());
+    }
+    let mut witnesses = BTreeMap::new();
+    witnesses.insert("action_key".to_string(), record.key.clone());
+    if !record.stdout_blob.is_empty() {
+        witnesses.insert("stdout_blob".to_string(), record.stdout_blob.clone());
+    }
+    if !record.stderr_blob.is_empty() {
+        witnesses.insert("stderr_blob".to_string(), record.stderr_blob.clone());
+    }
+    if !record.output_tree.is_empty() {
+        witnesses.insert("output_tree".to_string(), record.output_tree.clone());
+    }
+    VerificationSummary {
+        executed,
+        replayed_verified,
+        assumptions,
+        unverified,
+        witnesses,
+    }
+}
+
+fn gate_proof_summary(gate: &PreparedGate, action_evidence: &str) -> VerificationSummary {
+    let mut witnesses = BTreeMap::new();
+    witnesses.insert("action_evidence".to_string(), action_evidence.to_string());
+    witnesses.insert("argv_digest".to_string(), gate.spec.argv_digest.clone());
+    witnesses.insert("commit".to_string(), gate.commit.clone());
+    witnesses.insert("commit_tree".to_string(), gate.commit_tree.clone());
+    witnesses.insert(
+        "input_tree".to_string(),
+        gate.head_tree.as_str().to_string(),
+    );
+    VerificationSummary {
+        executed: vec![format!("gate:{}", gate.spec.name)],
+        replayed_verified: Vec::new(),
+        assumptions: vec![
+            format!("sandbox:{}", gate.spec.sandbox.as_str()),
+            format!("network:{}", gate.spec.network),
+            "gate:head_tree_verified_at_seal".to_string(),
+        ],
+        unverified: Vec::new(),
+        witnesses,
+    }
+}
+
 /// Seal one action evidence record for an executed or replayed action and
 /// return its id.
 pub(crate) fn seal_action(
@@ -396,6 +471,7 @@ pub(crate) fn seal_action(
     subject: &Subject,
     spec: &ActionSpec,
     record: &xqua_build::ResultRecord,
+    replayed: bool,
 ) -> Result<String> {
     let evidence = EvidenceLog::new(home, host);
     let action_body = EvidenceBody {
@@ -437,6 +513,7 @@ pub(crate) fn seal_action(
             "sandbox": record.sandbox,
             "network": record.network,
         }),
+        proof: Some(action_proof_summary(spec, record, replayed)),
     };
     Ok(evidence.append(action_body)?.id)
 }
@@ -493,6 +570,7 @@ fn seal_gate(
         return Err(tree_changed());
     }
     if matches!(command.outcome, ProcessOutcome::Exited { exit: 0 }) {
+        let proof = gate_proof_summary(gate, &action_evidence);
         let body = GateEvidenceBody {
             gate_name: gate.spec.name.clone(),
             argv_digest: gate.spec.argv_digest.clone(),
@@ -517,6 +595,7 @@ fn seal_gate(
             started_at: command.started_at,
             ended_at: command.ended_at,
             body: body.to_value(),
+            proof: Some(proof),
         };
         EvidenceLog::new(home, host).append(gate_body)?;
     }

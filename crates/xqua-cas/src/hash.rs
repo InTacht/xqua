@@ -27,6 +27,8 @@ pub const DOMAIN_SOURCE: &str = "xqua/source/v1";
 pub const DOMAIN_CHECKOUT: &str = "xqua/checkout/v1";
 /// Domain for tool file hashes.
 pub const DOMAIN_TOOL: &str = "xqua/tool/v1";
+/// Domain for public key ids.
+pub const DOMAIN_PUBKEY: &str = "xqua/pubkey/v1";
 
 fn prefix(hasher: &mut blake3::Hasher, domain: &str) {
     hasher.update(domain.as_bytes());
@@ -199,4 +201,9 @@ pub fn checkout_id(repo: &str, canonical_path: &str) -> String {
         ),
         16,
     )
+}
+
+/// A public key id (64-bit, 16 hex) derived from a 32-byte public key.
+pub fn pubkey_id(pubkey: &[u8; 32]) -> String {
+    hex_trunc(&hash(DOMAIN_PUBKEY, &[pubkey.as_slice()]), 8)
 }

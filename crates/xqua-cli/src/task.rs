@@ -1308,7 +1308,7 @@ fn execute_single_task(
         }
 
         let seal_home = home.renew_lock_deadline(host.clock.mono_ns());
-        let evidence_id = seal_action(&seal_home, host, actor, subject, &spec, &record)?;
+        let evidence_id = seal_action(&seal_home, host, actor, subject, &spec, &record, replayed)?;
         let sandbox_label = if record.sandbox.is_empty() {
             "off".to_string()
         } else {

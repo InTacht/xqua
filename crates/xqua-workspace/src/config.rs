@@ -12,12 +12,12 @@ use std::{
 use toml_edit::{
     Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike, Value, value,
 };
-use xqua_cas::hash::argv_digest;
+use xqua_cas::hash::{argv_digest, hex_decode_32, is_hex16, pubkey_id};
 use xqua_git::{GitRef, RepoId, validate_oid};
 use xqua_os::{Error, Result, SandboxMode};
 
 use crate::{
-    model::{GateSpec, Member, TaskParamSpec, TaskParamType, TaskSpec},
+    model::{GateSpec, Member, SigningPolicy, TaskParamSpec, TaskParamType, TaskSpec, TrustedKey},
     scope::{ScopePolicy, validate_glob},
 };
 
@@ -69,6 +69,8 @@ pub struct WorkspaceConfig {
     pub required: Vec<String>,
     /// `[scope]`, empty when the table is absent.
     pub scope: ScopePolicy,
+    /// `[gates.signing]`, default when absent.
+    pub signing: SigningPolicy,
     /// Declared typed tasks.
     pub tasks: Vec<TaskSpec>,
 }
@@ -142,11 +144,12 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
 
     let mut required = Vec::new();
     let mut gates = Vec::new();
+    let mut signing = SigningPolicy::default();
     if let Some(item) = doc.get("gates") {
         let gates_table = item.as_table().ok_or_else(|| {
             Error::operational("workspace.invalid_schema", "[gates] must be a table")
         })?;
-        check_keys(gates_table, &["required", "checks"], "gates")?;
+        check_keys(gates_table, &["required", "checks", "signing"], "gates")?;
         if let Some(item) = gates_table.get("required") {
             let array = item.as_array().ok_or_else(|| {
                 Error::operational(
@@ -171,6 +174,7 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
         if let Some(item) = gates_table.get("checks") {
             parse_checks(item, &mut gates)?;
         }
+        signing = parse_signing(gates_table.get("signing"))?;
     }
 
     let mut seen = std::collections::BTreeSet::new();
@@ -207,7 +211,84 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
         gates,
         required,
         scope,
+        signing,
         tasks,
+    })
+}
+
+fn parse_signing(item: Option<&Item>) -> Result<SigningPolicy> {
+    let Some(item) = item else {
+        return Ok(SigningPolicy::default());
+    };
+    let table = item
+        .as_table_like()
+        .ok_or_else(|| invalid_schema("[gates.signing] must be a table"))?;
+    check_keys(table, &["required", "trusted_keys"], "gates.signing")?;
+    let required = optional_bool(table.get("required"), "gates.signing.required")?;
+    let tables = table_array(table.get("trusted_keys"), "[[gates.signing.trusted_keys]]")?;
+    let mut seen_ids = BTreeSet::new();
+    let mut trusted_keys = Vec::with_capacity(tables.len());
+    for entry in tables {
+        check_keys(
+            entry,
+            &["id", "public", "label"],
+            "gates.signing.trusted_keys",
+        )?;
+        let id = entry
+            .get("id")
+            .and_then(Item::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| invalid_schema("trusted key id must be a non-empty string"))?
+            .to_string();
+        if !is_hex16(&id) {
+            return Err(invalid_schema(format!(
+                "trusted key id {id:?} must be 16 lowercase hex characters"
+            )));
+        }
+        let public = entry
+            .get("public")
+            .and_then(Item::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| invalid_schema("trusted key public must be a non-empty string"))?
+            .to_string();
+        let pub32 = hex_decode_32(&public).map_err(|_| {
+            invalid_schema(format!(
+                "trusted key {id} public must be 64 lowercase hex characters"
+            ))
+        })?;
+        if pubkey_id(&pub32) != id {
+            return Err(invalid_schema(format!(
+                "trusted key id {id} does not match public key"
+            )));
+        }
+        let label = match entry.get("label") {
+            None => String::new(),
+            Some(item) => {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| invalid_schema("trusted key label must be a string"))?;
+                if s.contains('\0') {
+                    return Err(invalid_schema("trusted key label must not contain NUL"));
+                }
+                s.to_string()
+            }
+        };
+        if !seen_ids.insert(id.clone()) {
+            return Err(invalid_schema(format!(
+                "trusted key {id} is declared more than once"
+            )));
+        }
+        trusted_keys.push(TrustedKey { id, public, label });
+    }
+    if required && trusted_keys.is_empty() {
+        return Err(Error::operational(
+            "workspace.signing_no_trusted_keys",
+            "[gates.signing].required = true needs at least one trusted_keys entry",
+        ));
+    }
+    Ok(SigningPolicy {
+        required,
+        trusted_keys,
     })
 }
 
@@ -1416,6 +1497,7 @@ mod tests {
             gates: cfg.gates,
             required: cfg.required,
             scope: ScopePolicy::default(),
+            signing: cfg.signing,
             tasks: cfg.tasks,
         };
         assert_eq!(ws.task("build").map(|t| t.name.as_str()), Some("build"));
@@ -1794,5 +1876,111 @@ mod tests {
         ))
         .expect("transitively ordered tasks allowed");
         assert_eq!(ordered_ok.tasks.len(), 3);
+    }
+
+    #[test]
+    fn gates_signing_validation() {
+        use xqua_cas::hash::{hex_encode, pubkey_id};
+
+        let key_a = [0x11u8; 32];
+        let id_a = pubkey_id(&key_a);
+        let pub_a = hex_encode(&key_a);
+        let key_b = [0x22u8; 32];
+        let id_b = pubkey_id(&key_b);
+        let pub_b = hex_encode(&key_b);
+
+        // Legacy xqua.toml without [gates.signing]
+        let legacy = parse(&with_scope("")).expect("legacy without signing");
+        assert!(!legacy.signing.required);
+        assert!(legacy.signing.trusted_keys.is_empty());
+
+        // Valid table array syntax with optional label omitted
+        let table_cfg = parse(&format!(
+            "[workspace]\nschema = 1\nname = \"g\"\nmembers = []\n\n\
+             [gates]\nrequired = [\"check\"]\n\
+             [[gates.checks]]\nname = \"check\"\nargv = [\"true\"]\n\
+             [gates.signing]\nrequired = true\n\
+             [[gates.signing.trusted_keys]]\nid = \"{id_a}\"\npublic = \"{pub_a}\"\nlabel = \"ci\"\n\
+             [[gates.signing.trusted_keys]]\nid = \"{id_b}\"\npublic = \"{pub_b}\"\n"
+        ))
+        .expect("valid signing table array");
+        assert!(table_cfg.signing.required);
+        assert_eq!(table_cfg.signing.trusted_keys.len(), 2);
+        assert_eq!(table_cfg.signing.trusted_keys[0].label, "ci");
+        assert_eq!(table_cfg.signing.trusted_keys[1].label, "");
+
+        // Valid inline table syntax with required = false
+        let inline_cfg = parse(&format!(
+            "[workspace]\nschema = 1\nname = \"g\"\nmembers = []\n\n\
+             [gates]\nrequired = []\n\
+             signing = {{ required = false, trusted_keys = [{{ id = \"{id_a}\", public = \"{pub_a}\" }}] }}\n"
+        ))
+        .expect("valid inline signing");
+        assert!(!inline_cfg.signing.required);
+        assert_eq!(inline_cfg.signing.trusted_keys.len(), 1);
+
+        // required = true without trusted_keys -> workspace.signing_no_trusted_keys
+        for missing in [
+            "[gates.signing]\nrequired = true\n",
+            "[gates.signing]\nrequired = true\ntrusted_keys = []\n",
+        ] {
+            let err = parse(&format!(
+                "[workspace]\nschema = 1\nname = \"g\"\nmembers = []\n\n\
+                 [gates]\nrequired = []\n{missing}"
+            ))
+            .expect_err("required=true without trusted keys");
+            assert_eq!(err.code, "workspace.signing_no_trusted_keys");
+        }
+
+        // Bad id, bad public hex, mismatched id, duplicate id, NUL label, non-bool required
+        for bad in [
+            "[gates.signing]\nrequired = \"yes\"\ntrusted_keys = []\n".to_string(),
+            format!(
+                "[gates.signing]\nrequired = true\n\
+                 [[gates.signing.trusted_keys]]\nid = \"short\"\npublic = \"{pub_a}\"\n"
+            ),
+            format!(
+                "[gates.signing]\nrequired = true\n\
+                 [[gates.signing.trusted_keys]]\nid = \"{id_a}\"\npublic = \"not-hex\"\n"
+            ),
+            format!(
+                "[gates.signing]\nrequired = true\n\
+                 [[gates.signing.trusted_keys]]\nid = \"{id_b}\"\npublic = \"{pub_a}\"\n"
+            ),
+            format!(
+                "[gates.signing]\nrequired = true\n\
+                 [[gates.signing.trusted_keys]]\nid = \"{id_a}\"\npublic = \"{pub_a}\"\n\
+                 [[gates.signing.trusted_keys]]\nid = \"{id_a}\"\npublic = \"{pub_a}\"\n"
+            ),
+            format!(
+                "[gates.signing]\nrequired = true\n\
+                 [[gates.signing.trusted_keys]]\nid = \"{id_a}\"\npublic = \"{pub_a}\"\nlabel = \"a\\u0000b\"\n"
+            ),
+        ] {
+            let err = parse(&format!(
+                "[workspace]\nschema = 1\nname = \"g\"\nmembers = []\n\n\
+                 [gates]\nrequired = []\n{bad}"
+            ))
+            .expect_err("invalid signing schema");
+            assert_eq!(err.code, "workspace.invalid_schema", "case: {bad}");
+        }
+
+        // Unknown keys
+        let unknown_section_key = parse(
+            "[workspace]\nschema = 1\nname = \"g\"\nmembers = []\n\n\
+             [gates]\nrequired = []\n\
+             [gates.signing]\nrequired = false\nextra = 1\n",
+        )
+        .expect_err("unknown key in [gates.signing]");
+        assert_eq!(unknown_section_key.code, "workspace.unknown_key");
+
+        let unknown_entry_key = parse(&format!(
+            "[workspace]\nschema = 1\nname = \"g\"\nmembers = []\n\n\
+             [gates]\nrequired = []\n\
+             [gates.signing]\nrequired = false\n\
+             [[gates.signing.trusted_keys]]\nid = \"{id_a}\"\npublic = \"{pub_a}\"\nextra = 1\n"
+        ))
+        .expect_err("unknown key in trusted_keys entry");
+        assert_eq!(unknown_entry_key.code, "workspace.unknown_key");
     }
 }

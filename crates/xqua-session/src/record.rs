@@ -1,15 +1,18 @@
 //! Read and write `session.toml`, `pending.json`, and `alloc.json`.
 
-use std::{path::PathBuf, str::FromStr};
+use std::{collections::BTreeSet, path::PathBuf, str::FromStr};
 
 use serde_json::{Value as JsonValue, json};
-use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, Value, value};
-use xqua_cas::canonical_json;
+use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value, value};
+use xqua_cas::{
+    canonical_json,
+    hash::{hex_decode_32, is_hex16, pubkey_id},
+};
 use xqua_git::{CheckoutId, RepoId, validate_oid};
 use xqua_home::Home;
 use xqua_os::{Error, FileMode, Host, LockHandle, LockMode, Result, atomic_write, lock_with};
 use xqua_record::RepoSubject;
-use xqua_workspace::validate_glob;
+use xqua_workspace::{TrustedKey, validate_glob};
 
 use crate::model::{
     Alloc, AllocEntry, Effect, Pending, RepoRecord, SessionId, SessionKind, SessionRecord,
@@ -331,7 +334,19 @@ fn render_record(record: &SessionRecord) -> String {
     doc["required_gates"] = Item::Value(Value::Array(string_array(&record.required_gates)));
     doc["protected_globs"] = Item::Value(Value::Array(string_array(&record.protected_globs)));
     doc["high_risk_globs"] = Item::Value(Value::Array(string_array(&record.high_risk_globs)));
+    if record.signing_required {
+        doc["signing_required"] = value(true);
+    }
     doc["landed_repos"] = Item::Value(Value::Array(string_array(&record.landed_repos)));
+    let mut trusted_keys = ArrayOfTables::new();
+    for key in &record.trusted_keys {
+        let mut table = Table::new();
+        table["id"] = value(&key.id);
+        table["public"] = value(&key.public);
+        table["label"] = value(&key.label);
+        trusted_keys.push(table);
+    }
+    doc["trusted_keys"] = Item::ArrayOfTables(trusted_keys);
     let mut reviewed = ArrayOfTables::new();
     for repo in &record.reviewed {
         let mut table = Table::new();
@@ -392,6 +407,22 @@ fn parse_record(bytes: &[u8]) -> Result<SessionRecord> {
     }
     let protected_globs = optional_globs(&doc, "protected_globs")?;
     let high_risk_globs = optional_globs(&doc, "high_risk_globs")?;
+    let signing_required = match doc.get("signing_required") {
+        None => false,
+        Some(item) => item.as_bool().ok_or_else(|| {
+            Error::invariant(
+                "session.record_corrupt",
+                "signing_required must be a boolean",
+            )
+        })?,
+    };
+    let trusted_keys = parse_trusted_keys(&doc)?;
+    if signing_required && trusted_keys.is_empty() {
+        return Err(Error::invariant(
+            "session.record_corrupt",
+            "signing_required is true but trusted_keys is empty",
+        ));
+    }
     let mut reviewed = Vec::new();
     if let Some(Item::ArrayOfTables(tables)) = doc.get("reviewed") {
         for table in tables.iter() {
@@ -428,10 +459,113 @@ fn parse_record(bytes: &[u8]) -> Result<SessionRecord> {
         required_gates,
         protected_globs,
         high_risk_globs,
+        signing_required,
+        trusted_keys,
         repos,
         landed_repos,
         reviewed,
     })
+}
+
+fn parse_trusted_keys(doc: &DocumentMut) -> Result<Vec<TrustedKey>> {
+    let Some(item) = doc.get("trusted_keys") else {
+        return Ok(Vec::new());
+    };
+    let mut tables: Vec<&dyn TableLike> = Vec::new();
+    match item {
+        Item::ArrayOfTables(array) => {
+            for table in array.iter() {
+                tables.push(table);
+            }
+        }
+        Item::Value(Value::Array(array)) => {
+            for value in array.iter() {
+                let table = value.as_inline_table().ok_or_else(|| {
+                    Error::invariant(
+                        "session.record_corrupt",
+                        "trusted_keys entries must be tables",
+                    )
+                })?;
+                tables.push(table);
+            }
+        }
+        _ => {
+            return Err(Error::invariant(
+                "session.record_corrupt",
+                "trusted_keys must be an array of tables",
+            ));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(tables.len());
+    for table in tables {
+        for (key, _) in table.iter() {
+            if !matches!(key, "id" | "public" | "label") {
+                return Err(Error::invariant(
+                    "session.record_corrupt",
+                    format!("unknown key {key} in trusted_keys"),
+                ));
+            }
+        }
+        let id = table
+            .get("id")
+            .and_then(Item::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::invariant("session.record_corrupt", "trusted key is missing id"))?
+            .to_string();
+        if !is_hex16(&id) {
+            return Err(Error::invariant(
+                "session.record_corrupt",
+                format!("trusted key id {id:?} is not 16 lowercase hex characters"),
+            ));
+        }
+        let public = table
+            .get("public")
+            .and_then(Item::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                Error::invariant("session.record_corrupt", "trusted key is missing public")
+            })?
+            .to_string();
+        let pub32 = hex_decode_32(&public).map_err(|_| {
+            Error::invariant(
+                "session.record_corrupt",
+                format!("trusted key {id} public is not 64 lowercase hex characters"),
+            )
+        })?;
+        if pubkey_id(&pub32) != id {
+            return Err(Error::invariant(
+                "session.record_corrupt",
+                format!("trusted key id {id} does not match public key"),
+            ));
+        }
+        let label = match table.get("label") {
+            None => String::new(),
+            Some(item) => {
+                let s = item.as_str().ok_or_else(|| {
+                    Error::invariant(
+                        "session.record_corrupt",
+                        "trusted key label must be a string",
+                    )
+                })?;
+                if s.contains('\0') {
+                    return Err(Error::invariant(
+                        "session.record_corrupt",
+                        "trusted key label must not contain NUL",
+                    ));
+                }
+                s.to_string()
+            }
+        };
+        if !seen.insert(id.clone()) {
+            return Err(Error::invariant(
+                "session.record_corrupt",
+                format!("duplicate trusted key id {id}"),
+            ));
+        }
+        out.push(TrustedKey { id, public, label });
+    }
+    Ok(out)
 }
 
 fn optional_globs(doc: &DocumentMut, name: &str) -> Result<Vec<String>> {
@@ -577,4 +711,129 @@ fn table_string(table: &Table, name: &str) -> Result<String> {
                 format!("a session repo is missing {name}"),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use xqua_cas::hash::{hex_encode, pubkey_id};
+
+    use super::{parse_record, render_record};
+    use crate::model::{SessionKind, SessionRecord, SessionState};
+
+    fn base_toml(extra: &str) -> String {
+        let sid = "a".repeat(32);
+        format!(
+            "schema = 1\n\
+             id = \"{sid}\"\n\
+             slug = \"s\"\n\
+             kind = \"work\"\n\
+             state = \"created\"\n\
+             created_at = \"1\"\n\
+             updated_at = \"1\"\n\
+             workspace = \"w\"\n\
+             required_gates = []\n\
+             protected_globs = []\n\
+             high_risk_globs = []\n\
+             landed_repos = []\n\
+             {extra}"
+        )
+    }
+
+    #[test]
+    fn record_signing_legacy_and_roundtrip() {
+        let legacy = parse_record(base_toml("").as_bytes()).expect("legacy session.toml");
+        assert!(!legacy.signing_required);
+        assert!(legacy.trusted_keys.is_empty());
+        let rendered_legacy = render_record(&legacy);
+        assert!(!rendered_legacy.contains("signing_required"));
+        assert!(!rendered_legacy.contains("trusted_keys"));
+
+        let pub_bytes = [0x33u8; 32];
+        let id = pubkey_id(&pub_bytes);
+        let public = hex_encode(&pub_bytes);
+        let record = SessionRecord {
+            schema: 1,
+            id: "a".repeat(32),
+            slug: "s".to_string(),
+            kind: SessionKind::Work,
+            state: SessionState::Created,
+            created_at: "1".to_string(),
+            updated_at: "1".to_string(),
+            workspace: "w".to_string(),
+            required_gates: Vec::new(),
+            protected_globs: Vec::new(),
+            high_risk_globs: Vec::new(),
+            signing_required: true,
+            trusted_keys: vec![xqua_workspace::TrustedKey {
+                id: id.clone(),
+                public: public.clone(),
+                label: "ci".to_string(),
+            }],
+            repos: Vec::new(),
+            landed_repos: Vec::new(),
+            reviewed: Vec::new(),
+        };
+        let rendered = render_record(&record);
+        assert!(rendered.contains("signing_required = true"));
+        assert!(rendered.contains("[[trusted_keys]]"));
+        let reparsed = parse_record(rendered.as_bytes()).expect("roundtrip");
+        assert_eq!(reparsed, record);
+
+        // Inline array form is also accepted.
+        let inline = base_toml(&format!(
+            "signing_required = false\n\
+             trusted_keys = [{{ id = \"{id}\", public = \"{public}\" }}]\n"
+        ));
+        let parsed_inline = parse_record(inline.as_bytes()).expect("inline trusted_keys");
+        assert!(!parsed_inline.signing_required);
+        assert_eq!(parsed_inline.trusted_keys.len(), 1);
+        assert_eq!(parsed_inline.trusted_keys[0].label, "");
+    }
+
+    #[test]
+    fn record_signing_rejects_corrupt_with_exit_4() {
+        let pub_bytes = [0xabu8; 32];
+        let id = pubkey_id(&pub_bytes);
+        let public = hex_encode(&pub_bytes);
+        let other_id = pubkey_id(&[0x55u8; 32]);
+
+        let cases = [
+            "signing_required = \"true\"\n".to_string(),
+            "signing_required = true\n".to_string(),
+            "signing_required = true\ntrusted_keys = []\n".to_string(),
+            "trusted_keys = \"bad\"\n".to_string(),
+            format!(
+                "signing_required = true\n\
+                 [[trusted_keys]]\nid = \"bad\"\npublic = \"{public}\"\n"
+            ),
+            format!(
+                "signing_required = true\n\
+                 [[trusted_keys]]\nid = \"{id}\"\npublic = \"bad-hex\"\n"
+            ),
+            format!(
+                "signing_required = true\n\
+                 [[trusted_keys]]\nid = \"{id}\"\npublic = \"{}\"\n",
+                public.to_ascii_uppercase()
+            ),
+            format!(
+                "signing_required = true\n\
+                 [[trusted_keys]]\nid = \"{other_id}\"\npublic = \"{public}\"\n"
+            ),
+            format!(
+                "signing_required = true\n\
+                 [[trusted_keys]]\nid = \"{id}\"\npublic = \"{public}\"\n\
+                 [[trusted_keys]]\nid = \"{id}\"\npublic = \"{public}\"\n"
+            ),
+            format!(
+                "signing_required = true\n\
+                 [[trusted_keys]]\nid = \"{id}\"\npublic = \"{public}\"\nlabel = \"a\\u0000b\"\n"
+            ),
+        ];
+
+        for case in cases {
+            let err = parse_record(base_toml(&case).as_bytes()).expect_err("corrupt record");
+            assert_eq!(err.code, "session.record_corrupt", "case: {case}");
+            assert_eq!(err.exit, 4, "case: {case}");
+        }
+    }
 }
