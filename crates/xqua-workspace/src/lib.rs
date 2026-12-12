@@ -18,8 +18,8 @@ pub use config::{
     parse_document, render_task_template, validate_task_param_value,
 };
 pub use model::{
-    CheckoutKind, CheckoutRecord, GateSpec, Member, MemberStatus, TaskParamSpec, TaskParamType,
-    TaskSpec, Workspace, WorkspaceStatus,
+    CheckoutKind, CheckoutRecord, GateSpec, Member, MemberStatus, SigningPolicy, TaskParamSpec,
+    TaskParamType, TaskSpec, TrustedKey, Workspace, WorkspaceStatus,
 };
 pub use registry::{CheckoutStore, Registration, Registry};
 pub use scope::{ScopeClassification, ScopePolicy, classify_paths, glob_match, validate_glob};

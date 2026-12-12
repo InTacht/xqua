@@ -223,6 +223,7 @@ fn evidence_body(
         started_at: 1,
         ended_at: 2,
         body,
+        proof: None,
     }
 }
 

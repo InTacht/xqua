@@ -104,6 +104,24 @@ fn test_canonical_json_stable() {
 }
 
 #[test]
+fn test_pubkey_id_format_and_domain() {
+    let key_a = [0x11u8; 32];
+    let key_b = [0x22u8; 32];
+    let id_a = xqua_cas::hash::pubkey_id(&key_a);
+    let id_b = xqua_cas::hash::pubkey_id(&key_b);
+    assert!(xqua_cas::hash::is_hex16(&id_a));
+    assert!(xqua_cas::hash::is_hex16(&id_b));
+    assert_ne!(id_a, id_b);
+    assert_eq!(
+        id_a,
+        xqua_cas::hash::hex_trunc(
+            &xqua_cas::hash::hash(xqua_cas::hash::DOMAIN_PUBKEY, &[key_a.as_slice()]),
+            8
+        )
+    );
+}
+
+#[test]
 fn test_cas_crash_each_step() {
     let blob = blob_key(b"payload");
     for step in PUBLISH_STEPS {

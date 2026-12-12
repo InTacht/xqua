@@ -347,6 +347,8 @@ fn record_json(record: &SessionRecord) -> Value {
         "high_risk_globs": record.high_risk_globs,
         "high_risk_paths": record.listed_high_risk_paths(),
         "extra_approval_required": record.extra_approval_required(),
+        "signing_required": record.signing_required,
+        "trusted_keys": record.trusted_keys,
         "landed_repos": record.landed_repos,
         "repos": record.repos.iter().map(|repo| json!({
             "repo_id": repo.repo_id,

@@ -32,6 +32,7 @@ pub const HOME_DIRS: &[&str] = &[
     "sessions",
     "evidence",
     "events",
+    "keys",
     "journal",
     "journal/index",
     "build/actions",

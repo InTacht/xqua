@@ -5,6 +5,7 @@ use std::fmt;
 use xqua_cas::hash::is_hex32;
 use xqua_os::{Error, Result};
 use xqua_record::RepoSubject;
+use xqua_workspace::TrustedKey;
 
 /// A session id: exactly 32 lowercase hex characters.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -335,6 +336,10 @@ pub struct SessionRecord {
     pub protected_globs: Vec<String>,
     /// `high_risk` globs copied from the workspace at creation. Empty for review.
     pub high_risk_globs: Vec<String>,
+    /// True when required gate approvals must carry trusted Ed25519 signatures.
+    pub signing_required: bool,
+    /// Trusted public keys frozen from `[gates.signing]` at creation. Empty for review.
+    pub trusted_keys: Vec<TrustedKey>,
     /// One entry per repository.
     pub repos: Vec<RepoRecord>,
     /// Repositories whose landing ref already moved.

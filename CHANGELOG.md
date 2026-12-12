@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Added
+
+- `xqua-cas`, `xqua-home`, `xqua-record`, and `xqua-cli`: add optional Ed25519 signing key management (`xqua key keygen`, `xqua key ls`, `xqua key show`) backed by `<home>/keys/<key_id>.key` (`0o700` directory and `0o600` 32-byte raw seed files published locklessly via `cas/tmp/` and `hard_link`, zeroized in memory on drop, and symlink/permission guarded with `key.insecure_perms`).
+- `xqua-workspace`, `xqua-session`, `xqua-record`, `xqua-mcp`, and `xqua-cli`: add optional `[gates.signing]` (`required`, `trusted_keys`) in `xqua.toml` frozen onto `SessionRecord` at `session new` (`land.signing_changed` on post-creation drift), signed gate approvals via `xqua evidence approve --sign-key <KEY_ID>` and `xqua_gate(op="evidence_approve", sign_key=...)` over `"xqua/approval-sig/v1"`, cryptographic verification of embedded signatures in `xqua evidence verify` (`signatures_verified`), and trusted-key plus distinct-key `min_approvals` enforcement at `session gate|land|reconcile`.
+- `xqua-record`, `xqua-sim`, and `xqua-cli`: add structured `VerificationSummary` (`EvidenceBody.proof` with `executed`, `replayed_verified`, `assumptions`, `unverified`, and `witnesses`) sealed across `xqua run --gate` (action and gate records), native `xqua check|build|clippy|test` (including `--affected` and `--no-run`), and `xqua sim --check-determinism` (preserving `--json` stdout purity and per-seed `rng_trace` witnesses).
+
+### Changed
+
+- Compatibility & Home Adoption: backward-compatible with existing `v0.4.0` `~/.xqua` homes (`HOME_VERSION` remains `2`; homes without `<home>/keys/` open on the fast path without migration, `xqua.toml` without `[gates.signing]` defaults to `required = false`, `session.toml` omits default signing fields, unsigned approvals remain accepted when signing is not required, and `EvidenceBody.proof` omits `None` in canonical JSON so legacy BLAKE3 `evidence_id` hashes stay byte-identical).
+
 ## [0.4.0] - 2026-12-12
 
 ### Added

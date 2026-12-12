@@ -19,9 +19,10 @@ use xqua_os::{
 };
 use xqua_os_sim::{SimClock, SimFaults, SimFs};
 use xqua_record::{
-    Actor, Approval, CommandSpec, EventLog, Evidence, EvidenceBody, EvidenceLog, Gate,
-    GateExpectation, JOURNAL_POISON, JournalUpgrade, Receipts, RepoSubject, Subject,
-    VerifiedApprovals, legacy_after_base,
+    Actor, Approval, ApprovalSignature, CommandSpec, EventLog, Evidence, EvidenceBody, EvidenceLog,
+    Gate, GateExpectation, JOURNAL_POISON, JournalUpgrade, KeyId, KeyStore, Receipts, RepoSubject,
+    Subject, TrustedPublicKey, VerificationSummary, VerifiedApprovals, legacy_after_base,
+    verify_approval_signature,
 };
 
 struct Fixture {
@@ -183,6 +184,7 @@ fn body(kind: &str, session: &str) -> EvidenceBody {
         started_at,
         ended_at: started_at + 1,
         body: json!({}),
+        proof: None,
     }
 }
 
@@ -1588,5 +1590,502 @@ fn test_verify_gate_bindings_min_counts_distinct_sessions() {
             .expect("two sessions")
             .count(),
         1
+    );
+}
+
+#[test]
+fn test_keystore_sim_and_real_perms() {
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let store = KeyStore::new(&f.home, &host);
+
+    // Bad key id fails with exit 1.
+    let bad_id = KeyId::parse("not-hex").expect_err("bad id");
+    assert_eq!(bad_id.code, "key.bad_id");
+    assert_eq!(bad_id.exit, 1);
+
+    // Absent keys/ dir returns empty list, and show returns key.not_found.
+    f.fs.remove_dir_all(&f.home.path("keys"))
+        .expect("remove keys dir");
+    assert!(store.list().expect("empty list").is_empty());
+    let missing = store.show("0123456789abcdef").expect_err("missing");
+    assert_eq!(missing.code, "key.not_found");
+    assert_eq!(missing.exit, 2);
+
+    // Dangling symlink at keys/ fails list, show, keygen, and sign_approval BEFORE NotFound/create_dir_all.
+    f.fs.add_symlink(&f.home.path("keys"), Path::new("/nonexistent-target"))
+        .expect("symlink");
+    for err in [
+        store.list().expect_err("list symlink"),
+        store.show("0123456789abcdef").expect_err("show symlink"),
+        store.keygen().expect_err("keygen symlink"),
+        store
+            .sign_approval("0123456789abcdef", "g1", "rev", &subject("s1"))
+            .expect_err("sign symlink"),
+    ] {
+        assert_eq!(err.code, "key.insecure_perms");
+        assert_eq!(err.exit, 4);
+    }
+
+    // Fresh home keygen, list, show, and symlinked key file check.
+    let f2 = fixture();
+    let host2 = Host {
+        fs: &f2.fs,
+        clock: &f2.clock,
+        fp: &f2.faults,
+    };
+    let store2 = KeyStore::new(&f2.home, &host2);
+    let meta = store2.keygen().expect("keygen");
+    assert!(xqua_cas::hash::is_hex16(&meta.id));
+    assert!(xqua_cas::hash::is_hex64(&meta.public));
+    assert_eq!(f2.fs.read(&meta.path).expect("seed bytes").len(), 32);
+    assert!(
+        f2.fs.read_dir(&f2.home.cas_tmp()).expect("tmp").is_empty(),
+        "staging .part file must be cleaned up"
+    );
+    assert_eq!(store2.list().expect("list"), vec![meta.clone()]);
+    assert_eq!(store2.show(&meta.id).expect("show"), meta);
+
+    // Corrupt key file (wrong length) fails closed with key.corrupt.
+    let bad_path = f2.home.path("keys/0123456789abcdef.key");
+    f2.fs
+        .write_new(&bad_path, b"too-short", FileMode::Private)
+        .expect("write corrupt");
+    let corrupt_err = store2.show("0123456789abcdef").expect_err("corrupt");
+    assert_eq!(corrupt_err.code, "key.corrupt");
+    assert_eq!(corrupt_err.exit, 4);
+    assert_eq!(store2.list().expect_err("list corrupt").code, "key.corrupt");
+    f2.fs.remove_file(&bad_path).expect("rm bad");
+
+    // Seed mismatch with filename id fails with key.corrupt.
+    let mut wrong_seed = [7u8; 32];
+    wrong_seed[0] = 9;
+    f2.fs
+        .write_new(&bad_path, &wrong_seed, FileMode::Private)
+        .expect("write wrong id");
+    assert_eq!(
+        store2.show("0123456789abcdef").expect_err("mismatch").code,
+        "key.corrupt"
+    );
+    f2.fs.remove_file(&bad_path).expect("rm wrong id");
+
+    // Symlinked key file fails with key.insecure_perms.
+    let link_id = "fedcba9876543210";
+    f2.fs
+        .add_symlink(&f2.home.path(format!("keys/{link_id}.key")), &meta.path)
+        .expect("link key");
+    let link_err = store2.show(link_id).expect_err("symlink key");
+    assert_eq!(link_err.code, "key.insecure_perms");
+    assert_eq!(link_err.exit, 4);
+
+    // RealFs Unix permission tests (0o755 keys/, 0o644 key, 0o400 key, dangling symlink).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = real_scratch("keystore-real-perms");
+        let root = dir.join(".xqua");
+        let env = MapEnv::new().with_var("XQUA_HOME", root.to_string_lossy().into_owned());
+        let real_host = Host::real();
+        let home = Home::resolve(&env, &real_host).expect("resolve");
+        home.ensure_with(&real_host, None, Some(&JournalUpgrade))
+            .expect("ensure");
+        let rstore = KeyStore::new(&home, &real_host);
+        let rmeta = rstore.keygen().expect("real keygen");
+
+        // 0o400 on key file is allowed.
+        std::fs::set_permissions(&rmeta.path, std::fs::Permissions::from_mode(0o400))
+            .expect("chmod 400");
+        assert_eq!(rstore.show(&rmeta.id).expect("400 ok"), rmeta);
+
+        // 0o644 on key file is refused.
+        std::fs::set_permissions(&rmeta.path, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 644");
+        let mode_err = rstore.show(&rmeta.id).expect_err("644 refused");
+        assert_eq!(mode_err.code, "key.insecure_perms");
+        assert_eq!(mode_err.exit, 4);
+        std::fs::set_permissions(&rmeta.path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 600");
+
+        // 0o755 on keys/ dir is refused.
+        std::fs::set_permissions(home.path("keys"), std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+        let dir_err = rstore.list().expect_err("755 dir refused");
+        assert_eq!(dir_err.code, "key.insecure_perms");
+        assert_eq!(dir_err.exit, 4);
+        std::fs::set_permissions(home.path("keys"), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 700");
+
+        restore_perms_and_remove(&dir);
+    }
+}
+
+#[test]
+fn test_evidence_proof_backcompat_and_signature_errors() {
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    // Legacy JSON without "proof" deserializes with proof: None and re-serializes identically.
+    let legacy = body("action", "s1");
+    let legacy_bytes = canonical_json(&legacy).expect("canon");
+    let legacy_str = std::str::from_utf8(&legacy_bytes).expect("utf8");
+    assert!(!legacy_str.contains("\"proof\""));
+    let decoded: EvidenceBody = serde_json::from_slice(&legacy_bytes).expect("decode");
+    assert_eq!(decoded.proof, None);
+    assert_eq!(canonical_json(&decoded).expect("re-encode"), legacy_bytes);
+
+    // Populated VerificationSummary round-trips cleanly.
+    let mut with_proof = legacy.clone();
+    let mut witnesses = std::collections::BTreeMap::new();
+    witnesses.insert("enginekey".to_string(), "ab".repeat(32));
+    with_proof.proof = Some(VerificationSummary {
+        executed: vec!["engine:check:executed=1".to_string()],
+        replayed_verified: vec!["engine:fresh_slots=1".to_string()],
+        assumptions: vec!["sandbox:landlock".to_string()],
+        unverified: Vec::new(),
+        witnesses,
+    });
+    let with_proof_bytes = canonical_json(&with_proof).expect("canon proof");
+    let decoded_proof: EvidenceBody = serde_json::from_slice(&with_proof_bytes).expect("decode");
+    assert_eq!(decoded_proof.proof, with_proof.proof);
+
+    // R1 hex and signature error mapping (all exit 4).
+    let store = KeyStore::new(&f.home, &host);
+    let key = store.keygen().expect("keygen");
+    let sub = subject("s1");
+    let valid_sig = store
+        .sign_approval(&key.id, "gate-1", "rev1", &sub)
+        .expect("sign");
+    verify_approval_signature("gate-1", "rev1", &sub, &valid_sig).expect("valid");
+
+    // Malformed alg, key_id, public hex, sig hex -> record.signature_malformed (exit 4).
+    let mut bad_alg = valid_sig.clone();
+    bad_alg.alg = "rsa".to_string();
+    let err = verify_approval_signature("gate-1", "rev1", &sub, &bad_alg).expect_err("alg");
+    assert_eq!(
+        (err.code.as_str(), err.exit),
+        ("record.signature_malformed", 4)
+    );
+
+    let mut bad_kid = valid_sig.clone();
+    bad_kid.key_id = "xyz".to_string();
+    let err = verify_approval_signature("gate-1", "rev1", &sub, &bad_kid).expect_err("kid");
+    assert_eq!(
+        (err.code.as_str(), err.exit),
+        ("record.signature_malformed", 4)
+    );
+
+    let mut bad_pub_hex = valid_sig.clone();
+    bad_pub_hex.public = "NOTHEX".to_string();
+    let err = verify_approval_signature("gate-1", "rev1", &sub, &bad_pub_hex).expect_err("pub hex");
+    assert_eq!(
+        (err.code.as_str(), err.exit),
+        ("record.signature_malformed", 4)
+    );
+
+    let mut bad_sig_hex = valid_sig.clone();
+    bad_sig_hex.sig = "zz".repeat(64);
+    let err = verify_approval_signature("gate-1", "rev1", &sub, &bad_sig_hex).expect_err("sig hex");
+    assert_eq!(
+        (err.code.as_str(), err.exit),
+        ("record.signature_malformed", 4)
+    );
+
+    // Key id mismatch -> record.signature_key_mismatch (exit 4).
+    let mut mismatch = valid_sig.clone();
+    mismatch.key_id = "0000000000000000".to_string();
+    let err = verify_approval_signature("gate-1", "rev1", &sub, &mismatch).expect_err("mismatch");
+    assert_eq!(
+        (err.code.as_str(), err.exit),
+        ("record.signature_key_mismatch", 4)
+    );
+
+    // Tampered signature byte or swapped gate/session/subject -> record.signature_invalid (exit 4).
+    let mut tampered = valid_sig.clone();
+    let last_ch = if tampered.sig.ends_with('0') {
+        '1'
+    } else {
+        '0'
+    };
+    tampered.sig.pop();
+    tampered.sig.push(last_ch);
+    let err = verify_approval_signature("gate-1", "rev1", &sub, &tampered).expect_err("tampered");
+    assert_eq!(
+        (err.code.as_str(), err.exit),
+        ("record.signature_invalid", 4)
+    );
+
+    let err = verify_approval_signature("gate-2", "rev1", &sub, &valid_sig).expect_err("gate");
+    assert_eq!(
+        (err.code.as_str(), err.exit),
+        ("record.signature_invalid", 4)
+    );
+    let err = verify_approval_signature("gate-1", "rev2", &sub, &valid_sig).expect_err("session");
+    assert_eq!(
+        (err.code.as_str(), err.exit),
+        ("record.signature_invalid", 4)
+    );
+    let err = verify_approval_signature("gate-1", "rev1", &subject("s2"), &valid_sig)
+        .expect_err("subject");
+    assert_eq!(
+        (err.code.as_str(), err.exit),
+        ("record.signature_invalid", 4)
+    );
+}
+
+#[test]
+fn test_verify_gate_bindings_with_signing_and_bipartite() {
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let log = EvidenceLog::new(&f.home, &host);
+    let store = KeyStore::new(&f.home, &host);
+    let k1 = store.keygen().expect("k1");
+    let k2 = store.keygen().expect("k2");
+    let k_untrusted = store.keygen().expect("k_untrusted");
+
+    let trusted = vec![
+        TrustedPublicKey {
+            id: k1.id.clone(),
+            public: k1.public.clone(),
+        },
+        TrustedPublicKey {
+            id: k2.id.clone(),
+            public: k2.public.clone(),
+        },
+    ];
+
+    let sub = Subject {
+        session: "s1".to_string(),
+        repos: vec![RepoSubject {
+            repo_id: "r".to_string(),
+            commit: "c".to_string(),
+            tree: "t".to_string(),
+        }],
+    };
+    let digest = "ab".repeat(32);
+    let mut gate = body("gate", "s1");
+    gate.subject = sub.clone();
+    gate.body = json!({
+        "gate_name": "check",
+        "argv_digest": digest,
+        "commit_tree": "t",
+        "input_tree": "t",
+        "exit": 0,
+    });
+    let gate_id = log.append(gate).expect("gate").id;
+    let expected = [GateExpectation {
+        gate_name: "check",
+        argv_digest: &digest,
+        commit_tree: "t",
+        session: "s1",
+        subject: &sub,
+    }];
+
+    // Unsigned approval passes verify() and non-signing gate bindings, fails signing-required.
+    let mut unsigned = body("approval", "rev1");
+    unsigned.subject = sub.clone();
+    unsigned.body = json!({"gate": gate_id});
+    log.append(unsigned).expect("unsigned");
+    assert_eq!(
+        log.verify().expect("verify unsigned").signatures_verified,
+        0
+    );
+    log.verify_gate_bindings_with_signing(&expected, 1, None)
+        .expect("unsigned allowed without signing policy");
+    let err = log
+        .verify_gate_bindings_with_signing(&expected, 1, Some(&trusted))
+        .expect_err("unsigned rejected when signing required");
+    assert_eq!(
+        (err.code.as_str(), err.exit),
+        ("record.signature_missing", 4)
+    );
+
+    // Untrusted signed approval fails with record.signature_untrusted.
+    let sig_u = store
+        .sign_approval(&k_untrusted.id, &gate_id, "rev2", &sub)
+        .expect("sign untrusted");
+    let mut untrusted_app = body("approval", "rev2");
+    untrusted_app.subject = sub.clone();
+    untrusted_app.body = json!({"gate": gate_id, "signature": sig_u});
+    log.append(untrusted_app).expect("untrusted");
+    assert_eq!(
+        log.verify().expect("verify untrusted").signatures_verified,
+        1
+    );
+    let err = log
+        .verify_gate_bindings_with_signing(&expected, 1, Some(&trusted))
+        .expect_err("untrusted");
+    assert_eq!(
+        (err.code.as_str(), err.exit),
+        ("record.signature_untrusted", 4)
+    );
+
+    // One trusted signed approval satisfies min_approvals = 1.
+    let sig1 = store
+        .sign_approval(&k1.id, &gate_id, "rev1", &sub)
+        .expect("sign k1 rev1");
+    let mut app1 = body("approval", "rev1");
+    app1.subject = sub.clone();
+    app1.body = json!({"gate": gate_id, "signature": sig1});
+    log.append(app1).expect("app1");
+    assert_eq!(
+        log.verify_gate_bindings_with_signing(&expected, 1, Some(&trusted))
+            .expect("min 1 passes")
+            .count(),
+        1
+    );
+
+    // Second distinct session signing with the SAME key fails min_approvals = 2 with duplicate_key.
+    let sig1_rev2 = store
+        .sign_approval(&k1.id, &gate_id, "rev2", &sub)
+        .expect("sign k1 rev2");
+    let mut app2_same_key = body("approval", "rev2");
+    app2_same_key.subject = sub.clone();
+    app2_same_key.body = json!({"gate": gate_id, "signature": sig1_rev2});
+    log.append(app2_same_key).expect("app2 same key");
+    let err = log
+        .verify_gate_bindings_with_signing(&expected, 2, Some(&trusted))
+        .expect_err("duplicate key");
+    assert_eq!(
+        (err.code.as_str(), err.exit),
+        ("record.signature_duplicate_key", 4)
+    );
+
+    // rev1 ALSO signs with k2: now {(rev1, k1), (rev1, k2), (rev2, k1)} has bipartite matching 2!
+    let sig2_rev1 = store
+        .sign_approval(&k2.id, &gate_id, "rev1", &sub)
+        .expect("sign k2 rev1");
+    let mut app1_k2 = body("approval", "rev1");
+    app1_k2.subject = sub.clone();
+    app1_k2.body = json!({"gate": gate_id, "signature": sig2_rev1});
+    log.append(app1_k2).expect("app1 k2");
+    assert_eq!(
+        log.verify_gate_bindings_with_signing(&expected, 2, Some(&trusted))
+            .expect("bipartite matching size 2")
+            .count(),
+        1
+    );
+    assert_eq!(
+        log.verify().expect("verify all sigs").signatures_verified,
+        4
+    );
+
+    // Public key mismatch vs trusted list fails with record.signature_key_mismatch.
+    let bad_trusted = vec![TrustedPublicKey {
+        id: k1.id.clone(),
+        public: k2.public.clone(),
+    }];
+    let err = log
+        .verify_gate_bindings_with_signing(&expected, 1, Some(&bad_trusted))
+        .expect_err("trusted public mismatch");
+    assert_eq!(
+        (err.code.as_str(), err.exit),
+        ("record.signature_key_mismatch", 4)
+    );
+}
+
+#[test]
+fn test_verify_gate_bindings_bipartite_bottleneck() {
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let log = EvidenceLog::new(&f.home, &host);
+    let store = KeyStore::new(&f.home, &host);
+    let k1 = store.keygen().expect("k1");
+    let k2 = store.keygen().expect("k2");
+    let k3 = store.keygen().expect("k3");
+    let trusted = vec![
+        TrustedPublicKey {
+            id: k1.id.clone(),
+            public: k1.public.clone(),
+        },
+        TrustedPublicKey {
+            id: k2.id.clone(),
+            public: k2.public.clone(),
+        },
+        TrustedPublicKey {
+            id: k3.id.clone(),
+            public: k3.public.clone(),
+        },
+    ];
+    let sub = subject("s1");
+    let digest = "cd".repeat(32);
+    let mut gate = body("gate", "s1");
+    gate.subject = sub.clone();
+    gate.body = json!({
+        "gate_name": "check",
+        "argv_digest": digest,
+        "commit_tree": "t",
+        "input_tree": "t",
+        "exit": 0,
+    });
+    let gate_id = log.append(gate).expect("gate").id;
+    let expected = [GateExpectation {
+        gate_name: "check",
+        argv_digest: &digest,
+        commit_tree: "t",
+        session: "s1",
+        subject: &sub,
+    }];
+
+    // rev1 -> {k1}, rev2 -> {k1}, rev3 -> {k2, k3}:
+    // 3 distinct sessions, 3 distinct keys, but max bipartite matching is only 2 < 3.
+    for (sess, key) in [
+        ("rev1", &k1.id),
+        ("rev2", &k1.id),
+        ("rev3", &k2.id),
+        ("rev3", &k3.id),
+    ] {
+        let sig = store
+            .sign_approval(key, &gate_id, sess, &sub)
+            .expect("sign");
+        let mut app = body("approval", sess);
+        app.subject = sub.clone();
+        app.body = json!({"gate": gate_id, "signature": sig});
+        log.append(app).expect("append");
+    }
+    let err = log
+        .verify_gate_bindings_with_signing(&expected, 3, Some(&trusted))
+        .expect_err("bipartite bottleneck must fail");
+    assert_eq!(
+        (err.code.as_str(), err.exit),
+        ("record.approvals_insufficient", 4)
+    );
+}
+
+#[test]
+fn test_verify_rejects_malformed_signature_in_chain() {
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let log = EvidenceLog::new(&f.home, &host);
+    let mut bad = body("action", "s1");
+    bad.body = json!({"signature": ApprovalSignature {
+        alg: "ed25519".to_string(),
+        key_id: "0123456789abcdef".to_string(),
+        public: "00".repeat(32),
+        sig: "00".repeat(64),
+    }});
+    log.append(bad).expect("append");
+    let err = log.verify().expect_err("signature on non-approval fails");
+    assert_eq!(
+        (err.code.as_str(), err.exit),
+        ("record.signature_malformed", 4)
     );
 }

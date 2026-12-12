@@ -1,13 +1,17 @@
 //! Sealed evidence records: append-only hash chain over legacy record files
 //! and `Kind::Evidence` frames in the run journal.
 
-use std::{collections::BTreeSet, fmt, io, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt, io,
+    path::PathBuf,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use xqua_cas::{
     Journal, canonical_json,
-    hash::{evidence_id, hex_encode},
+    hash::{evidence_id, hex_decode_32, hex_encode, is_hex16, pubkey_id},
     journal::{self, Draft, Kind},
 };
 use xqua_home::Home;
@@ -57,6 +61,175 @@ pub struct CommandSpec {
     pub cwd: String,
 }
 
+/// Structured verification summary attached to an evidence record.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationSummary {
+    /// Checks or steps executed directly.
+    #[serde(default)]
+    pub executed: Vec<String>,
+    /// Cache, CAS, or shared-store replays verified by digest/receipt.
+    #[serde(default)]
+    pub replayed_verified: Vec<String>,
+    /// Environmental or scope assumptions made during verification.
+    #[serde(default)]
+    pub assumptions: Vec<String>,
+    /// Aspects that could not be verified or failed checks.
+    #[serde(default)]
+    pub unverified: Vec<String>,
+    /// Content-addressed or cryptographic witness digests/keys.
+    #[serde(default)]
+    pub witnesses: BTreeMap<String, String>,
+}
+
+/// Cryptographic signature over an approval record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalSignature {
+    /// Signature algorithm (`"ed25519"`).
+    pub alg: String,
+    /// 16 lowercase hex key id (`pubkey_id(public)`).
+    pub key_id: String,
+    /// 64 lowercase hex raw Ed25519 public key.
+    pub public: String,
+    /// 128 lowercase hex raw Ed25519 signature.
+    pub sig: String,
+}
+
+/// One trusted public key pinned by workspace or session signing policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustedPublicKey {
+    /// 16 lowercase hex key id (`pubkey_id(public)`).
+    pub id: String,
+    /// 64 lowercase hex raw Ed25519 public key.
+    pub public: String,
+}
+
+/// Domain separator for approval signatures.
+pub const DOMAIN_APPROVAL_SIG: &str = "xqua/approval-sig/v1";
+
+/// Build the non-malleable domain-separated byte payload for an approval signature.
+pub fn approval_signing_payload(
+    gate_id: &str,
+    approver_session: &str,
+    subject: &Subject,
+    key_id: &str,
+) -> Result<Vec<u8>> {
+    let subject_canon = canonical_json(subject)?;
+    let fields: [&[u8]; 4] = [
+        gate_id.as_bytes(),
+        approver_session.as_bytes(),
+        &subject_canon,
+        key_id.as_bytes(),
+    ];
+    let total_len =
+        DOMAIN_APPROVAL_SIG.len() + 1 + fields.iter().map(|f| 8 + f.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(DOMAIN_APPROVAL_SIG.as_bytes());
+    out.push(0u8);
+    for field in fields {
+        out.extend_from_slice(&(field.len() as u64).to_le_bytes());
+        out.extend_from_slice(field);
+    }
+    Ok(out)
+}
+
+fn decode_sig_hex(text: &str) -> Result<[u8; 64]> {
+    if text.len() != 128 || !text.is_ascii() {
+        return Err(Error::invariant(
+            "record.signature_malformed",
+            "approval signature must be 128 lowercase hex characters",
+        ));
+    }
+    let hi = hex_decode_32(&text[..64]).map_err(|_| {
+        Error::invariant(
+            "record.signature_malformed",
+            "approval signature must be 128 lowercase hex characters",
+        )
+    })?;
+    let lo = hex_decode_32(&text[64..]).map_err(|_| {
+        Error::invariant(
+            "record.signature_malformed",
+            "approval signature must be 128 lowercase hex characters",
+        )
+    })?;
+    let mut out = [0u8; 64];
+    out[..32].copy_from_slice(&hi);
+    out[32..].copy_from_slice(&lo);
+    Ok(out)
+}
+
+/// Cryptographically verify an approval signature against `(gate_id, approver_session, subject, key_id)`.
+pub fn verify_approval_signature(
+    gate_id: &str,
+    approver_session: &str,
+    subject: &Subject,
+    sig: &ApprovalSignature,
+) -> Result<()> {
+    if sig.alg != "ed25519" {
+        return Err(Error::invariant(
+            "record.signature_malformed",
+            format!("unsupported approval signature algorithm {}", sig.alg),
+        ));
+    }
+    if !is_hex16(&sig.key_id) {
+        return Err(Error::invariant(
+            "record.signature_malformed",
+            "approval signature key_id must be 16 lowercase hex characters",
+        ));
+    }
+    let pub32 = hex_decode_32(&sig.public).map_err(|_| {
+        Error::invariant(
+            "record.signature_malformed",
+            "approval signature public key must be 64 lowercase hex characters",
+        )
+    })?;
+    let sig64 = decode_sig_hex(&sig.sig)?;
+    if pubkey_id(&pub32) != sig.key_id {
+        return Err(Error::invariant(
+            "record.signature_key_mismatch",
+            format!("public key does not match key_id {}", sig.key_id),
+        ));
+    }
+    let payload = approval_signing_payload(gate_id, approver_session, subject, &sig.key_id)?;
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &pub32)
+        .verify(&payload, &sig64)
+        .map_err(|_| {
+            Error::invariant(
+                "record.signature_invalid",
+                format!(
+                    "approval signature failed verification for key {}",
+                    sig.key_id
+                ),
+            )
+        })?;
+    Ok(())
+}
+
+/// Extract an optional approval signature from an evidence record's `body`.
+pub fn parse_record_signature(record: &Evidence) -> Result<Option<(String, ApprovalSignature)>> {
+    let Some(val) = record.body.body.get("signature") else {
+        return Ok(None);
+    };
+    if record.body.kind != "approval" {
+        return Err(Error::invariant(
+            "record.signature_malformed",
+            format!("signature present on non-approval record {}", record.id),
+        ));
+    }
+    let sig: ApprovalSignature = serde_json::from_value(val.clone()).map_err(|e| {
+        Error::invariant(
+            "record.signature_malformed",
+            format!("malformed approval signature: {e}"),
+        )
+    })?;
+    let gate_id = body_field(&record.body.body, "gate").ok_or_else(|| {
+        Error::invariant(
+            "record.signature_malformed",
+            "signed approval record is missing string `gate` field",
+        )
+    })?;
+    Ok(Some((gate_id.to_string(), sig)))
+}
+
 /// The canonical body of an evidence record. The id is the hash of this.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EvidenceBody {
@@ -82,6 +255,9 @@ pub struct EvidenceBody {
     pub ended_at: u64,
     /// Kind-specific payload.
     pub body: Value,
+    /// Optional structured verification summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<VerificationSummary>,
 }
 
 /// A stored evidence record.
@@ -222,6 +398,8 @@ pub struct EvidenceVerifyReport {
     pub journal_segments: usize,
     /// Declared repair gaps passed in the journal.
     pub journal_gaps: u64,
+    /// Approval signatures cryptographically verified across the chain.
+    pub signatures_verified: usize,
 }
 
 /// The evidence chain for one home.
@@ -714,11 +892,24 @@ impl<'a> EvidenceLog<'a> {
     /// and hashes before deduplicating, and report orphan record files.
     pub fn verify(&self) -> Result<EvidenceVerifyReport> {
         let (raw, journal_segments, journal_gaps, known) = self.walk_raw_records()?;
+        let mut signatures_verified = 0usize;
+        for record in &raw {
+            if let Some((gate_id, sig)) = parse_record_signature(record)? {
+                verify_approval_signature(
+                    &gate_id,
+                    &record.body.actor.session,
+                    &record.body.subject,
+                    &sig,
+                )?;
+                signatures_verified += 1;
+            }
+        }
         let mut report = EvidenceVerifyReport {
             checked: raw.len(),
             orphans: Vec::new(),
             journal_segments,
             journal_gaps,
+            signatures_verified,
         };
         if let Ok(entries) = self.host.raw_fs().read_dir(&self.records_dir()) {
             for entry in entries {
@@ -849,6 +1040,18 @@ impl<'a> EvidenceLog<'a> {
         expectations: &[GateExpectation<'_>],
         min_approvals: usize,
     ) -> Result<VerifiedApprovals> {
+        self.verify_gate_bindings_with_signing(expectations, min_approvals, None)
+    }
+
+    /// Verify each expectation has `min_approvals` distinct approver sessions,
+    /// and when `trusted_keys` is `Some`, distinct trusted signing keys paired
+    /// 1-to-1 with distinct sessions.
+    pub fn verify_gate_bindings_with_signing(
+        &self,
+        expectations: &[GateExpectation<'_>],
+        min_approvals: usize,
+        trusted_keys: Option<&[TrustedPublicKey]>,
+    ) -> Result<VerifiedApprovals> {
         let records = self.records()?;
         let mut count = 0;
         for expectation in expectations {
@@ -864,28 +1067,146 @@ impl<'a> EvidenceLog<'a> {
                     ),
                 ));
             };
-            let mut approvers = std::collections::BTreeSet::new();
-            for record in records
-                .iter()
-                .filter(|record| approval_matches(record, gate, expectation))
-            {
-                approvers.insert(record.body.actor.session.as_str());
-            }
-            let distinct = approvers.len();
-            if distinct == 0 {
-                return Err(Error::invariant(
-                    "record.approval_missing",
-                    format!("gate {} has no verified approval", expectation.gate_name),
-                ));
-            }
-            if distinct < min_approvals {
-                return Err(Error::invariant(
-                    "record.approvals_insufficient",
-                    format!(
-                        "gate {} has {distinct} distinct approval(s); {min_approvals} required",
-                        expectation.gate_name
-                    ),
-                ));
+            match trusted_keys {
+                None => {
+                    let mut approvers = BTreeSet::new();
+                    for record in records
+                        .iter()
+                        .filter(|record| approval_matches(record, gate, expectation))
+                    {
+                        if let Some((gate_id, sig)) = parse_record_signature(record)? {
+                            verify_approval_signature(
+                                &gate_id,
+                                &record.body.actor.session,
+                                &record.body.subject,
+                                &sig,
+                            )?;
+                        }
+                        approvers.insert(record.body.actor.session.as_str());
+                    }
+                    let distinct = approvers.len();
+                    if distinct == 0 {
+                        return Err(Error::invariant(
+                            "record.approval_missing",
+                            format!("gate {} has no verified approval", expectation.gate_name),
+                        ));
+                    }
+                    if distinct < min_approvals {
+                        return Err(Error::invariant(
+                            "record.approvals_insufficient",
+                            format!(
+                                "gate {} has {distinct} distinct approval(s); {min_approvals} required",
+                                expectation.gate_name
+                            ),
+                        ));
+                    }
+                }
+                Some(trusted) => {
+                    let mut total_matches = 0usize;
+                    let mut saw_unsigned = false;
+                    let mut saw_untrusted = false;
+                    let mut valid_pairs: Vec<(&str, String)> = Vec::new();
+                    let mut distinct_sessions = BTreeSet::new();
+                    let mut distinct_key_ids = BTreeSet::new();
+
+                    for record in records
+                        .iter()
+                        .filter(|record| approval_matches(record, gate, expectation))
+                    {
+                        total_matches += 1;
+                        let Some((gate_id, sig)) = parse_record_signature(record)? else {
+                            saw_unsigned = true;
+                            continue;
+                        };
+                        verify_approval_signature(
+                            &gate_id,
+                            &record.body.actor.session,
+                            &record.body.subject,
+                            &sig,
+                        )?;
+                        let Some(tk) = trusted.iter().find(|k| k.id == sig.key_id) else {
+                            saw_untrusted = true;
+                            continue;
+                        };
+                        if tk.public != sig.public {
+                            return Err(Error::invariant(
+                                "record.signature_key_mismatch",
+                                format!("trusted key {} public key mismatch", sig.key_id),
+                            ));
+                        }
+                        let session = record.body.actor.session.as_str();
+                        distinct_sessions.insert(session);
+                        distinct_key_ids.insert(sig.key_id.clone());
+                        valid_pairs.push((session, sig.key_id));
+                    }
+
+                    if total_matches == 0 {
+                        return Err(Error::invariant(
+                            "record.approval_missing",
+                            format!("gate {} has no verified approval", expectation.gate_name),
+                        ));
+                    }
+                    if valid_pairs.is_empty() {
+                        if saw_untrusted {
+                            return Err(Error::invariant(
+                                "record.signature_untrusted",
+                                format!(
+                                    "gate {} approvals are signed only by untrusted keys",
+                                    expectation.gate_name
+                                ),
+                            ));
+                        }
+                        return Err(Error::invariant(
+                            "record.signature_missing",
+                            format!("gate {} requires signed approvals", expectation.gate_name),
+                        ));
+                    }
+                    if distinct_sessions.len() >= min_approvals
+                        && distinct_key_ids.len() < min_approvals
+                    {
+                        return Err(Error::invariant(
+                            "record.signature_duplicate_key",
+                            format!(
+                                "gate {} has {} distinct session(s) but only {} distinct trusted key(s); {min_approvals} required",
+                                expectation.gate_name,
+                                distinct_sessions.len(),
+                                distinct_key_ids.len()
+                            ),
+                        ));
+                    }
+                    let matched = max_disjoint_session_key_pairs(
+                        &distinct_sessions,
+                        &distinct_key_ids,
+                        &valid_pairs,
+                    );
+                    if matched < min_approvals {
+                        if saw_untrusted && !saw_unsigned {
+                            return Err(Error::invariant(
+                                "record.signature_untrusted",
+                                format!(
+                                    "gate {} needs {min_approvals} trusted signed approval(s); found untrusted signature(s)",
+                                    expectation.gate_name
+                                ),
+                            ));
+                        }
+                        if saw_unsigned && total_matches >= min_approvals {
+                            return Err(Error::invariant(
+                                "record.signature_missing",
+                                format!(
+                                    "gate {} needs {min_approvals} signed approval(s); found unsigned approval(s)",
+                                    expectation.gate_name
+                                ),
+                            ));
+                        }
+                        return Err(Error::invariant(
+                            "record.approvals_insufficient",
+                            format!(
+                                "gate {} has {matched} distinct trusted signed approval(s); {min_approvals} required",
+                                expectation.gate_name
+                            ),
+                        ));
+                    }
+                }
             }
             count += 1;
         }
@@ -958,6 +1279,57 @@ fn approval_matches(record: &Evidence, gate: &Evidence, expectation: &GateExpect
         return false;
     }
     body_field(&record.body.body, "gate") == Some(gate.id.as_str())
+}
+
+fn max_disjoint_session_key_pairs(
+    sessions: &BTreeSet<&str>,
+    keys: &BTreeSet<String>,
+    pairs: &[(&str, String)],
+) -> usize {
+    let session_list: Vec<&str> = sessions.iter().copied().collect();
+    let key_list: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let mut adj = vec![Vec::new(); session_list.len()];
+    for (session, key_id) in pairs {
+        if let (Ok(u), Ok(v)) = (
+            session_list.binary_search(session),
+            key_list.binary_search(&key_id.as_str()),
+        ) && !adj[u].contains(&v)
+        {
+            adj[u].push(v);
+        }
+    }
+    max_bipartite_matching(session_list.len(), key_list.len(), &adj)
+}
+
+fn max_bipartite_matching(num_left: usize, num_right: usize, adj: &[Vec<usize>]) -> usize {
+    fn dfs(
+        u: usize,
+        adj: &[Vec<usize>],
+        seen: &mut [bool],
+        match_right: &mut [Option<usize>],
+    ) -> bool {
+        for &v in &adj[u] {
+            if seen[v] {
+                continue;
+            }
+            seen[v] = true;
+            if match_right[v].is_none_or(|prev| dfs(prev, adj, seen, match_right)) {
+                match_right[v] = Some(u);
+                return true;
+            }
+        }
+        false
+    }
+
+    let mut match_right = vec![None; num_right];
+    let mut matched = 0usize;
+    for u in 0..num_left {
+        let mut seen = vec![false; num_right];
+        if dfs(u, adj, &mut seen, &mut match_right) {
+            matched += 1;
+        }
+    }
+    matched
 }
 
 pub(crate) struct Line {

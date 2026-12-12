@@ -24,7 +24,9 @@ use xqua_build::{
 use xqua_cas::{Cas, TreeHash};
 use xqua_home::Home;
 use xqua_os::{Error, Host, Result};
-use xqua_record::{Actor, CommandSpec, EventLog, EvidenceBody, EvidenceLog, Receipts, Subject};
+use xqua_record::{
+    Actor, CommandSpec, EventLog, EvidenceBody, EvidenceLog, Receipts, Subject, VerificationSummary,
+};
 use xqua_workspace::CheckoutStore;
 
 use crate::run::{
@@ -555,7 +557,15 @@ pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Valu
     let home = &home.renew_lock_deadline(host.clock.mono_ns());
     let actor = actor_for(&context);
     let subject = subject_for(&context);
-    let evidence = seal_action(home, host, &actor, &subject, &done.spec, &done.record)?;
+    let evidence = seal_action(
+        home,
+        host,
+        &actor,
+        &subject,
+        &done.spec,
+        &done.record,
+        false,
+    )?;
     let exit = done.record.outcome.exit_code();
     let data = json!({
         "key": done.record.key,
@@ -578,6 +588,17 @@ pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Valu
     Ok((data, exit))
 }
 
+/// Affected-scope metadata attached to [`EngineDone`] before sealing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AffectedProofMeta {
+    /// Base commit used for impact computation.
+    pub base_commit: String,
+    /// Widening scope (`none`, `package`, or `workspace`).
+    pub widened: String,
+    /// Number of affected targets selected.
+    pub selected_count: usize,
+}
+
 /// What one engine run produced.
 pub struct EngineDone {
     /// The engine's report.
@@ -592,6 +613,10 @@ pub struct EngineDone {
     pub selected_test_targets: Vec<xqua_engine::AffectedTarget>,
     /// Checkable targets selected in the unit graph (for `xqua check|clippy --affected`).
     pub selected_check_targets: Vec<xqua_engine::AffectedCheckTarget>,
+    /// Whether outbound network was permitted for this engine run.
+    pub network: bool,
+    /// Affected-scope metadata when invoked via `--affected`.
+    pub affected_proof: Option<AffectedProofMeta>,
 }
 
 /// Result of a native engine build invoked by `xqua exec` or `xqua xtask`.
@@ -814,6 +839,8 @@ pub fn execute_engine(
         root,
         selected_test_targets,
         selected_check_targets,
+        network,
+        affected_proof: None,
     })
 }
 
@@ -848,6 +875,87 @@ fn emit_engine_notes(
             subject.clone(),
             note.data,
         );
+    }
+}
+
+fn engine_proof_summary(argv: &[String], done: &EngineDone) -> VerificationSummary {
+    let run = &done.run;
+    let sub = argv.get(1).map(String::as_str).unwrap_or("build");
+    let mut executed = Vec::new();
+    if run.executed > 0 {
+        executed.push(format!("engine:{sub}:executed={}", run.executed));
+    }
+    if let Some(t) = &run.tests
+        && !t.no_run
+    {
+        executed.push(format!(
+            "tests:suites={},passed={},failed={},doctests={}/{}",
+            t.suites,
+            t.passed,
+            t.failed,
+            t.doctests_passed,
+            t.doctests_passed + t.doctests_failed
+        ));
+    }
+    let mut replayed_verified = Vec::new();
+    if run.fresh > 0 {
+        replayed_verified.push(format!("engine:fresh_slots={}", run.fresh));
+    }
+    if run.shared_hits > 0 {
+        replayed_verified.push(format!("engine:shared_store_hits={}", run.shared_hits));
+    }
+    let mut assumptions = vec![
+        format!("sandbox:{}", run.sandbox),
+        format!("network:{}", done.network),
+    ];
+    if run.racy > 0 {
+        assumptions.push(format!("engine:racy_units={}", run.racy));
+    }
+    if let Some(aff) = &done.affected_proof {
+        assumptions.push(format!(
+            "affected:base={},widened={}",
+            aff.base_commit, aff.widened
+        ));
+    }
+    let mut unverified = Vec::new();
+    if run.exit != 0 {
+        unverified.push(format!("exit:{}", run.exit));
+    }
+    if let Some(t) = &run.tests {
+        if t.no_run {
+            unverified.push("tests:no_run".to_string());
+        }
+        if t.ignored > 0 {
+            unverified.push(format!("tests:ignored={}", t.ignored));
+        }
+    }
+    if run.sandbox == "off" || run.sandbox == "unsupported" {
+        unverified.push("sandbox:unenforced".to_string());
+    }
+    if done.affected_proof.is_some() {
+        unverified.push("scope:affected_subset".to_string());
+    }
+    let mut witnesses = BTreeMap::new();
+    witnesses.insert("enginekey".to_string(), done.enginekey.clone());
+    witnesses.insert(
+        "receipt_path".to_string(),
+        run.receipt_path.to_string_lossy().into_owned(),
+    );
+    if let Some((_, tree)) = done.inputs.iter().find(|(m, _)| m.as_str() == "worktree") {
+        witnesses.insert("worktree_tree".to_string(), tree.as_str().to_string());
+    }
+    if let Some(aff) = &done.affected_proof {
+        witnesses.insert(
+            "affected_selected".to_string(),
+            aff.selected_count.to_string(),
+        );
+    }
+    VerificationSummary {
+        executed,
+        replayed_verified,
+        assumptions,
+        unverified,
+        witnesses,
     }
 }
 
@@ -901,6 +1009,7 @@ fn action_body(
             }
             value
         },
+        proof: Some(engine_proof_summary(argv, done)),
     }
 }
 
@@ -1059,6 +1168,22 @@ pub fn run_engine_exec(
     sandbox_mode: xqua_os::SandboxMode,
     cwd: &Path,
 ) -> Result<ExecBuild> {
+    run_engine_exec_with_affected(home, host, context, args, json, sandbox_mode, cwd, None)
+}
+
+/// Like [`run_engine_exec`], attaching optional `--affected` proof metadata
+/// onto [`EngineDone`] before sealing the evidence record.
+#[allow(clippy::too_many_arguments)]
+pub fn run_engine_exec_with_affected(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    args: &xqua_engine::EngineArgs,
+    json: bool,
+    sandbox_mode: xqua_os::SandboxMode,
+    cwd: &Path,
+    affected: Option<AffectedProofMeta>,
+) -> Result<ExecBuild> {
     #[cfg(feature = "test-hooks")]
     let raw_hook_fs = WalFailFs::new(host.fs);
     #[cfg(feature = "test-hooks")]
@@ -1070,7 +1195,7 @@ pub fn run_engine_exec(
     let wal_fs = xqua_os::WalFs::new(base_fs, &wal);
     let dev_host = Host::new(&wal_fs, host.clock, host.fp);
     let finish = (|| -> Result<ExecBuild> {
-        let done = execute_engine(
+        let mut done = execute_engine(
             home,
             &dev_host,
             context,
@@ -1082,6 +1207,7 @@ pub fn run_engine_exec(
             false,
             cwd,
         )?;
+        done.affected_proof = affected;
         let home = &home.renew_lock_deadline(dev_host.clock.mono_ns());
         let evidence = if done.run.exit == 0 {
             seal_dev_success(
@@ -1331,14 +1457,17 @@ fn run_engine_affected(
         args.mode(),
         xqua_engine::Mode::Check | xqua_engine::Mode::Clippy
     );
-    let targets_empty = if is_check_mode {
+    let (targets_empty, selected_count) = if is_check_mode {
         args.affected_filter = Some(to_engine_affected_check_filter(
             &impact.affected_check_targets,
         ));
-        relevant_engine_check_targets(args.argv(), &impact.affected_check_targets).is_empty()
+        let count =
+            relevant_engine_check_targets(args.argv(), &impact.affected_check_targets).len();
+        (count == 0, count)
     } else {
         args.affected_filter = Some(to_engine_affected_filter(&impact.affected_targets));
-        impact.affected_targets.is_empty()
+        let count = impact.affected_targets.len();
+        (count == 0, count)
     };
 
     // R10: even on empty diff (or #[cfg(test)]-only edits in default check/clippy),
@@ -1407,7 +1536,21 @@ fn run_engine_affected(
     }
 
     let sandbox_mode = home.config(host)?.build_sandbox;
-    let built = run_engine_exec(home, host, &context, args, cli.json, sandbox_mode, &cwd)?;
+    let affected_proof = AffectedProofMeta {
+        base_commit: impact.base_commit.clone().unwrap_or_default(),
+        widened: impact.widened.as_str().to_string(),
+        selected_count,
+    };
+    let built = run_engine_exec_with_affected(
+        home,
+        host,
+        &context,
+        args,
+        cli.json,
+        sandbox_mode,
+        &cwd,
+        Some(affected_proof),
+    )?;
     let affected = if is_check_mode {
         let selected_targets: Vec<xqua_intel::AffectedCheckTarget> = built
             .done
@@ -1592,7 +1735,15 @@ fn run_bridge_affected(
     let home = &home.renew_lock_deadline(host.clock.mono_ns());
     let actor = actor_for(&context);
     let subject = subject_for(&context);
-    let evidence = seal_action(home, host, &actor, &subject, &done.spec, &done.record)?;
+    let evidence = seal_action(
+        home,
+        host,
+        &actor,
+        &subject,
+        &done.spec,
+        &done.record,
+        false,
+    )?;
     let exit = done.record.outcome.exit_code();
     let affected = if is_check_mode {
         let selected_targets: Vec<xqua_intel::AffectedCheckTarget> = relevant_check_targets

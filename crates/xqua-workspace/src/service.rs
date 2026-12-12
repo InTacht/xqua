@@ -117,6 +117,7 @@ impl<'a> Workspaces<'a> {
             gates: config.gates,
             required: config.required,
             scope: config.scope,
+            signing: config.signing,
             tasks: config.tasks,
         })
     }

@@ -22,8 +22,30 @@ pub struct Workspace {
     pub required: Vec<String>,
     /// Path policy frozen into work sessions at creation.
     pub scope: ScopePolicy,
+    /// Gate approval signing policy frozen into work sessions at creation.
+    pub signing: SigningPolicy,
     /// Declared typed tasks.
     pub tasks: Vec<TaskSpec>,
+}
+
+/// One trusted Ed25519 public key declared under `[[gates.signing.trusted_keys]]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TrustedKey {
+    /// Sixteen lowercase hex key id (`pubkey_id(public)`).
+    pub id: String,
+    /// Sixty-four lowercase hex Ed25519 public key bytes.
+    pub public: String,
+    /// Optional human-readable label.
+    pub label: String,
+}
+
+/// Gate approval signing policy declared under `[gates.signing]`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct SigningPolicy {
+    /// True when required gates must carry trusted Ed25519 approval signatures.
+    pub required: bool,
+    /// Trusted public keys frozen into new work sessions.
+    pub trusted_keys: Vec<TrustedKey>,
 }
 
 impl Workspace {

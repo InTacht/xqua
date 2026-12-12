@@ -9,10 +9,11 @@ use xqua_home::Home;
 use xqua_os::{Error, Host, LockMode, Result, lock_with};
 use xqua_record::{
     Actor, CommandSpec, EventLog, EvidenceBody, EvidenceLog, GateExpectation, RepoSubject, Subject,
-    VerifiedApprovals,
+    TrustedPublicKey, VerifiedApprovals,
 };
 use xqua_workspace::{
-    CheckoutKind, CheckoutRecord, Member, ScopePolicy, Workspace, Workspaces, classify_paths,
+    CheckoutKind, CheckoutRecord, Member, ScopePolicy, TrustedKey, Workspace, Workspaces,
+    classify_paths,
 };
 
 use crate::{
@@ -718,16 +719,18 @@ impl<'a> Sessions<'a> {
         }
         self.step("session.new.1")?;
         let workspace = request.workspace.clone().unwrap_or_default();
-        let (required_gates, protected_globs, high_risk_globs) =
+        let (required_gates, protected_globs, high_risk_globs, signing_required, trusted_keys) =
             if request.kind == SessionKind::Work {
                 let loaded = self.workspaces().load(&workspace)?;
                 (
                     loaded.required,
                     loaded.scope.protected.clone(),
                     loaded.scope.high_risk.clone(),
+                    loaded.signing.required,
+                    loaded.signing.trusted_keys.clone(),
                 )
             } else {
-                (Vec::new(), Vec::new(), Vec::new())
+                (Vec::new(), Vec::new(), Vec::new(), false, Vec::new())
             };
         let mut record = SessionRecord {
             schema: 1,
@@ -741,6 +744,8 @@ impl<'a> Sessions<'a> {
             required_gates,
             protected_globs,
             high_risk_globs,
+            signing_required,
+            trusted_keys,
             repos: Vec::new(),
             landed_repos: Vec::new(),
             reviewed: Vec::new(),
@@ -1140,6 +1145,15 @@ impl<'a> Sessions<'a> {
                 "the workspace required gates changed after the session was created",
             ));
         }
+        if record.signing_required != workspace.signing.required
+            || canonical_trusted_keys(&record.trusted_keys)
+                != canonical_trusted_keys(&workspace.signing.trusted_keys)
+        {
+            return Err(Error::usage(
+                "land.signing_changed",
+                "the workspace gate signing policy changed after the session was created",
+            ));
+        }
         let mut subjects: Vec<Subject> = Vec::new();
         for repo in &record.repos {
             subjects.push(Subject {
@@ -1196,7 +1210,20 @@ impl<'a> Sessions<'a> {
                 }
             }
         }
-        match evidence.verify_gate_bindings_min(&expectations, min_approvals) {
+        let trusted_public: Vec<TrustedPublicKey> = record
+            .trusted_keys
+            .iter()
+            .map(|key| TrustedPublicKey {
+                id: key.id.clone(),
+                public: key.public.clone(),
+            })
+            .collect();
+        let trusted = if record.signing_required {
+            Some(trusted_public.as_slice())
+        } else {
+            None
+        };
+        match evidence.verify_gate_bindings_with_signing(&expectations, min_approvals, trusted) {
             Ok(verified) => Ok(verified),
             Err(error) if min_approvals > 1 && error.code == "record.approvals_insufficient" => {
                 Err(
@@ -1637,6 +1664,7 @@ impl<'a> Sessions<'a> {
             started_at: now,
             ended_at: now,
             body,
+            proof: None,
         };
         self.evidence().append(evidence).map(|_| ())
     }
@@ -1654,6 +1682,12 @@ impl<'a> Sessions<'a> {
                 "session id is not 32 lowercase hex characters",
             )
         })?;
+        if record.signing_required && record.trusted_keys.is_empty() {
+            return Err(Error::invariant(
+                "session.record_corrupt",
+                "signing_required is true but trusted_keys is empty",
+            ));
+        }
         let prefix = format!("session/{}/{}", record.id, record.slug);
         for repo in &record.repos {
             if repo.branch != prefix {
@@ -1828,6 +1862,15 @@ impl<'a> Sessions<'a> {
 
 fn glob_set(values: &[String]) -> BTreeSet<&str> {
     values.iter().map(String::as_str).collect()
+}
+
+fn canonical_trusted_keys(keys: &[TrustedKey]) -> Vec<(&str, &str, &str)> {
+    let mut out: Vec<(&str, &str, &str)> = keys
+        .iter()
+        .map(|key| (key.id.as_str(), key.public.as_str(), key.label.as_str()))
+        .collect();
+    out.sort();
+    out
 }
 
 fn clear_high_risk(record: &mut SessionRecord) {
