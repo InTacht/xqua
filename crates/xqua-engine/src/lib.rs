@@ -14,6 +14,7 @@ mod depinfo;
 mod exec;
 mod features;
 mod gc;
+mod generations;
 mod graph;
 mod keys;
 mod lints;
@@ -32,7 +33,7 @@ mod uplift;
 
 pub use argv::{AffectedFilter, AffectedTarget, AffectedTargetKind, EngineArgs, parse_engine_argv};
 pub use exec::{EngineRun, PreparedEngine, UnitReport, prepare};
-pub use gc::preflight_gc;
+pub use gc::{CleanAreaReport, CleanOptions, CleanReport, CleanScope, clean, preflight_gc};
 pub use graph::UnitGraph;
 pub use plan::{EnginePlan, RootBin, enginekey, plan};
 pub use progress::{

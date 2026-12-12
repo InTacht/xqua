@@ -243,7 +243,7 @@ fn append_notes(events: &EventLog<'_>, actor: &Actor, subject: &Subject, notes: 
 /// The bridge root and checkout id when no session contains the working
 /// directory: a registered checkout containing it, else the Cargo workspace
 /// root with the fallback checkout id.
-fn root_and_checkout(
+pub(crate) fn root_and_checkout(
     home: &Home,
     host: &Host<'_>,
     context: &Context,

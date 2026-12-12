@@ -3,8 +3,13 @@
 //! under its rank 27 lock taken try-exclusive, a vendor dir only under rank 20
 //! plus its rank 21 lock taken try-exclusive. A busy lock means skip.
 
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    time::UNIX_EPOCH,
+};
 
+use serde::Serialize;
 use serde_json::{Value, json};
 use xqua_cas::Cas;
 use xqua_home::Home;
@@ -179,7 +184,7 @@ pub(crate) fn collect(
     let mut total: u64 = remaining.iter().map(|(_, owner)| owner.bytes).sum();
     remaining.sort_by_key(|(_, owner)| owner.last_used_ms);
     for (key, owner) in &remaining {
-        if total <= config.build_dir_budget_bytes && !under_low_disk() {
+        if total <= config.effective_build_dir_budget_bytes() && !under_low_disk() {
             break;
         }
         if Some(key.as_str()) == keep_build {
@@ -354,4 +359,226 @@ fn purge_receipts(host: &Host<'_>, home: &Home) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Reclaimed count, reclaimed bytes, and busy-lock skips for one clean area.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct BridgeCleanArea {
+    pub removed: usize,
+    pub bytes: u64,
+    pub skipped_busy: usize,
+}
+
+/// Result of cleaning bridge cargo build dirs and vendor dirs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct BridgeCleanReport {
+    pub cargo: BridgeCleanArea,
+    pub vendor: BridgeCleanArea,
+}
+
+fn dir_mtime_ms(path: &Path) -> u64 {
+    std::fs::symlink_metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn paths_match(host: &Host<'_>, candidate: &str, target: &Path) -> bool {
+    if candidate.is_empty() {
+        return false;
+    }
+    let cand = Path::new(candidate);
+    if cand == target {
+        return true;
+    }
+    let canon_cand = host
+        .fs
+        .canonicalize(cand)
+        .unwrap_or_else(|_| cand.to_path_buf());
+    let canon_target = host
+        .fs
+        .canonicalize(target)
+        .unwrap_or_else(|_| target.to_path_buf());
+    canon_cand == canon_target
+}
+
+/// Clean bridge build dirs (`build/cargo/dirs`, `build/cargo-homes`) and,
+/// when `scope_checkout` is `None` and `keep_latest` is `None` or `Some(0)`,
+/// materialized vendor dirs (`build/vendor/dirs`). Busy locks are skipped.
+pub fn clean_bridge(
+    host: &Host<'_>,
+    home: &Home,
+    cas: &Cas<'_>,
+    scope_checkout: Option<(&str, &Path)>,
+    keep_latest: Option<usize>,
+    dry_run: bool,
+) -> Result<BridgeCleanReport> {
+    let mut report = BridgeCleanReport::default();
+
+    // 1. Cargo bridge build dirs (both owner-tracked and orphan directories).
+    let mut seen_keys = BTreeSet::new();
+    let mut entries: Vec<(String, Owner)> = Vec::new();
+    for (key, owner) in read_owners(host, home) {
+        seen_keys.insert(key.clone());
+        entries.push((key, owner));
+    }
+    if let Ok(dirs) = host.fs.read_dir(&home.path("build/cargo/dirs")) {
+        for entry in dirs {
+            if !entry.is_dir || seen_keys.contains(&entry.name) {
+                continue;
+            }
+            let dir = home.path("build/cargo/dirs").join(&entry.name);
+            entries.push((
+                entry.name.clone(),
+                Owner {
+                    v: 1,
+                    checkout_id: String::new(),
+                    root: String::new(),
+                    session: None,
+                    toolchain_id: String::new(),
+                    target: String::new(),
+                    last_used_ms: dir_mtime_ms(&dir),
+                    bytes: trash::tree_bytes(&dir),
+                    packages: BTreeMap::new(),
+                },
+            ));
+        }
+    }
+    // Newest first.
+    entries.sort_by(|a, b| {
+        b.1.last_used_ms
+            .cmp(&a.1.last_used_ms)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let matching: Vec<(String, Owner)> = entries
+        .iter()
+        .filter(|(_, owner)| match scope_checkout {
+            None => true,
+            Some((checkout_id, root)) => {
+                (!owner.checkout_id.is_empty() && owner.checkout_id == checkout_id)
+                    || paths_match(host, &owner.root, root)
+            }
+        })
+        .cloned()
+        .collect();
+
+    let keep = keep_latest.unwrap_or(0);
+    let mut surviving_checkouts: BTreeSet<String> = entries
+        .iter()
+        .filter(|(k, _)| !matching.iter().skip(keep).any(|(mk, _)| mk == k))
+        .filter(|(_, o)| !o.checkout_id.is_empty())
+        .map(|(_, o)| o.checkout_id.clone())
+        .collect();
+
+    for (key, owner) in matching.into_iter().skip(keep) {
+        let dir = home.path("build/cargo/dirs").join(&key);
+        let size = trash::tree_bytes(&dir);
+        if dry_run {
+            if dir.exists() || build_dir::owner_path(home, &key).exists() {
+                report.cargo.removed += 1;
+                report.cargo.bytes = report.cargo.bytes.saturating_add(size);
+            }
+            continue;
+        }
+        let lock = crate::build_lock_path(home, &key);
+        let Some(handle) = try_lock_with(host.fs, &lock, LockMode::Exclusive)? else {
+            report.cargo.skipped_busy += 1;
+            if !owner.checkout_id.is_empty() {
+                surviving_checkouts.insert(owner.checkout_id);
+            }
+            continue;
+        };
+        let trashed = trash::trash_now(host, home, &dir, &format!("build-{key}"))?;
+        let _ = host.fs.remove_file(&build_dir::owner_path(home, &key));
+        drop(handle);
+        if let Some(trashed) = trashed {
+            trash::remove_tree(&trashed);
+        }
+        report.cargo.removed += 1;
+        report.cargo.bytes = report.cargo.bytes.saturating_add(size);
+    }
+
+    // Remove unreferenced per-checkout cargo-homes within scope.
+    let cargo_homes = home.path("build/cargo-homes");
+    if let Ok(home_entries) = host.fs.read_dir(&cargo_homes) {
+        for entry in home_entries {
+            let cid = &entry.name;
+            let in_scope = match scope_checkout {
+                None => !surviving_checkouts.contains(cid),
+                Some((checkout_id, _)) => cid == checkout_id && !surviving_checkouts.contains(cid),
+            };
+            if !in_scope {
+                continue;
+            }
+            let path = cargo_homes.join(cid);
+            let size = trash::tree_bytes(&path);
+            if dry_run {
+                report.cargo.removed += 1;
+                report.cargo.bytes = report.cargo.bytes.saturating_add(size);
+            } else if let Some(trashed) =
+                trash::trash_now(host, home, &path, &format!("cargo-home-{cid}"))?
+            {
+                trash::remove_tree(&trashed);
+                report.cargo.removed += 1;
+                report.cargo.bytes = report.cargo.bytes.saturating_add(size);
+            }
+        }
+    }
+
+    // 2. Vendor dirs (only `--all` without `--keep-latest N > 0`).
+    if scope_checkout.is_none() && keep == 0 {
+        let mut ids: BTreeSet<String> = ["build/vendor/dirs", "build/vendor/used"]
+            .into_iter()
+            .filter_map(|sub| host.fs.read_dir(&home.path(sub)).ok())
+            .flatten()
+            .map(|e| e.name)
+            .filter(|id| {
+                id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
+            .collect();
+        if !ids.is_empty() {
+            if dry_run {
+                for id in ids {
+                    let top = vendor::dir(home, &id);
+                    let size = trash::tree_bytes(&top);
+                    report.vendor.removed += 1;
+                    report.vendor.bytes = report.vendor.bytes.saturating_add(size);
+                }
+            } else {
+                let guard = cas.lock_roots()?;
+                let mut to_delete: Vec<PathBuf> = Vec::new();
+                for id in std::mem::take(&mut ids) {
+                    let lock = crate::vendor_lock_path(home, &id);
+                    let Some(handle) = try_lock_with(host.fs, &lock, LockMode::Exclusive)? else {
+                        report.vendor.skipped_busy += 1;
+                        continue;
+                    };
+                    let top = vendor::dir(home, &id);
+                    let size = trash::tree_bytes(&top);
+                    let trashed = trash::trash_now(host, home, &top, &format!("vendor-{id}"))?;
+                    guard.release(&vendor::root_id(&id)?)?;
+                    let _ = host
+                        .fs
+                        .remove_file(&home.path("build/vendor/used").join(&id));
+                    let _ = host
+                        .fs
+                        .remove_file(&crate::vendor_stat::entry_path(home, &id));
+                    drop(handle);
+                    if let Some(trashed) = trashed {
+                        to_delete.push(trashed);
+                    }
+                    report.vendor.removed += 1;
+                    report.vendor.bytes = report.vendor.bytes.saturating_add(size);
+                }
+                drop(guard);
+                for trashed in to_delete {
+                    trash::remove_tree(&trashed);
+                }
+            }
+        }
+    }
+
+    Ok(report)
 }

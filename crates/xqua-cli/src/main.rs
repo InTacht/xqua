@@ -11,6 +11,7 @@ use xqua_os::Host;
 
 mod agents;
 mod build;
+mod clean;
 mod daemon;
 mod doctor;
 mod events;
@@ -65,6 +66,8 @@ enum Cmd {
     Doctor(doctor::DoctorArgs),
     /// Manage the content-addressed store.
     Store(store::StoreArgs),
+    /// Clean workspace or home build caches.
+    Clean(clean::CleanArgs),
     /// Manage bare repository stores.
     Repo(repo::RepoArgs),
     /// Manage workspaces.
@@ -169,6 +172,14 @@ fn main() -> anyhow::Result<()> {
             let result =
                 open_home(&host, timeout_ns).and_then(|home| store::run(&home, &host, &args));
             output::finish(command, json, result);
+            Ok(())
+        }
+        Cmd::Clean(args) => {
+            let json = args.json;
+            let host = Host::real();
+            let result =
+                open_home(&host, timeout_ns).and_then(|home| clean::run(&home, &host, &args));
+            output::finish("clean", json, result);
             Ok(())
         }
         Cmd::Repo(args) => {

@@ -1273,10 +1273,45 @@ impl<'a> Cas<'a> {
 
     // GC.
 
-    /// Mark reachable keys from roots, trees, and evidence.
-    fn mark(&self) -> Result<BTreeSet<String>> {
+    /// Expand newly discovered tree hashes into `state.marked`, once per tree.
+    fn expand_trees<I>(&self, state: &mut GcMarkState, keys: I)
+    where
+        I: IntoIterator<Item = String>,
+    {
         let fs = self.host.fs;
-        let mut marked = BTreeSet::new();
+        let mut trees = Vec::new();
+        for key in keys {
+            if !state.expanded_trees.contains(&key)
+                && fs.metadata(&self.object_path("tree", &key)).is_ok()
+            {
+                trees.push(key);
+            }
+        }
+        while let Some(tree) = trees.pop() {
+            if !state.expanded_trees.insert(tree.clone()) {
+                continue;
+            }
+            if let Ok(bytes) = fs.read(&self.object_path("tree", &tree))
+                && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+                && let Some(entries) = value.get("entries").and_then(Value::as_array)
+            {
+                for entry in entries {
+                    if let Some(blob) = entry.get("blob").and_then(Value::as_str) {
+                        state.marked.insert(blob.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Mark initially reachable keys from roots, trees, and evidence.
+    ///
+    /// `state/roots.lock` is held Shared for the whole sweep, so roots and
+    /// their trees are read once; evidence can append under rank 80 mid-sweep
+    /// and is checked incrementally via `GcMarkState::refresh_evidence`.
+    fn mark_initial(&self) -> Result<GcMarkState> {
+        let fs = self.host.fs;
+        let mut state = GcMarkState::default();
         if let Ok(entries) = fs.read_dir(&self.roots_dir()) {
             for entry in entries {
                 if entry.is_dir {
@@ -1289,52 +1324,16 @@ impl<'a> Cas<'a> {
                 {
                     for key in keys {
                         if let Some(text) = key.as_str() {
-                            marked.insert(text.to_string());
+                            state.marked.insert(text.to_string());
                         }
                     }
                 }
             }
         }
-        // Trees pull in their blob entries.
-        let mut trees: Vec<String> = marked
-            .iter()
-            .filter(|key| fs.metadata(&self.object_path("tree", key)).is_ok())
-            .cloned()
-            .collect();
-        while let Some(tree) = trees.pop() {
-            if let Ok(bytes) = fs.read(&self.object_path("tree", &tree))
-                && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
-                && let Some(entries) = value.get("entries").and_then(Value::as_array)
-            {
-                for entry in entries {
-                    if let Some(blob) = entry.get("blob").and_then(Value::as_str) {
-                        marked.insert(blob.to_string());
-                    }
-                }
-            }
-        }
-        // Evidence records reference CAS keys in their outputs.
-        if let Ok(entries) = fs.read_dir(&self.home.path("evidence/records")) {
-            for entry in entries {
-                if entry.is_dir {
-                    continue;
-                }
-                let path = self.home.path("evidence/records").join(&entry.name);
-                if let Ok(bytes) = fs.read(&path)
-                    && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
-                {
-                    collect_hex(&value, &mut marked);
-                }
-            }
-        }
-        let log = crate::journal::Journal::new(self.home, self.host)
-            .peek(None, &|k| k == crate::journal::Kind::Evidence)?;
-        for frame in log.frames {
-            if frame.kind == crate::journal::Kind::Evidence {
-                collect_hex(&frame.body, &mut marked);
-            }
-        }
-        Ok(marked)
+        let initial: Vec<String> = state.marked.iter().cloned().collect();
+        self.expand_trees(&mut state, initial);
+        state.refresh_evidence(self)?;
+        Ok(state)
     }
 
     /// Sweep unreachable blobs, trees, and packs older than the grace period.
@@ -1358,7 +1357,7 @@ impl<'a> Cas<'a> {
         let config = self.home.config(self.host)?;
         let grace_ms = config.gc_grace_secs.saturating_mul(1000);
         let now = self.host.clock.wall_ms();
-        let marked = self.mark()?;
+        let mut mark_state = self.mark_initial()?;
         let mut report = GcReport {
             dry_run,
             ..GcReport::default()
@@ -1366,7 +1365,7 @@ impl<'a> Cas<'a> {
 
         for kind in ["blob", "tree"] {
             for (key, path) in self.list_objects(kind)? {
-                if marked.contains(&key) {
+                if mark_state.marked.contains(&key) {
                     continue;
                 }
                 let meta = fs
@@ -1384,15 +1383,11 @@ impl<'a> Cas<'a> {
                 {
                     // Roots are frozen for the whole sweep (shared rank 20),
                     // but an evidence append takes only the rank-80 log lock
-                    // and can land mid-sweep. Re-derive the mark after the
-                    // candidate lock so a reference that was durable before
-                    // this decision is always seen. A reference made after
-                    // this point is a late registration against an
-                    // already-unreachable, past-grace object; it cannot be
-                    // observed by any mark, so the same rule that protects a
-                    // late root applies: retain the key while it is in use.
-                    let fresh = self.mark()?;
-                    if fresh.contains(&key) {
+                    // and can land mid-sweep. Incrementally check newly added
+                    // evidence after taking the candidate lock so any durable
+                    // reference made before this decision is always seen.
+                    mark_state.refresh_evidence(self)?;
+                    if mark_state.marked.contains(&key) {
                         continue;
                     }
                     self.move_to_trash(&path, &key)?;
@@ -1413,7 +1408,7 @@ impl<'a> Cas<'a> {
                 Ok(bytes) => bytes,
                 Err(_) => continue,
             };
-            if pack_has_marked(&bytes, &marked) {
+            if pack_has_marked(&bytes, &mark_state.marked) {
                 continue;
             }
             report.candidates.push(format!("pack:{pack}"));
@@ -1426,15 +1421,15 @@ impl<'a> Cas<'a> {
             {
                 // The pack is append-only and mutable, so re-read it under the
                 // exclusive lock; an append that finished after the first read
-                // may have added a marked record. Re-derive the mark for the
-                // same reason as the object loop: an evidence append that
-                // became durable during the sweep must protect its key.
+                // may have added a marked record. Incrementally refresh evidence
+                // for the same reason as the object loop: an evidence append
+                // that became durable during the sweep must protect its key.
                 let fresh = match fs.read(&pack_path) {
                     Ok(bytes) => bytes,
                     Err(_) => continue,
                 };
-                let fresh_marked = self.mark()?;
-                if pack_has_marked(&fresh, &fresh_marked) {
+                mark_state.refresh_evidence(self)?;
+                if pack_has_marked(&fresh, &mark_state.marked) {
                     continue;
                 }
                 self.move_to_trash(&pack_path, &format!("pack-{pack}"))?;
@@ -1722,6 +1717,51 @@ fn old_enough(now: u64, modified_ms: Option<u64>, grace_ms: u64) -> bool {
         return true;
     };
     now.saturating_sub(modified) >= grace_ms
+}
+
+#[derive(Default)]
+struct GcMarkState {
+    marked: BTreeSet<String>,
+    expanded_trees: BTreeSet<String>,
+    seen_evidence: BTreeSet<String>,
+    journal_cursor: Option<crate::journal::Cursor>,
+}
+
+impl GcMarkState {
+    fn refresh_evidence(&mut self, cas: &Cas<'_>) -> Result<()> {
+        let fs = cas.host.fs;
+        let mut new_keys = BTreeSet::new();
+        if let Ok(entries) = fs.read_dir(&cas.home.path("evidence/records")) {
+            for entry in entries {
+                if entry.is_dir || self.seen_evidence.contains(&entry.name) {
+                    continue;
+                }
+                let path = cas.home.path("evidence/records").join(&entry.name);
+                if let Ok(bytes) = fs.read(&path)
+                    && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+                {
+                    collect_hex(&value, &mut new_keys);
+                    self.seen_evidence.insert(entry.name);
+                }
+            }
+        }
+        let log = crate::journal::Journal::new(cas.home, cas.host)
+            .peek(self.journal_cursor.clone(), &|k| {
+                k == crate::journal::Kind::Evidence
+            })?;
+        self.journal_cursor = log.cursor;
+        for frame in log.frames {
+            if frame.kind == crate::journal::Kind::Evidence {
+                collect_hex(&frame.body, &mut new_keys);
+            }
+        }
+        let unseen: Vec<String> = new_keys
+            .into_iter()
+            .filter(|key| self.marked.insert(key.clone()))
+            .collect();
+        cas.expand_trees(self, unseen);
+        Ok(())
+    }
 }
 
 fn collect_hex(value: &Value, out: &mut BTreeSet<String>) {

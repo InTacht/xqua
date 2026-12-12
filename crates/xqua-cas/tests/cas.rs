@@ -1002,12 +1002,14 @@ fn test_cas_floor_torn_frames_above_floor_cut() {
     assert!(cas.verify(true).expect("verify").ok());
 }
 
-/// A `SimFs` that counts file writes and fsyncs.
+/// A `SimFs` that counts file writes, fsyncs, and read calls.
 struct CountingFs {
     inner: SimFs,
     writes: AtomicU64,
     syncs: AtomicU64,
     read_bytes: AtomicU64,
+    roots_read_dirs: AtomicU64,
+    tree_reads: AtomicU64,
     /// Pack range reads to let through before `range_faults` apply.
     range_skips: AtomicU64,
     /// Pack range reads that fail next.
@@ -1046,6 +1048,9 @@ impl Fs for CountingFs {
         if is_pack(p) && take_one(&self.read_faults) {
             return Err(std::io::Error::other("injected pack read fault"));
         }
+        if p.components().any(|c| c.as_os_str() == "trees") {
+            self.tree_reads.fetch_add(1, Ordering::SeqCst);
+        }
         let bytes = self.inner.read(p)?;
         self.read_bytes
             .fetch_add(bytes.len() as u64, Ordering::SeqCst);
@@ -1062,6 +1067,9 @@ impl Fs for CountingFs {
         self.inner.open_read(p)
     }
     fn read_dir(&self, p: &std::path::Path) -> std::io::Result<Vec<xqua_os::DirEntry>> {
+        if p.ends_with("state/roots") {
+            self.roots_read_dirs.fetch_add(1, Ordering::SeqCst);
+        }
         self.inner.read_dir(p)
     }
     fn metadata(&self, p: &std::path::Path) -> std::io::Result<xqua_os::Meta> {
@@ -1121,6 +1129,8 @@ fn counting_fixture() -> (CountingFs, SimClock, SimFaults, Home) {
         writes: AtomicU64::new(0),
         syncs: AtomicU64::new(0),
         read_bytes: AtomicU64::new(0),
+        roots_read_dirs: AtomicU64::new(0),
+        tree_reads: AtomicU64::new(0),
         range_skips: AtomicU64::new(0),
         range_faults: AtomicU64::new(0),
         read_faults: AtomicU64::new(0),
@@ -1973,4 +1983,96 @@ fn test_tree_entry_path_validation_and_cas_enforcement() {
         f.fs.metadata(&poisoned_path).is_err(),
         "quarantined by verify"
     );
+}
+
+#[test]
+fn test_gc_marks_roots_and_trees_once_across_many_candidates() {
+    let (fs, clock, faults, home) = counting_fixture();
+    let mut cfg = fs
+        .inner
+        .create_writer(&home.path("config.toml"), FileMode::Private)
+        .expect("cfg");
+    cfg.write_all(b"[gc]\nbudget_bytes = 10737418240\ngrace_secs = 0\n")
+        .expect("write cfg");
+    drop(cfg);
+    let host = Host {
+        fs: &fs,
+        clock: &clock,
+        fp: &faults,
+    };
+    let cas = Cas::new(&home, &host);
+
+    // 1 rooted tree referencing 20 live blobs.
+    let mut entries = Vec::new();
+    let mut live_blobs = Vec::new();
+    for i in 0..20u32 {
+        let payload = format!("live-blob-{i:04}");
+        let key = cas.put_blob(payload.as_bytes()).expect("live blob");
+        entries.push(json!({
+            "path": format!("f{i:04}.txt"),
+            "kind": "file",
+            "size": payload.len(),
+            "blob": key.as_str(),
+            "exec": false,
+        }));
+        live_blobs.push(key);
+    }
+    let manifest = canonical_json(&json!({"v": 1, "entries": entries})).expect("manifest");
+    let tree = cas.put_tree(&manifest).expect("put tree");
+    cas.retain(
+        &RootId::parse("live-tree").expect("root id"),
+        &[tree.to_string()],
+    )
+    .expect("retain");
+
+    // 200 unreachable blobs older than grace (grace_secs = 0).
+    let mut dead_blobs = Vec::new();
+    for i in 0..200u32 {
+        let payload = format!("dead-blob-{i:04}");
+        dead_blobs.push(cas.put_blob(payload.as_bytes()).expect("dead blob"));
+    }
+
+    // Seed an evidence frame in the journal referencing one extra live blob.
+    let ev_blob = cas.put_blob(b"evidence-pinned").expect("ev blob");
+    let journal = xqua_cas::journal::Journal::new(&home, &host);
+    let mut drafted = false;
+    let appended = journal
+        .append(&mut |tail| {
+            if drafted {
+                return Ok(None);
+            }
+            drafted = true;
+            let seq = tail.vs + 1;
+            Ok(Some(xqua_cas::journal::Draft::evidence(
+                "ev-1",
+                json!({"id": "ev-1", "seq": seq, "prev": tail.vid, "body": {"blob": ev_blob.as_str()}}),
+            )))
+        })
+        .expect("append evidence");
+    xqua_cas::journal::commit(&fs, &appended).expect("commit evidence");
+
+    fs.roots_read_dirs.store(0, Ordering::SeqCst);
+    fs.tree_reads.store(0, Ordering::SeqCst);
+    clock.advance_ms(1_000);
+
+    let report = cas.gc(false).expect("gc");
+    assert_eq!(report.removed.len(), 200, "all 200 dead blobs removed");
+    assert_eq!(
+        fs.roots_read_dirs.load(Ordering::SeqCst),
+        1,
+        "roots dir must be scanned once per gc(), not per candidate"
+    );
+    assert_eq!(
+        fs.tree_reads.load(Ordering::SeqCst),
+        1,
+        "rooted tree manifest must be read once per gc(), not per candidate"
+    );
+    assert!(cas.get_tree(&tree).is_ok());
+    for live in &live_blobs {
+        assert!(cas.get_blob(live).is_ok());
+    }
+    assert!(cas.get_blob(&ev_blob).is_ok());
+    for dead in &dead_blobs {
+        assert!(cas.get_blob(dead).is_err());
+    }
 }

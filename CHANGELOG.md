@@ -7,12 +7,18 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Added
+
+- `xqua-cli`, `xqua-engine`, and `xqua-bridge`: add `xqua clean` (`--all`, `--keep-latest <N>`, `--in <SESSION>`, `--dry-run`, `--json`) to reclaim workspace or home-wide build caches (`engine`, `shared`, `cargo`, `vendor`, idle `actions`, orphan `scratch`, pending trash, and workspace `target/`) immediately after releasing locks, and add per-slot `generations.json` tracking with automatic superseded-artifact pruning inside active engine directories (#61).
+
 ### Changed
 
 - `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/notices.py`, `Makefile`, and `AGENTS.md`: migrate the portable CI matrix (`ubuntu-24.04-arm`, `macos-15`, `windows-2022`), release archive builds and notice checks, `THIRD_PARTY_NOTICES.md` generation (from `Cargo.lock` and `xqua` CAS, with `scripts/test_notices.py`), and `Makefile` targets off raw `cargo` to released `xqua`.
+- `xqua-home`, `xqua-engine`, `xqua-bridge`, and `xqua-build`: enforce `[gc].budget_bytes` across effective engine-dir, shared-store, bridge-build, and joint build ceilings (including single active engine dirs) and reclaim scheduler-owned `build/scratch/<key>` directories upon action completion (#61).
 
 ### Fixed
 
+- `xqua-cas`: eliminate quadratic $O(N \cdot (T + J))$ re-marking in `Cas::gc()` by marking frozen roots and reachable trees once under Shared rank 20 and incrementally checking newly appended `evidence/records/*` and `Kind::Evidence` journal frames under candidate locks (#61).
 - `xqua-engine`: append `<toolchain>/bin` after caller `PATH` in Windows `test_binary_env` so test binaries find toolchain DLLs without shadowing rustup proxies in `~/.cargo/bin`.
 
 ## [0.3.2] - 2026-12-11

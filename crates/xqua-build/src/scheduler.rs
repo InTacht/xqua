@@ -370,9 +370,15 @@ impl<'a> Scheduler<'a> {
         };
 
         // TMPDIR is key-derived, or fixed by the caller, and never enters the
-        // key.
-        let scratch =
-            scratch.unwrap_or_else(|| self.home.path("build/scratch").join(&key.key).join("tmp"));
+        // key. When the scheduler owns the directory, reclaim it after the run.
+        let (owned_scratch, scratch) = match scratch {
+            Some(path) => (None, path),
+            None => {
+                let dir = self.home.path("build/scratch").join(&key.key);
+                let tmp = dir.join("tmp");
+                (Some(dir), tmp)
+            }
+        };
         self.host
             .fs
             .create_dir_all(&scratch)
@@ -424,7 +430,11 @@ impl<'a> Scheduler<'a> {
             },
             cancel,
             sink,
-        )?;
+        );
+        if let Some(dir) = owned_scratch {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let run = run?;
         // The group is reaped and both pipes reached EOF,
         // so the CPU slot (rank 35) is released before the result is stored.
         // The action lock (rank 28) stays held until the record is durable
