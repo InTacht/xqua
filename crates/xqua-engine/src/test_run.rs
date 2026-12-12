@@ -16,8 +16,9 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use xqua_build::{
-    CancelToken, EphemeralOutcome, EphemeralRequest, EphemeralStdio, ProcessOutcome, Scheduler,
-    Sink, Stream,
+    CancelToken, DiagnosticLevel, DiagnosticSpan, DiagnosticSummary, EphemeralOutcome,
+    EphemeralRequest, EphemeralStdio, ProcessOutcome, Scheduler, Sink, Stream,
+    parse_libtest_failure_diffs,
 };
 use xqua_os::{Error, Host, Result};
 
@@ -44,6 +45,69 @@ pub(crate) struct TestRunOutcome {
     pub(crate) exit: i32,
     pub(crate) state: &'static str,
     pub(crate) summary: TestSummary,
+    pub(crate) diagnostics: Vec<DiagnosticSummary>,
+    pub(crate) fallback_stderr: String,
+}
+
+fn parse_panic_location(ws_root: &Path, loc: &str) -> Option<DiagnosticSpan> {
+    let mut parts = loc.rsplitn(3, ':');
+    let col = parts.next()?.parse::<u32>().ok()?;
+    let line = parts.next()?.parse::<u32>().ok()?;
+    let raw_file = parts.next()?;
+    if raw_file.is_empty() {
+        return None;
+    }
+    let (file, _) = crate::diag::normalize_diag_file(ws_root, raw_file);
+    Some(DiagnosticSpan {
+        file,
+        line_start: line,
+        col_start: col,
+        line_end: line,
+        col_end: col,
+        label: None,
+    })
+}
+
+fn collect_suite_failure_diagnostics(
+    ws_root: &Path,
+    suite_label: &str,
+    unit_label: Option<String>,
+    outcome: &EphemeralOutcome,
+    out_diags: &mut Vec<DiagnosticSummary>,
+    out_fallback: &mut String,
+) {
+    let diffs = parse_libtest_failure_diffs(suite_label, &outcome.stdout, &outcome.stderr);
+    if !diffs.is_empty() {
+        for diff in diffs {
+            let primary_span = diff
+                .panic_location
+                .as_deref()
+                .and_then(|loc| parse_panic_location(ws_root, loc));
+            let primary_message = diff.message.clone();
+            out_diags.push(DiagnosticSummary {
+                level: DiagnosticLevel::Error,
+                code: None,
+                primary_span,
+                primary_message,
+                fix_applicability: None,
+                suggested_replacement: None,
+                secondary_count: 0,
+                duplicate_count: 1,
+                unit: unit_label.clone(),
+                test_diff: Some(diff),
+            });
+        }
+    } else {
+        let stderr = String::from_utf8_lossy(&outcome.stderr);
+        if !stderr.trim().is_empty() {
+            crate::diag::append_fallback_stderr(out_fallback, &stderr);
+        } else {
+            let stdout = String::from_utf8_lossy(&outcome.stdout);
+            if !stdout.trim().is_empty() {
+                crate::diag::append_fallback_stderr(out_fallback, &stdout);
+            }
+        }
+    }
 }
 
 struct NullSink;
@@ -393,6 +457,8 @@ pub(crate) fn run(
             exit: 0,
             state: "exited",
             summary,
+            diagnostics: Vec::new(),
+            fallback_stderr: String::new(),
         });
     }
     // Flush any deferred WAL journal frames on the coordinator thread before
@@ -435,6 +501,8 @@ pub(crate) fn run(
     let workers = effective_workers(plan.jobs, plan.args.sequential, suites.len());
     let mut failure: Option<(i32, &'static str)> = None;
     let mut stopped = false;
+    let mut diagnostics = Vec::new();
+    let mut fallback_stderr = String::new();
 
     if !suites.is_empty() {
         if workers == 1 {
@@ -487,6 +555,15 @@ pub(crate) fn run(
                 summary.failed += parsed.failed;
                 summary.ignored += parsed.ignored;
                 if let Some((exit, state, _)) = map_failure(outcome.outcome) {
+                    let unit_label = graph.label(spec.unit);
+                    collect_suite_failure_diagnostics(
+                        &plan.inputs.workspace_root,
+                        &unit_label,
+                        Some(unit_label.clone()),
+                        &outcome,
+                        &mut diagnostics,
+                        &mut fallback_stderr,
+                    );
                     if !parsed.failing.is_empty() {
                         eprintln!(
                             "error: test failed, failing tests: {}",
@@ -515,6 +592,8 @@ pub(crate) fn run(
                 workers,
                 json_output,
                 &mut summary,
+                &mut diagnostics,
+                &mut fallback_stderr,
             )?;
             failure = par_failure;
             stopped = par_stopped;
@@ -542,6 +621,8 @@ pub(crate) fn run(
                 &mut summary,
                 &mut failure,
                 &mut stopped,
+                &mut diagnostics,
+                &mut fallback_stderr,
             )?;
             if stopped {
                 break;
@@ -554,6 +635,8 @@ pub(crate) fn run(
         exit,
         state,
         summary,
+        diagnostics,
+        fallback_stderr,
     })
 }
 
@@ -570,6 +653,8 @@ fn run_parallel_suites(
     workers: u32,
     json_output: bool,
     summary: &mut TestSummary,
+    diagnostics: &mut Vec<DiagnosticSummary>,
+    fallback_stderr: &mut String,
 ) -> Result<(Option<(i32, &'static str)>, bool)> {
     let graph = &plan.graph;
     let (ev_tx, ev_rx) = mpsc::channel::<RunnerEvent>();
@@ -683,6 +768,15 @@ fn run_parallel_suites(
                         summary.failed += parsed.failed;
                         summary.ignored += parsed.ignored;
                         if let Some((exit, state, false)) = map_failure(outcome.outcome) {
+                            let unit_label = graph.label(suites[suite_idx].unit);
+                            collect_suite_failure_diagnostics(
+                                &plan.inputs.workspace_root,
+                                &unit_label,
+                                Some(unit_label.clone()),
+                                &outcome,
+                                diagnostics,
+                                fallback_stderr,
+                            );
                             primary_failure.get_or_insert((exit, state));
                             if !plan.args.no_fail_fast {
                                 stop_dispatch.store(true, Ordering::Release);
@@ -729,6 +823,8 @@ fn run_doctest(
     summary: &mut TestSummary,
     failure: &mut Option<(i32, &'static str)>,
     stopped: &mut bool,
+    diagnostics: &mut Vec<DiagnosticSummary>,
+    fallback_stderr: &mut String,
 ) -> Result<()> {
     eprintln!("   Doc-tests {}", dt.crate_name);
     let inv = rustc_args::rustdoc_invocation(plan, layout, dt, runs, outs);
@@ -754,6 +850,16 @@ fn run_doctest(
     summary.doctests_passed += parsed.passed;
     summary.doctests_failed += parsed.failed;
     if let Some((exit, state, _)) = map_failure(outcome.outcome) {
+        let pkg = &plan.graph.packages[dt.pkg].manifest;
+        let unit_label = format!("{} {} (doctest)", pkg.name, pkg.version);
+        collect_suite_failure_diagnostics(
+            &plan.inputs.workspace_root,
+            &unit_label,
+            Some(unit_label.clone()),
+            &outcome,
+            diagnostics,
+            fallback_stderr,
+        );
         if !parsed.failing.is_empty() {
             eprintln!(
                 "error: doctest failed, failing tests: {}",
@@ -898,5 +1004,65 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         assert!(!stop2.load(Ordering::Acquire));
         assert!(!cancel2.is_cancelled());
         assert!(rx2.try_recv().is_err());
+    }
+
+    #[test]
+    fn test_collect_suite_failure_diagnostics() {
+        let ws = Path::new("/ws");
+        let outcome = EphemeralOutcome {
+            outcome: ProcessOutcome::Exited { exit: 101 },
+            stdout: b"running 1 test\ntest tests::adds_two ... FAILED\n\nfailures:\n\n---- tests::adds_two stdout ----\n\nthread 'tests::adds_two' panicked at /xq/ws/a/src/lib.rs:10:9:\nassertion `left == right` failed\n  left: 4\n right: 5\n\nfailures:\n    tests::adds_two\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n".to_vec(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            duration_ms: 1,
+            sandbox: "off".to_string(),
+        };
+        let mut diags = Vec::new();
+        let mut fallback = String::new();
+        collect_suite_failure_diagnostics(
+            ws,
+            "a 0.1.0 (lib test)",
+            Some("a 0.1.0 (lib test)".to_string()),
+            &outcome,
+            &mut diags,
+            &mut fallback,
+        );
+        assert!(fallback.is_empty());
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].level, DiagnosticLevel::Error);
+        assert_eq!(
+            diags[0]
+                .primary_span
+                .as_ref()
+                .map(|s| (&s.file[..], s.line_start, s.col_start)),
+            Some(("a/src/lib.rs", 10, 9))
+        );
+        let diff = diags[0].test_diff.as_ref().unwrap();
+        assert_eq!(diff.left.as_deref(), Some("4"));
+        assert_eq!(diff.right.as_deref(), Some("5"));
+
+        // Non-libtest harness failure populates fallback_stderr instead of diags.
+        let harness_false = EphemeralOutcome {
+            outcome: ProcessOutcome::Exited { exit: 1 },
+            stdout: Vec::new(),
+            stderr: b"\x1b[31mcustom harness aborted\x1b[0m\n".to_vec(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            duration_ms: 1,
+            sandbox: "off".to_string(),
+        };
+        let mut diags2 = Vec::new();
+        let mut fallback2 = String::new();
+        collect_suite_failure_diagnostics(
+            ws,
+            "a 0.1.0 (test custom)",
+            Some("a 0.1.0 (test custom)".to_string()),
+            &harness_false,
+            &mut diags2,
+            &mut fallback2,
+        );
+        assert!(diags2.is_empty());
+        assert_eq!(fallback2, "custom harness aborted\n");
     }
 }

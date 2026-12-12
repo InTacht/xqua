@@ -32,6 +32,7 @@ use crate::{
     build::{self, BridgeCli},
     doctor::{self, DoctorArgs},
     evidence::{self, EvidenceArgs, EvidenceCmd},
+    fix::{self, FixArgs},
     fmt::{self, FmtArgs},
     intel::{self, IntelArgs, IntelCmd},
     run::{self, RunArgs, path_contains},
@@ -263,6 +264,11 @@ impl CliMcpHandler {
         args: &BTreeMap<String, Value>,
     ) -> DispatchResult {
         let op = op.ok_or_else(|| ToolCallError::InvalidParams("missing `op`".to_string()))?;
+        if op != "fix" && (args.contains_key("clippy") || args.contains_key("dry_run")) {
+            return Err(ToolCallError::InvalidParams(format!(
+                "`clippy` and `dry_run` are only supported for op `fix`, not `{op}`"
+            )));
+        }
         let session = opt_str(args, "session");
         let explicit_cwd = opt_str(args, "cwd");
         let packages = opt_str_vec(args, "packages");
@@ -281,6 +287,63 @@ impl CliMcpHandler {
                     "invalid package name `{pkg}`: must be non-empty and must not start with `-`"
                 )));
             }
+        }
+
+        if op == "fix" {
+            if no_run {
+                return Err(ToolCallError::InvalidParams(
+                    "`no_run` is not supported for op `fix`".to_string(),
+                ));
+            }
+            if release {
+                return Err(ToolCallError::InvalidParams(
+                    "`release` is not supported for op `fix`".to_string(),
+                ));
+            }
+            if !extra_args.is_empty() {
+                return Err(ToolCallError::InvalidParams(
+                    "`extra_args` is not supported for op `fix`".to_string(),
+                ));
+            }
+            if via == "cargo" {
+                return Ok(Err(Error::operational(
+                    "conformance.unsupported",
+                    "xqua fix requires native engine",
+                )));
+            }
+            let clippy = opt_bool(args, "clippy").unwrap_or(false);
+            let dry_run = opt_bool(args, "dry_run").unwrap_or(false);
+            return Ok((|| {
+                let home = self.open_home(host)?;
+                let call_cwd = resolve_call_cwd(
+                    &home,
+                    host,
+                    &self.base_cwd,
+                    explicit_cwd.as_deref(),
+                    session.as_deref(),
+                )?;
+                let fix_args = FixArgs {
+                    input: session,
+                    machine_applicable: true,
+                    clippy,
+                    affected,
+                    base,
+                    dry_run,
+                    packages,
+                    workspace,
+                    all_targets: false,
+                    lib: false,
+                    bins: false,
+                    tests: false,
+                    json: true,
+                };
+                let (data, exit) = fix::run_in(&home, host, &fix_args, &call_cwd)?;
+                if exit == 0 {
+                    Ok(ToolOutcome::Ok { data })
+                } else {
+                    Ok(ToolOutcome::NonZeroExit { exit, data })
+                }
+            })());
         }
 
         // M4 + Section 5: reject reserved flags in extra_args before `--`.
@@ -764,6 +827,11 @@ fn project_build_data(
     let cap = detail.excerpt_budget();
 
     if is_native {
+        let fallback_stderr = raw
+            .as_object_mut()
+            .and_then(|map| map.remove("fallback_stderr"))
+            .and_then(|v| v.as_str().map(str::to_string))
+            .filter(|s| !s.is_empty());
         let mut failed_units = Vec::new();
         let mut failed_keys = Vec::new();
         if let Some(units) = raw
@@ -783,7 +851,12 @@ fn project_build_data(
             }
         }
         let excerpt = if exit != 0 {
-            collect_native_stderr_excerpt(&cas, &failed_keys, cap)
+            if let Some(fb) = fallback_stderr {
+                let (prefix, omitted) = truncate_utf8(&fb, cap);
+                Some((prefix.to_string(), omitted))
+            } else {
+                collect_native_stderr_excerpt(&cas, &failed_keys, cap)
+            }
         } else {
             None
         };
@@ -803,6 +876,7 @@ fn project_build_data(
                 "shared_hits",
                 "executed_portable",
                 "diagnosis",
+                "diagnostics",
                 "tests",
                 "affected",
             ] {
@@ -884,6 +958,15 @@ fn project_build_data(
     }
 }
 
+fn is_rustc_json_message(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with('{')
+        && serde_json::from_str::<Value>(trimmed)
+            .ok()
+            .and_then(|v| v.get("$message_type").and_then(Value::as_str).map(|_| ()))
+            .is_some()
+}
+
 fn collect_native_stderr_excerpt(
     cas: &Cas<'_>,
     action_keys: &[String],
@@ -899,13 +982,23 @@ fn collect_native_stderr_excerpt(
             && let Ok(bytes) = cas.get_blob(&blob_key)
             && !bytes.is_empty()
         {
-            if !combined.is_empty() {
-                combined.push('\n');
+            let text = String::from_utf8_lossy(&bytes);
+            for line in text.lines() {
+                if is_rustc_json_message(line) {
+                    continue;
+                }
+                let clean = xqua_build::strip_ansi_escapes(line);
+                if clean.trim().is_empty() && combined.is_empty() {
+                    continue;
+                }
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(&clean);
             }
-            combined.push_str(&String::from_utf8_lossy(&bytes));
         }
     }
-    if combined.is_empty() {
+    if combined.trim().is_empty() {
         return None;
     }
     let (prefix, omitted) = truncate_utf8(&combined, max_bytes);

@@ -7,7 +7,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     time::Duration,
@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use xqua_bridge::{Note, Purpose, VendorHold};
 use xqua_build::{
-    ActionSpec, ProcessOutcome, RUN_CANCELLED, RelPath, ResultRecord, RunRequest, Scheduler, Sink,
-    SlotWait, Stream, ToolId, tool_at,
+    ActionSpec, DiagnosticSummary, DiagnosticsReport, ProcessOutcome, RUN_CANCELLED, RelPath,
+    ResultRecord, RunRequest, Scheduler, Sink, SlotWait, Stream, ToolId, tool_at,
 };
 use xqua_cas::{BlobKey, Cas, Confirmed, RootConfirm};
 use xqua_home::{Config, Home};
@@ -29,6 +29,7 @@ use crate::{
     capacity::{Capacity, Grant},
     clock::{self, Sentinel, Stat},
     depinfo,
+    diag::{self, FixCandidate},
     graph::{CompileKind, Target, UnitGraph, UnitMode},
     keys::{
         self, ABSENT, BS_KEY, BsPre, ENV_UNKEYED, RUSTC_KEY, RustcPre, SCRIPT_OUT, Tokens, UNSET,
@@ -192,6 +193,22 @@ pub struct EngineRun {
     pub uplifted_bins: Vec<RootBin>,
     /// Resolved `rustc` path used for this run.
     pub rustc: PathBuf,
+    /// Compressed compiler/clippy/test diagnostics for `--json` and receipts.
+    pub diagnostics: DiagnosticsReport,
+    /// Non-JSON stderr lines when `exit != 0` and no structured diagnostic covered them.
+    pub fallback_stderr: Option<String>,
+    /// Machine-applicable fix candidates extracted for `xqua fix`.
+    pub(crate) fix_candidates: Vec<FixCandidate>,
+}
+
+fn empty_diag_blob() -> &'static str {
+    static EMPTY: LazyLock<String> = LazyLock::new(|| {
+        let digest =
+            xqua_cas::hash::hash_stream(xqua_cas::hash::DOMAIN_BLOB, &mut std::io::empty())
+                .expect("empty stream hash cannot fail");
+        xqua_cas::hash::hex_encode(&digest)
+    });
+    EMPTY.as_str()
 }
 
 /// An engine run holding its vendor dir (21 shared) and its engine dir
@@ -566,6 +583,9 @@ struct Coordinator<'r> {
     progress: ProgressReporter<'r, std::io::Stderr>,
     completed: usize,
     dispatched_at_ns: Vec<Option<u64>>,
+    raw_diags: Vec<DiagnosticSummary>,
+    fix_candidates: Vec<FixCandidate>,
+    fallback_stderr: String,
 }
 
 fn is_terminal(state: State) -> bool {
@@ -769,6 +789,9 @@ impl PreparedEngine {
             progress: ProgressReporter::stderr(progress, host.clock),
             completed: 0,
             dispatched_at_ns: vec![None; n],
+            raw_diags: Vec::new(),
+            fix_candidates: Vec::new(),
+            fallback_stderr: String::new(),
             plan: &plan,
         };
         let noop_start = host.clock.mono_ns();
@@ -888,7 +911,7 @@ impl PreparedEngine {
                     no_run: plan.args.no_run,
                 })
             } else {
-                let outcome = test_run::run(
+                let mut outcome = test_run::run(
                     host,
                     &plan,
                     &layout,
@@ -902,6 +925,10 @@ impl PreparedEngine {
                 if outcome.exit != 0 {
                     exit = outcome.exit;
                     state = outcome.state;
+                }
+                co.raw_diags.append(&mut outcome.diagnostics);
+                if !outcome.fallback_stderr.is_empty() {
+                    diag::append_fallback_stderr(&mut co.fallback_stderr, &outcome.fallback_stderr);
                 }
                 Some(outcome.summary)
             }
@@ -919,6 +946,13 @@ impl PreparedEngine {
             co.reports[unit].shared_from = facts.from;
         }
         notes.append(&mut co.notes);
+        let diagnostics = diag::finalize_report(std::mem::take(&mut co.raw_diags));
+        let fallback_stderr = if exit != 0 && !co.fallback_stderr.is_empty() {
+            Some(std::mem::take(&mut co.fallback_stderr))
+        } else {
+            None
+        };
+        let fix_candidates = std::mem::take(&mut co.fix_candidates);
         let reports = co.reports;
         let executed = reports.iter().filter(|r| r.action_key.is_some()).count();
         let fresh = reports.iter().filter(|r| r.fresh).count();
@@ -1002,6 +1036,7 @@ impl PreparedEngine {
                     .map(|tool| (tool.tool_path.as_path(), tool.file_hash.as_str())),
                 jobserver: co.capacity.kind(),
                 sandbox: &sandbox,
+                diagnostics: &diagnostics,
             },
             &confirmed,
         )?;
@@ -1040,6 +1075,9 @@ impl PreparedEngine {
             sandbox,
             uplifted_bins,
             rustc,
+            diagnostics,
+            fallback_stderr,
+            fix_candidates,
         })
     }
 }
@@ -2138,7 +2176,9 @@ impl Coordinator<'_> {
             rmeta: entry.outputs.get("rmeta").map(|f| f.blob.clone()),
             link: entry.outputs.get("link").map(|f| f.blob.clone()),
         });
-        self.replay_diagnostics(unit);
+        if !entry.diagnostics.blob.is_empty() && entry.diagnostics.blob != empty_diag_blob() {
+            self.replay_diagnostics(unit);
+        }
         self.store.touch_used(Kind::Compile, &entry.pre, &key);
         self.key[unit] = key.clone();
         self.reports[unit].key = key.clone();
@@ -2990,7 +3030,13 @@ impl Coordinator<'_> {
                 rmeta: slot.outputs.get("rmeta").cloned(),
                 link: slot.outputs.get("link").cloned(),
             });
-            self.replay_diagnostics(unit);
+            if slot
+                .outputs
+                .get("diagnostics")
+                .is_some_and(|blob| !blob.is_empty() && blob != empty_diag_blob())
+            {
+                self.replay_diagnostics(unit);
+            }
         }
         self.key[unit] = slot.key.clone();
         self.reports[unit].key = slot.key;
@@ -3245,8 +3291,10 @@ impl Coordinator<'_> {
         let stderr = self.blob(&record.stderr_blob);
         let registry = self.graph().pkg(unit).registry.is_some();
         let is_run = self.graph().units[unit].key.target == Target::Run;
+        let unit_label = self.graph().label(unit);
         let mut diag = Vec::new();
         let mut text = String::new();
+        let mut non_json = String::new();
         for line in String::from_utf8_lossy(&stderr).lines() {
             if !is_run && line.starts_with('{') {
                 if let Ok(value) = serde_json::from_str::<Value>(line)
@@ -3260,6 +3308,16 @@ impl Coordinator<'_> {
                     {
                         text.push_str(rendered);
                     }
+                    if let Some((parsed, _)) = diag::parse_rustc_diagnostic_value(
+                        &self.plan.inputs.workspace_root,
+                        &unit_label,
+                        &value,
+                        registry,
+                        failed,
+                    ) {
+                        self.raw_diags.extend(parsed.diagnostics);
+                        self.fix_candidates.extend(parsed.fix_candidates);
+                    }
                 }
                 continue;
             }
@@ -3267,9 +3325,20 @@ impl Coordinator<'_> {
                 text.push_str(line);
                 text.push('\n');
             }
+            if failed {
+                non_json.push_str(line);
+                non_json.push('\n');
+            }
         }
         if is_run && failed {
-            text.insert_str(0, &String::from_utf8_lossy(&self.blob(&record.stdout_blob)));
+            let stdout = String::from_utf8_lossy(&self.blob(&record.stdout_blob)).into_owned();
+            text.insert_str(0, &stdout);
+            if !stdout.is_empty() {
+                non_json.insert_str(0, &stdout);
+            }
+        }
+        if failed && !non_json.is_empty() {
+            diag::append_fallback_stderr(&mut self.fallback_stderr, &non_json);
         }
         if !text.is_empty() {
             eprint!("{text}");
@@ -3279,19 +3348,32 @@ impl Coordinator<'_> {
         }
     }
 
-    fn replay_diagnostics(&self, unit: usize) {
+    fn replay_diagnostics(&mut self, unit: usize) {
         if self.graph().pkg(unit).registry.is_some() {
             return;
         }
         let Ok(bytes) = std::fs::read(self.side_path(unit, "diag")) else {
             return;
         };
+        let unit_label = self.graph().label(unit);
         let mut text = String::new();
         for line in String::from_utf8_lossy(&bytes).lines() {
             if let Ok(value) = serde_json::from_str::<Value>(line)
-                && let Some(rendered) = value.get("rendered").and_then(Value::as_str)
+                && value.get("$message_type").and_then(Value::as_str) == Some("diagnostic")
             {
-                text.push_str(rendered);
+                if let Some(rendered) = value.get("rendered").and_then(Value::as_str) {
+                    text.push_str(rendered);
+                }
+                if let Some((parsed, _)) = diag::parse_rustc_diagnostic_value(
+                    &self.plan.inputs.workspace_root,
+                    &unit_label,
+                    &value,
+                    false,
+                    false,
+                ) {
+                    self.raw_diags.extend(parsed.diagnostics);
+                    self.fix_candidates.extend(parsed.fix_candidates);
+                }
             }
         }
         if !text.is_empty() {
@@ -4124,5 +4206,11 @@ mod tests {
             std::os::unix::fs::symlink(canon_pkg.join("src/lib.rs"), &internal_link).unwrap();
             assert_eq!(resolve_within_pkg(&internal_link, &canon_pkg), None);
         }
+    }
+
+    #[test]
+    fn test_empty_diag_blob_matches_empty_stream() {
+        assert_eq!(empty_diag_blob(), xqua_cas::hash::blob_key(&[]));
+        assert_eq!(empty_diag_blob().len(), 64);
     }
 }

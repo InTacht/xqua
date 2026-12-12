@@ -215,7 +215,7 @@ const TOOL_NAME_ENUM: &[&str] = &[
 ];
 const DETAIL_ENUM: &[&str] = &["compact", "full"];
 const INTEL_OP_ENUM: &[&str] = &["index", "symbols", "impact", "context"];
-const BUILD_OP_ENUM: &[&str] = &["check", "build", "clippy", "test"];
+const BUILD_OP_ENUM: &[&str] = &["check", "build", "clippy", "test", "fix"];
 const BUILD_VIA_ENUM: &[&str] = &["native", "cargo"];
 const SESSION_OP_ENUM: &[&str] = &[
     "ls",
@@ -397,6 +397,16 @@ const BUILD_PROPS: &[PropSpec] = &[
     PropSpec {
         name: "base",
         kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "clippy",
+        kind: PropKind::Bool,
+        required: false,
+    },
+    PropSpec {
+        name: "dry_run",
+        kind: PropKind::Bool,
         required: false,
     },
     PropSpec {
@@ -774,6 +784,38 @@ const BUILD_OPS: &[OpDoc] = &[
         ],
         cli: "xqua test [--in <SESSION>] [--via cargo] [--affected] [--base <REF>] [-p <PKG>] [--workspace] [--no-run] --json",
     },
+    OpDoc {
+        op: "fix",
+        summary: "Transactionally apply MachineApplicable compiler or clippy fixes with automatic error-regression rollback.",
+        required_args: &["op"],
+        optional_args: &[
+            "session",
+            "cwd",
+            "packages",
+            "workspace",
+            "affected",
+            "base",
+            "clippy",
+            "dry_run",
+            "detail",
+        ],
+        defaults: &[
+            ("affected", "false"),
+            ("clippy", "false"),
+            ("dry_run", "false"),
+            ("detail", "compact"),
+        ],
+        notes: "Native engine only (--via cargo refused); enforces [scope].protected globs and rolls back atomically on error increase.",
+        error_codes: &[
+            "fix.rolled_back",
+            "fix.apply_failed",
+            "fix.rollback_failed",
+            "intel.base_requires_affected",
+            "conformance.unsupported",
+            "run.cwd_outside_session",
+        ],
+        cli: "xqua fix [--in <SESSION>] --machine-applicable [--clippy] [--dry-run] [--affected] [--base <REF>] [-p <PKG>] [--workspace] --json",
+    },
 ];
 
 const FMT_OPS: &[OpDoc] = &[OpDoc {
@@ -997,7 +1039,7 @@ const OPERATION_TABLE: &[ToolSpec] = &[
     },
     ToolSpec {
         tool: ToolName::XquaBuild,
-        description: "Run native or --via cargo check, build, clippy, or test (with optional affected=true).",
+        description: "Run native or --via cargo check, build, clippy, test, or fix (with optional affected=true).",
         properties: BUILD_PROPS,
         operations: BUILD_OPS,
     },
@@ -1710,7 +1752,7 @@ mod tests {
     const GOLDEN_TOOLS_LIST_BYTES: &str = concat!(
         r#"{"tools":[{"description":"Load full parameter docs, error codes, and CLI equivalents for any xqua tool or op.","inputSchema":{"additionalProperties":false,"properties":{"detail":{"enum":["compact","full"],"type":"string"},"op":{"type":"string"},"tool":{"enum":["xqua_discover","xqua_intel","xqua_build","xqua_fmt","xqua_session","xqua_gate","xqua_workspace"],"type":"string"}},"required":[],"type":"object"},"name":"xqua_discover"},"#,
         r#"{"description":"Offline Rust symbol index, symbol search, and affected-target impact analysis.","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"budget_bytes":{"maximum":65536,"minimum":1024,"type":"integer"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"file":{"type":"string"},"files":{"items":{"type":"string"},"type":"array"},"hops":{"maximum":2,"minimum":0,"type":"integer"},"include_tests":{"type":"boolean"},"kinds":{"items":{"type":"string"},"type":"array"},"limit":{"maximum":500,"minimum":1,"type":"integer"},"op":{"enum":["index","symbols","impact","context"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"public_only":{"type":"boolean"},"query":{"type":"string"},"rebuild":{"type":"boolean"},"rev":{"type":"string"},"session":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_intel"},"#,
-        r#"{"description":"Run native or --via cargo check, build, clippy, or test (with optional affected=true).","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"extra_args":{"items":{"type":"string"},"type":"array"},"no_run":{"type":"boolean"},"op":{"enum":["check","build","clippy","test"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"release":{"type":"boolean"},"session":{"type":"string"},"via":{"enum":["native","cargo"],"type":"string"},"workspace":{"type":"boolean"}},"required":["op"],"type":"object"},"name":"xqua_build"},"#,
+        r#"{"description":"Run native or --via cargo check, build, clippy, test, or fix (with optional affected=true).","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"clippy":{"type":"boolean"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"dry_run":{"type":"boolean"},"extra_args":{"items":{"type":"string"},"type":"array"},"no_run":{"type":"boolean"},"op":{"enum":["check","build","clippy","test","fix"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"release":{"type":"boolean"},"session":{"type":"string"},"via":{"enum":["native","cargo"],"type":"string"},"workspace":{"type":"boolean"}},"required":["op"],"type":"object"},"name":"xqua_build"},"#,
         r#"{"description":"Check or apply Rust formatting via cargo fmt (check=true read-only by default).","inputSchema":{"additionalProperties":false,"properties":{"all":{"type":"boolean"},"check":{"type":"boolean"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"session":{"type":"string"},"toolchain":{"type":"string"}},"required":[],"type":"object"},"name":"xqua_fmt"},"#,
         r#"{"description":"Manage xqua sessions: ls, status, new, open, gate, land, reconcile, abandon, recover.","inputSchema":{"additionalProperties":false,"properties":{"base":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"fetch":{"type":"boolean"},"id":{"type":"string"},"kind":{"enum":["work","review"],"type":"string"},"op":{"enum":["ls","status","new","open","gate","land","reconcile","abandon","recover"],"type":"string"},"repos":{"items":{"type":"string"},"type":"array"},"slug":{"type":"string"},"workspace":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_session"},"#,
         r#"{"description":"Run workspace-declared gates and inspect, verify, or approve sealed evidence.","inputSchema":{"additionalProperties":false,"properties":{"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"evidence_id":{"type":"string"},"from":{"type":"string"},"gate":{"type":"string"},"kind":{"type":"string"},"no_cache":{"type":"boolean"},"op":{"enum":["run","evidence_ls","evidence_show","evidence_verify","evidence_approve"],"type":"string"},"reviewer_session":{"type":"string"},"session":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_gate"},"#,
@@ -1885,5 +1927,46 @@ mod tests {
                     .contains(&json!("intel.base_requires_affected"))
             );
         }
+    }
+
+    #[test]
+    fn test_build_fix_catalog_and_validation() {
+        let mut args = BTreeMap::new();
+        args.insert("op".to_string(), json!("fix"));
+        args.insert("clippy".to_string(), json!(true));
+        args.insert("dry_run".to_string(), json!(true));
+        let call = validate_tool_arguments(ToolName::XquaBuild, &args).unwrap();
+        assert_eq!(call.op, Some("fix"));
+
+        for (bad_key, bad_val) in [("clippy", json!("true")), ("dry_run", json!(1))] {
+            let mut bad = BTreeMap::new();
+            bad.insert("op".to_string(), json!("fix"));
+            bad.insert(bad_key.to_string(), bad_val);
+            assert!(validate_tool_arguments(ToolName::XquaBuild, &bad).is_err());
+        }
+
+        let mut disc = BTreeMap::new();
+        disc.insert("tool".to_string(), json!("xqua_build"));
+        disc.insert("op".to_string(), json!("fix"));
+        let doc = handle_discover(&disc, DetailLevel::Full).unwrap();
+        assert_eq!(doc["operation"]["op"], json!("fix"));
+        assert!(
+            doc["operation"]["optional_args"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("clippy"))
+        );
+        assert!(
+            doc["operation"]["optional_args"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("dry_run"))
+        );
+        assert!(
+            doc["operation"]["error_codes"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("fix.rolled_back"))
+        );
     }
 }

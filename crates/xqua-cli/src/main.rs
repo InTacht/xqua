@@ -18,6 +18,7 @@ mod events;
 mod evidence;
 mod exec;
 mod fetch;
+mod fix;
 mod fmt;
 mod home;
 mod intel;
@@ -96,6 +97,8 @@ enum Cmd {
     Test(build::BridgeCliArgs),
     /// Lint on the native engine via `clippy-driver`, or run `cargo clippy` (`--via cargo`).
     Clippy(build::BridgeCliArgs),
+    /// Apply safe machine-applicable compiler or clippy fixes transactionally.
+    Fix(fix::FixArgs),
     /// Format Rust sources via `cargo fmt` with toolchain and Landlock isolation.
     Fmt(fmt::FmtArgs),
     /// Build one workspace binary on the native engine and execute it.
@@ -319,6 +322,30 @@ fn main() -> anyhow::Result<()> {
                 )),
             );
             Ok(())
+        }
+        Cmd::Fix(args) => {
+            let json = args.json;
+            let exit = {
+                let host = Host::real();
+                let result =
+                    open_home(&host, timeout_ns).and_then(|home| fix::run(&home, &host, &args));
+                match result {
+                    Ok((data, exit)) => {
+                        if json {
+                            output::print_data("fix", exit == 0, data);
+                        } else {
+                            fix::print_human_summary(&data);
+                        }
+                        exit
+                    }
+                    Err(error) => {
+                        output::finish("fix", json, Err(error));
+                        return Ok(());
+                    }
+                }
+            };
+            drop(args);
+            std::process::exit(exit);
         }
         Cmd::Fmt(args) => {
             let json = args.json;

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Added
+
+- `xqua-build`, `xqua-engine`, and `xqua-cli`: add deterministic compiler diagnostic cascade compression (`DiagnosticsReport` with conservation-preserving deduplication across `lib`/`lib --test`, root-cause error priority ranking, noise stripping, and per-`(file, code)` cascade caps) in `--json` envelopes and build receipts, while skipping `.diag` reads on clean warm no-ops (`EMPTY_DIAG_BLOB`).
+- `xqua-build` and `xqua-engine`: extract structured `TestFailureDiff` (`left`, `right`, `panic_location`, `message`) from parallel/sequential `libtest` suites and `rustdoc --test` doctest failures while keeping `TestSummary` fields unchanged.
+- `xqua-engine`, `xqua-mcp`, and `xqua-cli`: add transactional `xqua fix --machine-applicable` (CLI and `xqua_build(op="fix")` with `clippy` and `dry_run` options), supporting `--affected`/`--base`, `[scope].protected` enforcement (session `protected_globs` and `xqua.toml`), symlink/macro/UTF-8/conflict filtering, bounded 4-iteration convergence, `EventLog` recording, and atomic byte-and-mode snapshot rollback on regression (`fix.rolled_back`), apply failure, or cancellation.
+
+### Changed
+
+- `xqua-cli` (`xqua mcp`): project `diagnostics` directly in compact `xqua_build` responses and restrict `stderr_excerpt` to ANSI-stripped non-JSON stderr (such as linker errors, `build.rs` panics, or diff-less test aborts) instead of dumping raw `rustc` JSONL lines.
+
 ## [0.3.4] - 2026-12-12
 
 ### Added
