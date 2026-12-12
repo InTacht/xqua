@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 - `xqua-engine`: share path-package compile units (`Lib`, `Bin`, and `BuildScript` across `check`, `build`, and `clippy`) across worktrees and sessions through `build/shared/` using `--remap-path-prefix` workspace normalization, canonical `<PKG>`/`<PKG>/<rel>` manifest keys, multi-key-per-`pre` MRU lookup, lazy `source_fp16` claim keys, per-key poisoning (`<key>.poisoned`), post-exec leak withholding (`withheld:outside_pkg`, `withheld:checkout_env`), and gate byte verification.
 
+### Changed
+
+- `xqua-engine`: execute compiled test binaries in parallel by default up to `-j`/CPU count (with `--sequential` opt-out, coordinator-buffered non-interleaved atomic suite output, `RUST_TEST_THREADS` oversubscription budgeting, fail-fast sibling cancellation preserving primary exit codes, and sequential `rustdoc --test` doctests after binary suites).
+
 ## [0.3.3] - 2026-12-12
 
 ### Added
