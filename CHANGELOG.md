@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-12
+
 ### Added
 
 - `xqua-cli`, `xqua-engine`, and `xqua-bridge`: add `xqua clean` (`--all`, `--keep-latest <N>`, `--in <SESSION>`, `--dry-run`, `--json`) to reclaim workspace or home-wide build caches (`engine`, `shared`, `cargo`, `vendor`, idle `actions`, orphan `scratch`, pending trash, and workspace `target/`) immediately after releasing locks, and add per-slot `generations.json` tracking with automatic superseded-artifact pruning inside active engine directories (#61).
@@ -18,7 +20,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Fixed
 
-- `xqua-cas`: eliminate quadratic $O(N \cdot (T + J))$ re-marking in `Cas::gc()` by marking frozen roots and reachable trees once under Shared rank 20 and incrementally checking newly appended `evidence/records/*` and `Kind::Evidence` journal frames under candidate locks (#61).
+- `xqua-cas`: eliminate quadratic O(N * (T + J)) re-marking in `Cas::gc()` by marking frozen roots and reachable trees once under Shared rank 20 and incrementally checking newly appended `evidence/records/*` and `Kind::Evidence` journal frames under candidate locks (#61).
 - `xqua-engine`: append `<toolchain>/bin` after caller `PATH` in Windows `test_binary_env` so test binaries find toolchain DLLs without shadowing rustup proxies in `~/.cargo/bin`.
 
 ## [0.3.2] - 2026-12-11
