@@ -67,7 +67,7 @@ pub struct BridgeCli {
     pub json: bool,
     /// `--lock-timeout` seconds, when given.
     pub lock_timeout: Option<u64>,
-    /// `--affected` (valid on `xqua test` only).
+    /// `--affected` (valid on `xqua check`, `xqua clippy`, and `xqua test`).
     pub affected: bool,
     /// `--base <ref>` (valid with `--affected` only).
     pub base: Option<String>,
@@ -510,10 +510,10 @@ pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Valu
         return Err(Error::usage(*code, msg.clone()));
     }
     let sub = cli.argv.get(1).map(String::as_str).unwrap_or("");
-    if cli.affected && sub != "test" {
+    if cli.affected && !matches!(sub, "check" | "clippy" | "test") {
         return Err(Error::usage(
-            "intel.test_only_flag",
-            "--affected is only supported on `xqua test`",
+            "intel.unsupported_affected_subcommand",
+            "--affected is only supported on `xqua check`, `xqua clippy`, and `xqua test`",
         ));
     }
     if cli.base.is_some() && !cli.affected {
@@ -590,6 +590,8 @@ pub struct EngineDone {
     pub root: PathBuf,
     /// Runnable test targets selected in the unit graph (for `xqua test --affected`).
     pub selected_test_targets: Vec<xqua_engine::AffectedTarget>,
+    /// Checkable targets selected in the unit graph (for `xqua check|clippy --affected`).
+    pub selected_check_targets: Vec<xqua_engine::AffectedCheckTarget>,
 }
 
 /// Result of a native engine build invoked by `xqua exec` or `xqua xtask`.
@@ -714,6 +716,7 @@ pub fn execute_engine(
     });
     let mut prepared = prepared.map_err(&failed)?;
     let selected_test_targets = prepared.plan().selected_test_targets();
+    let selected_check_targets = prepared.plan().selected_check_targets();
     let home = &home.renew_lock_deadline(host.clock.mono_ns());
     let cas = Cas::new(home, host);
     let events = EventLog::new(home, host);
@@ -810,6 +813,7 @@ pub fn execute_engine(
         enginekey,
         root,
         selected_test_targets,
+        selected_check_targets,
     })
 }
 
@@ -1157,7 +1161,41 @@ fn to_engine_affected_filter(
             name: t.name.clone(),
         })
         .collect();
-    xqua_engine::AffectedFilter { targets: set }
+    xqua_engine::AffectedFilter::Test(set)
+}
+
+fn intel_check_kind_to_engine(kind: xqua_intel::CheckTargetKind) -> xqua_engine::CheckTargetKind {
+    match kind {
+        xqua_intel::CheckTargetKind::Lib => xqua_engine::CheckTargetKind::Lib,
+        xqua_intel::CheckTargetKind::LibTest => xqua_engine::CheckTargetKind::LibTest,
+        xqua_intel::CheckTargetKind::Bin => xqua_engine::CheckTargetKind::Bin,
+        xqua_intel::CheckTargetKind::BinTest => xqua_engine::CheckTargetKind::BinTest,
+        xqua_intel::CheckTargetKind::Test => xqua_engine::CheckTargetKind::Test,
+    }
+}
+
+fn engine_check_kind_to_intel(kind: xqua_engine::CheckTargetKind) -> xqua_intel::CheckTargetKind {
+    match kind {
+        xqua_engine::CheckTargetKind::Lib => xqua_intel::CheckTargetKind::Lib,
+        xqua_engine::CheckTargetKind::LibTest => xqua_intel::CheckTargetKind::LibTest,
+        xqua_engine::CheckTargetKind::Bin => xqua_intel::CheckTargetKind::Bin,
+        xqua_engine::CheckTargetKind::BinTest => xqua_intel::CheckTargetKind::BinTest,
+        xqua_engine::CheckTargetKind::Test => xqua_intel::CheckTargetKind::Test,
+    }
+}
+
+fn to_engine_affected_check_filter(
+    targets: &[xqua_intel::AffectedCheckTarget],
+) -> xqua_engine::AffectedFilter {
+    let set = targets
+        .iter()
+        .map(|t| xqua_engine::AffectedCheckTarget {
+            package: t.package.clone(),
+            kind: intel_check_kind_to_engine(t.kind),
+            name: t.name.clone(),
+        })
+        .collect();
+    xqua_engine::AffectedFilter::Check(set)
 }
 
 fn engine_target_to_intel(t: &xqua_engine::AffectedTarget) -> xqua_intel::AffectedTarget {
@@ -1173,12 +1211,39 @@ fn engine_target_to_intel(t: &xqua_engine::AffectedTarget) -> xqua_intel::Affect
     }
 }
 
+fn engine_check_target_to_intel(
+    t: &xqua_engine::AffectedCheckTarget,
+) -> xqua_intel::AffectedCheckTarget {
+    xqua_intel::AffectedCheckTarget {
+        package: t.package.clone(),
+        kind: engine_check_kind_to_intel(t.kind),
+        name: t.name.clone(),
+    }
+}
+
+enum SelectedAffectedTargets<'a> {
+    Test(&'a [xqua_intel::AffectedTarget]),
+    Check(&'a [xqua_intel::AffectedCheckTarget]),
+}
+
 fn affected_metadata_json(
     impact: &xqua_intel::ImpactReport,
     granularity: &str,
-    selected_targets: &[xqua_intel::AffectedTarget],
+    selected_targets: SelectedAffectedTargets<'_>,
     skipped_all: bool,
 ) -> Value {
+    let (affected_packages, affected_targets, selected_value) = match selected_targets {
+        SelectedAffectedTargets::Test(selected) => (
+            json!(impact.affected_packages),
+            json!(impact.affected_targets),
+            json!(selected),
+        ),
+        SelectedAffectedTargets::Check(selected) => (
+            json!(impact.affected_check_packages),
+            json!(impact.affected_check_targets),
+            json!(selected),
+        ),
+    };
     json!({
         "base_commit": impact.base_commit,
         "base_source": impact.base_source,
@@ -1186,14 +1251,52 @@ fn affected_metadata_json(
         "widened": impact.widened,
         "fallback_reasons": impact.fallback_reasons,
         "changed_files": impact.changed_files.len(),
-        "affected_packages": impact.affected_packages,
-        "affected_targets": impact.affected_targets,
-        "selected_targets": selected_targets,
+        "affected_packages": affected_packages,
+        "affected_targets": affected_targets,
+        "selected_targets": selected_value,
         "skipped_all": skipped_all,
     })
 }
 
-/// Run `xqua test --affected` on the native engine (R8, R10).
+fn relevant_engine_check_targets(
+    argv: &[String],
+    targets: &[xqua_intel::AffectedCheckTarget],
+) -> Vec<xqua_intel::AffectedCheckTarget> {
+    let rest = argv.get(2..).unwrap_or(&[]);
+    let before_sep = match rest.iter().position(|t| t == "--") {
+        Some(pos) => &rest[..pos],
+        None => rest,
+    };
+    let has_lib = before_sep.iter().any(|t| t == "--lib");
+    let has_bins = before_sep.iter().any(|t| t == "--bins");
+    let has_bin = before_sep
+        .iter()
+        .any(|t| t == "--bin" || t.starts_with("--bin="));
+    let has_tests = before_sep.iter().any(|t| t == "--tests");
+    let has_test = before_sep
+        .iter()
+        .any(|t| t == "--test" || t.starts_with("--test="));
+    let has_all_targets = before_sep.iter().any(|t| t == "--all-targets");
+    let any_selector = has_lib || has_bins || has_bin || has_tests || has_test || has_all_targets;
+
+    targets
+        .iter()
+        .filter(|t| match t.kind {
+            xqua_intel::CheckTargetKind::Lib => {
+                !any_selector || has_lib || has_tests || has_all_targets
+            }
+            xqua_intel::CheckTargetKind::LibTest => has_tests || has_all_targets,
+            xqua_intel::CheckTargetKind::Bin => {
+                !any_selector || has_bins || has_all_targets || has_bin
+            }
+            xqua_intel::CheckTargetKind::BinTest => has_tests || has_all_targets,
+            xqua_intel::CheckTargetKind::Test => has_tests || has_all_targets || has_test,
+        })
+        .cloned()
+        .collect()
+}
+
+/// Run `xqua check|clippy|test --affected` on the native engine (R8, R10).
 fn run_engine_affected(
     home: &Home,
     host: &Host<'_>,
@@ -1218,11 +1321,24 @@ fn run_engine_affected(
         },
     )?;
 
-    args.affected_filter = Some(to_engine_affected_filter(&impact.affected_targets));
+    let is_check_mode = matches!(
+        args.mode(),
+        xqua_engine::Mode::Check | xqua_engine::Mode::Clippy
+    );
+    let targets_empty = if is_check_mode {
+        args.affected_filter = Some(to_engine_affected_check_filter(
+            &impact.affected_check_targets,
+        ));
+        relevant_engine_check_targets(args.argv(), &impact.affected_check_targets).is_empty()
+    } else {
+        args.affected_filter = Some(to_engine_affected_filter(&impact.affected_targets));
+        impact.affected_targets.is_empty()
+    };
 
-    // R10: even on empty diff, validate manifests, packages, targets, and features
-    // via plan + prepare before returning exit 0 (zero rustc or test runs).
-    if impact.affected_targets.is_empty() {
+    // R10: even on empty diff (or #[cfg(test)]-only edits in default check/clippy),
+    // validate manifests, packages, targets, and features via plan + prepare before
+    // returning exit 0 (zero rustc or test runs).
+    if targets_empty {
         let ctx = build_context(home, host, &context, Purpose::Dev, &cwd)?;
         let cas = Cas::new(home, host);
         let config = home.config(host)?;
@@ -1236,55 +1352,107 @@ fn run_engine_affected(
         let prepared = xqua_engine::prepare(host, home, &cas, plan, progress)?;
         drop(prepared);
 
-        let no_run = args.argv().iter().any(|t| t == "--no-run");
-        let data = json!({
-            "engine": "native",
-            "state": "exited",
-            "exit": 0,
-            "units": 0,
-            "executed": 0,
-            "fresh": 0,
-            "racy": 0,
-            "tests": {
-                "suites": 0,
-                "passed": 0,
-                "failed": 0,
-                "ignored": 0,
-                "doctests_passed": 0,
-                "doctests_failed": 0,
-                "no_run": no_run,
-            },
-            "affected": affected_metadata_json(&impact, "target", &[], true),
-        });
+        let data = if is_check_mode {
+            json!({
+                "engine": "native",
+                "state": "exited",
+                "exit": 0,
+                "units": 0,
+                "executed": 0,
+                "fresh": 0,
+                "racy": 0,
+                "affected": affected_metadata_json(
+                    &impact,
+                    "target",
+                    SelectedAffectedTargets::Check(&[]),
+                    true,
+                ),
+            })
+        } else {
+            let no_run = args.argv().iter().any(|t| t == "--no-run");
+            json!({
+                "engine": "native",
+                "state": "exited",
+                "exit": 0,
+                "units": 0,
+                "executed": 0,
+                "fresh": 0,
+                "racy": 0,
+                "tests": {
+                    "suites": 0,
+                    "passed": 0,
+                    "failed": 0,
+                    "ignored": 0,
+                    "doctests_passed": 0,
+                    "doctests_failed": 0,
+                    "no_run": no_run,
+                },
+                "affected": affected_metadata_json(
+                    &impact,
+                    "target",
+                    SelectedAffectedTargets::Test(&[]),
+                    true,
+                ),
+            })
+        };
         return Ok((data, 0));
     }
 
     let sandbox_mode = home.config(host)?.build_sandbox;
     let built = run_engine_exec(home, host, &context, args, cli.json, sandbox_mode, &cwd)?;
-    let selected_targets: Vec<xqua_intel::AffectedTarget> = built
-        .done
-        .selected_test_targets
-        .iter()
-        .map(engine_target_to_intel)
-        .collect();
-    let skipped_all = selected_targets.is_empty();
+    let affected = if is_check_mode {
+        let selected_targets: Vec<xqua_intel::AffectedCheckTarget> = built
+            .done
+            .selected_check_targets
+            .iter()
+            .map(engine_check_target_to_intel)
+            .collect();
+        let skipped_all = selected_targets.is_empty();
+        affected_metadata_json(
+            &impact,
+            "target",
+            SelectedAffectedTargets::Check(&selected_targets),
+            skipped_all,
+        )
+    } else {
+        let selected_targets: Vec<xqua_intel::AffectedTarget> = built
+            .done
+            .selected_test_targets
+            .iter()
+            .map(engine_target_to_intel)
+            .collect();
+        let skipped_all = selected_targets.is_empty();
+        affected_metadata_json(
+            &impact,
+            "target",
+            SelectedAffectedTargets::Test(&selected_targets),
+            skipped_all,
+        )
+    };
     let mut data = built.data;
     if let Some(map) = data.as_object_mut() {
-        map.insert(
-            "affected".to_string(),
-            affected_metadata_json(&impact, "target", &selected_targets, skipped_all),
-        );
+        map.insert("affected".to_string(), affected);
     }
     Ok((data, built.done.run.exit))
 }
 
-/// Run `xqua test --affected --via cargo` enforcing the R10 Subset Law.
+/// Run `xqua check|clippy|test --affected --via cargo` enforcing the R10 Subset Law.
 fn run_bridge_affected(
     home: &Home,
     host: &Host<'_>,
     cli: &BridgeCli,
     args: &BridgeArgs,
 ) -> Result<(Value, i32)> {
+    let is_check_mode = match args.sub() {
+        xqua_bridge::Sub::Check | xqua_bridge::Sub::Clippy => true,
+        xqua_bridge::Sub::Test => false,
+        xqua_bridge::Sub::Build => {
+            return Err(Error::usage(
+                "intel.unsupported_affected_subcommand",
+                "--affected is only supported on `xqua check`, `xqua clippy`, and `xqua test`",
+            ));
+        }
+    };
     let cwd = effective_cwd(cli)?;
     let canon_cwd = host.fs.canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
     let context = resolve_context(home, host, cli.input.as_deref(), &cwd)?;
@@ -1305,16 +1473,59 @@ fn run_bridge_affected(
     )?;
 
     let skipped_json = |impact: &xqua_intel::ImpactReport| -> Value {
+        let selected = if is_check_mode {
+            SelectedAffectedTargets::Check(&[])
+        } else {
+            SelectedAffectedTargets::Test(&[])
+        };
         json!({
             "state": "exited",
             "exit": 0,
-            "affected": affected_metadata_json(impact, "package", &[], true),
+            "affected": affected_metadata_json(impact, "package", selected, true),
         })
     };
 
-    if impact.affected_targets.is_empty() {
-        return Ok((skipped_json(&impact), 0));
-    }
+    let (relevant_check_targets, relevant_packages): (
+        Vec<xqua_intel::AffectedCheckTarget>,
+        Vec<String>,
+    ) = if is_check_mode {
+        let sep_pos = args
+            .cargo_args()
+            .iter()
+            .position(|t| t == "--")
+            .unwrap_or(args.cargo_args().len());
+        let before = &args.cargo_args()[..sep_pos];
+        let include_tests = before.iter().any(|t| {
+            t == "--tests" || t == "--all-targets" || t == "--test" || t.starts_with("--test=")
+        });
+        let relevant_targets: Vec<xqua_intel::AffectedCheckTarget> = impact
+            .affected_check_targets
+            .iter()
+            .filter(|t| {
+                include_tests
+                    || matches!(
+                        t.kind,
+                        xqua_intel::CheckTargetKind::Lib | xqua_intel::CheckTargetKind::Bin
+                    )
+            })
+            .cloned()
+            .collect();
+        if relevant_targets.is_empty() {
+            return Ok((skipped_json(&impact), 0));
+        }
+        let pkgs: Vec<String> = relevant_targets
+            .iter()
+            .map(|t| t.package.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        (relevant_targets, pkgs)
+    } else {
+        if impact.affected_targets.is_empty() {
+            return Ok((skipped_json(&impact), 0));
+        }
+        (Vec::new(), impact.affected_packages.clone())
+    };
 
     let ws_root = PathBuf::from(&impact.workspace_root);
     let root_manifest = ws_root.join("Cargo.toml");
@@ -1328,7 +1539,7 @@ fn run_bridge_affected(
             &ws,
             root_info.default_members.as_deref(),
             &canon_cwd,
-            &impact.affected_packages,
+            &relevant_packages,
         )?
         .map(|(_, pkgs)| pkgs)
         .unwrap_or_default();
@@ -1339,7 +1550,7 @@ fn run_bridge_affected(
             &ws,
             root_info.default_members.as_deref(),
             &canon_cwd,
-            &impact.affected_packages,
+            &relevant_packages,
         )?
         else {
             return Ok((skipped_json(&impact), 0));
@@ -1357,13 +1568,6 @@ fn run_bridge_affected(
     };
 
     let surviving_set: BTreeSet<&str> = surviving_pkgs.iter().map(String::as_str).collect();
-    let selected_targets: Vec<xqua_intel::AffectedTarget> = impact
-        .affected_targets
-        .iter()
-        .filter(|t| surviving_set.contains(t.package.as_str()))
-        .cloned()
-        .collect();
-
     let sandbox_mode = home.config(host)?.build_sandbox;
     let done = execute_bridge(
         home,
@@ -1382,6 +1586,31 @@ fn run_bridge_affected(
     let subject = subject_for(&context);
     let evidence = seal_action(home, host, &actor, &subject, &done.spec, &done.record)?;
     let exit = done.record.outcome.exit_code();
+    let affected = if is_check_mode {
+        let selected_targets: Vec<xqua_intel::AffectedCheckTarget> = relevant_check_targets
+            .into_iter()
+            .filter(|t| surviving_set.contains(t.package.as_str()))
+            .collect();
+        affected_metadata_json(
+            &impact,
+            "package",
+            SelectedAffectedTargets::Check(&selected_targets),
+            false,
+        )
+    } else {
+        let selected_targets: Vec<xqua_intel::AffectedTarget> = impact
+            .affected_targets
+            .iter()
+            .filter(|t| surviving_set.contains(t.package.as_str()))
+            .cloned()
+            .collect();
+        affected_metadata_json(
+            &impact,
+            "package",
+            SelectedAffectedTargets::Test(&selected_targets),
+            false,
+        )
+    };
     let data = json!({
         "key": done.record.key,
         "replayed": false,
@@ -1399,12 +1628,7 @@ fn run_bridge_affected(
         "buildkey": done.receipt.get("buildkey"),
         "vendor_id": done.receipt.get("vendor_id"),
         "diagnosis": done.diagnosis,
-        "affected": affected_metadata_json(
-            &impact,
-            "package",
-            &selected_targets,
-            false,
-        ),
+        "affected": affected,
     });
     Ok((data, exit))
 }

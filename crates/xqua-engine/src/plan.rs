@@ -126,6 +126,11 @@ impl EnginePlan {
         self.graph.selected_test_targets()
     }
 
+    /// Checkable targets selected in this plan's graph.
+    pub fn selected_check_targets(&self) -> Vec<crate::AffectedCheckTarget> {
+        self.graph.selected_check_targets()
+    }
+
     /// The parsed arguments.
     pub fn args(&self) -> &EngineArgs {
         &self.args

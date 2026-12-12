@@ -15,7 +15,8 @@ use xqua_eco_rust::build_manifest::{BuildDepKind, BuildManifest, BuildScript, Pr
 use xqua_os::{Error, Result};
 
 use crate::{
-    AffectedTarget, AffectedTargetKind, EngineArgs, Mode,
+    AffectedCheckTarget, AffectedFilter, AffectedTarget, AffectedTargetKind, CheckTargetKind,
+    EngineArgs, Mode,
     features::FeatureMap,
     profile::{self, LtoSetting, Profile, ProfileName},
 };
@@ -268,6 +269,66 @@ impl UnitGraph {
         out.into_iter().collect()
     }
 
+    /// Checkable targets (`Lib`, `LibTest`, `Bin`, `BinTest`, `Test`) selected in this graph.
+    pub fn selected_check_targets(&self) -> Vec<AffectedCheckTarget> {
+        let mut out = BTreeSet::new();
+        for unit in &self.units {
+            if !unit.root {
+                continue;
+            }
+            let pkg = &self.packages[unit.key.pkg].manifest;
+            match unit.key.target {
+                Target::Lib => {
+                    if let Some(lib) = &pkg.lib {
+                        out.insert(AffectedCheckTarget {
+                            package: pkg.name.clone(),
+                            kind: CheckTargetKind::Lib,
+                            name: lib.name.clone(),
+                        });
+                    }
+                }
+                Target::LibTest => {
+                    if let Some(lib) = &pkg.lib {
+                        out.insert(AffectedCheckTarget {
+                            package: pkg.name.clone(),
+                            kind: CheckTargetKind::LibTest,
+                            name: lib.name.clone(),
+                        });
+                    }
+                }
+                Target::Bin(index) => {
+                    if let Some(bin) = pkg.bins.get(index) {
+                        out.insert(AffectedCheckTarget {
+                            package: pkg.name.clone(),
+                            kind: CheckTargetKind::Bin,
+                            name: bin.name.clone(),
+                        });
+                    }
+                }
+                Target::BinTest(index) => {
+                    if let Some(bin) = pkg.bins.get(index) {
+                        out.insert(AffectedCheckTarget {
+                            package: pkg.name.clone(),
+                            kind: CheckTargetKind::BinTest,
+                            name: bin.name.clone(),
+                        });
+                    }
+                }
+                Target::Test(index) => {
+                    if let Some(test) = pkg.tests.get(index) {
+                        out.insert(AffectedCheckTarget {
+                            package: pkg.name.clone(),
+                            kind: CheckTargetKind::Test,
+                            name: test.name.clone(),
+                        });
+                    }
+                }
+                Target::BuildScript | Target::Run => {}
+            }
+        }
+        out.into_iter().collect()
+    }
+
     pub(crate) fn pkg(&self, unit: usize) -> &Package {
         &self.packages[self.units[unit].key.pkg]
     }
@@ -469,6 +530,22 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
             ));
         }
     }
+    match (inputs.mode, &inputs.args.affected_filter) {
+        (Mode::Build, Some(_)) => {
+            return Err(Error::invariant(
+                "engine.affected_build_forbidden",
+                "affected_filter is forbidden in Mode::Build",
+            ));
+        }
+        (Mode::Test, Some(AffectedFilter::Check(_)))
+        | (Mode::Check | Mode::Clippy, Some(AffectedFilter::Test(_))) => {
+            return Err(Error::invariant(
+                "engine.affected_filter_mismatch",
+                "affected_filter variant does not match engine mode",
+            ));
+        }
+        _ => {}
+    }
 
     let mut builder = Builder {
         pkgs: &packages,
@@ -513,19 +590,23 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
         let host = packages[pkg].is_proc_macro();
 
         if inputs.mode == Mode::Test {
-            if let Some(filter) = &args.affected_filter {
+            if let Some(filter @ AffectedFilter::Test(_)) = &args.affected_filter {
                 // R8: gate test-target insertion BEFORE interning into builder.pre so
                 // unaffected targets and their exclusive dependencies are never compiled.
                 if !any_selector {
                     if let Some(lib) = &manifest.lib {
                         if lib.test
-                            && filter.contains(&manifest.name, AffectedTargetKind::Lib, &lib.name)
+                            && filter.contains_test(
+                                &manifest.name,
+                                AffectedTargetKind::Lib,
+                                &lib.name,
+                            )
                         {
                             pre_roots.push(builder.lib_test_unit(pkg, mode)?);
                         }
                         if lib.doctest
                             && packages[pkg].has_rust_linkable_lib()
-                            && filter.contains(
+                            && filter.contains_test(
                                 &manifest.name,
                                 AffectedTargetKind::Doctest,
                                 &lib.name,
@@ -537,7 +618,7 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                     }
                     for &index in &active_bins {
                         if manifest.bins[index].test
-                            && filter.contains(
+                            && filter.contains_test(
                                 &manifest.name,
                                 AffectedTargetKind::Bin,
                                 &manifest.bins[index].name,
@@ -547,7 +628,7 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                         }
                     }
                     for &index in &active_tests {
-                        if filter.contains(
+                        if filter.contains_test(
                             &manifest.name,
                             AffectedTargetKind::Test,
                             &manifest.tests[index].name,
@@ -559,7 +640,11 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                     if let Some(lib) = &manifest.lib
                         && lib.doctest
                         && packages[pkg].has_rust_linkable_lib()
-                        && filter.contains(&manifest.name, AffectedTargetKind::Doctest, &lib.name)
+                        && filter.contains_test(
+                            &manifest.name,
+                            AffectedTargetKind::Doctest,
+                            &lib.name,
+                        )
                     {
                         pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
                         pre_doctests.push(builder.doctest_plan(pkg)?);
@@ -568,7 +653,7 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                     if (args.lib || args.tests || args.all_targets)
                         && let Some(lib) = &manifest.lib
                         && lib.test
-                        && filter.contains(&manifest.name, AffectedTargetKind::Lib, &lib.name)
+                        && filter.contains_test(&manifest.name, AffectedTargetKind::Lib, &lib.name)
                     {
                         pre_roots.push(builder.lib_test_unit(pkg, mode)?);
                     }
@@ -578,7 +663,7 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                             || args.bin.contains(&manifest.bins[index].name);
                         if (bin_selected || args.tests)
                             && manifest.bins[index].test
-                            && filter.contains(
+                            && filter.contains_test(
                                 &manifest.name,
                                 AffectedTargetKind::Bin,
                                 &manifest.bins[index].name,
@@ -591,7 +676,7 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                         if (args.tests
                             || args.all_targets
                             || args.test.contains(&manifest.tests[index].name))
-                            && filter.contains(
+                            && filter.contains_test(
                                 &manifest.name,
                                 AffectedTargetKind::Test,
                                 &manifest.tests[index].name,
@@ -655,6 +740,74 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                     if args.tests
                         || args.all_targets
                         || args.test.contains(&manifest.tests[index].name)
+                    {
+                        pre_roots.push(builder.test_unit(pkg, index, mode, &active_bins)?);
+                    }
+                }
+            }
+        } else if let Some(filter @ AffectedFilter::Check(_)) = &args.affected_filter {
+            if !any_selector {
+                if let Some(lib) = &manifest.lib
+                    && filter.contains_check(&manifest.name, CheckTargetKind::Lib, &lib.name)
+                {
+                    pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
+                }
+                for &index in &active_bins {
+                    if filter.contains_check(
+                        &manifest.name,
+                        CheckTargetKind::Bin,
+                        &manifest.bins[index].name,
+                    ) {
+                        pre_roots.push(builder.bin_unit(pkg, index, mode)?);
+                    }
+                }
+            } else {
+                if (args.lib || args.tests || args.all_targets)
+                    && let Some(lib) = &manifest.lib
+                    && filter.contains_check(&manifest.name, CheckTargetKind::Lib, &lib.name)
+                {
+                    pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
+                }
+                if (args.tests || args.all_targets)
+                    && let Some(lib) = &manifest.lib
+                    && lib.test
+                    && filter.contains_check(&manifest.name, CheckTargetKind::LibTest, &lib.name)
+                {
+                    pre_roots.push(builder.lib_test_unit(pkg, mode)?);
+                }
+                for &index in &active_bins {
+                    let bin_selected = args.bins
+                        || args.all_targets
+                        || args.bin.contains(&manifest.bins[index].name);
+                    if bin_selected
+                        && filter.contains_check(
+                            &manifest.name,
+                            CheckTargetKind::Bin,
+                            &manifest.bins[index].name,
+                        )
+                    {
+                        pre_roots.push(builder.bin_unit(pkg, index, mode)?);
+                    }
+                    if (args.tests || args.all_targets)
+                        && manifest.bins[index].test
+                        && filter.contains_check(
+                            &manifest.name,
+                            CheckTargetKind::BinTest,
+                            &manifest.bins[index].name,
+                        )
+                    {
+                        pre_roots.push(builder.bin_test_unit(pkg, index, mode)?);
+                    }
+                }
+                for &index in &active_tests {
+                    if (args.tests
+                        || args.all_targets
+                        || args.test.contains(&manifest.tests[index].name))
+                        && filter.contains_check(
+                            &manifest.name,
+                            CheckTargetKind::Test,
+                            &manifest.tests[index].name,
+                        )
                     {
                         pre_roots.push(builder.test_unit(pkg, index, mode, &active_bins)?);
                     }
@@ -2525,7 +2678,7 @@ mod tests {
             kind: AffectedTargetKind::Lib,
             name: "a".to_string(),
         });
-        args.affected_filter = Some(crate::AffectedFilter { targets });
+        args.affected_filter = Some(crate::AffectedFilter::Test(targets));
         let (g, _) = testkit::graph_args(
             kit.load(),
             &["a", "b"],
@@ -2552,7 +2705,7 @@ mod tests {
 
         // Empty filter still fails on nonexistent --test target.
         let mut bad = parse("xqua test --workspace --test nonexistent");
-        bad.affected_filter = Some(crate::AffectedFilter::default());
+        bad.affected_filter = Some(crate::AffectedFilter::Test(BTreeSet::new()));
         let err = testkit::graph_args(
             kit.load(),
             &["a", "b"],
@@ -2565,7 +2718,7 @@ mod tests {
 
         // Empty filter with valid selectors yields empty graph (0 units).
         let mut empty = parse("xqua test --workspace");
-        empty.affected_filter = Some(crate::AffectedFilter::default());
+        empty.affected_filter = Some(crate::AffectedFilter::Test(BTreeSet::new()));
         let (g_empty, _) = testkit::graph_args(
             kit.load(),
             &["a", "b"],
@@ -2577,6 +2730,295 @@ mod tests {
         assert!(g_empty.is_empty());
         assert!(g_empty.doctests.is_empty());
         assert!(g_empty.selected_test_targets().is_empty());
+    }
+
+    #[test]
+    fn test_affected_check_filter_pre_interning_and_clippy_scripts() {
+        let mut kit = Kit::new("affected-check-filter");
+        kit.pkg(
+            "a",
+            true,
+            "",
+            &[
+                ("src/lib.rs", ""),
+                ("src/main.rs", "fn main() {}\n"),
+                ("tests/it_a.rs", ""),
+                ("build.rs", "fn main() {}\n"),
+            ],
+        )
+        .pkg(
+            "b",
+            true,
+            "[lib]\ntest = false\n[[bin]]\nname = \"b_cli\"\npath = \"src/main.rs\"\ntest = false\n",
+            &[
+                ("src/lib.rs", ""),
+                ("src/main.rs", "fn main() {}\n"),
+                ("build.rs", "fn main() {}\n"),
+            ],
+        )
+        .pkg(
+            "c",
+            true,
+            "",
+            &[("src/lib.rs", ""), ("build.rs", "fn main() {}\n")],
+        );
+
+        let parse = |text: &str| {
+            let argv: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+            crate::parse_engine_argv(&argv).unwrap().unwrap()
+        };
+
+        let mut check_targets = BTreeSet::new();
+        check_targets.insert(AffectedCheckTarget {
+            package: "a".to_string(),
+            kind: CheckTargetKind::Lib,
+            name: "a".to_string(),
+        });
+        check_targets.insert(AffectedCheckTarget {
+            package: "b".to_string(),
+            kind: CheckTargetKind::Lib,
+            name: "b".to_string(),
+        });
+
+        // Mode::Check includes `test = false` lib `b`, skips `a` bin/test and all of `c`.
+        let mut check_args = parse("xqua check --workspace");
+        check_args.affected_filter = Some(AffectedFilter::Check(check_targets.clone()));
+        let (g_check, _) = testkit::graph_args(
+            kit.load(),
+            &["a", "b", "c"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &check_args,
+        )
+        .unwrap();
+        assert_eq!(units_of(&g_check, "a", Target::Lib).len(), 1);
+        assert!(units_of(&g_check, "a", Target::Bin(0)).is_empty());
+        assert!(units_of(&g_check, "a", Target::LibTest).is_empty());
+        assert!(units_of(&g_check, "a", Target::Test(0)).is_empty());
+        assert_eq!(units_of(&g_check, "b", Target::Lib).len(), 1);
+        assert!(units_of(&g_check, "b", Target::Bin(0)).is_empty());
+        assert!(units_of(&g_check, "c", Target::Lib).is_empty());
+        assert!(units_of(&g_check, "c", Target::BuildScript).is_empty());
+        assert!(units_of(&g_check, "c", Target::Run).is_empty());
+        assert_eq!(
+            g_check.selected_check_targets(),
+            vec![
+                AffectedCheckTarget {
+                    package: "a".to_string(),
+                    kind: CheckTargetKind::Lib,
+                    name: "a".to_string(),
+                },
+                AffectedCheckTarget {
+                    package: "b".to_string(),
+                    kind: CheckTargetKind::Lib,
+                    name: "b".to_string(),
+                },
+            ]
+        );
+
+        // Mode::Clippy with only `a` Lib affected prunes `b` and `c` completely,
+        // including their clippy BuildScript units.
+        let mut only_a = BTreeSet::new();
+        only_a.insert(AffectedCheckTarget {
+            package: "a".to_string(),
+            kind: CheckTargetKind::Lib,
+            name: "a".to_string(),
+        });
+        let mut clippy_args = parse("xqua clippy --workspace");
+        clippy_args.affected_filter = Some(AffectedFilter::Check(only_a));
+        let (g_clippy, _) = testkit::graph_args(
+            kit.load(),
+            &["a", "b", "c"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &clippy_args,
+        )
+        .unwrap();
+        assert_eq!(units_of(&g_clippy, "a", Target::Lib).len(), 1);
+        assert!(
+            units_of(&g_clippy, "a", Target::BuildScript)
+                .iter()
+                .any(|&u| g_clippy.units[u].key.mode == UnitMode::Clippy)
+        );
+        assert!(units_of(&g_clippy, "b", Target::Lib).is_empty());
+        assert!(units_of(&g_clippy, "b", Target::BuildScript).is_empty());
+        assert!(units_of(&g_clippy, "c", Target::Lib).is_empty());
+        assert!(units_of(&g_clippy, "c", Target::BuildScript).is_empty());
+    }
+
+    #[test]
+    fn test_affected_check_filter_libtest_only_selectors_and_invariants() {
+        let mut kit = Kit::new("affected-check-libtest");
+        kit.pkg(
+            "a",
+            true,
+            "",
+            &[
+                ("src/lib.rs", ""),
+                ("src/main.rs", "fn main() {}\n"),
+                ("tests/it_a.rs", ""),
+                ("build.rs", "fn main() {}\n"),
+            ],
+        );
+
+        let parse = |text: &str| {
+            let argv: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+            crate::parse_engine_argv(&argv).unwrap().unwrap()
+        };
+
+        let mut lib_test_only = BTreeSet::new();
+        lib_test_only.insert(AffectedCheckTarget {
+            package: "a".to_string(),
+            kind: CheckTargetKind::LibTest,
+            name: "a".to_string(),
+        });
+
+        // Default check/clippy without --tests or --all-targets skips LibTest-only edits cleanly.
+        for cmd in [
+            "xqua check --workspace",
+            "xqua clippy --workspace",
+            "xqua check --lib",
+        ] {
+            let mut args = parse(cmd);
+            args.affected_filter = Some(AffectedFilter::Check(lib_test_only.clone()));
+            let (g, _) = testkit::graph_args(
+                kit.load(),
+                &["a"],
+                &Profiles::default(),
+                ProfileName::Dev,
+                &args,
+            )
+            .unwrap();
+            assert!(g.is_empty(), "{cmd} must stay empty for LibTest-only");
+            assert!(g.selected_check_targets().is_empty(), "{cmd}");
+        }
+
+        // With --tests or --all-targets, ONLY Target::LibTest is interned.
+        for cmd in [
+            "xqua check --workspace --tests",
+            "xqua clippy --workspace --tests",
+            "xqua check --workspace --all-targets",
+        ] {
+            let mut args = parse(cmd);
+            args.affected_filter = Some(AffectedFilter::Check(lib_test_only.clone()));
+            let (g, _) = testkit::graph_args(
+                kit.load(),
+                &["a"],
+                &Profiles::default(),
+                ProfileName::Dev,
+                &args,
+            )
+            .unwrap();
+            assert_eq!(units_of(&g, "a", Target::LibTest).len(), 1, "{cmd}");
+            assert!(units_of(&g, "a", Target::Lib).is_empty(), "{cmd}");
+            assert!(units_of(&g, "a", Target::Bin(0)).is_empty(), "{cmd}");
+            assert!(units_of(&g, "a", Target::BinTest(0)).is_empty(), "{cmd}");
+            assert!(units_of(&g, "a", Target::Test(0)).is_empty(), "{cmd}");
+            assert_eq!(
+                g.selected_check_targets(),
+                vec![AffectedCheckTarget {
+                    package: "a".to_string(),
+                    kind: CheckTargetKind::LibTest,
+                    name: "a".to_string(),
+                }],
+                "{cmd}"
+            );
+        }
+
+        // Bin, BinTest, Test gating under --all-targets.
+        let mut mixed = BTreeSet::new();
+        mixed.insert(AffectedCheckTarget {
+            package: "a".to_string(),
+            kind: CheckTargetKind::BinTest,
+            name: "a".to_string(),
+        });
+        mixed.insert(AffectedCheckTarget {
+            package: "a".to_string(),
+            kind: CheckTargetKind::Test,
+            name: "it_a".to_string(),
+        });
+        let mut all_targets_args = parse("xqua check --workspace --all-targets");
+        all_targets_args.affected_filter = Some(AffectedFilter::Check(mixed));
+        let (g_mixed, _) = testkit::graph_args(
+            kit.load(),
+            &["a"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &all_targets_args,
+        )
+        .unwrap();
+        assert_eq!(units_of(&g_mixed, "a", Target::BinTest(0)).len(), 1);
+        assert_eq!(units_of(&g_mixed, "a", Target::Test(0)).len(), 1);
+        assert!(units_of(&g_mixed, "a", Target::Bin(0)).is_empty());
+        assert!(units_of(&g_mixed, "a", Target::LibTest).is_empty());
+        assert_eq!(
+            g_mixed.selected_check_targets(),
+            vec![
+                AffectedCheckTarget {
+                    package: "a".to_string(),
+                    kind: CheckTargetKind::BinTest,
+                    name: "a".to_string(),
+                },
+                AffectedCheckTarget {
+                    package: "a".to_string(),
+                    kind: CheckTargetKind::Test,
+                    name: "it_a".to_string(),
+                },
+            ]
+        );
+
+        // R10: empty Check filter still validates --bin / --test targets.
+        let mut bad = parse("xqua check --workspace --bin missing");
+        bad.affected_filter = Some(AffectedFilter::Check(BTreeSet::new()));
+        let err = testkit::graph_args(
+            kit.load(),
+            &["a"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &bad,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "build.target_not_found");
+
+        // Defensive invariant guards: Mode::Build rejects any filter; mismatched variants fail.
+        let mut build_args = parse("xqua build --workspace");
+        build_args.affected_filter = Some(AffectedFilter::Check(BTreeSet::new()));
+        let err = testkit::graph_args(
+            kit.load(),
+            &["a"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &build_args,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "engine.affected_build_forbidden");
+        assert_eq!(err.exit, 4);
+
+        let mut check_with_test = parse("xqua check --workspace");
+        check_with_test.affected_filter = Some(AffectedFilter::Test(BTreeSet::new()));
+        let err = testkit::graph_args(
+            kit.load(),
+            &["a"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &check_with_test,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "engine.affected_filter_mismatch");
+        assert_eq!(err.exit, 4);
+
+        let mut test_with_check = parse("xqua test --workspace");
+        test_with_check.affected_filter = Some(AffectedFilter::Check(BTreeSet::new()));
+        let err = testkit::graph_args(
+            kit.load(),
+            &["a"],
+            &Profiles::default(),
+            ProfileName::Test,
+            &test_with_check,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "engine.affected_filter_mismatch");
+        assert_eq!(err.exit, 4);
     }
 
     #[test]

@@ -498,7 +498,7 @@ fn run_bridge_cli(bridge: &build::BridgeCli) -> ! {
             {
                 let quiet = build::is_quiet_argv(&bridge.argv);
                 if !(quiet && exit == 0) {
-                    eprintln!("affected: 0 targets (nothing to test)");
+                    eprintln!("affected: 0 targets (nothing to {command})");
                 }
             } else if data["engine"] == "native" {
                 let quiet = build::is_quiet_argv(&bridge.argv);

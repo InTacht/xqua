@@ -9,11 +9,20 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Added
 
+- `xqua-intel`, `xqua-engine`, `xqua-mcp`, and `xqua-cli`: add `xqua check --affected` and `xqua clippy --affected` (native pre-interning `CheckTargetKind::{Lib, LibTest, Bin, BinTest, Test}` filtering and `--via cargo` Subset Law, including `test = false` crates, `#[cfg(test)]`-only skipping without `--tests`/`--all-targets`, R10 empty-diff validation, and `xqua_build` MCP support).
+- `xqua-intel`, `xqua-mcp`, and `xqua-cli`: add byte-budgeted `xqua intel context` (CLI and `xqua_intel(op="context")` MCP) with `FileSymbol` header/signature line bounds (`sig_end_line`), AST `refs` extraction, Cargo-reachability-pruned dependency/caller cones (`--hops 0..=2`), `--affected`, `--include-tests`, `--budget-bytes`, OS-seam symlink-safe source reading, and line/UTF-8 budget packing.
 - `xqua-engine`: share path-package compile units (`Lib`, `Bin`, and `BuildScript` across `check`, `build`, and `clippy`) across worktrees and sessions through `build/shared/` using `--remap-path-prefix` workspace normalization, canonical `<PKG>`/`<PKG>/<rel>` manifest keys, multi-key-per-`pre` MRU lookup, lazy `source_fp16` claim keys, per-key poisoning (`<key>.poisoned`), post-exec leak withholding (`withheld:outside_pkg`, `withheld:checkout_env`), and gate byte verification.
 
 ### Changed
 
+- `xqua-intel` and `xqua-cli`: bump `PARSER_VERSION` to `"syn-3.0.10-v2"` with `#[serde(default)]` backward-safe `FileSymbol` deserialization for existing `~/.xqua` homes, and add `affected_check_packages` and `affected_check_targets` to `xqua intel impact --json`.
 - `xqua-engine`: execute compiled test binaries in parallel by default up to `-j`/CPU count (with `--sequential` opt-out, coordinator-buffered non-interleaved atomic suite output, `RUST_TEST_THREADS` oversubscription budgeting, fail-fast sibling cancellation preserving primary exit codes, and sequential `rustdoc --test` doctests after binary suites).
+
+### Breaking Changes
+
+- **Impact**: `xqua build --affected` (CLI and `xqua_build(op="build", affected=true)`) now returns error code `intel.unsupported_affected_subcommand` instead of `intel.test_only_flag`, while `xqua check --affected` and `xqua clippy --affected` are now supported.
+- **Migration**: Update scripts or MCP callers checking for `intel.test_only_flag` on `xqua build --affected` to match `intel.unsupported_affected_subcommand`, and use `xqua check --affected` or `xqua clippy --affected` for affected typechecking or linting. Existing `~/.xqua` homes adopt automatically (`syn-3.0.10-v1` base indexes evict via LRU).
+- **Rollback**: Re-install `v0.3.3` (`install.sh v0.3.3` or `install.ps1` with `XQUA_VERSION=0.3.3`); `syn-3.0.10-v2` cache keys are isolated by `PARSER_VERSION` and leave `v0.3.3` homes intact.
 
 ## [0.3.3] - 2026-12-12
 

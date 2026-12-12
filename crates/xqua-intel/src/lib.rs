@@ -8,6 +8,7 @@
 //!   repository or cached base indexes.
 //! - Conservative widening guarantees zero false negatives for `xqua test --affected`.
 
+mod context;
 mod graph;
 mod model;
 mod overlay;
@@ -17,19 +18,23 @@ mod tree_fs;
 
 use std::{collections::BTreeSet, path::Path};
 
+pub use context::build_context;
 pub use model::{
-    AffectedTarget, AffectedTargetKind, BaseIndexFile, BaseIndexPayload, BaseSource, ChangedFile,
-    ChangedSymbol, DEFAULT_SYMBOLS_LIMIT, DOMAIN_INTEL_BASE, DOMAIN_INTEL_FILE,
+    AffectedCheckTarget, AffectedTarget, AffectedTargetKind, BaseIndexFile, BaseIndexPayload,
+    BaseSource, ChangedFile, ChangedSymbol, CheckTargetKind, ContextItem, ContextReport,
+    ContextRepresentation, ContextRequest, ContextRole, DEFAULT_CONTEXT_BUDGET_BYTES,
+    DEFAULT_CONTEXT_HOPS, DEFAULT_SYMBOLS_LIMIT, DOMAIN_INTEL_BASE, DOMAIN_INTEL_FILE,
     DOMAIN_INTEL_NONTEST, DOMAIN_INTEL_PAYLOAD, FileIndex, FileSymbol, INDEX_SCHEMA, ImpactReport,
     ImpactRequest, IndexReport, IndexedExternalDep, IndexedPackage, IndexedTarget,
-    MAX_INDEX_FILE_BYTES, MAX_MOD_DEPTH, MAX_SYMBOLS_LIMIT, ModDecl, PARSER_VERSION,
-    ParseErrorEntry, ParseStatus, SymbolEntry, SymbolKind, SymbolQuery, SymbolsReport, TargetKind,
-    Visibility, WideningScope, normalize_fs_path, normalize_posix_rel, to_workspace_rel,
-    validate_rel_input,
+    MAX_CONTEXT_BUDGET_BYTES, MAX_CONTEXT_HOPS, MAX_INDEX_FILE_BYTES, MAX_MOD_DEPTH,
+    MAX_SYMBOL_REFS, MAX_SYMBOLS_LIMIT, MAX_TYPE_SIG_LINES, MIN_CONTEXT_BUDGET_BYTES, ModDecl,
+    PARSER_VERSION, ParseErrorEntry, ParseStatus, SymbolEntry, SymbolKind, SymbolQuery,
+    SymbolsReport, TargetKind, Visibility, WideningScope, normalize_fs_path, normalize_posix_rel,
+    to_workspace_rel, validate_rel_input,
 };
 pub use store::base_index_key;
 use xqua_git::{DiffEntry, DiffStatus, Git};
-use xqua_home::Home;
+use xqua_home::{Config, Home};
 use xqua_os::{Error, Host, Result};
 
 /// Index the workspace (commit base index + in-memory overlay, or explicit `--rev`).
@@ -150,7 +155,7 @@ pub fn query_symbols(
     ))
 }
 
-/// Compute affected packages, test targets, and conservative widening reasons.
+/// Compute affected packages, test/check targets, and conservative widening reasons.
 ///
 /// All intel locks (`31`/`32`) are released before this function returns.
 pub fn compute_impact(
@@ -159,6 +164,26 @@ pub fn compute_impact(
     start_dir: &Path,
     request: &ImpactRequest,
 ) -> Result<ImpactReport> {
+    let (report, _, _, _) = compute_impact_with_eff(home, host, start_dir, request, false)?;
+    Ok(report)
+}
+
+/// Internal single-load impact helper returning the resolved [`overlay::EffectiveWorkspace`],
+/// [`overlay::WorkspaceGit`], and [`Config`] so `build_context` reuses one load (R2).
+///
+/// All intel locks (`31`/`32`) are released before this function returns.
+pub(crate) fn compute_impact_with_eff(
+    home: &Home,
+    host: &Host<'_>,
+    start_dir: &Path,
+    request: &ImpactRequest,
+    fail_on_file_cap: bool,
+) -> Result<(
+    ImpactReport,
+    overlay::EffectiveWorkspace,
+    overlay::WorkspaceGit,
+    Config,
+)> {
     if request.base_ref.is_some() && request.files.is_some() {
         return Err(Error::usage(
             "intel.conflicting_args",
@@ -177,11 +202,18 @@ pub fn compute_impact(
         for raw in raw_files {
             validated.insert(validate_rel_input(raw)?);
         }
-        let eff = overlay::load_effective_workspace(home, host, &config, &ws_git, false, false)?;
+        let eff = overlay::load_effective_workspace(
+            home,
+            host,
+            &config,
+            &ws_git,
+            false,
+            fail_on_file_cap,
+        )?;
         if eff.file_cap_exceeded {
-            return Ok(graph::evaluate_impact(
+            let report = graph::evaluate_impact(
                 ws_root_str,
-                eff.base_commit,
+                eff.base_commit.clone(),
                 BaseSource::Files,
                 &eff.payload,
                 None,
@@ -189,7 +221,8 @@ pub fn compute_impact(
                 &eff.worktree_symlinks,
                 true,
                 Some((WideningScope::Workspace, "file_cap_exceeded")),
-            ));
+            );
+            return Ok((report, eff, ws_git, config));
         }
         let mut symlinks = eff.worktree_symlinks.clone();
         let diff_entries: Vec<DiffEntry> = validated
@@ -205,9 +238,9 @@ pub fn compute_impact(
                 }
             })
             .collect();
-        return Ok(graph::evaluate_impact(
+        let report = graph::evaluate_impact(
             ws_root_str,
-            eff.base_commit,
+            eff.base_commit.clone(),
             BaseSource::Files,
             &eff.payload,
             None,
@@ -215,7 +248,8 @@ pub fn compute_impact(
             &symlinks,
             true,
             None,
-        ));
+        );
+        return Ok((report, eff, ws_git, config));
     }
 
     // Resolve diff_base with strict precedence: Explicit --base > Session > HEAD > NoGitHead.
@@ -262,9 +296,10 @@ pub fn compute_impact(
         )
     };
 
-    let eff = overlay::load_effective_workspace(home, host, &config, &ws_git, false, false)?;
+    let eff =
+        overlay::load_effective_workspace(home, host, &config, &ws_git, false, fail_on_file_cap)?;
     if eff.file_cap_exceeded {
-        return Ok(graph::evaluate_impact(
+        let report = graph::evaluate_impact(
             ws_root_str,
             resolved_base.as_ref().map(|(c, _)| c.clone()),
             base_source,
@@ -274,11 +309,12 @@ pub fn compute_impact(
             &eff.worktree_symlinks,
             false,
             Some((WideningScope::Workspace, "file_cap_exceeded")),
-        ));
+        );
+        return Ok((report, eff, ws_git, config));
     }
 
     let Some((base_commit, base_tree)) = resolved_base else {
-        return Ok(graph::evaluate_impact(
+        let report = graph::evaluate_impact(
             ws_root_str,
             None,
             base_source,
@@ -288,7 +324,8 @@ pub fn compute_impact(
             &eff.worktree_symlinks,
             false,
             initial_widening,
-        ));
+        );
+        return Ok((report, eff, ws_git, config));
     };
 
     let repo_root = ws_git
@@ -307,10 +344,10 @@ pub fn compute_impact(
         &base_commit,
         &base_tree,
         false,
-        false,
+        fail_on_file_cap,
     )?
     else {
-        return Ok(graph::evaluate_impact(
+        let report = graph::evaluate_impact(
             ws_root_str,
             Some(base_commit),
             base_source,
@@ -320,7 +357,8 @@ pub fn compute_impact(
             &eff.worktree_symlinks,
             false,
             Some((WideningScope::Workspace, "file_cap_exceeded")),
-        ));
+        );
+        return Ok((report, eff, ws_git, config));
     };
 
     let raw_diff = git
@@ -338,7 +376,7 @@ pub fn compute_impact(
         &mut symlinks,
     );
 
-    Ok(graph::evaluate_impact(
+    let report = graph::evaluate_impact(
         ws_root_str,
         Some(base_commit),
         base_source,
@@ -348,7 +386,8 @@ pub fn compute_impact(
         &symlinks,
         false,
         initial_widening,
-    ))
+    );
+    Ok((report, eff, ws_git, config))
 }
 
 fn collect_parse_errors(payload: &BaseIndexPayload) -> Vec<ParseErrorEntry> {

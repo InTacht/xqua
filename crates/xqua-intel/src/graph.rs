@@ -14,11 +14,11 @@ use xqua_git::{DiffEntry, DiffStatus};
 use xqua_os::{Host, Result};
 
 use crate::model::{
-    AffectedTarget, AffectedTargetKind, BaseIndexPayload, BaseSource, ChangedFile, ChangedSymbol,
-    FileIndex, FileSymbol, ImpactReport, IndexedExternalDep, IndexedPackage, IndexedTarget,
-    MAX_MOD_DEPTH, ModDecl, ParseStatus, SymbolEntry, SymbolQuery, SymbolsReport, TargetKind,
-    WideningScope, diff_status_str, join_rel_posix, normalize_fs_path, parent_rel_posix,
-    to_workspace_rel,
+    AffectedCheckTarget, AffectedTarget, AffectedTargetKind, BaseIndexPayload, BaseSource,
+    ChangedFile, ChangedSymbol, CheckTargetKind, FileIndex, FileSymbol, ImpactReport,
+    IndexedExternalDep, IndexedPackage, IndexedTarget, MAX_MOD_DEPTH, ModDecl, ParseStatus,
+    SymbolEntry, SymbolQuery, SymbolsReport, TargetKind, WideningScope, diff_status_str,
+    join_rel_posix, normalize_fs_path, parent_rel_posix, to_workspace_rel,
 };
 
 /// Construct a [`BaseIndexPayload`] by loading manifests and discovering targets
@@ -617,7 +617,7 @@ pub fn count_projected_symbols(payload: &BaseIndexPayload) -> usize {
     total
 }
 
-fn combine_qualified(prefix: &[String], local: &str) -> String {
+pub(crate) fn combine_qualified(prefix: &[String], local: &str) -> String {
     if prefix.is_empty() {
         local.to_string()
     } else {
@@ -745,6 +745,76 @@ impl<'a> RevDepGraph<'a> {
             add_all_pkg_test_targets(pkg, out_targets);
         }
     }
+
+    /// Transitive closure along `rev_normal U rev_build` starting at `start_dir`
+    /// (adding all check targets), plus ONE hop along `rev_dev` (adding only test
+    /// check targets for pure `dev`-dependent packages not in `trans_dirs`).
+    fn propagate_check_dir(
+        &self,
+        start_dir: &'a str,
+        out_targets: &mut BTreeSet<AffectedCheckTarget>,
+    ) {
+        let mut trans_dirs: BTreeSet<&'a str> = BTreeSet::new();
+        let mut queue: VecDeque<&'a str> = VecDeque::new();
+        trans_dirs.insert(start_dir);
+        queue.push_back(start_dir);
+
+        while let Some(cur) = queue.pop_front() {
+            if let Some(parents) = self.rev_normal_build.get(cur) {
+                for &parent in parents {
+                    if trans_dirs.insert(parent) {
+                        queue.push_back(parent);
+                    }
+                }
+            }
+        }
+
+        let mut normal_members: BTreeSet<&'a str> = BTreeSet::new();
+        let mut dev_only_members: BTreeSet<&'a str> = BTreeSet::new();
+        for &dir in &trans_dirs {
+            if let Some(&member_name) = self.member_by_dir.get(dir) {
+                normal_members.insert(member_name);
+            }
+            if let Some(dev_parents) = self.rev_dev.get(dir) {
+                for &dev_dir in dev_parents {
+                    if !trans_dirs.contains(dev_dir)
+                        && let Some(&dev_member) = self.member_by_dir.get(dev_dir)
+                    {
+                        dev_only_members.insert(dev_member);
+                    }
+                }
+            }
+        }
+
+        for member_name in &normal_members {
+            if let Some(pkg) = self.pkg_by_name.get(member_name) {
+                add_all_pkg_check_targets(pkg, out_targets);
+            }
+        }
+        for member_name in &dev_only_members {
+            if !normal_members.contains(member_name)
+                && let Some(pkg) = self.pkg_by_name.get(member_name)
+            {
+                add_pkg_test_check_targets(pkg, out_targets);
+            }
+        }
+    }
+
+    fn propagate_check_pkg_name(
+        &self,
+        pkg_name: &str,
+        out_targets: &mut BTreeSet<AffectedCheckTarget>,
+    ) {
+        if let Some(pkg) = self.pkg_by_name.get(pkg_name) {
+            self.propagate_check_dir(pkg.dir.as_str(), out_targets);
+        }
+    }
+
+    fn add_all_workspace_check_targets(&self, out_targets: &mut BTreeSet<AffectedCheckTarget>) {
+        for pkg in self.pkg_by_name.values() {
+            add_all_pkg_check_targets(pkg, out_targets);
+        }
+    }
 }
 
 /// Add every runnable test target of `pkg` (`LibTest`, `Doctest`, `BinTest`, `Test`).
@@ -806,6 +876,150 @@ fn add_bin_and_integration_tests(
                 out.insert(AffectedTarget {
                     package: pkg.name.clone(),
                     kind: AffectedTargetKind::Test,
+                    name: target.name.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Add every Cargo check/clippy target of `pkg` (`Lib`, `LibTest`, `Bin`, `BinTest`, `Test`).
+pub fn add_all_pkg_check_targets(pkg: &IndexedPackage, out: &mut BTreeSet<AffectedCheckTarget>) {
+    for target in &pkg.targets {
+        match target.kind {
+            TargetKind::Lib => {
+                out.insert(AffectedCheckTarget {
+                    package: pkg.name.clone(),
+                    kind: CheckTargetKind::Lib,
+                    name: target.name.clone(),
+                });
+                if target.test {
+                    out.insert(AffectedCheckTarget {
+                        package: pkg.name.clone(),
+                        kind: CheckTargetKind::LibTest,
+                        name: target.name.clone(),
+                    });
+                }
+            }
+            TargetKind::Bin => {
+                out.insert(AffectedCheckTarget {
+                    package: pkg.name.clone(),
+                    kind: CheckTargetKind::Bin,
+                    name: target.name.clone(),
+                });
+                if target.test {
+                    out.insert(AffectedCheckTarget {
+                        package: pkg.name.clone(),
+                        kind: CheckTargetKind::BinTest,
+                        name: target.name.clone(),
+                    });
+                }
+            }
+            TargetKind::Test => {
+                out.insert(AffectedCheckTarget {
+                    package: pkg.name.clone(),
+                    kind: CheckTargetKind::Test,
+                    name: target.name.clone(),
+                });
+            }
+            TargetKind::BuildScript => {}
+        }
+    }
+}
+
+/// Add only test check targets (`LibTest`, `BinTest`, `Test`) for pure 1-hop `dev_deps`.
+pub fn add_pkg_test_check_targets(pkg: &IndexedPackage, out: &mut BTreeSet<AffectedCheckTarget>) {
+    for target in &pkg.targets {
+        match target.kind {
+            TargetKind::Lib if target.test => {
+                out.insert(AffectedCheckTarget {
+                    package: pkg.name.clone(),
+                    kind: CheckTargetKind::LibTest,
+                    name: target.name.clone(),
+                });
+            }
+            TargetKind::Bin if target.test => {
+                out.insert(AffectedCheckTarget {
+                    package: pkg.name.clone(),
+                    kind: CheckTargetKind::BinTest,
+                    name: target.name.clone(),
+                });
+            }
+            TargetKind::Test => {
+                out.insert(AffectedCheckTarget {
+                    package: pkg.name.clone(),
+                    kind: CheckTargetKind::Test,
+                    name: target.name.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn add_bin_and_integration_check_targets(
+    pkg: &IndexedPackage,
+    bin_name: &str,
+    out: &mut BTreeSet<AffectedCheckTarget>,
+) {
+    for target in &pkg.targets {
+        match target.kind {
+            TargetKind::Bin if target.name == bin_name => {
+                out.insert(AffectedCheckTarget {
+                    package: pkg.name.clone(),
+                    kind: CheckTargetKind::Bin,
+                    name: target.name.clone(),
+                });
+                if target.test {
+                    out.insert(AffectedCheckTarget {
+                        package: pkg.name.clone(),
+                        kind: CheckTargetKind::BinTest,
+                        name: target.name.clone(),
+                    });
+                }
+            }
+            TargetKind::Test => {
+                out.insert(AffectedCheckTarget {
+                    package: pkg.name.clone(),
+                    kind: CheckTargetKind::Test,
+                    name: target.name.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn add_single_check_target_test(
+    pkg: &IndexedPackage,
+    kind: TargetKind,
+    name: &str,
+    out: &mut BTreeSet<AffectedCheckTarget>,
+) {
+    for target in &pkg.targets {
+        if target.kind != kind || target.name != name {
+            continue;
+        }
+        match kind {
+            TargetKind::Lib if target.test => {
+                out.insert(AffectedCheckTarget {
+                    package: pkg.name.clone(),
+                    kind: CheckTargetKind::LibTest,
+                    name: target.name.clone(),
+                });
+            }
+            TargetKind::Bin if target.test => {
+                out.insert(AffectedCheckTarget {
+                    package: pkg.name.clone(),
+                    kind: CheckTargetKind::BinTest,
+                    name: target.name.clone(),
+                });
+            }
+            TargetKind::Test => {
+                out.insert(AffectedCheckTarget {
+                    package: pkg.name.clone(),
+                    kind: CheckTargetKind::Test,
                     name: target.name.clone(),
                 });
             }
@@ -889,7 +1103,7 @@ fn build_static_include_map(payload: &BaseIndexPayload) -> BTreeMap<String, BTre
     map
 }
 
-fn deepest_enclosing_package<'a>(
+pub(crate) fn deepest_enclosing_package<'a>(
     packages: &'a [IndexedPackage],
     rel_path: &str,
 ) -> Option<&'a IndexedPackage> {
@@ -963,6 +1177,7 @@ pub fn evaluate_impact(
     let mut widened = WideningScope::None;
     let mut fallback_reasons: BTreeSet<String> = BTreeSet::new();
     let mut affected_targets: BTreeSet<AffectedTarget> = BTreeSet::new();
+    let mut affected_check_targets: BTreeSet<AffectedCheckTarget> = BTreeSet::new();
     let mut changed_files: Vec<ChangedFile> = Vec::new();
     let mut changed_symbols: BTreeSet<ChangedSymbol> = BTreeSet::new();
 
@@ -980,6 +1195,7 @@ pub fn evaluate_impact(
         widen(scope, reason, &mut widened, &mut fallback_reasons);
         if scope == WideningScope::Workspace {
             rev_cur.add_all_workspace_targets(&mut affected_targets);
+            rev_cur.add_all_workspace_check_targets(&mut affected_check_targets);
         }
     }
 
@@ -1014,48 +1230,68 @@ pub fn evaluate_impact(
 
     // R6: Row 9 fires on ANY changed file whenever a target has dynamic_include_or_path_attr.
     if !diff_entries.is_empty() {
-        let fire_row9 = |payload: &BaseIndexPayload,
-                         widened: &mut WideningScope,
-                         reasons: &mut BTreeSet<String>,
-                         affected: &mut BTreeSet<AffectedTarget>| {
-            for pkg in &payload.packages {
-                for target in &pkg.targets {
-                    if target.conservative_wide {
-                        widen(
-                            WideningScope::Package,
-                            "dynamic_include_or_path_attr",
-                            widened,
-                            reasons,
-                        );
-                        if matches!(target.kind, TargetKind::Lib | TargetKind::BuildScript)
-                            || pkg.proc_macro
-                        {
-                            rev_cur.propagate_pkg_name(&pkg.name, affected);
-                        } else if let Some(cur_pkg) = rev_cur.pkg_by_name.get(pkg.name.as_str()) {
-                            match target.kind {
-                                TargetKind::Bin => {
-                                    add_bin_and_integration_tests(cur_pkg, &target.name, affected);
+        let fire_row9 =
+            |payload: &BaseIndexPayload,
+             widened: &mut WideningScope,
+             reasons: &mut BTreeSet<String>,
+             affected: &mut BTreeSet<AffectedTarget>,
+             affected_check: &mut BTreeSet<AffectedCheckTarget>| {
+                for pkg in &payload.packages {
+                    for target in &pkg.targets {
+                        if target.conservative_wide {
+                            widen(
+                                WideningScope::Package,
+                                "dynamic_include_or_path_attr",
+                                widened,
+                                reasons,
+                            );
+                            if matches!(target.kind, TargetKind::Lib | TargetKind::BuildScript)
+                                || pkg.proc_macro
+                            {
+                                rev_cur.propagate_pkg_name(&pkg.name, affected);
+                                rev_cur.propagate_check_pkg_name(&pkg.name, affected_check);
+                            } else if let Some(cur_pkg) = rev_cur.pkg_by_name.get(pkg.name.as_str())
+                            {
+                                match target.kind {
+                                    TargetKind::Bin => {
+                                        add_bin_and_integration_tests(
+                                            cur_pkg,
+                                            &target.name,
+                                            affected,
+                                        );
+                                        add_bin_and_integration_check_targets(
+                                            cur_pkg,
+                                            &target.name,
+                                            affected_check,
+                                        );
+                                    }
+                                    TargetKind::Test => {
+                                        add_single_target_test(
+                                            cur_pkg,
+                                            TargetKind::Test,
+                                            &target.name,
+                                            affected,
+                                        );
+                                        add_single_check_target_test(
+                                            cur_pkg,
+                                            TargetKind::Test,
+                                            &target.name,
+                                            affected_check,
+                                        );
+                                    }
+                                    _ => {}
                                 }
-                                TargetKind::Test => {
-                                    add_single_target_test(
-                                        cur_pkg,
-                                        TargetKind::Test,
-                                        &target.name,
-                                        affected,
-                                    );
-                                }
-                                _ => {}
                             }
                         }
                     }
                 }
-            }
-        };
+            };
         fire_row9(
             current,
             &mut widened,
             &mut fallback_reasons,
             &mut affected_targets,
+            &mut affected_check_targets,
         );
         if let Some(base) = diff_base {
             fire_row9(
@@ -1063,6 +1299,7 @@ pub fn evaluate_impact(
                 &mut widened,
                 &mut fallback_reasons,
                 &mut affected_targets,
+                &mut affected_check_targets,
             );
         }
     }
@@ -1126,6 +1363,7 @@ pub fn evaluate_impact(
                 &mut fallback_reasons,
             );
             rev_cur.add_all_workspace_targets(&mut affected_targets);
+            rev_cur.add_all_workspace_check_targets(&mut affected_check_targets);
             changed_files.push(ChangedFile {
                 path: p.to_string(),
                 status: diff_status_str(st).to_string(),
@@ -1143,6 +1381,7 @@ pub fn evaluate_impact(
                 &mut fallback_reasons,
             );
             rev_cur.add_all_workspace_targets(&mut affected_targets);
+            rev_cur.add_all_workspace_check_targets(&mut affected_check_targets);
             changed_files.push(ChangedFile {
                 path: p.to_string(),
                 status: diff_status_str(st).to_string(),
@@ -1160,6 +1399,7 @@ pub fn evaluate_impact(
                 &mut fallback_reasons,
             );
             rev_cur.add_all_workspace_targets(&mut affected_targets);
+            rev_cur.add_all_workspace_check_targets(&mut affected_check_targets);
             changed_files.push(ChangedFile {
                 path: p.to_string(),
                 status: diff_status_str(st).to_string(),
@@ -1182,6 +1422,7 @@ pub fn evaluate_impact(
                 &mut fallback_reasons,
             );
             rev_cur.add_all_workspace_targets(&mut affected_targets);
+            rev_cur.add_all_workspace_check_targets(&mut affected_check_targets);
             changed_files.push(ChangedFile {
                 path: p.to_string(),
                 status: diff_status_str(st).to_string(),
@@ -1204,10 +1445,16 @@ pub fn evaluate_impact(
                 if pkg.proc_macro || matches!(owner.kind, TargetKind::Lib | TargetKind::BuildScript)
                 {
                     rev_cur.propagate_pkg_name(&pkg.name, &mut affected_targets);
+                    rev_cur.propagate_check_pkg_name(&pkg.name, &mut affected_check_targets);
                 } else {
                     match owner.kind {
                         TargetKind::Bin => {
                             add_bin_and_integration_tests(pkg, &owner.name, &mut affected_targets);
+                            add_bin_and_integration_check_targets(
+                                pkg,
+                                &owner.name,
+                                &mut affected_check_targets,
+                            );
                         }
                         TargetKind::Test => {
                             add_single_target_test(
@@ -1215,6 +1462,12 @@ pub fn evaluate_impact(
                                 TargetKind::Test,
                                 &owner.name,
                                 &mut affected_targets,
+                            );
+                            add_single_check_target_test(
+                                pkg,
+                                TargetKind::Test,
+                                &owner.name,
+                                &mut affected_check_targets,
                             );
                         }
                         _ => {}
@@ -1237,6 +1490,7 @@ pub fn evaluate_impact(
                 &mut fallback_reasons,
             );
             rev_cur.propagate_dir(ext.dir.as_str(), &mut affected_targets);
+            rev_cur.propagate_check_dir(ext.dir.as_str(), &mut affected_check_targets);
         }
 
         // Row 10 & R7: Check symlink, parse_error, non_utf8, too_large on current and base.
@@ -1274,6 +1528,7 @@ pub fn evaluate_impact(
                     &mut fallback_reasons,
                 );
                 rev_cur.propagate_pkg_name(&pkg.name, &mut affected_targets);
+                rev_cur.propagate_check_pkg_name(&pkg.name, &mut affected_check_targets);
             } else {
                 widen(
                     WideningScope::Workspace,
@@ -1282,6 +1537,7 @@ pub fn evaluate_impact(
                     &mut fallback_reasons,
                 );
                 rev_cur.add_all_workspace_targets(&mut affected_targets);
+                rev_cur.add_all_workspace_check_targets(&mut affected_check_targets);
             }
             changed_files.push(ChangedFile {
                 path: p.to_string(),
@@ -1330,6 +1586,8 @@ pub fn evaluate_impact(
                                 &mut fallback_reasons,
                             );
                             rev_cur.propagate_pkg_name(&pkg.name, &mut affected_targets);
+                            rev_cur
+                                .propagate_check_pkg_name(&pkg.name, &mut affected_check_targets);
                         } else {
                             match owner.kind {
                                 TargetKind::Bin => {
@@ -1338,6 +1596,11 @@ pub fn evaluate_impact(
                                         &owner.name,
                                         &mut affected_targets,
                                     );
+                                    add_bin_and_integration_check_targets(
+                                        pkg,
+                                        &owner.name,
+                                        &mut affected_check_targets,
+                                    );
                                 }
                                 TargetKind::Test => {
                                     add_single_target_test(
@@ -1345,6 +1608,12 @@ pub fn evaluate_impact(
                                         TargetKind::Test,
                                         &owner.name,
                                         &mut affected_targets,
+                                    );
+                                    add_single_check_target_test(
+                                        pkg,
+                                        TargetKind::Test,
+                                        &owner.name,
+                                        &mut affected_check_targets,
                                     );
                                 }
                                 _ => {}
@@ -1362,6 +1631,7 @@ pub fn evaluate_impact(
                             &mut fallback_reasons,
                         );
                         rev_cur.propagate_pkg_name(&pkg.name, &mut affected_targets);
+                        rev_cur.propagate_check_pkg_name(&pkg.name, &mut affected_check_targets);
                     }
                 } else if !matched_static_include && !is_row15_safe_exempt(p) {
                     widen(
@@ -1371,6 +1641,7 @@ pub fn evaluate_impact(
                         &mut fallback_reasons,
                     );
                     rev_cur.add_all_workspace_targets(&mut affected_targets);
+                    rev_cur.add_all_workspace_check_targets(&mut affected_check_targets);
                 }
             }
             changed_files.push(ChangedFile {
@@ -1415,6 +1686,12 @@ pub fn evaluate_impact(
                 for owner in &all_owners {
                     if let Some(pkg) = rev_cur.pkg_by_name.get(owner.package.as_str()) {
                         add_single_target_test(pkg, owner.kind, &owner.name, &mut affected_targets);
+                        add_single_check_target_test(
+                            pkg,
+                            owner.kind,
+                            &owner.name,
+                            &mut affected_check_targets,
+                        );
                     }
                 }
             } else {
@@ -1430,6 +1707,7 @@ pub fn evaluate_impact(
                             &mut fallback_reasons,
                         );
                         rev_cur.propagate_pkg_name(&pkg.name, &mut affected_targets);
+                        rev_cur.propagate_check_pkg_name(&pkg.name, &mut affected_check_targets);
                     } else if owner.kind == TargetKind::BuildScript {
                         widen(
                             WideningScope::Package,
@@ -1438,16 +1716,26 @@ pub fn evaluate_impact(
                             &mut fallback_reasons,
                         );
                         rev_cur.propagate_pkg_name(&pkg.name, &mut affected_targets);
+                        rev_cur.propagate_check_pkg_name(&pkg.name, &mut affected_check_targets);
                     } else {
                         match owner.kind {
                             TargetKind::Lib => {
                                 rev_cur.propagate_pkg_name(&pkg.name, &mut affected_targets);
+                                rev_cur.propagate_check_pkg_name(
+                                    &pkg.name,
+                                    &mut affected_check_targets,
+                                );
                             }
                             TargetKind::Bin => {
                                 add_bin_and_integration_tests(
                                     pkg,
                                     &owner.name,
                                     &mut affected_targets,
+                                );
+                                add_bin_and_integration_check_targets(
+                                    pkg,
+                                    &owner.name,
+                                    &mut affected_check_targets,
                                 );
                             }
                             TargetKind::Test => {
@@ -1456,6 +1744,12 @@ pub fn evaluate_impact(
                                     TargetKind::Test,
                                     &owner.name,
                                     &mut affected_targets,
+                                );
+                                add_single_check_target_test(
+                                    pkg,
+                                    TargetKind::Test,
+                                    &owner.name,
+                                    &mut affected_check_targets,
                                 );
                             }
                             TargetKind::BuildScript => unreachable!(),
@@ -1474,6 +1768,7 @@ pub fn evaluate_impact(
                         &mut fallback_reasons,
                     );
                     rev_cur.propagate_pkg_name(&pkg.name, &mut affected_targets);
+                    rev_cur.propagate_check_pkg_name(&pkg.name, &mut affected_check_targets);
                 }
             } else if !matched_static_include && !is_row15_safe_exempt(p) {
                 widen(
@@ -1483,6 +1778,7 @@ pub fn evaluate_impact(
                     &mut fallback_reasons,
                 );
                 rev_cur.add_all_workspace_targets(&mut affected_targets);
+                rev_cur.add_all_workspace_check_targets(&mut affected_check_targets);
             }
         }
 
@@ -1495,6 +1791,10 @@ pub fn evaluate_impact(
 
     let affected_packages: BTreeSet<String> =
         affected_targets.iter().map(|t| t.package.clone()).collect();
+    let affected_check_packages: BTreeSet<String> = affected_check_targets
+        .iter()
+        .map(|t| t.package.clone())
+        .collect();
 
     // R13 invariant check: widened != None <-> !fallback_reasons.is_empty().
     debug_assert_eq!(widened != WideningScope::None, !fallback_reasons.is_empty());
@@ -1509,6 +1809,8 @@ pub fn evaluate_impact(
         changed_symbols: changed_symbols.into_iter().collect(),
         affected_packages: affected_packages.into_iter().collect(),
         affected_targets: affected_targets.into_iter().collect(),
+        affected_check_packages: affected_check_packages.into_iter().collect(),
+        affected_check_targets: affected_check_targets.into_iter().collect(),
     }
 }
 
@@ -1576,5 +1878,472 @@ fn diff_file_symbols(
                 file: file.to_string(),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::parse_rust_bytes;
+
+    fn make_pkg(
+        name: &str,
+        dir: &str,
+        proc_macro: bool,
+        targets: Vec<IndexedTarget>,
+        normal_deps: Vec<&str>,
+        dev_deps: Vec<&str>,
+    ) -> IndexedPackage {
+        let normal_dep_dirs = normal_deps.iter().map(|d| d.to_string()).collect();
+        let dev_dep_dirs = dev_deps.iter().map(|d| d.to_string()).collect();
+        IndexedPackage {
+            name: name.to_string(),
+            version: "0.1.0".to_string(),
+            dir: dir.to_string(),
+            manifest_path: format!("{dir}/Cargo.toml"),
+            proc_macro,
+            build_script: targets
+                .iter()
+                .find(|t| t.kind == TargetKind::BuildScript)
+                .map(|t| t.root_path.clone()),
+            targets,
+            normal_deps: normal_deps.into_iter().map(str::to_string).collect(),
+            dev_deps: dev_deps.into_iter().map(str::to_string).collect(),
+            build_deps: Vec::new(),
+            normal_dep_dirs,
+            dev_dep_dirs,
+            build_dep_dirs: Vec::new(),
+        }
+    }
+
+    fn make_target(
+        kind: TargetKind,
+        name: &str,
+        root_path: &str,
+        test: bool,
+        owned: Vec<&str>,
+    ) -> IndexedTarget {
+        let mut file_mod_paths = BTreeMap::new();
+        for f in &owned {
+            file_mod_paths.insert((*f).to_string(), Vec::new());
+        }
+        IndexedTarget {
+            kind,
+            name: name.to_string(),
+            root_path: root_path.to_string(),
+            test,
+            doctest: false,
+            rust_linkable: kind == TargetKind::Lib,
+            owned_files: owned.into_iter().map(str::to_string).collect(),
+            file_mod_paths,
+            conservative_wide: false,
+            wide_reasons: Vec::new(),
+        }
+    }
+
+    fn target_set(list: &[AffectedCheckTarget]) -> BTreeSet<(&str, CheckTargetKind, &str)> {
+        list.iter()
+            .map(|t| (t.package.as_str(), t.kind, t.name.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn test_check_closure_test_false_and_dev_vs_normal_deps() {
+        let mut files = BTreeMap::new();
+        let lib_a = "pub fn a() -> i32 { 1 }\n";
+        let lib_b = "pub fn b() -> i32 { a::a() }\n";
+        let lib_c = "pub fn c() -> i32 { 2 }\n#[cfg(test)]\nmod tests { #[test] fn t() { let _ = a::a(); } }\n";
+        files.insert(
+            "a/src/lib.rs".into(),
+            parse_rust_bytes("a/src/lib.rs", lib_a.as_bytes(), 1024 * 1024),
+        );
+        files.insert(
+            "b/src/lib.rs".into(),
+            parse_rust_bytes("b/src/lib.rs", lib_b.as_bytes(), 1024 * 1024),
+        );
+        files.insert(
+            "c/src/lib.rs".into(),
+            parse_rust_bytes("c/src/lib.rs", lib_c.as_bytes(), 1024 * 1024),
+        );
+
+        let pkg_a = make_pkg(
+            "a",
+            "a",
+            false,
+            vec![
+                make_target(
+                    TargetKind::Lib,
+                    "a",
+                    "a/src/lib.rs",
+                    false,
+                    vec!["a/src/lib.rs"],
+                ),
+                make_target(
+                    TargetKind::Bin,
+                    "a-cli",
+                    "a/src/main.rs",
+                    false,
+                    vec!["a/src/main.rs"],
+                ),
+            ],
+            vec![],
+            vec![],
+        );
+        let pkg_b = make_pkg(
+            "b",
+            "b",
+            false,
+            vec![make_target(
+                TargetKind::Lib,
+                "b",
+                "b/src/lib.rs",
+                false,
+                vec!["b/src/lib.rs"],
+            )],
+            vec!["a"],
+            vec![],
+        );
+        let pkg_c = make_pkg(
+            "c",
+            "c",
+            false,
+            vec![
+                make_target(
+                    TargetKind::Lib,
+                    "c",
+                    "c/src/lib.rs",
+                    true,
+                    vec!["c/src/lib.rs"],
+                ),
+                make_target(
+                    TargetKind::Test,
+                    "c_it",
+                    "c/tests/it.rs",
+                    true,
+                    vec!["c/tests/it.rs"],
+                ),
+            ],
+            vec![],
+            vec!["a"],
+        );
+
+        let payload = BaseIndexPayload {
+            packages: vec![pkg_a, pkg_b, pkg_c],
+            external_deps: Vec::new(),
+            files,
+        };
+        let mut base_payload = payload.clone();
+        base_payload.files.insert(
+            "a/src/lib.rs".into(),
+            parse_rust_bytes("a/src/lib.rs", b"pub fn a() -> i32 { 0 }\n", 1024 * 1024),
+        );
+
+        let report = evaluate_impact(
+            "/ws".into(),
+            Some("0000".into()),
+            BaseSource::Head,
+            &payload,
+            Some(&base_payload),
+            &[DiffEntry {
+                path: "a/src/lib.rs".into(),
+                status: DiffStatus::Modified,
+            }],
+            &BTreeSet::new(),
+            false,
+            None,
+        );
+
+        // Existing `affected_targets` skips `test = false` lib/bin of `a` and `b`.
+        assert!(
+            !report
+                .affected_targets
+                .iter()
+                .any(|t| t.package == "a" || t.package == "b")
+        );
+        // `affected_check_targets` covers `a` Lib+Bin, `b` Lib (normal dep), and ONLY test targets of `c` (pure dev dep).
+        let got = target_set(&report.affected_check_targets);
+        let expected: BTreeSet<(&str, CheckTargetKind, &str)> = [
+            ("a", CheckTargetKind::Lib, "a"),
+            ("a", CheckTargetKind::Bin, "a-cli"),
+            ("b", CheckTargetKind::Lib, "b"),
+            ("c", CheckTargetKind::LibTest, "c"),
+            ("c", CheckTargetKind::Test, "c_it"),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(got, expected);
+        assert_eq!(report.affected_check_packages, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn test_check_closure_cfg_test_only_bin_only_and_integration_test() {
+        let mut files = BTreeMap::new();
+        let lib_base = "pub fn a() -> i32 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(1, 1); } }\n";
+        let lib_cur = "pub fn a() -> i32 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(2, 2); } }\n";
+        let bin_src = "pub fn main() {}\n";
+        let it_src = "#[test]\nfn it() {}\n";
+        files.insert(
+            "a/src/lib.rs".into(),
+            parse_rust_bytes("a/src/lib.rs", lib_cur.as_bytes(), 1024 * 1024),
+        );
+        files.insert(
+            "a/src/bin/cli.rs".into(),
+            parse_rust_bytes("a/src/bin/cli.rs", bin_src.as_bytes(), 1024 * 1024),
+        );
+        files.insert(
+            "a/tests/it.rs".into(),
+            parse_rust_bytes("a/tests/it.rs", it_src.as_bytes(), 1024 * 1024),
+        );
+
+        let pkg_a = make_pkg(
+            "a",
+            "a",
+            false,
+            vec![
+                make_target(
+                    TargetKind::Lib,
+                    "a",
+                    "a/src/lib.rs",
+                    true,
+                    vec!["a/src/lib.rs"],
+                ),
+                make_target(
+                    TargetKind::Bin,
+                    "cli",
+                    "a/src/bin/cli.rs",
+                    false,
+                    vec!["a/src/bin/cli.rs"],
+                ),
+                make_target(
+                    TargetKind::Test,
+                    "it",
+                    "a/tests/it.rs",
+                    true,
+                    vec!["a/tests/it.rs"],
+                ),
+            ],
+            vec![],
+            vec![],
+        );
+        let pkg_b = make_pkg(
+            "b",
+            "b",
+            false,
+            vec![make_target(
+                TargetKind::Lib,
+                "b",
+                "b/src/lib.rs",
+                true,
+                vec!["b/src/lib.rs"],
+            )],
+            vec!["a"],
+            vec![],
+        );
+
+        let cur = BaseIndexPayload {
+            packages: vec![pkg_a, pkg_b],
+            external_deps: Vec::new(),
+            files,
+        };
+        let mut base = cur.clone();
+        base.files.insert(
+            "a/src/lib.rs".into(),
+            parse_rust_bytes("a/src/lib.rs", lib_base.as_bytes(), 1024 * 1024),
+        );
+
+        // 1. #[cfg(test)]-only edit in `a/src/lib.rs`: ONLY `(a, LibTest, a)`.
+        let r_cfg = evaluate_impact(
+            "/ws".into(),
+            None,
+            BaseSource::Head,
+            &cur,
+            Some(&base),
+            &[DiffEntry {
+                path: "a/src/lib.rs".into(),
+                status: DiffStatus::Modified,
+            }],
+            &BTreeSet::new(),
+            false,
+            None,
+        );
+        assert_eq!(
+            target_set(&r_cfg.affected_check_targets),
+            [("a", CheckTargetKind::LibTest, "a")].into_iter().collect()
+        );
+
+        // 2. Non-test edit in `a/src/bin/cli.rs` (test = false): `(a, Bin, cli)` and `(a, Test, it)`.
+        let mut base_bin = cur.clone();
+        base_bin.files.insert(
+            "a/src/bin/cli.rs".into(),
+            parse_rust_bytes(
+                "a/src/bin/cli.rs",
+                b"pub fn main() { let _ = 1; }\n",
+                1024 * 1024,
+            ),
+        );
+        let r_bin = evaluate_impact(
+            "/ws".into(),
+            None,
+            BaseSource::Head,
+            &cur,
+            Some(&base_bin),
+            &[DiffEntry {
+                path: "a/src/bin/cli.rs".into(),
+                status: DiffStatus::Modified,
+            }],
+            &BTreeSet::new(),
+            false,
+            None,
+        );
+        assert_eq!(
+            target_set(&r_bin.affected_check_targets),
+            [
+                ("a", CheckTargetKind::Bin, "cli"),
+                ("a", CheckTargetKind::Test, "it")
+            ]
+            .into_iter()
+            .collect()
+        );
+
+        // 3. Edit in standalone integration test `a/tests/it.rs`: ONLY `(a, Test, it)`.
+        let mut base_it = cur.clone();
+        base_it.files.insert(
+            "a/tests/it.rs".into(),
+            parse_rust_bytes(
+                "a/tests/it.rs",
+                b"#[test]\nfn it() { let _ = 1; }\n",
+                1024 * 1024,
+            ),
+        );
+        let r_it = evaluate_impact(
+            "/ws".into(),
+            None,
+            BaseSource::Head,
+            &cur,
+            Some(&base_it),
+            &[DiffEntry {
+                path: "a/tests/it.rs".into(),
+                status: DiffStatus::Modified,
+            }],
+            &BTreeSet::new(),
+            false,
+            None,
+        );
+        assert_eq!(
+            target_set(&r_it.affected_check_targets),
+            [("a", CheckTargetKind::Test, "it")].into_iter().collect()
+        );
+    }
+
+    #[test]
+    fn test_check_closure_build_script_and_proc_macro() {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "pm/src/lib.rs".into(),
+            parse_rust_bytes("pm/src/lib.rs", b"pub fn m() {}\n", 1024 * 1024),
+        );
+        files.insert(
+            "bs/build.rs".into(),
+            parse_rust_bytes("bs/build.rs", b"fn main() {}\n", 1024 * 1024),
+        );
+        files.insert(
+            "bs/src/lib.rs".into(),
+            parse_rust_bytes("bs/src/lib.rs", b"pub fn b() {}\n", 1024 * 1024),
+        );
+
+        let pkg_pm = make_pkg(
+            "pm",
+            "pm",
+            true,
+            vec![make_target(
+                TargetKind::Lib,
+                "pm",
+                "pm/src/lib.rs",
+                true,
+                vec!["pm/src/lib.rs"],
+            )],
+            vec![],
+            vec![],
+        );
+        let pkg_bs = make_pkg(
+            "bs",
+            "bs",
+            false,
+            vec![
+                make_target(
+                    TargetKind::Lib,
+                    "bs",
+                    "bs/src/lib.rs",
+                    true,
+                    vec!["bs/src/lib.rs"],
+                ),
+                make_target(
+                    TargetKind::BuildScript,
+                    "build_script_build",
+                    "bs/build.rs",
+                    false,
+                    vec!["bs/build.rs"],
+                ),
+            ],
+            vec!["pm"],
+            vec![],
+        );
+        let cur = BaseIndexPayload {
+            packages: vec![pkg_pm, pkg_bs],
+            external_deps: Vec::new(),
+            files,
+        };
+        let mut base = cur.clone();
+        base.files.insert(
+            "pm/src/lib.rs".into(),
+            parse_rust_bytes("pm/src/lib.rs", b"pub fn m() { let _ = 1; }\n", 1024 * 1024),
+        );
+
+        let r_pm = evaluate_impact(
+            "/ws".into(),
+            None,
+            BaseSource::Head,
+            &cur,
+            Some(&base),
+            &[DiffEntry {
+                path: "pm/src/lib.rs".into(),
+                status: DiffStatus::Modified,
+            }],
+            &BTreeSet::new(),
+            false,
+            None,
+        );
+        assert_eq!(r_pm.affected_check_packages, vec!["bs", "pm"]);
+        assert!(
+            r_pm.affected_check_targets
+                .iter()
+                .any(|t| t.package == "bs" && t.kind == CheckTargetKind::Lib)
+        );
+
+        let mut base_bs = cur.clone();
+        base_bs.files.insert(
+            "bs/build.rs".into(),
+            parse_rust_bytes("bs/build.rs", b"fn main() { let _ = 1; }\n", 1024 * 1024),
+        );
+        let r_bs = evaluate_impact(
+            "/ws".into(),
+            None,
+            BaseSource::Head,
+            &cur,
+            Some(&base_bs),
+            &[DiffEntry {
+                path: "bs/build.rs".into(),
+                status: DiffStatus::Modified,
+            }],
+            &BTreeSet::new(),
+            false,
+            None,
+        );
+        assert_eq!(r_bs.affected_check_packages, vec!["bs"]);
+        assert!(
+            r_bs.affected_check_targets
+                .iter()
+                .any(|t| t.package == "bs" && t.kind == CheckTargetKind::Lib)
+        );
     }
 }

@@ -10,14 +10,15 @@ use std::collections::BTreeSet;
 use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::{
-    Attribute, ExprMacro, File, ImplItem, Item, ItemImpl, ItemMacro, ItemMod, ItemTrait, LitStr,
-    Macro, Meta, StmtMacro, TraitItem, Visibility as SynVis, spanned::Spanned, visit::Visit,
+    Attribute, Block, ExprClosure, ExprMacro, ExprMethodCall, File, FnArg, ImplItem, Item,
+    ItemImpl, ItemMacro, ItemMod, ItemTrait, LitStr, Local, Macro, Meta, Pat, Path as SynPath,
+    Signature, StmtMacro, TraitItem, Visibility as SynVis, spanned::Spanned, visit::Visit,
 };
 use xqua_cas::hash::{hash_bytes, hex_encode, hex_trunc};
 
 use crate::model::{
-    DOMAIN_INTEL_FILE, DOMAIN_INTEL_NONTEST, FileIndex, FileSymbol, InlineModStep, ModDecl,
-    ParseStatus, SymbolKind, Visibility, join_rel_posix, parent_rel_posix,
+    DOMAIN_INTEL_FILE, DOMAIN_INTEL_NONTEST, FileIndex, FileSymbol, InlineModStep, MAX_SYMBOL_REFS,
+    ModDecl, ParseStatus, SymbolKind, Visibility, join_rel_posix, parent_rel_posix,
 };
 
 /// Build a [`FileIndex`] for a symlink entry without parsing it as Rust (R7).
@@ -144,12 +145,15 @@ impl FileVisitor {
         kind: SymbolKind,
         visibility: Visibility,
         span: proc_macro2::Span,
+        sig_end_line: u32,
         is_test: bool,
         is_test_fn: bool,
         tokens: &dyn ToTokens,
+        refs: Vec<String>,
     ) {
         let start_line = span.start().line as u32;
         let end_line = span.end().line as u32;
+        let sig_end_line = sig_end_line.clamp(start_line, end_line);
         let token_hash = hash_tokens_16(tokens);
         self.symbols.push(FileSymbol {
             qualified_name,
@@ -161,6 +165,8 @@ impl FileVisitor {
             is_test,
             is_test_fn,
             token_hash,
+            sig_end_line,
+            refs,
         });
     }
 
@@ -273,15 +279,19 @@ impl<'ast> Visit<'ast> for FileVisitor {
             } else {
                 Visibility::Private
             };
+            let sig_end = ident.span().end().line as u32;
+            let refs = extract_refs(&name, |v| v.visit_macro(&item.mac));
             self.push_symbol(
                 name,
                 qname,
                 SymbolKind::Macro,
                 vis,
                 item.span(),
+                sig_end,
                 self.in_cfg_test(),
                 false,
                 item,
+                refs,
             );
         }
         for attr in &item.attrs {
@@ -318,15 +328,19 @@ impl<'ast> Visit<'ast> for FileVisitor {
                 let name = func.sig.ident.to_string();
                 let qname = self.qualify(&name);
                 let is_test_fn = has_test_fn_attr(&func.attrs);
+                let sig_end = func.sig.span().end().line as u32;
+                let refs = extract_refs(&name, |v| v.visit_item_fn(func));
                 self.push_symbol(
                     name,
                     qname,
                     SymbolKind::Fn,
                     map_visibility(&func.vis),
                     func.span(),
+                    sig_end,
                     self.in_cfg_test() || is_test_fn,
                     is_test_fn,
                     func,
+                    refs,
                 );
                 syn::visit::visit_item_fn(self, func);
                 if is_cfg_test {
@@ -340,15 +354,19 @@ impl<'ast> Visit<'ast> for FileVisitor {
                 }
                 let name = s.ident.to_string();
                 let qname = self.qualify(&name);
+                let sig_end = s.span().end().line as u32;
+                let refs = extract_refs(&name, |v| v.visit_item_struct(s));
                 self.push_symbol(
                     name,
                     qname,
                     SymbolKind::Struct,
                     map_visibility(&s.vis),
                     s.span(),
+                    sig_end,
                     self.in_cfg_test(),
                     false,
                     s,
+                    refs,
                 );
                 syn::visit::visit_item_struct(self, s);
                 if is_cfg_test {
@@ -362,15 +380,19 @@ impl<'ast> Visit<'ast> for FileVisitor {
                 }
                 let name = e.ident.to_string();
                 let qname = self.qualify(&name);
+                let sig_end = e.span().end().line as u32;
+                let refs = extract_refs(&name, |v| v.visit_item_enum(e));
                 self.push_symbol(
                     name,
                     qname,
                     SymbolKind::Enum,
                     map_visibility(&e.vis),
                     e.span(),
+                    sig_end,
                     self.in_cfg_test(),
                     false,
                     e,
+                    refs,
                 );
                 syn::visit::visit_item_enum(self, e);
                 if is_cfg_test {
@@ -390,15 +412,19 @@ impl<'ast> Visit<'ast> for FileVisitor {
                 }
                 let name = ty.ident.to_string();
                 let qname = self.qualify(&name);
+                let sig_end = ty.span().end().line as u32;
+                let refs = extract_refs(&name, |v| v.visit_item_type(ty));
                 self.push_symbol(
                     name,
                     qname,
                     SymbolKind::TypeAlias,
                     map_visibility(&ty.vis),
                     ty.span(),
+                    sig_end,
                     self.in_cfg_test(),
                     false,
                     ty,
+                    refs,
                 );
                 syn::visit::visit_item_type(self, ty);
                 if is_cfg_test {
@@ -412,15 +438,19 @@ impl<'ast> Visit<'ast> for FileVisitor {
                 }
                 let name = c.ident.to_string();
                 let qname = self.qualify(&name);
+                let sig_end = c.span().end().line as u32;
+                let refs = extract_refs(&name, |v| v.visit_item_const(c));
                 self.push_symbol(
                     name,
                     qname,
                     SymbolKind::Const,
                     map_visibility(&c.vis),
                     c.span(),
+                    sig_end,
                     self.in_cfg_test(),
                     false,
                     c,
+                    refs,
                 );
                 syn::visit::visit_item_const(self, c);
                 if is_cfg_test {
@@ -434,15 +464,19 @@ impl<'ast> Visit<'ast> for FileVisitor {
                 }
                 let name = st.ident.to_string();
                 let qname = self.qualify(&name);
+                let sig_end = st.span().end().line as u32;
+                let refs = extract_refs(&name, |v| v.visit_item_static(st));
                 self.push_symbol(
                     name,
                     qname,
                     SymbolKind::Static,
                     map_visibility(&st.vis),
                     st.span(),
+                    sig_end,
                     self.in_cfg_test(),
                     false,
                     st,
+                    refs,
                 );
                 syn::visit::visit_item_static(self, st);
                 if is_cfg_test {
@@ -470,15 +504,22 @@ impl FileVisitor {
         }
         let name = m.ident.to_string();
         let qname = self.qualify(&name);
+        let sig_end = if m.content.is_some() {
+            m.ident.span().end().line as u32
+        } else {
+            m.span().end().line as u32
+        };
         self.push_symbol(
             name.clone(),
             qname,
             SymbolKind::Mod,
             map_visibility(&m.vis),
             m.span(),
+            sig_end,
             self.in_cfg_test(),
             false,
             m,
+            Vec::new(),
         );
         for attr in &m.attrs {
             self.visit_attribute(attr);
@@ -516,15 +557,24 @@ impl FileVisitor {
         let trait_name = t.ident.to_string();
         let trait_qname = self.qualify(&trait_name);
         let trait_vis = map_visibility(&t.vis);
+        let trait_sig_end = trait_sig_end_line(t);
+        let trait_refs = extract_refs(&trait_name, |v| {
+            v.visit_generics(&t.generics);
+            for bound in &t.supertraits {
+                v.visit_type_param_bound(bound);
+            }
+        });
         self.push_symbol(
             trait_name.clone(),
             trait_qname.clone(),
             SymbolKind::Trait,
             trait_vis,
             t.span(),
+            trait_sig_end,
             self.in_cfg_test(),
             false,
             t,
+            trait_refs,
         );
         for attr in &t.attrs {
             self.visit_attribute(attr);
@@ -539,15 +589,23 @@ impl FileVisitor {
                     let mname = method.sig.ident.to_string();
                     let mqname = format!("{trait_qname}::{mname}");
                     let is_test_fn = has_test_fn_attr(&method.attrs);
+                    let sig_end = if method.default.is_some() {
+                        method.sig.span().end().line as u32
+                    } else {
+                        method.span().end().line as u32
+                    };
+                    let refs = extract_refs(&mname, |v| v.visit_trait_item_fn(method));
                     self.push_symbol(
                         mname,
                         mqname,
                         SymbolKind::Method,
                         trait_vis,
                         method.span(),
+                        sig_end,
                         self.in_cfg_test() || is_test_fn,
                         is_test_fn,
                         method,
+                        refs,
                     );
                     syn::visit::visit_trait_item_fn(self, method);
                     if m_cfg_test {
@@ -557,30 +615,38 @@ impl FileVisitor {
                 TraitItem::Type(ty) => {
                     let tname = ty.ident.to_string();
                     let tqname = format!("{trait_qname}::{tname}");
+                    let sig_end = ty.span().end().line as u32;
+                    let refs = extract_refs(&tname, |v| v.visit_trait_item_type(ty));
                     self.push_symbol(
                         tname,
                         tqname,
                         SymbolKind::TypeAlias,
                         trait_vis,
                         ty.span(),
+                        sig_end,
                         self.in_cfg_test(),
                         false,
                         ty,
+                        refs,
                     );
                     syn::visit::visit_trait_item_type(self, ty);
                 }
                 TraitItem::Const(c) => {
                     let cname = c.ident.to_string();
                     let cqname = format!("{trait_qname}::{cname}");
+                    let sig_end = c.span().end().line as u32;
+                    let refs = extract_refs(&cname, |v| v.visit_trait_item_const(c));
                     self.push_symbol(
                         cname,
                         cqname,
                         SymbolKind::Const,
                         trait_vis,
                         c.span(),
+                        sig_end,
                         self.in_cfg_test(),
                         false,
                         c,
+                        refs,
                     );
                     syn::visit::visit_trait_item_const(self, c);
                 }
@@ -606,15 +672,25 @@ impl FileVisitor {
         };
         let impl_qname = self.qualify(&impl_name);
         let method_owner_prefix = self.qualify(&self_ty);
+        let impl_sig_end = impl_sig_end_line(imp);
+        let impl_refs = extract_refs("", |v| {
+            v.visit_generics(&imp.generics);
+            if let Some((path, _)) = &imp.trait_ {
+                v.visit_path(path);
+            }
+            v.visit_type(&imp.self_ty);
+        });
         self.push_symbol(
             impl_name,
             impl_qname,
             SymbolKind::Impl,
             Visibility::Private,
             imp.span(),
+            impl_sig_end,
             self.in_cfg_test(),
             false,
             imp,
+            impl_refs,
         );
         for attr in &imp.attrs {
             self.visit_attribute(attr);
@@ -634,15 +710,19 @@ impl FileVisitor {
                     } else {
                         map_visibility(&method.vis)
                     };
+                    let sig_end = method.sig.span().end().line as u32;
+                    let refs = extract_refs(&mname, |v| v.visit_impl_item_fn(method));
                     self.push_symbol(
                         mname,
                         mqname,
                         SymbolKind::Method,
                         vis,
                         method.span(),
+                        sig_end,
                         self.in_cfg_test() || is_test_fn,
                         is_test_fn,
                         method,
+                        refs,
                     );
                     syn::visit::visit_impl_item_fn(self, method);
                     if m_cfg_test {
@@ -652,30 +732,38 @@ impl FileVisitor {
                 ImplItem::Type(ty) => {
                     let tname = ty.ident.to_string();
                     let tqname = format!("{method_owner_prefix}::{tname}");
+                    let sig_end = ty.span().end().line as u32;
+                    let refs = extract_refs(&tname, |v| v.visit_impl_item_type(ty));
                     self.push_symbol(
                         tname,
                         tqname,
                         SymbolKind::TypeAlias,
                         map_visibility(&ty.vis),
                         ty.span(),
+                        sig_end,
                         self.in_cfg_test(),
                         false,
                         ty,
+                        refs,
                     );
                     syn::visit::visit_impl_item_type(self, ty);
                 }
                 ImplItem::Const(c) => {
                     let cname = c.ident.to_string();
                     let cqname = format!("{method_owner_prefix}::{cname}");
+                    let sig_end = c.span().end().line as u32;
+                    let refs = extract_refs(&cname, |v| v.visit_impl_item_const(c));
                     self.push_symbol(
                         cname,
                         cqname,
                         SymbolKind::Const,
                         map_visibility(&c.vis),
                         c.span(),
+                        sig_end,
                         self.in_cfg_test(),
                         false,
                         c,
+                        refs,
                     );
                     syn::visit::visit_impl_item_const(self, c);
                 }
@@ -688,6 +776,369 @@ impl FileVisitor {
             self.cfg_test_depth -= 1;
         }
     }
+}
+
+fn trait_sig_end_line(t: &ItemTrait) -> u32 {
+    if let Some(wc) = &t.generics.where_clause {
+        return wc.span().end().line as u32;
+    }
+    if !t.supertraits.is_empty() {
+        return t.supertraits.span().end().line as u32;
+    }
+    if t.generics.lt_token.is_some() {
+        return t.generics.span().end().line as u32;
+    }
+    let ident_line = t.ident.span().end().line as u32;
+    let brace_line = t.brace_token.span.open().start().line as u32;
+    if brace_line == ident_line {
+        brace_line
+    } else {
+        ident_line
+    }
+}
+
+fn impl_sig_end_line(imp: &ItemImpl) -> u32 {
+    if let Some(wc) = &imp.generics.where_clause {
+        return wc.span().end().line as u32;
+    }
+    imp.self_ty.span().end().line as u32
+}
+
+struct RefVisitor {
+    own_name: String,
+    locals: BTreeSet<String>,
+    refs: BTreeSet<String>,
+}
+
+fn extract_refs<F>(own_name: &str, f: F) -> Vec<String>
+where
+    F: FnOnce(&mut RefVisitor),
+{
+    let mut locals = BTreeSet::new();
+    if !own_name.is_empty() {
+        locals.insert(own_name.to_string());
+    }
+    let mut visitor = RefVisitor {
+        own_name: own_name.to_string(),
+        locals,
+        refs: BTreeSet::new(),
+    };
+    f(&mut visitor);
+    visitor.refs.into_iter().take(MAX_SYMBOL_REFS).collect()
+}
+
+impl RefVisitor {
+    fn record_ident(&mut self, ident: &str) {
+        if ident.len() > 1
+            && ident != self.own_name
+            && !self.locals.contains(ident)
+            && !is_noise_ident(ident)
+        {
+            self.refs.insert(ident.to_string());
+        }
+    }
+
+    fn scan_macro_tokens(&mut self, stream: &TokenStream) {
+        for tree in stream.clone() {
+            match tree {
+                TokenTree::Ident(id) => {
+                    self.record_ident(&id.to_string());
+                }
+                TokenTree::Group(group) => {
+                    self.scan_macro_tokens(&group.stream());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for RefVisitor {
+    fn visit_attribute(&mut self, _attr: &'ast Attribute) {}
+
+    fn visit_path(&mut self, path: &'ast SynPath) {
+        let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+        if segs.len() == 1 {
+            self.record_ident(&segs[0]);
+        } else if segs.len() > 1 {
+            let is_std_root = matches!(segs[0].as_str(), "std" | "core" | "alloc");
+            if !is_std_root {
+                let full = segs.join("::");
+                if full != self.own_name {
+                    self.refs.insert(full);
+                }
+                if let Some(tail) = segs.last() {
+                    self.record_ident(tail);
+                }
+            }
+        }
+        syn::visit::visit_path(self, path);
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast ExprMethodCall) {
+        let method = call.method.to_string();
+        if method.len() > 1 && method != self.own_name && !is_noise_ident(&method) {
+            self.refs.insert(method);
+        }
+        syn::visit::visit_expr_method_call(self, call);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast Macro) {
+        self.visit_path(&mac.path);
+        self.scan_macro_tokens(&mac.tokens);
+    }
+
+    fn visit_signature(&mut self, sig: &'ast Signature) {
+        for arg in &sig.inputs {
+            if let FnArg::Typed(pt) = arg {
+                collect_pat_idents(&pt.pat, &mut self.locals);
+            }
+        }
+        syn::visit::visit_signature(self, sig);
+    }
+
+    fn visit_local(&mut self, local: &'ast Local) {
+        syn::visit::visit_local(self, local);
+        collect_pat_idents(&local.pat, &mut self.locals);
+    }
+
+    fn visit_block(&mut self, block: &'ast Block) {
+        let saved = self.locals.clone();
+        syn::visit::visit_block(self, block);
+        self.locals = saved;
+    }
+
+    fn visit_expr_closure(&mut self, closure: &'ast ExprClosure) {
+        let saved = self.locals.clone();
+        for pat in &closure.inputs {
+            collect_pat_idents(pat, &mut self.locals);
+        }
+        syn::visit::visit_expr_closure(self, closure);
+        self.locals = saved;
+    }
+}
+
+fn collect_pat_idents(pat: &Pat, out: &mut BTreeSet<String>) {
+    match pat {
+        Pat::Ident(pi) => {
+            out.insert(pi.ident.to_string());
+            if let Some((_, sub)) = &pi.subpat {
+                collect_pat_idents(sub, out);
+            }
+        }
+        Pat::Tuple(pt) => {
+            for elem in &pt.elems {
+                collect_pat_idents(elem, out);
+            }
+        }
+        Pat::TupleStruct(pts) => {
+            for elem in &pts.elems {
+                collect_pat_idents(elem, out);
+            }
+        }
+        Pat::Struct(ps) => {
+            for f in &ps.fields {
+                collect_pat_idents(&f.pat, out);
+            }
+        }
+        Pat::Reference(pr) => collect_pat_idents(&pr.pat, out),
+        Pat::Type(pt) => collect_pat_idents(&pt.pat, out),
+        Pat::Slice(ps) => {
+            for elem in &ps.elems {
+                collect_pat_idents(elem, out);
+            }
+        }
+        Pat::Or(po) => {
+            for case in &po.cases {
+                collect_pat_idents(case, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_noise_ident(ident: &str) -> bool {
+    matches!(
+        ident,
+        "self"
+            | "Self"
+            | "super"
+            | "crate"
+            | "as"
+            | "async"
+            | "await"
+            | "break"
+            | "const"
+            | "continue"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "static"
+            | "struct"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "try"
+            | "yield"
+            | "abstract"
+            | "become"
+            | "box"
+            | "do"
+            | "final"
+            | "macro"
+            | "override"
+            | "priv"
+            | "typeof"
+            | "unsized"
+            | "virtual"
+            | "macro_rules"
+            | "bool"
+            | "char"
+            | "str"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "f32"
+            | "f64"
+            | "Option"
+            | "Some"
+            | "None"
+            | "Result"
+            | "Ok"
+            | "Err"
+            | "Vec"
+            | "String"
+            | "Box"
+            | "Drop"
+            | "Send"
+            | "Sync"
+            | "Sized"
+            | "Copy"
+            | "Clone"
+            | "Debug"
+            | "Default"
+            | "Display"
+            | "PartialEq"
+            | "Eq"
+            | "PartialOrd"
+            | "Ord"
+            | "Hash"
+            | "From"
+            | "Into"
+            | "TryFrom"
+            | "TryInto"
+            | "AsRef"
+            | "AsMut"
+            | "Deref"
+            | "DerefMut"
+            | "Iterator"
+            | "IntoIterator"
+            | "ExactSizeIterator"
+            | "DoubleEndedIterator"
+            | "Fn"
+            | "FnMut"
+            | "FnOnce"
+            | "ToOwned"
+            | "ToString"
+            | "Borrow"
+            | "BorrowMut"
+            | "PhantomData"
+            | "ManuallyDrop"
+            | "MaybeUninit"
+            | "Pin"
+            | "Unpin"
+            | "std"
+            | "core"
+            | "alloc"
+            | "clone"
+            | "to_string"
+            | "to_owned"
+            | "into"
+            | "unwrap"
+            | "expect"
+            | "is_some"
+            | "is_none"
+            | "is_ok"
+            | "is_err"
+            | "unwrap_or"
+            | "unwrap_or_else"
+            | "unwrap_or_default"
+            | "iter"
+            | "into_iter"
+            | "collect"
+            | "len"
+            | "is_empty"
+            | "println"
+            | "eprintln"
+            | "print"
+            | "eprint"
+            | "format"
+            | "format_args"
+            | "writeln"
+            | "panic"
+            | "unreachable"
+            | "unimplemented"
+            | "todo"
+            | "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "debug_assert"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
+            | "vec"
+            | "cfg"
+            | "derive"
+            | "allow"
+            | "warn"
+            | "deny"
+            | "forbid"
+            | "test"
+            | "doc"
+            | "inline"
+            | "must_use"
+            | "include"
+            | "include_str"
+            | "include_bytes"
+            | "env"
+            | "option_env"
+            | "concat"
+            | "stringify"
+            | "file"
+            | "line"
+            | "column"
+            | "module_path"
+            | "compile_error"
+            | "matches"
+    )
 }
 
 fn map_visibility(vis: &SynVis) -> Visibility {
@@ -1057,5 +1508,225 @@ gen_fn!();
         let idx_plain = parse_rust_bytes("crates/a/src/lib.rs", mac_plain.as_bytes(), 1024 * 1024);
         assert_eq!(idx_plain.parse_status, ParseStatus::Ok);
         assert!(!idx_plain.has_dynamic_include);
+    }
+
+    #[test]
+    fn test_sig_end_line_accuracy() {
+        let src = r#"pub fn one_line(x: i32) -> i32 { x }
+
+pub fn multi_line(
+    a: i32,
+    b: i32,
+) -> i32
+where
+    i32: Copy,
+{
+    a + b
+}
+
+pub trait Greeter<T>
+where
+    T: Clone,
+{
+    fn req(&self, val: T) -> T;
+    fn def(&self, val: T) -> T {
+        val
+    }
+}
+
+pub struct Config {
+    pub x: u32,
+}
+
+pub enum Mode {
+    Fast,
+}
+
+pub type Alias = Config;
+
+impl<T> Greeter<T> for Config
+where
+    T: Clone,
+{
+    fn req(&self, val: T) -> T {
+        val
+    }
+}
+"#;
+        let idx = parse_rust_bytes("src/lib.rs", src.as_bytes(), 1024 * 1024);
+        assert_eq!(idx.parse_status, ParseStatus::Ok);
+        let find = |q: &str, kind: SymbolKind| -> &FileSymbol {
+            idx.symbols
+                .iter()
+                .find(|s| s.qualified_name == q && s.kind == kind)
+                .unwrap_or_else(|| panic!("missing {q} {kind:?}"))
+        };
+
+        let one = find("one_line", SymbolKind::Fn);
+        assert_eq!((one.start_line, one.sig_end_line, one.end_line), (1, 1, 1));
+
+        let multi = find("multi_line", SymbolKind::Fn);
+        assert_eq!(
+            (multi.start_line, multi.sig_end_line, multi.end_line),
+            (3, 8, 11)
+        );
+
+        let tr = find("Greeter", SymbolKind::Trait);
+        assert_eq!((tr.start_line, tr.sig_end_line, tr.end_line), (13, 15, 21));
+
+        let req = find("Greeter::req", SymbolKind::Method);
+        assert_eq!(
+            (req.start_line, req.sig_end_line, req.end_line),
+            (17, 17, 17)
+        );
+
+        let def = find("Greeter::def", SymbolKind::Method);
+        assert_eq!(
+            (def.start_line, def.sig_end_line, def.end_line),
+            (18, 18, 20)
+        );
+
+        let cfg = find("Config", SymbolKind::Struct);
+        assert_eq!(
+            (cfg.start_line, cfg.sig_end_line, cfg.end_line),
+            (23, 25, 25)
+        );
+
+        let mode = find("Mode", SymbolKind::Enum);
+        assert_eq!(
+            (mode.start_line, mode.sig_end_line, mode.end_line),
+            (27, 29, 29)
+        );
+
+        let alias = find("Alias", SymbolKind::TypeAlias);
+        assert_eq!(
+            (alias.start_line, alias.sig_end_line, alias.end_line),
+            (31, 31, 31)
+        );
+
+        let imp = find("Greeter<T> for Config", SymbolKind::Impl);
+        assert_eq!(
+            (imp.start_line, imp.sig_end_line, imp.end_line),
+            (33, 35, 40)
+        );
+    }
+
+    #[test]
+    fn test_sig_end_line_impl_and_bodyless_multiline_trait_method() {
+        let src = r#"pub struct Foo;
+impl Foo {
+    pub fn bar(&self) {}
+}
+pub trait MultiReq {
+    fn long_sig(
+        &self,
+        arg: usize,
+    ) -> usize;
+}
+"#;
+        let idx = parse_rust_bytes("src/lib.rs", src.as_bytes(), 1024 * 1024);
+        let imp = idx
+            .symbols
+            .iter()
+            .find(|s| s.kind == SymbolKind::Impl)
+            .expect("impl");
+        assert_eq!((imp.start_line, imp.sig_end_line, imp.end_line), (2, 2, 4));
+
+        let req = idx
+            .symbols
+            .iter()
+            .find(|s| s.qualified_name == "MultiReq::long_sig")
+            .expect("req");
+        assert_eq!((req.start_line, req.sig_end_line, req.end_line), (6, 9, 9));
+    }
+
+    #[test]
+    fn test_refs_extraction_filters_and_cap() {
+        let src = r#"
+pub fn caller(param: MyInput) -> MyOutput {
+    let local_val = foo::compute(param);
+    local_val.finalize();
+    custom_macro!(HelperType);
+    Option::<usize>::Some(1);
+    caller(param)
+}
+"#;
+        let idx = parse_rust_bytes("src/lib.rs", src.as_bytes(), 1024 * 1024);
+        let sym = idx
+            .symbols
+            .iter()
+            .find(|s| s.name == "caller")
+            .expect("caller");
+        assert!(sym.refs.contains(&"MyInput".to_string()));
+        assert!(sym.refs.contains(&"MyOutput".to_string()));
+        assert!(sym.refs.contains(&"foo::compute".to_string()));
+        assert!(sym.refs.contains(&"compute".to_string()));
+        assert!(sym.refs.contains(&"finalize".to_string()));
+        assert!(sym.refs.contains(&"custom_macro".to_string()));
+        assert!(sym.refs.contains(&"HelperType".to_string()));
+        assert!(!sym.refs.contains(&"caller".to_string()));
+        assert!(!sym.refs.contains(&"param".to_string()));
+        assert!(!sym.refs.contains(&"local_val".to_string()));
+        assert!(!sym.refs.contains(&"Option".to_string()));
+        assert!(!sym.refs.contains(&"usize".to_string()));
+
+        // Cap at MAX_SYMBOL_REFS (128).
+        let mut many = String::from("pub fn mega() {\n");
+        for i in 0..200 {
+            many.push_str(&format!("    helper_{i:03}();\n"));
+        }
+        many.push_str("}\n");
+        let capped = parse_rust_bytes("src/lib.rs", many.as_bytes(), 1024 * 1024);
+        let mega = capped
+            .symbols
+            .iter()
+            .find(|s| s.name == "mega")
+            .expect("mega");
+        assert_eq!(mega.refs.len(), MAX_SYMBOL_REFS);
+    }
+
+    #[test]
+    fn test_refs_container_header_only() {
+        let src = r#"
+pub trait Runner: BaseTrait {
+    fn go(&self) {
+        inside_trait_method();
+    }
+}
+impl Runner for TargetStruct {
+    fn go(&self) {
+        inside_impl_method();
+    }
+}
+pub mod inline_mod {
+    pub fn inner() {
+        inside_mod_fn();
+    }
+}
+"#;
+        let idx = parse_rust_bytes("src/lib.rs", src.as_bytes(), 1024 * 1024);
+        let tr = idx
+            .symbols
+            .iter()
+            .find(|s| s.qualified_name == "Runner" && s.kind == SymbolKind::Trait)
+            .expect("trait");
+        assert!(tr.refs.contains(&"BaseTrait".to_string()));
+        assert!(!tr.refs.contains(&"inside_trait_method".to_string()));
+
+        let imp = idx
+            .symbols
+            .iter()
+            .find(|s| s.kind == SymbolKind::Impl)
+            .expect("impl");
+        assert!(imp.refs.contains(&"Runner".to_string()));
+        assert!(imp.refs.contains(&"TargetStruct".to_string()));
+        assert!(!imp.refs.contains(&"inside_impl_method".to_string()));
+
+        let md = idx
+            .symbols
+            .iter()
+            .find(|s| s.kind == SymbolKind::Mod)
+            .expect("mod");
+        assert!(md.refs.is_empty());
     }
 }

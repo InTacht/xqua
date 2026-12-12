@@ -354,6 +354,87 @@ fn test_mcp_intel_symbols_and_impact() {
         .unwrap();
     assert!(pkgs.iter().any(|p| p == "a"));
     assert!(pkgs.iter().any(|p| p == "b"));
+    let check_pkgs = impact["result"]["structuredContent"]["data"]["affected_check_packages"]
+        .as_array()
+        .unwrap();
+    assert!(check_pkgs.iter().any(|p| p == "a"));
+    assert!(check_pkgs.iter().any(|p| p == "b"));
+
+    // Context op: validation (-32602 / ToolOutcome::Error) and real cone retrieval.
+    assert_eq!(
+        client.call_tool(
+            "xqua_intel",
+            json!({"op": "context", "query": "x", "hops": 3})
+        )["error"]["code"],
+        -32602
+    );
+    assert_eq!(
+        client.call_tool(
+            "xqua_intel",
+            json!({"op": "context", "query": "x", "budget_bytes": 512})
+        )["error"]["code"],
+        -32602
+    );
+    let missing_sel = client.call_tool("xqua_intel", json!({"op": "context"}));
+    assert_eq!(missing_sel["result"]["isError"], true);
+    assert_eq!(
+        missing_sel["result"]["structuredContent"]["error"]["code"],
+        "intel.missing_selector"
+    );
+    let base_err = client.call_tool(
+        "xqua_intel",
+        json!({"op": "context", "query": "x", "base": "HEAD"}),
+    );
+    assert_eq!(base_err["result"]["isError"], true);
+    assert_eq!(
+        base_err["result"]["structuredContent"]["error"]["code"],
+        "intel.base_requires_affected"
+    );
+
+    let ctx = client.call_tool(
+        "xqua_intel",
+        json!({
+            "op": "context",
+            "query": "alpha_value",
+            "hops": 1,
+            "budget_bytes": 4096
+        }),
+    );
+    assert_eq!(ctx["result"]["isError"], false, "context: {ctx}");
+    let ctx_data = &ctx["result"]["structuredContent"]["data"];
+    assert_eq!(ctx_data["budget_bytes"], 4096);
+    assert!(ctx_data["used_bytes"].as_u64().unwrap() <= 4096);
+    let ctx_items = ctx_data["items"].as_array().unwrap();
+    assert!(
+        ctx_items
+            .iter()
+            .any(|i| i["qualified_name"] == "alpha_value" && i["role"] == "primary")
+    );
+    assert!(
+        ctx_items
+            .iter()
+            .any(|i| i["qualified_name"] == "beta_value" && i["role"] == "caller")
+    );
+
+    let aff_ctx = client.call_tool(
+        "xqua_intel",
+        json!({
+            "op": "context",
+            "affected": true,
+            "include_tests": true
+        }),
+    );
+    assert_eq!(
+        aff_ctx["result"]["isError"], false,
+        "affected context: {aff_ctx}"
+    );
+    assert!(
+        aff_ctx["result"]["structuredContent"]["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["source"] == "overlay")
+    );
 
     let (code, _, _) = client.close_and_wait();
     assert_eq!(code, 0);
@@ -413,6 +494,30 @@ fn test_mcp_stdout_purity_under_noisy_build_and_test() {
     );
     assert_eq!(via_cargo["result"]["structuredContent"]["ok"], true);
     assert_eq!(via_cargo["result"]["structuredContent"]["data"]["exit"], 0);
+
+    // 1c. affected: true on op: "check" and op: "clippy" (with `a` modified) run affected subset cleanly.
+    let aff_check = client.call_tool("xqua_build", json!({"op": "check", "affected": true}));
+    assert_eq!(
+        aff_check["result"]["isError"], false,
+        "aff check: {aff_check}"
+    );
+    assert_eq!(
+        aff_check["result"]["structuredContent"]["data"]["affected"]["skipped_all"],
+        false
+    );
+    assert_eq!(
+        aff_check["result"]["structuredContent"]["data"]["affected"]["granularity"],
+        "target"
+    );
+    let aff_clippy = client.call_tool("xqua_build", json!({"op": "clippy", "affected": true}));
+    assert_eq!(
+        aff_clippy["result"]["isError"], false,
+        "aff clippy: {aff_clippy}"
+    );
+    assert_eq!(
+        aff_clippy["result"]["structuredContent"]["data"]["affected"]["skipped_all"],
+        false
+    );
 
     // 2. Deliberate compile error in `a/src/lib.rs` -> isError: true, stderr_excerpt present,
     //    and stdout remains 100% pure JSON-RPC.
@@ -571,13 +676,31 @@ fn test_mcp_extra_args_and_gate_security() {
         );
     }
 
-    // 2. affected: true on op: "check" -> intel.test_only_flag (isError: true).
-    let bad_aff = client.call_tool("xqua_build", json!({"op": "check", "affected": true}));
+    // 2. affected: true on op: "build" -> intel.unsupported_affected_subcommand (isError: true);
+    //    op: "check" / "clippy" with affected: true succeed on clean worktree (skipped_all: true).
+    let bad_aff = client.call_tool("xqua_build", json!({"op": "build", "affected": true}));
     assert_eq!(bad_aff["result"]["isError"], true);
     assert_eq!(
         bad_aff["result"]["structuredContent"]["error"]["code"],
-        "intel.test_only_flag"
+        "intel.unsupported_affected_subcommand"
     );
+    for op in ["check", "clippy"] {
+        let clean_aff = client.call_tool("xqua_build", json!({"op": op, "affected": true}));
+        assert_eq!(
+            clean_aff["result"]["isError"], false,
+            "{op} affected: {clean_aff}"
+        );
+        assert_eq!(
+            clean_aff["result"]["structuredContent"]["data"]["affected"]["skipped_all"],
+            true
+        );
+        let base_err = client.call_tool("xqua_build", json!({"op": op, "base": "HEAD"}));
+        assert_eq!(base_err["result"]["isError"], true);
+        assert_eq!(
+            base_err["result"]["structuredContent"]["error"]["code"],
+            "intel.base_requires_affected"
+        );
+    }
 
     // 3. M5: review session on xqua_gate op=run returns `gate.work_session` BEFORE workspace load.
     let rev_gate = client.call_tool(
