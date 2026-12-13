@@ -1,6 +1,6 @@
 # Architecture
 
-`xqua` is organized as a 22-crate Rust workspace (edition 2024, MSRV 1.97) backing a single user-facing CLI (`xqua`) and an optional Unix-socket daemon (`xquad`). Every production subsystem separates pure domain logic from operating-system side effects behind a single injected seam (`xqua_os::Host`), uses one framed BLAKE3 content-ID scheme, and enforces a strict global file-lock rank order at runtime.
+`xqua` is organized as a 22-crate Rust workspace (edition 2024, MSRV 1.97) backing a single-binary CLI (`xqua`) that also serves as an auto-started, idle-reaped local scheduler daemon (`xqua --xqua-internal-daemon` / `xquad`). Every production subsystem separates pure domain logic from operating-system side effects behind a single injected seam (`xqua_os::Host`), uses one framed BLAKE3 content-ID scheme, and enforces a strict global file-lock rank order at runtime.
 
 ## Workspace Layout and Dependency DAG
 
@@ -18,7 +18,7 @@
 | `xqua-workspace` | Library | Safe Rust | `xqua.toml` schema parsing/editing (`toml_edit`), typed `[[tasks]]` / `[[tasks.params]]`, template rendering, workspace registrations, and checkout records. |
 | `xqua-session` | Library | Safe Rust | Work and review sessions, total transition table, crash recovery (`pending.json`), and fast-forward gated landing. |
 | `xqua-build` | Library | `#![forbid(unsafe_code)]` | Action model, tool identity, framed action keys, CAS result records, process-tree scheduler, ephemeral test runner, and language-agnostic diagnostic compression (`diag`). |
-| `xqua-daemon` | Library + `xquad` binary | `#![forbid(unsafe_code)]` | Optional Unix-socket scheduler daemon (`xquad`) with per-session fairness and live output streaming. |
+| `xqua-daemon` | Library + `xquad` binary | `#![forbid(unsafe_code)]` | Cross-platform auto-started idle-reaped scheduler daemon (`xquad`) with single-user IPC, per-session fairness, and live output streaming. |
 | `xqua-eco-rust` | Library | `#![forbid(unsafe_code)]` | Cargo workspace discovery, manifest scope, byte-identical `Cargo.lock` v3/v4 I/O, strict `xqua.lock`, and toolchain adoption/probe cache. |
 | `xqua-fetch` | Library | `#![forbid(unsafe_code)]` | Sole crate permitted network access: sparse crates.io index client, verified tarball download, safe extraction into CAS trees, package records, and fetch roots. |
 | `xqua-bridge` | Library | Safe Rust | `--via cargo` compatibility bridge: plan/refusal checks, read-only vendor directory, per-checkout cargo build directory, GC, and receipts. |
@@ -218,15 +218,13 @@ Additional rules:
   - Shared-store unit claim locks (`build/shared/claims/<pre>.lock`): unranked, `try_lock` only, inherited by the unit's supervisor process group.
   - Daemon locks (`run/xquad.instance.lock` and `run/xquad.lock`): unranked, `try_lock` only, always taken in `(instance, liveness)` order by `xquad`. Probes take only `run/xquad.lock` shared with a single `try_lock`.
 
-## Optional Scheduler Daemon (`xquad`)
+## Scheduler Daemon (`xquad`)
 
-`xquad` is an explicit, opt-in Unix-socket frontend to the action scheduler (`crates/xqua-daemon`).
+`xquad` is a cross-platform, auto-started, idle-reaped local-IPC frontend to the action scheduler (`crates/xqua-daemon`). In interactive runs (`[daemon].enabled = true` by default), `xqua run` and cacheable, non-secret `xqua task run` automatically launch `xqua --xqua-internal-daemon` via `xqua_os::spawn_detached` if no daemon is already running and exit cleanly after `[daemon].idle_timeout_secs` (default `900s`, `0` disables idle exit). Auto-start is skipped automatically when `CI` / `GITHUB_ACTIONS` is set (unless `XQUA_DAEMON=1`), when `XQUA_NO_DAEMON=1` / `XQUA_DAEMON=0` is set, or under `[daemon] enabled = false`.
 
-- **Liveness and socket**: Socket at `<home>/run/xquad.sock` (`0600` inside `0700` `run/`). Liveness uses an exclusive OS file lock on `<home>/run/xquad.lock` (never a PID file). Concurrent `xqua daemon start|ensure` calls race on `run/xquad.instance.lock` before taking `run/xquad.lock`; only the lock owner removes a stale socket.
-- **Wire protocol**: Length-prefixed (`u32_be`, 8 MiB cap) UTF-8 JSON frames. Handshake exchanges `hello {v: 1, client_version, proto: 1}` and `welcome {v: 1, daemon_id, proto_min, proto_max}`, where `daemon_id` regenerates on every daemon start.
-- **Requests and responses**: Requests are `submit_action`, `cancel_action`, `subscribe_events {since}`, `status`, and `shutdown`. Responses are `queued`, `attached`, `stdout`, `stderr`, `result`, `event`, `status`, and `error {code, message}`. Live `stdout`/`stderr` chunks are transmitted as `data_hex` so arbitrary byte splits and non-UTF-8 output remain exact.
-- **Fairness and fallback**: `xquad` queues actions FIFO per session and schedules round-robin across active sessions, capping any single session at `max(1, max_jobs / active_sessions)` while another session waits. `xqua run` uses `xquad` when running and falls back to the local file-lock scheduler on connection failure. If `xquad` dies mid-action, the closed death pipe causes each action supervisor to terminate its process group and release its rank-28 lock so callers can retry locally.
-- **Availability**: Unix only (`daemon.unsupported` on non-Unix platforms).
+- **Single-user transport and liveness**: On Unix, listens on `<home>/run/xquad.sock` (`0600` inside `0700` `run/`, bounded to `103` bytes on macOS/BSD and `107` on Linux) and verifies peer UID via `SO_PEERCRED` / `getpeereid`. On Windows, listens on deterministic Named Pipe `\\.\pipe\xqua-d-<hash16>` created with `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, explicit `TokenUser` Owner + `TokenUser`-only DACL, overlapped full-duplex I/O, client `GetSecurityInfo` Owner SID verification, and detached spawning isolated via `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (`\\.\NUL` only). Liveness uses an exclusive OS file lock on `<home>/run/xquad.lock` (never a PID file); probes try `run/xquad.lock` shared, while concurrent daemons race on `run/xquad.instance.lock`.
+- **Wire protocol & version adoption**: Length-prefixed (`u32_be`, 8 MiB cap) UTF-8 JSON frames. Handshake exchanges `hello {v: 1, client_version, proto: 1}` and `welcome {v: 1, daemon_id, daemon_version, transport, idle_timeout_secs, proto_min, proto_max}`. If a mismatched-version daemon is idle, `ensure_auto` sends `shutdown {if_idle: true}` (or status-checked `shutdown` for pre-`v0.5.0` daemons) and spawns the current binary; busy mismatched daemons fall back locally.
+- **Requests, fairness & fallback**: Requests are `submit_action`, `cancel_action`, `subscribe_events {since}`, `status`, and `shutdown {if_idle}`. Responses are `queued`, `attached`, `stdout`, `stderr`, `result`, `event`, `status`, and `error {code, message, exit}`. Live `stdout`/`stderr` chunks use `data_hex`. Actions queue FIFO per session and run round-robin across active sessions, capping any session at `max(1, max_jobs / active_sessions)` while a peer waits. Secret-bearing tasks never touch `xquad` IPC, `RUN_CANCELLED` propagates cleanly on wave fail-fast, and connection failures fall back locally. If `xquad` dies mid-action, Unix death pipes and Windows kill-on-close Job Objects terminate action trees and release rank-28 locks.
 
 ## Planned Ecosystems (Not Yet Shipped)
 
