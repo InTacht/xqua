@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-13
+
+### Fixed
+
+- `xqua-engine`: exempt non-existent virtual `/rustc` prefixes across all compile modes (`check`, `build`, and `clippy`) in `unit_read_patch_allowed_ro` instead of only `clippy`, eliminating `withheld:outside_root` warm no-op reruns on `icu_collections` and `xqua-fetch` (`lib` and `lib test`) on Linux (`seccomp-trace-v1`).
+- `xqua-engine`: allow vacuous non-symlink strict workspace ancestor `DirExists` probes (such as `"crates"` for `crates/xqua-cas`) and nested workspace ancestor `.clippy.toml` / `clippy.toml` entries in `relativize_ws_patch_to_pkg` (and symmetric expansion in `expand_pkg_patch_to_ws`), unblocking shared-store publication for nested path crates (`withheld:outside_pkg` -> `published`) while keeping sibling dirs, directory listings (`Dir`), and symlink ancestors rejected.
+
+### Changed
+
+- `xqua-build`, `xqua-engine`, and `xqua-cli`: add backward-compatible `outside_root_samples` (capped at 4 sorted entries, omitted when empty) on `ReadPatch` and `read_patch_outside_root_samples` on `UnitReport` so any uncontained read immediately reports exact offending paths in build receipts.
+- Compatibility & Home Adoption: fully compatible with existing `v0.4.0` and `v0.4.1` `~/.xqua` homes with zero migration (`outside_root_samples` is omitted in canonical JSON when empty so clean `ReadPatch` blobs serialize byte-identically to `v0.4.1`, and `v0.4.1` `ReadPatch` blobs deserialize cleanly via `#[serde(default)]`). Rollback to `v0.4.1`: run `xqua upgrade --version 0.4.1` (or re-install via `install.sh v0.4.1` / `install.ps1` with `XQUA_VERSION=0.4.1`).
+
 ## [0.4.1] - 2026-12-13
 
 ### Added
