@@ -106,6 +106,127 @@ fn action(argv: &[&str]) -> ActionSpec {
     }
 }
 
+#[cfg(windows)]
+fn win_helper() -> &'static Path {
+    use std::sync::OnceLock;
+    static EXE: OnceLock<PathBuf> = OnceLock::new();
+    EXE.get_or_init(|| {
+        let dir = xqua_test_support::scratch("daemon-win-helper");
+        let src = dir.join("daemon-helper.rs");
+        let exe = dir.join("daemon-helper.exe");
+        let code = r#"
+use std::env;
+use std::fs::OpenOptions;
+use std::io::{self, Write};
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let mode = args.get(1).map(String::as_str).unwrap_or("");
+    match mode {
+        "sleep" => {
+            let ms: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+            thread::sleep(Duration::from_millis(ms));
+        }
+        "append-sleep" => {
+            let path = args.get(2).expect("path");
+            let line = args.get(3).expect("line");
+            let ms: u64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
+            {
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .expect("open log");
+                writeln!(f, "{line}").expect("write log");
+            }
+            if ms > 0 {
+                thread::sleep(Duration::from_millis(ms));
+            }
+        }
+        "raw-bytes" => {
+            let mut out = io::stdout();
+            out.write_all(&[0xff, 0xfe, 0x00, 0x01]).expect("write raw");
+            out.flush().expect("flush raw");
+        }
+        "split-utf8" => {
+            let mut out = io::stdout();
+            let buf = vec![b'a'; 8191];
+            out.write_all(&buf).expect("write padding");
+            out.write_all(&[0xc3, 0xa9]).expect("write utf8");
+            out.flush().expect("flush utf8");
+        }
+        "sleep-print" => {
+            let ms: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let text = args.get(3).expect("text");
+            thread::sleep(Duration::from_millis(ms));
+            let mut out = io::stdout();
+            out.write_all(text.as_bytes()).expect("write text");
+            out.flush().expect("flush text");
+        }
+        "tick-parent" => {
+            let path = args.get(2).expect("path");
+            let self_exe = env::current_exe().expect("current_exe");
+            let status = Command::new(self_exe)
+                .arg("tick-child")
+                .arg(path)
+                .status()
+                .expect("spawn tick-child");
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        "tick-child" => {
+            let path = args.get(2).expect("path");
+            loop {
+                {
+                    let mut f = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                        .expect("open ticks");
+                    writeln!(f, "tick").expect("write tick");
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        other => {
+            eprintln!("unknown helper mode: {other}");
+            std::process::exit(2);
+        }
+    }
+}
+"#;
+        fs::write(&src, code).expect("write daemon-helper.rs");
+        let rustc = resolve_tool("rustc", &std::env::var("PATH").unwrap_or_default())
+            .expect("rustc resolves")
+            .tool_path;
+        let out = Command::new(&rustc)
+            .args(["--edition=2021", "-C", "debuginfo=0", "-o"])
+            .arg(&exe)
+            .arg(&src)
+            .output()
+            .expect("invoke rustc for daemon-helper");
+        assert!(
+            out.status.success(),
+            "compiling daemon-helper failed ({:?}):\nstdout: {}\nstderr: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        exe
+    })
+}
+
+#[cfg(windows)]
+fn win_action(args: &[&str]) -> ActionSpec {
+    let exe = win_helper().to_string_lossy();
+    let mut argv = Vec::with_capacity(1 + args.len());
+    argv.push(exe.as_ref());
+    argv.extend_from_slice(args);
+    action(&argv)
+}
+
 fn sleep_action(ms: u64, tag: &str) -> ActionSpec {
     #[cfg(unix)]
     {
@@ -115,8 +236,8 @@ fn sleep_action(ms: u64, tag: &str) -> ActionSpec {
     }
     #[cfg(windows)]
     {
-        let cmd = format!("Start-Sleep -Milliseconds {ms} # {tag}");
-        action(&["powershell", "-NoProfile", "-Command", &cmd])
+        let ms_str = ms.to_string();
+        win_action(&["sleep", &ms_str, tag])
     }
 }
 
@@ -129,11 +250,9 @@ fn append_and_sleep_action(log: &Path, line: &str, ms: u64) -> ActionSpec {
     }
     #[cfg(windows)]
     {
-        let escaped = log.to_string_lossy().replace('\'', "''");
-        let cmd = format!(
-            "Add-Content -Path '{escaped}' -Value '{line}'; Start-Sleep -Milliseconds {ms}"
-        );
-        action(&["powershell", "-NoProfile", "-Command", &cmd])
+        let log_str = log.to_string_lossy();
+        let ms_str = ms.to_string();
+        win_action(&["append-sleep", log_str.as_ref(), line, &ms_str])
     }
 }
 
@@ -502,12 +621,7 @@ fn test_daemon_preserves_invalid_utf8() {
     #[cfg(unix)]
     let spec = action(&["sh", "-c", "printf '\\377\\376\\000\\001'"]);
     #[cfg(windows)]
-    let spec = action(&[
-        "powershell",
-        "-NoProfile",
-        "-Command",
-        "[Console]::OpenStandardOutput().Write([byte[]]@(0xff,0xfe,0x00,0x01), 0, 4)",
-    ]);
+    let spec = win_action(&["raw-bytes"]);
     let mut got = Vec::new();
     let record = xqua_daemon::submit(
         &home,
@@ -538,12 +652,7 @@ fn test_daemon_preserves_split_multibyte() {
         "head -c 8191 /dev/zero | tr '\\000' a; printf '\\303\\251'",
     ]);
     #[cfg(windows)]
-    let spec = action(&[
-        "powershell",
-        "-NoProfile",
-        "-Command",
-        "$s=[Console]::OpenStandardOutput(); $a=[byte[]]::new(8191); for($i=0;$i -lt 8191;$i++){$a[$i]=97}; $s.Write($a,0,8191); $s.Write([byte[]]@(0xc3,0xa9),0,2)",
-    ]);
+    let spec = win_action(&["split-utf8"]);
     let mut got = Vec::new();
     xqua_daemon::submit(
         &home,
@@ -571,12 +680,7 @@ fn test_daemon_fans_out_live_output() {
     #[cfg(unix)]
     let spec = action(&["sh", "-c", "sleep 0.5; printf live"]);
     #[cfg(windows)]
-    let spec = action(&[
-        "powershell",
-        "-NoProfile",
-        "-Command",
-        "Start-Sleep -Milliseconds 500; [Console]::Out.Write('live')",
-    ]);
+    let spec = win_action(&["sleep-print", "500", "live"]);
     let first = {
         let home = home.clone();
         let dir = dir.clone();
@@ -649,31 +753,8 @@ fn test_daemon_cancel_kills_grandchildren() {
     };
     #[cfg(windows)]
     let spec = {
-        let child_ps1 = dir.join("tick_child.ps1");
-        let parent_ps1 = dir.join("tick_parent.ps1");
-        fs::write(
-            &child_ps1,
-            "param([string]$Out)\nwhile ($true) {\n    Add-Content -Path $Out -Value 'tick'\n    Start-Sleep -Milliseconds 50\n}\n",
-        )
-        .expect("write tick_child.ps1");
-        fs::write(
-            &parent_ps1,
-            "param([string]$Child, [string]$Out)\n& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Child -Out $Out\n",
-        )
-        .expect("write tick_parent.ps1");
-        let parent_s = parent_ps1.to_string_lossy().into_owned();
-        let child_s = child_ps1.to_string_lossy().into_owned();
         let ticks_s = ticks.to_string_lossy().into_owned();
-        action(&[
-            "powershell",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            &parent_s,
-            &child_s,
-            &ticks_s,
-        ])
+        win_action(&["tick-parent", &ticks_s])
     };
     let wire = xqua_daemon::WireActionSpec::from(&spec);
     let mut stream = connect(&home);
@@ -701,7 +782,43 @@ fn test_daemon_cancel_kills_grandchildren() {
         }
     };
     assert!(!key.is_empty(), "no action key");
-    wait_for_file(&ticks, Duration::from_secs(15));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut appeared = false;
+    while Instant::now() < deadline {
+        if fs::read(&ticks)
+            .map(|bytes| !bytes.is_empty())
+            .unwrap_or(false)
+        {
+            appeared = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    if !appeared {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+        let mut frames = Vec::new();
+        for _ in 0..16 {
+            match xqua_daemon::read_frame(&mut stream) {
+                Ok(mut frame) => {
+                    if let Some(hex) = frame.get("data_hex").and_then(|v| v.as_str())
+                        && let Some(bytes) = xqua_daemon::decode_hex(hex)
+                    {
+                        frame["decoded"] = json!(String::from_utf8_lossy(&bytes).into_owned());
+                    }
+                    let done = matches!(frame["type"].as_str(), Some("result") | Some("error"));
+                    frames.push(frame);
+                    if done {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        panic!(
+            "{} never appeared; daemon frames: {frames:?}",
+            ticks.display()
+        );
+    }
     thread::sleep(Duration::from_millis(200));
 
     let mut cancel = connect(&home);
