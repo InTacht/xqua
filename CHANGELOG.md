@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - `xqua-engine`, `xqua-mcp`, and `xqua-cli`: add native `--exclude <SPEC>` workspace member exclusion across `xqua check`, `build`, `test`, `lint`, `clippy`, `fix`, and MCP `xqua_build(exclude=[...])` (enforcing `--workspace` via `build.exclude_requires_workspace`, failing closed on glob specs with `conformance.argv_unsupported`, and returning `build.no_packages_selected` when no members remain).
 - `xqua-engine` and `xqua-cli`: emit an explicit uplifted `artifacts` array (`kind`, `name`, `package`, `path`, `target`, `profile`) in `xqua build --json` and compact MCP `xqua_build(op="build")` responses across `bin`, `cdylib`, and `staticlib` root targets.
 
+### Fixed
+
+- `xqua-cas` and `xqua-os`: take an `Exclusive` rank-50 object lock inside `Cas::publish_stream` (while keeping `Cas::existing` fast-path checks `Shared`), re-verify existing targets on concurrent `PermissionDenied`/`AlreadyExists` rename races before deduplicating, clear `readonly` flags before removing `.part`/trash/quarantined files on Windows, and harden `replace_file` with bounded Windows access/sharing retry + readonly restoration on failure (`cas.rename` `os error 5` under parallel `xqua fetch` on Windows).
+
 ## [0.4.2] - 2026-12-13
 
 ### Fixed

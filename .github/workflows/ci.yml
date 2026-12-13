@@ -286,7 +286,9 @@ jobs:
       - name: Test portable engine crates
         if: needs.changes.outputs.rust == 'true'
         shell: bash
-        run: xqua test -p xqua-os -p xqua-eco-rust -p xqua-build -p xqua-bridge -p xqua-engine
+        run: |
+          xqua test -p xqua-cas --test concurrency
+          xqua test -p xqua-os -p xqua-eco-rust -p xqua-build -p xqua-bridge -p xqua-engine
       - name: Test portable native engine CLI
         if: needs.changes.outputs.rust == 'true'
         shell: bash

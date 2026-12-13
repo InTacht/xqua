@@ -40,7 +40,11 @@ fn sim_fixture(grace_secs: u64) -> SimFixture {
             clock: &clock,
             fp: &faults,
         };
-        let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+        #[cfg(windows)]
+        let raw_home = r"C:\xqua";
+        #[cfg(not(windows))]
+        let raw_home = "/xqua";
+        let env = MapEnv::new().with_var("XQUA_HOME", raw_home);
         let home = Home::resolve(&env, &host).expect("resolve");
         home.ensure(&host).expect("ensure");
         home
@@ -748,5 +752,236 @@ fn test_campaign_evidence_append_vs_gc() {
         cas.get_blob(&xqua_cas::BlobKey::parse(key).expect("key"))
             .expect("blob kept"),
         payload
+    );
+}
+
+#[test]
+fn test_concurrent_same_blob_publish_real_fs() {
+    let dir = real_scratch("concurrent-publish");
+    let fs = RealFs;
+    let clock = RealClock;
+    let faults = SimFaults::new();
+    let home = {
+        let host = Host {
+            fs: &fs,
+            clock: &clock,
+            fp: &faults,
+        };
+        let env = MapEnv::new().with_var("XQUA_HOME", dir.join("home").to_str().expect("utf-8"));
+        let home = Home::resolve(&env, &host).expect("resolve");
+        home.ensure(&host).expect("ensure");
+        home
+    };
+
+    let payload = b"shared-apache-mit-license-payload".repeat(64);
+    let expected_blob_key = blob_key(&payload);
+    let tree_manifest = format!(
+        r#"{{"entries":[{{"blob":"{expected_blob_key}","exec":false,"path":"LICENSE"}},{{"blob":"{expected_blob_key}","exec":false,"path":"README.md"}}],"v":1}}"#
+    );
+
+    let barrier = std::sync::Barrier::new(16);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(16);
+        for idx in 0..16usize {
+            let home_ref = &home;
+            let payload_ref = &payload[..];
+            let manifest_ref = &tree_manifest;
+            let expected_ref = &expected_blob_key;
+            let barrier_ref = &barrier;
+            handles.push(scope.spawn(move || {
+                let host = Host::real();
+                let cas = Cas::new(home_ref, &host);
+                barrier_ref.wait();
+                let mut cursor = io::Cursor::new(payload_ref);
+                let streamed = cas.put_blob_stream(&mut cursor).expect("stream publish");
+                assert_eq!(streamed.as_str(), expected_ref);
+                let direct = cas.put_blob(payload_ref).expect("direct publish");
+                assert_eq!(direct.as_str(), expected_ref);
+                if idx % 2 == 0 {
+                    cas.put_tree(manifest_ref.as_bytes()).expect("tree publish");
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("worker joined");
+        }
+    });
+
+    let host = Host::real();
+    let cas = Cas::new(&home, &host);
+    let parsed_blob = xqua_cas::BlobKey::parse(expected_blob_key.clone()).expect("blob key");
+    assert_eq!(cas.get_blob(&parsed_blob).expect("read blob"), payload);
+    let expected_tree = cas.put_tree(tree_manifest.as_bytes()).expect("tree key");
+    assert_eq!(
+        cas.get_tree(&expected_tree).expect("read tree"),
+        tree_manifest.as_bytes()
+    );
+    let stored_path = blob_path(&home, &expected_blob_key);
+    assert!(
+        std::fs::metadata(&stored_path)
+            .expect("blob meta")
+            .permissions()
+            .readonly()
+    );
+    let tmp_entries: Vec<_> = std::fs::read_dir(home.cas_tmp())
+        .expect("read cas/tmp")
+        .collect();
+    assert!(tmp_entries.is_empty(), "stray .part files in cas/tmp");
+    let _ = fs.remove_dir_all(&dir);
+}
+
+struct RenameRaceFs<'a> {
+    inner: &'a SimFs,
+    target: PathBuf,
+    peer_bytes: Vec<u8>,
+    error_kind: io::ErrorKind,
+    injected: AtomicBool,
+}
+
+impl RenameRaceFs<'_> {
+    fn inject_peer_once(&self, to: &Path) -> Option<io::Error> {
+        if to == self.target && !self.injected.swap(true, Ordering::SeqCst) {
+            if let Some(parent) = to.parent() {
+                self.inner.create_dir_all(parent).expect("peer parent");
+            }
+            if self.inner.metadata(to).is_err() {
+                self.inner
+                    .write_new(to, &self.peer_bytes, xqua_os::FileMode::Private)
+                    .expect("peer write");
+                self.inner.set_readonly(to, true).expect("peer readonly");
+            }
+            return Some(io::Error::new(self.error_kind, "injected peer rename race"));
+        }
+        None
+    }
+}
+
+impl Fs for RenameRaceFs<'_> {
+    fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
+        self.inner.read(p)
+    }
+    fn open_read(&self, p: &Path) -> io::Result<Box<dyn Read>> {
+        self.inner.open_read(p)
+    }
+    fn read_dir(&self, p: &Path) -> io::Result<Vec<DirEntry>> {
+        self.inner.read_dir(p)
+    }
+    fn metadata(&self, p: &Path) -> io::Result<Meta> {
+        self.inner.metadata(p)
+    }
+    fn create_dir_all(&self, p: &Path) -> io::Result<()> {
+        self.inner.create_dir_all(p)
+    }
+    fn write_new(&self, p: &Path, bytes: &[u8], mode: xqua_os::FileMode) -> io::Result<()> {
+        self.inner.write_new(p, bytes, mode)
+    }
+    fn create_writer(&self, p: &Path, mode: xqua_os::FileMode) -> io::Result<Box<dyn Write>> {
+        self.inner.create_writer(p, mode)
+    }
+    fn append(&self, p: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.inner.append(p, bytes)
+    }
+    fn sync_file(&self, p: &Path) -> io::Result<()> {
+        self.inner.sync_file(p)
+    }
+    fn sync_dir(&self, p: &Path) -> io::Result<()> {
+        self.inner.sync_dir(p)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if let Some(err) = self.inject_peer_once(to) {
+            return Err(err);
+        }
+        self.inner.rename(from, to)
+    }
+    fn remove_file(&self, p: &Path) -> io::Result<()> {
+        self.inner.remove_file(p)
+    }
+    fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.inner.hard_link(from, to)
+    }
+    fn set_readonly(&self, p: &Path, on: bool) -> io::Result<()> {
+        self.inner.set_readonly(p, on)
+    }
+    fn fs_kind(&self, p: &Path) -> io::Result<FsKind> {
+        self.inner.fs_kind(p)
+    }
+    fn open_lock(&self, p: &Path) -> io::Result<Box<dyn LockHandle>> {
+        self.inner.open_lock(p)
+    }
+}
+
+#[test]
+fn test_publish_rename_permission_denied_dedups_verified_existing() {
+    for error_kind in [
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::AlreadyExists,
+    ] {
+        let f = sim_fixture(0);
+        let payload = b"concurrent-identical-blob";
+        let key = blob_key(payload);
+        let race_fs = RenameRaceFs {
+            inner: &f.fs,
+            target: blob_path(&f.home, &key),
+            peer_bytes: payload.to_vec(),
+            error_kind,
+            injected: AtomicBool::new(false),
+        };
+        let host = Host {
+            fs: &race_fs,
+            clock: &f.clock,
+            fp: &f.faults,
+        };
+        let cas = Cas::new(&f.home, &host);
+        let mut cursor = io::Cursor::new(&payload[..]);
+        let stored = cas
+            .put_blob_stream(&mut cursor)
+            .expect("verified peer dedup succeeds");
+        assert_eq!(stored.as_str(), key);
+        assert!(race_fs.injected.load(Ordering::SeqCst));
+        assert!(
+            f.fs.read_dir(&f.home.cas_tmp())
+                .expect("cas/tmp")
+                .is_empty(),
+            "temp .part must be cleaned after dedup"
+        );
+        assert_eq!(cas.get_blob(&stored).expect("read verified blob"), payload);
+    }
+}
+
+#[test]
+fn test_publish_rename_permission_denied_quarantines_corrupt_existing() {
+    let f = sim_fixture(0);
+    let payload = b"valid-blob-content";
+    let key = blob_key(payload);
+    let race_fs = RenameRaceFs {
+        inner: &f.fs,
+        target: blob_path(&f.home, &key),
+        peer_bytes: b"corrupt-blob-content".to_vec(),
+        error_kind: io::ErrorKind::PermissionDenied,
+        injected: AtomicBool::new(false),
+    };
+    let host = Host {
+        fs: &race_fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let cas = Cas::new(&f.home, &host);
+    let mut cursor = io::Cursor::new(&payload[..]);
+    let err = cas
+        .put_blob_stream(&mut cursor)
+        .expect_err("corrupt peer file must fail closed");
+    assert_eq!(err.code, "cas.corrupt");
+    assert!(f.fs.metadata(&blob_path(&f.home, &key)).is_err());
+    assert!(
+        !f.fs
+            .read_dir(&f.home.path("state/quarantine"))
+            .expect("quarantine dir")
+            .is_empty()
+    );
+    assert!(
+        f.fs.read_dir(&f.home.cas_tmp())
+            .expect("cas/tmp")
+            .is_empty(),
+        "temp .part must be cleaned even on cas.corrupt"
     );
 }

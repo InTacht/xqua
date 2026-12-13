@@ -474,9 +474,16 @@ pub fn touch_mtime(path: &Path) -> io::Result<()> {
 pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
+        fn is_win_access_or_sharing(err: &io::Error) -> bool {
+            err.kind() == io::ErrorKind::PermissionDenied
+                || matches!(err.raw_os_error(), Some(5 | 32))
+        }
+
         match fs::rename(from, to) {
-            Ok(()) => Ok(()),
-            Err(first) if first.kind() == io::ErrorKind::PermissionDenied => {
+            Ok(()) => return Ok(()),
+            Err(first) if !is_win_access_or_sharing(&first) => return Err(first),
+            Err(first) => {
+                let mut cleared_readonly = false;
                 if let Ok(meta) = fs::symlink_metadata(to)
                     && !meta.file_type().is_symlink()
                     && meta.permissions().readonly()
@@ -484,12 +491,32 @@ pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
                     let mut perms = meta.permissions();
                     #[allow(clippy::permissions_set_readonly_false)]
                     perms.set_readonly(false);
-                    let _ = fs::set_permissions(to, perms);
-                    return fs::rename(from, to);
+                    if fs::set_permissions(to, perms).is_ok() {
+                        cleared_readonly = true;
+                    }
                 }
-                Err(first)
+                const BACKOFF_MS: [u64; 4] = [5, 15, 40, 80];
+                let mut last_err = first;
+                for ms in BACKOFF_MS {
+                    match fs::rename(from, to) {
+                        Ok(()) => return Ok(()),
+                        Err(err) if is_win_access_or_sharing(&err) => {
+                            last_err = err;
+                            std::thread::sleep(std::time::Duration::from_millis(ms));
+                        }
+                        Err(err) => {
+                            last_err = err;
+                            break;
+                        }
+                    }
+                }
+                if cleared_readonly && let Ok(meta) = fs::symlink_metadata(to) {
+                    let mut perms = meta.permissions();
+                    perms.set_readonly(true);
+                    let _ = fs::set_permissions(to, perms);
+                }
+                Err(last_err)
             }
-            Err(error) => Err(error),
         }
     }
     #[cfg(not(windows))]
