@@ -2,7 +2,7 @@
 //! directory-listing hashing, and Phase-2 replay verification.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::{OsStr, OsString},
     fs::File,
     io,
@@ -26,6 +26,8 @@ pub const MAX_READPATCH_ENTRIES: usize = 8_192;
 pub const MAX_SYMLINK_DEPTH: usize = 40;
 /// Maximum entries in a single directory listing digest before `Truncated`.
 pub const MAX_DIR_ENTRIES_HASH: usize = 65_536;
+/// Maximum deterministic sample paths recorded when `outside_root` triggers.
+pub const MAX_OUTSIDE_ROOT_SAMPLES: usize = 4;
 /// Domain separation prefix for `hash_dir_listing`.
 pub const READPATCH_DIR_DOMAIN: &str = "xqua/readpatch-dir/v1";
 /// Same-device racy window margin (1 s, matching `xqua-engine/src/clock.rs`).
@@ -51,6 +53,9 @@ pub struct ReadPatch {
     /// True when a non-system read escaped `root` or hit a special file/loop.
     #[serde(default)]
     pub outside_root: bool,
+    /// Up to `MAX_OUTSIDE_ROOT_SAMPLES` deterministic sample paths/reasons that triggered `outside_root`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outside_root_samples: Vec<String>,
     /// True when any observed file, directory, or symlink fell inside the
     /// pre-spawn racy modification window.
     #[serde(default)]
@@ -331,7 +336,7 @@ pub fn materialize_read_patch(
 
     let mut observed_symlinks: BTreeMap<String, (String, FileStat)> = BTreeMap::new();
     let mut observed_paths: BTreeMap<String, ObservedFlags> = BTreeMap::new();
-    let mut outside_root = false;
+    let mut outside_samples: BTreeSet<String> = BTreeSet::new();
 
     for event in events {
         match process_raw_event(
@@ -345,9 +350,9 @@ pub fn materialize_read_patch(
             &mut observed_symlinks,
             &mut observed_paths,
         ) {
-            Ok(escaped) => {
-                if escaped {
-                    outside_root = true;
+            Ok(sample) => {
+                if let Some(sample) = sample {
+                    outside_samples.insert(sample);
                 }
             }
             Err(TruncateReason::NonUtf8Path) => {
@@ -468,7 +473,7 @@ pub fn materialize_read_patch(
                 };
                 if !meta.file_type().is_file() {
                     // FIFO, socket, or device node: never open; fail closed on replay.
-                    outside_root = true;
+                    outside_samples.insert(format!("special:{rel_path}"));
                     continue;
                 }
                 match hash_regular_file_blob(&full)? {
@@ -491,6 +496,11 @@ pub fn materialize_read_patch(
     }
 
     entries.sort();
+    let outside_root = !outside_samples.is_empty();
+    let outside_root_samples: Vec<String> = outside_samples
+        .into_iter()
+        .take(MAX_OUTSIDE_ROOT_SAMPLES)
+        .collect();
 
     Ok(CapturedReadPatch {
         status: ReadPatchStatus::Verified,
@@ -500,6 +510,7 @@ pub fn materialize_read_patch(
             backend: backend.label().to_string(),
             entries,
             outside_root,
+            outside_root_samples,
             racy,
         }),
         detail: String::new(),
@@ -521,15 +532,15 @@ fn process_raw_event(
     allowed_ro_prefixes: &[PathBuf],
     observed_symlinks: &mut BTreeMap<String, (String, FileStat)>,
     observed_paths: &mut BTreeMap<String, ObservedFlags>,
-) -> std::result::Result<bool, TruncateReason> {
+) -> std::result::Result<Option<String>, TruncateReason> {
     if event.abs_path.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let raw_path = xqua_os::simplify_windows_verbatim(
         bytes_to_path(&event.abs_path).ok_or(TruncateReason::NonUtf8Path)?,
     );
     if !raw_path.is_absolute() {
-        return Ok(false);
+        return Ok(None);
     }
 
     let mut queue: VecDeque<PathStep> = raw_path.components().map(step_from_component).collect();
@@ -547,7 +558,7 @@ fn process_raw_event(
             PathStep::Normal(name) => {
                 cur.push(&name);
                 if is_kernel_pseudo_fs(&cur) && !path_is_inside(&cur, canonical_root) {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 match std::fs::symlink_metadata(&cur) {
                     Ok(meta) if meta.file_type().is_symlink() => {
@@ -568,17 +579,17 @@ fn process_raw_event(
                                 rel_to_slash_utf8(rel).ok_or(TruncateReason::NonUtf8Path)?;
                             let target = match std::fs::read_link(&cur) {
                                 Ok(t) => t,
-                                Err(_) => return Ok(true),
+                                Err(_) => return Ok(Some(format!("readlink_err:{rel_str}"))),
                             };
                             let target_str = target.to_str().ok_or(TruncateReason::NonUtf8Path)?;
                             if let Ok(Some(st)) = file_stat(&cur) {
                                 observed_symlinks
-                                    .entry(rel_str)
+                                    .entry(rel_str.clone())
                                     .or_insert_with(|| (target_str.to_string(), st));
                             }
                             depth += 1;
                             if depth > MAX_SYMLINK_DEPTH {
-                                return Ok(true);
+                                return Ok(Some(format!("symlink_loop:{rel_str}")));
                             }
                             if target.is_absolute() {
                                 cur = PathBuf::new();
@@ -591,11 +602,13 @@ fn process_raw_event(
                         } else {
                             depth += 1;
                             if depth > MAX_SYMLINK_DEPTH {
-                                return Ok(true);
+                                return Ok(Some(format!("symlink_loop:{}", cur.display())));
                             }
                             let target = match std::fs::read_link(&cur) {
                                 Ok(t) => t,
-                                Err(_) => return Ok(true),
+                                Err(_) => {
+                                    return Ok(Some(format!("readlink_err:{}", cur.display())));
+                                }
                             };
                             if target.is_absolute() {
                                 cur = PathBuf::new();
@@ -611,7 +624,7 @@ fn process_raw_event(
                     Err(err) if is_absent_io(&err) => {}
                     Err(_) => {
                         if path_is_inside(&cur, canonical_root) {
-                            return Ok(true);
+                            return Ok(Some(format!("stat_err:{}", cur.display())));
                         }
                     }
                 }
@@ -627,7 +640,7 @@ fn process_raw_event(
             home_prefixes,
             exclude_prefixes,
         ) {
-            return Ok(false);
+            return Ok(None);
         }
         if event.kind == RawTraceKind::WriteCreate {
             let parent = cur.parent().unwrap_or(&cur);
@@ -649,21 +662,21 @@ fn process_raw_event(
                     observed_paths.entry(parent_rel_str).or_default().path = true;
                 }
             }
-            return Ok(false);
+            return Ok(None);
         }
         let rel = cur
             .strip_prefix(canonical_root)
             .expect("cur starts with canonical_root");
         let rel_str = rel_to_slash_utf8(rel).ok_or(TruncateReason::NonUtf8Path)?;
         if observed_symlinks.contains_key(&rel_str) {
-            return Ok(false);
+            return Ok(None);
         }
         let entry = observed_paths.entry(rel_str).or_default();
         match event.kind {
             RawTraceKind::Path | RawTraceKind::WriteCreate => entry.path = true,
             RawTraceKind::Dir => entry.dir = true,
         }
-        return Ok(false);
+        return Ok(None);
     }
 
     // Outside canonical_root: check ancestor exemption, scratch, home, allowed RO,
@@ -675,17 +688,17 @@ fn process_raw_event(
         || is_strict_ancestor_of_any(&cur, home_prefixes)
         || is_strict_ancestor_of_any(&cur, allowed_ro_prefixes)
     {
-        return Ok(false);
+        return Ok(None);
     }
     if matches_any_prefix(&cur, scratch_prefixes)
         || matches_any_prefix(&cur, home_prefixes)
         || matches_any_prefix(&cur, allowed_ro_prefixes)
         || is_immutable_system_tree(&cur)
     {
-        return Ok(false);
+        return Ok(None);
     }
 
-    Ok(true)
+    Ok(Some(cur.to_string_lossy().into_owned()))
 }
 
 fn should_skip_inside_root(
@@ -1914,6 +1927,7 @@ mod tests {
                 blob: "0".repeat(64),
             }],
             outside_root: false,
+            outside_root_samples: Vec::new(),
             racy: false,
         };
         let mut called = false;
@@ -1956,5 +1970,85 @@ mod tests {
         )
         .expect("loop");
         assert!(cap.patch.expect("patch").outside_root);
+    }
+
+    #[test]
+    fn test_outside_root_samples_cap_order_and_legacy_deser() {
+        let dir = xqua_test_support::scratch("rp-outside-samples");
+        let ws = dir.join("ws");
+        let scratch = dir.join("scratch");
+        let home = dir.join("home");
+        fs::create_dir_all(&ws).expect("ws");
+        fs::create_dir_all(&scratch).expect("scratch");
+        fs::create_dir_all(&home).expect("home");
+        fs::write(ws.join("in.txt"), b"ok").expect("in");
+        let sentinel = scratch.join("sentinel");
+        fs::write(&sentinel, b"s").expect("sentinel");
+        let t0 = clean_clock_for(&sentinel);
+        let empty = BTreeMap::new();
+
+        // Clean patch: empty outside_root_samples omitted in serialized JSON.
+        let clean_cap = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: vec![RawTraceEvent {
+                    kind: RawTraceKind::Path,
+                    abs_path: ws
+                        .join("in.txt")
+                        .to_string_lossy()
+                        .into_owned()
+                        .into_bytes(),
+                }],
+            },
+            ReadPatchMode::Auto,
+            &cfg(&ws, &scratch, &home, &[], &[], &empty, t0),
+        )
+        .expect("clean");
+        let clean_patch = clean_cap.patch.expect("clean patch");
+        assert!(!clean_patch.outside_root);
+        assert!(clean_patch.outside_root_samples.is_empty());
+        let json_str = serde_json::to_string(&clean_patch).expect("serialize");
+        assert!(!json_str.contains("outside_root_samples"));
+
+        // External paths: sorted, deduplicated, and capped at MAX_OUTSIDE_ROOT_SAMPLES.
+        let mut ext_events = Vec::new();
+        for path in [
+            "/tmp/z_ext.txt",
+            "/tmp/a_ext.txt",
+            "/tmp/a_ext.txt",
+            "/tmp/d_ext.txt",
+            "/tmp/b_ext.txt",
+            "/tmp/c_ext.txt",
+        ] {
+            ext_events.push(RawTraceEvent {
+                kind: RawTraceKind::Path,
+                abs_path: path.as_bytes().to_vec(),
+            });
+        }
+        let ext_cap = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: ext_events,
+            },
+            ReadPatchMode::Auto,
+            &cfg(&ws, &scratch, &home, &[], &[], &empty, t0),
+        )
+        .expect("ext");
+        let ext_patch = ext_cap.patch.expect("ext patch");
+        assert!(ext_patch.outside_root);
+        assert_eq!(
+            ext_patch.outside_root_samples,
+            vec![
+                "/tmp/a_ext.txt",
+                "/tmp/b_ext.txt",
+                "/tmp/c_ext.txt",
+                "/tmp/d_ext.txt",
+            ]
+        );
+
+        // Legacy v0.4.1 ReadPatch JSON without outside_root_samples deserializes cleanly.
+        let legacy = r#"{"v":1,"backend":"seccomp-trace-v1","entries":[],"outside_root":false,"racy":false}"#;
+        let decoded: ReadPatch = serde_json::from_str(legacy).expect("legacy deser");
+        assert!(decoded.outside_root_samples.is_empty());
     }
 }
