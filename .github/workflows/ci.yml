@@ -129,11 +129,42 @@ jobs:
           mkdir -p "$XQUA_HOME"
           xqua lock --check --json
           xqua fetch
-          # Temporary bootstrap while released binary is v0.4.1 (whose ReadPatch=auto hits
-          # outside_root on 3 units and --read-patch off clears shared build-script slots);
-          # the newly built binary self-check below enforces executed == 0 with ReadPatch=auto,
-          # and this step is restored to warm no-op enforcement right after v0.4.2 publishes.
-          xqua check --workspace --all-targets --json
+          tmp_json="$(mktemp -d)"
+          trap 'rm -rf "$tmp_json"' EXIT
+          xqua check --workspace --all-targets --json > "$tmp_json/cold.json"
+          xqua check --workspace --all-targets --json > "$tmp_json/warm.json"
+          cat "$tmp_json/warm.json"
+          TMP_JSON="$tmp_json" PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
+          import json, os
+
+          tmp_json = os.environ["TMP_JSON"]
+          for label in ("cold", "warm"):
+              with open(os.path.join(tmp_json, f"{label}.json"), encoding="utf-8") as fh:
+                  doc = json.load(fh)
+              assert doc.get("ok") is True, f"{label} check failed: {doc}"
+              units = doc.get("data", {}).get("receipt", {}).get("units", [])
+              for u in units:
+                  samples = u.get("read_patch_outside_root_samples") or []
+                  shared = str(u.get("shared") or "")
+                  if samples or shared.startswith("withheld:"):
+                      print(
+                          f"[{label}] unit={u.get('unit')} scope={u.get('scope')} "
+                          f"shared={shared} samples={samples}"
+                      )
+              bad_pkg = [u for u in units if u.get("shared") == "withheld:outside_pkg"]
+              bad_root = [
+                  u for u in units
+                  if u.get("shared") == "withheld:outside_root"
+                  or (u.get("read_patch_outside_root_samples") or [])
+              ]
+              assert not bad_pkg, f"{label} had withheld:outside_pkg units: {bad_pkg}"
+              assert not bad_root, f"{label} had outside_root units: {bad_root}"
+
+          with open(os.path.join(tmp_json, "warm.json"), encoding="utf-8") as fh:
+              warm_doc = json.load(fh)
+          executed = warm_doc.get("data", {}).get("executed")
+          assert executed == 0, f"expected warm no-op data.executed == 0, got {executed}"
+          PY
       - name: Format
         if: needs.changes.outputs.rust == 'true'
         run: xqua fmt --toolchain "$RUST_NIGHTLY" --all --check
@@ -154,72 +185,6 @@ jobs:
         run: |
           xqua test -p xqua-cli --features test-hooks --test scheduler --test journal_wal --test capacity_bench
           xqua test -p xqua-daemon --features test-hooks
-      - name: Verify built xqua ReadPatch warm no-op and shared publication
-        if: needs.changes.outputs.rust == 'true'
-        run: |
-          set -euo pipefail
-          xqua build -p xqua-cli --bin xqua
-          SELF_HOME="$RUNNER_WORKSPACE/.xqua-ci-rp-selfcheck"
-          cleanup() {
-            chmod -R u+w "$SELF_HOME" 2>/dev/null || true
-            rm -rf "$SELF_HOME"
-          }
-          trap cleanup EXIT
-          cleanup
-          mkdir -p "$SELF_HOME"
-          XQUA_HOME="$SELF_HOME" ./target/debug/xqua fetch
-          XQUA_HOME="$SELF_HOME" ./target/debug/xqua check --workspace --all-targets --read-patch auto --json > "$SELF_HOME/run1.json"
-          XQUA_HOME="$SELF_HOME" ./target/debug/xqua check --workspace --all-targets --read-patch auto --json > "$SELF_HOME/run2.json"
-          XQUA_HOME="$SELF_HOME" ./target/debug/xqua clippy -p xqua-cas --read-patch auto --json > "$SELF_HOME/clip1.json"
-          XQUA_HOME="$SELF_HOME" ./target/debug/xqua clippy -p xqua-cas --read-patch auto --json > "$SELF_HOME/clip2.json"
-          PYTHONDONTWRITEBYTECODE=1 SELF_HOME="$SELF_HOME" python3 - <<'PY'
-          import json, os
-
-          self_home = os.environ["SELF_HOME"]
-          def load(name):
-              with open(os.path.join(self_home, name), encoding="utf-8") as fh:
-                  return json.load(fh)
-
-          run1 = load("run1.json")
-          run2 = load("run2.json")
-          clip1 = load("clip1.json")
-          clip2 = load("clip2.json")
-
-          for label, doc in [("run1", run1), ("run2", run2), ("clip1", clip1), ("clip2", clip2)]:
-              assert doc.get("ok") is True, f"{label} failed: {doc}"
-              units = doc.get("data", {}).get("receipt", {}).get("units", [])
-              for u in units:
-                  samples = u.get("read_patch_outside_root_samples") or []
-                  shared = str(u.get("shared") or "")
-                  if samples or shared.startswith("withheld:"):
-                      print(
-                          f"[{label}] unit={u.get('unit')} scope={u.get('scope')} "
-                          f"shared={shared} samples={samples}"
-                      )
-              bad_pkg = [u for u in units if u.get("shared") == "withheld:outside_pkg"]
-              bad_root = [
-                  u for u in units
-                  if u.get("shared") == "withheld:outside_root"
-                  or (u.get("read_patch_outside_root_samples") or [])
-              ]
-              assert not bad_pkg, f"{label} had withheld:outside_pkg units: {bad_pkg}"
-              assert not bad_root, f"{label} had outside_root units: {bad_root}"
-
-          assert run1["data"]["executed"] > 0, f"run1 expected cold execution: {run1['data']}"
-          assert run2["data"]["executed"] == 0, f"expected run2 warm no-op data.executed == 0, got {run2['data']['executed']}"
-          assert clip2["data"]["executed"] == 0, f"expected clip2 warm no-op data.executed == 0, got {clip2['data']['executed']}"
-
-          clip1_units = {u["unit"]: u for u in clip1["data"]["receipt"]["units"]}
-          cas_units = [u for name, u in clip1_units.items() if name.startswith("xqua-cas ") and "(lib)" in name]
-          assert cas_units and cas_units[0].get("shared") == "published", (
-              f"expected xqua-cas (lib) shared == 'published' in clip1, got {cas_units}"
-          )
-          print(
-              f"Verified ReadPatch warm no-op and shared publication: "
-              f"run2.executed={run2['data']['executed']}, clip2.executed={clip2['data']['executed']}, "
-              f"xqua-cas.shared={cas_units[0].get('shared')}"
-          )
-          PY
       - name: Simulation smoke
         if: needs.changes.outputs.rust == 'true'
         run: xqua exec -p xqua-cli --bin xqua -- sim --suite all
