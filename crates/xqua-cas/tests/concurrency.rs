@@ -40,7 +40,11 @@ fn sim_fixture(grace_secs: u64) -> SimFixture {
             clock: &clock,
             fp: &faults,
         };
-        let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+        #[cfg(windows)]
+        let raw_home = r"C:\xqua";
+        #[cfg(not(windows))]
+        let raw_home = "/xqua";
+        let env = MapEnv::new().with_var("XQUA_HOME", raw_home);
         let home = Home::resolve(&env, &host).expect("resolve");
         home.ensure(&host).expect("ensure");
         home
