@@ -413,7 +413,9 @@ fn test_why_rerun_input_absent_directives_invalid_and_read_patch_reasons() {
 
     let ctx = dev_ctx(&ws, "22222222222222222222222222222222");
 
-    // 1. Run with ReadPatchMode::Off, then switch to Auto -> read_patch_off.
+    // 1. Run with ReadPatchMode::Off, then switch to Auto -> build-script reruns with read_patch_off.
+    // On MSVC, relinking build-script embeds a fresh timestamp/PDB GUID into script_digest, so test
+    // `run` unit's `read_patch_off` deterministically once `build-script` is warm under Auto.
     let (r_off, engine_dir) = run_engine(
         &home,
         &ctx,
@@ -428,14 +430,28 @@ fn test_why_rerun_input_absent_directives_invalid_and_read_patch_reasons() {
         Some(ReadPatchMode::Auto),
     );
     assert_eq!(r_on.exit, 0);
-    let run_unit = find_unit_why(&r_on, "run");
-    assert_eq!(run_unit.reason, "read_patch_off");
+    let bs_unit = find_unit_why(&r_on, "build-script");
+    assert_eq!(bs_unit.reason, "read_patch_off");
 
-    // 2. Inject a verified ReadPatch on undeclared.txt, then mutate undeclared.txt -> read_patch_stale.
     let run_slot_path = find_slot_files(&engine_dir)
         .into_iter()
         .find(|p| p.to_string_lossy().ends_with("-run.json"))
         .expect("run slot");
+    let mut run_slot: Value =
+        serde_json::from_slice(&std::fs::read(&run_slot_path).unwrap()).unwrap();
+    run_slot["read_patch_status"] = serde_json::json!("off");
+    std::fs::write(&run_slot_path, serde_json::to_vec(&run_slot).unwrap()).unwrap();
+    let (r_run_off, _) = run_engine(
+        &home,
+        &ctx,
+        &["xqua", "check", "--why-rerun"],
+        Some(ReadPatchMode::Auto),
+    );
+    assert_eq!(r_run_off.exit, 0);
+    let run_unit = find_unit_why(&r_run_off, "run");
+    assert_eq!(run_unit.reason, "read_patch_off");
+
+    // 2. Inject a verified ReadPatch on undeclared.txt, then mutate undeclared.txt -> read_patch_stale.
     let mut run_slot: Value =
         serde_json::from_slice(&std::fs::read(&run_slot_path).unwrap()).unwrap();
     run_slot["read_patch_status"] = serde_json::json!("verified");
