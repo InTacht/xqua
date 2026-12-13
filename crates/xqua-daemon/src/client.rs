@@ -516,9 +516,40 @@ pub fn status(home: &Home) -> Result<DaemonStatus> {
     if !is_running(home) {
         return Ok(DaemonStatus::default());
     }
-    let (mut stream, welcome) = connect(home)?;
-    write_frame(&mut stream, &json!({"type": "status"})).map_err(operational)?;
-    let frame = read_frame(&mut stream).map_err(|_| connection_err("no status frame"))?;
+    let (mut stream, welcome) = match connect(home) {
+        Ok(pair) => pair,
+        Err(err) if is_connection_error(&err) => {
+            // An idle-reaping or shutting-down daemon drops its listener before
+            // releasing `xquad.lock` (<= 500ms connection drain). Wait out the
+            // teardown window before reporting `daemon.connection`.
+            let deadline = Instant::now() + Duration::from_millis(600);
+            loop {
+                if !is_running(home) {
+                    return Ok(DaemonStatus::default());
+                }
+                if Instant::now() >= deadline {
+                    return Err(err);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        Err(err) => return Err(err),
+    };
+    if let Err(err) = write_frame(&mut stream, &json!({"type": "status"})).map_err(operational) {
+        if !is_running(home) {
+            return Ok(DaemonStatus::default());
+        }
+        return Err(err);
+    }
+    let frame = match read_frame(&mut stream).map_err(|_| connection_err("no status frame")) {
+        Ok(frame) => frame,
+        Err(err) => {
+            if !is_running(home) {
+                return Ok(DaemonStatus::default());
+            }
+            return Err(err);
+        }
+    };
     if frame.get("type").and_then(Value::as_str) == Some("error") {
         return Err(frame_error(&frame));
     }

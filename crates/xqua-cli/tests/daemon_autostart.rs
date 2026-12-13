@@ -306,19 +306,35 @@ fn single_binary_isolated_copy_self_execs_internal_daemon() {
 
     let exe_name = if cfg!(windows) { "xqua.exe" } else { "xqua" };
     let isolated_bin = bin_dir.join(exe_name);
-    fs::copy(BIN, &isolated_bin).expect("copy xqua binary");
+    // Prefer hard_link (never opens a writable fd that concurrent test forks can inherit
+    // briefly and trigger ETXTBSY), falling back to copy across mount boundaries.
+    if fs::hard_link(BIN, &isolated_bin).is_err() {
+        fs::copy(BIN, &isolated_bin).expect("copy xqua binary");
+    }
     assert!(!bin_dir.join("xquad").exists());
     assert!(!bin_dir.join("xquad.exe").exists());
     let _guard = DaemonGuard::with_bin(&isolated_bin, &home, &ws);
 
     let [prog, flag, script] = shell_cmd("echo self-exec", "echo self-exec");
-    let ran = ok_json(
-        &command(&isolated_bin, &home, &ws)
-            .args(["run", "--json", "--", prog, flag, script])
-            .output()
-            .expect("run isolated xqua"),
-        "isolated xqua run",
-    );
+    let run_out = {
+        let mut attempts = 0;
+        loop {
+            match command(&isolated_bin, &home, &ws)
+                .args(["run", "--json", "--", prog, flag, script])
+                .output()
+            {
+                Ok(out) => break out,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 20 =>
+                {
+                    attempts += 1;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("run isolated xqua: {err:?}"),
+            }
+        }
+    };
+    let ran = ok_json(&run_out, "isolated xqua run");
     assert_eq!(ran["data"]["exit"], 0);
 
     let st = ok_json(

@@ -31,7 +31,7 @@ fn scratch(tag: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("scratch");
-    std::fs::canonicalize(&dir).expect("canonical scratch")
+    xqua_os::simplify_windows_verbatim(std::fs::canonicalize(&dir).expect("canonical scratch"))
 }
 
 fn abs(rel: &str) -> String {
