@@ -265,3 +265,46 @@ impl ProcessTree {
 pub fn kill_pid(pid: u32) -> io::Result<()> {
     crate::sys::kill_pid(pid)
 }
+
+/// Detached child handle returned by [`spawn_detached`].
+pub struct DetachedChild {
+    #[cfg(unix)]
+    inner: std::process::Child,
+    #[cfg(windows)]
+    inner: crate::sys::WinDetachedChild,
+}
+
+impl DetachedChild {
+    /// Non-blocking status poll.
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.inner.try_wait()
+    }
+
+    /// OS process identifier.
+    pub fn id(&self) -> u32 {
+        self.inner.id()
+    }
+}
+
+/// Spawn `command` detached from the caller's session or console with
+/// stdin, stdout, and stderr redirected to null (and an isolated
+/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` on Windows so caller pipes are never
+/// inherited).
+pub fn spawn_detached(command: &mut Command) -> io::Result<DetachedChild> {
+    #[cfg(unix)]
+    {
+        use std::process::Stdio;
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        crate::sys::configure_detached(command);
+        let inner = command.spawn()?;
+        Ok(DetachedChild { inner })
+    }
+    #[cfg(windows)]
+    {
+        let inner = crate::sys::spawn_detached(command)?;
+        Ok(DetachedChild { inner })
+    }
+}

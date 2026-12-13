@@ -132,6 +132,13 @@ enum Cmd {
 fn main() -> anyhow::Result<()> {
     // Hidden mode: this process was re-executed as an action supervisor.
     xqua_os::run_supervisor_if_requested();
+    // Hidden mode: this process was re-executed as the local scheduler daemon.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--xqua-internal-daemon")
+    {
+        std::process::exit(xqua_daemon::serve());
+    }
     // The bridge subcommands pass their argv to cargo unchanged, including a
     // literal `--`, so they are split before clap sees them.
     let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
@@ -302,10 +309,11 @@ fn main() -> anyhow::Result<()> {
             let host = Host::real();
             let result = match &args.cmd {
                 daemon::DaemonCmd::Stop { .. } | daemon::DaemonCmd::Status { .. } => {
-                    resolve_home(&host, timeout_ns).and_then(|home| daemon::run(&home, &args))
+                    resolve_home(&host, timeout_ns)
+                        .and_then(|home| daemon::run(&home, &host, &args))
                 }
                 daemon::DaemonCmd::Ensure { .. } | daemon::DaemonCmd::Start { .. } => {
-                    open_home(&host, timeout_ns).and_then(|home| daemon::run(&home, &args))
+                    open_home(&host, timeout_ns).and_then(|home| daemon::run(&home, &host, &args))
                 }
             };
             output::finish(command, json, result);

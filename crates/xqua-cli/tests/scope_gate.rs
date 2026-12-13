@@ -93,6 +93,8 @@ fn init_world(tag: &str, files: &[(&str, &str)], scope: Option<&str>) -> World {
     let home = root.join("home");
     let repo = root.join("repo");
     let workspace = root.join("ws");
+    fs::create_dir_all(&home).expect("home");
+    fs::write(home.join("config.toml"), "[daemon]\nenabled = false\n").expect("config");
     fs::create_dir_all(&repo).expect("repo");
     fs::create_dir_all(&workspace).expect("workspace");
     git(&repo, &["init", "-b", "main"]);

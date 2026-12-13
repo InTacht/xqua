@@ -8,6 +8,9 @@ use xqua_os::{Error, ReadPatchMode, Result, SandboxMode};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
+/// Default daemon idle exit timeout in seconds (`0` disables idle exit).
+pub const DEFAULT_DAEMON_IDLE_TIMEOUT_SECS: u64 = 900;
+
 /// Home configuration, one struct for `config.toml`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -23,8 +26,10 @@ pub struct Config {
     pub gc_budget_bytes: u64,
     /// Minimum age before an unreachable key may be swept.
     pub gc_grace_secs: u64,
-    /// Whether the optional daemon may start.
+    /// Whether the optional daemon may auto-start.
     pub daemon_enabled: bool,
+    /// Seconds of daemon inactivity before idle exit (`0` disables idle exit).
+    pub daemon_idle_timeout_secs: u64,
     /// Registry offline mode.
     pub registry_offline: bool,
     /// Index cache TTL in seconds.
@@ -93,7 +98,8 @@ impl Default for Config {
             output_bytes: 64 * 1024 * 1024,
             gc_budget_bytes: 10 * GIB,
             gc_grace_secs: 3600,
-            daemon_enabled: false,
+            daemon_enabled: true,
+            daemon_idle_timeout_secs: DEFAULT_DAEMON_IDLE_TIMEOUT_SECS,
             registry_offline: false,
             registry_index_ttl_secs: 600,
             registry_config_ttl_secs: 3600,
@@ -193,7 +199,18 @@ impl Config {
         if let Some(daemon) = daemon {
             config.daemon_enabled =
                 bool_field(daemon, "enabled", defaults.daemon_enabled, &mut warnings)?;
-            unknown_keys(daemon, &["enabled"], "daemon", &mut warnings);
+            config.daemon_idle_timeout_secs = u64_field(
+                daemon,
+                "idle_timeout_secs",
+                defaults.daemon_idle_timeout_secs,
+                &mut warnings,
+            )?;
+            unknown_keys(
+                daemon,
+                &["enabled", "idle_timeout_secs"],
+                "daemon",
+                &mut warnings,
+            );
         }
         if let Some(registry) = registry {
             config.registry_offline = bool_field(
@@ -399,7 +416,7 @@ impl Config {
         format!(
             "[jobs]\ncpu = {}\nmem_bytes = {}\nmem_per_job = {}\noutput_bytes = {}\n\n\
              [gc]\nbudget_bytes = {}\ngrace_secs = {}\n\n\
-             [daemon]\nenabled = {}\n\n\
+             [daemon]\nenabled = {}\nidle_timeout_secs = {}\n\n\
              [registry]\noffline = {}\nindex_ttl_secs = {}\nconfig_ttl_secs = {}\n\
              connect_timeout_secs = {}\nread_timeout_secs = {}\nrequest_timeout_secs = {}\n\
              retries = {}\nmax_crate_bytes = {}\nmax_index_bytes = {}\n\n\
@@ -420,6 +437,7 @@ impl Config {
             self.gc_budget_bytes,
             self.gc_grace_secs,
             self.daemon_enabled,
+            self.daemon_idle_timeout_secs,
             self.registry_offline,
             self.registry_index_ttl_secs,
             self.registry_config_ttl_secs,
@@ -644,6 +662,56 @@ mod tests {
             b"[build]\nread_patch = true\n".as_slice(),
         ] {
             let err = Config::parse(bad).expect_err("invalid read_patch refused");
+            assert_eq!(err.code, "config.type");
+        }
+    }
+
+    #[test]
+    fn test_home_config_daemon_defaults_and_adoption() {
+        let defaults = Config::default();
+        assert!(defaults.daemon_enabled);
+        assert_eq!(
+            defaults.daemon_idle_timeout_secs,
+            DEFAULT_DAEMON_IDLE_TIMEOUT_SECS
+        );
+        assert_eq!(defaults.daemon_idle_timeout_secs, 900);
+
+        let (rendered, warnings) = Config::parse(defaults.render().as_bytes()).expect("render");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(rendered, defaults);
+
+        // Legacy config without `idle_timeout_secs` adopts 900 silently.
+        let (legacy_daemon, warnings) =
+            Config::parse(b"[daemon]\nenabled = false\n").expect("legacy daemon");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!legacy_daemon.daemon_enabled);
+        assert_eq!(legacy_daemon.daemon_idle_timeout_secs, 900);
+
+        // Legacy config without `[daemon]` adopts defaults silently.
+        let (no_daemon, warnings) =
+            Config::parse(b"[gc]\nbudget_bytes = 1024\n").expect("no daemon");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(no_daemon.daemon_enabled);
+        assert_eq!(no_daemon.daemon_idle_timeout_secs, 900);
+
+        // `idle_timeout_secs = 0` disables idle exit and round-trips cleanly.
+        let (disabled_idle, warnings) =
+            Config::parse(b"[daemon]\nenabled = true\nidle_timeout_secs = 0\n").expect("zero idle");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(disabled_idle.daemon_enabled);
+        assert_eq!(disabled_idle.daemon_idle_timeout_secs, 0);
+        let (roundtrip, rt_warnings) =
+            Config::parse(disabled_idle.render().as_bytes()).expect("roundtrip zero");
+        assert!(rt_warnings.is_empty(), "{rt_warnings:?}");
+        assert_eq!(roundtrip, disabled_idle);
+
+        for bad in [
+            b"[daemon]\nidle_timeout_secs = -1\n".as_slice(),
+            b"[daemon]\nidle_timeout_secs = \"900\"\n".as_slice(),
+            b"[daemon]\nidle_timeout_secs = 1.5\n".as_slice(),
+            b"[daemon]\nidle_timeout_secs = true\n".as_slice(),
+        ] {
+            let err = Config::parse(bad).expect_err("invalid idle_timeout_secs refused");
             assert_eq!(err.code, "config.type");
         }
     }

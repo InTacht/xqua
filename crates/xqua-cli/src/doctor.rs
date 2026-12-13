@@ -3,8 +3,9 @@
 use clap::Args;
 use serde_json::{Value, json};
 use xqua_cas::{Cas, Journal, journal::Kind};
+use xqua_daemon::DaemonPolicy;
 use xqua_git::Git;
-use xqua_home::{HOME_VERSION, Home, RealEnv};
+use xqua_home::{Config, HOME_VERSION, Home, RealEnv};
 use xqua_os::{FsKind, Host, LockMode, Result, lock_with, probe};
 use xqua_record::{JournalUpgrade, Receipts, legacy_after_base};
 
@@ -192,6 +193,46 @@ pub fn run_in(
         format!("{} ({})", rp.backend.label(), rp.detail)
     };
     checks.push(check("read_patch", true, rp_detail));
+
+    let config = if home.path("config.toml").exists() {
+        home.config(host)?
+    } else {
+        Config::default()
+    };
+    let auto_start = matches!(
+        xqua_daemon::auto_start_policy(&config),
+        DaemonPolicy::AutoStart
+    );
+    let ci_disabled = xqua_daemon::is_ci();
+    let daemon_status = if home.run_dir().join("xquad.lock").exists() {
+        xqua_daemon::status(&home).unwrap_or_default()
+    } else {
+        xqua_daemon::DaemonStatus::default()
+    };
+    let transport = if daemon_status.transport.is_empty() {
+        xqua_daemon::endpoint(&home)
+            .map(|ep| ep.transport_label().to_string())
+            .unwrap_or_else(|_| "unknown".to_string())
+    } else {
+        daemon_status.transport.clone()
+    };
+    let daemon_detail = if daemon_status.running {
+        format!(
+            "running=true version={} transport={} idle={}s/{}s auto_start={} ci_disabled={}",
+            daemon_status.version,
+            transport,
+            daemon_status.idle_secs,
+            daemon_status.idle_timeout_secs,
+            auto_start,
+            ci_disabled,
+        )
+    } else {
+        format!(
+            "running=false transport={} idle_timeout={}s auto_start={} ci_disabled={}",
+            transport, config.daemon_idle_timeout_secs, auto_start, ci_disabled,
+        )
+    };
+    checks.push(check("daemon", true, daemon_detail));
 
     let all_ok = checks.iter().all(|entry| entry.ok);
     let data = json!({

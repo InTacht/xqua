@@ -131,6 +131,7 @@ pub struct TaskRunRequest<'a> {
     pub read_patch: Option<ReadPatchMode>,
     pub json: bool,
     pub excerpt_budget: usize,
+    pub allow_daemon_auto_start: bool,
 }
 
 /// Detailed result returned to MCP `xqua_workspace` `task_run`.
@@ -202,6 +203,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &TaskArgs) -> Result<TaskRunOutpu
                     read_patch: cli_read_patch,
                     json: *json,
                     excerpt_budget: DEFAULT_EXCERPT_CAP_BYTES,
+                    allow_daemon_auto_start: true,
                 },
                 &cwd,
             )?;
@@ -697,6 +699,12 @@ impl StreamRedactor {
         self.pending.clear();
     }
 
+    fn reset(&mut self) {
+        self.pending.clear();
+        self.out.clear();
+        self.truncated = false;
+    }
+
     fn drain(&mut self, final_flush: bool, secrets: &[String]) {
         let max_len = secrets.first().map_or(0, String::len);
         let mut i = 0usize;
@@ -754,9 +762,21 @@ impl RedactingBufferState {
         }
     }
 
+    fn push(&mut self, stream: Stream, bytes: &[u8]) {
+        match stream {
+            Stream::Stdout => self.stdout.push(bytes, &self.secrets),
+            Stream::Stderr => self.stderr.push(bytes, &self.secrets),
+        }
+    }
+
     fn finish(&mut self) {
         self.stdout.finish(&self.secrets);
         self.stderr.finish(&self.secrets);
+    }
+
+    fn reset(&mut self) {
+        self.stdout.reset();
+        self.stderr.reset();
     }
 }
 
@@ -779,15 +799,7 @@ impl RedactingBufferSink {
 impl Sink for RedactingBufferSink {
     fn data(&mut self, stream: Stream, bytes: &[u8]) {
         if let Ok(mut guard) = self.state.lock() {
-            let RedactingBufferState {
-                secrets,
-                stdout,
-                stderr,
-            } = &mut *guard;
-            match stream {
-                Stream::Stdout => stdout.push(bytes, secrets),
-                Stream::Stderr => stderr.push(bytes, secrets),
-            }
+            guard.push(stream, bytes);
         }
     }
 }
@@ -959,6 +971,27 @@ pub fn run_task_in(
     let mut primary_excerpt: Option<(String, usize)> = None;
     let mut fatal_err: Option<Error> = None;
 
+    let has_cacheable = closure
+        .iter()
+        .any(|t| t.secrets.is_empty() && t.cache && !t.side_effect);
+    let use_daemon = if has_cacheable {
+        if req.allow_daemon_auto_start {
+            matches!(
+                xqua_daemon::ensure_auto(home, &config),
+                xqua_daemon::DaemonAvailability::Ready
+            )
+        } else {
+            !matches!(
+                xqua_daemon::auto_start_policy(&config),
+                xqua_daemon::DaemonPolicy::DisabledByEnv { .. }
+            ) && xqua_daemon::is_running(home)
+                && xqua_daemon::status(home)
+                    .is_ok_and(|s| s.running && s.version == env!("CARGO_PKG_VERSION"))
+        }
+    } else {
+        false
+    };
+
     'waves: for (w_idx, wave) in waves.iter().enumerate() {
         if cancel.is_cancelled() || xqua_os::termination_requested() {
             final_exit = 130;
@@ -1005,6 +1038,7 @@ pub fn run_task_in(
                             &dep_output_trees,
                             &dep_no_output_tree,
                             &cancel,
+                            use_daemon,
                         );
                         let trigger_cancel = match &res {
                             Ok(r) => r.exit != 0,
@@ -1165,6 +1199,7 @@ fn run_worker_guarded(
     dep_output_trees: &BTreeMap<String, String>,
     dep_no_output_tree: &BTreeSet<String>,
     cancel: &CancelToken,
+    use_daemon: bool,
 ) -> Result<TaskExecutionResult> {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut guard = WorkerPanicGuard {
@@ -1189,6 +1224,7 @@ fn run_worker_guarded(
             dep_output_trees,
             dep_no_output_tree,
             cancel,
+            use_daemon,
         );
         guard.armed = false;
         res
@@ -1224,6 +1260,7 @@ fn execute_single_task(
     dep_output_trees: &BTreeMap<String, String>,
     dep_no_output_tree: &BTreeSet<String>,
     cancel: &CancelToken,
+    use_daemon: bool,
 ) -> Result<TaskExecutionResult> {
     let use_cache = task.secrets.is_empty() && task.cache && !task.side_effect;
     let buffer_output = wave_len > 1 || req.json || !task.secrets.is_empty();
@@ -1248,6 +1285,7 @@ fn execute_single_task(
         };
 
     if use_cache {
+        debug_assert!(task.secrets.is_empty());
         let cas = Cas::new(home, host);
         let inputs = collect_task_inputs(home, host, &cas, &tc.ws_root, task, dep_output_trees)?;
         let any_dep_without_tree = task
@@ -1272,23 +1310,70 @@ fn execute_single_task(
             .or(task.read_patch)
             .or(tc.ws_build_read_patch)
             .unwrap_or(config_read_patch);
-        let outcome = scheduler.execute(RunRequest {
-            spec: spec.clone(),
-            workdir: tc.ws_root.clone(),
-            session: session_id.to_string(),
-            checkout: tc.context.checkout.clone(),
-            no_cache: effective_no_cache,
-            cancel: Some(cancel.clone()),
-            slot_wait: SlotWait::UntilCancelled,
-            base_env: BTreeMap::new(),
-            scratch: None,
-            inherit: Vec::new(),
-            sink: sink_box,
-            sandbox,
-            read_patch: effective_read_patch,
-            read_patch_allowed_ro: Vec::new(),
-            read_patch_root: None,
-        })?;
+        let mut daemon_outcome: Option<Outcome> = None;
+        if use_daemon {
+            let mut daemon_sink = |stream: Stream, bytes: &[u8]| {
+                if let Some(ref state) = sink_state {
+                    if let Ok(mut guard) = state.lock() {
+                        guard.push(stream, bytes);
+                    }
+                } else {
+                    match stream {
+                        Stream::Stdout => {
+                            let mut out = std::io::stdout();
+                            let _ = out.write_all(bytes);
+                            let _ = out.flush();
+                        }
+                        Stream::Stderr => {
+                            let mut err = std::io::stderr();
+                            let _ = err.write_all(bytes);
+                            let _ = err.flush();
+                        }
+                    }
+                }
+            };
+            let opts = xqua_daemon::SubmitOptions {
+                workdir: &tc.ws_root,
+                session: session_id,
+                checkout: &tc.context.checkout,
+                no_cache: effective_no_cache,
+                sandbox: sandbox.as_ref(),
+                read_patch: Some(effective_read_patch),
+                cancel: Some(cancel),
+            };
+            match xqua_daemon::submit_outcome(home, &spec, &opts, &mut daemon_sink) {
+                Ok(outcome) => daemon_outcome = Some(outcome),
+                Err(error) if xqua_daemon::is_connection_error(&error) => {
+                    if let Some(ref state) = sink_state
+                        && let Ok(mut guard) = state.lock()
+                    {
+                        guard.reset();
+                    }
+                    eprintln!("warning: daemon connection lost, running locally");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let outcome = match daemon_outcome {
+            Some(outcome) => outcome,
+            None => scheduler.execute(RunRequest {
+                spec: spec.clone(),
+                workdir: tc.ws_root.clone(),
+                session: session_id.to_string(),
+                checkout: tc.context.checkout.clone(),
+                no_cache: effective_no_cache,
+                cancel: Some(cancel.clone()),
+                slot_wait: SlotWait::UntilCancelled,
+                base_env: BTreeMap::new(),
+                scratch: None,
+                inherit: Vec::new(),
+                sink: sink_box,
+                sandbox,
+                read_patch: effective_read_patch,
+                read_patch_allowed_ro: Vec::new(),
+                read_patch_root: None,
+            })?,
+        };
 
         let (mut redacted_stdout, mut redacted_stderr) = finish_sink_state(sink_state);
         let replayed = matches!(outcome, Outcome::Replayed(_));
