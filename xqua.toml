@@ -1,0 +1,147 @@
+[workspace]
+schema = 1
+name = "xqua"
+members = []
+
+[sessions]
+landing = "gated"
+
+[scope]
+protected = [
+  "Cargo.lock",
+  "xqua.toml",
+  "LICENSE",
+  ".github/workflows/**",
+]
+high_risk = [
+  "crates/xqua-os/**",
+  "crates/xqua-cas/**",
+  "crates/xqua-record/**",
+  "crates/xqua-engine/src/shared.rs",
+  "scripts/install/**",
+]
+
+[gates]
+required = ["fmt", "clippy", "test", "sim"]
+
+[[gates.checks]]
+name = "fmt"
+argv = ["xqua", "fmt", "--toolchain", "nightly", "--all", "--check"]
+sandbox = "off"
+network = false
+
+[[gates.checks]]
+name = "clippy"
+argv = ["xqua", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]
+sandbox = "off"
+network = false
+
+[[gates.checks]]
+name = "test"
+argv = ["xqua", "test", "--workspace"]
+sandbox = "off"
+network = false
+
+[[gates.checks]]
+name = "sim"
+argv = ["xqua", "sim", "--suite", "all", "--check-determinism"]
+sandbox = "off"
+network = false
+
+[[tasks]]
+name = "script-tests"
+description = "Run Python unit tests for repository release and notice scripts"
+argv = ["python3", "-B", "-I", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py", "-v"]
+inputs = ["scripts/**", "CHANGELOG.md"]
+outputs = []
+cache = true
+sandbox = "auto"
+network = true
+
+[[tasks]]
+name = "docs-emdash-check"
+description = "Verify docs, website copy, and config files contain zero em dashes"
+argv = [
+  "python3", "-B", "-c",
+  "from pathlib import Path; targets = [Path('website/public/index.html'), Path('README.md'), Path('CHANGELOG.md'), Path('AGENTS.md'), Path('CONTRIBUTING.md'), Path('xqua.toml')] + sorted(Path('docs').glob('*.md')); bad = [str(p) for p in targets if p.exists() and '\\u2014' in p.read_text(encoding='utf-8')]; assert not bad, f'em dash found in {bad}'; print(f'ok: {len(targets)} files checked')",
+]
+inputs = ["README.md", "CHANGELOG.md", "AGENTS.md", "CONTRIBUTING.md", "xqua.toml", "docs/**", "website/public/index.html"]
+outputs = []
+cache = true
+sandbox = "auto"
+network = false
+
+[[tasks]]
+name = "notices-check"
+description = "Verify THIRD_PARTY_NOTICES.md matches Cargo.lock and xqua CAS"
+argv = ["python3", "-B", "scripts/notices.py", "--check"]
+inputs = ["Cargo.toml", "Cargo.lock", "THIRD_PARTY_NOTICES.md", "scripts/notices.py"]
+outputs = []
+cache = false
+sandbox = "off"
+network = false
+
+[[tasks]]
+name = "fmt-check"
+description = "Check workspace formatting with the pinned nightly rustfmt"
+argv = ["xqua", "fmt", "--toolchain", "nightly", "--all", "--check"]
+cache = false
+sandbox = "off"
+network = false
+
+[[tasks]]
+name = "clippy"
+description = "Lint all workspace crates and targets with native clippy-driver"
+argv = ["xqua", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]
+cache = false
+sandbox = "off"
+network = false
+
+[[tasks]]
+name = "check-all"
+description = "Typecheck all workspace crates and targets natively"
+argv = ["xqua", "check", "--workspace", "--all-targets"]
+cache = false
+sandbox = "off"
+network = false
+
+[[tasks]]
+name = "check-affected"
+description = "Typecheck only targets affected by current workspace edits"
+argv = ["xqua", "check", "--workspace", "--all-targets", "--affected"]
+cache = false
+sandbox = "off"
+network = false
+
+[[tasks]]
+name = "test-affected"
+description = "Run only tests conservatively affected by current workspace edits"
+argv = ["xqua", "test", "--workspace", "--affected"]
+cache = false
+sandbox = "off"
+network = false
+
+[[tasks]]
+name = "test-workspace"
+description = "Run the full workspace unit, integration, and doc test suite"
+argv = ["xqua", "test", "--workspace"]
+cache = false
+sandbox = "off"
+network = false
+
+[[tasks]]
+name = "sim"
+description = "Run deterministic simulation smoke suites and compare RNG traces"
+argv = ["xqua", "sim", "--suite", "all", "--check-determinism", "--json"]
+cache = false
+sandbox = "off"
+network = false
+
+[[tasks]]
+name = "verify"
+description = "Full maintainer verification pipeline across Rust, scripts, notices, docs, and sim"
+depends_on = ["fmt-check", "clippy", "check-all", "script-tests", "docs-emdash-check", "notices-check", "sim"]
+argv = ["python3", "-B", "-c", "print('verify: ok')"]
+cache = false
+sandbox = "auto"
+network = false

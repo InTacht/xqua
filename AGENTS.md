@@ -81,16 +81,30 @@ xqua test --workspace
 xqua test -p xqua-cli --features test-hooks --test scheduler --test journal_wal --test capacity_bench
 xqua test -p xqua-daemon --features test-hooks
 
-# Third-party notices check (from Cargo.lock and xqua CAS) and deterministic simulation (xqua)
-python3 scripts/notices.py --check
-python3 -m unittest scripts/test_release_notes.py
+# Python checks and unit tests (keep source clean of __pycache__)
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/notices.py --check
+PYTHONDONTWRITEBYTECODE=1 python3 -I -m unittest discover -s scripts -p 'test_*.py' -v
 xqua sim --suite all --check-determinism --json
+
+# Agentic Inner Loop (Dogfood Full `xqua` Capabilities, Option A `~/.xqua`)
+# 1. Context & impact before broad file reads:
+xqua intel context compute_impact --budget-bytes 4096 --json
+xqua intel impact --json
+# 2. Affected fast checks, lints, fixes, and tests:
+xqua check --workspace --all-targets --affected --json
+xqua clippy --workspace --all-targets --affected --json
+xqua fix --machine-applicable --affected --json
+xqua test --workspace --affected
+# 3. Declarative root `xqua.toml` task pipelines (`WAIT` barriers + CAS caching):
+xqua task ls
+xqua task run verify --json
 
 # Integration test suites under crates/xqua-cli/tests/:
 # cli, scheduler, fetch_lock, cargo_bridge, engine, engine_portable,
-# shared_cache, perf_budget, capacity_bench, journal_wal, native_test,
-# native_clippy, cargoless_toolchain, ergonomics, exec, fmt, intel,
-# lock_update, loops, mcp, sandbox, scope_gate
+# shared_cache, perf_budget, capacity_bench, clean, diag_and_fix,
+# journal_wal, native_test, native_clippy, cargoless_toolchain, ergonomics,
+# exec, fmt, intel, lock_update, loops, mcp, progress, readpatch, sandbox,
+# scope_gate, signing_proof, task
 
 # Full fresh-home dogfood pass (self-cleaning ephemeral dir)
 make dogfood
@@ -125,6 +139,6 @@ Exit codes across CLI commands: `0` ok, `1` usage, `2` operational, `3` home ref
 - [docs/architecture.md](docs/architecture.md): Crate layout, DAG, OS seam, `xqua-rs`, content IDs, lock ranks, and `xquad`.
 - [docs/storage-and-journal.md](docs/storage-and-journal.md): BLAKE3 CAS, record packs, run journal, write-ahead barrier, repair, and home v2 migration.
 - [docs/build-engine.md](docs/build-engine.md): Manifests, `Cargo.lock`, sparse fetch, `xqua.lock`, `--via cargo`, native engine, shared store, and ceilings.
-- [docs/workspaces-and-sessions.md](docs/workspaces-and-sessions.md): `xqua.toml`, git bare stores, session state machine, gated landing, and evidence/event logs.
+- [docs/workspaces-and-sessions.md](docs/workspaces-and-sessions.md): `xqua.toml` (including root `xqua.toml` self-dogfood configuration), git bare stores, session state machine, gated landing, signing, and evidence/event logs.
 - [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md): Contribution rules and security boundaries.
 - [website/README.md](website/README.md): xqua.dev static site (`website/`). Every claim on the page must trace to this repository's docs; no performance numbers; unshipped work is labelled planned.

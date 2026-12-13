@@ -6,13 +6,13 @@
 
 `xqua` is InTacht's developer toolchain for the AI era: a content-addressed workspace, session, action, and Rust build/test toolchain backed by deterministic simulation and a tamper-evident journal.
 
-## Capabilities (v0.4.0)
+## Capabilities (v0.4.1)
 
-- **Native Rust build, clippy, fmt, fix, exec & test (`build`, `check`, `test`, `clippy`, `fix`, `fmt`, `exec`, `xtask`, `clean`)**: Content-keyed compilation across Linux, macOS Apple Silicon, and Windows; cross-checkout path-package and registry sharing (`build/shared/`, normalized `--remap-path-prefix`), bounded parallel `xqua test` by default (`--sequential` opt-out), native `clippy-driver` linting, Landlock-isolated `cargo fmt`, custom profiles and `--target` cross-compilation (`cdylib`/`staticlib`/WASM), build-script caching, pipelined rustc execution, FIFO/Win32 jobserver scheduling, doctests, live stderr `--progress`, language-agnostic diagnostic cascade compression + `TestFailureDiff`, transactional `xqua fix --machine-applicable`, `[gc].budget_bytes` enforcement with per-slot generation pruning and `xqua clean`, plus a `--via cargo` compatibility bridge.
-- **Rust lock & registry (`fetch`, `lock`, `toolchain`)**: Byte-identical `Cargo.lock` v3/v4 serialization (`lock --check` and sandboxed `lock --update`), parallel sparse crates.io fetching with dual SHA-256 verification and safe tar extraction into CAS trees, and Cargo-optional `xqua.lock` toolchain pinning.
-- **Workspaces, typed tasks & gated sessions (`workspace`, `task`, `repo`, `session`)**: Multi-repo `xqua.toml` workspaces, typed `[[tasks]]` and `[[tasks.params]]` (`xqua task ls|run`) with parallel topological `WAIT` barriers, declared CAS outputs, and sliding-tail redacted ephemeral `secrets`, isolated bare git mirrors, `[scope]` `protected` and `high_risk` path globs (requiring 2 distinct review sessions for high-risk diffs), crash-recoverable session state machine (`pending.json`), `session reconcile` for PR-merged branches, and fast-forward gated landing.
-- **Agentic intelligence, MCP & loop packs (`intel`, `mcp`, `loops`, `agents`)**: Offline per-commit Rust `syn` symbol index with live worktree overlay (`xqua intel {index,symbols,context,impact}`), byte-budgeted symbol context cones, conservative `--affected` pruning for `check`, `clippy`, and `test`, pure stdio MCP server (`xqua mcp`) with an `8,192`-byte 7-tool progressive `xqua_discover` catalog (including `task_ls`/`task_run` and `xqua_build(op="fix")`), `32,768`-byte compact JSON responses, CAS log offload, and session confinement; content-addressed loop packs (`xqua loops {install,ls,verify}`) and byte-budgeted projections for `claude`, `cursor`, `agents-md`, and `copilot` (`xqua agents sync`).
-- **Action runner, sandbox, evidence & daemon (`run`, `evidence`, `events`, `daemon`)**: Framed BLAKE3 action caching, Linux Landlock default-deny filesystem and `network=false` sandboxing, host-wide `[jobs]` CPU/RAM slots, process-tree supervision, sealed hash-chained evidence records, replayable event logs (`v1:<seq>`), and an optional Unix-socket scheduler daemon (`xquad`) with per-session fairness.
+- **Native Rust build, clippy, fmt, fix, exec & test (`build`, `check`, `test`, `clippy`, `fix`, `fmt`, `exec`, `xtask`, `clean`)**: Content-keyed compilation across Linux, macOS Apple Silicon, and Windows; cross-checkout path-package and registry sharing (`build/shared/`, normalized `--remap-path-prefix`), two-phase ABFS `ReadPatch` build-script and proc-macro input verification (`--read-patch <auto|require|off>`, Linux `seccomp-trace-v1`), bounded parallel `xqua test` by default (`--sequential` opt-out), native `clippy-driver` linting, sandboxed `cargo fmt`, custom profiles and `--target` cross-compilation (`cdylib`/`staticlib`/WASM), build-script caching, pipelined rustc execution, FIFO/Win32 jobserver scheduling, doctests, live stderr `--progress`, language-agnostic diagnostic cascade compression + `TestFailureDiff`, transactional `xqua fix --machine-applicable`, `[gc].budget_bytes` enforcement with per-slot generation pruning and `xqua clean`, plus a `--via cargo` compatibility bridge.
+- **Rust lock & registry (`fetch`, `lock`, `toolchain`)**: Byte-identical `Cargo.lock` v3/v4 serialization (`lock --check` and sandboxed `lock --update`), parallel sparse crates.io fetching (`20s -> 29s` turnstile publish gate + rank-40 per-root updates) with dual SHA-256 verification and safe tar extraction into CAS trees, and Cargo-optional `xqua.lock` toolchain pinning.
+- **Workspaces, typed tasks & gated sessions (`workspace`, `task`, `repo`, `session`, `key`)**: Multi-repo `xqua.toml` workspaces, typed `[[tasks]]` and `[[tasks.params]]` (`xqua task ls|run`) with parallel topological `WAIT` barriers, declared CAS outputs, and sliding-tail redacted ephemeral `secrets`, isolated bare git mirrors, `[scope]` `protected` and `high_risk` path globs (requiring 2 distinct review sessions for high-risk diffs), Ed25519 signing keys (`xqua key {keygen,ls,show}` + `[gates.signing]` + `xqua evidence approve --sign-key`) and `EvidenceBody.proof` summaries (`executed`/`replayed_verified`/`unverified`), crash-recoverable session state machine (`pending.json`), `session reconcile` for PR-merged branches, and fast-forward gated landing.
+- **Agentic intelligence, MCP & loop packs (`intel`, `mcp`, `loops`, `agents`)**: Offline per-commit Rust `syn` symbol index with live worktree overlay (`xqua intel {index,symbols,context,impact}`), byte-budgeted symbol context cones, conservative `--affected` pruning for `check`, `clippy`, and `test`, pure stdio MCP server (`xqua mcp`) with an `8,192`-byte 7-tool progressive `xqua_discover` catalog (including `task_ls`/`task_run`, `key`, signed `evidence_approve`, and `xqua_build(op="fix")`), `32,768`-byte compact JSON responses, CAS log offload, and session confinement; content-addressed loop packs (`xqua loops {install,ls,verify}`) and byte-budgeted projections for `claude`, `cursor`, `agents-md`, and `copilot` (`xqua agents sync`).
+- **Action runner, cross-platform sandbox, evidence & daemon (`run`, `evidence`, `events`, `daemon`)**: Framed BLAKE3 action caching with two-phase `ReadPatch` input tracing, Linux Landlock + `seccomp-trace-v1` sandboxing, native macOS Seatbelt (`seatbelt-v1`, post-spawn SBPL supervisor preserving `DYLD_*`), honest Windows Job Object restriction fallback (`windows-restricted-v1`, failing closed under `require`), kernel-blocking Win32 overlapped `RealLock` waits, host-wide `[jobs]` CPU/RAM slots, process-tree supervision, sealed hash-chained evidence records, replayable event logs (`v1:<seq>`), and an optional Unix-socket scheduler daemon (`xquad`) with per-session fairness.
 - **Home, CAS & simulation (`home`, `store`, `doctor`, `sim`, `upgrade`, `version`)**: Version-2 home layout, BLAKE3 blobs/trees/record packs, O(N) `store gc`, unified append-only run journal with a write-ahead barrier (`2` fsyncs on warm no-op) and prefix-preserving repair (`store verify --repair-journal`), deterministic simulation (`xqua sim`), and self-update via GitHub Releases (`xqua upgrade`).
 
 ## Platforms
@@ -44,10 +44,10 @@ Install a SHA-256 verified `xqua` binary on Linux (`x86_64`, `arm64`), macOS (`a
 ```yaml
 - uses: InTacht/xqua@v0
   with:
-    version: latest # or a pinned SemVer tag such as 0.4.0
+    version: latest # or a pinned SemVer tag such as 0.4.1
 ```
 
-`@v0` floats to the latest `v0.x` release; pin an exact tag (`InTacht/xqua@v0.4.0`) or a 40-character commit SHA when you need an immutable action ref. Set `cache: 'false'` in security-sensitive workflows to verify the archive against `SHA256SUMS` on every run instead of restoring from `actions/cache`.
+`@v0` floats to the latest `v0.x` release; pin an exact tag (`InTacht/xqua@v0.4.1`) or a 40-character commit SHA when you need an immutable action ref. Set `cache: 'false'` in security-sensitive workflows to verify the archive against `SHA256SUMS` on every run instead of restoring from `actions/cache`.
 
 ### Build from source
 
@@ -130,10 +130,12 @@ xqua session new --workspace demo --slug feat-x       # prints <session_id>
 xqua session open <session_id>
 cd "$(xqua home path)/sessions/<session_id>/<repo_dir>"   # the session worktree
 # edit, then: git add -A && git commit -m "..."
-xqua run --gate check -- xqua check --workspace --all-targets
+xqua run --gate check --read-patch auto -- xqua check --workspace --all-targets
 xqua evidence ls --session <session_id> --kind gate   # prints <gate_evidence_id>
 xqua session new --kind review --workspace demo --slug rev-x --base commit:<head_sha>
-xqua evidence approve <gate_evidence_id> --session <review_session_id>
+xqua key keygen --label review-key                    # optional Ed25519 signing key
+xqua evidence approve <gate_evidence_id> --session <review_session_id> --sign-key <key_id>
+xqua evidence verify --json                           # inspects hash chain, signatures, and proof summary
 xqua session gate <session_id>
 xqua session land <session_id>
 ```
