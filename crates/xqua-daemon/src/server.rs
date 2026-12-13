@@ -945,6 +945,7 @@ mod tests {
                 blob,
             }],
             outside_root: false,
+            outside_root_samples: Vec::new(),
             racy: false,
         };
         let bytes = xqua_cas::canonical_json(&patch).expect("json");

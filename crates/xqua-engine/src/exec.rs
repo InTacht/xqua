@@ -160,6 +160,9 @@ pub struct UnitReport {
     /// Number of `ReadPatch` entries verified/captured for this unit.
     #[serde(default)]
     pub read_patch_entries: u32,
+    /// Sample external or uncontained paths that triggered `outside_root = true` (omitted when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_patch_outside_root_samples: Vec<String>,
 }
 
 /// What one engine run did.
@@ -794,6 +797,7 @@ impl PreparedEngine {
                     shared_from: None,
                     read_patch_status: String::new(),
                     read_patch_entries: 0,
+                    read_patch_outside_root_samples: Vec::new(),
                 })
                 .collect(),
             remaining: remaining_path(&plan.graph),
@@ -2035,14 +2039,18 @@ impl Coordinator<'_> {
                 allowed.push(pkg.manifest.dir.clone());
             }
         }
-        // `clippy-driver` walks upward from `CARGO_MANIFEST_DIR` to `/` probing
-        // `.clippy.toml` and `clippy.toml`, and inspects macro-expansion spans
-        // inside rustc's virtual `/rustc/<commit>/...` remap prefix.
-        if self.graph().units[unit].key.mode == UnitMode::Clippy {
+        // `rustc` (all modes) inspects virtual `/rustc/<commit>/...` remap
+        // prefixes for stdlib/proc-macro spans; exempt `/rustc` whenever no
+        // real `/rustc` directory exists on the host.
+        if !is_run {
             let virtual_rustc = PathBuf::from("/rustc");
             if !virtual_rustc.exists() {
                 allowed.push(virtual_rustc);
             }
+        }
+        // `clippy-driver` walks upward from `CARGO_MANIFEST_DIR` to `/` probing
+        // `.clippy.toml` and `clippy.toml`.
+        if self.graph().units[unit].key.mode == UnitMode::Clippy {
             let rp_root = self.unit_read_patch_root(unit);
             let canon_root = std::fs::canonicalize(&rp_root).unwrap_or(rp_root);
             let mut anc = canon_root.parent();
@@ -4153,6 +4161,10 @@ impl Coordinator<'_> {
         self.reports[unit].racy = racy;
         let rp_truncated = needs_trace && slot_rp_status == "truncated";
         let rp_outside_root = slot_read_patch.as_ref().is_some_and(|p| p.outside_root);
+        self.reports[unit].read_patch_outside_root_samples = slot_read_patch
+            .as_ref()
+            .map(|p| p.outside_root_samples.clone())
+            .unwrap_or_default();
         let slot = Slot {
             v: 1,
             pre: self.pre[unit].clone(),
@@ -4414,6 +4426,35 @@ fn relativize_ws_rel_to_pkg(ws_rel: &str, canon_ws: &Path, canon_pkg: &Path) -> 
     Some(parts.join("/"))
 }
 
+fn is_ws_strict_pkg_ancestor(ws_rel: &str, canon_ws: &Path, canon_pkg: &Path) -> bool {
+    if ws_rel == "." {
+        return false;
+    }
+    let clean = xqua_os::simplify_windows_verbatim(lexical_clean(&canon_ws.join(ws_rel)));
+    clean != canon_ws
+        && clean != canon_pkg
+        && clean.starts_with(canon_ws)
+        && canon_pkg.starts_with(&clean)
+}
+
+fn is_ws_ancestor_clippy_config(ws_rel: &str, canon_ws: &Path, canon_pkg: &Path) -> bool {
+    let rel_path = Path::new(ws_rel);
+    if !matches!(
+        rel_path.file_name().and_then(|n| n.to_str()),
+        Some("clippy.toml" | ".clippy.toml")
+    ) {
+        return false;
+    }
+    match rel_path.parent() {
+        None => true,
+        Some(parent) if parent.as_os_str().is_empty() => true,
+        Some(parent) => {
+            let parent_str = parent.to_string_lossy();
+            is_ws_strict_pkg_ancestor(&parent_str, canon_ws, canon_pkg)
+        }
+    }
+}
+
 fn relativize_ws_patch_to_pkg(
     patch: &ReadPatch,
     canon_ws: &Path,
@@ -4428,7 +4469,9 @@ fn relativize_ws_patch_to_pkg(
                         path: pkg_rel,
                         blob: blob.clone(),
                     }
-                } else if matches!(path.as_str(), "Cargo.toml" | "clippy.toml" | ".clippy.toml") {
+                } else if path == "Cargo.toml"
+                    || is_ws_ancestor_clippy_config(path, canon_ws, canon_pkg)
+                {
                     ReadPatchEntry::File {
                         path: format!("<WS>/{path}"),
                         blob: blob.clone(),
@@ -4440,10 +4483,9 @@ fn relativize_ws_patch_to_pkg(
             ReadPatchEntry::Absent { path } => {
                 if let Some(pkg_rel) = relativize_ws_rel_to_pkg(path, canon_ws, canon_pkg) {
                     ReadPatchEntry::Absent { path: pkg_rel }
-                } else if matches!(
-                    path.as_str(),
-                    "libgcc_s.so.1" | "Cargo.toml" | "clippy.toml" | ".clippy.toml"
-                ) {
+                } else if matches!(path.as_str(), "libgcc_s.so.1" | "Cargo.toml")
+                    || is_ws_ancestor_clippy_config(path, canon_ws, canon_pkg)
+                {
                     ReadPatchEntry::Absent {
                         path: format!("<WS>/{path}"),
                     }
@@ -4462,6 +4504,11 @@ fn relativize_ws_patch_to_pkg(
                     ReadPatchEntry::DirExists {
                         path: "<WS>/.".to_string(),
                     }
+                } else if is_ws_strict_pkg_ancestor(path, canon_ws, canon_pkg) {
+                    // A non-symlink strict ancestor of `canon_pkg` inside `canon_ws` is
+                    // a vacuous precondition of `canon_pkg` existing. (Symlink or listed
+                    // ancestors emit Symlink / Dir above and still withhold.)
+                    continue;
                 } else {
                     return None;
                 }
@@ -4497,6 +4544,7 @@ fn relativize_ws_patch_to_pkg(
         backend: patch.backend.clone(),
         entries,
         outside_root: patch.outside_root,
+        outside_root_samples: patch.outside_root_samples.clone(),
         racy: patch.racy,
     })
 }
@@ -4558,6 +4606,7 @@ fn expand_pkg_patch_to_ws(patch: &ReadPatch, pkg_dir: &Path, ws_root: &Path) -> 
         backend: patch.backend.clone(),
         entries,
         outside_root: patch.outside_root,
+        outside_root_samples: patch.outside_root_samples.clone(),
         racy: patch.racy,
     })
 }
@@ -4921,6 +4970,9 @@ mod tests {
             backend: "seccomp-trace-v1".to_string(),
             entries: vec![
                 ReadPatchEntry::DirExists {
+                    path: "crates".to_string(),
+                },
+                ReadPatchEntry::DirExists {
                     path: "crates/a".to_string(),
                 },
                 ReadPatchEntry::File {
@@ -4931,8 +4983,16 @@ mod tests {
                     path: "crates/a/src/link.rs".to_string(),
                     target: "lib.rs".to_string(),
                 },
+                ReadPatchEntry::Absent {
+                    path: "crates/.clippy.toml".to_string(),
+                },
+                ReadPatchEntry::File {
+                    path: "crates/clippy.toml".to_string(),
+                    blob: "33".repeat(32),
+                },
             ],
             outside_root: false,
+            outside_root_samples: Vec::new(),
             racy: false,
         };
         let rel = relativize_ws_patch_to_pkg(&inside, ws, pkg).unwrap();
@@ -4941,6 +5001,13 @@ mod tests {
             vec![
                 ReadPatchEntry::DirExists {
                     path: ".".to_string(),
+                },
+                ReadPatchEntry::Absent {
+                    path: "<WS>/crates/.clippy.toml".to_string(),
+                },
+                ReadPatchEntry::File {
+                    path: "<WS>/crates/clippy.toml".to_string(),
+                    blob: "33".repeat(32),
                 },
                 ReadPatchEntry::File {
                     path: "src/lib.rs".to_string(),
@@ -4953,7 +5020,102 @@ mod tests {
             ]
         );
         let expanded = expand_pkg_patch_to_ws(&rel, pkg, ws).unwrap();
-        assert_eq!(expanded, inside);
+        assert!(!expanded.entries.contains(&ReadPatchEntry::DirExists {
+            path: "crates".to_string()
+        }));
+        assert!(expanded.entries.contains(&ReadPatchEntry::Absent {
+            path: "crates/.clippy.toml".to_string()
+        }));
+        assert!(expanded.entries.contains(&ReadPatchEntry::File {
+            path: "crates/clippy.toml".to_string(),
+            blob: "33".repeat(32)
+        }));
+
+        let pkg_deep = Path::new("/ws/a/b/c");
+        let deep_patch = ReadPatch {
+            v: 1,
+            backend: "seccomp-trace-v1".to_string(),
+            entries: vec![
+                ReadPatchEntry::DirExists {
+                    path: "a".to_string(),
+                },
+                ReadPatchEntry::DirExists {
+                    path: "a/b".to_string(),
+                },
+                ReadPatchEntry::File {
+                    path: "a/b/c/src/lib.rs".to_string(),
+                    blob: "44".repeat(32),
+                },
+            ],
+            outside_root: false,
+            outside_root_samples: Vec::new(),
+            racy: false,
+        };
+        let deep_rel = relativize_ws_patch_to_pkg(&deep_patch, ws, pkg_deep).unwrap();
+        assert_eq!(
+            deep_rel.entries,
+            vec![ReadPatchEntry::File {
+                path: "src/lib.rs".to_string(),
+                blob: "44".repeat(32),
+            }]
+        );
+
+        for rejected in [
+            ReadPatch {
+                v: 1,
+                backend: "seccomp-trace-v1".to_string(),
+                entries: vec![ReadPatchEntry::Dir {
+                    path: "crates".to_string(),
+                    digest: "22".repeat(32),
+                }],
+                outside_root: false,
+                outside_root_samples: Vec::new(),
+                racy: false,
+            },
+            ReadPatch {
+                v: 1,
+                backend: "seccomp-trace-v1".to_string(),
+                entries: vec![ReadPatchEntry::DirExists {
+                    path: "other".to_string(),
+                }],
+                outside_root: false,
+                outside_root_samples: Vec::new(),
+                racy: false,
+            },
+            ReadPatch {
+                v: 1,
+                backend: "seccomp-trace-v1".to_string(),
+                entries: vec![ReadPatchEntry::DirExists {
+                    path: "crates/b".to_string(),
+                }],
+                outside_root: false,
+                outside_root_samples: Vec::new(),
+                racy: false,
+            },
+            ReadPatch {
+                v: 1,
+                backend: "seccomp-trace-v1".to_string(),
+                entries: vec![ReadPatchEntry::Symlink {
+                    path: "crates".to_string(),
+                    target: "real_crates".to_string(),
+                }],
+                outside_root: false,
+                outside_root_samples: Vec::new(),
+                racy: false,
+            },
+            ReadPatch {
+                v: 1,
+                backend: "seccomp-trace-v1".to_string(),
+                entries: vec![ReadPatchEntry::Absent {
+                    path: "other/.clippy.toml".to_string(),
+                }],
+                outside_root: false,
+                outside_root_samples: Vec::new(),
+                racy: false,
+            },
+        ] {
+            assert!(relativize_ws_patch_to_pkg(&rejected, ws, pkg).is_none());
+        }
 
         let outside = ReadPatch {
             v: 1,
@@ -4963,6 +5125,7 @@ mod tests {
                 blob: "22".repeat(32),
             }],
             outside_root: false,
+            outside_root_samples: Vec::new(),
             racy: false,
         };
         assert!(relativize_ws_patch_to_pkg(&outside, ws, pkg).is_none());
@@ -4975,6 +5138,7 @@ mod tests {
                 target: "../../../schema.sql".to_string(),
             }],
             outside_root: false,
+            outside_root_samples: Vec::new(),
             racy: false,
         };
         assert!(relativize_ws_patch_to_pkg(&escaping_link, ws, pkg).is_none());
