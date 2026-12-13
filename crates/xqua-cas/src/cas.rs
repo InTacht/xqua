@@ -123,11 +123,22 @@ impl RootsGuard<'_> {
     /// Remove one root under the held lock. Never takes rank 20 again; a
     /// missing root is success.
     pub fn release(&self, root: &RootId) -> Result<()> {
+        self.release_if_exists(root).map(|_| ())
+    }
+
+    /// Remove one root under the held lock; returns `Ok(false)` if absent.
+    pub fn release_if_exists(&self, root: &RootId) -> Result<bool> {
         match self.cas.host.fs.remove_file(&self.cas.root_path(root)) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(Error::from_io("cas.root_remove", e)),
         }
+    }
+
+    /// List all root ids in `state/roots/` starting with `prefix` under the
+    /// held rank-20 lock, sorted ascending.
+    pub fn list_with_prefix(&self, prefix: &str) -> Result<Vec<RootId>> {
+        self.cas.list_roots_with_prefix(prefix)
     }
 }
 
@@ -469,11 +480,16 @@ impl<'a> Cas<'a> {
     /// Read a tree manifest.
     pub fn get_tree(&self, key: &TreeHash) -> Result<Vec<u8>> {
         let path = self.object_path("tree", key.as_str());
-        let bytes = self
-            .host
-            .fs
-            .read(&path)
-            .map_err(|e| Error::from_io("cas.read_tree", e))?;
+        let bytes = match self.host.fs.read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::operational(
+                    "cas.missing",
+                    format!("tree {} is not in the store", key),
+                ));
+            }
+            Err(e) => return Err(Error::from_io("cas.read_tree", e)),
+        };
         if hex_encode(&hash_bytes(DOMAIN_TREE, &bytes)) != key.as_str() {
             self.quarantine(&path, key.as_str())?;
             return Err(Error::invariant(
@@ -1249,6 +1265,119 @@ impl<'a> Cas<'a> {
         }
         atomic_write(fs, &self.home.cas_tmp(), &path, &body, FileMode::Private)
             .map_err(|e| Error::from_io("cas.root_write", e))
+    }
+
+    /// Atomically retain `keys` under `root` (rank 20 exclusive).
+    ///
+    /// Verifies that every tree object exists, matches its digest, passes
+    /// `validate_tree_manifest`, and that every referenced `entries[*].blob`
+    /// object file exists on disk while holding `state/roots.lock`, failing
+    /// closed with `cas.root_missing` if any tree or blob is absent.
+    pub fn retain_trees(&self, root: &RootId, keys: &[TreeHash]) -> Result<()> {
+        let fs = self.host.fs;
+        let _lock = lock_with(
+            fs,
+            &self.home.path("state/roots.lock"),
+            LockMode::Exclusive,
+            self.wait_deadline(),
+            self.host.clock,
+        )?;
+        let sorted_keys: Vec<String> = keys
+            .iter()
+            .map(|k| k.as_str().to_string())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for k in &sorted_keys {
+            let tree_path = self.object_path("tree", k);
+            let bytes = match fs.read(&tree_path) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Err(Error::operational(
+                        "cas.root_missing",
+                        format!("{k} is not in the store"),
+                    ));
+                }
+                Err(e) => return Err(Error::from_io("cas.read_tree", e)),
+            };
+            if hex_encode(&hash_bytes(DOMAIN_TREE, &bytes)) != *k {
+                self.quarantine(&tree_path, k)?;
+                return Err(Error::invariant(
+                    "cas.corrupt",
+                    format!("tree {k} failed its hash check"),
+                ));
+            }
+            if let Err(err) = validate_tree_manifest(&bytes) {
+                self.quarantine(&tree_path, k)?;
+                return Err(err);
+            }
+            let value: Value = serde_json::from_slice(&bytes).map_err(|e| {
+                Error::invariant("cas.corrupt", format!("tree manifest is not JSON: {e}"))
+            })?;
+            let entries = value
+                .get("entries")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    Error::invariant("cas.corrupt", "tree manifest has no entries array")
+                })?;
+            for entry in entries {
+                if let Some(blob_val) = entry.get("blob") {
+                    let Some(blob) = blob_val.as_str() else {
+                        return Err(Error::invariant(
+                            "cas.corrupt",
+                            format!("tree {k} entry has non-string blob"),
+                        ));
+                    };
+                    if !is_hex64(blob) {
+                        return Err(Error::invariant(
+                            "cas.corrupt",
+                            format!("tree {k} entry has invalid blob key {blob:?}"),
+                        ));
+                    }
+                    if fs.metadata(&self.object_path("blob", blob)).is_err() {
+                        return Err(Error::operational(
+                            "cas.root_missing",
+                            format!("{blob} is not in the store"),
+                        ));
+                    }
+                } else if entry.get("kind").and_then(Value::as_str) == Some("file") {
+                    return Err(Error::invariant(
+                        "cas.corrupt",
+                        format!("tree {k} file entry is missing blob"),
+                    ));
+                }
+            }
+        }
+        let path = self.root_path(root);
+        let body = crate::canonical_json(&json!({"kind": "retained", "keys": sorted_keys}))?;
+        if fs.read(&path).ok().as_deref() == Some(body.as_slice()) {
+            if let Some(dir) = path.parent() {
+                fs.sync_dir(dir)
+                    .map_err(|e| Error::from_io("cas.root_write", e))?;
+            }
+            return Ok(());
+        }
+        atomic_write(fs, &self.home.cas_tmp(), &path, &body, FileMode::Private)
+            .map_err(|e| Error::from_io("cas.root_write", e))
+    }
+
+    /// List all existing root ids in `state/roots/` whose raw filename starts
+    /// with `prefix`, sorted ascending. Lock-free directory read.
+    pub fn list_roots_with_prefix(&self, prefix: &str) -> Result<Vec<RootId>> {
+        let entries = match self.host.fs.read_dir(&self.roots_dir()) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(Error::from_io("cas.root_list", e)),
+        };
+        let mut out = Vec::new();
+        for entry in entries {
+            if entry.is_dir || !entry.name.starts_with(prefix) {
+                continue;
+            }
+            out.push(RootId::parse(entry.name)?);
+        }
+        out.sort();
+        Ok(out)
     }
 
     /// Like [`Cas::retain`], but when the root already holds identical bytes

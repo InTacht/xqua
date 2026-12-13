@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use xqua_cas::hash::is_hex32;
+use xqua_cas::{TreeHash, hash::is_hex32};
 use xqua_os::{Error, Result};
 use xqua_record::RepoSubject;
 use xqua_workspace::TrustedKey;
@@ -311,6 +311,15 @@ pub struct RepoRecord {
     pub high_risk_paths: Vec<String>,
 }
 
+/// Lineage recorded on a forked session (`[forked_from]` in `session.toml`, omitted when `None`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForkOrigin {
+    /// Parent session id.
+    pub session_id: String,
+    /// Snapshot id when forked from a snapshot.
+    pub snapshot_id: Option<String>,
+}
+
 /// One session record, persisted as `session.toml`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionRecord {
@@ -346,6 +355,8 @@ pub struct SessionRecord {
     pub landed_repos: Vec<String>,
     /// Exact commits a review session reviewed. Empty for work sessions.
     pub reviewed: Vec<RepoSubject>,
+    /// Parent lineage when created via `fork`.
+    pub forked_from: Option<ForkOrigin>,
 }
 
 impl SessionRecord {
@@ -411,6 +422,12 @@ pub struct AllocEntry {
     pub base_ref: String,
     /// Resolved base commit.
     pub base_commit: String,
+    /// Optional start commit used when forking from a snapshot or dirty session.
+    pub start_commit: Option<String>,
+    /// Optional CAS overlay tree hash to apply after worktree checkout.
+    pub overlay_tree: Option<String>,
+    /// Repo-relative paths to delete after worktree checkout.
+    pub deleted: Vec<String>,
 }
 
 /// An evidence record id (64 lowercase hex characters).
@@ -468,4 +485,233 @@ pub fn validate_slug(slug: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Maximum byte length for a snapshot identifier.
+pub const MAX_SNAPSHOT_ID_LEN: usize = 64;
+/// Maximum UTF-8 byte length for a snapshot label.
+pub const MAX_SNAPSHOT_LABEL_LEN: usize = 256;
+
+/// Validated snapshot identifier: `^[a-z0-9][a-z0-9_-]{0,63}$`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SnapshotId(String);
+
+impl SnapshotId {
+    /// Validate and wrap a snapshot identifier.
+    pub fn parse(value: impl Into<String>) -> Result<Self> {
+        let value = value.into();
+        let bytes = value.as_bytes();
+        let valid = !bytes.is_empty()
+            && bytes.len() <= MAX_SNAPSHOT_ID_LEN
+            && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
+            && bytes
+                .iter()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'));
+        if !valid {
+            return Err(Error::usage(
+                "session.bad_snapshot_id",
+                "a snapshot id matches [a-z0-9][a-z0-9_-]{0,63}",
+            ));
+        }
+        Ok(Self(value))
+    }
+
+    /// Generate a deterministic-format snapshot identifier (`s-<wall_ms>-<hex8>`).
+    pub fn generate(clock_wall_ms: u64) -> Result<Self> {
+        let hex =
+            xqua_os::random_16_hex().map_err(|error| Error::from_io("session.snap_id", error))?;
+        Self::parse(format!("s-{clock_wall_ms}-{}", &hex[..8]))
+    }
+
+    /// The snapshot id string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SnapshotId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Validate an optional snapshot label (<= 256 UTF-8 bytes, no NUL or ASCII control chars).
+pub fn validate_snapshot_label(label: &str) -> Result<()> {
+    if label.len() > MAX_SNAPSHOT_LABEL_LEN || label.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(Error::usage(
+            "session.bad_snapshot_label",
+            "a snapshot label must be <= 256 bytes without control characters",
+        ));
+    }
+    Ok(())
+}
+
+/// Per-repository state captured in a session snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoSnapshot {
+    /// Repository id.
+    pub repo_id: String,
+    /// Worktree HEAD commit OID at capture time.
+    pub head_commit: String,
+    /// Worktree HEAD root tree OID at capture time.
+    pub head_tree: String,
+    /// Optional CAS overlay tree hash covering dirty/untracked files and symlinks.
+    pub overlay_tree: Option<TreeHash>,
+    /// Tracked paths removed from the working tree relative to `head_commit`.
+    pub deleted: Vec<String>,
+    /// Count of dirty entries (`overlay_entries.len() + deleted.len()`).
+    pub dirty_files: usize,
+    /// Total regular-file bytes in the overlay.
+    pub overlay_bytes: u64,
+}
+
+/// Immutable snapshot of a work session across all member repositories.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionSnapshot {
+    /// Snapshot schema version, always 1.
+    pub schema: u32,
+    /// Snapshot id.
+    pub id: String,
+    /// Owning session id.
+    pub session_id: String,
+    /// Optional human label.
+    pub label: Option<String>,
+    /// Wall time in Unix milliseconds, as a decimal string.
+    pub created_at: String,
+    /// Per-repository snapshot records sorted by `repo_id`.
+    pub repos: Vec<RepoSnapshot>,
+}
+
+/// Request parameters for `Sessions::fork`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForkRequest {
+    /// Slug for the forked session (`[a-z0-9][a-z0-9-]{0,39}`).
+    pub slug: String,
+    /// Optional parent snapshot id; `None` forks the live dirty worktrees.
+    pub from_snapshot: Option<String>,
+    /// When true, transition the forked child from `Created` to `Active`.
+    pub open: bool,
+}
+
+/// Read-only aggregate telemetry for a session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionStats {
+    /// Session metadata summary.
+    pub session: SessionStatsSummary,
+    /// Snapshot storage summary.
+    pub snapshots: SnapshotStats,
+    /// Engine build and cache summary.
+    pub builds: BuildStats,
+    /// Test run summary.
+    pub tests: TestStats,
+    /// Evidence chain summary.
+    pub evidence: EvidenceStats,
+    /// Event log summary.
+    pub events: EventStats,
+}
+
+/// Session summary fields in `SessionStats`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionStatsSummary {
+    /// Session id.
+    pub id: String,
+    /// Slug.
+    pub slug: String,
+    /// Work or review.
+    pub kind: SessionKind,
+    /// Current state.
+    pub state: SessionState,
+    /// Workspace name.
+    pub workspace: String,
+    /// Repository count.
+    pub repos: usize,
+    /// Creation timestamp (ms decimal string).
+    pub created_at: String,
+    /// Last update timestamp (ms decimal string).
+    pub updated_at: String,
+    /// Parent origin when forked.
+    pub forked_from: Option<ForkOrigin>,
+}
+
+/// Snapshot metrics in `SessionStats`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotStats {
+    /// Number of snapshots recorded for the session.
+    pub count: u64,
+    /// Count of distinct overlay blobs referenced across snapshots.
+    pub unique_overlay_blobs: u64,
+    /// Deduplicated overlay byte count across snapshots.
+    pub overlay_bytes: u64,
+}
+
+/// Build metrics in `SessionStats`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildStats {
+    /// Total build receipts for this session.
+    pub total_runs: u64,
+    /// Runs with exit 0.
+    pub succeeded: u64,
+    /// Runs with non-zero exit.
+    pub failed: u64,
+    /// Total compilation/run units across receipts.
+    pub units_total: u64,
+    /// Units executed.
+    pub units_executed: u64,
+    /// Local cache hits.
+    pub units_fresh: u64,
+    /// Shared cache hits.
+    pub units_shared_hits: u64,
+    /// Racy units.
+    pub units_racy: u64,
+    /// Cache hit rate in integer parts per million (`0..=1_000_000`).
+    pub cache_hit_rate_ppm: u32,
+    /// Sum of run durations in milliseconds.
+    pub total_duration_ms: u64,
+    /// Units with verified ReadPatch traces.
+    pub read_patch_verified: u64,
+    /// Units with untraced ReadPatch status.
+    pub read_patch_untraced: u64,
+    /// Units with truncated ReadPatch traces.
+    pub read_patch_truncated: u64,
+}
+
+/// Test execution metrics in `SessionStats`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestStats {
+    /// Executed test runs (excluding `--no-run` and compile-only failures).
+    pub runs: u64,
+    /// Total test suites executed.
+    pub suites: u64,
+    /// Passed tests.
+    pub passed: u64,
+    /// Failed tests.
+    pub failed: u64,
+    /// Ignored tests.
+    pub ignored: u64,
+    /// Passed doctests.
+    pub doctests_passed: u64,
+    /// Failed doctests.
+    pub doctests_failed: u64,
+}
+
+/// Evidence metrics in `SessionStats`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvidenceStats {
+    /// Total evidence records referencing this session as actor or subject.
+    pub total: u64,
+    /// Action evidence authored by this session.
+    pub actions: u64,
+    /// Gate evidence authored by this session.
+    pub gates: u64,
+    /// Approvals targeting this work session or authored by this review session.
+    pub approvals: u64,
+    /// Subset of counted approvals carrying a structured signature object.
+    pub signed_approvals: u64,
+}
+
+/// Event metrics in `SessionStats`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EventStats {
+    /// Total durable events referencing this session as actor or subject.
+    pub total: u64,
 }

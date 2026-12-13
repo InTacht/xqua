@@ -587,6 +587,7 @@ fn run_bridge_cli(bridge: &build::BridgeCli) -> ! {
                 let quiet = build::is_quiet_argv(&bridge.argv);
                 if !(quiet && exit == 0) {
                     eprintln!("affected: 0 targets (nothing to {command})");
+                    print_why_rerun(&data);
                 }
             } else if data["engine"] == "native" {
                 let quiet = build::is_quiet_argv(&bridge.argv);
@@ -599,6 +600,7 @@ fn run_bridge_cli(bridge: &build::BridgeCli) -> ! {
                         data["fresh"],
                         data["racy"]
                     );
+                    print_why_rerun(&data);
                     if let Some(tests) = data.get("tests").and_then(serde_json::Value::as_object) {
                         let suites = tests.get("suites").and_then(|v| v.as_u64()).unwrap_or(0);
                         let passed = tests.get("passed").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -639,6 +641,40 @@ fn run_bridge_cli(bridge: &build::BridgeCli) -> ! {
         Err(error) => {
             output::finish(&command, bridge.json, Err(error));
             std::process::exit(1);
+        }
+    }
+}
+
+fn print_why_rerun(data: &serde_json::Value) {
+    let Some(entries) = data.get("why_rerun").and_then(serde_json::Value::as_array) else {
+        return;
+    };
+    for entry in entries {
+        let unit = entry
+            .get("unit")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let reason = entry
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let details: Vec<&str> = entry
+            .get("details")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
+            .unwrap_or_default();
+        let shared_hit = entry
+            .get("shared_hit")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let suffix = if shared_hit { " [shared hit]" } else { "" };
+        if details.is_empty() {
+            eprintln!("why-rerun: {unit}: {reason}{suffix}");
+        } else {
+            eprintln!(
+                "why-rerun: {unit}: {reason} ({}){suffix}",
+                details.join(", ")
+            );
         }
     }
 }

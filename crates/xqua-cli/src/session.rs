@@ -1,12 +1,12 @@
-//! `xqua session new|ls|open|status|gate|land|reconcile|abandon|recover`.
+//! `xqua session new|ls|open|status|snapshot|snapshots|restore|fork|stats|gate|land|reconcile|abandon|recover`.
 
 use clap::{Args, Subcommand};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use xqua_home::Home;
 use xqua_os::{Error, Host, Result};
 use xqua_session::{
-    NewSession, Recovery, RepoReconcile, SessionId, SessionKind, SessionRecord, SessionSummary,
-    Sessions,
+    ForkRequest, NewSession, Recovery, RepoReconcile, SessionId, SessionKind, SessionRecord,
+    SessionSnapshot, SessionStats, SessionSummary, Sessions,
 };
 
 use crate::output::Output;
@@ -66,6 +66,63 @@ pub enum SessionCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Capture an O(1) CAS snapshot of session worktrees.
+    Snapshot {
+        /// Session id.
+        id: String,
+        /// Optional snapshot id (`[a-z0-9][a-z0-9_-]{0,63}`).
+        #[arg(long = "id", value_name = "SNAP_ID")]
+        snapshot_id: Option<String>,
+        /// Optional human label.
+        #[arg(long)]
+        label: Option<String>,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List snapshots for a session.
+    Snapshots {
+        /// Session id.
+        id: String,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore an active session's worktrees to a committed snapshot.
+    Restore {
+        /// Session id.
+        id: String,
+        /// Snapshot id.
+        snapshot_id: String,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fork a session from a live worktree or snapshot.
+    Fork {
+        /// Source session id.
+        id: String,
+        /// Child session slug, `[a-z0-9][a-z0-9-]{0,39}`.
+        #[arg(long)]
+        slug: String,
+        /// Optional source snapshot id; defaults to live worktrees.
+        #[arg(long = "from-snapshot", value_name = "SNAP_ID")]
+        from_snapshot: Option<String>,
+        /// Immediately open the forked session (created -> active).
+        #[arg(long)]
+        open: bool,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show read-only integer telemetry for a session.
+    Stats {
+        /// Session id.
+        id: String,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
     /// active -> gated after checking every required gate.
     Gate {
         /// Session id.
@@ -119,6 +176,11 @@ impl SessionArgs {
             SessionCmd::Ls { .. } => "session.ls",
             SessionCmd::Open { .. } => "session.open",
             SessionCmd::Status { .. } => "session.status",
+            SessionCmd::Snapshot { .. } => "session.snapshot",
+            SessionCmd::Snapshots { .. } => "session.snapshots",
+            SessionCmd::Restore { .. } => "session.restore",
+            SessionCmd::Fork { .. } => "session.fork",
+            SessionCmd::Stats { .. } => "session.stats",
             SessionCmd::Gate { .. } => "session.gate",
             SessionCmd::Land { .. } => "session.land",
             SessionCmd::Reconcile { .. } => "session.reconcile",
@@ -134,6 +196,11 @@ impl SessionArgs {
             | SessionCmd::Ls { json }
             | SessionCmd::Open { json, .. }
             | SessionCmd::Status { json, .. }
+            | SessionCmd::Snapshot { json, .. }
+            | SessionCmd::Snapshots { json, .. }
+            | SessionCmd::Restore { json, .. }
+            | SessionCmd::Fork { json, .. }
+            | SessionCmd::Stats { json, .. }
             | SessionCmd::Gate { json, .. }
             | SessionCmd::Land { json, .. }
             | SessionCmd::Reconcile { json, .. }
@@ -168,6 +235,47 @@ pub fn run(home: &Home, host: &Host<'_>, args: &SessionArgs) -> Result<Output> {
             record_output(sessions.open(id.as_str())?)
         }
         SessionCmd::Status { id, .. } => status(&sessions, id),
+        SessionCmd::Snapshot {
+            id,
+            snapshot_id,
+            label,
+            ..
+        } => {
+            let id = session_id(id)?;
+            let snap = sessions.snapshot(id.as_str(), snapshot_id.as_deref(), label.as_deref())?;
+            Ok(snapshot_output(&snap))
+        }
+        SessionCmd::Snapshots { id, .. } => {
+            let id = session_id(id)?;
+            let snaps = sessions.snapshots(id.as_str())?;
+            Ok(snapshots_output(&id, &snaps))
+        }
+        SessionCmd::Restore {
+            id, snapshot_id, ..
+        } => {
+            let id = session_id(id)?;
+            record_output(sessions.restore(id.as_str(), snapshot_id)?)
+        }
+        SessionCmd::Fork {
+            id,
+            slug,
+            from_snapshot,
+            open,
+            ..
+        } => {
+            let id = session_id(id)?;
+            let request = ForkRequest {
+                slug: slug.clone(),
+                from_snapshot: from_snapshot.clone(),
+                open: *open,
+            };
+            record_output(sessions.fork(id.as_str(), request)?)
+        }
+        SessionCmd::Stats { id, .. } => {
+            let id = session_id(id)?;
+            let stats = sessions.stats(id.as_str())?;
+            Ok(stats_output(&stats))
+        }
         SessionCmd::Gate { id, .. } => {
             let id = SessionId::parse(id.clone())?;
             record_output(sessions.gate(id.as_str())?)
@@ -326,6 +434,12 @@ fn record_output(record: SessionRecord) -> Result<Output> {
         record.slug,
         record.repos.len()
     );
+    if let Some(origin) = &record.forked_from {
+        human.push_str(&format!(" forked_from={}", origin.session_id));
+        if let Some(snap) = &origin.snapshot_id {
+            human.push_str(&format!("@{snap}"));
+        }
+    }
     let high_risk = record.listed_high_risk_paths();
     if !high_risk.is_empty() {
         human.push_str(&format!(" high_risk={}", high_risk.len()));
@@ -333,8 +447,185 @@ fn record_output(record: SessionRecord) -> Result<Output> {
     Ok(Output::new(record_json(&record), human))
 }
 
+fn snapshot_output(snap: &SessionSnapshot) -> Output {
+    let dirty: usize = snap.repos.iter().map(|r| r.dirty_files).sum();
+    let bytes: u64 = snap.repos.iter().map(|r| r.overlay_bytes).sum();
+    let label = snap.label.as_deref().unwrap_or("-");
+    let human = format!(
+        "{} session={} repos={} dirty={} overlay_bytes={} label={}",
+        snap.id,
+        snap.session_id,
+        snap.repos.len(),
+        dirty,
+        bytes,
+        label
+    );
+    Output::new(snapshot_json(snap), human)
+}
+
+fn snapshots_output(id: &SessionId, snaps: &[SessionSnapshot]) -> Output {
+    let data = json!({
+        "session_id": id.as_str(),
+        "snapshots": snaps.iter().map(snapshot_json).collect::<Vec<_>>(),
+    });
+    let human = snaps
+        .iter()
+        .map(|snap| {
+            let dirty: usize = snap.repos.iter().map(|r| r.dirty_files).sum();
+            let bytes: u64 = snap.repos.iter().map(|r| r.overlay_bytes).sum();
+            let label = snap.label.as_deref().unwrap_or("-");
+            format!(
+                "{} created_at={} repos={} dirty={} overlay_bytes={} label={}",
+                snap.id,
+                snap.created_at,
+                snap.repos.len(),
+                dirty,
+                bytes,
+                label
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Output::new(data, human)
+}
+
+fn stats_output(stats: &SessionStats) -> Output {
+    let mut session_obj = Map::new();
+    session_obj.insert("id".to_string(), json!(stats.session.id));
+    session_obj.insert("slug".to_string(), json!(stats.session.slug));
+    session_obj.insert("kind".to_string(), json!(stats.session.kind.as_str()));
+    session_obj.insert("state".to_string(), json!(stats.session.state.as_str()));
+    session_obj.insert("workspace".to_string(), json!(stats.session.workspace));
+    session_obj.insert("repos".to_string(), json!(stats.session.repos));
+    session_obj.insert("created_at".to_string(), json!(stats.session.created_at));
+    session_obj.insert("updated_at".to_string(), json!(stats.session.updated_at));
+    if let Some(origin) = &stats.session.forked_from {
+        session_obj.insert(
+            "forked_from".to_string(),
+            json!({
+                "session_id": origin.session_id,
+                "snapshot_id": origin.snapshot_id,
+            }),
+        );
+    }
+    let data = json!({
+        "session": Value::Object(session_obj),
+        "snapshots": {
+            "count": stats.snapshots.count,
+            "unique_overlay_blobs": stats.snapshots.unique_overlay_blobs,
+            "overlay_bytes": stats.snapshots.overlay_bytes,
+        },
+        "builds": {
+            "total_runs": stats.builds.total_runs,
+            "succeeded": stats.builds.succeeded,
+            "failed": stats.builds.failed,
+            "units_total": stats.builds.units_total,
+            "units_executed": stats.builds.units_executed,
+            "units_fresh": stats.builds.units_fresh,
+            "units_shared_hits": stats.builds.units_shared_hits,
+            "units_racy": stats.builds.units_racy,
+            "cache_hit_rate_ppm": stats.builds.cache_hit_rate_ppm,
+            "total_duration_ms": stats.builds.total_duration_ms,
+            "read_patch_verified": stats.builds.read_patch_verified,
+            "read_patch_untraced": stats.builds.read_patch_untraced,
+            "read_patch_truncated": stats.builds.read_patch_truncated,
+        },
+        "tests": {
+            "runs": stats.tests.runs,
+            "suites": stats.tests.suites,
+            "passed": stats.tests.passed,
+            "failed": stats.tests.failed,
+            "ignored": stats.tests.ignored,
+            "doctests_passed": stats.tests.doctests_passed,
+            "doctests_failed": stats.tests.doctests_failed,
+        },
+        "evidence": {
+            "total": stats.evidence.total,
+            "actions": stats.evidence.actions,
+            "gates": stats.evidence.gates,
+            "approvals": stats.evidence.approvals,
+            "signed_approvals": stats.evidence.signed_approvals,
+        },
+        "events": {
+            "total": stats.events.total,
+        },
+    });
+    let human = format!(
+        "session={} slug={} state={} repos={}\n\
+         snapshots: count={} unique_blobs={} overlay_bytes={}\n\
+         builds: runs={} ok={} fail={} units={} exec={} fresh={} shared_hits={} hit_rate_ppm={} duration_ms={}\n\
+         tests: runs={} suites={} passed={} failed={} ignored={} doctests={}/{}\n\
+         evidence: total={} actions={} gates={} approvals={} signed={}\n\
+         events: total={}",
+        stats.session.id,
+        stats.session.slug,
+        stats.session.state.as_str(),
+        stats.session.repos,
+        stats.snapshots.count,
+        stats.snapshots.unique_overlay_blobs,
+        stats.snapshots.overlay_bytes,
+        stats.builds.total_runs,
+        stats.builds.succeeded,
+        stats.builds.failed,
+        stats.builds.units_total,
+        stats.builds.units_executed,
+        stats.builds.units_fresh,
+        stats.builds.units_shared_hits,
+        stats.builds.cache_hit_rate_ppm,
+        stats.builds.total_duration_ms,
+        stats.tests.runs,
+        stats.tests.suites,
+        stats.tests.passed,
+        stats.tests.failed,
+        stats.tests.ignored,
+        stats.tests.doctests_passed,
+        stats
+            .tests
+            .doctests_passed
+            .saturating_add(stats.tests.doctests_failed),
+        stats.evidence.total,
+        stats.evidence.actions,
+        stats.evidence.gates,
+        stats.evidence.approvals,
+        stats.evidence.signed_approvals,
+        stats.events.total,
+    );
+    Output::new(data, human)
+}
+
+fn snapshot_json(snap: &SessionSnapshot) -> Value {
+    let mut map = Map::new();
+    map.insert("schema".to_string(), json!(snap.schema));
+    map.insert("id".to_string(), json!(snap.id));
+    map.insert("session_id".to_string(), json!(snap.session_id));
+    if let Some(label) = &snap.label {
+        map.insert("label".to_string(), json!(label));
+    }
+    map.insert("created_at".to_string(), json!(snap.created_at));
+    map.insert(
+        "repos".to_string(),
+        Value::Array(
+            snap.repos
+                .iter()
+                .map(|repo| {
+                    json!({
+                        "repo_id": repo.repo_id,
+                        "head_commit": repo.head_commit,
+                        "head_tree": repo.head_tree,
+                        "overlay_tree": repo.overlay_tree.as_ref().map(|t| t.as_str()),
+                        "deleted": repo.deleted,
+                        "dirty_files": repo.dirty_files,
+                        "overlay_bytes": repo.overlay_bytes,
+                    })
+                })
+                .collect(),
+        ),
+    );
+    Value::Object(map)
+}
+
 fn record_json(record: &SessionRecord) -> Value {
-    json!({
+    let mut value = json!({
         "id": record.id,
         "slug": record.slug,
         "kind": record.kind.as_str(),
@@ -361,7 +652,19 @@ fn record_json(record: &SessionRecord) -> Value {
             "tree": repo.tree,
             "high_risk_paths": repo.high_risk_paths,
         })).collect::<Vec<_>>(),
-    })
+    });
+    if let Some(origin) = &record.forked_from
+        && let Some(map) = value.as_object_mut()
+    {
+        map.insert(
+            "forked_from".to_string(),
+            json!({
+                "session_id": origin.session_id,
+                "snapshot_id": origin.snapshot_id,
+            }),
+        );
+    }
+    value
 }
 
 fn summary_json(summary: &SessionSummary) -> Value {

@@ -77,6 +77,26 @@ pub struct DiffEntry {
     pub status: DiffStatus,
 }
 
+/// Working-tree entry status reported by [`Git::porcelain_status`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PorcelainStatus {
+    /// Modified, added, type-changed, copied, renamed-target, or untracked path present in worktree.
+    ModifiedOrUntracked,
+    /// Path tracked in HEAD that was removed from the working tree (including rename source).
+    DeletedFromHead,
+}
+
+/// One entry reported by `git status --porcelain=v1 -z -uall`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PorcelainEntry {
+    /// Repo-relative POSIX path (`/` separated).
+    pub path: String,
+    /// Classification relative to HEAD and disk state.
+    pub status: PorcelainStatus,
+    /// True if git reported a trailing `/` (untracked nested git repo or directory entry).
+    pub is_nested_dir: bool,
+}
+
 /// What one `add_source` did beyond the metadata update.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AddReport {
@@ -658,6 +678,207 @@ impl<'a> Git<'a> {
             .collect())
     }
 
+    fn path_exists_on_disk(&self, worktree: &Path, rel: &str) -> bool {
+        let full = worktree.join(rel);
+        self.host.fs.metadata(&full).is_ok() || self.host.fs.is_symlink(&full).unwrap_or(false)
+    }
+
+    /// Parse `git -C <worktree> status --porcelain=v1 -z -uall`.
+    ///
+    /// Marks `old_path` as [`PorcelainStatus::DeletedFromHead`] only on `R`
+    /// (rename), never on `C` (copy). Ignores `AD` unless recreated on disk,
+    /// checks disk presence for deleted-vs-recreated entries, and flags
+    /// trailing-slash directory entries with `is_nested_dir: true`.
+    pub fn porcelain_status(&self, worktree: &Path) -> Result<Vec<PorcelainEntry>> {
+        let args = [
+            "-C".to_string(),
+            safe_path_arg(worktree)?,
+            "status".to_string(),
+            "--porcelain=v1".to_string(),
+            "-z".to_string(),
+            "-uall".to_string(),
+        ];
+        let output = self.run(&args, None)?;
+        if !output.status.success() {
+            return Err(self.command_error(&args, &output));
+        }
+        if output.stdout.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut parts: Vec<&[u8]> = output.stdout.split(|byte| *byte == 0).collect();
+        if parts.last().is_some_and(|part| part.is_empty()) {
+            parts.pop();
+        }
+        let mut map: BTreeMap<String, PorcelainEntry> = BTreeMap::new();
+        let insert_entry =
+            |map: &mut BTreeMap<String, PorcelainEntry>, entry: PorcelainEntry| match map
+                .get_mut(&entry.path)
+            {
+                Some(existing) => {
+                    if entry.status == PorcelainStatus::ModifiedOrUntracked {
+                        existing.status = PorcelainStatus::ModifiedOrUntracked;
+                        existing.is_nested_dir |= entry.is_nested_dir;
+                    }
+                }
+                None => {
+                    map.insert(entry.path.clone(), entry);
+                }
+            };
+        let mut index = 0;
+        while index < parts.len() {
+            let rec = parts[index];
+            if rec.len() < 4 || rec[2] != b' ' {
+                return Err(Error::invariant(
+                    "repo.git_failed",
+                    "git status emitted a malformed porcelain record",
+                ));
+            }
+            let x = rec[0];
+            let y = rec[1];
+            let path = std::str::from_utf8(&rec[3..]).map_err(|_| {
+                Error::invariant(
+                    "session.snapshot_unsafe_path",
+                    "git status path is not UTF-8",
+                )
+            })?;
+            if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+                index += 1;
+                if index >= parts.len() {
+                    return Err(Error::invariant(
+                        "repo.git_failed",
+                        "git status rename/copy record was truncated",
+                    ));
+                }
+                let old_path = std::str::from_utf8(parts[index]).map_err(|_| {
+                    Error::invariant(
+                        "session.snapshot_unsafe_path",
+                        "git status path is not UTF-8",
+                    )
+                })?;
+                let is_nested_dir = path.ends_with('/');
+                if is_nested_dir {
+                    insert_entry(
+                        &mut map,
+                        PorcelainEntry {
+                            path: path.to_string(),
+                            status: PorcelainStatus::ModifiedOrUntracked,
+                            is_nested_dir: true,
+                        },
+                    );
+                } else if y != b'D' || self.path_exists_on_disk(worktree, path) {
+                    insert_entry(
+                        &mut map,
+                        PorcelainEntry {
+                            path: path.to_string(),
+                            status: PorcelainStatus::ModifiedOrUntracked,
+                            is_nested_dir: false,
+                        },
+                    );
+                }
+                if x == b'R' || y == b'R' {
+                    let old_nested = old_path.ends_with('/');
+                    if old_nested {
+                        insert_entry(
+                            &mut map,
+                            PorcelainEntry {
+                                path: old_path.to_string(),
+                                status: PorcelainStatus::ModifiedOrUntracked,
+                                is_nested_dir: true,
+                            },
+                        );
+                    } else {
+                        let status = if self.path_exists_on_disk(worktree, old_path) {
+                            PorcelainStatus::ModifiedOrUntracked
+                        } else {
+                            PorcelainStatus::DeletedFromHead
+                        };
+                        insert_entry(
+                            &mut map,
+                            PorcelainEntry {
+                                path: old_path.to_string(),
+                                status,
+                                is_nested_dir: false,
+                            },
+                        );
+                    }
+                }
+                index += 1;
+                continue;
+            }
+            let is_nested_dir = path.ends_with('/');
+            if x == b'!' && y == b'!' {
+                index += 1;
+                continue;
+            }
+            if x == b'?' && y == b'?' {
+                insert_entry(
+                    &mut map,
+                    PorcelainEntry {
+                        path: path.to_string(),
+                        status: PorcelainStatus::ModifiedOrUntracked,
+                        is_nested_dir,
+                    },
+                );
+            } else if is_nested_dir {
+                if !(x == b'A' && y == b'D' && !self.path_exists_on_disk(worktree, path)) {
+                    insert_entry(
+                        &mut map,
+                        PorcelainEntry {
+                            path: path.to_string(),
+                            status: PorcelainStatus::ModifiedOrUntracked,
+                            is_nested_dir: true,
+                        },
+                    );
+                }
+            } else if x == b'A' && y == b'D' {
+                if self.path_exists_on_disk(worktree, path) {
+                    insert_entry(
+                        &mut map,
+                        PorcelainEntry {
+                            path: path.to_string(),
+                            status: PorcelainStatus::ModifiedOrUntracked,
+                            is_nested_dir: false,
+                        },
+                    );
+                }
+            } else if x == b'D' || y == b'D' {
+                let status = if self.path_exists_on_disk(worktree, path) {
+                    PorcelainStatus::ModifiedOrUntracked
+                } else {
+                    PorcelainStatus::DeletedFromHead
+                };
+                insert_entry(
+                    &mut map,
+                    PorcelainEntry {
+                        path: path.to_string(),
+                        status,
+                        is_nested_dir: false,
+                    },
+                );
+            } else if self.path_exists_on_disk(worktree, path) {
+                insert_entry(
+                    &mut map,
+                    PorcelainEntry {
+                        path: path.to_string(),
+                        status: PorcelainStatus::ModifiedOrUntracked,
+                        is_nested_dir: false,
+                    },
+                );
+            } else if x != b'A' {
+                insert_entry(
+                    &mut map,
+                    PorcelainEntry {
+                        path: path.to_string(),
+                        status: PorcelainStatus::DeletedFromHead,
+                        is_nested_dir: false,
+                    },
+                );
+            }
+            index += 1;
+        }
+        Ok(map.into_values().collect())
+    }
+
     /// The default input set of a worktree: every existing tracked, untracked,
     /// and non-ignored file, NUL separated by git. Tracked files with unstaged
     /// deletions (`R`) and missing `skip-worktree` entries (`S`) are excluded
@@ -894,6 +1115,127 @@ impl<'a> Git<'a> {
         let id = Self::id_of(repo)?;
         let bare = self.bare_path(&id);
         self.rev_parse(&bare, &format!("refs/heads/{name}^{{commit}}"))
+    }
+
+    /// Create-only pin of `ref_name` (must start with `refs/xqua/snapshots/`
+    /// or `refs/xqua/forks/`) to `oid` via `update-ref <ref_name> <oid> <zeros>`.
+    pub fn pin_ref(&self, repo: &RepoMeta, ref_name: &str, oid: &str) -> Result<()> {
+        validate_pin_ref(ref_name)?;
+        validate_oid(oid)?;
+        let id = Self::id_of(repo)?;
+        let bare = self.bare_path(&id);
+        let zeros = "0".repeat(oid.len());
+        self.run_ok(
+            &[
+                format!("--git-dir={}", bare.display()),
+                "update-ref".to_string(),
+                ref_name.to_string(),
+                oid.to_string(),
+                zeros,
+            ],
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// Delete `ref_name` (must start with `refs/xqua/snapshots/` or
+    /// `refs/xqua/forks/`). Idempotent when missing.
+    pub fn delete_ref(&self, repo: &RepoMeta, ref_name: &str) -> Result<()> {
+        validate_pin_ref(ref_name)?;
+        let id = Self::id_of(repo)?;
+        let bare = self.bare_path(&id);
+        self.run_ok(
+            &[
+                format!("--git-dir={}", bare.display()),
+                "update-ref".to_string(),
+                "-d".to_string(),
+                ref_name.to_string(),
+            ],
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// List `(ref_name, oid)` pairs under `prefix` (must start with
+    /// `refs/xqua/snapshots/` or `refs/xqua/forks/`).
+    ///
+    /// Returns FULL `refs/...` refnames (does NOT strip `prefix`, unlike
+    /// internal `list_refs`). Sorted ascending by refname.
+    pub fn list_refs_with_prefix(
+        &self,
+        repo: &RepoMeta,
+        prefix: &str,
+    ) -> Result<Vec<(String, String)>> {
+        validate_pin_prefix(prefix)?;
+        let id = Self::id_of(repo)?;
+        let bare = self.bare_path(&id);
+        let output = self.run_ok(
+            &[
+                format!("--git-dir={}", bare.display()),
+                "for-each-ref".to_string(),
+                "--format=%(refname)\t%(objectname)".to_string(),
+                prefix.to_string(),
+            ],
+            None,
+        )?;
+        let mut refs = Vec::new();
+        for line in output.lines() {
+            let Some((name, oid)) = line.split_once('\t') else {
+                continue;
+            };
+            refs.push((name.to_string(), oid.trim().to_string()));
+        }
+        refs.sort();
+        Ok(refs)
+    }
+
+    /// Delete every ref under `prefix` (must start with
+    /// `refs/xqua/snapshots/` or `refs/xqua/forks/`). Returns count deleted.
+    pub fn delete_refs_with_prefix(&self, repo: &RepoMeta, prefix: &str) -> Result<usize> {
+        let refs = self.list_refs_with_prefix(repo, prefix)?;
+        for (ref_name, _) in &refs {
+            self.delete_ref(repo, ref_name)?;
+        }
+        Ok(refs.len())
+    }
+
+    /// Reset worktree branch `<branch>` to `<commit>` cleanly
+    /// (`git -C <worktree> checkout -f -B <branch> <commit>`), reattaching
+    /// even a detached-HEAD worktree to `refs/heads/<branch>`.
+    pub fn reset_worktree_hard(&self, worktree: &Path, branch: &str, commit: &str) -> Result<()> {
+        let branch = GitRef::parse(branch.to_string())?;
+        validate_oid(commit)?;
+        let worktree_arg = safe_path_arg(worktree)?;
+        self.run_ok(
+            &[
+                "-C".to_string(),
+                worktree_arg,
+                "checkout".to_string(),
+                "-f".to_string(),
+                "-B".to_string(),
+                branch.to_string(),
+                commit.to_string(),
+            ],
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// Remove untracked non-ignored files and empty untracked directories
+    /// (`git -C <worktree> clean -fd`). Never passes `-x` or `-X`, preserving
+    /// gitignored `target/` and `.xqua-engine/` caches.
+    pub fn clean_untracked_non_ignored(&self, worktree: &Path) -> Result<()> {
+        let worktree_arg = safe_path_arg(worktree)?;
+        self.run_ok(
+            &[
+                "-C".to_string(),
+                worktree_arg,
+                "clean".to_string(),
+                "-fd".to_string(),
+            ],
+            None,
+        )?;
+        Ok(())
     }
 
     fn apply_identity(&self, meta: &mut RepoMeta, resolved: &ResolvedSource) -> Result<()> {
@@ -1816,6 +2158,34 @@ impl GitStore for Git<'_> {
     }
 }
 
+fn validate_pin_ref(ref_name: &str) -> Result<()> {
+    if !(ref_name.starts_with("refs/xqua/snapshots/") || ref_name.starts_with("refs/xqua/forks/")) {
+        return Err(Error::usage(
+            "git.bad_ref",
+            format!("ref {ref_name:?} must start with refs/xqua/snapshots/ or refs/xqua/forks/"),
+        ));
+    }
+    validate_ref_full(ref_name)
+}
+
+fn validate_pin_prefix(prefix: &str) -> Result<()> {
+    if !(prefix.starts_with("refs/xqua/snapshots/") || prefix.starts_with("refs/xqua/forks/")) {
+        return Err(Error::usage(
+            "git.bad_ref",
+            format!(
+                "ref prefix {prefix:?} must start with refs/xqua/snapshots/ or refs/xqua/forks/"
+            ),
+        ));
+    }
+    if prefix.contains("//") {
+        return Err(Error::usage(
+            "git.bad_ref",
+            format!("{prefix:?} is not a valid git reference: it has an empty component"),
+        ));
+    }
+    validate_ref_full(prefix.trim_end_matches('/'))
+}
+
 fn parse_git_version(text: &str) -> Option<(u32, u32)> {
     let version = text
         .strip_prefix("git version ")
@@ -2256,5 +2626,138 @@ mod diff_paths_tests {
             .list_files(&repo.join("sub"))
             .expect("list_files subdir");
         assert_eq!(sub_files, vec!["stay.md".to_string()]);
+    }
+
+    #[test]
+    fn porcelain_status_refs_reset_and_clean() {
+        let dir = xqua_test_support::scratch("porcelain-and-refs");
+        let home_dir = dir.join("home");
+        fs::create_dir_all(&home_dir).expect("home");
+        let env = MapEnv::new().with_var("XQUA_HOME", home_dir.to_string_lossy().into_owned());
+        let host = Host::real();
+        let home = Home::resolve(&env, &host).expect("home");
+        home.ensure(&host).expect("ensure");
+        let git_store = Git::new(&home, &host);
+
+        let repo = dir.join("repo");
+        fs::create_dir_all(&repo).expect("repo");
+        git(&["init", "-b", "main"], Some(&repo));
+        fs::write(repo.join(".gitignore"), "target/\n").expect("gitignore");
+        fs::write(repo.join("mod.txt"), "v1\n").expect("mod");
+        fs::write(repo.join("del.txt"), "del\n").expect("del");
+        fs::write(repo.join("recreated.txt"), "orig\n").expect("recreated");
+        fs::write(repo.join("mv_src.txt"), "move me\n").expect("mv_src");
+        fs::write(repo.join("cp_src.txt"), "copy me\n").expect("cp_src");
+        git(&["add", "-A"], Some(&repo));
+        git(&["commit", "-m", "c1"], Some(&repo));
+        let c1 = git(&["rev-parse", "HEAD"], Some(&repo));
+
+        let mut meta = RepoMeta::draft();
+        git_store
+            .add_source(&mut meta, repo.to_str().expect("utf8"), false)
+            .expect("add_source");
+
+        // Snapshot & fork refs: create-only pin, list full refnames, idempotent delete, prefix delete.
+        let snap_ref = "refs/xqua/snapshots/0123456789abcdef0123456789abcdef/s-1";
+        let fork_ref = "refs/xqua/forks/fedcba9876543210fedcba9876543210/repo1";
+        git_store.pin_ref(&meta, snap_ref, &c1).expect("pin snap");
+        let dup_err = git_store
+            .pin_ref(&meta, snap_ref, &c1)
+            .expect_err("create-only");
+        assert_eq!(dup_err.code, "repo.git_failed");
+        git_store.pin_ref(&meta, fork_ref, &c1).expect("pin fork");
+        let bad_prefix = git_store
+            .pin_ref(&meta, "refs/heads/nope", &c1)
+            .expect_err("bad prefix");
+        assert_eq!(bad_prefix.code, "git.bad_ref");
+
+        let listed = git_store
+            .list_refs_with_prefix(
+                &meta,
+                "refs/xqua/snapshots/0123456789abcdef0123456789abcdef/",
+            )
+            .expect("list_refs_with_prefix");
+        assert_eq!(listed, vec![(snap_ref.to_string(), c1.clone())]);
+        assert_eq!(
+            git_store
+                .delete_refs_with_prefix(
+                    &meta,
+                    "refs/xqua/snapshots/0123456789abcdef0123456789abcdef/"
+                )
+                .expect("delete prefix"),
+            1
+        );
+        git_store
+            .delete_ref(&meta, snap_ref)
+            .expect("idempotent delete");
+        git_store
+            .delete_ref(&meta, fork_ref)
+            .expect("delete fork ref");
+
+        // Worktree porcelain_status, reset_worktree_hard, clean_untracked_non_ignored.
+        let wt = dir.join("wt");
+        git_store
+            .worktree_add(&meta, &wt, "session/s1/main", &c1)
+            .expect("worktree_add");
+        fs::create_dir_all(wt.join("target")).expect("target");
+        fs::write(wt.join("target/keep.bin"), "warm").expect("warm target");
+
+        fs::write(wt.join("mod.txt"), "v2\n").expect("modify");
+        fs::remove_file(wt.join("del.txt")).expect("delete");
+        git(&["rm", "recreated.txt"], Some(&wt));
+        fs::write(wt.join("recreated.txt"), "new\n").expect("recreate");
+        fs::write(wt.join("staged_then_del.txt"), "tmp\n").expect("ad");
+        git(&["add", "staged_then_del.txt"], Some(&wt));
+        fs::remove_file(wt.join("staged_then_del.txt")).expect("rm ad");
+        git(&["mv", "mv_src.txt", "mv_dst.txt"], Some(&wt));
+        fs::copy(wt.join("cp_src.txt"), wt.join("cp_dst.txt")).expect("copy");
+        git(&["add", "cp_dst.txt"], Some(&wt));
+        fs::write(wt.join("untracked.txt"), "u\n").expect("untracked");
+
+        let nested = wt.join("nested");
+        fs::create_dir_all(&nested).expect("nested");
+        git(&["init", "-b", "main"], Some(&nested));
+        fs::write(nested.join("inner.txt"), "inner").expect("inner");
+
+        let status = git_store.porcelain_status(&wt).expect("porcelain_status");
+        use super::{PorcelainEntry, PorcelainStatus};
+        assert!(status.contains(&PorcelainEntry {
+            path: "del.txt".into(),
+            status: PorcelainStatus::DeletedFromHead,
+            is_nested_dir: false,
+        }));
+        assert!(status.contains(&PorcelainEntry {
+            path: "mv_src.txt".into(),
+            status: PorcelainStatus::DeletedFromHead,
+            is_nested_dir: false,
+        }));
+        assert!(status.contains(&PorcelainEntry {
+            path: "mv_dst.txt".into(),
+            status: PorcelainStatus::ModifiedOrUntracked,
+            is_nested_dir: false,
+        }));
+        assert!(status.contains(&PorcelainEntry {
+            path: "recreated.txt".into(),
+            status: PorcelainStatus::ModifiedOrUntracked,
+            is_nested_dir: false,
+        }));
+        assert!(status.contains(&PorcelainEntry {
+            path: "nested/".into(),
+            status: PorcelainStatus::ModifiedOrUntracked,
+            is_nested_dir: true,
+        }));
+        assert!(!status.iter().any(|e| e.path == "staged_then_del.txt"));
+        assert!(!status.iter().any(|e| e.path == "cp_src.txt"));
+
+        fs::remove_dir_all(&nested).expect("remove nested");
+        git_store
+            .reset_worktree_hard(&wt, "session/s1/main", &c1)
+            .expect("reset_worktree_hard");
+        git_store
+            .clean_untracked_non_ignored(&wt)
+            .expect("clean_untracked_non_ignored");
+        assert!(!wt.join("untracked.txt").exists());
+        assert!(wt.join("target/keep.bin").exists());
+        assert!(git_store.is_clean(&wt).expect("clean"));
     }
 }

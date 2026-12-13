@@ -4,8 +4,8 @@
 
 use std::{collections::BTreeMap, path::Path};
 
-use serde::Serialize;
-use xqua_cas::hash::{hash, hex_encode};
+use serde::{Deserialize, Serialize};
+use xqua_cas::hash::{hash, hex_encode, hex_trunc};
 
 pub(crate) const RUSTC_PRE: &str = "xqua/rustc-pre/v1";
 pub(crate) const RUSTC_KEY: &str = "xqua/rustc/v1";
@@ -15,6 +15,7 @@ pub(crate) const BS_KEY: &str = "xqua/bs/v1";
 pub(crate) const LINKER: &str = "xqua/linker/v1";
 pub(crate) const SCRIPT_OUT: &str = "xqua/script-out/v1";
 pub(crate) const DIR_TREE: &str = "xqua/engine-tree/v1";
+pub(crate) const PRE_PART: &str = "xqua/pre-part/v1";
 
 /// The marker for an absent file, directory, or environment value.
 pub(crate) const ABSENT: &str = "ABSENT";
@@ -179,6 +180,75 @@ fn replace_path_bounded(text: &str, path: &str, token: &str) -> String {
     out
 }
 
+/// 16-hex sub-digests of individual `RustcPre` / `BsPre` components for `--why-rerun`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct PreParts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) toolchain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) emit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) argv: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) wrapper: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) closure: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scripts: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) linker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) crate_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) vendor_pkg_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) caller_reads: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) script_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) portable_run: Option<String>,
+}
+
+fn part16(name: &str, value: &[u8]) -> String {
+    hex_trunc(&hash(PRE_PART, &[name.as_bytes(), value]), 8)
+}
+
+impl PreParts {
+    /// Return sorted names of parts whose 16-hex digest differs from `prev`,
+    /// capped at `max_items`.
+    pub(crate) fn diff(&self, prev: &PreParts, max_items: usize) -> Vec<String> {
+        let pairs: [(&str, &Option<String>, &Option<String>); 15] = [
+            ("argv", &self.argv, &prev.argv),
+            ("caller_reads", &self.caller_reads, &prev.caller_reads),
+            ("closure", &self.closure, &prev.closure),
+            ("crate_root", &self.crate_root, &prev.crate_root),
+            ("emit", &self.emit, &prev.emit),
+            ("env", &self.env, &prev.env),
+            ("linker", &self.linker, &prev.linker),
+            ("portable_run", &self.portable_run, &prev.portable_run),
+            ("scope", &self.scope, &prev.scope),
+            ("script_digest", &self.script_digest, &prev.script_digest),
+            ("scripts", &self.scripts, &prev.scripts),
+            ("target", &self.target, &prev.target),
+            ("toolchain", &self.toolchain, &prev.toolchain),
+            ("vendor_pkg_dir", &self.vendor_pkg_dir, &prev.vendor_pkg_dir),
+            ("wrapper", &self.wrapper, &prev.wrapper),
+        ];
+        pairs
+            .into_iter()
+            .filter(|(_, cur, old)| cur != old)
+            .take(max_items)
+            .map(|(name, _, _)| name.to_string())
+            .collect()
+    }
+}
+
 /// The fields of `rustc_pre`, hashed in this order.
 pub(crate) struct RustcPre<'a> {
     pub(crate) toolchain_id: &'a str,
@@ -221,6 +291,26 @@ impl RustcPre<'_> {
             ],
         )
     }
+
+    pub(crate) fn parts(&self) -> PreParts {
+        PreParts {
+            toolchain: Some(part16("toolchain", self.toolchain_id.as_bytes())),
+            target: Some(part16("target", self.target.as_bytes())),
+            emit: Some(part16("emit", self.emit.as_bytes())),
+            argv: Some(part16("argv", &canon(&self.argv_norm))),
+            env: Some(part16("env", &canon(self.env_norm))),
+            wrapper: Some(part16("wrapper", self.wrapper)),
+            scope: Some(part16("scope", self.scope.as_bytes())),
+            closure: Some(part16("closure", &canon(self.closure_digests))),
+            scripts: Some(part16("scripts", &canon(self.script_digests))),
+            linker: Some(part16("linker", self.linker_id.as_bytes())),
+            crate_root: Some(part16("crate_root", self.crate_root.as_bytes())),
+            vendor_pkg_dir: Some(part16("vendor_pkg_dir", self.vendor_pkg_dir.as_bytes())),
+            caller_reads: Some(part16("caller_reads", &canon(self.caller_reads))),
+            script_digest: None,
+            portable_run: None,
+        }
+    }
 }
 
 /// The fields of `bs_pre`, hashed in this order.
@@ -249,6 +339,25 @@ impl BsPre<'_> {
             fields.push(profile_dir.as_bytes());
         }
         key(BS_PRE, &fields)
+    }
+
+    pub(crate) fn parts(&self) -> PreParts {
+        PreParts {
+            script_digest: Some(part16("script_digest", self.script_digest.as_bytes())),
+            env: Some(part16("env", &canon(self.env_norm))),
+            scope: Some(part16("scope", self.scope.as_bytes())),
+            vendor_pkg_dir: Some(part16("vendor_pkg_dir", self.vendor_pkg_dir.as_bytes())),
+            portable_run: self.portable_run.map(|(meta16, profile_dir)| {
+                hex_trunc(
+                    &hash(
+                        PRE_PART,
+                        &[b"portable_run", meta16.as_bytes(), profile_dir.as_bytes()],
+                    ),
+                    8,
+                )
+            }),
+            ..PreParts::default()
+        }
     }
 }
 
@@ -368,6 +477,25 @@ mod tests {
                 caller_reads: &self.caller,
             }
             .key()
+        }
+
+        fn parts(&self) -> PreParts {
+            RustcPre {
+                toolchain_id: &self.toolchain_id,
+                target: &self.target,
+                emit: &self.emit,
+                argv_norm: &self.argv_norm,
+                env_norm: &self.env_norm,
+                wrapper: &self.wrapper,
+                scope: &self.scope,
+                closure_digests: &self.closure,
+                script_digests: &self.scripts,
+                linker_id: &self.linker,
+                crate_root: &self.crate_root,
+                vendor_pkg_dir: &self.vendor,
+                caller_reads: &self.caller,
+            }
+            .parts()
         }
     }
 
@@ -687,5 +815,57 @@ mod tests {
         assert!(!a_norm.iter().any(|s| s.contains("<PKG>")));
         let sub = norm(&pkg_a, "/worktrees/alpha/ext/sub=/xq/pkg");
         assert_eq!(sub, ["--remap-path-prefix", "<PKG>/sub=/xq/pkg"]);
+    }
+
+    #[test]
+    fn test_pre_parts_and_diff() {
+        let base = Fields::base();
+        let base_parts = base.parts();
+        assert!(base_parts.diff(&base_parts, 4).is_empty());
+        assert_eq!(base_parts.toolchain.as_ref().map(String::len), Some(16));
+        assert!(base_parts.script_digest.is_none());
+        assert!(base_parts.portable_run.is_none());
+
+        let mut changed = base.clone();
+        changed.wrapper = b"clippy-v1".to_vec();
+        changed.toolchain_id.push('2');
+        changed.argv_norm.push("--cfg=x".into());
+        changed.env_norm.insert("K".into(), "V".into());
+        changed.scope = "portable/v1".into();
+        changed.linker = "lld".into();
+        let diff_all = changed.parts().diff(&base_parts, 16);
+        assert_eq!(
+            diff_all,
+            ["argv", "env", "linker", "scope", "toolchain", "wrapper"]
+        );
+        assert_eq!(
+            changed.parts().diff(&base_parts, 4),
+            ["argv", "env", "linker", "scope"]
+        );
+        assert!(changed.parts().diff(&base_parts, 0).is_empty());
+
+        let bs_a = BsPre {
+            script_digest: "d1",
+            env_norm: &BTreeMap::new(),
+            scope: "checkout",
+            vendor_pkg_dir: "",
+            portable_run: None,
+        }
+        .parts();
+        let bs_b = BsPre {
+            script_digest: "d2",
+            env_norm: &BTreeMap::new(),
+            scope: "portable/v1",
+            vendor_pkg_dir: "",
+            portable_run: Some(("meta16", "debug")),
+        }
+        .parts();
+        assert_eq!(
+            bs_b.diff(&bs_a, 4),
+            ["portable_run", "scope", "script_digest"]
+        );
+
+        let legacy: PreParts = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy, PreParts::default());
     }
 }

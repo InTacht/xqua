@@ -308,9 +308,26 @@ impl<'a> EventLog<'a> {
         let first_read = journal_cursor.is_none();
         let log = journal.read(journal_cursor.clone(), &|kind| kind == Kind::Event)?;
         *journal_cursor = log.cursor.clone();
+        self.collect_events(start, first_read, log)
+    }
 
+    /// Read all events using [`Journal::peek`] without writing `.synced`
+    /// markers or fsyncing. Combines legacy `.ndjson` files below the journal
+    /// base and fails closed on `journal.corrupt` or `events.corrupt`.
+    pub fn read_all_readonly(&self) -> Result<Vec<Event>> {
+        let journal = Journal::new(self.home, self.host);
+        let log = journal.peek(None, &|kind| kind == Kind::Event)?;
+        self.collect_events(1, true, log)
+    }
+
+    fn collect_events(
+        &self,
+        start: u64,
+        include_legacy: bool,
+        log: journal::Log,
+    ) -> Result<Vec<Event>> {
         let mut out = Vec::new();
-        if first_read {
+        if include_legacy {
             let legacy_limit = if log.cursor.is_some() {
                 log.base.es
             } else {
@@ -365,5 +382,53 @@ pub fn next_after_cursor(cursor: Option<&str>) -> Result<u64> {
                 .map_err(|_| Error::usage("events.cursor", "a cursor sequence is a number"))?;
             Ok(seq.saturating_add(1))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use xqua_home::{Home, MapEnv};
+    use xqua_os_sim::{SimClock, SimFaults, SimFs};
+
+    use super::*;
+    use crate::test_support::ReadOnlyFs;
+
+    #[test]
+    fn read_all_readonly_performs_zero_writes_or_fsyncs() {
+        let fs = SimFs::new();
+        let clock = SimClock::new();
+        let fp = SimFaults::new();
+        let host = Host {
+            fs: &fs,
+            clock: &clock,
+            fp: &fp,
+        };
+        let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+        let home = Home::resolve(&env, &host).expect("home");
+        home.ensure(&host).expect("ensure");
+
+        let log = EventLog::new(&home, &host);
+        let seq = log
+            .append(
+                "session.created",
+                Actor::default(),
+                Subject::default(),
+                json!({}),
+            )
+            .expect("append");
+        assert_eq!(seq, 1);
+
+        let ro_fs = ReadOnlyFs(&fs);
+        let ro_host = Host {
+            fs: &ro_fs,
+            clock: &clock,
+            fp: &fp,
+        };
+        let events = EventLog::new(&home, &ro_host)
+            .read_all_readonly()
+            .expect("read_all_readonly");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "session.created");
     }
 }

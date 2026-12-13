@@ -725,9 +725,20 @@ impl<'a> EvidenceLog<'a> {
     }
 
     fn walk_raw_records(&self) -> Result<(Vec<Evidence>, usize, u64, BTreeSet<String>)> {
+        self.walk_raw_records_with(true)
+    }
+
+    fn walk_raw_records_with(
+        &self,
+        serve: bool,
+    ) -> Result<(Vec<Evidence>, usize, u64, BTreeSet<String>)> {
         let journal = Journal::new(self.home, self.host);
         let segments = journal.segments()?.len();
-        let log = journal.read(None, &|kind| kind == Kind::Evidence)?;
+        let log = if serve {
+            journal.read(None, &|kind| kind == Kind::Evidence)?
+        } else {
+            journal.peek(None, &|kind| kind == Kind::Evidence)?
+        };
         let legacy_limit = if log.cursor.is_some() {
             log.base.vs
         } else {
@@ -930,15 +941,16 @@ impl<'a> EvidenceLog<'a> {
     /// by id (lowest sequence wins). Fails closed on
     /// `journal.corrupt` or `record.chain_break`.
     pub fn records(&self) -> Result<Vec<Evidence>> {
-        let (raw, _, _, _) = self.walk_raw_records()?;
-        let mut seen = BTreeSet::new();
-        let mut collapsed = Vec::with_capacity(raw.len());
-        for record in raw {
-            if seen.insert(record.id.clone()) {
-                collapsed.push(record);
-            }
-        }
-        Ok(collapsed)
+        let (raw, _, _, _) = self.walk_raw_records_with(true)?;
+        Ok(collapse_records(raw))
+    }
+
+    /// Read-only equivalent of [`Self::records`] using [`Journal::peek`].
+    /// Performs zero writes or fsyncs and fails closed on `journal.corrupt`
+    /// or `record.chain_break`.
+    pub fn records_readonly(&self) -> Result<Vec<Evidence>> {
+        let (raw, _, _, _) = self.walk_raw_records_with(false)?;
+        Ok(collapse_records(raw))
     }
 
     /// Rebuild missing evidence index lines from verified `Kind::Evidence`
@@ -1242,6 +1254,17 @@ impl<'a> EvidenceLog<'a> {
     }
 }
 
+fn collapse_records(raw: Vec<Evidence>) -> Vec<Evidence> {
+    let mut seen = BTreeSet::new();
+    let mut collapsed = Vec::with_capacity(raw.len());
+    for record in raw {
+        if seen.insert(record.id.clone()) {
+            collapsed.push(record);
+        }
+    }
+    collapsed
+}
+
 fn body_field<'a>(body: &'a Value, name: &str) -> Option<&'a str> {
     body.get(name).and_then(Value::as_str)
 }
@@ -1336,4 +1359,58 @@ pub(crate) struct Line {
     pub(crate) seq: u64,
     pub(crate) prev: String,
     pub(crate) id: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use xqua_home::{Home, MapEnv};
+    use xqua_os_sim::{SimClock, SimFaults, SimFs};
+
+    use super::*;
+    use crate::test_support::ReadOnlyFs;
+
+    #[test]
+    fn records_readonly_performs_zero_writes_or_fsyncs() {
+        let fs = SimFs::new();
+        let clock = SimClock::new();
+        let fp = SimFaults::new();
+        let host = Host {
+            fs: &fs,
+            clock: &clock,
+            fp: &fp,
+        };
+        let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+        let home = Home::resolve(&env, &host).expect("home");
+        home.ensure(&host).expect("ensure");
+
+        let log = EvidenceLog::new(&home, &host);
+        let body = EvidenceBody {
+            v: 1,
+            kind: "action".into(),
+            actor: Actor {
+                session: "s1".into(),
+                ..Actor::default()
+            },
+            subject: Subject {
+                session: "s1".into(),
+                repos: Vec::new(),
+            },
+            body: json!({"ok": true}),
+            ..EvidenceBody::default()
+        };
+        let ev = log.append(body).expect("append");
+
+        let ro_fs = ReadOnlyFs(&fs);
+        let ro_host = Host {
+            fs: &ro_fs,
+            clock: &clock,
+            fp: &fp,
+        };
+        let records = EvidenceLog::new(&home, &ro_host)
+            .records_readonly()
+            .expect("records_readonly");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, ev.id);
+    }
 }

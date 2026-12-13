@@ -132,7 +132,10 @@ pub enum ReadPatchVerification {
     /// Every recorded entry matches current state and the capture is clean.
     Fresh,
     /// At least one entry changed or the capture itself cannot be trusted.
-    Stale { reason: String },
+    Stale {
+        reason: String,
+        path: Option<String>,
+    },
 }
 
 /// Result of hashing a single-level directory listing.
@@ -808,16 +811,19 @@ where
     if patch.v != READ_PATCH_VERSION {
         return Ok(ReadPatchVerification::Stale {
             reason: "version_mismatch".to_string(),
+            path: None,
         });
     }
     if patch.outside_root {
         return Ok(ReadPatchVerification::Stale {
             reason: "outside_root".to_string(),
+            path: None,
         });
     }
     if patch.racy {
         return Ok(ReadPatchVerification::Stale {
             reason: "racy_capture".to_string(),
+            path: None,
         });
     }
     let canonical_root = canonicalize_lenient(root);
@@ -839,10 +845,11 @@ where
             root.join(rel.as_str())
         };
         match entry {
-            ReadPatchEntry::File { blob, .. } => {
+            ReadPatchEntry::File { path, blob } => {
                 let Some(resolved) = resolve_contained(&candidate, &canonical_root, true) else {
                     return Ok(ReadPatchVerification::Stale {
                         reason: "file_changed".to_string(),
+                        path: Some(path.clone()),
                     });
                 };
                 match hash_file(&resolved)? {
@@ -850,22 +857,25 @@ where
                     _ => {
                         return Ok(ReadPatchVerification::Stale {
                             reason: "file_changed".to_string(),
+                            path: Some(path.clone()),
                         });
                     }
                 }
             }
-            ReadPatchEntry::Absent { .. } => {
+            ReadPatchEntry::Absent { path } => {
                 let st = file_stat(&candidate).map_err(|e| Error::from_io("readpatch.stat", e))?;
                 if st.is_some() {
                     return Ok(ReadPatchVerification::Stale {
                         reason: "absent_created".to_string(),
+                        path: Some(path.clone()),
                     });
                 }
             }
-            ReadPatchEntry::Dir { digest, .. } => {
+            ReadPatchEntry::Dir { path, digest } => {
                 let Some(resolved) = resolve_contained(&candidate, &canonical_root, false) else {
                     return Ok(ReadPatchVerification::Stale {
                         reason: "dir_changed".to_string(),
+                        path: Some(path.clone()),
                     });
                 };
                 match hash_dir(&resolved)? {
@@ -873,27 +883,31 @@ where
                     _ => {
                         return Ok(ReadPatchVerification::Stale {
                             reason: "dir_changed".to_string(),
+                            path: Some(path.clone()),
                         });
                     }
                 }
             }
-            ReadPatchEntry::DirExists { .. } => {
+            ReadPatchEntry::DirExists { path } => {
                 if resolve_contained(&candidate, &canonical_root, false).is_none() {
                     return Ok(ReadPatchVerification::Stale {
                         reason: "dir_missing".to_string(),
+                        path: Some(path.clone()),
                     });
                 }
             }
-            ReadPatchEntry::Symlink { target, .. } => {
+            ReadPatchEntry::Symlink { path, target } => {
                 let st = file_stat(&candidate).map_err(|e| Error::from_io("readpatch.stat", e))?;
                 let Some(st) = st else {
                     return Ok(ReadPatchVerification::Stale {
                         reason: "symlink_changed".to_string(),
+                        path: Some(path.clone()),
                     });
                 };
                 if !st.is_symlink {
                     return Ok(ReadPatchVerification::Stale {
                         reason: "symlink_changed".to_string(),
+                        path: Some(path.clone()),
                     });
                 }
                 let actual = match std::fs::read_link(&candidate) {
@@ -901,12 +915,14 @@ where
                     Err(_) => {
                         return Ok(ReadPatchVerification::Stale {
                             reason: "symlink_changed".to_string(),
+                            path: Some(path.clone()),
                         });
                     }
                 };
                 if actual.to_str() != Some(target.as_str()) {
                     return Ok(ReadPatchVerification::Stale {
                         reason: "symlink_changed".to_string(),
+                        path: Some(path.clone()),
                     });
                 }
             }
@@ -1411,7 +1427,8 @@ mod tests {
         assert_eq!(
             verify(&patch),
             ReadPatchVerification::Stale {
-                reason: "dir_missing".to_string()
+                reason: "dir_missing".to_string(),
+                path: Some("opt".to_string()),
             }
         );
         fs::create_dir(ws.join("opt")).expect("restore opt");
@@ -1422,7 +1439,8 @@ mod tests {
         assert_eq!(
             verify(&patch),
             ReadPatchVerification::Stale {
-                reason: "absent_created".to_string()
+                reason: "absent_created".to_string(),
+                path: Some("absent.cfg".to_string()),
             }
         );
         fs::remove_file(ws.join("absent.cfg")).expect("rm absent");
@@ -1433,7 +1451,8 @@ mod tests {
         assert_eq!(
             verify(&patch),
             ReadPatchVerification::Stale {
-                reason: "dir_changed".to_string()
+                reason: "dir_changed".to_string(),
+                path: Some("data".to_string()),
             }
         );
         fs::remove_file(ws.join("data/b.txt")).expect("rm b");
@@ -1447,7 +1466,8 @@ mod tests {
             assert_eq!(
                 verify(&patch),
                 ReadPatchVerification::Stale {
-                    reason: "symlink_changed".to_string()
+                    reason: "symlink_changed".to_string(),
+                    path: Some("dangling.txt".to_string()),
                 }
             );
         }
@@ -1945,7 +1965,45 @@ mod tests {
         assert_eq!(
             res,
             ReadPatchVerification::Stale {
-                reason: "file_changed".to_string()
+                reason: "file_changed".to_string(),
+                path: Some("test.sock".to_string()),
+            }
+        );
+
+        let version_bad = ReadPatch {
+            v: READ_PATCH_VERSION + 1,
+            ..fake_patch.clone()
+        };
+        assert_eq!(
+            verify_read_patch(&ws, &version_bad, &mut |_| Ok(None), &mut |_| Ok(None))
+                .expect("verify"),
+            ReadPatchVerification::Stale {
+                reason: "version_mismatch".to_string(),
+                path: None,
+            }
+        );
+        let outside_bad = ReadPatch {
+            outside_root: true,
+            ..fake_patch.clone()
+        };
+        assert_eq!(
+            verify_read_patch(&ws, &outside_bad, &mut |_| Ok(None), &mut |_| Ok(None))
+                .expect("verify"),
+            ReadPatchVerification::Stale {
+                reason: "outside_root".to_string(),
+                path: None,
+            }
+        );
+        let racy_bad = ReadPatch {
+            racy: true,
+            ..fake_patch
+        };
+        assert_eq!(
+            verify_read_patch(&ws, &racy_bad, &mut |_| Ok(None), &mut |_| Ok(None))
+                .expect("verify"),
+            ReadPatchVerification::Stale {
+                reason: "racy_capture".to_string(),
+                path: None,
             }
         );
 

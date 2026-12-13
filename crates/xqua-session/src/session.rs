@@ -1,9 +1,12 @@
 //! Session transitions, gate binding, landing, abandonment, and recovery.
 
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 use serde_json::{Value, json};
-use xqua_cas::{Cas, RootId, hash::checkout_id};
+use xqua_cas::{Cas, RootId, TreeHash, hash::checkout_id};
 use xqua_git::{CheckoutId, Git, GitStore, MAX_RECONCILE_SCAN, RepoId, RepoMeta};
 use xqua_home::Home;
 use xqua_os::{Error, Host, LockMode, Result, lock_with};
@@ -18,10 +21,17 @@ use xqua_workspace::{
 
 use crate::{
     model::{
-        Alloc, AllocEntry, Effect, Pending, ReconcileMode, RepoReconcile, RepoRecord, SessionId,
-        SessionKind, SessionRecord, SessionState, effects_for, validate_slug,
+        Alloc, AllocEntry, Effect, ForkOrigin, ForkRequest, Pending, ReconcileMode, RepoReconcile,
+        RepoRecord, RepoSnapshot, SessionId, SessionKind, SessionRecord, SessionSnapshot,
+        SessionState, SessionStats, SnapshotId, effects_for, validate_slug,
+        validate_snapshot_label,
     },
     record::{CreationRequest, SessionFiles},
+    snapshot::{
+        MAX_SNAPSHOTS_PER_SESSION, OverlayEntry, apply_repo_overlay, capture_repo_overlay,
+        parse_overlay_manifest, verify_repo_snapshot_preflight,
+    },
+    stats::compute_stats,
 };
 
 /// A request to create a session.
@@ -488,14 +498,483 @@ impl<'a> Sessions<'a> {
         self.load_sid(&id)
     }
 
+    /// Capture an immutable O(dirty) CAS snapshot of a work session.
+    pub fn snapshot(
+        &self,
+        id: &str,
+        snapshot_id: Option<&str>,
+        label: Option<&str>,
+    ) -> Result<SessionSnapshot> {
+        let id = SessionId::parse(id.to_string())?;
+        let snap_id = match snapshot_id {
+            Some(value) => SnapshotId::parse(value.to_string())?,
+            None => SnapshotId::generate(self.host.clock.wall_ms())?,
+        };
+        let label = match label {
+            Some(text) => {
+                validate_snapshot_label(text)?;
+                Some(text.to_string())
+            }
+            None => None,
+        };
+        let record = self.load_sid(&id)?;
+        if record.kind != SessionKind::Work
+            || !matches!(
+                record.state,
+                SessionState::Created | SessionState::Active | SessionState::Gated
+            )
+        {
+            return Err(invalid_transition(&record, "snapshot"));
+        }
+        if self.files.read_pending(&id)?.is_some() {
+            return Err(Error::operational(
+                "session.interrupted",
+                format!(
+                    "session {} has a pending transition; run session recover",
+                    id.as_str()
+                ),
+            ));
+        }
+        if self.files.snapshot_count(&id)? >= MAX_SNAPSHOTS_PER_SESSION {
+            return Err(Error::operational(
+                "session.snapshot_limit",
+                format!(
+                    "session {} reached the {MAX_SNAPSHOTS_PER_SESSION} snapshot limit",
+                    id.as_str()
+                ),
+            ));
+        }
+        if self.files.snapshot_exists(&id, &snap_id) {
+            return Err(Error::usage(
+                "session.snapshot_exists",
+                format!(
+                    "snapshot {} already exists for session {}",
+                    snap_id.as_str(),
+                    id.as_str()
+                ),
+            ));
+        }
+        let _inflight = self
+            .files
+            .try_lock_snapshot_inflight(&id, &snap_id)?
+            .ok_or_else(|| {
+                Error::usage(
+                    "session.snapshot_exists",
+                    format!(
+                        "snapshot {} already exists for session {}",
+                        snap_id.as_str(),
+                        id.as_str()
+                    ),
+                )
+            })?;
+        if self.files.snapshot_exists(&id, &snap_id) {
+            return Err(Error::usage(
+                "session.snapshot_exists",
+                format!(
+                    "snapshot {} already exists for session {}",
+                    snap_id.as_str(),
+                    id.as_str()
+                ),
+            ));
+        }
+
+        self.events()
+            .append(
+                "session.snapshot.requested",
+                self.actor(id.as_str()),
+                self.subject(&record),
+                json!({"snapshot_id": snap_id.as_str()}),
+            )
+            .map_err(|error| {
+                Error::operational(
+                    "event.append_failed",
+                    format!(
+                        "snapshot aborted, requested event failed: {}",
+                        error.message
+                    ),
+                )
+            })?;
+
+        let cas = self.cas();
+        let git = self.git();
+        let mut pinned_refs: Vec<(RepoMeta, String)> = Vec::new();
+        let mut cas_root: Option<RootId> = None;
+
+        let outcome: Result<SessionSnapshot> = (|| {
+            let mut repos = record.repos.clone();
+            repos.sort_by(|a, b| a.repo_id.cmp(&b.repo_id));
+            let mut repo_snaps = Vec::with_capacity(repos.len());
+            let mut metas = Vec::with_capacity(repos.len());
+            let mut tree_hashes = Vec::new();
+            for repo in &repos {
+                let repo_id = RepoId::parse(repo.repo_id.clone())?;
+                let meta = git.open_meta(&repo_id)?;
+                let snap = capture_repo_overlay(&cas, &git, self.host.fs, repo)?;
+                if let Some(tree) = &snap.overlay_tree {
+                    tree_hashes.push(tree.clone());
+                }
+                repo_snaps.push(snap);
+                metas.push(meta);
+            }
+            self.step("session.snapshot.1")?;
+
+            if !tree_hashes.is_empty() {
+                let root =
+                    RootId::parse(format!("session-snap-{}-{}", id.as_str(), snap_id.as_str()))?;
+                cas.retain_trees(&root, &tree_hashes)?;
+                cas_root = Some(root);
+            }
+            self.step("session.snapshot.2")?;
+
+            let ref_name = format!("refs/xqua/snapshots/{}/{}", id.as_str(), snap_id.as_str());
+            for (meta, repo_snap) in metas.iter().zip(&repo_snaps) {
+                git.pin_ref(meta, &ref_name, &repo_snap.head_commit)?;
+                pinned_refs.push((meta.clone(), ref_name.clone()));
+            }
+            self.step("session.snapshot.3")?;
+
+            let snap = {
+                let _lock = self.files.lock(&id)?;
+                let stored = self.load_sid(&id)?;
+                if stored.kind != SessionKind::Work
+                    || !matches!(
+                        stored.state,
+                        SessionState::Created | SessionState::Active | SessionState::Gated
+                    )
+                {
+                    return Err(invalid_transition(&stored, "snapshot"));
+                }
+                if self.files.read_pending(&id)?.is_some() {
+                    return Err(Error::operational(
+                        "session.interrupted",
+                        format!(
+                            "session {} has a pending transition; run session recover",
+                            id.as_str()
+                        ),
+                    ));
+                }
+                if self.files.snapshot_exists(&id, &snap_id) {
+                    return Err(Error::usage(
+                        "session.snapshot_exists",
+                        format!(
+                            "snapshot {} already exists for session {}",
+                            snap_id.as_str(),
+                            id.as_str()
+                        ),
+                    ));
+                }
+                let snap = SessionSnapshot {
+                    schema: 1,
+                    id: snap_id.as_str().to_string(),
+                    session_id: id.as_str().to_string(),
+                    label: label.clone(),
+                    created_at: self.now(),
+                    repos: repo_snaps,
+                };
+                self.files.write_snapshot(&id, &snap)?;
+                snap
+            };
+            Ok(snap)
+        })();
+
+        match outcome {
+            Ok(snap) => {
+                self.events()
+                    .append(
+                        "session.snapshot.completed",
+                        self.actor(id.as_str()),
+                        self.subject(&record),
+                        json!({"snapshot_id": snap.id}),
+                    )
+                    .map_err(|error| {
+                        Error::invariant(
+                            "event.append_failed",
+                            format!("snapshot kept, event failed: {}", error.message),
+                        )
+                    })?;
+                Ok(snap)
+            }
+            Err(error) => {
+                if !is_crash(&error)
+                    && error.code != "session.snapshot_exists"
+                    && !self.files.snapshot_exists(&id, &snap_id)
+                {
+                    for (meta, ref_name) in &pinned_refs {
+                        let _ = git.delete_ref(meta, ref_name);
+                    }
+                    if let Some(root) = &cas_root {
+                        let _ = cas.release(root);
+                    }
+                    let _ = self.events().append(
+                        "session.snapshot.failed",
+                        self.actor(id.as_str()),
+                        self.subject(&record),
+                        json!({"snapshot_id": snap_id.as_str(), "error": error.code}),
+                    );
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// List all snapshots recorded for a session, sorted chronologically ascending.
+    pub fn snapshots(&self, id: &str) -> Result<Vec<SessionSnapshot>> {
+        let id = SessionId::parse(id.to_string())?;
+        let _ = self.load_sid(&id)?;
+        self.files.list_snapshots(&id)
+    }
+
+    /// Restore an `Active` work session's worktrees to a recorded snapshot while preserving gitignored caches.
+    pub fn restore(&self, id: &str, snapshot_id: &str) -> Result<SessionRecord> {
+        let id = SessionId::parse(id.to_string())?;
+        let snap_id = SnapshotId::parse(snapshot_id.to_string())?;
+        let record = self.load_sid(&id)?;
+        if record.kind != SessionKind::Work || record.state != SessionState::Active {
+            return Err(invalid_transition(&record, "restore"));
+        }
+        if self.files.read_pending(&id)?.is_some() {
+            return Err(Error::operational(
+                "session.interrupted",
+                format!(
+                    "session {} has a pending transition; run session recover",
+                    id.as_str()
+                ),
+            ));
+        }
+        let snap = self.files.read_snapshot(&id, &snap_id)?;
+        if snap.session_id != record.id {
+            return Err(Error::invariant(
+                "session.snapshot_corrupt",
+                format!(
+                    "snapshot {} belongs to session {}, not {}",
+                    snap_id.as_str(),
+                    snap.session_id,
+                    record.id
+                ),
+            ));
+        }
+        let cas = self.cas();
+        let git = self.git();
+        let plan = build_restore_plan(&cas, &git, &record, &snap)?;
+
+        self.events()
+            .append(
+                "session.restore.requested",
+                self.actor(id.as_str()),
+                self.subject(&record),
+                json!({"snapshot_id": snap_id.as_str()}),
+            )
+            .map_err(|error| {
+                Error::operational(
+                    "event.append_failed",
+                    format!("restore aborted, requested event failed: {}", error.message),
+                )
+            })?;
+
+        self.step("session.restore.1")?;
+
+        let phase_b: Result<SessionRecord> = (|| {
+            let _lock = self.files.lock(&id)?;
+            let mut stored = self.load_sid(&id)?;
+            if stored.kind != SessionKind::Work || stored.state != SessionState::Active {
+                return Err(invalid_transition(&stored, "restore"));
+            }
+            if self.files.read_pending(&id)?.is_some() {
+                return Err(Error::operational(
+                    "session.interrupted",
+                    format!(
+                        "session {} has a pending transition; run session recover",
+                        id.as_str()
+                    ),
+                ));
+            }
+            for (repo_snap, entries) in &plan {
+                let repo_rec = stored
+                    .repos
+                    .iter_mut()
+                    .find(|repo| repo.repo_id == repo_snap.repo_id)
+                    .ok_or_else(|| {
+                        Error::invariant(
+                            "session.snapshot_corrupt",
+                            format!("repo {} missing from session record", repo_snap.repo_id),
+                        )
+                    })?;
+                let wt = PathBuf::from(&repo_rec.worktree);
+                apply_repo_overlay(
+                    self.host,
+                    &cas,
+                    &git,
+                    &wt,
+                    &repo_rec.branch,
+                    &repo_snap.head_commit,
+                    &repo_snap.deleted,
+                    entries,
+                )?;
+                let (commit, tree) = git.head(&wt)?;
+                if commit != repo_snap.head_commit || tree != repo_snap.head_tree {
+                    return Err(Error::invariant(
+                        "session.snapshot_missing_commit",
+                        format!(
+                            "restored HEAD ({commit}, {tree}) does not match snapshot ({}, {})",
+                            repo_snap.head_commit, repo_snap.head_tree
+                        ),
+                    ));
+                }
+                repo_rec.commit = commit;
+                repo_rec.tree = tree;
+                repo_rec.high_risk_paths.clear();
+            }
+            self.step("session.restore.2")?;
+            stored.updated_at = self.now();
+            self.files.write(&stored)?;
+            Ok(stored)
+        })();
+
+        match phase_b {
+            Ok(updated) => {
+                self.events()
+                    .append(
+                        "session.restore.completed",
+                        self.actor(id.as_str()),
+                        self.subject(&updated),
+                        json!({"snapshot_id": snap_id.as_str()}),
+                    )
+                    .map_err(|error| {
+                        Error::invariant(
+                            "event.append_failed",
+                            format!("restore kept, event failed: {}", error.message),
+                        )
+                    })?;
+                Ok(updated)
+            }
+            Err(error) => {
+                if !is_crash(&error) {
+                    let _ = self.events().append(
+                        "session.restore.failed",
+                        self.actor(id.as_str()),
+                        self.subject(&record),
+                        json!({"snapshot_id": snap_id.as_str(), "error": error.code}),
+                    );
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Fork a work session from its live dirty worktrees or from a snapshot, preserving
+    /// workspace pin lineage (`base_ref`, `base_commit`) with zero parent mutation.
+    pub fn fork(&self, id: &str, request: ForkRequest) -> Result<SessionRecord> {
+        let parent_id = SessionId::parse(id.to_string())?;
+        validate_slug(&request.slug)?;
+        let from_snap_id = match request.from_snapshot.as_deref() {
+            Some(value) => Some(SnapshotId::parse(value.to_string())?),
+            None => None,
+        };
+        let parent = self.load_sid(&parent_id)?;
+        if parent.kind != SessionKind::Work
+            || !matches!(
+                parent.state,
+                SessionState::Created | SessionState::Active | SessionState::Gated
+            )
+        {
+            return Err(invalid_transition(&parent, "fork"));
+        }
+        if self.files.read_pending(&parent_id)?.is_some() {
+            return Err(Error::operational(
+                "session.interrupted",
+                format!(
+                    "session {} has a pending transition; run session recover",
+                    parent_id.as_str()
+                ),
+            ));
+        }
+
+        let cas = self.cas();
+        let git = self.git();
+        let sources = self.capture_fork_sources(&cas, &git, &parent, from_snap_id.as_ref())?;
+
+        let new_id = SessionId::parse(
+            xqua_os::random_16_hex().map_err(|error| Error::from_io("session.id", error))?,
+        )?;
+        self.files.ensure_dir(&new_id)?;
+        let actor = self.actor(new_id.as_str());
+        let subject = Subject {
+            session: new_id.as_str().to_string(),
+            repos: Vec::new(),
+        };
+        self.events()
+            .append(
+                "session.fork.requested",
+                actor.clone(),
+                subject.clone(),
+                json!({
+                    "parent_id": parent.id,
+                    "snapshot_id": request.from_snapshot,
+                    "slug": request.slug,
+                }),
+            )
+            .map_err(|error| {
+                Error::operational(
+                    "event.append_failed",
+                    format!("fork aborted, requested event failed: {}", error.message),
+                )
+            })?;
+
+        match self.fork_inner(&new_id, &parent, &request, &sources) {
+            Ok(record) => {
+                self.events()
+                    .append(
+                        "session.fork.completed",
+                        self.actor(new_id.as_str()),
+                        self.subject(&record),
+                        json!({
+                            "id": record.id,
+                            "parent_id": parent.id,
+                            "snapshot_id": request.from_snapshot,
+                        }),
+                    )
+                    .map_err(|error| {
+                        Error::invariant(
+                            "event.append_failed",
+                            format!("fork kept, event failed: {}", error.message),
+                        )
+                    })?;
+                if request.open {
+                    return self.open(new_id.as_str());
+                }
+                Ok(record)
+            }
+            Err(error) => {
+                if !is_crash(&error) {
+                    let _ = self.rollback_failed_fork(&new_id, &sources);
+                    let _ = self.events().append(
+                        "session.fork.failed",
+                        actor,
+                        subject,
+                        json!({"parent_id": parent.id, "error": error.code}),
+                    );
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Compute pure read-only, lock-free, integer-only telemetry for a session.
+    pub fn stats(&self, id: &str) -> Result<SessionStats> {
+        let id = SessionId::parse(id.to_string())?;
+        let record = self.load_sid(&id)?;
+        compute_stats(self.home, self.host, &self.files, &id, &record)
+    }
+
     /// Resume a transition from its pending target.
     pub fn recover(&self, id: &str) -> Result<Recovery> {
         let id = SessionId::parse(id.to_string())?;
         let Some(record) = self.files.read(&id)? else {
-            // Only a directory carrying a pending target is a pending-new
-            // session. An alloc-only orphan or an empty directory is left in
-            // place and surfaced by `session ls`.
+            // Only a directory carrying a pending target or creation request is a
+            // pending-new session. An alloc-only orphan or an empty directory is
+            // left in place and surfaced by `session ls`.
             if self.files.read_pending(&id)?.is_some() || self.files.read_request(&id)?.is_some() {
+                self.sweep_pending_new_orphans(&id)?;
                 self.files.trash_dir(&id)?;
                 return Ok(Recovery::RemovedPendingNew {
                     id: id.as_str().to_string(),
@@ -512,7 +991,8 @@ impl<'a> Sessions<'a> {
             }
         }
         let pending = self.files.read_pending(&id)?;
-        if pending.is_none() && record.state.is_terminal() {
+        if pending.is_none() {
+            self.sweep_session_orphans(&id, &record)?;
             return Ok(Recovery::Completed(record));
         }
         self.begin("session.recover", &record)?;
@@ -599,8 +1079,14 @@ impl<'a> Sessions<'a> {
             }
             let current = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
             if current.state == target || target.is_terminal() {
-                let _lock = self.files.lock(&id)?;
-                self.files.remove_pending(&id)?;
+                {
+                    let _lock = self.files.lock(&id)?;
+                    self.files.remove_pending(&id)?;
+                    if current.forked_from.is_some() {
+                        let _ = self.files.remove_alloc(&id);
+                    }
+                }
+                self.sweep_session_orphans(&id, &current)?;
             }
             Ok(())
         })();
@@ -749,6 +1235,7 @@ impl<'a> Sessions<'a> {
             repos: Vec::new(),
             landed_repos: Vec::new(),
             reviewed: Vec::new(),
+            forked_from: None,
         };
         {
             let _lock = self.files.lock(id)?;
@@ -930,6 +1417,9 @@ impl<'a> Sessions<'a> {
                 branch,
                 base_ref,
                 base_commit,
+                start_commit: None,
+                overlay_tree: None,
+                deleted: Vec::new(),
             });
         }
         Ok(entries)
@@ -980,14 +1470,38 @@ impl<'a> Sessions<'a> {
 
     fn materialize(&self, alloc: &Alloc) -> Result<Vec<RepoRecord>> {
         let git = self.git();
+        let cas = self.cas();
         let checkouts = self.workspaces().checkouts();
         let mut repos = Vec::new();
         for entry in &alloc.worktrees {
             let entry_id = RepoId::parse(entry.repo_id.clone())?;
             let meta = git.open_meta(&entry_id)?;
             let path = PathBuf::from(&entry.path);
+            let initial_commit = entry.start_commit.as_deref().unwrap_or(&entry.base_commit);
             if self.host.fs.metadata(&path).is_err() || git.head(&path).is_err() {
-                git.worktree_add(&meta, &path, &entry.branch, &entry.base_commit)?;
+                git.worktree_add(&meta, &path, &entry.branch, initial_commit)?;
+            }
+            if entry.start_commit.is_some()
+                || entry.overlay_tree.is_some()
+                || !entry.deleted.is_empty()
+            {
+                let overlay_entries = if let Some(tree_str) = entry.overlay_tree.as_deref() {
+                    let tree_hash = TreeHash::parse(tree_str.to_string())?;
+                    let manifest = cas.get_tree(&tree_hash)?;
+                    parse_overlay_manifest(&manifest)?
+                } else {
+                    Vec::new()
+                };
+                apply_repo_overlay(
+                    self.host,
+                    &cas,
+                    &git,
+                    &path,
+                    &entry.branch,
+                    initial_commit,
+                    &entry.deleted,
+                    &overlay_entries,
+                )?;
             }
             let (commit, tree) = git.head(&path)?;
             checkouts.register(&CheckoutRecord {
@@ -1572,19 +2086,41 @@ impl<'a> Sessions<'a> {
     fn cleanup(&self, record: &SessionRecord) -> Result<()> {
         let id = SessionId::parse(record.id.clone())?;
         let mut failed: Option<Error> = None;
-        if let Ok(root) = RootId::parse(format!("session-{}", record.id)) {
-            match self.cas().release(&root) {
-                Ok(()) => {}
-                // A retried cleanup finds the root already released.
-                Err(error) if error.code == "cas.no_root" => {}
-                Err(error) => {
+        match self.cas().lock_roots() {
+            Ok(guard) => {
+                if let Ok(root) = RootId::parse(format!("session-{}", record.id))
+                    && let Err(error) = guard.release(&root)
+                {
                     failed.get_or_insert(error);
                 }
+                if let Ok(fork_root) = RootId::parse(format!("session-fork-{}", record.id))
+                    && let Err(error) = guard.release(&fork_root)
+                {
+                    failed.get_or_insert(error);
+                }
+                let snap_prefix = format!("session-snap-{}-", record.id);
+                match guard.list_with_prefix(&snap_prefix) {
+                    Ok(snap_roots) => {
+                        for snap_root in snap_roots {
+                            if let Err(error) = guard.release(&snap_root) {
+                                failed.get_or_insert(error);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        failed.get_or_insert(error);
+                    }
+                }
+            }
+            Err(error) => {
+                failed.get_or_insert(error);
             }
         }
         let git = self.git();
         let checkouts = self.workspaces().checkouts();
         let trash = self.home.path("state/trash");
+        let snap_ref_prefix = format!("refs/xqua/snapshots/{}/", record.id);
+        let fork_ref_prefix = format!("refs/xqua/forks/{}/", record.id);
         for repo in &record.repos {
             match CheckoutId::parse(repo.checkout_id.clone()) {
                 Ok(checkout_id) => {
@@ -1605,6 +2141,12 @@ impl<'a> Sessions<'a> {
             match RepoId::parse(repo.repo_id.clone()) {
                 Ok(repo_id) => {
                     if let Ok(Some(meta)) = git.load_meta(&repo_id) {
+                        if let Err(error) = git.delete_refs_with_prefix(&meta, &snap_ref_prefix) {
+                            failed.get_or_insert(error);
+                        }
+                        if let Err(error) = git.delete_refs_with_prefix(&meta, &fork_ref_prefix) {
+                            failed.get_or_insert(error);
+                        }
                         if let Err(error) = git.prune(&meta) {
                             failed.get_or_insert(error);
                         }
@@ -1687,6 +2229,14 @@ impl<'a> Sessions<'a> {
                 "session.record_corrupt",
                 "signing_required is true but trusted_keys is empty",
             ));
+        }
+        if let Some(forked) = &record.forked_from {
+            SessionId::parse(forked.session_id.clone())
+                .map_err(|error| Error::invariant("session.record_corrupt", error.message))?;
+            if let Some(snap_id) = &forked.snapshot_id {
+                SnapshotId::parse(snap_id.clone())
+                    .map_err(|error| Error::invariant("session.record_corrupt", error.message))?;
+            }
         }
         let prefix = format!("session/{}/{}", record.id, record.slug);
         for repo in &record.repos {
@@ -1855,9 +2405,390 @@ impl<'a> Sessions<'a> {
         Cas::new(self.home, self.host)
     }
 
+    fn capture_fork_sources(
+        &self,
+        cas: &Cas<'_>,
+        git: &Git<'_>,
+        parent: &SessionRecord,
+        from_snap_id: Option<&SnapshotId>,
+    ) -> Result<Vec<ForkSource>> {
+        let mut parent_repos = parent.repos.clone();
+        parent_repos.sort_by(|a, b| a.repo_id.cmp(&b.repo_id));
+
+        if let Some(snap_id) = from_snap_id {
+            let parent_sid = SessionId::parse(parent.id.clone())?;
+            let snap = self.files.read_snapshot(&parent_sid, snap_id)?;
+            if snap.session_id != parent.id {
+                return Err(Error::invariant(
+                    "session.snapshot_corrupt",
+                    format!(
+                        "snapshot {} belongs to session {}, not {}",
+                        snap_id.as_str(),
+                        snap.session_id,
+                        parent.id
+                    ),
+                ));
+            }
+            let verified = build_restore_plan(cas, git, parent, &snap)?;
+            let mut out = Vec::with_capacity(parent_repos.len());
+            for (repo, (repo_snap, _entries)) in parent_repos.iter().zip(verified) {
+                out.push(ForkSource {
+                    repo_id: repo.repo_id.clone(),
+                    label: worktree_label(repo),
+                    base_ref: repo.base_ref.clone(),
+                    base_commit: repo.base_commit.clone(),
+                    head_commit: repo_snap.head_commit,
+                    overlay_tree: repo_snap.overlay_tree,
+                    deleted: repo_snap.deleted,
+                });
+            }
+            return Ok(out);
+        }
+
+        let mut out = Vec::with_capacity(parent_repos.len());
+        for repo in &parent_repos {
+            let repo_snap = capture_repo_overlay(cas, git, self.host.fs, repo)?;
+            out.push(ForkSource {
+                repo_id: repo.repo_id.clone(),
+                label: worktree_label(repo),
+                base_ref: repo.base_ref.clone(),
+                base_commit: repo.base_commit.clone(),
+                head_commit: repo_snap.head_commit,
+                overlay_tree: repo_snap.overlay_tree,
+                deleted: repo_snap.deleted,
+            });
+        }
+        Ok(out)
+    }
+
+    fn fork_inner(
+        &self,
+        new_id: &SessionId,
+        parent: &SessionRecord,
+        request: &ForkRequest,
+        sources: &[ForkSource],
+    ) -> Result<SessionRecord> {
+        {
+            let _lock = self.files.lock(new_id)?;
+            self.files.write_pending(
+                new_id,
+                &Pending {
+                    target: SessionState::Created,
+                    effects: effects_for(SessionState::Created),
+                    started_at: self.now(),
+                },
+            )?;
+        }
+
+        let branch = format!("session/{}/{}", new_id.as_str(), request.slug);
+        let mut worktrees = Vec::with_capacity(sources.len());
+        let mut tree_hashes = Vec::new();
+        for src in sources {
+            let wt_path = self.files.dir(new_id).join(&src.label);
+            let path = wt_path.to_string_lossy().into_owned();
+            if let Some(tree) = &src.overlay_tree {
+                tree_hashes.push(tree.clone());
+            }
+            worktrees.push(AllocEntry {
+                repo_id: src.repo_id.clone(),
+                checkout_id: checkout_id(&src.repo_id, &path),
+                path,
+                branch: branch.clone(),
+                base_ref: src.base_ref.clone(),
+                base_commit: src.base_commit.clone(),
+                start_commit: Some(src.head_commit.clone()),
+                overlay_tree: src.overlay_tree.as_ref().map(|t| t.as_str().to_string()),
+                deleted: src.deleted.clone(),
+            });
+        }
+        let alloc = Alloc {
+            created_at: self.now(),
+            worktrees,
+        };
+        {
+            let _lock = self.files.lock(new_id)?;
+            self.files.write_alloc(new_id, &alloc)?;
+        }
+
+        let cas = self.cas();
+        if !tree_hashes.is_empty() {
+            let fork_root = RootId::parse(format!("session-fork-{}", new_id.as_str()))?;
+            cas.retain_trees(&fork_root, &tree_hashes)?;
+        }
+        let git = self.git();
+        for (idx, src) in sources.iter().enumerate() {
+            let repo_id = RepoId::parse(src.repo_id.clone())?;
+            let meta = git.open_meta(&repo_id)?;
+            let fork_ref = format!("refs/xqua/forks/{}/{idx}", new_id.as_str());
+            git.pin_ref(&meta, &fork_ref, &src.head_commit)?;
+        }
+        self.step("session.fork.1")?;
+
+        let mut record = SessionRecord {
+            schema: 1,
+            id: new_id.as_str().to_string(),
+            slug: request.slug.clone(),
+            kind: SessionKind::Work,
+            state: SessionState::Created,
+            created_at: self.now(),
+            updated_at: self.now(),
+            workspace: parent.workspace.clone(),
+            required_gates: parent.required_gates.clone(),
+            protected_globs: parent.protected_globs.clone(),
+            high_risk_globs: parent.high_risk_globs.clone(),
+            signing_required: parent.signing_required,
+            trusted_keys: parent.trusted_keys.clone(),
+            repos: Vec::new(),
+            landed_repos: Vec::new(),
+            reviewed: Vec::new(),
+            forked_from: Some(ForkOrigin {
+                session_id: parent.id.clone(),
+                snapshot_id: request.from_snapshot.clone(),
+            }),
+        };
+        {
+            let _lock = self.files.lock(new_id)?;
+            self.files.write(&record)?;
+        }
+        self.step("session.fork.2")?;
+        self.step("session.fork.3")?;
+
+        record.repos = self.materialize(&alloc)?;
+
+        let root = RootId::parse(format!("session-{}", new_id.as_str()))?;
+        cas.retain(&root, &[])?;
+        self.step("session.fork.4")?;
+
+        {
+            let _lock = self.files.lock(new_id)?;
+            record.updated_at = self.now();
+            self.files.write(&record)?;
+            self.files.remove_pending(new_id)?;
+            self.files.remove_alloc(new_id)?;
+        }
+
+        let _ = self.release_fork_pins(new_id, sources);
+        Ok(record)
+    }
+
+    fn release_fork_pins(&self, id: &SessionId, sources: &[ForkSource]) -> Result<()> {
+        if let Ok(fork_root) = RootId::parse(format!("session-fork-{}", id.as_str())) {
+            match self.cas().release(&fork_root) {
+                Ok(()) => {}
+                Err(error) if error.code == "cas.no_root" => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let git = self.git();
+        let prefix = format!("refs/xqua/forks/{}/", id.as_str());
+        for src in sources {
+            if let Ok(repo_id) = RepoId::parse(src.repo_id.clone())
+                && let Ok(Some(meta)) = git.load_meta(&repo_id)
+            {
+                git.delete_refs_with_prefix(&meta, &prefix)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn rollback_failed_fork(&self, new_id: &SessionId, sources: &[ForkSource]) -> Result<()> {
+        let git = self.git();
+        let checkouts = self.workspaces().checkouts();
+        let trash = self.home.path("state/trash");
+        if let Ok(Some(alloc)) = self.files.read_alloc(new_id) {
+            for entry in &alloc.worktrees {
+                if let Ok(cid) = CheckoutId::parse(entry.checkout_id.clone()) {
+                    let _ = checkouts.remove(&cid);
+                }
+                let wt = PathBuf::from(&entry.path);
+                if self.host.fs.metadata(&wt).is_ok() {
+                    let _ = xqua_os::trash(self.host.fs, &wt, &trash);
+                }
+                if let Ok(repo_id) = RepoId::parse(entry.repo_id.clone())
+                    && let Ok(Some(meta)) = git.load_meta(&repo_id)
+                {
+                    let _ = git.prune(&meta);
+                    let _ = git.delete_branch(&meta, &entry.branch);
+                }
+            }
+        }
+        if let Ok(guard) = self.cas().lock_roots() {
+            if let Ok(root) = RootId::parse(format!("session-{}", new_id.as_str())) {
+                let _ = guard.release(&root);
+            }
+            if let Ok(fork_root) = RootId::parse(format!("session-fork-{}", new_id.as_str())) {
+                let _ = guard.release(&fork_root);
+            }
+        }
+        let _ = self.release_fork_pins(new_id, sources);
+        self.files.trash_dir(new_id)
+    }
+
+    fn sweep_pending_new_orphans(&self, id: &SessionId) -> Result<()> {
+        let cas = self.cas();
+        let guard = cas.lock_roots()?;
+        if let Ok(root) = RootId::parse(format!("session-{}", id.as_str())) {
+            guard.release(&root)?;
+        }
+        if let Ok(fork_root) = RootId::parse(format!("session-fork-{}", id.as_str())) {
+            guard.release(&fork_root)?;
+        }
+        let snap_prefix = format!("session-snap-{}-", id.as_str());
+        for snap_root in guard.list_with_prefix(&snap_prefix)? {
+            guard.release(&snap_root)?;
+        }
+        drop(guard);
+
+        let git = self.git();
+        let fork_ref_prefix = format!("refs/xqua/forks/{}/", id.as_str());
+        let snap_ref_prefix = format!("refs/xqua/snapshots/{}/", id.as_str());
+        for meta in git.list_metas()? {
+            git.delete_refs_with_prefix(&meta, &fork_ref_prefix)?;
+            git.delete_refs_with_prefix(&meta, &snap_ref_prefix)?;
+        }
+        Ok(())
+    }
+
+    fn sweep_session_orphans(&self, id: &SessionId, record: &SessionRecord) -> Result<()> {
+        let clean_fork = record.state.is_terminal() || self.files.read_alloc(id)?.is_none();
+        let cas = self.cas();
+        let snap_prefix = format!("session-snap-{}-", id.as_str());
+        {
+            let guard = cas.lock_roots()?;
+            for root in guard.list_with_prefix(&snap_prefix)? {
+                let snap_id_str = &root.as_str()[snap_prefix.len()..];
+                if !self.should_preserve_snapshot(id, snap_id_str) {
+                    guard.release(&root)?;
+                }
+            }
+            if clean_fork
+                && let Ok(fork_root) = RootId::parse(format!("session-fork-{}", id.as_str()))
+            {
+                guard.release(&fork_root)?;
+            }
+        }
+
+        let git = self.git();
+        let snap_ref_prefix = format!("refs/xqua/snapshots/{}/", id.as_str());
+        let fork_ref_prefix = format!("refs/xqua/forks/{}/", id.as_str());
+        let metas: Vec<RepoMeta> = if record.repos.is_empty() {
+            git.list_metas()?
+        } else {
+            let mut out = Vec::new();
+            for repo in &record.repos {
+                let repo_id = RepoId::parse(repo.repo_id.clone())?;
+                if let Some(meta) = git.load_meta(&repo_id)? {
+                    out.push(meta);
+                }
+            }
+            out
+        };
+        for meta in &metas {
+            for (full_ref, _oid) in git.list_refs_with_prefix(meta, &snap_ref_prefix)? {
+                let snap_id_str = full_ref.strip_prefix(&snap_ref_prefix).unwrap_or("");
+                if !snap_id_str.is_empty() && !self.should_preserve_snapshot(id, snap_id_str) {
+                    git.delete_ref(meta, &full_ref)?;
+                }
+            }
+            if clean_fork {
+                git.delete_refs_with_prefix(meta, &fork_ref_prefix)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn should_preserve_snapshot(&self, id: &SessionId, snap_id_str: &str) -> bool {
+        let Ok(snap_id) = SnapshotId::parse(snap_id_str.to_string()) else {
+            return false;
+        };
+        if self.files.snapshot_exists(id, &snap_id) {
+            return true;
+        }
+        if self
+            .host
+            .fs
+            .metadata(&self.files.snapshot_inflight_lock_path(id, &snap_id))
+            .is_ok()
+            && matches!(
+                self.files.try_lock_snapshot_inflight(id, &snap_id),
+                Ok(None)
+            )
+        {
+            return true;
+        }
+        self.files.snapshot_exists(id, &snap_id)
+    }
+
     fn now(&self) -> String {
         self.host.clock.wall_ms().to_string()
     }
+}
+
+struct ForkSource {
+    repo_id: String,
+    label: String,
+    base_ref: String,
+    base_commit: String,
+    head_commit: String,
+    overlay_tree: Option<TreeHash>,
+    deleted: Vec<String>,
+}
+
+fn worktree_label(repo: &RepoRecord) -> String {
+    Path::new(&repo.worktree)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("repo-{}", &repo.repo_id[..8]))
+}
+
+fn build_restore_plan(
+    cas: &Cas<'_>,
+    git: &Git<'_>,
+    record: &SessionRecord,
+    snap: &SessionSnapshot,
+) -> Result<Vec<(RepoSnapshot, Vec<OverlayEntry>)>> {
+    if snap.repos.len() != record.repos.len() {
+        return Err(Error::invariant(
+            "session.snapshot_corrupt",
+            format!(
+                "snapshot {} has {} repos, expected {}",
+                snap.id,
+                snap.repos.len(),
+                record.repos.len()
+            ),
+        ));
+    }
+    let mut sorted_record_repos = record.repos.clone();
+    sorted_record_repos.sort_by(|a, b| a.repo_id.cmp(&b.repo_id));
+    let mut seen_repos = BTreeSet::new();
+    let mut plan = Vec::with_capacity(sorted_record_repos.len());
+    for repo in &sorted_record_repos {
+        let repo_snap = snap
+            .repos
+            .iter()
+            .find(|candidate| candidate.repo_id == repo.repo_id)
+            .ok_or_else(|| {
+                Error::invariant(
+                    "session.snapshot_corrupt",
+                    format!("snapshot {} is missing repo {}", snap.id, repo.repo_id),
+                )
+            })?
+            .clone();
+        if !seen_repos.insert(repo_snap.repo_id.clone()) {
+            return Err(Error::invariant(
+                "session.snapshot_corrupt",
+                format!(
+                    "snapshot {} has duplicate repo {}",
+                    snap.id, repo_snap.repo_id
+                ),
+            ));
+        }
+        let entries = verify_repo_snapshot_preflight(cas, git, &repo_snap)?;
+        plan.push((repo_snap, entries));
+    }
+    Ok(plan)
 }
 
 fn glob_set(values: &[String]) -> BTreeSet<&str> {

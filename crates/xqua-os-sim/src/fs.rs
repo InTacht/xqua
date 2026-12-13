@@ -118,7 +118,9 @@ impl SimFs {
             .cloned()
             .collect();
         for path in pending {
-            if self.files.lock().expect("files").contains(&path) {
+            if self.files.lock().expect("files").contains(&path)
+                || self.symlinks.lock().expect("links").contains_key(&path)
+            {
                 let _ = self.remove_file(&path);
             } else if self.dirs.lock().expect("dirs").contains(&path) {
                 let _ = self.remove_dir_all(&path);
@@ -349,6 +351,43 @@ impl Fs for SimFs {
         Ok(self.files.lock().expect("files").contains(&vpath(p)))
     }
 
+    fn read_link(&self, p: &Path) -> io::Result<PathBuf> {
+        let vp = vpath(p);
+        if let Some(target) = self.symlinks.lock().expect("links").get(&vp) {
+            return Ok(target.clone());
+        }
+        if self.files.lock().expect("files").contains(&vp)
+            || self.dirs.lock().expect("dirs").contains(&vp)
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a symlink"));
+        }
+        Err(io::Error::new(io::ErrorKind::NotFound, "path not found"))
+    }
+
+    fn create_symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        let vp = vpath(link);
+        if vp.as_os_str().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty simulated path",
+            ));
+        }
+        if self.exists(&vp) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "path already exists",
+            ));
+        }
+        self.ensure_parent(&vp)?;
+        self.symlinks
+            .lock()
+            .expect("links")
+            .insert(vp.clone(), target.to_path_buf());
+        self.touch(&vp);
+        self.created(&vp);
+        Ok(())
+    }
+
     fn create_dir_all(&self, p: &Path) -> io::Result<()> {
         let vp = vpath(p);
         let mut dirs = self.dirs.lock().expect("dirs");
@@ -565,6 +604,8 @@ impl Fs for SimFs {
     fn remove_file(&self, p: &Path) -> io::Result<()> {
         let vp = vpath(p);
         if self.symlinks.lock().expect("links").remove(&vp).is_some() {
+            self.mtimes.lock().expect("mtimes").remove(&vp);
+            self.pending.lock().expect("pending").remove(&vp);
             return Ok(());
         }
         self.inner.remove_file(&self.node, &key(p)?)?;
@@ -813,5 +854,46 @@ impl Drop for SimLock {
         // so the handle drops here and the lock is released, just as the OS
         // releases a dead process's flock.
         let _ = self.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symlink_create_read_and_errors() {
+        let fs = SimFs::new();
+        let link = Path::new("/wt/src/link.rs");
+        let target = Path::new("lib.rs");
+        fs.create_symlink(target, link).expect("create symlink");
+        assert!(fs.is_symlink(link).expect("is_symlink"));
+        assert!(!fs.is_regular_file(link).expect("not regular file"));
+        assert_eq!(fs.read_link(link).expect("read_link"), target);
+
+        let err = fs
+            .create_symlink(target, link)
+            .expect_err("duplicate symlink");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+
+        let missing = fs
+            .read_link(Path::new("/wt/missing"))
+            .expect_err("missing link");
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+
+        let reg = Path::new("/wt/src/lib.rs");
+        fs.write_new(reg, b"pub fn x() {}\n", FileMode::Private)
+            .expect("write file");
+        let not_link = fs.read_link(reg).expect_err("regular file read_link");
+        assert_eq!(not_link.kind(), io::ErrorKind::InvalidInput);
+
+        fs.sync_dir(Path::new("/wt/src")).expect("sync dir");
+        assert!(fs.entry_durable(link));
+
+        let transient = Path::new("/wt/src/transient");
+        fs.create_symlink(target, transient).expect("transient");
+        fs.power_loss(|_, _| Suffix::Keep);
+        assert!(fs.is_symlink(link).expect("durable kept"));
+        assert!(!fs.is_symlink(transient).expect("unsynced dropped"));
     }
 }

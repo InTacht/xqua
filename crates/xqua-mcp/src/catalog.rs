@@ -224,6 +224,11 @@ const SESSION_OP_ENUM: &[&str] = &[
     "status",
     "new",
     "open",
+    "snapshot",
+    "snapshots",
+    "restore",
+    "fork",
+    "stats",
     "gate",
     "land",
     "reconcile",
@@ -442,6 +447,11 @@ const BUILD_PROPS: &[PropSpec] = &[
         required: false,
     },
     PropSpec {
+        name: "why_rerun",
+        kind: PropKind::Bool,
+        required: false,
+    },
+    PropSpec {
         name: "extra_args",
         kind: PropKind::StrArray,
         required: false,
@@ -524,6 +534,21 @@ const SESSION_PROPS: &[PropSpec] = &[
     },
     PropSpec {
         name: "fetch",
+        kind: PropKind::Bool,
+        required: false,
+    },
+    PropSpec {
+        name: "snapshot_id",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "label",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "open",
         kind: PropKind::Bool,
         required: false,
     },
@@ -755,6 +780,7 @@ const BUILD_OPS: &[OpDoc] = &[
             "base",
             "via",
             "read_patch",
+            "why_rerun",
             "extra_args",
             "detail",
         ],
@@ -787,6 +813,7 @@ const BUILD_OPS: &[OpDoc] = &[
             "release",
             "via",
             "read_patch",
+            "why_rerun",
             "extra_args",
             "detail",
         ],
@@ -817,6 +844,7 @@ const BUILD_OPS: &[OpDoc] = &[
             "base",
             "via",
             "read_patch",
+            "why_rerun",
             "extra_args",
             "detail",
         ],
@@ -851,6 +879,7 @@ const BUILD_OPS: &[OpDoc] = &[
             "base",
             "via",
             "read_patch",
+            "why_rerun",
             "extra_args",
             "detail",
         ],
@@ -886,6 +915,7 @@ const BUILD_OPS: &[OpDoc] = &[
             "no_run",
             "via",
             "read_patch",
+            "why_rerun",
             "extra_args",
             "detail",
         ],
@@ -1000,6 +1030,76 @@ const SESSION_OPS: &[OpDoc] = &[
         notes: "Enforces session state transition table.",
         error_codes: &["session.not_found", "session.bad_state"],
         cli: "xqua session open <ID> --json",
+    },
+    OpDoc {
+        op: "snapshot",
+        summary: "Capture an O(1) CAS checkpoint of dirty, added, untracked, and deleted files across session worktrees.",
+        required_args: &["op", "id"],
+        optional_args: &["snapshot_id", "label", "detail"],
+        defaults: &[("detail", "compact")],
+        notes: "Valid on Work sessions in created, active, or gated state; pins git refs and CAS trees.",
+        error_codes: &[
+            "session.not_found",
+            "session.invalid_transition",
+            "session.snapshot_exists",
+            "session.bad_snapshot_id",
+            "session.bad_snapshot_label",
+        ],
+        cli: "xqua session snapshot <ID> [--id <SNAP_ID>] [--label <LABEL>] --json",
+    },
+    OpDoc {
+        op: "snapshots",
+        summary: "List committed snapshots for a session.",
+        required_args: &["op", "id"],
+        optional_args: &["detail"],
+        defaults: &[("detail", "compact")],
+        notes: "Read-only listing; works on terminal sessions.",
+        error_codes: &[
+            "session.not_found",
+            "session.bad_id",
+            "session.snapshot_corrupt",
+        ],
+        cli: "xqua session snapshots <ID> --json",
+    },
+    OpDoc {
+        op: "restore",
+        summary: "Restore an active work session worktree to a committed snapshot while preserving gitignored caches.",
+        required_args: &["op", "id", "snapshot_id"],
+        optional_args: &["detail"],
+        defaults: &[("detail", "compact")],
+        notes: "Requires Active Work session; pre-flights CAS and git commits before mutating disk.",
+        error_codes: &[
+            "session.not_found",
+            "session.invalid_transition",
+            "session.snapshot_not_found",
+            "session.snapshot_corrupt",
+        ],
+        cli: "xqua session restore <ID> <SNAP_ID> --json",
+    },
+    OpDoc {
+        op: "fork",
+        summary: "Fork a session (from live worktree or snapshot) preserving original workspace base pins.",
+        required_args: &["op", "id", "slug"],
+        optional_args: &["snapshot_id", "open", "detail"],
+        defaults: &[("open", "false"), ("detail", "compact")],
+        notes: "Zero mutations to parent session; shares ~/.xqua/build/shared/ caches across forks.",
+        error_codes: &[
+            "session.not_found",
+            "session.invalid_transition",
+            "session.snapshot_not_found",
+            "session.bad_slug",
+        ],
+        cli: "xqua session fork <ID> --slug <SLUG> [--from-snapshot <SNAP_ID>] [--open] --json",
+    },
+    OpDoc {
+        op: "stats",
+        summary: "Compute read-only integer telemetry for a session.",
+        required_args: &["op", "id"],
+        optional_args: &["detail"],
+        defaults: &[("detail", "compact")],
+        notes: "Zero writes and zero ranked locks; cache_hit_rate_ppm is integer parts-per-million.",
+        error_codes: &["session.not_found", "session.bad_id", "journal.corrupt"],
+        cli: "xqua session stats <ID> --json",
     },
     OpDoc {
         op: "gate",
@@ -1228,7 +1328,7 @@ const OPERATION_TABLE: &[ToolSpec] = &[
     },
     ToolSpec {
         tool: ToolName::XquaSession,
-        description: "Manage xqua sessions: ls, status, new, open, gate, land, reconcile, abandon, recover.",
+        description: "Manage xqua sessions: ls, status, new, open, snapshot, snapshots, restore, fork, stats, gate, land, reconcile, abandon, recover.",
         properties: SESSION_PROPS,
         operations: SESSION_OPS,
     },
@@ -1415,7 +1515,7 @@ pub fn validate_tool_arguments(
         Some(_) => return Err("`detail` must be a string".to_string()),
     };
 
-    let op = if let Some(Value::String(op_str)) = args.get("op") {
+    let (op, op_doc) = if let Some(Value::String(op_str)) = args.get("op") {
         if tool == ToolName::XquaDiscover {
             let Some(Value::String(target_tool_str)) = args.get("tool") else {
                 return Err("`op` requires `tool` on xqua_discover".to_string());
@@ -1430,18 +1530,41 @@ pub fn validate_tool_arguments(
                 .ok_or_else(|| {
                     format!("unknown op `{op_str}` for tool `{}`", target_tool.as_str())
                 })?;
-            Some(found.op)
+            (Some(found.op), Some(found))
         } else {
             let found = spec
                 .operations
                 .iter()
                 .find(|entry| entry.op == op_str.as_str())
                 .ok_or_else(|| format!("unknown op `{op_str}` for tool `{}`", tool.as_str()))?;
-            Some(found.op)
+            (Some(found.op), Some(found))
         }
     } else {
-        None
+        (None, None)
     };
+
+    if tool == ToolName::XquaSession
+        && let Some(doc) = op_doc
+    {
+        for req in doc.required_args {
+            if !args.contains_key(*req) {
+                return Err(format!(
+                    "missing required argument `{req}` for `xqua_session` op `{}`",
+                    doc.op
+                ));
+            }
+        }
+        for key in args.keys() {
+            if !doc.required_args.contains(&key.as_str())
+                && !doc.optional_args.contains(&key.as_str())
+            {
+                return Err(format!(
+                    "argument `{key}` is not supported for `xqua_session` op `{}`",
+                    doc.op
+                ));
+            }
+        }
+    }
 
     if args.contains_key("read_patch") {
         if tool == ToolName::XquaBuild && op == Some("fix") {
@@ -1452,6 +1575,10 @@ pub fn validate_tool_arguments(
                 "`read_patch` is only supported for `xqua_workspace` op `task_run`".to_string(),
             );
         }
+    }
+
+    if args.contains_key("why_rerun") && tool == ToolName::XquaBuild && op == Some("fix") {
+        return Err("`why_rerun` is not supported for `xqua_build` op `fix`".to_string());
     }
 
     Ok(ValidatedCall { tool, op, detail })
@@ -1961,9 +2088,9 @@ mod tests {
     const GOLDEN_TOOLS_LIST_BYTES: &str = concat!(
         r#"{"tools":[{"description":"Load full parameter docs, error codes, and CLI equivalents for any xqua tool or op.","inputSchema":{"additionalProperties":false,"properties":{"detail":{"enum":["compact","full"],"type":"string"},"op":{"type":"string"},"tool":{"enum":["xqua_discover","xqua_intel","xqua_build","xqua_fmt","xqua_session","xqua_gate","xqua_workspace"],"type":"string"}},"required":[],"type":"object"},"name":"xqua_discover"},"#,
         r#"{"description":"Offline Rust symbol index, symbol search, and affected-target impact analysis.","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"budget_bytes":{"maximum":65536,"minimum":1024,"type":"integer"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"file":{"type":"string"},"files":{"items":{"type":"string"},"type":"array"},"hops":{"maximum":2,"minimum":0,"type":"integer"},"include_tests":{"type":"boolean"},"kinds":{"items":{"type":"string"},"type":"array"},"limit":{"maximum":500,"minimum":1,"type":"integer"},"op":{"enum":["index","symbols","impact","context"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"public_only":{"type":"boolean"},"query":{"type":"string"},"rebuild":{"type":"boolean"},"rev":{"type":"string"},"session":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_intel"},"#,
-        r#"{"description":"Run native or --via cargo check, build, lint, clippy, test, or fix (with optional affected=true).","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"clippy":{"type":"boolean"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"dry_run":{"type":"boolean"},"exclude":{"items":{"type":"string"},"type":"array"},"extra_args":{"items":{"type":"string"},"type":"array"},"lint":{"type":"boolean"},"manifest_path":{"type":"string"},"no_run":{"type":"boolean"},"op":{"enum":["check","build","lint","clippy","test","fix"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"read_patch":{"enum":["auto","require","off"],"type":"string"},"release":{"type":"boolean"},"session":{"type":"string"},"via":{"enum":["native","cargo"],"type":"string"},"workspace":{"type":"boolean"}},"required":["op"],"type":"object"},"name":"xqua_build"},"#,
+        r#"{"description":"Run native or --via cargo check, build, lint, clippy, test, or fix (with optional affected=true).","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"clippy":{"type":"boolean"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"dry_run":{"type":"boolean"},"exclude":{"items":{"type":"string"},"type":"array"},"extra_args":{"items":{"type":"string"},"type":"array"},"lint":{"type":"boolean"},"manifest_path":{"type":"string"},"no_run":{"type":"boolean"},"op":{"enum":["check","build","lint","clippy","test","fix"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"read_patch":{"enum":["auto","require","off"],"type":"string"},"release":{"type":"boolean"},"session":{"type":"string"},"via":{"enum":["native","cargo"],"type":"string"},"why_rerun":{"type":"boolean"},"workspace":{"type":"boolean"}},"required":["op"],"type":"object"},"name":"xqua_build"},"#,
         r#"{"description":"Check or apply Rust formatting via cargo fmt (check=true read-only by default).","inputSchema":{"additionalProperties":false,"properties":{"all":{"type":"boolean"},"check":{"type":"boolean"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"session":{"type":"string"},"toolchain":{"type":"string"}},"required":[],"type":"object"},"name":"xqua_fmt"},"#,
-        r#"{"description":"Manage xqua sessions: ls, status, new, open, gate, land, reconcile, abandon, recover.","inputSchema":{"additionalProperties":false,"properties":{"base":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"fetch":{"type":"boolean"},"id":{"type":"string"},"kind":{"enum":["work","review"],"type":"string"},"op":{"enum":["ls","status","new","open","gate","land","reconcile","abandon","recover"],"type":"string"},"repos":{"items":{"type":"string"},"type":"array"},"slug":{"type":"string"},"workspace":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_session"},"#,
+        r#"{"description":"Manage xqua sessions: ls, status, new, open, snapshot, snapshots, restore, fork, stats, gate, land, reconcile, abandon, recover.","inputSchema":{"additionalProperties":false,"properties":{"base":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"fetch":{"type":"boolean"},"id":{"type":"string"},"kind":{"enum":["work","review"],"type":"string"},"label":{"type":"string"},"op":{"enum":["ls","status","new","open","snapshot","snapshots","restore","fork","stats","gate","land","reconcile","abandon","recover"],"type":"string"},"open":{"type":"boolean"},"repos":{"items":{"type":"string"},"type":"array"},"slug":{"type":"string"},"snapshot_id":{"type":"string"},"workspace":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_session"},"#,
         r#"{"description":"Run workspace-declared gates and inspect, verify, or approve sealed evidence.","inputSchema":{"additionalProperties":false,"properties":{"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"evidence_id":{"type":"string"},"from":{"type":"string"},"gate":{"type":"string"},"kind":{"type":"string"},"no_cache":{"type":"boolean"},"op":{"enum":["run","evidence_ls","evidence_show","evidence_verify","evidence_approve"],"type":"string"},"reviewer_session":{"type":"string"},"session":{"type":"string"},"sign_key":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_gate"},"#,
         r#"{"description":"Inspect registered workspaces, status, doctor health checks, and list or run typed tasks.","inputSchema":{"additionalProperties":false,"properties":{"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"dry_run":{"type":"boolean"},"jobs":{"maximum":256,"minimum":1,"type":"integer"},"no_cache":{"type":"boolean"},"op":{"enum":["ls","status","doctor","task_ls","task_run"],"type":"string"},"params":{"type":"object"},"read_patch":{"enum":["auto","require","off"],"type":"string"},"session":{"type":"string"},"task":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_workspace"}]}"#,
     );
@@ -2389,5 +2516,91 @@ mod tests {
         bad_type.insert("op".to_string(), json!("check"));
         bad_type.insert("manifest_path".to_string(), json!(123));
         assert!(validate_tool_arguments(ToolName::XquaBuild, &bad_type).is_err());
+    }
+
+    #[test]
+    fn test_session_snapshots_and_why_rerun_catalog_validation() {
+        for op in ["check", "build", "lint", "clippy", "test"] {
+            let mut args = BTreeMap::new();
+            args.insert("op".to_string(), json!(op));
+            args.insert("why_rerun".to_string(), json!(true));
+            assert!(validate_tool_arguments(ToolName::XquaBuild, &args).is_ok());
+
+            let mut disc = BTreeMap::new();
+            disc.insert("tool".to_string(), json!("xqua_build"));
+            disc.insert("op".to_string(), json!(op));
+            let doc = handle_discover(&disc, DetailLevel::Full).unwrap();
+            assert!(
+                doc["operation"]["optional_args"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("why_rerun")),
+                "op {op} missing why_rerun"
+            );
+        }
+
+        let mut bad_fix = BTreeMap::new();
+        bad_fix.insert("op".to_string(), json!("fix"));
+        bad_fix.insert("why_rerun".to_string(), json!(true));
+        assert!(validate_tool_arguments(ToolName::XquaBuild, &bad_fix).is_err());
+
+        for valid_sess in [
+            BTreeMap::from([
+                ("op".into(), json!("snapshot")),
+                ("id".into(), json!("s1")),
+                ("snapshot_id".into(), json!("snap-1")),
+                ("label".into(), json!("before")),
+            ]),
+            BTreeMap::from([
+                ("op".into(), json!("snapshots")),
+                ("id".into(), json!("s1")),
+            ]),
+            BTreeMap::from([
+                ("op".into(), json!("restore")),
+                ("id".into(), json!("s1")),
+                ("snapshot_id".into(), json!("snap-1")),
+            ]),
+            BTreeMap::from([
+                ("op".into(), json!("fork")),
+                ("id".into(), json!("s1")),
+                ("slug".into(), json!("cand-a")),
+                ("snapshot_id".into(), json!("snap-1")),
+                ("open".into(), json!(true)),
+            ]),
+            BTreeMap::from([("op".into(), json!("stats")), ("id".into(), json!("s1"))]),
+        ] {
+            assert!(validate_tool_arguments(ToolName::XquaSession, &valid_sess).is_ok());
+        }
+
+        for bad_sess in [
+            BTreeMap::from([("op".into(), json!("snapshot"))]),
+            BTreeMap::from([
+                ("op".into(), json!("snapshot")),
+                ("id".into(), json!("s1")),
+                ("open".into(), json!(true)),
+            ]),
+            BTreeMap::from([
+                ("op".into(), json!("snapshots")),
+                ("id".into(), json!("s1")),
+                ("label".into(), json!("x")),
+            ]),
+            BTreeMap::from([("op".into(), json!("restore")), ("id".into(), json!("s1"))]),
+            BTreeMap::from([
+                ("op".into(), json!("fork")),
+                ("id".into(), json!("s1")),
+                ("label".into(), json!("x")),
+            ]),
+            BTreeMap::from([
+                ("op".into(), json!("stats")),
+                ("id".into(), json!("s1")),
+                ("fetch".into(), json!(true)),
+            ]),
+            BTreeMap::from([("op".into(), json!("ls")), ("id".into(), json!("s1"))]),
+        ] {
+            assert!(
+                validate_tool_arguments(ToolName::XquaSession, &bad_sess).is_err(),
+                "expected invalid for {bad_sess:?}"
+            );
+        }
     }
 }

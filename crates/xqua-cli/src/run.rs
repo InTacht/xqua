@@ -977,13 +977,32 @@ fn gate_argv_carries_affected(argv: &[String]) -> bool {
     if argv.len() < 2 || argv[0] != "xqua" {
         return false;
     }
-    if !matches!(argv[1].as_str(), "build" | "check" | "test" | "clippy") {
+    if !matches!(
+        argv[1].as_str(),
+        "build" | "check" | "test" | "lint" | "clippy"
+    ) {
         return false;
     }
     argv[2..]
         .iter()
         .take_while(|token| token.as_str() != "--")
         .any(|token| token == "--affected" || token == "--base" || token.starts_with("--base="))
+}
+
+fn gate_argv_carries_why_rerun(argv: &[String]) -> bool {
+    if argv.len() < 2 || argv[0] != "xqua" {
+        return false;
+    }
+    if !matches!(
+        argv[1].as_str(),
+        "build" | "check" | "test" | "lint" | "clippy"
+    ) {
+        return false;
+    }
+    argv[2..]
+        .iter()
+        .take_while(|token| token.as_str() != "--")
+        .any(|token| token == "--why-rerun" || token.starts_with("--why-rerun="))
 }
 
 fn prepare_gate(
@@ -1033,6 +1052,12 @@ fn prepare_gate(
         return Err(Error::usage(
             "gate.affected_forbidden",
             "a gate run never accepts --affected or --base; gates must test the full declared scope",
+        ));
+    }
+    if gate_argv_carries_why_rerun(&gate.argv) {
+        return Err(Error::usage(
+            "gate.override_forbidden",
+            "--why-rerun is forbidden in declared gate argvs",
         ));
     }
     let git = Git::new(home, host);

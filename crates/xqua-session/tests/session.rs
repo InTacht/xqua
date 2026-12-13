@@ -5,20 +5,21 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::Mutex,
+    sync::{Arc, Mutex, mpsc},
 };
 
 use serde_json::json;
+use xqua_cas::{Cas, RootConfirm, TreeHash, canonical_json};
 use xqua_git::{CheckoutId, Git, RepoId, RepoMeta};
 use xqua_home::{Home, MapEnv};
 use xqua_os::{Failpoints, Fault, Host};
 use xqua_record::{
-    Actor, Approval, CommandSpec, EvidenceBody, EvidenceLog, Gate as ApprovalGate, RepoSubject,
-    Subject,
+    Actor, Approval, CommandSpec, EventLog, EvidenceBody, EvidenceLog, Gate as ApprovalGate,
+    Receipts, RepoSubject, Subject,
 };
 use xqua_session::{
-    EvidenceId, GateEvidenceBody, NewSession, ReconcileMode, Recovery, SessionId, SessionRecord,
-    SessionState, Sessions,
+    EvidenceId, ForkRequest, GateEvidenceBody, NewSession, ReconcileMode, Recovery, SessionFiles,
+    SessionId, SessionKind, SessionRecord, SessionSnapshot, SessionState, Sessions,
 };
 use xqua_workspace::{GateSpec, Workspace, Workspaces};
 
@@ -1691,4 +1692,1015 @@ fn test_session_reconcile_enforces_scope_approvals_and_crash_recovery() {
             "rebased-tree"
         );
     }
+}
+
+struct BarrierAt {
+    point: &'static str,
+    entered: Mutex<Option<mpsc::Sender<()>>>,
+    release: Mutex<Option<mpsc::Receiver<()>>>,
+}
+
+impl Failpoints for BarrierAt {
+    fn check(&self, point: &str) -> std::result::Result<(), Fault> {
+        if point == self.point {
+            if let Some(tx) = self.entered.lock().expect("lock").take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().expect("lock").take() {
+                let _ = rx.recv();
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn test_snapshot_capture_dedup_gc_and_restore_preserves_ignored() {
+    let fixture = Fixture::new("snap-restore");
+    setup_workspace(&fixture, "w", false);
+    let host = fixture.host();
+    let sessions = Sessions::new(&fixture.home, &host);
+
+    let created = create_work(&fixture, "w", "snap");
+    // restore refuses Created with session.invalid_transition (exit 4)
+    let err = sessions
+        .restore(&created.id, "s-1")
+        .expect_err("Created cannot restore");
+    assert_eq!(err.code, "session.invalid_transition");
+    assert_eq!(err.exit, 4);
+
+    let active = sessions.open(&created.id).expect("open");
+    let wt = PathBuf::from(&active.repos[0].worktree);
+    let repo_id = active.repos[0].repo_id.clone();
+
+    // Commit a tracked file to delete later, and set up .gitignore for warm target/.
+    fs::write(wt.join(".gitignore"), "target/\n.xqua-engine/\n").expect("gitignore");
+    fs::write(wt.join("delete_me.txt"), "gone soon\n").expect("del");
+    fs::write(wt.join("sub_keep.txt"), "v1\n").expect("sub");
+    git_ok(&wt, &["add", "-A"]);
+    git_ok(&wt, &["commit", "-m", "base files"]);
+
+    // Make dirty changes: modify tracked, delete tracked, add untracked + exec bit + symlink.
+    fs::write(wt.join("sub_keep.txt"), "v2-dirty\n").expect("edit");
+    fs::remove_file(wt.join("delete_me.txt")).expect("delete tracked");
+    fs::create_dir_all(wt.join("bin")).expect("bin dir");
+    fs::write(wt.join("bin/run.sh"), "#!/bin/sh\necho hi\n").expect("script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(wt.join("bin/run.sh"), fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        std::os::unix::fs::symlink("../sub_keep.txt", wt.join("bin/link.txt")).expect("symlink");
+    }
+    fs::create_dir_all(wt.join("target/debug")).expect("target dir");
+    fs::write(wt.join("target/debug/warm.rlib"), "warm-cache").expect("warm");
+    fs::create_dir_all(wt.join(".xqua-engine")).expect("engine dir");
+    fs::write(wt.join(".xqua-engine/slot.json"), "{}").expect("slot");
+
+    let snap1 = sessions
+        .snapshot(&active.id, Some("snap-1"), Some("checkpoint one"))
+        .expect("snapshot 1");
+    assert_eq!(snap1.id, "snap-1");
+    assert_eq!(snap1.label.as_deref(), Some("checkpoint one"));
+    let expected_dirty = if cfg!(unix) { 4 } else { 3 };
+    assert_eq!(snap1.repos[0].dirty_files, expected_dirty);
+    assert_eq!(snap1.repos[0].deleted, vec!["delete_me.txt"]);
+
+    // Second snapshot with identical dirty state deduplicates blobs in CAS.
+    let cas = Cas::new(&fixture.home, &host);
+    let blobs_before = cas.list_blobs().expect("blobs").len();
+    let snap2 = sessions
+        .snapshot(&active.id, Some("snap-2"), None)
+        .expect("snapshot 2");
+    let blobs_after = cas.list_blobs().expect("blobs").len();
+    assert_eq!(blobs_before, blobs_after, "unchanged blobs deduplicate");
+    assert_eq!(
+        snap1.repos[0].overlay_tree, snap2.repos[0].overlay_tree,
+        "identical overlay produces identical TreeHash"
+    );
+
+    let list = sessions.snapshots(&active.id).expect("snapshots");
+    assert_eq!(list.len(), 2);
+
+    // Dirty worktree further WITHOUT advancing HEAD (HEAD == head_commit restore).
+    fs::write(wt.join("sub_keep.txt"), "v3-clobber\n").expect("clobber");
+    fs::write(wt.join("extra_untracked.txt"), "remove me\n").expect("extra");
+    fs::write(wt.join("delete_me.txt"), "recreated\n").expect("recreate");
+
+    let restored_same_head = sessions
+        .restore(&active.id, "snap-1")
+        .expect("restore at same HEAD");
+    assert_eq!(
+        restored_same_head.repos[0].commit,
+        snap1.repos[0].head_commit
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("sub_keep.txt")).expect("read"),
+        "v2-dirty\n"
+    );
+    assert!(!wt.join("delete_me.txt").exists(), "deleted file removed");
+    assert!(
+        !wt.join("extra_untracked.txt").exists(),
+        "untracked removed"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("target/debug/warm.rlib")).expect("warm preserved"),
+        "warm-cache"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join(".xqua-engine/slot.json")).expect("engine preserved"),
+        "{}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(wt.join("bin/run.sh"))
+            .expect("meta")
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o111, 0, "exec bit restored");
+        assert_eq!(
+            fs::read_link(wt.join("bin/link.txt")).expect("readlink"),
+            PathBuf::from("../sub_keep.txt")
+        );
+    }
+
+    // Advance HEAD to a new commit, run git gc + cas gc, and restore back to snap-1.
+    commit_in(&wt, "later.txt", "later\n");
+    let bare = Git::new(&fixture.home, &host).bare_path(&rid(&repo_id));
+    git_dir_ok(&bare, &["gc", "--prune=now"]);
+    cas.gc(false).expect("cas gc");
+
+    let restored_moved_head = sessions
+        .restore(&active.id, "snap-1")
+        .expect("restore after HEAD moved");
+    assert_eq!(
+        restored_moved_head.repos[0].commit,
+        snap1.repos[0].head_commit
+    );
+    assert!(!wt.join("later.txt").exists());
+    assert_eq!(
+        fs::read_to_string(wt.join("target/debug/warm.rlib")).expect("warm preserved"),
+        "warm-cache"
+    );
+
+    // Pre-flight failure on missing/corrupt CAS tree leaves worktree untouched.
+    let tree_hex = snap2.repos[0]
+        .overlay_tree
+        .as_ref()
+        .expect("tree")
+        .as_str()
+        .to_string();
+    let tree_path = fixture.home.path(format!(
+        "cas/trees/{}/{}/{tree_hex}",
+        &tree_hex[..2],
+        &tree_hex[2..4]
+    ));
+    let saved_tree = fs::read(&tree_path).expect("read tree");
+    host.fs.set_readonly(&tree_path, false).expect("writable");
+    fs::write(&tree_path, b"corrupt-tree").expect("corrupt tree");
+    fs::write(wt.join("sentinel.txt"), "stay").expect("sentinel");
+    let err = sessions
+        .restore(&active.id, "snap-2")
+        .expect_err("corrupt tree must fail preflight");
+    assert_eq!(err.code, "cas.corrupt");
+    assert_eq!(
+        fs::read_to_string(wt.join("sentinel.txt")).expect("sentinel intact"),
+        "stay"
+    );
+    fs::write(&tree_path, saved_tree).expect("restore tree");
+    host.fs.set_readonly(&tree_path, true).expect("readonly");
+    fs::remove_file(wt.join("sentinel.txt")).expect("clean sentinel");
+
+    // Gated/Abandoned refuse restore; cleanup releases snapshot CAS roots & git refs.
+    git_ok(&wt, &["add", "-A"]);
+    git_ok(&wt, &["commit", "-m", "commit before gate"]);
+    let gated = sessions.gate(&active.id).expect("gate");
+    assert_eq!(
+        error_code(sessions.restore(&gated.id, "snap-1")),
+        "session.invalid_transition"
+    );
+    let abandoned = sessions.abandon(&gated.id).expect("abandon");
+    assert_cleanup(&fixture, &abandoned);
+    assert!(
+        !fixture
+            .home
+            .path(format!("state/roots/session-snap-{}-snap-1", abandoned.id))
+            .exists(),
+        "snapshot CAS root released on cleanup"
+    );
+    let refs = git_dir_ok(
+        &bare,
+        &[
+            "for-each-ref",
+            &format!("refs/xqua/snapshots/{}/", abandoned.id),
+        ],
+    );
+    assert!(refs.is_empty(), "snapshot git refs deleted on cleanup");
+    // Terminal sessions still list snapshots and refuse restore/fork/snapshot.
+    assert_eq!(sessions.snapshots(&abandoned.id).expect("list").len(), 2);
+    assert_eq!(
+        error_code(sessions.restore(&abandoned.id, "snap-1")),
+        "session.invalid_transition"
+    );
+    assert_eq!(
+        sessions
+            .snapshot(&abandoned.id, Some("snap-3"), None)
+            .expect_err("terminal snapshot")
+            .code,
+        "session.invalid_transition"
+    );
+}
+
+#[test]
+fn test_snapshot_dir_to_symlink_copy_vs_rename_and_safety_rejects() {
+    let fixture = Fixture::new("snap-safety");
+    setup_workspace(&fixture, "w", false);
+    let host = fixture.host();
+    let sessions = Sessions::new(&fixture.home, &host);
+    let created = create_work(&fixture, "w", "safety");
+    let active = sessions.open(&created.id).expect("open");
+    let wt = PathBuf::from(&active.repos[0].worktree);
+
+    // Setup tracked files for rename vs copy and dir->symlink tests.
+    fs::create_dir_all(wt.join("dir_slot")).expect("dir_slot");
+    fs::write(wt.join("dir_slot/inner.txt"), "inside").expect("inner");
+    fs::write(wt.join("orig_mv.txt"), "move me\n").expect("orig_mv");
+    fs::write(wt.join("orig_cp.txt"), "copy me\n").expect("orig_cp");
+    git_ok(&wt, &["add", "-A"]);
+    git_ok(&wt, &["commit", "-m", "tracked"]);
+
+    // Rename vs copy: `git mv` marks old path deleted; copy leaves old path untouched.
+    git_ok(&wt, &["mv", "orig_mv.txt", "renamed_mv.txt"]);
+    fs::copy(wt.join("orig_cp.txt"), wt.join("copied_cp.txt")).expect("copy");
+    let snap_rc = sessions
+        .snapshot(&active.id, Some("mv-cp"), None)
+        .expect("mv-cp");
+    assert!(
+        snap_rc.repos[0]
+            .deleted
+            .contains(&"orig_mv.txt".to_string()),
+        "rename marks old path deleted"
+    );
+    assert!(
+        !snap_rc.repos[0]
+            .deleted
+            .contains(&"orig_cp.txt".to_string()),
+        "copy never deletes source"
+    );
+    commit_in(&wt, "sync.txt", "sync\n");
+    sessions
+        .restore(&active.id, "mv-cp")
+        .expect("restore mv-cp");
+    assert!(!wt.join("orig_mv.txt").exists());
+    assert!(wt.join("renamed_mv.txt").exists());
+    assert!(wt.join("orig_cp.txt").exists());
+    assert!(wt.join("copied_cp.txt").exists());
+
+    // dir -> symlink (and empty parent dir pruning) on Unix
+    #[cfg(unix)]
+    {
+        fs::remove_dir_all(wt.join("dir_slot")).expect("rm dir_slot");
+        std::os::unix::fs::symlink("orig_cp.txt", wt.join("dir_slot")).expect("dir->symlink");
+        sessions
+            .snapshot(&active.id, Some("dir-sym"), None)
+            .expect("dir->symlink snapshot");
+        // Reset back to HEAD where dir_slot is a directory, then restore dir-sym!
+        git_ok(&wt, &["checkout", "-f", "HEAD"]);
+        git_ok(&wt, &["clean", "-fd"]);
+        assert!(wt.join("dir_slot/inner.txt").exists());
+        sessions
+            .restore(&active.id, "dir-sym")
+            .expect("restore dir->symlink");
+        assert!(
+            fs::symlink_metadata(wt.join("dir_slot"))
+                .expect("lstat")
+                .file_type()
+                .is_symlink(),
+            "dir_slot restored as symlink"
+        );
+        assert_eq!(
+            fs::read_link(wt.join("dir_slot")).expect("readlink"),
+            PathBuf::from("orig_cp.txt")
+        );
+    }
+
+    // Reject NTFS short name GIT~1 in worktree
+    git_ok(&wt, &["checkout", "-f", "HEAD"]);
+    git_ok(&wt, &["clean", "-fd"]);
+    fs::create_dir_all(wt.join("GIT~1")).expect("git~1");
+    fs::write(wt.join("GIT~1/config"), "bad").expect("bad");
+    let err = sessions
+        .snapshot(&active.id, Some("bad-ntfs"), None)
+        .expect_err("GIT~1 must fail");
+    assert_eq!(err.code, "session.snapshot_unsafe_path");
+    fs::remove_dir_all(wt.join("GIT~1")).expect("clean git~1");
+
+    // Reject nested git repo with session.snapshot_unsupported_entry
+    init_repo(&wt.join("nested"), "nested");
+    let err = sessions
+        .snapshot(&active.id, Some("nested-git"), None)
+        .expect_err("nested git repo must fail");
+    assert_eq!(err.code, "session.snapshot_unsupported_entry");
+    fs::remove_dir_all(wt.join("nested")).expect("clean nested");
+
+    // Reject escaping/chained symlinks and symlinked parent dirs on Unix
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../outside", wt.join("escape_link")).expect("escape");
+        let err = sessions
+            .snapshot(&active.id, Some("bad-sym1"), None)
+            .expect_err("escaping symlink");
+        assert_eq!(err.code, "session.snapshot_unsafe_path");
+        fs::remove_file(wt.join("escape_link")).expect("rm");
+
+        fs::create_dir_all(wt.join("sub")).expect("sub");
+        std::os::unix::fs::symlink("inner/../escape", wt.join("sub/chained")).expect("chained");
+        let err = sessions
+            .snapshot(&active.id, Some("bad-sym2"), None)
+            .expect_err("chained symlink");
+        assert_eq!(err.code, "session.snapshot_unsafe_path");
+        fs::remove_dir_all(wt.join("sub")).expect("rm");
+
+        // Replace tracked dir `dir_slot` (containing tracked `dir_slot/inner.txt`)
+        // with a symlink pointing outside, so `dir_slot/inner.txt` has a symlinked parent.
+        let outside = fixture.dir.join("outside-dir");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::remove_dir_all(wt.join("dir_slot")).expect("rm dir_slot");
+        std::os::unix::fs::symlink(&outside, wt.join("dir_slot")).expect("sym_parent");
+        let err = sessions
+            .snapshot(&active.id, Some("bad-sym-parent"), None)
+            .expect_err("symlinked parent dir must fail");
+        assert_eq!(err.code, "session.snapshot_unsafe_path");
+        fs::remove_file(wt.join("dir_slot")).expect("rm");
+        git_ok(&wt, &["checkout", "-f", "HEAD"]);
+    }
+
+    // Cross-platform crafted overlay manifest rejections via restore Phase A:
+    // .GIT, GIT~1, chained `link1/..`, and prefix collision (`a` + `a/b`).
+    let cas = Cas::new(&fixture.home, &host);
+    let files = SessionFiles::new(&fixture.home, &host);
+    let sid_val = sid(&active.id);
+    let (head_commit, head_tree) = head_of(&wt);
+    let dummy_blob = cas.put_blob(b"x").expect("blob");
+    let bad_manifests = [
+        json!({
+            "v": 1,
+            "entries": [{"kind": "file", "path": ".GIT/config", "blob": dummy_blob.as_str(), "size": 1, "exec": false}]
+        }),
+        json!({
+            "v": 1,
+            "entries": [{"kind": "file", "path": "git~2/hook", "blob": dummy_blob.as_str(), "size": 1, "exec": false}]
+        }),
+        json!({
+            "v": 1,
+            "entries": [{"kind": "symlink", "path": "dir/link1", "target": "sub/../../outside"}]
+        }),
+        json!({
+            "v": 1,
+            "entries": [
+                {"kind": "file", "path": "a", "blob": dummy_blob.as_str(), "size": 1, "exec": false},
+                {"kind": "file", "path": "a/b", "blob": dummy_blob.as_str(), "size": 1, "exec": false}
+            ]
+        }),
+    ];
+    for (idx, manifest) in bad_manifests.iter().enumerate() {
+        // Write raw tree directly to CAS to bypass put_tree's basic path check and test restore validation.
+        let bytes = canonical_json(manifest).expect("canon");
+        let hash = TreeHash::parse(xqua_cas::hash::hex_encode(&xqua_cas::hash::hash_bytes(
+            xqua_cas::hash::DOMAIN_TREE,
+            &bytes,
+        )))
+        .expect("tree hash");
+        let tree_path = fixture.home.path(format!(
+            "cas/trees/{}/{}/{}",
+            &hash.as_str()[..2],
+            &hash.as_str()[2..4],
+            hash.as_str()
+        ));
+        fs::create_dir_all(tree_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&tree_path, &bytes).expect("write tree");
+
+        let snap_id_str = format!("crafted-{idx}");
+        let snap = SessionSnapshot {
+            schema: 1,
+            id: snap_id_str.clone(),
+            session_id: active.id.clone(),
+            label: None,
+            created_at: "100".to_string(),
+            repos: vec![xqua_session::RepoSnapshot {
+                repo_id: active.repos[0].repo_id.clone(),
+                head_commit: head_commit.clone(),
+                head_tree: head_tree.clone(),
+                overlay_tree: Some(hash),
+                deleted: Vec::new(),
+                dirty_files: 1,
+                overlay_bytes: 1,
+            }],
+        };
+        files
+            .write_snapshot(&sid_val, &snap)
+            .expect("write crafted");
+        let err = sessions
+            .restore(&active.id, &snap_id_str)
+            .expect_err("crafted unsafe manifest must fail");
+        assert_eq!(err.code, "session.snapshot_unsafe_path", "case {idx}");
+    }
+
+    // Concurrent snapshot --id fails closed with session.snapshot_exists and ZERO rollback.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let barrier = Arc::new(BarrierAt {
+        point: "session.snapshot.2",
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(Some(release_rx)),
+    });
+    fs::write(wt.join("conc.txt"), "concurrent\n").expect("conc");
+    let home_clone = fixture.home.clone();
+    let active_id = active.id.clone();
+    let barrier_clone = Arc::clone(&barrier);
+    let handle = std::thread::spawn(move || {
+        let h = Host {
+            fs: &REAL_FS,
+            clock: &REAL_CLOCK,
+            fp: barrier_clone.as_ref(),
+        };
+        Sessions::new(&home_clone, &h).snapshot(&active_id, Some("conc-id"), None)
+    });
+    entered_rx.recv().expect("thread 1 reached barrier");
+    let err = sessions
+        .snapshot(&active.id, Some("conc-id"), None)
+        .expect_err("concurrent same id must fail closed");
+    assert_eq!(err.code, "session.snapshot_exists");
+    release_tx.send(()).expect("release thread 1");
+    let committed = handle.join().expect("join").expect("thread 1 commits");
+    assert_eq!(committed.id, "conc-id");
+    assert!(
+        fixture
+            .home
+            .path(format!("state/roots/session-snap-{}-conc-id", active.id))
+            .exists(),
+        "loser must not roll back winner CAS root"
+    );
+}
+
+#[test]
+fn test_fork_from_snapshot_and_live_with_pin_lineage() {
+    let fixture = Fixture::new("fork-lineage");
+    setup_workspace(&fixture, "w", true);
+    let host = fixture.host();
+    let sessions = Sessions::new(&fixture.home, &host);
+
+    let parent = create_work(&fixture, "w", "parent");
+    let parent = sessions.open(&parent.id).expect("open");
+    let parent_wt = PathBuf::from(&parent.repos[0].worktree);
+    commit_in(&parent_wt, "committed.txt", "c1\n");
+    fs::write(parent_wt.join("dirty.txt"), "dirty-v1\n").expect("dirty");
+    let snap = sessions
+        .snapshot(&parent.id, Some("base-snap"), None)
+        .expect("snap");
+    fs::write(parent_wt.join("dirty.txt"), "dirty-v2\n").expect("dirty2");
+    fs::write(parent_wt.join("live_only.txt"), "live\n").expect("live");
+
+    // 1. Fork from snapshot (default Created)
+    let child_snap = sessions
+        .fork(
+            &parent.id,
+            ForkRequest {
+                slug: "cand-a".to_string(),
+                from_snapshot: Some("base-snap".to_string()),
+                open: false,
+            },
+        )
+        .expect("fork from snap");
+    assert_eq!(child_snap.state, SessionState::Created);
+    assert_eq!(
+        child_snap.forked_from,
+        Some(xqua_session::ForkOrigin {
+            session_id: parent.id.clone(),
+            snapshot_id: Some("base-snap".to_string()),
+        })
+    );
+    assert_eq!(
+        child_snap.repos[0].base_ref, parent.repos[0].base_ref,
+        "base_ref preserved"
+    );
+    assert_eq!(
+        child_snap.repos[0].base_commit, parent.repos[0].base_commit,
+        "base_commit preserved"
+    );
+    assert_eq!(child_snap.repos[0].commit, snap.repos[0].head_commit);
+    assert_eq!(child_snap.required_gates, parent.required_gates);
+    let child_wt = PathBuf::from(&child_snap.repos[0].worktree);
+    assert_eq!(
+        fs::read_to_string(child_wt.join("dirty.txt")).expect("read"),
+        "dirty-v1\n"
+    );
+    assert!(!child_wt.join("live_only.txt").exists());
+    // Parent untouched
+    assert_eq!(
+        fs::read_to_string(parent_wt.join("dirty.txt")).expect("parent intact"),
+        "dirty-v2\n"
+    );
+
+    // 2. Fork from live dirty worktree with --open
+    let child_live = sessions
+        .fork(
+            &parent.id,
+            ForkRequest {
+                slug: "cand-b".to_string(),
+                from_snapshot: None,
+                open: true,
+            },
+        )
+        .expect("fork live open");
+    assert_eq!(child_live.state, SessionState::Active);
+    assert_eq!(
+        child_live.forked_from,
+        Some(xqua_session::ForkOrigin {
+            session_id: parent.id.clone(),
+            snapshot_id: None,
+        })
+    );
+    let live_wt = PathBuf::from(&child_live.repos[0].worktree);
+    assert_eq!(
+        fs::read_to_string(live_wt.join("dirty.txt")).expect("live dirty"),
+        "dirty-v2\n"
+    );
+    assert_eq!(
+        fs::read_to_string(live_wt.join("live_only.txt")).expect("live only"),
+        "live\n"
+    );
+    // Parent snapshot count unchanged (zero parent writes on live fork)
+    assert_eq!(sessions.snapshots(&parent.id).expect("snaps").len(), 1);
+    // Transient fork CAS root released on commit
+    assert!(
+        !fixture
+            .home
+            .path(format!("state/roots/session-fork-{}", child_live.id))
+            .exists()
+    );
+
+    // 3. If `fork --open` fails during trailing `open`, child stays cleanly in `Created`.
+    struct IoFailAt {
+        armed: Mutex<BTreeSet<String>>,
+    }
+    impl Failpoints for IoFailAt {
+        fn check(&self, point: &str) -> std::result::Result<(), Fault> {
+            if self.armed.lock().expect("lock").remove(point) {
+                Err(Fault::Io(std::io::ErrorKind::Other))
+            } else {
+                Ok(())
+            }
+        }
+    }
+    let faults = IoFailAt {
+        armed: Mutex::new(BTreeSet::from(["session.open.1".to_string()])),
+    };
+    let fail_host = Host {
+        fs: &REAL_FS,
+        clock: &REAL_CLOCK,
+        fp: &faults,
+    };
+    let err = Sessions::new(&fixture.home, &fail_host)
+        .fork(
+            &parent.id,
+            ForkRequest {
+                slug: "cand-c".to_string(),
+                from_snapshot: None,
+                open: true,
+            },
+        )
+        .expect_err("trailing open fails");
+    assert_eq!(err.code, "os.failpoint_io");
+    let all = sessions.list().expect("list");
+    let cand_c = all
+        .iter()
+        .find(|s| s.slug == "cand-c")
+        .expect("child created");
+    assert_eq!(cand_c.state, "created");
+    let opened = sessions.open(&cand_c.id).expect("retry open succeeds");
+    assert_eq!(opened.state, SessionState::Active);
+}
+
+#[test]
+fn test_snapshot_restore_fork_crash_recovery_and_alloc_orphan() {
+    // 1. Crash points session.snapshot.1..3
+    for point in [
+        "session.snapshot.1",
+        "session.snapshot.2",
+        "session.snapshot.3",
+    ] {
+        let fixture = Fixture::new("crash-snap");
+        setup_workspace(&fixture, "w", false);
+        let host = fixture.host();
+        let sessions = Sessions::new(&fixture.home, &host);
+        let active = sessions
+            .open(&create_work(&fixture, "w", "s").id)
+            .expect("open");
+        let wt = PathBuf::from(&active.repos[0].worktree);
+        fs::write(wt.join("dirty.txt"), "x").expect("dirty");
+
+        let faults = CrashAt::default();
+        faults.arm(point);
+        let crash_host = Host {
+            fs: &REAL_FS,
+            clock: &REAL_CLOCK,
+            fp: &faults,
+        };
+        let err = Sessions::new(&fixture.home, &crash_host)
+            .snapshot(&active.id, Some("crashed"), None)
+            .expect_err("snapshot crash");
+        assert_eq!(err.code, "os.failpoint_crash");
+        faults.clear();
+
+        let rec = sessions.recover(&active.id).expect("recover");
+        match rec {
+            Recovery::Completed(r) => assert_eq!(r.state, SessionState::Active),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(
+            !fixture
+                .home
+                .path(format!("state/roots/session-snap-{}-crashed", active.id))
+                .exists(),
+            "{point}: orphan snapshot CAS root swept"
+        );
+        let bare = Git::new(&fixture.home, &host).bare_path(&rid(&active.repos[0].repo_id));
+        let refs = git_dir_ok(
+            &bare,
+            &[
+                "for-each-ref",
+                &format!("refs/xqua/snapshots/{}/", active.id),
+            ],
+        );
+        assert!(refs.is_empty(), "{point}: orphan snapshot ref swept");
+    }
+
+    // 2. Crash points session.restore.1..2
+    for point in ["session.restore.1", "session.restore.2"] {
+        let fixture = Fixture::new("crash-restore");
+        setup_workspace(&fixture, "w", false);
+        let host = fixture.host();
+        let sessions = Sessions::new(&fixture.home, &host);
+        let active = sessions
+            .open(&create_work(&fixture, "w", "s").id)
+            .expect("open");
+        let wt = PathBuf::from(&active.repos[0].worktree);
+        fs::write(wt.join("dirty.txt"), "snap-data").expect("dirty");
+        sessions
+            .snapshot(&active.id, Some("s1"), None)
+            .expect("snap");
+        commit_in(&wt, "later.txt", "later");
+
+        let faults = CrashAt::default();
+        faults.arm(point);
+        let crash_host = Host {
+            fs: &REAL_FS,
+            clock: &REAL_CLOCK,
+            fp: &faults,
+        };
+        let err = Sessions::new(&fixture.home, &crash_host)
+            .restore(&active.id, "s1")
+            .expect_err("restore crash");
+        assert_eq!(err.code, "os.failpoint_crash");
+        faults.clear();
+
+        let restored = sessions
+            .restore(&active.id, "s1")
+            .expect("idempotent retry");
+        assert_eq!(restored.state, SessionState::Active);
+        assert_eq!(
+            fs::read_to_string(wt.join("dirty.txt")).expect("read"),
+            "snap-data"
+        );
+        assert!(!wt.join("later.txt").exists());
+    }
+
+    // 3. Crash points session.fork.1..4
+    for point in [
+        "session.fork.1",
+        "session.fork.2",
+        "session.fork.3",
+        "session.fork.4",
+    ] {
+        let fixture = Fixture::new("crash-fork");
+        setup_workspace(&fixture, "w", false);
+        let host = fixture.host();
+        let sessions = Sessions::new(&fixture.home, &host);
+        let parent = sessions
+            .open(&create_work(&fixture, "w", "p").id)
+            .expect("open");
+        let pwt = PathBuf::from(&parent.repos[0].worktree);
+        fs::write(pwt.join("dirty.txt"), "fork-overlay").expect("dirty");
+
+        let faults = CrashAt::default();
+        faults.arm(point);
+        let crash_host = Host {
+            fs: &REAL_FS,
+            clock: &REAL_CLOCK,
+            fp: &faults,
+        };
+        let err = Sessions::new(&fixture.home, &crash_host)
+            .fork(
+                &parent.id,
+                ForkRequest {
+                    slug: "child".to_string(),
+                    from_snapshot: None,
+                    open: false,
+                },
+            )
+            .expect_err("fork crash");
+        assert_eq!(err.code, "os.failpoint_crash", "{point}");
+        faults.clear();
+
+        let child_id = session_ids(&fixture)
+            .into_iter()
+            .find(|id| id != &parent.id)
+            .expect("child dir exists");
+        match sessions.recover(&child_id).expect("recover fork") {
+            Recovery::RemovedPendingNew { id } => {
+                assert_eq!(point, "session.fork.1");
+                assert_eq!(id, child_id);
+                assert!(!fixture.home.path(format!("sessions/{child_id}")).exists());
+            }
+            Recovery::Completed(rec) => {
+                assert_ne!(point, "session.fork.1");
+                assert_eq!(rec.state, SessionState::Created);
+                let cwt = PathBuf::from(&rec.repos[0].worktree);
+                assert_eq!(
+                    fs::read_to_string(cwt.join("dirty.txt")).expect("overlay"),
+                    "fork-overlay"
+                );
+            }
+        }
+        assert!(
+            !fixture
+                .home
+                .path(format!("state/roots/session-fork-{child_id}"))
+                .exists(),
+            "{point}: transient fork CAS root released"
+        );
+        let bare = Git::new(&fixture.home, &host).bare_path(&rid(&parent.repos[0].repo_id));
+        let refs = git_dir_ok(
+            &bare,
+            &["for-each-ref", &format!("refs/xqua/forks/{child_id}/")],
+        );
+        assert!(refs.is_empty(), "{point}: transient fork git refs deleted");
+    }
+}
+
+#[test]
+fn test_session_stats_readonly_same_ms_receipts_and_evidence() {
+    let fixture = Fixture::new("stats");
+    setup_workspace(&fixture, "w", true);
+    let host = fixture.host();
+    let sessions = Sessions::new(&fixture.home, &host);
+    let workspace = Workspaces::new(&fixture.home, &host)
+        .load("w")
+        .expect("workspace");
+
+    let created = create_work(&fixture, "w", "stats");
+    let active = sessions.open(&created.id).expect("open");
+    let wt = PathBuf::from(&active.repos[0].worktree);
+    fs::write(wt.join("a.rs"), "pub fn a() {}\n").expect("a");
+    fs::write(wt.join("b.rs"), "pub fn b() {}\n").expect("b");
+    sessions
+        .snapshot(&active.id, Some("s1"), None)
+        .expect("snap 1");
+    fs::write(wt.join("c.rs"), "pub fn c() {}\n").expect("c");
+    sessions
+        .snapshot(&active.id, Some("s2"), None)
+        .expect("snap 2");
+
+    // Append two same-ms receipts (colliding path), one test run, one compile-failed test, one --no-run.
+    let confirmed = RootConfirm::empty().join().expect("confirm");
+    let receipts = Receipts::new(&fixture.home, &host);
+    let receipt_path = Path::new("build/receipts/engine-abc-1000.json");
+    receipts
+        .append(
+            &confirmed,
+            receipt_path,
+            &json!({
+                "session": active.id,
+                "started_at": 1000,
+                "ended_at": 1100,
+                "outcome": {"state": "ok", "exit": 0},
+                "units": [{"id": "u1"}, {"id": "u2"}, {"id": "u3"}, {"id": "u4"}],
+                "executed": 1,
+                "fresh": 2,
+                "shared_hits": 1,
+                "racy": 0,
+                "read_patch_verified": 3,
+                "read_patch_untraced": 1,
+                "read_patch_truncated": 0
+            }),
+        )
+        .expect("receipt 1");
+    receipts
+        .append(
+            &confirmed,
+            receipt_path,
+            &json!({
+                "session": active.id,
+                "started_at": 1000,
+                "ended_at": 1250,
+                "outcome": {"state": "ok", "exit": 0},
+                "units": [{"id": "u1"}, {"id": "u2"}],
+                "executed": 1,
+                "fresh": 1,
+                "shared_hits": 0,
+                "racy": 0,
+                "read_patch_verified": 1,
+                "read_patch_untraced": 0,
+                "read_patch_truncated": 2,
+                "tests": {
+                    "suites": 2,
+                    "passed": 5,
+                    "failed": 1,
+                    "ignored": 1,
+                    "doctests_passed": 3,
+                    "doctests_failed": 0,
+                    "no_run": false
+                }
+            }),
+        )
+        .expect("receipt 2 same ms");
+    // Compile failure with suites=0 must NOT increment tests.runs!
+    receipts
+        .append(
+            &confirmed,
+            Path::new("build/receipts/engine-abc-2000.json"),
+            &json!({
+                "session": active.id,
+                "started_at": 2000,
+                "ended_at": 2050,
+                "outcome": {"state": "failed", "exit": 1},
+                "units": [{"id": "u1"}, {"id": "u2"}],
+                "executed": 1,
+                "fresh": 0,
+                "shared_hits": 0,
+                "racy": 0,
+                "tests": {
+                    "suites": 0,
+                    "passed": 0,
+                    "failed": 0,
+                    "ignored": 0,
+                    "doctests_passed": 0,
+                    "doctests_failed": 0,
+                    "no_run": false
+                }
+            }),
+        )
+        .expect("receipt 3 compile fail");
+    // --no-run must NOT increment tests.runs!
+    receipts
+        .append(
+            &confirmed,
+            Path::new("build/receipts/engine-abc-3000.json"),
+            &json!({
+                "session": active.id,
+                "started_at": 3000,
+                "ended_at": 3020,
+                "outcome": {"state": "ok", "exit": 0},
+                "units": [{"id": "u1"}],
+                "executed": 0,
+                "fresh": 1,
+                "shared_hits": 0,
+                "racy": 0,
+                "tests": {
+                    "suites": 1,
+                    "passed": 1,
+                    "failed": 0,
+                    "ignored": 0,
+                    "doctests_passed": 0,
+                    "doctests_failed": 0,
+                    "no_run": true
+                }
+            }),
+        )
+        .expect("receipt 4 no_run");
+
+    // Evidence: gate + signed approval (signature object) + unsigned/non-object approval
+    let gate_id = grant(&fixture, &active, &workspace, "reviewer-plain");
+    let repo = &active.repos[0];
+    let (commit, tree) = head_of(&wt);
+    let mut signed_ev = evidence_body(
+        "reviewer-signed",
+        "approval",
+        &repo.repo_id,
+        &commit,
+        &tree,
+        json!({"gate": gate_id, "signature": {"alg": "ed25519", "key_id": "0123456789abcdef", "sig": "aa"}}),
+    );
+    signed_ev.subject = Subject {
+        session: active.id.clone(),
+        repos: vec![RepoSubject {
+            repo_id: repo.repo_id.clone(),
+            commit: commit.clone(),
+            tree: tree.clone(),
+        }],
+    };
+    EvidenceLog::new(&fixture.home, &host)
+        .append(signed_ev)
+        .expect("signed approval");
+
+    let mut bogus_sig_ev = evidence_body(
+        "reviewer-bogus",
+        "approval",
+        &repo.repo_id,
+        &commit,
+        &tree,
+        json!({"gate": gate_id, "signature": "not-an-object"}),
+    );
+    bogus_sig_ev.subject = Subject {
+        session: active.id.clone(),
+        repos: vec![RepoSubject {
+            repo_id: repo.repo_id.clone(),
+            commit,
+            tree,
+        }],
+    };
+    EvidenceLog::new(&fixture.home, &host)
+        .append(bogus_sig_ev)
+        .expect("bogus sig approval");
+
+    let stats = sessions.stats(&active.id).expect("stats");
+    assert_eq!(stats.snapshots.count, 2);
+    assert_eq!(stats.snapshots.unique_overlay_blobs, 3);
+    assert_eq!(stats.builds.total_runs, 4);
+    assert_eq!(stats.builds.succeeded, 3);
+    assert_eq!(stats.builds.failed, 1);
+    assert_eq!(stats.builds.units_total, 9);
+    assert_eq!(stats.builds.units_executed, 3);
+    assert_eq!(stats.builds.units_fresh, 4);
+    assert_eq!(stats.builds.units_shared_hits, 1);
+    // hits = 4 + 1 = 5; denom = 5 + 3 = 8 => 625_000 ppm
+    assert_eq!(stats.builds.cache_hit_rate_ppm, 625_000);
+    assert_eq!(stats.builds.total_duration_ms, 100 + 250 + 50 + 20);
+    assert_eq!(stats.builds.read_patch_verified, 4);
+    assert_eq!(stats.builds.read_patch_untraced, 1);
+    assert_eq!(stats.builds.read_patch_truncated, 2);
+
+    assert_eq!(stats.tests.runs, 1);
+    assert_eq!(stats.tests.suites, 2);
+    assert_eq!(stats.tests.passed, 5);
+    assert_eq!(stats.tests.failed, 1);
+    assert_eq!(stats.tests.ignored, 1);
+    assert_eq!(stats.tests.doctests_passed, 3);
+    assert_eq!(stats.tests.doctests_failed, 0);
+
+    assert_eq!(stats.evidence.gates, 1);
+    assert_eq!(stats.evidence.approvals, 3);
+    assert_eq!(stats.evidence.signed_approvals, 1);
+    assert!(stats.events.total >= 4);
+
+    // Read-only home check: stats must perform ZERO writes or lock creations.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fn set_tree_ro(dir: &Path, ro: bool) {
+            for entry in fs::read_dir(dir).expect("read_dir") {
+                let entry = entry.expect("entry");
+                let path = entry.path();
+                let meta = fs::symlink_metadata(&path).expect("meta");
+                if meta.is_dir() {
+                    if !ro {
+                        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                            .expect("chmod");
+                    }
+                    set_tree_ro(&path, ro);
+                    if ro {
+                        fs::set_permissions(&path, fs::Permissions::from_mode(0o555))
+                            .expect("chmod");
+                    }
+                } else {
+                    let mode = if ro { 0o444 } else { 0o644 };
+                    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("chmod");
+                }
+            }
+        }
+        let home_root = fixture.home.root().to_path_buf();
+        set_tree_ro(&home_root, true);
+        fs::set_permissions(&home_root, fs::Permissions::from_mode(0o555)).expect("chmod root");
+        let ro_stats = sessions.stats(&active.id);
+        fs::set_permissions(&home_root, fs::Permissions::from_mode(0o755)).expect("restore root");
+        set_tree_ro(&home_root, false);
+        assert_eq!(ro_stats.expect("stats on read-only home"), stats);
+    }
+
+    // Zero-denominator stats for a fresh review session
+    let review = sessions
+        .create(&NewSession::review("rev-empty"))
+        .expect("review");
+    let r_stats = sessions.stats(&review.id).expect("review stats");
+    assert_eq!(r_stats.session.kind, SessionKind::Review);
+    assert_eq!(r_stats.builds.cache_hit_rate_ppm, 0);
+    assert_eq!(r_stats.tests.runs, 0);
+    assert!(
+        !EventLog::new(&fixture.home, &host)
+            .read_all_readonly()
+            .expect("ev")
+            .is_empty()
+    );
 }

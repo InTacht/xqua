@@ -106,6 +106,7 @@ pub struct EngineArgs {
     pub(crate) quiet: bool,
     pub(crate) progress: ProgressMode,
     pub(crate) manifest_path: Option<PathBuf>,
+    pub(crate) why_rerun: bool,
     pub(crate) argv: Vec<String>,
     /// Enforce that the resolved build graph selects exactly one root binary.
     pub single_bin: bool,
@@ -191,6 +192,7 @@ impl EngineArgs {
             quiet: false,
             progress: ProgressMode::Auto,
             manifest_path: None,
+            why_rerun: false,
             argv,
             single_bin: true,
             affected_filter: None,
@@ -306,6 +308,7 @@ impl EngineArgs {
             quiet,
             progress,
             manifest_path: None,
+            why_rerun: false,
             argv,
             single_bin: false,
             affected_filter,
@@ -336,6 +339,11 @@ impl EngineArgs {
     /// `--sequential` (run test suites one at a time; `Mode::Test` only).
     pub fn sequential(&self) -> bool {
         self.sequential
+    }
+
+    /// `--why-rerun` (report per-unit rerun attribution).
+    pub fn why_rerun(&self) -> bool {
+        self.why_rerun
     }
 
     /// Override presentation flags (used by `xqua exec` / `xqua xtask`).
@@ -479,6 +487,7 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         quiet: false,
         progress: ProgressMode::Auto,
         manifest_path: None,
+        why_rerun: false,
         argv: argv.to_vec(),
         single_bin: false,
         affected_filter: None,
@@ -515,6 +524,7 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
             "--all-features" => args.all_features = true,
             "--locked" | "--offline" | "--frozen" => {}
             "-q" | "--quiet" => args.quiet = true,
+            "--why-rerun" => args.why_rerun = true,
             "--progress" => {
                 if progress_set {
                     return Err(unsupported(token));
@@ -1538,5 +1548,56 @@ mod tests {
                 "/canon/Cargo.toml"
             ]
         );
+    }
+
+    #[test]
+    fn test_engine_argv_why_rerun() {
+        for sub in ["check", "build", "test", "lint", "clippy"] {
+            let without = parse_engine_argv(&argv(&format!("xqua {sub}")))
+                .unwrap()
+                .unwrap();
+            assert!(!without.why_rerun(), "{sub}");
+
+            let with = parse_engine_argv(&argv(&format!("xqua {sub} --why-rerun")))
+                .unwrap()
+                .unwrap();
+            assert!(with.why_rerun(), "{sub}");
+
+            assert!(
+                parse_engine_argv(&argv(&format!("xqua {sub} --why-rerun --via cargo")))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        let after_test_sep = parse_engine_argv(&argv("xqua test -- --why-rerun"))
+            .unwrap()
+            .unwrap();
+        assert!(!after_test_sep.why_rerun());
+        assert_eq!(after_test_sep.test_args, ["--why-rerun"]);
+
+        let err_clippy_tail = parse_engine_argv(&argv("xqua clippy -- --why-rerun")).unwrap_err();
+        assert_eq!(err_clippy_tail.code, "conformance.argv_unsupported");
+
+        let exec_args =
+            EngineArgs::for_exec(None, None, false, Vec::<String>::new(), false, false, None)
+                .unwrap();
+        assert!(!exec_args.why_rerun());
+
+        let fix_args = EngineArgs::for_fix(
+            false,
+            Vec::new(),
+            Vec::new(),
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            ProgressMode::Auto,
+        )
+        .unwrap();
+        assert!(!fix_args.why_rerun());
     }
 }

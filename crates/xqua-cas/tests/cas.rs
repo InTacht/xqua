@@ -2094,3 +2094,72 @@ fn test_gc_marks_roots_and_trees_once_across_many_candidates() {
         assert!(cas.get_blob(dead).is_err());
     }
 }
+
+#[test]
+fn test_retain_trees_verifies_blobs_and_lists_roots_without_json_suffix() {
+    let f = sim_fixture(0);
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let cas = Cas::new(&f.home, &host);
+
+    let missing_tree = xqua_cas::TreeHash::parse(tree_key(b"absent")).expect("tree hash");
+    let err = cas.get_tree(&missing_tree).expect_err("missing tree");
+    assert_eq!(err.code, "cas.missing");
+
+    let blob = cas.put_blob(b"overlay-data").expect("put blob");
+    let manifest = canonical_json(&json!({
+        "v": 1,
+        "entries": [
+            {"kind": "file", "path": "a.txt", "blob": blob.as_str(), "size": 12, "exec": false},
+            {"kind": "symlink", "path": "link.txt", "target": "a.txt"},
+        ]
+    }))
+    .expect("manifest");
+    let tree = cas.put_tree(&manifest).expect("put tree");
+
+    let r1 = RootId::parse("session-snap-s1-b").expect("r1");
+    let r2 = RootId::parse("session-snap-s1-a").expect("r2");
+    let r3 = RootId::parse("session-s1").expect("r3");
+    cas.retain_trees(&r1, std::slice::from_ref(&tree))
+        .expect("retain_trees r1");
+    cas.retain_trees(&r2, &[tree.clone(), tree.clone()])
+        .expect("retain_trees r2");
+    cas.retain(&r3, &[]).expect("retain r3");
+
+    assert!(f.fs.exists(&f.home.path("state/roots/session-snap-s1-a")));
+    assert!(
+        !f.fs
+            .exists(&f.home.path("state/roots/session-snap-s1-a.json"))
+    );
+
+    let listed = cas
+        .list_roots_with_prefix("session-snap-s1-")
+        .expect("list_roots_with_prefix");
+    assert_eq!(listed, vec![r2.clone(), r1.clone()]);
+
+    {
+        let guard = cas.lock_roots().expect("lock_roots");
+        assert_eq!(
+            guard
+                .list_with_prefix("session-snap-s1-")
+                .expect("guard list"),
+            vec![r2.clone(), r1.clone()]
+        );
+        assert!(guard.release_if_exists(&r1).expect("release r1"));
+        assert!(!guard.release_if_exists(&r1).expect("release r1 again"));
+    }
+
+    // Removing the referenced blob must cause retain_trees to fail closed with cas.root_missing.
+    let bp = blob_path(&f.home, blob.as_str());
+    f.fs.set_readonly(&bp, false).expect("rw");
+    f.fs.remove_file(&bp).expect("remove blob");
+    let r4 = RootId::parse("session-snap-s1-c").expect("r4");
+    let err = cas
+        .retain_trees(&r4, std::slice::from_ref(&tree))
+        .expect_err("missing blob fails retain_trees");
+    assert_eq!(err.code, "cas.root_missing");
+    assert!(!cas.root_exists(&r4).expect("root not created"));
+}

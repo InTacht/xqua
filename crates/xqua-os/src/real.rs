@@ -3,7 +3,7 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -104,6 +104,32 @@ impl Fs for RealFs {
             }
             Err(e) => Err(e),
         }
+    }
+
+    #[cfg(unix)]
+    fn read_link(&self, p: &Path) -> io::Result<PathBuf> {
+        fs::read_link(p)
+    }
+
+    #[cfg(not(unix))]
+    fn read_link(&self, _p: &Path) -> io::Result<PathBuf> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "symlinks unsupported on this platform",
+        ))
+    }
+
+    #[cfg(unix)]
+    fn create_symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    #[cfg(not(unix))]
+    fn create_symlink(&self, _target: &Path, _link: &Path) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "symlinks unsupported on this platform",
+        ))
     }
 
     fn create_dir_all(&self, p: &Path) -> io::Result<()> {
