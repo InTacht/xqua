@@ -1,9 +1,11 @@
 #![allow(unsafe_code)]
 
 use std::{
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
     fs::File,
     io,
-    os::windows::io::AsRawHandle,
+    os::windows::{ffi::OsStrExt, io::AsRawHandle, process::ExitStatusExt},
     path::Path,
     process::{Child, Command, ExitStatus},
     sync::{
@@ -54,9 +56,13 @@ use windows_sys::Win32::{
             PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
         },
         Threading::{
-            CREATE_NO_WINDOW, CreateEventW, CreateSemaphoreW, DETACHED_PROCESS, GetCurrentProcess,
-            INFINITE, OpenProcess, OpenProcessToken, PROCESS_TERMINATE, ReleaseSemaphore,
-            ResetEvent, TerminateProcess, WaitForSingleObject,
+            CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessW,
+            CreateSemaphoreW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
+            EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, INFINITE,
+            InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
+            OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
+            PROCESS_TERMINATE, ReleaseSemaphore, ResetEvent, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+            TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
         },
         WindowsProgramming::DRIVE_REMOTE,
     },
@@ -757,10 +763,319 @@ pub fn termination_requested() -> bool {
     TERMINATION.load(Ordering::SeqCst)
 }
 
-/// Configure `command` to run detached without creating a console window.
-pub fn configure_detached(command: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    command.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+/// Detached Win32 child spawned with an isolated `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
+pub struct WinDetachedChild {
+    process: HANDLE,
+    pid: u32,
+}
+
+// SAFETY: `WinDetachedChild` uniquely owns a Win32 process handle (`WaitForSingleObject`,
+// `GetExitCodeProcess`, and `CloseHandle` are thread-safe kernel operations).
+unsafe impl Send for WinDetachedChild {}
+
+impl WinDetachedChild {
+    pub fn id(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        match unsafe { WaitForSingleObject(self.process, 0) } {
+            WAIT_TIMEOUT => Ok(None),
+            WAIT_OBJECT_0 => {
+                let mut code = 0u32;
+                if unsafe { GetExitCodeProcess(self.process, &mut code) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(Some(ExitStatus::from_raw(code)))
+            }
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+}
+
+impl Drop for WinDetachedChild {
+    fn drop(&mut self) {
+        if !self.process.is_null() && self.process != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.process);
+            }
+        }
+    }
+}
+
+fn push_win_arg(cmd: &mut Vec<u16>, arg: &OsStr, force_quote: bool) -> io::Result<()> {
+    let units: Vec<u16> = arg.encode_wide().collect();
+    if units.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "nul byte in Windows command argument",
+        ));
+    }
+    let needs_quote = force_quote
+        || units.is_empty()
+        || units
+            .iter()
+            .any(|&u| u == b' ' as u16 || u == b'\t' as u16 || u == b'"' as u16);
+    if !needs_quote {
+        cmd.extend_from_slice(&units);
+        return Ok(());
+    }
+    cmd.push(b'"' as u16);
+    let mut backslashes = 0usize;
+    for &u in &units {
+        if u == b'\\' as u16 {
+            backslashes += 1;
+            cmd.push(u);
+        } else if u == b'"' as u16 {
+            for _ in 0..=backslashes {
+                cmd.push(b'\\' as u16);
+            }
+            backslashes = 0;
+            cmd.push(b'"' as u16);
+        } else {
+            backslashes = 0;
+            cmd.push(u);
+        }
+    }
+    for _ in 0..backslashes {
+        cmd.push(b'\\' as u16);
+    }
+    cmd.push(b'"' as u16);
+    Ok(())
+}
+
+fn build_win_command_line<'a>(
+    program: &OsStr,
+    args: impl Iterator<Item = &'a OsStr>,
+) -> io::Result<Vec<u16>> {
+    let mut cmd = Vec::new();
+    push_win_arg(&mut cmd, program, false)?;
+    for arg in args {
+        cmd.push(b' ' as u16);
+        push_win_arg(&mut cmd, arg, false)?;
+    }
+    cmd.push(0);
+    Ok(cmd)
+}
+
+fn upper_utf16_ascii(units: &[u16]) -> Vec<u16> {
+    units
+        .iter()
+        .map(|&u| {
+            if (b'a' as u16..=b'z' as u16).contains(&u) {
+                u - 32
+            } else {
+                u
+            }
+        })
+        .collect()
+}
+
+fn validate_env_key(key: &OsStr) -> io::Result<Vec<u16>> {
+    let units: Vec<u16> = key.encode_wide().collect();
+    if units.is_empty() || units.contains(&0) || units.contains(&(b'=' as u16)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid Windows environment variable name",
+        ));
+    }
+    Ok(units)
+}
+
+fn validate_env_val(val: &OsStr) -> io::Result<Vec<u16>> {
+    let units: Vec<u16> = val.encode_wide().collect();
+    if units.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "nul byte in Windows environment variable value",
+        ));
+    }
+    Ok(units)
+}
+
+fn build_win_env_block_from(
+    base: impl Iterator<Item = (OsString, OsString)>,
+    command: &Command,
+) -> io::Result<Vec<u16>> {
+    let mut map: BTreeMap<Vec<u16>, (Vec<u16>, Vec<u16>)> = BTreeMap::new();
+    for (k, v) in base {
+        let k_units: Vec<u16> = k.encode_wide().collect();
+        if k_units.is_empty() || k_units.contains(&0) || k_units.contains(&(b'=' as u16)) {
+            continue;
+        }
+        let v_units: Vec<u16> = v.encode_wide().collect();
+        if v_units.contains(&0) {
+            continue;
+        }
+        map.insert(upper_utf16_ascii(&k_units), (k_units, v_units));
+    }
+    for (k, v) in command.get_envs() {
+        let k_units = validate_env_key(k)?;
+        let upper = upper_utf16_ascii(&k_units);
+        match v {
+            Some(val) => {
+                let v_units = validate_env_val(val)?;
+                map.insert(upper, (k_units, v_units));
+            }
+            None => {
+                map.remove(&upper);
+            }
+        }
+    }
+    let mut block = Vec::new();
+    for (_, (k, v)) in map {
+        block.extend_from_slice(&k);
+        block.push(b'=' as u16);
+        block.extend_from_slice(&v);
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    Ok(block)
+}
+
+fn build_win_env_block(command: &Command) -> io::Result<Vec<u16>> {
+    build_win_env_block_from(std::env::vars_os(), command)
+}
+
+/// Spawn `command` detached (`CREATE_NO_WINDOW | DETACHED_PROCESS`) with
+/// NUL stdio and `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` restricted strictly to NUL,
+/// preventing inheritance of any caller stdout/stderr or pipe handles.
+pub fn spawn_detached(command: &Command) -> io::Result<WinDetachedChild> {
+    let mut cmd_line = build_win_command_line(command.get_program(), command.get_args())?;
+    let env_block = build_win_env_block(command)?;
+    let cwd_wide = match command.get_current_dir() {
+        Some(dir) => {
+            let units: Vec<u16> = dir.as_os_str().encode_wide().collect();
+            if units.contains(&0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "nul byte in Windows current_dir",
+                ));
+            }
+            let mut w = units;
+            w.push(0);
+            Some(w)
+        }
+        None => None,
+    };
+    let prog_units: Vec<u16> = command.get_program().encode_wide().collect();
+    let app_wide = if prog_units
+        .iter()
+        .any(|&c| c == b'\\' as u16 || c == b'/' as u16)
+    {
+        let mut w = prog_units;
+        w.push(0);
+        Some(w)
+    } else {
+        None
+    };
+
+    let _lock = SPAWN_INHERIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let nul_name = wide_str(r"\\.\NUL");
+    let nul_sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: 1,
+    };
+    let nul_handle = unsafe {
+        CreateFileW(
+            nul_name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &nul_sa,
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if nul_handle == INVALID_HANDLE_VALUE || nul_handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let nul_guard = HandleGuard(nul_handle);
+    let handles: [HANDLE; 1] = [nul_guard.0];
+
+    let mut attr_size: usize = 0;
+    let ok =
+        unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size) };
+    if ok == 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
+            return Err(err);
+        }
+    }
+    let word_len = attr_size.div_ceil(std::mem::size_of::<usize>()).max(1);
+    let mut attr_buf = vec![0usize; word_len];
+    let attr_list = attr_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+    if unsafe { InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    struct AttrListGuard(LPPROC_THREAD_ATTRIBUTE_LIST);
+    impl Drop for AttrListGuard {
+        fn drop(&mut self) {
+            unsafe {
+                DeleteProcThreadAttributeList(self.0);
+            }
+        }
+    }
+    let _attr_guard = AttrListGuard(attr_list);
+    if unsafe {
+        UpdateProcThreadAttribute(
+            attr_list,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            handles.as_ptr().cast(),
+            std::mem::size_of::<HANDLE>(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = nul_guard.0;
+    si.StartupInfo.hStdOutput = nul_guard.0;
+    si.StartupInfo.hStdError = nul_guard.0;
+    si.lpAttributeList = attr_list;
+
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let flags = CREATE_NO_WINDOW
+        | DETACHED_PROCESS
+        | CREATE_UNICODE_ENVIRONMENT
+        | EXTENDED_STARTUPINFO_PRESENT;
+    let ok = unsafe {
+        CreateProcessW(
+            app_wide.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
+            cmd_line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+            flags,
+            env_block.as_ptr().cast(),
+            cwd_wide.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
+            (&si as *const STARTUPINFOEXW).cast(),
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if !pi.hThread.is_null() && pi.hThread != INVALID_HANDLE_VALUE {
+        unsafe {
+            CloseHandle(pi.hThread);
+        }
+    }
+    Ok(WinDetachedChild {
+        process: pi.hProcess,
+        pid: pi.dwProcessId,
+    })
 }
 
 const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
@@ -1472,5 +1787,78 @@ mod tests {
         let err = verify_pipe_owner_against(stream.pipe.0, &fake_sid)
             .expect_err("mismatched sid must be rejected");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    fn utf16_to_string(units: &[u16]) -> String {
+        let trimmed = units.strip_suffix(&[0]).unwrap_or(units);
+        String::from_utf16_lossy(trimmed)
+    }
+
+    #[test]
+    fn test_win_command_line_quoting() {
+        let cmd = build_win_command_line(
+            OsStr::new(r"C:\Program Files\xqua\xqua.exe"),
+            [
+                OsStr::new("simple"),
+                OsStr::new(""),
+                OsStr::new("has space"),
+                OsStr::new(r#"with "quotes" and \"#),
+                OsStr::new(r"trailing\"),
+            ]
+            .into_iter(),
+        )
+        .expect("command line");
+        assert_eq!(
+            utf16_to_string(&cmd),
+            r#""C:\Program Files\xqua\xqua.exe" simple "" "has space" "with \"quotes\" and \\" "trailing\\""#
+        );
+    }
+
+    #[test]
+    fn test_win_env_block_case_insensitive_and_sorted() {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.env("Path", r"D:\custom");
+        cmd.env_remove("DROP_ME");
+        cmd.env("aaa", "first");
+        let base = vec![
+            (OsString::from("PATH"), OsString::from(r"C:\Windows")),
+            (OsString::from("drop_me"), OsString::from("gone")),
+            (OsString::from("ZZZ"), OsString::from("last")),
+        ];
+        let block = build_win_env_block_from(base.into_iter(), &cmd).expect("env block");
+        assert!(block.ends_with(&[0, 0]));
+        let body = &block[..block.len() - 2];
+        let entries: Vec<String> = body
+            .split(|&u| u == 0)
+            .map(String::from_utf16_lossy)
+            .collect();
+        assert_eq!(
+            entries,
+            vec![
+                "aaa=first".to_string(),
+                r"Path=D:\custom".to_string(),
+                "ZZZ=last".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_spawn_detached_runs_without_leaking_handles() {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "exit", "0"]);
+        let mut child = spawn_detached(&cmd).expect("spawn_detached");
+        assert!(child.id() != 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "detached child did not exit within 5 s"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.success(), "unexpected exit status: {status}");
     }
 }

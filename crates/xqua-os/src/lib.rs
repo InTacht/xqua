@@ -42,7 +42,9 @@ pub use lock::{
     rank_floor, try_lock, try_lock_file, try_lock_with,
 };
 pub use probe::spawn_probe;
-pub use process::{ProcessTree, SupervisedCommand, SupervisedStdio, kill_pid, spawn_detached};
+pub use process::{
+    DetachedChild, ProcessTree, SupervisedCommand, SupervisedStdio, kill_pid, spawn_detached,
+};
 pub use readpatch::{
     MAX_TRACE_EVENTS_RAW, MAX_TRACE_PATH_BYTES, MAX_TRACE_PIPE_BYTES, RawTraceEvent, RawTraceKind,
     ReadPatchBackend, ReadPatchMode, ReadPatchProbe, ReadPatchStatus, TraceHandle, TraceOutcome,

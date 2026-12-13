@@ -2,14 +2,16 @@
 
 use std::{
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::Command,
     time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
 use xqua_build::{ActionSpec, CancelToken, Outcome, RUN_CANCELLED, ResultRecord, Stream};
 use xqua_home::Home;
-use xqua_os::{Error, LocalIpcStream, LockMode, ReadPatchMode, Result, SandboxPolicy};
+use xqua_os::{
+    DetachedChild, Error, LocalIpcStream, LockMode, ReadPatchMode, Result, SandboxPolicy,
+};
 
 use crate::{
     policy::{DaemonPolicy, auto_start_policy_with},
@@ -196,7 +198,7 @@ pub fn ensure(home: &Home) -> Result<()> {
 
 pub(crate) fn ensure_with(
     home: &Home,
-    mut spawn_fn: impl FnMut() -> Result<Option<Child>>,
+    mut spawn_fn: impl FnMut() -> Result<Option<DetachedChild>>,
 ) -> Result<()> {
     match connect(home) {
         Ok(_) => return Ok(()),
@@ -213,7 +215,7 @@ pub(crate) fn ensure_with(
         Err(_) => {}
     }
     let mut spawned = false;
-    let mut child: Option<Child> = None;
+    let mut child: Option<DetachedChild> = None;
     if !is_running(home) {
         child = spawn_fn()?;
         spawned = true;
@@ -274,7 +276,7 @@ pub(crate) fn ensure_auto_with(
     home: &Home,
     config: &xqua_home::Config,
     get_env: impl Fn(&str) -> Option<String>,
-    mut spawn_fn: impl FnMut() -> Result<Option<Child>>,
+    mut spawn_fn: impl FnMut() -> Result<Option<DetachedChild>>,
 ) -> DaemonAvailability {
     match auto_start_policy_with(config, get_env) {
         DaemonPolicy::DisabledByEnv { reason } => DaemonAvailability::DisabledByEnv(reason),
@@ -322,7 +324,7 @@ pub(crate) fn ensure_auto_with(
             }
 
             let mut spawned = false;
-            let mut child: Option<Child> = None;
+            let mut child: Option<DetachedChild> = None;
             if !is_running(home) {
                 match spawn_fn() {
                     Ok(c) => {
@@ -790,7 +792,7 @@ pub fn submit_with_read_patch(
     }
 }
 
-fn spawn_daemon(home: &Home) -> Result<Child> {
+fn spawn_daemon(home: &Home) -> Result<DetachedChild> {
     let (binary, args) = daemon_command_spec().ok_or_else(|| {
         Error::operational(
             "daemon.missing_binary",
