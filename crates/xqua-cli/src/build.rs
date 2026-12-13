@@ -1,5 +1,5 @@
-//! `xqua build|check|test|clippy` (the native engine) and
-//! `xqua build|check|test|clippy --via cargo` (the temporary cargo bridge).
+//! `xqua build|check|test|lint|clippy` (the native engine) and
+//! `xqua build|check|test|lint|clippy --via cargo` (the temporary cargo bridge).
 //!
 //! The CLI resolves the session, checkout, and root, hands the bridge a plain
 //! context, appends the events the bridge reports, runs the one cargo action
@@ -34,8 +34,9 @@ use crate::run::{
     subject_for, validate_paths,
 };
 
-/// Help-only clap shape for the four bridge subcommands. `main` parses these
-/// argv itself so a literal `--` and every cargo flag reach cargo unchanged.
+/// Help-only clap shape for the native build/check/test/lint/clippy
+/// subcommands. `main` parses these argv itself so a literal `--` and every
+/// forwarded flag reach the engine or cargo unchanged.
 #[derive(Args, Debug)]
 pub struct BridgeCliArgs {
     /// Session to run in; defaults to the session whose worktree contains the
@@ -46,7 +47,7 @@ pub struct BridgeCliArgs {
     #[arg(long)]
     pub json: bool,
     /// `cargo` runs the temporary bridge; without `--via` the native engine
-    /// runs `build`, `check`, `test`, and `clippy`.
+    /// runs `build`, `check`, `test`, `lint`, and `clippy`.
     #[arg(long, value_name = "ENGINE")]
     pub via: Option<String>,
     /// Input verification mode: auto, require, or off.
@@ -72,7 +73,7 @@ pub struct BridgeCli {
     pub json: bool,
     /// `--lock-timeout` seconds, when given.
     pub lock_timeout: Option<u64>,
-    /// `--affected` (valid on `xqua check`, `xqua clippy`, and `xqua test`).
+    /// `--affected` (valid on `xqua check`, `xqua lint`, `xqua clippy`, and `xqua test`).
     pub affected: bool,
     /// `--base <ref>` (valid with `--affected` only).
     pub base: Option<String>,
@@ -97,7 +98,7 @@ pub fn is_quiet_argv(argv: &[String]) -> bool {
     false
 }
 
-/// Recognize `xqua [--lock-timeout N] <build|check|test|clippy> ...` before
+/// Recognize `xqua [--lock-timeout N] <build|check|test|lint|clippy> ...` before
 /// clap sees it. `None` hands the argv to clap (any other command, `--help`,
 /// or a non-UTF-8 argument).
 pub fn split_argv(raw: &[OsString]) -> Option<BridgeCli> {
@@ -559,10 +560,10 @@ pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Valu
         return Err(Error::usage(*code, msg.clone()));
     }
     let sub = cli.argv.get(1).map(String::as_str).unwrap_or("");
-    if cli.affected && !matches!(sub, "check" | "clippy" | "test") {
+    if cli.affected && !matches!(sub, "check" | "lint" | "clippy" | "test") {
         return Err(Error::usage(
             "intel.unsupported_affected_subcommand",
-            "--affected is only supported on `xqua check`, `xqua clippy`, and `xqua test`",
+            "--affected is only supported on `xqua check`, `xqua lint`, `xqua clippy`, and `xqua test`",
         ));
     }
     if cli.base.is_some() && !cli.affected {
@@ -1212,6 +1213,11 @@ pub fn engine_value(done: &EngineDone, evidence: &str) -> Value {
         // including the events and evidence after the receipt (the 2-fsync warm no-op budget).
         "io": io_value(),
     });
+    if let Some(artifacts) = &run.uplifted_artifacts
+        && let Some(map) = data.as_object_mut()
+    {
+        map.insert("artifacts".to_string(), json!(artifacts));
+    }
     if let Some(tests) = &run.tests
         && let Some(map) = data.as_object_mut()
     {
@@ -1713,7 +1719,7 @@ fn run_bridge_affected(
         xqua_bridge::Sub::Build => {
             return Err(Error::usage(
                 "intel.unsupported_affected_subcommand",
-                "--affected is only supported on `xqua check`, `xqua clippy`, and `xqua test`",
+                "--affected is only supported on `xqua check`, `xqua lint`, `xqua clippy`, and `xqua test`",
             ));
         }
     };
@@ -2362,6 +2368,23 @@ mod tests {
         assert_eq!(
             bad_rp.parse_error.as_ref().map(|(c, _)| *c),
             Some("run.bad_read_patch")
+        );
+
+        let lint = split_argv(&os(&[
+            "xqua",
+            "lint",
+            "--workspace",
+            "--exclude",
+            "b",
+            "--affected",
+            "--json",
+        ]))
+        .unwrap();
+        assert!(lint.affected);
+        assert!(lint.json);
+        assert_eq!(
+            lint.argv,
+            vec!["xqua", "lint", "--workspace", "--exclude", "b"]
         );
     }
 

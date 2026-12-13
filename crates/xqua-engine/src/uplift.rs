@@ -12,7 +12,7 @@ use xqua_os::{Error, Host, Result};
 
 use crate::{
     graph::Target,
-    plan::EnginePlan,
+    plan::{EnginePlan, UpliftedArtifact},
     rustc_args::{self, Layout},
     statcache::StatCache,
 };
@@ -110,17 +110,19 @@ fn uplift_one(host: &Host<'_>, stat: &mut StatCache, built: &Path, target: &Path
 }
 
 /// Uplift every selected bin and root `cdylib`/`staticlib` of a successful
-/// build. A destination whose digest equals the built artifact's, both read
-/// through the stat cache (which a gate bypasses), is left alone without a
-/// byte compare.
+/// build, returning the root artifacts in graph order. A destination whose digest
+/// equals the built artifact's, both read through the stat cache (which a gate
+/// bypasses), is left alone without a byte compare.
 pub(crate) fn uplift_roots(
     host: &Host<'_>,
     plan: &EnginePlan,
     layout: &Layout,
     stat: &mut StatCache,
-) -> Result<()> {
+) -> Result<Vec<UpliftedArtifact>> {
     let graph = &plan.graph;
     let dest = plan.target_profile_dir();
+    let profile = plan.profile.dir().to_string();
+    let mut artifacts = Vec::new();
     for unit in 0..graph.units.len() {
         let u = &graph.units[unit];
         if u.key.mode != crate::graph::UnitMode::Build {
@@ -135,13 +137,26 @@ pub(crate) fn uplift_roots(
                 let Some(built) = rustc_args::artifacts(graph, layout, unit).link else {
                     continue;
                 };
-                let name = &graph.pkg(unit).manifest.bins[index].name;
+                let manifest = &graph.pkg(unit).manifest;
+                let name = &manifest.bins[index].name;
                 let filename =
                     rustc_args::target_artifact_name(naming, rustc_args::ArtifactKind::Bin, name);
-                uplift_one(host, stat, &built, &dest.join(filename))?;
+                let dst = dest.join(filename);
+                uplift_one(host, stat, &built, &dst)?;
+                if u.root {
+                    artifacts.push(UpliftedArtifact {
+                        kind: "bin",
+                        name: name.clone(),
+                        package: manifest.name.clone(),
+                        path: dst,
+                        target: plan.target.clone(),
+                        profile: profile.clone(),
+                    });
+                }
             }
             Target::Lib if u.root => {
                 let art = rustc_args::artifacts(graph, layout, unit);
+                let package = graph.pkg(unit).manifest.name.clone();
                 let crate_name = graph.crate_name(unit);
                 if let Some(built) = art.cdylib {
                     let filename = rustc_args::target_artifact_name(
@@ -149,7 +164,16 @@ pub(crate) fn uplift_roots(
                         rustc_args::ArtifactKind::Cdylib,
                         &crate_name,
                     );
-                    uplift_one(host, stat, &built, &dest.join(filename))?;
+                    let dst = dest.join(filename);
+                    uplift_one(host, stat, &built, &dst)?;
+                    artifacts.push(UpliftedArtifact {
+                        kind: "cdylib",
+                        name: crate_name.clone(),
+                        package: package.clone(),
+                        path: dst,
+                        target: plan.target.clone(),
+                        profile: profile.clone(),
+                    });
                 }
                 if let Some(built) = art.staticlib {
                     let filename = rustc_args::target_artifact_name(
@@ -157,13 +181,22 @@ pub(crate) fn uplift_roots(
                         rustc_args::ArtifactKind::Staticlib,
                         &crate_name,
                     );
-                    uplift_one(host, stat, &built, &dest.join(filename))?;
+                    let dst = dest.join(filename);
+                    uplift_one(host, stat, &built, &dst)?;
+                    artifacts.push(UpliftedArtifact {
+                        kind: "staticlib",
+                        name: crate_name.clone(),
+                        package: package.clone(),
+                        path: dst,
+                        target: plan.target.clone(),
+                        profile: profile.clone(),
+                    });
                 }
             }
             _ => {}
         }
     }
-    Ok(())
+    Ok(artifacts)
 }
 
 #[cfg(test)]

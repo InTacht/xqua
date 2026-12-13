@@ -45,6 +45,23 @@ pub struct RootBin {
     pub manifest_dir: PathBuf,
 }
 
+/// One root artifact uplifted to `<root>/target/[<target>/]<profile>/...`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct UpliftedArtifact {
+    /// `"bin"`, `"cdylib"`, or `"staticlib"`.
+    pub kind: &'static str,
+    /// Target name (binary name for `bin`, crate name for `cdylib`/`staticlib`).
+    pub name: String,
+    /// Owning workspace package name.
+    pub package: String,
+    /// Uplifted filesystem path under `<root>/target/[<target>/]<profile>/...`.
+    pub path: PathBuf,
+    /// Target triple (e.g. `x86_64-unknown-linux-gnu`, `wasm32-unknown-unknown`).
+    pub target: String,
+    /// Effective profile directory name (e.g. `debug`, `release`, `web`).
+    pub profile: String,
+}
+
 /// Everything an engine run needs, resolved and refused before any lock.
 pub struct EnginePlan {
     pub(crate) args: EngineArgs,
@@ -1060,6 +1077,12 @@ fn select(
     cwd: &Path,
     default_members: &Option<Vec<PathBuf>>,
 ) -> Result<Vec<(usize, Request)>> {
+    if !args.excludes.is_empty() && !args.workspace {
+        return Err(Error::usage(
+            "build.exclude_requires_workspace",
+            "--exclude can only be used together with --workspace",
+        ));
+    }
     let members: Vec<usize> = (0..packages.len())
         .filter(|&p| packages[p].member)
         .collect();
@@ -1074,7 +1097,7 @@ fn select(
         .copied()
         .filter(|&p| cwd.starts_with(&packages[p].manifest.dir))
         .max_by_key(|&p| packages[p].manifest.dir.components().count());
-    let selected: Vec<usize> = if !args.packages.is_empty() {
+    let mut selected: Vec<usize> = if !args.packages.is_empty() {
         let mut out = Vec::new();
         for name in &args.packages {
             let pkg = by_name(name).ok_or_else(|| {
@@ -1101,6 +1124,16 @@ fn select(
     } else {
         members.clone()
     };
+    if !args.excludes.is_empty() {
+        let exclude_set: BTreeSet<&str> = args.excludes.iter().map(String::as_str).collect();
+        selected.retain(|&pkg| !exclude_set.contains(packages[pkg].manifest.name.as_str()));
+        if selected.is_empty() {
+            return Err(Error::usage(
+                "build.no_packages_selected",
+                "no workspace members remain after applying --exclude",
+            ));
+        }
+    }
     let explicit_target = !args.packages.is_empty() || args.workspace || cwd_member.is_some();
     let mut requests: Vec<(usize, Request)> = selected
         .iter()
@@ -1376,5 +1409,32 @@ mod tests {
         let picked = pick("xqua check -p b -p c --features b/y", &root, &None).unwrap();
         assert_eq!(picked[0].1.features, [FeatureValue::Feature("y".into())]);
         assert_eq!(picked[1].1.features.len(), 1);
+
+        // --workspace --exclude removes named members; unknown exclude names are ignored
+        // when at least one member remains, and excluding every member returns build.no_packages_selected.
+        assert_eq!(
+            names(&pick("xqua check --workspace --exclude b", &root, &None).unwrap()),
+            ["a", "c"]
+        );
+        assert_eq!(
+            names(
+                &pick(
+                    "xqua check --workspace --exclude a --exclude=c --exclude nonexistent",
+                    &root,
+                    &None
+                )
+                .unwrap()
+            ),
+            ["b"]
+        );
+        let error = pick(
+            "xqua check --workspace --exclude a --exclude b --exclude c",
+            &root,
+            &None,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "build.no_packages_selected");
+        let kept = pick("xqua check --workspace --exclude=excluded", &root, &None).unwrap();
+        assert_eq!(names(&kept), ["a", "b", "c"]);
     }
 }

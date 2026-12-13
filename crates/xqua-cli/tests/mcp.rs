@@ -1145,13 +1145,16 @@ fn test_mcp_non_json_stderr_excerpt_and_build_fix() {
     let mut client = McpClient::spawn(&home, &dir, &["--cwd", ws.to_str().unwrap()]);
     client.initialize();
 
-    // 1. Parameter validation for clippy/dry_run on non-fix ops and forbidden args on op="fix".
+    // 1. Parameter validation for lint/clippy/dry_run on non-fix ops and forbidden args on op="fix".
     for bad in [
+        json!({"op": "check", "lint": true}),
         json!({"op": "check", "clippy": true}),
         json!({"op": "check", "dry_run": false}),
+        json!({"op": "lint", "lint": true}),
         json!({"op": "fix", "no_run": true}),
         json!({"op": "fix", "release": true}),
         json!({"op": "fix", "extra_args": ["--lib"]}),
+        json!({"op": "fix", "exclude": ["-bad"]}),
     ] {
         let resp = client.call_tool("xqua_build", bad.clone());
         assert_eq!(
@@ -1257,6 +1260,63 @@ pub fn alpha_value() -> i32 {
         "excerpt: {excerpt}"
     );
     assert!(!excerpt.contains("$message_type"), "excerpt: {excerpt}");
+
+    // 6. Canonical op="lint", exclude=[...], fix lint=true, and compact build artifacts.
+    write(
+        &ws.join("a/Cargo.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let _ = std::fs::remove_file(ws.join("a/build.rs"));
+    write(
+        &ws.join("a/src/lib.rs"),
+        "pub fn alpha_value() -> bool {\n    let x = true;\n    x == true\n}\n",
+    );
+    write(&ws.join("b/src/lib.rs"), "pub fn broken_excluded( {}\n");
+
+    let lint_excl = client.call_tool(
+        "xqua_build",
+        json!({"op": "lint", "workspace": true, "exclude": ["b"]}),
+    );
+    assert_eq!(
+        lint_excl["result"]["isError"], false,
+        "lint_excl: {lint_excl}"
+    );
+
+    let fix_lint = client.call_tool(
+        "xqua_build",
+        json!({
+            "op": "fix",
+            "lint": true,
+            "workspace": true,
+            "exclude": ["b"],
+            "dry_run": true,
+        }),
+    );
+    assert_eq!(fix_lint["result"]["isError"], false, "fix_lint: {fix_lint}");
+    let fix_lint_data = &fix_lint["result"]["structuredContent"]["data"];
+    assert_eq!(fix_lint_data["lint"], true);
+    assert_eq!(fix_lint_data["clippy"], true);
+    assert!(fix_lint_data["planned_fixes"].as_u64().unwrap_or(0) >= 1);
+
+    write(
+        &ws.join("a/src/main.rs"),
+        "fn main() { println!(\"{}\", a::alpha_value()); }\n",
+    );
+    let build_art = client.call_tool(
+        "xqua_build",
+        json!({"op": "build", "workspace": true, "exclude": ["b"]}),
+    );
+    assert_eq!(
+        build_art["result"]["isError"], false,
+        "build_art: {build_art}"
+    );
+    let build_arts = build_art["result"]["structuredContent"]["data"]["artifacts"]
+        .as_array()
+        .expect("compact build artifacts");
+    assert_eq!(build_arts.len(), 1, "build_arts: {build_arts:?}");
+    assert_eq!(build_arts[0]["kind"], "bin");
+    assert_eq!(build_arts[0]["name"], "a");
+    assert_eq!(build_arts[0]["package"], "a");
 
     let (code, _, _) = client.close_and_wait();
     assert_eq!(code, 0);

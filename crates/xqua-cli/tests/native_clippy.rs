@@ -671,3 +671,156 @@ fn test_native_clippy_refusals_and_missing_component() {
     assert_eq!(missing.status.code(), Some(2), "{}", stderr(&missing));
     assert_eq!(error_code(&missing), "toolchain.component_missing");
 }
+
+#[test]
+fn test_native_lint_verb_cache_sharing_gate_and_affected() {
+    let app_lib = "pub fn ok_fn() -> i32 {\n    let _ = alpha::alpha();\n    dep::val()\n}\n";
+    let dep_lib =
+        "pub fn val() -> i32 {\n    let b = true;\n    if b == true { 1 } else { 0 }\n}\n";
+    let build_rs = "fn main() {\n    println!(\"cargo:rerun-if-changed=build.rs\");\n}\n";
+    let fx = fixture("lint-canonical", app_lib, dep_lib, build_rs);
+
+    // 1. Canonical `xqua lint --json` uses native clippy-driver and emits `"command": "lint"`.
+    let l1 = xqua(&fx.home, &fx.ws, &["lint", "--workspace", "--json"]);
+    ok(&l1, "cold xqua lint");
+    let l1_env = json(&l1);
+    assert_eq!(l1_env["command"], "lint");
+    assert_eq!(l1_env["data"]["exit"], 0);
+    assert!(l1_env["data"]["executed"].as_u64().unwrap_or(0) > 0);
+    assert!(
+        l1_env["data"]["receipt"]["units"]
+            .as_array()
+            .expect("units")
+            .iter()
+            .any(|u| u["mode"] == "clippy")
+    );
+    settle();
+    let l_warm = xqua(&fx.home, &fx.ws, &["lint", "--workspace", "--json"]);
+    ok(&l_warm, "warm lint settle");
+    assert_eq!(json(&l_warm)["data"]["executed"], 0);
+
+    // 2. `xqua clippy` shares 100% warm slots with `xqua lint` (executed == 0, io.fsyncs == 2).
+    let clip = xqua(&fx.home, &fx.ws, &["clippy", "--workspace", "--json"]);
+    ok(&clip, "clippy after lint warm");
+    let clip_data = &json(&clip)["data"];
+    assert_eq!(clip_data["executed"], 0, "{clip_data}");
+    assert_eq!(clip_data["fresh"], clip_data["units"], "{clip_data}");
+    assert_eq!(clip_data["io"]["fsyncs"], 2, "{clip_data}");
+
+    // 3. `xqua lint -- -D warnings` catches dep's bool comparison warning.
+    let strict = xqua(
+        &fx.home,
+        &fx.ws,
+        &["lint", "--workspace", "--json", "--", "-D", "warnings"],
+    );
+    assert_eq!(strict.status.code(), Some(101), "{}", stderr(&strict));
+
+    // 4. `xqua lint --via cargo --json` routes cleanly through cargo clippy.
+    let clean_dep = "pub fn val() -> i32 {\n    7\n}\n";
+    write(&fx.ws.join("dep/src/lib.rs"), clean_dep);
+    let via = xqua(&fx.home, &fx.ws, &["lint", "--json", "--via", "cargo"]);
+    ok(&via, "lint --via cargo");
+    assert_eq!(json(&via)["command"], "lint");
+    assert_eq!(json(&via)["data"]["receipt"]["sub"], "clippy");
+
+    // 5. `xqua lint --affected --json` prunes unaffected crates after clean commit.
+    commit_all(&fx.ws, "clean dep");
+    settle();
+    write(
+        &fx.ws.join("dep/src/lib.rs"),
+        "pub fn val() -> i32 {\n    8\n}\n",
+    );
+    let aff_dirty = xqua(&fx.home, &fx.ws, &["lint", "--affected", "--json"]);
+    ok(&aff_dirty, "lint --affected");
+    let aff_data = &json(&aff_dirty)["data"]["affected"];
+    assert_eq!(aff_data["skipped_all"], false, "{aff_data}");
+
+    // 6. Declared gate running `xqua lint` succeeds and seals gate evidence.
+    commit_all(&fx.ws, "commit dep edit");
+    let repo_add = xqua(
+        &fx.home,
+        &fx.dir,
+        &["repo", "add", fx.ws.to_str().unwrap(), "--json"],
+    );
+    ok(&repo_add, "repo add");
+    let repo_id = json(&repo_add)["data"]["repo_id"]
+        .as_str()
+        .expect("repo_id")
+        .to_string();
+    let wsdir = fx.dir.join("xwslint");
+    ok(
+        &xqua(
+            &fx.home,
+            &fx.dir,
+            &[
+                "workspace",
+                "init",
+                wsdir.to_str().unwrap(),
+                "--name",
+                "xwslint",
+            ],
+        ),
+        "workspace init",
+    );
+    write(
+        &wsdir.join("xqua.toml"),
+        &format!(
+            "[workspace]\nschema = 1\nname = \"xwslint\"\nmembers = [{{ repo = \"{repo_id}\", pin = \"main\" }}]\n\n\
+            [sessions]\nlanding = \"gated\"\n\n\
+            [gates]\nrequired = [\"lint\"]\n\n\
+            [[gates.checks]]\nname = \"lint\"\nargv = [\"xqua\", \"lint\", \"--workspace\", \"--all-targets\", \"--\", \"-D\", \"warnings\"]\nsandbox = \"require\"\nnetwork = false\n"
+        ),
+    );
+    let created = xqua(
+        &fx.home,
+        &wsdir,
+        &[
+            "session",
+            "new",
+            "--workspace",
+            "xwslint",
+            "--repo",
+            "ws",
+            "--slug",
+            "s1",
+            "--json",
+        ],
+    );
+    ok(&created, "session new");
+    let session = json(&created)["data"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    let worktree = PathBuf::from(
+        json(&created)["data"]["repos"][0]["worktree"]
+            .as_str()
+            .expect("worktree"),
+    );
+    ok(
+        &xqua(&fx.home, &worktree, &["session", "open", &session]),
+        "session open",
+    );
+    settle();
+    let gate = xqua(
+        &fx.home,
+        &worktree,
+        &[
+            "run",
+            "--gate",
+            "lint",
+            "--in",
+            &session,
+            "--json",
+            "--",
+            "xqua",
+            "lint",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    );
+    ok(&gate, "native lint gate");
+    assert_eq!(json(&gate)["data"]["exit"], 0);
+}

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Added
+
+- `xqua-bridge`, `xqua-engine`, `xqua-mcp`, and `xqua-cli`: add canonical `xqua lint` verb (`xqua fix --lint`, `FixReport.lint`, and MCP `xqua_build(op="lint")` + `fix` `lint` option) backed by native `clippy-driver` and `--via cargo` (`cargo clippy`), keeping `xqua clippy` and `--clippy` as backward-compatible aliases sharing warm slots and shared-store entries.
+- `xqua-engine`, `xqua-mcp`, and `xqua-cli`: add native `--exclude <SPEC>` workspace member exclusion across `xqua check`, `build`, `test`, `lint`, `clippy`, `fix`, and MCP `xqua_build(exclude=[...])` (enforcing `--workspace` via `build.exclude_requires_workspace`, failing closed on glob specs with `conformance.argv_unsupported`, and returning `build.no_packages_selected` when no members remain).
+- `xqua-engine` and `xqua-cli`: emit an explicit uplifted `artifacts` array (`kind`, `name`, `package`, `path`, `target`, `profile`) in `xqua build --json` and compact MCP `xqua_build(op="build")` responses across `bin`, `cdylib`, and `staticlib` root targets.
+
 ## [0.4.2] - 2026-12-13
 
 ### Fixed

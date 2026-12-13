@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! The temporary `--via cargo` bridge.
 //!
-//! `xqua build|check|test|clippy --via cargo` runs the pinned stock cargo as
+//! `xqua build|check|test|lint|clippy --via cargo` runs the pinned stock cargo as
 //! one top-level scheduler action over sources `xqua fetch` already put into
 //! the CAS. The bridge never resolves, downloads, or vendors git, patch, or
 //! external path packages, and it shares no artifact between checkouts. Any
@@ -70,13 +70,13 @@ pub enum Sub {
 }
 
 impl Sub {
-    /// Parse an xqua subcommand name.
+    /// Parse an xqua subcommand name (`lint` maps to `Sub::Clippy`).
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "build" => Some(Sub::Build),
             "check" => Some(Sub::Check),
             "test" => Some(Sub::Test),
-            "clippy" => Some(Sub::Clippy),
+            "lint" | "clippy" => Some(Sub::Clippy),
             _ => None,
         }
     }

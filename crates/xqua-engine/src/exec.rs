@@ -39,7 +39,7 @@ use crate::{
     keys::{
         self, ABSENT, BS_KEY, BsPre, ENV_UNKEYED, RUSTC_KEY, RustcPre, SCRIPT_OUT, Tokens, UNSET,
     },
-    plan::{EnginePlan, RootBin},
+    plan::{EnginePlan, RootBin, UpliftedArtifact},
     progress::{ProgressLevel, ProgressReporter, SyncProgressReporter, UnitDisplay, UnitOutcome},
     receipt,
     rustc_args::{self, BuildMap, Invocation, Layout},
@@ -205,6 +205,9 @@ pub struct EngineRun {
     pub sandbox: String,
     /// Root binaries uplifted when `exit == 0`; empty otherwise.
     pub uplifted_bins: Vec<RootBin>,
+    /// Root artifacts (`bin`, `cdylib`, `staticlib`) uplifted in `Mode::Build`
+    /// (`Some([])` when build fails, `None` in non-build modes).
+    pub uplifted_artifacts: Option<Vec<UpliftedArtifact>>,
     /// Resolved `rustc` path used for this run.
     pub rustc: PathBuf,
     /// Compressed compiler/clippy/test diagnostics for `--json` and receipts.
@@ -927,11 +930,11 @@ impl PreparedEngine {
         {
             uplift::uplift_roots(host, &plan, &layout, &mut co.stat)
         } else {
-            Ok(())
+            Ok(Vec::new())
         };
         let save = co.stat.save();
         loop_result?;
-        uplifted?;
+        let uplifted_list = uplifted?;
         save.map_err(io("engine.statcache"))?;
         let noop_ms = (host.clock.mono_ns().saturating_sub(noop_start)) / 1_000_000;
         let (mut exit, mut state, diagnosis) = co.failure.clone().unwrap_or((0, "exited", None));
@@ -1132,6 +1135,11 @@ impl PreparedEngine {
         } else {
             Vec::new()
         };
+        let uplifted_artifacts = if plan.args.mode == Mode::Build {
+            Some(if exit == 0 { uplifted_list } else { Vec::new() })
+        } else {
+            None
+        };
         let rustc = plan.inputs.toolchain.rustc.clone();
         Ok(EngineRun {
             exit,
@@ -1153,6 +1161,7 @@ impl PreparedEngine {
             tests,
             sandbox,
             uplifted_bins,
+            uplifted_artifacts,
             rustc,
             diagnostics,
             fallback_stderr,

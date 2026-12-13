@@ -265,14 +265,19 @@ impl CliMcpHandler {
         args: &BTreeMap<String, Value>,
     ) -> DispatchResult {
         let op = op.ok_or_else(|| ToolCallError::InvalidParams("missing `op`".to_string()))?;
-        if op != "fix" && (args.contains_key("clippy") || args.contains_key("dry_run")) {
+        if op != "fix"
+            && (args.contains_key("lint")
+                || args.contains_key("clippy")
+                || args.contains_key("dry_run"))
+        {
             return Err(ToolCallError::InvalidParams(format!(
-                "`clippy` and `dry_run` are only supported for op `fix`, not `{op}`"
+                "`lint`, `clippy`, and `dry_run` are only supported for op `fix`, not `{op}`"
             )));
         }
         let session = opt_str(args, "session");
         let explicit_cwd = opt_str(args, "cwd");
         let packages = opt_str_vec(args, "packages");
+        let exclude = opt_str_vec(args, "exclude");
         let workspace = opt_bool(args, "workspace").unwrap_or(false);
         let release = opt_bool(args, "release").unwrap_or(false);
         let affected = opt_bool(args, "affected").unwrap_or(false);
@@ -289,11 +294,18 @@ impl CliMcpHandler {
         };
         let extra_args = opt_str_vec(args, "extra_args");
 
-        // M4: reject empty or leading-`-` package entries.
+        // M4: reject empty or leading-`-` package and exclude entries.
         for pkg in &packages {
             if pkg.is_empty() || pkg.starts_with('-') {
                 return Err(ToolCallError::InvalidParams(format!(
                     "invalid package name `{pkg}`: must be non-empty and must not start with `-`"
+                )));
+            }
+        }
+        for spec in &exclude {
+            if spec.is_empty() || spec.starts_with('-') {
+                return Err(ToolCallError::InvalidParams(format!(
+                    "invalid exclude package `{spec}`: must be non-empty and must not start with `-`"
                 )));
             }
         }
@@ -325,6 +337,7 @@ impl CliMcpHandler {
                     "xqua fix requires native engine",
                 )));
             }
+            let lint = opt_bool(args, "lint").unwrap_or(false);
             let clippy = opt_bool(args, "clippy").unwrap_or(false);
             let dry_run = opt_bool(args, "dry_run").unwrap_or(false);
             return Ok((|| {
@@ -339,11 +352,13 @@ impl CliMcpHandler {
                 let fix_args = FixArgs {
                     input: session,
                     machine_applicable: true,
+                    lint,
                     clippy,
                     affected,
                     base,
                     dry_run,
                     packages,
+                    excludes: exclude,
                     workspace,
                     all_targets: false,
                     lib: false,
@@ -372,6 +387,10 @@ impl CliMcpHandler {
         for pkg in &packages {
             argv.push("-p".to_string());
             argv.push(pkg.clone());
+        }
+        for spec in &exclude {
+            argv.push("--exclude".to_string());
+            argv.push(spec.clone());
         }
         if workspace {
             argv.push("--workspace".to_string());
@@ -1034,6 +1053,7 @@ fn project_build_data(
                 "executed_portable",
                 "diagnosis",
                 "diagnostics",
+                "artifacts",
                 "tests",
                 "affected",
             ] {

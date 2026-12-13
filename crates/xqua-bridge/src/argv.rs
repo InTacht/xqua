@@ -31,11 +31,11 @@ fn unsupported() -> Error {
     )
 }
 
-/// Parse `xqua <build|check|test|clippy> --via cargo [CARGO_ARG...]`.
+/// Parse `xqua <build|check|test|lint|clippy> --via cargo [CARGO_ARG...]`.
 ///
 /// `Ok(None)` means the argv is not a bridge run: not an xqua build subcommand
 /// at all (the first element is not exactly `xqua`, or the second is not one
-/// of the four), or any of the four with no `--via`, which the native engine
+/// of the supported verbs), or any of them with no `--via`, which the native engine
 /// runs. `--via` naming any engine but `cargo` is `conformance.unsupported`.
 /// `--in` or `--json` before `--via` is `gate.bridge_argv`: the CLI strips its
 /// own flags before calling, so only a declared gate argv can carry them.

@@ -1,5 +1,5 @@
-//! `xqua build|check|test|clippy [ENGINE_ARG...] [TARGET_SELECTOR...]`: the
-//! exact argument set the engine accepts. Anything else refuses
+//! `xqua build|check|test|lint|clippy [ENGINE_ARG...] [TARGET_SELECTOR...]`:
+//! the exact argument set the engine accepts. Anything else refuses
 //! `conformance.argv_unsupported` naming the token and `--via cargo`.
 
 use std::collections::BTreeSet;
@@ -25,7 +25,7 @@ pub struct AffectedTarget {
     pub name: String,
 }
 
-/// Target kind for affected-target filtering in `Mode::Check` and `Mode::Clippy`.
+/// Target kind for affected-target filtering in `Mode::Check` and `Mode::Clippy` (`lint` / `clippy`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CheckTargetKind {
     Lib,
@@ -80,6 +80,7 @@ pub struct EngineArgs {
     pub(crate) profile: Option<String>,
     pub(crate) target: Option<String>,
     pub(crate) packages: Vec<String>,
+    pub(crate) excludes: Vec<String>,
     pub(crate) workspace: bool,
     pub(crate) features: Vec<String>,
     pub(crate) no_default_features: bool,
@@ -163,6 +164,7 @@ impl EngineArgs {
             profile: None,
             target: None,
             packages: package.into_iter().collect(),
+            excludes: Vec::new(),
             workspace: false,
             features: normalized_features,
             no_default_features,
@@ -196,6 +198,7 @@ impl EngineArgs {
     pub fn for_fix(
         clippy: bool,
         packages: Vec<String>,
+        excludes: Vec<String>,
         workspace: bool,
         all_targets: bool,
         lib: bool,
@@ -213,6 +216,23 @@ impl EngineArgs {
                 ));
             }
         }
+        for spec in &excludes {
+            if spec.is_empty() || spec.starts_with('-') {
+                return Err(Error::usage(
+                    "fix.bad_arg",
+                    "excluded package name must not be empty or start with '-'",
+                ));
+            }
+            if has_glob_meta(spec) {
+                return Err(unsupported(&format!("--exclude {spec}")));
+            }
+        }
+        if !excludes.is_empty() && !workspace {
+            return Err(Error::usage(
+                "build.exclude_requires_workspace",
+                "--exclude can only be used together with --workspace",
+            ));
+        }
         let mode = if clippy { Mode::Clippy } else { Mode::Check };
         let mut argv = vec!["xqua".to_string(), mode.as_str().to_string()];
         if workspace {
@@ -221,6 +241,10 @@ impl EngineArgs {
         for pkg in &packages {
             argv.push("-p".to_string());
             argv.push(pkg.clone());
+        }
+        for spec in &excludes {
+            argv.push("--exclude".to_string());
+            argv.push(spec.clone());
         }
         if all_targets {
             argv.push("--all-targets".to_string());
@@ -254,6 +278,7 @@ impl EngineArgs {
             profile: None,
             target: None,
             packages,
+            excludes,
             workspace,
             features: Vec::new(),
             no_default_features: false,
@@ -282,7 +307,7 @@ impl EngineArgs {
         })
     }
 
-    /// Check, build, test, or clippy.
+    /// Check, build, test, or lint (`clippy`).
     pub fn mode(&self) -> Mode {
         self.mode
     }
@@ -336,10 +361,10 @@ fn unsupported(token: &str) -> Error {
     )
 }
 
-/// Parse `xqua <build|check|test|clippy> ...`.
+/// Parse `xqua <build|check|test|lint|clippy> ...`.
 ///
 /// `Ok(None)` means the argv is not an engine invocation: not `xqua build`,
-/// `xqua check`, `xqua test`, or `xqua clippy`, or `--via` appears before `--`
+/// `xqua check`, `xqua test`, `xqua lint`, or `xqua clippy`, or `--via` appears before `--`
 /// (the bridge owns it). `--in` and `--json` before `--` refuse
 /// `gate.bridge_argv`: the CLI strips its own flags first, so only a declared
 /// gate argv can carry them.
@@ -351,7 +376,7 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         "build" => Mode::Build,
         "check" => Mode::Check,
         "test" => Mode::Test,
-        "clippy" => Mode::Clippy,
+        "lint" | "clippy" => Mode::Clippy,
         _ => return Ok(None),
     };
     let rest = &argv[2..];
@@ -390,6 +415,7 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         profile: None,
         target: None,
         packages: Vec::new(),
+        excludes: Vec::new(),
         workspace: false,
         features: Vec::new(),
         no_default_features: false,
@@ -484,6 +510,10 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
                 let name = value(&mut index, token)?;
                 args.packages.push(name);
             }
+            "--exclude" => {
+                let name = value(&mut index, token)?;
+                push_exclude(&mut args, &name)?;
+            }
             "--features" | "-F" => {
                 let list = value(&mut index, token)?;
                 push_features(&mut args.features, &list);
@@ -511,6 +541,8 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
             _ => {
                 if let Some(name) = token.strip_prefix("--package=") {
                     args.packages.push(name.to_string());
+                } else if let Some(name) = token.strip_prefix("--exclude=") {
+                    push_exclude(&mut args, name)?;
                 } else if let Some(list) = token.strip_prefix("--features=") {
                     push_features(&mut args.features, list);
                 } else if let Some(text) = token.strip_prefix("--jobs=") {
@@ -543,6 +575,12 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
             }
         }
         index += 1;
+    }
+    if !args.excludes.is_empty() && !args.workspace {
+        return Err(Error::usage(
+            "build.exclude_requires_workspace",
+            "--exclude can only be used together with --workspace",
+        ));
     }
     if args.release && args.profile.is_some() {
         return Err(unsupported("--release with --profile"));
@@ -648,6 +686,18 @@ fn parse_clippy_tail(tail: &[String], args: &mut EngineArgs) -> Result<()> {
     Ok(())
 }
 
+fn has_glob_meta(spec: &str) -> bool {
+    spec.contains(['*', '?', '['])
+}
+
+fn push_exclude(args: &mut EngineArgs, name: &str) -> Result<()> {
+    if name.is_empty() || name.starts_with('-') || has_glob_meta(name) {
+        return Err(unsupported(&format!("--exclude {name}")));
+    }
+    args.excludes.push(name.to_string());
+    Ok(())
+}
+
 fn push_features(out: &mut Vec<String>, list: &str) {
     out.extend(
         list.split([',', ' '])
@@ -745,7 +795,7 @@ mod tests {
         assert_eq!(error.code, "gate.bridge_argv");
 
         // R9: --affected and --base before -- are forbidden in gate argvs (even with --via cargo).
-        for sub in ["build", "check", "clippy", "test"] {
+        for sub in ["build", "check", "lint", "clippy", "test"] {
             for bad in [
                 format!("xqua {sub} --affected"),
                 format!("xqua {sub} --base HEAD"),
@@ -766,7 +816,7 @@ mod tests {
         );
 
         // --read-patch before -- is forbidden on declared gate argvs (even with --via cargo).
-        for sub in ["build", "check", "clippy", "test"] {
+        for sub in ["build", "check", "lint", "clippy", "test"] {
             for bad in [
                 format!("xqua {sub} --read-patch off"),
                 format!("xqua {sub} --read-patch=require"),
@@ -1150,7 +1200,7 @@ mod tests {
                 .is_none()
         );
 
-        for sub in ["build", "check", "clippy"] {
+        for sub in ["build", "check", "lint", "clippy"] {
             let err = parse_engine_argv(&argv(&format!("xqua {sub} --sequential"))).unwrap_err();
             assert_eq!(err.code, "conformance.argv_unsupported", "{sub}");
             assert_eq!(err.exit, 2, "{sub}");
@@ -1163,6 +1213,7 @@ mod tests {
         let err = EngineArgs::for_fix(
             false,
             vec!["".to_string()],
+            Vec::new(),
             false,
             false,
             false,
@@ -1176,9 +1227,27 @@ mod tests {
         assert_eq!(err.code, "fix.bad_arg");
         assert_eq!(err.exit, 1);
 
+        let err_excl_ws = EngineArgs::for_fix(
+            false,
+            Vec::new(),
+            vec!["a".to_string()],
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            ProgressMode::Auto,
+        )
+        .unwrap_err();
+        assert_eq!(err_excl_ws.code, "build.exclude_requires_workspace");
+        assert_eq!(err_excl_ws.exit, 1);
+
         let check = EngineArgs::for_fix(
             false,
             vec!["a".to_string()],
+            Vec::new(),
             false,
             true,
             false,
@@ -1191,6 +1260,7 @@ mod tests {
         .unwrap();
         assert_eq!(check.mode, Mode::Check);
         assert_eq!(check.packages, ["a"]);
+        assert!(check.excludes.is_empty());
         assert!(check.all_targets);
         assert!(check.quiet);
         assert_eq!(check.progress, ProgressMode::Off);
@@ -1211,6 +1281,7 @@ mod tests {
         let clippy = EngineArgs::for_fix(
             true,
             Vec::new(),
+            vec!["skipped".to_string()],
             true,
             false,
             true,
@@ -1223,6 +1294,7 @@ mod tests {
         .unwrap();
         assert_eq!(clippy.mode, Mode::Clippy);
         assert!(clippy.workspace);
+        assert_eq!(clippy.excludes, ["skipped"]);
         assert!(clippy.lib);
         assert!(clippy.tests);
         assert_eq!(
@@ -1231,11 +1303,53 @@ mod tests {
                 "xqua",
                 "clippy",
                 "--workspace",
+                "--exclude",
+                "skipped",
                 "--lib",
                 "--tests",
                 "--progress",
                 "plain"
             ]
         );
+    }
+
+    #[test]
+    fn test_engine_argv_lint_and_exclude() {
+        let lint = parse_engine_argv(&argv(
+            "xqua lint --workspace --exclude a --exclude=b --all-targets --no-deps -- -D warnings",
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(lint.mode, Mode::Clippy);
+        assert!(lint.workspace);
+        assert_eq!(lint.excludes, ["a", "b"]);
+        assert!(lint.all_targets);
+        assert!(lint.no_deps);
+        assert_eq!(lint.clippy_args, ["--deny=warnings"]);
+        assert!(
+            parse_engine_argv(&argv("xqua lint --via cargo -- -D warnings"))
+                .unwrap()
+                .is_none()
+        );
+
+        let err_ws = parse_engine_argv(&argv("xqua check --exclude a")).unwrap_err();
+        assert_eq!(err_ws.code, "build.exclude_requires_workspace");
+        assert_eq!(err_ws.exit, 1);
+
+        let err_pkg_ws = parse_engine_argv(&argv("xqua test -p b --exclude a")).unwrap_err();
+        assert_eq!(err_pkg_ws.code, "build.exclude_requires_workspace");
+
+        for bad in [
+            "xqua check --workspace --exclude",
+            "xqua check --workspace --exclude=",
+            "xqua check --workspace --exclude -bad",
+            "xqua check --workspace --exclude a*",
+            "xqua check --workspace --exclude=a?",
+            "xqua check --workspace --exclude=[a]",
+        ] {
+            let err = parse_engine_argv(&argv(bad)).unwrap_err();
+            assert_eq!(err.code, "conformance.argv_unsupported", "{bad}");
+            assert_eq!(err.exit, 2, "{bad}");
+        }
     }
 }

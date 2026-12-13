@@ -28,6 +28,8 @@ pub const MAX_FIX_ITERATIONS: usize = 4;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FixReport {
     pub dry_run: bool,
+    #[serde(default)]
+    pub lint: bool,
     pub clippy: bool,
     pub iterations: usize,
     pub pre_errors: usize,
@@ -347,6 +349,7 @@ fn build_rollback_report(
 ) -> FixReport {
     FixReport {
         dry_run: opts.dry_run,
+        lint: opts.clippy,
         clippy: opts.clippy,
         iterations,
         pre_errors,
@@ -684,6 +687,7 @@ pub fn run_fix(
     };
     Ok(FixReport {
         dry_run: opts.dry_run,
+        lint: opts.clippy,
         clippy: opts.clippy,
         iterations: applied_iterations,
         pre_errors,
@@ -766,6 +770,7 @@ mod tests {
             tests: None,
             sandbox: "off".to_string(),
             uplifted_bins: Vec::new(),
+            uplifted_artifacts: None,
             rustc: PathBuf::new(),
             diagnostics: DiagnosticsReport {
                 total_raw: errors + warnings,
