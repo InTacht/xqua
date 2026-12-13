@@ -58,13 +58,11 @@ impl Tokens {
         Tokens { pairs }
     }
 
-    /// Replace every token path in `text`.
+    /// Replace every token path in `text` at valid path boundaries.
     pub(crate) fn apply(&self, text: &str) -> String {
         let mut out = text.to_string();
         for (path, token) in &self.pairs {
-            if out.contains(path.as_str()) {
-                out = out.replace(path.as_str(), token);
-            }
+            out = replace_path_bounded(&out, path, token);
         }
         out
     }
@@ -94,12 +92,13 @@ impl Tokens {
                 && let Some(val) = argv.get(index + 1)
             {
                 out.push(token.clone());
-                let applied = self.apply(val);
+                let mut applied = self.apply(val);
                 if applied == "<WS>=/xq/ws" {
-                    out.push("<REMAP_WS>=/xq/ws".to_string());
-                } else {
-                    out.push(applied);
+                    applied = "<REMAP_WS>=/xq/ws".to_string();
+                } else if applied == "<PKG>=/xq/pkg" {
+                    applied = "<REMAP_PKG>=/xq/pkg".to_string();
                 }
+                out.push(applied);
                 index += 2;
                 continue;
             }
@@ -126,6 +125,58 @@ impl Tokens {
             .map(|(name, value)| (name.clone(), self.apply(value)))
             .collect()
     }
+}
+
+fn is_boundary_before(ch: Option<char>) -> bool {
+    match ch {
+        None => true,
+        Some(c) => {
+            matches!(
+                c,
+                '=' | ':' | ';' | ',' | '"' | '\'' | '(' | '[' | '{' | '<' | '>'
+            ) || c.is_whitespace()
+        }
+    }
+}
+
+fn is_boundary_after(ch: Option<char>, path: &str) -> bool {
+    if path.ends_with(['/', '\\']) {
+        return true;
+    }
+    match ch {
+        None => true,
+        Some(c) => {
+            matches!(
+                c,
+                '/' | '\\' | '=' | ':' | ';' | ',' | '"' | '\'' | ')' | ']' | '}' | '<' | '>'
+            ) || c.is_whitespace()
+        }
+    }
+}
+
+fn replace_path_bounded(text: &str, path: &str, token: &str) -> String {
+    if path.is_empty() || !text.contains(path) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest_start = 0;
+    while let Some(rel_idx) = text[rest_start..].find(path) {
+        let start = rest_start + rel_idx;
+        let end = start + path.len();
+        let prev = text[..start].chars().next_back();
+        let next = text[end..].chars().next();
+        if is_boundary_before(prev) && is_boundary_after(next, path) {
+            out.push_str(&text[rest_start..start]);
+            out.push_str(token);
+            rest_start = end;
+        } else {
+            let step = text[start..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&text[rest_start..start + step]);
+            rest_start = start + step;
+        }
+    }
+    out.push_str(&text[rest_start..]);
+    out
 }
 
 /// The fields of `rustc_pre`, hashed in this order.
@@ -585,5 +636,56 @@ mod tests {
         assert_eq!(sub, ["--remap-path-prefix", "<WS>/sub=/xq/ws"]);
         let custom = norm(&wt_a, "/other=/custom");
         assert_eq!(custom, ["--remap-path-prefix", "/other=/custom"]);
+    }
+
+    #[test]
+    fn test_tokens_path_boundary_matching() {
+        let ws = PathBuf::from("/repo/crates/gpui");
+        let tokens = Tokens::new(&[(&ws, "<WS>")]);
+        assert_eq!(
+            tokens.apply("/repo/crates/gpui_helper.rs"),
+            "/repo/crates/gpui_helper.rs"
+        );
+        assert_eq!(
+            tokens.apply("/repo/crates/gpui-ext/src/lib.rs"),
+            "/repo/crates/gpui-ext/src/lib.rs"
+        );
+        assert_eq!(
+            tokens.apply("/other/repo/crates/gpui/src/lib.rs"),
+            "/other/repo/crates/gpui/src/lib.rs"
+        );
+        assert_eq!(
+            tokens.apply("/repo/crates/gpui/src/lib.rs"),
+            "<WS>/src/lib.rs"
+        );
+        assert_eq!(
+            tokens.apply("dependency=/repo/crates/gpui/target:/repo/crates/gpui_helper/out"),
+            "dependency=<WS>/target:/repo/crates/gpui_helper/out"
+        );
+
+        let root = PathBuf::from("/repo");
+        let nested = Tokens::new(&[(&root, "<WS>"), (&ws, "<PKG>")]);
+        assert_eq!(
+            nested.apply("/repo/crates/gpui_helper.rs:/repo/crates/gpui/src/lib.rs"),
+            "<WS>/crates/gpui_helper.rs:<PKG>/src/lib.rs"
+        );
+    }
+
+    #[test]
+    fn test_tokens_remap_pkg_prefix_normalized() {
+        let ws = PathBuf::from("/worktrees/alpha/ws");
+        let pkg_a = PathBuf::from("/worktrees/alpha/ext");
+        let pkg_b = PathBuf::from("/sessions/beta/ext");
+        let norm = |pkg: &Path, val: &str| {
+            let tokens = Tokens::new(&[(&ws, "<WS>")]).with(pkg, "<PKG>");
+            tokens.argv(&["--remap-path-prefix".to_string(), val.to_string()])
+        };
+        let a_norm = norm(&pkg_a, "/worktrees/alpha/ext=/xq/pkg");
+        let b_norm = norm(&pkg_b, "/sessions/beta/ext=/xq/pkg");
+        assert_eq!(a_norm, ["--remap-path-prefix", "<REMAP_PKG>=/xq/pkg"]);
+        assert_eq!(a_norm, b_norm);
+        assert!(!a_norm.iter().any(|s| s.contains("<PKG>")));
+        let sub = norm(&pkg_a, "/worktrees/alpha/ext/sub=/xq/pkg");
+        assert_eq!(sub, ["--remap-path-prefix", "<PKG>/sub=/xq/pkg"]);
     }
 }

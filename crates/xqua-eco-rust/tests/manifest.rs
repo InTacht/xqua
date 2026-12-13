@@ -7,8 +7,9 @@ use std::{
 
 use semver::Version;
 use xqua_eco_rust::{
+    build_manifest,
     lock::{CargoLock, GitRef, LockPackage, LockSource, LockVersion},
-    manifest,
+    manifest, toolchain,
 };
 use xqua_os::{Host, LockMode, lock_with};
 
@@ -433,4 +434,357 @@ fn test_lock_rank_mapping_and_fetch_order() {
         );
     }
     drop(held);
+}
+
+#[test]
+fn test_discover_root_exclude_ancestor_climb_and_ceiling() {
+    let base = scratch("discover-exclude-climb");
+    let repo = base.join("repo");
+    write(
+        &repo,
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/normal\"]\nexclude = [\"crates/gpui\", \"./.flow/*\"]\n",
+    );
+    write(
+        &repo,
+        "crates/normal/Cargo.toml",
+        "[package]\nname = \"normal\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &repo,
+        "crates/gpui/Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"flow-platform-gpui\"]\n",
+    );
+    write(
+        &repo,
+        "crates/gpui/flow-platform-gpui/Cargo.toml",
+        "[package]\nname = \"flow-platform-gpui\"\nversion = \"0.1.0\"\n",
+    );
+    // Excluded standalone package with no [workspace] must resolve to itself.
+    write(
+        &repo,
+        ".flow/rust/Cargo.toml",
+        "[package]\nname = \"flow-rust\"\nversion = \"0.1.0\"\n",
+    );
+    // Excluded directory with no Cargo.toml anywhere beneath it must fail with manifest.parse.
+    fs::create_dir_all(repo.join("crates/gpui/empty")).expect("empty");
+    // Unexcluded nested sub-crate without its own workspace resolves to the outer repo workspace.
+    write(
+        &repo,
+        "crates/other/sub/Cargo.toml",
+        "[package]\nname = \"other-sub\"\nversion = \"0.1.0\"\n",
+    );
+    // Sub-directory inside excluded path without a parent Cargo.toml at crates/gpui_nogroup
+    // falls through to its own package when excluded by ancestor.
+    write(
+        &repo,
+        ".flow/rust/nested/Cargo.toml",
+        "[package]\nname = \"flow-rust-nested\"\nversion = \"0.1.0\"\n",
+    );
+
+    let host = Host::real();
+    let (r1, _) =
+        manifest::discover_root(&host, Some(&repo.join(".flow/rust"))).expect("flow-rust");
+    assert_eq!(r1, repo.join(".flow/rust"));
+
+    let (r2, _) =
+        manifest::discover_root(&host, Some(&repo.join("crates/gpui/flow-platform-gpui")))
+            .expect("gpui sub");
+    assert_eq!(r2, repo.join("crates/gpui"));
+
+    let (r3, _) =
+        manifest::discover_root(&host, Some(&repo.join(".flow/rust/nested"))).expect("flow-nested");
+    assert_eq!(r3, repo.join(".flow/rust/nested"));
+
+    let (r4, _) =
+        manifest::discover_root(&host, Some(&repo.join("crates/other/sub"))).expect("other-sub");
+    assert_eq!(r4, repo);
+
+    // Excluded dir with no manifest must not claim the outer workspace.
+    let err = manifest::discover_root(&host, Some(&repo.join(".flow/missing")))
+        .expect_err("excluded empty dir");
+    assert_eq!(err.code, "manifest.parse");
+
+    // Ceiling stops upward walk before touching an outer ancestor workspace.
+    let outer = base.join("outer-ceiling");
+    write(
+        &outer,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"inner/pkg\"]\n",
+    );
+    write(
+        &outer,
+        "inner/pkg/Cargo.toml",
+        "[package]\nname = \"inner-pkg\"\nversion = \"0.1.0\"\n",
+    );
+    let inner = outer.join("inner");
+    let (bounded, _) =
+        manifest::discover_root_bounded(&host, Some(&inner.join("pkg")), Some(&inner))
+            .expect("bounded");
+    assert_eq!(bounded, inner.join("pkg"));
+
+    // package.workspace pointing outside ceiling fails closed with conformance.external_path_dependency.
+    write(
+        &outer,
+        "inner/child/Cargo.toml",
+        "[package]\nname = \"child\"\nversion = \"0.1.0\"\nworkspace = \"../..\"\n",
+    );
+    let esc_err = manifest::discover_root_bounded(&host, Some(&inner.join("child")), Some(&inner))
+        .expect_err("escaping package.workspace");
+    assert_eq!(esc_err.code, "conformance.external_path_dependency");
+    assert_eq!(esc_err.exit, 2);
+
+    // package.workspace within ceiling succeeds.
+    let (within, _) =
+        manifest::discover_root_bounded(&host, Some(&inner.join("child")), Some(&outer))
+            .expect("within ceiling");
+    assert_eq!(within, outer);
+
+    #[cfg(unix)]
+    {
+        let outside_dir = base.join("outside-target");
+        write(&outside_dir, "Cargo.toml", "[workspace]\nmembers = []\n");
+        let sym_pkg = inner.join("sym-pkg");
+        fs::create_dir_all(&sym_pkg).expect("sym_pkg");
+        std::os::unix::fs::symlink(outside_dir.join("Cargo.toml"), sym_pkg.join("Cargo.toml"))
+            .expect("symlink");
+        let sym_err = manifest::discover_root_bounded(&host, Some(&sym_pkg), Some(&inner))
+            .expect_err("symlinked Cargo.toml escaping ceiling");
+        assert_eq!(sym_err.code, "conformance.external_path_dependency");
+    }
+}
+
+#[test]
+fn test_resolve_manifest_path_validation() {
+    let base = scratch("resolve-manifest-path");
+    let ws = base.join("ws");
+    let mp = write(
+        &ws,
+        "Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    );
+    let other = write(&ws, "Other.toml", "[package]\nname = \"x\"\n");
+    fs::create_dir_all(ws.join("dir_named/Cargo.toml")).expect("dir named Cargo.toml");
+
+    let canon = |p: &Path| xqua_os::simplify_windows_verbatim(fs::canonicalize(p).expect("canon"));
+    let host = Host::real();
+    let canon_mp = manifest::resolve_manifest_path(&host, &ws, Path::new("Cargo.toml"))
+        .expect("relative Cargo.toml");
+    assert_eq!(canon_mp, canon(&mp));
+
+    let canon_abs = manifest::resolve_manifest_path(&host, Path::new("/nonexistent"), &mp)
+        .expect("absolute Cargo.toml");
+    assert_eq!(canon_abs, canon_mp);
+
+    for bad in [
+        Path::new(""),
+        Path::new("a\0b/Cargo.toml"),
+        other.as_path(),
+        Path::new("dir_named/Cargo.toml"),
+    ] {
+        let err = manifest::resolve_manifest_path(&host, &ws, bad)
+            .expect_err(&format!("must fail: {}", bad.display()));
+        assert_eq!(err.code, "manifest.path_invalid", "{}", bad.display());
+        assert_eq!(err.exit, 1);
+    }
+
+    let missing = manifest::resolve_manifest_path(&host, &ws, Path::new("missing/Cargo.toml"))
+        .expect_err("missing");
+    assert_eq!(missing.code, "manifest.path_missing");
+    assert_eq!(missing.exit, 2);
+
+    #[cfg(unix)]
+    {
+        let link_dir = ws.join("link-to-other");
+        fs::create_dir_all(&link_dir).expect("link_dir");
+        std::os::unix::fs::symlink(&other, link_dir.join("Cargo.toml")).expect("symlink");
+        let err =
+            manifest::resolve_manifest_path(&host, &ws, Path::new("link-to-other/Cargo.toml"))
+                .expect_err("symlink to Other.toml");
+        assert_eq!(err.code, "manifest.path_invalid");
+        assert_eq!(err.exit, 1);
+    }
+}
+
+#[test]
+fn test_load_workspace_bounded_and_path_closure_edges() {
+    let base = scratch("bounded-closure");
+    let host = Host::real();
+
+    // 1. Reject `..` in workspace.members when check_member_containment is true.
+    let ws_dotdot = base.join("dotdot/ws");
+    write(
+        &ws_dotdot,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"../outside\"]\n",
+    );
+    write(
+        &base.join("dotdot/outside"),
+        "Cargo.toml",
+        "[package]\nname = \"outside\"\nversion = \"0.1.0\"\n",
+    );
+    let err = manifest::load_workspace_bounded(&host, &ws_dotdot.join("Cargo.toml"), true)
+        .expect_err("dotdot member");
+    assert_eq!(err.code, "conformance.external_path_dependency");
+
+    // 2. External workspace inheritance + non-member dev-dependencies skipped + parse_build_manifest_with_root.
+    let ext_root = base.join("ext-ws");
+    write(
+        &ext_root,
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"ext-crate\", \"unused-sibling\"]\n\
+         [workspace.package]\nversion = \"0.4.2\"\nedition = \"2024\"\nrust-version = \"1.85\"\n\
+         [workspace.lints.rust]\nunsafe_code = \"forbid\"\n\
+         [workspace.dependencies]\next-leaf = { path = \"ext-leaf\" }\n",
+    );
+    write(
+        &ext_root,
+        "ext-crate/Cargo.toml",
+        "[package]\nname = \"ext-crate\"\nversion.workspace = true\nedition.workspace = true\nrust-version.workspace = true\n\
+         [lints]\nworkspace = true\n\
+         [dependencies]\next-leaf = { workspace = true }\n\
+         [dev-dependencies]\ndev-missing = { path = \"../does-not-exist\" }\n",
+    );
+    write(&ext_root, "ext-crate/src/lib.rs", "pub fn ok() {}\n");
+    write(
+        &ext_root,
+        "ext-leaf/Cargo.toml",
+        "[package]\nname = \"ext-leaf\"\nversion = \"0.1.0\"\n",
+    );
+    // Intentionally broken sibling to prove parse_build_manifest_with_root does not load siblings.
+    write(
+        &ext_root,
+        "unused-sibling/Cargo.toml",
+        "not valid toml = =\n",
+    );
+
+    let caller = base.join("caller");
+    write(
+        &caller,
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"app\"]\n[workspace.package]\nversion = \"9.9.9\"\n",
+    );
+    write(
+        &caller,
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\next-crate = { path = \"../../ext-ws/ext-crate\" }\n",
+    );
+
+    let caller_ws =
+        manifest::load_workspace_bounded(&host, &caller.join("Cargo.toml"), true).expect("caller");
+    let closure = manifest::path_closure(&host, &caller_ws).expect("closure");
+    assert!(closure.contains(&("app".to_string(), "0.1.0".to_string())));
+    assert!(closure.contains(&("ext-crate".to_string(), "0.4.2".to_string())));
+    assert!(closure.contains(&("ext-leaf".to_string(), "0.1.0".to_string())));
+
+    let built = build_manifest::parse_build_manifest_with_root(
+        &host,
+        &ext_root.join("ext-crate/Cargo.toml"),
+        Some(&ext_root.join("Cargo.toml")),
+    )
+    .expect("build manifest");
+    assert_eq!(built.version.to_string(), "0.4.2");
+    assert_eq!(built.edition, "2024");
+    assert_eq!(built.rust_version.as_deref(), Some("1.85"));
+    assert_eq!(built.lints.len(), 1);
+    assert_eq!(built.lints[0].name, "unsafe_code");
+
+    // 3. Cyclic symlink path dependencies terminate cleanly in path_closure.
+    #[cfg(unix)]
+    {
+        let cyc = base.join("cycle");
+        write(&cyc, "Cargo.toml", "[workspace]\nmembers = [\"a\"]\n");
+        write(
+            &cyc,
+            "a/Cargo.toml",
+            "[package]\nname = \"cyc-a\"\nversion = \"0.1.0\"\n[dependencies]\ncyc-b = { path = \"../b\" }\n",
+        );
+        write(
+            &cyc,
+            "b/Cargo.toml",
+            "[package]\nname = \"cyc-b\"\nversion = \"0.1.0\"\n[dependencies]\ncyc-a = { path = \"link-a\" }\n",
+        );
+        std::os::unix::fs::symlink(cyc.join("a"), cyc.join("b/link-a")).expect("cycle symlink");
+        let cyc_ws = manifest::load_workspace(&host, &cyc.join("Cargo.toml")).expect("cyc ws");
+        let cyc_closure = manifest::path_closure(&host, &cyc_ws).expect("cyc closure");
+        assert_eq!(cyc_closure.len(), 2);
+
+        // Escaping member symlink fails in load_workspace_bounded(..., true).
+        let esc = base.join("esc-member");
+        write(&esc, "ws/Cargo.toml", "[workspace]\nmembers = [\"m\"]\n");
+        write(
+            &esc,
+            "real/Cargo.toml",
+            "[package]\nname = \"m\"\nversion = \"0.1.0\"\n",
+        );
+        std::os::unix::fs::symlink(esc.join("real"), esc.join("ws/m")).expect("esc symlink");
+        let err = manifest::load_workspace_bounded(&host, &esc.join("ws/Cargo.toml"), true)
+            .expect_err("escaping member symlink");
+        assert_eq!(err.code, "conformance.external_path_dependency");
+    }
+}
+
+#[test]
+fn test_relative_to_and_bounded_toolchain_discovery() {
+    assert_eq!(
+        build_manifest::relative_to(Path::new("/a/b"), Path::new("/a/b")),
+        Some(PathBuf::from("."))
+    );
+    assert_eq!(
+        build_manifest::relative_to(Path::new("/a/b/c"), Path::new("/a/d")),
+        Some(PathBuf::from("../../d"))
+    );
+    assert_eq!(
+        build_manifest::relative_to(Path::new("rel-a/x"), Path::new("rel-b/y")),
+        None
+    );
+
+    let base = scratch("bounded-toolchain");
+    let host = Host::real();
+    // Stray toolchain above repo ceiling must never be discovered.
+    write(
+        &base,
+        "rust-toolchain.toml",
+        "[toolchain]\nchannel = \"nightly\"\n",
+    );
+    let repo = base.join("repo");
+    fs::create_dir_all(repo.join(".git")).expect(".git");
+    let sub = repo.join("crates/gpui");
+    fs::create_dir_all(&sub).expect("sub");
+
+    let canon = |p: &Path| xqua_os::simplify_windows_verbatim(fs::canonicalize(p).expect("canon"));
+    assert_eq!(toolchain::find_git_root(&host, &sub), Some(canon(&repo)));
+    // No toolchain inside [sub ..= repo] -> returns sub unchanged (never reads base/rust-toolchain.toml).
+    assert_eq!(toolchain::discover_toolchain_dir(&host, &sub, &repo), sub);
+
+    // Repo root toolchain inherited when sub lacks one.
+    write(
+        &repo,
+        "rust-toolchain.toml",
+        "[toolchain]\nchannel = \"1.97.1\"\n",
+    );
+    assert_eq!(
+        toolchain::discover_toolchain_dir(&host, &sub, &repo),
+        canon(&repo)
+    );
+
+    // Sub-workspace toolchain takes precedence over repo root.
+    write(
+        &sub,
+        "rust-toolchain.toml",
+        "[toolchain]\nchannel = \"stable\"\n",
+    );
+    assert_eq!(
+        toolchain::discover_toolchain_dir(&host, &sub, &repo),
+        canon(&sub)
+    );
+
+    // Gitfile worktree root is also detected by find_git_root.
+    let wt = base.join("wt");
+    write(&wt, ".git", "gitdir: ../repo/.git/worktrees/wt\n");
+    fs::create_dir_all(wt.join("sub")).expect("wt sub");
+    assert_eq!(
+        toolchain::find_git_root(&host, &wt.join("sub")),
+        Some(canon(&wt))
+    );
 }

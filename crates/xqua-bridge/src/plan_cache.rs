@@ -156,7 +156,18 @@ pub fn load_for_target(
     target: &str,
 ) -> Option<PlanCacheHit> {
     let cwd = ctx.root.join(ctx.cwd_rel.as_str());
-    let (workspace_root, _) = manifest::discover_root(host, Some(&cwd)).ok()?;
+    load_for_target_at(host, home, &cwd, target)
+}
+
+/// Read every fresh cache file for this lock and `target`, discovering the
+/// workspace root starting from `start`. `None` on a miss.
+pub fn load_for_target_at(
+    host: &Host<'_>,
+    home: &Home,
+    start: &Path,
+    target: &str,
+) -> Option<PlanCacheHit> {
+    let (workspace_root, _) = manifest::discover_root(host, Some(start)).ok()?;
     let lock_bytes = host.fs.read(&workspace_root.join("Cargo.lock")).ok()?;
     let vendor = vendor_id(&lock_bytes);
     let digest = lock_blake3(&lock_bytes);

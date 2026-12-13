@@ -276,6 +276,7 @@ impl CliMcpHandler {
         }
         let session = opt_str(args, "session");
         let explicit_cwd = opt_str(args, "cwd");
+        let manifest_path = opt_str(args, "manifest_path");
         let packages = opt_str_vec(args, "packages");
         let exclude = opt_str_vec(args, "exclude");
         let workspace = opt_bool(args, "workspace").unwrap_or(false);
@@ -349,8 +350,16 @@ impl CliMcpHandler {
                     explicit_cwd.as_deref(),
                     session.as_deref(),
                 )?;
+                let (_, canon_mp) = build::resolve_context_for_manifest(
+                    &home,
+                    host,
+                    session.as_deref(),
+                    &call_cwd,
+                    manifest_path.as_deref().map(Path::new),
+                )?;
                 let fix_args = FixArgs {
                     input: session,
+                    manifest_path: canon_mp,
                     machine_applicable: true,
                     lint,
                     clippy,
@@ -401,7 +410,12 @@ impl CliMcpHandler {
         if no_run {
             argv.push("--no-run".to_string());
         }
-        argv.extend(extra_args);
+        if via == "cargo"
+            && let Some(raw) = &manifest_path
+        {
+            argv.push("--manifest-path".to_string());
+            argv.push(raw.clone());
+        }
 
         Ok((|| {
             let home = self.open_home(host)?;
@@ -412,6 +426,26 @@ impl CliMcpHandler {
                 explicit_cwd.as_deref(),
                 session.as_deref(),
             )?;
+            let mut argv = argv;
+            if via != "cargo"
+                && let Some(raw) = &manifest_path
+            {
+                let (_, canon_mp) = build::resolve_context_for_manifest(
+                    &home,
+                    host,
+                    session.as_deref(),
+                    &call_cwd,
+                    Some(Path::new(raw)),
+                )?;
+                if let Some(mp) = canon_mp {
+                    let mp_str = mp.to_str().ok_or_else(|| {
+                        Error::usage("manifest.path_invalid", "manifest-path must be valid UTF-8")
+                    })?;
+                    argv.push("--manifest-path".to_string());
+                    argv.push(mp_str.to_string());
+                }
+            }
+            argv.extend(extra_args);
             let cli = BridgeCli {
                 argv,
                 input: session,
@@ -1051,6 +1085,7 @@ fn project_build_data(
                 "racy",
                 "shared_hits",
                 "executed_portable",
+                "external_path_deps",
                 "diagnosis",
                 "diagnostics",
                 "artifacts",

@@ -41,7 +41,7 @@ pub use exec::{EngineRun, PreparedEngine, UnitReport, prepare};
 pub use fix::{FixOptions, FixReport, MAX_FIX_ITERATIONS, run_fix};
 pub use gc::{CleanAreaReport, CleanOptions, CleanReport, CleanScope, clean, preflight_gc};
 pub use graph::UnitGraph;
-pub use plan::{EnginePlan, RootBin, UpliftedArtifact, enginekey, plan};
+pub use plan::{EnginePlan, RootBin, UpliftedArtifact, enginekey, enginekey_for_workspace, plan};
 pub use progress::{
     ProgressLevel, ProgressMode, ProgressReporter, SyncProgressReporter, resolve_progress_level,
 };

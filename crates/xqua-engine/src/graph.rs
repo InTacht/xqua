@@ -36,6 +36,7 @@ pub(crate) struct Package {
     pub(crate) manifest: BuildManifest,
     pub(crate) member: bool,
     pub(crate) registry: Option<RegistryPkg>,
+    pub(crate) ext_ws_root: Option<std::path::PathBuf>,
     /// Per manifest dependency entry: the locked package, when locked.
     pub(crate) dep_pkgs: Vec<Option<usize>>,
     /// Per manifest dependency entry: its platform matches the target triple.

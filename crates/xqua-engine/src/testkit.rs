@@ -89,6 +89,7 @@ impl Kit {
                     manifest,
                     member: *member,
                     registry: None,
+                    ext_ws_root: None,
                     dep_pkgs: vec![None; count],
                     dep_platform_ok_target: vec![true; count],
                     dep_platform_ok_host: vec![true; count],

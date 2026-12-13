@@ -287,6 +287,54 @@ fn append_notes(events: &EventLog<'_>, actor: &Actor, subject: &Subject, notes: 
     }
 }
 
+pub(crate) fn canon_simplified(host: &Host<'_>, path: &Path) -> PathBuf {
+    let canon = host
+        .fs
+        .canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf());
+    xqua_os::simplify_windows_verbatim(canon)
+}
+
+/// Resolve session/checkout context, validating optional `--manifest-path`
+/// against session containment and binding an enclosing session when called
+/// from outside the worktree.
+pub(crate) fn resolve_context_for_manifest(
+    home: &Home,
+    host: &Host<'_>,
+    input: Option<&str>,
+    cwd: &Path,
+    manifest_path: Option<&Path>,
+) -> Result<(Context, Option<PathBuf>)> {
+    let ctx0 = resolve_context(home, host, input, cwd)?;
+    let Some(raw) = manifest_path else {
+        return Ok((ctx0, None));
+    };
+    let canon_mp = xqua_eco_rust::manifest::resolve_manifest_path(host, cwd, raw)?;
+    if ctx0.session.is_some() {
+        let worktree = canon_simplified(host, &ctx0.worktree);
+        if !canon_mp.starts_with(&worktree) {
+            return Err(Error::operational(
+                "conformance.external_path_dependency",
+                format!(
+                    "manifest path {} is outside session worktree {}",
+                    canon_mp.display(),
+                    worktree.display()
+                ),
+            ));
+        }
+        return Ok((ctx0, Some(canon_mp)));
+    }
+    if input.is_none()
+        && let Some(manifest_dir) = canon_mp.parent()
+    {
+        let ctx1 = resolve_context(home, host, None, manifest_dir)?;
+        if ctx1.session.is_some() {
+            return Ok((ctx1, Some(canon_mp)));
+        }
+    }
+    Ok((ctx0, Some(canon_mp)))
+}
+
 /// The bridge root and checkout id when no session contains the working
 /// directory: a registered checkout containing it, else the Cargo workspace
 /// root with the fallback checkout id.
@@ -296,19 +344,17 @@ pub(crate) fn root_and_checkout(
     context: &Context,
     cwd: &Path,
 ) -> Result<(PathBuf, String)> {
-    let canonical = |path: &Path| {
-        host.fs
-            .canonicalize(path)
-            .unwrap_or_else(|_| path.to_path_buf())
-    };
     if context.session.is_some() {
-        return Ok((canonical(&context.worktree), context.checkout.clone()));
+        return Ok((
+            canon_simplified(host, &context.worktree),
+            context.checkout.clone(),
+        ));
     }
-    let cwd = canonical(cwd);
+    let cwd = canon_simplified(host, cwd);
     if let Ok(records) = CheckoutStore::new(home, host).list() {
         let mut best: Option<(PathBuf, String)> = None;
         for record in records {
-            let path = canonical(&record.path);
+            let path = canon_simplified(host, &record.path);
             if path_contains(host, &path, &cwd)
                 && best.as_ref().is_none_or(|(current, _)| {
                     path.components().count() > current.components().count()
@@ -322,7 +368,7 @@ pub(crate) fn root_and_checkout(
         }
     }
     let (root, _) = xqua_eco_rust::manifest::discover_root(host, Some(&cwd))?;
-    let root = canonical(&root);
+    let root = canon_simplified(host, &root);
     let checkout = xqua_bridge::fallback_checkout_id(&root);
     Ok((root, checkout))
 }
@@ -348,33 +394,92 @@ pub(crate) fn build_context(
     purpose: Purpose,
     cwd: &Path,
 ) -> Result<BridgeContext> {
-    let (root, checkout_id) = match purpose {
-        // A gate always runs from the repository root of the session worktree.
-        Purpose::Gate => (
-            host.fs
-                .canonicalize(&context.worktree)
-                .unwrap_or_else(|_| context.worktree.clone()),
-            context.checkout.clone(),
-        ),
-        Purpose::Dev => root_and_checkout(home, host, context, cwd)?,
+    Ok(build_context_for_manifest(home, host, context, purpose, cwd, None)?.0)
+}
+
+/// Like [`build_context`], validating and anchoring at an optional `--manifest-path`.
+pub(crate) fn build_context_for_manifest(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    purpose: Purpose,
+    cwd: &Path,
+    manifest_path: Option<&Path>,
+) -> Result<(BridgeContext, Option<PathBuf>)> {
+    let Some(raw_mp) = manifest_path else {
+        let (root, checkout_id) = match purpose {
+            // A gate always runs from the repository root of the session worktree.
+            Purpose::Gate => (
+                canon_simplified(host, &context.worktree),
+                context.checkout.clone(),
+            ),
+            Purpose::Dev => root_and_checkout(home, host, context, cwd)?,
+        };
+        let cwd_rel = match purpose {
+            Purpose::Gate => xqua_build::RelPath::parse(".")?,
+            Purpose::Dev => {
+                let cwd = canon_simplified(host, cwd);
+                crate::run::relative_cwd(&root, &cwd, None)?
+            }
+        };
+        return Ok((
+            BridgeContext {
+                root,
+                cwd_rel,
+                checkout_id,
+                session: context.session.as_ref().map(|record| record.id.clone()),
+                purpose,
+            },
+            None,
+        ));
     };
-    let cwd_rel = match purpose {
-        Purpose::Gate => xqua_build::RelPath::parse(".")?,
-        Purpose::Dev => {
-            let cwd = host
-                .fs
-                .canonicalize(cwd)
-                .unwrap_or_else(|_| cwd.to_path_buf());
-            crate::run::relative_cwd(&root, &cwd, None)?
+
+    let base = if purpose == Purpose::Gate {
+        &context.worktree
+    } else {
+        cwd
+    };
+    let canon_mp = xqua_eco_rust::manifest::resolve_manifest_path(host, base, raw_mp)?;
+    let manifest_dir = canon_mp.parent().expect("Cargo.toml has parent");
+    let (root, checkout_id, cwd_rel) = if context.session.is_some() || purpose == Purpose::Gate {
+        let root = canon_simplified(host, &context.worktree);
+        if !canon_mp.starts_with(&root) {
+            return Err(Error::operational(
+                "conformance.external_path_dependency",
+                format!(
+                    "manifest path {} is outside session worktree {}",
+                    canon_mp.display(),
+                    root.display()
+                ),
+            ));
         }
+        let cwd_rel = if purpose == Purpose::Gate {
+            xqua_build::RelPath::parse(".")?
+        } else {
+            let canon_cwd = canon_simplified(host, cwd);
+            let anchor = if canon_cwd.starts_with(&root) {
+                canon_cwd.as_path()
+            } else {
+                manifest_dir
+            };
+            crate::run::relative_cwd(&root, anchor, None)?
+        };
+        (root, context.checkout.clone(), cwd_rel)
+    } else {
+        let (root, checkout_id) = root_and_checkout(home, host, context, manifest_dir)?;
+        let cwd_rel = crate::run::relative_cwd(&root, manifest_dir, None)?;
+        (root, checkout_id, cwd_rel)
     };
-    Ok(BridgeContext {
-        root,
-        cwd_rel,
-        checkout_id,
-        session: context.session.as_ref().map(|record| record.id.clone()),
-        purpose,
-    })
+    Ok((
+        BridgeContext {
+            root,
+            cwd_rel,
+            checkout_id,
+            session: context.session.as_ref().map(|record| record.id.clone()),
+            purpose,
+        },
+        Some(canon_mp),
+    ))
 }
 
 /// Plan, collect, prepare, execute, and finish one bridge run. The caller
@@ -658,8 +763,10 @@ pub struct EngineDone {
     pub inputs: BTreeMap<Mount, TreeHash>,
     /// The enginekey.
     pub enginekey: String,
-    /// The canonical workspace root.
+    /// The canonical bridge root (session worktree, checkout root, or workspace root).
     pub root: PathBuf,
+    /// The canonical Cargo workspace root for this run.
+    pub workspace_root: PathBuf,
     /// Runnable test targets selected in the unit graph (for `xqua test --affected`).
     pub selected_test_targets: Vec<xqua_engine::AffectedTarget>,
     /// Checkable targets selected in the unit graph (for `xqua check|clippy --affected`).
@@ -734,11 +841,26 @@ pub fn execute_engine_with_read_patch(
             "a gate run must not use a deferring host",
         ));
     }
-    let ctx = build_context(home, host, context, purpose, cwd)?;
+    let (ctx, canon_mp) =
+        build_context_for_manifest(home, host, context, purpose, cwd, args.manifest_path())?;
+    let mut effective_args;
+    let args = if let Some(mp) = &canon_mp {
+        effective_args = args.clone();
+        effective_args.set_manifest_path(mp.clone());
+        &effective_args
+    } else {
+        args
+    };
+    let policy_dir_buf = canon_mp
+        .as_deref()
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf);
+    let policy_dir = policy_dir_buf.as_deref().unwrap_or(cwd);
     let root = ctx.root.clone();
     let cas = Cas::new(home, host);
     let config = home.config(host)?;
     let plan = xqua_engine::plan(host, home, &cas, &ctx, args, &config)?;
+    let workspace_root = plan.workspace_root().to_path_buf();
     let enginekey = plan.enginekey().to_string();
     let actor = actor_for(context);
     let subject = subject_for(context);
@@ -825,7 +947,7 @@ pub fn execute_engine_with_read_patch(
     if args.read_patch().is_none() {
         let effective = match read_patch_override {
             Some(mode) => Some(mode),
-            None => crate::run::resolve_workspace_build_read_patch(home, host, context, cwd)
+            None => crate::run::resolve_workspace_build_read_patch(home, host, context, policy_dir)
                 .map_err(&failed)?,
         };
         if let Some(mode) = effective {
@@ -929,6 +1051,7 @@ pub fn execute_engine_with_read_patch(
         inputs,
         enginekey,
         root,
+        workspace_root,
         selected_test_targets,
         selected_check_targets,
         network,
@@ -1017,6 +1140,9 @@ fn engine_proof_summary(argv: &[String], done: &EngineDone) -> VerificationSumma
             aff.base_commit, aff.widened
         ));
     }
+    if run.external_path_deps > 0 {
+        assumptions.push(format!("external_path_deps:{}", run.external_path_deps));
+    }
     let mut unverified = Vec::new();
     if run.exit != 0 {
         unverified.push(format!("exit:{}", run.exit));
@@ -1044,6 +1170,9 @@ fn engine_proof_summary(argv: &[String], done: &EngineDone) -> VerificationSumma
     if done.affected_proof.is_some() {
         unverified.push("scope:affected_subset".to_string());
     }
+    if run.external_path_deps > 0 {
+        unverified.push("inputs:external_path_deps_outside_worktree".to_string());
+    }
     let mut witnesses = BTreeMap::new();
     witnesses.insert("enginekey".to_string(), done.enginekey.clone());
     witnesses.insert(
@@ -1057,6 +1186,12 @@ fn engine_proof_summary(argv: &[String], done: &EngineDone) -> VerificationSumma
         witnesses.insert(
             "affected_selected".to_string(),
             aff.selected_count.to_string(),
+        );
+    }
+    if run.external_path_deps > 0 {
+        witnesses.insert(
+            "external_path_deps".to_string(),
+            run.external_path_deps.to_string(),
         );
     }
     VerificationSummary {
@@ -1115,6 +1250,14 @@ fn action_body(
                 && let Some(map) = value.as_object_mut()
             {
                 map.insert("tests".to_string(), json!(tests));
+            }
+            if run.external_path_deps > 0
+                && let Some(map) = value.as_object_mut()
+            {
+                map.insert(
+                    "external_path_deps".to_string(),
+                    json!(run.external_path_deps),
+                );
             }
             value
         },
@@ -1227,6 +1370,14 @@ pub fn engine_value(done: &EngineDone, evidence: &str) -> Value {
         && let Some(map) = data.as_object_mut()
     {
         map.insert("fallback_stderr".to_string(), json!(fallback));
+    }
+    if run.external_path_deps > 0
+        && let Some(map) = data.as_object_mut()
+    {
+        map.insert(
+            "external_path_deps".to_string(),
+            json!(run.external_path_deps),
+        );
     }
     data
 }
@@ -1379,7 +1530,16 @@ fn run_engine(
     args: &xqua_engine::EngineArgs,
 ) -> Result<(Value, i32)> {
     let cwd = effective_cwd(cli)?;
-    let context = resolve_context(home, host, cli.input.as_deref(), &cwd)?;
+    let (context, canon_mp) =
+        resolve_context_for_manifest(home, host, cli.input.as_deref(), &cwd, args.manifest_path())?;
+    let mut effective_args;
+    let args = if let Some(mp) = canon_mp {
+        effective_args = args.clone();
+        effective_args.set_manifest_path(mp);
+        &effective_args
+    } else {
+        args
+    };
     let sandbox_mode = home.config(host)?.build_sandbox;
     let built = run_engine_exec(home, host, &context, args, cli.json, sandbox_mode, &cwd)?;
     let exit = built.done.run.exit;
@@ -1555,7 +1715,16 @@ fn run_engine_affected(
     args: &mut xqua_engine::EngineArgs,
 ) -> Result<(Value, i32)> {
     let cwd = effective_cwd(cli)?;
-    let context = resolve_context(home, host, cli.input.as_deref(), &cwd)?;
+    let (context, canon_mp) =
+        resolve_context_for_manifest(home, host, cli.input.as_deref(), &cwd, args.manifest_path())?;
+    if let Some(mp) = &canon_mp {
+        args.set_manifest_path(mp.clone());
+    }
+    let policy_dir_buf = canon_mp
+        .as_deref()
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf);
+    let policy_dir = policy_dir_buf.as_deref().unwrap_or(&cwd);
     let session_base = if cli.base.is_none() {
         session_base_commit(&context)
     } else {
@@ -1564,7 +1733,7 @@ fn run_engine_affected(
     let impact = xqua_intel::compute_impact(
         home,
         host,
-        &cwd,
+        policy_dir,
         &xqua_intel::ImpactRequest {
             base_ref: cli.base.clone(),
             session_base_commit: session_base,
@@ -1593,7 +1762,14 @@ fn run_engine_affected(
     // validate manifests, packages, targets, and features via plan + prepare before
     // returning exit 0 (zero rustc or test runs).
     if targets_empty {
-        let ctx = build_context(home, host, &context, Purpose::Dev, &cwd)?;
+        let (ctx, _) = build_context_for_manifest(
+            home,
+            host,
+            &context,
+            Purpose::Dev,
+            &cwd,
+            args.manifest_path(),
+        )?;
         let cas = Cas::new(home, host);
         let config = home.config(host)?;
         let plan = xqua_engine::plan(host, home, &cas, &ctx, args, &config)?;

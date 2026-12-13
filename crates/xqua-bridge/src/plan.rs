@@ -291,6 +291,52 @@ pub struct PlanInputs {
     pub vendor_dir: PathBuf,
     /// 64 hex over `RUSTFLAGS` and every config file.
     pub flags_digest: String,
+    /// Canonical ceiling directory for bounded toolchain and `xqua.lock` discovery.
+    pub toolchain_ceiling: PathBuf,
+}
+
+/// Path containment policy for workspace members and transitive path dependencies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PathPolicy {
+    /// `--via cargo` bridge: `ws_root <= ctx.root`; all members, `[workspace.dependencies]`
+    /// paths, and transitive path deps MUST canonicalize inside `ws_root`.
+    #[default]
+    StrictWorkspace,
+    /// Native engine inside an active session or declared gate: `--manifest-path`,
+    /// `ws_root`, all members (also `<= ws_root`), `[workspace.dependencies]` paths,
+    /// and all reachable transitive path deps MUST canonicalize inside `canon(ctx.root)`.
+    ContainmentRoot,
+    /// Native engine in standalone dev (`ctx.session.is_none() && ctx.purpose == Purpose::Dev`):
+    /// all workspace members MUST canonicalize inside `canon(ws_root)`; reachable
+    /// transitive path deps MAY canonicalize outside `ws_root` and `ctx.root` if each
+    /// canonicalizes to an existing directory containing a regular `Cargo.toml`.
+    AllowExternalDeps,
+}
+
+impl PathPolicy {
+    /// Containment policy for the `--via cargo` bridge.
+    pub const fn strict_bridge() -> Self {
+        Self::StrictWorkspace
+    }
+
+    /// Canonical constructor making illegal native policy states unrepresentable:
+    /// any active session or gate is unconditionally pinned to `ContainmentRoot`.
+    pub fn for_native(ctx: &BridgeContext) -> Self {
+        if ctx.session.is_some() || ctx.purpose == Purpose::Gate {
+            Self::ContainmentRoot
+        } else {
+            Self::AllowExternalDeps
+        }
+    }
+}
+
+/// Caller options for [`plan_inputs_with_options`].
+#[derive(Clone, Debug, Default)]
+pub struct PlanOptions {
+    /// Validated canonical path to an explicit `--manifest-path` `Cargo.toml`.
+    pub manifest_path: Option<PathBuf>,
+    /// Containment policy for workspace and transitive path dependencies.
+    pub path_policy: PathPolicy,
 }
 
 /// Planning steps 2 to 5, 7, and 8: lock, workspace, path roots, config scan,
@@ -313,11 +359,103 @@ pub fn plan_inputs_with(
     ctx: &BridgeContext,
     reuse: Option<crate::plan_cache::PlanReuse>,
 ) -> Result<PlanInputs> {
-    let cwd = ctx.root.join(ctx.cwd_rel.as_str());
+    plan_inputs_with_options(host, home, cas, ctx, reuse, &PlanOptions::default())
+}
 
-    // 2. Lock.
-    let (workspace_root, manifest_path) =
-        manifest::discover_root(host, Some(&cwd)).map_err(map_manifest_refusal)?;
+fn canon_simplified(host: &Host<'_>, path: &Path) -> std::io::Result<PathBuf> {
+    host.fs
+        .canonicalize(path)
+        .map(xqua_os::simplify_windows_verbatim)
+}
+
+fn load_xqua_lock_bounded(
+    host: &Host<'_>,
+    start: &Path,
+    ceiling: &Path,
+) -> Result<Option<XquaLock>> {
+    let start_canon = canon_simplified(host, start).unwrap_or_else(|_| manifest::normalize(start));
+    let ceil_canon =
+        canon_simplified(host, ceiling).unwrap_or_else(|_| manifest::normalize(ceiling));
+    if !start_canon.starts_with(&ceil_canon) {
+        return XquaLock::load(host, &start_canon.join("xqua.lock"));
+    }
+    let mut cur = start_canon;
+    loop {
+        if let Some(lock) = XquaLock::load(host, &cur.join("xqua.lock"))? {
+            return Ok(Some(lock));
+        }
+        if cur == ceil_canon || !cur.pop() {
+            break;
+        }
+    }
+    Ok(None)
+}
+
+/// [`plan_inputs_with`], parameterized by [`PlanOptions`] for `--manifest-path`
+/// and path containment policies.
+pub fn plan_inputs_with_options(
+    host: &Host<'_>,
+    home: &Home,
+    cas: &Cas<'_>,
+    ctx: &BridgeContext,
+    reuse: Option<crate::plan_cache::PlanReuse>,
+    options: &PlanOptions,
+) -> Result<PlanInputs> {
+    if options.path_policy == PathPolicy::StrictWorkspace && options.manifest_path.is_some() {
+        return Err(Error::operational(
+            "conformance.argv_refused",
+            "`--manifest-path` is refused with --via cargo",
+        ));
+    }
+
+    let canon_ctx_root = canon_simplified(host, &ctx.root).map_err(|e| {
+        Error::operational(
+            "conformance.external_path_dependency",
+            format!("{} cannot be resolved: {e}", ctx.root.display()),
+        )
+    })?;
+
+    let (discover_start, config_scan_dir) = if let Some(mp) = &options.manifest_path {
+        let canon_mp = canon_simplified(host, mp).map_err(|e| {
+            Error::operational(
+                "conformance.external_path_dependency",
+                format!("{} cannot be resolved: {e}", mp.display()),
+            )
+        })?;
+        if options.path_policy == PathPolicy::ContainmentRoot
+            && !canon_mp.starts_with(&canon_ctx_root)
+        {
+            return Err(Error::operational(
+                "conformance.external_path_dependency",
+                format!(
+                    "manifest path {} is outside containment root {}",
+                    canon_mp.display(),
+                    canon_ctx_root.display()
+                ),
+            ));
+        }
+        let dir = canon_mp.parent().unwrap_or(&canon_mp).to_path_buf();
+        (canon_mp, dir)
+    } else {
+        let cwd = ctx.root.join(ctx.cwd_rel.as_str());
+        (cwd.clone(), cwd)
+    };
+
+    let containment_ceiling = if options.path_policy == PathPolicy::ContainmentRoot
+        || (options.path_policy == PathPolicy::StrictWorkspace
+            && (ctx.session.is_some() || ctx.purpose == Purpose::Gate))
+    {
+        Some(canon_ctx_root.as_path())
+    } else {
+        None
+    };
+
+    // 2. Discover root & load lock.
+    let (raw_ws_root, _) =
+        manifest::discover_root_bounded(host, Some(&discover_start), containment_ceiling)
+            .map_err(map_manifest_refusal)?;
+    let workspace_root = canon_simplified(host, &raw_ws_root).unwrap_or(raw_ws_root);
+    let manifest_path = workspace_root.join("Cargo.toml");
     let lock_path = workspace_root.join("Cargo.lock");
     if host.fs.metadata(&lock_path).is_err() {
         return Err(Error::operational(
@@ -341,32 +479,53 @@ pub fn plan_inputs_with(
         ),
     };
 
-    // 3. Workspace.
-    let workspace = manifest::load_workspace(host, &manifest_path).map_err(map_manifest_refusal)?;
+    // 3. Workspace & pre-lock path-root containment.
+    let workspace = manifest::load_workspace_bounded(host, &manifest_path, true)
+        .map_err(map_manifest_refusal)?;
+    check_path_roots(
+        host,
+        &canon_ctx_root,
+        &workspace,
+        options.path_policy,
+        containment_ceiling,
+    )?;
+
+    // 4. Validate Cargo.lock against the verified workspace closure.
     workspace
         .validate_lock(host, &lock)
         .map_err(map_manifest_refusal)?;
 
-    // 4. Path roots.
-    check_path_roots(host, &ctx.root, &workspace)?;
-
     // 5. Config scan.
     let cargo_home = home.path("build/cargo-homes").join(&ctx.checkout_id);
-    let configs = crate::config::scan(host, &cwd, &cargo_home)?;
+    let configs = crate::config::scan(host, &config_scan_dir, &cargo_home)?;
 
-    // 7. Toolchain.
+    // 7. Bounded toolchain & `xqua.lock` discovery.
     // A gate probes once per run; a dev run replays the last probe while the
     // toolchain files, environment, and binaries are unchanged.
     // With no toolchain file, the channel recorded in `xqua.lock` selects
     // the toolchain; the pin check below still holds it to that release.
-    let pin = XquaLock::load(host, &workspace_root.join("xqua.lock"))?;
-    let recorded = toolchain::recorded_channel(host, &ctx.root, pin.as_ref(), HOST_TRIPLE)?;
+    let toolchain_ceiling = match options.path_policy {
+        PathPolicy::StrictWorkspace | PathPolicy::ContainmentRoot => canon_ctx_root,
+        PathPolicy::AllowExternalDeps => {
+            if let Some(git_root) = toolchain::find_git_root(host, &workspace_root) {
+                canon_simplified(host, &git_root).unwrap_or(git_root)
+            } else if workspace_root.starts_with(&canon_ctx_root) {
+                canon_ctx_root
+            } else {
+                workspace_root.clone()
+            }
+        }
+    };
+    let toolchain_root =
+        toolchain::discover_toolchain_dir(host, &workspace_root, &toolchain_ceiling);
+    let pin = load_xqua_lock_bounded(host, &workspace_root, &toolchain_ceiling)?;
+    let recorded = toolchain::recorded_channel(host, &toolchain_root, pin.as_ref(), HOST_TRIPLE)?;
     let (toolchain, toolchain_probe) = match ctx.purpose {
         Purpose::Gate => (
             toolchain::resolve(
                 host,
                 &RealProbe,
-                &ctx.root,
+                &toolchain_root,
                 recorded.as_deref(),
                 HOST_TRIPLE,
             )?,
@@ -375,7 +534,7 @@ pub fn plan_inputs_with(
         Purpose::Dev => toolchain_cache::resolve_cached(
             host,
             &RealProbe,
-            &ctx.root,
+            &toolchain_root,
             recorded.as_deref(),
             HOST_TRIPLE,
             &ProbeEnv::from_process(),
@@ -422,6 +581,7 @@ pub fn plan_inputs_with(
         vendor_id,
         vendor_dir,
         flags_digest,
+        toolchain_ceiling,
     })
 }
 
@@ -448,12 +608,26 @@ pub(crate) fn map_manifest_refusal(error: Error) -> Error {
     )
 }
 
-/// The canonical workspace root must be the root or inside it, and every
-/// member and path dependency directory must canonicalize inside the
-/// canonical workspace root. A symlink that leaves the root is caught here.
-fn check_path_roots(host: &Host<'_>, root: &Path, workspace: &Workspace) -> Result<()> {
+type ExternalRootCache = BTreeMap<
+    PathBuf,
+    (
+        BTreeMap<String, toml_edit::Value>,
+        PathBuf,
+        BTreeMap<String, manifest::DependencySpec>,
+    ),
+>;
+
+/// Verify containment and valid `Cargo.toml` regular files for the workspace,
+/// its members, and reachable transitive path dependencies according to `policy`.
+pub(crate) fn check_path_roots(
+    host: &Host<'_>,
+    root: &Path,
+    workspace: &Workspace,
+    policy: PathPolicy,
+    containment_ceiling: Option<&Path>,
+) -> Result<()> {
     let canonical = |path: &Path| -> Result<PathBuf> {
-        host.fs.canonicalize(path).map_err(|e| {
+        canon_simplified(host, path).map_err(|e| {
             Error::operational(
                 "conformance.external_path_dependency",
                 format!("{} cannot be resolved: {e}", path.display()),
@@ -462,7 +636,11 @@ fn check_path_roots(host: &Host<'_>, root: &Path, workspace: &Workspace) -> Resu
     };
     let root = canonical(root)?;
     let ws_root = canonical(&workspace.root)?;
-    if !ws_root.starts_with(&root) {
+    if matches!(
+        policy,
+        PathPolicy::StrictWorkspace | PathPolicy::ContainmentRoot
+    ) && !ws_root.starts_with(&root)
+    {
         return Err(Error::operational(
             "conformance.external_path_dependency",
             format!(
@@ -482,41 +660,135 @@ fn check_path_roots(host: &Host<'_>, root: &Path, workspace: &Workspace) -> Resu
             ),
         )
     };
-    let mut seen = BTreeSet::new();
+    let mut member_canon_dirs = BTreeSet::new();
     let mut stack: Vec<(String, PathBuf)> = Vec::new();
     for member in &workspace.members {
         let dir = canonical(&member.dir)?;
-        if !dir.starts_with(&ws_root) {
+        let member_mp = canonical(&member.manifest_path)?;
+        if !dir.starts_with(&ws_root) || !member_mp.starts_with(&ws_root) {
             return Err(outside(&member.name, &dir));
         }
+        member_canon_dirs.insert(dir);
         for dep in &member.dependencies {
             if let Some(path) = &dep.path {
                 stack.push((dep.package.clone(), path.clone()));
             }
         }
     }
-    for (name, spec) in &workspace.workspace_dependencies {
-        if let Some(path) = &spec.path {
-            stack.push((name.clone(), workspace.root.join(path)));
+    if matches!(
+        policy,
+        PathPolicy::StrictWorkspace | PathPolicy::ContainmentRoot
+    ) {
+        for (name, spec) in &workspace.workspace_dependencies {
+            if let Some(path) = &spec.path {
+                stack.push((name.clone(), workspace.root.join(path)));
+            }
         }
     }
+    let mut seen = BTreeSet::new();
+    let mut ext_roots: ExternalRootCache = BTreeMap::new();
     while let Some((name, path)) = stack.pop() {
         let dir = canonical(&path)?;
-        if !dir.starts_with(&ws_root) {
-            return Err(outside(&name, &dir));
+        let dir_meta = host.fs.metadata(&dir).map_err(|e| {
+            Error::operational(
+                "conformance.external_path_dependency",
+                format!("{name} at {} cannot be read: {e}", dir.display()),
+            )
+        })?;
+        if !dir_meta.is_dir {
+            return Err(Error::operational(
+                "conformance.external_path_dependency",
+                format!("{name} at {} is not a directory", dir.display()),
+            ));
+        }
+        let manifest_path = dir.join("Cargo.toml");
+        let canon_mp = canonical(&manifest_path)?;
+        if canon_mp.file_name() != Some(std::ffi::OsStr::new("Cargo.toml"))
+            || !host.fs.is_regular_file(&canon_mp).map_err(|e| {
+                Error::operational(
+                    "conformance.external_path_dependency",
+                    format!("{name} at {} cannot be checked: {e}", canon_mp.display()),
+                )
+            })?
+        {
+            return Err(Error::operational(
+                "conformance.external_path_dependency",
+                format!(
+                    "{name} at {} does not have a regular Cargo.toml",
+                    dir.display()
+                ),
+            ));
+        }
+        match policy {
+            PathPolicy::StrictWorkspace => {
+                if !dir.starts_with(&ws_root) || !canon_mp.starts_with(&ws_root) {
+                    return Err(outside(&name, &dir));
+                }
+            }
+            PathPolicy::ContainmentRoot => {
+                if !dir.starts_with(&root) || !canon_mp.starts_with(&root) {
+                    return Err(Error::operational(
+                        "conformance.external_path_dependency",
+                        format!(
+                            "{name} at {} is outside containment root {}",
+                            dir.display(),
+                            root.display()
+                        ),
+                    ));
+                }
+            }
+            PathPolicy::AllowExternalDeps => {}
         }
         if !seen.insert(dir.clone()) {
             continue;
         }
-        let parsed = manifest::parse_manifest(
-            host,
-            &dir.join("Cargo.toml"),
-            Some(&workspace.workspace_package),
-            Some(&workspace.root),
-            Some(&workspace.workspace_dependencies),
-        )
-        .map_err(map_manifest_refusal)?;
+        let is_member = member_canon_dirs.contains(&dir);
+        let parsed = if is_member {
+            manifest::parse_manifest(
+                host,
+                &canon_mp,
+                Some(&workspace.workspace_package),
+                Some(&workspace.root),
+                Some(&workspace.workspace_dependencies),
+            )
+            .map_err(map_manifest_refusal)?
+        } else {
+            let (ext_root_dir, ext_root_manifest) =
+                manifest::discover_root_bounded(host, Some(&dir), containment_ceiling)
+                    .map_err(map_manifest_refusal)?;
+            let canon_ext_root_dir = canonical(&ext_root_dir)?;
+            let canon_ext_root_mp = canonical(&ext_root_manifest)?;
+            if canon_ext_root_dir == dir || canon_ext_root_mp == canon_mp {
+                manifest::parse_manifest(host, &canon_mp, None, None, None)
+                    .map_err(map_manifest_refusal)?
+            } else {
+                if !ext_roots.contains_key(&canon_ext_root_mp) {
+                    let root_parsed =
+                        manifest::parse_manifest(host, &canon_ext_root_mp, None, None, None)
+                            .map_err(map_manifest_refusal)?;
+                    ext_roots.insert(
+                        canon_ext_root_mp.clone(),
+                        (
+                            root_parsed.workspace_package,
+                            canon_ext_root_dir,
+                            root_parsed.workspace_dependencies,
+                        ),
+                    );
+                }
+                let (ws_pkg, ws_dir, ws_deps) = &ext_roots[&canon_ext_root_mp];
+                manifest::parse_manifest(host, &canon_mp, Some(ws_pkg), Some(ws_dir), Some(ws_deps))
+                    .map_err(map_manifest_refusal)?
+            }
+        };
         for dep in &parsed.dependencies {
+            if matches!(
+                policy,
+                PathPolicy::ContainmentRoot | PathPolicy::AllowExternalDeps
+            ) && !is_member
+                && dep.kind == manifest::DepKind::Dev
+            {
+                continue;
+            }
             if let Some(path) = &dep.path {
                 stack.push((dep.package.clone(), path.clone()));
             }

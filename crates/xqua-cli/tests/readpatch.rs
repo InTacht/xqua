@@ -1590,6 +1590,229 @@ read_patch = "off"
             "ReadPatch mismatch on Lookup must return OtherKey without poisoning shared entry"
         );
     }
+
+    #[test]
+    fn test_external_path_dep_readpatch_shared_store_and_sandbox() {
+        require_live_seccomp();
+        let dir = unique("rp-ext-path-dep");
+        let home = dir.join("home");
+        write_home_config(&home, "");
+
+        let make_ext_fixture = |tag: &str,
+                                ext_build_rs: Option<&str>,
+                                ext_lib_rs: &str,
+                                extra_data: Option<(&str, &str)>| {
+            let root = dir.join(tag);
+            let ext = root.join("ext_dep");
+            let ws = root.join("sub_ws");
+            write_file(
+                &ext.join("Cargo.toml"),
+                "[package]\nname = \"ext_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            );
+            write_file(&ext.join("src/lib.rs"), ext_lib_rs);
+            if let Some(bs) = ext_build_rs {
+                write_file(&ext.join("build.rs"), bs);
+            }
+            if let Some((rel, body)) = extra_data {
+                write_file(&ext.join(rel), body);
+            }
+            write_file(
+                &ws.join("Cargo.toml"),
+                "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 [dependencies]\next_dep = { path = \"../ext_dep\" }\n",
+            );
+            write_file(
+                &ws.join("src/lib.rs"),
+                "pub fn use_ext() -> &'static str { ext_dep::tag() }\n",
+            );
+            write_file(
+                &ws.join("Cargo.lock"),
+                "version = 4\n\n[[package]]\nname = \"consumer\"\nversion = \"0.1.0\"\n\
+                 dependencies = [\n \"ext_dep\",\n]\n\n[[package]]\nname = \"ext_dep\"\nversion = \"0.1.0\"\n",
+            );
+            adopt_toolchain(&home, &ws);
+            (root, ext, ws)
+        };
+
+        // Case 1: External crate reads local data.txt under `--read-patch require`
+        // (verified rooted at E.manifest.dir, invalidated on edit) and hits build/shared across checkouts.
+        let bs_local = "fn main() {\n\
+            println!(\"cargo:rerun-if-changed=build.rs\");\n\
+            let s = std::fs::read_to_string(\"tag.txt\").unwrap();\n\
+            println!(\"cargo:rustc-env=EXT_TAG={}\", s.trim());\n\
+        }\n";
+        let lib_env = "pub fn tag() -> &'static str { env!(\"EXT_TAG\") }\n";
+        let (_, ext_a, ws_a) = make_ext_fixture(
+            "co_a",
+            Some(bs_local),
+            lib_env,
+            Some(("tag.txt", "ext-v1\n")),
+        );
+
+        // Also test portable pure-Rust lib sharing across checkouts without `outside_pkg` rejection.
+        let lib_incl = "pub fn tag() -> &'static str { include_str!(\"../tag.txt\") }\n";
+        let (_, ext_pa, ws_pa) =
+            make_ext_fixture("co_pa", None, lib_incl, Some(("tag.txt", "p-v1\n")));
+        let (_, _, ws_pb) = make_ext_fixture("co_pb", None, lib_incl, Some(("tag.txt", "p-v1\n")));
+        touch_old(&ext_a.join("tag.txt"));
+        touch_old(&ext_pa.join("tag.txt"));
+        settle();
+
+        let a_out = json_stdout(&xqua(
+            &home,
+            &ws_a,
+            &["build", "--read-patch", "require", "--json"],
+        ));
+        assert_eq!(a_out["ok"], true, "a_out: {a_out}");
+        assert!(a_out["data"]["read_patch_verified"].as_u64().unwrap_or(0) >= 1);
+
+        // Warm repeat hits slot cleanly.
+        let a_warm = json_stdout(&xqua(
+            &home,
+            &ws_a,
+            &["build", "--read-patch", "require", "--json"],
+        ));
+        assert_eq!(a_warm["data"]["executed"], 0);
+
+        // Edit ext_a/tag.txt -> invalidates replay and recompiles ext_dep.
+        write_file(&ext_a.join("tag.txt"), "ext-v2\n");
+        touch_old(&ext_a.join("tag.txt"));
+        let a_edit = json_stdout(&xqua(
+            &home,
+            &ws_a,
+            &["build", "--read-patch", "require", "--json"],
+        ));
+        assert!(a_edit["data"]["executed"].as_u64().unwrap_or(0) >= 1);
+
+        // Portable external lib publishes in co_pa and hits shared store in co_pb without outside_pkg.
+        let pa_out = json_stdout(&xqua(
+            &home,
+            &ws_pa,
+            &["build", "--read-patch", "require", "--json"],
+        ));
+        assert_eq!(pa_out["ok"], true, "pa_out: {pa_out}");
+        let ext_pa_unit = pa_out["data"]["receipt"]["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["unit"].as_str().unwrap_or("").starts_with("ext_dep "))
+            .expect("ext_dep unit");
+        assert_eq!(ext_pa_unit["shared"], "published", "pa_unit: {ext_pa_unit}");
+
+        let pb_out = json_stdout(&xqua(
+            &home,
+            &ws_pb,
+            &["build", "--read-patch", "require", "--json"],
+        ));
+        assert_eq!(pb_out["ok"], true, "pb_out: {pb_out}");
+        assert!(pb_out["data"]["shared_hits"].as_u64().unwrap_or(0) >= 1);
+        let ext_pb_unit = pb_out["data"]["receipt"]["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["unit"].as_str().unwrap_or("").starts_with("ext_dep "))
+            .expect("ext_dep unit b");
+        assert_eq!(ext_pb_unit["shared"], "hit", "pb_unit: {ext_pb_unit}");
+
+        // Case 2: External crate reading CARGO_MANIFEST_DIR is withheld from build/shared/.
+        let (_, _, ws_mdir) = make_ext_fixture(
+            "co_mdir",
+            None,
+            "pub fn tag() -> &'static str { env!(\"CARGO_MANIFEST_DIR\") }\n",
+            None,
+        );
+        settle();
+        let mdir_out = json_stdout(&xqua(&home, &ws_mdir, &["build", "--json"]));
+        assert_eq!(mdir_out["ok"], true, "mdir_out: {mdir_out}");
+        let mdir_unit = mdir_out["data"]["receipt"]["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["unit"].as_str().unwrap_or("").starts_with("ext_dep "))
+            .expect("ext_dep lib unit");
+        assert_eq!(
+            mdir_unit["shared"], "withheld:checkout_env",
+            "CARGO_MANIFEST_DIR read must be withheld from shared store: {mdir_unit}"
+        );
+
+        // Case 3: Snooping build script reading outside E.manifest.dir (into ws_snoop) triggers
+        // outside_root, stays unshared, and is never silently cached across runs.
+        let snoop_secret = dir.join("co_snoop/sub_ws/ws_secret.txt");
+        write_file(&snoop_secret, "snooped\n");
+        let bs_snoop = format!(
+            "fn main() {{\n\
+                println!(\"cargo:rerun-if-changed=build.rs\");\n\
+                let _ = std::fs::read_to_string(\"{}\");\n\
+                println!(\"cargo:rustc-env=EXT_TAG=snoop\");\n\
+            }}\n",
+            snoop_secret.display()
+        );
+        let (_, _, ws_snoop) = make_ext_fixture("co_snoop", Some(&bs_snoop), lib_env, None);
+        settle();
+        let snoop_out = json_stdout(&xqua(
+            &home,
+            &ws_snoop,
+            &["build", "--read-patch", "require", "--json"],
+        ));
+        assert_eq!(snoop_out["ok"], true, "snoop_out: {snoop_out}");
+        let snoop_run = snoop_out["data"]["receipt"]["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| {
+                u["unit"].as_str().unwrap_or("").starts_with("ext_dep ") && u["kind"] == "run"
+            })
+            .expect("ext_dep snoop run");
+        assert!(
+            !snoop_run["read_patch_outside_root_samples"]
+                .as_array()
+                .is_none_or(Vec::is_empty),
+            "snooping outside E.manifest.dir must record outside_root sample: {snoop_run}"
+        );
+        assert_eq!(snoop_run["scope"], "checkout");
+        assert!(
+            snoop_run["shared"].is_null(),
+            "outside_root path run must stay checkout-scoped and unshared: {snoop_run}"
+        );
+        let snoop_repeat = json_stdout(&xqua(
+            &home,
+            &ws_snoop,
+            &["build", "--read-patch", "require", "--json"],
+        ));
+        assert_eq!(snoop_repeat["ok"], true, "snoop_repeat: {snoop_repeat}");
+        assert!(
+            snoop_repeat["data"]["executed"].as_u64().unwrap_or(0) >= 1,
+            "outside_root build script must never silently cache-hit: {snoop_repeat}"
+        );
+
+        // Case 4: Absolute symlink inside E pointing outside E (into ws_sym) is withheld from build/shared/.
+        let (_, ext_sym, ws_sym) = make_ext_fixture(
+            "co_sym",
+            None,
+            "pub fn tag() -> &'static str { include_str!(\"../sym_target.txt\") }\n",
+            None,
+        );
+        let sym_real = ws_sym.join("ws_sym_real.txt");
+        write_file(&sym_real, "sym-outside\n");
+        std::os::unix::fs::symlink(&sym_real, ext_sym.join("sym_target.txt"))
+            .expect("create abs symlink");
+        settle();
+        let sym_out = json_stdout(&xqua(&home, &ws_sym, &["build", "--json"]));
+        assert_eq!(sym_out["ok"], true, "sym_out: {sym_out}");
+        let sym_unit = sym_out["data"]["receipt"]["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["unit"].as_str().unwrap_or("").starts_with("ext_dep "))
+            .expect("ext_dep sym unit");
+        assert!(
+            sym_unit["shared"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("withheld:"),
+            "absolute escaping symlink in E must be withheld from shared store: {sym_unit}"
+        );
+    }
 }
 
 #[test]

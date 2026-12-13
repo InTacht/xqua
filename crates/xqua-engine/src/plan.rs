@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use xqua_bridge::{BridgeContext, ConfigFile, PlanInputs, Purpose};
+use xqua_bridge::{BridgeContext, ConfigFile, PathPolicy, PlanInputs, PlanOptions, Purpose};
 use xqua_build::{Budget, IN_ACTION_ENV, default_env};
 use xqua_cas::{
     Cas,
@@ -65,6 +65,7 @@ pub struct UpliftedArtifact {
 /// Everything an engine run needs, resolved and refused before any lock.
 pub struct EnginePlan {
     pub(crate) args: EngineArgs,
+    pub(crate) manifest_dir: Option<PathBuf>,
     pub(crate) ctx: BridgeContext,
     pub(crate) inputs: PlanInputs,
     pub(crate) root: build_manifest::RootInfo,
@@ -160,15 +161,34 @@ impl EnginePlan {
         self.read_patch
     }
 
-    /// Uplift directory: `<root>/target/<target>/<profile-dir>` when `--target`
-    /// was explicitly passed, else `<root>/target/<profile-dir>`.
+    /// Uplift directory: `<ws_root>/target/<target>/<profile-dir>` when `--target`
+    /// was explicitly passed, else `<ws_root>/target/<profile-dir>`.
     pub fn target_profile_dir(&self) -> PathBuf {
-        let target_dir = self.ctx.root.join("target");
+        let target_dir = self.inputs.workspace_root.join("target");
         if self.explicit_target {
             target_dir.join(&self.target).join(self.profile.dir())
         } else {
             target_dir.join(self.profile.dir())
         }
+    }
+
+    pub(crate) fn is_external_path_pkg(&self, pkg: usize) -> bool {
+        let p = &self.graph.packages[pkg];
+        p.registry.is_none() && !p.manifest.dir.starts_with(&self.inputs.workspace_root)
+    }
+
+    /// Count of resolved path packages whose canonical manifest directory lies
+    /// outside `canon(ctx.root)` (not covered by the sealed `worktree` tree).
+    pub(crate) fn external_path_deps_outside_root(&self, host: &Host<'_>) -> usize {
+        let canon_root = canon_simplified(host, &self.ctx.root);
+        self.graph
+            .packages
+            .iter()
+            .filter(|p| {
+                p.registry.is_none()
+                    && !canon_simplified(host, &p.manifest.dir).starts_with(&canon_root)
+            })
+            .count()
     }
 
     /// Root binary targets selected by this plan, in graph order.
@@ -198,6 +218,14 @@ impl EnginePlan {
     }
 }
 
+fn canon_simplified(host: &Host<'_>, path: &Path) -> PathBuf {
+    let resolved = host
+        .fs
+        .canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf());
+    xqua_os::simplify_windows_verbatim(resolved)
+}
+
 /// The 16 hex enginekey.
 pub fn enginekey(
     checkout_id: &str,
@@ -213,6 +241,42 @@ pub fn enginekey(
                 toolchain_id.as_bytes(),
                 target.as_bytes(),
                 flags_digest.as_bytes(),
+            ],
+        ),
+        8,
+    )
+}
+
+/// The 16 hex enginekey for `workspace_root`, identical to [`enginekey`] when
+/// `workspace_root` canonicalizes to `ctx_root`, and domain-separated under
+/// `"xqua/enginekey-subws/v1"` otherwise.
+pub fn enginekey_for_workspace(
+    host: &Host<'_>,
+    checkout_id: &str,
+    toolchain_id: &str,
+    target: &str,
+    flags_digest: &str,
+    ctx_root: &Path,
+    workspace_root: &Path,
+) -> String {
+    let root_canon = canon_simplified(host, ctx_root);
+    let ws_canon = canon_simplified(host, workspace_root);
+    if ws_canon == root_canon {
+        return enginekey(checkout_id, toolchain_id, target, flags_digest);
+    }
+    let ws_rel = build_manifest::relative_to(&root_canon, &ws_canon)
+        .unwrap_or(ws_canon)
+        .to_string_lossy()
+        .replace('\\', "/");
+    hex_trunc(
+        &hash(
+            "xqua/enginekey-subws/v1",
+            &[
+                checkout_id.as_bytes(),
+                toolchain_id.as_bytes(),
+                target.as_bytes(),
+                flags_digest.as_bytes(),
+                ws_rel.as_bytes(),
             ],
         ),
         8,
@@ -261,8 +325,26 @@ pub fn plan(
             format!("cannot execute tests for non-host target `{target}`"),
         ));
     }
+    let validated_manifest_path = if let Some(raw) = &args.manifest_path {
+        let base = match ctx.purpose {
+            Purpose::Gate => ctx.root.clone(),
+            Purpose::Dev => ctx.root.join(ctx.cwd_rel.as_str()),
+        };
+        Some(xqua_eco_rust::manifest::resolve_manifest_path(
+            host, &base, raw,
+        )?)
+    } else {
+        None
+    };
+    let manifest_dir = validated_manifest_path
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+    let path_policy = PathPolicy::for_native(ctx);
     let cached = if ctx.purpose == Purpose::Dev {
-        xqua_bridge::plan_cache::load_for_target(host, home, ctx, &target)
+        let cwd = ctx.root.join(ctx.cwd_rel.as_str());
+        let cache_start = manifest_dir.as_deref().unwrap_or(&cwd);
+        xqua_bridge::plan_cache::load_for_target_at(host, home, cache_start, &target)
     } else {
         None
     };
@@ -272,7 +354,11 @@ pub fn plan(
             lock: hit.lock.clone(),
             trees: hit.trees.clone(),
         });
-    let mut inputs = xqua_bridge::plan_inputs_with(host, home, cas, ctx, reuse)?;
+    let options = PlanOptions {
+        manifest_path: validated_manifest_path,
+        path_policy,
+    };
+    let mut inputs = xqua_bridge::plan_inputs_with_options(host, home, cas, ctx, reuse, &options)?;
     let mut process_env: BTreeMap<String, String> = BTreeMap::new();
     for (name, value) in std::env::vars_os() {
         if let (Ok(name), Ok(value)) = (name.into_string(), value.into_string()) {
@@ -353,11 +439,14 @@ pub fn plan(
     let root_manifest = inputs.workspace.manifest_path.clone();
     let root =
         build_manifest::parse_root_for_profile(host, &root_manifest, Some(profile.as_str()))?;
-    let enginekey = enginekey(
+    let enginekey = enginekey_for_workspace(
+        host,
         &ctx.checkout_id,
         &inputs.toolchain.identity.id,
         &target,
         &inputs.flags_digest,
+        &ctx.root,
+        &inputs.workspace_root,
     );
     let engine_dir = home.path("build/engine/dirs").join(&enginekey);
     let config_env = config_env(&inputs, &home_configs, &caller_env);
@@ -414,6 +503,7 @@ pub fn plan(
     let read_patch = args.read_patch.unwrap_or(config.build_read_patch);
     Ok(EnginePlan {
         args: args.clone(),
+        manifest_dir,
         ctx: ctx.clone(),
         inputs,
         root,
@@ -447,9 +537,13 @@ pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Re
     let (inputs, args, ctx, root) = (&plan.inputs, &plan.args, &plan.ctx, &plan.root);
     let include_dev =
         args.mode == crate::Mode::Test || args.tests || !args.test.is_empty() || args.all_targets;
+    let canon_ctx_root = canon_simplified(host, &ctx.root);
+    let containment_ceiling = (PathPolicy::for_native(ctx) == PathPolicy::ContainmentRoot)
+        .then_some(canon_ctx_root.as_path());
     let packages = load_packages(
         host,
         inputs,
+        containment_ceiling,
         &plan.target,
         &plan.target_cfgs,
         HOST_TRIPLE,
@@ -482,7 +576,8 @@ pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Re
             },
         );
     }
-    check_resolver(&root.resolver, &packages, &inputs.workspace_root)?;
+    let canon_ws_root = canon_simplified(host, &inputs.workspace_root);
+    check_resolver(&root.resolver, &packages, &canon_ws_root)?;
     let mut seen_links: BTreeMap<&str, &str> = BTreeMap::new();
     for pkg in &packages {
         if let Some(links) = &pkg.manifest.links
@@ -497,8 +592,11 @@ pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Re
             ));
         }
     }
-    let cwd = ctx.root.join(ctx.cwd_rel.as_str());
-    let selection = select(&packages, args, &cwd, &root.default_members)?;
+    let selection_dir = match &plan.manifest_dir {
+        Some(dir) => dir.clone(),
+        None => canon_simplified(host, &ctx.root.join(ctx.cwd_rel.as_str())),
+    };
+    let selection = select(host, &packages, args, &selection_dir, &root.default_members)?;
     let feature_map = features::resolve(&packages, &selection, include_dev)?;
     let selected: Vec<usize> = selection.iter().map(|(pkg, _)| *pkg).collect();
     let graph = graph::build(
@@ -878,6 +976,7 @@ fn check_resolver(resolver: &Option<String>, packages: &[Package], root: &Path) 
 fn load_packages(
     host: &Host<'_>,
     inputs: &PlanInputs,
+    containment_ceiling: Option<&Path>,
     target_triple: &str,
     target_cfgs: &[Cfg],
     host_triple: &str,
@@ -886,7 +985,7 @@ fn load_packages(
     cached: Option<&BTreeMap<String, BuildManifest>>,
 ) -> Result<Vec<Package>> {
     let lock = &inputs.lock;
-    let ws_root = &inputs.workspace_root;
+    let ws_root = canon_simplified(host, &inputs.workspace_root);
     let mut by_lock: BTreeMap<usize, usize> = BTreeMap::new();
     let mut packages: Vec<Package> = Vec::new();
     let mut lock_of: Vec<usize> = Vec::new();
@@ -896,11 +995,12 @@ fn load_packages(
         .workspace
         .members
         .iter()
-        .map(|member| member.dir.clone())
+        .map(|member| canon_simplified(host, &member.dir))
         .collect();
-    let load = |lidx: usize, path_dir: Option<&Path>| -> Result<Package> {
+    let mut ext_ws_manifests: BTreeMap<PathBuf, (PathBuf, PathBuf)> = BTreeMap::new();
+    let mut load = |lidx: usize, path_dir: Option<&Path>| -> Result<Package> {
         let entry = &lock.packages[lidx];
-        let (manifest, registry, source_text, member) = match &entry.source {
+        let (manifest, registry, source_text, member, ext_ws_root) = match &entry.source {
             None => {
                 let dir = path_dir.ok_or_else(|| {
                     mismatch(format!(
@@ -908,17 +1008,51 @@ fn load_packages(
                         entry.name
                     ))
                 })?;
-                let manifest = build_manifest::parse_build_manifest(
-                    host,
-                    &dir.join("Cargo.toml"),
-                    Some(&inputs.workspace),
-                )?;
-                let rel = dir
-                    .strip_prefix(ws_root)
-                    .map(|rel| rel.to_string_lossy().into_owned())
-                    .unwrap_or_else(|_| dir.to_string_lossy().into_owned());
-                let member = member_dirs.contains(dir);
-                (manifest, None, format!("path:{rel}"), member)
+                let canon_dir = canon_simplified(host, dir);
+                let is_member = member_dirs.contains(&canon_dir);
+                let (manifest, ext_ws_root) = if is_member {
+                    let manifest = build_manifest::parse_build_manifest_with_root(
+                        host,
+                        &canon_dir.join("Cargo.toml"),
+                        Some(&inputs.workspace.manifest_path),
+                    )?;
+                    (manifest, None)
+                } else {
+                    let (ext_root, ext_manifest) = match ext_ws_manifests.get(&canon_dir) {
+                        Some(pair) => pair.clone(),
+                        None => {
+                            let (raw_root, raw_manifest) =
+                                xqua_eco_rust::manifest::discover_root_bounded(
+                                    host,
+                                    Some(&canon_dir),
+                                    containment_ceiling,
+                                )?;
+                            let pair = (canon_simplified(host, &raw_root), raw_manifest);
+                            ext_ws_manifests.insert(canon_dir.clone(), pair.clone());
+                            pair
+                        }
+                    };
+                    let manifest = build_manifest::parse_build_manifest_with_root(
+                        host,
+                        &canon_dir.join("Cargo.toml"),
+                        Some(&ext_manifest),
+                    )?;
+                    (manifest, Some(ext_root))
+                };
+                let rel = if let Ok(rel) = canon_dir.strip_prefix(&ws_root) {
+                    rel.to_string_lossy().into_owned()
+                } else if let Some(rel) = build_manifest::relative_to(&ws_root, &canon_dir) {
+                    rel.to_string_lossy().replace('\\', "/")
+                } else {
+                    canon_dir.to_string_lossy().into_owned()
+                };
+                (
+                    manifest,
+                    None,
+                    format!("path:{rel}"),
+                    is_member,
+                    ext_ws_root,
+                )
             }
             Some(LockSource::Registry { .. } | LockSource::Sparse { .. }) => {
                 let dir = inputs
@@ -951,7 +1085,13 @@ fn load_packages(
                     .as_ref()
                     .map(|s| s.url().to_string())
                     .unwrap_or_default();
-                (manifest, Some(RegistryPkg { dir, tree }), source, false)
+                (
+                    manifest,
+                    Some(RegistryPkg { dir, tree }),
+                    source,
+                    false,
+                    None,
+                )
             }
             Some(LockSource::Git { .. }) => {
                 return Err(refuse(
@@ -965,6 +1105,7 @@ fn load_packages(
             manifest,
             member,
             registry,
+            ext_ws_root,
             dep_pkgs: vec![None; count],
             dep_platform_ok_target: vec![true; count],
             dep_platform_ok_host: vec![true; count],
@@ -1072,6 +1213,7 @@ fn load_packages(
 
 /// cargo 1.97.1's package selection and feature requests.
 fn select(
+    host: &Host<'_>,
     packages: &[Package],
     args: &EngineArgs,
     cwd: &Path,
@@ -1092,11 +1234,16 @@ fn select(
             .copied()
             .find(|&p| packages[p].manifest.name == name)
     };
+    let canon_cwd = canon_simplified(host, cwd);
     let cwd_member = members
         .iter()
         .copied()
-        .filter(|&p| cwd.starts_with(&packages[p].manifest.dir))
-        .max_by_key(|&p| packages[p].manifest.dir.components().count());
+        .filter(|&p| canon_cwd.starts_with(canon_simplified(host, &packages[p].manifest.dir)))
+        .max_by_key(|&p| {
+            canon_simplified(host, &packages[p].manifest.dir)
+                .components()
+                .count()
+        });
     let mut selected: Vec<usize> = if !args.packages.is_empty() {
         let mut out = Vec::new();
         for name in &args.packages {
@@ -1116,10 +1263,14 @@ fn select(
     } else if let Some(pkg) = cwd_member {
         vec![pkg]
     } else if let Some(defaults) = default_members {
+        let canon_defaults: Vec<PathBuf> =
+            defaults.iter().map(|d| canon_simplified(host, d)).collect();
         members
             .iter()
             .copied()
-            .filter(|&p| defaults.contains(&packages[p].manifest.dir))
+            .filter(|&p| {
+                canon_defaults.contains(&canon_simplified(host, &packages[p].manifest.dir))
+            })
             .collect()
     } else {
         members.clone()
@@ -1332,8 +1483,9 @@ mod tests {
                 .map(|(pkg, _)| pkgs[*pkg].manifest.name.clone())
                 .collect()
         };
+        let host = Host::real();
         let pick = |text: &str, cwd: &Path, defaults: &Option<Vec<PathBuf>>| {
-            select(&pkgs, &args(text), cwd, defaults)
+            select(&host, &pkgs, &args(text), cwd, defaults)
         };
         // -p names members in order, once each.
         let picked = pick("xqua check -p b -p a -p b", &root, &None).unwrap();
@@ -1436,5 +1588,50 @@ mod tests {
         assert_eq!(error.code, "build.no_packages_selected");
         let kept = pick("xqua check --workspace --exclude=excluded", &root, &None).unwrap();
         assert_eq!(names(&kept), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn test_enginekey_for_workspace() {
+        let dir = xqua_test_support::scratch("enginekey-subws");
+        let sub_a = dir.join("crates/gpui");
+        let sub_b = dir.join("crates/other");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+
+        let host = Host::real();
+        let root_key = enginekey("chk", "tc", "x86_64-unknown-linux-gnu", "flags");
+        let same_key = enginekey_for_workspace(
+            &host,
+            "chk",
+            "tc",
+            "x86_64-unknown-linux-gnu",
+            "flags",
+            &dir,
+            &dir.join("."),
+        );
+        assert_eq!(same_key, root_key);
+
+        let gpui_key = enginekey_for_workspace(
+            &host,
+            "chk",
+            "tc",
+            "x86_64-unknown-linux-gnu",
+            "flags",
+            &dir,
+            &sub_a,
+        );
+        let other_key = enginekey_for_workspace(
+            &host,
+            "chk",
+            "tc",
+            "x86_64-unknown-linux-gnu",
+            "flags",
+            &dir,
+            &sub_b,
+        );
+        assert_ne!(gpui_key, root_key);
+        assert_ne!(other_key, root_key);
+        assert_ne!(gpui_key, other_key);
+        assert_eq!(gpui_key.len(), 16);
     }
 }

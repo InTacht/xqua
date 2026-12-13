@@ -2,7 +2,10 @@
 //! the exact argument set the engine accepts. Anything else refuses
 //! `conformance.argv_unsupported` naming the token and `--via cargo`.
 
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 use xqua_os::{Error, ReadPatchMode, Result};
 
@@ -102,6 +105,7 @@ pub struct EngineArgs {
     pub(crate) clippy_args: Vec<String>,
     pub(crate) quiet: bool,
     pub(crate) progress: ProgressMode,
+    pub(crate) manifest_path: Option<PathBuf>,
     pub(crate) argv: Vec<String>,
     /// Enforce that the resolved build graph selects exactly one root binary.
     pub single_bin: bool,
@@ -186,6 +190,7 @@ impl EngineArgs {
             clippy_args: Vec::new(),
             quiet: false,
             progress: ProgressMode::Auto,
+            manifest_path: None,
             argv,
             single_bin: true,
             affected_filter: None,
@@ -300,6 +305,7 @@ impl EngineArgs {
             clippy_args: Vec::new(),
             quiet,
             progress,
+            manifest_path: None,
             argv,
             single_bin: false,
             affected_filter,
@@ -346,6 +352,41 @@ impl EngineArgs {
     /// Set `--read-patch` override.
     pub fn set_read_patch(&mut self, mode: ReadPatchMode) {
         self.read_patch = Some(mode);
+    }
+
+    /// Optional `--manifest-path`.
+    pub fn manifest_path(&self) -> Option<&Path> {
+        self.manifest_path.as_deref()
+    }
+
+    /// Set `--manifest-path`, inserting or replacing `--manifest-path <path>`
+    /// before `--` in `argv`.
+    pub fn set_manifest_path(&mut self, path: PathBuf) {
+        let sep_pos = self
+            .argv
+            .iter()
+            .position(|t| t == "--")
+            .unwrap_or(self.argv.len());
+        let tail = self.argv.split_off(sep_pos);
+        let mut head = Vec::with_capacity(self.argv.len() + 2);
+        let mut i = 0;
+        while i < self.argv.len() {
+            if self.argv[i] == "--manifest-path" {
+                i += if i + 1 < self.argv.len() { 2 } else { 1 };
+                continue;
+            }
+            if self.argv[i].starts_with("--manifest-path=") {
+                i += 1;
+                continue;
+            }
+            head.push(std::mem::take(&mut self.argv[i]));
+            i += 1;
+        }
+        head.push("--manifest-path".to_string());
+        head.push(path.to_string_lossy().into_owned());
+        head.extend(tail);
+        self.argv = head;
+        self.manifest_path = Some(path);
     }
 
     /// The argv as given, `xqua` first.
@@ -437,6 +478,7 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         clippy_args: Vec::new(),
         quiet: false,
         progress: ProgressMode::Auto,
+        manifest_path: None,
         argv: argv.to_vec(),
         single_bin: false,
         affected_filter: None,
@@ -538,6 +580,16 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
                 let triple = value(&mut index, token)?;
                 set_target(&mut args, &triple)?;
             }
+            "--manifest-path" => {
+                if args.manifest_path.is_some() {
+                    return Err(unsupported("--manifest-path"));
+                }
+                let raw = value(&mut index, token)?;
+                if raw == "--" {
+                    return Err(unsupported("--manifest-path without a value"));
+                }
+                set_manifest_path_arg(&mut args, &raw)?;
+            }
             _ => {
                 if let Some(name) = token.strip_prefix("--package=") {
                     args.packages.push(name.to_string());
@@ -555,6 +607,8 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
                     set_profile(&mut args, name)?;
                 } else if let Some(triple) = token.strip_prefix("--target=") {
                     set_target(&mut args, triple)?;
+                } else if let Some(raw) = token.strip_prefix("--manifest-path=") {
+                    set_manifest_path_arg(&mut args, raw)?;
                 } else if let Some(raw) = token.strip_prefix("--progress=") {
                     if progress_set {
                         return Err(unsupported("--progress"));
@@ -742,6 +796,20 @@ fn set_target(args: &mut EngineArgs, triple: &str) -> Result<()> {
     Ok(())
 }
 
+fn set_manifest_path_arg(args: &mut EngineArgs, raw: &str) -> Result<()> {
+    if args.manifest_path.is_some() {
+        return Err(unsupported("--manifest-path"));
+    }
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(Error::usage(
+            "manifest.path_invalid",
+            "manifest-path must not be empty or contain NUL bytes",
+        ));
+    }
+    args.manifest_path = Some(PathBuf::from(raw));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -780,7 +848,6 @@ mod tests {
             "--examples",
             "--benches",
             "--message-format",
-            "--manifest-path",
             "--target-dir",
             "--config",
             "-Z",
@@ -1351,5 +1418,125 @@ mod tests {
             assert_eq!(err.code, "conformance.argv_unsupported", "{bad}");
             assert_eq!(err.exit, 2, "{bad}");
         }
+    }
+
+    #[test]
+    fn test_engine_argv_manifest_path() {
+        for sub in ["build", "check", "test", "lint", "clippy"] {
+            let split = parse_engine_argv(&argv(&format!(
+                "xqua {sub} --manifest-path crates/gpui/Cargo.toml"
+            )))
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                split.manifest_path(),
+                Some(Path::new("crates/gpui/Cargo.toml")),
+                "{sub}"
+            );
+
+            let eq = parse_engine_argv(&argv(&format!(
+                "xqua {sub} --manifest-path=crates/gpui/Cargo.toml"
+            )))
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                eq.manifest_path(),
+                Some(Path::new("crates/gpui/Cargo.toml")),
+                "{sub}"
+            );
+        }
+
+        for bad in [
+            "xqua check --manifest-path",
+            "xqua test --manifest-path --",
+            "xqua check --manifest-path a/Cargo.toml --manifest-path b/Cargo.toml",
+            "xqua check --manifest-path=a/Cargo.toml --manifest-path=b/Cargo.toml",
+            "xqua check --manifest-path a/Cargo.toml --manifest-path=b/Cargo.toml",
+        ] {
+            let err = parse_engine_argv(&argv(bad)).unwrap_err();
+            assert_eq!(err.code, "conformance.argv_unsupported", "{bad}");
+            assert_eq!(err.exit, 2, "{bad}");
+        }
+
+        for invalid in [
+            vec!["xqua".into(), "check".into(), "--manifest-path=".into()],
+            vec![
+                "xqua".into(),
+                "check".into(),
+                "--manifest-path".into(),
+                String::new(),
+            ],
+            vec![
+                "xqua".into(),
+                "check".into(),
+                "--manifest-path".into(),
+                "a\0Cargo.toml".into(),
+            ],
+            vec![
+                "xqua".into(),
+                "check".into(),
+                "--manifest-path=a\0Cargo.toml".into(),
+            ],
+        ] {
+            let err = parse_engine_argv(&invalid).unwrap_err();
+            assert_eq!(err.code, "manifest.path_invalid", "{invalid:?}");
+            assert_eq!(err.exit, 1, "{invalid:?}");
+        }
+
+        let after_sep = parse_engine_argv(&argv("xqua test -- --manifest-path ignored"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_sep.manifest_path(), None);
+        assert_eq!(after_sep.test_args, ["--manifest-path", "ignored"]);
+
+        let mut args = parse_engine_argv(&argv("xqua test -p a -- --nocapture"))
+            .unwrap()
+            .unwrap();
+        args.set_manifest_path(PathBuf::from("/abs/Cargo.toml"));
+        assert_eq!(args.manifest_path(), Some(Path::new("/abs/Cargo.toml")));
+        assert_eq!(
+            args.argv(),
+            [
+                "xqua",
+                "test",
+                "-p",
+                "a",
+                "--manifest-path",
+                "/abs/Cargo.toml",
+                "--",
+                "--nocapture"
+            ]
+        );
+        args.set_manifest_path(PathBuf::from("/abs/two/Cargo.toml"));
+        assert_eq!(
+            args.argv(),
+            [
+                "xqua",
+                "test",
+                "-p",
+                "a",
+                "--manifest-path",
+                "/abs/two/Cargo.toml",
+                "--",
+                "--nocapture"
+            ]
+        );
+
+        let mut eq_args =
+            parse_engine_argv(&argv("xqua check --manifest-path=rel/Cargo.toml -p a"))
+                .unwrap()
+                .unwrap();
+        eq_args.set_manifest_path(PathBuf::from("/canon/Cargo.toml"));
+        assert_eq!(
+            eq_args.argv(),
+            [
+                "xqua",
+                "check",
+                "-p",
+                "a",
+                "--manifest-path",
+                "/canon/Cargo.toml"
+            ]
+        );
     }
 }

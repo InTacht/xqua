@@ -795,11 +795,18 @@ pub(crate) fn compile(
             push(&["--check-cfg", cfg]);
         }
     }
-    if pkg.registry.is_none() && m.dir.starts_with(&plan.inputs.workspace_root) {
-        push(&[
-            "--remap-path-prefix",
-            &format!("{}=/xq/ws", plan.inputs.workspace_root.display()),
-        ]);
+    if pkg.registry.is_none() {
+        if m.dir.starts_with(&plan.inputs.workspace_root) {
+            push(&[
+                "--remap-path-prefix",
+                &format!("{}=/xq/ws", plan.inputs.workspace_root.display()),
+            ]);
+        } else {
+            push(&[
+                "--remap-path-prefix",
+                &format!("{}=/xq/pkg", m.dir.display()),
+            ]);
+        }
     }
     if is_clippy {
         a.extend(plan.args.clippy_args.iter().cloned());
@@ -824,8 +831,8 @@ pub(crate) fn compile(
         xqua_os::env_upsert(
             &mut env,
             "CARGO_TARGET_TMPDIR",
-            plan.ctx
-                .root
+            plan.inputs
+                .workspace_root
                 .join("target")
                 .join("tmp")
                 .to_string_lossy()
@@ -1130,8 +1137,8 @@ pub(crate) fn test_binary_env(
         xqua_os::env_upsert(
             &mut env,
             "CARGO_TARGET_TMPDIR",
-            plan.ctx
-                .root
+            plan.inputs
+                .workspace_root
                 .join("target")
                 .join("tmp")
                 .to_string_lossy()
@@ -1313,6 +1320,7 @@ mod tests {
             .then(|| PathBuf::from("/toolchain/bin/clippy-driver"));
         EnginePlan {
             args,
+            manifest_dir: None,
             ctx: BridgeContext {
                 root: root.clone(),
                 cwd_rel: RelPath::parse(".").unwrap(),
@@ -1322,6 +1330,7 @@ mod tests {
             },
             inputs: PlanInputs {
                 workspace_root: root.clone(),
+                toolchain_ceiling: root.clone(),
                 lock: CargoLock {
                     version: LockVersion::V4,
                     packages: Vec::new(),

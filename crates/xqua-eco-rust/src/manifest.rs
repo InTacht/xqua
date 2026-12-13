@@ -3,6 +3,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     path::{Component, Path, PathBuf},
 };
 
@@ -528,21 +529,178 @@ fn start_dir(path: Option<&Path>, host: &Host<'_>) -> Result<PathBuf> {
     }
 }
 
+fn canon_simplified(host: &Host<'_>, path: &Path) -> std::io::Result<PathBuf> {
+    host.fs
+        .canonicalize(path)
+        .map(xqua_os::simplify_windows_verbatim)
+}
+
+/// Validate and canonicalize an explicit `--manifest-path` relative to `base_dir`.
+pub fn resolve_manifest_path(host: &Host<'_>, base_dir: &Path, raw: &Path) -> Result<PathBuf> {
+    let raw_bytes = raw.as_os_str().as_encoded_bytes();
+    if raw_bytes.is_empty() || raw_bytes.contains(&0) {
+        return Err(Error::usage(
+            "manifest.path_invalid",
+            "manifest-path must not be empty or contain NUL bytes",
+        ));
+    }
+    if raw.file_name() != Some(OsStr::new("Cargo.toml")) {
+        return Err(Error::usage(
+            "manifest.path_invalid",
+            "manifest-path must name a Cargo.toml file",
+        ));
+    }
+    let joined = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        base_dir.join(raw)
+    };
+    if let Err(e) = host.fs.metadata(&joined) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Err(Error::operational(
+                "manifest.path_missing",
+                format!("{} does not exist", joined.display()),
+            ));
+        }
+        return Err(Error::from_io("manifest.read", e));
+    }
+    let canon = canon_simplified(host, &joined).map_err(|e| {
+        Error::operational(
+            "manifest.path_missing",
+            format!("{} cannot be resolved: {e}", joined.display()),
+        )
+    })?;
+    if canon.file_name() != Some(OsStr::new("Cargo.toml")) {
+        return Err(Error::usage(
+            "manifest.path_invalid",
+            format!("{} must resolve to a Cargo.toml file", canon.display()),
+        ));
+    }
+    let regular = host
+        .fs
+        .is_regular_file(&canon)
+        .map_err(|e| Error::from_io("manifest.read", e))?;
+    if !regular {
+        return Err(Error::usage(
+            "manifest.path_invalid",
+            format!("{} is not a regular file", canon.display()),
+        ));
+    }
+    Ok(canon)
+}
+
 /// Find the workspace root from a starting manifest path or directory.
 ///
 /// Discovery is deliberately lenient: it reads only enough TOML to see
-/// `[workspace]` and `package.workspace`, so `xqua lock --check` stays
-/// serialization-only even when a manifest would fail semantic validation.
+/// `[workspace]`, `[workspace].exclude`, and `package.workspace`, so
+/// `xqua lock --check` stays serialization-only even when a manifest would
+/// fail semantic validation.
 pub fn discover_root(host: &Host<'_>, path: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
+    discover_root_bounded(host, path, None)
+}
+
+/// Find the workspace root from a starting manifest path or directory,
+/// bounded by an optional containment `ceiling`.
+pub fn discover_root_bounded(
+    host: &Host<'_>,
+    path: Option<&Path>,
+    ceiling: Option<&Path>,
+) -> Result<(PathBuf, PathBuf)> {
+    let ceil = match ceiling {
+        Some(c) => Some(canon_simplified(host, c).map_err(|e| {
+            Error::operational(
+                "conformance.external_path_dependency",
+                format!("{} cannot be resolved: {e}", c.display()),
+            )
+        })?),
+        None => None,
+    };
     let start = start_dir(path, host)?;
     let mut current = start.clone();
     let mut closest: Option<(PathBuf, ManifestLight)> = None;
     loop {
+        let mut canon_cur_at_step = None;
+        if let Some(ceil) = ceil.as_deref()
+            && host.fs.metadata(&current).is_ok()
+        {
+            let canon_cur = canon_simplified(host, &current).map_err(|e| {
+                Error::operational(
+                    "conformance.external_path_dependency",
+                    format!("{} cannot be resolved: {e}", current.display()),
+                )
+            })?;
+            if !canon_cur.starts_with(ceil) {
+                return Err(Error::operational(
+                    "conformance.external_path_dependency",
+                    format!(
+                        "{} is outside containment root {}",
+                        current.display(),
+                        ceil.display()
+                    ),
+                ));
+            }
+            canon_cur_at_step = Some(canon_cur);
+        }
         let manifest_path = current.join("Cargo.toml");
         if host.fs.metadata(&manifest_path).is_ok() {
+            if let Some(ceil) = ceil.as_deref() {
+                let canon_mp = canon_simplified(host, &manifest_path).map_err(|e| {
+                    Error::operational(
+                        "conformance.external_path_dependency",
+                        format!("{} cannot be resolved: {e}", manifest_path.display()),
+                    )
+                })?;
+                if !canon_mp.starts_with(ceil) {
+                    return Err(Error::operational(
+                        "conformance.external_path_dependency",
+                        format!(
+                            "{} resolves outside containment root {}",
+                            manifest_path.display(),
+                            ceil.display()
+                        ),
+                    ));
+                }
+            }
             let light = ManifestLight::read(host, &manifest_path)?;
-            if let Some(explicit) = &light.package_workspace {
+            if closest.is_none()
+                && let Some(explicit) = &light.package_workspace
+            {
                 let root_dir = normalize(&current.join(explicit));
+                if let Some(ceil) = ceil.as_deref() {
+                    if host.fs.metadata(&root_dir).is_ok() {
+                        let canon_root = canon_simplified(host, &root_dir).map_err(|e| {
+                            Error::operational(
+                                "conformance.external_path_dependency",
+                                format!("{} cannot be resolved: {e}", root_dir.display()),
+                            )
+                        })?;
+                        if !canon_root.starts_with(ceil) {
+                            return Err(Error::operational(
+                                "conformance.external_path_dependency",
+                                format!(
+                                    "{} names a workspace outside containment root {}",
+                                    manifest_path.display(),
+                                    ceil.display()
+                                ),
+                            ));
+                        }
+                    } else {
+                        let norm_root = canon_cur_at_step
+                            .as_deref()
+                            .map(|c| normalize(&c.join(explicit)))
+                            .unwrap_or_else(|| root_dir.clone());
+                        if !norm_root.starts_with(ceil) {
+                            return Err(Error::operational(
+                                "conformance.external_path_dependency",
+                                format!(
+                                    "{} names a workspace outside containment root {}",
+                                    manifest_path.display(),
+                                    ceil.display()
+                                ),
+                            ));
+                        }
+                    }
+                }
                 if !start.starts_with(&root_dir) {
                     return Err(Error::operational(
                         "manifest.workspace_outside",
@@ -559,14 +717,44 @@ pub fn discover_root(host: &Host<'_>, path: Option<&Path>) -> Result<(PathBuf, P
                         format!("{} does not exist", root_manifest.display()),
                     ));
                 }
+                if let Some(ceil) = ceil.as_deref() {
+                    let canon_root_mp = canon_simplified(host, &root_manifest).map_err(|e| {
+                        Error::operational(
+                            "conformance.external_path_dependency",
+                            format!("{} cannot be resolved: {e}", root_manifest.display()),
+                        )
+                    })?;
+                    if !canon_root_mp.starts_with(ceil) {
+                        return Err(Error::operational(
+                            "conformance.external_path_dependency",
+                            format!(
+                                "{} names a workspace manifest outside containment root {}",
+                                manifest_path.display(),
+                                ceil.display()
+                            ),
+                        ));
+                    }
+                }
                 return Ok((root_dir, root_manifest));
             }
             if light.is_workspace {
+                if current == start {
+                    return Ok((current.clone(), manifest_path));
+                }
+                let check_target = closest.as_ref().map(|(d, _)| d.as_path()).unwrap_or(&start);
+                if is_excluded_ancestor(&current, check_target, &light.exclude) {
+                    break;
+                }
                 return Ok((current.clone(), manifest_path));
             }
             if closest.is_none() {
                 closest = Some((current.clone(), light));
             }
+        }
+        if let (Some(ceil), Some(canon_cur)) = (ceil.as_deref(), canon_cur_at_step.as_deref())
+            && canon_cur == ceil
+        {
+            break;
         }
         if !current.pop() {
             break;
@@ -587,6 +775,7 @@ pub fn discover_root(host: &Host<'_>, path: Option<&Path>) -> Result<(PathBuf, P
 struct ManifestLight {
     is_workspace: bool,
     package_workspace: Option<PathBuf>,
+    exclude: Vec<String>,
 }
 
 impl ManifestLight {
@@ -599,19 +788,69 @@ impl ManifestLight {
             .and_then(|package| package.get("workspace"))
             .and_then(text)
             .map(PathBuf::from);
+        let exclude = document
+            .get("workspace")
+            .and_then(Item::as_table)
+            .and_then(|ws| ws.get("exclude"))
+            .and_then(Item::as_array)
+            .map(|array| {
+                array
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(ManifestLight {
             is_workspace,
             package_workspace,
+            exclude,
         })
     }
 }
 
 /// Load a workspace from its root manifest.
 pub fn load_workspace(host: &Host<'_>, root_manifest: &Path) -> Result<Workspace> {
+    load_workspace_bounded(host, root_manifest, false)
+}
+
+/// Load a workspace from its root manifest, optionally enforcing pre-parse
+/// member containment inside the canonical workspace root.
+pub fn load_workspace_bounded(
+    host: &Host<'_>,
+    root_manifest: &Path,
+    check_member_containment: bool,
+) -> Result<Workspace> {
     let root_dir = root_manifest
         .parent()
         .unwrap_or(Path::new("."))
         .to_path_buf();
+    let canon_ws_root = if check_member_containment {
+        let ws = canon_simplified(host, &root_dir).map_err(|e| {
+            Error::operational(
+                "conformance.external_path_dependency",
+                format!("{} cannot be resolved: {e}", root_dir.display()),
+            )
+        })?;
+        let mp = canon_simplified(host, root_manifest).map_err(|e| {
+            Error::operational(
+                "conformance.external_path_dependency",
+                format!("{} cannot be resolved: {e}", root_manifest.display()),
+            )
+        })?;
+        if !mp.starts_with(&ws) {
+            return Err(Error::operational(
+                "conformance.external_path_dependency",
+                format!(
+                    "workspace manifest {} resolves outside workspace root {}",
+                    root_manifest.display(),
+                    ws.display()
+                ),
+            ));
+        }
+        Some(ws)
+    } else {
+        None
+    };
     let root = parse_manifest(host, root_manifest, None, None, None)?;
     if !root.is_workspace {
         // A single package is its own workspace root.
@@ -638,11 +877,41 @@ pub fn load_workspace(host: &Host<'_>, root_manifest: &Path) -> Result<Workspace
             format!("unsupported workspace resolver {resolver:?}"),
         ));
     }
-    let dirs = expand_members(host, &root_dir, &root.members, &root.exclude)?;
+    let dirs = expand_members(
+        host,
+        &root_dir,
+        &root.members,
+        &root.exclude,
+        check_member_containment,
+    )?;
     let mut members = Vec::new();
     let mut seen_names = BTreeSet::new();
     for dir in dirs {
         let manifest_path = dir.join("Cargo.toml");
+        if let Some(ws_canon) = canon_ws_root.as_deref() {
+            let canon_dir = canon_simplified(host, &dir).map_err(|e| {
+                Error::operational(
+                    "conformance.external_path_dependency",
+                    format!("{} cannot be resolved: {e}", dir.display()),
+                )
+            })?;
+            let canon_mp = canon_simplified(host, &manifest_path).map_err(|e| {
+                Error::operational(
+                    "conformance.external_path_dependency",
+                    format!("{} cannot be resolved: {e}", manifest_path.display()),
+                )
+            })?;
+            if !canon_dir.starts_with(ws_canon) || !canon_mp.starts_with(ws_canon) {
+                return Err(Error::operational(
+                    "conformance.external_path_dependency",
+                    format!(
+                        "workspace member at {} resolves outside workspace root {}",
+                        dir.display(),
+                        ws_canon.display()
+                    ),
+                ));
+            }
+        }
         let manifest = parse_manifest(
             host,
             &manifest_path,
@@ -717,6 +986,7 @@ fn expand_members(
     root: &Path,
     patterns: &[String],
     excludes: &[String],
+    reject_parent_dir: bool,
 ) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
@@ -728,6 +998,12 @@ fn expand_members(
             ));
         }
         let components: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty()).collect();
+        if reject_parent_dir && components.contains(&"..") {
+            return Err(Error::operational(
+                "conformance.external_path_dependency",
+                format!("workspace member pattern {pattern:?} escapes workspace root"),
+            ));
+        }
         let mut matches = Vec::new();
         walk_glob(host, root, &components, &mut matches)?;
         if matches.is_empty() {
@@ -755,14 +1031,33 @@ fn is_excluded(root: &Path, dir: &Path, excludes: &[String]) -> bool {
         Err(_) => return false,
     };
     let relative = relative.to_string_lossy().replace('\\', "/");
+    let parts: Vec<&str> = relative
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect();
     for exclude in excludes {
-        let pattern: Vec<&str> = exclude.split('/').filter(|c| !c.is_empty()).collect();
+        let pattern: Vec<&str> = exclude
+            .split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .collect();
         if pattern.is_empty() {
             continue;
         }
-        let parts: Vec<&str> = relative.split('/').filter(|c| !c.is_empty()).collect();
         if component_glob_path(&pattern, &parts) {
             return true;
+        }
+    }
+    false
+}
+
+fn is_excluded_ancestor(workspace_root: &Path, target: &Path, excludes: &[String]) -> bool {
+    let mut probe = target.to_path_buf();
+    while probe != workspace_root && probe.starts_with(workspace_root) {
+        if is_excluded(workspace_root, &probe, excludes) {
+            return true;
+        }
+        if !probe.pop() {
+            break;
         }
     }
     false
@@ -894,12 +1189,27 @@ fn match_class(pattern: &[u8], byte: Option<u8>) -> Option<(bool, usize)> {
     None
 }
 
+type ExternalRootCache = BTreeMap<
+    PathBuf,
+    (
+        BTreeMap<String, Value>,
+        PathBuf,
+        BTreeMap<String, DependencySpec>,
+    ),
+>;
+
 /// The set of `(name, version)` path packages reachable from the members
 /// through path dependencies, following each external package's own workspace
 /// inheritance.
 pub fn path_closure(host: &Host<'_>, workspace: &Workspace) -> Result<BTreeSet<(String, String)>> {
     let mut out = BTreeSet::new();
-    let mut seen = BTreeSet::new();
+    let member_dirs: BTreeSet<PathBuf> = workspace
+        .members
+        .iter()
+        .map(|m| canon_simplified(host, &m.dir).unwrap_or_else(|_| normalize(&m.dir)))
+        .collect();
+    let mut seen = member_dirs.clone();
+    let mut root_cache = BTreeMap::new();
     for member in &workspace.members {
         out.insert((member.name.clone(), member.version.to_string()));
         for dep in &member.dependencies {
@@ -907,7 +1217,8 @@ pub fn path_closure(host: &Host<'_>, workspace: &Workspace) -> Result<BTreeSet<(
                 walk_path_dependency(
                     host,
                     path,
-                    &workspace.workspace_package,
+                    &member_dirs,
+                    &mut root_cache,
                     &mut seen,
                     &mut out,
                 )?;
@@ -920,11 +1231,12 @@ pub fn path_closure(host: &Host<'_>, workspace: &Workspace) -> Result<BTreeSet<(
 fn walk_path_dependency(
     host: &Host<'_>,
     dir: &Path,
-    workspace_package: &BTreeMap<String, Value>,
+    member_dirs: &BTreeSet<PathBuf>,
+    root_cache: &mut ExternalRootCache,
     seen: &mut BTreeSet<PathBuf>,
     out: &mut BTreeSet<(String, String)>,
 ) -> Result<()> {
-    let dir = normalize(dir);
+    let dir = canon_simplified(host, dir).unwrap_or_else(|_| normalize(dir));
     if !seen.insert(dir.clone()) {
         return Ok(());
     }
@@ -935,23 +1247,36 @@ fn walk_path_dependency(
             format!("path dependency {} has no Cargo.toml", dir.display()),
         ));
     }
+    let canon_mp = canon_simplified(host, &manifest_path).unwrap_or_else(|_| manifest_path.clone());
     // An external path dependency resolves inheritance from its own workspace
     // root, not from the caller's.
     let (root_dir, root_manifest) = discover_root(host, Some(&dir))?;
-    let (package_table, inherited_dependencies) =
-        if root_dir == normalize(&dir) || root_manifest == manifest_path {
-            (workspace_package.clone(), BTreeMap::new())
-        } else {
-            let root = parse_manifest(host, &root_manifest, None, None, None)?;
-            (root.workspace_package, root.workspace_dependencies)
-        };
-    let manifest = parse_manifest(
-        host,
-        &manifest_path,
-        Some(&package_table),
-        Some(&root_dir),
-        Some(&inherited_dependencies),
-    )?;
+    let canon_root_dir = canon_simplified(host, &root_dir).unwrap_or_else(|_| normalize(&root_dir));
+    let canon_root_mp =
+        canon_simplified(host, &root_manifest).unwrap_or_else(|_| normalize(&root_manifest));
+    let manifest = if canon_root_dir == dir || canon_root_mp == canon_mp {
+        parse_manifest(host, &canon_mp, None, None, None)?
+    } else {
+        if !root_cache.contains_key(&canon_root_mp) {
+            let root = parse_manifest(host, &canon_root_mp, None, None, None)?;
+            root_cache.insert(
+                canon_root_mp.clone(),
+                (
+                    root.workspace_package,
+                    canon_root_dir.clone(),
+                    root.workspace_dependencies,
+                ),
+            );
+        }
+        let (package_table, ws_dir, inherited_dependencies) = &root_cache[&canon_root_mp];
+        parse_manifest(
+            host,
+            &canon_mp,
+            Some(package_table),
+            Some(ws_dir),
+            Some(inherited_dependencies),
+        )?
+    };
     let name = manifest.package_name.clone().ok_or_else(|| {
         Error::operational(
             "manifest.path_missing",
@@ -965,9 +1290,13 @@ fn walk_path_dependency(
         )
     })?;
     out.insert((name, version.to_string()));
+    let is_member = member_dirs.contains(&dir);
     for dep in &manifest.dependencies {
+        if dep.kind == DepKind::Dev && !is_member {
+            continue;
+        }
         if let Some(path) = &dep.path {
-            walk_path_dependency(host, path, &manifest.workspace_package, seen, out)?;
+            walk_path_dependency(host, path, member_dirs, root_cache, seen, out)?;
         }
     }
     Ok(())
