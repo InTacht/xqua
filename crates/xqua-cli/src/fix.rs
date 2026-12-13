@@ -34,6 +34,9 @@ pub struct FixArgs {
     pub machine_applicable: bool,
     /// Run `clippy-driver` instead of `rustc` check passes.
     #[arg(long)]
+    pub lint: bool,
+    /// Backward-compatible alias for `--lint`.
+    #[arg(long)]
     pub clippy: bool,
     /// Scope fix passes to targets affected by workspace changes.
     #[arg(long)]
@@ -47,6 +50,9 @@ pub struct FixArgs {
     /// Package(s) to check and fix.
     #[arg(short = 'p', long = "package", value_name = "SPEC")]
     pub packages: Vec<String>,
+    /// Exclude workspace member(s) when `--workspace` is set.
+    #[arg(long = "exclude", value_name = "SPEC")]
+    pub excludes: Vec<String>,
     /// Check and fix all workspace members.
     #[arg(long)]
     pub workspace: bool,
@@ -97,6 +103,7 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &FixArgs, cwd: &Path) -> Resul
             ));
         }
     }
+    let use_lint = args.lint || args.clippy;
 
     let context = resolve_context(home, host, args.input.as_deref(), cwd)?;
     let (root, _) = root_and_checkout(home, host, &context, cwd)?;
@@ -165,8 +172,9 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &FixArgs, cwd: &Path) -> Resul
     };
 
     let engine_args = EngineArgs::for_fix(
-        args.clippy,
+        use_lint,
         args.packages.clone(),
+        args.excludes.clone(),
         args.workspace,
         args.all_targets,
         args.lib,
@@ -197,7 +205,8 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &FixArgs, cwd: &Path) -> Resul
 
             let report = FixReport {
                 dry_run: args.dry_run,
-                clippy: args.clippy,
+                lint: use_lint,
+                clippy: use_lint,
                 iterations: 0,
                 pre_errors: 0,
                 pre_warnings: 0,
@@ -242,10 +251,12 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &FixArgs, cwd: &Path) -> Resul
             actor.clone(),
             subject.clone(),
             json!({
-                "clippy": args.clippy,
+                "lint": use_lint,
+                "clippy": use_lint,
                 "dry_run": args.dry_run,
                 "affected": args.affected,
                 "packages": args.packages,
+                "excludes": args.excludes,
                 "workspace": args.workspace,
             }),
         )
@@ -259,7 +270,7 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &FixArgs, cwd: &Path) -> Resul
     let sandbox_mode = home.config(host)?.build_sandbox;
     let opts = FixOptions {
         machine_applicable: true,
-        clippy: args.clippy,
+        clippy: use_lint,
         dry_run: args.dry_run,
         json_output: args.json,
         sandbox_mode,

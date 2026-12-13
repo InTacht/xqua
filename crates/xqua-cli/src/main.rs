@@ -102,6 +102,8 @@ enum Cmd {
     /// Run tests on the native engine or `cargo test` (`--via cargo`).
     Test(build::BridgeCliArgs),
     /// Lint on the native engine via `clippy-driver`, or run `cargo clippy` (`--via cargo`).
+    Lint(build::BridgeCliArgs),
+    /// Backward-compatible alias for `lint`.
     Clippy(build::BridgeCliArgs),
     /// Apply safe machine-applicable compiler or clippy fixes transactionally.
     Fix(fix::FixArgs),
@@ -354,7 +356,7 @@ fn main() -> anyhow::Result<()> {
             output::finish(command, json, result);
             Ok(())
         }
-        Cmd::Build(_) | Cmd::Check(_) | Cmd::Test(_) | Cmd::Clippy(_) => {
+        Cmd::Build(_) | Cmd::Check(_) | Cmd::Test(_) | Cmd::Lint(_) | Cmd::Clippy(_) => {
             // Reached only for forms `split_argv` hands back, such as a
             // non-UTF-8 argument.
             output::finish(

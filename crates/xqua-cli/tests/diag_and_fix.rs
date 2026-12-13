@@ -471,7 +471,7 @@ pub fn beta() -> i32 {
         serde_json::json!(["a/src/lib.rs"])
     );
 
-    // 6. Clippy fix (`--clippy`).
+    // 6. Clippy / lint fix (`--clippy` and canonical `--lint` with `--workspace --exclude`).
     write(
         &ws.join("a/src/lib.rs"),
         "pub fn alpha() -> bool {\n    let x = true;\n    x == true\n}\n",
@@ -491,6 +491,51 @@ pub fn beta() -> i32 {
     let clip_data = ok_data(&clip_fix, "fix clippy");
     assert!(clip_data["fixes_applied"].as_u64().unwrap() >= 1);
     assert_eq!(clip_data["post_warnings"], 0);
+    assert_eq!(clip_data["lint"], true);
+    assert_eq!(clip_data["clippy"], true);
+
+    let b_lint_dirty = "pub fn beta() -> bool {\n    let y = true;\n    y == true\n}\n";
+    write(
+        &ws.join("a/src/lib.rs"),
+        "pub fn alpha() -> bool {\n    let x = true;\n    x == true\n}\n",
+    );
+    write(&ws.join("b/src/lib.rs"), b_lint_dirty);
+    let lint_excl = xqua(
+        &home,
+        &ws,
+        &[
+            "fix",
+            "--machine-applicable",
+            "--lint",
+            "--workspace",
+            "--exclude",
+            "b",
+            "--json",
+        ],
+    );
+    let lint_data = ok_data(&lint_excl, "fix --lint --workspace --exclude b");
+    assert_eq!(lint_data["lint"], true);
+    assert_eq!(lint_data["clippy"], true);
+    assert!(lint_data["fixes_applied"].as_u64().unwrap() >= 1);
+    assert_eq!(
+        lint_data["files_modified"],
+        serde_json::json!(["a/src/lib.rs"])
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("b/src/lib.rs")).unwrap(),
+        b_lint_dirty
+    );
+
+    let bad_excl = xqua(
+        &home,
+        &ws,
+        &["fix", "--machine-applicable", "--exclude", "b", "--json"],
+    );
+    assert_eq!(bad_excl.status.code(), Some(1));
+    assert_eq!(
+        json_out(&bad_excl)["error"]["code"],
+        "build.exclude_requires_workspace"
+    );
 
     // Verify fix.requested and fix.completed landed in EventLog.
     let ev = ok_data(&xqua(&home, &ws, &["events", "--json"]), "events");

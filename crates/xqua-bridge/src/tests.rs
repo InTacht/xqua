@@ -278,12 +278,29 @@ fn test_bridge_arg_refusals() {
         s(&["xqua", "test", "--", "--via", "cargo"]),
         s(&["xqua", "clippy"]),
         s(&["xqua", "clippy", "--release", "--", "-D", "warnings"]),
+        s(&["xqua", "lint"]),
+        s(&["xqua", "lint", "--release", "--", "-D", "warnings"]),
     ] {
         assert!(
             parse_bridge_argv(&engine).expect("engine argv").is_none(),
             "{engine:?}"
         );
     }
+    assert_eq!(Sub::parse("lint"), Some(Sub::Clippy));
+    assert_eq!(Sub::Clippy.as_str(), "clippy");
+    let lint_bridge = parse_bridge_argv(&s(&[
+        "xqua", "lint", "--via", "cargo", "--", "-D", "warnings",
+    ]))
+    .expect("lint bridge")
+    .expect("bridge");
+    assert_eq!(lint_bridge.sub(), Sub::Clippy);
+    assert_eq!(
+        lint_bridge.cargo_args(),
+        s(&["--", "-D", "warnings"]).as_slice()
+    );
+    let aff_err = parse_bridge_argv(&s(&["xqua", "lint", "--via", "cargo", "--affected"]))
+        .expect_err("affected forbidden");
+    assert_eq!(aff_err.code, "gate.affected_forbidden");
     let clippy_bridge = parse_bridge_argv(&s(&[
         "xqua", "clippy", "--via", "cargo", "--", "-D", "warnings",
     ]))

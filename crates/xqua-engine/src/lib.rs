@@ -1,5 +1,5 @@
-//! The native build engine: `xqua build`, `xqua check`, `xqua test`, and
-//! `xqua clippy` without cargo.
+//! The native build engine: `xqua build`, `xqua check`, `xqua test`, `xqua lint`,
+//! and `xqua clippy` without cargo.
 //!
 //! xqua plans units from the manifests plus the existing `Cargo.lock`, runs
 //! `rustc`, `clippy-driver`, build scripts, and tests itself through the
@@ -41,7 +41,7 @@ pub use exec::{EngineRun, PreparedEngine, UnitReport, prepare};
 pub use fix::{FixOptions, FixReport, MAX_FIX_ITERATIONS, run_fix};
 pub use gc::{CleanAreaReport, CleanOptions, CleanReport, CleanScope, clean, preflight_gc};
 pub use graph::UnitGraph;
-pub use plan::{EnginePlan, RootBin, enginekey, plan};
+pub use plan::{EnginePlan, RootBin, UpliftedArtifact, enginekey, plan};
 pub use progress::{
     ProgressLevel, ProgressMode, ProgressReporter, SyncProgressReporter, resolve_progress_level,
 };
@@ -61,7 +61,7 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// `check`, `build`, `test`, or `clippy`.
+    /// Check, build, test, or lint (`clippy`).
     pub fn as_str(self) -> &'static str {
         match self {
             Mode::Check => "check",
