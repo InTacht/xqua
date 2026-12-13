@@ -84,6 +84,11 @@ pub(crate) struct Facts<'a> {
     pub(crate) jobserver: &'static str,
     pub(crate) sandbox: &'a str,
     pub(crate) diagnostics: &'a xqua_build::DiagnosticsReport,
+    pub(crate) read_patch_mode: &'a str,
+    pub(crate) read_patch_backend: &'a str,
+    pub(crate) read_patch_verified: usize,
+    pub(crate) read_patch_untraced: usize,
+    pub(crate) read_patch_truncated: usize,
 }
 
 /// A written receipt.
@@ -211,6 +216,20 @@ pub(crate) fn write(
             map.insert("tests".into(), json!(tests));
         }
         map.insert("diagnostics".into(), json!(facts.diagnostics));
+        map.insert("read_patch_mode".into(), json!(facts.read_patch_mode));
+        map.insert("read_patch_backend".into(), json!(facts.read_patch_backend));
+        map.insert(
+            "read_patch_verified".into(),
+            json!(facts.read_patch_verified),
+        );
+        map.insert(
+            "read_patch_untraced".into(),
+            json!(facts.read_patch_untraced),
+        );
+        map.insert(
+            "read_patch_truncated".into(),
+            json!(facts.read_patch_truncated),
+        );
         if let Some((path, file_hash)) = facts.clippy_driver {
             map.insert(
                 "clippy_driver".into(),

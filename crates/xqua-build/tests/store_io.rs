@@ -191,6 +191,9 @@ fn execute(dir: &Path, home: &Home, fs: &LogFs, script: &str) -> (String, Vec<Lo
             inherit: Vec::new(),
             sandbox: None,
             sink: Box::new(NullSink),
+            read_patch: xqua_os::ReadPatchMode::Auto,
+            read_patch_allowed_ro: Vec::new(),
+            read_patch_root: None,
         })
         .expect("run");
     let Outcome::Executed(record) = outcome else {

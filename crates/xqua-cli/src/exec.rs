@@ -18,7 +18,7 @@ use xqua_build::{
     Budget, CancelToken, EphemeralRequest, EphemeralStdio, IN_ACTION_ENV, Scheduler, Sink, Stream,
 };
 use xqua_home::Home;
-use xqua_os::{Error, Host, Result, SandboxMode, SandboxPolicy};
+use xqua_os::{Error, Host, ReadPatchMode, Result, SandboxMode, SandboxPolicy};
 
 use crate::{build, fmt::TempDirGuard, output::ProgressArg, run::resolve_context};
 
@@ -53,6 +53,9 @@ pub struct ExecArgs {
     /// Sandbox mode: auto, require, or off.
     #[arg(long, value_name = "MODE")]
     pub sandbox: Option<String>,
+    /// Input verification mode: auto, require, or off.
+    #[arg(long = "read-patch", value_name = "MODE")]
+    pub read_patch: Option<String>,
     /// Allow TCP bind and connect during Phase 2 execution.
     #[arg(long)]
     pub network: bool,
@@ -95,6 +98,9 @@ pub struct XtaskArgs {
     /// Sandbox mode: auto, require, or off.
     #[arg(long, value_name = "MODE")]
     pub sandbox: Option<String>,
+    /// Input verification mode: auto, require, or off.
+    #[arg(long = "read-patch", value_name = "MODE")]
+    pub read_patch: Option<String>,
     /// Allow TCP bind and connect during Phase 2 execution.
     #[arg(long)]
     pub network: bool,
@@ -129,6 +135,7 @@ impl XtaskArgs {
             all_features: self.all_features,
             jobs: self.jobs,
             sandbox: self.sandbox,
+            read_patch: self.read_patch,
             network: self.network,
             progress: self.progress,
             quiet: self.quiet,
@@ -156,6 +163,16 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
     };
     let sandbox_mode = cli_sandbox.unwrap_or(config.build_sandbox);
 
+    let cli_read_patch = match &args.read_patch {
+        Some(text) => Some(ReadPatchMode::parse(text).ok_or_else(|| {
+            Error::usage(
+                "run.bad_read_patch",
+                "read-patch must be auto, require, or off",
+            )
+        })?),
+        None => None,
+    };
+
     let mut engine_args = xqua_engine::EngineArgs::for_exec(
         args.package.clone(),
         args.bin.clone(),
@@ -166,6 +183,9 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
         args.jobs,
     )?;
     engine_args.set_presentation(args.quiet, args.progress.into_mode());
+    if let Some(mode) = cli_read_patch {
+        engine_args.set_read_patch(mode);
+    }
 
     let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
     let context = resolve_context(home, host, args.in_session.as_deref(), &cwd)?;
@@ -365,6 +385,7 @@ mod tests {
             all_features: false,
             jobs: Some(2),
             sandbox: Some("off".into()),
+            read_patch: None,
             network: true,
             progress: ProgressArg::Plain,
             quiet: true,

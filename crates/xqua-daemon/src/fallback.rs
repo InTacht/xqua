@@ -59,6 +59,22 @@ pub fn submit(
     Err(unsupported())
 }
 
+/// Submission with explicit `read_patch` override is unavailable.
+#[allow(clippy::too_many_arguments)]
+pub fn submit_with_read_patch(
+    _home: &Home,
+    _spec: &ActionSpec,
+    _workdir: &Path,
+    _session: &str,
+    _checkout: &str,
+    _no_cache: bool,
+    _sink: &mut dyn FnMut(Stream, &[u8]),
+    _sandbox: Option<&xqua_os::SandboxPolicy>,
+    _read_patch: Option<xqua_os::ReadPatchMode>,
+) -> Result<ResultRecord> {
+    Err(unsupported())
+}
+
 /// The daemon cannot serve on this platform.
 pub fn serve() -> i32 {
     eprintln!("xquad: daemon.unsupported: the daemon runs on Unix only");

@@ -176,6 +176,25 @@ pub fn submit(
     sink: &mut dyn FnMut(Stream, &[u8]),
     sandbox: Option<&xqua_os::SandboxPolicy>,
 ) -> Result<ResultRecord> {
+    submit_with_read_patch(
+        home, spec, workdir, session, checkout, no_cache, sink, sandbox, None,
+    )
+}
+
+/// Submit one action with an optional `read_patch` mode override and stream its
+/// output through `sink` until the result.
+#[allow(clippy::too_many_arguments)]
+pub fn submit_with_read_patch(
+    home: &Home,
+    spec: &ActionSpec,
+    workdir: &Path,
+    session: &str,
+    checkout: &str,
+    no_cache: bool,
+    sink: &mut dyn FnMut(Stream, &[u8]),
+    sandbox: Option<&xqua_os::SandboxPolicy>,
+    read_patch: Option<xqua_os::ReadPatchMode>,
+) -> Result<ResultRecord> {
     let (mut stream, _) = connect(home)?;
     let wire = WireActionSpec::from(spec);
     let mut frame = json!({
@@ -188,6 +207,9 @@ pub fn submit(
     });
     if let Some(policy) = sandbox {
         frame["sandbox"] = crate::proto::sandbox_value(policy);
+    }
+    if let Some(mode) = read_patch {
+        frame["read_patch"] = Value::String(mode.as_str().to_string());
     }
     write_frame(&mut stream, &frame).map_err(connection)?;
     loop {

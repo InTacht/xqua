@@ -148,6 +148,72 @@ impl StatCache {
         }
     }
 
+    fn forget_dir(&mut self, path: &Path) {
+        if self.entries.remove(&dir_cache_key(path)).is_some() {
+            self.dirty = true;
+        }
+    }
+
+    /// A directory's single-level listing digest, `None` when absent, not a
+    /// directory, or truncated. Never calls `xqua_os::read_dir_counted` or fsyncs.
+    pub(crate) fn dir_digest(&mut self, path: &Path) -> io::Result<Option<String>> {
+        let Some(before) = stat(path)? else {
+            self.forget_dir(path);
+            return Ok(None);
+        };
+        if !before.is_dir {
+            self.forget_dir(path);
+            return Ok(None);
+        }
+        let name = dir_cache_key(path);
+        if !self.bypass
+            && let Some(entry) = self.entries.get(&name)
+            && entry.dev == before.dev
+            && entry.ino == before.ino
+            && entry.mtime_ns == before.mtime_ns
+            && entry.ctime_ns == before.ctime_ns
+            && entry.mtime_ns < entry.hashed_at_ns - MARGIN_NS
+            && entry.ctime_ns < entry.hashed_at_ns - MARGIN_NS
+        {
+            return Ok(Some(entry.blob.clone()));
+        }
+        let digest = match xqua_build::hash_dir_listing(path) {
+            Ok(xqua_build::DirDigestResult::Digest(digest)) => digest,
+            Ok(xqua_build::DirDigestResult::Truncated) => {
+                self.forget_dir(path);
+                return Ok(None);
+            }
+            Err(error) if error.code == "io.not_found" => {
+                self.forget_dir(path);
+                return Ok(None);
+            }
+            Err(error) => return Err(io::Error::other(error.to_string())),
+        };
+        self.hashed += 1;
+        let after = stat(path)?.unwrap_or(before);
+        if !self.bypass && after.is_dir {
+            match self.sentinel(after.dev).copied() {
+                Some(sentinel) => {
+                    self.entries.insert(
+                        name,
+                        Entry {
+                            dev: after.dev,
+                            ino: after.ino,
+                            size: 0,
+                            mtime_ns: after.mtime_ns,
+                            ctime_ns: after.ctime_ns,
+                            blob: digest.clone(),
+                            hashed_at_ns: sentinel.mtime_ns,
+                        },
+                    );
+                    self.dirty = true;
+                }
+                None => self.forget_dir(path),
+            }
+        }
+        Ok(Some(digest))
+    }
+
     /// A path's digest: a file's blob, a directory's tree digest, or
     /// `ABSENT`. Every file stat seen is passed to `seen`.
     pub(crate) fn path(
@@ -211,6 +277,10 @@ impl StatCache {
             keys::key(DIR_TREE, &[&keys::canon(&files)])
         ))
     }
+}
+
+fn dir_cache_key(path: &Path) -> String {
+    format!("dir\0{}", path.to_string_lossy())
 }
 
 #[cfg(test)]
@@ -307,5 +377,47 @@ mod tests {
             .unwrap();
         assert_eq!(through, missing);
         assert!(cache.file(&dir.join(".git/HEAD")).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_statcache_dir_digest() {
+        let dir = scratch("dir-digest");
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.txt"), b"hello").unwrap();
+        let cache_path = dir.join("statcache");
+        let sentinel = touch(&dir.join("clock")).unwrap();
+
+        let mut cache = StatCache::load(&cache_path, vec![sentinel], false);
+        assert!(cache.dir_digest(&dir.join("missing")).unwrap().is_none());
+        assert!(cache.dir_digest(&sub.join("a.txt")).unwrap().is_none());
+        let first = cache.dir_digest(&sub).unwrap().unwrap();
+        assert_eq!(cache.hashed, 1);
+        cache.save().unwrap();
+
+        // Racy directory is rehashed.
+        let mut cache = StatCache::load(&cache_path, vec![sentinel], false);
+        assert_eq!(cache.dir_digest(&sub).unwrap().unwrap(), first);
+        assert_eq!(cache.hashed, 1);
+
+        // Settled directory hits cache.
+        let later = Sentinel {
+            dev: sentinel.dev,
+            mtime_ns: sentinel.mtime_ns + 5 * MARGIN_NS,
+        };
+        let mut cache = StatCache::load(&cache_path, vec![later], false);
+        assert_eq!(cache.dir_digest(&sub).unwrap().unwrap(), first);
+        cache.save().unwrap();
+        let mut cache = StatCache::load(&cache_path, vec![later], false);
+        assert_eq!(cache.dir_digest(&sub).unwrap().unwrap(), first);
+        assert_eq!(cache.hashed, 0);
+
+        // Adding a file updates directory mtime and invalidates digest.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(sub.join("b.txt"), b"world").unwrap();
+        let mut cache = StatCache::load(&cache_path, vec![later], false);
+        let second = cache.dir_digest(&sub).unwrap().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(cache.hashed, 1);
     }
 }

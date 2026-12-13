@@ -2542,7 +2542,7 @@ fn test_script_git_head() {
         &fx.ws.join("util/build.rs"),
         &UTIL_BUILD.replace(
             "fn main() {\n",
-            "fn main() {\n    println!(\"cargo:rerun-if-changed=../.git/HEAD\");\n    println!(\"cargo:rerun-if-changed=../.git/refs/heads/main\");\n    let head = std::process::Command::new(\"git\").args([\"rev-parse\", \"HEAD\"]).output().unwrap();\n    println!(\"cargo:rustc-env=UTIL_HEAD={}\", String::from_utf8(head.stdout).unwrap().trim());\n",
+            "fn main() {\n    println!(\"cargo:rerun-if-changed=../.git/HEAD\");\n    println!(\"cargo:rerun-if-changed=../.git/refs/heads/main\");\n    let head = std::process::Command::new(\"git\").env(\"GIT_CONFIG_GLOBAL\", \"/dev/null\").env(\"GIT_CONFIG_NOSYSTEM\", \"1\").args([\"rev-parse\", \"HEAD\"]).output().unwrap();\n    println!(\"cargo:rustc-env=UTIL_HEAD={}\", String::from_utf8(head.stdout).unwrap().trim());\n",
         ),
     );
     write(

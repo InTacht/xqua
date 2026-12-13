@@ -213,6 +213,10 @@ impl Fs for RealFs {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(p, fs::Permissions::from_mode(bits))
     }
+
+    fn read_patch_probe(&self) -> crate::readpatch::ReadPatchProbe {
+        crate::probe_read_patch()
+    }
 }
 
 struct RealLock {

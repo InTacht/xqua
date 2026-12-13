@@ -94,32 +94,57 @@ impl<'a> Workspaces<'a> {
             .fs
             .read(&toml_path)
             .map_err(|error| Error::from_io("workspace.read", error))?;
-        let text = std::str::from_utf8(&bytes)
-            .map_err(|_| Error::operational("workspace.utf8", "xqua.toml is not valid UTF-8"))?;
-        let doc = DocumentMut::from_str(text)
-            .map_err(|error| Error::operational("workspace.parse", error.to_string()))?;
-        let config = parse_document(&doc)?;
-        if config.name != registration.name {
+        let workspace = parse_workspace_bytes(&bytes, &registration.root)?;
+        if workspace.name != registration.name {
             return Err(Error::invariant(
                 "workspace.name_mismatch",
                 format!(
                     "{} declares workspace {} but is registered as {}",
                     toml_path.display(),
-                    config.name,
+                    workspace.name,
                     registration.name
                 ),
             ));
         }
-        Ok(Workspace {
-            name: config.name,
-            root: registration.root,
-            members: config.members,
-            gates: config.gates,
-            required: config.required,
-            scope: config.scope,
-            signing: config.signing,
-            tasks: config.tasks,
-        })
+        Ok(workspace)
+    }
+
+    /// Discover the nearest enclosing `xqua.toml` at or above `start` without
+    /// requiring the workspace to be registered in the home.
+    pub fn find_nearest(&self, start: &Path) -> Result<Option<Workspace>> {
+        let abs = absolute(start)?;
+        let mut dir = self.host.fs.canonicalize(&abs).unwrap_or(abs);
+        loop {
+            let candidate = dir.join("xqua.toml");
+            if self
+                .host
+                .fs
+                .is_symlink(&candidate)
+                .map_err(|error| Error::from_io("workspace.read", error))?
+            {
+                return Err(Error::operational(
+                    "workspace.invalid_schema",
+                    format!("{} must not be a symlink", candidate.display()),
+                ));
+            }
+            match self.host.fs.read(&candidate) {
+                Ok(bytes) => {
+                    let root = self.host.fs.canonicalize(&dir).unwrap_or(dir);
+                    return Ok(Some(parse_workspace_bytes(&bytes, &root)?));
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    if !dir.pop() {
+                        return Ok(None);
+                    }
+                }
+                Err(error) => return Err(Error::from_io("workspace.read", error)),
+            }
+        }
     }
 
     /// Every registered workspace.
@@ -280,6 +305,25 @@ impl<'a> Workspaces<'a> {
     }
 }
 
+fn parse_workspace_bytes(bytes: &[u8], root: &Path) -> Result<Workspace> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| Error::operational("workspace.utf8", "xqua.toml is not valid UTF-8"))?;
+    let doc = DocumentMut::from_str(text)
+        .map_err(|error| Error::operational("workspace.parse", error.to_string()))?;
+    let config = parse_document(&doc)?;
+    Ok(Workspace {
+        name: config.name,
+        root: root.to_path_buf(),
+        members: config.members,
+        gates: config.gates,
+        required: config.required,
+        scope: config.scope,
+        signing: config.signing,
+        tasks: config.tasks,
+        build: config.build,
+    })
+}
+
 fn absolute(path: &Path) -> Result<PathBuf> {
     let joined = if path.is_absolute() {
         path.to_path_buf()
@@ -301,4 +345,104 @@ fn absolute(path: &Path) -> Result<PathBuf> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use xqua_home::{Home, MapEnv};
+    use xqua_os::{Host, ReadPatchMode};
+
+    use super::Workspaces;
+
+    fn test_workspaces(root: &std::path::Path, host: &Host<'_>) -> Home {
+        let home_dir = root.join("home");
+        fs::create_dir_all(&home_dir).expect("home dir");
+        let env = MapEnv::new().with_var("XQUA_HOME", home_dir.to_string_lossy().into_owned());
+        let home = Home::resolve(&env, host).expect("resolve home");
+        home.ensure(host).expect("ensure home");
+        home
+    }
+
+    #[test]
+    fn find_nearest_discovers_enclosing_unregistered_workspace_and_rejects_broken() {
+        let dir = xqua_test_support::scratch("ws-find-nearest");
+        let host = Host::real();
+        let home = test_workspaces(&dir, &host);
+        let workspaces = Workspaces::new(&home, &host);
+
+        let outer = dir.join("outer");
+        let nested = outer.join("sub/deep");
+        fs::create_dir_all(&nested).expect("nested");
+        assert_eq!(workspaces.find_nearest(&nested).expect("none"), None);
+
+        fs::write(
+            outer.join("xqua.toml"),
+            "[workspace]\nschema = 1\nname = \"outer\"\nmembers = []\n\
+             [build]\nread_patch = \"require\"\n",
+        )
+        .expect("write outer xqua.toml");
+
+        let found = workspaces
+            .find_nearest(&nested)
+            .expect("find outer")
+            .expect("workspace");
+        assert_eq!(found.name, "outer");
+        assert_eq!(found.root, fs::canonicalize(&outer).expect("canon outer"));
+        assert_eq!(found.build.read_patch, Some(ReadPatchMode::Require));
+
+        // Inner xqua.toml shadows outer.
+        let inner = outer.join("sub");
+        fs::write(
+            inner.join("xqua.toml"),
+            "[workspace]\nschema = 1\nname = \"inner\"\nmembers = []\n\
+             [build]\nread_patch = \"off\"\n",
+        )
+        .expect("write inner xqua.toml");
+        let found_inner = workspaces
+            .find_nearest(&nested)
+            .expect("find inner")
+            .expect("inner workspace");
+        assert_eq!(found_inner.name, "inner");
+        assert_eq!(found_inner.build.read_patch, Some(ReadPatchMode::Off));
+
+        // Broken nearest xqua.toml fails closed rather than falling back to outer.
+        fs::write(
+            inner.join("xqua.toml"),
+            "[workspace]\nschema = 1\nname = \"inner\"\nmembers = []\n\
+             [build]\nread_patch = \"bogus\"\n",
+        )
+        .expect("write broken inner");
+        let err = workspaces
+            .find_nearest(&nested)
+            .expect_err("broken nearest must fail closed");
+        assert_eq!(err.code, "workspace.invalid_schema");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_nearest_rejects_symlink_xqua_toml() {
+        use std::os::unix::fs::symlink;
+
+        let dir = xqua_test_support::scratch("ws-find-symlink");
+        let host = Host::real();
+        let home = test_workspaces(&dir, &host);
+        let workspaces = Workspaces::new(&home, &host);
+
+        let target = dir.join("real.toml");
+        fs::write(
+            &target,
+            "[workspace]\nschema = 1\nname = \"sym\"\nmembers = []\n",
+        )
+        .expect("write target");
+        let ws_dir = dir.join("ws");
+        fs::create_dir_all(&ws_dir).expect("ws dir");
+        symlink(&target, ws_dir.join("xqua.toml")).expect("symlink xqua.toml");
+
+        let err = workspaces
+            .find_nearest(&ws_dir)
+            .expect_err("symlink xqua.toml rejected");
+        assert_eq!(err.code, "workspace.invalid_schema");
+    }
 }

@@ -1389,6 +1389,7 @@ mod tests {
             registry_manifests: None,
             write_plan_cache: false,
             cfgs_digest: String::new(),
+            read_patch: xqua_os::ReadPatchMode::Auto,
         }
     }
 

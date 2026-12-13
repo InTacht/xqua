@@ -206,6 +206,13 @@ pub trait Fs: Send + Sync {
     fn set_file_mode(&self, _p: &Path, _bits: u32) -> io::Result<()> {
         Ok(())
     }
+    /// Probe host ReadPatch syscall tracing support.
+    fn read_patch_probe(&self) -> crate::readpatch::ReadPatchProbe {
+        crate::readpatch::ReadPatchProbe {
+            backend: crate::readpatch::ReadPatchBackend::Unsupported,
+            detail: "read-patch tracing probe is unsupported on this seam".to_string(),
+        }
+    }
 }
 
 /// Monotonic and wall clock seam.

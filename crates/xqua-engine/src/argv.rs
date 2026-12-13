@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use xqua_os::{Error, Result};
+use xqua_os::{Error, ReadPatchMode, Result};
 
 use crate::{Mode, progress::ProgressMode};
 
@@ -106,6 +106,8 @@ pub struct EngineArgs {
     pub single_bin: bool,
     /// Optional affected-target filter attached by `xqua check|clippy|test --affected`.
     pub affected_filter: Option<AffectedFilter>,
+    /// Optional ReadPatch mode override for engine execution.
+    pub read_patch: Option<ReadPatchMode>,
 }
 
 impl EngineArgs {
@@ -185,6 +187,7 @@ impl EngineArgs {
             argv,
             single_bin: true,
             affected_filter: None,
+            read_patch: None,
         })
     }
 
@@ -275,6 +278,7 @@ impl EngineArgs {
             argv,
             single_bin: false,
             affected_filter,
+            read_patch: None,
         })
     }
 
@@ -307,6 +311,16 @@ impl EngineArgs {
     pub fn set_presentation(&mut self, quiet: bool, progress: ProgressMode) {
         self.quiet = quiet;
         self.progress = progress;
+    }
+
+    /// Optional `--read-patch` override.
+    pub fn read_patch(&self) -> Option<ReadPatchMode> {
+        self.read_patch
+    }
+
+    /// Set `--read-patch` override.
+    pub fn set_read_patch(&mut self, mode: ReadPatchMode) {
+        self.read_patch = Some(mode);
     }
 
     /// The argv as given, `xqua` first.
@@ -357,6 +371,15 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
     }
     if before_sep
         .iter()
+        .any(|token| token == "--read-patch" || token.starts_with("--read-patch="))
+    {
+        return Err(Error::usage(
+            "gate.override_forbidden",
+            "a gate argv never accepts --read-patch; configure read_patch in xqua.toml",
+        ));
+    }
+    if before_sep
+        .iter()
         .any(|token| token == "--via" || token.starts_with("--via="))
     {
         return Ok(None);
@@ -391,6 +414,7 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         argv: argv.to_vec(),
         single_bin: false,
         affected_filter: None,
+        read_patch: None,
     };
     let mut progress_set = false;
     let mut index = 0;
@@ -737,6 +761,25 @@ mod tests {
         // After `--`, --affected / --base belong to the test harness, not xqua.
         assert!(
             parse_engine_argv(&argv("xqua test -- --affected --base HEAD"))
+                .unwrap()
+                .is_some()
+        );
+
+        // --read-patch before -- is forbidden on declared gate argvs (even with --via cargo).
+        for sub in ["build", "check", "clippy", "test"] {
+            for bad in [
+                format!("xqua {sub} --read-patch off"),
+                format!("xqua {sub} --read-patch=require"),
+                format!("xqua {sub} --via cargo --read-patch off"),
+                format!("xqua {sub} --read-patch=auto --via cargo"),
+            ] {
+                let err = parse_engine_argv(&argv(&bad)).unwrap_err();
+                assert_eq!(err.code, "gate.override_forbidden", "{bad}");
+                assert_eq!(err.exit, 1);
+            }
+        }
+        assert!(
+            parse_engine_argv(&argv("xqua test -- --read-patch off"))
                 .unwrap()
                 .is_some()
         );

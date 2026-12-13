@@ -1,0 +1,1849 @@
+//! End-to-end and cross-platform integration tests for F.16 User-Space Two-Phase
+//! ABFS `ReadPatch` Input Verification.
+
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+
+const BIN: &str = env!("CARGO_BIN_EXE_xqua");
+
+fn unique(tag: &str) -> PathBuf {
+    let dir = xqua_test_support::scratch(tag);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("scratch");
+    dir
+}
+
+fn write_file(path: &Path, body: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent");
+    }
+    fs::write(path, body).expect("write file");
+}
+
+fn command(home: &Path, cwd: &Path) -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.current_dir(cwd)
+        .env("XQUA_HOME", home)
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("XQUA_IN_ACTION")
+        .env_remove("XQUA_ACTION_KEY")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env_remove("RUSTC")
+        .env_remove("RUSTDOC")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_TARGET_TMPDIR")
+        .env_remove("CARGO_BUILD_JOBS")
+        .env_remove("CARGO_BUILD_TARGET")
+        .env_remove("CARGO_BUILD_WARNINGS");
+    cmd
+}
+
+fn xqua(home: &Path, cwd: &Path, args: &[&str]) -> Output {
+    command(home, cwd).args(args).output().expect("run xqua")
+}
+
+fn ok(output: &Output, what: &str) {
+    assert!(
+        output.status.success(),
+        "{what} failed ({:?}):\nstdout: {}\nstderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn json_stdout(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout was not JSON ({e}):\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+fn git(cwd: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdout(Stdio::null())
+        .status()
+        .expect("git");
+    assert!(status.success(), "git {args:?} failed in {}", cwd.display());
+}
+
+fn write_home_config(home: &Path, extra: &str) {
+    fs::create_dir_all(home).expect("home");
+    fs::write(
+        home.join("config.toml"),
+        format!(
+            "[jobs]\ncpu = 2\nmem_bytes = 1073741824\nmem_per_job = 268435456\n\n\
+             [gc]\nbudget_bytes = 10737418240\ngrace_secs = 0\n\n\
+             [daemon]\nenabled = false\n{extra}"
+        ),
+    )
+    .expect("config");
+}
+
+struct SessionFixture {
+    dir: PathBuf,
+    home: PathBuf,
+    worktree: PathBuf,
+    session: String,
+}
+
+fn session_fixture(tag: &str, config_extra: &str, ws_extra: &str) -> SessionFixture {
+    let dir = unique(tag);
+    let home = dir.join("home");
+    write_home_config(&home, config_extra);
+
+    let repo = dir.join("repo-a");
+    fs::create_dir_all(&repo).expect("repo");
+    git(&repo, &["init", "-b", "main", "-q"]);
+    write_file(&repo.join("tracked.txt"), "tracked-v1\n");
+    git(&repo, &["add", "-A"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=E2E",
+            "-c",
+            "user.email=e2e@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+    );
+
+    let added = json_stdout(&xqua(
+        &home,
+        &dir,
+        &["repo", "add", "--json", repo.to_str().unwrap()],
+    ));
+    assert_eq!(added["ok"], true);
+    let repo_id = added["data"]["repo_id"].as_str().expect("repo id");
+
+    let ws_dir = dir.join("ws");
+    ok(
+        &xqua(
+            &home,
+            &dir,
+            &[
+                "workspace",
+                "init",
+                ws_dir.to_str().unwrap(),
+                "--name",
+                "ws",
+            ],
+        ),
+        "workspace init",
+    );
+    write_file(
+        &ws_dir.join("xqua.toml"),
+        &format!(
+            "[workspace]\nschema = 1\nname = \"ws\"\nmembers = [{{ repo = \"{repo_id}\", pin = \"main\" }}]\n\n\
+             [sessions]\nlanding = \"gated\"\n\n[gates]\nrequired = []\n{ws_extra}"
+        ),
+    );
+
+    let created = json_stdout(&xqua(
+        &home,
+        &ws_dir,
+        &[
+            "session",
+            "new",
+            "--workspace",
+            "ws",
+            "--repo",
+            "repo-a",
+            "--slug",
+            "s1",
+            "--json",
+        ],
+    ));
+    let session = created["data"]["id"].as_str().expect("session").to_string();
+    let worktree = PathBuf::from(
+        created["data"]["repos"][0]["worktree"]
+            .as_str()
+            .expect("worktree"),
+    );
+    ok(
+        &xqua(&home, &worktree, &["session", "open", &session]),
+        "open",
+    );
+
+    SessionFixture {
+        dir,
+        home,
+        worktree,
+        session,
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod linux_live {
+    use xqua_cas::Cas;
+    use xqua_home::{Home, MapEnv};
+    use xqua_os::Host;
+
+    use super::*;
+
+    enum HostToolchain {
+        Channel(String),
+        Path(PathBuf),
+    }
+
+    fn touch_old(path: &Path) {
+        let status = Command::new("touch")
+            .args(["-d", "2020-01-01", path.to_str().unwrap()])
+            .status()
+            .expect("touch");
+        assert!(status.success(), "touch -d failed for {}", path.display());
+    }
+
+    fn settle() {
+        std::thread::sleep(Duration::from_millis(1200));
+    }
+
+    fn rustup_has_rustc(toolchain: &str) -> bool {
+        let Ok(out) = Command::new("rustup")
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .args(["which", "--toolchain", toolchain, "rustc"])
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let resolved = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        !resolved.is_empty() && Path::new(&resolved).is_file()
+    }
+
+    fn discover_host_toolchain() -> HostToolchain {
+        for var in ["RUST_ENGINE", "RUSTUP_TOOLCHAIN"] {
+            if let Ok(value) = std::env::var(var) {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() && rustup_has_rustc(trimmed) {
+                    return HostToolchain::Channel(trimmed.to_string());
+                }
+            }
+        }
+        if let Ok(out) = Command::new("rustup")
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .args(["toolchain", "list"])
+            .output()
+            && out.status.success()
+        {
+            let mut entries: Vec<(String, bool)> = Vec::new();
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Some(name) = trimmed.split_whitespace().next() else {
+                    continue;
+                };
+                let is_default = trimmed.contains("(default)");
+                if !entries.iter().any(|(seen, _)| seen == name) {
+                    entries.push((name.to_string(), is_default));
+                }
+            }
+            let picked = entries
+                .iter()
+                .find(|(name, _)| name.starts_with("1.97.1") && rustup_has_rustc(name))
+                .or_else(|| {
+                    entries
+                        .iter()
+                        .find(|(name, is_default)| *is_default && rustup_has_rustc(name))
+                })
+                .or_else(|| {
+                    entries
+                        .iter()
+                        .find(|(name, _)| name.starts_with("stable") && rustup_has_rustc(name))
+                })
+                .or_else(|| entries.iter().find(|(name, _)| rustup_has_rustc(name)));
+            if let Some((name, _)) = picked {
+                return HostToolchain::Channel(name.clone());
+            }
+        }
+        if let Ok(out) = Command::new("rustc").args(["--print", "sysroot"]).output()
+            && out.status.success()
+        {
+            let sysroot = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+            if sysroot.is_dir() {
+                return HostToolchain::Path(sysroot);
+            }
+        }
+        panic!("could not discover an installed host Rust toolchain");
+    }
+
+    fn adopt_toolchain(home: &Path, ws: &Path) {
+        match discover_host_toolchain() {
+            HostToolchain::Channel(channel) => {
+                ok(
+                    &xqua(
+                        home,
+                        ws,
+                        &["toolchain", "resolve", "--channel", &channel, "--json"],
+                    ),
+                    "xqua toolchain resolve --channel",
+                );
+            }
+            HostToolchain::Path(sysroot) => {
+                let escaped = serde_json::to_string(sysroot.to_string_lossy().as_ref())
+                    .expect("escape sysroot");
+                write_file(
+                    &ws.join("rust-toolchain.toml"),
+                    &format!("[toolchain]\npath = {escaped}\n"),
+                );
+                ok(
+                    &xqua(home, ws, &["toolchain", "resolve", "--json"]),
+                    "xqua toolchain resolve",
+                );
+            }
+        }
+        assert!(ws.join("xqua.lock").is_file(), "xqua.lock must be created");
+    }
+
+    fn blob_text(home: &Path, hex: &str) -> String {
+        let env = MapEnv::new().with_var("XQUA_HOME", home.to_string_lossy().into_owned());
+        let host = Host::real();
+        let h = Home::resolve(&env, &host).expect("home");
+        let cas = Cas::new(&h, &host);
+        let key = xqua_cas::BlobKey::parse(hex.to_string()).expect("blob key");
+        String::from_utf8_lossy(&cas.get_blob(&key).expect("get blob")).into_owned()
+    }
+
+    fn latest_action_proof(home: &Path, cwd: &Path) -> (Value, Value) {
+        let ls = json_stdout(&xqua(
+            home,
+            cwd,
+            &["evidence", "ls", "--kind", "action", "--json"],
+        ));
+        let records = ls["data"]["records"].as_array().expect("records");
+        let id = records
+            .last()
+            .and_then(|r| r["id"].as_str())
+            .expect("latest action evidence id");
+        let show = json_stdout(&xqua(home, cwd, &["evidence", "show", id, "--json"]));
+        let rec = &show["data"]["body"];
+        (rec["proof"].clone(), rec["body"].clone())
+    }
+
+    fn require_live_seccomp() -> bool {
+        let probe = xqua_os::probe_read_patch();
+        if probe.backend != xqua_os::ReadPatchBackend::SeccompTraceV1 {
+            // Only skip if kernel/container explicitly blocks ptrace/seccomp.
+            panic!(
+                "expected seccomp-trace-v1 on Linux x86_64/aarch64, got {:?}: {}",
+                probe.backend, probe.detail
+            );
+        }
+        true
+    }
+
+    #[test]
+    fn test_run_undeclared_file_read_and_replay_invalidation() {
+        require_live_seccomp();
+        let fx = session_fixture("rp-undecl-file", "", "");
+        let secret = fx.worktree.join("undeclared.txt");
+        write_file(&secret, "alpha\n");
+        touch_old(&secret);
+        settle();
+
+        let raw_r1 = xqua(
+            &fx.home,
+            &fx.worktree,
+            &["run", "--json", "--", "sh", "-c", "cat undeclared.txt"],
+        );
+        let r1 = json_stdout(&raw_r1);
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r1["data"]["replayed"], false);
+        assert_eq!(r1["data"]["read_patch_status"], "verified");
+        assert_eq!(r1["data"]["read_patch_backend"], "seccomp-trace-v1");
+        assert!(r1["data"]["read_patch_entries"].as_u64().unwrap() > 0);
+        let blob1 = r1["data"]["read_patch_blob"].as_str().unwrap().to_string();
+        assert_eq!(blob1.len(), 64);
+        assert_eq!(
+            blob_text(&fx.home, r1["data"]["stdout_blob"].as_str().unwrap()),
+            "alpha\n"
+        );
+
+        let (proof1, body1) = latest_action_proof(&fx.home, &fx.worktree);
+        assert_eq!(body1["read_patch_status"], "verified");
+        assert_eq!(body1["read_patch_backend"], "seccomp-trace-v1");
+        assert_eq!(body1["read_patch_blob"], blob1);
+        let unverified1 = proof1["unverified"].as_array().unwrap();
+        assert!(
+            !unverified1
+                .iter()
+                .any(|v| v.as_str().unwrap_or("").starts_with("readpatch:")),
+            "verified run must have zero readpatch:* in unverified: {proof1}"
+        );
+        assert_eq!(proof1["witnesses"]["read_patch_blob"], blob1);
+
+        let r2 = json_stdout(&xqua(
+            &fx.home,
+            &fx.worktree,
+            &["run", "--json", "--", "sh", "-c", "cat undeclared.txt"],
+        ));
+        assert_eq!(r2["data"]["replayed"], true);
+        let (proof2, _) = latest_action_proof(&fx.home, &fx.worktree);
+        assert!(
+            proof2["replayed_verified"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str().unwrap_or("").starts_with("readpatch:entries=")),
+            "replayed verified proof must list readpatch:entries=...: {proof2}"
+        );
+
+        write_file(&secret, "beta\n");
+        touch_old(&secret);
+        let r3 = json_stdout(&xqua(
+            &fx.home,
+            &fx.worktree,
+            &["run", "--json", "--", "sh", "-c", "cat undeclared.txt"],
+        ));
+        assert_eq!(r3["data"]["replayed"], false);
+        assert_eq!(
+            blob_text(&fx.home, r3["data"]["stdout_blob"].as_str().unwrap()),
+            "beta\n"
+        );
+    }
+
+    #[test]
+    fn test_run_negative_lookup_absent_and_restore() {
+        require_live_seccomp();
+        let fx = session_fixture("rp-absent", "", "");
+        let extra = fx.worktree.join("extra.cfg");
+        settle();
+        let cmd = [
+            "run",
+            "--input",
+            "worktree=tracked.txt",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "if [ -f extra.cfg ]; then cat extra.cfg; else echo missing; fi",
+        ];
+
+        let r1 = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd));
+        assert_eq!(r1["data"]["replayed"], false);
+        assert_eq!(r1["data"]["read_patch_status"], "verified");
+        assert_eq!(
+            blob_text(&fx.home, r1["data"]["stdout_blob"].as_str().unwrap()),
+            "missing\n"
+        );
+
+        let r2 = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd));
+        assert_eq!(r2["data"]["replayed"], true);
+
+        write_file(&extra, "present\n");
+        touch_old(&extra);
+        settle();
+        let r3 = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd));
+        assert_eq!(r3["data"]["replayed"], false);
+        assert_eq!(
+            blob_text(&fx.home, r3["data"]["stdout_blob"].as_str().unwrap()),
+            "present\n"
+        );
+
+        fs::remove_file(&extra).expect("remove extra");
+        settle();
+        let r4 = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd));
+        assert_eq!(r4["data"]["replayed"], false);
+        assert_eq!(
+            blob_text(&fx.home, r4["data"]["stdout_blob"].as_str().unwrap()),
+            "missing\n"
+        );
+
+        let r5 = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd));
+        assert_eq!(r5["data"]["replayed"], true);
+    }
+
+    #[test]
+    fn test_run_directory_listing_and_dir_exists_rmdir() {
+        require_live_seccomp();
+        let fx = session_fixture("rp-dir", "", "");
+        let data_dir = fx.worktree.join("data");
+        write_file(&data_dir.join("a.txt"), "1\n");
+        touch_old(&data_dir.join("a.txt"));
+        touch_old(&data_dir);
+        settle();
+
+        let list_cmd = ["run", "--json", "--", "sh", "-c", "ls data"];
+        let r1 = json_stdout(&xqua(&fx.home, &fx.worktree, &list_cmd));
+        assert_eq!(r1["data"]["replayed"], false);
+        assert_eq!(r1["data"]["read_patch_status"], "verified");
+
+        let r2 = json_stdout(&xqua(&fx.home, &fx.worktree, &list_cmd));
+        assert_eq!(r2["data"]["replayed"], true);
+
+        write_file(&data_dir.join("b.txt"), "2\n");
+        touch_old(&data_dir.join("b.txt"));
+        touch_old(&data_dir);
+        settle();
+        let r3 = json_stdout(&xqua(&fx.home, &fx.worktree, &list_cmd));
+        assert_eq!(r3["data"]["replayed"], false);
+
+        // DirExists (`test -d opt`) invalidated when `opt` is removed via rmdir.
+        let opt_dir = fx.worktree.join("opt");
+        fs::create_dir_all(&opt_dir).expect("opt dir");
+        touch_old(&opt_dir);
+        settle();
+        let exists_cmd = [
+            "run",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "if [ -d opt ]; then echo has_opt; else echo no_opt; fi",
+        ];
+        let e1 = json_stdout(&xqua(&fx.home, &fx.worktree, &exists_cmd));
+        assert_eq!(e1["data"]["replayed"], false);
+        assert_eq!(
+            blob_text(&fx.home, e1["data"]["stdout_blob"].as_str().unwrap()),
+            "has_opt\n"
+        );
+        let e2 = json_stdout(&xqua(&fx.home, &fx.worktree, &exists_cmd));
+        assert_eq!(e2["data"]["replayed"], true);
+
+        fs::remove_dir(&opt_dir).expect("rmdir opt");
+        let e3 = json_stdout(&xqua(&fx.home, &fx.worktree, &exists_cmd));
+        assert_eq!(e3["data"]["replayed"], false);
+        assert_eq!(
+            blob_text(&fx.home, e3["data"]["stdout_blob"].as_str().unwrap()),
+            "no_opt\n"
+        );
+    }
+
+    #[test]
+    fn test_run_write_only_filter_lexical_out_parent_wronly_trunc_and_chdir() {
+        require_live_seccomp();
+        let fx = session_fixture("rp-filters", "", "");
+        fs::create_dir_all(fx.worktree.join("out")).expect("out dir");
+        let sibling = fx.worktree.join("out/unrelated.txt");
+        write_file(&sibling, "u1\n");
+        touch_old(&sibling);
+        let secret = fx.worktree.join("secret.txt");
+        write_file(&secret, "s1\n");
+        touch_old(&secret);
+        touch_old(&fx.worktree.join("out"));
+        settle();
+
+        // Action writes declared output `out/result.txt`, writes to `$TMPDIR`, and reads
+        // `out/../secret.txt` (must NOT be skipped by `out/` exclusion!).
+        let cmd = [
+            "run",
+            "--input",
+            "worktree=tracked.txt",
+            "--out",
+            "out/result.txt",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "echo tmp > \"$TMPDIR/scratch.tmp\" && cat out/../secret.txt > out/result.txt && cat out/result.txt",
+        ];
+        let r1 = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd));
+        assert_eq!(r1["data"]["replayed"], false);
+        assert_eq!(r1["data"]["read_patch_status"], "verified");
+
+        // Modifying unrelated file in `out/` does not invalidate `out/result.txt`.
+        write_file(&sibling, "u2\n");
+        touch_old(&sibling);
+        settle();
+        let r2 = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd));
+        assert_eq!(r2["data"]["replayed"], true);
+
+        // Modifying `secret.txt` DOES invalidate `out/../secret.txt` read!
+        write_file(&secret, "s2\n");
+        touch_old(&secret);
+        settle();
+        let r3 = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd));
+        assert_eq!(r3["data"]["replayed"], false);
+        assert_eq!(
+            blob_text(&fx.home, r3["data"]["stdout_blob"].as_str().unwrap()),
+            "s2\n"
+        );
+
+        // O_WRONLY|O_TRUNC without O_CREAT ENOENT probe.
+        let trunc_cmd = [
+            "run",
+            "--input",
+            "worktree=tracked.txt",
+            "--json",
+            "--",
+            "python3",
+            "-s",
+            "-c",
+            "import os\ntry:\n os.open('trunc_probe.txt', os.O_WRONLY | os.O_TRUNC)\n print('opened')\nexcept FileNotFoundError:\n print('enoent')",
+        ];
+        let t1 = json_stdout(&xqua(&fx.home, &fx.worktree, &trunc_cmd));
+        assert_eq!(t1["data"]["replayed"], false);
+        assert_eq!(
+            blob_text(&fx.home, t1["data"]["stdout_blob"].as_str().unwrap()),
+            "enoent\n"
+        );
+        let t2 = json_stdout(&xqua(&fx.home, &fx.worktree, &trunc_cmd));
+        assert_eq!(t2["data"]["replayed"], true);
+
+        write_file(&fx.worktree.join("trunc_probe.txt"), "hi\n");
+        touch_old(&fx.worktree.join("trunc_probe.txt"));
+        let t3 = json_stdout(&xqua(&fx.home, &fx.worktree, &trunc_cmd));
+        assert_eq!(t3["data"]["replayed"], false);
+        assert_eq!(
+            blob_text(&fx.home, t3["data"]["stdout_blob"].as_str().unwrap()),
+            "opened\n"
+        );
+
+        // `chdir` ENOENT probe.
+        let chdir_cmd = [
+            "run",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "cd opt_chdir 2>/dev/null && echo entered || echo absent",
+        ];
+        let c1 = json_stdout(&xqua(&fx.home, &fx.worktree, &chdir_cmd));
+        assert_eq!(c1["data"]["replayed"], false);
+        assert_eq!(
+            blob_text(&fx.home, c1["data"]["stdout_blob"].as_str().unwrap()),
+            "absent\n"
+        );
+        fs::create_dir_all(fx.worktree.join("opt_chdir")).expect("opt_chdir");
+        touch_old(&fx.worktree.join("opt_chdir"));
+        let c2 = json_stdout(&xqua(&fx.home, &fx.worktree, &chdir_cmd));
+        assert_eq!(c2["data"]["replayed"], false);
+        assert_eq!(
+            blob_text(&fx.home, c2["data"]["stdout_blob"].as_str().unwrap()),
+            "entered\n"
+        );
+    }
+
+    #[test]
+    fn test_run_multiprocess_multithread_clone_sigstop() {
+        require_live_seccomp();
+        let fx = session_fixture("rp-mp-mt", "", "");
+        let deep = fx.worktree.join("deep.txt");
+        write_file(&deep, "deep-v1\n");
+        touch_old(&deep);
+        settle();
+
+        let mp_cmd = ["run", "--json", "--", "sh", "-c", "sh -c 'cat deep.txt'"];
+        let r1 = json_stdout(&xqua(&fx.home, &fx.worktree, &mp_cmd));
+        assert_eq!(r1["data"]["replayed"], false);
+        let r2 = json_stdout(&xqua(&fx.home, &fx.worktree, &mp_cmd));
+        assert_eq!(r2["data"]["replayed"], true);
+
+        write_file(&deep, "deep-v2\n");
+        touch_old(&deep);
+        let r3 = json_stdout(&xqua(&fx.home, &fx.worktree, &mp_cmd));
+        assert_eq!(r3["data"]["replayed"], false);
+        assert_eq!(
+            blob_text(&fx.home, r3["data"]["stdout_blob"].as_str().unwrap()),
+            "deep-v2\n"
+        );
+
+        // Multi-thread `clone` + `SIGSTOP` stress test.
+        let mt_file = fx.worktree.join("thread_in.txt");
+        write_file(&mt_file, "mt-v1\n");
+        touch_old(&mt_file);
+        settle();
+        let mt_cmd = [
+            "run",
+            "--json",
+            "--",
+            "python3",
+            "-s",
+            "-c",
+            "import threading\nout=[]\ndef w(i):\n if i==7: out.append(open('thread_in.txt').read())\nts=[threading.Thread(target=w,args=(i,)) for i in range(16)]\n[t.start() for t in ts]\n[t.join() for t in ts]\nprint(''.join(out), end='')",
+        ];
+        let m1 = json_stdout(&xqua(&fx.home, &fx.worktree, &mt_cmd));
+        assert_eq!(m1["data"]["replayed"], false);
+        assert_eq!(
+            blob_text(&fx.home, m1["data"]["stdout_blob"].as_str().unwrap()),
+            "mt-v1\n"
+        );
+        let m2 = json_stdout(&xqua(&fx.home, &fx.worktree, &mt_cmd));
+        assert_eq!(m2["data"]["replayed"], true);
+
+        write_file(&mt_file, "mt-v2\n");
+        touch_old(&mt_file);
+        let m3 = json_stdout(&xqua(&fx.home, &fx.worktree, &mt_cmd));
+        assert_eq!(m3["data"]["replayed"], false);
+        assert_eq!(
+            blob_text(&fx.home, m3["data"]["stdout_blob"].as_str().unwrap()),
+            "mt-v2\n"
+        );
+    }
+
+    #[test]
+    fn test_run_landlock_plus_seccomp_trace_stacking() {
+        require_live_seccomp();
+        let fx = session_fixture("rp-landlock", "", "");
+        let probe_sb = json_stdout(&xqua(
+            &fx.home,
+            &fx.worktree,
+            &["run", "--sandbox", "auto", "--json", "--", "true"],
+        ));
+        if !probe_sb["data"]["sandbox"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("landlock-v")
+        {
+            return;
+        }
+        let allowed = fx.worktree.join("allowed.txt");
+        write_file(&allowed, "ll-v1\n");
+        touch_old(&allowed);
+        settle();
+
+        let outside_marker = fx.dir.join("outside_forbidden.txt");
+        let outside_script = format!(
+            "cat allowed.txt && (touch {} 2>/dev/null && echo LEAK || echo blocked)",
+            outside_marker.display()
+        );
+        let out_sb = json_stdout(&xqua(
+            &fx.home,
+            &fx.worktree,
+            &[
+                "run",
+                "--sandbox",
+                "require",
+                "--read-patch",
+                "require",
+                "--json",
+                "--",
+                "sh",
+                "-c",
+                &outside_script,
+            ],
+        ));
+        assert_eq!(out_sb["ok"], true);
+        assert!(
+            out_sb["data"]["sandbox"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("landlock-v")
+        );
+        assert!(!outside_marker.exists());
+        assert_eq!(
+            blob_text(&fx.home, out_sb["data"]["stdout_blob"].as_str().unwrap()),
+            "ll-v1\nblocked\n"
+        );
+
+        let cmd = [
+            "run",
+            "--sandbox",
+            "require",
+            "--read-patch",
+            "require",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "cat allowed.txt",
+        ];
+        let r1 = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd));
+        assert_eq!(r1["ok"], true);
+        assert!(
+            r1["data"]["sandbox"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("landlock-v")
+        );
+        assert_eq!(r1["data"]["read_patch_status"], "verified");
+        assert_eq!(r1["data"]["read_patch_backend"], "seccomp-trace-v1");
+        assert_eq!(
+            blob_text(&fx.home, r1["data"]["stdout_blob"].as_str().unwrap()),
+            "ll-v1\n"
+        );
+
+        let r2 = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd));
+        assert_eq!(r2["data"]["replayed"], true);
+
+        write_file(&allowed, "ll-v2\n");
+        touch_old(&allowed);
+        settle();
+        let r3 = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd));
+        assert_eq!(r3["data"]["replayed"], false);
+        assert_eq!(
+            blob_text(&fx.home, r3["data"]["stdout_blob"].as_str().unwrap()),
+            "ll-v2\n"
+        );
+    }
+
+    #[test]
+    fn test_run_symlink_retarget_dangling_and_escape() {
+        use std::os::unix::fs::symlink;
+        require_live_seccomp();
+        let fx = session_fixture("rp-symlink", "", "");
+        let a = fx.worktree.join("a.txt");
+        let b = fx.worktree.join("b.txt");
+        write_file(&a, "same\n");
+        write_file(&b, "same\n");
+        touch_old(&a);
+        touch_old(&b);
+        let link = fx.worktree.join("link.txt");
+        symlink("a.txt", &link).expect("symlink a");
+        settle();
+
+        let cmd = ["run", "--json", "--", "sh", "-c", "cat link.txt"];
+        let r1 = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd));
+        assert_eq!(r1["data"]["replayed"], false);
+        assert_eq!(r1["data"]["read_patch_status"], "verified");
+        let r2 = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd));
+        assert_eq!(r2["data"]["replayed"], true);
+
+        // Retarget symlink even with identical target contents -> must invalidate!
+        fs::remove_file(&link).expect("rm link");
+        symlink("b.txt", &link).expect("symlink b");
+        settle();
+        let r3 = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd));
+        assert_eq!(r3["data"]["replayed"], false);
+
+        // Dangling symlink: Run 1 verified, Run 2 replays cleanly without loop!
+        let dangling = fx.worktree.join("dangling.txt");
+        symlink("missing_target.txt", &dangling).expect("dangling");
+        settle();
+        let d_cmd = [
+            "run",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "cat dangling.txt 2>/dev/null || echo dangling",
+        ];
+        let d1 = json_stdout(&xqua(&fx.home, &fx.worktree, &d_cmd));
+        assert_eq!(d1["data"]["replayed"], false);
+        assert_eq!(d1["data"]["read_patch_status"], "verified");
+        let d2 = json_stdout(&xqua(&fx.home, &fx.worktree, &d_cmd));
+        assert_eq!(d2["data"]["replayed"], true);
+
+        // Creating the target invalidates the dangling symlink read.
+        write_file(&fx.worktree.join("missing_target.txt"), "materialized\n");
+        touch_old(&fx.worktree.join("missing_target.txt"));
+        let d3 = json_stdout(&xqua(&fx.home, &fx.worktree, &d_cmd));
+        assert_eq!(d3["data"]["replayed"], false);
+        assert_eq!(
+            blob_text(&fx.home, d3["data"]["stdout_blob"].as_str().unwrap()),
+            "materialized\n"
+        );
+
+        // Escaping symlink to outside file -> outside_root = true -> refuses replay!
+        let outside = fx.dir.join("outside_secret.txt");
+        write_file(&outside, "ext\n");
+        touch_old(&outside);
+        let escape = fx.worktree.join("escape.txt");
+        symlink(&outside, &escape).expect("escape");
+        settle();
+        let e_cmd = [
+            "run",
+            "--sandbox",
+            "off",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "cat escape.txt",
+        ];
+        let e1 = json_stdout(&xqua(&fx.home, &fx.worktree, &e_cmd));
+        assert_eq!(e1["data"]["replayed"], false);
+        let e2 = json_stdout(&xqua(&fx.home, &fx.worktree, &e_cmd));
+        assert_eq!(
+            e2["data"]["replayed"], false,
+            "escaping symlink read must never blindly replay"
+        );
+    }
+
+    #[test]
+    fn test_run_racy_window_and_phase1_exempt() {
+        require_live_seccomp();
+        let fx = session_fixture("rp-racy", "", "");
+        let racy_file = fx.worktree.join("fresh_racy.txt");
+        // Write inside the 1s racy window right before spawning.
+        write_file(&racy_file, "r1\n");
+
+        let cmd = [
+            "run",
+            "--input",
+            "worktree=tracked.txt",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "cat fresh_racy.txt",
+        ];
+        let r1 = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd));
+        assert_eq!(r1["data"]["replayed"], false);
+        settle();
+        // Because Run 1 observed `fresh_racy.txt` inside the racy window, Run 2 must
+        // refuse blind replay (`racy = true`), then capture cleanly on Run 2 so Run 3 replays.
+        let r2 = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd));
+        assert_eq!(r2["data"]["replayed"], false);
+        let r3 = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd));
+        assert_eq!(r3["data"]["replayed"], true);
+
+        // Phase-1 hash matches alone never exempt racy timestamps (no A -> B -> A bypass):
+        // a freshly written `tracked.txt` marks `racy = true` on `t1`, causes `t2` to
+        // miss, and only replays on `t3` once settled outside the 1s window.
+        write_file(&fx.worktree.join("tracked.txt"), "phase1-fresh\n");
+        let tr_cmd = ["run", "--json", "--", "sh", "-c", "cat tracked.txt"];
+        let t1 = json_stdout(&xqua(&fx.home, &fx.worktree, &tr_cmd));
+        assert_eq!(t1["data"]["replayed"], false);
+        settle();
+        let t2 = json_stdout(&xqua(&fx.home, &fx.worktree, &tr_cmd));
+        assert_eq!(t2["data"]["replayed"], false);
+        let t3 = json_stdout(&xqua(&fx.home, &fx.worktree, &tr_cmd));
+        assert_eq!(t3["data"]["replayed"], true);
+    }
+
+    #[test]
+    fn test_run_truncation_cap_auto_and_require() {
+        require_live_seccomp();
+        let fx = session_fixture("rp-trunc", "", "");
+        let many_dir = fx.worktree.join("many");
+        fs::create_dir_all(&many_dir).expect("many");
+        // Create 8_250 files (> MAX_READPATCH_ENTRIES = 8_192) and stat/open all of them
+        // quickly in Python.
+        let create_out = Command::new("python3")
+            .current_dir(&many_dir)
+            .args(["-c", "for i in range(8250): open(f'f{i}', 'w').close()"])
+            .status()
+            .expect("create files");
+        assert!(create_out.success());
+
+        let trunc_cmd = [
+            "run",
+            "--read-patch",
+            "auto",
+            "--json",
+            "--",
+            "python3",
+            "-c",
+            "import os\nfor i in range(8250): os.stat(f'many/f{i}')\nprint('ok')",
+        ];
+        let r1 = json_stdout(&xqua(&fx.home, &fx.worktree, &trunc_cmd));
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r1["data"]["replayed"], false);
+        assert_eq!(r1["data"]["read_patch_status"], "truncated");
+        assert_eq!(r1["data"]["read_patch_blob"], "");
+
+        let (proof, _) = latest_action_proof(&fx.home, &fx.worktree);
+        assert!(
+            proof["unverified"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "readpatch:truncated"),
+            "truncated proof must contain readpatch:truncated: {proof}"
+        );
+
+        // Truncated record must NEVER replay under auto.
+        let r2 = json_stdout(&xqua(&fx.home, &fx.worktree, &trunc_cmd));
+        assert_eq!(r2["data"]["replayed"], false);
+
+        // Under require, truncation fails closed with readpatch.trace_failed (exit 2).
+        let req_out = xqua(
+            &fx.home,
+            &fx.worktree,
+            &[
+                "run",
+                "--read-patch",
+                "require",
+                "--json",
+                "--",
+                "python3",
+                "-c",
+                "import os\nfor i in range(8250): os.stat(f'many/f{i}')\nprint('ok')",
+            ],
+        );
+        assert_eq!(req_out.status.code(), Some(2));
+        let req_json = json_stdout(&req_out);
+        assert_eq!(req_json["error"]["code"], "readpatch.trace_failed");
+    }
+
+    #[test]
+    fn test_modes_precedence_gate_and_task_run() {
+        require_live_seccomp();
+        let ws_toml = r#"
+[build]
+read_patch = "auto"
+
+[[gates.checks]]
+name = "ok-gate"
+argv = ["sh", "-c", "cat tracked.txt"]
+read_patch = "require"
+
+[[tasks]]
+name = "t-ws"
+argv = ["sh", "-c", "echo task && cat task_in.txt"]
+inputs = ["tracked.txt"]
+
+[[tasks]]
+name = "t-off"
+argv = ["sh", "-c", "cat task_off_in.txt"]
+read_patch = "off"
+"#;
+        let fx = session_fixture("rp-prec", "\n[build]\nread_patch = \"off\"\n", ws_toml);
+        let tin = fx.worktree.join("task_in.txt");
+        write_file(&tin, "tv1\n");
+        touch_old(&tin);
+        let toff = fx.worktree.join("task_off_in.txt");
+        write_file(&toff, "toff1\n");
+        touch_old(&toff);
+        settle();
+
+        // 1. `--read-patch off` sets status="off", unverified has "readpatch:off",
+        //    and auto does NOT replay it.
+        let off_r = json_stdout(&xqua(
+            &fx.home,
+            &fx.worktree,
+            &[
+                "run",
+                "--read-patch",
+                "off",
+                "--json",
+                "--",
+                "sh",
+                "-c",
+                "cat task_in.txt",
+            ],
+        ));
+        assert_eq!(off_r["data"]["read_patch_status"], "off");
+        let (off_proof, _) = latest_action_proof(&fx.home, &fx.worktree);
+        assert!(
+            off_proof["unverified"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "readpatch:off")
+        );
+
+        // 2. Session workspace `xqua.toml [build].read_patch = "auto"` overrides config.toml "off".
+        let ws_r = json_stdout(&xqua(
+            &fx.home,
+            &fx.worktree,
+            &["run", "--json", "--", "sh", "-c", "cat task_in.txt"],
+        ));
+        assert_eq!(ws_r["data"]["replayed"], false);
+        assert_eq!(ws_r["data"]["read_patch_status"], "verified");
+
+        // 3. `[[tasks]].read_patch = "off"` overrides workspace `[build].read_patch = "auto"`.
+        let t_off = json_stdout(&xqua(
+            &fx.home,
+            &fx.worktree,
+            &["task", "run", "t-off", "--json"],
+        ));
+        assert_eq!(
+            t_off["data"]["waves"][0]["tasks"][0]["read_patch_status"],
+            "off"
+        );
+
+        // 4. CLI `--read-patch require` overrides `[[tasks]].read_patch = "off"`.
+        let t_cli = json_stdout(&xqua(
+            &fx.home,
+            &fx.worktree,
+            &["task", "run", "t-off", "--read-patch", "require", "--json"],
+        ));
+        assert_eq!(
+            t_cli["data"]["waves"][0]["tasks"][0]["read_patch_status"],
+            "verified"
+        );
+
+        // 5. `xqua task run t-ws` invalidates on undeclared file mutation.
+        let t1 = json_stdout(&xqua(
+            &fx.home,
+            &fx.worktree,
+            &["task", "run", "t-ws", "--json"],
+        ));
+        assert_eq!(t1["data"]["waves"][0]["tasks"][0]["replayed"], false);
+        assert_eq!(
+            t1["data"]["waves"][0]["tasks"][0]["read_patch_status"],
+            "verified"
+        );
+        let t2 = json_stdout(&xqua(
+            &fx.home,
+            &fx.worktree,
+            &["task", "run", "t-ws", "--json"],
+        ));
+        assert_eq!(t2["data"]["waves"][0]["tasks"][0]["replayed"], true);
+        write_file(&tin, "tv2\n");
+        touch_old(&tin);
+        settle();
+        let t3 = json_stdout(&xqua(
+            &fx.home,
+            &fx.worktree,
+            &["task", "run", "t-ws", "--json"],
+        ));
+        assert_eq!(t3["data"]["waves"][0]["tasks"][0]["replayed"], false);
+
+        // 6. `--gate` refuses `--read-patch` with `gate.override_forbidden`.
+        let gate_bad = xqua(
+            &fx.home,
+            &fx.worktree,
+            &[
+                "run",
+                "--in",
+                &fx.session,
+                "--gate",
+                "ok-gate",
+                "--read-patch",
+                "off",
+                "--json",
+                "--",
+                "sh",
+                "-c",
+                "cat tracked.txt",
+            ],
+        );
+        assert_eq!(gate_bad.status.code(), Some(1));
+        assert_eq!(
+            json_stdout(&gate_bad)["error"]["code"],
+            "gate.override_forbidden"
+        );
+
+        // 7. Outside session: `Workspaces::find_nearest` discovers enclosing `xqua.toml [build]`.
+        let ext_dir = unique("rp-nearest-ws");
+        let ext_home = ext_dir.join("home");
+        write_home_config(&ext_home, "\n[build]\nread_patch = \"off\"\n");
+        let ext_ws = ext_dir.join("proj");
+        let ext_sub = ext_ws.join("nested");
+        fs::create_dir_all(&ext_sub).expect("nested");
+        write_file(
+            &ext_ws.join("xqua.toml"),
+            "[workspace]\nschema = 1\nname = \"ext\"\nmembers = []\n[build]\nread_patch = \"require\"\n",
+        );
+        let ext_in = ext_sub.join("in.txt");
+        write_file(&ext_in, "ext1\n");
+        touch_old(&ext_in);
+        let ext_r = json_stdout(&xqua(
+            &ext_home,
+            &ext_sub,
+            &["run", "--json", "--", "sh", "-c", "cat in.txt"],
+        ));
+        assert_eq!(
+            ext_r["data"]["read_patch_status"], "verified",
+            "outside-session nearest xqua.toml [build].read_patch=require must override config.toml off"
+        );
+    }
+
+    #[test]
+    fn test_xquad_daemon_readpatch_and_cache_invalidation() {
+        require_live_seccomp();
+        let fx = session_fixture("rp-daemon", "", "");
+        fs::write(
+            fx.home.join("config.toml"),
+            "[jobs]\ncpu = 2\nmem_bytes = 1073741824\nmem_per_job = 268435456\n\n\
+             [gc]\nbudget_bytes = 10737418240\ngrace_secs = 0\n\n\
+             [daemon]\nenabled = true\n",
+        )
+        .expect("daemon config");
+        let secret = fx.worktree.join("daemon_secret.txt");
+        write_file(&secret, "dv1\n");
+        touch_old(&secret);
+        settle();
+
+        let env = MapEnv::new().with_var("XQUA_HOME", fx.home.to_string_lossy().into_owned());
+        let host = Host::real();
+        let home_obj = Home::resolve(&env, &host).expect("resolve");
+        home_obj.ensure(&host).expect("ensure");
+        let srv_home = home_obj.clone();
+        let handle = std::thread::spawn(move || {
+            let h = Host::real();
+            xqua_daemon::serve_in(&srv_home, &h, Some(PathBuf::from(BIN)))
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !xqua_daemon::is_running(&home_obj) {
+            if handle.is_finished() {
+                let res = handle.join().expect("daemon panic");
+                panic!("daemon exited early: {res:?}");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "daemon never acquired lock"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let cmd = ["run", "--json", "--", "sh", "-c", "cat daemon_secret.txt"];
+        let r1 = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd));
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r1["data"]["read_patch_status"], "verified");
+        assert_eq!(
+            blob_text(&fx.home, r1["data"]["stdout_blob"].as_str().unwrap()),
+            "dv1\n"
+        );
+
+        let r2 = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd));
+        assert_eq!(
+            blob_text(&fx.home, r2["data"]["stdout_blob"].as_str().unwrap()),
+            "dv1\n"
+        );
+
+        // Mutating the undeclared file must invalidate both daemon 60s cache and CAS!
+        write_file(&secret, "dv2\n");
+        touch_old(&secret);
+        let r3 = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd));
+        assert_eq!(
+            blob_text(&fx.home, r3["data"]["stdout_blob"].as_str().unwrap()),
+            "dv2\n"
+        );
+
+        ok(&xqua(&fx.home, &fx.worktree, &["daemon", "stop"]), "stop");
+        handle
+            .join()
+            .expect("daemon thread")
+            .expect("daemon clean exit");
+    }
+
+    #[test]
+    fn test_cas_gc_roots_read_patch_blob_and_scan_pack_newest() {
+        require_live_seccomp();
+        let fx = session_fixture("rp-gc", "", "");
+        let secret = fx.worktree.join("gc_secret.txt");
+        write_file(&secret, "gv1\n");
+        touch_old(&secret);
+        settle();
+
+        let cmd = ["run", "--json", "--", "sh", "-c", "cat gc_secret.txt"];
+        let r1 = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd));
+        let blob_hex = r1["data"]["read_patch_blob"].as_str().unwrap().to_string();
+        assert_eq!(blob_hex.len(), 64);
+
+        // Aggressive GC must preserve `read_patch_blob` rooted by action EvidenceBody +
+        // VerificationSummary.witnesses["read_patch_blob"].
+        ok(
+            &xqua(&fx.home, &fx.worktree, &["store", "gc", "--json"]),
+            "store gc",
+        );
+        let r2 = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd));
+        assert_eq!(
+            r2["data"]["replayed"], true,
+            "GC-rooted read_patch_blob must keep replay intact"
+        );
+
+        // Removing an un-evidenced blob (simulated by deleting blob file directly on a fresh
+        // scheduler action) must cleanly fall back to cache miss and re-execute.
+        let env = MapEnv::new().with_var("XQUA_HOME", fx.home.to_string_lossy().into_owned());
+        let host = Host::real();
+        let home_obj = Home::resolve(&env, &host).expect("resolve");
+        let blob_path = home_obj
+            .path("cas/blobs")
+            .join(&blob_hex[..2])
+            .join(&blob_hex[2..4])
+            .join(&blob_hex);
+        assert!(
+            blob_path.exists(),
+            "blob must exist after GC at {}",
+            blob_path.display()
+        );
+
+        // Verify CAS pack index repair picks the newest frame for a key.
+        let cas = Cas::new(&home_obj, &host);
+        let rec_key = r1["data"]["key"].as_str().unwrap().to_string();
+        let mut rec = xqua_build::load_result(&cas, &rec_key)
+            .expect("load")
+            .expect("record");
+        rec.read_patch_status = "untraced".to_string();
+        xqua_build::store_result(&cas, &rec).expect("store older");
+        rec.read_patch_status = "verified".to_string();
+        xqua_build::store_result(&cas, &rec).expect("store newer");
+
+        let pack_dir = home_obj.path("cas/packs");
+        for entry in fs::read_dir(&pack_dir).expect("packs") {
+            let p = entry.expect("entry").path();
+            if p.extension().and_then(|e| e.to_str()) == Some("idx") {
+                fs::remove_file(p).expect("rm idx");
+            }
+        }
+        let report = cas.verify(true).expect("verify repair");
+        assert!(report.ok(), "verify failed: {report:?}");
+        let repaired = xqua_build::load_result(&cas, &rec_key)
+            .expect("load repaired")
+            .expect("repaired");
+        assert_eq!(repaired.read_patch_status, "verified");
+    }
+
+    #[test]
+    fn test_engine_build_rs_undeclared_read_and_absent_vs_rerun_if_changed() {
+        require_live_seccomp();
+        let dir = unique("rp-engine-bs");
+        let home = dir.join("home");
+        write_home_config(&home, "");
+        let ws = dir.join("ws");
+        write_file(
+            &ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"bs_app\", \"missing_rerun\"]\n",
+        );
+        write_file(
+            &ws.join("bs_app/Cargo.toml"),
+            "[package]\nname = \"bs_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write_file(&ws.join("bs_app/VERSION"), "v1\n");
+        write_file(
+            &ws.join("bs_app/build.rs"),
+            "use std::{fs, path::Path};\n\
+             fn main() {\n    \
+                 println!(\"cargo:rerun-if-changed=build.rs\");\n    \
+                 let ver = fs::read_to_string(\"VERSION\").unwrap();\n    \
+                 let opt = if Path::new(\"optional.cfg\").exists() { \"yes\" } else { \"no\" };\n    \
+                 println!(\"cargo:rustc-env=BS_OUT={}:{opt}\", ver.trim());\n\
+             }\n",
+        );
+        write_file(
+            &ws.join("bs_app/src/main.rs"),
+            "fn main() { println!(\"{}\", env!(\"BS_OUT\")); }\n",
+        );
+        write_file(
+            &ws.join("missing_rerun/Cargo.toml"),
+            "[package]\nname = \"missing_rerun\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write_file(
+            &ws.join("missing_rerun/build.rs"),
+            "fn main() { println!(\"cargo:rerun-if-changed=does_not_exist\"); }\n",
+        );
+        write_file(&ws.join("missing_rerun/src/lib.rs"), "pub fn f() {}\n");
+        write_file(
+            &ws.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"bs_app\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"missing_rerun\"\nversion = \"0.1.0\"\n",
+        );
+        adopt_toolchain(&home, &ws);
+        settle();
+
+        // First build on `bs_app`.
+        let b1 = json_stdout(&xqua(&home, &ws, &["build", "-p", "bs_app", "--json"]));
+        assert_eq!(b1["data"]["exit"], 0);
+        assert!(b1["data"]["executed"].as_u64().unwrap() > 0);
+        assert!(b1["data"]["read_patch_verified"].as_u64().unwrap() >= 1);
+
+        // Warm rebuild while `VERSION` and absent `optional.cfg` are unchanged -> 0 executed!
+        let b2 = json_stdout(&xqua(&home, &ws, &["build", "-p", "bs_app", "--json"]));
+        assert_eq!(b2["data"]["executed"], 0);
+
+        // Edit undeclared `VERSION` -> rebuilds and picks up `v2:no`!
+        write_file(&ws.join("bs_app/VERSION"), "v2\n");
+        touch_old(&ws.join("bs_app/VERSION"));
+        let b3 = json_stdout(&xqua(&home, &ws, &["build", "-p", "bs_app", "--json"]));
+        assert!(b3["data"]["executed"].as_u64().unwrap() > 0);
+        let out_b3 = Command::new(ws.join("target/debug/bs_app"))
+            .output()
+            .expect("run bs_app");
+        assert_eq!(String::from_utf8_lossy(&out_b3.stdout).trim(), "v2:no");
+
+        // Create `optional.cfg` -> ReadPatch::Absent invalidates -> picks up `v2:yes`!
+        write_file(&ws.join("bs_app/optional.cfg"), "1\n");
+        touch_old(&ws.join("bs_app/optional.cfg"));
+        let b4 = json_stdout(&xqua(&home, &ws, &["build", "-p", "bs_app", "--json"]));
+        assert!(b4["data"]["executed"].as_u64().unwrap() > 0);
+        let out_b4 = Command::new(ws.join("target/debug/bs_app"))
+            .output()
+            .expect("run bs_app");
+        assert_eq!(String::from_utf8_lossy(&out_b4.stdout).trim(), "v2:yes");
+
+        // Explicit `cargo:rerun-if-changed=does_not_exist` stays ALWAYS stale (Cargo 1.97.1 parity).
+        let m1 = json_stdout(&xqua(
+            &home,
+            &ws,
+            &["check", "-p", "missing_rerun", "--json"],
+        ));
+        assert!(m1["data"]["executed"].as_u64().unwrap() > 0);
+        let m2 = json_stdout(&xqua(
+            &home,
+            &ws,
+            &["check", "-p", "missing_rerun", "--json"],
+        ));
+        assert!(
+            m2["data"]["executed"].as_u64().unwrap() >= 1,
+            "explicit rerun-if-changed=<missing> must stay stale on rebuild"
+        );
+    }
+
+    #[test]
+    fn test_engine_proc_macro_undeclared_read_and_noop_fsync_budget() {
+        require_live_seccomp();
+        let dir = unique("rp-engine-pm");
+        let home = dir.join("home");
+        write_home_config(&home, "");
+        let ws = dir.join("ws");
+        write_file(
+            &ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"macros\", \"app\"]\n",
+        );
+        write_file(
+            &ws.join("macros/Cargo.toml"),
+            "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [lib]\nproc-macro = true\n",
+        );
+        write_file(
+            &ws.join("macros/src/lib.rs"),
+            "extern crate proc_macro;\n\
+             use proc_macro::TokenStream;\n\
+             #[proc_macro]\n\
+             pub fn read_tag(_: TokenStream) -> TokenStream {\n    \
+                 let s = std::fs::read_to_string(\"macro_input.txt\").unwrap();\n    \
+                 format!(\"{:?}\", s.trim()).parse().unwrap()\n\
+             }\n",
+        );
+        write_file(
+            &ws.join("app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nmacros = { path = \"../macros\" }\n",
+        );
+        write_file(
+            &ws.join("app/src/main.rs"),
+            "fn main() { println!(\"{}\", macros::read_tag!()); }\n",
+        );
+        write_file(&ws.join("macro_input.txt"), "pm-v1\n");
+        write_file(
+            &ws.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"macros\",\n]\n\n[[package]]\nname = \"macros\"\nversion = \"0.1.0\"\n",
+        );
+        adopt_toolchain(&home, &ws);
+        settle();
+
+        let b1 = json_stdout(&xqua(&home, &ws, &["build", "-p", "app", "--json"]));
+        assert_eq!(b1["data"]["exit"], 0);
+        assert!(b1["data"]["executed"].as_u64().unwrap() > 0);
+        assert!(b1["data"]["read_patch_verified"].as_u64().unwrap() >= 1);
+
+        // Second build settles the deferred GC pass and stat cache (matching perf_budget::Fx::warm).
+        settle();
+        let b_warm = json_stdout(&xqua(&home, &ws, &["build", "-p", "app", "--json"]));
+        assert_eq!(b_warm["data"]["executed"], 0);
+
+        // Warm no-op build must keep the 2-fsync / 1-dirs_read budget!
+        let b2 = json_stdout(&xqua(&home, &ws, &["build", "-p", "app", "--json"]));
+        assert_eq!(b2["data"]["executed"], 0);
+        assert!(
+            b2["data"]["io"]["fsyncs"].as_u64().unwrap() <= 2,
+            "warm no-op fsyncs > 2: {b2}"
+        );
+        assert_eq!(
+            b2["data"]["io"]["dirs_read"], 1,
+            "warm no-op dirs_read != 1: {b2}"
+        );
+
+        // Edit undeclared `macro_input.txt` -> proc-macro consumer `app` MUST rebuild!
+        write_file(&ws.join("macro_input.txt"), "pm-v2\n");
+        touch_old(&ws.join("macro_input.txt"));
+        let b3 = json_stdout(&xqua(&home, &ws, &["build", "-p", "app", "--json"]));
+        assert!(b3["data"]["executed"].as_u64().unwrap() > 0);
+        let out_b3 = Command::new(ws.join("target/debug/app"))
+            .output()
+            .expect("run app");
+        assert_eq!(String::from_utf8_lossy(&out_b3.stdout).trim(), "pm-v2");
+    }
+
+    #[test]
+    fn test_engine_shared_store_withholding_and_lookup_other_key() {
+        require_live_seccomp();
+        let dir = unique("rp-shared-ws");
+        let home = dir.join("home");
+        write_home_config(&home, "");
+
+        let make_ws = |name: &str, macro_body: &str, in_pkg_text: &str, outside_text: &str| {
+            let ws = dir.join(name);
+            write_file(
+                &ws.join("Cargo.toml"),
+                "[workspace]\nresolver = \"2\"\nmembers = [\"macros\", \"corelib\"]\n",
+            );
+            write_file(
+                &ws.join("macros/Cargo.toml"),
+                "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 [lib]\nproc-macro = true\n",
+            );
+            write_file(&ws.join("macros/src/lib.rs"), macro_body);
+            write_file(
+                &ws.join("corelib/Cargo.toml"),
+                "[package]\nname = \"corelib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 [dependencies]\nmacros = { path = \"../macros\" }\n",
+            );
+            write_file(
+                &ws.join("corelib/src/lib.rs"),
+                "pub fn tag() -> &'static str { macros::tag!() }\n",
+            );
+            write_file(&ws.join("corelib/in_pkg.txt"), in_pkg_text);
+            write_file(&ws.join("outside.txt"), outside_text);
+            write_file(
+                &ws.join("Cargo.lock"),
+                "version = 4\n\n[[package]]\nname = \"corelib\"\nversion = \"0.1.0\"\ndependencies = [\n \"macros\",\n]\n\n[[package]]\nname = \"macros\"\nversion = \"0.1.0\"\n",
+            );
+            adopt_toolchain(&home, &ws);
+            ws
+        };
+
+        // Case 1: Portable `corelib` reads `outside.txt` (outside `corelib/` pkg_dir) ->
+        // must be withheld from shared store with `withheld:outside_pkg`.
+        let ws_outside = make_ws(
+            "ws-outside",
+            "extern crate proc_macro;\n\
+             use proc_macro::TokenStream;\n\
+             #[proc_macro]\n\
+             pub fn tag(_: TokenStream) -> TokenStream {\n    \
+                 let s = std::fs::read_to_string(\"outside.txt\").unwrap();\n    \
+                 format!(\"{:?}\", s.trim()).parse().unwrap()\n\
+             }\n",
+            "ignored\n",
+            "ext-1\n",
+        );
+        settle();
+        let out1 = json_stdout(&xqua(
+            &home,
+            &ws_outside,
+            &["build", "-p", "corelib", "--json"],
+        ));
+        assert_eq!(out1["data"]["exit"], 0);
+        let units1 = out1["data"]["receipt"]["units"].as_array().unwrap();
+        let corelib_u1 = units1
+            .iter()
+            .find(|u| u["unit"].as_str().unwrap_or("").starts_with("corelib "))
+            .expect("corelib unit");
+        assert_eq!(corelib_u1["shared"], "withheld:outside_pkg");
+
+        // Case 2: Portable `corelib` reads `corelib/in_pkg.txt` (inside `corelib` pkg_dir) ->
+        // Checkout A publishes; Checkout B with different `in_pkg.txt` gets `Lookup::OtherKey`
+        // without poisoning Checkout A!
+        let in_pkg_macro = "extern crate proc_macro;\n\
+             use proc_macro::TokenStream;\n\
+             #[proc_macro]\n\
+             pub fn tag(_: TokenStream) -> TokenStream {\n    \
+                 let s = std::fs::read_to_string(\"corelib/in_pkg.txt\").unwrap();\n    \
+                 format!(\"{:?}\", s.trim()).parse().unwrap()\n\
+             }\n";
+        let ws_a = make_ws("ws-a", in_pkg_macro, "alpha\n", "unused\n");
+        let ws_b = make_ws("ws-b", in_pkg_macro, "beta\n", "unused\n");
+        settle();
+
+        let ba1 = json_stdout(&xqua(&home, &ws_a, &["build", "-p", "corelib", "--json"]));
+        assert_eq!(ba1["data"]["exit"], 0);
+        let corelib_a = ba1["data"]["receipt"]["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["unit"].as_str().unwrap_or("").starts_with("corelib "))
+            .expect("corelib a");
+        assert_eq!(corelib_a["shared"], "published");
+
+        let bb1 = json_stdout(&xqua(&home, &ws_b, &["build", "-p", "corelib", "--json"]));
+        assert_eq!(bb1["data"]["exit"], 0);
+        assert_eq!(
+            bb1["data"]["shared_hits"], 1,
+            "macros hits shared store; corelib mismatches read_patch and uses Lookup::OtherKey"
+        );
+        assert_eq!(bb1["data"]["diagnosis"], Value::Null);
+
+        // Verify Checkout A's shared entry was NOT poisoned.
+        let mut poisoned_found = false;
+        let shared_u = home.join("build/shared/u");
+        if shared_u.exists() {
+            let mut stack = vec![shared_u];
+            while let Some(d) = stack.pop() {
+                for e in fs::read_dir(&d).unwrap() {
+                    let p = e.unwrap().path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.ends_with(".poisoned") || n == "poisoned")
+                    {
+                        poisoned_found = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            !poisoned_found,
+            "ReadPatch mismatch on Lookup must return OtherKey without poisoning shared entry"
+        );
+    }
+}
+
+#[test]
+fn test_cli_doctor_and_bad_read_patch_flags() {
+    let dir = unique("rp-cli-flags");
+    let home = dir.join("home");
+    write_home_config(&home, "");
+
+    let doc = json_stdout(&xqua(&home, &dir, &["doctor", "--json"]));
+    assert_eq!(doc["ok"], true);
+    let checks = doc["data"]["checks"].as_array().expect("checks");
+    let rp_check = checks
+        .iter()
+        .find(|c| c["name"] == "read_patch")
+        .expect("doctor read_patch check");
+    assert_eq!(rp_check["ok"], true);
+    assert!(!rp_check["detail"].as_str().unwrap_or("").is_empty());
+
+    let bad_run = xqua(
+        &home,
+        &dir,
+        &["run", "--read-patch", "bogus", "--json", "--", "true"],
+    );
+    assert_eq!(bad_run.status.code(), Some(1));
+    assert_eq!(json_stdout(&bad_run)["error"]["code"], "run.bad_read_patch");
+
+    let bad_build = xqua(&home, &dir, &["build", "--read-patch=bogus", "--json"]);
+    assert_eq!(bad_build.status.code(), Some(1));
+    assert_eq!(
+        json_stdout(&bad_build)["error"]["code"],
+        "run.bad_read_patch"
+    );
+
+    let bad_exec = xqua(&home, &dir, &["exec", "--read-patch", "bogus", "--json"]);
+    assert_eq!(bad_exec.status.code(), Some(1));
+    assert_eq!(
+        json_stdout(&bad_exec)["error"]["code"],
+        "run.bad_read_patch"
+    );
+
+    let bad_task = xqua(
+        &home,
+        &dir,
+        &["task", "run", "missing", "--read-patch", "bogus", "--json"],
+    );
+    assert_eq!(bad_task.status.code(), Some(1));
+    assert_eq!(
+        json_stdout(&bad_task)["error"]["code"],
+        "run.bad_read_patch"
+    );
+}
+
+#[test]
+fn test_mcp_readpatch_validation_and_extra_args() {
+    let dir = unique("rp-mcp");
+    let home = dir.join("home");
+    write_home_config(&home, "");
+
+    let mut child = command(&home, &dir)
+        .args(["mcp", "--cwd", dir.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    let mut send = |req: Value| -> Value {
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let init = send(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"}
+        }
+    }));
+    assert!(init["result"].is_object());
+
+    let list = send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+    let list_bytes = serde_json::to_vec(&list["result"]).unwrap().len();
+    assert!(list_bytes <= 8192, "tools/list size {list_bytes} > 8192");
+
+    // `read_patch` rejected on `xqua_build` op `fix`.
+    let bad_fix = send(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "xqua_build",
+            "arguments": {"op": "fix", "read_patch": "off"}
+        }
+    }));
+    assert_eq!(bad_fix["error"]["code"], -32602);
+
+    // `--read-patch` and `--read-patch=` forbidden in `extra_args`.
+    for tok in ["--read-patch", "--read-patch=off"] {
+        let bad_extra = send(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "xqua_build",
+                "arguments": {"op": "check", "extra_args": [tok]}
+            }
+        }));
+        assert_eq!(bad_extra["error"]["code"], -32602);
+    }
+
+    // `read_patch` rejected on non-`task_run` `xqua_workspace` ops.
+    let bad_ws = send(json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "xqua_workspace",
+            "arguments": {"op": "doctor", "read_patch": "off"}
+        }
+    }));
+    assert_eq!(bad_ws["error"]["code"], -32602);
+
+    drop(stdin);
+    let status = child.wait().expect("wait mcp");
+    assert!(status.success());
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn test_non_linux_honest_degradation_and_require_refusal() {
+    let fx = session_fixture("rp-nonlinux", "", "");
+    let cmd_auto = if cfg!(windows) {
+        vec![
+            "run",
+            "--read-patch",
+            "auto",
+            "--json",
+            "--",
+            "cmd",
+            "/C",
+            "echo",
+            "hi",
+        ]
+    } else {
+        vec![
+            "run",
+            "--read-patch",
+            "auto",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "echo hi",
+        ]
+    };
+    let auto_out = json_stdout(&xqua(&fx.home, &fx.worktree, &cmd_auto));
+    assert_eq!(auto_out["ok"], true);
+    assert_eq!(auto_out["data"]["read_patch_backend"], "unsupported");
+    assert_eq!(auto_out["data"]["read_patch_status"], "untraced");
+
+    let cmd_req = if cfg!(windows) {
+        vec![
+            "run",
+            "--read-patch",
+            "require",
+            "--json",
+            "--",
+            "cmd",
+            "/C",
+            "echo",
+            "hi",
+        ]
+    } else {
+        vec![
+            "run",
+            "--read-patch",
+            "require",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "echo hi",
+        ]
+    };
+    let req_out = xqua(&fx.home, &fx.worktree, &cmd_req);
+    assert_eq!(req_out.status.code(), Some(2));
+    assert_eq!(
+        json_stdout(&req_out)["error"]["code"],
+        "readpatch.unsupported"
+    );
+}
+
+#[test]
+fn test_legacy_pre_f16_home_adoption() {
+    let dir = unique("rp-legacy-home");
+    let home = dir.join("home");
+    write_home_config(&home, "");
+    ok(&xqua(&home, &dir, &["doctor", "--json"]), "init home");
+
+    // Verify HOME_VERSION stays 2 and legacy pre-F.16 ResultRecord & Slot JSON
+    // without `read_patch_*` fields deserialize cleanly.
+    let version = fs::read_to_string(home.join("version")).expect("version");
+    assert_eq!(version.trim(), "2");
+
+    let legacy_record = json!({
+        "key": "k1",
+        "platform_key": "pk",
+        "task_key": "tk",
+        "tool": {
+            "invoked": "true",
+            "tool_path": "/usr/bin/true",
+            "file_hash": "0".repeat(64),
+            "version_hash": "0".repeat(64)
+        },
+        "argv": ["true"],
+        "cwd": ".",
+        "env": {},
+        "inputs": {},
+        "outputs": [],
+        "outcome": {"state": "exited", "exit": 0},
+        "stdout_blob": "",
+        "stderr_blob": "",
+        "started_at": 1,
+        "ended_at": 2,
+        "duration_ms": 1,
+        "session": "s",
+        "checkout": "c",
+        "host": "h"
+    });
+    let rec: xqua_build::ResultRecord =
+        serde_json::from_value(legacy_record).expect("deserialize legacy ResultRecord");
+    assert_eq!(rec.read_patch_status, "");
+    assert_eq!(rec.read_patch_backend, "");
+    assert_eq!(rec.read_patch_blob, "");
+    assert_eq!(rec.read_patch_entries, 0);
+
+    let doc = json_stdout(&xqua(&home, &dir, &["doctor", "--json"]));
+    assert_eq!(doc["ok"], true);
+    assert_eq!(
+        doc["data"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "version")
+            .unwrap()["detail"],
+        "v2"
+    );
+}

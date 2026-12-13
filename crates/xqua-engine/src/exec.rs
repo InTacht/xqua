@@ -17,12 +17,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use xqua_bridge::{Note, Purpose, VendorHold};
 use xqua_build::{
-    ActionSpec, DiagnosticSummary, DiagnosticsReport, ProcessOutcome, RUN_CANCELLED, RelPath,
-    ResultRecord, RunRequest, Scheduler, Sink, SlotWait, Stream, ToolId, tool_at,
+    ActionSpec, DiagnosticSummary, DiagnosticsReport, ProcessOutcome, RUN_CANCELLED, ReadPatch,
+    ReadPatchEntry, ReadPatchVerification, RelPath, ReplayPolicy, ResultRecord, RunRequest,
+    Scheduler, Sink, SlotWait, Stream, ToolId, read_patch_status_allows_replay, tool_at,
+    verify_read_patch,
 };
 use xqua_cas::{BlobKey, Cas, Confirmed, RootConfirm};
 use xqua_home::{Config, Home};
-use xqua_os::{Error, Host, LockHandle, LockMode, Result, SandboxMode, SandboxPolicy};
+use xqua_os::{
+    Error, Host, LockHandle, LockMode, ReadPatchBackend, ReadPatchMode, ReadPatchProbe, Result,
+    SandboxMode, SandboxPolicy,
+};
 
 use crate::{
     Mode,
@@ -149,6 +154,12 @@ pub struct UnitReport {
     pub claim_bypassed: bool,
     /// The producer of a fetched entry.
     pub shared_from: Option<Value>,
+    /// `verified`, `untraced`, `truncated`, `off`, or `""` when untraced pure-Rust compile.
+    #[serde(default)]
+    pub read_patch_status: String,
+    /// Number of `ReadPatch` entries verified/captured for this unit.
+    #[serde(default)]
+    pub read_patch_entries: u32,
 }
 
 /// What one engine run did.
@@ -199,6 +210,16 @@ pub struct EngineRun {
     pub fallback_stderr: Option<String>,
     /// Machine-applicable fix candidates extracted for `xqua fix`.
     pub(crate) fix_candidates: Vec<FixCandidate>,
+    /// `auto`, `require`, or `off`.
+    pub read_patch_mode: String,
+    /// `seccomp-trace-v1`, `unsupported`, or `off`.
+    pub read_patch_backend: String,
+    /// Units with `read_patch_status == "verified"`.
+    pub read_patch_verified: usize,
+    /// Units with `read_patch_status == "untraced"`.
+    pub read_patch_untraced: usize,
+    /// Units with `read_patch_status == "truncated"`.
+    pub read_patch_truncated: usize,
 }
 
 fn empty_diag_blob() -> &'static str {
@@ -227,6 +248,7 @@ pub struct PreparedEngine {
     root_confirm: RootConfirm,
     json_output: bool,
     progress: ProgressLevel,
+    read_patch_override: Option<ReadPatchMode>,
 }
 
 impl PreparedEngine {
@@ -248,6 +270,11 @@ impl PreparedEngine {
     /// Stream test stdout to stderr so stdout carries only `--json`.
     pub fn set_json_output(&mut self, on: bool) {
         self.json_output = on;
+    }
+
+    /// Override the ReadPatch verification mode for this run.
+    pub fn set_read_patch(&mut self, mode: ReadPatchMode) {
+        self.read_patch_override = Some(mode);
     }
 }
 
@@ -343,6 +370,7 @@ pub fn prepare(
         root_confirm,
         json_output: false,
         progress,
+        read_patch_override: None,
     })
 }
 
@@ -410,6 +438,12 @@ struct Slot {
     key: String,
     outputs: BTreeMap<String, String>,
     action_key: String,
+    #[serde(default)]
+    read_patch_status: String,
+    #[serde(default)]
+    read_patch_backend: String,
+    #[serde(default)]
+    read_patch: Option<ReadPatch>,
 }
 
 struct ExecJob {
@@ -426,6 +460,12 @@ struct ExecJob {
     inherit: Vec<std::fs::File>,
     /// OS sandbox policy for this unit. Scratch is appended by the scheduler.
     sandbox: SandboxPolicy,
+    /// ReadPatch mode for this unit (`Off` for untraced pure-Rust compile units under `Auto`).
+    read_patch: ReadPatchMode,
+    /// Additional allowed read-only external paths for `ReadPatch` normalization.
+    read_patch_allowed_ro: Vec<PathBuf>,
+    /// Root against which `ReadPatch` entries are normalized (`workspace_root` or `vendor_pkg_dir`).
+    read_patch_root: Option<PathBuf>,
 }
 
 /// What a publication copies.
@@ -586,6 +626,9 @@ struct Coordinator<'r> {
     raw_diags: Vec<DiagnosticSummary>,
     fix_candidates: Vec<FixCandidate>,
     fallback_stderr: String,
+    read_patch_mode: ReadPatchMode,
+    cached_read_patch_probe: Option<ReadPatchProbe>,
+    observed_read_patch_backend: Option<String>,
 }
 
 fn is_terminal(state: State) -> bool {
@@ -663,7 +706,9 @@ impl PreparedEngine {
             root_confirm,
             json_output,
             progress,
+            read_patch_override,
         } = self;
+        let read_patch_mode = read_patch_override.unwrap_or(plan.read_patch);
         let predicted = xqua_os::predict_status(&SandboxPolicy {
             mode: sandbox_mode,
             network: sandbox_network,
@@ -747,6 +792,8 @@ impl PreparedEngine {
                     claim_wait_ms: 0,
                     claim_bypassed: false,
                     shared_from: None,
+                    read_patch_status: String::new(),
+                    read_patch_entries: 0,
                 })
                 .collect(),
             remaining: remaining_path(&plan.graph),
@@ -792,6 +839,9 @@ impl PreparedEngine {
             raw_diags: Vec::new(),
             fix_candidates: Vec::new(),
             fallback_stderr: String::new(),
+            read_patch_mode,
+            cached_read_patch_probe: None,
+            observed_read_patch_backend: None,
             plan: &plan,
         };
         let noop_start = host.clock.mono_ns();
@@ -973,6 +1023,26 @@ impl PreparedEngine {
             .iter()
             .filter_map(|r| r.shared_from.clone())
             .collect();
+        let read_patch_verified = reports
+            .iter()
+            .filter(|r| r.read_patch_status == "verified")
+            .count();
+        let read_patch_untraced = reports
+            .iter()
+            .filter(|r| r.read_patch_status == "untraced")
+            .count();
+        let read_patch_truncated = reports
+            .iter()
+            .filter(|r| r.read_patch_status == "truncated")
+            .count();
+        let read_patch_mode_str = read_patch_mode.as_str().to_string();
+        let read_patch_backend = if read_patch_mode == ReadPatchMode::Off {
+            "off".to_string()
+        } else {
+            co.observed_read_patch_backend
+                .clone()
+                .unwrap_or_else(|| "off".to_string())
+        };
         let (store_bytes, store_bytes_source) = match store.ledger_bytes() {
             Some(bytes) => (bytes, "ledger"),
             None => (store.bytes(), "walk"),
@@ -1037,6 +1107,11 @@ impl PreparedEngine {
                 jobserver: co.capacity.kind(),
                 sandbox: &sandbox,
                 diagnostics: &diagnostics,
+                read_patch_mode: &read_patch_mode_str,
+                read_patch_backend: &read_patch_backend,
+                read_patch_verified,
+                read_patch_untraced,
+                read_patch_truncated,
             },
             &confirmed,
         )?;
@@ -1078,6 +1153,11 @@ impl PreparedEngine {
             diagnostics,
             fallback_stderr,
             fix_candidates,
+            read_patch_mode: read_patch_mode_str,
+            read_patch_backend,
+            read_patch_verified,
+            read_patch_untraced,
+            read_patch_truncated,
         })
     }
 }
@@ -1247,6 +1327,9 @@ fn run_job(
                     inherit: job.inherit,
                     sandbox: Some(job.sandbox),
                     sink: Box::new(sink),
+                    read_patch: job.read_patch,
+                    read_patch_allowed_ro: job.read_patch_allowed_ro,
+                    read_patch_root: job.read_patch_root,
                 })
                 .map(|outcome| outcome.record().clone());
             Event::Finished {
@@ -1689,6 +1772,11 @@ impl Coordinator<'_> {
                     }
                     Err(error) => {
                         self.claims[unit] = None;
+                        if error.code == "readpatch.unsupported" {
+                            self.observed_read_patch_backend = Some("unsupported".to_string());
+                        } else if error.code == "readpatch.trace_failed" {
+                            self.observed_read_patch_backend = Some("seccomp-trace-v1".to_string());
+                        }
                         let code = error.code;
                         self.fail(
                             unit,
@@ -1711,6 +1799,16 @@ impl Coordinator<'_> {
                 self.reports[unit].duration_ms = record.duration_ms;
                 if !record.sandbox.is_empty() {
                     self.observed_sandbox = Some(record.sandbox.clone());
+                }
+                if self.read_patch_mode == ReadPatchMode::Off {
+                    self.reports[unit].read_patch_status = "off".to_string();
+                    self.reports[unit].read_patch_entries = 0;
+                } else if self.unit_needs_trace(unit) {
+                    self.reports[unit].read_patch_status = record.read_patch_status.clone();
+                    self.reports[unit].read_patch_entries = record.read_patch_entries;
+                    if !record.read_patch_backend.is_empty() {
+                        self.observed_read_patch_backend = Some(record.read_patch_backend.clone());
+                    }
                 }
                 match record.outcome {
                     ProcessOutcome::Exited { exit: 0 } => {
@@ -1868,15 +1966,247 @@ impl Coordinator<'_> {
         }
     }
 
+    fn unit_needs_trace(&self, unit: usize) -> bool {
+        match self.read_patch_mode {
+            ReadPatchMode::Off => false,
+            ReadPatchMode::Require => true,
+            ReadPatchMode::Auto => {
+                let graph = self.graph();
+                if graph.units[unit].key.target == Target::Run {
+                    return true;
+                }
+                self.closure(unit)
+                    .iter()
+                    .any(|&d| graph.pkg(d).is_proc_macro())
+            }
+        }
+    }
+
+    fn unit_read_patch_root(&self, unit: usize) -> PathBuf {
+        match &self.graph().pkg(unit).registry {
+            Some(reg) => reg.dir.clone(),
+            None => self.plan.inputs.workspace_root.clone(),
+        }
+    }
+
+    fn unit_shared_read_patch_root(&self, unit: usize) -> PathBuf {
+        match &self.graph().pkg(unit).registry {
+            Some(reg) => reg.dir.clone(),
+            None => self.graph().pkg(unit).manifest.dir.clone(),
+        }
+    }
+
+    fn unit_read_patch_allowed_ro(&self, unit: usize, is_run: bool) -> Vec<PathBuf> {
+        let root = &self.plan.ctx.root;
+        let mut allowed = vec![
+            self.plan.sysroot.clone(),
+            self.layout.engine_dir.clone(),
+            self.store.root().join("r"),
+            self.store.root().join("u"),
+            self.plan.inputs.vendor_dir.clone(),
+        ];
+        if is_run {
+            allowed.push(self.run_out[unit].clone());
+        } else {
+            allowed.push(rustc_args::artifacts(self.graph(), &self.layout, unit).out_dir);
+        }
+        if let Some(dir) = xqua_os::toolchain_root(&self.plan.inputs.toolchain.rustc) {
+            allowed.push(dir);
+        }
+        if let Some(dir) = xqua_os::toolchain_link_root(&self.plan.inputs.toolchain.rustc) {
+            allowed.push(dir);
+        }
+        allowed.push(self.plan.inputs.toolchain.rustc.clone());
+        if let Some(driver) = &self.plan.clippy_driver {
+            if let Some(dir) = xqua_os::toolchain_root(driver)
+                && !allowed.contains(&dir)
+            {
+                allowed.push(dir);
+            }
+            if let Some(dir) = xqua_os::toolchain_link_root(driver)
+                && !allowed.contains(&dir)
+            {
+                allowed.push(dir);
+            }
+            allowed.push(driver.clone());
+        }
+        for pkg in &self.plan.graph.packages {
+            if pkg.registry.is_none() && !pkg.manifest.dir.starts_with(root) {
+                allowed.push(pkg.manifest.dir.clone());
+            }
+        }
+        // `clippy-driver` walks upward from `CARGO_MANIFEST_DIR` to `/` probing
+        // `.clippy.toml` and `clippy.toml`, and inspects macro-expansion spans
+        // inside rustc's virtual `/rustc/<commit>/...` remap prefix.
+        if self.graph().units[unit].key.mode == UnitMode::Clippy {
+            let virtual_rustc = PathBuf::from("/rustc");
+            if !virtual_rustc.exists() {
+                allowed.push(virtual_rustc);
+            }
+            let rp_root = self.unit_read_patch_root(unit);
+            let canon_root = std::fs::canonicalize(&rp_root).unwrap_or(rp_root);
+            let mut anc = canon_root.parent();
+            while let Some(dir) = anc {
+                for name in [".clippy.toml", "clippy.toml"] {
+                    let cand = dir.join(name);
+                    if !cand.exists() {
+                        allowed.push(cand);
+                    }
+                }
+                anc = dir.parent();
+            }
+        }
+        allowed
+    }
+
+    fn read_patch_backend(&mut self) -> ReadPatchBackend {
+        if self.cached_read_patch_probe.is_none() {
+            let probe = self.host.fs.read_patch_probe();
+            if self.observed_read_patch_backend.is_none() {
+                self.observed_read_patch_backend = Some(probe.backend.label().to_string());
+            }
+            self.cached_read_patch_probe = Some(probe);
+        }
+        self.cached_read_patch_probe
+            .as_ref()
+            .expect("cached probe")
+            .backend
+    }
+
+    fn verify_patch(&mut self, root: &Path, patch: &ReadPatch) -> Result<bool> {
+        let stat = std::cell::RefCell::new(&mut self.stat);
+        let mut hash_file = |path: &Path| -> Result<Option<String>> {
+            stat.borrow_mut()
+                .file(path)
+                .map(|opt| opt.map(|h| h.blob))
+                .map_err(io("engine.hash"))
+        };
+        let mut hash_dir = |path: &Path| -> Result<Option<String>> {
+            stat.borrow_mut()
+                .dir_digest(path)
+                .map_err(io("engine.hash"))
+        };
+        match verify_read_patch(root, patch, &mut hash_file, &mut hash_dir)? {
+            ReadPatchVerification::Fresh => Ok(true),
+            ReadPatchVerification::Stale { .. } => Ok(false),
+        }
+    }
+
+    fn slot_read_patch_fresh(&mut self, unit: usize, slot: &Slot) -> Result<bool> {
+        if self.read_patch_mode == ReadPatchMode::Off {
+            return Ok(true);
+        }
+        let needs_trace = self.unit_needs_trace(unit);
+        match slot.read_patch_status.as_str() {
+            "off" | "truncated" => Ok(false),
+            "verified" => {
+                let Some(patch) = &slot.read_patch else {
+                    return Ok(false);
+                };
+                let root = self.unit_read_patch_root(unit);
+                self.verify_patch(&root, patch)
+            }
+            "untraced" | "" => {
+                if !needs_trace {
+                    if let Some(patch) = &slot.read_patch {
+                        let root = self.unit_read_patch_root(unit);
+                        return self.verify_patch(&root, patch);
+                    }
+                    return Ok(true);
+                }
+                let backend = self.read_patch_backend();
+                match read_patch_status_allows_replay(
+                    &slot.read_patch_status,
+                    self.read_patch_mode,
+                    backend,
+                ) {
+                    ReplayPolicy::SkipPhase2 => Ok(true),
+                    ReplayPolicy::MustReexecute => Ok(false),
+                    ReplayPolicy::VerifyBlob => {
+                        let Some(patch) = &slot.read_patch else {
+                            return Ok(false);
+                        };
+                        let root = self.unit_read_patch_root(unit);
+                        self.verify_patch(&root, patch)
+                    }
+                }
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn verify_shared_entry_patch(&mut self, unit: usize, patch: &ReadPatch) -> Result<bool> {
+        if self.graph().pkg(unit).registry.is_none() {
+            let pkg_dir = self.graph().pkg(unit).manifest.dir.clone();
+            let ws_root = self.plan.inputs.workspace_root.clone();
+            if let Some(expanded) = expand_pkg_patch_to_ws(patch, &pkg_dir, &ws_root) {
+                return self.verify_patch(&ws_root, &expanded);
+            }
+            if patch.entries.iter().any(|e| e.path().starts_with("<WS>/")) {
+                return Ok(false);
+            }
+        }
+        let root = self.unit_shared_read_patch_root(unit);
+        self.verify_patch(&root, patch)
+    }
+
+    fn shared_entry_read_patch_fresh(&mut self, unit: usize, entry: &Entry) -> Result<bool> {
+        if self.read_patch_mode == ReadPatchMode::Off {
+            return Ok(true);
+        }
+        let status = entry.read_patch_status();
+        let needs_trace = self.unit_needs_trace(unit);
+        match status {
+            "off" | "truncated" => Ok(false),
+            "verified" => {
+                let Some(patch) = entry.read_patch() else {
+                    return Ok(false);
+                };
+                self.verify_shared_entry_patch(unit, patch)
+            }
+            "untraced" | "" => {
+                if !needs_trace {
+                    if let Some(patch) = entry.read_patch() {
+                        return self.verify_shared_entry_patch(unit, patch);
+                    }
+                    return Ok(true);
+                }
+                let backend = self.read_patch_backend();
+                match read_patch_status_allows_replay(status, self.read_patch_mode, backend) {
+                    ReplayPolicy::SkipPhase2 => Ok(true),
+                    ReplayPolicy::MustReexecute => Ok(false),
+                    ReplayPolicy::VerifyBlob => {
+                        let Some(patch) = entry.read_patch() else {
+                            return Ok(false);
+                        };
+                        self.verify_shared_entry_patch(unit, patch)
+                    }
+                }
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Look a shared unit's pre up, re-keying each entry against current
-    /// inputs and the unit's own environment.
+    /// inputs and the unit's own environment, and verifying any recorded
+    /// `ReadPatch` against `pkg_dir` / `vendor_pkg_dir` before fetch/hit.
     fn lookup(&mut self, unit: usize) -> Result<Lookup> {
         let kind = self.kind(unit);
         let pre = self.pre[unit].clone();
         let store = self.store;
-        store.lookup(kind, &pre, &mut |entry| {
+        let found = store.lookup(kind, &pre, &mut |entry| {
             self.rekey(unit, entry).map(|(key, _, _)| key)
-        })
+        })?;
+        match found {
+            Lookup::Hit(entry) => {
+                if self.shared_entry_read_patch_fresh(unit, &entry)? {
+                    Ok(Lookup::Hit(entry))
+                } else {
+                    Ok(Lookup::OtherKey)
+                }
+            }
+            other => Ok(other),
+        }
     }
 
     fn kind(&self, unit: usize) -> Kind {
@@ -2133,6 +2463,9 @@ impl Coordinator<'_> {
             .into_iter()
             .collect(),
             action_key: format!("shared:{key}"),
+            read_patch_status: entry.read_patch_status.clone(),
+            read_patch_backend: entry.read_patch_backend.clone(),
+            read_patch: entry.read_patch.clone(),
         };
         self.write_slot(unit, &slot)?;
         self.directives[unit] = Some(directives);
@@ -2144,6 +2477,23 @@ impl Coordinator<'_> {
         self.store.touch_used(Kind::Run, &entry.bs_pre, &key);
         self.key[unit] = key.clone();
         self.reports[unit].key = key.clone();
+        self.reports[unit].read_patch_status = if self.read_patch_mode == ReadPatchMode::Off {
+            "off".to_string()
+        } else {
+            entry.read_patch_status.clone()
+        };
+        self.reports[unit].read_patch_entries = if self.read_patch_mode == ReadPatchMode::Off {
+            0
+        } else {
+            entry
+                .read_patch
+                .as_ref()
+                .map_or(0, |p| p.entries.len() as u32)
+        };
+        if !entry.read_patch_backend.is_empty() {
+            self.observed_read_patch_backend
+                .get_or_insert_with(|| entry.read_patch_backend.clone());
+        }
         self.facts[unit].result = Some("hit".to_string());
         self.facts[unit].from = Some(self.shared_from(unit, &key, &entry.producer));
         self.set(unit, Ev::SharedHit)?;
@@ -2162,6 +2512,15 @@ impl Coordinator<'_> {
             .map(|(name, file)| (name.clone(), file.blob.clone()))
             .collect();
         outputs.insert("diagnostics".to_string(), entry.diagnostics.blob.clone());
+        let slot_read_patch = match (&entry.read_patch, &self.graph().pkg(unit).registry) {
+            (Some(patch), None) => expand_pkg_patch_to_ws(
+                patch,
+                &self.graph().pkg(unit).manifest.dir,
+                &self.plan.inputs.workspace_root,
+            ),
+            (patch, Some(_)) => patch.clone(),
+            (None, None) => None,
+        };
         let slot = Slot {
             v: 1,
             pre: self.pre[unit].clone(),
@@ -2170,6 +2529,9 @@ impl Coordinator<'_> {
             key: key.clone(),
             outputs,
             action_key: format!("shared:{key}"),
+            read_patch_status: entry.read_patch_status.clone(),
+            read_patch_backend: entry.read_patch_backend.clone(),
+            read_patch: slot_read_patch,
         };
         self.write_slot(unit, &slot)?;
         self.produced[unit] = Some(Produced {
@@ -2183,6 +2545,23 @@ impl Coordinator<'_> {
         self.key[unit] = key.clone();
         self.reports[unit].key = key.clone();
         self.reports[unit].stable_path_eligible = stable;
+        self.reports[unit].read_patch_status = if self.read_patch_mode == ReadPatchMode::Off {
+            "off".to_string()
+        } else {
+            entry.read_patch_status.clone()
+        };
+        self.reports[unit].read_patch_entries = if self.read_patch_mode == ReadPatchMode::Off {
+            0
+        } else {
+            entry
+                .read_patch
+                .as_ref()
+                .map_or(0, |p| p.entries.len() as u32)
+        };
+        if !entry.read_patch_backend.is_empty() {
+            self.observed_read_patch_backend
+                .get_or_insert_with(|| entry.read_patch_backend.clone());
+        }
         self.facts[unit].result = Some("hit".to_string());
         self.facts[unit].from = Some(self.shared_from(unit, &key, &entry.producer));
         self.set(unit, Ev::SharedHit)
@@ -3011,6 +3390,10 @@ impl Coordinator<'_> {
                 return Ok(false);
             }
         }
+        if !self.slot_read_patch_fresh(unit, &slot)? {
+            return Ok(false);
+        }
+        let graph = &self.plan.graph;
         if is_run {
             let text = std::fs::read(self.side_path(unit, "directives")).unwrap_or_default();
             let pkg = graph.pkg(unit).manifest.name.clone();
@@ -3042,6 +3425,22 @@ impl Coordinator<'_> {
         self.reports[unit].key = slot.key;
         self.reports[unit].fresh = true;
         self.reports[unit].stable_path_eligible = self.stable_eligible(unit, &manifest);
+        self.reports[unit].read_patch_status = if self.read_patch_mode == ReadPatchMode::Off {
+            "off".to_string()
+        } else {
+            slot.read_patch_status.clone()
+        };
+        self.reports[unit].read_patch_entries = if self.read_patch_mode == ReadPatchMode::Off {
+            0
+        } else {
+            slot.read_patch
+                .as_ref()
+                .map_or(0, |p| p.entries.len() as u32)
+        };
+        if !slot.read_patch_backend.is_empty() {
+            self.observed_read_patch_backend
+                .get_or_insert_with(|| slot.read_patch_backend.clone());
+        }
         Ok(true)
     }
 
@@ -3193,6 +3592,18 @@ impl Coordinator<'_> {
             Some(claim) => vec![claim.inheritable().map_err(io("build.shared_claim"))?],
             None => Vec::new(),
         };
+        let read_patch = if self.unit_needs_trace(unit) {
+            self.read_patch_mode
+        } else {
+            ReadPatchMode::Off
+        };
+        let read_patch_root =
+            (read_patch != ReadPatchMode::Off).then(|| self.unit_read_patch_root(unit));
+        let read_patch_allowed_ro = if read_patch != ReadPatchMode::Off {
+            self.unit_read_patch_allowed_ro(unit, is_run)
+        } else {
+            Vec::new()
+        };
         Ok(Job::Exec(Box::new(ExecJob {
             unit,
             spec: ActionSpec {
@@ -3211,11 +3622,17 @@ impl Coordinator<'_> {
             base_env: if is_run || self.scope[unit] == Scope::Portable {
                 BTreeMap::new()
             } else {
-                self.plan.caller_env.clone()
+                let mut env = self.plan.caller_env.clone();
+                xqua_os::env_remove(&mut env, "PWD");
+                xqua_os::env_remove(&mut env, "OLDPWD");
+                env
             },
             scratch: shared.then(|| self.store.use_scratch(&self.pre[unit])),
             inherit,
             sandbox: self.unit_policy(unit, is_run),
+            read_patch,
+            read_patch_allowed_ro,
+            read_patch_root,
         })))
     }
 
@@ -3425,8 +3842,8 @@ impl Coordinator<'_> {
         let engine_dir = self.layout.engine_dir.clone();
         let vendor_dir = graph.pkg(unit).registry.as_ref().map(|r| r.dir.clone());
         let store = self.store;
-        let mut racy = t0.is_empty();
-        let mut racy_vendor = false;
+        let racy = std::cell::Cell::new(t0.is_empty());
+        let racy_vendor = std::cell::Cell::new(false);
         let mut racy_vendor_dep = false;
         let mut window = |path: &Path, stat: &Stat| {
             if path.starts_with(&engine_dir) || store.in_published_root(path) {
@@ -3437,9 +3854,9 @@ impl Coordinator<'_> {
                 return;
             }
             if in_vendor {
-                racy_vendor = true;
+                racy_vendor.set(true);
             } else {
-                racy = true;
+                racy.set(true);
             }
         };
         let mut manifest: BTreeMap<String, String> = BTreeMap::new();
@@ -3615,7 +4032,7 @@ impl Coordinator<'_> {
                     if let Some(st) = clock::stat(&candidate).map_err(io("engine.hash"))?
                         && window_racy(&st, t0)
                     {
-                        racy = true;
+                        racy.set(true);
                     }
                 }
             }
@@ -3651,9 +4068,91 @@ impl Coordinator<'_> {
             self.key[unit] = key;
             self.reports[unit].stable_path_eligible = self.stable_eligible(unit, &manifest);
         }
-        let racy_vendor = racy_vendor || racy_vendor_dep;
+        let needs_trace = self.unit_needs_trace(unit);
+        let (slot_rp_status, slot_rp_backend, slot_read_patch, mut shared_read_patch) = if self
+            .read_patch_mode
+            == ReadPatchMode::Off
+        {
+            ("off".to_string(), "off".to_string(), None, None)
+        } else if !needs_trace {
+            (String::new(), String::new(), None, None)
+        } else {
+            let patch = if !record.read_patch_blob.is_empty() {
+                let blob_key = BlobKey::parse(record.read_patch_blob.clone())?;
+                let bytes = self.cas.get_blob(&blob_key)?;
+                let parsed: ReadPatch = serde_json::from_slice(&bytes)
+                    .map_err(|e| Error::invariant("readpatch.corrupt", e.to_string()))?;
+                Some(parsed)
+            } else {
+                None
+            };
+            let rp_root = self.unit_read_patch_root(unit);
+            if let Some(ref p) = patch {
+                if p.racy {
+                    if vendor_dir.as_ref().is_some_and(|v| &rp_root == v) {
+                        racy_vendor.set(true);
+                    } else {
+                        racy.set(true);
+                    }
+                }
+                for rp_entry in &p.entries {
+                    match rp_entry {
+                        ReadPatchEntry::File { path, .. } | ReadPatchEntry::Dir { path, .. } => {
+                            let full = rp_root.join(path);
+                            match clock::stat(&full).map_err(io("engine.hash"))? {
+                                Some(st) => window(&full, &st),
+                                None => {
+                                    if vendor_dir.as_ref().is_some_and(|v| full.starts_with(v)) {
+                                        racy_vendor.set(true);
+                                    } else {
+                                        racy.set(true);
+                                    }
+                                }
+                            }
+                        }
+                        ReadPatchEntry::DirExists { .. }
+                        | ReadPatchEntry::Symlink { .. }
+                        | ReadPatchEntry::Absent { .. } => {}
+                    }
+                }
+            }
+            let shared_patch = if shared && graph.pkg(unit).registry.is_none() {
+                match patch.as_ref() {
+                    Some(p) => {
+                        let canon_ws = xqua_os::simplify_windows_verbatim(
+                            std::fs::canonicalize(&self.plan.inputs.workspace_root)
+                                .unwrap_or_else(|_| self.plan.inputs.workspace_root.clone()),
+                        );
+                        let canon_pkg = xqua_os::simplify_windows_verbatim(
+                            std::fs::canonicalize(&graph.pkg(unit).manifest.dir)
+                                .unwrap_or_else(|_| graph.pkg(unit).manifest.dir.clone()),
+                        );
+                        match relativize_ws_patch_to_pkg(p, &canon_ws, &canon_pkg) {
+                            Some(rel_patch) => Some(rel_patch),
+                            None => {
+                                outside_pkg = true;
+                                None
+                            }
+                        }
+                    }
+                    None => None,
+                }
+            } else {
+                patch.clone()
+            };
+            (
+                record.read_patch_status.clone(),
+                record.read_patch_backend.clone(),
+                patch,
+                shared_patch,
+            )
+        };
+        let racy = racy.get();
+        let racy_vendor = racy_vendor.get() || racy_vendor_dep;
         self.reports[unit].key = self.key[unit].clone();
         self.reports[unit].racy = racy;
+        let rp_truncated = needs_trace && slot_rp_status == "truncated";
+        let rp_outside_root = slot_read_patch.as_ref().is_some_and(|p| p.outside_root);
         let slot = Slot {
             v: 1,
             pre: self.pre[unit].clone(),
@@ -3662,6 +4161,9 @@ impl Coordinator<'_> {
             key: self.key[unit].clone(),
             outputs,
             action_key: record.key.clone(),
+            read_patch_status: slot_rp_status.clone(),
+            read_patch_backend: slot_rp_backend.clone(),
+            read_patch: slot_read_patch,
         };
         if !shared {
             if racy {
@@ -3673,10 +4175,16 @@ impl Coordinator<'_> {
             return Ok(None);
         }
         let absent = is_run && slot.manifest.values().any(|digest| digest == ABSENT);
-        let withheld = if racy {
+        let withheld = if self.read_patch_mode == ReadPatchMode::Off {
+            Some("withheld:readpatch_off")
+        } else if racy {
             Some("withheld:racy")
         } else if racy_vendor {
             Some("withheld:racy_vendor")
+        } else if rp_truncated {
+            Some("withheld:readpatch_truncated")
+        } else if rp_outside_root {
+            Some("withheld:outside_root")
         } else if outside_pkg {
             Some("withheld:outside_pkg")
         } else if env_checkout_leak {
@@ -3728,6 +4236,9 @@ impl Coordinator<'_> {
                 producer: self.producer.clone(),
                 created_ms,
                 bytes: 0,
+                read_patch_status: slot_rp_status,
+                read_patch_backend: slot_rp_backend,
+                read_patch: shared_read_patch.take(),
             };
             self.pending_slot[unit] = Some(slot);
             return Ok(Some(Job::Publish {
@@ -3767,6 +4278,9 @@ impl Coordinator<'_> {
             producer: self.producer.clone(),
             created_ms,
             bytes: 0,
+            read_patch_status: slot_rp_status,
+            read_patch_backend: slot_rp_backend,
+            read_patch: shared_read_patch.take(),
         };
         let srcs = self.output_paths(unit);
         // The compile is done for its consumers; publication runs beside them.
@@ -3880,6 +4394,172 @@ fn resolve_within_ws_clippy(path: &Path, canon_pkg: &Path, canon_ws: &Path) -> O
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect();
     Some(format!("<WS>/{}", parts.join("/")))
+}
+
+fn relativize_ws_rel_to_pkg(ws_rel: &str, canon_ws: &Path, canon_pkg: &Path) -> Option<String> {
+    let joined = if ws_rel == "." {
+        canon_ws.to_path_buf()
+    } else {
+        canon_ws.join(ws_rel)
+    };
+    let clean = xqua_os::simplify_windows_verbatim(lexical_clean(&joined));
+    let rel = clean.strip_prefix(canon_pkg).ok()?;
+    if rel.as_os_str().is_empty() {
+        return Some(".".to_string());
+    }
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    Some(parts.join("/"))
+}
+
+fn relativize_ws_patch_to_pkg(
+    patch: &ReadPatch,
+    canon_ws: &Path,
+    canon_pkg: &Path,
+) -> Option<ReadPatch> {
+    let mut entries = Vec::with_capacity(patch.entries.len());
+    for entry in &patch.entries {
+        let converted = match entry {
+            ReadPatchEntry::File { path, blob } => {
+                if let Some(pkg_rel) = relativize_ws_rel_to_pkg(path, canon_ws, canon_pkg) {
+                    ReadPatchEntry::File {
+                        path: pkg_rel,
+                        blob: blob.clone(),
+                    }
+                } else if matches!(path.as_str(), "Cargo.toml" | "clippy.toml" | ".clippy.toml") {
+                    ReadPatchEntry::File {
+                        path: format!("<WS>/{path}"),
+                        blob: blob.clone(),
+                    }
+                } else {
+                    return None;
+                }
+            }
+            ReadPatchEntry::Absent { path } => {
+                if let Some(pkg_rel) = relativize_ws_rel_to_pkg(path, canon_ws, canon_pkg) {
+                    ReadPatchEntry::Absent { path: pkg_rel }
+                } else if matches!(
+                    path.as_str(),
+                    "libgcc_s.so.1" | "Cargo.toml" | "clippy.toml" | ".clippy.toml"
+                ) {
+                    ReadPatchEntry::Absent {
+                        path: format!("<WS>/{path}"),
+                    }
+                } else {
+                    return None;
+                }
+            }
+            ReadPatchEntry::Dir { path, digest } => ReadPatchEntry::Dir {
+                path: relativize_ws_rel_to_pkg(path, canon_ws, canon_pkg)?,
+                digest: digest.clone(),
+            },
+            ReadPatchEntry::DirExists { path } => {
+                if let Some(pkg_rel) = relativize_ws_rel_to_pkg(path, canon_ws, canon_pkg) {
+                    ReadPatchEntry::DirExists { path: pkg_rel }
+                } else if path == "." {
+                    ReadPatchEntry::DirExists {
+                        path: "<WS>/.".to_string(),
+                    }
+                } else {
+                    return None;
+                }
+            }
+            ReadPatchEntry::Symlink { path, target } => {
+                if Path::new(target).is_absolute() {
+                    return None;
+                }
+                let pkg_rel = relativize_ws_rel_to_pkg(path, canon_ws, canon_pkg)?;
+                let parent_in_pkg = Path::new(&pkg_rel).parent().unwrap_or(Path::new(""));
+                let target_clean = lexical_clean(&parent_in_pkg.join(target));
+                if target_clean.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir
+                            | std::path::Component::RootDir
+                            | std::path::Component::Prefix(_)
+                    )
+                }) {
+                    return None;
+                }
+                ReadPatchEntry::Symlink {
+                    path: pkg_rel,
+                    target: target.clone(),
+                }
+            }
+        };
+        entries.push(converted);
+    }
+    entries.sort();
+    Some(ReadPatch {
+        v: patch.v,
+        backend: patch.backend.clone(),
+        entries,
+        outside_root: patch.outside_root,
+        racy: patch.racy,
+    })
+}
+
+fn expand_pkg_rel_to_ws(pkg_rel: &str, prefix: &Path) -> String {
+    if let Some(ws_rel) = pkg_rel.strip_prefix("<WS>/") {
+        return ws_rel.to_string();
+    }
+    let joined = if pkg_rel == "." {
+        prefix.to_path_buf()
+    } else {
+        prefix.join(pkg_rel)
+    };
+    if joined.as_os_str().is_empty() {
+        return ".".to_string();
+    }
+    let parts: Vec<String> = joined
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    parts.join("/")
+}
+
+fn expand_pkg_patch_to_ws(patch: &ReadPatch, pkg_dir: &Path, ws_root: &Path) -> Option<ReadPatch> {
+    let canon_ws = xqua_os::simplify_windows_verbatim(
+        std::fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.to_path_buf()),
+    );
+    let canon_pkg = xqua_os::simplify_windows_verbatim(
+        std::fs::canonicalize(pkg_dir).unwrap_or_else(|_| pkg_dir.to_path_buf()),
+    );
+    let prefix = canon_pkg.strip_prefix(&canon_ws).ok()?;
+    let mut entries = Vec::with_capacity(patch.entries.len());
+    for entry in &patch.entries {
+        let converted = match entry {
+            ReadPatchEntry::File { path, blob } => ReadPatchEntry::File {
+                path: expand_pkg_rel_to_ws(path, prefix),
+                blob: blob.clone(),
+            },
+            ReadPatchEntry::Absent { path } => ReadPatchEntry::Absent {
+                path: expand_pkg_rel_to_ws(path, prefix),
+            },
+            ReadPatchEntry::Dir { path, digest } => ReadPatchEntry::Dir {
+                path: expand_pkg_rel_to_ws(path, prefix),
+                digest: digest.clone(),
+            },
+            ReadPatchEntry::DirExists { path } => ReadPatchEntry::DirExists {
+                path: expand_pkg_rel_to_ws(path, prefix),
+            },
+            ReadPatchEntry::Symlink { path, target } => ReadPatchEntry::Symlink {
+                path: expand_pkg_rel_to_ws(path, prefix),
+                target: target.clone(),
+            },
+        };
+        entries.push(converted);
+    }
+    entries.sort();
+    Some(ReadPatch {
+        v: patch.v,
+        backend: patch.backend.clone(),
+        entries,
+        outside_root: patch.outside_root,
+        racy: patch.racy,
+    })
 }
 
 /// Candidate `.clippy.toml` and `clippy.toml` paths along `pkg_dir..=workspace_root`
@@ -4212,5 +4892,91 @@ mod tests {
     fn test_empty_diag_blob_matches_empty_stream() {
         assert_eq!(empty_diag_blob(), xqua_cas::hash::blob_key(&[]));
         assert_eq!(empty_diag_blob().len(), 64);
+    }
+
+    #[test]
+    fn test_slot_backward_compat() {
+        let legacy = json!({
+            "v": 1,
+            "pre": "aa",
+            "manifest": {"src/lib.rs": "bb"},
+            "env_deps": {},
+            "key": "cc",
+            "outputs": {"rmeta": "dd"},
+            "action_key": "ee"
+        });
+        let slot: Slot = serde_json::from_value(legacy).unwrap();
+        assert_eq!(slot.v, 1);
+        assert!(slot.read_patch_status.is_empty());
+        assert!(slot.read_patch_backend.is_empty());
+        assert!(slot.read_patch.is_none());
+    }
+
+    #[test]
+    fn test_relativize_and_expand_read_patch_pkg_ws() {
+        let ws = Path::new("/ws");
+        let pkg = Path::new("/ws/crates/a");
+        let inside = ReadPatch {
+            v: 1,
+            backend: "seccomp-trace-v1".to_string(),
+            entries: vec![
+                ReadPatchEntry::DirExists {
+                    path: "crates/a".to_string(),
+                },
+                ReadPatchEntry::File {
+                    path: "crates/a/src/lib.rs".to_string(),
+                    blob: "11".repeat(32),
+                },
+                ReadPatchEntry::Symlink {
+                    path: "crates/a/src/link.rs".to_string(),
+                    target: "lib.rs".to_string(),
+                },
+            ],
+            outside_root: false,
+            racy: false,
+        };
+        let rel = relativize_ws_patch_to_pkg(&inside, ws, pkg).unwrap();
+        assert_eq!(
+            rel.entries,
+            vec![
+                ReadPatchEntry::DirExists {
+                    path: ".".to_string(),
+                },
+                ReadPatchEntry::File {
+                    path: "src/lib.rs".to_string(),
+                    blob: "11".repeat(32),
+                },
+                ReadPatchEntry::Symlink {
+                    path: "src/link.rs".to_string(),
+                    target: "lib.rs".to_string(),
+                },
+            ]
+        );
+        let expanded = expand_pkg_patch_to_ws(&rel, pkg, ws).unwrap();
+        assert_eq!(expanded, inside);
+
+        let outside = ReadPatch {
+            v: 1,
+            backend: "seccomp-trace-v1".to_string(),
+            entries: vec![ReadPatchEntry::File {
+                path: "schema.sql".to_string(),
+                blob: "22".repeat(32),
+            }],
+            outside_root: false,
+            racy: false,
+        };
+        assert!(relativize_ws_patch_to_pkg(&outside, ws, pkg).is_none());
+
+        let escaping_link = ReadPatch {
+            v: 1,
+            backend: "seccomp-trace-v1".to_string(),
+            entries: vec![ReadPatchEntry::Symlink {
+                path: "crates/a/src/bad.rs".to_string(),
+                target: "../../../schema.sql".to_string(),
+            }],
+            outside_root: false,
+            racy: false,
+        };
+        assert!(relativize_ws_patch_to_pkg(&escaping_link, ws, pkg).is_none());
     }
 }

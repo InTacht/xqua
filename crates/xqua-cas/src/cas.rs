@@ -980,8 +980,8 @@ impl<'a> Cas<'a> {
                 _ => {}
             }
         }
-        // Miss: scan every pack, sealed or not, under its shared lock.
-        for pack in self.list_packs()? {
+        // Miss: scan every pack, newest first, under its shared lock.
+        for pack in self.list_packs()?.into_iter().rev() {
             let _lock = lock_with(
                 fs,
                 &self.pack_lock_path(&pack),
@@ -1051,21 +1051,26 @@ impl<'a> Cas<'a> {
         // must not misalign the walk over the records behind it.
         let header_slot = bytes.len() >= PACK_HEADER_BYTES && bytes[4..36].iter().all(|&b| b == 0);
         let mut offset = if header_slot { PACK_HEADER_BYTES } else { 0 };
+        let mut found = None;
         while offset + 4 <= bytes.len() {
             let len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().ok()?) as usize;
             let key_start = offset + 4;
             let key_end = key_start + 32;
             let hash_end = key_end + 32;
-            let payload_end = hash_end.checked_add(len)?;
+            let Some(payload_end) = hash_end.checked_add(len) else {
+                break;
+            };
             if len > MAX_RECORD_BYTES || payload_end > bytes.len() {
-                return None;
+                break;
             }
-            if hex_encode(&bytes[key_start..key_end]) == target {
-                return Some((offset, len));
+            if hex_encode(&bytes[key_start..key_end]) == target
+                && (frame_valid_at(bytes, offset) || found.is_none())
+            {
+                found = Some((offset, len));
             }
             offset = payload_end;
         }
-        None
+        found
     }
 
     /// The key a frame at `offset` names, when its header is in bounds.
@@ -1112,11 +1117,20 @@ impl<'a> Cas<'a> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(Error::from_io("cas.pack_list", e)),
         };
-        Ok(entries
+        let mut packs: Vec<String> = entries
             .into_iter()
             .filter(|e| !e.is_dir && e.name.ends_with(".pack"))
             .map(|e| e.name.trim_end_matches(".pack").to_string())
-            .collect())
+            .collect();
+        packs.sort_by(|a, b| {
+            let num_a = a.strip_prefix('p').and_then(|s| s.parse::<u32>().ok());
+            let num_b = b.strip_prefix('p').and_then(|s| s.parse::<u32>().ok());
+            match (num_a, num_b) {
+                (Some(na), Some(nb)) => na.cmp(&nb),
+                _ => a.cmp(b),
+            }
+        });
+        Ok(packs)
     }
 
     // Roots.
@@ -2031,4 +2045,30 @@ fn pack_has_marked(bytes: &[u8], marked: &BTreeSet<String>) -> bool {
         offset = payload_end;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_scan_pack_returns_last_valid_frame() {
+        let key = "a".repeat(64);
+        let mut pack = encode_header(&[1u8; PACK_NONCE_BYTES]);
+        let old_frame = Cas::encode_frame(&key, b"old-record").expect("encode old");
+        let new_offset = pack.len() + old_frame.len();
+        let new_frame = Cas::encode_frame(&key, b"new-record").expect("encode new");
+        pack.extend_from_slice(&old_frame);
+        pack.extend_from_slice(&new_frame);
+        assert_eq!(
+            Cas::scan_pack(&pack, &key),
+            Some((new_offset, b"new-record".len()))
+        );
+        // Trailing partial frame does not hide the last valid frame.
+        pack.extend_from_slice(&old_frame[..10]);
+        assert_eq!(
+            Cas::scan_pack(&pack, &key),
+            Some((new_offset, b"new-record".len()))
+        );
+    }
 }

@@ -24,7 +24,7 @@ use xqua_mcp::{
     },
     truncate_utf8,
 };
-use xqua_os::{Error, Host, Result};
+use xqua_os::{Error, Host, ReadPatchMode, Result};
 use xqua_session::{SessionId, SessionKind, Sessions};
 use xqua_workspace::Workspaces;
 
@@ -279,6 +279,14 @@ impl CliMcpHandler {
         let base = opt_str(args, "base");
         let no_run = opt_bool(args, "no_run").unwrap_or(false);
         let via = opt_str(args, "via").unwrap_or_else(|| "native".to_string());
+        let read_patch = match opt_str(args, "read_patch") {
+            Some(raw) => Some(ReadPatchMode::parse(&raw).ok_or_else(|| {
+                ToolCallError::InvalidParams(format!(
+                    "invalid value `{raw}` for `read_patch`; allowed: auto, require, off"
+                ))
+            })?),
+            None => None,
+        };
         let extra_args = opt_str_vec(args, "extra_args");
 
         // M4: reject empty or leading-`-` package entries.
@@ -291,6 +299,11 @@ impl CliMcpHandler {
         }
 
         if op == "fix" {
+            if read_patch.is_some() {
+                return Err(ToolCallError::InvalidParams(
+                    "`read_patch` is not supported for op `fix`".to_string(),
+                ));
+            }
             if no_run {
                 return Err(ToolCallError::InvalidParams(
                     "`no_run` is not supported for op `fix`".to_string(),
@@ -388,6 +401,7 @@ impl CliMcpHandler {
                 affected,
                 base,
                 parse_error: None,
+                read_patch,
                 cwd: Some(call_cwd),
             };
             let (raw_data, exit) = build::run_bridge(&home, host, &cli)?;
@@ -554,6 +568,7 @@ impl CliMcpHandler {
                         outs: Vec::new(),
                         no_cache,
                         sandbox: None,
+                        read_patch: None,
                         network: false,
                         json: true,
                         command: gate_spec.argv.clone(),
@@ -660,7 +675,14 @@ impl CliMcpHandler {
         match op {
             "ls" | "status" | "doctor" => {
                 for key in [
-                    "task", "params", "dry_run", "no_cache", "session", "cwd", "jobs",
+                    "task",
+                    "params",
+                    "dry_run",
+                    "no_cache",
+                    "session",
+                    "cwd",
+                    "jobs",
+                    "read_patch",
                 ] {
                     if args.contains_key(key) {
                         return Err(ToolCallError::InvalidParams(format!(
@@ -704,7 +726,14 @@ impl CliMcpHandler {
                 }
             }
             "task_ls" => {
-                for key in ["task", "params", "dry_run", "no_cache", "jobs"] {
+                for key in [
+                    "task",
+                    "params",
+                    "dry_run",
+                    "no_cache",
+                    "jobs",
+                    "read_patch",
+                ] {
                     if args.contains_key(key) {
                         return Err(ToolCallError::InvalidParams(format!(
                             "`{key}` is not supported for xqua_workspace op `task_ls`"
@@ -733,6 +762,14 @@ impl CliMcpHandler {
                 let dry_run = opt_bool(args, "dry_run").unwrap_or(false);
                 let no_cache = opt_bool(args, "no_cache").unwrap_or(false);
                 let jobs = opt_usize(args, "jobs").map(|j| j as u32);
+                let read_patch = match opt_str(args, "read_patch") {
+                    Some(raw) => Some(ReadPatchMode::parse(&raw).ok_or_else(|| {
+                        ToolCallError::InvalidParams(format!(
+                            "invalid value `{raw}` for `read_patch`; allowed: auto, require, off"
+                        ))
+                    })?),
+                    None => None,
+                };
                 let parsed_params = parse_mcp_task_params(args.get("params"))?;
 
                 Ok((|| {
@@ -754,6 +791,7 @@ impl CliMcpHandler {
                             dry_run,
                             no_cache,
                             jobs,
+                            read_patch,
                             json: true,
                             excerpt_budget: detail.excerpt_budget(),
                         },
@@ -896,6 +934,7 @@ fn validate_build_extra_args(
         "--help",
         "--sandbox",
         "--network",
+        "--read-patch",
         "--manifest-path",
         "--target-dir",
         "-V",
@@ -908,6 +947,7 @@ fn validate_build_extra_args(
         "--base=",
         "--progress=",
         "--sandbox=",
+        "--read-patch=",
         "--manifest-path=",
         "--target-dir=",
     ];

@@ -11,3 +11,4 @@ mod fs;
 pub use clock::SimClock;
 pub use fault::SimFaults;
 pub use fs::{SimFs, Suffix};
+pub use xqua_os::{ReadPatchBackend, ReadPatchProbe};

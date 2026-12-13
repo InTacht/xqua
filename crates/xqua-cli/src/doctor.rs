@@ -185,6 +185,14 @@ pub fn run_in(
         checks.push(check("copy_fallback", true, detail));
     }
 
+    let rp = host.fs.read_patch_probe();
+    let rp_detail = if rp.detail.is_empty() {
+        rp.backend.label().to_string()
+    } else {
+        format!("{} ({})", rp.backend.label(), rp.detail)
+    };
+    checks.push(check("read_patch", true, rp_detail));
+
     let all_ok = checks.iter().all(|entry| entry.ok);
     let data = json!({
         "home": home.root().display().to_string(),

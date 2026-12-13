@@ -90,6 +90,9 @@ fn test_bridge_lock_order() {
             inherit: Vec::new(),
             sandbox: None,
             sink: Box::new(NullSink),
+            read_patch: xqua_os::ReadPatchMode::Auto,
+            read_patch_allowed_ro: Vec::new(),
+            read_patch_root: None,
         })
         .expect("execution under 21 and 27");
     assert_eq!(outcome.record().outcome, ProcessOutcome::Exited { exit: 0 });
@@ -214,6 +217,9 @@ fn test_bridge_lock_order_real_path() {
                 inherit: Vec::new(),
                 sandbox: None,
                 sink: Box::new(NullSink),
+                read_patch: xqua_os::ReadPatchMode::Auto,
+                read_patch_allowed_ro: Vec::new(),
+                read_patch_root: None,
             })
             .expect("cargo under 21 and 27");
         assert_eq!(

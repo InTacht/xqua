@@ -19,6 +19,7 @@
 mod action;
 mod diag;
 mod policy;
+mod readpatch;
 mod result;
 mod scheduler;
 mod tree;
@@ -33,7 +34,14 @@ pub use diag::{
     MAX_SUGGESTION_BYTES, TestFailureDiff, compress_diagnostics, compress_diagnostics_ranked,
     parse_libtest_failure_diffs, strip_ansi_escapes, truncate_utf8_bytes,
 };
-pub use policy::{inflight_ok, replay_ok};
+pub use policy::{inflight_ok, inflight_read_patch_ok, replay_ok};
+pub use readpatch::{
+    CROSS_DEV_MARGIN_NS, CaptureClock, CapturedReadPatch, DirDigestResult, MARGIN_NS,
+    MAX_DIR_ENTRIES_HASH, MAX_READPATCH_ENTRIES, MAX_SYMLINK_DEPTH, NormalizeConfig,
+    READ_PATCH_VERSION, READPATCH_DIR_DOMAIN, ReadPatch, ReadPatchEntry, ReadPatchVerification,
+    ReplayPolicy, hash_dir_listing, hash_regular_file_blob, materialize_read_patch,
+    read_patch_status_allows_replay, verify_read_patch,
+};
 pub use result::{ResultRecord, load_result, store_result};
 pub use scheduler::{
     CancelToken, EphemeralOutcome, EphemeralRequest, EphemeralStdio, IN_ACTION_ENV, Outcome,

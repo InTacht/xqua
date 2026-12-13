@@ -159,6 +159,15 @@ impl PreparedSandbox {
         self.sbpl.as_deref()
     }
 
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn ruleset_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        self.ruleset.as_ref().map(|fd| fd.as_raw_fd())
+    }
+
     /// True when Windows Job Object UI and exception restrictions should be
     /// applied to the spawned process.
     pub fn restrict_job(&self) -> bool {

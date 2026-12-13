@@ -8,7 +8,7 @@ use std::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -20,11 +20,13 @@ use std::{
 
 use serde_json::{Value, json};
 use xqua_build::{
-    ActionSpec, Budget, CancelToken, Outcome, RunRequest, Scheduler, Sink, Stream, inflight_ok,
-    replay_ok,
+    ActionSpec, Budget, CancelToken, DirDigestResult, Outcome, ReadPatch, ReadPatchVerification,
+    ReplayPolicy, RunRequest, Scheduler, Sink, Stream, hash_dir_listing, hash_regular_file_blob,
+    inflight_ok, inflight_read_patch_ok, read_patch_status_allows_replay, replay_ok,
+    verify_read_patch,
 };
 use xqua_home::{Home, RealEnv};
-use xqua_os::{Error, Host, Result, SandboxPolicy};
+use xqua_os::{Error, Host, ReadPatchBackend, ReadPatchMode, Result, SandboxPolicy};
 use xqua_record::EventLog;
 
 use crate::proto::{
@@ -48,13 +50,19 @@ pub fn serve() -> i32 {
             return error.exit;
         }
     };
-    match run(&home, &host) {
+    match run(&home, &host, std::env::current_exe().ok()) {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("xquad: {}: {}", error.code, error.message);
             error.exit
         }
     }
+}
+
+/// Serve `xquad` in-process for an already-resolved home with an explicit
+/// action supervisor executable (used by CLI integration tests).
+pub fn serve_in(home: &Home, host: &Host<'_>, supervisor: Option<PathBuf>) -> Result<()> {
+    run(home, host, supervisor)
 }
 
 /// The path of the daemon socket under `home`.
@@ -114,6 +122,7 @@ struct Job {
     token: CancelToken,
     done: mpsc::Sender<JobOutcome>,
     sandbox: Option<SandboxPolicy>,
+    read_patch: ReadPatchMode,
 }
 
 /// Everything about one action key, guarded by a single mutex: whether it is
@@ -131,6 +140,10 @@ struct JobState {
     finished_ms: u64,
     /// Policy this execution was started with. `None` does not constrain attach.
     policy: Option<SandboxPolicy>,
+    /// Read-patch mode this execution was started with.
+    read_patch: ReadPatchMode,
+    /// Working directory this execution was started with.
+    workdir: PathBuf,
     /// Waiters that must not receive this execution's result.
     idle_waiters: Vec<mpsc::Sender<()>>,
 }
@@ -145,6 +158,7 @@ struct Shared {
     queued: AtomicU32,
     jobs: Mutex<BTreeMap<String, JobState>>,
     queue: Mutex<VecDeque<Job>>,
+    supervisor: Option<PathBuf>,
 }
 
 fn now_ms() -> u64 {
@@ -161,7 +175,7 @@ fn prune_jobs(jobs: &mut BTreeMap<String, JobState>) {
     });
 }
 
-fn run(home: &Home, host: &Host<'_>) -> Result<()> {
+fn run(home: &Home, host: &Host<'_>, supervisor: Option<PathBuf>) -> Result<()> {
     let fs = host.fs;
     fs.create_dir_all(&home.run_dir())
         .map_err(|e| Error::from_io("daemon.run_dir", e))?;
@@ -218,6 +232,7 @@ fn run(home: &Home, host: &Host<'_>) -> Result<()> {
         queued: AtomicU32::new(0),
         jobs: Mutex::new(BTreeMap::new()),
         queue: Mutex::new(VecDeque::new()),
+        supervisor,
     });
     {
         let dispatcher = Arc::clone(&shared);
@@ -304,7 +319,7 @@ fn run_job(shared: Arc<Shared>, job: Job) {
     let mut scheduler = Scheduler::new(&home, &host, budget);
     // Re-execute xquad as the action supervisor so killing the daemon takes the
     // whole action tree with it.
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = shared.supervisor.clone() {
         scheduler = scheduler.with_supervisor(exe);
     }
     let sink = Box::new(FrameSink {
@@ -324,6 +339,9 @@ fn run_job(shared: Arc<Shared>, job: Job) {
         inherit: Vec::new(),
         sandbox: job.sandbox.clone(),
         sink,
+        read_patch: job.read_patch,
+        read_patch_allowed_ro: Vec::new(),
+        read_patch_root: None,
     };
     let outcome = scheduler.execute(request);
     let message = match outcome {
@@ -446,9 +464,11 @@ fn handle(stream: UnixStream, shared: Arc<Shared>) {
                 checkout,
                 no_cache,
                 sandbox,
+                read_patch,
             } => {
                 submit(
                     *spec, workdir, session, checkout, no_cache, writer, shared, sandbox,
+                    read_patch,
                 );
                 break;
             }
@@ -534,8 +554,16 @@ fn submit(
     writer: Arc<Mutex<UnixStream>>,
     shared: Arc<Shared>,
     sandbox: Option<SandboxPolicy>,
+    read_patch: Option<ReadPatchMode>,
 ) {
     let host = Host::real();
+    let read_patch = read_patch.unwrap_or_else(|| {
+        shared
+            .home
+            .config(&host)
+            .map(|config| config.build_read_patch)
+            .unwrap_or_default()
+    });
     let scheduler = Scheduler::new(
         &shared.home,
         &host,
@@ -566,21 +594,48 @@ fn submit(
         };
         prune_jobs(&mut jobs);
         if let Some(state) = jobs.get_mut(&key) {
-            let cached = state.result.as_ref().is_some_and(|result| match result {
-                Ok(record) => {
-                    record.outcome.is_replayable()
+            let candidate = state.result.as_ref().and_then(|result| match result {
+                Ok(record)
+                    if record.outcome.is_replayable()
                         && replay_ok(record, sandbox.as_ref())
-                        && (!no_cache || state.started_ms >= request_wall_ms)
+                        && (!no_cache || state.started_ms >= request_wall_ms) =>
+                {
+                    Some(record.clone())
                 }
-                Err(_) => false,
+                _ => None,
             });
-            if cached {
-                let result = state.result.clone().expect("cached result");
+            if let Some(record) = candidate {
                 drop(jobs);
-                deliver(&writer, result);
-                return;
+                match verify_cached_record(&shared.home, &host, &record, read_patch, &workdir) {
+                    Ok(true) => {
+                        deliver(&writer, Ok(record));
+                        return;
+                    }
+                    Ok(false) => {
+                        if let Ok(mut jobs) = shared.jobs.lock()
+                            && let Some(state) = jobs.get_mut(&key)
+                            && matches!(
+                                &state.result,
+                                Some(Ok(r))
+                                    if r.started_at == record.started_at
+                                        && r.ended_at == record.ended_at
+                            )
+                        {
+                            state.result = None;
+                        }
+                        continue;
+                    }
+                    Err(error) => {
+                        let _ = send_error(&writer, &error.code, &error.message);
+                        return;
+                    }
+                }
             }
-            if state.running && inflight_ok(state.policy.as_ref(), sandbox.as_ref()) {
+            if state.running
+                && state.workdir == workdir
+                && inflight_ok(state.policy.as_ref(), sandbox.as_ref())
+                && inflight_read_patch_ok(state.read_patch, read_patch)
+            {
                 let (sender, receiver) = mpsc::channel();
                 state.waiters.push(sender);
                 state.subscribers.push(Arc::clone(&writer));
@@ -620,6 +675,8 @@ fn submit(
                 started_ms: 0,
                 finished_ms: 0,
                 policy: sandbox.clone(),
+                read_patch,
+                workdir: workdir.clone(),
                 idle_waiters: Vec::new(),
             },
         );
@@ -641,6 +698,7 @@ fn submit(
                 token,
                 done,
                 sandbox: sandbox.clone(),
+                read_patch,
             });
         }
         match receiver.recv_timeout(Duration::from_secs(3600)) {
@@ -650,6 +708,65 @@ fn submit(
             }
         }
         return;
+    }
+}
+
+fn verify_cached_record(
+    home: &Home,
+    host: &Host<'_>,
+    record: &xqua_build::ResultRecord,
+    mode: ReadPatchMode,
+    workdir: &Path,
+) -> Result<bool> {
+    if mode == ReadPatchMode::Off {
+        return Ok(true);
+    }
+    let policy = match record.read_patch_status.as_str() {
+        "verified" => ReplayPolicy::VerifyBlob,
+        "untraced" | "" if mode == ReadPatchMode::Auto => {
+            let backend = if std::env::current_exe().is_ok() {
+                host.fs.read_patch_probe().backend
+            } else {
+                ReadPatchBackend::Unsupported
+            };
+            read_patch_status_allows_replay(&record.read_patch_status, mode, backend)
+        }
+        other => read_patch_status_allows_replay(other, mode, ReadPatchBackend::Unsupported),
+    };
+    match policy {
+        ReplayPolicy::SkipPhase2 => Ok(true),
+        ReplayPolicy::MustReexecute => Ok(false),
+        ReplayPolicy::VerifyBlob => {
+            if record.read_patch_blob.is_empty() {
+                return Ok(false);
+            }
+            let key = xqua_cas::BlobKey::parse(record.read_patch_blob.clone()).map_err(|e| {
+                Error::invariant(
+                    "readpatch.corrupt",
+                    format!("invalid read_patch_blob: {}", e.message),
+                )
+            })?;
+            let cas = xqua_cas::Cas::new(home, host);
+            let bytes = match cas.get_blob(&key) {
+                Ok(bytes) => bytes,
+                Err(e) if e.code == "cas.missing" => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            let patch: ReadPatch = serde_json::from_slice(&bytes)
+                .map_err(|e| Error::invariant("readpatch.corrupt", e.to_string()))?;
+            let verification = verify_read_patch(
+                workdir,
+                &patch,
+                &mut |path| hash_regular_file_blob(path),
+                &mut |path| match hash_dir_listing(path) {
+                    Ok(DirDigestResult::Digest(digest)) => Ok(Some(digest)),
+                    Ok(DirDigestResult::Truncated) => Ok(None),
+                    Err(e) if e.code == "io.not_found" => Ok(None),
+                    Err(e) => Err(e),
+                },
+            )?;
+            Ok(verification == ReadPatchVerification::Fresh)
+        }
     }
 }
 
@@ -759,6 +876,7 @@ mod tests {
             queued: AtomicU32::new(0),
             jobs: Mutex::new(BTreeMap::new()),
             queue: Mutex::new(VecDeque::new()),
+            supervisor: None,
         })
     }
 
@@ -792,7 +910,37 @@ mod tests {
             host: "h".to_string(),
             sandbox: String::new(),
             network: false,
+            read_patch_status: String::new(),
+            read_patch_backend: String::new(),
+            read_patch_blob: String::new(),
+            read_patch_entries: 0,
         }
+    }
+
+    fn verified_record(home: &Home, workdir: &Path, file_rel: &str) -> xqua_build::ResultRecord {
+        let host = Host::real();
+        let cas = xqua_cas::Cas::new(home, &host);
+        let blob = hash_regular_file_blob(&workdir.join(file_rel))
+            .expect("hash")
+            .expect("file");
+        let patch = ReadPatch {
+            v: xqua_build::READ_PATCH_VERSION,
+            backend: "seccomp-trace-v1".to_string(),
+            entries: vec![xqua_build::ReadPatchEntry::File {
+                path: file_rel.to_string(),
+                blob,
+            }],
+            outside_root: false,
+            racy: false,
+        };
+        let bytes = xqua_cas::canonical_json(&patch).expect("json");
+        let patch_blob = cas.put_blob(&bytes).expect("put patch blob");
+        let mut rec = record();
+        rec.read_patch_status = "verified".to_string();
+        rec.read_patch_backend = "seccomp-trace-v1".to_string();
+        rec.read_patch_blob = patch_blob.as_str().to_string();
+        rec.read_patch_entries = 1;
+        rec
     }
 
     fn key_of(home: &Home, spec: &ActionSpec) -> String {
@@ -829,6 +977,8 @@ mod tests {
                 started_ms: 1,
                 finished_ms: 0,
                 policy: None,
+                read_patch: ReadPatchMode::Auto,
+                workdir: dir.clone(),
                 idle_waiters: Vec::new(),
             },
         );
@@ -844,6 +994,7 @@ mod tests {
                 false,
                 writer,
                 shared_for_submit,
+                None,
                 None,
             )
         });
@@ -884,12 +1035,15 @@ mod tests {
         assert_eq!(result["type"].as_str(), Some("result"));
     }
 
-    /// A completion stored before a request arrives is returned immediately.
+    /// A completion stored before a request arrives is returned immediately
+    /// when its `ReadPatch` verifies fresh.
     #[test]
     fn test_completed_result_is_returned() {
         let (dir, home, spec) = fixture("completed");
+        std::fs::write(dir.join("input.txt"), b"v1").expect("write");
         let shared = shared(home.clone());
         let key = key_of(&home, &spec);
+        let rec = verified_record(&home, &dir, "input.txt");
         shared.jobs.lock().unwrap().insert(
             key,
             JobState {
@@ -897,10 +1051,12 @@ mod tests {
                 token: None,
                 waiters: Vec::new(),
                 subscribers: Vec::new(),
-                result: Some(Ok(record())),
+                result: Some(Ok(rec)),
                 started_ms: 1,
                 finished_ms: now_ms(),
                 policy: None,
+                read_patch: ReadPatchMode::Auto,
+                workdir: dir.clone(),
                 idle_waiters: Vec::new(),
             },
         );
@@ -915,9 +1071,151 @@ mod tests {
             writer,
             shared,
             None,
+            None,
         );
         let result = read_frame(&mut client).expect("result");
         assert_eq!(result["type"].as_str(), Some("result"));
+    }
+
+    /// A 60s cached `JobState.result` is invalidated when an observed
+    /// `ReadPatch` file mutates, queuing a fresh execution instead of replaying.
+    #[test]
+    fn test_cached_result_invalidated_on_readpatch_mutation() {
+        let (dir, home, spec) = fixture("rp-ttl-invalidate");
+        std::fs::write(dir.join("secret.txt"), b"v1").expect("write v1");
+        let shared = shared(home.clone());
+        let key = key_of(&home, &spec);
+        let rec = verified_record(&home, &dir, "secret.txt");
+        shared.jobs.lock().unwrap().insert(
+            key.clone(),
+            JobState {
+                running: false,
+                token: None,
+                waiters: Vec::new(),
+                subscribers: Vec::new(),
+                result: Some(Ok(rec)),
+                started_ms: 1,
+                finished_ms: now_ms(),
+                policy: None,
+                read_patch: ReadPatchMode::Auto,
+                workdir: dir.clone(),
+                idle_waiters: Vec::new(),
+            },
+        );
+        std::fs::write(dir.join("secret.txt"), b"v2").expect("mutate v2");
+        let (server, mut client) = UnixStream::pair().expect("pair");
+        let writer = Arc::new(Mutex::new(server));
+        let shared_for_submit = Arc::clone(&shared);
+        let handle = thread::spawn(move || {
+            submit(
+                spec,
+                dir,
+                "s".to_string(),
+                "c".to_string(),
+                false,
+                writer,
+                shared_for_submit,
+                None,
+                Some(ReadPatchMode::Auto),
+            )
+        });
+        let queued = read_frame(&mut client).expect("queued");
+        assert_eq!(
+            queued["type"].as_str(),
+            Some("queued"),
+            "mutated ReadPatch must miss 60s cache and queue fresh execution"
+        );
+        // Drain the queued job so the submit thread terminates cleanly.
+        let job = pop_fair(&shared).expect("queued job");
+        let _ = job.done.send(Ok(record()));
+        handle.join().expect("submit");
+    }
+
+    /// An in-flight `off` read-patch execution or different `workdir` must not
+    /// be attached by an `auto` request.
+    #[test]
+    fn test_incompatible_read_patch_or_workdir_not_attached() {
+        let (dir, home, spec) = fixture("rp-no-attach");
+        let shared = shared(home.clone());
+        let key = key_of(&home, &spec);
+        shared.jobs.lock().unwrap().insert(
+            key.clone(),
+            JobState {
+                running: true,
+                token: Some(CancelToken::new()),
+                waiters: Vec::new(),
+                subscribers: Vec::new(),
+                result: None,
+                started_ms: 1,
+                finished_ms: 0,
+                policy: None,
+                read_patch: ReadPatchMode::Off,
+                workdir: dir.clone(),
+                idle_waiters: Vec::new(),
+            },
+        );
+        let (server, mut client) = UnixStream::pair().expect("pair");
+        let writer = Arc::new(Mutex::new(server));
+        let shared_for_submit = Arc::clone(&shared);
+        let dir_clone = dir.clone();
+        let handle = thread::spawn(move || {
+            submit(
+                spec,
+                dir_clone,
+                "s".to_string(),
+                "c".to_string(),
+                false,
+                writer,
+                shared_for_submit,
+                None,
+                Some(ReadPatchMode::Auto),
+            )
+        });
+        let start = Instant::now();
+        loop {
+            let (waiters, idle) = shared
+                .jobs
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map(|state| (state.waiters.len(), state.idle_waiters.len()))
+                .unwrap_or((0, 0));
+            assert_eq!(waiters, 0, "Auto must not attach to Off execution");
+            if idle == 1 {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "no idle waiter");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let idle = {
+            let mut jobs = shared.jobs.lock().unwrap();
+            let state = jobs.get_mut(&key).expect("state");
+            state.running = false;
+            state.token = None;
+            let mut off_rec = record();
+            off_rec.read_patch_status = "off".to_string();
+            state.result = Some(Ok(off_rec));
+            state.finished_ms = now_ms();
+            std::mem::take(&mut state.idle_waiters)
+        };
+        for waiter in idle {
+            let _ = waiter.send(());
+        }
+        let queued = read_frame(&mut client).expect("queued");
+        assert_eq!(queued["type"].as_str(), Some("queued"));
+        let queue_start = Instant::now();
+        let job = loop {
+            if let Some(job) = pop_fair(&shared) {
+                break job;
+            }
+            assert!(
+                queue_start.elapsed() < Duration::from_secs(5),
+                "queued job did not arrive"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        let _ = job.done.send(Ok(record()));
+        handle.join().expect("submit");
     }
 
     /// An in-flight `off` or open-network execution is not attached. The
@@ -943,6 +1241,8 @@ mod tests {
                 started_ms: 1,
                 finished_ms: 0,
                 policy: Some(off),
+                read_patch: ReadPatchMode::Auto,
+                workdir: dir.clone(),
                 idle_waiters: Vec::new(),
             },
         );
@@ -967,6 +1267,7 @@ mod tests {
                 writer,
                 shared_for_submit,
                 Some(request),
+                None,
             )
         });
         let start = Instant::now();

@@ -88,6 +88,9 @@ fn test_output_truncation_records_marker() {
             inherit: Vec::new(),
             sandbox: None,
             sink: Box::new(NullSink),
+            read_patch: xqua_os::ReadPatchMode::Auto,
+            read_patch_allowed_ro: Vec::new(),
+            read_patch_root: None,
         })
         .expect("run");
     let record = outcome.record();
@@ -121,6 +124,9 @@ fn test_action_result_nonzero_replays() {
             inherit: Vec::new(),
             sandbox: None,
             sink: Box::new(NullSink),
+            read_patch: xqua_os::ReadPatchMode::Auto,
+            read_patch_allowed_ro: Vec::new(),
+            read_patch_root: None,
         })
         .expect("first run");
     match &first {
@@ -143,6 +149,9 @@ fn test_action_result_nonzero_replays() {
             inherit: Vec::new(),
             sandbox: None,
             sink: Box::new(NullSink),
+            read_patch: xqua_os::ReadPatchMode::Auto,
+            read_patch_allowed_ro: Vec::new(),
+            read_patch_root: None,
         })
         .expect("second run");
     match second {
@@ -193,6 +202,9 @@ fn test_action_result_cancelled_not_replayed() {
             inherit: Vec::new(),
             sandbox: None,
             sink: Box::new(NullSink),
+            read_patch: xqua_os::ReadPatchMode::Auto,
+            read_patch_allowed_ro: Vec::new(),
+            read_patch_root: None,
         })
         .expect("first run");
     handle.join().expect("canceller");
@@ -221,6 +233,9 @@ fn test_action_result_cancelled_not_replayed() {
             inherit: Vec::new(),
             sandbox: None,
             sink: Box::new(NullSink),
+            read_patch: xqua_os::ReadPatchMode::Auto,
+            read_patch_allowed_ro: Vec::new(),
+            read_patch_root: None,
         })
         .expect("second run");
     handle.join().expect("canceller");
