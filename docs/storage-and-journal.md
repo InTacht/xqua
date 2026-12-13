@@ -33,10 +33,10 @@
 ├── sessions/<id>/           # Session state, pending.json, alloc.json, worktrees/
 ├── keys/<key_id>.key        # Ed25519 signing seeds (0700 dir, 0600 files; lazy on keygen)
 ├── pkgs/<k[0..2]>/<k>       # Fetched crate package records
-├── registry/                # Sparse index cache, config.json, tmp, locks
+├── registry/                # Sparse index cache, config.json, tmp, locks (crate/, index/, root/)
 ├── toolchains/rust/         # Adopted toolchain metadata and probe caches
 ├── build/                   # Actions, vendor dirs, cargo build dirs, engine dirs, shared store, receipts
-├── state/                   # roots/, trash/, quarantine/, registry.lock, roots.lock, xqua-lock.lock
+├── state/                   # roots/, trash/, quarantine/, registry.lock, roots.lock, roots-publish.lock, xqua-lock.lock
 └── run/                     # slots/, xquad.sock, xquad.lock, xquad.instance.lock
 ```
 
@@ -49,7 +49,7 @@
 - **Blobs** are addressed by `BLAKE3("xqua/blob/v1" || 0x00 || bytes)` (64 lowercase hex).
 - **Trees** are canonical sorted manifests of entries (path, blob key, executable flag) addressed by `BLAKE3("xqua/tree/v1" || 0x00 || manifest)`.
 - **Publishing**: `put_blob` and `put_tree` write into `cas/tmp`, take the rank-50 lock `cas/locks/<k[0..2]>/<k>`, check if the target already exists (returning early with zero writes if present, or rehashing and quarantining to `state/quarantine/` on mismatch), and rename into `cas/blobs/` or `cas/trees/`.
-- **Roots and GC**: Key-returning operations register roots under `state/roots/` (written via `Cas::retain` or `Cas::retain_deferred`). `xqua store gc` acquires `(20, 30, 50, 60)` in order, marks frozen roots and reachable tree manifests once under Shared rank 20 and incrementally checks newly appended `evidence/records/*` and `Kind::Evidence` journal frames (resuming via `Journal::peek(cursor, ...)`) under candidate locks, and moves aged unreachable objects (past `[gc].grace_secs`, default 3600 s) into `state/trash/`.
+- **Roots and GC**: Key-returning operations register roots under `state/roots/` (written via `Cas::retain` or `Cas::retain_deferred`). `xqua store gc` acquires `(20x, 29x, 30x, 50, 60)` in order (`state/roots.lock`, `state/roots-publish.lock`, `cas/gc.lock`, CAS object locks, and pack locks), marks frozen roots and reachable tree manifests once under Exclusive ranks 20 and 29 (closing the fetch turnstile while draining in-flight parallel fetch publishers) and incrementally checks newly appended `evidence/records/*` and `Kind::Evidence` journal frames (resuming via `Journal::peek(cursor, ...)`) under candidate locks, and moves aged unreachable objects (past `[gc].grace_secs`, default 3600 s) into `state/trash/`.
 
 ### Record Packs and Durable Floor
 

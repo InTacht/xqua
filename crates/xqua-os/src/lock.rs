@@ -76,6 +76,9 @@ fn lock_rank(path: &Path) -> Option<u8> {
     if path.ends_with("state/roots.lock") {
         return Some(20);
     }
+    if path.ends_with("state/roots-publish.lock") {
+        return Some(29);
+    }
     if path.ends_with("build/shared/store.lock") {
         return Some(23);
     }
@@ -170,6 +173,13 @@ fn lock_rank(path: &Path) -> Option<u8> {
         .is_some_and(|parent| parent.ends_with("run/slots"))
     {
         return Some(35);
+    }
+    // rank 40: registry/locks/root/<name>.lock
+    if path
+        .parent()
+        .is_some_and(|parent| parent.ends_with("registry/locks/root"))
+    {
+        return Some(40);
     }
     // rank 50: cas/locks/<k[0..2]>/<k>
     if let Some(parent) = path.parent()
@@ -731,5 +741,30 @@ mod tests {
         assert_eq!(err.code, "lock.order");
         assert_eq!(err.exit, crate::EXIT_INVARIANT);
         drop(g34);
+    }
+
+    #[test]
+    fn test_lock_rank_mapping_fetch_publish() {
+        assert_eq!(
+            lock_rank(Path::new("/x/state/roots-publish.lock")),
+            Some(29)
+        );
+        assert_eq!(
+            lock_rank(Path::new(
+                "/x/registry/locks/root/fetch-0123456789abcdef.lock"
+            )),
+            Some(40)
+        );
+        // Neighbours and bare directory paths must not map.
+        assert_eq!(
+            lock_rank(Path::new("/x/state/roots-publish-extra.lock")),
+            None
+        );
+        assert_eq!(lock_rank(Path::new("/x/roots-publish.lock")), None);
+        assert_eq!(lock_rank(Path::new("/x/registry/locks/root")), None);
+        assert_eq!(
+            lock_rank(Path::new("/x/registry/locks/other/fetch-0123.lock")),
+            None
+        );
     }
 }

@@ -188,17 +188,22 @@ impl Fs for RealFs {
         if let Some(parent) = p.parent() {
             create_dir_all_private(parent)?;
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(p)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(crate::sys::LOCK_OPEN_FLAGS);
+        }
+        let file = options.open(p)?;
         Ok(Box::new(RealLock {
             file,
             held: false,
+            held_exclusive: false,
             #[cfg(unix)]
             waiter: None,
+            #[cfg(windows)]
+            win: crate::sys::WinLockState::new(),
         }))
     }
 
@@ -222,25 +227,58 @@ impl Fs for RealFs {
 struct RealLock {
     file: File,
     held: bool,
+    held_exclusive: bool,
     /// A blocked kernel wait on a duplicate of `file` (same open file
     /// description, so the lock it takes is this handle's). Abandoned with the
     /// handle, it releases on its own when granted: dropping the duplicate
     /// closes the last descriptor of the description.
     #[cfg(unix)]
     waiter: Option<std::sync::mpsc::Receiver<io::Result<()>>>,
+    #[cfg(windows)]
+    win: crate::sys::WinLockState,
 }
 
 impl LockHandle for RealLock {
     fn try_acquire(&mut self, mode: LockMode) -> io::Result<bool> {
-        let acquired = crate::sys::try_flock(&self.file, mode.is_exclusive())?;
-        self.held = acquired;
-        Ok(acquired)
+        let exclusive = mode.is_exclusive();
+        #[cfg(windows)]
+        {
+            if self.held {
+                if self.held_exclusive == exclusive {
+                    return Ok(true);
+                }
+                self.release()?;
+            }
+            let acquired = self.win.try_acquire(&self.file, exclusive)?;
+            if acquired {
+                self.held = true;
+                self.held_exclusive = exclusive;
+            }
+            Ok(acquired)
+        }
+        #[cfg(unix)]
+        {
+            if self.held && self.held_exclusive == exclusive {
+                return Ok(true);
+            }
+            let acquired = crate::sys::try_flock(&self.file, exclusive)?;
+            if acquired {
+                self.held = true;
+                self.held_exclusive = exclusive;
+            }
+            Ok(acquired)
+        }
     }
 
     fn release(&mut self) -> io::Result<()> {
+        #[cfg(windows)]
+        if self.win.cancel_pending(&self.file) {
+            self.held = true;
+        }
         if self.held {
             crate::sys::unlock(&self.file)?;
             self.held = false;
+            self.held_exclusive = false;
         }
         Ok(())
     }
@@ -248,9 +286,12 @@ impl LockHandle for RealLock {
     #[cfg(unix)]
     fn acquire_within(&mut self, mode: LockMode, slice: std::time::Duration) -> io::Result<bool> {
         use std::sync::mpsc::{RecvTimeoutError, channel};
+        let exclusive = mode.is_exclusive();
+        if self.held && self.held_exclusive == exclusive {
+            return Ok(true);
+        }
         if self.waiter.is_none() {
             let dup = self.file.try_clone()?;
-            let exclusive = mode.is_exclusive();
             let (tx, rx) = channel();
             std::thread::Builder::new()
                 .name("xqua-lock-wait".to_string())
@@ -268,6 +309,7 @@ impl LockHandle for RealLock {
                 self.waiter = None;
                 result?;
                 self.held = true;
+                self.held_exclusive = exclusive;
                 Ok(true)
             }
             Err(RecvTimeoutError::Timeout) => Ok(false),
@@ -276,6 +318,23 @@ impl LockHandle for RealLock {
                 Err(io::Error::other("lock wait thread ended"))
             }
         }
+    }
+
+    #[cfg(windows)]
+    fn acquire_within(&mut self, mode: LockMode, slice: std::time::Duration) -> io::Result<bool> {
+        let exclusive = mode.is_exclusive();
+        if self.held {
+            if self.held_exclusive == exclusive {
+                return Ok(true);
+            }
+            self.release()?;
+        }
+        let acquired = self.win.acquire_within(&self.file, exclusive, slice)?;
+        if acquired {
+            self.held = true;
+            self.held_exclusive = exclusive;
+        }
+        Ok(acquired)
     }
 }
 

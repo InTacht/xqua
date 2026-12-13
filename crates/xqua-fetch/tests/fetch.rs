@@ -993,3 +993,393 @@ fn test_suite_isolated_home() {
         "the suite wrote into the ambient XQUA_HOME: {written:?}"
     );
 }
+
+#[test]
+fn test_fetch_parallel_publish_does_not_serialize_on_roots_lock() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    struct BarrierAt {
+        point: &'static str,
+        target: usize,
+        state: Arc<(Mutex<(usize, bool)>, Condvar)>,
+    }
+
+    impl Failpoints for BarrierAt {
+        fn check(&self, point: &str) -> std::result::Result<(), Fault> {
+            if point == self.point {
+                let (lock, cv) = &*self.state;
+                let mut guard = lock.lock().expect("barrier lock");
+                guard.0 += 1;
+                if guard.0 >= self.target {
+                    cv.notify_all();
+                } else {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    while guard.0 < self.target {
+                        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now())
+                        else {
+                            guard.1 = true;
+                            cv.notify_all();
+                            break;
+                        };
+                        let (next, res) = cv.wait_timeout(guard, rem).expect("barrier wait");
+                        guard = next;
+                        if res.timed_out() && guard.0 < self.target {
+                            guard.1 = true;
+                            cv.notify_all();
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let crates = [
+        FixtureCrate::simple("alpha", "1.0.0"),
+        FixtureCrate::simple("beta", "1.0.0"),
+    ];
+    let registry = FixtureRegistry::start(&crates);
+    let workspace = fixture_workspace("parallel-publish-barrier", &crates);
+    let state = Arc::new((Mutex::new((0usize, false)), Condvar::new()));
+    let barrier = BarrierAt {
+        point: "fetch.publish.after_blob.0",
+        target: 2,
+        state: Arc::clone(&state),
+    };
+    let (fs, clock) = (RealFs, RealClock);
+    let host = Host::new(&fs, &clock, &barrier);
+    let report = fetch::run(
+        &host,
+        &workspace.home,
+        &options(&workspace, registry.url(), 2),
+    )
+    .expect("parallel workers publish concurrently");
+    let (arrived, timed_out) = *state.0.lock().expect("state");
+    assert!(!timed_out, "parallel publish workers serialized on lock");
+    assert_eq!(arrived, 2);
+    assert_eq!(report.downloaded, 2);
+
+    let alpha_tree = tree_of(
+        &record_bytes(&workspace.home, "alpha", "1.0.0", &sha256(&crates[0].bytes))
+            .expect("alpha record"),
+    );
+    let beta_tree = tree_of(
+        &record_bytes(&workspace.home, "beta", "1.0.0", &sha256(&crates[1].bytes))
+            .expect("beta record"),
+    );
+    let root_bytes = std::fs::read(
+        workspace
+            .home
+            .path("state/roots")
+            .join(format!("fetch-{}", report.root)),
+    )
+    .expect("root file");
+    let root_json: serde_json::Value = serde_json::from_slice(&root_bytes).expect("root json");
+    let keys: Vec<&str> = root_json["keys"]
+        .as_array()
+        .expect("keys")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(keys.contains(&alpha_tree.as_str()), "missing alpha tree");
+    assert!(keys.contains(&beta_tree.as_str()), "missing beta tree");
+}
+
+type PauseState = std::sync::Arc<(std::sync::Mutex<(bool, bool)>, std::sync::Condvar)>;
+
+struct PauseAt {
+    point: &'static str,
+    state: PauseState,
+}
+
+impl PauseAt {
+    fn new(point: &'static str) -> (Self, PauseState) {
+        let state = std::sync::Arc::new((
+            std::sync::Mutex::new((false, false)),
+            std::sync::Condvar::new(),
+        ));
+        (
+            Self {
+                point,
+                state: std::sync::Arc::clone(&state),
+            },
+            state,
+        )
+    }
+
+    fn wait_paused(state: &(std::sync::Mutex<(bool, bool)>, std::sync::Condvar), label: &str) {
+        let (lock, cv) = state;
+        let mut guard = lock.lock().expect("wait pause");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !guard.0 {
+            let rem = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .unwrap_or_else(|| panic!("{label} did not pause within 5 s"));
+            let (next, _) = cv.wait_timeout(guard, rem).expect("wait");
+            guard = next;
+        }
+    }
+
+    fn release(state: &(std::sync::Mutex<(bool, bool)>, std::sync::Condvar)) {
+        let (lock, cv) = state;
+        let mut guard = lock.lock().expect("release pause");
+        guard.1 = true;
+        cv.notify_all();
+    }
+}
+
+impl Failpoints for PauseAt {
+    fn check(&self, point: &str) -> std::result::Result<(), Fault> {
+        if point == self.point {
+            let (lock, cv) = &*self.state;
+            let mut guard = lock.lock().expect("pause lock");
+            if !guard.0 {
+                guard.0 = true;
+                cv.notify_all();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while !guard.1 {
+                    let Some(rem) = deadline.checked_duration_since(std::time::Instant::now())
+                    else {
+                        break;
+                    };
+                    let (next, res) = cv.wait_timeout(guard, rem).expect("pause wait");
+                    guard = next;
+                    if res.timed_out() {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn test_fetch_retain_not_blocked_by_in_flight_publish() {
+    let crates = [FixtureCrate::simple("alpha", "1.0.0")];
+    let registry = FixtureRegistry::start(&crates);
+    let workspace = fixture_workspace("retain-during-publish", &crates);
+    let real_host = Host::real();
+    let retain_key = Cas::new(&workspace.home, &real_host)
+        .put_blob(b"retained-outside-fetch")
+        .expect("put blob")
+        .as_str()
+        .to_string();
+
+    let (fp, pause_state) = PauseAt::new("fetch.publish.after_blob.0");
+    let home_w = workspace
+        .home
+        .clone()
+        .with_lock_timeout(Some(5 * 1_000_000_000));
+    let manifest = workspace.dir.join("Cargo.toml");
+    let url = registry.url();
+    let worker = thread::spawn(move || {
+        let (fs, clock) = (RealFs, RealClock);
+        let host = Host::new(&fs, &clock, &fp);
+        let opts = FetchOptions {
+            manifest_path: Some(manifest),
+            registry: Some(url),
+            offline: false,
+            refresh: false,
+            jobs: Some(1),
+            no_retain: false,
+        };
+        fetch::run(&host, &home_w, &opts)
+    });
+
+    PauseAt::wait_paused(&pause_state, "worker");
+
+    // `fetch_one` released rank 20s before `extract::publish`, so `Cas::retain`
+    // acquires rank 20x immediately without blocking on the paused publisher.
+    let home_retain = workspace
+        .home
+        .clone()
+        .with_lock_timeout(Some(1_000_000_000));
+    let root_id = xqua_cas::RootId::retained(&retain_key);
+    Cas::new(&home_retain, &real_host)
+        .retain(&root_id, std::slice::from_ref(&retain_key))
+        .expect("retain must not block on in-flight publish");
+
+    PauseAt::release(&pause_state);
+
+    let report = worker.join().expect("worker join").expect("fetch");
+    assert_eq!(report.downloaded, 1);
+    assert!(
+        Cas::new(&workspace.home, &real_host)
+            .root_exists(&root_id)
+            .expect("root exists")
+    );
+}
+
+#[test]
+fn test_fetch_gc_blocks_during_in_flight_publish_and_turnstile_prevents_starvation() {
+    use std::sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct Worker2Probe {
+        downloaded: Arc<(Mutex<bool>, Condvar)>,
+        entered_publish: Arc<AtomicBool>,
+    }
+
+    impl Failpoints for Worker2Probe {
+        fn check(&self, point: &str) -> std::result::Result<(), Fault> {
+            if point == "fetch.download.after_checksum" {
+                let (lock, cv) = &*self.downloaded;
+                let mut done = lock.lock().expect("w2 download");
+                *done = true;
+                cv.notify_all();
+            } else if point == "fetch.publish.after_blob.0" {
+                self.entered_publish.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    let crates = [
+        FixtureCrate::simple("alpha", "1.0.0"),
+        FixtureCrate::simple("beta", "1.0.0"),
+    ];
+    let registry = FixtureRegistry::start(&crates);
+    let ws_a = fixture_workspace("gc-turnstile-a", &crates[0..1]);
+    let ws_b = fixture_workspace("gc-turnstile-b", &crates[1..2]);
+    config(&ws_a.home, "");
+    let home = ws_a.home.clone().with_lock_timeout(Some(5 * 1_000_000_000));
+
+    let (fp, pause_state) = PauseAt::new("fetch.publish.after_blob.0");
+    let w1_home = home.clone();
+    let w1_manifest = ws_a.dir.join("Cargo.toml");
+    let w1_url = registry.url();
+    let w1 = thread::spawn(move || {
+        let (fs, clock) = (RealFs, RealClock);
+        let host = Host::new(&fs, &clock, &fp);
+        let opts = FetchOptions {
+            manifest_path: Some(w1_manifest),
+            registry: Some(w1_url),
+            offline: false,
+            refresh: false,
+            jobs: Some(1),
+            no_retain: false,
+        };
+        fetch::run(&host, &w1_home, &opts)
+    });
+
+    // Wait for worker 1 to pause inside extract::publish holding 29s (having dropped 20s).
+    PauseAt::wait_paused(&pause_state, "worker 1");
+
+    // Start Cas::gc(false): it acquires 20x and blocks on 29x until worker 1 finishes.
+    let gc_done = Arc::new(AtomicBool::new(false));
+    let gc_done_flag = Arc::clone(&gc_done);
+    let gc_home = home.clone();
+    let gc_thread = thread::spawn(move || {
+        let host = Host::real();
+        let report = Cas::new(&gc_home, &host).gc(false);
+        gc_done_flag.store(true, Ordering::SeqCst);
+        report
+    });
+
+    // Wait until gc_thread holds 20x (state/roots.lock Exclusive).
+    let roots_lock_path = home.path("state/roots.lock");
+    let wait_until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if xqua_os::try_lock_with(&RealFs, &roots_lock_path, LockMode::Shared)
+            .expect("try roots lock")
+            .is_none()
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < wait_until,
+            "gc_thread did not acquire 20x within 5 s"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Spawn worker 2: it downloads beta, then blocks on 20s behind gc_thread's 20x turnstile.
+    let w2_downloaded = Arc::new((Mutex::new(false), Condvar::new()));
+    let w2_entered_publish = Arc::new(AtomicBool::new(false));
+    let w2_done = Arc::new(AtomicBool::new(false));
+    let w2_home = home.clone();
+    let w2_manifest = ws_b.dir.join("Cargo.toml");
+    let w2_url = registry.url();
+    let w2_dl_probe = Arc::clone(&w2_downloaded);
+    let w2_pub_probe = Arc::clone(&w2_entered_publish);
+    let w2_done_flag = Arc::clone(&w2_done);
+    let w2 = thread::spawn(move || {
+        let fp = Worker2Probe {
+            downloaded: w2_dl_probe,
+            entered_publish: w2_pub_probe,
+        };
+        let (fs, clock) = (RealFs, RealClock);
+        let host = Host::new(&fs, &clock, &fp);
+        let opts = FetchOptions {
+            manifest_path: Some(w2_manifest),
+            registry: Some(w2_url),
+            offline: false,
+            refresh: false,
+            jobs: Some(1),
+            no_retain: false,
+        };
+        let result = fetch::run(&host, &w2_home, &opts);
+        w2_done_flag.store(true, Ordering::SeqCst);
+        result
+    });
+
+    {
+        let (lock, cv) = &*w2_downloaded;
+        let mut guard = lock.lock().expect("wait w2 download");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !*guard {
+            let rem = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("worker 2 did not finish download within 5 s");
+            let (next, _) = cv.wait_timeout(guard, rem).expect("wait");
+            guard = next;
+        }
+    }
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        !gc_done.load(Ordering::SeqCst),
+        "GC must block on 29x while worker 1 is mid-publish"
+    );
+    assert!(
+        !w2_entered_publish.load(Ordering::SeqCst),
+        "worker 2 must block on 20s turnstile while GC holds 20x"
+    );
+    assert!(!w2_done.load(Ordering::SeqCst));
+
+    // Release worker 1: it finishes write_root (40x) and drops 29s, unblocking GC first, then worker 2.
+    PauseAt::release(&pause_state);
+
+    let r1 = w1.join().expect("w1 join").expect("w1 fetch");
+    let gc_report = gc_thread.join().expect("gc join").expect("gc");
+    let r2 = w2.join().expect("w2 join").expect("w2 fetch");
+    assert_eq!(r1.downloaded, 1);
+    assert_eq!(r2.downloaded, 1);
+
+    let alpha_tree = tree_of(
+        &record_bytes(&home, "alpha", "1.0.0", &sha256(&crates[0].bytes)).expect("alpha record"),
+    );
+    let beta_tree = tree_of(
+        &record_bytes(&home, "beta", "1.0.0", &sha256(&crates[1].bytes)).expect("beta record"),
+    );
+    assert!(
+        !gc_report.removed.iter().any(|e| e.contains(&alpha_tree)),
+        "GC swept alpha tree published before 29s release: {gc_report:?}"
+    );
+    let host = Host::real();
+    let cas = Cas::new(&home, &host);
+    assert!(cas.key_exists(&alpha_tree).expect("alpha tree exists"));
+    assert!(cas.key_exists(&beta_tree).expect("beta tree exists"));
+    let manifest = support::tree_manifest(&home, &alpha_tree);
+    for entry in manifest["entries"].as_array().expect("entries") {
+        let blob = entry["blob"].as_str().expect("blob");
+        assert!(
+            !gc_report.removed.iter().any(|e| e.contains(blob)),
+            "GC swept alpha blob {blob} at grace_secs = 0: {gc_report:?}"
+        );
+        assert!(cas.key_exists(blob).expect("blob exists"));
+    }
+}

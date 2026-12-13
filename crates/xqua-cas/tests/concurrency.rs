@@ -436,7 +436,7 @@ fn test_campaign_root_registration_vs_sweep() {
             done_flag.store(true, Ordering::Release);
             result
         });
-        // The roots lock is held shared by the sweep, so registration blocks.
+        // The roots lock is held exclusive by the sweep, so registration blocks.
         std::thread::sleep(Duration::from_millis(30));
         assert!(
             !done.load(Ordering::Acquire),
@@ -551,19 +551,26 @@ fn test_chain_gc_locks_real_fs() {
     let clock = RealClock;
     let deadline = Some(clock.mono_ns() + 5_000_000_000);
     let roots = dir.join("state/roots.lock");
+    let roots_publish = dir.join("state/roots-publish.lock");
     let gc = dir.join("cas/gc.lock");
     let key = "cd".repeat(32);
     let hash = dir.join("cas/locks").join(&key[0..2]).join(&key);
     let pack = dir.join("cas/packs/p0.lock");
-    let roots_lock = lock_with(&fs, &roots, LockMode::Shared, deadline, &clock).expect("rank 20");
-    let gc_lock = lock_with(&fs, &gc, LockMode::Exclusive, deadline, &clock).expect("rank 30");
+    let roots_lock =
+        lock_with(&fs, &roots, LockMode::Exclusive, deadline, &clock).expect("rank 20x");
+    let roots_publish_lock =
+        lock_with(&fs, &roots_publish, LockMode::Exclusive, deadline, &clock).expect("rank 29x");
+    let gc_lock = lock_with(&fs, &gc, LockMode::Exclusive, deadline, &clock).expect("rank 30x");
     let hash_lock = lock_with(&fs, &hash, LockMode::Exclusive, deadline, &clock).expect("rank 50");
     let pack_lock = lock_with(&fs, &pack, LockMode::Exclusive, deadline, &clock).expect("rank 60");
+    assert!(contended(&fs, &roots_publish, LockMode::Shared));
     assert!(contended(&fs, &pack, LockMode::Exclusive));
     drop(pack_lock);
     drop(hash_lock);
     drop(gc_lock);
+    drop(roots_publish_lock);
     drop(roots_lock);
+    assert!(!contended(&fs, &roots_publish, LockMode::Shared));
     assert!(!contended(&fs, &pack, LockMode::Exclusive));
 }
 
@@ -697,7 +704,7 @@ fn test_campaign_evidence_append_vs_gc() {
             Cas::new(home, &host).gc(false).expect("gc")
         });
         wait_paused(&shared);
-        // Append a durable evidence frame referencing `key` while GC holds rank 20/30.
+        // Append a durable evidence frame referencing `key` while GC holds rank 20/29/30.
         let host = Host {
             fs: fs_ref,
             clock,

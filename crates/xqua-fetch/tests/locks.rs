@@ -1,6 +1,7 @@
-//! Lock rank order for the fetch pipeline: 15, 20, 22, 24, 50, 60 ascend, and
-//! the real sequence takes the crate lock (15), the index lock (24), releases
-//! 24, then takes the publish lock (20).
+//! Lock rank order for the fetch pipeline: 15, 20, 22, 24, 29, 40, 50, 60
+//! ascend, and the real sequence takes the crate lock (15), the index lock
+//! (24), releases 24, enters the parallel publish gate (20s -> 29s -> drop
+//! 20s), publishes CAS objects (50), and writes the workspace root under 40x.
 
 use xqua_os::{Host, LockMode, lock_with};
 
@@ -15,6 +16,8 @@ fn test_fetch_lock_order() {
         base.join("state/roots.lock"),
         base.join("state/xqua-lock.lock"),
         base.join("registry/locks/index/index.crates.io.lock"),
+        base.join("state/roots-publish.lock"),
+        base.join("registry/locks/root/fetch-0123456789abcdef.lock"),
         base.join("cas/locks/ab/abcdef"),
         base.join("cas/packs/p0.lock"),
     ];
@@ -27,7 +30,8 @@ fn test_fetch_lock_order() {
     }
     drop(held);
 
-    // The real package order: hold 15, take and release 24, then take 20.
+    // The real package order: hold 15x, take and release 24x, take 20s -> 29s ->
+    // drop 20s, take and release 50x, take and release 40x.
     let crate_lock = lock_with(
         host.fs,
         &base.join("registry/locks/crate/a-1.0.0.lock"),
@@ -48,12 +52,39 @@ fn test_fetch_lock_order() {
     let roots = lock_with(
         host.fs,
         &base.join("state/roots.lock"),
+        LockMode::Shared,
+        deadline,
+        host.clock,
+    )
+    .expect("roots shared after index lock is released");
+    let publish = lock_with(
+        host.fs,
+        &base.join("state/roots-publish.lock"),
+        LockMode::Shared,
+        deadline,
+        host.clock,
+    )
+    .expect("publish gate shared after roots shared");
+    drop(roots);
+    let cas_lock = lock_with(
+        host.fs,
+        &base.join("cas/locks/ab/abcdef"),
         LockMode::Exclusive,
         deadline,
         host.clock,
     )
-    .expect("publish lock after the index lock is released");
-    drop(roots);
+    .expect("cas object lock under 29s");
+    drop(cas_lock);
+    let root_lock = lock_with(
+        host.fs,
+        &base.join("registry/locks/root/fetch-0123456789abcdef.lock"),
+        LockMode::Exclusive,
+        deadline,
+        host.clock,
+    )
+    .expect("per-root lock under 29s");
+    drop(root_lock);
+    drop(publish);
     drop(crate_lock);
 
     // Holding 24 and then asking for 20 without releasing 24 is refused.
@@ -77,4 +108,48 @@ fn test_fetch_lock_order() {
     };
     assert_eq!(error.code, "lock.order");
     drop(index_lock);
+
+    // Holding 29s and then asking for 20s is refused.
+    let publish = lock_with(
+        host.fs,
+        &base.join("state/roots-publish.lock"),
+        LockMode::Shared,
+        deadline,
+        host.clock,
+    )
+    .expect("29s");
+    let error = match lock_with(
+        host.fs,
+        &base.join("state/roots.lock"),
+        LockMode::Shared,
+        deadline,
+        host.clock,
+    ) {
+        Ok(_) => panic!("rank 20 after rank 29 was allowed"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code, "lock.order");
+    drop(publish);
+
+    // Holding 40x and then asking for 29s is refused.
+    let root_lock = lock_with(
+        host.fs,
+        &base.join("registry/locks/root/fetch-0123456789abcdef.lock"),
+        LockMode::Exclusive,
+        deadline,
+        host.clock,
+    )
+    .expect("40x");
+    let error = match lock_with(
+        host.fs,
+        &base.join("state/roots-publish.lock"),
+        LockMode::Shared,
+        deadline,
+        host.clock,
+    ) {
+        Ok(_) => panic!("rank 29 after rank 40 was allowed"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code, "lock.order");
+    drop(root_lock);
 }

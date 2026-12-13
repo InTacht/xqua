@@ -175,14 +175,14 @@ Canonical JSON (`canonical_json`) encodes UTF-8 with lexicographically sorted ke
 
 All ranked locks are OS file locks (`std::fs::File`) acquired through `xqua_os::lock_with` or `try_lock_with`. A thread-local rank tracker in `crates/xqua-os/src/lock.rs` derives each lock's rank directly from its path and rejects any non-ascending acquisition (`lock.order`, exit `4`). Equal ranks are permitted only when both held and requested locks are `Shared`.
 
-Contended blocking waits (`lock_with`) block in the kernel on a duplicate file descriptor in 2 ms slices up to the monotonic `--lock-timeout` deadline (default 120 s), preventing starvation by fast-reacquiring holders.
+Contended blocking waits (`lock_with`) block in the kernel (on a duplicate file descriptor on Unix, or via `FILE_FLAG_OVERLAPPED` `LockFileEx` and an event wait on Windows) in 2 ms slices up to the monotonic `--lock-timeout` deadline (default 120 s), preventing starvation by fast-reacquiring holders.
 
 | Rank | Lock Path Pattern | Scope / Owner |
 | --- | --- | --- |
 | `10` | `<home>/.migrate.lock` | Home initialization and v1-to-v2 migration |
 | `15` | `registry/locks/crate/<name>-<version>.lock` | Single crate download, checksum verify, extraction, and staging cleanup |
 | `19` | `build/shared/turnstile.lock` | Shared output store turnstile (queues new runs during forced shared GC) |
-| `20` | `state/roots.lock` | GC root registration/release and short per-package publish window |
+| `20` | `state/roots.lock` | GC root registration/release (`Exclusive`), GC turnstile (`Exclusive`), and fetch publish entry gate (`Shared`) |
 | `21` | `build/vendor/locks/<vendor_id>.lock` | Vendor directory verification, materialization, and eviction |
 | `22` | `state/xqua-lock.lock` | `xqua.lock` read-modify-write and toolchain adoption |
 | `23` | `build/shared/store.lock` | Shared registry output store (`build/shared`) readers/publishers (`Shared`) and GC (`Exclusive`) |
@@ -191,12 +191,14 @@ Contended blocking waits (`lock_with`) block in the kernel on a duplicate file d
 | `26` | `build/engine/locks/<enginekey>.lock` | Native engine build directory (waits up to `--lock-timeout`, default `120` s, `0` fails fast, then `engine.busy`) |
 | `27` | `build/cargo/locks/<buildkey>.lock` | `--via cargo` per-checkout build directory |
 | `28` | `build/actions/<key>/lock` | Single action key execution and result publication (inherited by supervisor group) |
+| `29` | `state/roots-publish.lock` | Parallel fetch publish gate (`Shared`) vs CAS GC drain (`Exclusive`) |
 | `30` | `cas/gc.lock` | CAS mark-and-sweep garbage collection |
 | `31` | `intel/locks/gc.lock` | Code-intelligence base index LRU eviction |
 | `32` | `intel/locks/<2-hex>.lock` | Per-shard code-intelligence base index read/build/heal |
 | `33` | `loops/locks/store.lock` | Loop pack store `index.json` updates and `loops/staging/` orphan sweep |
 | `34` | `loops/locks/<2-hex>.lock` | Per-shard loop pack publish, verify, and read lock |
 | `35` | `run/slots/<n>.lock` | Cross-process job concurrency slot |
+| `40` | `registry/locks/root/<name>.lock` | Per-workspace `state/roots/fetch-<id>` read-modify-write mutex (`Exclusive`) |
 | `50` | `cas/locks/<k[0..2]>/<k>` | CAS blob or tree publish/verify lock |
 | `60` | `cas/packs/<pack_id>.lock` | CAS record pack append/truncate/quarantine |
 | `70` | `sessions/<id>/.lock` | Single session record and `pending.json` transitions |
@@ -207,8 +209,8 @@ Additional rules:
 
 - **Worker rank floor**: Engine worker threads set `xqua_os::rank_floor(28)`, ensuring a worker can never take any coordinator or store lock below rank `28`.
 - **Canonical lock chains**:
-  - CAS GC: `(20, 30, 50, 60)`
-  - Package fetch: `(15, 24)` released, then `(15, 20, 50, 60)`
+  - CAS GC: `(20x, 29x, 30x, 50, 60)`
+  - Package fetch: `(15, 24)` released, then `(15, 20s -> 29s -> drop 20s)` -> `(15, 29s, 50, 60)` -> `(15, 29s, 40x)`
   - Home migration: `(10, 80, 90)`
   - Native engine run: `(19s)` -> `(20)` released -> `(21s, 23s)` -> release `19` -> `(26x)` -> per unit `(28, 35)` then `(28, 50, 60)` -> release `26, 23, 21` -> seal `(80, 90)`
   - Journal commit (`Journal::commit`) and readers: take no ranked lock.

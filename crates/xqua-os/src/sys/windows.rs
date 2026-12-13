@@ -14,18 +14,18 @@ use std::{
 
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE,
-        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_IO_PENDING, GetLastError,
+        HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0,
         WAIT_TIMEOUT,
     },
     Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom},
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, CreateSymbolicLinkW, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FileBasicInfo, GetDiskFreeSpaceExW, GetDriveTypeW,
-        GetFileInformationByHandle, GetFileInformationByHandleEx, LOCKFILE_EXCLUSIVE_LOCK,
-        LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, GetDiskFreeSpaceExW,
+        GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, OPEN_EXISTING,
         SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY, UnlockFileEx,
     },
     System::{
@@ -33,17 +33,20 @@ use windows_sys::Win32::{
             CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_SHUTDOWN_EVENT,
             SetConsoleCtrlHandler,
         },
-        IO::OVERLAPPED,
+        IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
         JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject},
         Threading::{
-            CreateSemaphoreW, OpenProcess, PROCESS_TERMINATE, ReleaseSemaphore, TerminateProcess,
-            WaitForSingleObject,
+            CreateEventW, CreateSemaphoreW, OpenProcess, PROCESS_TERMINATE, ReleaseSemaphore,
+            ResetEvent, TerminateProcess, WaitForSingleObject,
         },
         WindowsProgramming::DRIVE_REMOTE,
     },
 };
 
 use crate::seam::FsKind;
+
+/// File flag required for kernel-blocking `LockFileEx` waits on `RealLock`.
+pub const LOCK_OPEN_FLAGS: u32 = FILE_FLAG_OVERLAPPED;
 
 const ERROR_LOCK_VIOLATION: i32 = 33;
 /// 100 ns intervals between 1601-01-01 and 1970-01-01.
@@ -104,9 +107,223 @@ pub fn unlock(file: &File) -> io::Result<()> {
     let mut op = overlapped();
     let ok = unsafe { UnlockFileEx(handle, 0, u32::MAX, u32::MAX, &mut op) };
     if ok != 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(ERROR_IO_PENDING as i32) {
+        let mut bytes = 0u32;
+        let done = unsafe { GetOverlappedResult(handle, &mut op, &mut bytes, 1) };
+        if done != 0 {
+            return Ok(());
+        }
+        return Err(io::Error::last_os_error());
+    }
+    Err(error)
+}
+
+fn lock_flags(exclusive: bool, fail_immediately: bool) -> u32 {
+    let mut flags = 0;
+    if fail_immediately {
+        flags |= LOCKFILE_FAIL_IMMEDIATELY;
+    }
+    if exclusive {
+        flags |= LOCKFILE_EXCLUSIVE_LOCK;
+    }
+    flags
+}
+
+fn new_overlapped(event: HANDLE) -> Box<OVERLAPPED> {
+    let mut ov = Box::new(overlapped());
+    ov.hEvent = event;
+    ov
+}
+
+/// Overlapped Win32 lock state for [`crate::RealLock`].
+///
+/// Holds a lazily created manual-reset Win32 event and a heap-pinned
+/// `Box<OVERLAPPED>` while a blocking `LockFileEx` IRP is in flight, so moving
+/// `RealLock` never relocates the kernel `OVERLAPPED` pointer.
+pub struct WinLockState {
+    event: HANDLE,
+    pending: Option<(Box<OVERLAPPED>, bool)>,
+}
+
+impl Default for WinLockState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// SAFETY: `event` is a Win32 manual-reset event handle valid across threads,
+// `Box<OVERLAPPED>` is uniquely owned by `WinLockState`, and all operations take
+// `&mut self`.
+unsafe impl Send for WinLockState {}
+
+impl WinLockState {
+    pub fn new() -> Self {
+        Self {
+            event: std::ptr::null_mut(),
+            pending: None,
+        }
+    }
+
+    fn ensure_event(&mut self) -> io::Result<HANDLE> {
+        if self.event.is_null() {
+            let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if event.is_null() || event == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            self.event = event;
+        }
+        if unsafe { ResetEvent(self.event) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(self.event)
+    }
+
+    /// Cancel any in-flight `LockFileEx` request and block in
+    /// `GetOverlappedResult(..., TRUE)` before `Box<OVERLAPPED>` can drop.
+    /// Returns `true` if the kernel granted the lock concurrently with
+    /// cancellation; the caller must unlock the file.
+    pub fn cancel_pending(&mut self, file: &File) -> bool {
+        let Some((mut ov, _)) = self.pending.take() else {
+            return false;
+        };
+        let handle = file.as_raw_handle() as HANDLE;
+        let ptr: *mut OVERLAPPED = &mut *ov;
+        unsafe {
+            let _ = CancelIoEx(handle, ptr);
+        }
+        let mut bytes = 0u32;
+        let granted = unsafe { GetOverlappedResult(handle, ptr, &mut bytes, 1) } != 0;
+        drop(ov);
+        granted
+    }
+
+    pub fn try_acquire(&mut self, file: &File, exclusive: bool) -> io::Result<bool> {
+        let handle = file.as_raw_handle() as HANDLE;
+        if let Some((_, pending_excl)) = self.pending {
+            if pending_excl != exclusive {
+                if self.cancel_pending(file) {
+                    unlock(file)?;
+                }
+            } else {
+                let status = unsafe { WaitForSingleObject(self.event, 0) };
+                match status {
+                    WAIT_OBJECT_0 => {
+                        let (mut ov, _) = self.pending.take().expect("pending checked above");
+                        let ptr: *mut OVERLAPPED = &mut *ov;
+                        let mut bytes = 0u32;
+                        let ok = unsafe { GetOverlappedResult(handle, ptr, &mut bytes, 1) };
+                        if ok != 0 {
+                            return Ok(true);
+                        }
+                        let error = io::Error::last_os_error();
+                        if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION) {
+                            return Ok(false);
+                        }
+                        return Err(error);
+                    }
+                    WAIT_TIMEOUT => return Ok(false),
+                    // Covers WAIT_FAILED and any unexpected wait status.
+                    _ => return Err(io::Error::last_os_error()),
+                }
+            }
+        }
+
+        let event = self.ensure_event()?;
+        let mut ov = new_overlapped(event);
+        let ptr: *mut OVERLAPPED = &mut *ov;
+        let flags = lock_flags(exclusive, true);
+        let ok = unsafe { LockFileEx(handle, flags, 0, u32::MAX, u32::MAX, ptr) };
+        if ok != 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(code) if code == ERROR_LOCK_VIOLATION => Ok(false),
+            Some(code) if code == ERROR_IO_PENDING as i32 => {
+                let mut bytes = 0u32;
+                let done = unsafe { GetOverlappedResult(handle, ptr, &mut bytes, 1) };
+                if done != 0 {
+                    Ok(true)
+                } else {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(ERROR_LOCK_VIOLATION) {
+                        Ok(false)
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
+            _ => Err(error),
+        }
+    }
+
+    pub fn acquire_within(
+        &mut self,
+        file: &File,
+        exclusive: bool,
+        slice: std::time::Duration,
+    ) -> io::Result<bool> {
+        let handle = file.as_raw_handle() as HANDLE;
+        if let Some((_, pending_excl)) = self.pending
+            && pending_excl != exclusive
+            && self.cancel_pending(file)
+        {
+            unlock(file)?;
+        }
+        if self.pending.is_none() {
+            let event = self.ensure_event()?;
+            let mut ov = new_overlapped(event);
+            let ptr: *mut OVERLAPPED = &mut *ov;
+            let flags = lock_flags(exclusive, false);
+            let ok = unsafe { LockFileEx(handle, flags, 0, u32::MAX, u32::MAX, ptr) };
+            if ok != 0 {
+                return Ok(true);
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+                return Err(error);
+            }
+            self.pending = Some((ov, exclusive));
+        }
+        let slice_ms = slice.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
+        let status = unsafe { WaitForSingleObject(self.event, slice_ms) };
+        match status {
+            WAIT_OBJECT_0 => {
+                let (mut ov, _) = self.pending.take().expect("pending stored above");
+                let ptr: *mut OVERLAPPED = &mut *ov;
+                let mut bytes = 0u32;
+                let ok = unsafe { GetOverlappedResult(handle, ptr, &mut bytes, 1) };
+                if ok != 0 {
+                    Ok(true)
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            }
+            WAIT_TIMEOUT => Ok(false),
+            // Covers WAIT_FAILED and any unexpected wait status.
+            _ => {
+                let error = io::Error::last_os_error();
+                if self.cancel_pending(file) {
+                    let _ = unlock(file);
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Drop for WinLockState {
+    fn drop(&mut self) {
+        debug_assert!(self.pending.is_none());
+        if !self.event.is_null() && self.event != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.event);
+            }
+            self.event = std::ptr::null_mut();
+        }
     }
 }
 
