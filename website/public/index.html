@@ -220,19 +220,19 @@ xqua evidence ls --session &lt;session_id&gt; --kind gate
 xqua session new --kind review --workspace demo \
   --slug rev-x --base commit:&lt;head_sha&gt;
 xqua evidence approve &lt;gate_evidence_id&gt; \
-  --session &lt;review_session_id&gt;
+  --session &lt;review_session_id&gt; --sign-key &lt;key_id&gt;
 xqua session gate &lt;session_id&gt;
 xqua session land &lt;session_id&gt;</code></pre>
         <div class="code-note"><span>README.md · quickstart</span><span>exit 4 on an invariant violation</span></div>
       </div>
       <div class="copy" data-r style="--d:140ms">
         <span class="figtag"><i>land</i> what is verified</span>
-        <h3>Evidence you can audit afterwards.</h3>
-        <p>Gate runs, scope checks, and review approvals seal into a linked BLAKE3 evidence chain checked by <code>xqua evidence verify</code>.</p>
+        <h3>Proof-carrying evidence you can audit afterwards.</h3>
+        <p>Gate runs, scope checks, signed approvals, and simulation campaigns seal into a linked BLAKE3 evidence chain with <code>proof</code> witnesses verified by <code>xqua evidence verify</code>.</p>
         <ul class="facts">
-          <li><b>01</b><span>Gate evidence matches the exact declared <code>argv</code>, committed HEAD tree, sandbox policy, and exit code <code>0</code>.</span></li>
+          <li><b>01</b><span>Gate evidence matches the exact declared <code>argv</code>, committed HEAD tree, sandbox policy, <code>ReadPatch</code> mode, and exit code <code>0</code>.</span></li>
           <li><b>02</b><span>Any diff touching a frozen <code>protected</code> glob fails with <code>session.protected_path_modified</code> and moves no ref.</span></li>
-          <li><b>03</b><span><code>high_risk</code> paths require approvals from two separate review sessions per gate and repository before landing.</span></li>
+          <li><b>03</b><span><code>high_risk</code> paths require approvals from two separate review sessions (and distinct Ed25519 keys when <code>[gates.signing]</code> is configured).</span></li>
           <li><b>04</b><span>A multi-repo landing that fails partway resumes cleanly from the remaining repositories while staying <code>gated</code>.</span></li>
         </ul>
       </div>
@@ -307,7 +307,7 @@ xqua test --workspace --affected
 <span class="c"># run typed [[tasks]] pipelines with WAIT barriers and MCP</span>
 xqua task run build --param target=prod
 xqua mcp --in &lt;session_id&gt;</code></pre>
-        <div class="code-note"><span>v0.4.0+ Agentic Stack</span><span>#![forbid(unsafe_code)] MCP facade</span></div>
+        <div class="code-note"><span>v0.4.1+ Agentic &amp; Trust Stack</span><span>#![forbid(unsafe_code)] MCP facade</span></div>
       </div>
     </div>
   </div>
@@ -339,8 +339,8 @@ xqua mcp --in &lt;session_id&gt;</code></pre>
         <ul class="facts">
           <li><b>01</b><span><strong>Native check, clippy, fix, test &amp; exec</strong>: <code>clippy-driver</code> lints natively; <code>xqua fix --machine-applicable</code> rolls back automatically on regression; <code>test</code> runs suites in parallel by default.</span></li>
           <li><b>02</b><span><strong>Affected checks, custom profiles &amp; cross targets</strong>: <code>check|clippy|test --affected</code> skip untouched crates; supports custom profiles, <code>cdylib</code>/<code>staticlib</code>, and <code>--target</code> WASM.</span></li>
-          <li><b>03</b><span><strong>Sandboxed fmt, lock update &amp; <code>--via cargo</code></strong>: <code>xqua fmt</code> and <code>xqua lock --update</code> run under Landlock isolation; <code>--via cargo</code> covers unsupported Cargo surfaces.</span></li>
-          <li><b>04</b><span><strong>Cargo-less toolchain adoption &amp; sparse fetch</strong>: <code>xqua fetch</code> checks dual SHA-256 hashes into CAS trees; <code>xqua toolchain resolve</code> adopts <code>bin/rustc</code> even when <code>bin/cargo</code> is absent.</span></li>
+          <li><b>03</b><span><strong>Sandboxed fmt, lock update &amp; <code>--via cargo</code></strong>: <code>xqua fmt</code> and <code>xqua lock --update</code> run under Linux Landlock / macOS Seatbelt isolation; <code>--via cargo</code> covers unsupported Cargo surfaces.</span></li>
+          <li><b>04</b><span><strong>Cargo-less toolchain adoption &amp; parallel sparse fetch</strong>: <code>xqua fetch</code> verifies dual SHA-256 hashes and publishes CAS trees concurrently; <code>xqua toolchain resolve</code> adopts <code>bin/rustc</code> even without <code>bin/cargo</code>.</span></li>
           <li><b>05</b><span><strong>Live progress, diff compression &amp; bounded disk</strong>: pure-ASCII <code>--progress</code>, deduplicated cascade errors, <code>TestFailureDiff</code> summaries, and <code>[gc].budget_bytes</code> pruning via <code>xqua clean</code>.</span></li>
         </ul>
       </div>
@@ -386,7 +386,7 @@ xqua clean --keep-latest 2          <span class="c"># trim old engine build gene
       <div><span class="mono">platforms</span><span>Verified on Linux (<code>x86_64</code>, <code>aarch64</code>), macOS Apple Silicon (<code>aarch64</code>), and Windows (<code>x86_64</code> MSVC). Intel macOS unsupported.</span></div>
       <div><span class="mono">not native</span><span><code>[patch]</code>, <code>[replace]</code>, git deps, alternate registries, <code>--examples</code>, <code>--benches</code>, <code>dylib</code> roots, and <code>xqua clippy --fix</code> stay on <code>--via cargo</code>.</span></div>
       <div><span class="mono">cross targets</span><span>Single <code>--target</code> works with <code>rust-lld</code> (including WASM) or host linkers; custom cross linkers stay on <code>--via cargo</code>.</span></div>
-      <div><span class="mono">sandboxing</span><span>Default-deny filesystem and TCP Landlock sandbox on Linux. Native macOS Seatbelt and Windows sandboxing are planned.</span></div>
+      <div><span class="mono">sandboxing</span><span>Linux Landlock (<code>landlock-vN</code>) + <code>seccomp-trace-v1</code> two-phase <code>ReadPatch</code>; native macOS Seatbelt (<code>seatbelt-v1</code>); honest Windows Job Object fallback (<code>windows-restricted-v1</code>) failing closed under <code>require</code>.</span></div>
     </div>
   </div>
   <div class="rule-note mono"><span>No performance numbers on this page</span><span>Promotional benchmarks await bare-metal Linux</span></div>
@@ -521,21 +521,21 @@ xqua clean --keep-latest 2          <span class="c"># trim old engine build gene
   <div class="sec-body">
     <div class="cards3">
       <article data-r>
-        <span class="mono">wave 2 · planned</span>
-        <h3>Cross-platform sandboxes, signed approvals &amp; verification.</h3>
-        <p>Add native macOS Seatbelt and Windows AppContainer/Job sandboxing to match Linux Landlock, Ed25519-signed review approvals, and two-phase user-space build input verification.</p>
+        <span class="mono">wave 3a · planned</span>
+        <h3><code>xqua lint</code>, CAS snapshots &amp; local daemon.</h3>
+        <p>Unify linting behind <code>xqua lint</code> (keeping <code>clippy</code> as an alias), add O(1) CAS session snapshots for speculative branching, auto-start idle-reaped <code>xquad</code> across Unix and Windows, and add external path-dep and <code>--manifest-path</code> engine support.</p>
         <span class="chip a">planned · not shipped</span>
       </article>
       <article data-r style="--d:100ms">
-        <span class="mono">wave 3 · planned</span>
-        <h3><code>xqua &#123;test, sim, prove&#125;</code>, CAS snapshots &amp; remote cache.</h3>
-        <p>Unify Rust correctness around O(1) CAS session snapshots, hot graph daemonization, remote shared CAS, and <code>xqua prove</code> combining CAS-cached fuzzing, simulation harnesses, and Lean proof checks.</p>
+        <span class="mono">wave 3b · planned</span>
+        <h3><code>xqua &#123;test, sim, prove&#125;</code>, <code>server</code> &amp; remote cache.</h3>
+        <p>Combine remote 4-transport CAS + self-hostable <code>xqua server</code>, <code>xqua remote</code> Linux offload, <code>affected-live</code> test caching with flake quarantine, and <code>xqua prove</code> backed by CAS-cached fuzzing, simulation, and SMT/Lean 4 proofs.</p>
         <span class="chip">planned · not shipped</span>
       </article>
       <article data-r style="--d:200ms">
         <span class="mono">wave 4 · planned</span>
-        <h3>TypeScript/JS, Python, Go &amp; native resolver.</h3>
-        <p>Carry the same CAS, gated session, <code>[[tasks]]</code>, <code>&#123;test, sim, prove&#125;</code>, and <code>xqua-intel</code> core to TypeScript/JavaScript (<code>pnpm</code>), Python (<code>pyproject</code> / PEP 751), and Go (<code>go.mod</code>), alongside a native Rust resolver.</p>
+        <h3>Native resolver, TypeScript/JS, Python &amp; Go.</h3>
+        <p>Land a Cargo-independent native Rust resolver, then carry the same CAS, gated session, <code>[[tasks]]</code>, <code>&#123;test, sim, prove&#125;</code>, <code>xqua lint</code>, and <code>xqua-intel</code> core to TypeScript/JavaScript, Python, and Go.</p>
         <span class="chip c">planned · not shipped</span>
       </article>
     </div>
