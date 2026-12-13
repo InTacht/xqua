@@ -167,7 +167,7 @@ pub fn system_optional_ro(network: bool) -> Vec<PathBuf> {
             "/Library/Developer",
             "/Library/Frameworks",
             "/Library/Apple",
-            "/Library/Preferences/Logging",
+            "/Library/Preferences",
             "/Applications/Xcode.app",
             "/var/db/xcode_select_link",
             "/private/var/db/xcode_select_link",
@@ -209,6 +209,11 @@ pub fn system_optional_ro(network: bool) -> Vec<PathBuf> {
                 }
                 paths.push(path);
             }
+        }
+        if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            paths.push(PathBuf::from(home).join("Library/Preferences/com.apple.dt.Xcode.plist"));
         }
         if network {
             for net_path in [

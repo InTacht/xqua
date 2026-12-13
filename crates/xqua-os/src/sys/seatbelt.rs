@@ -299,7 +299,8 @@ pub(crate) fn render_sbpl(spec: &SbplSpec) -> io::Result<String> {
          (literal \"/dev/zero\") \
          (literal \"/dev/urandom\") \
          (literal \"/dev/random\") \
-         (literal \"/dev/tty\"))\n",
+         (literal \"/dev/tty\"))\n\
+         (allow file-read* file-write* (regex #\"^(/private)?/var/folders/[^/]+/[^/]+/T/xcrun_db(-[^/]+)?$\"))\n",
     );
 
     let ro: BTreeSet<&PathRule> = spec.ro.iter().collect();
@@ -469,6 +470,7 @@ mod tests {
         assert!(rendered.contains("(allow file-map-executable)\n"));
         assert!(rendered.contains("(allow file-test-existence)\n"));
         assert!(rendered.contains("(allow file-read-data (literal \"/\"))\n"));
+        assert!(rendered.contains("T/xcrun_db(-[^/]+)?$"));
         assert!(rendered.contains("(allow file-read* (subpath \"/opt/ro\"))"));
         assert_eq!(
             rendered
