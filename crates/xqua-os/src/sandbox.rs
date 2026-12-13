@@ -189,7 +189,7 @@ pub fn system_optional_ro(network: bool) -> Vec<PathBuf> {
         .into_iter()
         .map(PathBuf::from)
         .collect();
-        let mut push_xcode_contents = |candidate: &Path| {
+        fn push_xcode_contents(paths: &mut Vec<PathBuf>, candidate: &Path) {
             let resolved =
                 std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
             if resolved.ends_with("Contents/Developer")
@@ -197,15 +197,15 @@ pub fn system_optional_ro(network: bool) -> Vec<PathBuf> {
             {
                 paths.push(contents.to_path_buf());
             }
-        };
-        push_xcode_contents(Path::new("/var/db/xcode_select_link"));
+        }
+        push_xcode_contents(&mut paths, Path::new("/var/db/xcode_select_link"));
         for key in ["DEVELOPER_DIR", "SDKROOT"] {
             if let Some(val) = std::env::var_os(key)
                 && !val.is_empty()
             {
                 let path = PathBuf::from(val);
                 if key == "DEVELOPER_DIR" {
-                    push_xcode_contents(&path);
+                    push_xcode_contents(&mut paths, &path);
                 }
                 paths.push(path);
             }
