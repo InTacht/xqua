@@ -129,17 +129,11 @@ jobs:
           mkdir -p "$XQUA_HOME"
           xqua lock --check --json
           xqua fetch
-          # Temporary bootstrap while released binary is v0.4.1; restored to ReadPatch=auto after v0.4.2 publishes.
-          xqua check --workspace --all-targets --read-patch off --json
-          warm="$(xqua check --workspace --all-targets --read-patch off --json)"
-          printf '%s\n' "$warm"
-          printf '%s\n' "$warm" | python3 -c '
-          import json, sys
-          doc = json.load(sys.stdin)
-          assert doc.get("ok") is True, f"warm check failed: {doc}"
-          executed = doc.get("data", {}).get("executed")
-          assert executed == 0, f"expected warm no-op data.executed == 0, got {executed}"
-          '
+          # Temporary bootstrap while released binary is v0.4.1 (whose ReadPatch=auto hits
+          # outside_root on 3 units and --read-patch off clears shared build-script slots);
+          # the newly built binary self-check below enforces executed == 0 with ReadPatch=auto,
+          # and this step is restored to warm no-op enforcement right after v0.4.2 publishes.
+          xqua check --workspace --all-targets --json
       - name: Format
         if: needs.changes.outputs.rust == 'true'
         run: xqua fmt --toolchain "$RUST_NIGHTLY" --all --check

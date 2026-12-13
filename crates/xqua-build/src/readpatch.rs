@@ -2010,19 +2010,25 @@ mod tests {
         let json_str = serde_json::to_string(&clean_patch).expect("serialize");
         assert!(!json_str.contains("outside_root_samples"));
 
-        // External paths: sorted, deduplicated, and capped at MAX_OUTSIDE_ROOT_SAMPLES.
+        // External paths outside ws, scratch, and home: sorted, deduplicated, and
+        // capped at MAX_OUTSIDE_ROOT_SAMPLES.
+        let ext_dir = canonicalize_lenient(&dir.join("ext"));
         let mut ext_events = Vec::new();
-        for path in [
-            "/tmp/z_ext.txt",
-            "/tmp/a_ext.txt",
-            "/tmp/a_ext.txt",
-            "/tmp/d_ext.txt",
-            "/tmp/b_ext.txt",
-            "/tmp/c_ext.txt",
+        for name in [
+            "z_ext.txt",
+            "a_ext.txt",
+            "a_ext.txt",
+            "d_ext.txt",
+            "b_ext.txt",
+            "c_ext.txt",
         ] {
             ext_events.push(RawTraceEvent {
                 kind: RawTraceKind::Path,
-                abs_path: path.as_bytes().to_vec(),
+                abs_path: ext_dir
+                    .join(name)
+                    .to_string_lossy()
+                    .into_owned()
+                    .into_bytes(),
             });
         }
         let ext_cap = materialize_read_patch(
@@ -2036,15 +2042,11 @@ mod tests {
         .expect("ext");
         let ext_patch = ext_cap.patch.expect("ext patch");
         assert!(ext_patch.outside_root);
-        assert_eq!(
-            ext_patch.outside_root_samples,
-            vec![
-                "/tmp/a_ext.txt",
-                "/tmp/b_ext.txt",
-                "/tmp/c_ext.txt",
-                "/tmp/d_ext.txt",
-            ]
-        );
+        let expected_samples: Vec<String> = ["a_ext.txt", "b_ext.txt", "c_ext.txt", "d_ext.txt"]
+            .into_iter()
+            .map(|name| ext_dir.join(name).to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(ext_patch.outside_root_samples, expected_samples);
 
         // Legacy v0.4.1 ReadPatch JSON without outside_root_samples deserializes cleanly.
         let legacy = r#"{"v":1,"backend":"seccomp-trace-v1","entries":[],"outside_root":false,"racy":false}"#;
