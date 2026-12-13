@@ -13,6 +13,7 @@ use crate::sandbox::{SandboxBackend, SandboxMode, SandboxPolicy, SandboxStatus};
 
 /// Decide the Linux Landlock status for `mode` given a probed ABI.
 /// `network` false on ABI below 4 cannot deny TCP, so `Require` fails.
+#[cfg(any(target_os = "linux", test))]
 pub fn resolve_status(
     mode: SandboxMode,
     network: bool,
@@ -544,6 +545,7 @@ struct PathBeneathAttr {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
     use std::path::PathBuf;
 
     use super::*;

@@ -265,11 +265,27 @@ pub(crate) fn render_sbpl(spec: &SbplSpec) -> io::Result<String> {
          (allow process-info* (target same-sandbox))\n\
          (allow sysctl-read)\n\
          (allow file-read-metadata)\n\
+         (allow file-test-existence)\n\
+         (allow file-map-executable)\n\
+         (allow file-read-data (literal \"/\"))\n\
+         (allow file-read-data (literal \"/dev\"))\n\
+         (allow user-preference-read)\n\
+         (allow pseudo-tty)\n\
+         (allow ipc-posix-shm-read-data)\n\
+         (allow ipc-posix-sem)\n\
+         (allow system-fsctl)\n\
+         (allow system-sched)\n\
          (allow mach-lookup \
          (global-name \"com.apple.system.logger\") \
          (global-name \"com.apple.system.notification_center\") \
          (global-name \"com.apple.system.opendirectoryd.libinfo\") \
          (global-name \"com.apple.system.opendirectoryd.api\") \
+         (global-name \"com.apple.system.opendirectoryd.membership\") \
+         (global-name \"com.apple.system.DirectoryService.libinfo_v1\") \
+         (global-name \"com.apple.logd\") \
+         (global-name \"com.apple.cfprefsd.daemon\") \
+         (global-name \"com.apple.cfprefsd.agent\") \
+         (global-name \"com.apple.distributed_notifications@1v3\") \
          (global-name \"com.apple.CoreServices.coreservicesd\") \
          (global-name \"com.apple.SecurityServer\") \
          (global-name \"com.apple.securityd.xpc\") \
@@ -277,32 +293,29 @@ pub(crate) fn render_sbpl(spec: &SbplSpec) -> io::Result<String> {
          (global-name \"com.apple.diagnosticd\") \
          (global-name \"com.apple.analyticsd\") \
          (global-name \"com.apple.coreservices.quarantine-resolver\"))\n\
-         (allow ipc-posix-shm-read-data \
-         (ipc-posix-name-prefix \"apple.shm.\") \
-         (ipc-posix-name \"com.apple.AppleDatabaseChanged\"))\n\
-         (allow file-ioctl (literal \"/dev/null\") (literal \"/dev/dtracehelper\"))\n",
+         (allow file-ioctl \
+         (literal \"/dev/null\") \
+         (literal \"/dev/dtracehelper\") \
+         (literal \"/dev/zero\") \
+         (literal \"/dev/urandom\") \
+         (literal \"/dev/random\") \
+         (literal \"/dev/tty\"))\n",
     );
 
     let ro: BTreeSet<&PathRule> = spec.ro.iter().collect();
     for rule in ro {
         let pred = rule.kind.sbpl_pred();
         let esc = escape_sbpl_str(&rule.path)?;
-        let _ = writeln!(
-            out,
-            "(allow file-read* file-map-executable ({pred} \"{esc}\"))"
-        );
-        let _ = writeln!(out, "(allow process-exec ({pred} \"{esc}\"))");
+        let _ = writeln!(out, "(allow file-read* ({pred} \"{esc}\"))");
+        let _ = writeln!(out, "(allow process-exec* ({pred} \"{esc}\"))");
     }
 
     let rw: BTreeSet<&PathRule> = spec.rw.iter().collect();
     for rule in rw {
         let pred = rule.kind.sbpl_pred();
         let esc = escape_sbpl_str(&rule.path)?;
-        let _ = writeln!(
-            out,
-            "(allow file-read* file-write* file-map-executable ({pred} \"{esc}\"))"
-        );
-        let _ = writeln!(out, "(allow process-exec ({pred} \"{esc}\"))");
+        let _ = writeln!(out, "(allow file-read* file-write* ({pred} \"{esc}\"))");
+        let _ = writeln!(out, "(allow process-exec* ({pred} \"{esc}\"))");
     }
 
     let rw_files: BTreeSet<&str> = spec.rw_files.iter().map(String::as_str).collect();
@@ -314,11 +327,8 @@ pub(crate) fn render_sbpl(spec: &SbplSpec) -> io::Result<String> {
     let exec_files: BTreeSet<&str> = spec.exec_files.iter().map(String::as_str).collect();
     for exe in exec_files {
         let esc = escape_sbpl_str(exe)?;
-        let _ = writeln!(
-            out,
-            "(allow file-read* file-map-executable (literal \"{esc}\"))"
-        );
-        let _ = writeln!(out, "(allow process-exec (literal \"{esc}\"))");
+        let _ = writeln!(out, "(allow file-read* (literal \"{esc}\"))");
+        let _ = writeln!(out, "(allow process-exec* (literal \"{esc}\"))");
     }
 
     if spec.network {
@@ -456,18 +466,19 @@ mod tests {
         };
         let rendered = render_sbpl(&spec).unwrap();
         assert!(rendered.starts_with("(version 1)\n(deny default)\n"));
-        assert!(rendered.contains("(allow file-read* file-map-executable (subpath \"/opt/ro\"))"));
+        assert!(rendered.contains("(allow file-map-executable)\n"));
+        assert!(rendered.contains("(allow file-test-existence)\n"));
+        assert!(rendered.contains("(allow file-read-data (literal \"/\"))\n"));
+        assert!(rendered.contains("(allow file-read* (subpath \"/opt/ro\"))"));
         assert_eq!(
             rendered
-                .matches("(allow file-read* file-map-executable (subpath \"/opt/ro\"))")
+                .matches("(allow file-read* (subpath \"/opt/ro\"))")
                 .count(),
             1
         );
-        assert!(rendered.contains(
-            r#"(allow file-read* file-write* file-map-executable (subpath "/tmp/a\"b\\c"))"#
-        ));
+        assert!(rendered.contains(r#"(allow file-read* file-write* (subpath "/tmp/a\"b\\c"))"#));
         assert!(rendered.contains("(allow file-read* file-write* (literal \"/dev/null\"))"));
-        assert!(rendered.contains("(allow process-exec (literal \"/usr/local/bin/tool\"))"));
+        assert!(rendered.contains("(allow process-exec* (literal \"/usr/local/bin/tool\"))"));
         assert!(!rendered.contains("(allow network*)"));
 
         let mut net_spec = spec;

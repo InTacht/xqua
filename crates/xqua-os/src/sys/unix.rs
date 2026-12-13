@@ -732,12 +732,12 @@ fn supervise_sb(mut args: Vec<OsString>) -> ! {
         }
     };
 
-    install_supervisor_signals_and_watcher(watch, foreground);
-
     if let Err(err) = super::seatbelt::apply_seatbelt(&c_sbpl) {
         eprintln!("xqua supervisor: sandbox_init failed: {err}");
         std::process::exit(126);
     }
+
+    install_supervisor_signals_and_watcher(watch, foreground);
 
     spawn_and_wait_supervised_child(foreground, invoked, tool, rest);
 }

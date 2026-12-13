@@ -158,12 +158,16 @@ pub fn system_optional_ro(network: bool) -> Vec<PathBuf> {
     {
         let mut paths: Vec<PathBuf> = [
             "/System",
+            "/System/Volumes/Preboot/Cryptexes",
+            "/System/Library/Cryptexes",
+            "/private/preboot",
             "/usr",
             "/bin",
             "/sbin",
             "/Library/Developer",
             "/Library/Frameworks",
             "/Library/Apple",
+            "/Library/Preferences/Logging",
             "/Applications/Xcode.app",
             "/var/db/xcode_select_link",
             "/private/var/db/xcode_select_link",
@@ -179,15 +183,31 @@ pub fn system_optional_ro(network: bool) -> Vec<PathBuf> {
             "/dev/zero",
             "/dev/random",
             "/dev/fd",
+            "/dev/dtracehelper",
+            "/dev/tty",
         ]
         .into_iter()
         .map(PathBuf::from)
         .collect();
+        let mut push_xcode_contents = |candidate: &Path| {
+            let resolved =
+                std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+            if resolved.ends_with("Contents/Developer")
+                && let Some(contents) = resolved.parent()
+            {
+                paths.push(contents.to_path_buf());
+            }
+        };
+        push_xcode_contents(Path::new("/var/db/xcode_select_link"));
         for key in ["DEVELOPER_DIR", "SDKROOT"] {
             if let Some(val) = std::env::var_os(key)
                 && !val.is_empty()
             {
-                paths.push(PathBuf::from(val));
+                let path = PathBuf::from(val);
+                if key == "DEVELOPER_DIR" {
+                    push_xcode_contents(&path);
+                }
+                paths.push(path);
             }
         }
         if network {

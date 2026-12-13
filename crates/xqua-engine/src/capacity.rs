@@ -5,12 +5,9 @@
 //! of its jobserver (FIFO on Unix, named semaphore on Windows). A dispatched
 //! unit holds exactly one [`Grant`] until its dispatch ends.
 
-use std::{
-    cell::RefCell,
-    io,
-    path::{Path, PathBuf},
-    rc::Rc,
-};
+#[cfg(not(windows))]
+use std::path::PathBuf;
+use std::{cell::RefCell, io, path::Path, rc::Rc};
 
 use xqua_os::Jobserver;
 
