@@ -469,7 +469,7 @@ pub(crate) fn run(
             .iter()
             .any(|&u| matches!(graph.units[u].key.target, Target::Test(_)));
     if needs_tmp {
-        let tmp = plan.ctx.root.join("target/tmp");
+        let tmp = plan.inputs.workspace_root.join("target/tmp");
         std::fs::create_dir_all(&tmp)
             .map_err(|e| Error::invariant("engine.test_io", e.to_string()))?;
     }

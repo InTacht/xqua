@@ -28,10 +28,10 @@ use xqua_os::{
 use xqua_os_sim::SimFaults;
 
 use crate::{
-    BridgeContext, Plan, Purpose, Sub,
+    BridgeContext, PathPolicy, Plan, PlanOptions, Purpose, Sub,
     argv::check_cargo_args,
     build_dir::{self, Fingerprints},
-    config, gc, parse_bridge_argv, receipt, vendor,
+    config, gc, parse_bridge_argv, plan, plan_cache, receipt, vendor,
 };
 
 static REAL_FS: RealFs = RealFs;
@@ -2175,5 +2175,191 @@ fn test_receipt_diagnose() {
     assert_eq!(
         receipt::diagnose(101, "landlock-v4", explicit_vendor_target.as_bytes(), &plan).as_deref(),
         Some("conformance.vendor_write")
+    );
+}
+
+#[test]
+fn test_path_policy_for_native_and_prelock_containment() {
+    assert_eq!(PathPolicy::strict_bridge(), PathPolicy::StrictWorkspace);
+    let dev_ctx = BridgeContext {
+        root: PathBuf::from("/tmp/repo"),
+        cwd_rel: RelPath::parse(".").expect("rel"),
+        checkout_id: "c".repeat(32),
+        session: None,
+        purpose: Purpose::Dev,
+    };
+    assert_eq!(
+        PathPolicy::for_native(&dev_ctx),
+        PathPolicy::AllowExternalDeps
+    );
+    let sess_ctx = BridgeContext {
+        session: Some("s1".to_string()),
+        ..dev_ctx.clone()
+    };
+    assert_eq!(
+        PathPolicy::for_native(&sess_ctx),
+        PathPolicy::ContainmentRoot
+    );
+    let gate_ctx = BridgeContext {
+        purpose: Purpose::Gate,
+        ..dev_ctx.clone()
+    };
+    assert_eq!(
+        PathPolicy::for_native(&gate_ctx),
+        PathPolicy::ContainmentRoot
+    );
+    let gate_sess_ctx = BridgeContext {
+        session: Some("s1".to_string()),
+        purpose: Purpose::Gate,
+        ..dev_ctx
+    };
+    assert_eq!(
+        PathPolicy::for_native(&gate_sess_ctx),
+        PathPolicy::ContainmentRoot
+    );
+
+    // Pre-lock containment checks in plan_inputs_with_options and check_path_roots.
+    let dir = scratch("path-policy-containment");
+    let home = home_at(&dir.join("home"), "[gc]\ngrace_secs = 0\n");
+    let host = real_host();
+    let cas = Cas::new(&home, &host);
+
+    let repo = dir.join("repo");
+    let gpui = repo.join("crates/gpui");
+    let ext = repo.join("crates/ext-lib");
+    let outside = dir.join("outside-lib");
+    for (p, text) in [
+        (
+            repo.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/ext-lib\"]\nexclude = [\"crates/gpui\"]\n[workspace.package]\nversion = \"0.1.0\"\n",
+        ),
+        (
+            gpui.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"app\"]\n",
+        ),
+        (
+            gpui.join("app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\next-lib = { path = \"../../../crates/ext-lib\" }\n",
+        ),
+        (gpui.join("Cargo.lock"), "version = 4\n"),
+        (
+            ext.join("Cargo.toml"),
+            "[package]\nname = \"ext-lib\"\nversion.workspace = true\n[dev-dependencies]\nmissing-dev = { path = \"../does-not-exist\" }\n",
+        ),
+        (
+            outside.join("Cargo.toml"),
+            "[package]\nname = \"outside-lib\"\nversion = \"0.1.0\"\n",
+        ),
+    ] {
+        std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&p, text).expect("write");
+    }
+
+    let repo_ctx = BridgeContext {
+        root: repo.clone(),
+        cwd_rel: RelPath::parse(".").expect("rel"),
+        checkout_id: "d".repeat(32),
+        session: Some("sess".to_string()),
+        purpose: Purpose::Dev,
+    };
+
+    // 1. StrictWorkspace refuses manifest_path with conformance.argv_refused before touching lock.
+    let err = plan::plan_inputs_with_options(
+        &host,
+        &home,
+        &cas,
+        &repo_ctx,
+        None,
+        &PlanOptions {
+            manifest_path: Some(gpui.join("Cargo.toml")),
+            path_policy: PathPolicy::StrictWorkspace,
+        },
+    )
+    .expect_err("strict refuses manifest_path");
+    assert_eq!(err.code, "conformance.argv_refused");
+    assert_eq!(err.exit, 2);
+
+    // 2. ContainmentRoot refuses manifest_path outside ctx.root.
+    let err = plan::plan_inputs_with_options(
+        &host,
+        &home,
+        &cas,
+        &repo_ctx,
+        None,
+        &PlanOptions {
+            manifest_path: Some(outside.join("Cargo.toml")),
+            path_policy: PathPolicy::ContainmentRoot,
+        },
+    )
+    .expect_err("containment refuses outside manifest_path");
+    assert_eq!(err.code, "conformance.external_path_dependency");
+    assert_eq!(err.exit, 2);
+
+    // 3. ContainmentRoot allows in-repo sub-workspace + sibling ext-lib (non-member dev-dep skipped),
+    // while StrictWorkspace rejects ext-lib outside ws_root.
+    let gpui_ws =
+        xqua_eco_rust::manifest::load_workspace_bounded(&host, &gpui.join("Cargo.toml"), true)
+            .expect("load gpui");
+    plan::check_path_roots(
+        &host,
+        &repo,
+        &gpui_ws,
+        PathPolicy::ContainmentRoot,
+        Some(&repo),
+    )
+    .expect("containment allows in-repo external path dep");
+    let strict_err = plan::check_path_roots(
+        &host,
+        &repo,
+        &gpui_ws,
+        PathPolicy::StrictWorkspace,
+        Some(&repo),
+    )
+    .expect_err("strict rejects external path dep");
+    assert_eq!(strict_err.code, "conformance.external_path_dependency");
+
+    // 4. Transitive path dep escaping containment root fails BEFORE validate_lock (Cargo.lock is empty!).
+    let esc_ws_dir = repo.join("esc-ws");
+    std::fs::create_dir_all(esc_ws_dir.join("m")).expect("mkdir");
+    std::fs::write(
+        esc_ws_dir.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"m\"]\n",
+    )
+    .expect("write");
+    std::fs::write(
+        esc_ws_dir.join("m/Cargo.toml"),
+        "[package]\nname = \"m\"\nversion = \"0.1.0\"\n[dependencies]\noutside-lib = { path = \"../../../outside-lib\" }\n",
+    )
+    .expect("write");
+    // Empty Cargo.lock would fail validate_lock with lock.stale if check_path_roots didn't run first.
+    std::fs::write(esc_ws_dir.join("Cargo.lock"), "version = 4\n").expect("write");
+    let err = plan::plan_inputs_with_options(
+        &host,
+        &home,
+        &cas,
+        &repo_ctx,
+        None,
+        &PlanOptions {
+            manifest_path: Some(esc_ws_dir.join("Cargo.toml")),
+            path_policy: PathPolicy::ContainmentRoot,
+        },
+    )
+    .expect_err("escaping transitive dep refused before validate_lock");
+    assert_eq!(err.code, "conformance.external_path_dependency");
+    assert_eq!(err.exit, 2);
+
+    // 5. AllowExternalDeps accepts outside-lib in check_path_roots, but still rejects escaping member symlinks.
+    let esc_ws = xqua_eco_rust::manifest::load_workspace_bounded(
+        &host,
+        &esc_ws_dir.join("Cargo.toml"),
+        true,
+    )
+    .expect("load esc_ws");
+    plan::check_path_roots(&host, &repo, &esc_ws, PathPolicy::AllowExternalDeps, None)
+        .expect("AllowExternalDeps permits outside-lib");
+
+    // 6. plan_cache::load_for_target_at returns None cleanly on uncached sub-workspace.
+    assert!(
+        plan_cache::load_for_target_at(&host, &home, &gpui, xqua_eco_rust::HOST_TRIPLE).is_none()
     );
 }

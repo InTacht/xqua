@@ -506,7 +506,9 @@ impl<'a> Scheduler<'a> {
                     .map(|out| PathBuf::from(out.as_str()))
                     .collect();
                 let mut allowed_ro = read_patch_allowed_ro;
-                if let Some(policy) = sandbox.as_ref() {
+                if allowed_ro.is_empty()
+                    && let Some(policy) = sandbox.as_ref()
+                {
                     allowed_ro.extend(policy.ro_paths.iter().cloned());
                     allowed_ro.extend(policy.optional_ro_paths.iter().cloned());
                 }

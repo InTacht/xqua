@@ -226,6 +226,8 @@ pub struct EngineRun {
     pub read_patch_untraced: usize,
     /// Units with `read_patch_status == "truncated"`.
     pub read_patch_truncated: usize,
+    /// Resolved path packages outside `canon(ctx.root)`.
+    pub external_path_deps: usize,
 }
 
 fn empty_diag_blob() -> &'static str {
@@ -723,7 +725,7 @@ impl PreparedEngine {
         .map_err(sandbox_error)?;
         let capacity = Capacity::pending(&plan.engine_dir, &plan.enginekey, plan.jobs);
         let mut layout = Layout::with_jobserver(&plan, capacity.auth_flags());
-        let root = plan.ctx.root.clone();
+        let root = plan.inputs.workspace_root.clone();
         let clock_dir = root.join("target").join(".xqua-engine").join("clock");
         let run_sentinel = clock::touch(&clock_dir.join("run")).map_err(io("engine.clock"))?;
         let engine_sentinel =
@@ -1081,6 +1083,7 @@ impl PreparedEngine {
         } else {
             false
         };
+        let external_path_deps = plan.external_path_deps_outside_root(host);
         let written = receipt::write(
             host,
             home,
@@ -1119,6 +1122,7 @@ impl PreparedEngine {
                 read_patch_verified,
                 read_patch_untraced,
                 read_patch_truncated,
+                external_path_deps,
             },
             &confirmed,
         )?;
@@ -1171,6 +1175,7 @@ impl PreparedEngine {
             read_patch_verified,
             read_patch_untraced,
             read_patch_truncated,
+            external_path_deps,
         })
     }
 }
@@ -1996,8 +2001,12 @@ impl Coordinator<'_> {
     }
 
     fn unit_read_patch_root(&self, unit: usize) -> PathBuf {
-        match &self.graph().pkg(unit).registry {
+        let pkg_idx = self.graph().units[unit].key.pkg;
+        match &self.graph().packages[pkg_idx].registry {
             Some(reg) => reg.dir.clone(),
+            None if self.plan.is_external_path_pkg(pkg_idx) => {
+                self.graph().packages[pkg_idx].manifest.dir.clone()
+            }
             None => self.plan.inputs.workspace_root.clone(),
         }
     }
@@ -2010,7 +2019,6 @@ impl Coordinator<'_> {
     }
 
     fn unit_read_patch_allowed_ro(&self, unit: usize, is_run: bool) -> Vec<PathBuf> {
-        let root = &self.plan.ctx.root;
         let mut allowed = vec![
             self.plan.sysroot.clone(),
             self.layout.engine_dir.clone(),
@@ -2018,6 +2026,7 @@ impl Coordinator<'_> {
             self.store.root().join("u"),
             self.plan.inputs.vendor_dir.clone(),
         ];
+        allowed.extend(xqua_os::system_optional_ro(self.sandbox_network));
         if is_run {
             allowed.push(self.run_out[unit].clone());
         } else {
@@ -2043,26 +2052,34 @@ impl Coordinator<'_> {
             }
             allowed.push(driver.clone());
         }
-        for pkg in &self.plan.graph.packages {
-            if pkg.registry.is_none() && !pkg.manifest.dir.starts_with(root) {
-                allowed.push(pkg.manifest.dir.clone());
-            }
-        }
-        // `rustc` (all modes) inspects virtual `/rustc/<commit>/...` remap
-        // prefixes for stdlib/proc-macro spans; exempt `/rustc` whenever no
-        // real `/rustc` directory exists on the host.
+        // `rustc` (all modes) inspects virtual `/rustc/<commit>/...` and `/xq/...`
+        // remap prefixes for stdlib/proc-macro/remapped spans; exempt them only
+        // when no real directory or symlink exists at those paths on the host.
         if !is_run {
             let virtual_rustc = PathBuf::from("/rustc");
             if !virtual_rustc.exists() {
                 allowed.push(virtual_rustc);
             }
+            let virtual_xq = PathBuf::from("/xq");
+            if std::fs::symlink_metadata(&virtual_xq).is_err() {
+                allowed.push(virtual_xq);
+            }
         }
         // `clippy-driver` walks upward from `CARGO_MANIFEST_DIR` to `/` probing
-        // `.clippy.toml` and `clippy.toml`.
+        // `.clippy.toml` and `clippy.toml`. Candidates inside `[pkg_dir ..= stop_root]`
+        // are tracked by `CLIPPY_WRAPPER`, so start exemptions strictly above `stop_root`.
         if self.graph().units[unit].key.mode == UnitMode::Clippy {
-            let rp_root = self.unit_read_patch_root(unit);
-            let canon_root = std::fs::canonicalize(&rp_root).unwrap_or(rp_root);
-            let mut anc = canon_root.parent();
+            let pkg_dir = &self.graph().pkg(unit).manifest.dir;
+            let ws_root = &self.plan.inputs.workspace_root;
+            let ceiling = &self.plan.inputs.toolchain_ceiling;
+            let stop_root = clippy_stop_root(pkg_dir, ws_root, ceiling);
+            let canon_stop = xqua_os::simplify_windows_verbatim(
+                self.host
+                    .fs
+                    .canonicalize(stop_root)
+                    .unwrap_or_else(|_| stop_root.to_path_buf()),
+            );
+            let mut anc = canon_stop.parent();
             while let Some(dir) = anc {
                 for name in [".clippy.toml", "clippy.toml"] {
                     let cand = dir.join(name);
@@ -2153,14 +2170,21 @@ impl Coordinator<'_> {
     }
 
     fn verify_shared_entry_patch(&mut self, unit: usize, patch: &ReadPatch) -> Result<bool> {
+        let pkg_idx = self.graph().units[unit].key.pkg;
         if self.graph().pkg(unit).registry.is_none() {
-            let pkg_dir = self.graph().pkg(unit).manifest.dir.clone();
-            let ws_root = self.plan.inputs.workspace_root.clone();
-            if let Some(expanded) = expand_pkg_patch_to_ws(patch, &pkg_dir, &ws_root) {
-                return self.verify_patch(&ws_root, &expanded);
-            }
-            if patch.entries.iter().any(|e| e.path().starts_with("<WS>/")) {
-                return Ok(false);
+            if self.plan.is_external_path_pkg(pkg_idx) {
+                if patch.entries.iter().any(|e| e.path().starts_with("<WS>/")) {
+                    return Ok(false);
+                }
+            } else {
+                let pkg_dir = self.graph().pkg(unit).manifest.dir.clone();
+                let ws_root = self.plan.inputs.workspace_root.clone();
+                if let Some(expanded) = expand_pkg_patch_to_ws(patch, &pkg_dir, &ws_root) {
+                    return self.verify_patch(&ws_root, &expanded);
+                }
+                if patch.entries.iter().any(|e| e.path().starts_with("<WS>/")) {
+                    return Ok(false);
+                }
             }
         }
         let root = self.unit_shared_read_patch_root(unit);
@@ -2529,7 +2553,10 @@ impl Coordinator<'_> {
             .map(|(name, file)| (name.clone(), file.blob.clone()))
             .collect();
         outputs.insert("diagnostics".to_string(), entry.diagnostics.blob.clone());
+        let pkg_idx = self.graph().units[unit].key.pkg;
+        let is_ext = self.plan.is_external_path_pkg(pkg_idx);
         let slot_read_patch = match (&entry.read_patch, &self.graph().pkg(unit).registry) {
+            (Some(patch), None) if is_ext => Some(patch.clone()),
             (Some(patch), None) => expand_pkg_patch_to_ws(
                 patch,
                 &self.graph().pkg(unit).manifest.dir,
@@ -2687,14 +2714,18 @@ impl Coordinator<'_> {
     fn prepare_placed(&mut self, unit: usize, force: Option<FallbackWhy>) -> Result<()> {
         let graph = &self.plan.graph;
         let u = &graph.units[unit];
-        let registry_dir = graph
-            .pkg(unit)
+        let pkg = graph.pkg(unit);
+        let is_ext = self.plan.is_external_path_pkg(u.key.pkg);
+        let ext_tokens: Option<Tokens> =
+            is_ext.then(|| self.tokens.with(&pkg.manifest.dir, "<PKG>"));
+        let registry_dir = pkg
             .registry
             .as_ref()
             .map(|r| r.dir.to_string_lossy().into_owned());
         let checkout = self.plan.ctx.checkout_id.clone();
         let static_portable = self.static_portable(unit);
         if u.key.target == Target::Run {
+            let unit_tokens = ext_tokens.as_ref().unwrap_or(&self.tokens);
             let compile = graph.script_compile(unit);
             let script_digest = self.produced[compile]
                 .as_ref()
@@ -2709,8 +2740,11 @@ impl Coordinator<'_> {
                 &checkout_out,
                 self.plan.jobs,
             );
-            let local_norm = local_env.keyed_norm(&self.tokens);
-            let portable = static_portable && !local_norm.values().any(|v| v.contains("<WS>"));
+            let local_norm = local_env.keyed_norm(unit_tokens);
+            let portable = static_portable
+                && !local_norm
+                    .values()
+                    .any(|v| v.contains("<WS>") || v.contains("<PKG>"));
             let vendor_dir = registry_dir.as_deref().unwrap_or("");
             let (pre, env, out, scope, placement) = if portable {
                 let env = rustc_args::script_env(
@@ -2721,7 +2755,7 @@ impl Coordinator<'_> {
                     &checkout_out,
                     self.home_cpu,
                 );
-                let mut norm = env.keyed_norm(&self.tokens.with(&checkout_out, "<OUT_DIR>"));
+                let mut norm = env.keyed_norm(&unit_tokens.with(&checkout_out, "<OUT_DIR>"));
                 xqua_os::env_remove(&mut norm, "OUT_DIR");
                 let meta16 = u.metadata.clone();
                 let profile_dir = self.plan.profile.dir();
@@ -2761,7 +2795,7 @@ impl Coordinator<'_> {
                     );
                     (shared_pre, env, out, Scope::Portable, Some(placement))
                 } else {
-                    let norm = env.keyed_norm(&self.tokens);
+                    let norm = env.keyed_norm(unit_tokens);
                     let pre = BsPre {
                         script_digest: &script_digest,
                         env_norm: &norm,
@@ -2869,14 +2903,14 @@ impl Coordinator<'_> {
         } else {
             String::new()
         };
-        let argv_norm = self.tokens.argv(&invocation.argv[1..]);
-        let env_norm = self.tokens.env(&invocation.env, ENV_UNKEYED);
-        let pkg = graph.pkg(unit);
+        let unit_tokens = ext_tokens.as_ref().unwrap_or(&self.tokens);
+        let argv_norm = unit_tokens.argv(&invocation.argv[1..]);
+        let env_norm = unit_tokens.env(&invocation.env, ENV_UNKEYED);
         let is_path = pkg.registry.is_none();
         let manifest_dir = pkg.manifest.dir.to_string_lossy();
         let manifest_path = pkg.manifest.manifest_path.to_string_lossy();
         let has_ws_env = env_norm.iter().any(|(k, v)| {
-            if !v.contains("<WS>") {
+            if !(v.contains("<WS>") || v.contains("<PKG>")) {
                 return false;
             }
             if is_path && k.eq_ignore_ascii_case("CARGO_MANIFEST_DIR") {
@@ -2898,16 +2932,21 @@ impl Coordinator<'_> {
                 .rustc_reads
                 .iter()
                 .filter(|(name, _)| xqua_os::env_get(&invocation.env, name).is_none())
-                .map(|(name, value)| (name.clone(), self.tokens.apply(value)))
+                .map(|(name, value)| (name.clone(), unit_tokens.apply(value)))
                 .collect()
         };
-        let crate_root = invocation
+        let raw_crate_root = invocation
             .argv
             .iter()
             .position(|a| a.starts_with("--edition="))
             .and_then(|i| invocation.argv.get(i + 1))
             .cloned()
             .unwrap_or_default();
+        let crate_root = if is_ext {
+            unit_tokens.apply(&raw_crate_root)
+        } else {
+            raw_crate_root
+        };
         let wrapper_key = if u.key.mode == UnitMode::Clippy {
             let tool = self
                 .clippy_tool
@@ -2916,7 +2955,12 @@ impl Coordinator<'_> {
             let mut clippy_configs: BTreeMap<String, String> = BTreeMap::new();
             let pkg_dir = &graph.pkg(unit).manifest.dir;
             let ws_root = &self.plan.inputs.workspace_root;
-            for candidate in clippy_config_candidates(pkg_dir, ws_root) {
+            let ceiling = &self.plan.inputs.toolchain_ceiling;
+            for candidate in clippy_config_candidates(pkg_dir, ws_root, ceiling) {
+                let key_path = ext_tokens
+                    .as_ref()
+                    .unwrap_or(&self.tokens)
+                    .apply(&candidate.to_string_lossy());
                 let digest = match clock::stat(&candidate).map_err(io("engine.hash"))? {
                     Some(st) if !st.is_dir => self
                         .stat
@@ -2926,7 +2970,7 @@ impl Coordinator<'_> {
                         .unwrap_or_else(|| ABSENT.to_string()),
                     _ => ABSENT.to_string(),
                 };
-                clippy_configs.insert(self.tokens.apply(&candidate.to_string_lossy()), digest);
+                clippy_configs.insert(key_path, digest);
             }
             Some(keys::key(
                 keys::CLIPPY_WRAPPER,
@@ -3325,12 +3369,23 @@ impl Coordinator<'_> {
         if let Some((_, tree)) = self.vendor_entry(unit) {
             return Ok(tree);
         }
-        let dir = self.graph().pkg(unit).manifest.dir.clone();
-        let target = self.plan.ctx.root.join("target");
+        let pkg_idx = self.graph().units[unit].key.pkg;
+        let pkg = &self.graph().packages[pkg_idx];
+        let dir = pkg.manifest.dir.clone();
+        let mut skip_targets = vec![
+            self.plan.inputs.workspace_root.join("target"),
+            self.plan.ctx.root.join("target"),
+        ];
+        if self.plan.is_external_path_pkg(pkg_idx) {
+            skip_targets.push(dir.join("target"));
+            if let Some(ext_ws_root) = &pkg.ext_ws_root {
+                skip_targets.push(ext_ws_root.join("target"));
+            }
+        }
         let engine = self.layout.engine_dir.clone();
         let skip = move |path: &Path| -> bool {
             path.file_name().is_some_and(|n| n == ".git")
-                || path == target
+                || skip_targets.iter().any(|t| path == t)
                 || path.starts_with(&engine)
                 || path.join("Cargo.toml").is_file()
         };
@@ -3591,7 +3646,7 @@ impl Coordinator<'_> {
             tool_at(&invocation.argv[0], &invocation.program, String::new())?
         } else {
             if matches!(graph.units[unit].key.target, Target::Test(_)) {
-                let tmp = self.plan.ctx.root.join("target/tmp");
+                let tmp = self.plan.inputs.workspace_root.join("target/tmp");
                 std::fs::create_dir_all(&tmp).map_err(io("engine.out_dir"))?;
             }
             let out = rustc_args::artifacts(graph, &self.layout, unit).out_dir;
@@ -3658,23 +3713,27 @@ impl Coordinator<'_> {
     /// dependencies outside the workspace root are read-only. Scratch is
     /// added by the scheduler after it creates `TMPDIR`.
     fn unit_policy(&self, unit: usize, is_run: bool) -> SandboxPolicy {
-        let root = &self.plan.ctx.root;
+        let ws_root = &self.plan.inputs.workspace_root;
+        let ctx_root = &self.plan.ctx.root;
         let mut rw = Vec::new();
         if is_run {
             rw.push(self.run_out[unit].clone());
         } else {
             rw.push(rustc_args::artifacts(self.graph(), &self.layout, unit).out_dir);
             if matches!(self.graph().units[unit].key.target, Target::Test(_)) {
-                rw.push(root.join("target").join("tmp"));
+                rw.push(ws_root.join("target").join("tmp"));
             }
         }
         let mut ro = vec![
-            root.clone(),
+            ws_root.clone(),
             self.plan.sysroot.clone(),
             self.layout.engine_dir.clone(),
             self.store.root().join("r"),
             self.store.root().join("u"),
         ];
+        if ctx_root != ws_root {
+            ro.push(ctx_root.clone());
+        }
         if let Some(dir) = xqua_os::toolchain_root(&self.plan.inputs.toolchain.rustc) {
             ro.push(dir);
         }
@@ -3696,12 +3755,25 @@ impl Coordinator<'_> {
             ro.push(driver.clone());
         }
         for pkg in &self.plan.graph.packages {
-            if pkg.registry.is_none() && !pkg.manifest.dir.starts_with(root) {
+            if pkg.registry.is_none()
+                && !pkg.manifest.dir.starts_with(ws_root)
+                && !ro.contains(&pkg.manifest.dir)
+            {
                 ro.push(pkg.manifest.dir.clone());
             }
         }
         let mut optional = xqua_os::system_optional_ro(self.sandbox_network);
         optional.push(self.plan.inputs.vendor_dir.clone());
+        if self.graph().units[unit].key.mode == UnitMode::Clippy {
+            let pkg_dir = &self.graph().pkg(unit).manifest.dir;
+            for cand in
+                clippy_config_candidates(pkg_dir, ws_root, &self.plan.inputs.toolchain_ceiling)
+            {
+                if !optional.contains(&cand) {
+                    optional.push(cand);
+                }
+            }
+        }
         #[cfg(not(windows))]
         let rw_files = vec![
             xqua_os::dev_null(),
@@ -3723,7 +3795,12 @@ impl Coordinator<'_> {
     /// are capped, as cargo hides them), and raw non-JSON lines.
     fn print_output(&mut self, unit: usize, record: &ResultRecord, failed: bool) {
         let stderr = self.blob(&record.stderr_blob);
-        let registry = self.graph().pkg(unit).registry.is_some();
+        let pkg_idx = self.graph().units[unit].key.pkg;
+        let registry = self.graph().packages[pkg_idx].registry.is_some();
+        let pkg_dir = self
+            .plan
+            .is_external_path_pkg(pkg_idx)
+            .then(|| self.graph().packages[pkg_idx].manifest.dir.clone());
         let is_run = self.graph().units[unit].key.target == Target::Run;
         let unit_label = self.graph().label(unit);
         let mut diag = Vec::new();
@@ -3742,8 +3819,9 @@ impl Coordinator<'_> {
                     {
                         text.push_str(rendered);
                     }
-                    if let Some((parsed, _)) = diag::parse_rustc_diagnostic_value(
+                    if let Some((parsed, _)) = diag::parse_rustc_diagnostic_value_with_pkg(
                         &self.plan.inputs.workspace_root,
+                        pkg_dir.as_deref(),
                         &unit_label,
                         &value,
                         registry,
@@ -3783,9 +3861,14 @@ impl Coordinator<'_> {
     }
 
     fn replay_diagnostics(&mut self, unit: usize) {
-        if self.graph().pkg(unit).registry.is_some() {
+        let pkg_idx = self.graph().units[unit].key.pkg;
+        if self.graph().packages[pkg_idx].registry.is_some() {
             return;
         }
+        let pkg_dir = self
+            .plan
+            .is_external_path_pkg(pkg_idx)
+            .then(|| self.graph().packages[pkg_idx].manifest.dir.clone());
         let Ok(bytes) = std::fs::read(self.side_path(unit, "diag")) else {
             return;
         };
@@ -3798,8 +3881,9 @@ impl Coordinator<'_> {
                 if let Some(rendered) = value.get("rendered").and_then(Value::as_str) {
                     text.push_str(rendered);
                 }
-                if let Some((parsed, _)) = diag::parse_rustc_diagnostic_value(
+                if let Some((parsed, _)) = diag::parse_rustc_diagnostic_value_with_pkg(
                     &self.plan.inputs.workspace_root,
+                    pkg_dir.as_deref(),
                     &unit_label,
                     &value,
                     false,
@@ -4036,16 +4120,27 @@ impl Coordinator<'_> {
                 env_deps.insert(name.clone(), self.env_value(unit, name));
             }
             if shared && is_path_pkg {
+                let unit_tokens: std::borrow::Cow<'_, Tokens> =
+                    if self.plan.is_external_path_pkg(graph.units[unit].key.pkg) {
+                        std::borrow::Cow::Owned(
+                            self.tokens.with(&graph.pkg(unit).manifest.dir, "<PKG>"),
+                        )
+                    } else {
+                        std::borrow::Cow::Borrowed(&self.tokens)
+                    };
                 env_checkout_leak = env_deps.iter().any(|(k, v)| {
+                    let applied = unit_tokens.apply(v);
                     k.eq_ignore_ascii_case("CARGO_MANIFEST_DIR")
                         || k.eq_ignore_ascii_case("CARGO_MANIFEST_PATH")
-                        || self.tokens.apply(v).contains("<WS>")
+                        || applied.contains("<WS>")
+                        || applied.contains("<PKG>")
                 });
             }
             if graph.units[unit].key.mode == UnitMode::Clippy {
                 let pkg_dir = &graph.pkg(unit).manifest.dir;
                 let ws_root = &self.plan.inputs.workspace_root;
-                for candidate in clippy_config_candidates(pkg_dir, ws_root) {
+                let ceiling = &self.plan.inputs.toolchain_ceiling;
+                for candidate in clippy_config_candidates(pkg_dir, ws_root, ceiling) {
                     if let Some(st) = clock::stat(&candidate).map_err(io("engine.hash"))?
                         && window_racy(&st, t0)
                     {
@@ -4136,15 +4231,24 @@ impl Coordinator<'_> {
             let shared_patch = if shared && graph.pkg(unit).registry.is_none() {
                 match patch.as_ref() {
                     Some(p) => {
-                        let canon_ws = xqua_os::simplify_windows_verbatim(
-                            std::fs::canonicalize(&self.plan.inputs.workspace_root)
-                                .unwrap_or_else(|_| self.plan.inputs.workspace_root.clone()),
-                        );
                         let canon_pkg = xqua_os::simplify_windows_verbatim(
-                            std::fs::canonicalize(&graph.pkg(unit).manifest.dir)
+                            self.host
+                                .fs
+                                .canonicalize(&graph.pkg(unit).manifest.dir)
                                 .unwrap_or_else(|_| graph.pkg(unit).manifest.dir.clone()),
                         );
-                        match relativize_ws_patch_to_pkg(p, &canon_ws, &canon_pkg) {
+                        let rel_res = if self.plan.is_external_path_pkg(graph.units[unit].key.pkg) {
+                            relativize_ws_patch_to_pkg(p, &canon_pkg, &canon_pkg)
+                        } else {
+                            let canon_ws = xqua_os::simplify_windows_verbatim(
+                                self.host
+                                    .fs
+                                    .canonicalize(&self.plan.inputs.workspace_root)
+                                    .unwrap_or_else(|_| self.plan.inputs.workspace_root.clone()),
+                            );
+                            relativize_ws_patch_to_pkg(p, &canon_ws, &canon_pkg)
+                        };
+                        match rel_res {
                             Some(rel_patch) => Some(rel_patch),
                             None => {
                                 outside_pkg = true;
@@ -4402,7 +4506,7 @@ fn resolve_within_ws_clippy(path: &Path, canon_pkg: &Path, canon_ws: &Path) -> O
         return None;
     }
     let mut allowed = vec![canon_ws.join("Cargo.toml")];
-    allowed.extend(clippy_config_candidates(canon_pkg, &canon_ws));
+    allowed.extend(clippy_config_candidates(canon_pkg, &canon_ws, &canon_ws));
     if !allowed.iter().any(|cand| cand == &canon_resolved) {
         return None;
     }
@@ -4620,16 +4724,29 @@ fn expand_pkg_patch_to_ws(patch: &ReadPatch, pkg_dir: &Path, ws_root: &Path) -> 
     })
 }
 
-/// Candidate `.clippy.toml` and `clippy.toml` paths along `pkg_dir..=workspace_root`
-/// (or only `pkg_dir` when `pkg_dir` is outside `workspace_root`).
-fn clippy_config_candidates(pkg_dir: &Path, workspace_root: &Path) -> Vec<PathBuf> {
+fn clippy_stop_root<'a>(
+    pkg_dir: &'a Path,
+    workspace_root: &'a Path,
+    ceiling: &'a Path,
+) -> &'a Path {
+    if pkg_dir.starts_with(ceiling) {
+        ceiling
+    } else if pkg_dir.starts_with(workspace_root) {
+        workspace_root
+    } else {
+        pkg_dir
+    }
+}
+
+/// Candidate `.clippy.toml` and `clippy.toml` paths along `[pkg_dir ..= stop_root]`.
+fn clippy_config_candidates(pkg_dir: &Path, workspace_root: &Path, ceiling: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let inside = pkg_dir.starts_with(workspace_root);
+    let stop_root = clippy_stop_root(pkg_dir, workspace_root, ceiling);
     let mut dir = Some(pkg_dir);
     while let Some(d) = dir {
         out.push(d.join(".clippy.toml"));
         out.push(d.join("clippy.toml"));
-        if !inside || d == workspace_root {
+        if d == stop_root {
             break;
         }
         dir = d.parent();

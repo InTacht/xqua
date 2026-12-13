@@ -1672,3 +1672,261 @@ fn test_mcp_gate_signed_approval_and_sign_key_guard() {
     let (code, _, _) = client.close_and_wait();
     assert_eq!(code, 0);
 }
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn test_mcp_manifest_path_containment_and_via_cargo() {
+    let dir = xqua_test_support::scratch("mcp-manifest-path");
+    let home = fresh_home(&dir);
+    let outside = dir.join("outside_pkg");
+    write(
+        &outside.join("Cargo.toml"),
+        "[package]\nname = \"outside_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&outside.join("src/lib.rs"), "pub fn out_v() -> i32 { 9 }\n");
+    write(
+        &outside.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"outside_pkg\"\nversion = \"0.1.0\"\n",
+    );
+
+    let repo = dir.join("flow");
+    write(
+        &repo.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/ext_lib\"]\nexclude = [\"crates/gpui\"]\n\
+         [workspace.package]\nversion = \"0.2.0\"\nedition = \"2021\"\n",
+    );
+    write(&repo.join(".gitignore"), "/target\n/crates/gpui/target\n");
+    write(
+        &repo.join("crates/ext_lib/Cargo.toml"),
+        "[package]\nname = \"ext_lib\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    write(
+        &repo.join("crates/ext_lib/src/lib.rs"),
+        "pub fn val() -> i32 { 41 }\n",
+    );
+    write(
+        &repo.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"ext_lib\"\nversion = \"0.2.0\"\n",
+    );
+    write(
+        &repo.join("crates/gpui/Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"app\"]\n",
+    );
+    write(
+        &repo.join("crates/gpui/app/Cargo.toml"),
+        "[package]\nname = \"gpui_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\next_lib = { path = \"../../ext_lib\" }\n",
+    );
+    write(
+        &repo.join("crates/gpui/app/src/lib.rs"),
+        "mod prot;\npub fn run_app() -> i32 { let unused_m = 1; ext_lib::val() + prot::p() }\n",
+    );
+    write(
+        &repo.join("crates/gpui/app/src/prot.rs"),
+        "pub fn p() -> i32 { let unused_prot = 2; 1 }\n",
+    );
+    write(
+        &repo.join("crates/gpui/Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"ext_lib\"\nversion = \"0.2.0\"\n\n\
+         [[package]]\nname = \"gpui_app\"\nversion = \"0.1.0\"\ndependencies = [\n \"ext_lib\",\n]\n",
+    );
+
+    let toolchain_toml = if let Ok(out) =
+        Command::new("rustc").args(["--print", "sysroot"]).output()
+        && out.status.success()
+    {
+        let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let escaped = serde_json::to_string(&sysroot).unwrap();
+        format!("[toolchain]\npath = {escaped}\n")
+    } else {
+        "[toolchain]\nchannel = \"1.97.1-x86_64-unknown-linux-gnu\"\n".to_string()
+    };
+    write(&repo.join("rust-toolchain.toml"), &toolchain_toml);
+    ok(
+        &xqua(&home, &repo, &["toolchain", "resolve", "--json"]),
+        "toolchain resolve",
+    );
+    git(&repo, &["init", "-q", "-b", "main"]);
+    commit_all(&repo, "init");
+
+    // Register repo and create an active work session with protected_globs.
+    let added = json_out(&xqua(
+        &home,
+        &dir,
+        &["repo", "add", repo.to_str().unwrap(), "--json"],
+    ));
+    let repo_id = added["data"]["repo_id"].as_str().unwrap().to_string();
+    let xws = dir.join("xws");
+    ok(
+        &xqua(
+            &home,
+            &dir,
+            &[
+                "workspace",
+                "init",
+                xws.to_str().unwrap(),
+                "--name",
+                "mcp-mp",
+            ],
+        ),
+        "workspace init",
+    );
+    write(
+        &xws.join("xqua.toml"),
+        &format!(
+            "[workspace]\nschema = 1\nname = \"mcp-mp\"\n\
+             members = [{{ repo = \"{repo_id}\", pin = \"main\" }}]\n\n\
+             [sessions]\nlanding = \"gated\"\n\n\
+             [scope]\nprotected = [\"crates/gpui/app/src/prot.rs\"]\n\n\
+             [gates]\nrequired = []\n"
+        ),
+    );
+    let sess_out = json_out(&xqua(
+        &home,
+        &xws,
+        &[
+            "session",
+            "new",
+            "--workspace",
+            "mcp-mp",
+            "--slug",
+            "s1",
+            "--json",
+        ],
+    ));
+    let sess_id = sess_out["data"]["id"].as_str().unwrap().to_string();
+    let wt = PathBuf::from(sess_out["data"]["repos"][0]["worktree"].as_str().unwrap());
+    ok(&xqua(&home, &wt, &["session", "open", &sess_id]), "open");
+
+    // Standalone workspace depending on truly outside crate for compact `external_path_deps`.
+    let standalone = dir.join("standalone");
+    write(
+        &standalone.join("Cargo.toml"),
+        &format!(
+            "[package]\nname = \"st_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\noutside_pkg = {{ path = \"{}\" }}\n",
+            outside.display()
+        ),
+    );
+    write(
+        &standalone.join("src/lib.rs"),
+        "pub fn s() -> i32 { outside_pkg::out_v() }\n",
+    );
+    write(
+        &standalone.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"outside_pkg\"\nversion = \"0.1.0\"\n\n\
+         [[package]]\nname = \"st_app\"\nversion = \"0.1.0\"\ndependencies = [\n \"outside_pkg\",\n]\n",
+    );
+    write(&standalone.join("rust-toolchain.toml"), &toolchain_toml);
+    ok(
+        &xqua(&home, &standalone, &["toolchain", "resolve", "--json"]),
+        "standalone toolchain resolve",
+    );
+    std::thread::sleep(Duration::from_millis(1200));
+
+    let neutral_cwd = dir.join("neutral");
+    std::fs::create_dir_all(&neutral_cwd).unwrap();
+    let mut client = McpClient::spawn(&home, &dir, &["--cwd", neutral_cwd.to_str().unwrap()]);
+    client.initialize();
+
+    // 1. tools/list has typed string `manifest_path` on `xqua_build` and stays <= 8,192 bytes.
+    let listed = client.request("tools/list", None);
+    let tools_json = serde_json::to_string(&listed["result"]).unwrap();
+    assert!(tools_json.len() <= 8_192);
+    let build_tool = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "xqua_build")
+        .unwrap();
+    assert_eq!(
+        build_tool["inputSchema"]["properties"]["manifest_path"]["type"],
+        "string"
+    );
+
+    // 2. `--manifest-path` in `extra_args` fails `-32602`.
+    for tok in ["--manifest-path", "--manifest-path=foo/Cargo.toml"] {
+        let resp = client.call_tool("xqua_build", json!({"op": "check", "extra_args": [tok]}));
+        assert_eq!(resp["error"]["code"], -32602);
+    }
+
+    // 3. `via: "cargo"` with `manifest_path` checked BEFORE `resolve_manifest_path` -> `conformance.argv_refused`.
+    let via_cargo = client.call_tool(
+        "xqua_build",
+        json!({
+            "op": "check",
+            "via": "cargo",
+            "manifest_path": "does_not_exist/Cargo.toml",
+            "cwd": repo.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(via_cargo["result"]["isError"], true);
+    assert_eq!(
+        via_cargo["result"]["structuredContent"]["error"]["code"],
+        "conformance.argv_refused"
+    );
+
+    // 4. Standalone dev typed `manifest_path` succeeds + compact `external_path_deps` surface.
+    let dev_check = client.call_tool(
+        "xqua_build",
+        json!({
+            "op": "check",
+            "manifest_path": repo.join("crates/gpui/Cargo.toml").to_str().unwrap(),
+        }),
+    );
+    assert_eq!(
+        dev_check["result"]["isError"], false,
+        "dev_check: {dev_check}"
+    );
+
+    let ext_check = client.call_tool(
+        "xqua_build",
+        json!({
+            "op": "check",
+            "manifest_path": standalone.join("Cargo.toml").to_str().unwrap(),
+        }),
+    );
+    assert_eq!(
+        ext_check["result"]["isError"], false,
+        "ext_check: {ext_check}"
+    );
+    assert_eq!(
+        ext_check["result"]["structuredContent"]["data"]["external_path_deps"],
+        1
+    );
+
+    // 5. Session containment: escaping manifest_path fails conformance.external_path_dependency.
+    let esc_sess = client.call_tool(
+        "xqua_build",
+        json!({
+            "op": "check",
+            "session": sess_id,
+            "manifest_path": outside.join("Cargo.toml").to_str().unwrap(),
+        }),
+    );
+    assert_eq!(esc_sess["result"]["isError"], true);
+    assert_eq!(
+        esc_sess["result"]["structuredContent"]["error"]["code"],
+        "conformance.external_path_dependency"
+    );
+
+    // 6. Session binding from neutral cwd (session omitted) + fix protected_globs enforcement.
+    let fix_sess = client.call_tool(
+        "xqua_build",
+        json!({
+            "op": "fix",
+            "manifest_path": wt.join("crates/gpui/Cargo.toml").to_str().unwrap(),
+            "dry_run": true,
+        }),
+    );
+    assert_eq!(fix_sess["result"]["isError"], false, "fix_sess: {fix_sess}");
+    let fix_data = &fix_sess["result"]["structuredContent"]["data"];
+    assert_eq!(fix_data["planned_files"], json!(["app/src/lib.rs"]));
+    assert!(fix_data["skipped_protected"].as_u64().unwrap_or(0) >= 1);
+
+    let (code, _, _) = client.close_and_wait();
+    assert_eq!(code, 0);
+}

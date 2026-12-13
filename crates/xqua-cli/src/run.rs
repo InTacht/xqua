@@ -204,12 +204,62 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &RunArgs, cwd: &Path) -> Resul
         (Some(_), None) => xqua_bridge::parse_bridge_argv(&args.command)?,
         _ => None,
     };
+    let rel_target = if let Some(eng) = &engine {
+        if let Some(raw_mp) = eng.manifest_path() {
+            let canon_wt = crate::build::canon_simplified(host, &context.worktree);
+            let canon_mp = xqua_eco_rust::manifest::resolve_manifest_path(host, &canon_wt, raw_mp)?;
+            if !canon_mp.starts_with(&canon_wt) {
+                return Err(Error::operational(
+                    "conformance.external_path_dependency",
+                    format!(
+                        "gate manifest path {} is outside session worktree {}",
+                        canon_mp.display(),
+                        canon_wt.display()
+                    ),
+                ));
+            }
+            let (ws_root_raw, _) = xqua_eco_rust::manifest::discover_root_bounded(
+                host,
+                Some(&canon_mp),
+                Some(&canon_wt),
+            )?;
+            let canon_ws = crate::build::canon_simplified(host, &ws_root_raw);
+            if !canon_ws.starts_with(&canon_wt) {
+                return Err(Error::operational(
+                    "conformance.external_path_dependency",
+                    format!(
+                        "gate workspace root {} is outside session worktree {}",
+                        canon_ws.display(),
+                        canon_wt.display()
+                    ),
+                ));
+            }
+            let rel = canon_ws.strip_prefix(&canon_wt).map_err(|_| {
+                Error::operational(
+                    "conformance.external_path_dependency",
+                    "gate workspace root outside worktree",
+                )
+            })?;
+            let rel_ws = rel.to_string_lossy().replace('\\', "/");
+            if rel_ws.is_empty() || rel_ws == "." {
+                "target".to_string()
+            } else {
+                format!("{rel_ws}/target")
+            }
+        } else {
+            "target".to_string()
+        }
+    } else {
+        "target".to_string()
+    };
     if (bridge.is_some() || engine.is_some())
-        && !Git::new(home, host).is_dir_ignored(&context.worktree, "target")?
+        && !Git::new(home, host).is_dir_ignored(&context.worktree, &rel_target)?
     {
         return Err(Error::usage(
             "gate.dirty_worktree",
-            "a build gate writes target/, which git does not ignore here; add `/target` to .gitignore and commit it",
+            format!(
+                "a build gate writes {rel_target}/, which git does not ignore here; add `/{rel_target}` to .gitignore and commit it"
+            ),
         ));
     }
 

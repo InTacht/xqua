@@ -158,6 +158,51 @@ impl ResolvedToolchain {
     }
 }
 
+/// Nearest ancestor directory at or above `start` containing a `.git` entry
+/// (directory or gitfile). Returns `None` if no git root exists above `start`.
+pub fn find_git_root(host: &Host<'_>, start: &Path) -> Option<PathBuf> {
+    let mut cur = canon_lenient(host, start);
+    loop {
+        if host.fs.metadata(&cur.join(".git")).is_ok() {
+            return Some(cur);
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+/// Walk upward from `start` up to and including `ceiling` (both canonicalized
+/// leniently) returning the first directory containing `rust-toolchain.toml`
+/// or `rust-toolchain`. Returns `start.to_path_buf()` if none is found inside
+/// `[start ..= ceiling]` or if `start` is not inside `ceiling`.
+pub fn discover_toolchain_dir(host: &Host<'_>, start: &Path, ceiling: &Path) -> PathBuf {
+    let start_canon = canon_lenient(host, start);
+    let ceil_canon = canon_lenient(host, ceiling);
+    if !start_canon.starts_with(&ceil_canon) {
+        return start.to_path_buf();
+    }
+    let mut cur = start_canon;
+    loop {
+        if host.fs.metadata(&cur.join("rust-toolchain.toml")).is_ok()
+            || host.fs.metadata(&cur.join("rust-toolchain")).is_ok()
+        {
+            return cur;
+        }
+        if cur == ceil_canon || !cur.pop() {
+            break;
+        }
+    }
+    start.to_path_buf()
+}
+
+fn canon_lenient(host: &Host<'_>, path: &Path) -> PathBuf {
+    host.fs
+        .canonicalize(path)
+        .map(xqua_os::simplify_windows_verbatim)
+        .unwrap_or_else(|_| crate::manifest::normalize(path))
+}
+
 /// Read `rust-toolchain.toml`, else the legacy plain `rust-toolchain`, under
 /// `root`.
 pub fn read_toolchain_file(host: &Host<'_>, root: &Path) -> Result<Option<ToolchainInput>> {

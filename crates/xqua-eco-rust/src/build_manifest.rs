@@ -363,20 +363,38 @@ fn workspace_flag(item: &Item) -> bool {
         .unwrap_or(false)
 }
 
-/// The lexical relative path from `from` (a directory) to `to`; both absolute
-/// and normalized.
-fn relative_to(from: &Path, to: &Path) -> PathBuf {
-    let from: Vec<Component<'_>> = from.components().collect();
-    let to: Vec<Component<'_>> = to.components().collect();
-    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+/// Lexical relative path from normalized absolute directory `from` to `to`.
+/// Returns `None` when `from` and `to` do not share a root/drive prefix.
+pub fn relative_to(from: &Path, to: &Path) -> Option<PathBuf> {
+    let from_comps: Vec<Component<'_>> = from.components().collect();
+    let to_comps: Vec<Component<'_>> = to.components().collect();
+    let common = from_comps
+        .iter()
+        .zip(&to_comps)
+        .take_while(|(a, b)| a == b)
+        .count();
+    if common == 0 {
+        return None;
+    }
+    let has_root_or_prefix = |comps: &[Component<'_>]| {
+        comps
+            .iter()
+            .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+    };
+    if has_root_or_prefix(&from_comps[common..]) || has_root_or_prefix(&to_comps[common..]) {
+        return None;
+    }
+    if common == from_comps.len() && common == to_comps.len() {
+        return Some(PathBuf::from("."));
+    }
     let mut out = PathBuf::new();
-    for _ in common..from.len() {
+    for _ in common..from_comps.len() {
         out.push("..");
     }
-    for part in &to[common..] {
+    for part in &to_comps[common..] {
         out.push(part.as_os_str());
     }
-    out
+    Some(out)
 }
 
 fn path_text(path: &Path) -> String {
@@ -440,23 +458,35 @@ pub fn parse_build_manifest(
     path: &Path,
     workspace: Option<&Workspace>,
 ) -> Result<BuildManifest> {
+    parse_build_manifest_with_root(host, path, workspace.map(|ws| ws.manifest_path.as_path()))
+}
+
+/// Parse one package manifest with optional workspace-root manifest path for
+/// inheritance, avoiding loading unrelated sibling members of external workspaces.
+pub fn parse_build_manifest_with_root(
+    host: &Host<'_>,
+    path: &Path,
+    workspace_root_manifest: Option<&Path>,
+) -> Result<BuildManifest> {
     let manifest_path = normalize(path);
     let dir = manifest_path
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     let doc = read_document(host, &manifest_path)?;
-    let root_doc: Option<DocumentMut> = match workspace {
-        Some(ws) if normalize(&ws.manifest_path) != manifest_path => {
-            Some(read_document(host, &ws.manifest_path)?)
-        }
+    let ws_manifest = workspace_root_manifest.map(normalize);
+    let root_doc: Option<DocumentMut> = match &ws_manifest {
+        Some(ws_mp) if *ws_mp != manifest_path => Some(read_document(host, ws_mp)?),
         _ => None,
     };
-    let root_dir: PathBuf = match workspace {
-        Some(ws) => normalize(&ws.root),
+    let root_dir: PathBuf = match &ws_manifest {
+        Some(ws_mp) => ws_mp
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(".")),
         None => dir.clone(),
     };
-    let root_source: Option<&DocumentMut> = match (&root_doc, workspace) {
+    let root_source: Option<&DocumentMut> = match (&root_doc, &ws_manifest) {
         (Some(root), _) => Some(root),
         (None, Some(_)) => Some(&doc),
         (None, None) => doc.get("workspace").map(|_| &doc),
@@ -516,7 +546,8 @@ pub fn parse_build_manifest(
                 .as_str()
                 .ok_or_else(|| parse_error(&manifest_path, "license-file must be a string"))?;
             if inherited {
-                path_text(&relative_to(&dir, &normalize(&root_dir.join(text))))
+                let target = normalize(&root_dir.join(text));
+                path_text(&relative_to(&dir, &target).unwrap_or(target))
             } else {
                 text.to_string()
             }
@@ -527,7 +558,8 @@ pub fn parse_build_manifest(
         None => infer_readme(host, &dir),
         Some((item, inherited)) => match (item.as_str(), item.as_bool()) {
             (Some(text), _) if inherited => {
-                path_text(&relative_to(&dir, &normalize(&root_dir.join(text))))
+                let target = normalize(&root_dir.join(text));
+                path_text(&relative_to(&dir, &target).unwrap_or(target))
             }
             (Some(text), _) => text.to_string(),
             (None, Some(false)) => String::new(),
@@ -537,7 +569,8 @@ pub fn parse_build_manifest(
                     if found.is_empty() {
                         found
                     } else {
-                        path_text(&relative_to(&dir, &root_dir.join(found)))
+                        let target = root_dir.join(found);
+                        path_text(&relative_to(&dir, &target).unwrap_or(target))
                     }
                 } else {
                     infer_readme(host, &dir)

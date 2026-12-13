@@ -48,7 +48,10 @@ pub use gc::{
     BridgeCleanArea, BridgeCleanReport, Keep, build_dir_bytes, clean_bridge,
     preflight as gc_preflight, preflight_gc, trash_dir,
 };
-pub use plan::{ClippyTool, Plan, PlanInputs, plan, plan_inputs, plan_inputs_with};
+pub use plan::{
+    ClippyTool, PathPolicy, Plan, PlanInputs, PlanOptions, plan, plan_inputs, plan_inputs_with,
+    plan_inputs_with_options,
+};
 pub use receipt::{Prepared, Receipt, prepare};
 pub use trash::{purge_trash, remove_tree, trash_now, tree_bytes};
 pub use vendor::{

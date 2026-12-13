@@ -1,7 +1,10 @@
 //! `xqua fix`: transactional application of compiler/clippy `MachineApplicable`
 //! suggestions with `[scope].protected` enforcement and atomic rollback.
 
-use std::{io::IsTerminal, path::Path};
+use std::{
+    io::IsTerminal,
+    path::{Path, PathBuf},
+};
 
 use clap::Args;
 use serde_json::{Value, json};
@@ -15,11 +18,12 @@ use xqua_record::EventLog;
 
 use crate::{
     build::{
-        SelectedAffectedTargets, affected_metadata_json, build_context,
-        engine_check_target_to_intel, relevant_engine_check_targets, root_and_checkout,
-        run_engine_exec, session_base_commit, to_engine_affected_check_filter,
+        SelectedAffectedTargets, affected_metadata_json, build_context_for_manifest,
+        canon_simplified, engine_check_target_to_intel, relevant_engine_check_targets,
+        resolve_context_for_manifest, root_and_checkout, run_engine_exec, session_base_commit,
+        to_engine_affected_check_filter,
     },
-    run::{actor_for, resolve_context, subject_for},
+    run::{actor_for, subject_for},
 };
 
 /// `xqua fix` arguments.
@@ -29,6 +33,9 @@ pub struct FixArgs {
     /// working directory.
     #[arg(long = "in")]
     pub input: Option<String>,
+    /// Path to Cargo.toml.
+    #[arg(long = "manifest-path", value_name = "PATH")]
+    pub manifest_path: Option<PathBuf>,
     /// Apply only `MachineApplicable` suggestions (the sole supported mode).
     #[arg(long = "machine-applicable")]
     pub machine_applicable: bool,
@@ -105,43 +112,59 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &FixArgs, cwd: &Path) -> Resul
     }
     let use_lint = args.lint || args.clippy;
 
-    let context = resolve_context(home, host, args.input.as_deref(), cwd)?;
-    let (root, _) = root_and_checkout(home, host, &context, cwd)?;
-    let (discovered_ws_root, _) = xqua_eco_rust::manifest::discover_root(host, Some(cwd))?;
-    let ws_root = host
-        .fs
-        .canonicalize(&discovered_ws_root)
-        .unwrap_or(discovered_ws_root);
-    let scope_root = if context.session.is_some() {
-        host.fs
-            .canonicalize(&context.worktree)
-            .unwrap_or_else(|_| context.worktree.clone())
+    let (context, canon_mp) = resolve_context_for_manifest(
+        home,
+        host,
+        args.input.as_deref(),
+        cwd,
+        args.manifest_path.as_deref(),
+    )?;
+    let manifest_dir = canon_mp.as_deref().and_then(|p| p.parent());
+    let policy_dir = manifest_dir.unwrap_or(cwd);
+    let (root, _) = root_and_checkout(home, host, &context, policy_dir)?;
+    let ceiling = if context.session.is_some() {
+        Some(canon_simplified(host, &context.worktree))
     } else {
-        root.clone()
+        None
     };
-
-    let protected_globs = if let Some(rec) = &context.session {
-        rec.protected_globs.clone()
+    let (discovered_ws_root, _) =
+        xqua_eco_rust::manifest::discover_root_bounded(host, Some(policy_dir), ceiling.as_deref())?;
+    let ws_root = canon_simplified(host, &discovered_ws_root);
+    let (scope_root, protected_globs) = if let Some(rec) = &context.session {
+        (
+            canon_simplified(host, &context.worktree),
+            rec.protected_globs.clone(),
+        )
     } else {
-        let xqua_toml_path = root.join("xqua.toml");
-        if host.fs.is_symlink(&xqua_toml_path).unwrap_or(false) {
-            return Err(Error::operational(
-                "workspace.invalid_schema",
-                "xqua.toml must not be a symlink",
-            ));
+        let mut found_scope = root.clone();
+        let mut found_globs = Vec::new();
+        let mut cur = Some(ws_root.clone());
+        while let Some(dir) = cur {
+            let xqua_toml_path = dir.join("xqua.toml");
+            if host.fs.is_symlink(&xqua_toml_path).unwrap_or(false) {
+                return Err(Error::operational(
+                    "workspace.invalid_schema",
+                    "xqua.toml must not be a symlink",
+                ));
+            }
+            if host.fs.is_regular_file(&xqua_toml_path).unwrap_or(false) {
+                let bytes = host
+                    .fs
+                    .read(&xqua_toml_path)
+                    .map_err(|e| Error::from_io("fix.scope_config", e))?;
+                let text = std::str::from_utf8(&bytes).map_err(|_| {
+                    Error::operational("workspace.invalid_schema", "xqua.toml is not valid UTF-8")
+                })?;
+                found_scope = dir;
+                found_globs = xqua_workspace::parse_toml(text)?.scope.protected;
+                break;
+            }
+            if dir == root || !dir.starts_with(&root) {
+                break;
+            }
+            cur = dir.parent().map(Path::to_path_buf);
         }
-        if host.fs.is_regular_file(&xqua_toml_path).unwrap_or(false) {
-            let bytes = host
-                .fs
-                .read(&xqua_toml_path)
-                .map_err(|e| Error::from_io("fix.scope_config", e))?;
-            let text = std::str::from_utf8(&bytes).map_err(|_| {
-                Error::operational("workspace.invalid_schema", "xqua.toml is not valid UTF-8")
-            })?;
-            xqua_workspace::parse_toml(text)?.scope.protected
-        } else {
-            Vec::new()
-        }
+        (found_scope, found_globs)
     };
     let protected_checker = |rel_posix: &str| -> bool {
         protected_globs
@@ -158,7 +181,7 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &FixArgs, cwd: &Path) -> Resul
         let impact = xqua_intel::compute_impact(
             home,
             host,
-            cwd,
+            policy_dir,
             &xqua_intel::ImpactRequest {
                 base_ref: args.base.clone(),
                 session_base_commit: session_base,
@@ -171,7 +194,7 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &FixArgs, cwd: &Path) -> Resul
         (None, None)
     };
 
-    let engine_args = EngineArgs::for_fix(
+    let mut engine_args = EngineArgs::for_fix(
         use_lint,
         args.packages.clone(),
         args.excludes.clone(),
@@ -184,13 +207,23 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &FixArgs, cwd: &Path) -> Resul
         args.json,
         ProgressMode::Auto,
     )?;
+    if let Some(mp) = canon_mp {
+        engine_args.set_manifest_path(mp);
+    }
 
     if let Some(impact) = &impact_opt {
         let targets_empty =
             relevant_engine_check_targets(engine_args.argv(), &impact.affected_check_targets)
                 .is_empty();
         if targets_empty {
-            let ctx = build_context(home, host, &context, Purpose::Dev, cwd)?;
+            let (ctx, _) = build_context_for_manifest(
+                home,
+                host,
+                &context,
+                Purpose::Dev,
+                cwd,
+                engine_args.manifest_path(),
+            )?;
             let cas = Cas::new(home, host);
             let config = home.config(host)?;
             let plan = xqua_engine::plan(host, home, &cas, &ctx, &engine_args, &config)?;

@@ -89,6 +89,7 @@ pub(crate) struct Facts<'a> {
     pub(crate) read_patch_verified: usize,
     pub(crate) read_patch_untraced: usize,
     pub(crate) read_patch_truncated: usize,
+    pub(crate) external_path_deps: usize,
 }
 
 /// A written receipt.
@@ -114,7 +115,7 @@ pub(crate) fn write(
     let mut owner = Owner {
         v: 1,
         checkout_id: plan.ctx.checkout_id.clone(),
-        root: plan.ctx.root.to_string_lossy().into_owned(),
+        root: plan.inputs.workspace_root.to_string_lossy().into_owned(),
         toolchain_id: plan.inputs.toolchain.identity.id.clone(),
         target: plan.target.clone(),
         last_used_ms: facts.ended_at,
@@ -230,6 +231,11 @@ pub(crate) fn write(
             "read_patch_truncated".into(),
             json!(facts.read_patch_truncated),
         );
+        map.insert(
+            "workspace_root".into(),
+            json!(plan.inputs.workspace_root.to_string_lossy()),
+        );
+        map.insert("external_path_deps".into(), json!(facts.external_path_deps));
         if let Some((path, file_hash)) = facts.clippy_driver {
             map.insert(
                 "clippy_driver".into(),
@@ -245,7 +251,7 @@ pub(crate) fn write(
         .map_err(|e| Error::from_io("engine.receipt", e))?;
     let mut notes = Vec::new();
     let config = home.config(host)?;
-    let target_dir = plan.ctx.root.join("target");
+    let target_dir = plan.inputs.workspace_root.join("target");
     let target_bytes = tree_bytes(&target_dir);
     if target_bytes > config.build_target_budget_bytes {
         notes.push(Note {

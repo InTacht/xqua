@@ -216,9 +216,37 @@ fn strip_ws_prefix<'a>(cleaned: &'a str, ws_posix: &str) -> Option<&'a str> {
     rest.strip_prefix('/')
 }
 
-/// Normalize a compiler/test diagnostic file path relative to `ws_root`.
-/// Returns `(normalized_path, inside_workspace)`.
-pub fn normalize_diag_file(ws_root: &Path, raw: &str) -> (String, bool) {
+fn pkg_base_display(ws_root: &Path, dir: &Path) -> String {
+    let ws_clean = xqua_os::simplify_windows_verbatim(ws_root.to_path_buf());
+    let dir_clean = xqua_os::simplify_windows_verbatim(dir.to_path_buf());
+    match xqua_eco_rust::build_manifest::relative_to(&ws_clean, &dir_clean) {
+        Some(rel) => strip_verbatim_posix(&rel.to_string_lossy()),
+        None => path_to_posix(&dir_clean),
+    }
+}
+
+fn join_pkg_display(base: &str, rel: &str) -> String {
+    if rel.is_empty() || rel == "." {
+        return base.to_string();
+    }
+    if base == "." {
+        return rel.to_string();
+    }
+    if base == "/" {
+        return format!("/{rel}");
+    }
+    format!("{}/{rel}", base.trim_end_matches('/'))
+}
+
+/// Normalize a compiler/test diagnostic file path relative to `ws_root`,
+/// optionally anchoring an external path package's `/xq/pkg` and relative
+/// spans at `pkg_dir` (always returning `inside_workspace = false` for
+/// external package paths).
+pub fn normalize_diag_file_with_pkg(
+    ws_root: &Path,
+    pkg_dir: Option<&Path>,
+    raw: &str,
+) -> (String, bool) {
     if raw.is_empty() {
         return (String::new(), false);
     }
@@ -234,6 +262,22 @@ pub fn normalize_diag_file(ws_root: &Path, raw: &str) -> (String, bool) {
         return match collapse_rel(rest) {
             Some(rel) => (rel, true),
             None => (posix, false),
+        };
+    }
+
+    if posix == "/xq/pkg" {
+        return match pkg_dir {
+            Some(dir) => (pkg_base_display(ws_root, dir), false),
+            None => (posix, false),
+        };
+    }
+    if let Some(rest) = posix.strip_prefix("/xq/pkg/") {
+        return match (collapse_rel(rest), pkg_dir) {
+            (Some(rel), Some(dir)) => (
+                join_pkg_display(&pkg_base_display(ws_root, dir), &rel),
+                false,
+            ),
+            _ => (posix, false),
         };
     }
 
@@ -259,10 +303,26 @@ pub fn normalize_diag_file(ws_root: &Path, raw: &str) -> (String, bool) {
         return (posix, false);
     }
 
+    if let Some(dir) = pkg_dir {
+        return match collapse_rel(&posix) {
+            Some(rel) => (
+                join_pkg_display(&pkg_base_display(ws_root, dir), &rel),
+                false,
+            ),
+            None => (posix, false),
+        };
+    }
+
     match collapse_rel(&posix) {
         Some(rel) => (rel, true),
         None => (posix, false),
     }
+}
+
+/// Normalize a compiler/test diagnostic file path relative to `ws_root`.
+/// Returns `(normalized_path, inside_workspace)`.
+pub fn normalize_diag_file(ws_root: &Path, raw: &str) -> (String, bool) {
+    normalize_diag_file_with_pkg(ws_root, None, raw)
 }
 
 fn is_summary_noise(msg: &str) -> bool {
@@ -332,8 +392,10 @@ fn pick_best_suggestion(
     }
 }
 
-fn collect_fix_candidates(
+#[allow(clippy::too_many_arguments)]
+fn collect_fix_candidates_with_pkg(
     ws_root: &Path,
+    pkg_dir: Option<&Path>,
     code: &Option<String>,
     parent_msg: &str,
     macro_backtrace_in_tree: bool,
@@ -359,17 +421,19 @@ fn collect_fix_candidates(
                 macro_backtrace_in_tree || child_msg_clean.contains("macro_backtrace");
 
             for span in &child.spans {
-                let (norm_file, inside_ws) = normalize_diag_file(ws_root, &span.file_name);
+                let (norm_file, inside_ws) =
+                    normalize_diag_file_with_pkg(ws_root, pkg_dir, &span.file_name);
                 let mut span_is_macro = has_macro_msg || span.file_name.starts_with('<');
                 if !span_is_macro && let Some(exp) = &span.expansion {
                     if exp.macro_decl_name.starts_with("#[") {
                         span_is_macro = true;
                     } else if let Some(def) = &exp.def_site_span
-                        && !normalize_diag_file(ws_root, &def.file_name).1
+                        && !normalize_diag_file_with_pkg(ws_root, pkg_dir, &def.file_name).1
                     {
                         span_is_macro = true;
                     } else {
-                        let exp_norm = normalize_diag_file(ws_root, &exp.span.file_name);
+                        let exp_norm =
+                            normalize_diag_file_with_pkg(ws_root, pkg_dir, &exp.span.file_name);
                         if (norm_file.as_str(), inside_ws) != (exp_norm.0.as_str(), exp_norm.1)
                             || span.byte_start < exp.span.byte_start
                             || span.byte_end > exp.span.byte_end
@@ -403,8 +467,9 @@ fn collect_fix_candidates(
                 unsafe_reason,
             });
         }
-        collect_fix_candidates(
+        collect_fix_candidates_with_pkg(
             ws_root,
+            pkg_dir,
             code,
             parent_msg,
             macro_backtrace_in_tree,
@@ -416,9 +481,11 @@ fn collect_fix_candidates(
 }
 
 /// Parse one deserialized `rustc` / `clippy-driver` JSON value into structured
-/// diagnostics and `MachineApplicable` fix candidates.
-pub(crate) fn parse_rustc_diagnostic_value(
+/// diagnostics and `MachineApplicable` fix candidates, resolving external path
+/// package spans against `pkg_dir` when provided.
+pub(crate) fn parse_rustc_diagnostic_value_with_pkg(
     ws_root: &Path,
+    pkg_dir: Option<&Path>,
     unit_label: &str,
     value: &Value,
     is_registry: bool,
@@ -428,7 +495,39 @@ pub(crate) fn parse_rustc_diagnostic_value(
         return None;
     }
     let diag: RustcDiagnostic = serde_json::from_value(value.clone()).ok()?;
-    parse_rustc_diagnostic(ws_root, unit_label, &diag, is_registry, failed)
+    parse_rustc_diagnostic(ws_root, pkg_dir, unit_label, &diag, is_registry, failed)
+}
+
+/// Parse one deserialized `rustc` / `clippy-driver` JSON value into structured
+/// diagnostics and `MachineApplicable` fix candidates.
+#[allow(dead_code)]
+pub(crate) fn parse_rustc_diagnostic_value(
+    ws_root: &Path,
+    unit_label: &str,
+    value: &Value,
+    is_registry: bool,
+    failed: bool,
+) -> Option<(ParsedUnitDiag, Option<&'static str>)> {
+    parse_rustc_diagnostic_value_with_pkg(ws_root, None, unit_label, value, is_registry, failed)
+}
+
+/// Parse one raw `rustc` / `clippy-driver` JSONL line into structured
+/// diagnostics and `MachineApplicable` fix candidates, resolving external path
+/// package spans against `pkg_dir` when provided.
+#[allow(dead_code)]
+pub(crate) fn parse_rustc_jsonl_line_with_pkg(
+    ws_root: &Path,
+    pkg_dir: Option<&Path>,
+    unit_label: &str,
+    line: &str,
+    is_registry: bool,
+    failed: bool,
+) -> Option<(ParsedUnitDiag, Option<&'static str>)> {
+    let diag: RustcDiagnostic = serde_json::from_str(line).ok()?;
+    if diag.message_type.as_deref() != Some("diagnostic") {
+        return None;
+    }
+    parse_rustc_diagnostic(ws_root, pkg_dir, unit_label, &diag, is_registry, failed)
 }
 
 /// Parse one raw `rustc` / `clippy-driver` JSONL line into structured
@@ -441,15 +540,12 @@ pub(crate) fn parse_rustc_jsonl_line(
     is_registry: bool,
     failed: bool,
 ) -> Option<(ParsedUnitDiag, Option<&'static str>)> {
-    let diag: RustcDiagnostic = serde_json::from_str(line).ok()?;
-    if diag.message_type.as_deref() != Some("diagnostic") {
-        return None;
-    }
-    parse_rustc_diagnostic(ws_root, unit_label, &diag, is_registry, failed)
+    parse_rustc_jsonl_line_with_pkg(ws_root, None, unit_label, line, is_registry, failed)
 }
 
 fn parse_rustc_diagnostic(
     ws_root: &Path,
+    pkg_dir: Option<&Path>,
     unit_label: &str,
     diag: &RustcDiagnostic,
     is_registry: bool,
@@ -483,7 +579,7 @@ fn parse_rustc_diagnostic(
         .find(|s| s.is_primary)
         .or_else(|| diag.spans.first())
         .map(|s| {
-            let (file, _) = normalize_diag_file(ws_root, &s.file_name);
+            let (file, _) = normalize_diag_file_with_pkg(ws_root, pkg_dir, &s.file_name);
             DiagnosticSpan {
                 file,
                 line_start: s.line_start,
@@ -519,8 +615,9 @@ fn parse_rustc_diagnostic(
     if !is_registry {
         let macro_backtrace_in_tree =
             msg_clean.contains("macro_backtrace") || has_macro_backtrace(&diag.children, 1);
-        collect_fix_candidates(
+        collect_fix_candidates_with_pkg(
             ws_root,
+            pkg_dir,
             &code,
             msg_trimmed,
             macro_backtrace_in_tree,
@@ -615,6 +712,93 @@ mod tests {
             normalize_diag_file(win_ws, r"\\?\C:\work\repo\src\lib.rs"),
             ("src/lib.rs".to_string(), true)
         );
+    }
+
+    #[test]
+    fn test_normalize_diag_file_with_pkg_and_fix_safety() {
+        let ws = Path::new("/work/repo");
+        let ext = Path::new("/work/ext");
+        assert_eq!(
+            normalize_diag_file_with_pkg(ws, Some(ext), "/xq/pkg/src/lib.rs"),
+            ("../ext/src/lib.rs".to_string(), false)
+        );
+        assert_eq!(
+            normalize_diag_file_with_pkg(ws, Some(ext), "/xq/pkg"),
+            ("../ext".to_string(), false)
+        );
+        assert_eq!(
+            normalize_diag_file_with_pkg(ws, Some(ext), "/xq/pkg/../escape.rs"),
+            ("/xq/pkg/../escape.rs".to_string(), false)
+        );
+        assert_eq!(
+            normalize_diag_file_with_pkg(ws, None, "/xq/pkg/src/lib.rs"),
+            ("/xq/pkg/src/lib.rs".to_string(), false)
+        );
+        assert_eq!(
+            normalize_diag_file_with_pkg(ws, Some(ext), "src/lib.rs"),
+            ("../ext/src/lib.rs".to_string(), false)
+        );
+        assert_eq!(
+            normalize_diag_file_with_pkg(ws, Some(ext), "../escape.rs"),
+            ("../escape.rs".to_string(), false)
+        );
+
+        for span_path in ["/xq/pkg/src/lib.rs", "src/lib.rs"] {
+            let ext_diag = json!({
+                "$message_type": "diagnostic",
+                "message": "unused variable",
+                "code": {"code": "unused_variables"},
+                "level": "warning",
+                "spans": [{
+                    "file_name": span_path,
+                    "line_start": 1,
+                    "line_end": 1,
+                    "column_start": 9,
+                    "column_end": 10,
+                    "is_primary": true
+                }],
+                "children": [{
+                    "message": "prefix with underscore",
+                    "level": "help",
+                    "spans": [{
+                        "file_name": span_path,
+                        "byte_start": 10,
+                        "byte_end": 11,
+                        "line_start": 1,
+                        "line_end": 1,
+                        "column_start": 9,
+                        "column_end": 10,
+                        "is_primary": true,
+                        "suggested_replacement": "_x",
+                        "suggestion_applicability": "MachineApplicable"
+                    }],
+                    "children": []
+                }]
+            });
+            let (parsed, _) = parse_rustc_diagnostic_value_with_pkg(
+                ws,
+                Some(ext),
+                "ext 0.1.0 (lib)",
+                &ext_diag,
+                false,
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                parsed.diagnostics[0]
+                    .primary_span
+                    .as_ref()
+                    .map(|s| s.file.as_str()),
+                Some("../ext/src/lib.rs"),
+                "{span_path}"
+            );
+            assert_eq!(parsed.fix_candidates.len(), 1, "{span_path}");
+            assert_eq!(
+                parsed.fix_candidates[0].unsafe_reason,
+                Some(FixSkipReason::OutsideWorkspace),
+                "{span_path}"
+            );
+        }
     }
 
     #[test]
