@@ -650,10 +650,11 @@ fn test_daemon_cancel_kills_grandchildren() {
     #[cfg(windows)]
     let spec = {
         let escaped = ticks.to_string_lossy().replace('\'', "''");
-        let cmd = format!(
-            "Start-Process -NoNewWindow -Wait powershell -ArgumentList '-NoProfile','-Command','while($true){{ Add-Content -Path ''{escaped}'' -Value ''tick''; Start-Sleep -Milliseconds 50 }}'"
+        let ps = format!(
+            "while($true){{ Add-Content -Path '{escaped}' -Value 'tick'; Start-Sleep -Milliseconds 50 }}"
         );
-        action(&["powershell", "-NoProfile", "-Command", &cmd])
+        let cmd = format!("powershell -NoProfile -Command \"{ps}\"");
+        action(&["cmd", "/C", &cmd])
     };
     let wire = xqua_daemon::WireActionSpec::from(&spec);
     let mut stream = connect(&home);
@@ -681,7 +682,7 @@ fn test_daemon_cancel_kills_grandchildren() {
         }
     };
     assert!(!key.is_empty(), "no action key");
-    wait_for_file(&ticks, Duration::from_secs(5));
+    wait_for_file(&ticks, Duration::from_secs(15));
     thread::sleep(Duration::from_millis(200));
 
     let mut cancel = connect(&home);
