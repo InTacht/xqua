@@ -1,5 +1,5 @@
 //! `xqua fmt`: format Rust workspaces through `cargo fmt` with toolchain
-//! resolution, Landlock isolation, and zero action-cache replay.
+//! resolution, OS sandbox isolation, and zero action-cache replay.
 
 use std::{
     collections::BTreeMap,
@@ -199,7 +199,10 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Resul
         sandbox_mode,
         &ancestor_ro,
     );
-    let scheduler = Scheduler::new(home, host, Budget::from_config(&config));
+    let mut scheduler = Scheduler::new(home, host, Budget::from_config(&config));
+    if let Ok(exe) = std::env::current_exe() {
+        scheduler = scheduler.with_supervisor(exe);
+    }
     let outcome = scheduler.run_ephemeral(EphemeralRequest {
         program: canon_cargo,
         argv,

@@ -283,7 +283,10 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
         })
     };
 
-    let scheduler = Scheduler::new(home, host, Budget::from_config(&config));
+    let mut scheduler = Scheduler::new(home, host, Budget::from_config(&config));
+    if let Ok(exe) = std::env::current_exe() {
+        scheduler = scheduler.with_supervisor(exe);
+    }
     let outcome_res = scheduler.run_ephemeral(EphemeralRequest {
         program: root_bin.path.clone(),
         argv,
@@ -319,7 +322,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
     Ok((data, exit))
 }
 
-/// Phase 2 Landlock policy for `xqua exec` and `xqua xtask`.
+/// Phase 2 OS sandbox policy for `xqua exec` and `xqua xtask`.
 ///
 /// `ceiling: default sandbox keeps $XQUA_HOME and $HOME outside rw_paths; xtasks invoking nested xqua pass --sandbox off, revisit: scoped nested-xqua RPC`.
 fn exec_sandbox(

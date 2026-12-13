@@ -1,0 +1,520 @@
+//! macOS Seatbelt (SBPL) profile generation, path normalization, and FFI.
+//!
+//! Profile generation and escaping are pure Rust and compiled on all targets so
+//! portable unit tests cover path canonicalization, macOS firmlink aliasing,
+//! and SBPL string escaping everywhere. Only `sandbox_init` /
+//! `sandbox_free_error` FFI is gated to `target_os = "macos"`.
+
+#![allow(unsafe_code)]
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
+use std::{
+    collections::BTreeSet,
+    fmt::Write as _,
+    io,
+    path::{Component, Path, PathBuf},
+};
+
+use crate::sandbox::SandboxPolicy;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum RuleKind {
+    Dir,
+    File,
+}
+
+impl RuleKind {
+    fn sbpl_pred(self) -> &'static str {
+        match self {
+            RuleKind::Dir => "subpath",
+            RuleKind::File => "literal",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PathRule {
+    pub(crate) path: String,
+    pub(crate) kind: RuleKind,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SbplSpec {
+    pub(crate) ro: Vec<PathRule>,
+    pub(crate) rw: Vec<PathRule>,
+    pub(crate) rw_files: Vec<String>,
+    pub(crate) exec_files: Vec<String>,
+    pub(crate) network: bool,
+}
+
+fn setup(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("sandbox.setup_failed: {error}"))
+}
+
+fn setup_msg(msg: &str) -> io::Error {
+    setup(io::Error::new(io::ErrorKind::InvalidInput, msg))
+}
+
+fn is_missing(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(code) if code == libc::ENOENT || code == libc::ENOTDIR
+    ) {
+        return true;
+    }
+    false
+}
+
+fn has_control_bytes(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+pub(crate) fn validate_path_str(path: &Path) -> io::Result<String> {
+    let s = path
+        .to_str()
+        .ok_or_else(|| setup_msg("non-UTF-8 sandbox path"))?;
+    if s.is_empty() {
+        return Err(setup_msg("empty sandbox path"));
+    }
+    if has_control_bytes(s) {
+        return Err(setup_msg("control character in sandbox path"));
+    }
+    let trimmed = s.trim_end_matches('/');
+    if trimmed.is_empty() {
+        Ok("/".to_string())
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir) | None
+                ) {
+                    out.pop();
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        out
+    }
+}
+
+pub(crate) fn absolutize_and_validate(path: &Path) -> io::Result<String> {
+    let _ = validate_path_str(path)?;
+    let abs = if path.is_absolute() {
+        lexical_normalize(path)
+    } else {
+        let cwd = std::env::current_dir().map_err(setup)?;
+        lexical_normalize(&cwd.join(path))
+    };
+    validate_path_str(&abs)
+}
+
+fn add_firmlink_aliases(out: &mut BTreeSet<String>, path: &str) {
+    out.insert(path.to_string());
+    const PAIRS: [(&str, &str); 3] = [
+        ("/var", "/private/var"),
+        ("/tmp", "/private/tmp"),
+        ("/etc", "/private/etc"),
+    ];
+    for (short, private) in PAIRS {
+        if path == short {
+            out.insert(private.to_string());
+        } else if let Some(rest) = path.strip_prefix(short)
+            && rest.starts_with('/')
+        {
+            out.insert(format!("{private}{rest}"));
+        } else if path == private {
+            out.insert(short.to_string());
+        } else if let Some(rest) = path.strip_prefix(private)
+            && rest.starts_with('/')
+        {
+            out.insert(format!("{short}{rest}"));
+        }
+    }
+}
+
+pub(crate) fn expand_macos_variants(raw: &str, canonical: Option<&str>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    add_firmlink_aliases(&mut out, raw);
+    if let Some(canon) = canonical {
+        add_firmlink_aliases(&mut out, canon);
+    }
+    out
+}
+
+fn resolve_entry(
+    path: &Path,
+    optional: bool,
+    allow_dir: bool,
+) -> io::Result<Option<Vec<PathRule>>> {
+    let raw = absolutize_and_validate(path)?;
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if optional && is_missing(&err) => return Ok(None),
+        Err(err) => return Err(setup(err)),
+    };
+    let kind = if meta.is_dir() {
+        if !allow_dir {
+            return Err(setup_msg("file sandbox entry is a directory"));
+        }
+        RuleKind::Dir
+    } else {
+        RuleKind::File
+    };
+    let canonical = match std::fs::canonicalize(path) {
+        Ok(c) => Some(validate_path_str(&c)?),
+        Err(_) => None,
+    };
+    let rules = expand_macos_variants(&raw, canonical.as_deref())
+        .into_iter()
+        .map(|p| PathRule { path: p, kind })
+        .collect();
+    Ok(Some(rules))
+}
+
+pub(crate) fn collect_sbpl_spec(
+    policy: &SandboxPolicy,
+    tool_path: &Path,
+    supervisor: Option<&Path>,
+) -> io::Result<SbplSpec> {
+    let mut ro = BTreeSet::new();
+    let mut rw = BTreeSet::new();
+    let mut rw_files = BTreeSet::new();
+    let mut exec_files = BTreeSet::new();
+
+    for path in &policy.ro_paths {
+        if let Some(rules) = resolve_entry(path, false, true)? {
+            ro.extend(rules);
+        }
+    }
+    for path in &policy.optional_ro_paths {
+        if let Some(rules) = resolve_entry(path, true, true)? {
+            ro.extend(rules);
+        }
+    }
+    for path in &policy.rw_paths {
+        if let Some(rules) = resolve_entry(path, false, true)? {
+            rw.extend(rules);
+        }
+    }
+    for path in &policy.rw_files {
+        if let Some(rules) = resolve_entry(path, false, false)? {
+            rw_files.extend(rules.into_iter().map(|rule| rule.path));
+        }
+    }
+    if let Some(rules) = resolve_entry(tool_path, false, false)? {
+        exec_files.extend(rules.into_iter().map(|rule| rule.path));
+    }
+    if let Some(sup) = supervisor
+        && let Some(rules) = resolve_entry(sup, false, false)?
+    {
+        exec_files.extend(rules.into_iter().map(|rule| rule.path));
+    }
+
+    Ok(SbplSpec {
+        ro: ro.into_iter().collect(),
+        rw: rw.into_iter().collect(),
+        rw_files: rw_files.into_iter().collect(),
+        exec_files: exec_files.into_iter().collect(),
+        network: policy.network,
+    })
+}
+
+pub(crate) fn escape_sbpl_str(s: &str) -> io::Result<String> {
+    if has_control_bytes(s) {
+        return Err(setup_msg("control character in SBPL string"));
+    }
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn render_sbpl(spec: &SbplSpec) -> io::Result<String> {
+    let mut out = String::from(
+        "(version 1)\n\
+         (deny default)\n\
+         (allow process-fork)\n\
+         (allow signal (target same-sandbox))\n\
+         (allow process-info* (target same-sandbox))\n\
+         (allow sysctl-read)\n\
+         (allow file-read-metadata)\n\
+         (allow mach-lookup \
+         (global-name \"com.apple.system.logger\") \
+         (global-name \"com.apple.system.notification_center\") \
+         (global-name \"com.apple.system.opendirectoryd.libinfo\") \
+         (global-name \"com.apple.system.opendirectoryd.api\") \
+         (global-name \"com.apple.CoreServices.coreservicesd\") \
+         (global-name \"com.apple.SecurityServer\") \
+         (global-name \"com.apple.securityd.xpc\") \
+         (global-name \"com.apple.bsd.dirhelper\") \
+         (global-name \"com.apple.diagnosticd\") \
+         (global-name \"com.apple.analyticsd\") \
+         (global-name \"com.apple.coreservices.quarantine-resolver\"))\n\
+         (allow ipc-posix-shm-read-data \
+         (ipc-posix-name-prefix \"apple.shm.\") \
+         (ipc-posix-name \"com.apple.AppleDatabaseChanged\"))\n\
+         (allow file-ioctl (literal \"/dev/null\") (literal \"/dev/dtracehelper\"))\n",
+    );
+
+    let ro: BTreeSet<&PathRule> = spec.ro.iter().collect();
+    for rule in ro {
+        let pred = rule.kind.sbpl_pred();
+        let esc = escape_sbpl_str(&rule.path)?;
+        let _ = writeln!(
+            out,
+            "(allow file-read* file-map-executable ({pred} \"{esc}\"))"
+        );
+        let _ = writeln!(out, "(allow process-exec ({pred} \"{esc}\"))");
+    }
+
+    let rw: BTreeSet<&PathRule> = spec.rw.iter().collect();
+    for rule in rw {
+        let pred = rule.kind.sbpl_pred();
+        let esc = escape_sbpl_str(&rule.path)?;
+        let _ = writeln!(
+            out,
+            "(allow file-read* file-write* file-map-executable ({pred} \"{esc}\"))"
+        );
+        let _ = writeln!(out, "(allow process-exec ({pred} \"{esc}\"))");
+    }
+
+    let rw_files: BTreeSet<&str> = spec.rw_files.iter().map(String::as_str).collect();
+    for file in rw_files {
+        let esc = escape_sbpl_str(file)?;
+        let _ = writeln!(out, "(allow file-read* file-write* (literal \"{esc}\"))");
+    }
+
+    let exec_files: BTreeSet<&str> = spec.exec_files.iter().map(String::as_str).collect();
+    for exe in exec_files {
+        let esc = escape_sbpl_str(exe)?;
+        let _ = writeln!(
+            out,
+            "(allow file-read* file-map-executable (literal \"{esc}\"))"
+        );
+        let _ = writeln!(out, "(allow process-exec (literal \"{esc}\"))");
+    }
+
+    if spec.network {
+        out.push_str(
+            "(allow network*)\n\
+             (allow system-socket)\n\
+             (allow mach-lookup \
+             (global-name \"com.apple.dnssd.service\") \
+             (global-name \"com.apple.SystemConfiguration.configd\") \
+             (global-name \"com.apple.SystemConfiguration.DNSConfiguration\") \
+             (global-name \"com.apple.trustd\") \
+             (global-name \"com.apple.trustd.agent\"))\n",
+        );
+    }
+
+    Ok(out)
+}
+
+pub(crate) fn prepare_sbpl(
+    policy: &SandboxPolicy,
+    tool_path: &Path,
+    supervisor: Option<&Path>,
+) -> io::Result<String> {
+    let spec = collect_sbpl_spec(policy, tool_path, supervisor)?;
+    render_sbpl(&spec)
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn sandbox_init(
+        profile: *const libc::c_char,
+        flags: u64,
+        errorbuf: *mut *mut libc::c_char,
+    ) -> libc::c_int;
+    fn sandbox_free_error(errorbuf: *mut libc::c_char);
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn apply_seatbelt(profile: &std::ffi::CStr) -> io::Result<()> {
+    let mut err_ptr: *mut libc::c_char = std::ptr::null_mut();
+    let rc = unsafe { sandbox_init(profile.as_ptr(), 0, &mut err_ptr) };
+    if rc == 0 {
+        if !err_ptr.is_null() {
+            unsafe { sandbox_free_error(err_ptr) };
+        }
+        return Ok(());
+    }
+    let msg = if err_ptr.is_null() {
+        format!("sandbox_init returned {rc}")
+    } else {
+        let text = unsafe { std::ffi::CStr::from_ptr(err_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { sandbox_free_error(err_ptr) };
+        text
+    };
+    Err(io::Error::new(io::ErrorKind::PermissionDenied, msg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sbpl_escaping_and_control_char_rejection() {
+        assert_eq!(escape_sbpl_str("/tmp/plain").unwrap(), "/tmp/plain");
+        assert_eq!(
+            escape_sbpl_str(r#"/tmp/a") (allow default) ("b\c"#).unwrap(),
+            r#"/tmp/a\") (allow default) (\"b\\c"#
+        );
+        for bad in [
+            "/tmp/a\0b",
+            "/tmp/a\nb",
+            "/tmp/a\rb",
+            "/tmp/a\x7fb",
+            "/tmp/a\x01b",
+        ] {
+            let err = escape_sbpl_str(bad).unwrap_err();
+            assert!(err.to_string().starts_with("sandbox.setup_failed:"));
+        }
+    }
+
+    #[test]
+    fn validate_and_expand_macos_firmlinks() {
+        assert_eq!(validate_path_str(Path::new("/")).unwrap(), "/");
+        assert_eq!(validate_path_str(Path::new("///")).unwrap(), "/");
+        assert_eq!(
+            validate_path_str(Path::new("/var/tmp/")).unwrap(),
+            "/var/tmp"
+        );
+        assert!(validate_path_str(Path::new("")).is_err());
+        assert!(validate_path_str(Path::new("/bad\npath")).is_err());
+
+        let variants = expand_macos_variants("/var/folders/x", Some("/private/var/folders/x"));
+        assert!(variants.contains("/var/folders/x"));
+        assert!(variants.contains("/private/var/folders/x"));
+
+        let tmp_variants = expand_macos_variants("/tmp", None);
+        assert_eq!(
+            tmp_variants,
+            BTreeSet::from(["/private/tmp".to_string(), "/tmp".to_string()])
+        );
+
+        let etc_variants = expand_macos_variants("/private/etc/ssl", None);
+        assert_eq!(
+            etc_variants,
+            BTreeSet::from(["/etc/ssl".to_string(), "/private/etc/ssl".to_string()])
+        );
+
+        // Must not rewrite unrelated prefixes like /varfoo.
+        let non_match = expand_macos_variants("/varfoo/bar", None);
+        assert_eq!(non_match, BTreeSet::from(["/varfoo/bar".to_string()]));
+    }
+
+    #[test]
+    fn render_sbpl_emits_deny_default_and_sorted_rules() {
+        let spec = SbplSpec {
+            ro: vec![
+                PathRule {
+                    path: "/opt/ro".to_string(),
+                    kind: RuleKind::Dir,
+                },
+                PathRule {
+                    path: "/opt/ro".to_string(),
+                    kind: RuleKind::Dir,
+                },
+            ],
+            rw: vec![PathRule {
+                path: r#"/tmp/a"b\c"#.to_string(),
+                kind: RuleKind::Dir,
+            }],
+            rw_files: vec!["/dev/null".to_string()],
+            exec_files: vec!["/usr/local/bin/tool".to_string()],
+            network: false,
+        };
+        let rendered = render_sbpl(&spec).unwrap();
+        assert!(rendered.starts_with("(version 1)\n(deny default)\n"));
+        assert!(rendered.contains("(allow file-read* file-map-executable (subpath \"/opt/ro\"))"));
+        assert_eq!(
+            rendered
+                .matches("(allow file-read* file-map-executable (subpath \"/opt/ro\"))")
+                .count(),
+            1
+        );
+        assert!(rendered.contains(
+            r#"(allow file-read* file-write* file-map-executable (subpath "/tmp/a\"b\\c"))"#
+        ));
+        assert!(rendered.contains("(allow file-read* file-write* (literal \"/dev/null\"))"));
+        assert!(rendered.contains("(allow process-exec (literal \"/usr/local/bin/tool\"))"));
+        assert!(!rendered.contains("(allow network*)"));
+
+        let mut net_spec = spec;
+        net_spec.network = true;
+        let net_rendered = render_sbpl(&net_spec).unwrap();
+        assert!(net_rendered.contains("(allow network*)"));
+        assert!(net_rendered.contains("(allow system-socket)"));
+        assert!(net_rendered.contains("com.apple.dnssd.service"));
+    }
+
+    #[test]
+    fn collect_sbpl_spec_validates_required_and_optional_paths() {
+        let dir = xqua_test_support::scratch("seatbelt-collect");
+        let ro_dir = dir.join("ro");
+        let rw_dir = dir.join("rw");
+        let tool = dir.join("tool");
+        let rw_file = dir.join("rw_file");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        std::fs::create_dir_all(&rw_dir).unwrap();
+        std::fs::write(&tool, b"tool").unwrap();
+        std::fs::write(&rw_file, b"").unwrap();
+
+        let policy = SandboxPolicy {
+            ro_paths: vec![ro_dir.clone()],
+            rw_paths: vec![rw_dir.clone()],
+            optional_ro_paths: vec![dir.join("missing-optional")],
+            rw_files: vec![rw_file.clone()],
+            ..SandboxPolicy::default()
+        };
+        let spec = collect_sbpl_spec(&policy, &tool, None).unwrap();
+        assert!(!spec.ro.is_empty());
+        assert!(!spec.rw.is_empty());
+        assert!(!spec.rw_files.is_empty());
+        assert!(!spec.exec_files.is_empty());
+
+        let missing_rw = SandboxPolicy {
+            rw_paths: vec![dir.join("missing-rw")],
+            ..SandboxPolicy::default()
+        };
+        let err = collect_sbpl_spec(&missing_rw, &tool, None).unwrap_err();
+        assert!(err.to_string().starts_with("sandbox.setup_failed:"));
+
+        let dir_as_rw_file = SandboxPolicy {
+            rw_files: vec![rw_dir],
+            ..SandboxPolicy::default()
+        };
+        let err = collect_sbpl_spec(&dir_as_rw_file, &tool, None).unwrap_err();
+        assert!(err.to_string().starts_with("sandbox.setup_failed:"));
+    }
+}

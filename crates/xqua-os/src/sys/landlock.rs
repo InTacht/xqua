@@ -1,14 +1,17 @@
-//! Linux Landlock ruleset construction. The child applies the ruleset in
-//! `pre_exec` with two async-signal-safe calls. Other targets return a
-//! status and do not spawn under `SandboxMode::Require`.
+//! Cross-platform sandbox preparation and Linux Landlock ruleset construction.
+//!
+//! Linux applies Landlock in `pre_exec` with two async-signal-safe calls; macOS
+//! prepares an SBPL profile for `sys::seatbelt` inside the supervisor; Windows
+//! delegates to `sys::windows_sandbox` for honest Job Object fallback under
+//! `Auto` and fails closed under `Require`.
 
 #![allow(unsafe_code)]
 
 use std::{io, path::Path, process::Command};
 
-use crate::sandbox::{SandboxMode, SandboxPolicy, SandboxStatus};
+use crate::sandbox::{SandboxBackend, SandboxMode, SandboxPolicy, SandboxStatus};
 
-/// Decide the status for `mode` given a probed ABI.
+/// Decide the Linux Landlock status for `mode` given a probed ABI.
 /// `network` false on ABI below 4 cannot deny TCP, so `Require` fails.
 pub fn resolve_status(
     mode: SandboxMode,
@@ -36,17 +39,59 @@ pub fn resolve_status(
     if mode == SandboxMode::Require && !network && abi < 4 {
         return Err(unsupported());
     }
-    Ok(SandboxStatus::Enforced { abi, net_enforced })
+    Ok(SandboxStatus::Enforced {
+        backend: SandboxBackend::Landlock { abi },
+        net_enforced,
+    })
 }
 
 /// Status a spawn with this policy would record, without building a ruleset.
 pub fn predict_status(policy: &SandboxPolicy) -> io::Result<SandboxStatus> {
-    resolve_status(policy.mode, policy.network, probe_landlock_abi())
+    #[cfg(target_os = "linux")]
+    {
+        resolve_status(policy.mode, policy.network, probe_landlock_abi())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if policy.mode == SandboxMode::Off {
+            Ok(SandboxStatus::Off)
+        } else {
+            Ok(SandboxStatus::Enforced {
+                backend: SandboxBackend::Seatbelt,
+                net_enforced: !policy.network,
+            })
+        }
+    }
+    #[cfg(windows)]
+    {
+        super::windows_sandbox::predict_status(policy)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        match policy.mode {
+            SandboxMode::Off => Ok(SandboxStatus::Off),
+            SandboxMode::Auto => Ok(SandboxStatus::Unsupported),
+            SandboxMode::Require => Err(unsupported()),
+        }
+    }
 }
 
 /// True when `Require` can be satisfied for this `network` flag.
 pub fn require_satisfiable(network: bool) -> bool {
-    resolve_status(SandboxMode::Require, network, probe_landlock_abi()).is_ok()
+    #[cfg(target_os = "linux")]
+    {
+        resolve_status(SandboxMode::Require, network, probe_landlock_abi()).is_ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = network;
+        true
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = network;
+        false
+    }
 }
 
 /// Probed Landlock ABI, or `None` when the kernel or the OS has no Landlock.
@@ -61,34 +106,69 @@ pub fn probe_landlock_abi() -> Option<u32> {
     }
 }
 
-fn unsupported() -> io::Error {
+pub(super) fn unsupported() -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, "sandbox.unsupported")
 }
 
+#[cfg(target_os = "linux")]
 fn setup(error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("sandbox.setup_failed: {error}"))
 }
 
-/// A ruleset built in the parent. Drop it only after `Command::spawn` returns.
+/// A prepared OS sandbox built in the parent. Drop it only after `Command::spawn` returns.
 pub struct PreparedSandbox {
     status: SandboxStatus,
     #[cfg(target_os = "linux")]
     ruleset: Option<std::os::fd::OwnedFd>,
+    #[cfg(target_os = "macos")]
+    sbpl: Option<String>,
+    #[cfg(windows)]
+    restrict_job: bool,
 }
 
 impl PreparedSandbox {
-    /// No Landlock. The recorded status is `off`.
+    /// No sandbox. The recorded status is `off`.
     pub fn inactive() -> Self {
         Self {
             status: SandboxStatus::Off,
             #[cfg(target_os = "linux")]
             ruleset: None,
+            #[cfg(target_os = "macos")]
+            sbpl: None,
+            #[cfg(windows)]
+            restrict_job: false,
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn with_windows(status: SandboxStatus, restrict_job: bool) -> Self {
+        Self {
+            status,
+            restrict_job,
         }
     }
 
     /// The status to record for this spawn.
     pub fn status(&self) -> SandboxStatus {
         self.status.clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn sbpl(&self) -> Option<&str> {
+        self.sbpl.as_deref()
+    }
+
+    /// True when Windows Job Object UI and exception restrictions should be
+    /// applied to the spawned process.
+    pub fn restrict_job(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.restrict_job
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 
     /// Register the `pre_exec` hook. On non-Linux this is a no-op.
@@ -111,24 +191,26 @@ impl PreparedSandbox {
     }
 }
 
-/// Build a ruleset for `policy`, plus file rules for `tool_path` and `supervisor`.
+/// Build a sandbox for `policy`, plus file rules for `tool_path` and `supervisor`.
 pub fn prepare_sandbox(
     policy: &SandboxPolicy,
     tool_path: &Path,
     supervisor: Option<&Path>,
 ) -> io::Result<PreparedSandbox> {
-    let status = resolve_status(policy.mode, policy.network, probe_landlock_abi())?;
-    if !status.is_enforced() {
-        return Ok(PreparedSandbox {
-            status,
-            #[cfg(target_os = "linux")]
-            ruleset: None,
-        });
-    }
     #[cfg(target_os = "linux")]
     {
+        let status = resolve_status(policy.mode, policy.network, probe_landlock_abi())?;
+        if !status.is_enforced() {
+            return Ok(PreparedSandbox {
+                status,
+                ruleset: None,
+            });
+        }
         let abi = match status {
-            SandboxStatus::Enforced { abi, .. } => abi,
+            SandboxStatus::Enforced {
+                backend: SandboxBackend::Landlock { abi },
+                ..
+            } => abi,
             _ => 0,
         };
         let ruleset = build_ruleset(policy, tool_path, supervisor, abi)?;
@@ -137,9 +219,39 @@ pub fn prepare_sandbox(
             ruleset: Some(ruleset),
         })
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = (policy, tool_path, supervisor);
+        if policy.mode == SandboxMode::Off {
+            return Ok(PreparedSandbox::inactive());
+        }
+        let Some(sup) = supervisor else {
+            return if policy.mode == SandboxMode::Require {
+                Err(unsupported())
+            } else {
+                Ok(PreparedSandbox {
+                    status: SandboxStatus::Unsupported,
+                    sbpl: None,
+                })
+            };
+        };
+        let sbpl = super::seatbelt::prepare_sbpl(policy, tool_path, Some(sup))?;
+        Ok(PreparedSandbox {
+            status: SandboxStatus::Enforced {
+                backend: SandboxBackend::Seatbelt,
+                net_enforced: !policy.network,
+            },
+            sbpl: Some(sbpl),
+        })
+    }
+    #[cfg(windows)]
+    {
+        let _ = (tool_path, supervisor);
+        super::windows_sandbox::prepare_sandbox(policy)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (tool_path, supervisor);
+        let status = predict_status(policy)?;
         Ok(PreparedSandbox { status })
     }
 }
@@ -462,7 +574,7 @@ mod tests {
         assert_eq!(
             status,
             SandboxStatus::Enforced {
-                abi: 3,
+                backend: SandboxBackend::Landlock { abi: 3 },
                 net_enforced: false
             }
         );
@@ -470,7 +582,7 @@ mod tests {
         assert_eq!(
             status,
             SandboxStatus::Enforced {
-                abi: 4,
+                backend: SandboxBackend::Landlock { abi: 4 },
                 net_enforced: true
             }
         );

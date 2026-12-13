@@ -34,11 +34,7 @@ use windows_sys::Win32::{
             SetConsoleCtrlHandler,
         },
         IO::OVERLAPPED,
-        JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, TerminateJobObject,
-        },
+        JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject},
         Threading::{
             CreateSemaphoreW, OpenProcess, PROCESS_TERMINATE, ReleaseSemaphore, TerminateProcess,
             WaitForSingleObject,
@@ -154,6 +150,7 @@ impl SysChild {
         cmd: &mut Command,
         inherit: &[&File],
         _foreground: bool,
+        restrict_job: bool,
     ) -> io::Result<Self> {
         // Create and configure the kill-on-close Job Object BEFORE spawning
         // so setup failures never leak a live child process.
@@ -162,20 +159,7 @@ impl SysChild {
             return Err(io::Error::last_os_error());
         }
         let job_guard = HandleGuard(job);
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
-        let set = unsafe {
-            SetInformationJobObject(
-                job_guard.0,
-                JobObjectExtendedLimitInformation,
-                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                size,
-            )
-        };
-        if set == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        super::windows_sandbox::apply_job_restrictions(job_guard.0, restrict_job)?;
 
         // Hold SPAWN_INHERIT_LOCK across handle flag toggling and CreateProcessW;
         // `guard` drops first to reset HANDLE_FLAG_INHERIT = 0 before releasing the lock.
@@ -199,6 +183,12 @@ impl SysChild {
                 if matches!(child.try_wait(), Ok(None)) {
                     let _ = child.kill();
                     let _ = child.wait();
+                }
+                if restrict_job {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("sandbox.setup_failed: {error}"),
+                    ));
                 }
                 return Err(error);
             }
@@ -285,6 +275,11 @@ pub fn kill_group(pid: u32) -> io::Result<()> {
 /// Terminate a single process by id.
 pub fn kill_pid(pid: u32) -> io::Result<()> {
     kill_group(pid)
+}
+
+/// Terminate a single process by id (Windows parity with Unix `SIGTERM`).
+pub fn terminate_pid(pid: u32) -> io::Result<()> {
+    kill_pid(pid)
 }
 
 pub fn random_16() -> io::Result<[u8; 16]> {

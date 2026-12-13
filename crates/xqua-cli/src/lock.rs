@@ -426,7 +426,10 @@ fn run_update(
             )
         })?;
 
-    let scheduler = Scheduler::new(home, host, Budget::from_config(config));
+    let mut scheduler = Scheduler::new(home, host, Budget::from_config(config));
+    if let Ok(exe) = std::env::current_exe() {
+        scheduler = scheduler.with_supervisor(exe);
+    }
     let run_result = scheduler.run_ephemeral(EphemeralRequest {
         program: canon_cargo,
         argv,
@@ -642,7 +645,7 @@ fn sandbox_error(error: std::io::Error) -> Error {
     if error.kind() == std::io::ErrorKind::Unsupported || message.contains("sandbox.unsupported") {
         Error::operational(
             "sandbox.unsupported",
-            "Landlock cannot enforce the requested sandbox policy",
+            "OS sandbox cannot enforce the requested policy",
         )
     } else {
         Error::operational("sandbox.setup_failed", message)

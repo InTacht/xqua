@@ -1,6 +1,9 @@
 //! Platform code. This is the only module tree allowed `unsafe`.
 
 mod landlock;
+pub(crate) mod seatbelt;
+#[cfg(windows)]
+mod windows_sandbox;
 pub use landlock::{
     PreparedSandbox, predict_status, prepare_sandbox, probe_landlock_abi, require_satisfiable,
 };

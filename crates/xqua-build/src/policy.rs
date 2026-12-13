@@ -18,7 +18,14 @@ pub fn replay_ok(record: &ResultRecord, request: Option<&SandboxPolicy>) -> bool
         if off {
             return false;
         }
-        if request.mode == SandboxMode::Require && !record.sandbox.starts_with("landlock-v") {
+        let enforced = xqua_os::is_enforced_sandbox_label(&record.sandbox);
+        if request.mode == SandboxMode::Require && !enforced {
+            return false;
+        }
+        if request.mode == SandboxMode::Auto
+            && !enforced
+            && xqua_os::predict_status(request).is_ok_and(|status| status.is_enforced())
+        {
             return false;
         }
     }

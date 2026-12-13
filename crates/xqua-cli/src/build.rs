@@ -929,7 +929,7 @@ fn engine_proof_summary(argv: &[String], done: &EngineDone) -> VerificationSumma
             unverified.push(format!("tests:ignored={}", t.ignored));
         }
     }
-    if run.sandbox == "off" || run.sandbox == "unsupported" {
+    if !xqua_os::is_enforced_sandbox_label(&run.sandbox) {
         unverified.push("sandbox:unenforced".to_string());
     }
     if done.affected_proof.is_some() {

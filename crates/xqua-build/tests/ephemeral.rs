@@ -267,9 +267,9 @@ fn test_run_ephemeral_sandbox_and_stdio() {
         mem_per_job: 1024 * 1024 * 1024,
         output_bytes: 4096,
     };
-    // Deliberately point the supervisor at a nonexistent path: run_ephemeral
-    // must always bypass self.supervisor.
-    let sched = Scheduler::new(&home, &real_host, budget)
+    // Deliberately point the supervisor at a nonexistent path: unsandboxed
+    // ephemeral runs (and Linux/Windows runs) bypass self.supervisor.
+    let sched_bad_sup = Scheduler::new(&home, &real_host, budget)
         .with_supervisor(PathBuf::from("/nonexistent/xqua-supervisor"));
 
     // 1. SandboxPolicy::Off reports "off".
@@ -277,7 +277,7 @@ fn test_run_ephemeral_sandbox_and_stdio() {
         mode: SandboxMode::Off,
         ..SandboxPolicy::default()
     };
-    let res = sched
+    let res = sched_bad_sup
         .run_ephemeral(EphemeralRequest {
             program: sh.clone(),
             argv: vec!["sh".to_string(), "-c".to_string(), "printf ok".to_string()],
@@ -295,7 +295,7 @@ fn test_run_ephemeral_sandbox_and_stdio() {
     assert_eq!(res.outcome, ProcessOutcome::Exited { exit: 0 });
     assert_eq!(res.sandbox, "off");
 
-    // 2. SandboxMode::Auto reports landlock-vN on Landlock kernels, else "unsupported".
+    // 2. SandboxMode::Auto / Require cross-platform checks.
     let auto_policy = SandboxPolicy {
         mode: SandboxMode::Auto,
         ro_paths: Vec::new(),
@@ -304,8 +304,12 @@ fn test_run_ephemeral_sandbox_and_stdio() {
         rw_files: vec![xqua_os::dev_null()],
         network: false,
     };
-    let res = sched
-        .run_ephemeral(EphemeralRequest {
+    let require_policy = SandboxPolicy {
+        mode: SandboxMode::Require,
+        ..auto_policy.clone()
+    };
+    let run_sb = |s: &Scheduler<'_>, policy: SandboxPolicy| {
+        s.run_ephemeral(EphemeralRequest {
             program: sh.clone(),
             argv: vec!["sh".to_string(), "-c".to_string(), "printf sb".to_string()],
             workdir: dir.clone(),
@@ -315,26 +319,69 @@ fn test_run_ephemeral_sandbox_and_stdio() {
                 stdout: Arc::default(),
                 stderr: Arc::default(),
             }),
-            sandbox: Some(auto_policy.clone()),
+            sandbox: Some(policy),
             stdio: EphemeralStdio::PipedNullStdin,
         })
-        .expect("sandbox auto");
-    assert_eq!(res.outcome, ProcessOutcome::Exited { exit: 0 });
-    if xqua_os::probe_landlock_abi().is_some() {
-        assert!(
-            res.sandbox.starts_with("landlock-v"),
-            "expected landlock-vN, got {}",
-            res.sandbox
-        );
-    } else {
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let res = run_sb(&sched_bad_sup, auto_policy.clone()).expect("sandbox auto");
+        assert_eq!(res.outcome, ProcessOutcome::Exited { exit: 0 });
+        if xqua_os::probe_landlock_abi().is_some() {
+            assert!(
+                res.sandbox.starts_with("landlock-v"),
+                "expected landlock-vN, got {}",
+                res.sandbox
+            );
+        } else {
+            assert_eq!(res.sandbox, "unsupported");
+        }
+        let req = run_sb(&sched_bad_sup, require_policy);
+        if xqua_os::require_satisfiable(false) {
+            let res = req.expect("sandbox require");
+            assert_eq!(res.outcome, ProcessOutcome::Exited { exit: 0 });
+            assert!(res.sandbox.starts_with("landlock-v"));
+        } else {
+            let err = req.expect_err("sandbox require unsupported");
+            assert_eq!(err.code, "sandbox.unsupported");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let sched_no_sup = Scheduler::new(&home, &real_host, budget);
+        let res = run_sb(&sched_no_sup, auto_policy.clone())
+            .expect("macos auto without supervisor degrades honestly");
+        assert_eq!(res.outcome, ProcessOutcome::Exited { exit: 0 });
         assert_eq!(res.sandbox, "unsupported");
+
+        let err = run_sb(&sched_no_sup, require_policy)
+            .expect_err("macos require without supervisor fails closed");
+        assert_eq!(err.code, "sandbox.unsupported");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let res = run_sb(&sched_bad_sup, auto_policy.clone()).expect("windows auto fallback");
+        assert_eq!(res.outcome, ProcessOutcome::Exited { exit: 0 });
+        assert_eq!(res.sandbox, "windows-restricted-v1");
+
+        let err = run_sb(&sched_bad_sup, require_policy).expect_err("windows require fails closed");
+        assert_eq!(err.code, "sandbox.unsupported");
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let res = run_sb(&sched_bad_sup, auto_policy.clone()).expect("unsupported os auto");
+        assert_eq!(res.outcome, ProcessOutcome::Exited { exit: 0 });
+        assert_eq!(res.sandbox, "unsupported");
+
+        let err = run_sb(&sched_bad_sup, require_policy).expect_err("unsupported os require");
+        assert_eq!(err.code, "sandbox.unsupported");
     }
 
     // 3. Pre-spawn cancellation reports "cancelled" when sandbox is Some and
     // "off" when sandbox is None.
     let pre_cancel = CancelToken::new();
     pre_cancel.cancel();
-    let res = sched
+    let res = sched_bad_sup
         .run_ephemeral(EphemeralRequest {
             program: sh.clone(),
             argv: vec!["sh".to_string(), "-c".to_string(), "exit 0".to_string()],
@@ -352,7 +399,7 @@ fn test_run_ephemeral_sandbox_and_stdio() {
     assert_eq!(res.outcome, ProcessOutcome::Cancelled);
     assert_eq!(res.sandbox, "cancelled");
 
-    let res = sched
+    let res = sched_bad_sup
         .run_ephemeral(EphemeralRequest {
             program: sh.clone(),
             argv: vec!["sh".to_string(), "-c".to_string(), "exit 0".to_string()],
@@ -373,7 +420,7 @@ fn test_run_ephemeral_sandbox_and_stdio() {
     // 4. PipedInheritStdin captures stdout/stderr and bypasses supervisor.
     let sink_out = Arc::new(Mutex::new(Vec::new()));
     let sink_err = Arc::new(Mutex::new(Vec::new()));
-    let res = sched
+    let res = sched_bad_sup
         .run_ephemeral(EphemeralRequest {
             program: sh.clone(),
             argv: vec![
@@ -400,7 +447,7 @@ fn test_run_ephemeral_sandbox_and_stdio() {
 
     // 5. InheritForeground propagates exit code, leaves captured buffers empty,
     // and cancels cleanly via kill_pid.
-    let res = sched
+    let res = sched_bad_sup
         .run_ephemeral(EphemeralRequest {
             program: sh.clone(),
             argv: vec!["sh".to_string(), "-c".to_string(), "exit 7".to_string()],
@@ -427,7 +474,7 @@ fn test_run_ephemeral_sandbox_and_stdio() {
         thread::sleep(Duration::from_millis(150));
         canceller.cancel();
     });
-    let res = sched
+    let res = sched_bad_sup
         .run_ephemeral(EphemeralRequest {
             program: sh,
             argv: vec![

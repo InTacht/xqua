@@ -113,7 +113,8 @@ chmod -R u+w "$BENCH_HOME" 2>/dev/null || true && rm -rf "$BENCH_HOME"
 ```
 
 Active dogfood ceilings (tracked, never silent):
-- `ceiling: xqua fmt delegates internally to the resolved toolchain cargo-fmt/rustfmt under Landlock isolation because xqua does not re-implement rustfmt, revisit: if xqua ever embeds a native Rust formatter`.
+- `ceiling: xqua fmt delegates internally to the resolved toolchain cargo-fmt/rustfmt under OS sandbox isolation (Landlock on Linux, Seatbelt on macOS) because xqua does not re-implement rustfmt, revisit: if xqua ever embeds a native Rust formatter`.
+- `ceiling: Windows enforces Job Object UI restrictions (JOB_OBJECT_UILIMIT_ALL) and JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION under sandbox = "auto" ("windows-restricted-v1") without filesystem path default-deny or TCP isolation, and fails closed under sandbox = "require", revisit: Windows AppContainer and CreateProcessW token isolation`.
 - `ceiling: scripts/release.sh local macOS helper uses cargo update -w --offline (bump) and cargo zigbuild (cli), revisit: when xqua adds workspace-version lock refresh and cross-linker packaging`.
 
 Exit codes across CLI commands: `0` ok, `1` usage, `2` operational, `3` home refusal, `4` invariant violation. The workspace builds with stable Rust (CI pins the exact release in `.github/workflows/ci.yml`). The full native engine and `--via cargo` oracle suites are verified on Linux `x86_64` against the `1.97.1` toolchain, and the portable CLI, simulation, and native engine suites run on CI across Linux `aarch64`, macOS Apple Silicon (`aarch64-apple-darwin`), and Windows (`x86_64-pc-windows-msvc`); unsupported hosts fail closed with `conformance.platform_unsupported`.

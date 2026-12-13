@@ -12,6 +12,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
+    sync::atomic::{AtomicBool, AtomicI32, Ordering},
 };
 
 use crate::seam::FsKind;
@@ -62,6 +63,8 @@ pub fn unlock(file: &File) -> io::Result<()> {
 
 /// Hidden argv marker that re-enters this binary as an action supervisor.
 pub const SUPERVISE_FLAG: &str = "--xqua-internal-supervise";
+/// Hidden argv marker that re-enters this binary as a macOS Seatbelt supervisor.
+pub const SUPERVISE_SB_FLAG: &str = "--xqua-internal-supervise-sb";
 
 pub struct SysChild {
     child: Child,
@@ -102,6 +105,7 @@ impl SysChild {
         cmd: &mut Command,
         inherit: &[&File],
         foreground: bool,
+        _restrict_job: bool,
     ) -> io::Result<Self> {
         for file in inherit {
             inherit_in_child(cmd, file);
@@ -150,6 +154,16 @@ impl SysChild {
                 "an action needs a non-empty argv",
             ));
         }
+        let foreground = spec.stdio == crate::process::SupervisedStdio::InheritForeground;
+        let own_pgrp = !foreground;
+        let prepared = match spec.sandbox {
+            Some(policy) => {
+                crate::sys::prepare_sandbox(policy, spec.tool_path, Some(spec.supervisor))?
+            }
+            None => crate::sys::PreparedSandbox::inactive(),
+        };
+        let status = prepared.status();
+
         let (read, write) = supervision_pipe()?;
         let fd = read.as_raw_fd();
         let mut command = Command::new(spec.supervisor);
@@ -159,39 +173,104 @@ impl SysChild {
         for file in spec.inherit {
             inherit_in_child(&mut command, file);
         }
-        command
-            .arg(SUPERVISE_FLAG)
-            .arg(fd.to_string())
-            .arg(&spec.argv[0])
-            .arg(spec.tool_path)
-            .args(&spec.argv[1..])
-            .current_dir(spec.cwd)
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        match spec.stdio {
+            crate::process::SupervisedStdio::PipedNullStdin => {
+                command
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+            }
+            crate::process::SupervisedStdio::PipedInheritStdin => {
+                command
+                    .stdin(Stdio::inherit())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+            }
+            crate::process::SupervisedStdio::InheritForeground => {
+                command
+                    .stdin(Stdio::inherit())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit());
+            }
+        }
+        command.current_dir(spec.cwd).env_clear();
         for (name, value) in spec.env {
             command.env(name, value);
         }
-        command.process_group(0);
-        let prepared = match spec.sandbox {
-            Some(policy) => {
-                crate::sys::prepare_sandbox(policy, spec.tool_path, Some(spec.supervisor))?
+        if own_pgrp {
+            command.process_group(0);
+        }
+
+        #[cfg(target_os = "macos")]
+        let child = if let Some(sbpl_text) = prepared.sbpl().map(str::to_owned) {
+            use std::io::Write;
+            let (sb_read, sb_write) = supervision_pipe()?;
+            let sb_fd = sb_read.as_raw_fd();
+            inherit_in_child(&mut command, &sb_read);
+            let fg_flag = if foreground { "1" } else { "0" };
+            command
+                .arg(SUPERVISE_SB_FLAG)
+                .arg(fd.to_string())
+                .arg(sb_fd.to_string())
+                .arg(fg_flag)
+                .arg(&spec.argv[0])
+                .arg(spec.tool_path)
+                .args(&spec.argv[1..]);
+            let mut child = command.spawn()?;
+            drop(read);
+            drop(sb_read);
+            let write_res = {
+                let mut writer = sb_write;
+                writer.write_all(sbpl_text.as_bytes())
+            };
+            drop(prepared);
+            if let Err(err) = write_res {
+                if own_pgrp {
+                    let _ = kill_group(child.id());
+                } else {
+                    let _ = terminate_pid(child.id());
+                }
+                let _ = child.wait();
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("sandbox.setup_failed: {err}"),
+                ));
             }
-            None => crate::sys::PreparedSandbox::inactive(),
+            child
+        } else {
+            command
+                .arg(SUPERVISE_FLAG)
+                .arg(fd.to_string())
+                .arg(&spec.argv[0])
+                .arg(spec.tool_path)
+                .args(&spec.argv[1..]);
+            prepared.install(&mut command);
+            let child = command.spawn()?;
+            drop(prepared);
+            drop(read);
+            child
         };
-        prepared.install(&mut command);
-        let status = prepared.status();
-        let child = command.spawn()?;
-        drop(prepared);
-        // This process keeps only the write end; the supervisor owns the read
-        // end after the exec.
-        drop(read);
+
+        #[cfg(not(target_os = "macos"))]
+        let child = {
+            command
+                .arg(SUPERVISE_FLAG)
+                .arg(fd.to_string())
+                .arg(&spec.argv[0])
+                .arg(spec.tool_path)
+                .args(&spec.argv[1..]);
+            prepared.install(&mut command);
+            let child = command.spawn()?;
+            drop(prepared);
+            drop(read);
+            child
+        };
+
         Ok((
             Self {
                 child,
                 _death: Some(write),
-                own_pgrp: true,
+                own_pgrp,
             },
             status,
         ))
@@ -218,19 +297,22 @@ impl SysChild {
     }
 
     pub fn kill_tree(&mut self) -> io::Result<()> {
-        if !self.own_pgrp {
-            return self.child.kill();
-        }
-        let pid = self.child.id() as i32;
-        let rc = unsafe { libc::kill(-pid, libc::SIGKILL) };
-        if rc != 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::ESRCH) {
-                let _ = self.child.kill();
-                return Err(error);
+        if self.own_pgrp {
+            let pid = self.child.id() as i32;
+            let rc = unsafe { libc::kill(-pid, libc::SIGKILL) };
+            if rc != 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    let _ = self.child.kill();
+                    return Err(error);
+                }
             }
+            return Ok(());
         }
-        Ok(())
+        if self._death.take().is_some() {
+            return terminate_pid(self.child.id());
+        }
+        self.child.kill()
     }
 }
 
@@ -289,16 +371,14 @@ pub fn kill_group(pid: u32) -> io::Result<()> {
     }
 }
 
-/// Signal a single process by id, for a foreground child that shares the
-/// caller's process group.
-pub fn kill_pid(pid: u32) -> io::Result<()> {
+fn signal_pid(pid: u32, signal: libc::c_int) -> io::Result<()> {
     let Ok(pid) = i32::try_from(pid) else {
         return Ok(());
     };
     if pid <= 0 {
         return Ok(());
     }
-    let rc = unsafe { libc::kill(pid, libc::SIGKILL) };
+    let rc = unsafe { libc::kill(pid, signal) };
     if rc == 0 {
         return Ok(());
     }
@@ -308,6 +388,17 @@ pub fn kill_pid(pid: u32) -> io::Result<()> {
     } else {
         Err(error)
     }
+}
+
+/// Signal a single process by id, for a foreground child that shares the
+/// caller's process group.
+pub fn kill_pid(pid: u32) -> io::Result<()> {
+    signal_pid(pid, libc::SIGKILL)
+}
+
+/// Signal a single process by id with `SIGTERM`, ignoring `ESRCH`.
+pub fn terminate_pid(pid: u32) -> io::Result<()> {
+    signal_pid(pid, libc::SIGTERM)
 }
 
 /// A close-on-exec pipe. The parent keeps the write end; a process death
@@ -335,6 +426,11 @@ fn supervision_pipe() -> io::Result<(File, File)> {
     Ok(unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) })
 }
 
+/// Foreground supervised child state:
+/// `0` = pre-spawn, `-1` = spawning, `pid > 0` = running child, `-2` = done.
+static FG_STATE: AtomicI32 = AtomicI32::new(0);
+static FG_CANCELLED: AtomicBool = AtomicBool::new(false);
+
 /// Kill the whole process group this supervisor leads.
 extern "C" fn kill_supervisor_group(_signal: libc::c_int) {
     unsafe {
@@ -343,20 +439,214 @@ extern "C" fn kill_supervisor_group(_signal: libc::c_int) {
     }
 }
 
+/// Cancel a supervised foreground child without touching the caller's process
+/// group.
+extern "C" fn fg_signal_handler(_signal: libc::c_int) {
+    FG_CANCELLED.store(true, Ordering::SeqCst);
+    let state = FG_STATE.load(Ordering::SeqCst);
+    if state > 0 {
+        unsafe {
+            libc::kill(state, libc::SIGKILL);
+        }
+    }
+}
+
 /// Re-enter as the action supervisor when the hidden argv marker is present.
 ///
-/// The supervisor is the process group leader. It watches the supervision pipe
-/// (EOF means the requester died), installs termination handlers that kill the
-/// group, runs the command in that same group, and mirrors its exit status:
-/// an exit code is forwarded as an exit, and a signal death is re-raised so the
-/// caller still sees `Signaled`.
+/// In process-group mode, the supervisor is the process group leader. It watches
+/// the supervision pipe (EOF means the requester died), installs termination
+/// handlers that kill the group, runs the command in that same group, and
+/// mirrors its exit status. In foreground mode (`InheritForeground`), it tracks
+/// the direct child PID in `FG_STATE` so cancellation kills only that child.
 pub fn run_supervisor_if_requested() {
     let mut args = std::env::args_os();
     let _program = args.next();
-    if args.next().as_deref() != Some(OsStr::new(SUPERVISE_FLAG)) {
+    let Some(flag) = args.next() else {
         return;
+    };
+    if flag == OsStr::new(SUPERVISE_FLAG) {
+        supervise(args.collect());
+    } else if flag == OsStr::new(SUPERVISE_SB_FLAG) {
+        #[cfg(target_os = "macos")]
+        {
+            supervise_sb(args.collect());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            eprintln!("xqua supervisor: seatbelt supervision is macOS-only");
+            std::process::exit(2);
+        }
     }
-    supervise(args.collect());
+}
+
+fn install_supervisor_signals_and_watcher(watch: File, foreground: bool) {
+    if foreground {
+        let handler = fg_signal_handler as *const () as libc::sighandler_t;
+        unsafe {
+            for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                libc::signal(signal, handler);
+            }
+        }
+        std::thread::spawn(move || {
+            let mut watch = watch;
+            let mut buffer = [0u8; 1];
+            loop {
+                match watch.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            FG_CANCELLED.store(true, Ordering::SeqCst);
+            while FG_STATE.load(Ordering::SeqCst) == -1 {
+                std::thread::yield_now();
+            }
+            let state = FG_STATE.load(Ordering::SeqCst);
+            if state > 0 {
+                unsafe {
+                    libc::kill(state, libc::SIGKILL);
+                }
+            } else if state == 0 {
+                unsafe {
+                    libc::_exit(130);
+                }
+            }
+        });
+    } else {
+        let pgid = std::process::id() as libc::pid_t;
+        let handler = kill_supervisor_group as *const () as libc::sighandler_t;
+        unsafe {
+            for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                libc::signal(signal, handler);
+            }
+        }
+        // A closed pipe means the requester is gone. Kill the group; this
+        // includes the supervisor itself, so nothing survives.
+        std::thread::spawn(move || {
+            let mut watch = watch;
+            let mut buffer = [0u8; 1];
+            loop {
+                match watch.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        });
+    }
+}
+
+fn exit_with_child_status(status: ExitStatus) -> ! {
+    if let Some(code) = status.code() {
+        std::process::exit(code);
+    }
+    let signal = status.signal().unwrap_or(libc::SIGKILL);
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+    std::process::exit(128 + signal);
+}
+
+fn spawn_and_wait_supervised_child(
+    foreground: bool,
+    invoked: OsString,
+    tool: PathBuf,
+    rest: Vec<OsString>,
+) -> ! {
+    let mut command = Command::new(&tool);
+    command.arg0(&invoked);
+    command.args(&rest);
+
+    if foreground {
+        let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let mut old_set: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            libc::sigaddset(&mut set, libc::SIGINT);
+            libc::sigaddset(&mut set, libc::SIGHUP);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old_set);
+        }
+        FG_STATE.store(-1, Ordering::SeqCst);
+        if FG_CANCELLED.load(Ordering::SeqCst) {
+            FG_STATE.store(-2, Ordering::SeqCst);
+            unsafe {
+                libc::_exit(130);
+            }
+        }
+        unsafe {
+            command.pre_exec(move || {
+                for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                    libc::signal(signal, libc::SIG_DFL);
+                }
+                let rc = libc::pthread_sigmask(libc::SIG_SETMASK, &old_set, std::ptr::null_mut());
+                if rc != 0 {
+                    return Err(io::Error::from_raw_os_error(rc));
+                }
+                Ok(())
+            });
+        }
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                FG_STATE.store(-2, Ordering::SeqCst);
+                unsafe {
+                    libc::pthread_sigmask(libc::SIG_SETMASK, &old_set, std::ptr::null_mut());
+                }
+                eprintln!("xqua supervisor: failed to run {tool:?}: {error}");
+                std::process::exit(127);
+            }
+        };
+        let pid = child.id() as libc::pid_t;
+        FG_STATE.store(pid, Ordering::SeqCst);
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &old_set, std::ptr::null_mut());
+        }
+        if FG_CANCELLED.load(Ordering::SeqCst) {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        let status = match child.wait() {
+            Ok(status) => status,
+            Err(_) => {
+                unsafe {
+                    libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                }
+                FG_STATE.store(-2, Ordering::SeqCst);
+                unsafe {
+                    libc::pthread_sigmask(libc::SIG_SETMASK, &old_set, std::ptr::null_mut());
+                }
+                std::process::exit(1);
+            }
+        };
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        }
+        FG_STATE.store(-2, Ordering::SeqCst);
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &old_set, std::ptr::null_mut());
+        }
+        exit_with_child_status(status);
+    }
+
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("xqua supervisor: failed to run {tool:?}: {error}");
+            std::process::exit(127);
+        }
+    };
+    match child.wait() {
+        Ok(status) => exit_with_child_status(status),
+        Err(_) => std::process::exit(1),
+    }
 }
 
 fn supervise(mut args: Vec<OsString>) -> ! {
@@ -375,58 +665,81 @@ fn supervise(mut args: Vec<OsString>) -> ! {
     let tool = PathBuf::from(args.remove(1));
     let rest = args.split_off(1);
 
-    let pgid = std::process::id() as libc::pid_t;
-    let handler = kill_supervisor_group as *const () as libc::sighandler_t;
-    unsafe {
-        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-            libc::signal(signal, handler);
-        }
-    }
-
-    // A closed pipe means the requester is gone. Kill the group; this includes
-    // the supervisor itself, so no reaping is needed and nothing survives.
+    let foreground = unsafe { libc::getpgrp() != libc::getpid() };
     let watch = unsafe { File::from_raw_fd(fd) };
     let _ = set_inheritable(&watch, false);
-    std::thread::spawn(move || {
-        let mut watch = watch;
-        let mut buffer = [0u8; 1];
-        loop {
-            match watch.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(_) => continue,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
-        unsafe {
-            libc::kill(-pgid, libc::SIGKILL);
-        }
-    });
+    install_supervisor_signals_and_watcher(watch, foreground);
 
-    let mut command = Command::new(&tool);
-    command.arg0(&invoked);
-    command.args(&rest);
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            eprintln!("xqua supervisor: failed to run {tool:?}: {error}");
-            std::process::exit(127);
+    spawn_and_wait_supervised_child(foreground, invoked, tool, rest);
+}
+
+#[cfg(target_os = "macos")]
+fn supervise_sb(mut args: Vec<OsString>) -> ! {
+    const MAX_SBPL_BYTES: usize = 4 * 1024 * 1024;
+
+    if args.len() < 5 {
+        eprintln!("xqua supervisor: malformed seatbelt invocation");
+        std::process::exit(2);
+    }
+    let death_fd: RawFd = match args[0].to_str().and_then(|text| text.parse().ok()) {
+        Some(fd) => fd,
+        None => {
+            eprintln!("xqua supervisor: bad death pipe descriptor");
+            std::process::exit(2);
         }
     };
-    match child.wait() {
-        Ok(status) => {
-            if let Some(code) = status.code() {
-                std::process::exit(code);
-            }
-            let signal = status.signal().unwrap_or(libc::SIGKILL);
-            unsafe {
-                libc::signal(signal, libc::SIG_DFL);
-                libc::raise(signal);
-            }
-            std::process::exit(128 + signal);
+    let sb_fd: RawFd = match args[1].to_str().and_then(|text| text.parse().ok()) {
+        Some(fd) => fd,
+        None => {
+            eprintln!("xqua supervisor: bad seatbelt pipe descriptor");
+            std::process::exit(2);
         }
-        Err(_) => std::process::exit(1),
+    };
+    let foreground = match args[2].to_str() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => {
+            eprintln!("xqua supervisor: bad foreground flag");
+            std::process::exit(2);
+        }
+    };
+    let invoked = args.remove(3);
+    let tool = PathBuf::from(args.remove(3));
+    let rest = args.split_off(3);
+
+    let watch = unsafe { File::from_raw_fd(death_fd) };
+    let _ = set_inheritable(&watch, false);
+    let sb_file = unsafe { File::from_raw_fd(sb_fd) };
+    let _ = set_inheritable(&sb_file, false);
+
+    let mut sbpl_bytes = Vec::new();
+    if let Err(err) = sb_file
+        .take((MAX_SBPL_BYTES + 1) as u64)
+        .read_to_end(&mut sbpl_bytes)
+    {
+        eprintln!("xqua supervisor: failed to read seatbelt profile: {err}");
+        std::process::exit(2);
     }
+    if sbpl_bytes.is_empty() || sbpl_bytes.len() > MAX_SBPL_BYTES {
+        eprintln!("xqua supervisor: invalid seatbelt profile size");
+        std::process::exit(2);
+    }
+    let c_sbpl = match std::ffi::CString::new(sbpl_bytes) {
+        Ok(c) => c,
+        Err(_) => {
+            eprintln!("xqua supervisor: nul byte in seatbelt profile");
+            std::process::exit(2);
+        }
+    };
+
+    install_supervisor_signals_and_watcher(watch, foreground);
+
+    if let Err(err) = super::seatbelt::apply_seatbelt(&c_sbpl) {
+        eprintln!("xqua supervisor: sandbox_init failed: {err}");
+        std::process::exit(126);
+    }
+
+    spawn_and_wait_supervised_child(foreground, invoked, tool, rest);
 }
 
 #[cfg(target_os = "linux")]

@@ -187,7 +187,7 @@ pub struct EngineRun {
     pub confirmed: Confirmed,
     /// Summary of executed test suites (`Some` in `Mode::Test`, `None` otherwise).
     pub tests: Option<TestSummary>,
-    /// `landlock-vN`, `unsupported`, or `off`.
+    /// `landlock-vN`, `seatbelt-v1`, `windows-restricted-v1`, `unsupported`, or `off`.
     pub sandbox: String,
     /// Root binaries uplifted when `exit == 0`; empty otherwise.
     pub uplifted_bins: Vec<RootBin>,
@@ -424,7 +424,7 @@ struct ExecJob {
     scratch: Option<PathBuf>,
     /// A duplicate of the unit's claim, inherited by the supervisor group.
     inherit: Vec<std::fs::File>,
-    /// Landlock policy for this unit. Scratch is appended by the scheduler.
+    /// OS sandbox policy for this unit. Scratch is appended by the scheduler.
     sandbox: SandboxPolicy,
 }
 
@@ -1086,7 +1086,7 @@ fn sandbox_error(error: std::io::Error) -> Error {
     if error.kind() == std::io::ErrorKind::Unsupported {
         Error::operational(
             "sandbox.unsupported",
-            "Landlock cannot enforce the requested sandbox policy",
+            "OS sandbox cannot enforce the requested policy",
         )
     } else {
         Error::operational("sandbox.setup_failed", error.to_string())
@@ -3219,7 +3219,7 @@ impl Coordinator<'_> {
         })))
     }
 
-    /// Landlock allowlist for one unit. `vendor_dir` is optional so a
+    /// OS sandbox allowlist for one unit. `vendor_dir` is optional so a
     /// workspace with no registry crates does not fail closed. External path
     /// dependencies outside the workspace root are read-only. Scratch is
     /// added by the scheduler after it creates `TMPDIR`.

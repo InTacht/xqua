@@ -242,16 +242,16 @@ impl Prepared {
     }
 }
 
-/// `conformance.vendor_write` when cargo failed under Landlock because a
-/// vendored package's build script could not write into its read-only source
-/// directory.
+/// `conformance.vendor_write` when cargo failed under an enforced OS sandbox
+/// because a vendored package's build script could not write into its
+/// read-only source directory.
 ///
 /// `ceiling: bare std::fs::write(out_dir.join(...)).unwrap() omits the path
 /// from io::Error stderr, so rule (e) suppresses OUT_DIR PermissionDenied only
 /// when the failing path or OUT_DIR appears in stderr, revisit: structured
 /// build-script error capture`.
 pub(crate) fn diagnose(exit: i32, sandbox: &str, stderr: &[u8], plan: &Plan) -> Option<String> {
-    if exit == 0 || !sandbox.starts_with("landlock-") {
+    if exit == 0 || !xqua_os::is_enforced_sandbox_label(sandbox) {
         return None;
     }
     let text = String::from_utf8_lossy(stderr);
@@ -280,10 +280,12 @@ pub(crate) fn diagnose(exit: i32, sandbox: &str, stderr: &[u8], plan: &Plan) -> 
                 continue;
             };
             let tail = &block[stderr_at + "--- stderr".len()..];
-            if !(tail.contains("PermissionDenied")
-                || tail.contains("os error 13")
-                || tail.contains("Permission denied"))
-            {
+            let is_perm_denied = tail.contains("PermissionDenied")
+                || tail.contains("Permission denied")
+                || tail.contains("Operation not permitted")
+                || contains_os_error_code(tail, "13")
+                || contains_os_error_code(tail, "1");
+            if !is_perm_denied {
                 continue;
             }
             let names_out = tail.contains("OUT_DIR")
@@ -302,4 +304,173 @@ pub(crate) fn diagnose(exit: i32, sandbox: &str, stderr: &[u8], plan: &Plan) -> 
         }
     }
     None
+}
+
+fn contains_os_error_code(text: &str, code: &str) -> bool {
+    let prefix = "os error ";
+    let mut rest = text;
+    while let Some(pos) = rest.find(prefix) {
+        let after = &rest[pos + prefix.len()..];
+        if let Some(tail) = after.strip_prefix(code)
+            && !tail.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use xqua_build::RelPath;
+    use xqua_cas::TreeHash;
+    use xqua_eco_rust::toolchain::{
+        CargoVersion, ResolvedToolchain, RustcVersion, ToolchainIdentity, ToolchainSource,
+    };
+    use xqua_fetch::LockedTree;
+
+    use super::*;
+    use crate::{BridgeContext, Purpose, Sub};
+
+    fn test_plan() -> Plan {
+        let cargo = CargoVersion {
+            stdout: "cargo 1.97.1".to_string(),
+            stderr: String::new(),
+        };
+        let identity = ToolchainIdentity::new(
+            "aarch64-apple-darwin",
+            "1.97.1",
+            &"0".repeat(40),
+            Some(&cargo),
+        );
+        Plan {
+            sub: Sub::Build,
+            ctx: BridgeContext {
+                root: PathBuf::from("/ws"),
+                cwd_rel: RelPath::parse(".").expect("rel"),
+                checkout_id: "checkout-test".to_string(),
+                session: None,
+                purpose: Purpose::Dev,
+            },
+            workspace_root: PathBuf::from("/ws"),
+            toolchain: ResolvedToolchain {
+                channel: "path".to_string(),
+                source: ToolchainSource::Path,
+                rustc: PathBuf::from("/bin/false"),
+                cargo: Some(PathBuf::from("/bin/false")),
+                version: RustcVersion {
+                    release: "1.97.1".to_string(),
+                    commit_hash: "0".repeat(40),
+                    host: "aarch64-apple-darwin".to_string(),
+                    full: "rustc 1.97.1".to_string(),
+                },
+                cargo_version: Some("cargo 1.97.1".to_string()),
+                identity,
+                targets: BTreeSet::new(),
+            },
+            target: "aarch64-apple-darwin".to_string(),
+            configs: Vec::new(),
+            rustflags: None,
+            flags_digest: "f".repeat(64),
+            buildkey: "b".repeat(32),
+            vendor_id: "v".repeat(32),
+            trees: vec![LockedTree {
+                name: "alpha".to_string(),
+                version: "1.0.0".to_string(),
+                checksum: "a".repeat(64),
+                tree: TreeHash::parse("0".repeat(64)).expect("tree"),
+            }],
+            path_packages: Vec::new(),
+            packages: BTreeMap::new(),
+            cargo_argv: Vec::new(),
+            env: BTreeMap::new(),
+            cargo_home: PathBuf::from("/home/cargo"),
+            build_dir: PathBuf::from("/home/build"),
+            vendor_dir: PathBuf::from("/home/vendor"),
+            target_dir: PathBuf::from("/ws/target"),
+            jobs: 1,
+            unpinned: false,
+            clippy: None,
+        }
+    }
+
+    #[test]
+    fn test_contains_os_error_code_avoids_prefix_collisions() {
+        assert!(contains_os_error_code("os error 1", "1"));
+        assert!(contains_os_error_code("failed (os error 1)", "1"));
+        assert!(contains_os_error_code("failed: os error 1\nnext", "1"));
+        assert!(contains_os_error_code(
+            "first os error 13, then os error 1)",
+            "1"
+        ));
+        for code in 10..=19 {
+            let msg = format!("failed: os error {code})");
+            assert!(
+                !contains_os_error_code(&msg, "1"),
+                "must not match {msg} as os error 1"
+            );
+        }
+        assert!(!contains_os_error_code("failed: os error 130)", "13"));
+        assert!(contains_os_error_code("failed: os error 13)", "13"));
+    }
+
+    #[test]
+    fn test_diagnose_seatbelt_eperm_and_enforced_labels() {
+        let plan = test_plan();
+        let eperm_msg = "\
+error: failed to run custom build command for `alpha v1.0.0`\n\
+Caused by:\n\
+  --- stderr\n\
+  Operation not permitted\n";
+        assert_eq!(
+            diagnose(101, "seatbelt-v1", eperm_msg.as_bytes(), &plan).as_deref(),
+            Some(VENDOR_WRITE)
+        );
+        assert_eq!(
+            diagnose(101, "windows-restricted-v1", eperm_msg.as_bytes(), &plan),
+            None
+        );
+        assert_eq!(diagnose(101, "off", eperm_msg.as_bytes(), &plan), None);
+        assert_eq!(
+            diagnose(101, "unsupported", eperm_msg.as_bytes(), &plan),
+            None
+        );
+
+        let os_err_1 = "\
+error: failed to run custom build command for `alpha v1.0.0`\n\
+Caused by:\n\
+  --- stderr\n\
+  write failed (os error 1)\n";
+        assert_eq!(
+            diagnose(101, "seatbelt-v1", os_err_1.as_bytes(), &plan).as_deref(),
+            Some(VENDOR_WRITE)
+        );
+
+        for code in 10..=19 {
+            let other = format!(
+                "error: failed to run custom build command for `alpha v1.0.0`\n\
+                 Caused by:\n\
+                   --- stderr\n\
+                   failed (os error {code})\n"
+            );
+            let expected = (code == 13).then_some(VENDOR_WRITE);
+            assert_eq!(
+                diagnose(101, "seatbelt-v1", other.as_bytes(), &plan).as_deref(),
+                expected
+            );
+        }
+
+        let out_dir_eperm = "\
+error: failed to run custom build command for `alpha v1.0.0`\n\
+Caused by:\n\
+  --- stderr\n\
+  failed to write /home/build/out/gen.rs: Operation not permitted\n";
+        assert_eq!(
+            diagnose(101, "seatbelt-v1", out_dir_eperm.as_bytes(), &plan),
+            None
+        );
+    }
 }
