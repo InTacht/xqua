@@ -225,6 +225,51 @@ impl<'a> Cas<'a> {
 
     // Publish.
 
+    /// Verify that an existing CAS object hashes cleanly to its expected digest,
+    /// retrying transient Windows AV access/sharing errors before failing or
+    /// quarantining on mismatch.
+    fn verify_existing_object(
+        &self,
+        domain: &str,
+        final_path: &Path,
+        key: &str,
+        hash: &[u8; 32],
+    ) -> Result<()> {
+        let fs = self.host.fs;
+        #[cfg(windows)]
+        let existing = {
+            const READ_BACKOFF_MS: [u64; 4] = [10, 25, 50, 100];
+            let mut attempt = 0usize;
+            loop {
+                match fs.read(final_path) {
+                    Ok(bytes) => break bytes,
+                    Err(e)
+                        if is_windows_transient_access_error(&e)
+                            && attempt < READ_BACKOFF_MS.len() =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            READ_BACKOFF_MS[attempt],
+                        ));
+                        attempt += 1;
+                    }
+                    Err(e) => return Err(Error::from_io("cas.existing_read", e)),
+                }
+            }
+        };
+        #[cfg(not(windows))]
+        let existing = fs
+            .read(final_path)
+            .map_err(|e| Error::from_io("cas.existing_read", e))?;
+        if hash_bytes(domain, &existing) != *hash {
+            self.quarantine(final_path, key)?;
+            return Err(Error::invariant(
+                "cas.corrupt",
+                format!("existing object {key} did not rehash to its name"),
+            ));
+        }
+        Ok(())
+    }
+
     fn publish_stream(
         &self,
         domain: &str,
@@ -277,23 +322,15 @@ impl<'a> Cas<'a> {
         let _lock = lock_with(
             fs,
             &self.lock_path(&key),
-            LockMode::Shared,
+            LockMode::Exclusive,
             self.wait_deadline(),
             self.host.clock,
         )?;
         self.step(kind, "6")?;
         if fs.metadata(&final_path).is_ok() {
-            let existing = fs
-                .read(&final_path)
-                .map_err(|e| Error::from_io("cas.existing_read", e))?;
-            if hash_bytes(domain, &existing) != hash {
-                self.quarantine(&final_path, &key)?;
-                return Err(Error::invariant(
-                    "cas.corrupt",
-                    format!("existing object {key} did not rehash to its name"),
-                ));
-            }
-            let _ = fs.remove_file(&temp);
+            let verified = self.verify_existing_object(domain, &final_path, &key, &hash);
+            remove_readonly_file(fs, &temp);
+            verified?;
             return Ok((key, total));
         }
         self.step(kind, "7")?;
@@ -301,8 +338,43 @@ impl<'a> Cas<'a> {
             fs.create_dir_all(parent)
                 .map_err(|e| Error::from_io("cas.object_dir", e))?;
         }
-        fs.rename(&temp, &final_path)
-            .map_err(|e| Error::from_io("cas.rename", e))?;
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut rename_res = fs.rename(&temp, &final_path);
+        if let Err(ref err) = rename_res
+            && is_concurrent_rename_error(err)
+        {
+            if fs.metadata(&final_path).is_ok() {
+                let verified = self.verify_existing_object(domain, &final_path, &key, &hash);
+                remove_readonly_file(fs, &temp);
+                verified?;
+                return Ok((key, total));
+            }
+            #[cfg(windows)]
+            {
+                const RENAME_BACKOFF_MS: [u64; 5] = [10, 25, 50, 100, 200];
+                for ms in RENAME_BACKOFF_MS {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    rename_res = fs.rename(&temp, &final_path);
+                    match &rename_res {
+                        Ok(()) => break,
+                        Err(next_err) if is_concurrent_rename_error(next_err) => {
+                            if fs.metadata(&final_path).is_ok() {
+                                let verified =
+                                    self.verify_existing_object(domain, &final_path, &key, &hash);
+                                remove_readonly_file(fs, &temp);
+                                verified?;
+                                return Ok((key, total));
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        if let Err(err) = rename_res {
+            remove_readonly_file(fs, &temp);
+            return Err(Error::from_io("cas.rename", err));
+        }
         self.step(kind, "8")?;
         if let Some(parent) = final_path.parent() {
             fs.sync_dir(parent)
@@ -1556,7 +1628,7 @@ impl<'a> Cas<'a> {
                 continue;
             };
             if now.saturating_sub(modified) >= TRASH_RETENTION_MS {
-                let _ = fs.remove_file(&path);
+                remove_readonly_file(fs, &path);
             }
         }
         Ok(())
@@ -1632,9 +1704,34 @@ impl<'a> Cas<'a> {
                 .map_err(|e| Error::from_io("cas.quarantine_read", e))?;
             fs.write_new(&dst, &bytes, FileMode::Private)
                 .map_err(|e| Error::from_io("cas.quarantine_write", e))?;
-            let _ = fs.remove_file(path);
+            remove_readonly_file(fs, path);
         }
         Ok(dst)
+    }
+}
+
+fn remove_readonly_file(fs: &dyn xqua_os::Fs, path: &Path) {
+    let _ = fs.set_readonly(path, false);
+    let _ = fs.remove_file(path);
+}
+
+#[cfg(windows)]
+fn is_windows_transient_access_error(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32))
+}
+
+fn is_concurrent_rename_error(err: &io::Error) -> bool {
+    let base = matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::AlreadyExists
+    );
+    #[cfg(windows)]
+    {
+        base || matches!(err.raw_os_error(), Some(5 | 32))
+    }
+    #[cfg(not(windows))]
+    {
+        base
     }
 }
 
