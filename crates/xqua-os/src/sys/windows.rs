@@ -1804,13 +1804,14 @@ mod tests {
                 OsStr::new("has space"),
                 OsStr::new(r#"with "quotes" and \"#),
                 OsStr::new(r"trailing\"),
+                OsStr::new(r"trailing space\"),
             ]
             .into_iter(),
         )
         .expect("command line");
         assert_eq!(
             utf16_to_string(&cmd),
-            r#""C:\Program Files\xqua\xqua.exe" simple "" "has space" "with \"quotes\" and \\" "trailing\\""#
+            r#""C:\Program Files\xqua\xqua.exe" simple "" "has space" "with \"quotes\" and \\" trailing\ "trailing space\\""#
         );
     }
 
