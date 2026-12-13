@@ -880,6 +880,20 @@ mod tests {
         })
     }
 
+    fn wait_for_queued_job(shared: &Shared) -> Job {
+        let start = Instant::now();
+        loop {
+            if let Some(job) = pop_fair(shared) {
+                return job;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "queued job did not arrive"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn record() -> xqua_build::ResultRecord {
         xqua_build::ResultRecord {
             key: "k".to_string(),
@@ -1126,7 +1140,7 @@ mod tests {
             "mutated ReadPatch must miss 60s cache and queue fresh execution"
         );
         // Drain the queued job so the submit thread terminates cleanly.
-        let job = pop_fair(&shared).expect("queued job");
+        let job = wait_for_queued_job(&shared);
         let _ = job.done.send(Ok(record()));
         handle.join().expect("submit");
     }
@@ -1203,17 +1217,7 @@ mod tests {
         }
         let queued = read_frame(&mut client).expect("queued");
         assert_eq!(queued["type"].as_str(), Some("queued"));
-        let queue_start = Instant::now();
-        let job = loop {
-            if let Some(job) = pop_fair(&shared) {
-                break job;
-            }
-            assert!(
-                queue_start.elapsed() < Duration::from_secs(5),
-                "queued job did not arrive"
-            );
-            thread::sleep(Duration::from_millis(5));
-        };
+        let job = wait_for_queued_job(&shared);
         let _ = job.done.send(Ok(record()));
         handle.join().expect("submit");
     }

@@ -143,10 +143,15 @@ fn new_overlapped(event: HANDLE) -> Box<OVERLAPPED> {
 /// Holds a lazily created manual-reset Win32 event and a heap-pinned
 /// `Box<OVERLAPPED>` while a blocking `LockFileEx` IRP is in flight, so moving
 /// `RealLock` never relocates the kernel `OVERLAPPED` pointer.
-#[derive(Debug, Default)]
 pub struct WinLockState {
     event: HANDLE,
     pending: Option<(Box<OVERLAPPED>, bool)>,
+}
+
+impl Default for WinLockState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 // SAFETY: `event` is a Win32 manual-reset event handle valid across threads,
