@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-13
+
 ### Added
 
 - `xqua-cas`, `xqua-home`, `xqua-record`, and `xqua-cli`: add optional Ed25519 signing key management (`xqua key keygen`, `xqua key ls`, `xqua key show`) backed by `<home>/keys/<key_id>.key` (`0o700` directory and `0o600` 32-byte raw seed files published locklessly via `cas/tmp/` and `hard_link`, zeroized in memory on drop, and symlink/permission guarded with `key.insecure_perms`).
