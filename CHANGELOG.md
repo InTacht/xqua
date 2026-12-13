@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-13
+
 ### Added
 
 - `xqua-bridge`, `xqua-engine`, `xqua-mcp`, and `xqua-cli`: add canonical `xqua lint` verb (`xqua fix --lint`, `FixReport.lint`, and MCP `xqua_build(op="lint")` + `fix` `lint` option) backed by native `clippy-driver` and `--via cargo` (`cargo clippy`), keeping `xqua clippy` and `--clippy` as backward-compatible aliases sharing warm slots and shared-store entries.
@@ -20,11 +22,13 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Changed
 
-- Compatibility & Home Adoption: `HOME_VERSION` stays `2`, so existing `v0.4.x` `~/.xqua` homes adopt seamlessly with zero migration; existing `config.toml` files without `[daemon].idle_timeout_secs` default to `900`, existing `[daemon].enabled = false` settings stay honored, idle pre-`v0.5.0` daemons are safely recycled via status-checked shutdown (or bypassed locally if busy), and setting `[daemon] enabled = false` or `XQUA_NO_DAEMON=1` restores pure-local execution immediately.
+- `README.md`, `docs/architecture.md`, and `website/public/index.html`: refresh documentation and site copy for shipped `v0.5.0` Wave 3a features (`xqua lint`, `--exclude`, `--manifest-path`/external path deps, `artifacts[]`, O(1) CAS session snapshots & `/bakeoff` forking, zero-write `session stats`, `--why-rerun`, and cross-platform auto-started idle-reaped `xquad`).
+- Compatibility & Home Adoption: `HOME_VERSION` stays `2`, so existing `v0.4.x` `~/.xqua` homes adopt seamlessly with zero migration; existing `config.toml` files without `[daemon].idle_timeout_secs` default to `900`, existing `[daemon].enabled = false` settings remain honored, and idle pre-`v0.5.0` daemons recycle cleanly via status-checked shutdown (or bypass locally when busy). Upgrade from `v0.4.x` using `xqua upgrade --major`. Mitigation: set `[daemon] enabled = false` in `~/.xqua/config.toml` or export `XQUA_NO_DAEMON=1` to restore pure-local execution immediately. Rollback to `v0.4.2`: run `xqua daemon stop` and install `v0.4.2` via `curl -fsSL https://xqua.dev/install.sh | sh -s -- v0.4.2` or `$env:XQUA_VERSION = "0.4.2"; irm https://xqua.dev/install.ps1 | iex` (additive snapshot/fork/config fields leave `v0.4.2` homes intact).
 
 ### Fixed
 
 - `xqua-cas` and `xqua-os`: take an `Exclusive` rank-50 object lock inside `Cas::publish_stream` (while keeping `Cas::existing` fast-path checks `Shared`), re-verify existing targets on concurrent `PermissionDenied`/`AlreadyExists` rename races before deduplicating, clear `readonly` flags before removing `.part`/trash/quarantined files on Windows, and harden `replace_file` with bounded Windows access/sharing retry + readonly restoration on failure (`cas.rename` `os error 5` under parallel `xqua fetch` on Windows).
+- `xqua-os` and `xqua-daemon`: wrap detached spawning in `xqua_os::DetachedChild` and isolate Windows detached daemon handles via `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` restricted strictly to `\\.\NUL`, preventing `xqua --xqua-internal-daemon` from inheriting caller stdout/stderr pipes and blocking invoking subprocesses until daemon idle exit.
 
 ## [0.4.2] - 2026-12-13
 

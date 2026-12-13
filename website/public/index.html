@@ -181,13 +181,13 @@
         </dl>
       </article>
       <article data-r style="--d:120ms">
-        <span class="figtag"><i>scheduler</i> xquad &amp; [jobs] slots</span>
-        <h3>Bounded concurrency and zero orphan processes.</h3>
-        <p>When parallel agents run simultaneously, host-wide <code>[jobs]</code> CPU and memory slot locks cap concurrent compiler work across processes, while opt-in Unix daemon <code>xquad</code> schedules queued actions round-robin across active sessions.</p>
-        <p>Unix death-pipe process groups and Windows Job Objects terminate child trees automatically on cancel or crash, preventing leaked <code>rustc</code> or test processes.</p>
+        <span class="figtag"><i>scheduler</i> xquad, snapshots &amp; [jobs]</span>
+        <h3>Auto-started daemon &amp; O(1) session snapshots.</h3>
+        <p>When parallel agents run simultaneously, host-wide <code>[jobs]</code> CPU and memory slot locks cap concurrent compiler work while auto-started, idle-reaped <code>xquad</code> schedules queued actions round-robin across Unix sockets and single-user Windows Named Pipes (off in CI by default).</p>
+        <p><code>xqua session snapshot|restore|fork</code> gives O(1) CAS checkpoints and speculative <code>/bakeoff</code> branches preserving <code>target/</code> caches, while Unix death-pipe groups and Windows Job Objects prevent orphan processes.</p>
         <div class="chips">
-          <span class="chip c">xqua daemon ensure</span>
-          <span class="chip">per-session fairness</span>
+          <span class="chip c">auto-started xquad</span>
+          <span class="chip">O(1) CAS snapshots</span>
           <span class="chip a">process-tree supervision</span>
         </div>
       </article>
@@ -299,15 +299,17 @@ xqua session land &lt;session_id&gt;</code></pre>
 xqua intel context compute_impact --budget-bytes 2048 --json
 xqua intel impact --json
 
-<span class="c"># check, lint, auto-fix, or test only targets affected by edits</span>
+# check, lint, auto-fix, or test only targets affected by edits
 xqua check --workspace --affected
-xqua fix --machine-applicable --affected
+xqua lint --workspace --affected --why-rerun
+xqua fix --machine-applicable --lint --affected
 xqua test --workspace --affected
 
-<span class="c"># run typed [[tasks]] pipelines with WAIT barriers and MCP</span>
+# snapshot/fork sessions and run [[tasks]] or MCP
+xqua session fork &lt;session_id&gt; --slug alt-impl
 xqua task run build --param target=prod
 xqua mcp --in &lt;session_id&gt;</code></pre>
-        <div class="code-note"><span>v0.4.1+ Agentic &amp; Trust Stack</span><span>#![forbid(unsafe_code)] MCP facade</span></div>
+        <div class="code-note"><span>v0.5.0 Agentic &amp; Trust Stack</span><span>#![forbid(unsafe_code)] MCP facade</span></div>
       </div>
     </div>
   </div>
@@ -324,7 +326,7 @@ xqua mcp --in &lt;session_id&gt;</code></pre>
     <div class="side">
       <p class="lead" data-r style="--d:150ms"><code>xqua build</code>, <code>check</code>, <code>test</code>, <code>clippy</code>, and <code>exec</code> run on the native engine across Linux, macOS Apple Silicon, and Windows. It plans a unit graph from your Cargo workspace and <code>Cargo.lock</code>, then drives rustc, clippy-driver, build scripts, and rustdoc directly.</p>
       <div class="chips" data-r style="--d:260ms">
-        <span class="chip a">build · check · test · clippy</span>
+        <span class="chip a">build · check · test · lint</span>
         <span class="chip">fmt · exec · lock --update</span>
         <span class="chip c">shared across checkouts</span>
       </div>
@@ -337,8 +339,8 @@ xqua mcp --in &lt;session_id&gt;</code></pre>
         <h3>The cache belongs to the home, not the checkout.</h3>
         <p>Compiled registry libraries, proc-macros, path packages (libraries, binaries, and build scripts), build-script binaries, and build-script outputs are shared in <code>&lt;home&gt;/build/shared/</code> across checkouts and sessions sharing one home. Compile-time workspace paths normalize cleanly via <code>--remap-path-prefix</code>, and bounded parallel <code>xqua test</code> executes compiled binaries concurrently.</p>
         <ul class="facts">
-          <li><b>01</b><span><strong>Native check, clippy, fix, test &amp; exec</strong>: <code>clippy-driver</code> lints natively; <code>xqua fix --machine-applicable</code> rolls back automatically on regression; <code>test</code> runs suites in parallel by default.</span></li>
-          <li><b>02</b><span><strong>Affected checks, custom profiles &amp; cross targets</strong>: <code>check|clippy|test --affected</code> skip untouched crates; supports custom profiles, <code>cdylib</code>/<code>staticlib</code>, and <code>--target</code> WASM.</span></li>
+          <li><b>01</b><span><strong>Native <code>xqua lint</code>, <code>fix</code>, <code>check</code>, <code>build</code> &amp; <code>test</code></strong>: canonical <code>xqua lint</code> (<code>clippy</code> alias), <code>--exclude</code>, <code>--manifest-path</code> with scoped external path deps, <code>--why-rerun</code> attribution, and <code>artifacts[]</code> JSON reporting.</span></li>
+          <li><b>02</b><span><strong>Affected checks, custom profiles &amp; cross targets</strong>: <code>check|lint|test --affected</code> skip untouched crates; supports custom profiles, <code>cdylib</code>/<code>staticlib</code>, and <code>--target</code> WASM.</span></li>
           <li><b>03</b><span><strong>Sandboxed fmt, lock update &amp; <code>--via cargo</code></strong>: <code>xqua fmt</code> and <code>xqua lock --update</code> run under Linux Landlock / macOS Seatbelt isolation; <code>--via cargo</code> covers unsupported Cargo surfaces.</span></li>
           <li><b>04</b><span><strong>Cargo-less toolchain adoption &amp; parallel sparse fetch</strong>: <code>xqua fetch</code> verifies dual SHA-256 hashes and publishes CAS trees concurrently; <code>xqua toolchain resolve</code> adopts <code>bin/rustc</code> even without <code>bin/cargo</code>.</span></li>
           <li><b>05</b><span><strong>Live progress, diff compression &amp; bounded disk</strong>: pure-ASCII <code>--progress</code>, deduplicated cascade errors, <code>TestFailureDiff</code> summaries, and <code>[gc].budget_bytes</code> pruning via <code>xqua clean</code>.</span></li>
@@ -353,9 +355,9 @@ xqua mcp --in &lt;session_id&gt;</code></pre>
 xqua fetch                          <span class="c"># fetch crates.io tarballs into CAS</span>
 xqua toolchain resolve --channel stable
 xqua fmt --toolchain nightly --all --check
-xqua clippy --workspace --all-targets -- -D warnings
-xqua check --workspace --all-targets
-xqua build --workspace              <span class="c"># native build + root binary uplift</span>
+xqua lint --workspace --all-targets -- -D warnings
+xqua check --workspace --exclude demo --why-rerun
+xqua build --workspace --json       <span class="c"># native build + uplift + artifacts[]</span>
 xqua test --workspace               <span class="c"># unit, integration, and doc tests</span>
 xqua clean --keep-latest 2          <span class="c"># trim old engine build generations</span></code></pre>
         <div class="code-note"><span>README.md &amp; docs/build-engine.md</span><span>exit 101 on a failed unit</span></div>
@@ -521,21 +523,21 @@ xqua clean --keep-latest 2          <span class="c"># trim old engine build gene
   <div class="sec-body">
     <div class="cards3">
       <article data-r>
-        <span class="mono">wave 3a · planned</span>
-        <h3><code>xqua lint</code>, CAS snapshots &amp; local daemon.</h3>
-        <p>Unify linting behind <code>xqua lint</code> (keeping <code>clippy</code> as an alias), add O(1) CAS session snapshots for speculative branching, auto-start idle-reaped <code>xquad</code> across Unix and Windows, and add external path-dep and <code>--manifest-path</code> engine support.</p>
+        <span class="mono">wave 3b · planned (v0.5.1)</span>
+        <h3><code>xqua server</code>, <code>remote</code> &amp; cross-targets.</h3>
+        <p>Add 4-transport remote CAS + self-hostable <code>xqua server</code>, <code>xqua remote</code> Linux offload + Windows sandbox hardening, target-scoped <code>rustflags</code>/WASM + LTO, native <code>xqua metadata</code>, cross-linkers, and <code>--target-dir</code>.</p>
         <span class="chip a">planned · not shipped</span>
       </article>
       <article data-r style="--d:100ms">
-        <span class="mono">wave 3b · planned</span>
-        <h3><code>xqua &#123;test, sim, prove&#125;</code>, <code>server</code> &amp; remote cache.</h3>
-        <p>Combine remote 4-transport CAS + self-hostable <code>xqua server</code>, <code>xqua remote</code> Linux offload, <code>affected-live</code> test caching with flake quarantine, and <code>xqua prove</code> backed by CAS-cached fuzzing, simulation, and SMT/Lean 4 proofs.</p>
+        <span class="mono">wave 3c · planned (v0.5.2)</span>
+        <h3><code>affected-live</code> &amp; <code>xqua &#123;test, sim, prove&#125;</code>.</h3>
+        <p>Add 4-pillar <code>affected-live</code> test caching with flake quarantine + <code>seccomp-trace-v1</code> impurity sensing, and <code>xqua prove</code> backed by CAS-cached fuzzing, simulation, and SMT/Lean 4 proofs.</p>
         <span class="chip">planned · not shipped</span>
       </article>
       <article data-r style="--d:200ms">
-        <span class="mono">wave 4 · planned</span>
+        <span class="mono">wave 4 · planned (v0.6+)</span>
         <h3>Native resolver, TypeScript/JS, Python &amp; Go.</h3>
-        <p>Land a Cargo-independent native Rust resolver, then carry the same CAS, gated session, <code>[[tasks]]</code>, <code>&#123;test, sim, prove&#125;</code>, <code>xqua lint</code>, and <code>xqua-intel</code> core to TypeScript/JavaScript, Python, and Go.</p>
+        <p>Land a Cargo-independent native Rust resolver (<code>F.18</code>), then carry the same CAS, gated session, <code>[[tasks]]</code>, <code>&#123;test, sim, prove&#125;</code>, <code>xqua lint</code>, and <code>xqua-intel</code> core to TypeScript/JavaScript, Python, and Go.</p>
         <span class="chip c">planned · not shipped</span>
       </article>
     </div>
