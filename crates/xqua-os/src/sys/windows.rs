@@ -7,26 +7,40 @@ use std::{
     path::Path,
     process::{Child, Command, ExitStatus},
     sync::{
-        Mutex, Once,
+        Arc, Mutex, Once,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_IO_PENDING, GetLastError,
-        HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0,
-        WAIT_TIMEOUT,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE,
+        ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_NO_DATA,
+        ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
+        ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
+        HLOCAL, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
-    Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom},
+    Security::{
+        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce,
+        Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT},
+        Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom},
+        EqualSid, GetLengthSid, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
+        IsValidSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+        SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY,
+        TOKEN_USER, TokenUser,
+    },
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, CreateSymbolicLinkW, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, GetDiskFreeSpaceExW,
-        GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, OPEN_EXISTING,
+        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileBasicInfo, GetDiskFreeSpaceExW, GetDriveTypeW,
+        GetFileInformationByHandle, GetFileInformationByHandleEx, LOCKFILE_EXCLUSIVE_LOCK,
+        LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
+        SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
         SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY, UnlockFileEx,
+        WriteFile,
     },
     System::{
         Console::{
@@ -35,8 +49,13 @@ use windows_sys::Win32::{
         },
         IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
         JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject},
+        Pipes::{
+            ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
+        },
         Threading::{
-            CreateEventW, CreateSemaphoreW, OpenProcess, PROCESS_TERMINATE, ReleaseSemaphore,
+            CREATE_NO_WINDOW, CreateEventW, CreateSemaphoreW, DETACHED_PROCESS, GetCurrentProcess,
+            INFINITE, OpenProcess, OpenProcessToken, PROCESS_TERMINATE, ReleaseSemaphore,
             ResetEvent, TerminateProcess, WaitForSingleObject,
         },
         WindowsProgramming::DRIVE_REMOTE,
@@ -736,4 +755,722 @@ pub fn install_termination_flag() {
 /// [`install_termination_flag`].
 pub fn termination_requested() -> bool {
     TERMINATION.load(Ordering::SeqCst)
+}
+
+/// Configure `command` to run detached without creating a console window.
+pub fn configure_detached(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    command.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+}
+
+const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+const PIPE_BUFFER_SIZE: u32 = 64 * 1024;
+const FIRST_PIPE_RETRY_CAP: Duration = Duration::from_millis(250);
+const FIRST_PIPE_RETRY_SLICE: Duration = Duration::from_millis(10);
+const PIPE_BUSY_CAP: Duration = Duration::from_secs(5);
+const PIPE_BUSY_SLICE_MS: u32 = 50;
+
+struct SidBuf(Vec<u32>);
+
+impl SidBuf {
+    fn as_psid(&self) -> PSID {
+        self.0.as_ptr() as PSID
+    }
+}
+
+fn current_process_token_user() -> io::Result<SidBuf> {
+    let mut token: HANDLE = std::ptr::null_mut();
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _token_guard = HandleGuard(token);
+
+    let mut needed: u32 = 0;
+    let ok = unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
+    if ok != 0 {
+        return Err(io::Error::other(
+            "GetTokenInformation unexpectedly succeeded with zero buffer",
+        ));
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
+        return Err(err);
+    }
+
+    let byte_len =
+        usize::try_from(needed).map_err(|_| io::Error::other("token user size overflow"))?;
+    let word_len = byte_len.div_ceil(std::mem::size_of::<usize>()).max(1);
+    let mut buf = vec![0usize; word_len];
+    let buf_bytes = (word_len * std::mem::size_of::<usize>()) as u32;
+    let mut returned: u32 = 0;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            buf_bytes,
+            &mut returned,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+    let sid = token_user.User.Sid;
+    if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+        return Err(io::Error::other("process token user SID is invalid"));
+    }
+    let sid_len = unsafe { GetLengthSid(sid) } as usize;
+    let mut sid_words = vec![0u32; sid_len.div_ceil(std::mem::size_of::<u32>()).max(1)];
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            sid.cast::<u8>(),
+            sid_words.as_mut_ptr().cast::<u8>(),
+            sid_len,
+        );
+    }
+    Ok(SidBuf(sid_words))
+}
+
+struct PipeSecurity {
+    _owner_sid: SidBuf,
+    _acl_buf: Vec<u32>,
+    sd: Box<SECURITY_DESCRIPTOR>,
+}
+
+// SAFETY: `PipeSecurity` owns its SID, ACL, and heap-pinned `SECURITY_DESCRIPTOR`
+// and never mutates them after construction.
+unsafe impl Send for PipeSecurity {}
+// SAFETY: Shared references only construct `SECURITY_ATTRIBUTES` pointing at the
+// immutable `SECURITY_DESCRIPTOR`.
+unsafe impl Sync for PipeSecurity {}
+
+impl PipeSecurity {
+    fn current_user() -> io::Result<Self> {
+        let owner_sid = current_process_token_user()?;
+        let sid_len = unsafe { GetLengthSid(owner_sid.as_psid()) } as usize;
+        let acl_bytes = std::mem::size_of::<ACL>() + std::mem::size_of::<ACCESS_ALLOWED_ACE>()
+            - std::mem::size_of::<u32>()
+            + sid_len;
+        let word_count = acl_bytes.div_ceil(std::mem::size_of::<u32>());
+        let mut acl_buf = vec![0u32; word_count];
+        let acl_ptr = acl_buf.as_mut_ptr().cast::<ACL>();
+        let acl_size = (word_count * std::mem::size_of::<u32>()) as u32;
+
+        if unsafe { InitializeAcl(acl_ptr, acl_size, ACL_REVISION) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe {
+            AddAccessAllowedAce(
+                acl_ptr,
+                ACL_REVISION,
+                GENERIC_READ | GENERIC_WRITE,
+                owner_sid.as_psid(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut sd: Box<SECURITY_DESCRIPTOR> = Box::new(unsafe { std::mem::zeroed() });
+        let sd_ptr: PSECURITY_DESCRIPTOR = (&mut *sd as *mut SECURITY_DESCRIPTOR).cast();
+        if unsafe { InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { SetSecurityDescriptorOwner(sd_ptr, owner_sid.as_psid(), 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { SetSecurityDescriptorDacl(sd_ptr, 1, acl_ptr, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        Ok(Self {
+            _owner_sid: owner_sid,
+            _acl_buf: acl_buf,
+            sd,
+        })
+    }
+
+    fn security_attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: (&*self.sd as *const SECURITY_DESCRIPTOR)
+                as *mut core::ffi::c_void,
+            bInheritHandle: 0,
+        }
+    }
+}
+
+impl std::fmt::Debug for PipeSecurity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PipeSecurity").finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
+struct EventHandle(HANDLE);
+
+// SAFETY: Win32 event handles are kernel objects valid across threads and closed
+// solely on Drop.
+unsafe impl Send for EventHandle {}
+
+impl EventHandle {
+    fn new_manual_reset() -> io::Result<Self> {
+        let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(handle))
+    }
+}
+
+impl Drop for EventHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct WinPipeInner(HANDLE);
+
+// SAFETY: Overlapped named pipe handles allow concurrent `ReadFile`/`WriteFile`
+// across threads and are closed once when the last `Arc` drops.
+unsafe impl Send for WinPipeInner {}
+// SAFETY: Concurrent overlapped I/O on a shared pipe handle uses per-call
+// `OVERLAPPED` and event allocations with no shared mutable userspace state.
+unsafe impl Sync for WinPipeInner {}
+
+impl Drop for WinPipeInner {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct PendingAccept {
+    pipe: Option<WinPipeInner>,
+    ov: Box<OVERLAPPED>,
+    event: EventHandle,
+    io_pending: bool,
+    connected_immediately: bool,
+}
+
+// SAFETY: `PendingAccept` uniquely owns its pipe, `OVERLAPPED`, and event handle
+// and accesses them only via `&mut self` or `Drop`.
+unsafe impl Send for PendingAccept {}
+
+impl std::fmt::Debug for PendingAccept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingAccept")
+            .field("io_pending", &self.io_pending)
+            .field("connected_immediately", &self.connected_immediately)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingAccept {
+    fn arm(pipe: WinPipeInner) -> io::Result<Self> {
+        let event = EventHandle::new_manual_reset()?;
+        let mut ov = new_overlapped(event.0);
+        let ok = unsafe { ConnectNamedPipe(pipe.0, &mut *ov) };
+        let (io_pending, connected_immediately) = if ok != 0 {
+            (false, true)
+        } else {
+            match unsafe { GetLastError() } {
+                ERROR_IO_PENDING => (true, false),
+                ERROR_PIPE_CONNECTED => (false, true),
+                _ => return Err(io::Error::last_os_error()),
+            }
+        };
+        Ok(Self {
+            pipe: Some(pipe),
+            ov,
+            event,
+            io_pending,
+            connected_immediately,
+        })
+    }
+
+    fn into_pipe(mut self) -> WinPipeInner {
+        self.io_pending = false;
+        self.pipe.take().expect("PendingAccept pipe taken once")
+    }
+}
+
+impl Drop for PendingAccept {
+    fn drop(&mut self) {
+        if let Some(ref pipe) = self.pipe
+            && self.io_pending
+        {
+            let ptr: *const OVERLAPPED = &*self.ov;
+            unsafe {
+                let _ = CancelIoEx(pipe.0, ptr);
+                let mut transferred = 0u32;
+                let _ = GetOverlappedResult(pipe.0, ptr, &mut transferred, 1);
+            }
+            self.io_pending = false;
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct WinIpcListener {
+    wide_name: Vec<u16>,
+    security: PipeSecurity,
+    pending: Option<PendingAccept>,
+}
+
+impl WinIpcListener {
+    pub fn bind(endpoint: &crate::ipc::IpcEndpoint) -> io::Result<Self> {
+        let name = match endpoint {
+            crate::ipc::IpcEndpoint::NamedPipe(name) => name,
+            crate::ipc::IpcEndpoint::UnixSocket(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "unix sockets are not supported on Windows",
+                ));
+            }
+        };
+        if name.is_empty() || name.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Windows named pipe path",
+            ));
+        }
+        let wide_name = wide_str(name);
+        let security = PipeSecurity::current_user()?;
+        let start = Instant::now();
+        let handle = loop {
+            let sa = security.security_attributes();
+            let handle = unsafe {
+                CreateNamedPipeW(
+                    wide_name.as_ptr(),
+                    FILE_FLAG_FIRST_PIPE_INSTANCE | PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    PIPE_UNLIMITED_INSTANCES,
+                    PIPE_BUFFER_SIZE,
+                    PIPE_BUFFER_SIZE,
+                    0,
+                    &sa,
+                )
+            };
+            if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
+                break handle;
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+                if start.elapsed() < FIRST_PIPE_RETRY_CAP {
+                    std::thread::sleep(FIRST_PIPE_RETRY_SLICE);
+                    continue;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("named pipe already exists or is squatted: {name}"),
+                ));
+            }
+            return Err(err);
+        };
+        let pending = PendingAccept::arm(WinPipeInner(handle))?;
+        Ok(Self {
+            wide_name,
+            security,
+            pending: Some(pending),
+        })
+    }
+
+    fn create_and_arm_replacement(&self) -> io::Result<PendingAccept> {
+        let sa = self.security.security_attributes();
+        let handle = unsafe {
+            CreateNamedPipeW(
+                self.wide_name.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                PIPE_BUFFER_SIZE,
+                PIPE_BUFFER_SIZE,
+                0,
+                &sa,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        PendingAccept::arm(WinPipeInner(handle))
+    }
+
+    pub fn accept_timeout(&mut self, timeout: Duration) -> io::Result<Option<WinIpcStream>> {
+        if self.pending.is_none() {
+            self.pending = Some(self.create_and_arm_replacement()?);
+        }
+        let pending = self.pending.as_mut().expect("pending initialized above");
+        if !pending.connected_immediately {
+            let wait_ms = if timeout.is_zero() {
+                0
+            } else {
+                timeout.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32
+            };
+            let status = unsafe { WaitForSingleObject(pending.event.0, wait_ms) };
+            match status {
+                WAIT_OBJECT_0 => {
+                    let pipe_handle = pending.pipe.as_ref().expect("pipe present").0;
+                    let ptr: *const OVERLAPPED = &*pending.ov;
+                    let mut transferred = 0u32;
+                    let ok = unsafe { GetOverlappedResult(pipe_handle, ptr, &mut transferred, 1) };
+                    pending.io_pending = false;
+                    if ok == 0 {
+                        let err = io::Error::last_os_error();
+                        self.pending = None;
+                        self.pending = Some(self.create_and_arm_replacement()?);
+                        if matches!(
+                            err.raw_os_error().map(|c| c as u32),
+                            Some(ERROR_NO_DATA | ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED)
+                        ) {
+                            return Ok(None);
+                        }
+                        return Err(err);
+                    }
+                }
+                WAIT_TIMEOUT => return Ok(None),
+                _ => return Err(io::Error::last_os_error()),
+            }
+        }
+
+        let accepted = self.pending.take().expect("pending present");
+        let pipe = accepted.into_pipe();
+        self.pending = Some(self.create_and_arm_replacement()?);
+        Ok(Some(WinIpcStream {
+            pipe: Arc::new(pipe),
+            read_timeout: None,
+        }))
+    }
+}
+
+struct LocalSdGuard(PSECURITY_DESCRIPTOR);
+
+impl Drop for LocalSdGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                LocalFree(self.0 as HLOCAL);
+            }
+        }
+    }
+}
+
+fn verify_pipe_owner_against(handle: HANDLE, expected_sid: &SidBuf) -> io::Result<()> {
+    let mut owner_sid: PSID = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let code = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner_sid,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    let _sd_guard = LocalSdGuard(sd);
+    if code != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(code as i32));
+    }
+    if owner_sid.is_null() || unsafe { IsValidSid(owner_sid) } == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "daemon.peer_mismatch: named pipe owner SID is invalid",
+        ));
+    }
+    if unsafe { EqualSid(owner_sid, expected_sid.as_psid()) } == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "daemon.peer_mismatch: named pipe owner SID does not match current user",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_pipe_owner(handle: HANDLE) -> io::Result<()> {
+    let self_sid = current_process_token_user()?;
+    verify_pipe_owner_against(handle, &self_sid)
+}
+
+fn map_read_error(err: io::Error) -> io::Result<usize> {
+    match err.raw_os_error().map(|c| c as u32) {
+        Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED) => Ok(0),
+        Some(ERROR_OPERATION_ABORTED) => Err(io::Error::new(io::ErrorKind::TimedOut, err)),
+        _ => Err(err),
+    }
+}
+
+fn map_write_error(err: io::Error) -> io::Error {
+    match err.raw_os_error().map(|c| c as u32) {
+        Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED) => {
+            io::Error::new(io::ErrorKind::BrokenPipe, err)
+        }
+        Some(ERROR_OPERATION_ABORTED) => io::Error::new(io::ErrorKind::TimedOut, err),
+        _ => err,
+    }
+}
+
+#[derive(Debug)]
+pub struct WinIpcStream {
+    pipe: Arc<WinPipeInner>,
+    read_timeout: Option<Duration>,
+}
+
+impl WinIpcStream {
+    pub fn connect(endpoint: &crate::ipc::IpcEndpoint) -> io::Result<Self> {
+        let name = match endpoint {
+            crate::ipc::IpcEndpoint::NamedPipe(name) => name,
+            crate::ipc::IpcEndpoint::UnixSocket(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "unix sockets are not supported on Windows",
+                ));
+            }
+        };
+        if name.is_empty() || name.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Windows named pipe path",
+            ));
+        }
+        let wide_name = wide_str(name);
+        let start = Instant::now();
+        let handle = loop {
+            let handle = unsafe {
+                CreateFileW(
+                    wide_name.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_NONE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
+                break handle;
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) {
+                let elapsed = start.elapsed();
+                if elapsed >= PIPE_BUSY_CAP {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("named pipe busy timeout: {name}"),
+                    ));
+                }
+                let slice_ms = PIPE_BUSY_CAP
+                    .saturating_sub(elapsed)
+                    .as_millis()
+                    .clamp(1, u128::from(PIPE_BUSY_SLICE_MS)) as u32;
+                let wait_ok = unsafe { WaitNamedPipeW(wide_name.as_ptr(), slice_ms) };
+                if wait_ok == 0 {
+                    let wait_err = io::Error::last_os_error();
+                    if wait_err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+                        return Err(wait_err);
+                    }
+                }
+                continue;
+            }
+            return Err(err);
+        };
+        let pipe = WinPipeInner(handle);
+        verify_pipe_owner(pipe.0)?;
+        Ok(Self {
+            pipe: Arc::new(pipe),
+            read_timeout: None,
+        })
+    }
+
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            pipe: Arc::clone(&self.pipe),
+            read_timeout: self.read_timeout,
+        })
+    }
+
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.read_timeout = timeout;
+        Ok(())
+    }
+
+    pub fn pair() -> io::Result<(Self, Self)> {
+        static PAIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = PAIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let rand = crate::hex(&random_16()?);
+        let endpoint = crate::ipc::IpcEndpoint::NamedPipe(format!(
+            r"\\.\pipe\xqua-pair-{}-{seq}-{rand}",
+            std::process::id()
+        ));
+        let mut listener = WinIpcListener::bind(&endpoint)?;
+        let client = Self::connect(&endpoint)?;
+        let server = listener
+            .accept_timeout(Duration::from_secs(5))?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "pipe pair accept timed out"))?;
+        Ok((client, server))
+    }
+}
+
+impl io::Read for WinIpcStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let to_read = buf.len().min(i32::MAX as usize) as u32;
+        let event = EventHandle::new_manual_reset()?;
+        let mut ov = new_overlapped(event.0);
+        let mut bytes_read = 0u32;
+        let ok = unsafe {
+            ReadFile(
+                self.pipe.0,
+                buf.as_mut_ptr(),
+                to_read,
+                &mut bytes_read,
+                &mut *ov,
+            )
+        };
+        if ok != 0 {
+            return Ok(bytes_read as usize);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+            return map_read_error(err);
+        }
+
+        let wait_ms = match self.read_timeout {
+            None => INFINITE,
+            Some(d) if d.is_zero() => 0,
+            Some(d) => d.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32,
+        };
+        let status = unsafe { WaitForSingleObject(event.0, wait_ms) };
+        let ptr: *const OVERLAPPED = &*ov;
+        match status {
+            WAIT_OBJECT_0 => {
+                let mut n = 0u32;
+                let done = unsafe { GetOverlappedResult(self.pipe.0, ptr, &mut n, 1) };
+                if done != 0 {
+                    Ok(n as usize)
+                } else {
+                    map_read_error(io::Error::last_os_error())
+                }
+            }
+            WAIT_TIMEOUT => {
+                unsafe {
+                    let _ = CancelIoEx(self.pipe.0, ptr);
+                }
+                let mut n = 0u32;
+                let done = unsafe { GetOverlappedResult(self.pipe.0, ptr, &mut n, 1) };
+                if done != 0 {
+                    Ok(n as usize)
+                } else {
+                    map_read_error(io::Error::last_os_error())
+                }
+            }
+            _ => {
+                let wait_err = io::Error::last_os_error();
+                unsafe {
+                    let _ = CancelIoEx(self.pipe.0, ptr);
+                    let mut n = 0u32;
+                    let _ = GetOverlappedResult(self.pipe.0, ptr, &mut n, 1);
+                }
+                Err(wait_err)
+            }
+        }
+    }
+}
+
+impl io::Write for WinIpcStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let to_write = buf.len().min(i32::MAX as usize) as u32;
+        let event = EventHandle::new_manual_reset()?;
+        let mut ov = new_overlapped(event.0);
+        let mut written = 0u32;
+        let ok = unsafe { WriteFile(self.pipe.0, buf.as_ptr(), to_write, &mut written, &mut *ov) };
+        if ok != 0 {
+            return Ok(written as usize);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+            return Err(map_write_error(err));
+        }
+
+        let status = unsafe { WaitForSingleObject(event.0, INFINITE) };
+        let ptr: *const OVERLAPPED = &*ov;
+        match status {
+            WAIT_OBJECT_0 => {
+                let mut n = 0u32;
+                let done = unsafe { GetOverlappedResult(self.pipe.0, ptr, &mut n, 1) };
+                if done != 0 {
+                    Ok(n as usize)
+                } else {
+                    Err(map_write_error(io::Error::last_os_error()))
+                }
+            }
+            _ => {
+                let wait_err = io::Error::last_os_error();
+                unsafe {
+                    let _ = CancelIoEx(self.pipe.0, ptr);
+                    let mut n = 0u32;
+                    let _ = GetOverlappedResult(self.pipe.0, ptr, &mut n, 1);
+                }
+                Err(wait_err)
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub type LocalIpcListener = WinIpcListener;
+pub type LocalIpcStream = WinIpcStream;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pipe_owner_verification_rejects_mismatch() {
+        let rand = crate::hex(&random_16().expect("random_16"));
+        let ep = crate::ipc::IpcEndpoint::NamedPipe(format!(
+            r"\\.\pipe\xqua-owner-test-{}-{rand}",
+            std::process::id()
+        ));
+        let _listener = WinIpcListener::bind(&ep).expect("bind");
+        let stream = WinIpcStream::connect(&ep).expect("connect");
+
+        verify_pipe_owner(stream.pipe.0).expect("own sid matches");
+
+        // Synthetic valid SID (S-1-99-42) that cannot match any real process user.
+        let fake_bytes: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 99, 42, 0, 0, 0];
+        let mut fake_words = [0u32; 3];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                fake_bytes.as_ptr(),
+                fake_words.as_mut_ptr().cast::<u8>(),
+                fake_bytes.len(),
+            );
+        }
+        let fake_sid = SidBuf(fake_words.to_vec());
+        let err = verify_pipe_owner_against(stream.pipe.0, &fake_sid)
+            .expect_err("mismatched sid must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
 }

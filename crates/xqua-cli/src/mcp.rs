@@ -661,7 +661,7 @@ impl CliMcpHandler {
                         json: true,
                         command: gate_spec.argv.clone(),
                     };
-                    let res = run::run_in(&home, host, &run_args, &call_cwd)?;
+                    let res = run::run_in_with_daemon(&home, host, &run_args, &call_cwd, false)?;
                     let exit = res.exit_code();
                     let mut data = run::result_value(&res);
                     if exit != 0 {
@@ -882,6 +882,7 @@ impl CliMcpHandler {
                             read_patch,
                             json: true,
                             excerpt_budget: detail.excerpt_budget(),
+                            allow_daemon_auto_start: false,
                         },
                         &call_cwd,
                     )?;

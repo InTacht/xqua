@@ -265,3 +265,22 @@ impl ProcessTree {
 pub fn kill_pid(pid: u32) -> io::Result<()> {
     crate::sys::kill_pid(pid)
 }
+
+/// Spawn `command` detached from the caller's session or console with
+/// stdin, stdout, and stderr redirected to `Stdio::null()`.
+pub fn spawn_detached(command: &mut Command) -> io::Result<std::process::Child> {
+    use std::process::Stdio;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    crate::sys::configure_detached(command);
+    #[cfg(windows)]
+    {
+        crate::sys::spawn_serialized(command)
+    }
+    #[cfg(not(windows))]
+    {
+        command.spawn()
+    }
+}

@@ -36,6 +36,8 @@ pub enum FrameError {
     TooLarge,
     /// The body was not valid JSON.
     Invalid,
+    /// Cancelled while polling for a frame.
+    Cancelled,
     /// An I/O failure.
     Io(io::Error),
 }
@@ -108,6 +110,47 @@ pub fn read_frame(stream: &mut impl Read) -> std::result::Result<Frame, FrameErr
     }
     let mut body = vec![0u8; length];
     stream.read_exact(&mut body)?;
+    serde_json::from_slice(&body).map_err(|_| FrameError::Invalid)
+}
+
+fn read_exact_cancellable<R: Read>(
+    stream: &mut R,
+    buf: &mut [u8],
+    on_poll: &mut impl FnMut() -> Result<()>,
+) -> std::result::Result<(), FrameError> {
+    let mut off = 0usize;
+    while off < buf.len() {
+        on_poll().map_err(|_| FrameError::Cancelled)?;
+        match stream.read(&mut buf[off..]) {
+            Ok(0) => return Err(FrameError::Eof),
+            Ok(n) => off += n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(e) => return Err(FrameError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+/// Read one length-prefixed JSON frame while polling `on_poll` between slices
+/// without discarding partial reads on `WouldBlock`/`TimedOut`/`Interrupted`.
+pub fn read_frame_cancellable<R: Read>(
+    stream: &mut R,
+    mut on_poll: impl FnMut() -> Result<()>,
+) -> std::result::Result<Frame, FrameError> {
+    let mut length = [0u8; 4];
+    read_exact_cancellable(stream, &mut length, &mut on_poll)?;
+    let length = u32::from_be_bytes(length) as usize;
+    if length > MAX_FRAME {
+        return Err(FrameError::TooLarge);
+    }
+    let mut body = vec![0u8; length];
+    read_exact_cancellable(stream, &mut body, &mut on_poll)?;
     serde_json::from_slice(&body).map_err(|_| FrameError::Invalid)
 }
 
@@ -236,7 +279,10 @@ pub enum Request {
     /// Report daemon status.
     Status,
     /// Stop the daemon.
-    Shutdown,
+    Shutdown {
+        /// Stop only when idle (no running/queued jobs or other active connections).
+        if_idle: bool,
+    },
 }
 
 fn parse_sandbox(value: &Value) -> Result<xqua_os::SandboxPolicy> {
@@ -381,7 +427,19 @@ pub fn parse_request(frame: &Frame) -> Result<Request> {
                 .map(str::to_string),
         }),
         "status" => Ok(Request::Status),
-        "shutdown" => Ok(Request::Shutdown),
+        "shutdown" => {
+            let if_idle = match frame.get("if_idle") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(Error::usage(
+                        "daemon.bad_request",
+                        "shutdown.if_idle must be a boolean",
+                    ));
+                }
+            };
+            Ok(Request::Shutdown { if_idle })
+        }
         other => Err(Error::usage(
             "daemon.unknown_frame",
             format!("unknown frame type {other:?}"),
@@ -462,5 +520,111 @@ mod tests {
             parse_request(&bad_type).expect_err("bad type").code,
             "daemon.bad_request"
         );
+    }
+
+    #[test]
+    fn test_parse_shutdown_if_idle() {
+        assert!(matches!(
+            parse_request(&json!({"type": "shutdown"})).expect("absent"),
+            Request::Shutdown { if_idle: false }
+        ));
+        assert!(matches!(
+            parse_request(&json!({"type": "shutdown", "if_idle": Value::Null})).expect("null"),
+            Request::Shutdown { if_idle: false }
+        ));
+        assert!(matches!(
+            parse_request(&json!({"type": "shutdown", "if_idle": false})).expect("false"),
+            Request::Shutdown { if_idle: false }
+        ));
+        assert!(matches!(
+            parse_request(&json!({"type": "shutdown", "if_idle": true})).expect("true"),
+            Request::Shutdown { if_idle: true }
+        ));
+        assert_eq!(
+            parse_request(&json!({"type": "shutdown", "if_idle": "yes"}))
+                .expect_err("bad type")
+                .code,
+            "daemon.bad_request"
+        );
+    }
+
+    struct ChunkedReader {
+        steps: Vec<io::Result<Vec<u8>>>,
+        idx: usize,
+        pos: usize,
+    }
+
+    impl Read for ChunkedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            while self.idx < self.steps.len() {
+                match &self.steps[self.idx] {
+                    Ok(chunk) => {
+                        if self.pos >= chunk.len() {
+                            self.idx += 1;
+                            self.pos = 0;
+                            continue;
+                        }
+                        let take = (chunk.len() - self.pos).min(buf.len());
+                        buf[..take].copy_from_slice(&chunk[self.pos..self.pos + take]);
+                        self.pos += take;
+                        return Ok(take);
+                    }
+                    Err(e) => {
+                        let kind = e.kind();
+                        self.idx += 1;
+                        return Err(io::Error::new(kind, "simulated"));
+                    }
+                }
+            }
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn test_read_frame_cancellable_preserves_partial_bytes() {
+        let payload = br#"{"type":"status","ok":true}"#;
+        let len_bytes = (payload.len() as u32).to_be_bytes();
+        let mut reader = ChunkedReader {
+            steps: vec![
+                Ok(len_bytes[..2].to_vec()),
+                Err(io::Error::from(io::ErrorKind::TimedOut)),
+                Ok(len_bytes[2..].to_vec()),
+                Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                Ok(payload[..7].to_vec()),
+                Err(io::Error::from(io::ErrorKind::Interrupted)),
+                Ok(payload[7..].to_vec()),
+            ],
+            idx: 0,
+            pos: 0,
+        };
+        let mut polls = 0usize;
+        let frame = read_frame_cancellable(&mut reader, || {
+            polls += 1;
+            Ok(())
+        })
+        .expect("frame");
+        assert_eq!(frame["type"].as_str(), Some("status"));
+        assert_eq!(frame["ok"].as_bool(), Some(true));
+        assert!(polls >= 4);
+    }
+
+    #[test]
+    fn test_read_frame_cancellable_returns_cancelled() {
+        let mut reader = ChunkedReader {
+            steps: vec![Err(io::Error::from(io::ErrorKind::TimedOut))],
+            idx: 0,
+            pos: 0,
+        };
+        let mut polls = 0usize;
+        let err = read_frame_cancellable(&mut reader, || {
+            polls += 1;
+            if polls >= 2 {
+                Err(Error::operational(xqua_build::RUN_CANCELLED, "cancelled"))
+            } else {
+                Ok(())
+            }
+        })
+        .expect_err("cancelled");
+        assert!(matches!(err, FrameError::Cancelled));
     }
 }

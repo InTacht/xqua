@@ -14,6 +14,7 @@ mod atomic;
 mod error;
 mod fskind;
 mod iostat;
+mod ipc;
 mod jobserver;
 mod link;
 mod lock;
@@ -33,6 +34,7 @@ pub use atomic::{atomic_write, atomic_write_mode, replace_unsynced};
 pub use error::{EXIT_HOME, EXIT_INVARIANT, EXIT_OK, EXIT_OPERATIONAL, EXIT_USAGE, Error, Result};
 pub use fskind::{NETWORK_FS_TYPES, classify_mounts, fs_kind_real, is_network_fs};
 pub use iostat::{IoStats, io_stats, read_dir_counted, sync_dir_path, sync_handle};
+pub use ipc::{IpcEndpoint, LocalIpcListener, LocalIpcStream, MAX_UNIX_SOCKET_PATH};
 pub use jobserver::Jobserver;
 pub use link::dir_link;
 pub use lock::{
@@ -40,7 +42,7 @@ pub use lock::{
     rank_floor, try_lock, try_lock_file, try_lock_with,
 };
 pub use probe::spawn_probe;
-pub use process::{ProcessTree, SupervisedCommand, SupervisedStdio, kill_pid};
+pub use process::{ProcessTree, SupervisedCommand, SupervisedStdio, kill_pid, spawn_detached};
 pub use readpatch::{
     MAX_TRACE_EVENTS_RAW, MAX_TRACE_PATH_BYTES, MAX_TRACE_PIPE_BYTES, RawTraceEvent, RawTraceKind,
     ReadPatchBackend, ReadPatchMode, ReadPatchProbe, ReadPatchStatus, TraceHandle, TraceOutcome,

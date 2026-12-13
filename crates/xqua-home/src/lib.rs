@@ -12,7 +12,7 @@ use xqua_os::{Error, FileMode, Fs, FsKind, Host, LockMode, Result, atomic_write,
 mod config;
 pub mod env;
 
-pub use config::Config;
+pub use config::{Config, DEFAULT_DAEMON_IDLE_TIMEOUT_SECS};
 pub use env::{Env, MapEnv, RealEnv};
 
 /// The layout version this binary writes and understands.

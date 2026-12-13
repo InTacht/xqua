@@ -1,17 +1,13 @@
-//! The daemon process: one exclusive lock, one unix socket, a bounded worker
-//! pool with round-robin fairness across sessions, and cancellation.
+//! The daemon process: one exclusive lock, one local-IPC listener, a bounded
+//! worker pool with round-robin fairness across sessions, and cancellation.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::Write,
-    os::unix::{
-        fs::PermissionsExt,
-        net::{UnixListener, UnixStream},
-    },
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -20,13 +16,18 @@ use std::{
 
 use serde_json::{Value, json};
 use xqua_build::{
-    ActionSpec, Budget, CancelToken, DirDigestResult, Outcome, ReadPatch, ReadPatchVerification,
-    ReplayPolicy, RunRequest, Scheduler, Sink, Stream, hash_dir_listing, hash_regular_file_blob,
-    inflight_ok, inflight_read_patch_ok, read_patch_status_allows_replay, replay_ok,
-    verify_read_patch,
+    ActionSpec, Budget, CancelToken, DirDigestResult, Outcome, RUN_CANCELLED, ReadPatch,
+    ReadPatchVerification, ReplayPolicy, RunRequest, Scheduler, Sink, SlotWait, Stream,
+    hash_dir_listing, hash_regular_file_blob, inflight_ok, inflight_read_patch_ok,
+    read_patch_status_allows_replay, replay_ok, verify_read_patch,
 };
 use xqua_home::{Home, RealEnv};
-use xqua_os::{Error, Host, ReadPatchBackend, ReadPatchMode, Result, SandboxPolicy};
+#[cfg(unix)]
+use xqua_os::MAX_UNIX_SOCKET_PATH;
+use xqua_os::{
+    Error, Host, IpcEndpoint, LocalIpcListener, LocalIpcStream, ReadPatchBackend, ReadPatchMode,
+    Result, SandboxPolicy,
+};
 use xqua_record::EventLog;
 
 use crate::proto::{
@@ -37,8 +38,9 @@ use crate::proto::{
 /// result is also in the CAS, so this only covers the attach window.
 const RESULT_TTL_MS: u64 = 60_000;
 
-/// Run `xquad` until shutdown. Returns the process exit code.
+/// Run `xquad` until shutdown or idle expiry. Returns the process exit code.
 pub fn serve() -> i32 {
+    xqua_os::install_termination_flag();
     let host = Host::real();
     let home = match Home::resolve(&RealEnv, &host).and_then(|home| {
         home.ensure_with(&host, None, Some(&xqua_record::JournalUpgrade))?;
@@ -65,19 +67,59 @@ pub fn serve_in(home: &Home, host: &Host<'_>, supervisor: Option<PathBuf>) -> Re
     run(home, host, supervisor)
 }
 
-/// The path of the daemon socket under `home`.
+/// The path of the daemon Unix domain socket under `home`.
+#[cfg(unix)]
 pub fn socket_path(home: &Home) -> Result<PathBuf> {
     let path = home.run_dir().join("xquad.sock");
-    if path.as_os_str().len() > 107 {
+    if path.as_os_str().len() > MAX_UNIX_SOCKET_PATH {
         return Err(Error::operational(
             "daemon.socket_path_too_long",
             format!(
-                "{} is longer than the 107-byte unix socket limit; set a shorter XQUA_HOME",
-                path.display()
+                "{} is longer than the {}-byte unix socket limit; set a shorter XQUA_HOME",
+                path.display(),
+                MAX_UNIX_SOCKET_PATH
             ),
         ));
     }
     Ok(path)
+}
+
+/// Derive the normalized Windows named pipe name for a home root path.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_pipe_name_for_path(root: &Path) -> String {
+    let simplified = xqua_os::simplify_windows_verbatim(root.to_path_buf());
+    let mut norm = simplified
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    while norm.ends_with('\\') {
+        let bytes = norm.as_bytes();
+        if bytes.len() == 1
+            || (bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        {
+            break;
+        }
+        norm.pop();
+    }
+    let digest = xqua_cas::hash::hash_bytes("xqua/daemon-pipe/v1", norm.as_bytes());
+    format!(r"\\.\pipe\xqua-d-{}", xqua_cas::hash::hex_trunc(&digest, 8))
+}
+
+#[cfg(windows)]
+fn windows_pipe_name(home: &Home) -> String {
+    windows_pipe_name_for_path(home.root())
+}
+
+/// The local-IPC endpoint for `home`.
+pub fn endpoint(home: &Home) -> Result<IpcEndpoint> {
+    #[cfg(unix)]
+    {
+        Ok(IpcEndpoint::UnixSocket(socket_path(home)?))
+    }
+    #[cfg(windows)]
+    {
+        Ok(IpcEndpoint::NamedPipe(windows_pipe_name(home)))
+    }
 }
 
 /// The path of the daemon liveness lock under `home`. The daemon holds it
@@ -109,8 +151,14 @@ fn acquire_liveness(home: &Home) -> Result<Option<std::fs::File>> {
     }
 }
 
+#[derive(Clone)]
+struct JobResult {
+    record: xqua_build::ResultRecord,
+    replayed: bool,
+}
+
 /// One action outcome delivered to a submitter or an attached waiter.
-type JobOutcome = std::result::Result<xqua_build::ResultRecord, String>;
+type JobOutcome = std::result::Result<JobResult, Error>;
 
 struct Job {
     key: String,
@@ -134,7 +182,7 @@ struct JobState {
     running: bool,
     token: Option<CancelToken>,
     waiters: Vec<mpsc::Sender<JobOutcome>>,
-    subscribers: Vec<Arc<Mutex<UnixStream>>>,
+    subscribers: Vec<Arc<Mutex<LocalIpcStream>>>,
     result: Option<JobOutcome>,
     started_ms: u64,
     finished_ms: u64,
@@ -151,18 +199,82 @@ struct JobState {
 struct Shared {
     home: Home,
     daemon_id: String,
+    transport: &'static str,
+    idle_timeout_secs: u64,
     max_jobs: u32,
     stop: AtomicBool,
     running_sessions: Mutex<BTreeMap<String, u32>>,
     running_total: AtomicU32,
     queued: AtomicU32,
+    active_connections: AtomicU32,
+    last_activity_mono_ns: AtomicU64,
     jobs: Mutex<BTreeMap<String, JobState>>,
     queue: Mutex<VecDeque<Job>>,
     supervisor: Option<PathBuf>,
 }
 
+impl Shared {
+    fn touch_activity(&self) {
+        self.last_activity_mono_ns
+            .store(now_mono_ns(), Ordering::SeqCst);
+    }
+
+    fn is_idle_expired(&self) -> bool {
+        if self.idle_timeout_secs == 0 {
+            return false;
+        }
+        // Load all activity counters strictly before loading last_activity_mono_ns
+        // so we pair with writers that update last_activity_mono_ns before
+        // decrementing running_total / active_connections / queued.
+        if self.active_connections.load(Ordering::SeqCst) != 0
+            || self.running_total.load(Ordering::SeqCst) != 0
+            || self.queued.load(Ordering::SeqCst) != 0
+        {
+            return false;
+        }
+        let last = self.last_activity_mono_ns.load(Ordering::SeqCst);
+        let idle_ns = now_mono_ns().saturating_sub(last);
+        let limit_ns = self.idle_timeout_secs.saturating_mul(1_000_000_000);
+        idle_ns >= limit_ns
+    }
+}
+
+struct ConnGuard {
+    shared: Arc<Shared>,
+    activity: bool,
+}
+
+impl ConnGuard {
+    fn new(shared: Arc<Shared>) -> Self {
+        Self {
+            shared,
+            activity: false,
+        }
+    }
+
+    fn record_activity(&mut self) {
+        self.activity = true;
+        self.shared.touch_activity();
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        if self.activity {
+            self.shared.touch_activity();
+        }
+        self.shared
+            .active_connections
+            .fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn now_ms() -> u64 {
     Host::real().clock.wall_ms()
+}
+
+fn now_mono_ns() -> u64 {
+    Host::real().clock.mono_ns()
 }
 
 /// Drop completed entries older than the attach window.
@@ -175,18 +287,31 @@ fn prune_jobs(jobs: &mut BTreeMap<String, JobState>) {
     });
 }
 
+fn drain_connections(shared: &Shared) {
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while shared.active_connections.load(Ordering::SeqCst) > 0
+        && std::time::Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn run(home: &Home, host: &Host<'_>, supervisor: Option<PathBuf>) -> Result<()> {
     let fs = host.fs;
     fs.create_dir_all(&home.run_dir())
         .map_err(|e| Error::from_io("daemon.run_dir", e))?;
-    let _ = std::fs::set_permissions(home.run_dir(), std::fs::Permissions::from_mode(0o700));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(home.run_dir(), std::fs::Permissions::from_mode(0o700));
+    }
 
     // Daemons alone race for the instance lock, so a probe can never make a
     // starting daemon believe another instance owns the home.
     let Some(_instance) =
         xqua_os::try_lock(&instance_lock_path(home), xqua_os::LockMode::Exclusive)?
     else {
-        // Another instance owns the home. Never remove its socket.
+        // Another instance owns the home. Never remove its endpoint.
         eprintln!("xquad: another daemon is already running");
         return Ok(());
     };
@@ -206,18 +331,29 @@ fn run(home: &Home, host: &Host<'_>, supervisor: Option<PathBuf>) -> Result<()> 
         ));
     };
 
-    let socket_path = socket_path(home)?;
-    if fs.metadata(&socket_path).is_ok() {
+    let ep = endpoint(home)?;
+    #[cfg(unix)]
+    if let IpcEndpoint::UnixSocket(ref path) = ep
+        && fs.metadata(path).is_ok()
+    {
         // We own the lock, so any existing socket is stale.
-        fs.remove_file(&socket_path)
+        fs.remove_file(path)
             .map_err(|e| Error::from_io("daemon.stale_socket", e))?;
     }
-    let listener = UnixListener::bind(&socket_path)
-        .map_err(|e| Error::operational("daemon.bind", e.to_string()))?;
-    let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| Error::from_io("daemon.nonblocking", e))?;
+
+    let mut listener = LocalIpcListener::bind(&ep).map_err(|e| {
+        #[cfg(windows)]
+        if e.kind() == std::io::ErrorKind::AddrInUse {
+            return Error::operational(
+                "daemon.pipe_squatted",
+                format!(
+                    "named pipe {} is already owned by another process",
+                    ep.display_addr()
+                ),
+            );
+        }
+        Error::operational("daemon.bind", e.to_string())
+    })?;
 
     let config = home.config(host)?;
     let budget = Budget::from_config(&config);
@@ -225,41 +361,78 @@ fn run(home: &Home, host: &Host<'_>, supervisor: Option<PathBuf>) -> Result<()> 
     let shared = Arc::new(Shared {
         home: home.clone(),
         daemon_id,
+        transport: ep.transport_label(),
+        idle_timeout_secs: config.daemon_idle_timeout_secs,
         max_jobs: budget.max_jobs(),
         stop: AtomicBool::new(false),
         running_sessions: Mutex::new(BTreeMap::new()),
         running_total: AtomicU32::new(0),
         queued: AtomicU32::new(0),
+        active_connections: AtomicU32::new(0),
+        last_activity_mono_ns: AtomicU64::new(now_mono_ns()),
         jobs: Mutex::new(BTreeMap::new()),
         queue: Mutex::new(VecDeque::new()),
         supervisor,
     });
-    {
+    let dispatcher_handle = {
         let dispatcher = Arc::clone(&shared);
-        thread::spawn(move || dispatch(dispatcher));
-    }
+        thread::spawn(move || dispatch(dispatcher))
+    };
 
+    let mut accept_err: Option<Error> = None;
     while !shared.stop.load(Ordering::SeqCst) {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let _ = stream.set_nonblocking(false);
-                let shared = Arc::clone(&shared);
-                thread::spawn(move || handle(stream, shared));
+        if xqua_os::termination_requested() {
+            shared.stop.store(true, Ordering::SeqCst);
+            break;
+        }
+        match listener.accept_timeout(Duration::from_millis(50)) {
+            Ok(Some(stream)) => {
+                shared.active_connections.fetch_add(1, Ordering::SeqCst);
+                let shared_conn = Arc::clone(&shared);
+                let guard = ConnGuard::new(Arc::clone(&shared));
+                thread::spawn(move || handle(stream, shared_conn, guard));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(20));
+            Ok(None) => {
+                if shared.is_idle_expired() {
+                    shared.stop.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                if shared.is_idle_expired() {
+                    shared.stop.store(true, Ordering::SeqCst);
+                    break;
+                }
             }
             Err(error) => {
-                return Err(Error::operational("daemon.accept", error.to_string()));
+                accept_err = Some(Error::operational("daemon.accept", error.to_string()));
+                break;
             }
         }
     }
-    let _ = fs.remove_file(&socket_path);
+
+    shared.stop.store(true, Ordering::SeqCst);
+    drop(listener);
+    let _ = dispatcher_handle.join();
+    drain_connections(&shared);
+    drop(_lock);
+    drop(_instance);
+    if let Some(err) = accept_err {
+        return Err(err);
+    }
     Ok(())
 }
 
 fn dispatch(shared: Arc<Shared>) {
     while !shared.stop.load(Ordering::SeqCst) {
+        if shared.queued.load(Ordering::SeqCst) > 0 {
+            drain_cancelled_queued(&shared);
+        }
         if shared.running_total.load(Ordering::SeqCst) < shared.max_jobs
             && let Some(job) = pop_fair(&shared)
         {
@@ -267,6 +440,61 @@ fn dispatch(shared: Arc<Shared>) {
             continue;
         }
         thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Remove any queued jobs whose cancel token has already fired, respecting lock
+/// order (`queue` is never held while acquiring `jobs`).
+fn drain_cancelled_queued(shared: &Shared) {
+    let mut cancelled = Vec::new();
+    if let Ok(mut queue) = shared.queue.lock() {
+        let mut idx = 0;
+        while idx < queue.len() {
+            if queue[idx].token.is_cancelled() {
+                if let Some(job) = queue.remove(idx) {
+                    cancelled.push(job);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+    }
+    if cancelled.is_empty() {
+        return;
+    }
+    for job in cancelled {
+        shared.touch_activity();
+        shared.queued.fetch_sub(1, Ordering::SeqCst);
+        let outcome: JobOutcome = Err(Error::operational(
+            RUN_CANCELLED,
+            "cancelled while queued; nothing ran",
+        ));
+        let (waiters, idle_waiters) = match shared.jobs.lock() {
+            Ok(mut jobs) => {
+                let res = if let Some(state) = jobs.get_mut(&job.key) {
+                    state.running = false;
+                    state.token = None;
+                    state.result = Some(outcome.clone());
+                    state.finished_ms = now_ms();
+                    state.subscribers.clear();
+                    let idle = std::mem::take(&mut state.idle_waiters);
+                    let waiters = std::mem::take(&mut state.waiters);
+                    (waiters, idle)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                prune_jobs(&mut jobs);
+                res
+            }
+            Err(_) => (Vec::new(), Vec::new()),
+        };
+        for waiter in idle_waiters {
+            let _ = waiter.send(());
+        }
+        for waiter in waiters {
+            let _ = waiter.send(outcome.clone());
+        }
+        let _ = job.done.send(outcome);
     }
 }
 
@@ -291,8 +519,10 @@ fn pop_fair(shared: &Shared) -> Option<Job> {
 }
 
 fn start_worker(shared: Arc<Shared>, job: Job) {
-    shared.queued.fetch_sub(1, Ordering::SeqCst);
+    // Increment running_total strictly before decrementing queued so an idle
+    // check never observes queued == 0 && running_total == 0 mid-handoff.
     shared.running_total.fetch_add(1, Ordering::SeqCst);
+    shared.queued.fetch_sub(1, Ordering::SeqCst);
     if let Ok(mut running) = shared.running_sessions.lock() {
         *running.entry(job.session.clone()).or_insert(0) += 1;
     }
@@ -333,7 +563,7 @@ fn run_job(shared: Arc<Shared>, job: Job) {
         checkout: job.checkout,
         no_cache: job.no_cache,
         cancel: Some(job.token.clone()),
-        slot_wait: xqua_build::SlotWait::Deadline,
+        slot_wait: SlotWait::UntilCancelled,
         base_env: Default::default(),
         scratch: None,
         inherit: Vec::new(),
@@ -344,9 +574,16 @@ fn run_job(shared: Arc<Shared>, job: Job) {
         read_patch_root: None,
     };
     let outcome = scheduler.execute(request);
-    let message = match outcome {
-        Ok(Outcome::Replayed(record)) | Ok(Outcome::Executed(record)) => Ok(record),
-        Err(error) => Err(format!("{}: {}", error.code, error.message)),
+    let message: JobOutcome = match outcome {
+        Ok(Outcome::Replayed(record)) => Ok(JobResult {
+            record,
+            replayed: true,
+        }),
+        Ok(Outcome::Executed(record)) => Ok(JobResult {
+            record,
+            replayed: false,
+        }),
+        Err(error) => Err(error),
     };
 
     // Test-only window between the action result and its publication to the
@@ -384,9 +621,17 @@ fn run_job(shared: Arc<Shared>, job: Job) {
         Err(_) => Vec::new(),
     };
     for waiter in waiters {
-        let _ = waiter.send(message.clone());
+        let waiter_msg = match &message {
+            Ok(res) => Ok(JobResult {
+                record: res.record.clone(),
+                replayed: res.record.outcome.is_replayable(),
+            }),
+            Err(err) => Err(err.clone()),
+        };
+        let _ = waiter.send(waiter_msg);
     }
     let _ = job.done.send(message);
+    shared.touch_activity();
     shared.running_total.fetch_sub(1, Ordering::SeqCst);
     if let Ok(mut running) = shared.running_sessions.lock()
         && let Some(count) = running.get_mut(&job.session)
@@ -430,16 +675,14 @@ impl Sink for FrameSink {
     }
 }
 
-fn handle(stream: UnixStream, shared: Arc<Shared>) {
+fn handle(mut stream: LocalIpcStream, shared: Arc<Shared>, mut guard: ConnGuard) {
     let writer = match stream.try_clone() {
         Ok(clone) => Arc::new(Mutex::new(clone)),
         Err(_) => return,
     };
-    match handshake(&stream, &writer, &shared) {
-        Ok(()) => {}
-        Err(()) => return,
+    if handshake(&mut stream, &writer, &shared).is_err() {
+        return;
     }
-    let mut stream = stream;
     loop {
         let frame = match read_frame(&mut stream) {
             Ok(frame) => frame,
@@ -452,7 +695,7 @@ fn handle(stream: UnixStream, shared: Arc<Shared>) {
         let request = match parse_request(&frame) {
             Ok(request) => request,
             Err(error) => {
-                let _ = send_error(&writer, &error.code, &error.message);
+                let _ = send_error_value(&writer, &error);
                 continue;
             }
         };
@@ -466,6 +709,7 @@ fn handle(stream: UnixStream, shared: Arc<Shared>) {
                 sandbox,
                 read_patch,
             } => {
+                guard.record_activity();
                 submit(
                     *spec, workdir, session, checkout, no_cache, writer, shared, sandbox,
                     read_patch,
@@ -473,18 +717,21 @@ fn handle(stream: UnixStream, shared: Arc<Shared>) {
                 break;
             }
             Request::Cancel { key } => {
+                guard.record_activity();
                 if let Ok(jobs) = shared.jobs.lock()
                     && let Some(state) = jobs.get(&key)
                     && let Some(token) = &state.token
                 {
                     token.cancel();
                 }
+                drain_cancelled_queued(&shared);
                 let _ = write_frame(
                     &mut *writer.lock().expect("writer"),
                     &json!({"type": "status", "cancelled": key}),
                 );
             }
             Request::Subscribe { since } => {
+                guard.record_activity();
                 subscribe(since, &writer, &shared);
                 break;
             }
@@ -492,23 +739,33 @@ fn handle(stream: UnixStream, shared: Arc<Shared>) {
                 let frame = status_frame(&shared);
                 let _ = write_frame(&mut *writer.lock().expect("writer"), &frame);
             }
-            Request::Shutdown => {
-                let frame = status_frame(&shared);
-                let _ = write_frame(&mut *writer.lock().expect("writer"), &frame);
-                shared.stop.store(true, Ordering::SeqCst);
-                break;
+            Request::Shutdown { if_idle } => {
+                if if_idle
+                    && (shared.running_total.load(Ordering::SeqCst) > 0
+                        || shared.queued.load(Ordering::SeqCst) > 0
+                        || shared.active_connections.load(Ordering::SeqCst) > 1)
+                {
+                    let mut frame = status_frame(&shared);
+                    frame["stopped"] = json!(false);
+                    let _ = write_frame(&mut *writer.lock().expect("writer"), &frame);
+                } else {
+                    shared.stop.store(true, Ordering::SeqCst);
+                    let mut frame = status_frame(&shared);
+                    frame["stopped"] = json!(true);
+                    let _ = write_frame(&mut *writer.lock().expect("writer"), &frame);
+                    break;
+                }
             }
         }
     }
 }
 
 fn handshake(
-    stream: &UnixStream,
-    writer: &Arc<Mutex<UnixStream>>,
+    stream: &mut LocalIpcStream,
+    writer: &Arc<Mutex<LocalIpcStream>>,
     shared: &Shared,
 ) -> std::result::Result<(), ()> {
-    let mut reader = stream;
-    let hello = match read_frame(&mut reader) {
+    let hello = match read_frame(stream) {
         Ok(frame) => frame,
         Err(FrameError::TooLarge) => {
             let _ = send_error(writer, "daemon.frame_too_large", "a frame exceeds 8 MiB");
@@ -537,6 +794,9 @@ fn handshake(
         "type": "welcome",
         "v": 1,
         "daemon_id": shared.daemon_id,
+        "daemon_version": env!("CARGO_PKG_VERSION"),
+        "transport": shared.transport,
+        "idle_timeout_secs": shared.idle_timeout_secs,
         "proto_min": PROTO_MIN,
         "proto_max": PROTO_MAX,
     });
@@ -551,7 +811,7 @@ fn submit(
     session: String,
     checkout: String,
     no_cache: bool,
-    writer: Arc<Mutex<UnixStream>>,
+    writer: Arc<Mutex<LocalIpcStream>>,
     shared: Arc<Shared>,
     sandbox: Option<SandboxPolicy>,
     read_patch: Option<ReadPatchMode>,
@@ -577,7 +837,7 @@ fn submit(
     let key = match scheduler.key(&spec) {
         Ok(key) => key.key,
         Err(error) => {
-            let _ = send_error(&writer, &error.code, &error.message);
+            let _ = send_error_value(&writer, &error);
             return;
         }
     };
@@ -595,12 +855,12 @@ fn submit(
         prune_jobs(&mut jobs);
         if let Some(state) = jobs.get_mut(&key) {
             let candidate = state.result.as_ref().and_then(|result| match result {
-                Ok(record)
-                    if record.outcome.is_replayable()
-                        && replay_ok(record, sandbox.as_ref())
+                Ok(res)
+                    if res.record.outcome.is_replayable()
+                        && replay_ok(&res.record, sandbox.as_ref())
                         && (!no_cache || state.started_ms >= request_wall_ms) =>
                 {
-                    Some(record.clone())
+                    Some(res.record.clone())
                 }
                 _ => None,
             });
@@ -608,7 +868,13 @@ fn submit(
                 drop(jobs);
                 match verify_cached_record(&shared.home, &host, &record, read_patch, &workdir) {
                     Ok(true) => {
-                        deliver(&writer, Ok(record));
+                        deliver(
+                            &writer,
+                            Ok(JobResult {
+                                record,
+                                replayed: true,
+                            }),
+                        );
                         return;
                     }
                     Ok(false) => {
@@ -617,8 +883,8 @@ fn submit(
                             && matches!(
                                 &state.result,
                                 Some(Ok(r))
-                                    if r.started_at == record.started_at
-                                        && r.ended_at == record.ended_at
+                                    if r.record.started_at == record.started_at
+                                        && r.record.ended_at == record.ended_at
                             )
                         {
                             state.result = None;
@@ -626,7 +892,7 @@ fn submit(
                         continue;
                     }
                     Err(error) => {
-                        let _ = send_error(&writer, &error.code, &error.message);
+                        let _ = send_error_value(&writer, &error);
                         return;
                     }
                 }
@@ -770,21 +1036,25 @@ fn verify_cached_record(
     }
 }
 
-fn deliver(writer: &Arc<Mutex<UnixStream>>, outcome: JobOutcome) {
+fn deliver(writer: &Arc<Mutex<LocalIpcStream>>, outcome: JobOutcome) {
     match outcome {
-        Ok(record) => send_result(writer, &record),
-        Err(message) => {
-            let _ = send_error(writer, "daemon.action_failed", &message);
+        Ok(res) => send_result(writer, &res.record, res.replayed),
+        Err(error) => {
+            let _ = send_error_value(writer, &error);
         }
     }
 }
 
-fn send_result(writer: &Arc<Mutex<UnixStream>>, record: &xqua_build::ResultRecord) {
-    let frame = json!({"type": "result", "record": record});
+fn send_result(
+    writer: &Arc<Mutex<LocalIpcStream>>,
+    record: &xqua_build::ResultRecord,
+    replayed: bool,
+) {
+    let frame = json!({"type": "result", "record": record, "replayed": replayed});
     let _ = write_frame(&mut *writer.lock().expect("writer"), &frame);
 }
 
-fn subscribe(since: Option<String>, writer: &Arc<Mutex<UnixStream>>, shared: &Shared) {
+fn subscribe(since: Option<String>, writer: &Arc<Mutex<LocalIpcStream>>, shared: &Shared) {
     let host = Host::real();
     let events = EventLog::new(&shared.home, &host);
     let mut cursor = since;
@@ -804,7 +1074,7 @@ fn subscribe(since: Option<String>, writer: &Arc<Mutex<UnixStream>>, shared: &Sh
                 }
             }
             Err(error) => {
-                let _ = send_error(writer, &error.code, &error.message);
+                let _ = send_error_value(writer, &error);
                 return;
             }
         }
@@ -813,18 +1083,43 @@ fn subscribe(since: Option<String>, writer: &Arc<Mutex<UnixStream>>, shared: &Sh
 }
 
 fn status_frame(shared: &Shared) -> Value {
+    let running = shared.running_total.load(Ordering::SeqCst);
+    let queued = shared.queued.load(Ordering::SeqCst);
+    let idle_secs = if running > 0 || queued > 0 {
+        0
+    } else {
+        let last = shared.last_activity_mono_ns.load(Ordering::SeqCst);
+        now_mono_ns().saturating_sub(last) / 1_000_000_000
+    };
     json!({
         "type": "status",
         "daemon_id": shared.daemon_id,
+        "daemon_version": env!("CARGO_PKG_VERSION"),
+        "transport": shared.transport,
         "pid": std::process::id(),
-        "running": shared.running_total.load(Ordering::SeqCst),
-        "queued": shared.queued.load(Ordering::SeqCst),
+        "running": running,
+        "queued": queued,
         "max_jobs": shared.max_jobs,
+        "idle_timeout_secs": shared.idle_timeout_secs,
+        "idle_secs": idle_secs,
     })
 }
 
-fn send_error(writer: &Arc<Mutex<UnixStream>>, code: &str, message: &str) -> std::io::Result<()> {
-    let frame = json!({"type": "error", "code": code, "message": message});
+fn send_error(
+    writer: &Arc<Mutex<LocalIpcStream>>,
+    code: &str,
+    message: &str,
+) -> std::io::Result<()> {
+    send_error_value(writer, &Error::operational(code, message))
+}
+
+fn send_error_value(writer: &Arc<Mutex<LocalIpcStream>>, error: &Error) -> std::io::Result<()> {
+    let frame = json!({
+        "type": "error",
+        "code": error.code,
+        "message": error.message,
+        "exit": error.exit,
+    });
     let mut guard = writer.lock().expect("writer");
     let result = write_frame(&mut *guard, &frame);
     let _ = guard.flush();
@@ -841,6 +1136,37 @@ mod tests {
 
     use super::*;
 
+    fn portable_noop_action() -> ActionSpec {
+        let env = default_env(&BTreeMap::new());
+        let path = env.get("PATH").cloned().unwrap_or_default();
+        #[cfg(unix)]
+        let (invoked, argv) = (
+            "sh",
+            vec!["sh".to_string(), "-c".to_string(), "exit 0".to_string()],
+        );
+        #[cfg(windows)]
+        let (invoked, argv) = (
+            "cmd",
+            vec![
+                "cmd".to_string(),
+                "/C".to_string(),
+                "exit".to_string(),
+                "0".to_string(),
+            ],
+        );
+        let tool = resolve_tool(invoked, &path).expect("tool");
+        ActionSpec {
+            tool,
+            argv,
+            cwd: RelPath::parse(".").unwrap(),
+            inputs: BTreeMap::new(),
+            env,
+            host: "h".to_string(),
+            target: "t".to_string(),
+            outputs: Vec::new(),
+        }
+    }
+
     fn fixture(tag: &str) -> (PathBuf, Home, ActionSpec) {
         let dir = xqua_test_support::scratch(&format!("server-unit-{tag}"));
         let home_dir = dir.join("home");
@@ -849,19 +1175,7 @@ mod tests {
         let host = Host::real();
         let home = Home::resolve(&env, &host).expect("resolve home");
         home.ensure(&host).expect("ensure home");
-        let env = default_env(&BTreeMap::new());
-        let path = env.get("PATH").cloned().unwrap_or_default();
-        let tool = resolve_tool("true", &path).expect("tool");
-        let spec = ActionSpec {
-            tool,
-            argv: vec!["true".to_string()],
-            cwd: RelPath::parse(".").unwrap(),
-            inputs: BTreeMap::new(),
-            env,
-            host: "h".to_string(),
-            target: "t".to_string(),
-            outputs: Vec::new(),
-        };
+        let spec = portable_noop_action();
         (dir, home, spec)
     }
 
@@ -869,11 +1183,15 @@ mod tests {
         Arc::new(Shared {
             home,
             daemon_id: "test".to_string(),
+            transport: "local",
+            idle_timeout_secs: 900,
             max_jobs: 4,
             stop: AtomicBool::new(false),
             running_sessions: Mutex::new(BTreeMap::new()),
             running_total: AtomicU32::new(0),
             queued: AtomicU32::new(0),
+            active_connections: AtomicU32::new(0),
+            last_activity_mono_ns: AtomicU64::new(now_mono_ns()),
             jobs: Mutex::new(BTreeMap::new()),
             queue: Mutex::new(VecDeque::new()),
             supervisor: None,
@@ -900,12 +1218,12 @@ mod tests {
             platform_key: "p".to_string(),
             task_key: "t".to_string(),
             tool: ToolId {
-                invoked: "true".to_string(),
-                tool_path: PathBuf::from("/usr/bin/true"),
+                invoked: "sh".to_string(),
+                tool_path: PathBuf::from("/bin/sh"),
                 file_hash: "0".repeat(64),
                 version_hash: "0".repeat(64),
             },
-            argv: vec!["true".to_string()],
+            argv: vec!["sh".to_string()],
             cwd: ".".to_string(),
             env: BTreeMap::new(),
             inputs: BTreeMap::new(),
@@ -928,6 +1246,13 @@ mod tests {
             read_patch_backend: String::new(),
             read_patch_blob: String::new(),
             read_patch_entries: 0,
+        }
+    }
+
+    fn job_result() -> JobResult {
+        JobResult {
+            record: record(),
+            replayed: false,
         }
     }
 
@@ -973,6 +1298,26 @@ mod tests {
         scheduler.key(spec).expect("key").key
     }
 
+    #[test]
+    fn test_windows_pipe_name_normalization() {
+        let a = windows_pipe_name_for_path(Path::new(r"C:\Foo\Bar"));
+        let b = windows_pipe_name_for_path(Path::new(r"c:\foo\bar\"));
+        let c = windows_pipe_name_for_path(Path::new(r"\\?\C:\Foo\Bar"));
+        let d = windows_pipe_name_for_path(Path::new("C:/Foo/Bar/"));
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+        assert_eq!(a, d);
+        assert!(a.starts_with(r"\\.\pipe\xqua-d-"), "{a}");
+        assert_eq!(a.len(), r"\\.\pipe\xqua-d-".len() + 16);
+
+        let root_a = windows_pipe_name_for_path(Path::new(r"C:\"));
+        let root_b = windows_pipe_name_for_path(Path::new(r"\\?\c:\"));
+        let root_c = windows_pipe_name_for_path(Path::new("c://"));
+        assert_eq!(root_a, root_b);
+        assert_eq!(root_a, root_c);
+        assert_ne!(root_a, a);
+    }
+
     /// Deterministic channel-stepped interleaving: a request registers while
     /// the key is active, then completion drains the waiters under the same
     /// lock. The request must get the result, never hang.
@@ -997,7 +1342,7 @@ mod tests {
                 idle_waiters: Vec::new(),
             },
         );
-        let (server, mut client) = UnixStream::pair().expect("pair");
+        let (server, mut client) = LocalIpcStream::pair().expect("pair");
         let writer = Arc::new(Mutex::new(server));
         let shared_for_submit = Arc::clone(&shared);
         let handle = thread::spawn(move || {
@@ -1036,18 +1381,22 @@ mod tests {
             let state = jobs.get_mut(&key).expect("state");
             state.running = false;
             state.token = None;
-            state.result = Some(Ok(record()));
+            state.result = Some(Ok(job_result()));
             state.finished_ms = now_ms();
             std::mem::take(&mut state.waiters)
         };
         for waiter in waiters {
-            let _ = waiter.send(Ok(record()));
+            let _ = waiter.send(Ok(JobResult {
+                record: record(),
+                replayed: true,
+            }));
         }
         handle.join().expect("submit");
         let attached = read_frame(&mut client).expect("attached");
         assert_eq!(attached["type"].as_str(), Some("attached"));
         let result = read_frame(&mut client).expect("result");
         assert_eq!(result["type"].as_str(), Some("result"));
+        assert_eq!(result["replayed"].as_bool(), Some(true));
     }
 
     /// A completion stored before a request arrives is returned immediately
@@ -1066,7 +1415,10 @@ mod tests {
                 token: None,
                 waiters: Vec::new(),
                 subscribers: Vec::new(),
-                result: Some(Ok(rec)),
+                result: Some(Ok(JobResult {
+                    record: rec,
+                    replayed: false,
+                })),
                 started_ms: 1,
                 finished_ms: now_ms(),
                 policy: None,
@@ -1075,7 +1427,7 @@ mod tests {
                 idle_waiters: Vec::new(),
             },
         );
-        let (server, mut client) = UnixStream::pair().expect("pair");
+        let (server, mut client) = LocalIpcStream::pair().expect("pair");
         let writer = Arc::new(Mutex::new(server));
         submit(
             spec,
@@ -1090,6 +1442,7 @@ mod tests {
         );
         let result = read_frame(&mut client).expect("result");
         assert_eq!(result["type"].as_str(), Some("result"));
+        assert_eq!(result["replayed"].as_bool(), Some(true));
     }
 
     /// A 60s cached `JobState.result` is invalidated when an observed
@@ -1108,7 +1461,10 @@ mod tests {
                 token: None,
                 waiters: Vec::new(),
                 subscribers: Vec::new(),
-                result: Some(Ok(rec)),
+                result: Some(Ok(JobResult {
+                    record: rec,
+                    replayed: false,
+                })),
                 started_ms: 1,
                 finished_ms: now_ms(),
                 policy: None,
@@ -1118,7 +1474,7 @@ mod tests {
             },
         );
         std::fs::write(dir.join("secret.txt"), b"v2").expect("mutate v2");
-        let (server, mut client) = UnixStream::pair().expect("pair");
+        let (server, mut client) = LocalIpcStream::pair().expect("pair");
         let writer = Arc::new(Mutex::new(server));
         let shared_for_submit = Arc::clone(&shared);
         let handle = thread::spawn(move || {
@@ -1142,7 +1498,7 @@ mod tests {
         );
         // Drain the queued job so the submit thread terminates cleanly.
         let job = wait_for_queued_job(&shared);
-        let _ = job.done.send(Ok(record()));
+        let _ = job.done.send(Ok(job_result()));
         handle.join().expect("submit");
     }
 
@@ -1169,7 +1525,7 @@ mod tests {
                 idle_waiters: Vec::new(),
             },
         );
-        let (server, mut client) = UnixStream::pair().expect("pair");
+        let (server, mut client) = LocalIpcStream::pair().expect("pair");
         let writer = Arc::new(Mutex::new(server));
         let shared_for_submit = Arc::clone(&shared);
         let dir_clone = dir.clone();
@@ -1209,7 +1565,10 @@ mod tests {
             state.token = None;
             let mut off_rec = record();
             off_rec.read_patch_status = "off".to_string();
-            state.result = Some(Ok(off_rec));
+            state.result = Some(Ok(JobResult {
+                record: off_rec,
+                replayed: false,
+            }));
             state.finished_ms = now_ms();
             std::mem::take(&mut state.idle_waiters)
         };
@@ -1219,7 +1578,7 @@ mod tests {
         let queued = read_frame(&mut client).expect("queued");
         assert_eq!(queued["type"].as_str(), Some("queued"));
         let job = wait_for_queued_job(&shared);
-        let _ = job.done.send(Ok(record()));
+        let _ = job.done.send(Ok(job_result()));
         handle.join().expect("submit");
     }
 
@@ -1259,7 +1618,7 @@ mod tests {
             network: false,
             ..SandboxPolicy::default()
         };
-        let (server, mut client) = UnixStream::pair().expect("pair");
+        let (server, mut client) = LocalIpcStream::pair().expect("pair");
         let writer = Arc::new(Mutex::new(server));
         let shared_for_submit = Arc::clone(&shared);
         let handle = thread::spawn(move || {
@@ -1299,7 +1658,10 @@ mod tests {
             let mut done = record();
             done.sandbox = "off".to_string();
             done.network = true;
-            state.result = Some(Ok(done));
+            state.result = Some(Ok(JobResult {
+                record: done,
+                replayed: false,
+            }));
             state.finished_ms = now_ms();
             std::mem::take(&mut state.idle_waiters)
         };
@@ -1339,5 +1701,50 @@ mod tests {
         assert!(!saw_attached, "must not attach to the off execution");
         assert_ne!(sandbox, "off");
         assert!(!network);
+    }
+
+    #[test]
+    fn test_drain_cancelled_queued_delivers_run_cancelled() {
+        let (dir, home, spec) = fixture("drain-cancel-queue");
+        let shared = shared(home.clone());
+        let key = key_of(&home, &spec);
+        let token = CancelToken::new();
+        shared.jobs.lock().unwrap().insert(
+            key.clone(),
+            JobState {
+                running: true,
+                token: Some(token.clone()),
+                waiters: Vec::new(),
+                subscribers: Vec::new(),
+                result: None,
+                started_ms: 0,
+                finished_ms: 0,
+                policy: None,
+                read_patch: ReadPatchMode::Auto,
+                workdir: dir.clone(),
+                idle_waiters: Vec::new(),
+            },
+        );
+        let (done, rx) = mpsc::channel();
+        shared.queued.fetch_add(1, Ordering::SeqCst);
+        shared.queue.lock().unwrap().push_back(Job {
+            key: key.clone(),
+            spec,
+            workdir: dir,
+            session: "s".to_string(),
+            checkout: "c".to_string(),
+            no_cache: false,
+            token: token.clone(),
+            done,
+            sandbox: None,
+            read_patch: ReadPatchMode::Auto,
+        });
+        token.cancel();
+        drain_cancelled_queued(&shared);
+        assert_eq!(shared.queued.load(Ordering::SeqCst), 0);
+        let outcome = rx.recv_timeout(Duration::from_secs(1)).expect("outcome");
+        let err = outcome.err().expect("expected error");
+        assert_eq!(err.code, RUN_CANCELLED);
+        assert!(!shared.jobs.lock().unwrap().get(&key).unwrap().running);
     }
 }

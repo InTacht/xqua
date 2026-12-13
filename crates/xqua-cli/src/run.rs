@@ -20,7 +20,7 @@ use xqua_build::{
 };
 use xqua_cas::Cas;
 use xqua_git::Git;
-use xqua_home::Home;
+use xqua_home::{Config, Home};
 use xqua_os::{Error, Host, ReadPatchMode, Result, SandboxMode, SandboxPolicy};
 use xqua_record::{
     Actor, CommandSpec, EventLog, EvidenceBody, EvidenceLog, Subject, VerificationSummary,
@@ -116,11 +116,17 @@ impl Sink for CliSink {
 /// Run `xqua run`.
 pub fn run(home: &Home, host: &Host<'_>, args: &RunArgs) -> Result<RunResult> {
     let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
-    run_in(home, host, args, &cwd)
+    run_in_with_daemon(home, host, args, &cwd, true)
 }
 
-/// Run `xqua run` with an explicit caller working directory.
-pub fn run_in(home: &Home, host: &Host<'_>, args: &RunArgs, cwd: &Path) -> Result<RunResult> {
+/// Run `xqua run` with an explicit caller working directory and daemon auto-start policy.
+pub fn run_in_with_daemon(
+    home: &Home,
+    host: &Host<'_>,
+    args: &RunArgs,
+    cwd: &Path,
+    allow_auto_start: bool,
+) -> Result<RunResult> {
     if args.command.is_empty() {
         return Err(Error::usage(
             "run.empty_command",
@@ -351,9 +357,9 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &RunArgs, cwd: &Path) -> Resul
             cwd,
         );
     }
+    let config = home.config(host)?;
     let (mode, network, read_patch) = match gate_info.as_ref() {
         Some(gate) => {
-            let config = home.config(host)?;
             let rp = gate
                 .spec
                 .read_patch
@@ -362,7 +368,6 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &RunArgs, cwd: &Path) -> Resul
             (gate.spec.sandbox, gate.spec.network, rp)
         }
         None => {
-            let config = home.config(host)?;
             let ws_rp = resolve_workspace_build_read_patch(home, host, &context, cwd)?;
             let rp = cli_read_patch.or(ws_rp).unwrap_or(config.build_read_patch);
             (cli_mode, args.network, rp)
@@ -392,6 +397,7 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &RunArgs, cwd: &Path) -> Resul
             execute(
                 home,
                 host,
+                &config,
                 &spec,
                 &context,
                 args.no_cache,
@@ -400,6 +406,7 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &RunArgs, cwd: &Path) -> Resul
                 &policy,
                 read_patch,
                 args.json,
+                allow_auto_start,
             )
             .map(|outcome| (spec, outcome))
         }
@@ -868,6 +875,7 @@ fn run_engine_gate(
 fn execute(
     home: &Home,
     host: &Host<'_>,
+    config: &Config,
     spec: &ActionSpec,
     context: &Context,
     no_cache: bool,
@@ -876,10 +884,25 @@ fn execute(
     sandbox: &SandboxPolicy,
     read_patch: ReadPatchMode,
     json: bool,
+    allow_auto_start: bool,
 ) -> Result<Outcome> {
-    // Prefer a running daemon; fall back to the in-process scheduler when the
+    let policy = xqua_daemon::auto_start_policy(config);
+    let can_try_daemon = if matches!(policy, xqua_daemon::DaemonPolicy::DisabledByEnv { .. }) {
+        false
+    } else if allow_auto_start {
+        matches!(
+            xqua_daemon::ensure_auto(home, config),
+            xqua_daemon::DaemonAvailability::Ready
+        )
+    } else {
+        xqua_daemon::is_running(home)
+            && xqua_daemon::status(home)
+                .is_ok_and(|s| s.running && s.version == env!("CARGO_PKG_VERSION"))
+    };
+
+    // Prefer a ready daemon; fall back to the in-process scheduler when the
     // connection fails, never on an action error.
-    if xqua_daemon::is_running(home) {
+    if can_try_daemon {
         let mut sink = |stream: Stream, bytes: &[u8]| match stream {
             Stream::Stdout if !json => {
                 let mut out = std::io::stdout();
@@ -892,26 +915,24 @@ fn execute(
                 let _ = err.flush();
             }
         };
-        match xqua_daemon::submit_with_read_patch(
-            home,
-            spec,
-            &context.worktree,
+        let opts = xqua_daemon::SubmitOptions {
+            workdir: &context.worktree,
             session,
             checkout,
             no_cache,
-            &mut sink,
-            Some(sandbox),
-            Some(read_patch),
-        ) {
-            Ok(record) => return Ok(Outcome::Executed(record)),
+            sandbox: Some(sandbox),
+            read_patch: Some(read_patch),
+            cancel: None,
+        };
+        match xqua_daemon::submit_outcome(home, spec, &opts, &mut sink) {
+            Ok(outcome) => return Ok(outcome),
             Err(error) if xqua_daemon::is_connection_error(&error) => {
                 eprintln!("warning: daemon connection lost, running locally");
             }
             Err(error) => return Err(error),
         }
     }
-    let config = home.config(host)?;
-    let budget = Budget::from_config(&config);
+    let budget = Budget::from_config(config);
     let mut scheduler = Scheduler::new(home, host, budget);
     // Re-execute this binary as the action supervisor so a killed requester
     // takes its whole process tree with it.

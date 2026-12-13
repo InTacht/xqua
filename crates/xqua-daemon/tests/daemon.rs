@@ -5,16 +5,24 @@ use std::{
     collections::BTreeMap,
     fs,
     io::Write,
-    os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
 
-use xqua_build::{ActionSpec, ProcessOutcome, RelPath, default_env, resolve_tool};
-use xqua_home::{Home, MapEnv};
-use xqua_os::Host;
+use serde_json::json;
+use xqua_build::{
+    ActionSpec, CancelToken, Outcome, ProcessOutcome, RUN_CANCELLED, RelPath, default_env,
+    resolve_tool,
+};
+use xqua_daemon::{DaemonAvailability, SubmitOptions};
+use xqua_home::{Config, Home, MapEnv};
+use xqua_os::{Host, LocalIpcListener, LocalIpcStream, LockMode};
 
 struct Daemon {
     child: Child,
@@ -98,6 +106,64 @@ fn action(argv: &[&str]) -> ActionSpec {
     }
 }
 
+fn sleep_action(ms: u64, tag: &str) -> ActionSpec {
+    #[cfg(unix)]
+    {
+        let secs = format!("{:.3}", ms as f64 / 1000.0);
+        let cmd = format!("sleep {secs} # {tag}");
+        action(&["sh", "-c", &cmd])
+    }
+    #[cfg(windows)]
+    {
+        let cmd = format!("Start-Sleep -Milliseconds {ms} # {tag}");
+        action(&["powershell", "-NoProfile", "-Command", &cmd])
+    }
+}
+
+fn append_and_sleep_action(log: &Path, line: &str, ms: u64) -> ActionSpec {
+    #[cfg(unix)]
+    {
+        let secs = format!("{:.3}", ms as f64 / 1000.0);
+        let cmd = format!("echo {line} >> {}; sleep {secs}", log.to_string_lossy());
+        action(&["sh", "-c", &cmd])
+    }
+    #[cfg(windows)]
+    {
+        let escaped = log.to_string_lossy().replace('\'', "''");
+        let cmd = format!(
+            "Add-Content -Path '{escaped}' -Value '{line}'; Start-Sleep -Milliseconds {ms}"
+        );
+        action(&["powershell", "-NoProfile", "-Command", &cmd])
+    }
+}
+
+fn connect(home: &Home) -> LocalIpcStream {
+    let ep = xqua_daemon::endpoint(home).expect("endpoint");
+    let mut stream = LocalIpcStream::connect(&ep).expect("connect");
+    xqua_daemon::write_frame(
+        &mut stream,
+        &json!({"type":"hello","v":1,"client_version":"test","proto":1}),
+    )
+    .expect("hello");
+    let welcome = xqua_daemon::read_frame(&mut stream).expect("welcome");
+    assert_eq!(welcome["type"].as_str(), Some("welcome"));
+    stream
+}
+
+fn wait_for_file(path: &Path, limit: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < limit {
+        if fs::read(path)
+            .map(|bytes| !bytes.is_empty())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("{} never appeared", path.display());
+}
+
 #[test]
 fn test_daemon_single_instance() {
     let (_dir, home) = fixture("single");
@@ -105,7 +171,7 @@ fn test_daemon_single_instance() {
     let first_id = xqua_daemon::status(&home).expect("status").daemon_id;
 
     // A second process must lose the lock race and exit without a second
-    // socket.
+    // endpoint.
     let mut second = Command::new(env!("CARGO_BIN_EXE_xquad"))
         .env("XQUA_HOME", home.root())
         .stdin(Stdio::null())
@@ -134,6 +200,7 @@ fn test_daemon_single_instance() {
     drop(first);
 }
 
+#[cfg(unix)]
 #[test]
 fn test_daemon_stale_socket_replaced() {
     let (_dir, home) = fixture("stale");
@@ -142,6 +209,19 @@ fn test_daemon_stale_socket_replaced() {
     let daemon = Daemon::start(&home);
     assert!(xqua_daemon::status(&home).expect("status").running);
     drop(daemon);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_socket_path_limit() {
+    let dir = xqua_test_support::scratch("sock-limit");
+    let deep = dir.join("a".repeat(120)).join("home");
+    fs::create_dir_all(&deep).expect("mkdir");
+    let env = MapEnv::new().with_var("XQUA_HOME", deep.to_string_lossy().into_owned());
+    let host = Host::real();
+    let home = Home::resolve(&env, &host).expect("resolve");
+    let err = xqua_daemon::socket_path(&home).expect_err("must reject long socket path");
+    assert_eq!(err.code, "daemon.socket_path_too_long");
 }
 
 #[test]
@@ -161,18 +241,7 @@ fn test_daemon_restart_new_id() {
 fn test_daemon_frame_cap() {
     let (_dir, home) = fixture("frame-cap");
     let _daemon = Daemon::start(&home);
-    let mut stream =
-        UnixStream::connect(xqua_daemon::socket_path(&home).expect("socket")).expect("connect");
-    xqua_daemon::write_frame(
-        &mut stream,
-        &serde_json::json!({"type":"hello","v":1,"client_version":"test","proto":1}),
-    )
-    .expect("hello");
-    let welcome = xqua_daemon::read_frame(&mut stream).expect("welcome");
-    assert_eq!(
-        welcome.get("type").and_then(|v| v.as_str()),
-        Some("welcome")
-    );
+    let mut stream = connect(&home);
 
     let oversized = (xqua_daemon::MAX_FRAME + 1) as u32;
     stream
@@ -190,11 +259,11 @@ fn test_daemon_frame_cap() {
 fn test_daemon_incompatible_protocol() {
     let (_dir, home) = fixture("incompatible");
     let _daemon = Daemon::start(&home);
-    let mut stream =
-        UnixStream::connect(xqua_daemon::socket_path(&home).expect("socket")).expect("connect");
+    let ep = xqua_daemon::endpoint(&home).expect("endpoint");
+    let mut stream = LocalIpcStream::connect(&ep).expect("connect");
     xqua_daemon::write_frame(
         &mut stream,
-        &serde_json::json!({"type":"hello","v":1,"client_version":"test","proto":99}),
+        &json!({"type":"hello","v":1,"client_version":"test","proto":99}),
     )
     .expect("hello");
     let reply = xqua_daemon::read_frame(&mut stream).expect("error frame");
@@ -218,19 +287,26 @@ fn test_scheduler_fairness() {
     )
     .expect("config");
     let daemon = Daemon::start(&home);
-    let log = dir.join("fairness.txt");
+    let done = Arc::new(AtomicBool::new(false));
+    let poller = {
+        let home = home.clone();
+        let done = Arc::clone(&done);
+        thread::spawn(move || {
+            let mut max_observed = 0u32;
+            while !done.load(Ordering::SeqCst) {
+                if let Ok(st) = xqua_daemon::status(&home) {
+                    max_observed = max_observed.max(st.running_jobs);
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            max_observed
+        })
+    };
     let handles: Vec<_> = (0..5)
         .map(|session| {
             let home = home.clone();
             let workdir = dir.clone();
-            let log = log.clone();
-            let command = format!(
-                "echo start $(date +%s%N) s{session} >> {log}; sleep 0.2; \
-                 echo end $(date +%s%N) s{session} >> {log}",
-                log = log.to_string_lossy()
-            );
-            let marker = format!("marker-{session}");
-            let spec = action(&["sh", "-c", &command, &marker]);
+            let spec = sleep_action(250, &format!("fairness-{session}"));
             thread::spawn(move || {
                 xqua_daemon::submit(
                     &home,
@@ -245,32 +321,27 @@ fn test_scheduler_fairness() {
             })
         })
         .collect();
-    for handle in handles {
-        let result = handle.join().expect("submit thread");
-        assert!(result.is_ok(), "a session's action failed: {result:?}");
-    }
 
-    // Sweep start and end timestamps: the running count never exceeds two.
-    let text = fs::read_to_string(&log).expect("fairness log");
     let mut events: Vec<(u64, i32)> = Vec::new();
-    for line in text.lines() {
-        let mut parts = line.split_whitespace();
-        let kind = parts.next().unwrap_or("");
-        let ts: u64 = parts.next().and_then(|ts| ts.parse().ok()).unwrap_or(0);
-        match kind {
-            "start" => events.push((ts, 1)),
-            "end" => events.push((ts, -1)),
-            _ => {}
-        }
+    for handle in handles {
+        let record = handle
+            .join()
+            .expect("submit thread")
+            .expect("session action failed");
+        events.push((record.started_at, 1));
+        events.push((record.ended_at, -1));
     }
-    events.sort_by_key(|(ts, _)| *ts);
+    done.store(true, Ordering::SeqCst);
+    let max_polled = poller.join().expect("poller");
+    assert!(
+        max_polled <= 2,
+        "polled running_jobs exceeded 2-slot budget: {max_polled}"
+    );
+
+    // Sort ends (-1) before starts (+1) at identical millisecond boundaries.
+    events.sort_by_key(|&(ts, delta)| (ts, delta));
     let mut running = 0i32;
     let mut peak = 0i32;
-    assert_eq!(
-        events.len(),
-        10,
-        "five actions each logged a start and an end"
-    );
     for (_, delta) in &events {
         running += *delta;
         peak = peak.max(running);
@@ -287,7 +358,7 @@ fn test_daemon_death_mid_action() {
     let (dir, home) = fixture("death");
     let mut daemon = Daemon::start(&home);
     let pid = xqua_daemon::status(&home).expect("status").pid;
-    let spec = action(&["sh", "-c", "sleep 0.6"]);
+    let spec = sleep_action(600, "death-mid-action");
     let home_for_thread = home.clone();
     let workdir = dir.clone();
     let handle = thread::spawn(move || {
@@ -303,7 +374,7 @@ fn test_daemon_death_mid_action() {
         )
     });
     thread::sleep(Duration::from_millis(250));
-    let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
+    let _ = xqua_os::kill_pid(pid);
     let _ = daemon.child.wait();
     // The connection fails; the caller retries locally in the CLI. Here we
     // only assert that the daemon is gone and a fresh one can take the lock.
@@ -319,10 +390,6 @@ fn test_daemon_death_mid_action() {
     let replacement = Daemon::start(&home);
     assert!(xqua_daemon::status(&home).expect("status").running);
     drop(replacement);
-}
-
-fn kill9(pid: u32) {
-    let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
 }
 
 #[cfg(target_os = "linux")]
@@ -394,7 +461,7 @@ fn test_daemon_kill_kills_orphan_tree() {
             "round {round}: the grandchild should be running"
         );
 
-        kill9(pid);
+        let _ = xqua_os::kill_pid(pid);
         let _ = handle.join();
         let deadline = Instant::now() + Duration::from_secs(5);
         while xqua_daemon::is_running(&home) {
@@ -427,39 +494,20 @@ fn test_daemon_kill_kills_orphan_tree() {
     }
 }
 
-fn connect(home: &Home) -> UnixStream {
-    let mut stream =
-        UnixStream::connect(xqua_daemon::socket_path(home).expect("socket")).expect("connect");
-    xqua_daemon::write_frame(
-        &mut stream,
-        &serde_json::json!({"type":"hello","v":1,"client_version":"test","proto":1}),
-    )
-    .expect("hello");
-    let welcome = xqua_daemon::read_frame(&mut stream).expect("welcome");
-    assert_eq!(welcome["type"].as_str(), Some("welcome"));
-    stream
-}
-
-fn wait_for_file(path: &std::path::Path, limit: Duration) {
-    let start = Instant::now();
-    while start.elapsed() < limit {
-        if fs::read(path)
-            .map(|bytes| !bytes.is_empty())
-            .unwrap_or(false)
-        {
-            return;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    panic!("{} never appeared", path.display());
-}
-
 /// m6: raw bytes survive the daemon frame encoding, including invalid UTF-8.
 #[test]
 fn test_daemon_preserves_invalid_utf8() {
     let (dir, home) = fixture("raw-bytes");
     let _daemon = Daemon::start(&home);
+    #[cfg(unix)]
     let spec = action(&["sh", "-c", "printf '\\377\\376\\000\\001'"]);
+    #[cfg(windows)]
+    let spec = action(&[
+        "powershell",
+        "-NoProfile",
+        "-Command",
+        "[Console]::OpenStandardOutput().Write([byte[]]@(0xff,0xfe,0x00,0x01), 0, 4)",
+    ]);
     let mut got = Vec::new();
     let record = xqua_daemon::submit(
         &home,
@@ -483,8 +531,19 @@ fn test_daemon_preserves_invalid_utf8() {
 fn test_daemon_preserves_split_multibyte() {
     let (dir, home) = fixture("split-utf8");
     let _daemon = Daemon::start(&home);
-    let script = "head -c 8191 /dev/zero | tr '\\000' a; printf '\\303\\251'";
-    let spec = action(&["sh", "-c", script]);
+    #[cfg(unix)]
+    let spec = action(&[
+        "sh",
+        "-c",
+        "head -c 8191 /dev/zero | tr '\\000' a; printf '\\303\\251'",
+    ]);
+    #[cfg(windows)]
+    let spec = action(&[
+        "powershell",
+        "-NoProfile",
+        "-Command",
+        "$s=[Console]::OpenStandardOutput(); $a=[byte[]]::new(8191); for($i=0;$i -lt 8191;$i++){$a[$i]=97}; $s.Write($a,0,8191); $s.Write([byte[]]@(0xc3,0xa9),0,2)",
+    ]);
     let mut got = Vec::new();
     xqua_daemon::submit(
         &home,
@@ -509,7 +568,15 @@ fn test_daemon_preserves_split_multibyte() {
 fn test_daemon_fans_out_live_output() {
     let (dir, home) = fixture("fanout");
     let _daemon = Daemon::start(&home);
+    #[cfg(unix)]
     let spec = action(&["sh", "-c", "sleep 0.5; printf live"]);
+    #[cfg(windows)]
+    let spec = action(&[
+        "powershell",
+        "-NoProfile",
+        "-Command",
+        "Start-Sleep -Milliseconds 500; [Console]::Out.Write('live')",
+    ]);
     let first = {
         let home = home.clone();
         let dir = dir.clone();
@@ -572,16 +639,27 @@ fn test_daemon_cancel_kills_grandchildren() {
     let (dir, home) = fixture("cancel-tree");
     let _daemon = Daemon::start(&home);
     let ticks = dir.join("ticks.txt");
-    let inner = format!(
-        "sh -c 'while true; do echo tick >> {ticks}; sleep 0.05; done' & wait",
-        ticks = ticks.to_string_lossy()
-    );
-    let spec = action(&["sh", "-c", &inner]);
+    #[cfg(unix)]
+    let spec = {
+        let inner = format!(
+            "sh -c 'while true; do echo tick >> {ticks}; sleep 0.05; done' & wait",
+            ticks = ticks.to_string_lossy()
+        );
+        action(&["sh", "-c", &inner])
+    };
+    #[cfg(windows)]
+    let spec = {
+        let escaped = ticks.to_string_lossy().replace('\'', "''");
+        let cmd = format!(
+            "Start-Process -NoNewWindow -Wait powershell -ArgumentList '-NoProfile','-Command','while($true){{ Add-Content -Path ''{escaped}'' -Value ''tick''; Start-Sleep -Milliseconds 50 }}'"
+        );
+        action(&["powershell", "-NoProfile", "-Command", &cmd])
+    };
     let wire = xqua_daemon::WireActionSpec::from(&spec);
     let mut stream = connect(&home);
     xqua_daemon::write_frame(
         &mut stream,
-        &serde_json::json!({
+        &json!({
             "type": "submit_action",
             "spec": wire,
             "workdir": dir.to_string_lossy(),
@@ -607,11 +685,8 @@ fn test_daemon_cancel_kills_grandchildren() {
     thread::sleep(Duration::from_millis(200));
 
     let mut cancel = connect(&home);
-    xqua_daemon::write_frame(
-        &mut cancel,
-        &serde_json::json!({"type":"cancel_action","key":key}),
-    )
-    .expect("cancel");
+    xqua_daemon::write_frame(&mut cancel, &json!({"type":"cancel_action","key":key}))
+        .expect("cancel");
     let status = xqua_daemon::read_frame(&mut cancel).expect("cancel status");
     assert_eq!(status["type"].as_str(), Some("status"));
 
@@ -645,8 +720,7 @@ fn test_daemon_attach_race_stress() {
     let (dir, home) = fixture("attach-race");
     let _daemon = Daemon::start(&home);
     let counter = dir.join("attach-counter.txt");
-    let command = format!("echo run >> {}; sleep 0.1", counter.to_string_lossy());
-    let spec = action(&["sh", "-c", &command]);
+    let spec = append_and_sleep_action(&counter, "run", 150);
     let (sender, receiver) = std::sync::mpsc::channel();
     for _ in 0..200 {
         let home = home.clone();
@@ -660,10 +734,6 @@ fn test_daemon_attach_race_stress() {
         });
     }
     drop(sender);
-    // Count results until every submitter has reported (the
-    // channel disconnects), under one generous deadline. A fixed 1 s gap
-    // between results ended the count early when the first result took
-    // longer than that under load.
     let deadline = Instant::now() + Duration::from_secs(300);
     let mut ok = 0usize;
     loop {
@@ -690,7 +760,7 @@ fn test_daemon_death_idle() {
     let (_dir, home) = fixture("idle-death");
     let mut daemon = Daemon::start(&home);
     let pid = xqua_daemon::status(&home).expect("status").pid;
-    kill9(pid);
+    let _ = xqua_os::kill_pid(pid);
     let _ = daemon.child.wait();
     let deadline = Instant::now() + Duration::from_secs(3);
     while xqua_daemon::is_running(&home) {
@@ -720,8 +790,7 @@ fn test_daemon_death_during_result_publication() {
     );
     let pid = xqua_daemon::status(&home).expect("status").pid;
     let counter = dir.join("publication-counter.txt");
-    let command = format!("echo done >> {}", counter.to_string_lossy());
-    let spec = action(&["sh", "-c", &command]);
+    let spec = append_and_sleep_action(&counter, "done", 0);
     let handle = {
         let home = home.clone();
         let dir = dir.clone();
@@ -731,7 +800,7 @@ fn test_daemon_death_during_result_publication() {
     };
     wait_for_file(&counter, Duration::from_secs(10));
     thread::sleep(Duration::from_millis(250));
-    kill9(pid);
+    let _ = xqua_os::kill_pid(pid);
     let _ = daemon.child.wait();
     let result = handle.join().expect("submit thread");
     assert!(
@@ -752,8 +821,7 @@ fn test_daemon_death_during_result_publication() {
 }
 
 /// Concurrent liveness probes with no daemon must all report it absent: a
-/// probe never mistakes another probe's lock for the daemon. Many threads
-/// probe at once, so their probe locks overlap.
+/// probe never mistakes another probe's lock for the daemon.
 #[test]
 fn test_concurrent_probes_never_see_a_daemon() {
     let (_dir, home) = fixture("probe-race");
@@ -775,8 +843,7 @@ fn test_concurrent_probes_never_see_a_daemon() {
 #[test]
 fn test_probe_lock_is_not_a_daemon() {
     let (_dir, home) = fixture("probe-held");
-    // Exactly the lock one probe holds for the moment of its check.
-    let held = xqua_os::try_lock(&xqua_daemon::lock_path(&home), xqua_os::LockMode::Shared)
+    let held = xqua_os::try_lock(&xqua_daemon::lock_path(&home), LockMode::Shared)
         .expect("probe lock")
         .expect("no daemon holds the lock");
     assert!(
@@ -794,13 +861,12 @@ fn test_probe_lock_is_not_a_daemon() {
     assert!(!xqua_daemon::is_running(&home), "the lock was released");
 }
 
-/// A liveness lock held shared past the start wait (a stuck probe, or a
-/// daemon from an older release) makes a start fail with its own code and a
-/// nonzero exit, never the "already running" success, and leaves no daemon.
+/// A liveness lock held shared past the start wait makes a start fail with its
+/// own code and a nonzero exit, never the "already running" success.
 #[test]
 fn test_daemon_start_contended() {
     let (_dir, home) = fixture("start-contended");
-    let held = xqua_os::try_lock(&xqua_daemon::lock_path(&home), xqua_os::LockMode::Shared)
+    let held = xqua_os::try_lock(&xqua_daemon::lock_path(&home), LockMode::Shared)
         .expect("probe lock")
         .expect("no daemon holds the lock");
     let started = Instant::now();
@@ -839,6 +905,7 @@ fn test_daemon_start_contended() {
         !stderr.contains("already running"),
         "a contended start is not another daemon: {stderr}"
     );
+    #[cfg(unix)]
     assert!(
         !xqua_daemon::socket_path(&home)
             .expect("socket path")
@@ -850,4 +917,271 @@ fn test_daemon_start_contended() {
     let daemon = Daemon::start(&home);
     assert!(xqua_daemon::status(&home).expect("status").running);
     drop(daemon);
+}
+
+#[test]
+fn test_daemon_idle_reap() {
+    let (_dir, home) = fixture("idle-reap");
+    fs::write(
+        home.path("config.toml"),
+        "[daemon]\nenabled = true\nidle_timeout_secs = 1\n",
+    )
+    .expect("config");
+    let mut daemon = Daemon::start(&home);
+    let st = xqua_daemon::status(&home).expect("status");
+    assert!(st.running);
+    assert_eq!(st.idle_timeout_secs, 1);
+    assert_eq!(st.version, env!("CARGO_PKG_VERSION"));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while xqua_daemon::is_running(&home) {
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not idle-reap within 5s"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let exit = loop {
+        if let Some(code) = daemon.child.try_wait().expect("try_wait") {
+            break code;
+        }
+        assert!(Instant::now() < deadline, "daemon process did not exit");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(exit.success(), "idle exit must succeed: {exit}");
+    #[cfg(unix)]
+    assert!(
+        !xqua_daemon::socket_path(&home).expect("sock").exists(),
+        "idle reap must unlink socket"
+    );
+}
+
+#[test]
+fn test_daemon_active_job_delays_idle_reap() {
+    let (dir, home) = fixture("idle-active-delay");
+    fs::write(
+        home.path("config.toml"),
+        "[daemon]\nenabled = true\nidle_timeout_secs = 1\n",
+    )
+    .expect("config");
+    let mut daemon = Daemon::start(&home);
+    let spec = sleep_action(1500, "active-delays-reap");
+    let record = xqua_daemon::submit(&home, &spec, &dir, "s", "c", false, &mut |_, _| {}, None)
+        .expect("submit longer than idle timeout must complete");
+    assert_eq!(record.outcome, ProcessOutcome::Exited { exit: 0 });
+    assert!(
+        xqua_daemon::is_running(&home),
+        "daemon must still be alive right after active job finishes"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while xqua_daemon::is_running(&home) {
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not reap after job finished"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = daemon.child.wait();
+}
+
+#[test]
+fn test_daemon_idle_timeout_zero_stays_alive() {
+    let (_dir, home) = fixture("idle-zero");
+    fs::write(
+        home.path("config.toml"),
+        "[daemon]\nenabled = true\nidle_timeout_secs = 0\n",
+    )
+    .expect("config");
+    let daemon = Daemon::start(&home);
+    thread::sleep(Duration::from_millis(1500));
+    assert!(xqua_daemon::is_running(&home));
+    let st = xqua_daemon::status(&home).expect("status");
+    assert!(st.running);
+    assert_eq!(st.idle_timeout_secs, 0);
+    drop(daemon);
+}
+
+#[test]
+fn test_daemon_submit_outcome_cancel_and_replay() {
+    let (dir, home) = fixture("submit-outcome");
+    let _daemon = Daemon::start(&home);
+
+    // 1. Pre-cancelled token returns RUN_CANCELLED without hitting daemon.
+    let pre_token = CancelToken::new();
+    pre_token.cancel();
+    let quick = sleep_action(50, "pre-cancel");
+    let err = xqua_daemon::submit_outcome(
+        &home,
+        &quick,
+        &SubmitOptions {
+            workdir: &dir,
+            session: "s",
+            checkout: "c",
+            no_cache: false,
+            sandbox: None,
+            read_patch: None,
+            cancel: Some(&pre_token),
+        },
+        &mut |_, _| {},
+    )
+    .expect_err("pre-cancelled must fail");
+    assert_eq!(err.code, RUN_CANCELLED);
+
+    // 2. First run returns Executed; second run returns Replayed.
+    let first = xqua_daemon::submit_outcome(
+        &home,
+        &quick,
+        &SubmitOptions {
+            workdir: &dir,
+            session: "s",
+            checkout: "c",
+            no_cache: false,
+            sandbox: None,
+            read_patch: None,
+            cancel: None,
+        },
+        &mut |_, _| {},
+    )
+    .expect("first");
+    assert!(matches!(first, Outcome::Executed(_)));
+    let second = xqua_daemon::submit_outcome(
+        &home,
+        &quick,
+        &SubmitOptions {
+            workdir: &dir,
+            session: "s",
+            checkout: "c",
+            no_cache: false,
+            sandbox: None,
+            read_patch: None,
+            cancel: None,
+        },
+        &mut |_, _| {},
+    )
+    .expect("second");
+    assert!(matches!(second, Outcome::Replayed(_)));
+
+    // 3. In-flight CancelToken cancels action and yields Outcome::Executed(Cancelled).
+    let long_spec = sleep_action(10_000, "cancel-token-inflight");
+    let token = CancelToken::new();
+    let token_trigger = token.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(250));
+        token_trigger.cancel();
+    });
+    let outcome = xqua_daemon::submit_outcome(
+        &home,
+        &long_spec,
+        &SubmitOptions {
+            workdir: &dir,
+            session: "s",
+            checkout: "c",
+            no_cache: true,
+            sandbox: None,
+            read_patch: None,
+            cancel: Some(&token),
+        },
+        &mut |_, _| {},
+    )
+    .expect("cancelled action delivers cancelled result frame");
+    match outcome {
+        Outcome::Executed(rec) => assert_eq!(rec.outcome, ProcessOutcome::Cancelled),
+        Outcome::Replayed(_) => panic!("cancelled result must not be marked Replayed"),
+    }
+}
+
+#[test]
+fn test_daemon_version_mismatch_busy_via_ensure_auto() {
+    let (_dir, home) = fixture("ver-busy-int");
+    let ep = xqua_daemon::endpoint(&home).expect("ep");
+    let mut listener = LocalIpcListener::bind(&ep).expect("bind");
+    let lock = xqua_os::try_lock(&xqua_daemon::lock_path(&home), LockMode::Exclusive)
+        .expect("lock")
+        .expect("free");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
+    let j = thread::spawn(move || {
+        let _lock = lock;
+        while !stop_c.load(Ordering::SeqCst) {
+            if let Ok(Some(mut stream)) = listener.accept_timeout(Duration::from_millis(20)) {
+                let _ = xqua_daemon::read_frame(&mut stream);
+                let _ = xqua_daemon::write_frame(
+                    &mut stream,
+                    &json!({
+                        "type": "welcome",
+                        "v": 1,
+                        "daemon_id": "old-busy",
+                        "daemon_version": "0.4.0",
+                        "proto_min": 1,
+                        "proto_max": 1
+                    }),
+                );
+                let req = xqua_daemon::read_frame(&mut stream).expect("req");
+                assert_eq!(req["type"].as_str(), Some("shutdown"));
+                assert_eq!(req["if_idle"].as_bool(), Some(true));
+                let _ = xqua_daemon::write_frame(
+                    &mut stream,
+                    &json!({
+                        "type": "status",
+                        "daemon_id": "old-busy",
+                        "pid": 1,
+                        "running": 1,
+                        "queued": 0,
+                        "max_jobs": 4,
+                        "stopped": false
+                    }),
+                );
+            }
+        }
+    });
+
+    let cfg = Config {
+        daemon_enabled: true,
+        ..Default::default()
+    };
+    let avail = xqua_daemon::ensure_auto(&home, &cfg);
+    stop.store(true, Ordering::SeqCst);
+    j.join().expect("join");
+    assert_eq!(
+        avail,
+        DaemonAvailability::BusyVersionMismatch {
+            running_version: "0.4.0".to_string(),
+            current_version: env!("CARGO_PKG_VERSION").to_string(),
+        }
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn test_windows_pipe_endpoint_deterministic() {
+    let dir = xqua_test_support::scratch("win-pipe-ep");
+    let p1 = dir.join("HomeOne");
+    let p2 = PathBuf::from(format!(r"\\?\{}\", p1.display()));
+    let p3 = PathBuf::from(p1.to_string_lossy().to_ascii_lowercase());
+    fs::create_dir_all(&p1).expect("mkdir");
+    let host = Host::real();
+    let h1 = Home::resolve(
+        &MapEnv::new().with_var("XQUA_HOME", p1.to_string_lossy()),
+        &host,
+    )
+    .expect("h1");
+    let h2 = Home::resolve(
+        &MapEnv::new().with_var("XQUA_HOME", p2.to_string_lossy()),
+        &host,
+    )
+    .expect("h2");
+    let h3 = Home::resolve(
+        &MapEnv::new().with_var("XQUA_HOME", p3.to_string_lossy()),
+        &host,
+    )
+    .expect("h3");
+    assert_eq!(
+        xqua_daemon::endpoint(&h1).unwrap(),
+        xqua_daemon::endpoint(&h2).unwrap()
+    );
+    assert_eq!(
+        xqua_daemon::endpoint(&h1).unwrap(),
+        xqua_daemon::endpoint(&h3).unwrap()
+    );
 }

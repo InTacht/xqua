@@ -2,8 +2,9 @@
 
 use clap::{Args, Subcommand};
 use serde_json::json;
-use xqua_home::Home;
-use xqua_os::Result;
+use xqua_daemon::DaemonPolicy;
+use xqua_home::{Config, Home};
+use xqua_os::{Host, Result};
 
 use crate::output::Output;
 
@@ -67,7 +68,7 @@ impl DaemonArgs {
 }
 
 /// Run `xqua daemon`.
-pub fn run(home: &Home, args: &DaemonArgs) -> Result<Output> {
+pub fn run(home: &Home, host: &Host<'_>, args: &DaemonArgs) -> Result<Output> {
     match &args.cmd {
         DaemonCmd::Ensure { .. } | DaemonCmd::Start { .. } => {
             xqua_daemon::ensure(home)?;
@@ -76,12 +77,20 @@ pub fn run(home: &Home, args: &DaemonArgs) -> Result<Output> {
                 "running": status.running,
                 "daemon_id": status.daemon_id,
                 "pid": status.pid,
+                "version": status.version,
+                "transport": status.transport,
+                "idle_timeout_secs": status.idle_timeout_secs,
             });
             Ok(Output::new(
                 data,
                 format!(
-                    "running={} daemon_id={} pid={}",
-                    status.running, status.daemon_id, status.pid
+                    "running={} daemon_id={} pid={} version={} transport={} idle_timeout_secs={}",
+                    status.running,
+                    status.daemon_id,
+                    status.pid,
+                    status.version,
+                    status.transport,
+                    status.idle_timeout_secs,
                 ),
             ))
         }
@@ -95,10 +104,32 @@ pub fn run(home: &Home, args: &DaemonArgs) -> Result<Output> {
             ))
         }
         DaemonCmd::Status { .. } => {
+            let config = if home.path("config.toml").exists() {
+                home.config(host)?
+            } else {
+                Config::default()
+            };
+            let auto_start = matches!(
+                xqua_daemon::auto_start_policy(&config),
+                DaemonPolicy::AutoStart
+            );
+            let ci_disabled = xqua_daemon::is_ci();
             let status = if home.run_dir().join("xquad.lock").exists() {
                 xqua_daemon::status(home)?
             } else {
                 xqua_daemon::DaemonStatus::default()
+            };
+            let transport = if status.transport.is_empty() {
+                xqua_daemon::endpoint(home)
+                    .map(|ep| ep.transport_label().to_string())
+                    .unwrap_or_default()
+            } else {
+                status.transport.clone()
+            };
+            let idle_timeout_secs = if status.running {
+                status.idle_timeout_secs
+            } else {
+                config.daemon_idle_timeout_secs
             };
             let data = json!({
                 "running": status.running,
@@ -107,18 +138,32 @@ pub fn run(home: &Home, args: &DaemonArgs) -> Result<Output> {
                 "jobs": status.running_jobs,
                 "queued": status.queued,
                 "max_jobs": status.max_jobs,
+                "version": status.version,
+                "transport": transport,
+                "idle_timeout_secs": idle_timeout_secs,
+                "idle_secs": status.idle_secs,
+                "auto_start": auto_start,
+                "ci_disabled": ci_disabled,
             });
             let human = if status.running {
                 format!(
-                    "running daemon_id={} pid={} jobs={} queued={} max_jobs={}",
+                    "running daemon_id={} pid={} version={} transport={} jobs={} queued={} max_jobs={} idle={}s/{}s auto_start={} ci_disabled={}",
                     status.daemon_id,
                     status.pid,
+                    status.version,
+                    transport,
                     status.running_jobs,
                     status.queued,
-                    status.max_jobs
+                    status.max_jobs,
+                    status.idle_secs,
+                    idle_timeout_secs,
+                    auto_start,
+                    ci_disabled,
                 )
             } else {
-                "not running".to_string()
+                format!(
+                    "not running transport={transport} idle_timeout_secs={idle_timeout_secs} auto_start={auto_start} ci_disabled={ci_disabled}"
+                )
             };
             Ok(Output::new(data, human))
         }

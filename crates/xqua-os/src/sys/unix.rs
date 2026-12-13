@@ -1066,3 +1066,253 @@ pub fn file_stat(path: &Path) -> io::Result<Option<super::FileStat>> {
         Err(error) => Err(error),
     }
 }
+
+/// Configure `command` to run in its own session (`setsid`).
+pub fn configure_detached(command: &mut Command) {
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn verify_peer_euid(stream: &std::os::unix::net::UnixStream) -> io::Result<()> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len as usize != std::mem::size_of::<libc::ucred>() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "daemon.peer_mismatch: truncated SO_PEERCRED",
+        ));
+    }
+    let self_euid = unsafe { libc::geteuid() };
+    if cred.uid != self_euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "daemon.peer_mismatch: peer uid {} != expected {}",
+                cred.uid, self_euid
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+fn verify_peer_euid(stream: &std::os::unix::net::UnixStream) -> io::Result<()> {
+    let mut euid: libc::uid_t = 0;
+    let mut egid: libc::gid_t = 0;
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let self_euid = unsafe { libc::geteuid() };
+    if euid != self_euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "daemon.peer_mismatch: peer uid {} != expected {}",
+                euid, self_euid
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
+fn verify_peer_euid(_stream: &std::os::unix::net::UnixStream) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "peer euid verification unsupported on this Unix target",
+    ))
+}
+
+#[derive(Debug)]
+pub struct UnixIpcListener {
+    listener: std::os::unix::net::UnixListener,
+    path: PathBuf,
+}
+
+impl UnixIpcListener {
+    pub fn bind(endpoint: &crate::ipc::IpcEndpoint) -> io::Result<Self> {
+        use std::os::unix::{
+            ffi::OsStrExt,
+            fs::{DirBuilderExt, PermissionsExt},
+            net::UnixListener,
+        };
+
+        let path = match endpoint {
+            crate::ipc::IpcEndpoint::UnixSocket(path) => path,
+            crate::ipc::IpcEndpoint::NamedPipe(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "named pipes are only supported on Windows",
+                ));
+            }
+        };
+        let path_bytes = path.as_os_str().as_bytes();
+        if path_bytes.is_empty()
+            || path_bytes.contains(&0)
+            || path_bytes.len() > crate::ipc::MAX_UNIX_SOCKET_PATH
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "unix socket path length {} exceeds {} bytes: {}",
+                    path_bytes.len(),
+                    crate::ipc::MAX_UNIX_SOCKET_PATH,
+                    path.display()
+                ),
+            ));
+        }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let listener = UnixListener::bind(path)?;
+        let guard = Self {
+            listener,
+            path: path.to_path_buf(),
+        };
+        std::fs::set_permissions(&guard.path, std::fs::Permissions::from_mode(0o600))?;
+        guard.listener.set_nonblocking(true)?;
+        Ok(guard)
+    }
+
+    pub fn accept_timeout(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> io::Result<Option<UnixIpcStream>> {
+        let timeout_ms = if timeout.is_zero() {
+            0
+        } else {
+            timeout.as_millis().clamp(1, i32::MAX as u128) as libc::c_int
+        };
+        let mut pfd = libc::pollfd {
+            fd: self.listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if rc == 0 {
+            return Ok(None);
+        }
+        match self.listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false)?;
+                verify_peer_euid(&stream)?;
+                Ok(Some(UnixIpcStream { stream }))
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+impl Drop for UnixIpcListener {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[derive(Debug)]
+pub struct UnixIpcStream {
+    stream: std::os::unix::net::UnixStream,
+}
+
+impl UnixIpcStream {
+    pub fn connect(endpoint: &crate::ipc::IpcEndpoint) -> io::Result<Self> {
+        let path = match endpoint {
+            crate::ipc::IpcEndpoint::UnixSocket(path) => path,
+            crate::ipc::IpcEndpoint::NamedPipe(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "named pipes are only supported on Windows",
+                ));
+            }
+        };
+        let stream = std::os::unix::net::UnixStream::connect(path)?;
+        verify_peer_euid(&stream)?;
+        Ok(Self { stream })
+    }
+
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            stream: self.stream.try_clone()?,
+        })
+    }
+
+    pub fn set_read_timeout(&mut self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        self.stream.set_read_timeout(timeout)
+    }
+
+    pub fn pair() -> io::Result<(Self, Self)> {
+        let (a, b) = std::os::unix::net::UnixStream::pair()?;
+        Ok((Self { stream: a }, Self { stream: b }))
+    }
+}
+
+impl io::Read for UnixIpcStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.read(buf)
+    }
+}
+
+impl io::Write for UnixIpcStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+pub type LocalIpcListener = UnixIpcListener;
+pub type LocalIpcStream = UnixIpcStream;
