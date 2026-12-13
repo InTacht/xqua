@@ -173,3 +173,189 @@ fn test_engine_lock_order_shared_store() {
     drop(gate);
     drop(gc);
 }
+
+#[test]
+fn test_fetch_publish_ranks_29_and_40() {
+    let dir = scratch("fetch-publish-ranks");
+    let host = Host::real();
+    let deadline = Some(host.clock.mono_ns() + 5_000_000_000);
+    let crate_lock = dir.join("registry/locks/crate/serde-1.0.0.lock");
+    let roots = dir.join("state/roots.lock");
+    let publish = dir.join("state/roots-publish.lock");
+    let gc = dir.join("cas/gc.lock");
+    let root_lock = dir.join("registry/locks/root/fetch-0123456789abcdef.lock");
+    let cas_obj = dir.join("cas/locks/ab/abcdef");
+
+    // Fetch publish chain: 15x -> 20s -> 29s -> drop 20s -> 40x -> 50x.
+    let g15 = lock_with(
+        host.fs,
+        &crate_lock,
+        LockMode::Exclusive,
+        deadline,
+        host.clock,
+    )
+    .expect("15x");
+    let g20 = lock_with(host.fs, &roots, LockMode::Shared, deadline, host.clock).expect("20s");
+    let g29 = lock_with(host.fs, &publish, LockMode::Shared, deadline, host.clock)
+        .expect("29s after 20s");
+    drop(g20);
+    // Once 20s is dropped, acquiring 20 again while 29s is held must be refused.
+    let err = match lock_with(host.fs, &roots, LockMode::Shared, deadline, host.clock) {
+        Ok(_) => panic!("rank 20 after rank 29 must be refused"),
+        Err(error) => error,
+    };
+    assert_eq!(err.code, "lock.order");
+
+    let g40 = lock_with(
+        host.fs,
+        &root_lock,
+        LockMode::Exclusive,
+        deadline,
+        host.clock,
+    )
+    .expect("40x after 29s");
+    let g50 = lock_with(host.fs, &cas_obj, LockMode::Exclusive, deadline, host.clock)
+        .expect("50x after 40x");
+    drop(g50);
+    drop(g40);
+    drop(g29);
+    drop(g15);
+
+    // GC chain: 20x -> 29x -> 30x.
+    let g20 = lock_with(host.fs, &roots, LockMode::Exclusive, deadline, host.clock).expect("20x");
+    let g29 = lock_with(host.fs, &publish, LockMode::Exclusive, deadline, host.clock)
+        .expect("29x after 20x");
+    let g30 =
+        lock_with(host.fs, &gc, LockMode::Exclusive, deadline, host.clock).expect("30x after 29x");
+    let err = match try_lock_with(host.fs, &publish, LockMode::Shared) {
+        Ok(_) => panic!("rank 29 after rank 30 must be refused"),
+        Err(error) => error,
+    };
+    assert_eq!(err.code, "lock.order");
+    drop(g30);
+    drop(g29);
+    drop(g20);
+
+    // 40x blocks descending 29s, and 50x blocks descending 40x.
+    let g40 = lock_with(
+        host.fs,
+        &root_lock,
+        LockMode::Exclusive,
+        deadline,
+        host.clock,
+    )
+    .expect("40x");
+    let err = match try_lock_with(host.fs, &publish, LockMode::Shared) {
+        Ok(_) => panic!("rank 29 after rank 40 must be refused"),
+        Err(error) => error,
+    };
+    assert_eq!(err.code, "lock.order");
+    drop(g40);
+
+    let g50 = lock_with(host.fs, &cas_obj, LockMode::Exclusive, deadline, host.clock).expect("50x");
+    let err = match try_lock_with(host.fs, &root_lock, LockMode::Exclusive) {
+        Ok(_) => panic!("rank 40 after rank 50 must be refused"),
+        Err(error) => error,
+    };
+    assert_eq!(err.code, "lock.order");
+    drop(g50);
+}
+
+#[test]
+fn test_lock_with_no_starvation_under_tight_loop_contention() {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    let dir = scratch("no-starvation");
+    let path = dir.join("contended.lock");
+    let acquired = Arc::new(AtomicBool::new(false));
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let holder_path = path.clone();
+    let holder_acquired = Arc::clone(&acquired);
+
+    let holder = std::thread::spawn(move || {
+        let host = Host::real();
+        let start = Instant::now();
+        let mut hold = lock_with(
+            host.fs,
+            &holder_path,
+            LockMode::Exclusive,
+            Some(host.clock.mono_ns() + 5_000_000_000),
+            host.clock,
+        )
+        .expect("initial hold");
+        ready_tx.send(()).expect("ready");
+        while !holder_acquired.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+            drop(hold);
+            std::thread::yield_now();
+            hold = lock_with(
+                host.fs,
+                &holder_path,
+                LockMode::Exclusive,
+                Some(host.clock.mono_ns() + 5_000_000_000),
+                host.clock,
+            )
+            .expect("reacquire");
+        }
+        drop(hold);
+    });
+
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("holder ready");
+    let host = Host::real();
+    let waiter_guard = lock_with(
+        host.fs,
+        &path,
+        LockMode::Exclusive,
+        Some(host.clock.mono_ns() + 5_000_000_000),
+        host.clock,
+    )
+    .expect("waiter must not starve under tight-loop contention");
+    acquired.store(true, Ordering::Release);
+    drop(waiter_guard);
+    holder.join().expect("holder");
+}
+
+#[test]
+fn test_lock_with_timeout_cleanup_leaves_zero_leaked_lock() {
+    use std::time::{Duration, Instant};
+
+    let dir = scratch("timeout-cleanup");
+    let path = dir.join("timeout.lock");
+    let host = Host::real();
+    let held = try_lock_with(host.fs, &path, LockMode::Exclusive)
+        .expect("try")
+        .expect("lock free");
+    let error = match lock_with(
+        host.fs,
+        &path,
+        LockMode::Exclusive,
+        Some(host.clock.mono_ns() + 80_000_000),
+        host.clock,
+    ) {
+        Ok(_) => panic!("contended lock must time out"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code, "lock.timeout");
+    drop(held);
+
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(guard) = try_lock_with(host.fs, &path, LockMode::Exclusive).expect("try") {
+            drop(guard);
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "timed-out lock_with leaked an active lock after holder release"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}

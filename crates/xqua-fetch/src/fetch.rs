@@ -42,7 +42,7 @@ pub struct FetchOptions {
     pub refresh: bool,
     /// `--jobs`.
     pub jobs: Option<u32>,
-    /// `--no-retain` publishes without rank 20 and may be collected by GC.
+    /// `--no-retain` publishes without root locks (ranks 20, 29, 40) and may be collected by GC.
     pub no_retain: bool,
 }
 
@@ -207,6 +207,9 @@ fn execute(
         .ok_or_else(|| Error::operational("lock.parse", "Cargo.lock has a non-UTF-8 path"))?;
     let root_id = xqua_eco_rust::ids::lock_root_id(canonical_text);
     let root_path = home.path("state/roots").join(format!("fetch-{root_id}"));
+    let root_lock_path = home
+        .path("registry/locks/root")
+        .join(format!("fetch-{root_id}.lock"));
 
     let packages = registry_packages(&lock);
     let cas = Cas::new(home, host);
@@ -332,6 +335,7 @@ fn execute(
                             item,
                             options,
                             &root_path,
+                            &root_lock_path,
                             changed_flag,
                         ) {
                             Ok(outcome) => {
@@ -376,21 +380,32 @@ fn execute(
     }
 
     // Cached packages may still be missing from the root (a first run after a
-    // crash, or a fresh lock path). Read the current root without a lock; take
-    // rank 20 once only when a desired tree is actually absent.
+    // crash, or a fresh lock path). Read the current root without a lock; enter
+    // the publish gate (20s -> 29s -> drop 20s) and take rank 40 once only
+    // when a desired tree is actually absent.
     let root_keys = read_root(host, &root_path)?;
     if !options.no_retain && desired_trees.iter().any(|tree| !root_keys.contains(tree)) {
-        let _roots = lock_with(
+        let _publish = acquire_publish_gate(host, home)?;
+        let home = &home.renew_lock_deadline(host.clock.mono_ns());
+        let _root_lock = lock_with(
             host.fs,
-            &home.path("state/roots.lock"),
+            &root_lock_path,
             LockMode::Exclusive,
-            home.renew_lock_deadline(host.clock.mono_ns())
-                .lock_deadline_ns(),
+            home.lock_deadline_ns(),
             host.clock,
         )?;
         let mut keys = read_root(host, &root_path)?;
         let mut changed_root = false;
         for tree in &desired_trees {
+            if keys.contains(tree) {
+                continue;
+            }
+            if !cas.key_exists(tree)? {
+                return Err(Error::operational(
+                    "cas.root_missing",
+                    format!("{tree} is not in the store"),
+                ));
+            }
             if keys.insert(tree.clone()) {
                 changed_root = true;
             }
@@ -501,8 +516,56 @@ impl Drop for StagingGuard<'_> {
     }
 }
 
-/// Fetch one package under rank 15 (download and extraction) and rank 20 (the
-/// short publish window). The index lock at rank 24 is taken and released
+fn acquire_publish_gate(host: &Host<'_>, home: &Home) -> Result<Box<dyn xqua_os::LockHandle>> {
+    let home = home.renew_lock_deadline(host.clock.mono_ns());
+    let roots = lock_with(
+        host.fs,
+        &home.path("state/roots.lock"),
+        LockMode::Shared,
+        home.lock_deadline_ns(),
+        host.clock,
+    )?;
+    let home = home.renew_lock_deadline(host.clock.mono_ns());
+    let publish = lock_with(
+        host.fs,
+        &home.path("state/roots-publish.lock"),
+        LockMode::Shared,
+        home.lock_deadline_ns(),
+        host.clock,
+    )?;
+    drop(roots);
+    Ok(publish)
+}
+
+fn insert_root_tree(
+    host: &Host<'_>,
+    home: &Home,
+    root_path: &Path,
+    root_lock_path: &Path,
+    tree: &str,
+) -> Result<()> {
+    let home = &home.renew_lock_deadline(host.clock.mono_ns());
+    let root_lock = lock_with(
+        host.fs,
+        root_lock_path,
+        LockMode::Exclusive,
+        home.lock_deadline_ns(),
+        host.clock,
+    )?;
+    let mut keys = read_root(host, root_path)?;
+    if keys.insert(tree.to_string()) {
+        write_root(host, home, root_path, &keys)?;
+    }
+    drop(root_lock);
+    host.fp
+        .check("fetch.publish.after_root")
+        .map_err(Error::from_fault)?;
+    Ok(())
+}
+
+/// Fetch one package under rank 15 (download and extraction), the parallel
+/// publish gate (`20s -> 29s -> drop 20s`), and per-root rank 40 (`read_root ->
+/// insert -> write_root`). The index lock at rank 24 is taken and released
 /// inside [`get_resource`] before rank 20 is acquired.
 #[allow(clippy::too_many_arguments)]
 fn fetch_one(
@@ -517,6 +580,7 @@ fn fetch_one(
     item: &PlanItem,
     options: &FetchOptions,
     root_path: &Path,
+    root_lock_path: &Path,
     changed_flag: &AtomicBool,
 ) -> Result<Outcome> {
     // `--lock-timeout` bounds one wait, not the whole fetch: the deadline is
@@ -641,24 +705,22 @@ fn fetch_one(
             &Limits::default(),
         )?
     };
-    // Rank 20: the short publish window only. Blobs, tree, record, and root.
-    let home = &home.renew_lock_deadline(host.clock.mono_ns());
-    let _roots = if options.no_retain {
+    // Parallel publish gate: acquire 20s -> 29s -> drop 20s so parallel
+    // workers publish CAS blobs/trees/records concurrently while honoring GC's
+    // 20x turnstile and 29x drain.
+    let _publish = if options.no_retain {
         None
     } else {
-        Some(lock_with(
-            host.fs,
-            &home.path("state/roots.lock"),
-            LockMode::Exclusive,
-            home.lock_deadline_ns(),
-            host.clock,
-        )?)
+        Some(acquire_publish_gate(host, home)?)
     };
     let home = &home.renew_lock_deadline(host.clock.mono_ns());
     let cas = &Cas::new(home, host);
-    // Re-check under rank 20: another process may have published after this
+    // Re-check under (15x, 29s): another process may have published after this
     // row was planned.
     if let Some(tree) = record_hit(host, cas, &item.record_path, package)? {
+        if !options.no_retain {
+            insert_root_tree(host, home, root_path, root_lock_path, &tree)?;
+        }
         return Ok(Outcome::hit(tree));
     }
     // From here a failure may already have written blobs, so the run counts
@@ -689,15 +751,9 @@ fn fetch_one(
         .check("fetch.publish.after_record")
         .map_err(Error::from_fault)?;
     if !options.no_retain {
-        // Re-read the root under our rank-20 hold so a concurrent writer's
-        // keys are never dropped.
-        let mut keys = read_root(host, root_path)?;
-        keys.insert(tree.as_str().to_string());
-        write_root(host, home, root_path, &keys)?;
-        host.fp
-            .check("fetch.publish.after_root")
-            .map_err(Error::from_fault)?;
+        insert_root_tree(host, home, root_path, root_lock_path, tree.as_str())?;
     }
+    drop(_publish);
     drop(guard);
     host.fp
         .check("fetch.publish.after_staging_removal")

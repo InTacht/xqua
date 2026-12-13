@@ -63,6 +63,7 @@ pub const HOME_DIRS: &[&str] = &[
     "registry/tmp",
     "registry/locks/index",
     "registry/locks/crate",
+    "registry/locks/root",
     "pkgs",
     "toolchains",
     "state/roots",

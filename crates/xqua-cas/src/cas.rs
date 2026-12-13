@@ -1320,9 +1320,10 @@ impl<'a> Cas<'a> {
 
     /// Mark initially reachable keys from roots, trees, and evidence.
     ///
-    /// `state/roots.lock` is held Shared for the whole sweep, so roots and
-    /// their trees are read once; evidence can append under rank 80 mid-sweep
-    /// and is checked incrementally via `GcMarkState::refresh_evidence`.
+    /// `state/roots.lock` and `state/roots-publish.lock` are held Exclusive for
+    /// the whole sweep, so roots and their trees are frozen once; evidence can
+    /// append under rank 80 mid-sweep and is checked incrementally via
+    /// `GcMarkState::refresh_evidence`.
     fn mark_initial(&self) -> Result<GcMarkState> {
         let fs = self.host.fs;
         let mut state = GcMarkState::default();
@@ -1356,7 +1357,14 @@ impl<'a> Cas<'a> {
         let _roots = lock_with(
             fs,
             &self.home.path("state/roots.lock"),
-            LockMode::Shared,
+            LockMode::Exclusive,
+            self.wait_deadline(),
+            self.host.clock,
+        )?;
+        let _roots_publish = lock_with(
+            fs,
+            &self.home.path("state/roots-publish.lock"),
+            LockMode::Exclusive,
             self.wait_deadline(),
             self.host.clock,
         )?;
@@ -1395,7 +1403,7 @@ impl<'a> Cas<'a> {
                 }
                 if let Some(_lock) = try_lock_with(fs, &self.lock_path(&key), LockMode::Exclusive)?
                 {
-                    // Roots are frozen for the whole sweep (shared rank 20),
+                    // Roots are frozen for the whole sweep (exclusive ranks 20 and 29),
                     // but an evidence append takes only the rank-80 log lock
                     // and can land mid-sweep. Incrementally check newly added
                     // evidence after taking the candidate lock so any durable
