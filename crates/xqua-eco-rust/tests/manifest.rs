@@ -566,10 +566,11 @@ fn test_resolve_manifest_path_validation() {
     let other = write(&ws, "Other.toml", "[package]\nname = \"x\"\n");
     fs::create_dir_all(ws.join("dir_named/Cargo.toml")).expect("dir named Cargo.toml");
 
+    let canon = |p: &Path| xqua_os::simplify_windows_verbatim(fs::canonicalize(p).expect("canon"));
     let host = Host::real();
     let canon_mp = manifest::resolve_manifest_path(&host, &ws, Path::new("Cargo.toml"))
         .expect("relative Cargo.toml");
-    assert_eq!(canon_mp, fs::canonicalize(&mp).expect("canon"));
+    assert_eq!(canon_mp, canon(&mp));
 
     let canon_abs = manifest::resolve_manifest_path(&host, Path::new("/nonexistent"), &mp)
         .expect("absolute Cargo.toml");
@@ -751,10 +752,8 @@ fn test_relative_to_and_bounded_toolchain_discovery() {
     let sub = repo.join("crates/gpui");
     fs::create_dir_all(&sub).expect("sub");
 
-    assert_eq!(
-        toolchain::find_git_root(&host, &sub),
-        Some(fs::canonicalize(&repo).expect("canon repo"))
-    );
+    let canon = |p: &Path| xqua_os::simplify_windows_verbatim(fs::canonicalize(p).expect("canon"));
+    assert_eq!(toolchain::find_git_root(&host, &sub), Some(canon(&repo)));
     // No toolchain inside [sub ..= repo] -> returns sub unchanged (never reads base/rust-toolchain.toml).
     assert_eq!(toolchain::discover_toolchain_dir(&host, &sub, &repo), sub);
 
@@ -766,7 +765,7 @@ fn test_relative_to_and_bounded_toolchain_discovery() {
     );
     assert_eq!(
         toolchain::discover_toolchain_dir(&host, &sub, &repo),
-        fs::canonicalize(&repo).expect("canon repo")
+        canon(&repo)
     );
 
     // Sub-workspace toolchain takes precedence over repo root.
@@ -777,7 +776,7 @@ fn test_relative_to_and_bounded_toolchain_discovery() {
     );
     assert_eq!(
         toolchain::discover_toolchain_dir(&host, &sub, &repo),
-        fs::canonicalize(&sub).expect("canon sub")
+        canon(&sub)
     );
 
     // Gitfile worktree root is also detected by find_git_root.
@@ -786,6 +785,6 @@ fn test_relative_to_and_bounded_toolchain_discovery() {
     fs::create_dir_all(wt.join("sub")).expect("wt sub");
     assert_eq!(
         toolchain::find_git_root(&host, &wt.join("sub")),
-        Some(fs::canonicalize(&wt).expect("canon wt"))
+        Some(canon(&wt))
     );
 }
