@@ -22,7 +22,7 @@ use xqua_build::{
 use xqua_cas::{BlobKey, Cas, TreeHash, validate_tree_entry_path};
 use xqua_home::Home;
 use xqua_mcp::truncate_utf8;
-use xqua_os::{Error, Host, Result};
+use xqua_os::{Error, Host, ReadPatchMode, Result};
 use xqua_record::EventLog;
 use xqua_workspace::{
     TaskSpec, Workspaces, glob_match, render_task_template, validate_task_param_value,
@@ -79,6 +79,9 @@ pub enum TaskCmd {
         /// Maximum parallel tasks per wave (1..=256).
         #[arg(short = 'j', long = "jobs", value_name = "N")]
         jobs: Option<u32>,
+        /// Input verification mode: auto, require, or off.
+        #[arg(long = "read-patch", value_name = "MODE")]
+        read_patch: Option<String>,
         /// Print the JSON envelope.
         #[arg(long)]
         json: bool,
@@ -125,6 +128,7 @@ pub struct TaskRunRequest<'a> {
     pub dry_run: bool,
     pub no_cache: bool,
     pub jobs: Option<u32>,
+    pub read_patch: Option<ReadPatchMode>,
     pub json: bool,
     pub excerpt_budget: usize,
 }
@@ -142,6 +146,7 @@ struct TaskContext {
     ws_root: PathBuf,
     tasks: Vec<TaskSpec>,
     protected_globs: Vec<String>,
+    ws_build_read_patch: Option<ReadPatchMode>,
     context: Context,
 }
 
@@ -171,8 +176,18 @@ pub fn run(home: &Home, host: &Host<'_>, args: &TaskArgs) -> Result<TaskRunOutpu
             dry_run,
             no_cache,
             jobs,
+            read_patch,
             json,
         } => {
+            let cli_read_patch = match read_patch {
+                Some(text) => Some(ReadPatchMode::parse(text).ok_or_else(|| {
+                    Error::usage(
+                        "run.bad_read_patch",
+                        "read-patch must be auto, require, or off",
+                    )
+                })?),
+                None => None,
+            };
             let parsed_params = resolve_cli_params(params)?;
             let detail = run_task_in(
                 home,
@@ -184,6 +199,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &TaskArgs) -> Result<TaskRunOutpu
                     dry_run: *dry_run,
                     no_cache: *no_cache,
                     jobs: *jobs,
+                    read_patch: cli_read_patch,
                     json: *json,
                     excerpt_budget: DEFAULT_EXCERPT_CAP_BYTES,
                 },
@@ -278,6 +294,7 @@ fn resolve_task_workspace(
             ws_root,
             tasks: ws.tasks,
             protected_globs: rec.protected_globs.clone(),
+            ws_build_read_patch: ws.build.read_patch,
             context,
         });
     }
@@ -309,6 +326,7 @@ fn resolve_task_workspace(
                     ws_root: dir,
                     tasks: cfg.tasks,
                     protected_globs: cfg.scope.protected,
+                    ws_build_read_patch: cfg.build.read_patch,
                     context,
                 });
             }
@@ -878,6 +896,7 @@ pub fn run_task_in(
                     "outputs": t.outputs,
                     "sandbox": t.sandbox.as_str(),
                     "network": t.network,
+                    "read_patch": req.read_patch.or(t.read_patch).or(tc.ws_build_read_patch).unwrap_or(config.build_read_patch).as_str(),
                     "state": "dry_run",
                 }));
             }
@@ -977,6 +996,7 @@ pub fn run_task_in(
                             wave_len,
                             &req,
                             &budget,
+                            config.build_read_patch,
                             &session_id,
                             &actor,
                             &subject,
@@ -1136,6 +1156,7 @@ fn run_worker_guarded(
     wave_len: usize,
     req: &TaskRunRequest<'_>,
     budget: &Budget,
+    config_read_patch: ReadPatchMode,
     session_id: &str,
     actor: &xqua_record::Actor,
     subject: &xqua_record::Subject,
@@ -1159,6 +1180,7 @@ fn run_worker_guarded(
             wave_len,
             req,
             budget,
+            config_read_patch,
             session_id,
             actor,
             subject,
@@ -1193,6 +1215,7 @@ fn execute_single_task(
     wave_len: usize,
     req: &TaskRunRequest<'_>,
     budget: &Budget,
+    config_read_patch: ReadPatchMode,
     session_id: &str,
     actor: &xqua_record::Actor,
     subject: &xqua_record::Subject,
@@ -1244,6 +1267,11 @@ fn execute_single_task(
             outputs: rendered.output_rels.clone(),
         };
 
+        let effective_read_patch = req
+            .read_patch
+            .or(task.read_patch)
+            .or(tc.ws_build_read_patch)
+            .unwrap_or(config_read_patch);
         let outcome = scheduler.execute(RunRequest {
             spec: spec.clone(),
             workdir: tc.ws_root.clone(),
@@ -1257,6 +1285,9 @@ fn execute_single_task(
             inherit: Vec::new(),
             sink: sink_box,
             sandbox,
+            read_patch: effective_read_patch,
+            read_patch_allowed_ro: Vec::new(),
+            read_patch_root: None,
         })?;
 
         let (mut redacted_stdout, mut redacted_stderr) = finish_sink_state(sink_state);
@@ -1331,6 +1362,10 @@ fn execute_single_task(
             "evidence": evidence_id,
             "duration_ms": record.duration_ms,
             "sandbox": sandbox_label,
+            "read_patch_status": record.read_patch_status,
+            "read_patch_backend": record.read_patch_backend,
+            "read_patch_blob": record.read_patch_blob,
+            "read_patch_entries": record.read_patch_entries,
             "stdout_blob": record.stdout_blob,
             "stderr_blob": record.stderr_blob,
         });
@@ -1709,6 +1744,30 @@ fn restore_output_tree(
         let bytes = cas.get_blob(&entry.blob)?;
         let dst = ws_root.join(&entry.path);
         let mode = if entry.exec { 0o755 } else { 0o644 };
+        let already_matches = match xqua_os::file_stat(&dst) {
+            Ok(Some(st)) if !st.is_dir && !st.is_symlink && st.size == bytes.len() as u64 => {
+                let mode_ok = {
+                    #[cfg(unix)]
+                    {
+                        (st.mode & 0o777) == mode
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        true
+                    }
+                };
+                mode_ok
+                    && host
+                        .fs
+                        .read(&dst)
+                        .ok()
+                        .is_some_and(|existing| existing == bytes)
+            }
+            _ => false,
+        };
+        if already_matches {
+            continue;
+        }
         xqua_os::atomic_write_mode(host.fs, &home.cas_tmp(), &dst, &bytes, mode)
             .map_err(|e| Error::from_io("task.restore", e))?;
         host.fs
@@ -1878,6 +1937,7 @@ mod tests {
             side_effect: false,
             network: false,
             sandbox: SandboxMode::Auto,
+            read_patch: None,
             params: Vec::new(),
         }
     }

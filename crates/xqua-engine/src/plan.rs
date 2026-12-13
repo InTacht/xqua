@@ -22,7 +22,7 @@ use xqua_eco_rust::{
     cfg::{Cfg, Platform, parse_cfg_list},
 };
 use xqua_home::{Config, Home};
-use xqua_os::{Error, Host, Result, replace_unsynced};
+use xqua_os::{Error, Host, ReadPatchMode, Result, replace_unsynced};
 
 use crate::{
     EngineArgs,
@@ -83,6 +83,8 @@ pub struct EnginePlan {
     pub(crate) write_plan_cache: bool,
     /// Digest of [`EnginePlan::cfgs`], part of the plan-cache key.
     pub(crate) cfgs_digest: String,
+    /// Effective ReadPatch verification mode (`args.read_patch` or `config.build_read_patch`).
+    pub(crate) read_patch: ReadPatchMode,
 }
 
 impl EnginePlan {
@@ -134,6 +136,11 @@ impl EnginePlan {
     /// The parsed arguments.
     pub fn args(&self) -> &EngineArgs {
         &self.args
+    }
+
+    /// Resolved ReadPatch mode.
+    pub fn read_patch_mode(&self) -> ReadPatchMode {
+        self.read_patch
     }
 
     /// Uplift directory: `<root>/target/<target>/<profile-dir>` when `--target`
@@ -387,6 +394,7 @@ pub fn plan(
         .toolchain
         .rustc
         .with_file_name(format!("rustdoc{}", std::env::consts::EXE_SUFFIX));
+    let read_patch = args.read_patch.unwrap_or(config.build_read_patch);
     Ok(EnginePlan {
         args: args.clone(),
         ctx: ctx.clone(),
@@ -411,6 +419,7 @@ pub fn plan(
         registry_manifests,
         write_plan_cache,
         cfgs_digest,
+        read_patch,
     })
 }
 

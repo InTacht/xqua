@@ -1,0 +1,1940 @@
+//! Canonical `ReadPatch` capture normalization, symlink containment,
+//! directory-listing hashing, and Phase-2 replay verification.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ffi::{OsStr, OsString},
+    fs::File,
+    io,
+    path::{Component, Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+use xqua_cas::hash::{DOMAIN_BLOB, hash_stream, hex_encode};
+use xqua_os::{
+    Error, FileStat, RawTraceEvent, RawTraceKind, ReadPatchBackend, ReadPatchMode, ReadPatchStatus,
+    Result, TraceOutcome, TraceSetupErrorKind, file_stat,
+};
+
+use crate::action::RelPath;
+
+/// Current canonical `ReadPatch` schema version.
+pub const READ_PATCH_VERSION: u32 = 1;
+/// Maximum normalized workspace entries before failing closed as `Truncated`.
+pub const MAX_READPATCH_ENTRIES: usize = 8_192;
+/// Maximum symlink traversal depth before treating a path as uncontained.
+pub const MAX_SYMLINK_DEPTH: usize = 40;
+/// Maximum entries in a single directory listing digest before `Truncated`.
+pub const MAX_DIR_ENTRIES_HASH: usize = 65_536;
+/// Domain separation prefix for `hash_dir_listing`.
+pub const READPATCH_DIR_DOMAIN: &str = "xqua/readpatch-dir/v1";
+/// Same-device racy window margin (1 s, matching `xqua-engine/src/clock.rs`).
+pub const MARGIN_NS: i128 = 1_000_000_000;
+/// Cross-device racy window margin (2 s ceiling for cross-FS clock skew).
+pub const CROSS_DEV_MARGIN_NS: i128 = 2_000_000_000;
+
+const SYSTEM_TREES: &[&str] = &[
+    "/usr", "/lib", "/lib64", "/lib32", "/bin", "/sbin", "/etc", "/proc", "/sys", "/dev", "/run",
+    "/var/run",
+];
+const KERNEL_PSEUDO_FS: &[&str] = &["/proc", "/sys", "/dev"];
+
+/// Canonical observed input set for one traced execution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadPatch {
+    /// Schema version (`1`).
+    pub v: u32,
+    /// Backend label (`"seccomp-trace-v1"`).
+    pub backend: String,
+    /// Normalized entries sorted strictly by `(path, kind_discriminant)`.
+    pub entries: Vec<ReadPatchEntry>,
+    /// True when a non-system read escaped `root` or hit a special file/loop.
+    #[serde(default)]
+    pub outside_root: bool,
+    /// True when any observed file, directory, or symlink fell inside the
+    /// pre-spawn racy modification window.
+    #[serde(default)]
+    pub racy: bool,
+}
+
+/// One normalized observed filesystem fact relative to the action root.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ReadPatchEntry {
+    /// Existing regular file content digest (`xqua/blob/v1`).
+    File { path: String, blob: String },
+    /// Observed non-existent path (`ENOENT` / `ENOTDIR` probe).
+    Absent { path: String },
+    /// Observed directory listing (`getdents*`) digest (`xqua/readpatch-dir/v1`).
+    Dir { path: String, digest: String },
+    /// Directory existence observation without listing (`stat` / `chdir`).
+    DirExists { path: String },
+    /// Observed symlink relative path and raw `readlink` target string.
+    Symlink { path: String, target: String },
+}
+
+impl ReadPatchEntry {
+    /// Relative path carried by this entry.
+    pub fn path(&self) -> &str {
+        match self {
+            ReadPatchEntry::File { path, .. }
+            | ReadPatchEntry::Absent { path }
+            | ReadPatchEntry::Dir { path, .. }
+            | ReadPatchEntry::DirExists { path }
+            | ReadPatchEntry::Symlink { path, .. } => path,
+        }
+    }
+
+    fn kind_discriminant(&self) -> u8 {
+        match self {
+            ReadPatchEntry::File { .. } => 0,
+            ReadPatchEntry::Absent { .. } => 1,
+            ReadPatchEntry::Dir { .. } => 2,
+            ReadPatchEntry::DirExists { .. } => 3,
+            ReadPatchEntry::Symlink { .. } => 4,
+        }
+    }
+
+    fn payload(&self) -> &str {
+        match self {
+            ReadPatchEntry::File { blob, .. } => blob,
+            ReadPatchEntry::Dir { digest, .. } => digest,
+            ReadPatchEntry::Symlink { target, .. } => target,
+            ReadPatchEntry::Absent { .. } | ReadPatchEntry::DirExists { .. } => "",
+        }
+    }
+}
+
+impl Ord for ReadPatchEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.path(), self.kind_discriminant(), self.payload()).cmp(&(
+            other.path(),
+            other.kind_discriminant(),
+            other.payload(),
+        ))
+    }
+}
+
+impl PartialOrd for ReadPatchEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Result of verifying a stored `ReadPatch` against current filesystem state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadPatchVerification {
+    /// Every recorded entry matches current state and the capture is clean.
+    Fresh,
+    /// At least one entry changed or the capture itself cannot be trusted.
+    Stale { reason: String },
+}
+
+/// Result of hashing a single-level directory listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirDigestResult {
+    /// Sorted `(name, kind_tag)` BLAKE3 digest under [`READPATCH_DIR_DOMAIN`].
+    Digest(String),
+    /// Directory exceeded [`MAX_DIR_ENTRIES_HASH`].
+    Truncated,
+}
+
+/// Pre-spawn sentinel `(dev, mtime_ns)` and wall-clock `t0_wall_ns` for racy checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureClock {
+    /// Filesystem device id of the pre-spawn sentinel.
+    pub dev: u64,
+    /// Filesystem mtime of the pre-spawn sentinel (`0` if unavailable).
+    pub mtime_ns: i128,
+    /// Wall clock nanoseconds captured just before spawn.
+    pub t0_wall_ns: i128,
+}
+
+/// Configuration for normalizing raw trace events into a canonical [`ReadPatch`].
+pub struct NormalizeConfig<'a> {
+    /// Canonical root against which workspace/package entries are relativized
+    /// (`read_patch_root`, defaulting to `workdir`).
+    pub root: &'a Path,
+    /// Scratch `TMPDIR` excluded from workspace entries and external alerts.
+    pub scratch_dir: &'a Path,
+    /// `$XQUA_HOME` root excluded from workspace entries and external alerts.
+    pub home_root: &'a Path,
+    /// Declared output paths (relative to `root` or absolute) excluded as self-produced.
+    pub exclude_under_root: &'a [PathBuf],
+    /// Additional allowed read-only external prefixes that do not trigger `outside_root`.
+    pub allowed_external_ro: &'a [PathBuf],
+    /// Pre-spawn `Option<FileStat>` map for declared output ancestor directories
+    /// under `root`: `Some(st)` when the directory existed before spawn, or
+    /// `None` when a strict subdirectory ancestor (`!= "."`) did not yet exist.
+    pub pre_output_parent_stats: &'a BTreeMap<String, Option<FileStat>>,
+    /// Pre-spawn sentinel and wall-clock timestamps for racy checks.
+    pub t0: CaptureClock,
+}
+
+/// Materialized trace capture ready for CAS storage and `ResultRecord` persistence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturedReadPatch {
+    /// Resulting status (`verified`, `untraced`, `truncated`, `off`).
+    pub status: ReadPatchStatus,
+    /// Backend that produced the capture.
+    pub backend: ReadPatchBackend,
+    /// Canonical patch when `status == ReadPatchStatus::Verified`.
+    pub patch: Option<ReadPatch>,
+    /// Diagnostic detail when untraced or truncated.
+    pub detail: String,
+}
+
+/// Action to take for a Phase-1 cache hit given stored `read_patch_status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayPolicy {
+    /// Replay without checking a `ReadPatch` blob.
+    SkipPhase2,
+    /// Load and verify the stored `ReadPatch` blob before replaying.
+    VerifyBlob,
+    /// Do not replay; re-execute (or fail closed under `Require`).
+    MustReexecute,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ObservedFlags {
+    path: bool,
+    dir: bool,
+}
+
+#[derive(Clone)]
+enum PathStep {
+    Prefix(OsString),
+    Root,
+    Cur,
+    Parent,
+    Normal(OsString),
+}
+
+/// Collect pre-spawn `Option<FileStat>` snapshots for every ancestor directory
+/// (under `root`) of each declared output relative to `workdir` (`Some(st)` when
+/// an existing non-symlink directory, `None` when a missing strict subdirectory).
+pub fn collect_output_parent_stats(
+    root: &Path,
+    workdir: &Path,
+    outputs: &[RelPath],
+) -> BTreeMap<String, Option<FileStat>> {
+    let mut out_stats = BTreeMap::new();
+    if outputs.is_empty() {
+        return out_stats;
+    }
+    let canonical_root = canonicalize_lenient(root);
+    for rel in outputs {
+        let mut cur = canonicalize_lenient(&workdir.join(rel.as_str()));
+        while let Some(parent) = cur.parent() {
+            let parent_buf = parent.to_path_buf();
+            if !path_is_inside(&parent_buf, &canonical_root) {
+                break;
+            }
+            if let Ok(rel_parent) = parent_buf.strip_prefix(&canonical_root)
+                && let Some(rel_str) = rel_to_slash_utf8(rel_parent)
+                && !out_stats.contains_key(&rel_str)
+            {
+                match file_stat(&parent_buf) {
+                    Ok(Some(st)) if st.is_dir && !st.is_symlink => {
+                        out_stats.insert(rel_str, Some(st));
+                    }
+                    Ok(None) if rel_str != "." => {
+                        out_stats.insert(rel_str, None);
+                    }
+                    _ => {}
+                }
+            }
+            if parent_buf == canonical_root {
+                break;
+            }
+            cur = parent_buf;
+        }
+    }
+    out_stats
+}
+
+/// Normalize raw trace events against `cfg`, materialize file/dir hashes and
+/// absent entries, and enforce symlink containment, racy window, and
+/// [`MAX_READPATCH_ENTRIES`].
+pub fn materialize_read_patch(
+    outcome: TraceOutcome,
+    mode: ReadPatchMode,
+    cfg: &NormalizeConfig<'_>,
+) -> Result<CapturedReadPatch> {
+    let events_and_backend = match outcome {
+        TraceOutcome::Off => {
+            return Ok(CapturedReadPatch {
+                status: ReadPatchStatus::Off,
+                backend: ReadPatchBackend::Off,
+                patch: None,
+                detail: String::new(),
+            });
+        }
+        TraceOutcome::Untraced { backend, reason } => {
+            return Ok(CapturedReadPatch {
+                status: ReadPatchStatus::Untraced,
+                backend,
+                patch: None,
+                detail: reason,
+            });
+        }
+        TraceOutcome::Truncated { backend, reason } => {
+            return Ok(CapturedReadPatch {
+                status: ReadPatchStatus::Truncated,
+                backend,
+                patch: None,
+                detail: reason,
+            });
+        }
+        TraceOutcome::Aborted { reason } => {
+            let backend = if cfg!(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )) {
+                ReadPatchBackend::SeccompTraceV1
+            } else {
+                ReadPatchBackend::Unsupported
+            };
+            return Ok(CapturedReadPatch {
+                status: ReadPatchStatus::Truncated,
+                backend,
+                patch: None,
+                detail: reason,
+            });
+        }
+        TraceOutcome::SetupError {
+            kind,
+            errno,
+            reason,
+        } => {
+            return Err(map_setup_error(kind, errno, &reason));
+        }
+        TraceOutcome::Captured { backend, events } => (backend, events),
+    };
+
+    if mode == ReadPatchMode::Off {
+        return Ok(CapturedReadPatch {
+            status: ReadPatchStatus::Off,
+            backend: ReadPatchBackend::Off,
+            patch: None,
+            detail: String::new(),
+        });
+    }
+
+    let (backend, events) = events_and_backend;
+    let canonical_root = canonicalize_lenient(cfg.root);
+    let lexical_root = lexical_normalize_abs(cfg.root);
+    let scratch_prefixes = expand_prefixes(&[cfg.scratch_dir]);
+    let home_prefixes = expand_prefixes(&[cfg.home_root]);
+    let exclude_prefixes = expand_root_excludes(cfg.root, &canonical_root, cfg.exclude_under_root);
+    let allowed_ro_prefixes = expand_allowed_ro(&canonical_root, cfg.allowed_external_ro);
+
+    let mut observed_symlinks: BTreeMap<String, (String, FileStat)> = BTreeMap::new();
+    let mut observed_paths: BTreeMap<String, ObservedFlags> = BTreeMap::new();
+    let mut outside_root = false;
+
+    for event in events {
+        match process_raw_event(
+            &event,
+            &canonical_root,
+            &lexical_root,
+            &scratch_prefixes,
+            &home_prefixes,
+            &exclude_prefixes,
+            &allowed_ro_prefixes,
+            &mut observed_symlinks,
+            &mut observed_paths,
+        ) {
+            Ok(escaped) => {
+                if escaped {
+                    outside_root = true;
+                }
+            }
+            Err(TruncateReason::NonUtf8Path) => {
+                return Ok(CapturedReadPatch {
+                    status: ReadPatchStatus::Truncated,
+                    backend,
+                    patch: None,
+                    detail: "non_utf8_path".to_string(),
+                });
+            }
+        }
+    }
+
+    let mut entries = Vec::with_capacity(observed_symlinks.len() + observed_paths.len());
+    let mut racy = false;
+
+    for (rel_path, (target, st)) in observed_symlinks {
+        if entries.len() >= MAX_READPATCH_ENTRIES {
+            return Ok(truncated_capture(backend, "entry_cap"));
+        }
+        if stat_is_racy(&st, cfg.t0) {
+            racy = true;
+        }
+        entries.push(ReadPatchEntry::Symlink {
+            path: rel_path,
+            target,
+        });
+    }
+
+    for (rel_path, flags) in observed_paths {
+        if entries.len() >= MAX_READPATCH_ENTRIES {
+            return Ok(truncated_capture(backend, "entry_cap"));
+        }
+        let full = if rel_path == "." {
+            canonical_root.clone()
+        } else {
+            canonical_root.join(&rel_path)
+        };
+        let stat_opt = file_stat(&full).map_err(|e| Error::from_io("readpatch.stat", e))?;
+        match stat_opt {
+            None => {
+                entries.push(ReadPatchEntry::Absent { path: rel_path });
+            }
+            Some(st) if st.is_symlink => {
+                // Path became a symlink between traversal and materialization.
+                racy = true;
+                let target = std::fs::read_link(&full)
+                    .map_err(|e| Error::from_io("readpatch.readlink", e))?;
+                let Some(target_str) = target.to_str() else {
+                    return Ok(truncated_capture(backend, "non_utf8_path"));
+                };
+                entries.push(ReadPatchEntry::Symlink {
+                    path: rel_path,
+                    target: target_str.to_string(),
+                });
+            }
+            Some(st) if st.is_dir => {
+                if flags.dir {
+                    if stat_is_racy(&st, cfg.t0) {
+                        racy = true;
+                    }
+                    match hash_dir_listing(&full) {
+                        Ok(DirDigestResult::Digest(digest)) => {
+                            entries.push(ReadPatchEntry::Dir {
+                                path: rel_path,
+                                digest,
+                            });
+                        }
+                        Ok(DirDigestResult::Truncated) => {
+                            return Ok(truncated_capture(backend, "dir_entry_cap"));
+                        }
+                        Err(err) if err.code == "io.not_found" => {
+                            racy = true;
+                            entries.push(ReadPatchEntry::Absent { path: rel_path });
+                        }
+                        Err(err) => return Err(err),
+                    }
+                } else if rel_path == "." {
+                    // `canonical_root` itself is an existing directory precondition of both
+                    // execution and verification; skip vacuous `DirExists(".")` so creating
+                    // top-level dirs like `target/` does not falsely set `racy = true`.
+                    // (`getdents64(".")` enters `flags.dir` above and remains strict.)
+                } else {
+                    match cfg.pre_output_parent_stats.get(&rel_path) {
+                        Some(None) => {
+                            // Self-created parent directory of a declared output (absent before
+                            // spawn, never enumerated via getdents): skip recording as an input
+                            // so both warm runs and post-clean CAS restores replay cleanly.
+                        }
+                        Some(Some(pre)) => {
+                            let output_parent_clean = pre.is_dir
+                                && !stat_is_racy(pre, cfg.t0)
+                                && pre.dev == st.dev
+                                && pre.ino == st.ino;
+                            if stat_is_racy(&st, cfg.t0) && !output_parent_clean {
+                                racy = true;
+                            }
+                            entries.push(ReadPatchEntry::DirExists { path: rel_path });
+                        }
+                        _ => {
+                            if stat_is_racy(&st, cfg.t0) {
+                                racy = true;
+                            }
+                            entries.push(ReadPatchEntry::DirExists { path: rel_path });
+                        }
+                    }
+                }
+            }
+            Some(st) => {
+                let meta = match std::fs::symlink_metadata(&full) {
+                    Ok(meta) => meta,
+                    Err(e) if is_absent_io(&e) => {
+                        racy = true;
+                        entries.push(ReadPatchEntry::Absent { path: rel_path });
+                        continue;
+                    }
+                    Err(e) => return Err(Error::from_io("readpatch.stat", e)),
+                };
+                if !meta.file_type().is_file() {
+                    // FIFO, socket, or device node: never open; fail closed on replay.
+                    outside_root = true;
+                    continue;
+                }
+                match hash_regular_file_blob(&full)? {
+                    Some(blob) => {
+                        if stat_is_racy(&st, cfg.t0) {
+                            racy = true;
+                        }
+                        entries.push(ReadPatchEntry::File {
+                            path: rel_path,
+                            blob,
+                        });
+                    }
+                    None => {
+                        racy = true;
+                        entries.push(ReadPatchEntry::Absent { path: rel_path });
+                    }
+                }
+            }
+        }
+    }
+
+    entries.sort();
+
+    Ok(CapturedReadPatch {
+        status: ReadPatchStatus::Verified,
+        backend,
+        patch: Some(ReadPatch {
+            v: READ_PATCH_VERSION,
+            backend: backend.label().to_string(),
+            entries,
+            outside_root,
+            racy,
+        }),
+        detail: String::new(),
+    })
+}
+
+enum TruncateReason {
+    NonUtf8Path,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_raw_event(
+    event: &RawTraceEvent,
+    canonical_root: &Path,
+    lexical_root: &Path,
+    scratch_prefixes: &[PathBuf],
+    home_prefixes: &[PathBuf],
+    exclude_prefixes: &[PathBuf],
+    allowed_ro_prefixes: &[PathBuf],
+    observed_symlinks: &mut BTreeMap<String, (String, FileStat)>,
+    observed_paths: &mut BTreeMap<String, ObservedFlags>,
+) -> std::result::Result<bool, TruncateReason> {
+    if event.abs_path.is_empty() {
+        return Ok(false);
+    }
+    let raw_path = bytes_to_path(&event.abs_path).ok_or(TruncateReason::NonUtf8Path)?;
+    if !raw_path.is_absolute() {
+        return Ok(false);
+    }
+
+    let mut queue: VecDeque<PathStep> = raw_path.components().map(step_from_component).collect();
+    let mut cur = PathBuf::new();
+    let mut depth = 0usize;
+
+    while let Some(step) = queue.pop_front() {
+        match step {
+            PathStep::Prefix(prefix) => cur.push(prefix),
+            PathStep::Root => cur.push(std::path::MAIN_SEPARATOR.to_string()),
+            PathStep::Cur => {}
+            PathStep::Parent => {
+                cur.pop();
+            }
+            PathStep::Normal(name) => {
+                cur.push(&name);
+                if is_kernel_pseudo_fs(&cur) && !path_is_inside(&cur, canonical_root) {
+                    return Ok(false);
+                }
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        if path_is_inside(&cur, canonical_root)
+                            && cur != canonical_root
+                            && !should_skip_inside_root(
+                                &cur,
+                                canonical_root,
+                                scratch_prefixes,
+                                home_prefixes,
+                                exclude_prefixes,
+                            )
+                        {
+                            let rel = cur
+                                .strip_prefix(canonical_root)
+                                .expect("cur starts with canonical_root");
+                            let rel_str =
+                                rel_to_slash_utf8(rel).ok_or(TruncateReason::NonUtf8Path)?;
+                            let target = match std::fs::read_link(&cur) {
+                                Ok(t) => t,
+                                Err(_) => return Ok(true),
+                            };
+                            let target_str = target.to_str().ok_or(TruncateReason::NonUtf8Path)?;
+                            if let Ok(Some(st)) = file_stat(&cur) {
+                                observed_symlinks
+                                    .entry(rel_str)
+                                    .or_insert_with(|| (target_str.to_string(), st));
+                            }
+                            depth += 1;
+                            if depth > MAX_SYMLINK_DEPTH {
+                                return Ok(true);
+                            }
+                            if target.is_absolute() {
+                                cur = PathBuf::new();
+                            } else {
+                                cur.pop();
+                            }
+                            for comp in target.components().rev() {
+                                queue.push_front(step_from_component(comp));
+                            }
+                        } else {
+                            depth += 1;
+                            if depth > MAX_SYMLINK_DEPTH {
+                                return Ok(true);
+                            }
+                            let target = match std::fs::read_link(&cur) {
+                                Ok(t) => t,
+                                Err(_) => return Ok(true),
+                            };
+                            if target.is_absolute() {
+                                cur = PathBuf::new();
+                            } else {
+                                cur.pop();
+                            }
+                            for comp in target.components().rev() {
+                                queue.push_front(step_from_component(comp));
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) if is_absent_io(&err) => {}
+                    Err(_) => {
+                        if path_is_inside(&cur, canonical_root) {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if path_is_inside(&cur, canonical_root) {
+        if should_skip_inside_root(
+            &cur,
+            canonical_root,
+            scratch_prefixes,
+            home_prefixes,
+            exclude_prefixes,
+        ) {
+            return Ok(false);
+        }
+        if event.kind == RawTraceKind::WriteCreate {
+            let parent = cur.parent().unwrap_or(&cur);
+            if path_is_inside(parent, canonical_root)
+                && !should_skip_inside_root(
+                    parent,
+                    canonical_root,
+                    scratch_prefixes,
+                    home_prefixes,
+                    exclude_prefixes,
+                )
+            {
+                let parent_rel = parent
+                    .strip_prefix(canonical_root)
+                    .expect("parent starts with canonical_root");
+                let parent_rel_str =
+                    rel_to_slash_utf8(parent_rel).ok_or(TruncateReason::NonUtf8Path)?;
+                if !observed_symlinks.contains_key(&parent_rel_str) {
+                    observed_paths.entry(parent_rel_str).or_default().path = true;
+                }
+            }
+            return Ok(false);
+        }
+        let rel = cur
+            .strip_prefix(canonical_root)
+            .expect("cur starts with canonical_root");
+        let rel_str = rel_to_slash_utf8(rel).ok_or(TruncateReason::NonUtf8Path)?;
+        if observed_symlinks.contains_key(&rel_str) {
+            return Ok(false);
+        }
+        let entry = observed_paths.entry(rel_str).or_default();
+        match event.kind {
+            RawTraceKind::Path | RawTraceKind::WriteCreate => entry.path = true,
+            RawTraceKind::Dir => entry.dir = true,
+        }
+        return Ok(false);
+    }
+
+    // Outside canonical_root: check ancestor exemption, scratch, home, allowed RO,
+    // and immutable Linux system trees. Mutable /tmp and /var/tmp outside scratch_dir
+    // remain untracked external reads and trigger outside_root = true.
+    if is_strict_ancestor(&cur, canonical_root)
+        || is_strict_ancestor(&cur, lexical_root)
+        || is_strict_ancestor_of_any(&cur, scratch_prefixes)
+        || is_strict_ancestor_of_any(&cur, home_prefixes)
+        || is_strict_ancestor_of_any(&cur, allowed_ro_prefixes)
+    {
+        return Ok(false);
+    }
+    if matches_any_prefix(&cur, scratch_prefixes)
+        || matches_any_prefix(&cur, home_prefixes)
+        || matches_any_prefix(&cur, allowed_ro_prefixes)
+        || is_immutable_system_tree(&cur)
+    {
+        return Ok(false);
+    }
+
+    Ok(true)
+}
+
+fn should_skip_inside_root(
+    resolved: &Path,
+    canonical_root: &Path,
+    scratch_prefixes: &[PathBuf],
+    home_prefixes: &[PathBuf],
+    exclude_prefixes: &[PathBuf],
+) -> bool {
+    if !matches_any_prefix(canonical_root, scratch_prefixes)
+        && matches_any_prefix(resolved, scratch_prefixes)
+    {
+        return true;
+    }
+    if !matches_any_prefix(canonical_root, home_prefixes)
+        && matches_any_prefix(resolved, home_prefixes)
+    {
+        return true;
+    }
+    matches_any_prefix(resolved, exclude_prefixes)
+}
+
+/// Compute deterministic single-level sorted `(name, kind_tag)` BLAKE3 digest
+/// under [`READPATCH_DIR_DOMAIN`] using `std::fs::read_dir` (never `read_dir_counted`).
+pub fn hash_dir_listing(dir: &Path) -> Result<DirDigestResult> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if is_absent_io(&e) => return Err(Error::from_io("io.not_found", e)),
+        Err(e) => return Err(Error::from_io("readpatch.read_dir", e)),
+    };
+    let mut items: Vec<(Vec<u8>, u8)> = Vec::new();
+    for entry in entries {
+        if items.len() >= MAX_DIR_ENTRIES_HASH {
+            return Ok(DirDigestResult::Truncated);
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if is_absent_io(&e) => continue,
+            Err(e) => return Err(Error::from_io("readpatch.read_dir", e)),
+        };
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(e) if is_absent_io(&e) => continue,
+            Err(e) => return Err(Error::from_io("readpatch.read_dir", e)),
+        };
+        let kind_byte = if ft.is_file() {
+            b'f'
+        } else if ft.is_dir() {
+            b'd'
+        } else if ft.is_symlink() {
+            b'l'
+        } else {
+            b'o'
+        };
+        let name_bytes = os_str_bytes(&entry.file_name()).to_vec();
+        items.push((name_bytes, kind_byte));
+    }
+    items.sort();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(READPATCH_DIR_DOMAIN.as_bytes());
+    hasher.update(&[0u8]);
+    hasher.update(&(items.len() as u32).to_le_bytes());
+    for (name, kind) in &items {
+        hasher.update(&(name.len() as u32).to_le_bytes());
+        hasher.update(name);
+        hasher.update(&[*kind]);
+    }
+    Ok(DirDigestResult::Digest(hex_encode(
+        hasher.finalize().as_bytes(),
+    )))
+}
+
+/// Stream-hash a regular file under `xqua/blob/v1` without ever opening a
+/// FIFO, socket, device node, directory, or symlink.
+pub fn hash_regular_file_blob(path: &Path) -> Result<Option<String>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if is_absent_io(&e) => return Ok(None),
+        Err(e) => return Err(Error::from_io("readpatch.stat", e)),
+    };
+    if !meta.file_type().is_file() {
+        return Ok(None);
+    }
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if is_absent_io(&e) => return Ok(None),
+        Err(e) => return Err(Error::from_io("readpatch.open", e)),
+    };
+    let hash =
+        hash_stream(DOMAIN_BLOB, &mut file).map_err(|e| Error::from_io("readpatch.read", e))?;
+    Ok(Some(hex_encode(&hash)))
+}
+
+/// Verify a stored [`ReadPatch`] against current filesystem state under `root`.
+/// `hash_file` and `hash_dir` allow `xqua-build` to hash directly and
+/// `xqua-engine` to route through `StatCache` with zero extra fsyncs.
+pub fn verify_read_patch<FFile, FDir>(
+    root: &Path,
+    patch: &ReadPatch,
+    hash_file: &mut FFile,
+    hash_dir: &mut FDir,
+) -> Result<ReadPatchVerification>
+where
+    FFile: FnMut(&Path) -> Result<Option<String>>,
+    FDir: FnMut(&Path) -> Result<Option<String>>,
+{
+    if patch.v != READ_PATCH_VERSION {
+        return Ok(ReadPatchVerification::Stale {
+            reason: "version_mismatch".to_string(),
+        });
+    }
+    if patch.outside_root {
+        return Ok(ReadPatchVerification::Stale {
+            reason: "outside_root".to_string(),
+        });
+    }
+    if patch.racy {
+        return Ok(ReadPatchVerification::Stale {
+            reason: "racy_capture".to_string(),
+        });
+    }
+    let canonical_root = canonicalize_lenient(root);
+
+    for entry in &patch.entries {
+        let rel = RelPath::parse(entry.path()).map_err(|e| {
+            Error::invariant(
+                "readpatch.corrupt",
+                format!(
+                    "invalid readpatch entry path {:?}: {}",
+                    entry.path(),
+                    e.message
+                ),
+            )
+        })?;
+        let candidate = if rel.as_str() == "." {
+            root.to_path_buf()
+        } else {
+            root.join(rel.as_str())
+        };
+        match entry {
+            ReadPatchEntry::File { blob, .. } => {
+                let Some(resolved) = resolve_contained(&candidate, &canonical_root, true) else {
+                    return Ok(ReadPatchVerification::Stale {
+                        reason: "file_changed".to_string(),
+                    });
+                };
+                match hash_file(&resolved)? {
+                    Some(cur) if cur == *blob => {}
+                    _ => {
+                        return Ok(ReadPatchVerification::Stale {
+                            reason: "file_changed".to_string(),
+                        });
+                    }
+                }
+            }
+            ReadPatchEntry::Absent { .. } => {
+                let st = file_stat(&candidate).map_err(|e| Error::from_io("readpatch.stat", e))?;
+                if st.is_some() {
+                    return Ok(ReadPatchVerification::Stale {
+                        reason: "absent_created".to_string(),
+                    });
+                }
+            }
+            ReadPatchEntry::Dir { digest, .. } => {
+                let Some(resolved) = resolve_contained(&candidate, &canonical_root, false) else {
+                    return Ok(ReadPatchVerification::Stale {
+                        reason: "dir_changed".to_string(),
+                    });
+                };
+                match hash_dir(&resolved)? {
+                    Some(cur) if cur == *digest => {}
+                    _ => {
+                        return Ok(ReadPatchVerification::Stale {
+                            reason: "dir_changed".to_string(),
+                        });
+                    }
+                }
+            }
+            ReadPatchEntry::DirExists { .. } => {
+                if resolve_contained(&candidate, &canonical_root, false).is_none() {
+                    return Ok(ReadPatchVerification::Stale {
+                        reason: "dir_missing".to_string(),
+                    });
+                }
+            }
+            ReadPatchEntry::Symlink { target, .. } => {
+                let st = file_stat(&candidate).map_err(|e| Error::from_io("readpatch.stat", e))?;
+                let Some(st) = st else {
+                    return Ok(ReadPatchVerification::Stale {
+                        reason: "symlink_changed".to_string(),
+                    });
+                };
+                if !st.is_symlink {
+                    return Ok(ReadPatchVerification::Stale {
+                        reason: "symlink_changed".to_string(),
+                    });
+                }
+                let actual = match std::fs::read_link(&candidate) {
+                    Ok(actual) => actual,
+                    Err(_) => {
+                        return Ok(ReadPatchVerification::Stale {
+                            reason: "symlink_changed".to_string(),
+                        });
+                    }
+                };
+                if actual.to_str() != Some(target.as_str()) {
+                    return Ok(ReadPatchVerification::Stale {
+                        reason: "symlink_changed".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(ReadPatchVerification::Fresh)
+}
+
+/// Check whether a stored `read_patch_status` satisfies `requested` on a host
+/// with `host_backend`.
+pub fn read_patch_status_allows_replay(
+    stored_status: &str,
+    requested: ReadPatchMode,
+    host_backend: ReadPatchBackend,
+) -> ReplayPolicy {
+    if requested == ReadPatchMode::Off {
+        return ReplayPolicy::SkipPhase2;
+    }
+    match stored_status {
+        "verified" => ReplayPolicy::VerifyBlob,
+        "untraced" | "" => match requested {
+            ReadPatchMode::Off => ReplayPolicy::SkipPhase2,
+            ReadPatchMode::Auto => {
+                if host_backend == ReadPatchBackend::SeccompTraceV1 {
+                    ReplayPolicy::MustReexecute
+                } else {
+                    ReplayPolicy::SkipPhase2
+                }
+            }
+            ReadPatchMode::Require => ReplayPolicy::MustReexecute,
+        },
+        _ => ReplayPolicy::MustReexecute,
+    }
+}
+
+fn map_setup_error(kind: TraceSetupErrorKind, errno: i32, reason: &str) -> Error {
+    match kind {
+        TraceSetupErrorKind::SandboxFailed => {
+            Error::operational("sandbox.setup_failed", reason.to_string())
+        }
+        TraceSetupErrorKind::Unsupported => Error::operational(
+            "readpatch.unsupported",
+            format!("{reason} (errno {errno}); pass --read-patch auto or --read-patch off"),
+        ),
+        TraceSetupErrorKind::SetupFailed => Error::operational(
+            "readpatch.setup_failed",
+            format!("{reason} (errno {errno})"),
+        ),
+    }
+}
+
+fn truncated_capture(backend: ReadPatchBackend, detail: &str) -> CapturedReadPatch {
+    CapturedReadPatch {
+        status: ReadPatchStatus::Truncated,
+        backend,
+        patch: None,
+        detail: detail.to_string(),
+    }
+}
+
+fn stat_is_racy(st: &FileStat, t0: CaptureClock) -> bool {
+    let valid_sentinel = t0.mtime_ns > 0;
+    let margin = if valid_sentinel && st.dev == t0.dev {
+        MARGIN_NS
+    } else {
+        CROSS_DEV_MARGIN_NS
+    };
+    let ref_ns = if valid_sentinel {
+        t0.mtime_ns
+    } else {
+        t0.t0_wall_ns
+    };
+    st.mtime_ns >= ref_ns - margin || st.ctime_ns >= ref_ns - margin
+}
+
+fn resolve_contained(
+    candidate: &Path,
+    canonical_root: &Path,
+    expect_file: bool,
+) -> Option<PathBuf> {
+    let meta = std::fs::symlink_metadata(candidate).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    let resolved = std::fs::canonicalize(candidate).ok()?;
+    if !path_is_inside(&resolved, canonical_root) {
+        return None;
+    }
+    let resolved_meta = std::fs::symlink_metadata(&resolved).ok()?;
+    let type_ok = if expect_file {
+        resolved_meta.file_type().is_file()
+    } else {
+        resolved_meta.file_type().is_dir()
+    };
+    type_ok.then_some(resolved)
+}
+
+fn step_from_component(comp: Component<'_>) -> PathStep {
+    match comp {
+        Component::Prefix(p) => PathStep::Prefix(p.as_os_str().to_os_string()),
+        Component::RootDir => PathStep::Root,
+        Component::CurDir => PathStep::Cur,
+        Component::ParentDir => PathStep::Parent,
+        Component::Normal(s) => PathStep::Normal(s.to_os_string()),
+    }
+}
+
+fn bytes_to_path(bytes: &[u8]) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes).ok().map(PathBuf::from)
+    }
+}
+
+fn os_str_bytes(s: &OsStr) -> &[u8] {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        s.as_bytes()
+    }
+    #[cfg(not(unix))]
+    {
+        s.as_encoded_bytes()
+    }
+}
+
+fn rel_to_slash_utf8(rel: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(s) => parts.push(s.to_str()?),
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        Some(".".to_string())
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn path_is_inside(path: &Path, root: &Path) -> bool {
+    path == root || path.starts_with(root)
+}
+
+fn is_strict_ancestor(candidate: &Path, descendant: &Path) -> bool {
+    candidate != descendant && descendant.starts_with(candidate)
+}
+
+fn is_strict_ancestor_of_any(candidate: &Path, prefixes: &[PathBuf]) -> bool {
+    prefixes
+        .iter()
+        .any(|prefix| is_strict_ancestor(candidate, prefix))
+}
+
+fn is_kernel_pseudo_fs(path: &Path) -> bool {
+    KERNEL_PSEUDO_FS
+        .iter()
+        .any(|tree| path_is_inside(path, Path::new(tree)))
+}
+
+fn matches_any_prefix(path: &Path, prefixes: &[PathBuf]) -> bool {
+    prefixes.iter().any(|prefix| path_is_inside(path, prefix))
+}
+
+fn is_immutable_system_tree(path: &Path) -> bool {
+    SYSTEM_TREES
+        .iter()
+        .any(|tree| path_is_inside(path, Path::new(tree)))
+}
+
+fn expand_prefixes(paths: &[&Path]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for path in paths {
+        let lex = lexical_normalize_abs(path);
+        let canon = canonicalize_lenient(path);
+        out.push(lex);
+        if !out.contains(&canon) {
+            out.push(canon);
+        }
+    }
+    out
+}
+
+fn expand_root_excludes(
+    raw_root: &Path,
+    canonical_root: &Path,
+    excludes: &[PathBuf],
+) -> Vec<PathBuf> {
+    let lexical_root = lexical_normalize_abs(raw_root);
+    let mut out = Vec::new();
+    for excl in excludes {
+        if excl.is_absolute() {
+            let lex = lexical_normalize_abs(excl);
+            let canon = canonicalize_lenient(excl);
+            if let Ok(rel) = lex.strip_prefix(&lexical_root) {
+                out.push(canonical_root.join(rel));
+            }
+            out.push(lex);
+            if !out.contains(&canon) {
+                out.push(canon);
+            }
+        } else {
+            let joined = lexical_normalize_abs(&canonical_root.join(excl));
+            out.push(joined);
+        }
+    }
+    out
+}
+
+fn expand_allowed_ro(canonical_root: &Path, allowed: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for path in allowed {
+        let resolved_in = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            canonical_root.join(path)
+        };
+        let lex = lexical_normalize_abs(&resolved_in);
+        let canon = canonicalize_lenient(&resolved_in);
+        out.push(lex);
+        if !out.contains(&canon) {
+            out.push(canon);
+        }
+    }
+    out
+}
+
+fn lexical_normalize_abs(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(std::path::MAIN_SEPARATOR.to_string()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(name) => out.push(name),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(std::path::MAIN_SEPARATOR.to_string());
+    }
+    out
+}
+
+fn canonicalize_lenient(path: &Path) -> PathBuf {
+    let normalized = lexical_normalize_abs(path);
+    let mut existing = normalized.clone();
+    let mut tail: Vec<OsString> = Vec::new();
+    while std::fs::symlink_metadata(&existing).is_err() {
+        match existing.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                if !existing.pop() {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    let mut out = std::fs::canonicalize(&existing).unwrap_or(existing);
+    for name in tail.iter().rev() {
+        out.push(name);
+    }
+    out
+}
+
+fn is_absent_io(err: &io::Error) -> bool {
+    let common = matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    );
+    #[cfg(windows)]
+    {
+        common || matches!(err.raw_os_error(), Some(2 | 3 | 123 | 267))
+    }
+    #[cfg(not(windows))]
+    {
+        common
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    fn old_clock() -> CaptureClock {
+        // Set t0 well in the future relative to freshly written test files only
+        // when explicitly desired; for standard clean tests we compute from file stat.
+        CaptureClock {
+            dev: 0,
+            mtime_ns: 0,
+            t0_wall_ns: 0,
+        }
+    }
+
+    fn clean_clock_for(path: &Path) -> CaptureClock {
+        let st = file_stat(path).expect("stat").expect("exists");
+        CaptureClock {
+            dev: st.dev,
+            mtime_ns: st.mtime_ns + 10 * MARGIN_NS,
+            t0_wall_ns: st.mtime_ns + 10 * MARGIN_NS,
+        }
+    }
+
+    fn cfg<'a>(
+        root: &'a Path,
+        scratch: &'a Path,
+        home: &'a Path,
+        excludes: &'a [PathBuf],
+        allowed: &'a [PathBuf],
+        pre_output_parent_stats: &'a BTreeMap<String, Option<FileStat>>,
+        t0: CaptureClock,
+    ) -> NormalizeConfig<'a> {
+        NormalizeConfig {
+            root,
+            scratch_dir: scratch,
+            home_root: home,
+            exclude_under_root: excludes,
+            allowed_external_ro: allowed,
+            pre_output_parent_stats,
+            t0,
+        }
+    }
+
+    #[test]
+    fn test_replay_matrix_all_cells() {
+        use ReadPatchBackend::{Off as BOff, SeccompTraceV1 as Sup, Unsupported as Unsup};
+        use ReadPatchMode::{Auto, Off, Require};
+        use ReplayPolicy::{MustReexecute as Reexec, SkipPhase2 as Skip, VerifyBlob as Verify};
+
+        for status in ["verified", "untraced", "", "truncated", "off", "unknown"] {
+            assert_eq!(read_patch_status_allows_replay(status, Off, Sup), Skip);
+            assert_eq!(read_patch_status_allows_replay(status, Off, Unsup), Skip);
+            assert_eq!(read_patch_status_allows_replay(status, Off, BOff), Skip);
+        }
+
+        assert_eq!(
+            read_patch_status_allows_replay("verified", Auto, Sup),
+            Verify
+        );
+        assert_eq!(
+            read_patch_status_allows_replay("verified", Auto, Unsup),
+            Verify
+        );
+        assert_eq!(
+            read_patch_status_allows_replay("verified", Require, Sup),
+            Verify
+        );
+        assert_eq!(
+            read_patch_status_allows_replay("verified", Require, Unsup),
+            Verify
+        );
+
+        assert_eq!(
+            read_patch_status_allows_replay("untraced", Auto, Sup),
+            Reexec
+        );
+        assert_eq!(
+            read_patch_status_allows_replay("untraced", Auto, Unsup),
+            Skip
+        );
+        assert_eq!(
+            read_patch_status_allows_replay("untraced", Require, Sup),
+            Reexec
+        );
+        assert_eq!(
+            read_patch_status_allows_replay("untraced", Require, Unsup),
+            Reexec
+        );
+
+        assert_eq!(read_patch_status_allows_replay("", Auto, Sup), Reexec);
+        assert_eq!(read_patch_status_allows_replay("", Auto, Unsup), Skip);
+        assert_eq!(read_patch_status_allows_replay("", Require, Sup), Reexec);
+
+        for status in ["truncated", "off"] {
+            assert_eq!(read_patch_status_allows_replay(status, Auto, Sup), Reexec);
+            assert_eq!(read_patch_status_allows_replay(status, Auto, Unsup), Reexec);
+            assert_eq!(
+                read_patch_status_allows_replay(status, Require, Sup),
+                Reexec
+            );
+            assert_eq!(
+                read_patch_status_allows_replay(status, Require, Unsup),
+                Reexec
+            );
+        }
+    }
+
+    #[test]
+    fn test_materialize_and_verify_five_variants() {
+        let dir = xqua_test_support::scratch("rp-five-variants");
+        let ws = dir.join("ws");
+        let home = dir.join("home");
+        let scratch = home.join("scratch");
+        fs::create_dir_all(ws.join("data")).expect("data");
+        fs::create_dir_all(ws.join("opt")).expect("opt");
+        fs::create_dir_all(&scratch).expect("scratch");
+        let input = ws.join("input.txt");
+        fs::write(&input, b"hello").expect("write");
+        fs::write(ws.join("data/a.txt"), b"1").expect("a");
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("input.txt", ws.join("link.txt")).expect("symlink");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("missing_target", ws.join("dangling.txt")).expect("dangling");
+
+        let t0 = clean_clock_for(&input);
+        let phase1 = BTreeMap::new();
+        let mut events = vec![
+            RawTraceEvent {
+                kind: RawTraceKind::Path,
+                abs_path: ws
+                    .join("input.txt")
+                    .to_string_lossy()
+                    .into_owned()
+                    .into_bytes(),
+            },
+            RawTraceEvent {
+                kind: RawTraceKind::Path,
+                abs_path: ws
+                    .join("absent.cfg")
+                    .to_string_lossy()
+                    .into_owned()
+                    .into_bytes(),
+            },
+            RawTraceEvent {
+                kind: RawTraceKind::Dir,
+                abs_path: ws.join("data").to_string_lossy().into_owned().into_bytes(),
+            },
+            RawTraceEvent {
+                kind: RawTraceKind::Path,
+                abs_path: ws.join("opt").to_string_lossy().into_owned().into_bytes(),
+            },
+        ];
+        #[cfg(unix)]
+        {
+            events.push(RawTraceEvent {
+                kind: RawTraceKind::Path,
+                abs_path: ws
+                    .join("link.txt")
+                    .to_string_lossy()
+                    .into_owned()
+                    .into_bytes(),
+            });
+            events.push(RawTraceEvent {
+                kind: RawTraceKind::Path,
+                abs_path: ws
+                    .join("dangling.txt")
+                    .to_string_lossy()
+                    .into_owned()
+                    .into_bytes(),
+            });
+        }
+
+        let captured = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events,
+            },
+            ReadPatchMode::Auto,
+            &cfg(&ws, &scratch, &home, &[], &[], &phase1, t0),
+        )
+        .expect("materialize");
+        assert_eq!(captured.status, ReadPatchStatus::Verified);
+        let patch = captured.patch.expect("patch");
+        assert!(!patch.outside_root);
+        assert!(!patch.racy);
+
+        let verify = |p: &ReadPatch| {
+            verify_read_patch(
+                &ws,
+                p,
+                &mut |path| hash_regular_file_blob(path),
+                &mut |path| match hash_dir_listing(path) {
+                    Ok(DirDigestResult::Digest(d)) => Ok(Some(d)),
+                    Ok(DirDigestResult::Truncated) => Ok(None),
+                    Err(e) if e.code == "io.not_found" => Ok(None),
+                    Err(e) => Err(e),
+                },
+            )
+            .expect("verify")
+        };
+
+        assert_eq!(verify(&patch), ReadPatchVerification::Fresh);
+
+        // Mutate DirExists by removing opt/
+        fs::remove_dir(ws.join("opt")).expect("rmdir opt");
+        assert_eq!(
+            verify(&patch),
+            ReadPatchVerification::Stale {
+                reason: "dir_missing".to_string()
+            }
+        );
+        fs::create_dir(ws.join("opt")).expect("restore opt");
+        assert_eq!(verify(&patch), ReadPatchVerification::Fresh);
+
+        // Create Absent path
+        fs::write(ws.join("absent.cfg"), b"x").expect("create absent");
+        assert_eq!(
+            verify(&patch),
+            ReadPatchVerification::Stale {
+                reason: "absent_created".to_string()
+            }
+        );
+        fs::remove_file(ws.join("absent.cfg")).expect("rm absent");
+        assert_eq!(verify(&patch), ReadPatchVerification::Fresh);
+
+        // Mutate Dir listing
+        fs::write(ws.join("data/b.txt"), b"2").expect("add b");
+        assert_eq!(
+            verify(&patch),
+            ReadPatchVerification::Stale {
+                reason: "dir_changed".to_string()
+            }
+        );
+        fs::remove_file(ws.join("data/b.txt")).expect("rm b");
+        assert_eq!(verify(&patch), ReadPatchVerification::Fresh);
+
+        // Retarget symlink
+        #[cfg(unix)]
+        {
+            fs::remove_file(ws.join("dangling.txt")).expect("rm dangling");
+            std::os::unix::fs::symlink("other_missing", ws.join("dangling.txt")).expect("retarget");
+            assert_eq!(
+                verify(&patch),
+                ReadPatchVerification::Stale {
+                    reason: "symlink_changed".to_string()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn test_lexical_out_parent_and_ancestor_and_tmp_external() {
+        let dir = xqua_test_support::scratch("rp-norm-rules");
+        let ws = dir.join("ws");
+        let home = dir.join("home");
+        let scratch = home.join("scratch");
+        fs::create_dir_all(ws.join("out")).expect("out");
+        fs::create_dir_all(&scratch).expect("scratch");
+        let secret = ws.join("secret.txt");
+        fs::write(&secret, b"top-secret").expect("secret");
+        let out_file = ws.join("out/produced.txt");
+        fs::write(&out_file, b"ignored").expect("out_file");
+
+        let t0 = clean_clock_for(&secret);
+        let phase1 = BTreeMap::new();
+        let excludes = vec![PathBuf::from("out")];
+
+        // 1. out/../secret.txt must NOT be skipped by `out` prefix; strict ancestor `dir` ignored.
+        let events = vec![
+            RawTraceEvent {
+                kind: RawTraceKind::Path,
+                abs_path: ws
+                    .join("out/../secret.txt")
+                    .to_string_lossy()
+                    .into_owned()
+                    .into_bytes(),
+            },
+            RawTraceEvent {
+                kind: RawTraceKind::Path,
+                abs_path: out_file.to_string_lossy().into_owned().into_bytes(),
+            },
+            RawTraceEvent {
+                kind: RawTraceKind::Path,
+                abs_path: dir.to_string_lossy().into_owned().into_bytes(),
+            },
+            RawTraceEvent {
+                kind: RawTraceKind::Path,
+                abs_path: scratch
+                    .join("tmp.txt")
+                    .to_string_lossy()
+                    .into_owned()
+                    .into_bytes(),
+            },
+            RawTraceEvent {
+                kind: RawTraceKind::Path,
+                abs_path: b"/usr/lib/libc.so.6".to_vec(),
+            },
+        ];
+        let captured = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events,
+            },
+            ReadPatchMode::Auto,
+            &cfg(&ws, &scratch, &home, &excludes, &[], &phase1, t0),
+        )
+        .expect("materialize");
+        let patch = captured.patch.expect("patch");
+        assert!(!patch.outside_root);
+        assert_eq!(patch.entries.len(), 1);
+        assert!(matches!(
+            &patch.entries[0],
+            ReadPatchEntry::File { path, .. } if path == "secret.txt"
+        ));
+
+        // 2. Mutable /tmp outside scratch_dir MUST set outside_root = true.
+        let ext_events = vec![RawTraceEvent {
+            kind: RawTraceKind::Path,
+            abs_path: b"/tmp/external-mutable-input.txt".to_vec(),
+        }];
+        let ext = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: ext_events,
+            },
+            ReadPatchMode::Auto,
+            &cfg(&ws, &scratch, &home, &excludes, &[], &phase1, t0),
+        )
+        .expect("ext");
+        assert!(ext.patch.expect("ext patch").outside_root);
+
+        // 3. RawTraceKind::WriteCreate skips declared output `bin/tool` and its
+        // freshly created parent dir `bin/` without marking racy, while undeclared
+        // `opt/probe.txt` records parent `DirExists("opt")` and `/tmp/ext.txt` sets outside_root.
+        let bin_dir = ws.join("bin");
+        let opt_dir = ws.join("opt");
+        fs::create_dir_all(&bin_dir).expect("bin_dir");
+        fs::create_dir_all(&opt_dir).expect("opt_dir");
+        let fresh_st = file_stat(&bin_dir).expect("stat").expect("exists");
+        let fresh_t0 = CaptureClock {
+            dev: fresh_st.dev,
+            mtime_ns: fresh_st.mtime_ns,
+            t0_wall_ns: fresh_st.mtime_ns,
+        };
+        let mut opt_clean_t0_parent = BTreeMap::new();
+        let mut opt_pre = file_stat(&opt_dir).expect("opt stat").expect("opt exists");
+        opt_pre.mtime_ns = fresh_t0.mtime_ns - 2 * MARGIN_NS;
+        opt_pre.ctime_ns = fresh_t0.mtime_ns - 2 * MARGIN_NS;
+        opt_clean_t0_parent.insert("opt".to_string(), Some(opt_pre));
+
+        let wc_inside = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: vec![
+                    RawTraceEvent {
+                        kind: RawTraceKind::WriteCreate,
+                        abs_path: bin_dir
+                            .join("tool")
+                            .to_string_lossy()
+                            .into_owned()
+                            .into_bytes(),
+                    },
+                    RawTraceEvent {
+                        kind: RawTraceKind::WriteCreate,
+                        abs_path: opt_dir
+                            .join("probe.txt")
+                            .to_string_lossy()
+                            .into_owned()
+                            .into_bytes(),
+                    },
+                ],
+            },
+            ReadPatchMode::Auto,
+            &cfg(
+                &ws,
+                &scratch,
+                &home,
+                &[PathBuf::from("bin/tool")],
+                &[],
+                &opt_clean_t0_parent,
+                fresh_t0,
+            ),
+        )
+        .expect("wc_inside");
+        let wc_patch = wc_inside.patch.expect("wc patch");
+        assert!(!wc_patch.racy);
+        assert!(!wc_patch.outside_root);
+        assert_eq!(
+            wc_patch.entries,
+            vec![ReadPatchEntry::DirExists {
+                path: "opt".to_string()
+            }]
+        );
+
+        let wc_ext = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: vec![RawTraceEvent {
+                    kind: RawTraceKind::WriteCreate,
+                    abs_path: b"/tmp/ext-write-create.txt".to_vec(),
+                }],
+            },
+            ReadPatchMode::Auto,
+            &cfg(&ws, &scratch, &home, &[], &[], &phase1, t0),
+        )
+        .expect("wc_ext");
+        assert!(wc_ext.patch.expect("wc_ext patch").outside_root);
+    }
+
+    #[test]
+    fn test_non_aba_racy_window() {
+        let dir = xqua_test_support::scratch("rp-racy-aba");
+        let ws = dir.join("ws");
+        let home = dir.join("home");
+        let scratch = home.join("scratch");
+        fs::create_dir_all(&ws).expect("ws");
+        fs::create_dir_all(&scratch).expect("scratch");
+        let tracked = ws.join("tracked.txt");
+        let undeclared = ws.join("undeclared.txt");
+        fs::write(&tracked, b"A").expect("write tracked");
+        fs::write(&undeclared, b"U").expect("write undeclared");
+
+        // 1. Regular files inside the 1s racy window MUST ALWAYS mark racy = true
+        // (zero H(pre) == H(post) ABA bypass).
+        let empty_parents = BTreeMap::new();
+        let st = file_stat(&undeclared).expect("stat").expect("exists");
+        let racy_t0 = CaptureClock {
+            dev: st.dev,
+            mtime_ns: st.mtime_ns + 100_000, // 0.1 ms after write -> inside 1s margin!
+            t0_wall_ns: st.mtime_ns + 100_000,
+        };
+
+        let file_cap = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: vec![RawTraceEvent {
+                    kind: RawTraceKind::Path,
+                    abs_path: tracked.to_string_lossy().into_owned().into_bytes(),
+                }],
+            },
+            ReadPatchMode::Auto,
+            &cfg(&ws, &scratch, &home, &[], &[], &empty_parents, racy_t0),
+        )
+        .expect("file_cap");
+        assert!(file_cap.patch.expect("file_cap patch").racy);
+
+        // 2. Arbitrary DirExists inside the 1s racy window MUST mark racy = true.
+        let fresh_dir = ws.join("fresh_dir");
+        fs::create_dir_all(&fresh_dir).expect("fresh_dir");
+        let dir_cap = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: vec![RawTraceEvent {
+                    kind: RawTraceKind::Path,
+                    abs_path: fresh_dir.to_string_lossy().into_owned().into_bytes(),
+                }],
+            },
+            ReadPatchMode::Auto,
+            &cfg(&ws, &scratch, &home, &[], &[], &empty_parents, racy_t0),
+        )
+        .expect("dir_cap");
+        assert!(dir_cap.patch.expect("dir_cap patch").racy);
+
+        // 3. Declared output parent DirExists stays clean iff pre-spawn stat was
+        // clean (!stat_is_racy) and (dev, ino) matches after child wrote output.
+        let out_dir = ws.join("out");
+        fs::create_dir_all(&out_dir).expect("out_dir");
+        let out_pre = file_stat(&out_dir).expect("out pre").expect("exists");
+        let clean_t0 = CaptureClock {
+            dev: out_pre.dev,
+            mtime_ns: out_pre.mtime_ns + 10 * MARGIN_NS,
+            t0_wall_ns: out_pre.mtime_ns + 10 * MARGIN_NS,
+        };
+        let outs = vec![RelPath::parse("out/result.txt".to_string()).expect("rel")];
+        let collected = collect_output_parent_stats(&ws, &ws, &outs);
+        assert_eq!(
+            collected.get("out").copied().flatten().map(|s| s.ino),
+            Some(out_pre.ino)
+        );
+        assert!(collected.get(".").and_then(|s| *s).is_some());
+        // Simulate child creating out/result.txt -> bumps out_dir mtime >= clean_t0.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(out_dir.join("result.txt"), b"ok").expect("write output");
+        // Set t0 such that pre is clean (< t0 - margin) while post (> t0) is racy.
+        let out_post = file_stat(&out_dir).expect("out post").expect("exists");
+        let bracket_t0 = CaptureClock {
+            dev: out_post.dev,
+            mtime_ns: out_post.mtime_ns,
+            t0_wall_ns: out_post.mtime_ns,
+        };
+        // Adjust synthetic clean pre for deterministic clock test regardless of OS sleep resolution.
+        let mut clean_pre_map = BTreeMap::new();
+        let mut synthetic_pre = out_post;
+        synthetic_pre.mtime_ns = bracket_t0.mtime_ns - 2 * MARGIN_NS;
+        synthetic_pre.ctime_ns = bracket_t0.mtime_ns - 2 * MARGIN_NS;
+        clean_pre_map.insert("out".to_string(), Some(synthetic_pre));
+
+        let clean_dir_exists = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: vec![RawTraceEvent {
+                    kind: RawTraceKind::Path,
+                    abs_path: out_dir.to_string_lossy().into_owned().into_bytes(),
+                }],
+            },
+            ReadPatchMode::Auto,
+            &cfg(
+                &ws,
+                &scratch,
+                &home,
+                &[PathBuf::from("out/result.txt")],
+                &[],
+                &clean_pre_map,
+                bracket_t0,
+            ),
+        )
+        .expect("clean_dir_exists");
+        assert!(!clean_dir_exists.patch.expect("clean DirExists patch").racy);
+
+        // 4. Changed ino OR racy pre-spawn stat STILL marks DirExists racy = true.
+        let mut bad_ino_map = BTreeMap::new();
+        let mut bad_ino = synthetic_pre;
+        bad_ino.ino = synthetic_pre.ino.wrapping_add(1);
+        bad_ino_map.insert("out".to_string(), Some(bad_ino));
+        let bad_ino_cap = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: vec![RawTraceEvent {
+                    kind: RawTraceKind::Path,
+                    abs_path: out_dir.to_string_lossy().into_owned().into_bytes(),
+                }],
+            },
+            ReadPatchMode::Auto,
+            &cfg(&ws, &scratch, &home, &[], &[], &bad_ino_map, bracket_t0),
+        )
+        .expect("bad_ino");
+        assert!(bad_ino_cap.patch.expect("bad ino patch").racy);
+
+        let mut racy_pre_map = BTreeMap::new();
+        racy_pre_map.insert("out".to_string(), Some(out_post));
+        let racy_pre_cap = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: vec![RawTraceEvent {
+                    kind: RawTraceKind::Path,
+                    abs_path: out_dir.to_string_lossy().into_owned().into_bytes(),
+                }],
+            },
+            ReadPatchMode::Auto,
+            &cfg(&ws, &scratch, &home, &[], &[], &racy_pre_map, bracket_t0),
+        )
+        .expect("racy_pre");
+        assert!(racy_pre_cap.patch.expect("racy pre patch").racy);
+
+        // 5. RawTraceKind::Dir (getdents64) on that same output parent STILL marks racy = true!
+        let dir_list_cap = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: vec![RawTraceEvent {
+                    kind: RawTraceKind::Dir,
+                    abs_path: out_dir.to_string_lossy().into_owned().into_bytes(),
+                }],
+            },
+            ReadPatchMode::Auto,
+            &cfg(&ws, &scratch, &home, &[], &[], &clean_pre_map, bracket_t0),
+        )
+        .expect("dir_list");
+        assert!(dir_list_cap.patch.expect("dir list patch").racy);
+
+        // 6. Self-created declared output ancestor (`bin` absent pre-spawn) receiving
+        // RawTraceKind::Path is skipped cleanly; receiving RawTraceKind::Dir still marks racy.
+        let self_bin_rel = vec![RelPath::parse("bin/sub/tool".to_string()).expect("bin rel")];
+        let collected_absent = collect_output_parent_stats(&ws, &ws, &self_bin_rel);
+        assert_eq!(collected_absent.get("bin").copied(), Some(None));
+        assert_eq!(collected_absent.get("bin/sub").copied(), Some(None));
+
+        let self_bin = ws.join("bin");
+        fs::create_dir_all(&self_bin).expect("mkdir self_bin");
+        let self_bin_st = file_stat(&self_bin).expect("stat").expect("exists");
+        let self_t0 = CaptureClock {
+            dev: self_bin_st.dev,
+            mtime_ns: self_bin_st.mtime_ns,
+            t0_wall_ns: self_bin_st.mtime_ns,
+        };
+        let skip_self_bin = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: vec![RawTraceEvent {
+                    kind: RawTraceKind::Path,
+                    abs_path: self_bin.to_string_lossy().into_owned().into_bytes(),
+                }],
+            },
+            ReadPatchMode::Auto,
+            &cfg(&ws, &scratch, &home, &[], &[], &collected_absent, self_t0),
+        )
+        .expect("skip_self_bin");
+        let skip_patch = skip_self_bin.patch.expect("skip patch");
+        assert!(!skip_patch.racy);
+        assert!(skip_patch.entries.is_empty());
+
+        let dir_self_bin = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: vec![RawTraceEvent {
+                    kind: RawTraceKind::Dir,
+                    abs_path: self_bin.to_string_lossy().into_owned().into_bytes(),
+                }],
+            },
+            ReadPatchMode::Auto,
+            &cfg(&ws, &scratch, &home, &[], &[], &collected_absent, self_t0),
+        )
+        .expect("dir_self_bin");
+        let dir_self_patch = dir_self_bin.patch.expect("dir self patch");
+        assert!(dir_self_patch.racy);
+        assert!(matches!(
+            dir_self_patch.entries.as_slice(),
+            [ReadPatchEntry::Dir { path, .. }] if path == "bin"
+        ));
+
+        // 7. Vacuous DirExists(".") on canonical_root is skipped cleanly inside racy window,
+        // while RawTraceKind::Dir (getdents64) on "." STILL records Dir(".") and sets racy = true.
+        let root_path_cap = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: vec![RawTraceEvent {
+                    kind: RawTraceKind::Path,
+                    abs_path: ws.to_string_lossy().into_owned().into_bytes(),
+                }],
+            },
+            ReadPatchMode::Auto,
+            &cfg(&ws, &scratch, &home, &[], &[], &empty_parents, self_t0),
+        )
+        .expect("root_path_cap");
+        let root_path_patch = root_path_cap.patch.expect("root path patch");
+        assert!(!root_path_patch.racy);
+        assert!(root_path_patch.entries.is_empty());
+
+        let root_dir_cap = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: vec![RawTraceEvent {
+                    kind: RawTraceKind::Dir,
+                    abs_path: ws.to_string_lossy().into_owned().into_bytes(),
+                }],
+            },
+            ReadPatchMode::Auto,
+            &cfg(&ws, &scratch, &home, &[], &[], &empty_parents, self_t0),
+        )
+        .expect("root_dir_cap");
+        let root_dir_patch = root_dir_cap.patch.expect("root dir patch");
+        assert!(root_dir_patch.racy);
+        assert!(matches!(
+            root_dir_patch.entries.as_slice(),
+            [ReadPatchEntry::Dir { path, .. }] if path == "."
+        ));
+
+        let racy_cap = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: vec![RawTraceEvent {
+                    kind: RawTraceKind::Path,
+                    abs_path: undeclared.to_string_lossy().into_owned().into_bytes(),
+                }],
+            },
+            ReadPatchMode::Auto,
+            &cfg(&ws, &scratch, &home, &[], &[], &empty_parents, racy_t0),
+        )
+        .expect("racy");
+        assert!(racy_cap.patch.expect("racy patch").racy);
+        let _ = clean_t0;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_special_file_never_opened_and_symlink_loop_contained() {
+        let dir = xqua_test_support::scratch("rp-special-loop");
+        let ws = dir.join("ws");
+        let home = dir.join("home");
+        let scratch = home.join("scratch");
+        fs::create_dir_all(&ws).expect("ws");
+        fs::create_dir_all(&scratch).expect("scratch");
+        let sock_path = ws.join("test.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock_path).expect("bind unix sock");
+        let phase1 = BTreeMap::new();
+        let events = vec![RawTraceEvent {
+            kind: RawTraceKind::Path,
+            abs_path: sock_path.to_string_lossy().into_owned().into_bytes(),
+        }];
+        let cap = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events,
+            },
+            ReadPatchMode::Auto,
+            &cfg(&ws, &scratch, &home, &[], &[], &phase1, old_clock()),
+        )
+        .expect("sock");
+        assert!(cap.patch.expect("patch").outside_root);
+
+        // Verify refuses a File entry replaced by a socket without calling hash_file.
+        let fake_patch = ReadPatch {
+            v: READ_PATCH_VERSION,
+            backend: "seccomp-trace-v1".to_string(),
+            entries: vec![ReadPatchEntry::File {
+                path: "test.sock".to_string(),
+                blob: "0".repeat(64),
+            }],
+            outside_root: false,
+            racy: false,
+        };
+        let mut called = false;
+        let res = verify_read_patch(
+            &ws,
+            &fake_patch,
+            &mut |_| {
+                called = true;
+                Ok(Some("0".repeat(64)))
+            },
+            &mut |_| Ok(None),
+        )
+        .expect("verify");
+        assert!(!called, "hash_file must never be called on a socket");
+        assert_eq!(
+            res,
+            ReadPatchVerification::Stale {
+                reason: "file_changed".to_string()
+            }
+        );
+
+        // Self-loop symlink stops at MAX_SYMLINK_DEPTH and sets outside_root = true.
+        std::os::unix::fs::symlink("loop_a", ws.join("loop_b")).expect("loop b");
+        std::os::unix::fs::symlink("loop_b", ws.join("loop_a")).expect("loop a");
+        let events = vec![RawTraceEvent {
+            kind: RawTraceKind::Path,
+            abs_path: ws
+                .join("loop_a")
+                .to_string_lossy()
+                .into_owned()
+                .into_bytes(),
+        }];
+        let cap = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events,
+            },
+            ReadPatchMode::Auto,
+            &cfg(&ws, &scratch, &home, &[], &[], &phase1, old_clock()),
+        )
+        .expect("loop");
+        assert!(cap.patch.expect("patch").outside_root);
+    }
+}

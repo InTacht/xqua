@@ -9,7 +9,7 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     io::Write,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -205,10 +205,16 @@ impl RegCrate {
     /// while `<ctl>/hold` exists starts a `setsid` waiter (outside the
     /// supervisor group, so it outlives a group kill with every inherited
     /// descriptor) and sleeps, touching `<ctl>/started`.
-    fn genreg(ctl: &Path) -> Self {
+    fn genreg(ctl: Option<&Path>) -> Self {
+        let ctl_block = match ctl {
+            Some(ctl) => format!(
+                "    let ctl = Path::new({:?});\n    if ctl.join(\"hold\").exists() {{\n        let wait = format!(\"while [ -e {{}} ]; do sleep 0.05; done\", ctl.join(\"hold\").display());\n        std::process::Command::new(\"setsid\").args([\"sh\", \"-c\", &wait]).spawn().unwrap();\n        std::fs::write(ctl.join(\"started\"), b\"\").unwrap();\n        while ctl.join(\"hold\").exists() {{\n            std::thread::sleep(std::time::Duration::from_millis(50));\n        }}\n    }}\n",
+                ctl.display().to_string()
+            ),
+            None => String::new(),
+        };
         let build = format!(
-            "use std::path::Path;\nfn main() {{\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    println!(\"cargo:val=7\");\n    let ctl = Path::new({ctl:?});\n    if ctl.join(\"hold\").exists() {{\n        let wait = format!(\"while [ -e {{}} ]; do sleep 0.05; done\", ctl.join(\"hold\").display());\n        std::process::Command::new(\"setsid\").args([\"sh\", \"-c\", &wait]).spawn().unwrap();\n        std::fs::write(ctl.join(\"started\"), b\"\").unwrap();\n        while ctl.join(\"hold\").exists() {{\n            std::thread::sleep(std::time::Duration::from_millis(50));\n        }}\n    }}\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    let jobs = std::env::var(\"NUM_JOBS\").unwrap();\n    let tmp = std::env::var(\"TMPDIR\").unwrap_or_default();\n    std::fs::write(Path::new(&out).join(\"gen.rs\"), \"pub const GEN: u32 = 7;\\n\").unwrap();\n    std::fs::write(Path::new(&out).join(\"env.txt\"), format!(\"{{jobs}}\\n{{tmp}}\\n\")).unwrap();\n}}\n",
-            ctl = ctl.display().to_string()
+            "use std::path::Path;\nfn main() {{\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    println!(\"cargo:val=7\");\n{ctl_block}    let out = std::env::var(\"OUT_DIR\").unwrap();\n    let jobs = std::env::var(\"NUM_JOBS\").unwrap();\n    let tmp = std::env::var(\"TMPDIR\").unwrap_or_default();\n    std::fs::write(Path::new(&out).join(\"gen.rs\"), \"pub const GEN: u32 = 7;\\n\").unwrap();\n    std::fs::write(Path::new(&out).join(\"env.txt\"), format!(\"{{jobs}}\\n{{tmp}}\\n\")).unwrap();\n}}\n"
         );
         Self::new(
             "genreg",
@@ -317,10 +323,21 @@ struct Fx {
 /// `app` printing `genreg::gen()`, `pmreg::answer!()`, and the `links`
 /// value its own script reads from `DEP_GENREG_VAL`.
 fn standard(tag: &str) -> Fx {
+    standard_inner(tag, false)
+}
+
+fn standard_with_ctl(tag: &str) -> Fx {
+    standard_inner(tag, true)
+}
+
+fn standard_inner(tag: &str, with_ctl: bool) -> Fx {
     let dir = xqua_test_support::scratch(tag);
     let ctl = dir.join("ctl");
     std::fs::create_dir_all(&ctl).expect("ctl");
-    let crates = vec![RegCrate::genreg(&ctl), RegCrate::pmreg()];
+    let crates = vec![
+        RegCrate::genreg(with_ctl.then_some(ctl.as_path())),
+        RegCrate::pmreg(),
+    ];
     let main = "fn main() {\n    println!(\"{} {} {}\", genreg::gen(), pmreg::answer!(), env!(\"GENVAL\"));\n}\n";
     let build = "fn main() {\n    println!(\"cargo:rerun-if-env-changed=DEP_GENREG_VAL\");\n    println!(\"cargo:rustc-env=GENVAL={}\", std::env::var(\"DEP_GENREG_VAL\").unwrap());\n}\n";
     Fx::new(dir, ctl, crates, main, Some(build))
@@ -1062,9 +1079,10 @@ fn test_shared_claim_bypass() {
 /// waiter (which escapes the group kill, a known ceiling) until it exits.
 #[test]
 fn test_shared_claim_inherited_by_supervisor() {
-    let fx = standard("shared-claim-inherit");
-    // The script writes `<ctl>/started` and spawns a waiter outside the sandbox.
-    fx.config("[build]\nsandbox = \"off\"\n");
+    let fx = standard_with_ctl("shared-claim-inherit");
+    // The script writes `<ctl>/started` and spawns a `setsid` waiter outside the
+    // sandbox (which under `read_patch` would also be killed by `PTRACE_O_EXITKILL`).
+    fx.config("[build]\nsandbox = \"off\"\nread_patch = \"off\"\n");
     let one = fx.checkout("one", "");
     let two = fx.checkout("two", "");
     settle();
@@ -1115,9 +1133,9 @@ fn test_shared_claim_inherited_by_supervisor() {
     probe.unlock().expect("unlock");
     let data = fx.engine_ok(&two, &["build"]);
     assert_eq!(run_bin(&two, "debug"), "7 42 7");
-    assert!(
-        BTreeSet::from(["published", "hit"])
-            .contains(unit(&data, GEN_RUN)["shared"].as_str().unwrap_or(""))
+    assert_eq!(
+        unit(&data, GEN_RUN)["shared"].as_str().unwrap_or(""),
+        "withheld:readpatch_off"
     );
 }
 

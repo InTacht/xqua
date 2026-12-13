@@ -10,7 +10,9 @@ use std::{
     },
 };
 
-use xqua_os::{DirEntry, FileMode, Fs, FsKind, LockHandle, LockMode, Meta};
+use xqua_os::{
+    DirEntry, FileMode, Fs, FsKind, LockHandle, LockMode, Meta, ReadPatchBackend, ReadPatchProbe,
+};
 use xqua_rs::{EphemeralFsConfig, NodeId, SimEphemeralFs, VirtualFile, VirtualFs};
 
 /// One simulated lock file: at most one exclusive holder or many shared ones.
@@ -46,6 +48,8 @@ pub struct SimFs {
     /// Per file, the length its last successful `sync_file` covered. A file
     /// absent from the map was never fsynced.
     synced: Mutex<BTreeMap<PathBuf, u64>>,
+    /// Simulated ReadPatch syscall tracing probe result.
+    read_patch_probe: Mutex<ReadPatchProbe>,
 }
 
 /// What a power loss leaves of one file's unsynced suffix
@@ -83,6 +87,10 @@ impl SimFs {
             pending: Mutex::new(BTreeSet::new()),
             fail_sync_dir: Mutex::new(BTreeSet::new()),
             synced: Mutex::new(BTreeMap::new()),
+            read_patch_probe: Mutex::new(ReadPatchProbe {
+                backend: ReadPatchBackend::Unsupported,
+                detail: "simulated".to_string(),
+            }),
         }
     }
 
@@ -176,6 +184,18 @@ impl SimFs {
     /// Override the mount classification.
     pub fn set_fs_kind(&self, kind: FsKind) {
         *self.kind.lock().expect("kind") = kind;
+    }
+
+    /// A new simulated filesystem reporting the given ReadPatch probe result.
+    pub fn with_read_patch_probe(probe: impl Into<ReadPatchProbe>) -> Self {
+        let fs = Self::new();
+        fs.set_read_patch_probe(probe);
+        fs
+    }
+
+    /// Override the ReadPatch probe result.
+    pub fn set_read_patch_probe(&self, probe: impl Into<ReadPatchProbe>) {
+        *self.read_patch_probe.lock().expect("read_patch_probe") = probe.into();
     }
 
     /// Advance the simulated wall clock used for file mtimes.
@@ -623,6 +643,13 @@ impl Fs for SimFs {
 
     fn fs_kind(&self, _p: &Path) -> io::Result<FsKind> {
         Ok(*self.kind.lock().expect("kind"))
+    }
+
+    fn read_patch_probe(&self) -> ReadPatchProbe {
+        self.read_patch_probe
+            .lock()
+            .expect("read_patch_probe")
+            .clone()
     }
 
     fn open_lock(&self, p: &Path) -> io::Result<Box<dyn LockHandle>> {

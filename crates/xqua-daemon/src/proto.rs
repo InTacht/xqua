@@ -220,6 +220,8 @@ pub enum Request {
         no_cache: bool,
         /// Sandbox policy, when the client sent one.
         sandbox: Option<xqua_os::SandboxPolicy>,
+        /// Input verification mode, when the client sent one.
+        read_patch: Option<xqua_os::ReadPatchMode>,
     },
     /// Cancel the running action under a key.
     Cancel {
@@ -335,6 +337,24 @@ pub fn parse_request(frame: &Frame) -> Result<Request> {
                 None | Some(Value::Null) => None,
                 Some(value) => Some(parse_sandbox(value)?),
             };
+            let read_patch = match frame.get("read_patch") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(text)) => {
+                    let mode = xqua_os::ReadPatchMode::parse(text).ok_or_else(|| {
+                        Error::usage(
+                            "daemon.bad_request",
+                            "read_patch must be auto, require, or off",
+                        )
+                    })?;
+                    Some(mode)
+                }
+                Some(_) => {
+                    return Err(Error::usage(
+                        "daemon.bad_request",
+                        "read_patch must be a string",
+                    ));
+                }
+            };
             Ok(Request::Submit {
                 spec: Box::new(spec),
                 workdir: PathBuf::from(workdir),
@@ -342,6 +362,7 @@ pub fn parse_request(frame: &Frame) -> Result<Request> {
                 checkout,
                 no_cache,
                 sandbox,
+                read_patch,
             })
         }
         "cancel_action" => {
@@ -365,5 +386,81 @@ pub fn parse_request(frame: &Frame) -> Result<Request> {
             "daemon.unknown_frame",
             format!("unknown frame type {other:?}"),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_submit_frame() -> Value {
+        json!({
+            "type": "submit_action",
+            "spec": {
+                "tool": {
+                    "invoked": "true",
+                    "tool_path": "/usr/bin/true",
+                    "file_hash": "0".repeat(64),
+                    "version_hash": "0".repeat(64)
+                },
+                "argv": ["true"],
+                "cwd": ".",
+                "inputs": {},
+                "env": {},
+                "host": "h",
+                "target": "t",
+                "outputs": []
+            },
+            "workdir": "/tmp/ws"
+        })
+    }
+
+    #[test]
+    fn test_parse_submit_read_patch_variants() {
+        let absent = parse_request(&base_submit_frame()).expect("absent");
+        assert!(matches!(
+            absent,
+            Request::Submit {
+                read_patch: None,
+                ..
+            }
+        ));
+
+        let mut with_null = base_submit_frame();
+        with_null["read_patch"] = Value::Null;
+        assert!(matches!(
+            parse_request(&with_null).expect("null"),
+            Request::Submit {
+                read_patch: None,
+                ..
+            }
+        ));
+
+        for (raw, expected) in [
+            ("auto", xqua_os::ReadPatchMode::Auto),
+            ("require", xqua_os::ReadPatchMode::Require),
+            ("off", xqua_os::ReadPatchMode::Off),
+        ] {
+            let mut frame = base_submit_frame();
+            frame["read_patch"] = Value::String(raw.to_string());
+            match parse_request(&frame).expect("valid") {
+                Request::Submit { read_patch, .. } => assert_eq!(read_patch, Some(expected)),
+                _ => panic!("expected Submit"),
+            }
+        }
+
+        let mut bad_str = base_submit_frame();
+        bad_str["read_patch"] = Value::String("bogus".to_string());
+        assert_eq!(
+            parse_request(&bad_str).expect_err("bad string").code,
+            "daemon.bad_request"
+        );
+
+        let mut bad_type = base_submit_frame();
+        bad_type["read_patch"] = json!(123);
+        assert_eq!(
+            parse_request(&bad_type).expect_err("bad type").code,
+            "daemon.bad_request"
+        );
     }
 }

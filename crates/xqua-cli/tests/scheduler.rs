@@ -167,7 +167,7 @@ fn run_command(
     // scheduler probe, not a sandbox case.
     command
         .arg("run")
-        .args(["--sandbox", "off"])
+        .args(["--sandbox", "off", "--read-patch", "off"])
         .args(flags)
         .arg("--")
         .args(argv)
@@ -490,6 +490,8 @@ fn test_requester_kill_kills_orphan_tree() {
                 "run",
                 "--sandbox",
                 "off",
+                "--read-patch",
+                "off",
                 "--no-cache",
                 "--",
                 "sh",
@@ -545,7 +547,7 @@ fn test_scheduler_exit_result_window() {
 
     // Without --no-cache the third request replays the stored result.
     let third = command(&fixture.home, &fixture.worktree)
-        .args(["run", "--sandbox", "off", "--"])
+        .args(["run", "--sandbox", "off", "--read-patch", "off", "--"])
         .args(["sh", "-c", &action])
         .output()
         .expect("third run");
@@ -754,7 +756,17 @@ fn test_no_cache_executes_after_a_peer_replay() {
     let command_text = format!("echo run >> {}", counter.to_string_lossy());
     let first = try_run(
         &fixture,
-        &["run", "--sandbox", "off", "--", "sh", "-c", &command_text],
+        &[
+            "run",
+            "--sandbox",
+            "off",
+            "--read-patch",
+            "off",
+            "--",
+            "sh",
+            "-c",
+            &command_text,
+        ],
     );
     assert!(first.status.success());
     assert_eq!(count_lines(&counter), 1);
@@ -780,6 +792,8 @@ fn test_no_cache_executes_after_a_peer_replay() {
         .args([
             "run",
             "--sandbox",
+            "off",
+            "--read-patch",
             "off",
             "--no-cache",
             "--",
@@ -1283,6 +1297,9 @@ fn test_sibling_child_never_holds_action_lock() {
         scratch: None,
         inherit: Vec::new(),
         sandbox: None,
+        read_patch: xqua_os::ReadPatchMode::Auto,
+        read_patch_allowed_ro: Vec::new(),
+        read_patch_root: None,
         sink: Box::new(NullSink),
     };
     for supervised in [false, true] {

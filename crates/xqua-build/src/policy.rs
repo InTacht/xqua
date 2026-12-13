@@ -3,7 +3,7 @@
 //! `sandbox` stays out of the action key so an ABI bump does not split the
 //! cache. A hit is still refused when it is weaker than the request.
 
-use xqua_os::{SandboxMode, SandboxPolicy};
+use xqua_os::{ReadPatchMode, SandboxMode, SandboxPolicy};
 
 use crate::result::ResultRecord;
 
@@ -53,4 +53,61 @@ pub fn inflight_ok(running: Option<&SandboxPolicy>, request: Option<&SandboxPoli
         return false;
     }
     !(running.network && !request.network)
+}
+
+/// True when an in-flight execution started under `running` may be attached
+/// by a request with `request` read-patch mode.
+pub fn inflight_read_patch_ok(running: ReadPatchMode, request: ReadPatchMode) -> bool {
+    match request {
+        ReadPatchMode::Off => true,
+        ReadPatchMode::Auto => running != ReadPatchMode::Off,
+        ReadPatchMode::Require => running == ReadPatchMode::Require,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_inflight_read_patch_ok() {
+        assert!(inflight_read_patch_ok(
+            ReadPatchMode::Off,
+            ReadPatchMode::Off
+        ));
+        assert!(inflight_read_patch_ok(
+            ReadPatchMode::Auto,
+            ReadPatchMode::Off
+        ));
+        assert!(inflight_read_patch_ok(
+            ReadPatchMode::Require,
+            ReadPatchMode::Off
+        ));
+
+        assert!(!inflight_read_patch_ok(
+            ReadPatchMode::Off,
+            ReadPatchMode::Auto
+        ));
+        assert!(inflight_read_patch_ok(
+            ReadPatchMode::Auto,
+            ReadPatchMode::Auto
+        ));
+        assert!(inflight_read_patch_ok(
+            ReadPatchMode::Require,
+            ReadPatchMode::Auto
+        ));
+
+        assert!(!inflight_read_patch_ok(
+            ReadPatchMode::Off,
+            ReadPatchMode::Require
+        ));
+        assert!(!inflight_read_patch_ok(
+            ReadPatchMode::Auto,
+            ReadPatchMode::Require
+        ));
+        assert!(inflight_read_patch_ok(
+            ReadPatchMode::Require,
+            ReadPatchMode::Require
+        ));
+    }
 }

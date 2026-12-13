@@ -4,7 +4,7 @@
 use std::str::FromStr;
 
 use toml_edit::{DocumentMut, Table};
-use xqua_os::{Error, Result, SandboxMode};
+use xqua_os::{Error, ReadPatchMode, Result, SandboxMode};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -69,6 +69,8 @@ pub struct Config {
     pub build_shared_gc_interval_secs: u64,
     /// Sandbox mode for `xqua build`, `check`, and `test`.
     pub build_sandbox: SandboxMode,
+    /// Read-patch input verification mode for cached actions and native builds.
+    pub build_read_patch: ReadPatchMode,
     /// Intel commit-index disk budget in bytes (0 disables caching).
     pub intel_budget_bytes: u64,
     /// Maximum cached commit indexes (0 disables caching).
@@ -113,6 +115,7 @@ impl Default for Config {
             build_shared_gc_busy_skips: 3,
             build_shared_gc_interval_secs: 3600,
             build_sandbox: SandboxMode::Auto,
+            build_read_patch: ReadPatchMode::Auto,
             intel_budget_bytes: 512 * 1024 * 1024,
             intel_max_commits: 64,
             intel_max_file_bytes: 4 * 1024 * 1024,
@@ -331,7 +334,14 @@ impl Config {
                 defaults.build_shared_gc_interval_secs,
                 &mut warnings,
             )?;
-            config.build_sandbox = sandbox_field(build)?;
+            config.build_sandbox =
+                mode_field(build, "sandbox", SandboxMode::Auto, SandboxMode::parse)?;
+            config.build_read_patch = mode_field(
+                build,
+                "read_patch",
+                ReadPatchMode::Auto,
+                ReadPatchMode::parse,
+            )?;
             unknown_keys(
                 build,
                 &[
@@ -347,6 +357,7 @@ impl Config {
                     "shared_gc_busy_skips",
                     "shared_gc_interval_secs",
                     "sandbox",
+                    "read_patch",
                 ],
                 "build",
                 &mut warnings,
@@ -398,7 +409,8 @@ impl Config {
              shared_budget_bytes = {}\nshared_claim_wait_secs = {}\n\
              shared_gc_wait_secs = {}\nshared_gc_busy_skips = {}\n\
              shared_gc_interval_secs = {}\n\
-             sandbox = \"{}\"\n\n\
+             sandbox = \"{}\"\n\
+             read_patch = \"{}\"\n\n\
              [intel]\nbudget_bytes = {}\nmax_commits = {}\n\
              max_file_bytes = {}\nmax_files = {}\n",
             self.jobs_cpu,
@@ -429,6 +441,7 @@ impl Config {
             self.build_shared_gc_busy_skips,
             self.build_shared_gc_interval_secs,
             self.build_sandbox.as_str(),
+            self.build_read_patch.as_str(),
             self.intel_budget_bytes,
             self.intel_max_commits,
             self.intel_max_file_bytes,
@@ -496,15 +509,21 @@ fn bool_field(table: &Table, name: &str, default: bool, _warnings: &mut [String]
     }
 }
 
-fn sandbox_field(table: &Table) -> Result<SandboxMode> {
-    match table.get("sandbox") {
-        None => Ok(SandboxMode::Auto),
+fn mode_field<T>(table: &Table, key: &str, default: T, parse: fn(&str) -> Option<T>) -> Result<T> {
+    match table.get(key) {
+        None => Ok(default),
         Some(item) => {
             let text = item.as_str().ok_or_else(|| {
-                Error::operational("config.type", "sandbox must be auto, require, or off")
+                Error::operational(
+                    "config.type",
+                    format!("{key} must be auto, require, or off"),
+                )
             })?;
-            SandboxMode::parse(text).ok_or_else(|| {
-                Error::operational("config.type", "sandbox must be auto, require, or off")
+            parse(text).ok_or_else(|| {
+                Error::operational(
+                    "config.type",
+                    format!("{key} must be auto, require, or off"),
+                )
             })
         }
     }
@@ -584,5 +603,48 @@ mod tests {
 
         cfg.build_engine_dir_budget_bytes = 128;
         assert_eq!(cfg.effective_engine_dir_budget_bytes(), 128);
+    }
+
+    #[test]
+    fn test_home_config_read_patch() {
+        let defaults = Config::default();
+        assert_eq!(defaults.build_read_patch, ReadPatchMode::Auto);
+
+        for (raw, expected) in [
+            ("auto", ReadPatchMode::Auto),
+            ("require", ReadPatchMode::Require),
+            ("off", ReadPatchMode::Off),
+        ] {
+            let input = format!("[build]\nread_patch = \"{raw}\"\n");
+            let (cfg, warnings) = Config::parse(input.as_bytes()).expect("valid read_patch");
+            assert!(warnings.is_empty(), "known key warnings: {warnings:?}");
+            assert_eq!(cfg.build_read_patch, expected);
+
+            let (roundtrip, rt_warnings) =
+                Config::parse(cfg.render().as_bytes()).expect("render roundtrip");
+            assert!(
+                rt_warnings.is_empty(),
+                "roundtrip warnings: {rt_warnings:?}"
+            );
+            assert_eq!(roundtrip.build_read_patch, expected);
+        }
+
+        let (with_unknown, warnings) =
+            Config::parse(b"[build]\nread_patch = \"require\"\nunknown_build_opt = true\n")
+                .expect("unknown keys warn rather than fail");
+        assert_eq!(with_unknown.build_read_patch, ReadPatchMode::Require);
+        assert_eq!(
+            warnings,
+            vec!["unknown config key [build] unknown_build_opt".to_string()]
+        );
+
+        for bad in [
+            b"[build]\nread_patch = \"strict\"\n".as_slice(),
+            b"[build]\nread_patch = 1\n".as_slice(),
+            b"[build]\nread_patch = true\n".as_slice(),
+        ] {
+            let err = Config::parse(bad).expect_err("invalid read_patch refused");
+            assert_eq!(err.code, "config.type");
+        }
     }
 }

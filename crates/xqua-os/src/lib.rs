@@ -19,6 +19,7 @@ mod link;
 mod lock;
 mod probe;
 mod process;
+mod readpatch;
 mod real;
 mod sandbox;
 mod seam;
@@ -40,6 +41,11 @@ pub use lock::{
 };
 pub use probe::spawn_probe;
 pub use process::{ProcessTree, SupervisedCommand, SupervisedStdio, kill_pid};
+pub use readpatch::{
+    MAX_TRACE_EVENTS_RAW, MAX_TRACE_PATH_BYTES, MAX_TRACE_PIPE_BYTES, RawTraceEvent, RawTraceKind,
+    ReadPatchBackend, ReadPatchMode, ReadPatchProbe, ReadPatchStatus, TraceHandle, TraceOutcome,
+    TraceRequest, TraceSetupErrorKind, probe_read_patch,
+};
 pub use real::{
     NoFailpoints, RealClock, RealFs, replace_file, simplify_windows_verbatim, sync_file_path,
     touch_mtime,

@@ -21,7 +21,7 @@ use xqua_build::{
 use xqua_cas::Cas;
 use xqua_git::Git;
 use xqua_home::Home;
-use xqua_os::{Error, Host, Result, SandboxMode, SandboxPolicy};
+use xqua_os::{Error, Host, ReadPatchMode, Result, SandboxMode, SandboxPolicy};
 use xqua_record::{
     Actor, CommandSpec, EventLog, EvidenceBody, EvidenceLog, Subject, VerificationSummary,
 };
@@ -57,6 +57,9 @@ pub struct RunArgs {
     /// Sandbox mode: auto, require, or off. Refused with --gate.
     #[arg(long, value_name = "MODE")]
     pub sandbox: Option<String>,
+    /// Input verification mode: auto, require, or off. Refused with --gate.
+    #[arg(long = "read-patch", value_name = "MODE")]
+    pub read_patch: Option<String>,
     /// Allow TCP bind and connect. Refused with --gate.
     #[arg(long)]
     pub network: bool,
@@ -129,11 +132,12 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &RunArgs, cwd: &Path) -> Resul
             || !args.envs.is_empty()
             || !args.outs.is_empty()
             || args.sandbox.is_some()
+            || args.read_patch.is_some()
             || args.network)
     {
         return Err(Error::usage(
             "gate.override_forbidden",
-            "a gate run never accepts --cwd, --env, --out, --sandbox, or --network",
+            "a gate run never accepts --cwd, --env, --out, --sandbox, --read-patch, or --network",
         ));
     }
     let cli_mode = match &args.sandbox {
@@ -141,6 +145,15 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &RunArgs, cwd: &Path) -> Resul
             Error::usage("run.bad_sandbox", "sandbox must be auto, require, or off")
         })?,
         None => SandboxMode::Auto,
+    };
+    let cli_read_patch = match &args.read_patch {
+        Some(text) => Some(ReadPatchMode::parse(text).ok_or_else(|| {
+            Error::usage(
+                "run.bad_read_patch",
+                "read-patch must be auto, require, or off",
+            )
+        })?),
+        None => None,
     };
     let context = resolve_context(home, host, args.input.as_deref(), cwd)?;
 
@@ -288,9 +301,22 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &RunArgs, cwd: &Path) -> Resul
             cwd,
         );
     }
-    let (mode, network) = match gate_info.as_ref() {
-        Some(gate) => (gate.spec.sandbox, gate.spec.network),
-        None => (cli_mode, args.network),
+    let (mode, network, read_patch) = match gate_info.as_ref() {
+        Some(gate) => {
+            let config = home.config(host)?;
+            let rp = gate
+                .spec
+                .read_patch
+                .or(gate.ws_read_patch)
+                .unwrap_or(config.build_read_patch);
+            (gate.spec.sandbox, gate.spec.network, rp)
+        }
+        None => {
+            let config = home.config(host)?;
+            let ws_rp = resolve_workspace_build_read_patch(home, host, &context, cwd)?;
+            let rp = cli_read_patch.or(ws_rp).unwrap_or(config.build_read_patch);
+            (cli_mode, args.network, rp)
+        }
     };
     let executed = match (bridge, plain_spec) {
         (Some(bridge), _) => crate::build::execute_bridge(
@@ -322,6 +348,7 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &RunArgs, cwd: &Path) -> Resul
                 &session_id,
                 &context.checkout,
                 &policy,
+                read_patch,
                 args.json,
             )
             .map(|outcome| (spec, outcome))
@@ -399,7 +426,17 @@ fn action_proof_summary(
     } else {
         record.sandbox.as_str()
     };
-    let (executed, replayed_verified) = if replayed {
+    let rp_status = if record.read_patch_status.is_empty() {
+        "untraced"
+    } else {
+        record.read_patch_status.as_str()
+    };
+    let rp_backend = if record.read_patch_backend.is_empty() {
+        "unsupported"
+    } else {
+        record.read_patch_backend.as_str()
+    };
+    let (executed, mut replayed_verified) = if replayed {
         (
             Vec::new(),
             vec![format!("action:cas_replay:{}", spec.tool.invoked)],
@@ -407,9 +444,14 @@ fn action_proof_summary(
     } else {
         (vec![format!("action:{}", spec.tool.invoked)], Vec::new())
     };
+    if replayed && rp_status == "verified" {
+        replayed_verified.push(format!("readpatch:entries={}", record.read_patch_entries));
+    }
     let assumptions = vec![
         format!("sandbox:{sandbox}"),
         format!("network:{}", record.network),
+        format!("readpatch:{rp_status}"),
+        format!("readpatch_backend:{rp_backend}"),
     ];
     let mut unverified = Vec::new();
     let exit = record.outcome.evidence_exit();
@@ -418,6 +460,12 @@ fn action_proof_summary(
     }
     if !xqua_os::is_enforced_sandbox_label(sandbox) {
         unverified.push("sandbox:unenforced".to_string());
+    }
+    match rp_status {
+        "verified" => {}
+        "truncated" => unverified.push("readpatch:truncated".to_string()),
+        "off" => unverified.push("readpatch:off".to_string()),
+        _ => unverified.push("readpatch:unverified".to_string()),
     }
     let mut witnesses = BTreeMap::new();
     witnesses.insert("action_key".to_string(), record.key.clone());
@@ -429,6 +477,12 @@ fn action_proof_summary(
     }
     if !record.output_tree.is_empty() {
         witnesses.insert("output_tree".to_string(), record.output_tree.clone());
+    }
+    if !record.read_patch_blob.is_empty() {
+        witnesses.insert(
+            "read_patch_blob".to_string(),
+            record.read_patch_blob.clone(),
+        );
     }
     VerificationSummary {
         executed,
@@ -512,6 +566,10 @@ pub(crate) fn seal_action(
             "checkout": record.checkout,
             "sandbox": record.sandbox,
             "network": record.network,
+            "read_patch_status": record.read_patch_status,
+            "read_patch_backend": record.read_patch_backend,
+            "read_patch_blob": record.read_patch_blob,
+            "read_patch_entries": record.read_patch_entries,
         }),
         proof: Some(action_proof_summary(spec, record, replayed)),
     };
@@ -630,7 +688,7 @@ fn run_engine_gate(
     json: bool,
     cwd: &Path,
 ) -> Result<RunResult> {
-    let done = match crate::build::execute_engine(
+    let done = match crate::build::execute_engine_with_read_patch(
         home,
         host,
         context,
@@ -641,6 +699,7 @@ fn run_engine_gate(
         gate.spec.sandbox,
         gate.spec.network,
         cwd,
+        gate.spec.read_patch.or(gate.ws_read_patch),
     ) {
         Ok(done) => done,
         Err(error) => {
@@ -720,6 +779,20 @@ fn run_engine_gate(
         host: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
         sandbox: done.run.sandbox.clone(),
         network: gate.spec.network,
+        read_patch_status: if done.run.read_patch_mode == "off" {
+            "off".to_string()
+        } else if done.run.read_patch_truncated > 0 {
+            "truncated".to_string()
+        } else if done.run.read_patch_untraced > 0 {
+            "untraced".to_string()
+        } else if done.run.read_patch_verified > 0 {
+            "verified".to_string()
+        } else {
+            String::new()
+        },
+        read_patch_backend: done.run.read_patch_backend.clone(),
+        read_patch_blob: String::new(),
+        read_patch_entries: 0,
     };
     events
         .append(
@@ -751,6 +824,7 @@ fn execute(
     session: &str,
     checkout: &str,
     sandbox: &SandboxPolicy,
+    read_patch: ReadPatchMode,
     json: bool,
 ) -> Result<Outcome> {
     // Prefer a running daemon; fall back to the in-process scheduler when the
@@ -768,7 +842,7 @@ fn execute(
                 let _ = err.flush();
             }
         };
-        match xqua_daemon::submit(
+        match xqua_daemon::submit_with_read_patch(
             home,
             spec,
             &context.worktree,
@@ -777,6 +851,7 @@ fn execute(
             no_cache,
             &mut sink,
             Some(sandbox),
+            Some(read_patch),
         ) {
             Ok(record) => return Ok(Outcome::Executed(record)),
             Err(error) if xqua_daemon::is_connection_error(&error) => {
@@ -805,6 +880,9 @@ fn execute(
         scratch: None,
         inherit: Vec::new(),
         sandbox: Some(sandbox.clone()),
+        read_patch,
+        read_patch_allowed_ro: Vec::new(),
+        read_patch_root: None,
         sink: if json {
             Box::new(crate::build::EnvelopeSink)
         } else {
@@ -813,9 +891,29 @@ fn execute(
     })
 }
 
+/// Resolve workspace `[build].read_patch` from the session workspace or
+/// nearest enclosing `xqua.toml` outside sessions.
+pub(crate) fn resolve_workspace_build_read_patch(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    cwd: &Path,
+) -> Result<Option<ReadPatchMode>> {
+    let workspaces = xqua_workspace::Workspaces::new(home, host);
+    if let Some(rec) = &context.session
+        && !rec.workspace.is_empty()
+    {
+        return Ok(workspaces.load(&rec.workspace)?.build.read_patch);
+    }
+    Ok(workspaces
+        .find_nearest(cwd)?
+        .and_then(|ws| ws.build.read_patch))
+}
+
 /// What a gate run checked before executing.
 struct PreparedGate {
     spec: xqua_workspace::GateSpec,
+    ws_read_patch: Option<ReadPatchMode>,
     inputs: BTreeMap<Mount, xqua_cas::TreeHash>,
     commit: String,
     commit_tree: String,
@@ -949,6 +1047,7 @@ fn prepare_gate(
     inputs.insert(Mount::parse("worktree")?, head_tree.clone());
     Ok(PreparedGate {
         spec: gate.clone(),
+        ws_read_patch: workspace.build.read_patch,
         inputs,
         commit,
         commit_tree,
@@ -1116,6 +1215,16 @@ pub fn result_value(result: &RunResult) -> Value {
     } else {
         result.record.sandbox.as_str()
     };
+    let read_patch_status = if result.record.read_patch_status.is_empty() {
+        "untraced"
+    } else {
+        result.record.read_patch_status.as_str()
+    };
+    let read_patch_backend = if result.record.read_patch_backend.is_empty() {
+        "unsupported"
+    } else {
+        result.record.read_patch_backend.as_str()
+    };
     json!({
         "key": result.record.key,
         "replayed": result.replayed,
@@ -1129,6 +1238,10 @@ pub fn result_value(result: &RunResult) -> Value {
         "checkout": result.record.checkout,
         "sandbox": sandbox,
         "network": result.record.network,
+        "read_patch_status": read_patch_status,
+        "read_patch_backend": read_patch_backend,
+        "read_patch_blob": result.record.read_patch_blob,
+        "read_patch_entries": result.record.read_patch_entries,
     })
 }
 

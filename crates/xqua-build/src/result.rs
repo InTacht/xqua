@@ -67,6 +67,20 @@ pub struct ResultRecord {
     /// True when the execution was allowed to bind and connect TCP.
     #[serde(default)]
     pub network: bool,
+    /// Read-patch verification status: `"verified"`, `"untraced"`, `"truncated"`,
+    /// `"off"`, or `""` for records written before input tracing existed.
+    #[serde(default)]
+    pub read_patch_status: String,
+    /// Read-patch backend label: `"seccomp-trace-v1"`, `"unsupported"`, `"off"`,
+    /// or `""` for records written before input tracing existed.
+    #[serde(default)]
+    pub read_patch_backend: String,
+    /// 64-hex CAS blob hash of the canonical `ReadPatch`, or `""` when none.
+    #[serde(default)]
+    pub read_patch_blob: String,
+    /// Number of entries in the `ReadPatch` when `verified`, else `0`.
+    #[serde(default)]
+    pub read_patch_entries: u32,
 }
 
 /// Store a result record under its action key, before the action lock is
@@ -86,5 +100,44 @@ pub fn load_result(cas: &Cas<'_>, key: &str) -> Result<Option<ResultRecord>> {
         }
         Err(error) if error.code == "cas.record_missing" => Ok(None),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_legacy_result_record_deserializes_with_defaults() {
+        let json = serde_json::json!({
+            "key": "k",
+            "platform_key": "p",
+            "task_key": "t",
+            "tool": {
+                "invoked": "true",
+                "tool_path": "/usr/bin/true",
+                "file_hash": "0",
+                "version_hash": "0"
+            },
+            "argv": ["true"],
+            "cwd": ".",
+            "env": {},
+            "inputs": {},
+            "outputs": [],
+            "outcome": {"state": "exited", "exit": 0},
+            "stdout_blob": "",
+            "stderr_blob": "",
+            "started_at": 1,
+            "ended_at": 2,
+            "duration_ms": 1,
+            "session": "s",
+            "checkout": "c",
+            "host": "h"
+        });
+        let record: ResultRecord = serde_json::from_value(json).expect("deserialize legacy");
+        assert_eq!(record.read_patch_status, "");
+        assert_eq!(record.read_patch_backend, "");
+        assert_eq!(record.read_patch_blob, "");
+        assert_eq!(record.read_patch_entries, 0);
     }
 }

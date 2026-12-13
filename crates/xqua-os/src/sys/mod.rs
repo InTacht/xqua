@@ -2,11 +2,13 @@
 
 mod landlock;
 pub(crate) mod seatbelt;
+pub(crate) mod trace;
 #[cfg(windows)]
 mod windows_sandbox;
 pub use landlock::{
     PreparedSandbox, predict_status, prepare_sandbox, probe_landlock_abi, require_satisfiable,
 };
+pub use trace::probe_read_patch;
 
 /// Cross-platform symlink-safe file metadata with nanosecond timestamps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

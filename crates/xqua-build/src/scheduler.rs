@@ -24,15 +24,21 @@ use std::{
     time::Duration,
 };
 
-use xqua_cas::Cas;
+use xqua_cas::{BlobKey, Cas, canonical_json};
 use xqua_home::Home;
 use xqua_os::{
-    Error, FileMode, Fs, Host, LockHandle, LockMode, ProcessTree, RankedFile, Result, SandboxMode,
-    SandboxPolicy, SandboxStatus, SupervisedStdio,
+    Clock, Error, FileMode, Fs, Host, LockHandle, LockMode, ProcessTree, RankedFile,
+    ReadPatchBackend, ReadPatchMode, ReadPatchStatus, Result, SandboxMode, SandboxPolicy,
+    SandboxStatus, SupervisedStdio, TraceHandle, TraceOutcome, TraceRequest, TraceSetupErrorKind,
 };
 
 use crate::{
     action::{ActionKey, ActionSpec, Budget, ProcessOutcome, RelPath, build_key},
+    readpatch::{
+        CaptureClock, DirDigestResult, NormalizeConfig, ReadPatch, ReadPatchVerification,
+        ReplayPolicy, collect_output_parent_stats, hash_dir_listing, hash_regular_file_blob,
+        materialize_read_patch, read_patch_status_allows_replay, verify_read_patch,
+    },
     result::{ResultRecord, load_result, store_result},
     tree::outputs_tree,
 };
@@ -132,6 +138,15 @@ pub struct RunRequest {
     /// OS sandbox policy for this spawn. `None` does not sandbox and does not
     /// constrain cache replay.
     pub sandbox: Option<SandboxPolicy>,
+    /// Input verification mode for this action. Defaults to `ReadPatchMode::Auto`.
+    pub read_patch: ReadPatchMode,
+    /// Additional absolute or root-relative paths to treat as allowed read-only
+    /// external inputs (e.g., toolchain sysroot, engine dir) when materializing `ReadPatch`.
+    pub read_patch_allowed_ro: Vec<PathBuf>,
+    /// Optional override root for normalizing/verifying `ReadPatch` (defaults to
+    /// `workdir`; `xqua-engine` sets `workspace_root` for path units and
+    /// `vendor_pkg_dir` for registry units).
+    pub read_patch_root: Option<PathBuf>,
 }
 
 /// Standard I/O and process-group wiring for an ephemeral child process.
@@ -199,11 +214,13 @@ struct SpawnParams<'a> {
     sandbox: Option<SandboxPolicy>,
     use_supervisor: bool,
     stdio: EphemeralStdio,
+    trace: Option<TraceRequest>,
 }
 
 struct Collected {
     outcome: EphemeralOutcome,
     sandbox: SandboxStatus,
+    trace: TraceOutcome,
 }
 
 /// What an execution did.
@@ -275,7 +292,11 @@ impl<'a> Scheduler<'a> {
             inherit,
             sink,
             sandbox,
+            read_patch,
+            read_patch_allowed_ro,
+            read_patch_root,
         } = request;
+        let rp_root = read_patch_root.as_deref().unwrap_or(&workdir);
         if slot_wait == SlotWait::UntilCancelled && cancel.is_none() {
             return Err(Error::invariant(
                 "scheduler.slot_wait",
@@ -332,8 +353,16 @@ impl<'a> Scheduler<'a> {
                 request_wall_ms,
                 sandbox.as_ref(),
             )
+            && self.read_patch_replay_ok(&home, &record, read_patch, rp_root)?
         {
             return Ok(Outcome::Replayed(record));
+        }
+
+        if read_patch == ReadPatchMode::Require && !self.read_patch_supported() {
+            return Err(Error::operational(
+                "readpatch.unsupported",
+                "read-patch require cannot trace on this host/scheduler; pass --read-patch auto or --read-patch off",
+            ));
         }
 
         // Advertise the execution before any slot wait, using the same start
@@ -383,6 +412,9 @@ impl<'a> Scheduler<'a> {
             .fs
             .create_dir_all(&scratch)
             .map_err(|e| Error::from_io("run.scratch", e))?;
+        let canonical_scratch = std::fs::canonicalize(&scratch).unwrap_or_else(|_| scratch.clone());
+        let t0 = capture_clock(&scratch, clock);
+        let pre_output_parent_stats = collect_output_parent_stats(rp_root, &workdir, &spec.outputs);
         // The scratch directory exists before the OS sandbox sees it. A missing
         // TMPDIR would fail closed.
         let mut sandbox = sandbox;
@@ -391,8 +423,8 @@ impl<'a> Scheduler<'a> {
         }
 
         let mut child_env = BTreeMap::new();
-        for (name, value) in base_env {
-            xqua_os::env_upsert(&mut child_env, &name, value);
+        for (name, value) in &base_env {
+            xqua_os::env_upsert(&mut child_env, name, value.clone());
         }
         for (name, value) in &spec.env {
             xqua_os::env_upsert(&mut child_env, name, value.clone());
@@ -427,6 +459,7 @@ impl<'a> Scheduler<'a> {
                 sandbox: sandbox.clone(),
                 use_supervisor: true,
                 stdio: EphemeralStdio::PipedNullStdin,
+                trace: Some(TraceRequest { mode: read_patch }),
             },
             cancel,
             sink,
@@ -441,6 +474,18 @@ impl<'a> Scheduler<'a> {
         // and the marker is gone, which keeps publication at most once.
         drop(slot);
 
+        // Inspect trace/sandbox setup errors before hashing outputs or storing
+        // a result so a failed Require setup never masquerades as run.output_missing.
+        if let TraceOutcome::SetupError {
+            kind,
+            errno,
+            ref reason,
+        } = run.trace
+        {
+            let _ = self.host.fs.remove_file(&marker);
+            return Err(map_trace_setup_error(kind, errno, reason));
+        }
+
         let home = self.home.renew_lock_deadline(clock.mono_ns());
         let cas = Cas::new(&home, self.host);
         let stdout_blob = cas.put_blob(&run.outcome.stdout)?.as_str().to_string();
@@ -452,6 +497,82 @@ impl<'a> Scheduler<'a> {
                 .as_str()
                 .to_string()
         };
+
+        let (read_patch_status, read_patch_backend, read_patch_blob, read_patch_entries) =
+            if matches!(run.outcome.outcome, ProcessOutcome::Exited { .. }) {
+                let exclude_under_root: Vec<PathBuf> = spec
+                    .outputs
+                    .iter()
+                    .map(|out| PathBuf::from(out.as_str()))
+                    .collect();
+                let mut allowed_ro = read_patch_allowed_ro;
+                if let Some(policy) = sandbox.as_ref() {
+                    allowed_ro.extend(policy.ro_paths.iter().cloned());
+                    allowed_ro.extend(policy.optional_ro_paths.iter().cloned());
+                }
+                if let Some(root_dir) = xqua_os::toolchain_root(&spec.tool.tool_path) {
+                    allowed_ro.push(root_dir);
+                }
+                if let Some(link_dir) = xqua_os::toolchain_link_root(&spec.tool.tool_path) {
+                    allowed_ro.push(link_dir);
+                }
+                for env_map in [&spec.env, &base_env] {
+                    if let Some(path_val) = xqua_os::env_get(env_map, "PATH") {
+                        for dir in std::env::split_paths(path_val) {
+                            if dir.is_absolute()
+                                && !dir.starts_with("/tmp")
+                                && !dir.starts_with("/var/tmp")
+                            {
+                                allowed_ro.push(dir);
+                            }
+                        }
+                    }
+                }
+                let captured = materialize_read_patch(
+                    run.trace,
+                    read_patch,
+                    &NormalizeConfig {
+                        root: rp_root,
+                        scratch_dir: &canonical_scratch,
+                        home_root: home.root(),
+                        exclude_under_root: &exclude_under_root,
+                        allowed_external_ro: &allowed_ro,
+                        pre_output_parent_stats: &pre_output_parent_stats,
+                        t0,
+                    },
+                )?;
+                if read_patch == ReadPatchMode::Require
+                    && captured.status != ReadPatchStatus::Verified
+                {
+                    let _ = self.host.fs.remove_file(&marker);
+                    return Err(if captured.backend == ReadPatchBackend::Unsupported {
+                        Error::operational(
+                            "readpatch.unsupported",
+                            format!(
+                                "{}; pass --read-patch auto or --read-patch off",
+                                captured.detail
+                            ),
+                        )
+                    } else {
+                        Error::operational("readpatch.trace_failed", captured.detail)
+                    });
+                }
+                let (blob, entries) = if let Some(ref patch) = captured.patch {
+                    let bytes = canonical_json(patch)?;
+                    let blob = cas.put_blob(&bytes)?;
+                    (blob.as_str().to_string(), patch.entries.len() as u32)
+                } else {
+                    (String::new(), 0)
+                };
+                (
+                    captured.status.as_str().to_string(),
+                    captured.backend.label().to_string(),
+                    blob,
+                    entries,
+                )
+            } else {
+                non_exited_read_patch_fields(&run.trace, read_patch)
+            };
 
         let ended_at = clock.wall_ms();
         let record = ResultRecord {
@@ -490,6 +611,10 @@ impl<'a> Scheduler<'a> {
                 String::new()
             },
             network: sandbox.as_ref().is_some_and(|policy| policy.network),
+            read_patch_status,
+            read_patch_backend,
+            read_patch_blob,
+            read_patch_entries,
         };
         // Test-only window between child exit and result publication, so a
         // crash test can kill the supervisor exactly there. Compiled only with
@@ -551,11 +676,76 @@ impl<'a> Scheduler<'a> {
                     sandbox: request.sandbox,
                     use_supervisor: false,
                     stdio: request.stdio,
+                    trace: None,
                 },
                 request.cancel,
                 request.sink,
             )?
             .outcome)
+    }
+
+    fn read_patch_supported(&self) -> bool {
+        self.supervisor.is_some()
+            && self.host.fs.read_patch_probe().backend == ReadPatchBackend::SeccompTraceV1
+    }
+
+    fn read_patch_replay_ok(
+        &self,
+        home: &Home,
+        record: &ResultRecord,
+        mode: ReadPatchMode,
+        rp_root: &Path,
+    ) -> Result<bool> {
+        if mode == ReadPatchMode::Off {
+            return Ok(true);
+        }
+        let policy = match record.read_patch_status.as_str() {
+            "verified" => ReplayPolicy::VerifyBlob,
+            "untraced" | "" if mode == ReadPatchMode::Auto => {
+                let backend = if self.supervisor.is_some() {
+                    self.host.fs.read_patch_probe().backend
+                } else {
+                    ReadPatchBackend::Unsupported
+                };
+                read_patch_status_allows_replay(&record.read_patch_status, mode, backend)
+            }
+            other => read_patch_status_allows_replay(other, mode, ReadPatchBackend::Unsupported),
+        };
+        match policy {
+            ReplayPolicy::SkipPhase2 => Ok(true),
+            ReplayPolicy::MustReexecute => Ok(false),
+            ReplayPolicy::VerifyBlob => {
+                if record.read_patch_blob.is_empty() {
+                    return Ok(false);
+                }
+                let blob_key = BlobKey::parse(record.read_patch_blob.clone()).map_err(|e| {
+                    Error::invariant(
+                        "readpatch.corrupt",
+                        format!("invalid read_patch_blob key: {}", e.message),
+                    )
+                })?;
+                let cas = Cas::new(home, self.host);
+                let bytes = match cas.get_blob(&blob_key) {
+                    Ok(bytes) => bytes,
+                    Err(e) if e.code == "cas.missing" => return Ok(false),
+                    Err(e) => return Err(e),
+                };
+                let patch: ReadPatch = serde_json::from_slice(&bytes)
+                    .map_err(|e| Error::invariant("readpatch.corrupt", e.to_string()))?;
+                let verification = verify_read_patch(
+                    rp_root,
+                    &patch,
+                    &mut |path| hash_regular_file_blob(path),
+                    &mut |path| match hash_dir_listing(path) {
+                        Ok(DirDigestResult::Digest(digest)) => Ok(Some(digest)),
+                        Ok(DirDigestResult::Truncated) => Ok(None),
+                        Err(e) if e.code == "io.not_found" => Ok(None),
+                        Err(e) => Err(e),
+                    },
+                )?;
+                Ok(verification == ReadPatchVerification::Fresh)
+            }
+        }
     }
 
     fn spawn_and_collect(
@@ -578,8 +768,9 @@ impl<'a> Scheduler<'a> {
             EphemeralStdio::PipedInheritStdin => SupervisedStdio::PipedInheritStdin,
             EphemeralStdio::InheritForeground => SupervisedStdio::InheritForeground,
         };
-        let mut tree = match (&self.supervisor, route_supervised) {
+        let (mut tree, trace_handle) = match (&self.supervisor, route_supervised) {
             (Some(supervisor), true) => {
+                let active_trace = params.trace.filter(|req| req.mode != ReadPatchMode::Off);
                 let supervised = xqua_os::SupervisedCommand {
                     argv: params.argv,
                     tool_path: params.tool_path,
@@ -589,8 +780,11 @@ impl<'a> Scheduler<'a> {
                     inherit: params.inherit,
                     sandbox: params.sandbox.as_ref(),
                     stdio,
+                    trace: active_trace,
                 };
-                ProcessTree::spawn_supervised(&supervised)
+                let (tree, _status, handle) =
+                    ProcessTree::spawn_supervised_traced(&supervised).map_err(map_spawn)?;
+                (tree, handle)
             }
             _ => {
                 let mut command = Command::new(params.tool_path);
@@ -626,7 +820,7 @@ impl<'a> Scheduler<'a> {
                 for (name, value) in params.env {
                     command.env(name, value);
                 }
-                if foreground {
+                let tree = if foreground {
                     ProcessTree::spawn_foreground_with_inherit(
                         &mut command,
                         params.tool_path,
@@ -641,9 +835,29 @@ impl<'a> Scheduler<'a> {
                         params.inherit,
                     )
                 }
+                .map_err(map_spawn)?;
+                let handle = match params.trace {
+                    None
+                    | Some(TraceRequest {
+                        mode: ReadPatchMode::Off,
+                    }) => TraceHandle::off(),
+                    Some(TraceRequest {
+                        mode: ReadPatchMode::Auto,
+                    }) => TraceHandle::immediate(TraceOutcome::Untraced {
+                        backend: ReadPatchBackend::Unsupported,
+                        reason: "no supervisor configured".to_string(),
+                    }),
+                    Some(TraceRequest {
+                        mode: ReadPatchMode::Require,
+                    }) => TraceHandle::immediate(TraceOutcome::SetupError {
+                        kind: TraceSetupErrorKind::Unsupported,
+                        errno: 0,
+                        reason: "read-patch require needs a supervisor".to_string(),
+                    }),
+                };
+                (tree, handle)
             }
-        }
-        .map_err(map_spawn)?;
+        };
         let sandbox_status = tree.sandbox_status().clone();
         let pid = tree.id();
 
@@ -655,6 +869,7 @@ impl<'a> Scheduler<'a> {
         let stderr_handle = tree
             .take_stderr()
             .map(|reader| reader_thread(reader, Stream::Stderr, Arc::clone(&sink), limit));
+        let trace_thread = thread::spawn(move || trace_handle.collect());
 
         let killed = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
@@ -706,6 +921,11 @@ impl<'a> Scheduler<'a> {
         let (stderr, stderr_truncated) = stderr_handle
             .map(|handle| handle.join().unwrap_or_default())
             .unwrap_or_default();
+        let trace = trace_thread
+            .join()
+            .unwrap_or_else(|_| TraceOutcome::Aborted {
+                reason: "trace reader thread panicked".to_string(),
+            });
         let outcome = if killed.load(Ordering::SeqCst) {
             ProcessOutcome::Cancelled
         } else {
@@ -728,6 +948,7 @@ impl<'a> Scheduler<'a> {
                 sandbox,
             },
             sandbox: sandbox_status,
+            trace,
         })
     }
 
@@ -798,13 +1019,83 @@ fn read_marker(fs: &dyn Fs, path: &Path) -> Option<u64> {
     std::str::from_utf8(&bytes).ok()?.trim().parse().ok()
 }
 
-/// Whether a stored result may satisfy this request. A finished result replays
-/// unless `--no-cache` asks for a fresh execution. With `--no-cache`, the
-/// caller replays only when it attached to a real execution: either the holder
-/// advertised its marker while the caller was blocked, or the execution
-/// started after the request. A peer that only replayed an older result leaves
-/// no marker and its result is stale, so the caller executes fresh. A signaled
-/// or cancelled result never replays.
+fn capture_clock(scratch: &Path, clock: &dyn Clock) -> CaptureClock {
+    let t0_path = scratch.join(".xqua-t0");
+    let wall_ns = i128::from(clock.wall_ms()) * 1_000_000;
+    if xqua_os::touch_mtime(&t0_path).is_ok()
+        && let Ok(Some(st)) = xqua_os::file_stat(&t0_path)
+    {
+        return CaptureClock {
+            dev: st.dev,
+            mtime_ns: st.mtime_ns,
+            t0_wall_ns: wall_ns,
+        };
+    }
+    CaptureClock {
+        dev: 0,
+        mtime_ns: 0,
+        t0_wall_ns: wall_ns,
+    }
+}
+
+fn map_trace_setup_error(kind: TraceSetupErrorKind, errno: i32, reason: &str) -> Error {
+    match kind {
+        TraceSetupErrorKind::SandboxFailed => {
+            Error::operational("sandbox.setup_failed", reason.to_string())
+        }
+        TraceSetupErrorKind::Unsupported => Error::operational(
+            "readpatch.unsupported",
+            format!("{reason} (errno {errno}); pass --read-patch auto or --read-patch off"),
+        ),
+        TraceSetupErrorKind::SetupFailed => Error::operational(
+            "readpatch.setup_failed",
+            format!("{reason} (errno {errno})"),
+        ),
+    }
+}
+
+fn non_exited_read_patch_fields(
+    trace: &TraceOutcome,
+    mode: ReadPatchMode,
+) -> (String, String, String, u32) {
+    if mode == ReadPatchMode::Off {
+        return ("off".to_string(), "off".to_string(), String::new(), 0);
+    }
+    match trace {
+        TraceOutcome::Off => ("off".to_string(), "off".to_string(), String::new(), 0),
+        TraceOutcome::Truncated { backend, .. } => (
+            "truncated".to_string(),
+            backend.label().to_string(),
+            String::new(),
+            0,
+        ),
+        TraceOutcome::Aborted { .. } => (
+            "truncated".to_string(),
+            ReadPatchBackend::SeccompTraceV1.label().to_string(),
+            String::new(),
+            0,
+        ),
+        TraceOutcome::Untraced { backend, .. } => (
+            "untraced".to_string(),
+            backend.label().to_string(),
+            String::new(),
+            0,
+        ),
+        TraceOutcome::Captured { backend, .. } => (
+            "untraced".to_string(),
+            backend.label().to_string(),
+            String::new(),
+            0,
+        ),
+        TraceOutcome::SetupError { .. } => (
+            "untraced".to_string(),
+            ReadPatchBackend::Unsupported.label().to_string(),
+            String::new(),
+            0,
+        ),
+    }
+}
+
 fn map_spawn(error: std::io::Error) -> Error {
     let message = error.to_string();
     if error.kind() == std::io::ErrorKind::Unsupported || message.contains("sandbox.unsupported") {
@@ -1001,6 +1292,10 @@ mod tests {
             host: "h".to_string(),
             sandbox: String::new(),
             network: false,
+            read_patch_status: String::new(),
+            read_patch_backend: String::new(),
+            read_patch_blob: String::new(),
+            read_patch_entries: 0,
         }
     }
 
@@ -1180,5 +1475,131 @@ mod tests {
         {
             assert_eq!(xqua_os::env_get(&env, "Path"), Some("/custom/bin"));
         }
+    }
+
+    #[test]
+    fn test_read_patch_supervisor_none_behavior() {
+        let dir = xqua_test_support::scratch("sched-no-sup");
+        let home_dir = dir.join("home");
+        std::fs::create_dir_all(&home_dir).expect("home");
+        let env_map =
+            xqua_home::MapEnv::new().with_var("XQUA_HOME", home_dir.to_string_lossy().into_owned());
+        let host = Host::real();
+        let home = Home::resolve(&env_map, &host).expect("resolve");
+        home.ensure(&host).expect("ensure");
+        let env = default_env(&BTreeMap::new());
+        let path = env.get("PATH").cloned().unwrap_or_default();
+        let spec = ActionSpec {
+            tool: crate::action::resolve_tool("sh", &path).expect("sh"),
+            argv: vec!["sh".into(), "-c".into(), "true".into()],
+            cwd: RelPath::parse(".").unwrap(),
+            inputs: BTreeMap::new(),
+            env,
+            host: "h".to_string(),
+            target: "t".to_string(),
+            outputs: vec![RelPath::parse("never_created.txt").unwrap()],
+        };
+        struct NullSink;
+        impl Sink for NullSink {
+            fn data(&mut self, _stream: Stream, _bytes: &[u8]) {}
+        }
+        let sched = Scheduler::new(
+            &home,
+            &host,
+            Budget {
+                cpu: 1,
+                mem_bytes: 1 << 30,
+                mem_per_job: 1 << 30,
+                output_bytes: 1 << 20,
+            },
+        );
+        // Require without supervisor fails closed with readpatch.unsupported before outputs_tree.
+        let err = sched
+            .execute(RunRequest {
+                spec: spec.clone(),
+                workdir: dir.clone(),
+                session: "s".to_string(),
+                checkout: "c".to_string(),
+                no_cache: true,
+                cancel: None,
+                slot_wait: SlotWait::Deadline,
+                base_env: BTreeMap::new(),
+                scratch: None,
+                inherit: Vec::new(),
+                sink: Box::new(NullSink),
+                sandbox: None,
+                read_patch: ReadPatchMode::Require,
+                read_patch_allowed_ro: Vec::new(),
+                read_patch_root: None,
+            })
+            .expect_err("require without supervisor must fail");
+        assert_eq!(err.code, "readpatch.unsupported");
+
+        // Auto without supervisor degrades honestly to untraced/unsupported.
+        let mut auto_spec = spec;
+        auto_spec.outputs.clear();
+        let out = sched
+            .execute(RunRequest {
+                spec: auto_spec,
+                workdir: dir,
+                session: "s".to_string(),
+                checkout: "c".to_string(),
+                no_cache: true,
+                cancel: None,
+                slot_wait: SlotWait::Deadline,
+                base_env: BTreeMap::new(),
+                scratch: None,
+                inherit: Vec::new(),
+                sink: Box::new(NullSink),
+                sandbox: None,
+                read_patch: ReadPatchMode::Auto,
+                read_patch_allowed_ro: Vec::new(),
+                read_patch_root: None,
+            })
+            .expect("auto without supervisor runs");
+        assert_eq!(out.record().read_patch_status, "untraced");
+        assert_eq!(out.record().read_patch_backend, "unsupported");
+    }
+
+    #[test]
+    fn test_read_patch_replay_corrupt_and_missing_blob() {
+        let dir = xqua_test_support::scratch("sched-rp-blob");
+        let home_dir = dir.join("home");
+        std::fs::create_dir_all(&home_dir).expect("home");
+        let env_map =
+            xqua_home::MapEnv::new().with_var("XQUA_HOME", home_dir.to_string_lossy().into_owned());
+        let host = Host::real();
+        let home = Home::resolve(&env_map, &host).expect("resolve");
+        home.ensure(&host).expect("ensure");
+        let sched = Scheduler::new(
+            &home,
+            &host,
+            Budget {
+                cpu: 1,
+                mem_bytes: 1 << 30,
+                mem_per_job: 1 << 30,
+                output_bytes: 1 << 20,
+            },
+        );
+        let cas = Cas::new(&home, &host);
+
+        // Missing blob -> miss (Ok(false)).
+        let mut rec = record(ProcessOutcome::Exited { exit: 0 }, 1);
+        rec.read_patch_status = "verified".to_string();
+        rec.read_patch_blob = "a".repeat(64);
+        assert!(
+            !sched
+                .read_patch_replay_ok(&home, &rec, ReadPatchMode::Auto, &dir)
+                .expect("missing blob")
+        );
+
+        // Invalid JSON blob -> readpatch.corrupt (Invariant, exit 4).
+        let bad_blob = cas.put_blob(b"{not valid readpatch").expect("put bad blob");
+        rec.read_patch_blob = bad_blob.as_str().to_string();
+        let err = sched
+            .read_patch_replay_ok(&home, &rec, ReadPatchMode::Auto, &dir)
+            .expect_err("corrupt blob");
+        assert_eq!(err.code, "readpatch.corrupt");
+        assert_eq!(err.exit, xqua_os::EXIT_INVARIANT);
     }
 }

@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use serde::{Serialize, Serializer};
-use xqua_os::SandboxMode;
+use xqua_os::{ReadPatchMode, SandboxMode};
 
 use crate::scope::ScopePolicy;
 
@@ -26,6 +26,19 @@ pub struct Workspace {
     pub signing: SigningPolicy,
     /// Declared typed tasks.
     pub tasks: Vec<TaskSpec>,
+    /// Build configuration declared under `[build]`.
+    pub build: BuildConfig,
+}
+
+/// Workspace-wide `[build]` configuration declared in `xqua.toml`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct BuildConfig {
+    /// Optional read-patch input verification mode override.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_read_patch_mode"
+    )]
+    pub read_patch: Option<ReadPatchMode>,
 }
 
 /// One trusted Ed25519 public key declared under `[[gates.signing.trusted_keys]]`.
@@ -130,6 +143,12 @@ pub struct TaskSpec {
     /// Sandbox mode for this task. Default `auto`.
     #[serde(serialize_with = "serialize_sandbox_mode")]
     pub sandbox: SandboxMode,
+    /// Optional read-patch input verification mode override for this task.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_read_patch_mode"
+    )]
+    pub read_patch: Option<ReadPatchMode>,
     /// Typed parameters accepted by this task.
     pub params: Vec<TaskParamSpec>,
 }
@@ -157,6 +176,12 @@ pub struct GateSpec {
     /// Sandbox mode for this gate. Default `auto`.
     #[serde(serialize_with = "serialize_sandbox_mode")]
     pub sandbox: SandboxMode,
+    /// Optional read-patch input verification mode override for this gate.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_read_patch_mode"
+    )]
+    pub read_patch: Option<ReadPatchMode>,
 }
 
 fn serialize_sandbox_mode<S: Serializer>(
@@ -164,6 +189,16 @@ fn serialize_sandbox_mode<S: Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(mode.as_str())
+}
+
+fn serialize_opt_read_patch_mode<S: Serializer>(
+    mode: &Option<ReadPatchMode>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match mode {
+        Some(mode) => serializer.serialize_str(mode.as_str()),
+        None => serializer.serialize_none(),
+    }
 }
 
 /// How a checkout record came to exist.

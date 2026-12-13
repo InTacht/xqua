@@ -218,6 +218,7 @@ const DETAIL_ENUM: &[&str] = &["compact", "full"];
 const INTEL_OP_ENUM: &[&str] = &["index", "symbols", "impact", "context"];
 const BUILD_OP_ENUM: &[&str] = &["check", "build", "clippy", "test", "fix"];
 const BUILD_VIA_ENUM: &[&str] = &["native", "cargo"];
+const READ_PATCH_ENUM: &[&str] = &["auto", "require", "off"];
 const SESSION_OP_ENUM: &[&str] = &[
     "ls",
     "status",
@@ -421,6 +422,11 @@ const BUILD_PROPS: &[PropSpec] = &[
         required: false,
     },
     PropSpec {
+        name: "read_patch",
+        kind: PropKind::StrEnum(READ_PATCH_ENUM),
+        required: false,
+    },
+    PropSpec {
         name: "extra_args",
         kind: PropKind::StrArray,
         required: false,
@@ -613,6 +619,11 @@ const WORKSPACE_PROPS: &[PropSpec] = &[
         required: false,
     },
     PropSpec {
+        name: "read_patch",
+        kind: PropKind::StrEnum(READ_PATCH_ENUM),
+        required: false,
+    },
+    PropSpec {
         name: "detail",
         kind: PropKind::StrEnum(DETAIL_ENUM),
         required: false,
@@ -726,6 +737,7 @@ const BUILD_OPS: &[OpDoc] = &[
             "affected",
             "base",
             "via",
+            "read_patch",
             "extra_args",
             "detail",
         ],
@@ -753,6 +765,7 @@ const BUILD_OPS: &[OpDoc] = &[
             "workspace",
             "release",
             "via",
+            "read_patch",
             "extra_args",
             "detail",
         ],
@@ -778,6 +791,7 @@ const BUILD_OPS: &[OpDoc] = &[
             "affected",
             "base",
             "via",
+            "read_patch",
             "extra_args",
             "detail",
         ],
@@ -808,6 +822,7 @@ const BUILD_OPS: &[OpDoc] = &[
             "base",
             "no_run",
             "via",
+            "read_patch",
             "extra_args",
             "detail",
         ],
@@ -1086,7 +1101,14 @@ const WORKSPACE_OPS: &[OpDoc] = &[
         summary: "Run a typed task and its dependency waves (WAIT barriers).",
         required_args: &["op", "task"],
         optional_args: &[
-            "params", "dry_run", "no_cache", "session", "cwd", "jobs", "detail",
+            "params",
+            "dry_run",
+            "no_cache",
+            "session",
+            "cwd",
+            "jobs",
+            "read_patch",
+            "detail",
         ],
         defaults: &[
             ("dry_run", "false"),
@@ -1349,6 +1371,17 @@ pub fn validate_tool_arguments(
     } else {
         None
     };
+
+    if args.contains_key("read_patch") {
+        if tool == ToolName::XquaBuild && op == Some("fix") {
+            return Err("`read_patch` is not supported for `xqua_build` op `fix`".to_string());
+        }
+        if tool == ToolName::XquaWorkspace && op != Some("task_run") {
+            return Err(
+                "`read_patch` is only supported for `xqua_workspace` op `task_run`".to_string(),
+            );
+        }
+    }
 
     Ok(ValidatedCall { tool, op, detail })
 }
@@ -1857,11 +1890,11 @@ mod tests {
     const GOLDEN_TOOLS_LIST_BYTES: &str = concat!(
         r#"{"tools":[{"description":"Load full parameter docs, error codes, and CLI equivalents for any xqua tool or op.","inputSchema":{"additionalProperties":false,"properties":{"detail":{"enum":["compact","full"],"type":"string"},"op":{"type":"string"},"tool":{"enum":["xqua_discover","xqua_intel","xqua_build","xqua_fmt","xqua_session","xqua_gate","xqua_workspace"],"type":"string"}},"required":[],"type":"object"},"name":"xqua_discover"},"#,
         r#"{"description":"Offline Rust symbol index, symbol search, and affected-target impact analysis.","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"budget_bytes":{"maximum":65536,"minimum":1024,"type":"integer"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"file":{"type":"string"},"files":{"items":{"type":"string"},"type":"array"},"hops":{"maximum":2,"minimum":0,"type":"integer"},"include_tests":{"type":"boolean"},"kinds":{"items":{"type":"string"},"type":"array"},"limit":{"maximum":500,"minimum":1,"type":"integer"},"op":{"enum":["index","symbols","impact","context"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"public_only":{"type":"boolean"},"query":{"type":"string"},"rebuild":{"type":"boolean"},"rev":{"type":"string"},"session":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_intel"},"#,
-        r#"{"description":"Run native or --via cargo check, build, clippy, test, or fix (with optional affected=true).","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"clippy":{"type":"boolean"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"dry_run":{"type":"boolean"},"extra_args":{"items":{"type":"string"},"type":"array"},"no_run":{"type":"boolean"},"op":{"enum":["check","build","clippy","test","fix"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"release":{"type":"boolean"},"session":{"type":"string"},"via":{"enum":["native","cargo"],"type":"string"},"workspace":{"type":"boolean"}},"required":["op"],"type":"object"},"name":"xqua_build"},"#,
+        r#"{"description":"Run native or --via cargo check, build, clippy, test, or fix (with optional affected=true).","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"clippy":{"type":"boolean"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"dry_run":{"type":"boolean"},"extra_args":{"items":{"type":"string"},"type":"array"},"no_run":{"type":"boolean"},"op":{"enum":["check","build","clippy","test","fix"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"read_patch":{"enum":["auto","require","off"],"type":"string"},"release":{"type":"boolean"},"session":{"type":"string"},"via":{"enum":["native","cargo"],"type":"string"},"workspace":{"type":"boolean"}},"required":["op"],"type":"object"},"name":"xqua_build"},"#,
         r#"{"description":"Check or apply Rust formatting via cargo fmt (check=true read-only by default).","inputSchema":{"additionalProperties":false,"properties":{"all":{"type":"boolean"},"check":{"type":"boolean"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"session":{"type":"string"},"toolchain":{"type":"string"}},"required":[],"type":"object"},"name":"xqua_fmt"},"#,
         r#"{"description":"Manage xqua sessions: ls, status, new, open, gate, land, reconcile, abandon, recover.","inputSchema":{"additionalProperties":false,"properties":{"base":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"fetch":{"type":"boolean"},"id":{"type":"string"},"kind":{"enum":["work","review"],"type":"string"},"op":{"enum":["ls","status","new","open","gate","land","reconcile","abandon","recover"],"type":"string"},"repos":{"items":{"type":"string"},"type":"array"},"slug":{"type":"string"},"workspace":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_session"},"#,
         r#"{"description":"Run workspace-declared gates and inspect, verify, or approve sealed evidence.","inputSchema":{"additionalProperties":false,"properties":{"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"evidence_id":{"type":"string"},"from":{"type":"string"},"gate":{"type":"string"},"kind":{"type":"string"},"no_cache":{"type":"boolean"},"op":{"enum":["run","evidence_ls","evidence_show","evidence_verify","evidence_approve"],"type":"string"},"reviewer_session":{"type":"string"},"session":{"type":"string"},"sign_key":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_gate"},"#,
-        r#"{"description":"Inspect registered workspaces, status, doctor health checks, and list or run typed tasks.","inputSchema":{"additionalProperties":false,"properties":{"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"dry_run":{"type":"boolean"},"jobs":{"maximum":256,"minimum":1,"type":"integer"},"no_cache":{"type":"boolean"},"op":{"enum":["ls","status","doctor","task_ls","task_run"],"type":"string"},"params":{"type":"object"},"session":{"type":"string"},"task":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_workspace"}]}"#,
+        r#"{"description":"Inspect registered workspaces, status, doctor health checks, and list or run typed tasks.","inputSchema":{"additionalProperties":false,"properties":{"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"dry_run":{"type":"boolean"},"jobs":{"maximum":256,"minimum":1,"type":"integer"},"no_cache":{"type":"boolean"},"op":{"enum":["ls","status","doctor","task_ls","task_run"],"type":"string"},"params":{"type":"object"},"read_patch":{"enum":["auto","require","off"],"type":"string"},"session":{"type":"string"},"task":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_workspace"}]}"#,
     );
 
     #[test]
@@ -2204,5 +2237,39 @@ mod tests {
         }
         assert!(op_doc["cli"].as_str().unwrap().contains("--sign-key"));
         assert!(op_doc["notes"].as_str().unwrap().contains("sign_key"));
+    }
+
+    #[test]
+    fn test_read_patch_catalog_validation() {
+        for op in ["check", "build", "clippy", "test"] {
+            for val in ["auto", "require", "off"] {
+                let mut args = BTreeMap::new();
+                args.insert("op".to_string(), json!(op));
+                args.insert("read_patch".to_string(), json!(val));
+                assert!(validate_tool_arguments(ToolName::XquaBuild, &args).is_ok());
+            }
+        }
+        let mut bad_fix = BTreeMap::new();
+        bad_fix.insert("op".to_string(), json!("fix"));
+        bad_fix.insert("read_patch".to_string(), json!("off"));
+        assert!(validate_tool_arguments(ToolName::XquaBuild, &bad_fix).is_err());
+
+        let mut bad_val = BTreeMap::new();
+        bad_val.insert("op".to_string(), json!("check"));
+        bad_val.insert("read_patch".to_string(), json!("bogus"));
+        assert!(validate_tool_arguments(ToolName::XquaBuild, &bad_val).is_err());
+
+        let mut ws_run = BTreeMap::new();
+        ws_run.insert("op".to_string(), json!("task_run"));
+        ws_run.insert("task".to_string(), json!("t"));
+        ws_run.insert("read_patch".to_string(), json!("require"));
+        assert!(validate_tool_arguments(ToolName::XquaWorkspace, &ws_run).is_ok());
+
+        for op in ["ls", "status", "doctor", "task_ls"] {
+            let mut bad_ws = BTreeMap::new();
+            bad_ws.insert("op".to_string(), json!(op));
+            bad_ws.insert("read_patch".to_string(), json!("off"));
+            assert!(validate_tool_arguments(ToolName::XquaWorkspace, &bad_ws).is_err());
+        }
     }
 }

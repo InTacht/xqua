@@ -295,6 +295,9 @@ impl Fs for WalFs<'_> {
     fn set_file_mode(&self, p: &Path, bits: u32) -> io::Result<()> {
         self.raw.set_file_mode(p, bits)
     }
+    fn read_patch_probe(&self) -> crate::readpatch::ReadPatchProbe {
+        self.raw.read_patch_probe()
+    }
     fn write_ahead(&self) -> Option<(&WriteAhead, &dyn Fs)> {
         Some((self.wal, self.raw))
     }

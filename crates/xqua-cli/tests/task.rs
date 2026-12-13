@@ -428,6 +428,10 @@ argv = ["sh", "-c", "cp dist/out.txt final.txt"]
 "#,
     );
 
+    // Allow freshly created fixture files/dirs to settle outside the 1s racy window
+    // so the cold ReadPatch capture can cleanly replay on Run 2.
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+
     // 1. Cold run: executes both gen and consume, seals action evidence + events.
     let first = ok_json(
         &xqua(&home, &ws, &["task", "run", "consume", "--json"]),
@@ -447,6 +451,18 @@ argv = ["sh", "-c", "cp dist/out.txt final.txt"]
         .collect();
     assert!(kinds.contains(&"task.requested"));
     assert!(kinds.contains(&"task.completed"));
+
+    // Allow Wave 0 `dist/out.txt` produced during cold Run 1 to settle outside the
+    // 1s racy window, then warm Wave 1 (`consume`) so its ReadPatch is clean too.
+    // Under heavy parallel load `consume` in Run 1 may already have started > 1s
+    // after `gen` wrote `dist/out.txt`, so `warmup` wave 1 may replay or upgrade.
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let warmup = ok_json(
+        &xqua(&home, &ws, &["task", "run", "consume", "--json"]),
+        "warmup consume",
+    );
+    assert_eq!(warmup["data"]["waves"][0]["tasks"][0]["replayed"], true);
+    assert_eq!(warmup["data"]["waves"][1]["tasks"][0]["exit"], 0);
 
     // 2. Delete outputs, downgrade bin/tool permissions on an existing file -> replay restores exact bytes & 0755 mode.
     fs::remove_dir_all(ws.join("dist")).unwrap();
@@ -475,6 +491,10 @@ argv = ["sh", "-c", "cp dist/out.txt final.txt"]
         .mode()
         & 0o777;
     assert_eq!(mode, 0o755);
+
+    // Settle `bin/` after restore_output_tree so `--no-cache` below captures a clean
+    // non-racy ReadPatch and Step 4 tests the CAS restore symlink guard.
+    std::thread::sleep(std::time::Duration::from_millis(1200));
 
     // 3. --no-cache forces re-execution.
     let third = ok_json(

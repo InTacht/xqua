@@ -23,7 +23,7 @@ use xqua_build::{
 };
 use xqua_cas::{Cas, TreeHash};
 use xqua_home::Home;
-use xqua_os::{Error, Host, Result};
+use xqua_os::{Error, Host, ReadPatchMode, Result};
 use xqua_record::{
     Actor, CommandSpec, EventLog, EvidenceBody, EvidenceLog, Receipts, Subject, VerificationSummary,
 };
@@ -49,6 +49,9 @@ pub struct BridgeCliArgs {
     /// runs `build`, `check`, `test`, and `clippy`.
     #[arg(long, value_name = "ENGINE")]
     pub via: Option<String>,
+    /// Input verification mode: auto, require, or off.
+    #[arg(long = "read-patch", value_name = "MODE")]
+    pub read_patch: Option<String>,
     /// Arguments passed to cargo.
     #[arg(
         trailing_var_arg = true,
@@ -75,6 +78,8 @@ pub struct BridgeCli {
     pub base: Option<String>,
     /// Deferred usage error detected while splitting flags before `--`.
     pub parse_error: Option<(&'static str, String)>,
+    /// `--read-patch <auto|require|off>` override.
+    pub read_patch: Option<ReadPatchMode>,
     /// Explicit caller working directory override (used by `xqua mcp`).
     pub cwd: Option<PathBuf>,
 }
@@ -124,6 +129,7 @@ pub fn split_argv(raw: &[OsString]) -> Option<BridgeCli> {
     let mut json = false;
     let mut affected = false;
     let mut base = None;
+    let mut read_patch = None;
     let mut parse_error: Option<(&'static str, String)> = None;
     let mut seen_via = false;
     index += 1;
@@ -197,6 +203,43 @@ pub fn split_argv(raw: &[OsString]) -> Option<BridgeCli> {
                 base = Some(value.to_string());
             }
             index += 1;
+        } else if token == "--read-patch" {
+            match raw.get(index + 1) {
+                Some(next) if next != "--" => {
+                    match ReadPatchMode::parse(next) {
+                        Some(mode) => read_patch = Some(mode),
+                        None if parse_error.is_none() => {
+                            parse_error = Some((
+                                "run.bad_read_patch",
+                                "read-patch must be auto, require, or off".to_string(),
+                            ));
+                        }
+                        None => {}
+                    }
+                    index += 2;
+                }
+                _ => {
+                    if parse_error.is_none() {
+                        parse_error = Some((
+                            "run.bad_read_patch",
+                            "--read-patch requires auto, require, or off".to_string(),
+                        ));
+                    }
+                    index += 1;
+                }
+            }
+        } else if let Some(value) = token.strip_prefix("--read-patch=") {
+            match ReadPatchMode::parse(value) {
+                Some(mode) => read_patch = Some(mode),
+                None if parse_error.is_none() => {
+                    parse_error = Some((
+                        "run.bad_read_patch",
+                        "read-patch must be auto, require, or off".to_string(),
+                    ));
+                }
+                None => {}
+            }
+            index += 1;
         } else {
             argv.push(token.to_string());
             index += 1;
@@ -211,6 +254,7 @@ pub fn split_argv(raw: &[OsString]) -> Option<BridgeCli> {
         affected,
         base,
         parse_error,
+        read_patch,
         cwd: None,
     })
 }
@@ -455,6 +499,9 @@ pub fn execute_bridge(
             scratch: None,
             inherit: Vec::new(),
             sandbox: Some(bridge_sandbox(&bridge_paths, sandbox_mode, network)),
+            read_patch: ReadPatchMode::Off,
+            read_patch_allowed_ro: Vec::new(),
+            read_patch_root: None,
             sink: if json {
                 Box::new(EnvelopeSink)
             } else {
@@ -525,6 +572,9 @@ pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Valu
         ));
     }
     if let Some(mut engine) = xqua_engine::parse_engine_argv(&cli.argv)? {
+        if let Some(mode) = cli.read_patch {
+            engine.set_read_patch(mode);
+        }
         if cli.affected {
             return run_engine_affected(home, host, cli, &mut engine);
         }
@@ -646,6 +696,37 @@ pub fn execute_engine(
     network: bool,
     cwd: &Path,
 ) -> Result<EngineDone> {
+    execute_engine_with_read_patch(
+        home,
+        host,
+        context,
+        args,
+        purpose,
+        inputs,
+        json,
+        sandbox_mode,
+        network,
+        cwd,
+        None,
+    )
+}
+
+/// Like [`execute_engine`], applying an optional gate/workspace `read_patch`
+/// override when the CLI did not pass `--read-patch`.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_engine_with_read_patch(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    args: &xqua_engine::EngineArgs,
+    purpose: Purpose,
+    inputs: Option<BTreeMap<Mount, TreeHash>>,
+    json: bool,
+    sandbox_mode: xqua_os::SandboxMode,
+    network: bool,
+    cwd: &Path,
+    read_patch_override: Option<ReadPatchMode>,
+) -> Result<EngineDone> {
     if purpose == Purpose::Gate && host.deferred().is_some() {
         return Err(Error::invariant(
             "journal.deferred_gate",
@@ -740,6 +821,16 @@ pub fn execute_engine(
         (prepared, hashed)
     });
     let mut prepared = prepared.map_err(&failed)?;
+    if args.read_patch().is_none() {
+        let effective = match read_patch_override {
+            Some(mode) => Some(mode),
+            None => crate::run::resolve_workspace_build_read_patch(home, host, context, cwd)
+                .map_err(&failed)?,
+        };
+        if let Some(mode) = effective {
+            prepared.set_read_patch(mode);
+        }
+    }
     let selected_test_targets = prepared.plan().selected_test_targets();
     let selected_check_targets = prepared.plan().selected_check_targets();
     let home = &home.renew_lock_deadline(host.clock.mono_ns());
@@ -907,9 +998,17 @@ fn engine_proof_summary(argv: &[String], done: &EngineDone) -> VerificationSumma
     let mut assumptions = vec![
         format!("sandbox:{}", run.sandbox),
         format!("network:{}", done.network),
+        format!("readpatch:{}", run.read_patch_mode),
+        format!("readpatch_backend:{}", run.read_patch_backend),
     ];
     if run.racy > 0 {
         assumptions.push(format!("engine:racy_units={}", run.racy));
+    }
+    if run.read_patch_verified > 0 && (run.fresh > 0 || run.shared_hits > 0) {
+        replayed_verified.push(format!(
+            "readpatch:verified_units={}",
+            run.read_patch_verified
+        ));
     }
     if let Some(aff) = &done.affected_proof {
         assumptions.push(format!(
@@ -931,6 +1030,15 @@ fn engine_proof_summary(argv: &[String], done: &EngineDone) -> VerificationSumma
     }
     if !xqua_os::is_enforced_sandbox_label(&run.sandbox) {
         unverified.push("sandbox:unenforced".to_string());
+    }
+    if run.read_patch_mode == "off" {
+        unverified.push("readpatch:off".to_string());
+    }
+    if run.read_patch_untraced > 0 {
+        unverified.push(format!("readpatch:unverified={}", run.read_patch_untraced));
+    }
+    if run.read_patch_truncated > 0 {
+        unverified.push(format!("readpatch:truncated={}", run.read_patch_truncated));
     }
     if done.affected_proof.is_some() {
         unverified.push("scope:affected_subset".to_string());
@@ -1093,6 +1201,11 @@ pub fn engine_value(done: &EngineDone, evidence: &str) -> Value {
         "racy": run.racy,
         "shared_hits": run.shared_hits,
         "executed_portable": run.executed_portable,
+        "read_patch_mode": run.read_patch_mode,
+        "read_patch_backend": run.read_patch_backend,
+        "read_patch_verified": run.read_patch_verified,
+        "read_patch_untraced": run.read_patch_untraced,
+        "read_patch_truncated": run.read_patch_truncated,
         "diagnosis": run.diagnosis,
         "diagnostics": run.diagnostics,
         // The whole process so far: every durable write of the run,
@@ -1940,8 +2053,17 @@ impl xqua_os::Fs for WalFailFs<'_> {
     fn read_dir(&self, p: &Path) -> std::io::Result<Vec<xqua_os::DirEntry>> {
         self.inner.read_dir(p)
     }
+    fn read_dir_strict(&self, p: &Path) -> std::io::Result<Vec<xqua_os::DirEntry>> {
+        self.inner.read_dir_strict(p)
+    }
     fn metadata(&self, p: &Path) -> std::io::Result<xqua_os::Meta> {
         self.inner.metadata(p)
+    }
+    fn is_symlink(&self, p: &Path) -> std::io::Result<bool> {
+        self.inner.is_symlink(p)
+    }
+    fn is_regular_file(&self, p: &Path) -> std::io::Result<bool> {
+        self.inner.is_regular_file(p)
     }
     fn create_dir_all(&self, p: &Path) -> std::io::Result<()> {
         self.inner.create_dir_all(p)
@@ -2048,6 +2170,7 @@ mod tests {
                 affected: false,
                 base: None,
                 parse_error: None,
+                read_patch: None,
                 cwd: None,
             })
         );
@@ -2085,6 +2208,7 @@ mod tests {
                 affected: false,
                 base: None,
                 parse_error: None,
+                read_patch: None,
                 cwd: None,
             })
         );
@@ -2105,6 +2229,7 @@ mod tests {
                 affected: false,
                 base: None,
                 parse_error: None,
+                read_patch: None,
                 cwd: None,
             })
         );
@@ -2126,6 +2251,7 @@ mod tests {
                 affected: false,
                 base: None,
                 parse_error: None,
+                read_patch: None,
                 cwd: None,
             })
         );
@@ -2148,6 +2274,7 @@ mod tests {
                 affected: false,
                 base: None,
                 parse_error: None,
+                read_patch: None,
                 cwd: None,
             })
         );
@@ -2179,6 +2306,7 @@ mod tests {
                 affected: false,
                 base: None,
                 parse_error: None,
+                read_patch: None,
                 cwd: None,
             })
         );
@@ -2210,6 +2338,31 @@ mod tests {
         let via_guard = split_argv(&os(&["xqua", "test", "--via", "--affected"])).unwrap();
         assert!(!via_guard.affected);
         assert_eq!(via_guard.argv, vec!["xqua", "test", "--via", "--affected"]);
+
+        // --read-patch <mode> and --read-patch=<mode> are stripped before --.
+        let rp = split_argv(&os(&[
+            "xqua",
+            "build",
+            "--read-patch",
+            "require",
+            "--read-patch=off",
+            "--",
+            "--read-patch",
+            "bogus",
+        ]))
+        .unwrap();
+        assert_eq!(rp.read_patch, Some(xqua_os::ReadPatchMode::Off));
+        assert_eq!(rp.parse_error, None);
+        assert_eq!(
+            rp.argv,
+            vec!["xqua", "build", "--", "--read-patch", "bogus"]
+        );
+
+        let bad_rp = split_argv(&os(&["xqua", "check", "--read-patch=bogus"])).unwrap();
+        assert_eq!(
+            bad_rp.parse_error.as_ref().map(|(c, _)| *c),
+            Some("run.bad_read_patch")
+        );
     }
 
     #[test]

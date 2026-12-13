@@ -45,6 +45,8 @@ pub struct SupervisedCommand<'a> {
     pub sandbox: Option<&'a crate::sandbox::SandboxPolicy>,
     /// Standard I/O and foreground process-group mode.
     pub stdio: SupervisedStdio,
+    /// Optional ReadPatch syscall tracing request. `None` runs without tracing.
+    pub trace: Option<crate::readpatch::TraceRequest>,
 }
 
 /// A child process plus the group or job that owns its descendants.
@@ -140,6 +142,19 @@ impl ProcessTree {
     /// group. On Windows the caller's Job Object already has kill-on-close
     /// semantics, so the command is spawned directly.
     pub fn spawn_supervised(spec: &SupervisedCommand<'_>) -> io::Result<Self> {
+        let (tree, _status, _trace) = Self::spawn_supervised_traced(spec)?;
+        Ok(tree)
+    }
+
+    /// Spawn `spec` behind an intermediate supervisor, capturing a `ReadPatch`
+    /// syscall trace when `spec.trace` is `Some` and mode is not `Off`.
+    pub fn spawn_supervised_traced(
+        spec: &SupervisedCommand<'_>,
+    ) -> io::Result<(
+        Self,
+        crate::sandbox::SandboxStatus,
+        crate::readpatch::TraceHandle,
+    )> {
         if spec.argv.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -148,12 +163,25 @@ impl ProcessTree {
         }
         #[cfg(unix)]
         {
-            let (inner, sandbox) = crate::sys::SysChild::spawn_supervised(spec)?;
-            Ok(Self { inner, sandbox })
+            let (inner, sandbox, trace) = crate::sys::SysChild::spawn_supervised_traced(spec)?;
+            let status = sandbox.clone();
+            Ok((Self { inner, sandbox }, status, trace))
         }
         #[cfg(not(unix))]
         {
             use std::process::Stdio;
+
+            use crate::readpatch::{
+                ReadPatchBackend, ReadPatchMode, TraceHandle, TraceOutcome, TraceRequest,
+            };
+
+            let trace_mode = spec.trace.map(|TraceRequest { mode }| mode);
+            if trace_mode == Some(ReadPatchMode::Require) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "readpatch.unsupported: seccomp-trace-v1 is only supported on Linux x86_64/aarch64; use --read-patch auto or --read-patch off",
+                ));
+            }
             let mut cmd = Command::new(spec.tool_path);
             cmd.args(&spec.argv[1..]).current_dir(spec.cwd).env_clear();
             match spec.stdio {
@@ -176,13 +204,27 @@ impl ProcessTree {
             for (name, value) in spec.env {
                 cmd.env(name, value);
             }
-            Self::spawn_inner(
+            let tree = Self::spawn_inner(
                 &mut cmd,
                 spec.tool_path,
                 spec.sandbox,
                 spec.inherit,
                 spec.stdio == SupervisedStdio::InheritForeground,
-            )
+            )?;
+            let status = tree.sandbox_status().clone();
+            let trace = if trace_mode == Some(ReadPatchMode::Auto) {
+                TraceHandle::immediate(TraceOutcome::Untraced {
+                    backend: ReadPatchBackend::Unsupported,
+                    reason: format!(
+                        "seccomp-trace-v1 is only supported on Linux x86_64/aarch64 (host: {}/{})",
+                        std::env::consts::OS,
+                        std::env::consts::ARCH
+                    ),
+                })
+            } else {
+                TraceHandle::off()
+            };
+            Ok((tree, status, trace))
         }
     }
 

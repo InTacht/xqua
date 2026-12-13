@@ -20,7 +20,10 @@ mod server;
 mod fallback;
 
 #[cfg(unix)]
-pub use client::{DaemonStatus, ensure, is_connection_error, is_running, status, stop, submit};
+pub use client::{
+    DaemonStatus, ensure, is_connection_error, is_running, status, stop, submit,
+    submit_with_read_patch,
+};
 #[cfg(not(unix))]
 pub use fallback::*;
 #[cfg(unix)]
@@ -29,6 +32,6 @@ pub use proto::{
     decode_hex, encode_hex, read_frame, write_frame,
 };
 #[cfg(unix)]
-pub use server::{lock_path, serve, socket_path};
+pub use server::{lock_path, serve, serve_in, socket_path};
 /// The crate's stable failure codes are constructed with [`xqua_os::Error`].
 pub use xqua_os::{Error, Result};

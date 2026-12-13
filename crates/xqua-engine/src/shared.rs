@@ -149,6 +149,12 @@ pub(crate) struct CompileEntry {
     pub(crate) producer: Producer,
     pub(crate) created_ms: u64,
     pub(crate) bytes: u64,
+    #[serde(default)]
+    pub(crate) read_patch_status: String,
+    #[serde(default)]
+    pub(crate) read_patch_backend: String,
+    #[serde(default)]
+    pub(crate) read_patch: Option<xqua_build::ReadPatch>,
 }
 
 /// `r/<pre2>/<bs_pre>/meta/entry.json`.
@@ -169,6 +175,12 @@ pub(crate) struct RunEntry {
     pub(crate) producer: Producer,
     pub(crate) created_ms: u64,
     pub(crate) bytes: u64,
+    #[serde(default)]
+    pub(crate) read_patch_status: String,
+    #[serde(default)]
+    pub(crate) read_patch_backend: String,
+    #[serde(default)]
+    pub(crate) read_patch: Option<xqua_build::ReadPatch>,
 }
 
 /// A published entry of either kind.
@@ -197,6 +209,20 @@ impl Entry {
         match self {
             Entry::Compile(e) => &e.env_deps,
             Entry::Run(e) => &e.env_deps,
+        }
+    }
+
+    pub(crate) fn read_patch_status(&self) -> &str {
+        match self {
+            Entry::Compile(e) => &e.read_patch_status,
+            Entry::Run(e) => &e.read_patch_status,
+        }
+    }
+
+    pub(crate) fn read_patch(&self) -> Option<&xqua_build::ReadPatch> {
+        match self {
+            Entry::Compile(e) => e.read_patch.as_ref(),
+            Entry::Run(e) => e.read_patch.as_ref(),
         }
     }
 }
@@ -1461,6 +1487,9 @@ mod tests {
             producer: producer(),
             created_ms: 1,
             bytes: 0,
+            read_patch_status: String::new(),
+            read_patch_backend: String::new(),
+            read_patch: None,
         };
         (entry, srcs)
     }
@@ -1509,6 +1538,9 @@ mod tests {
             producer: producer(),
             created_ms: 1,
             bytes: 0,
+            read_patch_status: String::new(),
+            read_patch_backend: String::new(),
+            read_patch: None,
         };
         (entry, directives, out)
     }
@@ -2210,5 +2242,52 @@ mod tests {
         gc_passes(&host, &store, &hold, u64::MAX, "over_budget", &mut notes).unwrap();
         drop(hold);
         assert!(!pre_dir.exists(), "empty pre_dir swept after all keys GCed");
+    }
+
+    #[test]
+    fn test_shared_entry_backward_compat() {
+        let compile_legacy = serde_json::json!({
+            "v": 1,
+            "kind": "compile",
+            "pre": pre(1),
+            "key": "k1",
+            "manifest": {"src/lib.rs": "d1"},
+            "env_deps": {},
+            "outputs": {},
+            "diagnostics": {"file": "diagnostics", "blob": "b", "bytes": 0},
+            "unit": "dep 0.1.0 (lib)",
+            "toolchain_id": "tc",
+            "target": "x86_64-unknown-linux-gnu",
+            "producer": producer(),
+            "created_ms": 1,
+            "bytes": 0
+        });
+        let compile: CompileEntry = serde_json::from_value(compile_legacy).unwrap();
+        assert_eq!(compile.v, 1);
+        assert!(compile.read_patch_status.is_empty());
+        assert!(compile.read_patch_backend.is_empty());
+        assert!(compile.read_patch.is_none());
+
+        let run_legacy = serde_json::json!({
+            "v": 1,
+            "kind": "run",
+            "bs_pre": pre(2),
+            "key": "rk",
+            "meta16": "0123456789abcdef",
+            "profile_dir": "debug",
+            "manifest": {},
+            "env_deps": {},
+            "directives": {"file": "directives", "blob": "b", "bytes": 0},
+            "out_dir": "t:1",
+            "unit": "dep 0.1.0 (build-script run)",
+            "producer": producer(),
+            "created_ms": 1,
+            "bytes": 0
+        });
+        let run: RunEntry = serde_json::from_value(run_legacy).unwrap();
+        assert_eq!(run.v, 1);
+        assert!(run.read_patch_status.is_empty());
+        assert!(run.read_patch_backend.is_empty());
+        assert!(run.read_patch.is_none());
     }
 }

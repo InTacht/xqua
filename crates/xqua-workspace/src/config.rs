@@ -14,17 +14,20 @@ use toml_edit::{
 };
 use xqua_cas::hash::{argv_digest, hex_decode_32, is_hex16, pubkey_id};
 use xqua_git::{GitRef, RepoId, validate_oid};
-use xqua_os::{Error, Result, SandboxMode};
+use xqua_os::{Error, ReadPatchMode, Result, SandboxMode};
 
 use crate::{
-    model::{GateSpec, Member, SigningPolicy, TaskParamSpec, TaskParamType, TaskSpec, TrustedKey},
+    model::{
+        BuildConfig, GateSpec, Member, SigningPolicy, TaskParamSpec, TaskParamType, TaskSpec,
+        TrustedKey,
+    },
     scope::{ScopePolicy, validate_glob},
 };
 
 /// Tables xqua parses with types.
-const DEFINED_TABLES: &[&str] = &["workspace", "sessions", "gates", "scope", "tasks"];
+const DEFINED_TABLES: &[&str] = &["workspace", "sessions", "gates", "scope", "tasks", "build"];
 /// Tables xqua accepts and preserves but does not interpret.
-pub const RESERVED_TABLES: &[&str] = &["toolchains", "build", "packages", "loops", "intel", "sim"];
+pub const RESERVED_TABLES: &[&str] = &["toolchains", "packages", "loops", "intel", "sim"];
 /// Task table keys accepted in `[[tasks]]`.
 const TASK_KEYS: &[&str] = &[
     "name",
@@ -40,6 +43,7 @@ const TASK_KEYS: &[&str] = &[
     "side_effect",
     "network",
     "sandbox",
+    "read_patch",
     "params",
 ];
 /// Param table keys accepted in `[[tasks.params]]`.
@@ -73,6 +77,8 @@ pub struct WorkspaceConfig {
     pub signing: SigningPolicy,
     /// Declared typed tasks.
     pub tasks: Vec<TaskSpec>,
+    /// `[build]`, default when the table is absent.
+    pub build: BuildConfig,
 }
 
 /// Parse a document that has already been read.
@@ -204,6 +210,7 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
         ));
     }
     let tasks = parse_tasks(doc.get("tasks"))?;
+    let build = parse_build(doc.get("build"))?;
 
     Ok(WorkspaceConfig {
         name,
@@ -213,7 +220,20 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
         scope,
         signing,
         tasks,
+        build,
     })
+}
+
+fn parse_build(item: Option<&Item>) -> Result<BuildConfig> {
+    let Some(item) = item else {
+        return Ok(BuildConfig::default());
+    };
+    let table = item
+        .as_table_like()
+        .ok_or_else(|| invalid_schema("[build] must be a table"))?;
+    check_keys(table, &["read_patch"], "build")?;
+    let read_patch = optional_read_patch_item(table.get("read_patch"), "build.read_patch")?;
+    Ok(BuildConfig { read_patch })
 }
 
 fn parse_signing(item: Option<&Item>) -> Result<SigningPolicy> {
@@ -528,7 +548,8 @@ fn gate_from_table(table: &Table) -> Result<GateSpec> {
     let argv = argv_from_item(table.get("argv"))?;
     let network = optional_bool_item(table.get("network"))?;
     let sandbox = optional_sandbox_item(table.get("sandbox"))?;
-    Ok(gate(name, argv, network, sandbox))
+    let read_patch = optional_read_patch_item(table.get("read_patch"), "gate read_patch")?;
+    Ok(gate(name, argv, network, sandbox, read_patch))
 }
 
 fn gate_from_inline(table: &InlineTable) -> Result<GateSpec> {
@@ -537,7 +558,8 @@ fn gate_from_inline(table: &InlineTable) -> Result<GateSpec> {
     let argv = argv_from_inline(table.get("argv"))?;
     let network = optional_bool_value(table.get("network"))?;
     let sandbox = optional_sandbox_value(table.get("sandbox"))?;
-    Ok(gate(name, argv, network, sandbox))
+    let read_patch = optional_read_patch_value(table.get("read_patch"), "gate read_patch")?;
+    Ok(gate(name, argv, network, sandbox, read_patch))
 }
 
 fn optional_bool_item(item: Option<&Item>) -> Result<bool> {
@@ -589,7 +611,7 @@ fn parse_sandbox(text: Option<&str>) -> Result<SandboxMode> {
 
 fn check_gate_keys<'a>(keys: impl Iterator<Item = &'a str>, what: &str) -> Result<()> {
     for key in keys {
-        if !matches!(key, "name" | "argv" | "network" | "sandbox") {
+        if !matches!(key, "name" | "argv" | "network" | "sandbox" | "read_patch") {
             return Err(Error::operational(
                 "workspace.unknown_key",
                 format!("unknown key {key} in a {what}"),
@@ -599,13 +621,20 @@ fn check_gate_keys<'a>(keys: impl Iterator<Item = &'a str>, what: &str) -> Resul
     Ok(())
 }
 
-fn gate(name: String, argv: Vec<String>, network: bool, sandbox: SandboxMode) -> GateSpec {
+fn gate(
+    name: String,
+    argv: Vec<String>,
+    network: bool,
+    sandbox: SandboxMode,
+    read_patch: Option<ReadPatchMode>,
+) -> GateSpec {
     GateSpec {
         argv_digest: argv_digest(&argv),
         name,
         argv,
         network,
         sandbox,
+        read_patch,
     }
 }
 
@@ -725,6 +754,30 @@ fn optional_sandbox(item: Option<&Item>, what: &str) -> Result<SandboxMode> {
                 .ok_or_else(|| invalid_schema(format!("{what} must be auto, require, or off")))
         }
     }
+}
+
+fn optional_read_patch_item(item: Option<&Item>, what: &str) -> Result<Option<ReadPatchMode>> {
+    match item {
+        None => Ok(None),
+        Some(item) => parse_read_patch(item.as_str(), what).map(Some),
+    }
+}
+
+fn optional_read_patch_value(value: Option<&Value>, what: &str) -> Result<Option<ReadPatchMode>> {
+    match value {
+        None => Ok(None),
+        Some(value) => parse_read_patch(value.as_str(), what).map(Some),
+    }
+}
+
+fn parse_read_patch(text: Option<&str>, what: &str) -> Result<ReadPatchMode> {
+    let Some(text) = text else {
+        return Err(invalid_schema(format!(
+            "{what} must be auto, require, or off"
+        )));
+    };
+    ReadPatchMode::parse(text)
+        .ok_or_else(|| invalid_schema(format!("{what} must be auto, require, or off")))
 }
 
 fn is_valid_task_name(name: &str) -> bool {
@@ -1189,6 +1242,7 @@ fn parse_task(table: &dyn TableLike, seen_names: &mut BTreeSet<String>) -> Resul
 
     let network = optional_bool(table.get("network"), "task network")?;
     let sandbox = optional_sandbox(table.get("sandbox"), "task sandbox")?;
+    let read_patch = optional_read_patch_item(table.get("read_patch"), "task read_patch")?;
 
     let param_names: BTreeSet<&str> = params.iter().map(|p| p.name.as_str()).collect();
     for arg in &argv {
@@ -1215,6 +1269,7 @@ fn parse_task(table: &dyn TableLike, seen_names: &mut BTreeSet<String>) -> Resul
         side_effect,
         network,
         sandbox,
+        read_patch,
         params,
     })
 }
@@ -1365,9 +1420,11 @@ fn outputs_overlap(a: &str, b: &str) -> bool {
 mod tests {
     use std::{collections::BTreeMap, path::PathBuf};
 
-    use super::{init_text, parse, render_task_template, validate_task_param_value};
+    use super::{
+        RESERVED_TABLES, init_text, parse, render_task_template, validate_task_param_value,
+    };
     use crate::{
-        model::{TaskParamSpec, TaskParamType, Workspace},
+        model::{BuildConfig, TaskParamSpec, TaskParamType, Workspace},
         scope::ScopePolicy,
     };
 
@@ -1499,6 +1556,7 @@ mod tests {
             scope: ScopePolicy::default(),
             signing: cfg.signing,
             tasks: cfg.tasks,
+            build: cfg.build,
         };
         assert_eq!(ws.task("build").map(|t| t.name.as_str()), Some("build"));
         assert_eq!(ws.task("missing"), None);
@@ -1982,5 +2040,108 @@ mod tests {
         ))
         .expect_err("unknown key in trusted_keys entry");
         assert_eq!(unknown_entry_key.code, "workspace.unknown_key");
+    }
+
+    #[test]
+    fn build_tasks_and_gates_read_patch_validation() {
+        use xqua_os::ReadPatchMode;
+
+        assert!(!RESERVED_TABLES.contains(&"build"));
+
+        let absent = parse(&with_tasks("")).expect("absent [build]");
+        assert_eq!(absent.build, BuildConfig { read_patch: None });
+
+        let empty_build = parse(&with_tasks("[build]\n")).expect("empty [build]");
+        assert_eq!(empty_build.build, BuildConfig { read_patch: None });
+
+        for (raw, expected) in [
+            ("auto", ReadPatchMode::Auto),
+            ("require", ReadPatchMode::Require),
+            ("off", ReadPatchMode::Off),
+        ] {
+            let parsed =
+                parse(&with_tasks(&format!("[build]\nread_patch = \"{raw}\"\n"))).expect("build");
+            assert_eq!(
+                parsed.build,
+                BuildConfig {
+                    read_patch: Some(expected)
+                }
+            );
+        }
+
+        let inline_build = parse(&format!(
+            "build = {{ read_patch = \"require\" }}\n\n{}",
+            with_tasks("")
+        ))
+        .expect("inline build");
+        assert_eq!(
+            inline_build.build,
+            BuildConfig {
+                read_patch: Some(ReadPatchMode::Require)
+            }
+        );
+
+        let unknown_build_key =
+            parse(&with_tasks("[build]\nsandbox = \"off\"\n")).expect_err("unknown build key");
+        assert_eq!(unknown_build_key.code, "workspace.unknown_key");
+
+        let scalar_build = parse(&format!("build = \"auto\"\n\n{}", with_tasks("")))
+            .expect_err("invalid scalar build");
+        assert_eq!(scalar_build.code, "workspace.invalid_schema");
+        for bad in [
+            "[build]\nread_patch = \"strict\"\n",
+            "[build]\nread_patch = 123\n",
+            "[build]\nread_patch = true\n",
+        ] {
+            let err = parse(&with_tasks(bad)).expect_err("invalid [build]");
+            assert_eq!(err.code, "workspace.invalid_schema", "case: {bad}");
+        }
+
+        let with_task_and_gate = parse(&with_tasks(
+            "[gates]\nrequired = [\"g1\"]\n\
+             [[gates.checks]]\nname = \"g1\"\nargv = [\"true\"]\nread_patch = \"require\"\n\
+             [[gates.checks]]\nname = \"g2\"\nargv = [\"true\"]\n\
+             [[tasks]]\nname = \"t1\"\nargv = [\"true\"]\nread_patch = \"off\"\n\
+             [[tasks]]\nname = \"t2\"\nargv = [\"true\"]\n",
+        ))
+        .expect("task and gate read_patch");
+        assert_eq!(
+            with_task_and_gate.gates[0].read_patch,
+            Some(ReadPatchMode::Require)
+        );
+        assert_eq!(with_task_and_gate.gates[1].read_patch, None);
+        assert_eq!(
+            with_task_and_gate.tasks[0].read_patch,
+            Some(ReadPatchMode::Off)
+        );
+        assert_eq!(with_task_and_gate.tasks[1].read_patch, None);
+
+        let inline_task_and_gate = parse(&format!(
+            "tasks = [{{ name = \"t\", argv = [\"true\"], read_patch = \"require\" }}]\n\n{}",
+            with_tasks(
+                "[gates]\nrequired = []\n\
+                 checks = [{ name = \"g\", argv = [\"true\"], read_patch = \"auto\" }]\n"
+            )
+        ))
+        .expect("inline task and gate read_patch");
+        assert_eq!(
+            inline_task_and_gate.gates[0].read_patch,
+            Some(ReadPatchMode::Auto)
+        );
+        assert_eq!(
+            inline_task_and_gate.tasks[0].read_patch,
+            Some(ReadPatchMode::Require)
+        );
+
+        for bad in [
+            "[[tasks]]\nname = \"t\"\nargv = [\"true\"]\nread_patch = \"bad\"\n",
+            "[[tasks]]\nname = \"t\"\nargv = [\"true\"]\nread_patch = 1\n",
+            "[gates]\nrequired = []\n[[gates.checks]]\nname = \"g\"\nargv = [\"true\"]\nread_patch = \"bad\"\n",
+            "[gates]\nrequired = []\n[[gates.checks]]\nname = \"g\"\nargv = [\"true\"]\nread_patch = false\n",
+            "[gates]\nrequired = []\nchecks = [{ name = \"g\", argv = [\"true\"], read_patch = 7 }]\n",
+        ] {
+            let err = parse(&with_tasks(bad)).expect_err("invalid read_patch");
+            assert_eq!(err.code, "workspace.invalid_schema", "case: {bad}");
+        }
     }
 }

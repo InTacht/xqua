@@ -778,6 +778,11 @@ mod tests {
             },
             fallback_stderr: None,
             fix_candidates,
+            read_patch_mode: "auto".to_string(),
+            read_patch_backend: "unsupported".to_string(),
+            read_patch_verified: 0,
+            read_patch_untraced: 0,
+            read_patch_truncated: 0,
         }
     }
 

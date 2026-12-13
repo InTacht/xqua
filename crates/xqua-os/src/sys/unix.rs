@@ -145,15 +145,35 @@ impl SysChild {
     ///
     /// `ceiling: a command that calls setsid escapes the group kill, revisit:
     /// cgroups`.
-    pub fn spawn_supervised(
+    pub fn spawn_supervised_traced(
         spec: &crate::process::SupervisedCommand<'_>,
-    ) -> io::Result<(Self, crate::sandbox::SandboxStatus)> {
+    ) -> io::Result<(
+        Self,
+        crate::sandbox::SandboxStatus,
+        crate::readpatch::TraceHandle,
+    )> {
+        use crate::readpatch::{
+            ReadPatchBackend, ReadPatchMode, TraceHandle, TraceOutcome, TraceRequest,
+        };
+
         if spec.argv.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "an action needs a non-empty argv",
             ));
         }
+        let trace_mode = spec.trace.map(|TraceRequest { mode }| mode);
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        if trace_mode == Some(ReadPatchMode::Require) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "readpatch.unsupported: seccomp-trace-v1 is only supported on Linux x86_64/aarch64; use --read-patch auto or --read-patch off",
+            ));
+        }
+
         let foreground = spec.stdio == crate::process::SupervisedStdio::InheritForeground;
         let own_pgrp = !foreground;
         let prepared = match spec.sandbox {
@@ -199,6 +219,47 @@ impl SysChild {
         }
         if own_pgrp {
             command.process_group(0);
+        }
+
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if let Some(mode @ (ReadPatchMode::Auto | ReadPatchMode::Require)) = trace_mode {
+            let (trace_r, trace_w) = supervision_pipe()?;
+            let trace_fd = trace_w.as_raw_fd();
+            inherit_in_child(&mut command, &trace_w);
+            let ll_fd_arg = match prepared.ruleset_fd() {
+                Some(ll_fd) => {
+                    inherit_fd_in_child(&mut command, ll_fd);
+                    ll_fd.to_string()
+                }
+                None => "-1".to_string(),
+            };
+            let fg_flag = if foreground { "1" } else { "0" };
+            command
+                .arg(super::trace::SUPERVISE_TRACE_FLAG)
+                .arg(fd.to_string())
+                .arg(trace_fd.to_string())
+                .arg(ll_fd_arg)
+                .arg(mode.as_str())
+                .arg(fg_flag)
+                .arg(&spec.argv[0])
+                .arg(spec.tool_path)
+                .args(&spec.argv[1..]);
+            let child = command.spawn()?;
+            drop(prepared);
+            drop(read);
+            drop(trace_w);
+            return Ok((
+                Self {
+                    child,
+                    _death: Some(write),
+                    own_pgrp,
+                },
+                status,
+                TraceHandle::pipe(trace_r),
+            ));
         }
 
         #[cfg(target_os = "macos")]
@@ -266,6 +327,19 @@ impl SysChild {
             child
         };
 
+        let trace_handle = if trace_mode == Some(ReadPatchMode::Auto) {
+            TraceHandle::immediate(TraceOutcome::Untraced {
+                backend: ReadPatchBackend::Unsupported,
+                reason: format!(
+                    "seccomp-trace-v1 is only supported on Linux x86_64/aarch64 (host: {}/{})",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ),
+            })
+        } else {
+            TraceHandle::off()
+        };
+
         Ok((
             Self {
                 child,
@@ -273,6 +347,7 @@ impl SysChild {
                 own_pgrp,
             },
             status,
+            trace_handle,
         ))
     }
 
@@ -322,7 +397,10 @@ impl SysChild {
 /// thread forks meanwhile (a sibling unit's rustc would hold this
 /// unit's action lock).
 pub fn inherit_in_child(cmd: &mut Command, file: &File) {
-    let fd = file.as_raw_fd();
+    inherit_fd_in_child(cmd, file.as_raw_fd());
+}
+
+fn inherit_fd_in_child(cmd: &mut Command, fd: RawFd) {
     // SAFETY: the closure runs between fork and exec and calls only fcntl,
     // which is async-signal-safe; `fd` stays open in the parent until the
     // spawn returns, so the child's copy is valid.
@@ -466,6 +544,8 @@ pub fn run_supervisor_if_requested() {
     };
     if flag == OsStr::new(SUPERVISE_FLAG) {
         supervise(args.collect());
+    } else if flag == OsStr::new(super::trace::SUPERVISE_TRACE_FLAG) {
+        super::trace::supervise_trace(args.collect());
     } else if flag == OsStr::new(SUPERVISE_SB_FLAG) {
         #[cfg(target_os = "macos")]
         {
@@ -541,7 +621,55 @@ fn install_supervisor_signals_and_watcher(watch: File, foreground: bool) {
     }
 }
 
-fn exit_with_child_status(status: ExitStatus) -> ! {
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(super) fn install_traced_supervisor_signals(foreground: bool, child: libc::pid_t) {
+    if foreground {
+        FG_STATE.store(child, Ordering::SeqCst);
+        let handler = fg_signal_handler as *const () as libc::sighandler_t;
+        unsafe {
+            for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                libc::signal(signal, handler);
+            }
+        }
+        if FG_CANCELLED.load(Ordering::SeqCst) {
+            unsafe {
+                libc::kill(child, libc::SIGKILL);
+            }
+        }
+    } else {
+        let handler = kill_supervisor_group as *const () as libc::sighandler_t;
+        unsafe {
+            for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                libc::signal(signal, handler);
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(super) fn install_supervisor_signals_and_watcher_for_child(
+    watch: File,
+    foreground: bool,
+    child: libc::pid_t,
+) {
+    if foreground {
+        FG_STATE.store(child, Ordering::SeqCst);
+    }
+    install_supervisor_signals_and_watcher(watch, foreground);
+    if foreground && FG_CANCELLED.load(Ordering::SeqCst) {
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+        }
+    }
+}
+
+pub(super) fn exit_with_child_status(status: ExitStatus) -> ! {
     if let Some(code) = status.code() {
         std::process::exit(code);
     }
