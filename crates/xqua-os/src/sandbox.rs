@@ -1,18 +1,20 @@
-//! Sandbox policy types. Linux enforcement lives in `sys::landlock`.
-//! These types stay free of `serde`; callers that speak JSON encode them.
+//! Sandbox policy types. Linux enforcement lives in `sys::landlock`, macOS
+//! Seatbelt enforcement in `sys::seatbelt`, and Windows Job restrictions in
+//! `sys::windows_sandbox`. These types stay free of `serde`; callers that speak
+//! JSON encode them.
 
 use std::path::{Path, PathBuf};
 
 /// How strictly a spawn applies the OS sandbox.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SandboxMode {
-    /// Enforce when the kernel supports Landlock. Otherwise run and report
-    /// `unsupported`.
+    /// Enforce when the OS supports sandboxing (or apply partial fallback on
+    /// Windows). Otherwise run and report `unsupported`.
     #[default]
     Auto,
-    /// Refuse to spawn when the kernel cannot enforce the policy.
+    /// Refuse to spawn when the OS cannot enforce full FS + network policy.
     Require,
-    /// Do not apply Landlock.
+    /// Do not apply an OS sandbox.
     Off,
 }
 
@@ -37,37 +39,77 @@ impl SandboxMode {
     }
 }
 
+/// Enforced OS sandbox backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxBackend {
+    /// Linux Landlock ruleset at `abi`.
+    Landlock {
+        /// Kernel ABI reported by `landlock_create_ruleset`.
+        abi: u32,
+    },
+    /// macOS Seatbelt (`sandbox_init`) profile.
+    Seatbelt,
+}
+
 /// What a spawn actually enforced.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SandboxStatus {
-    /// Landlock is enforced at this ABI. `net_enforced` is true when TCP
-    /// bind and connect are denied.
+    /// Full filesystem default-deny sandbox is enforced. `net_enforced` is true
+    /// when TCP bind and connect (or all networking on Seatbelt) are denied.
     Enforced {
-        /// Kernel ABI reported by `landlock_create_ruleset`.
-        abi: u32,
-        /// TCP restrictions are active.
+        /// Enforcing OS backend.
+        backend: SandboxBackend,
+        /// Network restrictions are active.
         net_enforced: bool,
     },
-    /// The kernel has no Landlock, or this is not Linux, under `Auto`.
+    /// Partial OS restriction fallback (not full filesystem/network containment).
+    Fallback {
+        /// Stable fallback label, such as `windows-restricted-v1`.
+        kind: &'static str,
+    },
+    /// The OS cannot enforce sandboxing under `Auto`.
     Unsupported,
     /// The caller set `SandboxMode::Off`.
     Off,
 }
 
 impl SandboxStatus {
-    /// Receipt label: `landlock-vN`, `unsupported`, or `off`.
+    /// Receipt label: `landlock-vN`, `seatbelt-v1`, `windows-restricted-v1`,
+    /// `unsupported`, or `off`.
     pub fn label(&self) -> String {
         match self {
-            SandboxStatus::Enforced { abi, .. } => format!("landlock-v{abi}"),
+            SandboxStatus::Enforced {
+                backend: SandboxBackend::Landlock { abi },
+                ..
+            } => format!("landlock-v{abi}"),
+            SandboxStatus::Enforced {
+                backend: SandboxBackend::Seatbelt,
+                ..
+            } => "seatbelt-v1".to_string(),
+            SandboxStatus::Fallback { kind } => (*kind).to_string(),
             SandboxStatus::Unsupported => "unsupported".to_string(),
             SandboxStatus::Off => "off".to_string(),
         }
     }
 
-    /// True when Landlock was applied.
+    /// True when full OS filesystem sandboxing was applied.
     pub fn is_enforced(&self) -> bool {
         matches!(self, SandboxStatus::Enforced { .. })
     }
+}
+
+/// True when `label` names an enforced OS sandbox (`landlock-vN` with `N >= 1`,
+/// or `seatbelt-v1`). Partial fallbacks (`windows-restricted-v1`), `unsupported`,
+/// `off`, and empty strings return `false`.
+pub fn is_enforced_sandbox_label(label: &str) -> bool {
+    if label == "seatbelt-v1" {
+        return true;
+    }
+    label.strip_prefix("landlock-v").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && rest.parse::<u32>().is_ok_and(|abi| abi >= 1)
+    })
 }
 
 /// Paths and network rights for one spawn.
@@ -109,27 +151,103 @@ pub fn dev_null() -> PathBuf {
     PathBuf::from("/dev/null")
 }
 
-/// Linux system trees a dynamic linker, libc, and rustc need.
-/// Missing entries are optional and skipped on `ENOENT`.
+/// System trees a dynamic linker, libc, and compiler toolchain need.
+/// Missing entries are optional and skipped on `ENOENT`/`ENOTDIR`.
 pub fn system_optional_ro(network: bool) -> Vec<PathBuf> {
-    let mut paths = vec![
-        "/usr",
-        "/lib",
-        "/lib64",
-        "/lib32",
-        "/bin",
-        "/sbin",
-        "/etc",
-        "/proc",
-        "/sys/devices/system/cpu",
-        "/dev/urandom",
-        "/dev/zero",
-        "/dev/random",
-    ];
-    if network {
-        paths.push("/run/systemd/resolve");
+    #[cfg(target_os = "macos")]
+    {
+        let mut paths: Vec<PathBuf> = [
+            "/System",
+            "/System/Volumes/Preboot/Cryptexes",
+            "/System/Library/Cryptexes",
+            "/private/preboot",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/Library/Developer",
+            "/Library/Frameworks",
+            "/Library/Apple",
+            "/Library/Preferences",
+            "/Applications/Xcode.app",
+            "/var/db/xcode_select_link",
+            "/private/var/db/xcode_select_link",
+            "/opt/homebrew",
+            "/usr/local",
+            "/private/etc",
+            "/etc",
+            "/private/var/db",
+            "/var/db",
+            "/private/var/select",
+            "/var/select",
+            "/dev/urandom",
+            "/dev/zero",
+            "/dev/random",
+            "/dev/fd",
+            "/dev/dtracehelper",
+            "/dev/tty",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        fn push_xcode_contents(paths: &mut Vec<PathBuf>, candidate: &Path) {
+            let resolved =
+                std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+            if resolved.ends_with("Contents/Developer")
+                && let Some(contents) = resolved.parent()
+            {
+                paths.push(contents.to_path_buf());
+            }
+        }
+        push_xcode_contents(&mut paths, Path::new("/var/db/xcode_select_link"));
+        for key in ["DEVELOPER_DIR", "SDKROOT"] {
+            if let Some(val) = std::env::var_os(key)
+                && !val.is_empty()
+            {
+                let path = PathBuf::from(val);
+                if key == "DEVELOPER_DIR" {
+                    push_xcode_contents(&mut paths, &path);
+                }
+                paths.push(path);
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            paths.push(PathBuf::from(home).join("Library/Preferences/com.apple.dt.Xcode.plist"));
+        }
+        if network {
+            for net_path in [
+                "/private/var/run/mDNSResponder",
+                "/var/run/mDNSResponder",
+                "/private/etc/resolv.conf",
+                "/var/run/resolv.conf",
+            ] {
+                paths.push(PathBuf::from(net_path));
+            }
+        }
+        paths
     }
-    paths.into_iter().map(PathBuf::from).collect()
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut paths = vec![
+            "/usr",
+            "/lib",
+            "/lib64",
+            "/lib32",
+            "/bin",
+            "/sbin",
+            "/etc",
+            "/proc",
+            "/sys/devices/system/cpu",
+            "/dev/urandom",
+            "/dev/zero",
+            "/dev/random",
+        ];
+        if network {
+            paths.push("/run/systemd/resolve");
+        }
+        paths.into_iter().map(PathBuf::from).collect()
+    }
 }
 
 /// Directory a compiler or tool may read.
@@ -190,7 +308,17 @@ pub fn toolchain_link_root(tool: &Path) -> Option<PathBuf> {
 fn is_broad_root(path: &Path) -> bool {
     matches!(
         path.as_os_str().to_str(),
-        Some("/" | "/usr" | "/bin" | "/lib" | "/lib64" | "/lib32" | "/sbin")
+        Some(
+            "/" | "/usr"
+                | "/bin"
+                | "/lib"
+                | "/lib64"
+                | "/lib32"
+                | "/sbin"
+                | "/System"
+                | "/Library"
+                | "/Applications"
+        )
     )
 }
 
@@ -201,4 +329,43 @@ fn is_cargo_home(path: &Path) -> bool {
 fn is_home(path: &Path) -> bool {
     std::env::var_os("HOME").is_some_and(|home| path == Path::new(&home))
         || std::env::var_os("USERPROFILE").is_some_and(|home| path == Path::new(&home))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforced_label_predicate_and_status_labels() {
+        assert!(is_enforced_sandbox_label("landlock-v1"));
+        assert!(is_enforced_sandbox_label("landlock-v4"));
+        assert!(is_enforced_sandbox_label("seatbelt-v1"));
+        assert!(!is_enforced_sandbox_label("landlock-v0"));
+        assert!(!is_enforced_sandbox_label("landlock-v"));
+        assert!(!is_enforced_sandbox_label("landlock-v4a"));
+        assert!(!is_enforced_sandbox_label("windows-restricted-v1"));
+        assert!(!is_enforced_sandbox_label("unsupported"));
+        assert!(!is_enforced_sandbox_label("off"));
+        assert!(!is_enforced_sandbox_label(""));
+
+        let sb = SandboxStatus::Enforced {
+            backend: SandboxBackend::Seatbelt,
+            net_enforced: true,
+        };
+        assert!(sb.is_enforced());
+        assert_eq!(sb.label(), "seatbelt-v1");
+
+        let fb = SandboxStatus::Fallback {
+            kind: "windows-restricted-v1",
+        };
+        assert!(!fb.is_enforced());
+        assert_eq!(fb.label(), "windows-restricted-v1");
+    }
+
+    #[test]
+    fn broad_roots_include_macos_system_trees() {
+        assert!(is_broad_root(Path::new("/System")));
+        assert!(is_broad_root(Path::new("/Library")));
+        assert!(is_broad_root(Path::new("/Applications")));
+    }
 }

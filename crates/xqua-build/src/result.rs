@@ -60,8 +60,8 @@ pub struct ResultRecord {
     pub checkout: String,
     /// Host label.
     pub host: String,
-    /// `landlock-vN`, `unsupported`, `off`, or empty for a record written
-    /// before sandbox status existed.
+    /// `landlock-vN`, `seatbelt-v1`, `windows-restricted-v1`, `unsupported`,
+    /// `off`, or empty (`""`) for a record written before sandbox status existed.
     #[serde(default)]
     pub sandbox: String,
     /// True when the execution was allowed to bind and connect TCP.

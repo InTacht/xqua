@@ -13,6 +13,18 @@ use std::{
     process::{Command, ExitStatus},
 };
 
+/// Standard I/O and process-group mode for [`SupervisedCommand`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SupervisedStdio {
+    /// Stdin is `/dev/null`, stdout and stderr are piped, new process group on Unix.
+    #[default]
+    PipedNullStdin,
+    /// Stdin is inherited, stdout and stderr are piped, new process group on Unix.
+    PipedInheritStdin,
+    /// Stdin, stdout, and stderr are inherited in the caller's foreground process group.
+    InheritForeground,
+}
+
 /// A command and its exact environment, to be run behind a supervisor.
 pub struct SupervisedCommand<'a> {
     /// Full argv; `argv[0]` is the invoked name passed to `arg0`.
@@ -28,9 +40,11 @@ pub struct SupervisedCommand<'a> {
     /// Descriptors the supervisor and the command inherit (the action lock,
     /// and a shared-store claim), made inheritable in the child only.
     pub inherit: &'a [&'a std::fs::File],
-    /// Landlock policy applied to the supervisor and the command. `None`
+    /// OS sandbox policy applied to the supervisor and the command. `None`
     /// spawns without a sandbox.
     pub sandbox: Option<&'a crate::sandbox::SandboxPolicy>,
+    /// Standard I/O and foreground process-group mode.
+    pub stdio: SupervisedStdio,
 }
 
 /// A child process plus the group or job that owns its descendants.
@@ -101,7 +115,12 @@ impl ProcessTree {
         };
         prepared.install(cmd);
         let status = prepared.status();
-        let inner = crate::sys::SysChild::spawn_with_inherit(cmd, inherit, foreground)?;
+        let inner = crate::sys::SysChild::spawn_with_inherit(
+            cmd,
+            inherit,
+            foreground,
+            prepared.restrict_job(),
+        )?;
         drop(prepared);
         Ok(Self {
             inner,
@@ -134,17 +153,36 @@ impl ProcessTree {
         }
         #[cfg(not(unix))]
         {
+            use std::process::Stdio;
             let mut cmd = Command::new(spec.tool_path);
-            cmd.args(&spec.argv[1..])
-                .current_dir(spec.cwd)
-                .env_clear()
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
+            cmd.args(&spec.argv[1..]).current_dir(spec.cwd).env_clear();
+            match spec.stdio {
+                SupervisedStdio::PipedNullStdin => {
+                    cmd.stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+                }
+                SupervisedStdio::PipedInheritStdin => {
+                    cmd.stdin(Stdio::inherit())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+                }
+                SupervisedStdio::InheritForeground => {
+                    cmd.stdin(Stdio::inherit())
+                        .stdout(Stdio::inherit())
+                        .stderr(Stdio::inherit());
+                }
+            }
             for (name, value) in spec.env {
                 cmd.env(name, value);
             }
-            Self::spawn_with_inherit(&mut cmd, spec.tool_path, spec.sandbox, spec.inherit)
+            Self::spawn_inner(
+                &mut cmd,
+                spec.tool_path,
+                spec.sandbox,
+                spec.inherit,
+                spec.stdio == SupervisedStdio::InheritForeground,
+            )
         }
     }
 

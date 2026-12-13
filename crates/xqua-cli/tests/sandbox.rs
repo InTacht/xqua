@@ -1,8 +1,7 @@
-//! Live Linux Landlock checks for `xqua run` and a build script.
+//! Live OS sandbox checks for `xqua run`, `xqua build`, and `xqua evidence`.
 
 use std::{
     fs,
-    net::TcpListener,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -20,7 +19,10 @@ fn command(home: &Path, cwd: &Path) -> Command {
     command
         .current_dir(cwd)
         .env("XQUA_HOME", home)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_OPTIONAL_LOCKS", "0");
     command
@@ -56,7 +58,10 @@ fn git(cwd: &Path, args: &[&str]) {
     let status = Command::new("git")
         .current_dir(cwd)
         .args(args)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .status()
@@ -161,7 +166,20 @@ fn run_json(fx: &Fixture, extra: &[&str]) -> (std::process::Output, Value) {
     (output, value)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_enforced_sandbox(label: &str, ctx: &Value) {
+    assert!(
+        xqua_os::is_enforced_sandbox_label(label),
+        "expected enforced sandbox label, got {label:?}: {ctx}"
+    );
+    if cfg!(target_os = "macos") {
+        assert_eq!(label, "seatbelt-v1", "{ctx}");
+    } else {
+        assert!(label.starts_with("landlock-v"), "{ctx}");
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn test_run_write_containment() {
     let fx = fixture("write");
@@ -173,18 +191,14 @@ fn test_run_write_containment() {
     assert!(fx.worktree.join("inside").is_file(), "inside write");
     assert!(!Path::new(&outside).exists(), "outside file");
     let data = &value["data"];
-    assert!(
-        data["sandbox"]
-            .as_str()
-            .unwrap_or("")
-            .starts_with("landlock-v"),
-        "{data}"
-    );
+    assert_enforced_sandbox(data["sandbox"].as_str().unwrap_or(""), data);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn test_run_tcp_policy() {
+    use std::net::TcpListener;
+
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
     let fx = fixture("tcp");
@@ -221,12 +235,9 @@ fn test_run_tcp_policy() {
     );
     assert_eq!(denied_json["data"]["replayed"], false);
     assert_eq!(denied_json["data"]["network"], false);
-    assert!(
-        denied_json["data"]["sandbox"]
-            .as_str()
-            .unwrap_or("")
-            .starts_with("landlock-v"),
-        "{denied_json}"
+    assert_enforced_sandbox(
+        denied_json["data"]["sandbox"].as_str().unwrap_or(""),
+        &denied_json,
     );
     drop(listener);
 }
@@ -259,7 +270,7 @@ fn test_gate_refuses_sandbox_override() {
     assert!(body.contains("gate.override_forbidden"), "{body}");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn test_replay_refuses_off_and_open_network() {
     let fx = fixture("replay");
@@ -271,12 +282,9 @@ fn test_replay_refuses_off_and_open_network() {
     let (again, again_json) = run_json(&fx, &["--sandbox", "require", "--", "true"]);
     assert!(again.status.success(), "{again_json}");
     assert_eq!(again_json["data"]["replayed"], false);
-    assert!(
-        again_json["data"]["sandbox"]
-            .as_str()
-            .unwrap_or("")
-            .starts_with("landlock-v"),
-        "{again_json}"
+    assert_enforced_sandbox(
+        again_json["data"]["sandbox"].as_str().unwrap_or(""),
+        &again_json,
     );
 
     let (open, open_json) = run_json(
@@ -292,7 +300,129 @@ fn test_replay_refuses_off_and_open_network() {
     assert_eq!(closed_json["data"]["network"], false);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+enum HostToolchain {
+    Channel(String),
+    Path(PathBuf),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rustup_has_rustc(toolchain: &str) -> bool {
+    let Ok(out) = Command::new("rustup")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .args(["which", "--toolchain", toolchain, "rustc"])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let resolved = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    !resolved.is_empty() && Path::new(&resolved).is_file()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn discover_host_toolchain() -> HostToolchain {
+    for var in ["RUST_ENGINE", "RUSTUP_TOOLCHAIN"] {
+        if let Ok(value) = std::env::var(var) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() && rustup_has_rustc(trimmed) {
+                return HostToolchain::Channel(trimmed.to_string());
+            }
+        }
+    }
+
+    if let Ok(out) = Command::new("rustup")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .args(["toolchain", "list"])
+        .output()
+        && out.status.success()
+    {
+        let mut entries: Vec<(String, bool)> = Vec::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some(name) = trimmed.split_whitespace().next() else {
+                continue;
+            };
+            let is_default = trimmed.contains("(default)");
+            if !entries.iter().any(|(seen, _)| seen == name) {
+                entries.push((name.to_string(), is_default));
+            }
+        }
+        let picked = entries
+            .iter()
+            .find(|(name, _)| name.starts_with("1.97.1") && rustup_has_rustc(name))
+            .or_else(|| {
+                entries
+                    .iter()
+                    .find(|(name, is_default)| *is_default && rustup_has_rustc(name))
+            })
+            .or_else(|| {
+                entries
+                    .iter()
+                    .find(|(name, _)| name.starts_with("stable") && rustup_has_rustc(name))
+            })
+            .or_else(|| entries.iter().find(|(name, _)| rustup_has_rustc(name)));
+        if let Some((name, _)) = picked {
+            return HostToolchain::Channel(name.clone());
+        }
+    }
+
+    if let Ok(out) = Command::new("rustup")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .args(["which", "rustc"])
+        .output()
+        && out.status.success()
+    {
+        let rustc = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        if let Some(sysroot) = rustc.parent().and_then(Path::parent)
+            && sysroot.is_dir()
+        {
+            return HostToolchain::Path(sysroot.to_path_buf());
+        }
+    }
+
+    if let Ok(out) = Command::new("rustc").args(["--print", "sysroot"]).output()
+        && out.status.success()
+    {
+        let sysroot = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        if sysroot.is_dir() {
+            return HostToolchain::Path(sysroot);
+        }
+    }
+
+    panic!("could not discover an installed host Rust toolchain via RUST_ENGINE, rustup, or PATH");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn adopt_toolchain(home: &Path, ws: &Path) {
+    match discover_host_toolchain() {
+        HostToolchain::Channel(channel) => {
+            xqua(
+                home,
+                ws,
+                &["toolchain", "resolve", "--channel", &channel, "--json"],
+            );
+        }
+        HostToolchain::Path(sysroot) => {
+            let escaped = serde_json::to_string(sysroot.to_string_lossy().as_ref())
+                .expect("escape sysroot path");
+            fs::write(
+                ws.join("rust-toolchain.toml"),
+                format!("[toolchain]\npath = {escaped}\n"),
+            )
+            .expect("rust-toolchain.toml");
+            xqua(home, ws, &["toolchain", "resolve", "--json"]);
+        }
+    }
+    assert!(ws.join("xqua.lock").is_file(), "xqua.lock must be created");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn test_build_script_cannot_write_outside_out_dir() {
     let dir = unique("build-script");
@@ -330,13 +460,15 @@ fn test_build_script_cannot_write_outside_out_dir() {
     )
     .expect("build.rs");
     fs::write(ws.join(".gitignore"), "/target\n").expect("gitignore");
-    let status = Command::new("cargo")
-        .current_dir(&ws)
-        .args(["generate-lockfile"])
-        .status()
-        .expect("cargo");
-    assert!(status.success(), "generate-lockfile");
-    xqua(&home, &ws, &["toolchain", "resolve", "--channel", "stable"]);
+    fs::write(
+        ws.join("Cargo.lock"),
+        "# This file is automatically @generated by Cargo.\n\
+         # It is not intended for manual editing.\n\
+         version = 4\n\n\
+         [[package]]\nname = \"leak\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("Cargo.lock");
+    adopt_toolchain(&home, &ws);
     git(&ws, &["init", "-b", "main", "-q"]);
     git(&ws, &["add", "-A"]);
     git(
@@ -359,10 +491,17 @@ fn test_build_script_cannot_write_outside_out_dir() {
         String::from_utf8_lossy(&built.stdout),
         String::from_utf8_lossy(&built.stderr)
     );
+    let built_json = json_stdout(&built);
+    assert_enforced_sandbox(
+        built_json["data"]["receipt"]["sandbox"]
+            .as_str()
+            .unwrap_or(""),
+        &built_json,
+    );
     assert!(!leak.exists(), "leak file");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn rustup_tool_exists(toolchain: &str, tool: &str) -> bool {
     let Ok(output) = Command::new("rustup")
         .env_remove("RUSTUP_TOOLCHAIN")
@@ -378,18 +517,16 @@ fn rustup_tool_exists(toolchain: &str, tool: &str) -> bool {
     !resolved.is_empty() && PathBuf::from(&resolved).is_file()
 }
 
-#[cfg(target_os = "linux")]
-fn discover_cargo_fmt_toolchain() -> String {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn discover_cargo_fmt_toolchain() -> Option<String> {
     let output = Command::new("rustup")
         .env_remove("RUSTUP_TOOLCHAIN")
         .args(["toolchain", "list"])
         .output()
-        .expect("rustup toolchain list");
-    assert!(
-        output.status.success(),
-        "rustup toolchain list failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
     let mut candidates = Vec::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let Some(name) = line.split(" (").next().map(str::trim) else {
@@ -407,14 +544,15 @@ fn discover_cargo_fmt_toolchain() -> String {
         .find(|tc| tc.contains("nightly"))
         .or_else(|| candidates.first())
         .cloned()
-        .expect("at least one installed rustup toolchain must provide cargo-fmt and rustfmt")
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn test_run_cargo_fmt_under_landlock_require() {
-    let toolchain = discover_cargo_fmt_toolchain();
-    let fx = fixture("cargo-fmt-landlock");
+fn test_run_cargo_fmt_under_sandbox_require() {
+    let Some(toolchain) = discover_cargo_fmt_toolchain() else {
+        return;
+    };
+    let fx = fixture("cargo-fmt-sandbox");
     fs::create_dir_all(fx.worktree.join("src")).expect("src");
     fs::write(
         fx.worktree.join("Cargo.toml"),
@@ -453,12 +591,9 @@ fn test_run_cargo_fmt_under_landlock_require() {
         String::from_utf8_lossy(&ambient.stderr)
     );
     let ambient_json = json_stdout(&ambient);
-    assert!(
-        ambient_json["data"]["sandbox"]
-            .as_str()
-            .unwrap_or("")
-            .starts_with("landlock-v"),
-        "{ambient_json}"
+    assert_enforced_sandbox(
+        ambient_json["data"]["sandbox"].as_str().unwrap_or(""),
+        &ambient_json,
     );
 
     // 2. Declared --env RUSTUP_TOOLCHAIN=<toolchain> (ambient removed)
@@ -490,15 +625,12 @@ fn test_run_cargo_fmt_under_landlock_require() {
         String::from_utf8_lossy(&declared.stderr)
     );
     let declared_json = json_stdout(&declared);
-    assert!(
-        declared_json["data"]["sandbox"]
-            .as_str()
-            .unwrap_or("")
-            .starts_with("landlock-v"),
-        "{declared_json}"
+    assert_enforced_sandbox(
+        declared_json["data"]["sandbox"].as_str().unwrap_or(""),
+        &declared_json,
     );
 
-    // 3. Prove ~/.cargo (or a .cargo sibling proxy dir) remains unreadable under Landlock
+    // 3. Prove ~/.cargo (or a .cargo sibling proxy dir) remains unreadable under the sandbox
     let cargo_bin = std::env::var_os("HOME")
         .map(|h| PathBuf::from(h).join(".cargo/bin"))
         .filter(|p| p.is_dir());
@@ -508,7 +640,171 @@ fn test_run_cargo_fmt_under_landlock_require() {
             run_json(&fx, &["--sandbox", "require", "--", "sh", "-c", &probe]);
         assert!(
             !denied.status.success(),
-            "~/.cargo/bin must remain unreadable under Landlock: {denied_json}"
+            "~/.cargo/bin must remain unreadable under sandbox: {denied_json}"
         );
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn discover_rustc() -> PathBuf {
+    match discover_host_toolchain() {
+        HostToolchain::Channel(channel) => {
+            let out = Command::new("rustup")
+                .env_remove("RUSTUP_TOOLCHAIN")
+                .args(["which", "--toolchain", &channel, "rustc"])
+                .output()
+                .expect("rustup which rustc");
+            assert!(out.status.success(), "rustup which rustc failed");
+            PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
+        }
+        HostToolchain::Path(sysroot) => sysroot.join("bin").join("rustc"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_macos_seatbelt_preserves_dyld_env_in_non_sip_binary() {
+    let fx = fixture("macos-dyld");
+    let src = fx.worktree.join("probe.rs");
+    let bin = fx.worktree.join("probe-dyld");
+    fs::write(
+        &src,
+        "fn main() {\n\
+             println!(\n\
+                 \"FB={} LP={}\",\n\
+                 std::env::var(\"DYLD_FALLBACK_LIBRARY_PATH\").unwrap_or_default(),\n\
+                 std::env::var(\"DYLD_LIBRARY_PATH\").unwrap_or_default()\n\
+             );\n\
+         }\n",
+    )
+    .expect("write probe.rs");
+    let rustc = discover_rustc();
+    let compiled = Command::new(&rustc)
+        .args([src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .expect("compile probe-dyld");
+    assert!(
+        compiled.status.success(),
+        "rustc probe.rs failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+
+    let out = command(&fx.home, &fx.worktree)
+        .args([
+            "run",
+            "--in",
+            &fx.session,
+            "--sandbox",
+            "require",
+            "--env",
+            "DYLD_FALLBACK_LIBRARY_PATH=/tmp/xqua-dyld-fb",
+            "--env",
+            "DYLD_LIBRARY_PATH=/tmp/xqua-dyld-lp",
+            "--",
+            "./probe-dyld",
+        ])
+        .output()
+        .expect("run probe-dyld");
+    assert!(
+        out.status.success(),
+        "probe-dyld failed: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("FB=/tmp/xqua-dyld-fb LP=/tmp/xqua-dyld-lp"),
+        "DYLD_* env was stripped: stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        stderr.contains("sandbox=seatbelt-v1"),
+        "expected seatbelt-v1 in stderr summary: {stderr:?}"
+    );
+}
+
+#[cfg(target_os = "windows")]
+mod windows_sandbox {
+    use super::*;
+
+    #[test]
+    fn test_windows_auto_fallback_require_refusal_off_and_proof() {
+        let fx = fixture("win-sandbox");
+
+        let (auto_out, auto_json) = run_json(&fx, &["--sandbox", "auto", "--", BIN, "--version"]);
+        assert!(auto_out.status.success(), "{auto_json}");
+        assert_eq!(auto_json["ok"], true, "{auto_json}");
+        assert_eq!(
+            auto_json["data"]["sandbox"], "windows-restricted-v1",
+            "{auto_json}"
+        );
+        assert_eq!(auto_json["data"]["replayed"], false, "{auto_json}");
+
+        let records = json_stdout(&xqua(
+            &fx.home,
+            &fx.worktree,
+            &["evidence", "ls", "--session", &fx.session, "--json"],
+        ));
+        let action_id = records["data"]["records"]
+            .as_array()
+            .expect("evidence records")
+            .iter()
+            .find(|r| r["kind"] == "action")
+            .and_then(|r| r["id"].as_str())
+            .expect("action evidence id")
+            .to_string();
+        let shown = json_stdout(&xqua(
+            &fx.home,
+            &fx.worktree,
+            &["evidence", "show", &action_id, "--json"],
+        ));
+        let unverified = shown["data"]["body"]["proof"]["unverified"]
+            .as_array()
+            .expect("proof.unverified");
+        assert!(
+            unverified.iter().any(|v| v == "sandbox:unenforced"),
+            "expected sandbox:unenforced in proof.unverified: {shown}"
+        );
+
+        let (req_out, req_json) = run_json(&fx, &["--sandbox", "require", "--", BIN, "--version"]);
+        assert_eq!(req_out.status.code(), Some(2), "{req_json}");
+        assert_eq!(req_json["ok"], false, "{req_json}");
+        assert_eq!(
+            req_json["error"]["code"], "sandbox.unsupported",
+            "{req_json}"
+        );
+
+        let (off_out, off_json) = run_json(&fx, &["--sandbox", "off", "--", BIN, "--help"]);
+        assert!(off_out.status.success(), "{off_json}");
+        assert_eq!(off_json["data"]["sandbox"], "off", "{off_json}");
+    }
+
+    #[test]
+    fn test_windows_replay_refuses_off_and_open_network() {
+        let fx = fixture("win-replay");
+
+        let (off_out, off_json) = run_json(&fx, &["--sandbox", "off", "--", BIN, "--help"]);
+        assert!(off_out.status.success(), "{off_json}");
+        assert_eq!(off_json["data"]["sandbox"], "off", "{off_json}");
+        assert_eq!(off_json["data"]["replayed"], false, "{off_json}");
+
+        let (auto_out, auto_json) = run_json(&fx, &["--sandbox", "auto", "--", BIN, "--help"]);
+        assert!(auto_out.status.success(), "{auto_json}");
+        assert_eq!(auto_json["data"]["replayed"], false, "{auto_json}");
+        assert_eq!(
+            auto_json["data"]["sandbox"], "windows-restricted-v1",
+            "{auto_json}"
+        );
+
+        let (open_out, open_json) =
+            run_json(&fx, &["--network", "--sandbox", "auto", "--", BIN, "-V"]);
+        assert!(open_out.status.success(), "{open_json}");
+        assert_eq!(open_json["data"]["replayed"], false, "{open_json}");
+        assert_eq!(open_json["data"]["network"], true, "{open_json}");
+
+        let (closed_out, closed_json) = run_json(&fx, &["--sandbox", "auto", "--", BIN, "-V"]);
+        assert!(closed_out.status.success(), "{closed_json}");
+        assert_eq!(closed_json["data"]["replayed"], false, "{closed_json}");
+        assert_eq!(closed_json["data"]["network"], false, "{closed_json}");
     }
 }

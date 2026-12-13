@@ -27,8 +27,8 @@ use std::{
 use xqua_cas::Cas;
 use xqua_home::Home;
 use xqua_os::{
-    Error, FileMode, Fs, Host, LockHandle, LockMode, ProcessTree, RankedFile, Result,
-    SandboxPolicy, SandboxStatus,
+    Error, FileMode, Fs, Host, LockHandle, LockMode, ProcessTree, RankedFile, Result, SandboxMode,
+    SandboxPolicy, SandboxStatus, SupervisedStdio,
 };
 
 use crate::{
@@ -129,7 +129,7 @@ pub struct RunRequest {
     pub inherit: Vec<std::fs::File>,
     /// Output consumer.
     pub sink: Box<dyn Sink>,
-    /// Landlock policy for this spawn. `None` does not sandbox and does not
+    /// OS sandbox policy for this spawn. `None` does not sandbox and does not
     /// constrain cache replay.
     pub sandbox: Option<SandboxPolicy>,
 }
@@ -162,7 +162,7 @@ pub struct EphemeralRequest {
     pub cancel: Option<CancelToken>,
     /// Live output consumer.
     pub sink: Box<dyn Sink>,
-    /// Optional Landlock policy for this spawn.
+    /// Optional OS sandbox policy for this spawn.
     pub sandbox: Option<SandboxPolicy>,
     /// Standard I/O and process-group wiring.
     pub stdio: EphemeralStdio,
@@ -383,7 +383,7 @@ impl<'a> Scheduler<'a> {
             .fs
             .create_dir_all(&scratch)
             .map_err(|e| Error::from_io("run.scratch", e))?;
-        // The scratch directory exists before Landlock sees it. A missing
+        // The scratch directory exists before the OS sandbox sees it. A missing
         // TMPDIR would fail closed.
         let mut sandbox = sandbox;
         if let Some(policy) = sandbox.as_mut() {
@@ -509,7 +509,9 @@ impl<'a> Scheduler<'a> {
 
     /// Run a non-cached, lock-free child process (e.g. a compiled test binary,
     /// `rustdoc --test`, `cargo fmt`, or `xqua exec`) after enforcing the
-    /// write-ahead barrier. Always bypasses `self.supervisor`.
+    /// write-ahead barrier. Bypasses `self.supervisor` unless macOS Seatbelt
+    /// enforcement requires supervisor supervision (`sandbox` is `Some(p)`
+    /// with `p.mode != SandboxMode::Off`).
     pub fn run_ephemeral(&self, request: EphemeralRequest) -> Result<EphemeralOutcome> {
         self.host.barrier()?;
         let Some(invoked) = request.argv.first() else {
@@ -564,7 +566,19 @@ impl<'a> Scheduler<'a> {
     ) -> Result<Collected> {
         let started_ns = self.host.clock.mono_ns();
         let foreground = params.stdio == EphemeralStdio::InheritForeground;
-        let mut tree = match (&self.supervisor, params.use_supervisor) {
+        let needs_macos_sb_supervisor = cfg!(target_os = "macos")
+            && params
+                .sandbox
+                .as_ref()
+                .is_some_and(|policy| policy.mode != SandboxMode::Off);
+        let route_supervised = params.use_supervisor || needs_macos_sb_supervisor;
+        let supervised_spawn = self.supervisor.is_some() && route_supervised;
+        let stdio = match params.stdio {
+            EphemeralStdio::PipedNullStdin => SupervisedStdio::PipedNullStdin,
+            EphemeralStdio::PipedInheritStdin => SupervisedStdio::PipedInheritStdin,
+            EphemeralStdio::InheritForeground => SupervisedStdio::InheritForeground,
+        };
+        let mut tree = match (&self.supervisor, route_supervised) {
             (Some(supervisor), true) => {
                 let supervised = xqua_os::SupervisedCommand {
                     argv: params.argv,
@@ -574,6 +588,7 @@ impl<'a> Scheduler<'a> {
                     supervisor,
                     inherit: params.inherit,
                     sandbox: params.sandbox.as_ref(),
+                    stdio,
                 };
                 ProcessTree::spawn_supervised(&supervised)
             }
@@ -650,7 +665,11 @@ impl<'a> Scheduler<'a> {
                 while !done.load(Ordering::SeqCst) {
                     if token.is_cancelled() {
                         if foreground {
-                            let _ = xqua_os::kill_pid(pid);
+                            if supervised_spawn {
+                                let _ = xqua_os::terminate_pid(pid);
+                            } else {
+                                let _ = xqua_os::kill_pid(pid);
+                            }
                         } else {
                             let _ = xqua_os::kill_group(pid);
                         }
@@ -791,7 +810,7 @@ fn map_spawn(error: std::io::Error) -> Error {
     if error.kind() == std::io::ErrorKind::Unsupported || message.contains("sandbox.unsupported") {
         Error::operational(
             "sandbox.unsupported",
-            "Landlock cannot enforce the requested sandbox policy",
+            "OS sandbox cannot enforce the requested policy",
         )
     } else if message.contains("sandbox.setup_failed") {
         Error::operational("sandbox.setup_failed", message)
@@ -1030,6 +1049,8 @@ mod tests {
         let mut off = record(ProcessOutcome::Exited { exit: 0 }, 1);
         off.sandbox = "off".to_string();
         off.network = false;
+        let mut empty = record(ProcessOutcome::Exited { exit: 0 }, 1);
+        empty.sandbox = String::new();
         let auto = SandboxPolicy {
             mode: SandboxMode::Auto,
             ..SandboxPolicy::default()
@@ -1040,6 +1061,23 @@ mod tests {
         };
         assert!(!should_replay(&off, false, false, None, 0, Some(&auto)));
         assert!(!should_replay(&off, false, false, None, 0, Some(&require)));
+        assert!(!should_replay(&empty, false, false, None, 0, Some(&auto)));
+        assert!(!should_replay(
+            &empty,
+            false,
+            false,
+            None,
+            0,
+            Some(&require)
+        ));
+        assert!(should_replay(
+            &off,
+            false,
+            false,
+            None,
+            0,
+            Some(&off_policy())
+        ));
         let mut open = record(ProcessOutcome::Exited { exit: 0 }, 1);
         open.sandbox = "landlock-v4".to_string();
         open.network = true;
@@ -1055,6 +1093,59 @@ mod tests {
             ..SandboxPolicy::default()
         };
         assert!(should_replay(&open, false, false, None, 0, Some(&same)));
+        let mut seatbelt = record(ProcessOutcome::Exited { exit: 0 }, 1);
+        seatbelt.sandbox = "seatbelt-v1".to_string();
+        seatbelt.network = false;
+        assert!(should_replay(&seatbelt, false, false, None, 0, Some(&auto)));
+        assert!(should_replay(
+            &seatbelt,
+            false,
+            false,
+            None,
+            0,
+            Some(&require)
+        ));
+        seatbelt.network = true;
+        assert!(!should_replay(
+            &seatbelt,
+            false,
+            false,
+            None,
+            0,
+            Some(&closed)
+        ));
+
+        let mut win_fallback = record(ProcessOutcome::Exited { exit: 0 }, 1);
+        win_fallback.sandbox = "windows-restricted-v1".to_string();
+        let mut unsupported = record(ProcessOutcome::Exited { exit: 0 }, 1);
+        unsupported.sandbox = "unsupported".to_string();
+        assert!(!should_replay(
+            &win_fallback,
+            false,
+            false,
+            None,
+            0,
+            Some(&require)
+        ));
+        assert!(!should_replay(
+            &unsupported,
+            false,
+            false,
+            None,
+            0,
+            Some(&require)
+        ));
+        let host_enforces_auto =
+            xqua_os::predict_status(&auto).is_ok_and(|status| status.is_enforced());
+        assert_eq!(
+            should_replay(&win_fallback, false, false, None, 0, Some(&auto)),
+            !host_enforces_auto
+        );
+        assert_eq!(
+            should_replay(&unsupported, false, false, None, 0, Some(&auto)),
+            !host_enforces_auto
+        );
+
         assert!(!crate::policy::inflight_ok(
             Some(&off_policy()),
             Some(&auto)

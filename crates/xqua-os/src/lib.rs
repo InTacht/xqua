@@ -39,14 +39,14 @@ pub use lock::{
     rank_floor, try_lock, try_lock_file, try_lock_with,
 };
 pub use probe::spawn_probe;
-pub use process::{ProcessTree, SupervisedCommand, kill_pid};
+pub use process::{ProcessTree, SupervisedCommand, SupervisedStdio, kill_pid};
 pub use real::{
     NoFailpoints, RealClock, RealFs, replace_file, simplify_windows_verbatim, sync_file_path,
     touch_mtime,
 };
 pub use sandbox::{
-    SandboxMode, SandboxPolicy, SandboxStatus, dev_null, system_optional_ro, toolchain_link_root,
-    toolchain_root,
+    SandboxBackend, SandboxMode, SandboxPolicy, SandboxStatus, dev_null, is_enforced_sandbox_label,
+    system_optional_ro, toolchain_link_root, toolchain_root,
 };
 pub use seam::{
     Clock, DirEntry, Failpoints, Fault, FileMode, Fs, FsKind, Host, LockHandle, LockMode, Meta,
@@ -56,7 +56,7 @@ pub use short::short_path;
 pub use sys::{
     FileStat, PreparedSandbox, file_stat, inherit_in_child, install_termination_flag, kill_group,
     predict_status, prepare_sandbox, probe_landlock_abi, require_satisfiable,
-    run_supervisor_if_requested, set_inheritable, termination_requested,
+    run_supervisor_if_requested, set_inheritable, terminate_pid, termination_requested,
 };
 pub use trash::trash;
 pub use wal::{Commit, Deferred, WalFs, WriteAhead, barrier};

@@ -416,7 +416,7 @@ fn action_proof_summary(
     if exit != 0 {
         unverified.push(format!("exit:{exit}"));
     }
-    if sandbox == "off" || sandbox == "unsupported" {
+    if !xqua_os::is_enforced_sandbox_label(sandbox) {
         unverified.push("sandbox:unenforced".to_string());
     }
     let mut witnesses = BTreeMap::new();
@@ -1111,6 +1111,11 @@ pub(crate) fn subject_for(context: &Context) -> Subject {
 
 /// Render a run result as the JSON envelope payload.
 pub fn result_value(result: &RunResult) -> Value {
+    let sandbox = if result.record.sandbox.is_empty() {
+        "off"
+    } else {
+        result.record.sandbox.as_str()
+    };
     json!({
         "key": result.record.key,
         "replayed": result.replayed,
@@ -1122,7 +1127,7 @@ pub fn result_value(result: &RunResult) -> Value {
         "stderr_truncated": result.record.stderr_truncated,
         "session": result.record.session,
         "checkout": result.record.checkout,
-        "sandbox": result.record.sandbox,
+        "sandbox": sandbox,
         "network": result.record.network,
     })
 }
@@ -1130,11 +1135,16 @@ pub fn result_value(result: &RunResult) -> Value {
 /// Human summary for a run result, printed to stderr so action output stays
 /// clean.
 pub fn human_summary(result: &RunResult) -> String {
+    let sandbox = if result.record.sandbox.is_empty() {
+        "off"
+    } else {
+        result.record.sandbox.as_str()
+    };
     format!(
         "exit={} state={} sandbox={} key={}",
         result.exit_code(),
         result.record.outcome.as_str(),
-        result.record.sandbox,
+        sandbox,
         result.record.key
     )
 }

@@ -47,7 +47,7 @@ pub fn parse_source(input: &str) -> Result<SourceInput> {
             path: PathBuf::from(path),
         });
     }
-    if trimmed.starts_with('/') || trimmed.starts_with('.') {
+    if trimmed.starts_with('/') || trimmed.starts_with('.') || is_windows_local_path(trimmed) {
         return Ok(SourceInput::Local {
             path: PathBuf::from(trimmed),
         });
@@ -278,6 +278,18 @@ fn format_remote_fetch(
     format!("{scheme}://{userinfo}{host_port}{path}")
 }
 
+/// Return `true` for Windows drive-letter (`C:\...`, `D:/...`) and UNC
+/// (`\\server\share\...`) local paths so they are not misparsed as `scp` hosts.
+fn is_windows_local_path(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    let unc = input.starts_with("\\\\");
+    drive || unc
+}
+
 /// Return `(authority, path)` for scp syntax `[user@]host:path`.
 fn split_scp(input: &str) -> Option<(&str, &str)> {
     let (authority, path) = input.split_once(':')?;
@@ -288,4 +300,44 @@ fn split_scp(input: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((authority, path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_windows_drive_and_unc_paths_as_local() {
+        for sample in [
+            r"C:\Users\runneradmin\AppData\Local\xt\repo-a",
+            "D:/work/repo",
+            r"\\server\share\repo",
+        ] {
+            assert_eq!(
+                parse_source(sample).expect("parse windows local path"),
+                SourceInput::Local {
+                    path: PathBuf::from(sample),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_scp_remotes_and_rejects_ext() {
+        assert_eq!(
+            parse_source("git@github.com:InTacht/xqua.git").expect("parse git@ scp"),
+            SourceInput::Origin {
+                origin_key: "remote/github.com/intacht/xqua".to_string(),
+                fetch_url: "ssh://git@github.com/InTacht/xqua.git".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_source("github.com:InTacht/xqua").expect("parse host scp"),
+            SourceInput::Origin {
+                origin_key: "remote/github.com/intacht/xqua".to_string(),
+                fetch_url: "ssh://github.com/InTacht/xqua".to_string(),
+            }
+        );
+        assert!(parse_source("ext::sh -c echo").is_err());
+    }
 }

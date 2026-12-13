@@ -346,6 +346,10 @@ fn test_portable_engine_build_test_and_warm_noop() {
             receipt_sandbox == "unsupported" || receipt_sandbox.starts_with("landlock-v"),
             "unexpected Linux receipt sandbox: {body1}"
         );
+    } else if cfg!(target_os = "macos") {
+        assert_eq!(receipt_sandbox, "seatbelt-v1", "{body1}");
+    } else if cfg!(target_os = "windows") {
+        assert_eq!(receipt_sandbox, "windows-restricted-v1", "{body1}");
     } else {
         assert_eq!(receipt_sandbox, "unsupported", "{body1}");
     }
@@ -419,12 +423,19 @@ fn test_portable_sandbox_auto_and_require_degradation() {
     adopt_toolchain(&home, &ws);
     settle();
 
-    // 1. `[build] sandbox = "auto"` degrades to `"unsupported"` and succeeds.
+    // 1. `[build] sandbox = "auto"` reports platform-appropriate sandbox status and succeeds.
+    let expected_auto = if cfg!(target_os = "macos") {
+        "seatbelt-v1"
+    } else if cfg!(target_os = "windows") {
+        "windows-restricted-v1"
+    } else {
+        "unsupported"
+    };
     let auto_build = xqua(&home, &ws, &["build", "--json"]);
     ok(&auto_build, "xqua build --json with sandbox=auto");
     let build_body = json_stdout(&auto_build);
     assert_eq!(
-        build_body["data"]["receipt"]["sandbox"], "unsupported",
+        build_body["data"]["receipt"]["sandbox"], expected_auto,
         "{build_body}"
     );
 
@@ -432,13 +443,14 @@ fn test_portable_sandbox_auto_and_require_degradation() {
     ok(&auto_exec, "xqua exec with sandbox=auto");
     let exec_body = json_stdout(&auto_exec);
     assert_eq!(exec_body["ok"], true);
-    assert_eq!(exec_body["data"]["sandbox"], "unsupported", "{exec_body}");
+    assert_eq!(exec_body["data"]["sandbox"], expected_auto, "{exec_body}");
     assert_eq!(
         exec_body["data"]["stdout"].as_str().unwrap_or("").trim(),
         "PORTABLE_OUT=hello-portable:built-by-script:42"
     );
 
-    // 2. `xqua exec --sandbox require` fails closed with exit 2 and `sandbox.unsupported`.
+    // 2. `xqua exec --sandbox require` succeeds with `"seatbelt-v1"` on macOS
+    // and fails closed with exit 2 and `sandbox.unsupported` elsewhere.
     let req_exec = xqua(
         &home,
         &ws,
@@ -453,24 +465,52 @@ fn test_portable_sandbox_auto_and_require_degradation() {
             "--json",
         ],
     );
-    assert_eq!(req_exec.status.code(), Some(2), "{req_exec:?}");
-    let req_exec_body = json_stdout(&req_exec);
-    assert_eq!(req_exec_body["ok"], false);
-    assert_eq!(
-        req_exec_body["error"]["code"], "sandbox.unsupported",
-        "{req_exec_body}"
-    );
+    if cfg!(target_os = "macos") {
+        ok(&req_exec, "xqua exec --sandbox require");
+        let req_exec_body = json_stdout(&req_exec);
+        assert_eq!(req_exec_body["ok"], true);
+        assert_eq!(
+            req_exec_body["data"]["sandbox"], "seatbelt-v1",
+            "{req_exec_body}"
+        );
+        assert_eq!(
+            req_exec_body["data"]["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .trim(),
+            "PORTABLE_OUT=hello-portable:built-by-script:42"
+        );
+    } else {
+        assert_eq!(req_exec.status.code(), Some(2), "{req_exec:?}");
+        let req_exec_body = json_stdout(&req_exec);
+        assert_eq!(req_exec_body["ok"], false);
+        assert_eq!(
+            req_exec_body["error"]["code"], "sandbox.unsupported",
+            "{req_exec_body}"
+        );
+    }
 
-    // 3. `[build] sandbox = "require"` fails closed on `xqua build` with exit 2 and `sandbox.unsupported`.
+    // 3. `[build] sandbox = "require"` succeeds with `"seatbelt-v1"` on macOS
+    // and fails closed on `xqua build` with exit 2 and `sandbox.unsupported` elsewhere.
     write_home_config(&home, "require");
     let req_build = xqua(&home, &ws, &["build", "--json"]);
-    assert_eq!(req_build.status.code(), Some(2), "{req_build:?}");
-    let req_build_body = json_stdout(&req_build);
-    assert_eq!(req_build_body["ok"], false);
-    assert_eq!(
-        req_build_body["error"]["code"], "sandbox.unsupported",
-        "{req_build_body}"
-    );
+    if cfg!(target_os = "macos") {
+        ok(&req_build, "xqua build --json with sandbox=require");
+        let req_build_body = json_stdout(&req_build);
+        assert_eq!(req_build_body["ok"], true);
+        assert_eq!(
+            req_build_body["data"]["receipt"]["sandbox"], "seatbelt-v1",
+            "{req_build_body}"
+        );
+    } else {
+        assert_eq!(req_build.status.code(), Some(2), "{req_build:?}");
+        let req_build_body = json_stdout(&req_build);
+        assert_eq!(req_build_body["ok"], false);
+        assert_eq!(
+            req_build_body["error"]["code"], "sandbox.unsupported",
+            "{req_build_body}"
+        );
+    }
 
     // 4. Explicit `--sandbox off` reports `"off"` and succeeds.
     let off_exec = xqua(
