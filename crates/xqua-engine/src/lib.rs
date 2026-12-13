@@ -37,7 +37,9 @@ pub use argv::{
     AffectedCheckTarget, AffectedFilter, AffectedTarget, AffectedTargetKind, CheckTargetKind,
     EngineArgs, parse_engine_argv,
 };
-pub use exec::{EngineRun, PreparedEngine, UnitReport, prepare};
+pub use exec::{
+    EngineRun, MAX_WHY_DETAILS, PreparedEngine, RerunReason, UnitReport, WhyRerunEntry, prepare,
+};
 pub use fix::{FixOptions, FixReport, MAX_FIX_ITERATIONS, run_fix};
 pub use gc::{CleanAreaReport, CleanOptions, CleanReport, CleanScope, clean, preflight_gc};
 pub use graph::UnitGraph;

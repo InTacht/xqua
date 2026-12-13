@@ -81,15 +81,21 @@ pub fn parse_bridge_argv(argv: &[String]) -> Result<Option<BridgeArgs>> {
     let Some(index) = index else {
         return Ok(None);
     };
-    if !before.is_empty() {
-        return Err(unsupported());
-    }
     let token = &argv[index];
     let (via, rest) = match token.strip_prefix("--via=") {
         Some(value) => (Some(value), index + 1),
         None => (argv.get(index + 1).map(String::as_str), index + 2),
     };
     if via != Some("cargo") {
+        return Err(unsupported());
+    }
+    if before
+        .iter()
+        .any(|token| token.as_str() == "--why-rerun" || token.starts_with("--why-rerun="))
+    {
+        return Err(refused("--why-rerun"));
+    }
+    if !before.is_empty() {
         return Err(unsupported());
     }
     Ok(Some(BridgeArgs {
@@ -126,6 +132,9 @@ pub(crate) fn check_cargo_args(args: &[String]) -> Result<CargoArgs> {
         if token == "--" {
             passed.extend(args[index..].iter().cloned());
             break;
+        }
+        if token == "--why-rerun" || token.starts_with("--why-rerun=") {
+            return Err(refused("--why-rerun"));
         }
         for option in VALUED {
             if token == option {
@@ -176,4 +185,48 @@ pub(crate) fn check_cargo_args(args: &[String]) -> Result<CargoArgs> {
         }
     }
     Ok(CargoArgs { passed, target })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn test_why_rerun_refused_with_via_cargo() {
+        for sub in ["build", "check", "test", "lint", "clippy"] {
+            for before in [
+                s(&["xqua", sub, "--why-rerun", "--via", "cargo"]),
+                s(&["xqua", sub, "--why-rerun=true", "--via=cargo"]),
+                s(&["xqua", sub, "--release", "--why-rerun", "--via", "cargo"]),
+            ] {
+                let err = parse_bridge_argv(&before).expect_err("before --via cargo must refuse");
+                assert_eq!(err.code, "conformance.argv_refused", "{before:?}");
+                assert_eq!(err.exit, 2, "{before:?}");
+                assert_eq!(err.message, "--why-rerun is refused with --via cargo");
+            }
+
+            let native = parse_bridge_argv(&s(&["xqua", sub, "--why-rerun"]))
+                .expect("native invocation returns Ok(None)");
+            assert!(native.is_none());
+        }
+
+        for after in [
+            s(&["--why-rerun"]),
+            s(&["--why-rerun=true"]),
+            s(&["--release", "--why-rerun"]),
+            s(&["--why-rerun", "--", "--nocapture"]),
+        ] {
+            let err = check_cargo_args(&after).expect_err("after --via cargo must refuse");
+            assert_eq!(err.code, "conformance.argv_refused", "{after:?}");
+            assert_eq!(err.exit, 2, "{after:?}");
+            assert_eq!(err.message, "--why-rerun is refused with --via cargo");
+        }
+
+        let after_sep = check_cargo_args(&s(&["--", "--why-rerun"])).expect("after -- passes");
+        assert_eq!(after_sep.passed, s(&["--", "--why-rerun"]));
+    }
 }

@@ -1930,3 +1930,292 @@ fn test_mcp_manifest_path_containment_and_via_cargo() {
     let (code, _, _) = client.close_and_wait();
     assert_eq!(code, 0);
 }
+
+#[test]
+fn test_mcp_session_snapshots_fork_stats_and_validation() {
+    let dir = xqua_test_support::scratch("mcp-session-snap");
+    let home = fresh_home(&dir);
+    let ws = make_cargo_git_repo(&dir, "repo");
+
+    let repo_add = xqua(
+        &home,
+        &dir,
+        &["repo", "add", ws.to_str().unwrap(), "--json"],
+    );
+    ok(&repo_add, "repo add");
+    let repo_id = json_out(&repo_add)["data"]["repo_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let wsdir = dir.join("xws");
+    ok(
+        &xqua(
+            &home,
+            &dir,
+            &[
+                "workspace",
+                "init",
+                wsdir.to_str().unwrap(),
+                "--name",
+                "snapws",
+            ],
+        ),
+        "workspace init",
+    );
+    write(
+        &wsdir.join("xqua.toml"),
+        &format!(
+            "[workspace]\nschema = 1\nname = \"snapws\"\nmembers = [{{ repo = \"{repo_id}\", pin = \"main\" }}]\n"
+        ),
+    );
+    let sess_out = xqua(
+        &home,
+        &wsdir,
+        &[
+            "session",
+            "new",
+            "--workspace",
+            "snapws",
+            "--slug",
+            "parent-1",
+            "--json",
+        ],
+    );
+    ok(&sess_out, "session new");
+    let sess_json = json_out(&sess_out);
+    let sess_id = sess_json["data"]["id"].as_str().unwrap().to_string();
+    assert!(
+        sess_json["data"].get("forked_from").is_none(),
+        "non-forked session must omit forked_from"
+    );
+    let wt_path = xqua_os::simplify_windows_verbatim(PathBuf::from(
+        sess_json["data"]["repos"][0]["worktree"].as_str().unwrap(),
+    ));
+    ok(
+        &xqua(&home, &wt_path, &["session", "open", &sess_id]),
+        "session open",
+    );
+
+    let mut client = McpClient::spawn(&home, &dir, &["--cwd", wt_path.to_str().unwrap()]);
+    client.initialize();
+
+    // tools/list <= 8192 across exact 7 tools and exposes new props/ops.
+    let listed = client.request("tools/list", None);
+    let tools_json = serde_json::to_string(&listed["result"]).unwrap();
+    assert!(tools_json.len() <= 8_192);
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 7);
+    let sess_tool = tools.iter().find(|t| t["name"] == "xqua_session").unwrap();
+    for prop in ["snapshot_id", "label", "open"] {
+        assert!(
+            sess_tool["inputSchema"]["properties"][prop].is_object(),
+            "missing xqua_session prop {prop}"
+        );
+    }
+    let build_tool = tools.iter().find(|t| t["name"] == "xqua_build").unwrap();
+    assert_eq!(
+        build_tool["inputSchema"]["properties"]["why_rerun"]["type"],
+        "boolean"
+    );
+
+    // Misplaced/missing params on xqua_session ops return -32602.
+    for bad in [
+        json!({"op": "snapshot"}),
+        json!({"op": "snapshot", "id": sess_id, "open": true}),
+        json!({"op": "snapshots", "id": sess_id, "label": "nope"}),
+        json!({"op": "restore", "id": sess_id}),
+        json!({"op": "fork", "id": sess_id}),
+        json!({"op": "fork", "id": sess_id, "slug": "x", "label": "nope"}),
+        json!({"op": "stats", "id": sess_id, "fetch": true}),
+    ] {
+        let resp = client.call_tool("xqua_session", bad.clone());
+        assert_eq!(
+            resp["error"]["code"], -32602,
+            "expected -32602 for {bad}: {resp}"
+        );
+    }
+
+    // Dirty edit -> snapshot -> edit -> restore -> verify restored.
+    write(
+        &wt_path.join("a/src/lib.rs"),
+        "pub fn alpha_value() -> i32 {\n    111\n}\n",
+    );
+    let snap = client.call_tool(
+        "xqua_session",
+        json!({
+            "op": "snapshot",
+            "id": sess_id,
+            "snapshot_id": "mcp-cp-1",
+            "label": "first-cp",
+        }),
+    );
+    assert_eq!(snap["result"]["isError"], false, "snapshot: {snap}");
+    assert_eq!(
+        snap["result"]["structuredContent"]["data"]["id"],
+        "mcp-cp-1"
+    );
+    assert_eq!(
+        snap["result"]["structuredContent"]["data"]["label"],
+        "first-cp"
+    );
+
+    let snaps = client.call_tool("xqua_session", json!({"op": "snapshots", "id": sess_id}));
+    assert_eq!(snaps["result"]["isError"], false, "snapshots: {snaps}");
+    assert_eq!(
+        snaps["result"]["structuredContent"]["data"]["snapshots"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    write(
+        &wt_path.join("a/src/lib.rs"),
+        "pub fn alpha_value() -> i32 {\n    222\n}\n",
+    );
+    let restored = client.call_tool(
+        "xqua_session",
+        json!({
+            "op": "restore",
+            "id": sess_id,
+            "snapshot_id": "mcp-cp-1",
+        }),
+    );
+    assert_eq!(restored["result"]["isError"], false, "restore: {restored}");
+    assert!(
+        std::fs::read_to_string(wt_path.join("a/src/lib.rs"))
+            .unwrap()
+            .contains("111")
+    );
+
+    // Fork from snapshot with open=true.
+    let forked = client.call_tool(
+        "xqua_session",
+        json!({
+            "op": "fork",
+            "id": sess_id,
+            "slug": "cand-mcp",
+            "snapshot_id": "mcp-cp-1",
+            "open": true,
+        }),
+    );
+    assert_eq!(forked["result"]["isError"], false, "fork: {forked}");
+    let fork_data = &forked["result"]["structuredContent"]["data"];
+    assert_eq!(fork_data["state"], "active");
+    assert_eq!(fork_data["forked_from"]["session_id"], sess_id);
+    assert_eq!(fork_data["forked_from"]["snapshot_id"], "mcp-cp-1");
+    let fork_wt = xqua_os::simplify_windows_verbatim(PathBuf::from(
+        fork_data["repos"][0]["worktree"].as_str().unwrap(),
+    ));
+    assert!(
+        std::fs::read_to_string(fork_wt.join("a/src/lib.rs"))
+            .unwrap()
+            .contains("111")
+    );
+
+    // Read-only stats via MCP.
+    let st = client.call_tool("xqua_session", json!({"op": "stats", "id": sess_id}));
+    assert_eq!(st["result"]["isError"], false, "stats: {st}");
+    let st_data = &st["result"]["structuredContent"]["data"];
+    assert_eq!(st_data["session"]["id"], sess_id);
+    assert_eq!(st_data["snapshots"]["count"], 1);
+    assert!(st_data["events"]["total"].as_u64().unwrap_or(0) >= 2);
+
+    let (code, _, _) = client.close_and_wait();
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn test_mcp_build_why_rerun_and_refusals() {
+    let dir = xqua_test_support::scratch("mcp-why-rerun");
+    let home = fresh_home(&dir);
+    let ws = dir.join("repo");
+    write(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"a\"]\n",
+    );
+    write(&ws.join(".gitignore"), "/target\n");
+    write(
+        &ws.join("a/Cargo.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&ws.join("a/src/lib.rs"), "pub fn v() -> i32 { 7 }\n");
+    write(
+        &ws.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\n",
+    );
+    let toolchain_toml = if let Ok(out) =
+        Command::new("rustc").args(["--print", "sysroot"]).output()
+        && out.status.success()
+    {
+        let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let escaped = serde_json::to_string(&sysroot).unwrap();
+        format!("[toolchain]\npath = {escaped}\n")
+    } else {
+        "[toolchain]\nchannel = \"1.97.1-x86_64-unknown-linux-gnu\"\n".to_string()
+    };
+    write(&ws.join("rust-toolchain.toml"), &toolchain_toml);
+    git(&ws, &["init", "-q", "-b", "main"]);
+    commit_all(&ws, "init");
+
+    let mut client = McpClient::spawn(&home, &dir, &["--cwd", ws.to_str().unwrap()]);
+    client.initialize();
+
+    // 1. why_rerun rejected with -32602 on op="fix" and in extra_args.
+    for bad in [
+        json!({"op": "fix", "why_rerun": true}),
+        json!({"op": "fix", "why_rerun": false}),
+        json!({"op": "check", "extra_args": ["--why-rerun"]}),
+        json!({"op": "check", "extra_args": ["--why-rerun=1"]}),
+    ] {
+        let resp = client.call_tool("xqua_build", bad.clone());
+        assert_eq!(
+            resp["error"]["code"], -32602,
+            "expected -32602 for {bad}: {resp}"
+        );
+    }
+
+    // 2. via="cargo" + why_rerun=true -> conformance.argv_refused (exit 2).
+    let via_cargo = client.call_tool(
+        "xqua_build",
+        json!({"op": "check", "via": "cargo", "why_rerun": true}),
+    );
+    assert_eq!(via_cargo["result"]["isError"], true);
+    assert_eq!(
+        via_cargo["result"]["structuredContent"]["error"]["code"],
+        "conformance.argv_refused"
+    );
+    assert_eq!(via_cargo["result"]["structuredContent"]["error"]["exit"], 2);
+
+    // 3. Cold native check with why_rerun=true reports cold_slot in compact data.
+    std::thread::sleep(Duration::from_millis(1100));
+    let cold = client.call_tool("xqua_build", json!({"op": "check", "why_rerun": true}));
+    assert_eq!(cold["result"]["isError"], false, "cold: {cold}");
+    let cold_why = cold["result"]["structuredContent"]["data"]["why_rerun"]
+        .as_array()
+        .expect("why_rerun array in compact data");
+    assert!(!cold_why.is_empty());
+    assert!(cold_why.iter().any(|e| e["reason"] == "cold_slot"));
+
+    // 4. Warm check with why_rerun=true reports empty array.
+    std::thread::sleep(Duration::from_millis(1100));
+    let warm = client.call_tool("xqua_build", json!({"op": "check", "why_rerun": true}));
+    assert_eq!(warm["result"]["isError"], false, "warm: {warm}");
+    assert_eq!(
+        warm["result"]["structuredContent"]["data"]["why_rerun"],
+        json!([])
+    );
+
+    // 5. Without why_rerun, field is omitted.
+    let no_why = client.call_tool("xqua_build", json!({"op": "check"}));
+    assert_eq!(no_why["result"]["isError"], false);
+    assert!(
+        no_why["result"]["structuredContent"]["data"]
+            .get("why_rerun")
+            .is_none()
+    );
+
+    let (code, _, _) = client.close_and_wait();
+    assert_eq!(code, 0);
+}

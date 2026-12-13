@@ -4,7 +4,7 @@
 
 use std::{
     io::{self, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// Whether a directory sits on a local or a network filesystem.
@@ -135,6 +135,22 @@ pub trait Fs: Send + Sync {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "this seam cannot check file kind",
+        ))
+    }
+    /// Read the target path of a symbolic link. Defaults fail-closed
+    /// (`Unsupported`) on seams without symlink support.
+    fn read_link(&self, _p: &Path) -> io::Result<PathBuf> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "symlinks unsupported on this seam",
+        ))
+    }
+    /// Create a symbolic link at `link` pointing to `target`. Defaults
+    /// fail-closed (`Unsupported`) on seams without symlink support.
+    fn create_symlink(&self, _target: &Path, _link: &Path) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "symlinks unsupported on this seam",
         ))
     }
     /// Create a directory and all missing parents.

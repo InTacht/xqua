@@ -37,7 +37,8 @@ use crate::{
     diag::{self, FixCandidate},
     graph::{CompileKind, Target, UnitGraph, UnitMode},
     keys::{
-        self, ABSENT, BS_KEY, BsPre, ENV_UNKEYED, RUSTC_KEY, RustcPre, SCRIPT_OUT, Tokens, UNSET,
+        self, ABSENT, BS_KEY, BsPre, ENV_UNKEYED, PreParts, RUSTC_KEY, RustcPre, SCRIPT_OUT,
+        Tokens, UNSET,
     },
     plan::{EnginePlan, RootBin, UpliftedArtifact},
     progress::{ProgressLevel, ProgressReporter, SyncProgressReporter, UnitDisplay, UnitOutcome},
@@ -115,6 +116,33 @@ pub(crate) fn transition(from: State, ev: Ev) -> Result<State> {
     Ok(to)
 }
 
+/// Maximum number of sorted detail items attached to a [`RerunReason`].
+pub const MAX_WHY_DETAILS: usize = 4;
+
+/// Structured reason a unit was not reused from its cached slot.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RerunReason {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<String>,
+}
+
+/// One rerun attribution entry in `--why-rerun` JSON output and receipts.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WhyRerunEntry {
+    pub unit: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_hit: bool,
+}
+
+enum Freshness {
+    Fresh,
+    Stale(RerunReason),
+}
+
 /// One unit's line in the receipt and the envelope.
 #[derive(Clone, Debug, Serialize)]
 pub struct UnitReport {
@@ -163,6 +191,9 @@ pub struct UnitReport {
     /// Sample external or uncontained paths that triggered `outside_root = true` (omitted when empty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_patch_outside_root_samples: Vec<String>,
+    /// Why this unit missed its local slot when `--why-rerun` is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerun_reason: Option<RerunReason>,
 }
 
 /// What one engine run did.
@@ -228,6 +259,8 @@ pub struct EngineRun {
     pub read_patch_truncated: usize,
     /// Resolved path packages outside `canon(ctx.root)`.
     pub external_path_deps: usize,
+    /// Per-unit rerun attribution when `--why-rerun` was passed (`None` otherwise).
+    pub why_rerun: Option<Vec<WhyRerunEntry>>,
 }
 
 fn empty_diag_blob() -> &'static str {
@@ -441,6 +474,8 @@ struct RunProduced {
 struct Slot {
     v: u32,
     pre: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pre_parts: Option<PreParts>,
     manifest: BTreeMap<String, String>,
     env_deps: BTreeMap<String, String>,
     key: String,
@@ -587,6 +622,7 @@ struct Coordinator<'r> {
     runs: Vec<Option<RunProduced>>,
     directives: Vec<Option<Directives>>,
     pre: Vec<String>,
+    pre_parts: Vec<PreParts>,
     key: Vec<String>,
     invocations: Vec<Option<Invocation>>,
     reports: Vec<UnitReport>,
@@ -637,6 +673,7 @@ struct Coordinator<'r> {
     read_patch_mode: ReadPatchMode,
     cached_read_patch_probe: Option<ReadPatchProbe>,
     observed_read_patch_backend: Option<String>,
+    why_rerun: bool,
 }
 
 fn is_terminal(state: State) -> bool {
@@ -779,6 +816,7 @@ impl PreparedEngine {
             runs: vec![None; n],
             directives: vec![None; n],
             pre: vec![String::new(); n],
+            pre_parts: vec![PreParts::default(); n],
             key: vec![String::new(); n],
             invocations: vec![None; n],
             reports: (0..n)
@@ -803,6 +841,7 @@ impl PreparedEngine {
                     read_patch_status: String::new(),
                     read_patch_entries: 0,
                     read_patch_outside_root_samples: Vec::new(),
+                    rerun_reason: None,
                 })
                 .collect(),
             remaining: remaining_path(&plan.graph),
@@ -851,6 +890,7 @@ impl PreparedEngine {
             read_patch_mode,
             cached_read_patch_probe: None,
             observed_read_patch_backend: None,
+            why_rerun: plan.args.why_rerun,
             plan: &plan,
         };
         let noop_start = host.clock.mono_ns();
@@ -1013,6 +1053,23 @@ impl PreparedEngine {
         };
         let fix_candidates = std::mem::take(&mut co.fix_candidates);
         let reports = co.reports;
+        let why_rerun = plan.args.why_rerun.then(|| {
+            plan.graph
+                .order
+                .iter()
+                .filter_map(|&unit| {
+                    reports[unit]
+                        .rerun_reason
+                        .as_ref()
+                        .map(|reason| WhyRerunEntry {
+                            unit: reports[unit].unit.clone(),
+                            reason: reason.code.clone(),
+                            details: reason.details.clone(),
+                            shared_hit: reports[unit].shared.as_deref() == Some("hit"),
+                        })
+                })
+                .collect::<Vec<_>>()
+        });
         let executed = reports.iter().filter(|r| r.action_key.is_some()).count();
         let fresh = reports.iter().filter(|r| r.fresh).count();
         let racy = reports.iter().filter(|r| r.racy).count();
@@ -1123,6 +1180,7 @@ impl PreparedEngine {
                 read_patch_untraced,
                 read_patch_truncated,
                 external_path_deps,
+                why_rerun: why_rerun.as_deref(),
             },
             &confirmed,
         )?;
@@ -1176,6 +1234,7 @@ impl PreparedEngine {
             read_patch_untraced,
             read_patch_truncated,
             external_path_deps,
+            why_rerun,
         })
     }
 }
@@ -1594,9 +1653,16 @@ impl Coordinator<'_> {
                         if self.failure.is_some() {
                             break;
                         }
-                        if self.check_fresh(unit)? {
-                            self.set(unit, Ev::SlotMatches)?;
-                            moved = true;
+                        match self.check_fresh(unit)? {
+                            Freshness::Fresh => {
+                                self.set(unit, Ev::SlotMatches)?;
+                                moved = true;
+                            }
+                            Freshness::Stale(reason) => {
+                                if self.why_rerun {
+                                    self.reports[unit].rerun_reason = Some(reason);
+                                }
+                            }
                         }
                     }
                 }
@@ -1628,10 +1694,22 @@ impl Coordinator<'_> {
                             Lookup::OtherKey => self.fall_back(unit, FallbackWhy::OtherKey)?,
                             found => lookup = Some(found),
                         }
-                        if lookup.is_none() && self.check_fresh(unit)? {
-                            self.set(unit, Ev::SlotMatches)?;
-                            progressed = true;
-                            continue;
+                        if lookup.is_none() {
+                            match self.check_fresh(unit)? {
+                                Freshness::Fresh => {
+                                    if self.why_rerun {
+                                        self.reports[unit].rerun_reason = None;
+                                    }
+                                    self.set(unit, Ev::SlotMatches)?;
+                                    progressed = true;
+                                    continue;
+                                }
+                                Freshness::Stale(reason) => {
+                                    if self.why_rerun {
+                                        self.reports[unit].rerun_reason = Some(reason);
+                                    }
+                                }
+                            }
                         }
                     }
                     self.host.barrier()?;
@@ -2107,7 +2185,7 @@ impl Coordinator<'_> {
             .backend
     }
 
-    fn verify_patch(&mut self, root: &Path, patch: &ReadPatch) -> Result<bool> {
+    fn verify_patch_freshness(&mut self, root: &Path, patch: &ReadPatch) -> Result<Freshness> {
         let stat = std::cell::RefCell::new(&mut self.stat);
         let mut hash_file = |path: &Path| -> Result<Option<String>> {
             stat.borrow_mut()
@@ -2121,32 +2199,58 @@ impl Coordinator<'_> {
                 .map_err(io("engine.hash"))
         };
         match verify_read_patch(root, patch, &mut hash_file, &mut hash_dir)? {
-            ReadPatchVerification::Fresh => Ok(true),
-            ReadPatchVerification::Stale { .. } => Ok(false),
+            ReadPatchVerification::Fresh => Ok(Freshness::Fresh),
+            ReadPatchVerification::Stale { reason, path } => {
+                let detail = match path {
+                    Some(p) => format!("{reason}:{p}"),
+                    None => reason,
+                };
+                Ok(Freshness::Stale(RerunReason {
+                    code: "read_patch_stale".to_string(),
+                    details: vec![detail],
+                }))
+            }
         }
     }
 
-    fn slot_read_patch_fresh(&mut self, unit: usize, slot: &Slot) -> Result<bool> {
+    fn verify_patch(&mut self, root: &Path, patch: &ReadPatch) -> Result<bool> {
+        Ok(matches!(
+            self.verify_patch_freshness(root, patch)?,
+            Freshness::Fresh
+        ))
+    }
+
+    fn check_slot_read_patch(&mut self, unit: usize, slot: &Slot) -> Result<Freshness> {
         if self.read_patch_mode == ReadPatchMode::Off {
-            return Ok(true);
+            return Ok(Freshness::Fresh);
         }
         let needs_trace = self.unit_needs_trace(unit);
         match slot.read_patch_status.as_str() {
-            "off" | "truncated" => Ok(false),
+            "off" => Ok(Freshness::Stale(RerunReason {
+                code: "read_patch_off".to_string(),
+                details: Vec::new(),
+            })),
+            "truncated" => Ok(Freshness::Stale(RerunReason {
+                code: "read_patch_truncated".to_string(),
+                details: Vec::new(),
+            })),
             "verified" => {
                 let Some(patch) = &slot.read_patch else {
-                    return Ok(false);
+                    return Ok(Freshness::Stale(RerunReason {
+                        code: "read_patch_stale".to_string(),
+                        details: vec!["missing_patch".to_string()],
+                    }));
                 };
                 let root = self.unit_read_patch_root(unit);
-                self.verify_patch(&root, patch)
+                self.verify_patch_freshness(&root, patch)
             }
             "untraced" | "" => {
                 if !needs_trace {
                     if let Some(patch) = &slot.read_patch {
                         let root = self.unit_read_patch_root(unit);
-                        return self.verify_patch(&root, patch);
+                        return self.verify_patch_freshness(&root, patch);
                     }
-                    return Ok(true);
+                    return Ok(Freshness::Fresh);
                 }
                 let backend = self.read_patch_backend();
                 match read_patch_status_allows_replay(
@@ -2154,18 +2258,27 @@ impl Coordinator<'_> {
                     self.read_patch_mode,
                     backend,
                 ) {
-                    ReplayPolicy::SkipPhase2 => Ok(true),
-                    ReplayPolicy::MustReexecute => Ok(false),
+                    ReplayPolicy::SkipPhase2 => Ok(Freshness::Fresh),
+                    ReplayPolicy::MustReexecute => Ok(Freshness::Stale(RerunReason {
+                        code: "read_patch_untraced".to_string(),
+                        details: Vec::new(),
+                    })),
                     ReplayPolicy::VerifyBlob => {
                         let Some(patch) = &slot.read_patch else {
-                            return Ok(false);
+                            return Ok(Freshness::Stale(RerunReason {
+                                code: "read_patch_stale".to_string(),
+                                details: vec!["missing_patch".to_string()],
+                            }));
                         };
                         let root = self.unit_read_patch_root(unit);
-                        self.verify_patch(&root, patch)
+                        self.verify_patch_freshness(&root, patch)
                     }
                 }
             }
-            _ => Ok(false),
+            _ => Ok(Freshness::Stale(RerunReason {
+                code: "read_patch_stale".to_string(),
+                details: vec!["unknown_status".to_string()],
+            })),
         }
     }
 
@@ -2494,6 +2607,7 @@ impl Coordinator<'_> {
         let slot = Slot {
             v: 1,
             pre: self.pre[unit].clone(),
+            pre_parts: Some(self.pre_parts[unit].clone()),
             manifest,
             env_deps,
             key: key.clone(),
@@ -2568,6 +2682,7 @@ impl Coordinator<'_> {
         let slot = Slot {
             v: 1,
             pre: self.pre[unit].clone(),
+            pre_parts: Some(self.pre_parts[unit].clone()),
             manifest,
             env_deps,
             key: key.clone(),
@@ -2746,7 +2861,7 @@ impl Coordinator<'_> {
                     .values()
                     .any(|v| v.contains("<WS>") || v.contains("<PKG>"));
             let vendor_dir = registry_dir.as_deref().unwrap_or("");
-            let (pre, env, out, scope, placement) = if portable {
+            let (pre, parts, env, out, scope, placement) = if portable {
                 let env = rustc_args::script_env(
                     self.plan,
                     &self.layout,
@@ -2759,14 +2874,14 @@ impl Coordinator<'_> {
                 xqua_os::env_remove(&mut norm, "OUT_DIR");
                 let meta16 = u.metadata.clone();
                 let profile_dir = self.plan.profile.dir();
-                let shared_pre = BsPre {
+                let shared_bs = BsPre {
                     script_digest: &script_digest,
                     env_norm: &norm,
                     scope: PORTABLE_SCOPE,
                     vendor_pkg_dir: vendor_dir,
                     portable_run: Some((&meta16, profile_dir)),
-                }
-                .key();
+                };
+                let shared_pre = shared_bs.key();
                 let placement = match force {
                     Some(why) => Placement::Fallback(why),
                     None => shared::place(
@@ -2778,6 +2893,7 @@ impl Coordinator<'_> {
                     ),
                 };
                 if placement == Placement::Shared {
+                    let parts = shared_bs.parts();
                     let out = self
                         .store
                         .run_root(&shared_pre)
@@ -2793,29 +2909,48 @@ impl Coordinator<'_> {
                         &out,
                         self.home_cpu,
                     );
-                    (shared_pre, env, out, Scope::Portable, Some(placement))
+                    (
+                        shared_pre,
+                        parts,
+                        env,
+                        out,
+                        Scope::Portable,
+                        Some(placement),
+                    )
                 } else {
                     let norm = env.keyed_norm(unit_tokens);
-                    let pre = BsPre {
+                    let bs = BsPre {
                         script_digest: &script_digest,
                         env_norm: &norm,
                         scope: &checkout,
                         vendor_pkg_dir: vendor_dir,
                         portable_run: None,
-                    }
-                    .key();
-                    (pre, env, checkout_out, Scope::Portable, Some(placement))
+                    };
+                    (
+                        bs.key(),
+                        bs.parts(),
+                        env,
+                        checkout_out,
+                        Scope::Portable,
+                        Some(placement),
+                    )
                 }
             } else {
-                let pre = BsPre {
+                let bs = BsPre {
                     script_digest: &script_digest,
                     env_norm: &local_norm,
                     scope: &checkout,
                     vendor_pkg_dir: vendor_dir,
                     portable_run: None,
-                }
-                .key();
-                (pre, local_env, checkout_out, Scope::Checkout, None)
+                };
+                (
+                    bs.key(),
+                    bs.parts(),
+                    local_env,
+                    checkout_out,
+                    Scope::Checkout,
+                    None,
+                )
             };
             let program = rustc_args::script_bin(graph, &self.layout, compile);
             self.invocations[unit] = Some(Invocation {
@@ -2829,6 +2964,7 @@ impl Coordinator<'_> {
             self.run_out[unit] = out;
             self.reports[unit].pre = pre.clone();
             self.pre[unit] = pre;
+            self.pre_parts[unit] = parts;
             return Ok(());
         }
         let invocation = rustc_args::compile(
@@ -2990,7 +3126,7 @@ impl Coordinator<'_> {
         };
         let effective_target = unit_target(self.plan, unit);
         let pre_in = |scope: &str| {
-            RustcPre {
+            let rp = RustcPre {
                 toolchain_id: &self.plan.inputs.toolchain.identity.id,
                 target: effective_target,
                 emit: u.emit,
@@ -3004,11 +3140,11 @@ impl Coordinator<'_> {
                 crate_root: &crate_root,
                 vendor_pkg_dir: registry_dir.as_deref().unwrap_or(""),
                 caller_reads: &caller_reads,
-            }
-            .key()
+            };
+            (rp.key(), rp.parts())
         };
-        let (pre, scope, placement) = if portable {
-            let shared_pre = pre_in(PORTABLE_SCOPE);
+        let (pre, parts, scope, placement) = if portable {
+            let (shared_pre, shared_parts) = pre_in(PORTABLE_SCOPE);
             let placement = match force {
                 Some(why) => Placement::Fallback(why),
                 None => shared::place(
@@ -3020,18 +3156,21 @@ impl Coordinator<'_> {
                 ),
             };
             if placement == Placement::Shared {
-                (shared_pre, Scope::Portable, Some(placement))
+                (shared_pre, shared_parts, Scope::Portable, Some(placement))
             } else {
-                (pre_in(&checkout), Scope::Portable, Some(placement))
+                let (fb_pre, fb_parts) = pre_in(&checkout);
+                (fb_pre, fb_parts, Scope::Portable, Some(placement))
             }
         } else {
-            (pre_in(&checkout), Scope::Checkout, None)
+            let (co_pre, co_parts) = pre_in(&checkout);
+            (co_pre, co_parts, Scope::Checkout, None)
         };
         self.invocations[unit] = Some(invocation);
         self.scope[unit] = scope;
         self.placement[unit] = placement;
         self.reports[unit].pre = pre.clone();
         self.pre[unit] = pre;
+        self.pre_parts[unit] = parts;
         Ok(())
     }
 
@@ -3392,22 +3531,58 @@ impl Coordinator<'_> {
         self.stat.tree(&dir, &skip, seen).map_err(io("engine.hash"))
     }
 
-    fn check_fresh(&mut self, unit: usize) -> Result<bool> {
+    fn check_fresh(&mut self, unit: usize) -> Result<Freshness> {
         let graph = &self.plan.graph;
         let is_run = graph.units[unit].key.target == Target::Run;
         if self.gate && (is_run || graph.pkg(unit).registry.is_none()) {
-            return Ok(false);
+            return Ok(Freshness::Stale(RerunReason {
+                code: "gate_forced".to_string(),
+                details: Vec::new(),
+            }));
         }
-        let Ok(bytes) = std::fs::read(self.slot_path(unit)) else {
-            return Ok(false);
+        let bytes = match std::fs::read(self.slot_path(unit)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Freshness::Stale(RerunReason {
+                    code: "cold_slot".to_string(),
+                    details: Vec::new(),
+                }));
+            }
+            Err(_) => {
+                return Ok(Freshness::Stale(RerunReason {
+                    code: "corrupt_slot".to_string(),
+                    details: Vec::new(),
+                }));
+            }
         };
         let Ok(slot) = serde_json::from_slice::<Slot>(&bytes) else {
-            return Ok(false);
+            return Ok(Freshness::Stale(RerunReason {
+                code: "corrupt_slot".to_string(),
+                details: Vec::new(),
+            }));
         };
-        if slot.v != 1 || slot.pre != self.pre[unit] {
-            return Ok(false);
+        if slot.v != 1 {
+            return Ok(Freshness::Stale(RerunReason {
+                code: "corrupt_slot".to_string(),
+                details: Vec::new(),
+            }));
+        }
+        if slot.pre != self.pre[unit] {
+            let details = if self.why_rerun {
+                slot.pre_parts
+                    .as_ref()
+                    .map(|old| self.pre_parts[unit].diff(old, MAX_WHY_DETAILS))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            return Ok(Freshness::Stale(RerunReason {
+                code: "pre_changed".to_string(),
+                details,
+            }));
         }
         let mut manifest = BTreeMap::new();
+        let mut absent_inputs = Vec::new();
         for name in slot.manifest.keys() {
             let digest = self.current(unit, name)?;
             // An absent input is always stale, as in cargo 1.97.1 ("the file
@@ -3415,9 +3590,25 @@ impl Coordinator<'_> {
             // that does not exist (`../.git/HEAD` in a linked worktree) runs
             // every time.
             if digest == ABSENT {
-                return Ok(false);
+                if !self.why_rerun {
+                    return Ok(Freshness::Stale(RerunReason {
+                        code: "input_absent".to_string(),
+                        details: Vec::new(),
+                    }));
+                }
+                absent_inputs.push(name.clone());
+                if absent_inputs.len() >= MAX_WHY_DETAILS {
+                    break;
+                }
+            } else {
+                manifest.insert(name.clone(), digest);
             }
-            manifest.insert(name.clone(), digest);
+        }
+        if !absent_inputs.is_empty() {
+            return Ok(Freshness::Stale(RerunReason {
+                code: "input_absent".to_string(),
+                details: absent_inputs,
+            }));
         }
         let env_deps: BTreeMap<String, String> = slot
             .env_deps
@@ -3434,7 +3625,36 @@ impl Coordinator<'_> {
             ],
         );
         if key != slot.key {
-            return Ok(false);
+            let changed_inputs: Vec<String> = slot
+                .manifest
+                .iter()
+                .filter(|(k, v)| manifest.get(*k) != Some(*v))
+                .map(|(k, _)| k.clone())
+                .take(MAX_WHY_DETAILS)
+                .collect();
+            if !changed_inputs.is_empty() {
+                return Ok(Freshness::Stale(RerunReason {
+                    code: "input_changed".to_string(),
+                    details: changed_inputs,
+                }));
+            }
+            let changed_envs: Vec<String> = slot
+                .env_deps
+                .iter()
+                .filter(|(k, v)| env_deps.get(*k) != Some(*v))
+                .map(|(k, _)| k.clone())
+                .take(MAX_WHY_DETAILS)
+                .collect();
+            if !changed_envs.is_empty() {
+                return Ok(Freshness::Stale(RerunReason {
+                    code: "env_dep_changed".to_string(),
+                    details: changed_envs,
+                }));
+            }
+            return Ok(Freshness::Stale(RerunReason {
+                code: "corrupt_slot".to_string(),
+                details: Vec::new(),
+            }));
         }
         // A slot naming a shared run root is fresh only while that root's
         // published meta carries the slot's key.
@@ -3442,28 +3662,51 @@ impl Coordinator<'_> {
             && self.placement[unit] == Some(Placement::Shared)
             && self.store.run_meta_key(&self.pre[unit]).as_deref() != Some(slot.key.as_str())
         {
-            return Ok(false);
+            return Ok(Freshness::Stale(RerunReason {
+                code: "shared_run_meta_changed".to_string(),
+                details: Vec::new(),
+            }));
         }
         // Outputs must still carry their recorded digests.
         let outputs = self.output_paths(unit);
+        let mut bad_outputs = Vec::new();
         for (name, recorded) in &slot.outputs {
-            let current = match outputs.get(name) {
-                Some(path) if name == "out_dir" => self
-                    .stat
-                    .tree(path, &|_| false, &mut |_, _| {})
-                    .map_err(io("engine.hash"))?,
+            let matches = match outputs.get(name) {
+                Some(path) if name == "out_dir" => {
+                    let current = self
+                        .stat
+                        .tree(path, &|_| false, &mut |_, _| {})
+                        .map_err(io("engine.hash"))?;
+                    &current == recorded
+                }
                 Some(path) => match self.stat.file(path).map_err(io("engine.hash"))? {
-                    Some(hashed) => hashed.blob,
-                    None => return Ok(false),
+                    Some(hashed) => &hashed.blob == recorded,
+                    None => false,
                 },
-                None => return Ok(false),
+                None => false,
             };
-            if &current != recorded {
-                return Ok(false);
+            if !matches {
+                if !self.why_rerun {
+                    return Ok(Freshness::Stale(RerunReason {
+                        code: "output_missing_or_changed".to_string(),
+                        details: Vec::new(),
+                    }));
+                }
+                bad_outputs.push(name.clone());
+                if bad_outputs.len() >= MAX_WHY_DETAILS {
+                    break;
+                }
             }
         }
-        if !self.slot_read_patch_fresh(unit, &slot)? {
-            return Ok(false);
+        if !bad_outputs.is_empty() {
+            return Ok(Freshness::Stale(RerunReason {
+                code: "output_missing_or_changed".to_string(),
+                details: bad_outputs,
+            }));
+        }
+        match self.check_slot_read_patch(unit, &slot)? {
+            Freshness::Fresh => {}
+            stale => return Ok(stale),
         }
         let graph = &self.plan.graph;
         if is_run {
@@ -3472,7 +3715,12 @@ impl Coordinator<'_> {
             let directives = match self.parse_run(unit, &String::from_utf8_lossy(&text), &pkg) {
                 // A refused directive re-executes, which then fails.
                 Ok(d) if d.errors.is_empty() => d,
-                _ => return Ok(false),
+                _ => {
+                    return Ok(Freshness::Stale(RerunReason {
+                        code: "directives_invalid".to_string(),
+                        details: Vec::new(),
+                    }));
+                }
             };
             self.directives[unit] = Some(directives);
             self.runs[unit] = Some(RunProduced {
@@ -3513,7 +3761,7 @@ impl Coordinator<'_> {
             self.observed_read_patch_backend
                 .get_or_insert_with(|| slot.read_patch_backend.clone());
         }
-        Ok(true)
+        Ok(Freshness::Fresh)
     }
 
     /// Parse a run's directives under cargo's `RUSTC_BOOTSTRAP` rule, with
@@ -4281,6 +4529,7 @@ impl Coordinator<'_> {
         let slot = Slot {
             v: 1,
             pre: self.pre[unit].clone(),
+            pre_parts: Some(self.pre_parts[unit].clone()),
             manifest,
             env_deps,
             key: self.key[unit].clone(),
@@ -5082,6 +5331,7 @@ mod tests {
         });
         let slot: Slot = serde_json::from_value(legacy).unwrap();
         assert_eq!(slot.v, 1);
+        assert!(slot.pre_parts.is_none());
         assert!(slot.read_patch_status.is_empty());
         assert!(slot.read_patch_backend.is_empty());
         assert!(slot.read_patch.is_none());

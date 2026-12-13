@@ -8,7 +8,12 @@ use xqua_bridge::{Note, VendorHold};
 use xqua_home::Home;
 use xqua_os::{Error, FileMode, Host, Result, atomic_write, replace_unsynced};
 
-use crate::{TestSummary, exec::UnitReport, keys, plan::EnginePlan};
+use crate::{
+    TestSummary,
+    exec::{UnitReport, WhyRerunEntry},
+    keys,
+    plan::EnginePlan,
+};
 
 /// `build/engine/owners/<enginekey>.json`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -90,6 +95,7 @@ pub(crate) struct Facts<'a> {
     pub(crate) read_patch_untraced: usize,
     pub(crate) read_patch_truncated: usize,
     pub(crate) external_path_deps: usize,
+    pub(crate) why_rerun: Option<&'a [WhyRerunEntry]>,
 }
 
 /// A written receipt.
@@ -236,6 +242,9 @@ pub(crate) fn write(
             json!(plan.inputs.workspace_root.to_string_lossy()),
         );
         map.insert("external_path_deps".into(), json!(facts.external_path_deps));
+        if let Some(why_rerun) = facts.why_rerun {
+            map.insert("why_rerun".into(), json!(why_rerun));
+        }
         if let Some((path, file_hash)) = facts.clippy_driver {
             map.insert(
                 "clippy_driver".into(),

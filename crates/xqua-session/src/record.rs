@@ -5,18 +5,20 @@ use std::{collections::BTreeSet, path::PathBuf, str::FromStr};
 use serde_json::{Value as JsonValue, json};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value, value};
 use xqua_cas::{
-    canonical_json,
+    TreeHash, canonical_json,
     hash::{hex_decode_32, is_hex16, pubkey_id},
 };
 use xqua_git::{CheckoutId, RepoId, validate_oid};
 use xqua_home::Home;
-use xqua_os::{Error, FileMode, Host, LockHandle, LockMode, Result, atomic_write, lock_with};
+use xqua_os::{
+    Error, FileMode, Host, LockHandle, LockMode, Result, atomic_write, lock_with, try_lock_with,
+};
 use xqua_record::RepoSubject;
 use xqua_workspace::{TrustedKey, validate_glob};
 
 use crate::model::{
-    Alloc, AllocEntry, Effect, Pending, RepoRecord, SessionId, SessionKind, SessionRecord,
-    SessionState,
+    Alloc, AllocEntry, Effect, ForkOrigin, Pending, RepoRecord, RepoSnapshot, SessionId,
+    SessionKind, SessionRecord, SessionSnapshot, SessionState, SnapshotId, validate_snapshot_label,
 };
 
 /// File operations for one home's sessions.
@@ -64,6 +66,148 @@ impl<'a> SessionFiles<'a> {
     /// `<home>/sessions/<id>/cleanup_pending.json`, a marker for a partial cleanup.
     pub fn cleanup_pending_path(&self, id: &SessionId) -> PathBuf {
         self.dir(id).join("cleanup_pending.json")
+    }
+
+    /// `<home>/sessions/<id>/snapshots`.
+    pub fn snapshots_dir(&self, id: &SessionId) -> PathBuf {
+        self.dir(id).join("snapshots")
+    }
+
+    /// `<home>/sessions/<id>/snapshots/<snap_id>.json`.
+    pub fn snapshot_path(&self, id: &SessionId, snap_id: &SnapshotId) -> PathBuf {
+        self.snapshots_dir(id)
+            .join(format!("{}.json", snap_id.as_str()))
+    }
+
+    /// Unranked try-only claim lock `<home>/sessions/<id>/snapshots/<snap_id>.inflight.lock`.
+    pub fn snapshot_inflight_lock_path(&self, id: &SessionId, snap_id: &SnapshotId) -> PathBuf {
+        self.snapshots_dir(id)
+            .join(format!("{}.inflight.lock", snap_id.as_str()))
+    }
+
+    /// Try to acquire the unranked per-snapshot inflight claim lock without waiting.
+    pub fn try_lock_snapshot_inflight(
+        &self,
+        id: &SessionId,
+        snap_id: &SnapshotId,
+    ) -> Result<Option<Box<dyn LockHandle>>> {
+        try_lock_with(
+            self.host.fs,
+            &self.snapshot_inflight_lock_path(id, snap_id),
+            LockMode::Exclusive,
+        )
+    }
+
+    /// True when `<home>/sessions/<id>/snapshots/<snap_id>.json` exists.
+    pub fn snapshot_exists(&self, id: &SessionId, snap_id: &SnapshotId) -> bool {
+        self.host
+            .fs
+            .metadata(&self.snapshot_path(id, snap_id))
+            .is_ok()
+    }
+
+    /// Count committed snapshot metadata files for `id`.
+    pub fn snapshot_count(&self, id: &SessionId) -> Result<usize> {
+        let entries = match self.host.fs.read_dir_strict(&self.snapshots_dir(id)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(Error::from_io("session.snapshots_list", error)),
+        };
+        Ok(entries
+            .into_iter()
+            .filter(|entry| !entry.is_dir && entry.name.ends_with(".json"))
+            .count())
+    }
+
+    /// Atomically write `<home>/sessions/<id>/snapshots/<snap_id>.json`.
+    pub fn write_snapshot(&self, id: &SessionId, snap: &SessionSnapshot) -> Result<()> {
+        let snap_id = SnapshotId::parse(snap.id.clone())?;
+        let repos: Vec<JsonValue> = snap
+            .repos
+            .iter()
+            .map(|repo| {
+                json!({
+                    "repo_id": repo.repo_id,
+                    "head_commit": repo.head_commit,
+                    "head_tree": repo.head_tree,
+                    "overlay_tree": repo.overlay_tree.as_ref().map(TreeHash::as_str),
+                    "deleted": repo.deleted,
+                    "dirty_files": repo.dirty_files,
+                    "overlay_bytes": repo.overlay_bytes,
+                })
+            })
+            .collect();
+        let mut obj = serde_json::Map::new();
+        obj.insert("schema".into(), json!(snap.schema));
+        obj.insert("id".into(), json!(snap.id));
+        obj.insert("session_id".into(), json!(snap.session_id));
+        if let Some(label) = &snap.label {
+            obj.insert("label".into(), json!(label));
+        }
+        obj.insert("created_at".into(), json!(snap.created_at));
+        obj.insert("repos".into(), JsonValue::Array(repos));
+        let body = canonical_json(&JsonValue::Object(obj))?;
+        atomic_write(
+            self.host.fs,
+            &self.home.cas_tmp(),
+            &self.snapshot_path(id, &snap_id),
+            &body,
+            FileMode::Private,
+        )
+        .map_err(|error| Error::from_io("session.snapshot_write", error))
+    }
+
+    /// Read and validate one snapshot metadata file.
+    pub fn read_snapshot(&self, id: &SessionId, snap_id: &SnapshotId) -> Result<SessionSnapshot> {
+        let bytes = match self.host.fs.read(&self.snapshot_path(id, snap_id)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::usage(
+                    "session.snapshot_not_found",
+                    format!(
+                        "snapshot {} does not exist for session {}",
+                        snap_id.as_str(),
+                        id.as_str()
+                    ),
+                ));
+            }
+            Err(error) => return Err(Error::from_io("session.snapshot_read", error)),
+        };
+        parse_snapshot(&bytes, id, snap_id)
+    }
+
+    /// Read and validate all snapshots for `id`, sorted chronologically ascending.
+    pub fn list_snapshots(&self, id: &SessionId) -> Result<Vec<SessionSnapshot>> {
+        let entries = match self.host.fs.read_dir_strict(&self.snapshots_dir(id)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(Error::from_io("session.snapshots_list", error)),
+        };
+        let mut out = Vec::new();
+        for entry in entries {
+            if entry.is_dir {
+                continue;
+            }
+            let Some(stem) = entry.name.strip_suffix(".json") else {
+                continue;
+            };
+            let snap_id = SnapshotId::parse(stem.to_string()).map_err(|error| {
+                Error::invariant(
+                    "session.snapshot_corrupt",
+                    format!(
+                        "invalid snapshot filename {}: {}",
+                        entry.name, error.message
+                    ),
+                )
+            })?;
+            out.push(self.read_snapshot(id, &snap_id)?);
+        }
+        out.sort_by(|a, b| {
+            let ta = a.created_at.parse::<u64>().unwrap_or(0);
+            let tb = b.created_at.parse::<u64>().unwrap_or(0);
+            ta.cmp(&tb).then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(out)
     }
 
     /// Create the session directory.
@@ -170,14 +314,23 @@ impl<'a> SessionFiles<'a> {
             .worktrees
             .iter()
             .map(|entry| {
-                json!({
-                    "repo_id": entry.repo_id,
-                    "checkout_id": entry.checkout_id,
-                    "path": entry.path,
-                    "branch": entry.branch,
-                    "base_ref": entry.base_ref,
-                    "base_commit": entry.base_commit,
-                })
+                let mut obj = serde_json::Map::new();
+                obj.insert("repo_id".into(), json!(entry.repo_id));
+                obj.insert("checkout_id".into(), json!(entry.checkout_id));
+                obj.insert("path".into(), json!(entry.path));
+                obj.insert("branch".into(), json!(entry.branch));
+                obj.insert("base_ref".into(), json!(entry.base_ref));
+                obj.insert("base_commit".into(), json!(entry.base_commit));
+                if let Some(start_commit) = &entry.start_commit {
+                    obj.insert("start_commit".into(), json!(start_commit));
+                }
+                if let Some(overlay_tree) = &entry.overlay_tree {
+                    obj.insert("overlay_tree".into(), json!(overlay_tree));
+                }
+                if !entry.deleted.is_empty() {
+                    obj.insert("deleted".into(), json!(entry.deleted));
+                }
+                JsonValue::Object(obj)
             })
             .collect();
         let body = canonical_json(&json!({
@@ -338,6 +491,14 @@ fn render_record(record: &SessionRecord) -> String {
         doc["signing_required"] = value(true);
     }
     doc["landed_repos"] = Item::Value(Value::Array(string_array(&record.landed_repos)));
+    if let Some(forked) = &record.forked_from {
+        let mut table = Table::new();
+        table["session_id"] = value(&forked.session_id);
+        if let Some(snapshot_id) = &forked.snapshot_id {
+            table["snapshot_id"] = value(snapshot_id);
+        }
+        doc["forked_from"] = Item::Table(table);
+    }
     let mut trusted_keys = ArrayOfTables::new();
     for key in &record.trusted_keys {
         let mut table = Table::new();
@@ -445,6 +606,7 @@ fn parse_record(bytes: &[u8]) -> Result<SessionRecord> {
             repos.push(repo_from_table(table)?);
         }
     }
+    let forked_from = parse_forked_from(&doc)?;
     let id = doc_string(&doc, "id")?;
     SessionId::parse(id.clone())?;
     Ok(SessionRecord {
@@ -464,7 +626,55 @@ fn parse_record(bytes: &[u8]) -> Result<SessionRecord> {
         repos,
         landed_repos,
         reviewed,
+        forked_from,
     })
+}
+
+fn parse_forked_from(doc: &DocumentMut) -> Result<Option<ForkOrigin>> {
+    let Some(item) = doc.get("forked_from") else {
+        return Ok(None);
+    };
+    let table = item
+        .as_table_like()
+        .ok_or_else(|| Error::invariant("session.record_corrupt", "forked_from must be a table"))?;
+    for (key, _) in table.iter() {
+        if !matches!(key, "session_id" | "snapshot_id") {
+            return Err(Error::invariant(
+                "session.record_corrupt",
+                format!("unknown key {key} in forked_from"),
+            ));
+        }
+    }
+    let session_id = table
+        .get("session_id")
+        .and_then(Item::as_str)
+        .ok_or_else(|| {
+            Error::invariant(
+                "session.record_corrupt",
+                "forked_from is missing session_id",
+            )
+        })?
+        .to_string();
+    SessionId::parse(session_id.clone())
+        .map_err(|error| Error::invariant("session.record_corrupt", error.message))?;
+    let snapshot_id = match table.get("snapshot_id") {
+        None => None,
+        Some(item) => {
+            let s = item.as_str().ok_or_else(|| {
+                Error::invariant(
+                    "session.record_corrupt",
+                    "forked_from.snapshot_id must be a string",
+                )
+            })?;
+            SnapshotId::parse(s.to_string())
+                .map_err(|error| Error::invariant("session.record_corrupt", error.message))?;
+            Some(s.to_string())
+        }
+    };
+    Ok(Some(ForkOrigin {
+        session_id,
+        snapshot_id,
+    }))
 }
 
 fn parse_trusted_keys(doc: &DocumentMut) -> Result<Vec<TrustedKey>> {
@@ -641,6 +851,57 @@ fn parse_alloc(bytes: &[u8]) -> Result<Alloc> {
             RepoId::parse(repo_id.clone())?;
             let checkout_id = json_string(item, "checkout_id")?;
             CheckoutId::parse(checkout_id.clone())?;
+            let start_commit = match item.get("start_commit").filter(|v| !v.is_null()) {
+                None => None,
+                Some(val) => {
+                    let s = val.as_str().ok_or_else(|| {
+                        Error::invariant(
+                            "session.alloc_corrupt",
+                            "alloc.json start_commit must be a string",
+                        )
+                    })?;
+                    validate_oid(s).map_err(|error| {
+                        Error::invariant("session.alloc_corrupt", error.message)
+                    })?;
+                    Some(s.to_string())
+                }
+            };
+            let overlay_tree = match item.get("overlay_tree").filter(|v| !v.is_null()) {
+                None => None,
+                Some(val) => {
+                    let s = val.as_str().ok_or_else(|| {
+                        Error::invariant(
+                            "session.alloc_corrupt",
+                            "alloc.json overlay_tree must be a string",
+                        )
+                    })?;
+                    TreeHash::parse(s.to_string()).map_err(|error| {
+                        Error::invariant("session.alloc_corrupt", error.message)
+                    })?;
+                    Some(s.to_string())
+                }
+            };
+            let deleted = match item.get("deleted").filter(|v| !v.is_null()) {
+                None => Vec::new(),
+                Some(val) => {
+                    let arr = val.as_array().ok_or_else(|| {
+                        Error::invariant(
+                            "session.alloc_corrupt",
+                            "alloc.json deleted must be an array",
+                        )
+                    })?;
+                    arr.iter()
+                        .map(|entry| {
+                            entry.as_str().map(str::to_string).ok_or_else(|| {
+                                Error::invariant(
+                                    "session.alloc_corrupt",
+                                    "alloc.json deleted must contain only strings",
+                                )
+                            })
+                        })
+                        .collect::<Result<Vec<String>>>()?
+                }
+            };
             worktrees.push(AllocEntry {
                 repo_id,
                 checkout_id,
@@ -648,6 +909,9 @@ fn parse_alloc(bytes: &[u8]) -> Result<Alloc> {
                 branch: json_string(item, "branch")?,
                 base_ref: json_string(item, "base_ref")?,
                 base_commit: json_string(item, "base_commit")?,
+                start_commit,
+                overlay_tree,
+                deleted,
             });
         }
     }
@@ -658,6 +922,135 @@ fn parse_alloc(bytes: &[u8]) -> Result<Alloc> {
             .unwrap_or("0")
             .to_string(),
         worktrees,
+    })
+}
+
+fn parse_snapshot(
+    bytes: &[u8],
+    expected_session: &SessionId,
+    expected_id: &SnapshotId,
+) -> Result<SessionSnapshot> {
+    let corrupt = |msg: String| Error::invariant("session.snapshot_corrupt", msg);
+    let value: JsonValue =
+        serde_json::from_slice(bytes).map_err(|error| corrupt(error.to_string()))?;
+    let schema = value
+        .get("schema")
+        .and_then(JsonValue::as_u64)
+        .ok_or_else(|| corrupt("snapshot schema is required".to_string()))?;
+    if schema != 1 {
+        return Err(corrupt(format!("unsupported snapshot schema {schema}")));
+    }
+    let id = value
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| corrupt("snapshot id is required".to_string()))?
+        .to_string();
+    SnapshotId::parse(id.clone()).map_err(|e| corrupt(e.message))?;
+    if id != expected_id.as_str() {
+        return Err(corrupt(format!(
+            "snapshot id {id} does not match filename {}",
+            expected_id.as_str()
+        )));
+    }
+    let session_id = value
+        .get("session_id")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| corrupt("snapshot session_id is required".to_string()))?
+        .to_string();
+    SessionId::parse(session_id.clone()).map_err(|e| corrupt(e.message))?;
+    if session_id != expected_session.as_str() {
+        return Err(corrupt(format!(
+            "snapshot session_id {session_id} does not match {}",
+            expected_session.as_str()
+        )));
+    }
+    let label = match value.get("label") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(s)) => {
+            validate_snapshot_label(s).map_err(|e| corrupt(e.message))?;
+            Some(s.clone())
+        }
+        Some(_) => return Err(corrupt("snapshot label must be a string".to_string())),
+    };
+    let created_at = value
+        .get("created_at")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| corrupt("snapshot created_at must be a decimal timestamp".to_string()))?
+        .to_string();
+    let repos_arr = value
+        .get("repos")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| corrupt("snapshot repos must be an array".to_string()))?;
+    let mut repos = Vec::with_capacity(repos_arr.len());
+    for item in repos_arr {
+        let repo_id = item
+            .get("repo_id")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| corrupt("snapshot repo_id is required".to_string()))?
+            .to_string();
+        RepoId::parse(repo_id.clone()).map_err(|e| corrupt(e.message))?;
+        let head_commit = item
+            .get("head_commit")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| corrupt("snapshot head_commit is required".to_string()))?
+            .to_string();
+        validate_oid(&head_commit).map_err(|e| corrupt(e.message))?;
+        let head_tree = item
+            .get("head_tree")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| corrupt("snapshot head_tree is required".to_string()))?
+            .to_string();
+        validate_oid(&head_tree).map_err(|e| corrupt(e.message))?;
+        let overlay_tree = match item.get("overlay_tree") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::String(s)) => {
+                Some(TreeHash::parse(s.clone()).map_err(|e| corrupt(e.message))?)
+            }
+            Some(_) => {
+                return Err(corrupt(
+                    "snapshot overlay_tree must be a string or null".to_string(),
+                ));
+            }
+        };
+        let deleted_arr = item
+            .get("deleted")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| corrupt("snapshot deleted must be an array".to_string()))?;
+        let mut deleted = Vec::with_capacity(deleted_arr.len());
+        for d in deleted_arr {
+            let s = d
+                .as_str()
+                .ok_or_else(|| corrupt("snapshot deleted entries must be strings".to_string()))?;
+            deleted.push(s.to_string());
+        }
+        let dirty_files_u64 = item
+            .get("dirty_files")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| corrupt("snapshot dirty_files is required".to_string()))?;
+        let dirty_files = usize::try_from(dirty_files_u64)
+            .map_err(|_| corrupt("snapshot dirty_files overflows usize".to_string()))?;
+        let overlay_bytes = item
+            .get("overlay_bytes")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| corrupt("snapshot overlay_bytes is required".to_string()))?;
+        repos.push(RepoSnapshot {
+            repo_id,
+            head_commit,
+            head_tree,
+            overlay_tree,
+            deleted,
+            dirty_files,
+            overlay_bytes,
+        });
+    }
+    Ok(SessionSnapshot {
+        schema: 1,
+        id,
+        session_id,
+        label,
+        created_at,
+        repos,
     })
 }
 
@@ -717,8 +1110,8 @@ fn table_string(table: &Table, name: &str) -> Result<String> {
 mod tests {
     use xqua_cas::hash::{hex_encode, pubkey_id};
 
-    use super::{parse_record, render_record};
-    use crate::model::{SessionKind, SessionRecord, SessionState};
+    use super::{parse_alloc, parse_record, render_record};
+    use crate::model::{ForkOrigin, SessionKind, SessionRecord, SessionState};
 
     fn base_toml(extra: &str) -> String {
         let sid = "a".repeat(32);
@@ -772,10 +1165,12 @@ mod tests {
             repos: Vec::new(),
             landed_repos: Vec::new(),
             reviewed: Vec::new(),
+            forked_from: None,
         };
         let rendered = render_record(&record);
         assert!(rendered.contains("signing_required = true"));
         assert!(rendered.contains("[[trusted_keys]]"));
+        assert!(!rendered.contains("forked_from"));
         let reparsed = parse_record(rendered.as_bytes()).expect("roundtrip");
         assert_eq!(reparsed, record);
 
@@ -835,5 +1230,50 @@ mod tests {
             assert_eq!(err.code, "session.record_corrupt", "case: {case}");
             assert_eq!(err.exit, 4, "case: {case}");
         }
+    }
+
+    #[test]
+    fn record_forked_from_and_legacy_alloc_roundtrip() {
+        let legacy = parse_record(base_toml("").as_bytes()).expect("legacy record");
+        assert!(legacy.forked_from.is_none());
+
+        let mut forked = legacy.clone();
+        forked.forked_from = Some(ForkOrigin {
+            session_id: "b".repeat(32),
+            snapshot_id: Some("snap-1".to_string()),
+        });
+        let rendered = render_record(&forked);
+        assert!(rendered.contains("[forked_from]"));
+        let reparsed = parse_record(rendered.as_bytes()).expect("forked_from roundtrip");
+        assert_eq!(reparsed, forked);
+
+        for bad in [
+            "forked_from = \"bad\"\n".to_string(),
+            format!(
+                "[forked_from]\nsession_id = \"{}\"\nextra = 1\n",
+                "b".repeat(32)
+            ),
+            "[forked_from]\nsession_id = \"not-hex\"\n".to_string(),
+            format!(
+                "[forked_from]\nsession_id = \"{}\"\nsnapshot_id = \"BAD\"\n",
+                "b".repeat(32)
+            ),
+        ] {
+            let err = parse_record(base_toml(&bad).as_bytes()).expect_err("bad forked_from");
+            assert_eq!(err.code, "session.record_corrupt");
+            assert_eq!(err.exit, 4);
+        }
+
+        let repo_id = "c".repeat(32);
+        let checkout_id = "d".repeat(32);
+        let commit = "e".repeat(40);
+        let legacy_alloc = format!(
+            "{{\"created_at\":\"1\",\"worktrees\":[{{\"repo_id\":\"{repo_id}\",\"checkout_id\":\"{checkout_id}\",\"path\":\"/tmp/wt\",\"branch\":\"session/a/s\",\"base_ref\":\"main\",\"base_commit\":\"{commit}\"}}]}}"
+        );
+        let parsed = parse_alloc(legacy_alloc.as_bytes()).expect("legacy alloc");
+        assert_eq!(parsed.worktrees.len(), 1);
+        assert!(parsed.worktrees[0].start_commit.is_none());
+        assert!(parsed.worktrees[0].overlay_tree.is_none());
+        assert!(parsed.worktrees[0].deleted.is_empty());
     }
 }

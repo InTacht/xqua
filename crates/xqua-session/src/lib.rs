@@ -11,11 +11,15 @@ mod gate;
 mod model;
 mod record;
 mod session;
+mod snapshot;
+mod stats;
 
 pub use gate::{GateEvidenceBody, repo_subject};
 pub use model::{
-    Alloc, AllocEntry, Effect, EvidenceId, Pending, ReconcileMode, RepoReconcile, RepoRecord,
-    SessionId, SessionKind, SessionRecord, SessionState, effects_for, validate_slug,
+    Alloc, AllocEntry, BuildStats, Effect, EventStats, EvidenceId, EvidenceStats, ForkOrigin,
+    ForkRequest, Pending, ReconcileMode, RepoReconcile, RepoRecord, RepoSnapshot, SessionId,
+    SessionKind, SessionRecord, SessionSnapshot, SessionState, SessionStats, SessionStatsSummary,
+    SnapshotId, SnapshotStats, TestStats, effects_for, validate_slug,
 };
 pub use record::SessionFiles;
 pub use session::{NewSession, Recovery, RepoStatus, SessionStatus, SessionSummary, Sessions};

@@ -53,6 +53,9 @@ pub struct BridgeCliArgs {
     /// Input verification mode: auto, require, or off.
     #[arg(long = "read-patch", value_name = "MODE")]
     pub read_patch: Option<String>,
+    /// Explain why each rebuilt unit was stale and re-executed.
+    #[arg(long = "why-rerun")]
+    pub why_rerun: bool,
     /// Arguments passed to cargo.
     #[arg(
         trailing_var_arg = true,
@@ -1379,6 +1382,11 @@ pub fn engine_value(done: &EngineDone, evidence: &str) -> Value {
             json!(run.external_path_deps),
         );
     }
+    if let Some(why_rerun) = &run.why_rerun
+        && let Some(map) = data.as_object_mut()
+    {
+        map.insert("why_rerun".to_string(), json!(why_rerun));
+    }
     data
 }
 
@@ -1782,7 +1790,7 @@ fn run_engine_affected(
         let prepared = xqua_engine::prepare(host, home, &cas, plan, progress)?;
         drop(prepared);
 
-        let data = if is_check_mode {
+        let mut data = if is_check_mode {
             json!({
                 "engine": "native",
                 "state": "exited",
@@ -1827,6 +1835,11 @@ fn run_engine_affected(
                 ),
             })
         };
+        if args.why_rerun()
+            && let Some(map) = data.as_object_mut()
+        {
+            map.insert("why_rerun".to_string(), json!([]));
+        }
         return Ok((data, 0));
     }
 

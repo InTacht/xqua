@@ -284,6 +284,7 @@ impl CliMcpHandler {
         let affected = opt_bool(args, "affected").unwrap_or(false);
         let base = opt_str(args, "base");
         let no_run = opt_bool(args, "no_run").unwrap_or(false);
+        let why_rerun = opt_bool(args, "why_rerun").unwrap_or(false);
         let via = opt_str(args, "via").unwrap_or_else(|| "native".to_string());
         let read_patch = match opt_str(args, "read_patch") {
             Some(raw) => Some(ReadPatchMode::parse(&raw).ok_or_else(|| {
@@ -330,6 +331,11 @@ impl CliMcpHandler {
             if !extra_args.is_empty() {
                 return Err(ToolCallError::InvalidParams(
                     "`extra_args` is not supported for op `fix`".to_string(),
+                ));
+            }
+            if args.contains_key("why_rerun") {
+                return Err(ToolCallError::InvalidParams(
+                    "`why_rerun` is not supported for op `fix`".to_string(),
                 ));
             }
             if via == "cargo" {
@@ -409,6 +415,9 @@ impl CliMcpHandler {
         }
         if no_run {
             argv.push("--no-run".to_string());
+        }
+        if why_rerun {
+            argv.push("--why-rerun".to_string());
         }
         if via == "cargo"
             && let Some(raw) = &manifest_path
@@ -525,6 +534,32 @@ impl CliMcpHandler {
             },
             "open" => SessionCmd::Open {
                 id: req_str(args, "id", "open")?,
+                json: true,
+            },
+            "snapshot" => SessionCmd::Snapshot {
+                id: req_str(args, "id", "snapshot")?,
+                snapshot_id: opt_str(args, "snapshot_id"),
+                label: opt_str(args, "label"),
+                json: true,
+            },
+            "snapshots" => SessionCmd::Snapshots {
+                id: req_str(args, "id", "snapshots")?,
+                json: true,
+            },
+            "restore" => SessionCmd::Restore {
+                id: req_str(args, "id", "restore")?,
+                snapshot_id: req_str(args, "snapshot_id", "restore")?,
+                json: true,
+            },
+            "fork" => SessionCmd::Fork {
+                id: req_str(args, "id", "fork")?,
+                slug: req_str(args, "slug", "fork")?,
+                from_snapshot: opt_str(args, "snapshot_id"),
+                open: opt_bool(args, "open").unwrap_or(false),
+                json: true,
+            },
+            "stats" => SessionCmd::Stats {
+                id: req_str(args, "id", "stats")?,
                 json: true,
             },
             "gate" => SessionCmd::Gate {
@@ -988,6 +1023,7 @@ fn validate_build_extra_args(
         "--sandbox",
         "--network",
         "--read-patch",
+        "--why-rerun",
         "--manifest-path",
         "--target-dir",
         "-V",
@@ -1001,6 +1037,7 @@ fn validate_build_extra_args(
         "--progress=",
         "--sandbox=",
         "--read-patch=",
+        "--why-rerun=",
         "--manifest-path=",
         "--target-dir=",
     ];
@@ -1091,6 +1128,7 @@ fn project_build_data(
                 "artifacts",
                 "tests",
                 "affected",
+                "why_rerun",
             ] {
                 if let Some(v) = raw.get(key) {
                     out.insert(key.to_string(), v.clone());
