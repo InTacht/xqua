@@ -1061,20 +1061,20 @@ fn test_daemon_idle_reap() {
     let (_dir, home) = fixture("idle-reap");
     fs::write(
         home.path("config.toml"),
-        "[daemon]\nenabled = true\nidle_timeout_secs = 1\n",
+        "[daemon]\nenabled = true\nidle_timeout_secs = 2\n",
     )
     .expect("config");
     let mut daemon = Daemon::start(&home);
     let st = xqua_daemon::status(&home).expect("status");
     assert!(st.running);
-    assert_eq!(st.idle_timeout_secs, 1);
+    assert_eq!(st.idle_timeout_secs, 2);
     assert_eq!(st.version, env!("CARGO_PKG_VERSION"));
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(6);
     while xqua_daemon::is_running(&home) {
         assert!(
             Instant::now() < deadline,
-            "daemon did not idle-reap within 5s"
+            "daemon did not idle-reap within 6s"
         );
         thread::sleep(Duration::from_millis(50));
     }
@@ -1098,11 +1098,13 @@ fn test_daemon_active_job_delays_idle_reap() {
     let (dir, home) = fixture("idle-active-delay");
     fs::write(
         home.path("config.toml"),
-        "[daemon]\nenabled = true\nidle_timeout_secs = 1\n",
+        "[daemon]\nenabled = true\nidle_timeout_secs = 2\n",
     )
     .expect("config");
+    // Build the action before starting the short-idle daemon so helper
+    // compilation on Windows does not exhaust the idle window pre-submit.
+    let spec = sleep_action(2600, "active-delays-reap");
     let mut daemon = Daemon::start(&home);
-    let spec = sleep_action(1500, "active-delays-reap");
     let record = xqua_daemon::submit(&home, &spec, &dir, "s", "c", false, &mut |_, _| {}, None)
         .expect("submit longer than idle timeout must complete");
     assert_eq!(record.outcome, ProcessOutcome::Exited { exit: 0 });
@@ -1111,7 +1113,7 @@ fn test_daemon_active_job_delays_idle_reap() {
         "daemon must still be alive right after active job finishes"
     );
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(6);
     while xqua_daemon::is_running(&home) {
         assert!(
             Instant::now() < deadline,
