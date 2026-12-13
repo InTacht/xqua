@@ -525,7 +525,9 @@ fn process_raw_event(
     if event.abs_path.is_empty() {
         return Ok(false);
     }
-    let raw_path = bytes_to_path(&event.abs_path).ok_or(TruncateReason::NonUtf8Path)?;
+    let raw_path = xqua_os::simplify_windows_verbatim(
+        bytes_to_path(&event.abs_path).ok_or(TruncateReason::NonUtf8Path)?,
+    );
     if !raw_path.is_absolute() {
         return Ok(false);
     }
@@ -977,7 +979,7 @@ fn resolve_contained(
     if meta.file_type().is_symlink() {
         return None;
     }
-    let resolved = std::fs::canonicalize(candidate).ok()?;
+    let resolved = xqua_os::simplify_windows_verbatim(std::fs::canonicalize(candidate).ok()?);
     if !path_is_inside(&resolved, canonical_root) {
         return None;
     }
@@ -1128,6 +1130,7 @@ fn expand_allowed_ro(canonical_root: &Path, allowed: &[PathBuf]) -> Vec<PathBuf>
 }
 
 fn lexical_normalize_abs(path: &Path) -> PathBuf {
+    let path = xqua_os::simplify_windows_verbatim(path.to_path_buf());
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
@@ -1161,7 +1164,8 @@ fn canonicalize_lenient(path: &Path) -> PathBuf {
             None => break,
         }
     }
-    let mut out = std::fs::canonicalize(&existing).unwrap_or(existing);
+    let mut out =
+        xqua_os::simplify_windows_verbatim(std::fs::canonicalize(&existing).unwrap_or(existing));
     for name in tail.iter().rev() {
         out.push(name);
     }
@@ -1501,10 +1505,18 @@ mod tests {
             ReadPatchEntry::File { path, .. } if path == "secret.txt"
         ));
 
-        // 2. Mutable /tmp outside scratch_dir MUST set outside_root = true.
+        // 2. Mutable external path outside scratch_dir MUST set outside_root = true.
+        #[cfg(unix)]
+        let ext_path_bytes = b"/tmp/external-mutable-input.txt".to_vec();
+        #[cfg(not(unix))]
+        let ext_path_bytes = dir
+            .join("external-mutable-input.txt")
+            .to_string_lossy()
+            .into_owned()
+            .into_bytes();
         let ext_events = vec![RawTraceEvent {
             kind: RawTraceKind::Path,
-            abs_path: b"/tmp/external-mutable-input.txt".to_vec(),
+            abs_path: ext_path_bytes,
         }];
         let ext = materialize_read_patch(
             TraceOutcome::Captured {
@@ -1580,12 +1592,20 @@ mod tests {
             }]
         );
 
+        #[cfg(unix)]
+        let wc_ext_path_bytes = b"/tmp/ext-write-create.txt".to_vec();
+        #[cfg(not(unix))]
+        let wc_ext_path_bytes = dir
+            .join("ext-write-create.txt")
+            .to_string_lossy()
+            .into_owned()
+            .into_bytes();
         let wc_ext = materialize_read_patch(
             TraceOutcome::Captured {
                 backend: ReadPatchBackend::SeccompTraceV1,
                 events: vec![RawTraceEvent {
                     kind: RawTraceKind::WriteCreate,
-                    abs_path: b"/tmp/ext-write-create.txt".to_vec(),
+                    abs_path: wc_ext_path_bytes,
                 }],
             },
             ReadPatchMode::Auto,

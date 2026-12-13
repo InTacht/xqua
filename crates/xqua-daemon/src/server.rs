@@ -1203,7 +1203,17 @@ mod tests {
         }
         let queued = read_frame(&mut client).expect("queued");
         assert_eq!(queued["type"].as_str(), Some("queued"));
-        let job = pop_fair(&shared).expect("queued job");
+        let queue_start = Instant::now();
+        let job = loop {
+            if let Some(job) = pop_fair(&shared) {
+                break job;
+            }
+            assert!(
+                queue_start.elapsed() < Duration::from_secs(5),
+                "queued job did not arrive"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
         let _ = job.done.send(Ok(record()));
         handle.join().expect("submit");
     }
