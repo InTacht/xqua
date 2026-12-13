@@ -649,12 +649,31 @@ fn test_daemon_cancel_kills_grandchildren() {
     };
     #[cfg(windows)]
     let spec = {
-        let escaped = ticks.to_string_lossy().replace('\'', "''");
-        let ps = format!(
-            "while($true){{ Add-Content -Path '{escaped}' -Value 'tick'; Start-Sleep -Milliseconds 50 }}"
-        );
-        let cmd = format!("powershell -NoProfile -Command \"{ps}\"");
-        action(&["cmd", "/C", &cmd])
+        let child_ps1 = dir.join("tick_child.ps1");
+        let parent_ps1 = dir.join("tick_parent.ps1");
+        fs::write(
+            &child_ps1,
+            "param([string]$Out)\nwhile ($true) {\n    Add-Content -Path $Out -Value 'tick'\n    Start-Sleep -Milliseconds 50\n}\n",
+        )
+        .expect("write tick_child.ps1");
+        fs::write(
+            &parent_ps1,
+            "param([string]$Child, [string]$Out)\n& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Child -Out $Out\n",
+        )
+        .expect("write tick_parent.ps1");
+        let parent_s = parent_ps1.to_string_lossy().into_owned();
+        let child_s = child_ps1.to_string_lossy().into_owned();
+        let ticks_s = ticks.to_string_lossy().into_owned();
+        action(&[
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &parent_s,
+            &child_s,
+            &ticks_s,
+        ])
     };
     let wire = xqua_daemon::WireActionSpec::from(&spec);
     let mut stream = connect(&home);
