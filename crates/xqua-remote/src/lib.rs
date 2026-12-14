@@ -2,6 +2,7 @@
 //! Four-transport zero-trust Remote CAS client (`file://`, `https://`, `s3://`, `ssh://`)
 //! and pure-Rust self-hostable `xqua server` (HTTP/1.1 + `--stdio`).
 
+pub mod exec;
 pub mod file;
 pub mod frame;
 pub mod http;
@@ -15,6 +16,15 @@ pub mod url;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
+pub use exec::{
+    DEFAULT_EXEC_MAX_CONCURRENT, DEFAULT_EXEC_MAX_WORKSPACE_BYTES, DEFAULT_EXEC_TIMEOUT_SECS,
+    ExecConcurrencyGuard, ExecReadPatchMode, ExecRequest, ExecResponse, ExecSandboxMode,
+    ExecServerConfig, MAX_EXEC_ARGV, MAX_EXEC_ARGV_BYTES, MAX_EXEC_ENV_BYTES, MAX_EXEC_ENV_VARS,
+    MAX_EXEC_OUTPUTS, MAX_EXEC_REQUEST_BYTES, MAX_EXEC_RESPONSE_BYTES, MAX_EXEC_STREAM_BYTES,
+    MAX_EXEC_WORKSPACE_FILES, TempDirGuard, exec_sandbox_require_supported, execute_request,
+    is_blocked_exec_env_key, sweep_stale_exec_tmp, validate_exec_env_pair,
+    validate_exec_server_config,
+};
 pub use file::FileTransport;
 pub use frame::{
     DEFAULT_MAX_BLOB_BYTES, DOMAIN_SHARED_ENVELOPE, MAX_BATCH_KEYS, MAX_RECORD_BYTES,
@@ -32,7 +42,7 @@ use serde::{Deserialize, Serialize};
 pub use server::{
     DEFAULT_SERVER_MAX_BYTES, DEFAULT_SERVER_MAX_CONNECTIONS, MAX_FIND_MISSING_BODY_BYTES,
     MAX_HTTP_HEADERS_BYTES, MAX_HTTP_HEADERS_COUNT, MAX_HTTP_REQUEST_LINE_BYTES, ServerConfig,
-    ServerHandle, ServerStats, start_server,
+    ServerHandle, ServerStats, start_server, start_server_with_exec,
 };
 pub use ssh::{SshTransport, build_ssh_args};
 pub use stdio::{MAX_STDIO_HEADER_BYTES, serve_stdio};
@@ -204,5 +214,29 @@ pub fn open(url: &RemoteUrl, config: ClientConfig) -> Result<Arc<dyn RemoteCas>>
             path.clone(),
             config,
         ))),
+    }
+}
+
+/// Construct an [`HttpTransport`] directly for HTTP-only operations such as `exec-v1`.
+pub fn open_http(url: &RemoteUrl, config: ClientConfig) -> Result<HttpTransport> {
+    match url {
+        RemoteUrl::Http {
+            tls,
+            host,
+            port,
+            prefix,
+        } => {
+            if !tls && !is_loopback(host) && !config.allow_insecure_http {
+                return Err(Error::operational(
+                    "remote.tls_required",
+                    format!("non-loopback http://{host} requires allow_insecure_http = true"),
+                ));
+            }
+            HttpTransport::new(*tls, host.clone(), *port, prefix.clone(), config)
+        }
+        _ => Err(Error::operational(
+            "remote.exec_unsupported_transport",
+            "xqua remote exec requires an http:// or https:// remote URL",
+        )),
     }
 }

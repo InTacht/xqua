@@ -16,6 +16,7 @@ use xqua_os::{Error, Result};
 
 use crate::{
     ClientConfig, ObjectRef, RemoteCapabilities, RemoteCas, RemoteUrl, SharedKind,
+    exec::{ExecRequest, ExecResponse, MAX_EXEC_REQUEST_BYTES, MAX_EXEC_RESPONSE_BYTES},
     frame::{
         MAX_BATCH_KEYS, MAX_RECORD_BYTES, MAX_SHARED_CANDIDATES, MAX_SHARED_ENVELOPE_BYTES,
         MAX_TREE_BYTES, SharedUnitEnvelope, validate_record_payload, verify_shared_envelope,
@@ -43,6 +44,8 @@ struct HealthBody {
     capabilities: Vec<String>,
     #[serde(default)]
     server_version: Option<String>,
+    #[serde(default)]
+    exec_timeout_secs: Option<u64>,
     #[serde(default)]
     auth: Option<HealthAuth>,
 }
@@ -131,6 +134,113 @@ impl HttpTransport {
         headers
     }
 
+    /// Probe `/v1/health` and return capabilities plus optional server `exec_timeout_secs`.
+    pub fn exec_health(&self) -> Result<(RemoteCapabilities, Option<u64>)> {
+        let url = self.endpoint("/v1/health");
+        let headers = vec![("Connection".to_string(), "close".to_string())];
+        let (status, _, body) =
+            self.request_with_retries("GET", &url, &headers, None, MAX_JSON_META_BYTES)?;
+        if status != 200 {
+            return Err(map_http_error(status, &body));
+        }
+        let parsed: HealthBody = serde_json::from_slice(&body).map_err(|e| {
+            Error::operational("remote.protocol", format!("invalid /v1/health JSON: {e}"))
+        })?;
+        Ok((
+            RemoteCapabilities {
+                protocol: parsed.protocol,
+                transport: self.transport_name.to_string(),
+                capabilities: parsed.capabilities,
+                server_version: parsed.server_version,
+                writable: parsed.auth.and_then(|a| a.read_only).map(|ro| !ro),
+            },
+            parsed.exec_timeout_secs,
+        ))
+    }
+
+    /// Execute a single non-retried `POST /v1/exec` call with per-call timeout sizing.
+    pub fn exec(&self, req: &ExecRequest, default_timeout_secs: u64) -> Result<ExecResponse> {
+        let payload = serde_json::to_vec(req)
+            .map_err(|e| Error::usage("remote.exec_invalid_request", e.to_string()))?;
+        if payload.len() > MAX_EXEC_REQUEST_BYTES {
+            return Err(Error::operational(
+                "remote.body_too_large",
+                "exec-v1 request exceeds 256 KiB cap",
+            ));
+        }
+        let exec_timeout = req
+            .timeout_secs
+            .unwrap_or(default_timeout_secs)
+            .clamp(1, 3600);
+        let read_timeout = Duration::from_secs(exec_timeout.saturating_add(15));
+        let watchdog_timeout = Duration::from_secs(exec_timeout.saturating_add(20));
+        let agent = Arc::new(
+            ureq::AgentBuilder::new()
+                .redirects(0)
+                .timeout_connect(self.config.connect_timeout)
+                .timeout_read(read_timeout)
+                .timeout_write(self.config.read_timeout)
+                .build(),
+        );
+        let url = self.endpoint("/v1/exec");
+        let headers = self.auth_headers(&[("Content-Type", "application/json")]);
+        let (status, _, body) = execute_ureq_watchdog(
+            &agent,
+            "POST",
+            &url,
+            &headers,
+            Some(&payload),
+            MAX_EXEC_RESPONSE_BYTES as u64,
+            watchdog_timeout,
+        )?;
+        if status != 200 {
+            return Err(map_http_error(status, &body));
+        }
+        let resp: ExecResponse = serde_json::from_slice(&body).map_err(|e| {
+            Error::operational(
+                "remote.protocol",
+                format!("invalid exec-v1 response JSON: {e}"),
+            )
+        })?;
+        if resp.v != 1 {
+            return Err(Error::operational(
+                "remote.protocol",
+                format!("unsupported exec-v1 response version {}", resp.v),
+            ));
+        }
+        if resp.network {
+            return Err(Error::invariant(
+                "remote.exec_sandbox_unverified",
+                "remote worker reported network=true",
+            ));
+        }
+        if !matches!(
+            resp.state.as_str(),
+            "exited" | "signaled" | "timeout" | "cancelled"
+        ) {
+            return Err(Error::operational(
+                "remote.protocol",
+                format!("invalid exec-v1 response state {:?}", resp.state),
+            ));
+        }
+        if resp.state != "exited" && resp.exit_code == 0 {
+            return Err(Error::operational(
+                "remote.protocol",
+                format!("non-exited state {:?} returned exit_code 0", resp.state),
+            ));
+        }
+        if !is_hex64(&resp.stdout_blob)
+            || !is_hex64(&resp.stderr_blob)
+            || (!resp.output_tree.is_empty() && !is_hex64(&resp.output_tree))
+        {
+            return Err(Error::invariant(
+                "remote.corrupt",
+                "exec-v1 response contains invalid CAS hash",
+            ));
+        }
+        Ok(resp)
+    }
+
     fn request_with_retries(
         &self,
         method: &str,
@@ -182,23 +292,7 @@ impl RemoteCas for HttpTransport {
     }
 
     fn health(&self) -> Result<RemoteCapabilities> {
-        let url = self.endpoint("/v1/health");
-        let headers = vec![("Connection".to_string(), "close".to_string())];
-        let (status, _, body) =
-            self.request_with_retries("GET", &url, &headers, None, MAX_JSON_META_BYTES)?;
-        if status != 200 {
-            return Err(map_http_error(status, &body));
-        }
-        let parsed: HealthBody = serde_json::from_slice(&body).map_err(|e| {
-            Error::operational("remote.protocol", format!("invalid /v1/health JSON: {e}"))
-        })?;
-        Ok(RemoteCapabilities {
-            protocol: parsed.protocol,
-            transport: self.transport_name.to_string(),
-            capabilities: parsed.capabilities,
-            server_version: parsed.server_version,
-            writable: parsed.auth.and_then(|a| a.read_only).map(|ro| !ro),
-        })
+        self.exec_health().map(|(caps, _)| caps)
     }
 
     fn find_missing(&self, refs: &[ObjectRef]) -> Result<Vec<ObjectRef>> {
@@ -634,24 +728,52 @@ fn map_http_error(status: u16, body: &[u8]) -> Error {
 
     match status {
         401 => Error::operational("remote.unauthorized", msg),
-        403 => {
-            if json_code == Some("remote.read_only") {
-                Error::operational("remote.read_only", msg)
-            } else {
-                Error::operational("remote.forbidden", msg)
-            }
-        }
+        403 => match json_code {
+            Some("remote.read_only") => Error::operational("remote.read_only", msg),
+            Some("remote.exec_disabled") => Error::operational("remote.exec_disabled", msg),
+            _ => Error::operational("remote.forbidden", msg),
+        },
+        404 => Error::operational("remote.not_found", msg),
         400 => match json_code {
             Some("remote.hash_mismatch") => Error::invariant("remote.hash_mismatch", msg),
             Some("remote.corrupt") => Error::invariant("remote.corrupt", msg),
+            Some(
+                code @ ("remote.exec_invalid_request"
+                | "remote.exec_symlink_refused"
+                | "remote.exec_tool_not_found"
+                | "remote.exec_missing_output"
+                | "remote.exec_output_escape"),
+            ) => Error::operational(code, msg),
             _ => Error::operational("remote.protocol", msg),
         },
-        413 => Error::operational("remote.body_too_large", msg),
+        413 => match json_code {
+            Some("remote.exec_workspace_too_large") => {
+                Error::operational("remote.exec_workspace_too_large", msg)
+            }
+            _ => Error::operational("remote.body_too_large", msg),
+        },
         507 => Error::operational("remote.quota_exceeded", msg),
         408 | 504 => Error::operational("remote.timeout", msg),
-        503 => Error::operational("remote.unavailable", msg),
-        501 | 405 | 411 => Error::operational("remote.protocol", msg),
-        500 | 502 | 505..=599 => Error::operational("remote.transport", msg),
+        503 => match json_code {
+            Some("remote.exec_busy") => Error::operational("remote.exec_busy", msg),
+            _ => Error::operational("remote.unavailable", msg),
+        },
+        501 => match json_code {
+            Some(
+                code @ ("remote.exec_sandbox_unsupported" | "remote.exec_readpatch_unsupported"),
+            ) => Error::operational(code, msg),
+            _ => Error::operational("remote.protocol", msg),
+        },
+        405 | 411 => Error::operational("remote.protocol", msg),
+        500 => match json_code {
+            Some(
+                code @ ("remote.exec_sandbox_failed"
+                | "remote.exec_readpatch_failed"
+                | "remote.exec_failed"),
+            ) => Error::operational(code, msg),
+            _ => Error::operational("remote.transport", msg),
+        },
+        502 | 505..=599 => Error::operational("remote.transport", msg),
         _ => Error::operational("remote.protocol", msg),
     }
 }
