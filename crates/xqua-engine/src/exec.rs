@@ -239,6 +239,8 @@ pub struct EngineRun {
     /// Root artifacts (`bin`, `cdylib`, `staticlib`) uplifted in `Mode::Build`
     /// (`Some([])` when build fails, `None` in non-build modes).
     pub uplifted_artifacts: Option<Vec<UpliftedArtifact>>,
+    /// Effective target directory resolved for this run.
+    pub target_dir: PathBuf,
     /// Resolved `rustc` path used for this run.
     pub rustc: PathBuf,
     /// Compressed compiler/clippy/test diagnostics for `--json` and receipts.
@@ -762,15 +764,52 @@ impl PreparedEngine {
         .map_err(sandbox_error)?;
         let capacity = Capacity::pending(&plan.engine_dir, &plan.enginekey, plan.jobs);
         let mut layout = Layout::with_jobserver(&plan, capacity.auth_flags());
-        let root = plan.inputs.workspace_root.clone();
-        let clock_dir = root.join("target").join(".xqua-engine").join("clock");
-        let run_sentinel = clock::touch(&clock_dir.join("run")).map_err(io("engine.clock"))?;
+        let clock_dir = plan.target_dir().join(".xqua-engine").join("clock");
+        let run_clock = clock_dir.join(format!("run-{}", plan.enginekey));
+        xqua_bridge::validate_target_dir_chain(
+            plan.containment_root(),
+            plan.target_dir(),
+            &run_clock,
+            false,
+        )?;
+        let run_sentinel = clock::touch(&run_clock).map_err(io("engine.clock"))?;
+        xqua_bridge::validate_target_dir_chain(
+            plan.containment_root(),
+            plan.target_dir(),
+            &run_clock,
+            false,
+        )?;
         let engine_sentinel =
             clock::touch(&plan.engine_dir.join("clock")).map_err(io("engine.clock"))?;
+        let mut sentinels = vec![run_sentinel, engine_sentinel];
+        let mut ws_clock_dir: Option<PathBuf> = None;
+        if let Ok(Some(ws_stat)) = clock::stat(&plan.inputs.workspace_root)
+            && ws_stat.dev != run_sentinel.dev
+            && ws_stat.dev != engine_sentinel.dev
+        {
+            let ws_target_dir = plan.inputs.workspace_root.join("target");
+            let dir = ws_target_dir.join(".xqua-engine").join("clock");
+            let ws_clock = dir.join(format!("run-{}", plan.enginekey));
+            xqua_bridge::validate_target_dir_chain(
+                plan.containment_root(),
+                &ws_target_dir,
+                &ws_clock,
+                false,
+            )?;
+            let ws_sentinel = clock::touch(&ws_clock).map_err(io("engine.clock"))?;
+            xqua_bridge::validate_target_dir_chain(
+                plan.containment_root(),
+                &ws_target_dir,
+                &ws_clock,
+                false,
+            )?;
+            sentinels.push(ws_sentinel);
+            ws_clock_dir = Some(dir);
+        }
         let gate = plan.ctx.purpose == Purpose::Gate;
         let stat = StatCache::load(
             &layout.target_profile_dir.join("statcache"),
-            vec![run_sentinel, engine_sentinel],
+            sentinels,
             gate,
         );
         layout.store_runs = store.root().join("r");
@@ -928,7 +967,10 @@ impl PreparedEngine {
                     let session = session.clone();
                     let checkout = checkout.clone();
                     let clocks = WorkerClocks {
-                        worktree: clock_dir.join(format!("w{worker}")),
+                        worktree: clock_dir.join(format!("{}-w{worker}", plan.enginekey)),
+                        ws_worktree: ws_clock_dir
+                            .as_ref()
+                            .map(|d| d.join(format!("{}-w{worker}", plan.enginekey))),
                         store: store.sentinel(&format!("{}-w{worker}", plan.enginekey)),
                     };
                     let store = &store;
@@ -1202,6 +1244,7 @@ impl PreparedEngine {
         } else {
             None
         };
+        let target_dir = plan.target_dir().to_path_buf();
         let rustc = plan.inputs.toolchain.rustc.clone();
         Ok(EngineRun {
             exit,
@@ -1224,6 +1267,7 @@ impl PreparedEngine {
             sandbox,
             uplifted_bins,
             uplifted_artifacts,
+            target_dir,
             rustc,
             diagnostics,
             fallback_stderr,
@@ -1254,6 +1298,7 @@ fn sandbox_error(error: std::io::Error) -> Error {
 /// device, one on the store (home) device.
 struct WorkerClocks {
     worktree: PathBuf,
+    ws_worktree: Option<PathBuf>,
     store: PathBuf,
 }
 
@@ -1377,7 +1422,14 @@ fn run_job(
             #[cfg(feature = "test-hooks")]
             test_worker_panic(&job.spec);
             let mut t0 = Vec::new();
-            for path in [&clocks.worktree, &clocks.store] {
+            for path in [
+                Some(&clocks.worktree),
+                clocks.ws_worktree.as_ref(),
+                Some(&clocks.store),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 if let Ok(sentinel) = clock::touch(path)
                     && !t0.iter().any(|s: &Sentinel| s.dev == sentinel.dev)
                 {
@@ -2109,6 +2161,12 @@ impl Coordinator<'_> {
             allowed.push(self.run_out[unit].clone());
         } else {
             allowed.push(rustc_args::artifacts(self.graph(), &self.layout, unit).out_dir);
+            if matches!(self.graph().units[unit].key.target, Target::Test(_)) {
+                let tmp = self.plan.target_dir().join("tmp");
+                if !tmp.starts_with(&self.plan.inputs.workspace_root) {
+                    allowed.push(tmp);
+                }
+            }
         }
         if let Some(dir) = xqua_os::toolchain_root(&self.plan.inputs.toolchain.rustc) {
             allowed.push(dir);
@@ -3514,7 +3572,14 @@ impl Coordinator<'_> {
         let mut skip_targets = vec![
             self.plan.inputs.workspace_root.join("target"),
             self.plan.ctx.root.join("target"),
+            self.plan.target_dir().to_path_buf(),
         ];
+        if let Ok(canon_target) =
+            std::fs::canonicalize(self.plan.target_dir()).map(xqua_os::simplify_windows_verbatim)
+            && !skip_targets.contains(&canon_target)
+        {
+            skip_targets.push(canon_target);
+        }
         if self.plan.is_external_path_pkg(pkg_idx) {
             skip_targets.push(dir.join("target"));
             if let Some(ext_ws_root) = &pkg.ext_ws_root {
@@ -3894,8 +3959,21 @@ impl Coordinator<'_> {
             tool_at(&invocation.argv[0], &invocation.program, String::new())?
         } else {
             if matches!(graph.units[unit].key.target, Target::Test(_)) {
-                let tmp = self.plan.inputs.workspace_root.join("target/tmp");
+                let tmp = self.plan.target_dir().join("tmp");
+                xqua_bridge::validate_target_dir_chain(
+                    self.plan.containment_root(),
+                    self.plan.target_dir(),
+                    &tmp,
+                    true,
+                )?;
+                self.host.barrier()?;
                 std::fs::create_dir_all(&tmp).map_err(io("engine.out_dir"))?;
+                xqua_bridge::validate_target_dir_chain(
+                    self.plan.containment_root(),
+                    self.plan.target_dir(),
+                    &tmp,
+                    true,
+                )?;
             }
             let out = rustc_args::artifacts(graph, &self.layout, unit).out_dir;
             std::fs::create_dir_all(&out).map_err(io("engine.out_dir"))?;
@@ -3969,7 +4047,7 @@ impl Coordinator<'_> {
         } else {
             rw.push(rustc_args::artifacts(self.graph(), &self.layout, unit).out_dir);
             if matches!(self.graph().units[unit].key.target, Target::Test(_)) {
-                rw.push(ws_root.join("target").join("tmp"));
+                rw.push(self.plan.target_dir().join("tmp"));
             }
         }
         let mut ro = vec![

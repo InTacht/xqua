@@ -11,7 +11,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use xqua_cas::hash::{hash, hex_trunc};
-use xqua_eco_rust::build_manifest::{BuildDepKind, BuildManifest, BuildScript, Profiles};
+use xqua_eco_rust::{
+    build_manifest::{BuildDepKind, BuildManifest, BuildScript, Profiles},
+    cfg::Cfg,
+};
 use xqua_os::{Error, Result};
 
 use crate::{
@@ -28,6 +31,21 @@ pub(crate) struct RegistryPkg {
     pub(crate) dir: std::path::PathBuf,
     /// The package's CAS tree hash (the bridge verifies the vendor dir every run).
     pub(crate) tree: String,
+}
+
+/// Target platform filtering for feature and dependency graph resolution.
+#[derive(Clone, Debug)]
+pub enum PlatformFilter<'a> {
+    /// Unfiltered: every `[target.<expr>]` dependency matches (default `xqua metadata`).
+    All,
+    /// Multi-target union: target-side deps match if they match ANY `(triple, cfgs)`
+    /// in `targets`; host-side deps (build-deps, proc-macros, and their transitive deps)
+    /// match against `(host_triple, host_cfgs)`.
+    Targets {
+        host_triple: &'a str,
+        host_cfgs: &'a [Cfg],
+        targets: &'a [(String, Vec<Cfg>)],
+    },
 }
 
 /// One package reachable from the selected members.
@@ -61,6 +79,33 @@ impl Package {
             self.dep_platform_ok_host[dep]
         } else {
             self.dep_platform_ok_target[dep]
+        }
+    }
+
+    pub(crate) fn dep_platform_ok_with(
+        &self,
+        dep: usize,
+        host: bool,
+        filter: &PlatformFilter<'_>,
+    ) -> bool {
+        match filter {
+            PlatformFilter::All => true,
+            PlatformFilter::Targets {
+                host_triple,
+                host_cfgs,
+                targets,
+            } => match &self.manifest.deps[dep].platform {
+                None => true,
+                Some(platform) => {
+                    if host {
+                        platform.matches(host_triple, host_cfgs)
+                    } else {
+                        targets
+                            .iter()
+                            .any(|(triple, cfgs)| platform.matches(triple, cfgs))
+                    }
+                }
+            },
         }
     }
 
@@ -489,6 +534,20 @@ struct Builder<'a> {
     clippy_scripts: Vec<usize>,
 }
 
+pub(crate) fn dep_extern_name(pkgs: &[Package], pkg: usize, dep: usize, target: usize) -> String {
+    let entry = &pkgs[pkg].manifest.deps[dep];
+    if entry.name != entry.package {
+        entry.name.replace('-', "_")
+    } else {
+        pkgs[target]
+            .manifest
+            .lib
+            .as_ref()
+            .map(|lib| lib.name.clone())
+            .unwrap_or_else(|| entry.name.replace('-', "_"))
+    }
+}
+
 /// Build the unit graph.
 pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<UnitGraph> {
     let active_map: BTreeMap<usize, BTreeSet<String>> = inputs
@@ -894,17 +953,7 @@ impl Builder<'_> {
     }
 
     fn extern_name(&self, pkg: usize, dep: usize, target: usize) -> String {
-        let entry = &self.pkgs[pkg].manifest.deps[dep];
-        if entry.name != entry.package {
-            entry.name.replace('-', "_")
-        } else {
-            self.pkgs[target]
-                .manifest
-                .lib
-                .as_ref()
-                .map(|lib| lib.name.clone())
-                .unwrap_or_else(|| entry.name.replace('-', "_"))
-        }
+        dep_extern_name(self.pkgs, pkg, dep, target)
     }
 
     /// Active entries of one kind with a lib, as (entry, target package).
