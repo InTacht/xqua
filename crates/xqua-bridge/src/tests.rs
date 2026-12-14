@@ -2408,6 +2408,8 @@ fn test_target_dir_config_precedence_and_safety() {
 
     let dir = scratch("target-dir-unit");
     let host = real_host();
+    let canon =
+        |p: &Path| xqua_os::simplify_windows_verbatim(std::fs::canonicalize(p).expect("canon"));
     let ws = dir.join("ws");
     let sub = ws.join("crates/gpui");
     let cargo_home = dir.join("cargo-home");
@@ -2445,7 +2447,7 @@ fn test_target_dir_config_precedence_and_safety() {
     assert!(home_only[0].from_cargo_home);
     assert_eq!(
         home_only[0].target_dir.as_ref().expect("td").base,
-        std::fs::canonicalize(&cargo_home).expect("canon")
+        canon(&cargo_home)
     );
 
     // Bounded config scan stops at ceiling.
@@ -2479,10 +2481,7 @@ fn test_target_dir_config_precedence_and_safety() {
     )
     .expect("cli");
     assert_eq!(cli_res.source(), TargetDirSource::Cli);
-    assert_eq!(
-        cli_res.path(),
-        std::fs::canonicalize(&ws).unwrap().join("cli-td")
-    );
+    assert_eq!(cli_res.path(), canon(&ws).join("cli-td"));
 
     // 2. CARGO_TARGET_DIR beats CARGO_BUILD_TARGET_DIR.
     let env_res = resolve_target_dir(
@@ -2501,10 +2500,7 @@ fn test_target_dir_config_precedence_and_safety() {
     )
     .expect("env ctd");
     assert_eq!(env_res.source(), TargetDirSource::EnvCargoTargetDir);
-    assert_eq!(
-        env_res.path(),
-        std::fs::canonicalize(&ws).unwrap().join("env-ctd")
-    );
+    assert_eq!(env_res.path(), canon(&ws).join("env-ctd"));
 
     // 3. CARGO_BUILD_TARGET_DIR beats config.
     let env_build_only =
@@ -2543,10 +2539,7 @@ fn test_target_dir_config_precedence_and_safety() {
     )
     .expect("cfg");
     assert_eq!(cfg_res.source(), TargetDirSource::CargoConfig);
-    assert_eq!(
-        cfg_res.path(),
-        std::fs::canonicalize(&ws).unwrap().join("target")
-    );
+    assert_eq!(cfg_res.path(), canon(&ws).join("target"));
 
     // 5. Gate ignores ambient env and excludes $CARGO_HOME configs.
     let home_cfg_only = config::scan_cargo_home(&host, &cargo_home).expect("home only");
@@ -2696,23 +2689,15 @@ fn test_target_dir_config_precedence_and_safety() {
             },
         )
         .expect("canonicalizes anchor before containment check");
-        assert_eq!(
-            sym_cwd_res.path(),
-            std::fs::canonicalize(&ws).unwrap().join("target/from-link")
-        );
+        assert_eq!(sym_cwd_res.path(), canon(&ws).join("target/from-link"));
 
         // validate_target_dir_chain catches symlink at target_dir or leaf.
-        let real_td = std::fs::canonicalize(&ws).unwrap().join("real-td");
+        let real_td = canon(&ws).join("real-td");
         std::fs::create_dir_all(real_td.join("debug")).expect("mkdir");
         let bin_link = real_td.join("debug/app");
         std::os::unix::fs::symlink(outside_dir.join("evil"), &bin_link).expect("symlink");
-        let chain_err = validate_target_dir_chain(
-            Some(&std::fs::canonicalize(&ws).unwrap()),
-            &real_td,
-            &bin_link,
-            false,
-        )
-        .expect_err("leaf symlink");
+        let chain_err = validate_target_dir_chain(Some(&canon(&ws)), &real_td, &bin_link, false)
+            .expect_err("leaf symlink");
         assert_eq!(chain_err.code, "target_dir.symlink_refused");
     }
 }
