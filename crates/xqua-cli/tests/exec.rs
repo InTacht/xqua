@@ -1052,7 +1052,8 @@ mod windows_sandbox {
         let auto_body = json_stdout(&auto_out);
         assert_eq!(auto_body["ok"], true, "{auto_body}");
         assert_eq!(
-            auto_body["data"]["sandbox"], "windows-restricted-v1",
+            auto_body["data"]["sandbox"],
+            xqua_os::WINDOWS_FALLBACK_LABEL,
             "{auto_body}"
         );
         assert_eq!(

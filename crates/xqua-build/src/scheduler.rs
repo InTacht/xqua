@@ -15,7 +15,7 @@ use std::{
     collections::BTreeMap,
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Command, ExitStatus, Stdio},
+    process::ExitStatus,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -205,7 +205,6 @@ pub struct EphemeralOutcome {
 
 struct SpawnParams<'a> {
     tool_path: &'a Path,
-    #[cfg_attr(not(unix), allow(dead_code))]
     invoked: &'a str,
     argv: &'a [String],
     cwd: &'a Path,
@@ -789,55 +788,17 @@ impl<'a> Scheduler<'a> {
                 (tree, handle)
             }
             _ => {
-                let mut command = Command::new(params.tool_path);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::process::CommandExt;
-                    command.arg0(params.invoked);
-                }
-                if params.argv.len() > 1 {
-                    command.args(&params.argv[1..]);
-                }
-                command.current_dir(params.cwd).env_clear();
-                match params.stdio {
-                    EphemeralStdio::PipedNullStdin => {
-                        command
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::piped())
-                            .stderr(Stdio::piped());
-                    }
-                    EphemeralStdio::PipedInheritStdin => {
-                        command
-                            .stdin(Stdio::inherit())
-                            .stdout(Stdio::piped())
-                            .stderr(Stdio::piped());
-                    }
-                    EphemeralStdio::InheritForeground => {
-                        command
-                            .stdin(Stdio::inherit())
-                            .stdout(Stdio::inherit())
-                            .stderr(Stdio::inherit());
-                    }
-                }
-                for (name, value) in params.env {
-                    command.env(name, value);
-                }
-                let tree = if foreground {
-                    ProcessTree::spawn_foreground_with_inherit(
-                        &mut command,
-                        params.tool_path,
-                        params.sandbox.as_ref(),
-                        params.inherit,
-                    )
-                } else {
-                    ProcessTree::spawn_with_inherit(
-                        &mut command,
-                        params.tool_path,
-                        params.sandbox.as_ref(),
-                        params.inherit,
-                    )
-                }
-                .map_err(map_spawn)?;
+                let direct = xqua_os::DirectCommand {
+                    argv: params.argv,
+                    tool_path: params.tool_path,
+                    invoked: params.invoked,
+                    cwd: params.cwd,
+                    env: params.env,
+                    inherit: params.inherit,
+                    sandbox: params.sandbox.as_ref(),
+                    stdio,
+                };
+                let tree = ProcessTree::spawn_direct(&direct).map_err(map_spawn)?;
                 let handle = match params.trace {
                     None
                     | Some(TraceRequest {
@@ -1412,12 +1373,22 @@ mod tests {
             Some(&closed)
         ));
 
-        let mut win_fallback = record(ProcessOutcome::Exited { exit: 0 }, 1);
-        win_fallback.sandbox = "windows-restricted-v1".to_string();
+        let mut win_v1 = record(ProcessOutcome::Exited { exit: 0 }, 1);
+        win_v1.sandbox = "windows-restricted-v1".to_string();
+        let mut win_v2 = record(ProcessOutcome::Exited { exit: 0 }, 1);
+        win_v2.sandbox = xqua_os::WINDOWS_FALLBACK_LABEL.to_string();
         let mut unsupported = record(ProcessOutcome::Exited { exit: 0 }, 1);
         unsupported.sandbox = "unsupported".to_string();
         assert!(!should_replay(
-            &win_fallback,
+            &win_v1,
+            false,
+            false,
+            None,
+            0,
+            Some(&require)
+        ));
+        assert!(!should_replay(
+            &win_v2,
             false,
             false,
             None,
@@ -1432,15 +1403,27 @@ mod tests {
             0,
             Some(&require)
         ));
-        let host_enforces_auto =
-            xqua_os::predict_status(&auto).is_ok_and(|status| status.is_enforced());
+        let predicted = xqua_os::predict_status(&auto).ok();
+        let expect_auto_replay = |label: &str| {
+            matches!(
+                predicted.as_ref(),
+                Some(SandboxStatus::Unsupported | SandboxStatus::Off)
+            ) || matches!(
+                predicted.as_ref(),
+                Some(SandboxStatus::Fallback { kind }) if *kind == label
+            )
+        };
         assert_eq!(
-            should_replay(&win_fallback, false, false, None, 0, Some(&auto)),
-            !host_enforces_auto
+            should_replay(&win_v1, false, false, None, 0, Some(&auto)),
+            expect_auto_replay("windows-restricted-v1")
+        );
+        assert_eq!(
+            should_replay(&win_v2, false, false, None, 0, Some(&auto)),
+            expect_auto_replay(xqua_os::WINDOWS_FALLBACK_LABEL)
         );
         assert_eq!(
             should_replay(&unsupported, false, false, None, 0, Some(&auto)),
-            !host_enforces_auto
+            expect_auto_replay("unsupported")
         );
 
         assert!(!crate::policy::inflight_ok(

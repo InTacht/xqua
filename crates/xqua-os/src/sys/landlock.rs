@@ -2,8 +2,8 @@
 //!
 //! Linux applies Landlock in `pre_exec` with two async-signal-safe calls; macOS
 //! prepares an SBPL profile for `sys::seatbelt` inside the supervisor; Windows
-//! delegates to `sys::windows_sandbox` for honest Job Object fallback under
-//! `Auto` and fails closed under `Require`.
+//! delegates to `sys::windows_sandbox` for honest restricted-token and Job
+//! Object fallback under `Auto` and fails closed under `Require`.
 
 #![allow(unsafe_code)]
 

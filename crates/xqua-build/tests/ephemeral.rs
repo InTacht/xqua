@@ -362,7 +362,7 @@ fn test_run_ephemeral_sandbox_and_stdio() {
     {
         let res = run_sb(&sched_bad_sup, auto_policy.clone()).expect("windows auto fallback");
         assert_eq!(res.outcome, ProcessOutcome::Exited { exit: 0 });
-        assert_eq!(res.sandbox, "windows-restricted-v1");
+        assert_eq!(res.sandbox, xqua_os::WINDOWS_FALLBACK_LABEL);
 
         let err = run_sb(&sched_bad_sup, require_policy).expect_err("windows require fails closed");
         assert_eq!(err.code, "sandbox.unsupported");

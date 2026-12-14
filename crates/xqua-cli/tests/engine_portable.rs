@@ -349,7 +349,7 @@ fn test_portable_engine_build_test_and_warm_noop() {
     } else if cfg!(target_os = "macos") {
         assert_eq!(receipt_sandbox, "seatbelt-v1", "{body1}");
     } else if cfg!(target_os = "windows") {
-        assert_eq!(receipt_sandbox, "windows-restricted-v1", "{body1}");
+        assert_eq!(receipt_sandbox, xqua_os::WINDOWS_FALLBACK_LABEL, "{body1}");
     } else {
         assert_eq!(receipt_sandbox, "unsupported", "{body1}");
     }
@@ -427,7 +427,7 @@ fn test_portable_sandbox_auto_and_require_degradation() {
     let expected_auto = if cfg!(target_os = "macos") {
         "seatbelt-v1"
     } else if cfg!(target_os = "windows") {
-        "windows-restricted-v1"
+        xqua_os::WINDOWS_FALLBACK_LABEL
     } else {
         "unsupported"
     };
