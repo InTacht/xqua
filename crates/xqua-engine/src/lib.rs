@@ -20,6 +20,7 @@ mod generations;
 mod graph;
 mod keys;
 mod lints;
+pub mod metadata;
 mod plan;
 mod profile;
 mod progress;
@@ -43,7 +44,10 @@ pub use exec::{
 pub use fix::{FixOptions, FixReport, MAX_FIX_ITERATIONS, run_fix};
 pub use gc::{CleanAreaReport, CleanOptions, CleanReport, CleanScope, clean, preflight_gc};
 pub use graph::UnitGraph;
-pub use plan::{EnginePlan, RootBin, UpliftedArtifact, enginekey, enginekey_for_workspace, plan};
+pub use metadata::{MetadataMode, MetadataOptions, run_metadata};
+pub use plan::{
+    EnginePlan, RootBin, UpliftedArtifact, enginekey, enginekey_for_workspace, plan, plan_with_cwd,
+};
 pub use progress::{
     ProgressLevel, ProgressMode, ProgressReporter, SyncProgressReporter, resolve_progress_level,
 };

@@ -364,6 +364,43 @@ fn test_wal_no_effect_before_requested_durable() {
         assert_wal_fail_leaves_no_effect(&fx.home, &fx.ws, "deleted_bin");
     }
 
+    // 3b. Custom `--target-dir target/custom` (cold + deleted custom bin).
+    {
+        let fx = fixture_with_opts("jw-wal-custom-td", false);
+        let custom = fx.ws.join("target/custom");
+        let td_before = snapshot_tree(&custom, &is_target_hint);
+        let out_cold = xqua_env(
+            &fx.home,
+            &fx.ws,
+            &["build", "--target-dir", "target/custom", "--json"],
+            &[("XQUA_TEST_HOOKS", "1"), ("XQUA_TEST_WAL_FAIL", "1")],
+        );
+        assert_eq!(out_cold.status.code(), Some(2));
+        assert_eq!(error_code(&out_cold), "journal.barrier_failed");
+        assert_eq!(td_before, snapshot_tree(&custom, &is_target_hint));
+
+        settle();
+        ok(
+            &xqua(
+                &fx.home,
+                &fx.ws,
+                &["build", "--target-dir", "target/custom", "--json"],
+            ),
+            "warm custom",
+        );
+        std::fs::remove_file(custom.join("debug/app")).expect("rm custom bin");
+        let td_before_del = snapshot_tree(&custom, &is_target_hint);
+        let out_del = xqua_env(
+            &fx.home,
+            &fx.ws,
+            &["build", "--target-dir", "target/custom", "--json"],
+            &[("XQUA_TEST_HOOKS", "1"), ("XQUA_TEST_WAL_FAIL", "1")],
+        );
+        assert_eq!(out_del.status.code(), Some(2));
+        assert_eq!(error_code(&out_del), "journal.barrier_failed");
+        assert_eq!(td_before_del, snapshot_tree(&custom, &is_target_hint));
+    }
+
     // 4. Build-script rerun (OUT_DIR removal & script execution).
     {
         let fx = fixture_with_opts("jw-wal-buildrs", true);

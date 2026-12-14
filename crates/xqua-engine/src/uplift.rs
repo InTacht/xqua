@@ -3,11 +3,13 @@
 //! Never hardlinked: a later compile must never mutate a delivered binary.
 
 use std::{
-    fs::File,
+    fs::{File, OpenOptions},
     io::{self, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
+use xqua_cas::hash::{hash, hex_trunc};
 use xqua_os::{Error, Host, Result};
 
 use crate::{
@@ -38,19 +40,67 @@ fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
     }
 }
 
-fn copy_bytes(src: &Path, dst: &Path) -> io::Result<()> {
-    let dir = dst.parent().ok_or_else(|| io::Error::other("no parent"))?;
-    std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(
-        ".{}.xqua-uplift",
-        dst.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    ));
+fn unique_temp_path(host: &Host<'_>, dir: &Path, dst: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let mono = host.clock.mono_ns();
+    let digest = hash(
+        "xqua/uplift-tmp/v1",
+        &[&pid.to_le_bytes(), &seq.to_le_bytes(), &mono.to_le_bytes()],
+    );
+    let rand16 = hex_trunc(&digest, 8);
+    let filename = dst
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    dir.join(format!(".{filename}.{rand16}.xqua-uplift"))
+}
+
+fn open_unique_temp(host: &Host<'_>, dir: &Path, dst: &Path) -> io::Result<(PathBuf, File)> {
+    for _ in 0..8 {
+        let tmp = unique_temp_path(host, dir, dst);
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique uplift temp file",
+    ))
+}
+
+fn cleanup_temp(tmp: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(tmp) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(tmp, perms);
+        }
+    }
+    let _ = std::fs::remove_file(tmp);
+}
+
+fn copy_bytes(
+    host: &Host<'_>,
+    containment_root: Option<&Path>,
+    target_dir: &Path,
+    src: &Path,
+    dst: &Path,
+) -> Result<()> {
+    let dir = dst
+        .parent()
+        .ok_or_else(|| Error::from_io("engine.uplift", io::Error::other("no parent")))?;
+    std::fs::create_dir_all(dir).map_err(|e| Error::from_io("engine.uplift", e))?;
+    xqua_bridge::validate_target_dir_chain(containment_root, target_dir, dst, false)?;
+    let (tmp, mut output) =
+        open_unique_temp(host, dir, dst).map_err(|e| Error::from_io("engine.uplift", e))?;
     let write_res = (|| -> io::Result<()> {
         {
             let mut input = File::open(src)?;
-            let mut output = File::create(&tmp)?;
             let mut buffer = vec![0u8; 1 << 16];
             loop {
                 let n = input.read(&mut buffer)?;
@@ -66,33 +116,34 @@ fn copy_bytes(src: &Path, dst: &Path) -> io::Result<()> {
         Ok(())
     })();
     if let Err(err) = write_res {
-        #[cfg(windows)]
-        if let Ok(meta) = std::fs::metadata(&tmp) {
-            let mut perms = meta.permissions();
-            if perms.readonly() {
-                #[allow(clippy::permissions_set_readonly_false)]
-                perms.set_readonly(false);
-                let _ = std::fs::set_permissions(&tmp, perms);
-            }
-        }
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
+        cleanup_temp(&tmp);
+        return Err(Error::from_io("engine.uplift", err));
     }
-    let _ = xqua_os::sync_dir_path(dir);
+    xqua_os::sync_dir_path(dir).map_err(|e| Error::from_io("engine.uplift", e))?;
     Ok(())
 }
 
 /// Copy `src` to `dst` through a temp file in `dst`'s directory.
 #[cfg(test)]
-pub(crate) fn copy_into(src: &Path, dst: &Path) -> io::Result<bool> {
-    if same_bytes(src, dst)? {
+pub(crate) fn copy_into(src: &Path, dst: &Path) -> Result<bool> {
+    let target_dir = dst.parent().unwrap_or(dst);
+    xqua_bridge::validate_target_dir_chain(None, target_dir, dst, false)?;
+    if same_bytes(src, dst).map_err(|e| Error::from_io("engine.uplift", e))? {
         return Ok(false);
     }
-    copy_bytes(src, dst)?;
+    copy_bytes(&Host::real(), None, target_dir, src, dst)?;
     Ok(true)
 }
 
-fn uplift_one(host: &Host<'_>, stat: &mut StatCache, built: &Path, target: &Path) -> Result<()> {
+fn uplift_one(
+    host: &Host<'_>,
+    containment_root: Option<&Path>,
+    target_dir: &Path,
+    stat: &mut StatCache,
+    built: &Path,
+    target: &Path,
+) -> Result<()> {
+    xqua_bridge::validate_target_dir_chain(containment_root, target_dir, target, false)?;
     let digest = |stat: &mut StatCache, path: &Path| {
         stat.file(path)
             .map(|hashed| hashed.map(|h| h.blob))
@@ -104,7 +155,7 @@ fn uplift_one(host: &Host<'_>, stat: &mut StatCache, built: &Path, target: &Path
     }
     if !same_bytes(built, target).map_err(|e| Error::from_io("engine.uplift", e))? {
         host.barrier()?;
-        copy_bytes(built, target).map_err(|e| Error::from_io("engine.uplift", e))?;
+        copy_bytes(host, containment_root, target_dir, built, target)?;
     }
     Ok(())
 }
@@ -142,7 +193,14 @@ pub(crate) fn uplift_roots(
                 let filename =
                     rustc_args::target_artifact_name(naming, rustc_args::ArtifactKind::Bin, name);
                 let dst = dest.join(filename);
-                uplift_one(host, stat, &built, &dst)?;
+                uplift_one(
+                    host,
+                    plan.containment_root(),
+                    plan.target_dir(),
+                    stat,
+                    &built,
+                    &dst,
+                )?;
                 if u.root {
                     artifacts.push(UpliftedArtifact {
                         kind: "bin",
@@ -165,7 +223,14 @@ pub(crate) fn uplift_roots(
                         &crate_name,
                     );
                     let dst = dest.join(filename);
-                    uplift_one(host, stat, &built, &dst)?;
+                    uplift_one(
+                        host,
+                        plan.containment_root(),
+                        plan.target_dir(),
+                        stat,
+                        &built,
+                        &dst,
+                    )?;
                     artifacts.push(UpliftedArtifact {
                         kind: "cdylib",
                         name: crate_name.clone(),
@@ -182,7 +247,14 @@ pub(crate) fn uplift_roots(
                         &crate_name,
                     );
                     let dst = dest.join(filename);
-                    uplift_one(host, stat, &built, &dst)?;
+                    uplift_one(
+                        host,
+                        plan.containment_root(),
+                        plan.target_dir(),
+                        stat,
+                        &built,
+                        &dst,
+                    )?;
                     artifacts.push(UpliftedArtifact {
                         kind: "staticlib",
                         name: crate_name.clone(),
@@ -229,5 +301,16 @@ mod tests {
         assert_eq!(std::fs::read(&dst).unwrap(), b"binary one");
         assert!(copy_into(&src, &dst).unwrap());
         assert_eq!(std::fs::read(&dst).unwrap(), b"binary two");
+
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside-target");
+            std::fs::write(&outside, b"binary two").unwrap();
+            let link_dst = dir.join("out/link-bin");
+            std::os::unix::fs::symlink(&outside, &link_dst).unwrap();
+            let err = copy_into(&src, &link_dst).unwrap_err();
+            assert_eq!(err.code, "target_dir.symlink_refused");
+            assert_eq!(std::fs::read(&outside).unwrap(), b"binary two");
+        }
     }
 }

@@ -387,7 +387,8 @@ fn test_monorepo_excluded_subws_manifest_path_and_inheritance() {
     assert_eq!(inner_check["data"]["executed"], 0);
 
     // 3. Build from unrelated outside directory via absolute --manifest-path:
-    //    identical enginekey, uplifts binary into crates/gpui/target/debug/gpui-app.
+    //    identical enginekey, honors crates/gpui/.cargo/config.toml `[build].target-dir = "../../target"`,
+    //    and uplifts binary into repo/target/debug/gpui-app (never creates crates/gpui/target).
     let outside_build = json_stdout(&xqua(
         &home,
         &outside,
@@ -401,15 +402,15 @@ fn test_monorepo_excluded_subws_manifest_path_and_inheritance() {
     assert_eq!(outside_build["ok"], true, "outside_build: {outside_build}");
     assert_eq!(outside_build["data"]["exit"], 0);
     assert_eq!(outside_build["data"]["enginekey"], key_from_root);
-    let bin_path = repo.join("crates/gpui/target/debug/gpui-app");
+    let bin_path = repo.join("target/debug/gpui-app");
     assert!(
         bin_path.is_file(),
         "expected uplifted binary at {}",
         bin_path.display()
     );
     assert!(
-        !repo.join("target/debug/gpui-app").exists(),
-        "root target/ must not receive sub-workspace uplift"
+        !repo.join("crates/gpui/target").exists(),
+        "sub-workspace target/ must not be created when [build].target-dir = \"../../target\""
     );
 
     // 4. Test and lint via --manifest-path.
@@ -611,8 +612,9 @@ fn test_gate1_containment_root_and_session_binding() {
 
     let repo = dir.join("repo");
     create_flow_monorepo(&repo, &home);
-    // Start WITHOUT ignoring crates/gpui/target so we can verify gate.dirty_worktree names it.
-    write_file(&repo.join(".gitignore"), "/target\n");
+    // Start WITHOUT ignoring target so we can verify gate.dirty_worktree names `target/`
+    // (resolved via crates/gpui/.cargo/config.toml `[build].target-dir = "../../target"`).
+    write_file(&repo.join(".gitignore"), "/unrelated\n");
     git(&repo, &["init", "-q", "-b", "main"]);
     commit_all(&repo, "init");
 
@@ -683,7 +685,7 @@ fn test_gate1_containment_root_and_session_binding() {
     ok(&xqua(&home, &wt, &["session", "open", &sess_id]), "open");
     settle();
 
-    // 1. Declared gate refuses gate.dirty_worktree naming `crates/gpui/target/` when unignored.
+    // 1. Declared gate refuses gate.dirty_worktree naming `target/` when unignored.
     let unignored_gate = xqua(
         &home,
         &wt,
@@ -701,20 +703,24 @@ fn test_gate1_containment_root_and_session_binding() {
             "crates/gpui/Cargo.toml",
         ],
     );
-    assert_eq!(unignored_gate.status.code(), Some(1));
     let unign_json = json_stdout(&unignored_gate);
+    assert_eq!(
+        unignored_gate.status.code(),
+        Some(1),
+        "unignored_gate: {unign_json}"
+    );
     assert_eq!(unign_json["error"]["code"], "gate.dirty_worktree");
     assert!(
         unign_json["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("crates/gpui/target/"),
-        "expected crates/gpui/target/ in message: {unign_json}"
+            .contains("target/"),
+        "expected target/ in message: {unign_json}"
     );
 
-    // Ignore /crates/gpui/target and commit; gate now succeeds!
-    write_file(&wt.join(".gitignore"), "/target\n/crates/gpui/target\n");
-    commit_all(&wt, "ignore subws target");
+    // Ignore /target and commit; gate now succeeds and creates zero crates/gpui/target/.
+    write_file(&wt.join(".gitignore"), "/target\n");
+    commit_all(&wt, "ignore resolved target");
     let gate_ok = json_stdout(&xqua(
         &home,
         &wt,
@@ -734,6 +740,10 @@ fn test_gate1_containment_root_and_session_binding() {
     ));
     assert_eq!(gate_ok["ok"], true, "gate_ok: {gate_ok}");
     assert_eq!(gate_ok["data"]["exit"], 0);
+    assert!(
+        !wt.join("crates/gpui/target").exists(),
+        "gate must not create crates/gpui/target when [build].target-dir = \"../../target\""
+    );
 
     // 2. Inside active session: in-worktree --manifest-path succeeds with zero external_path_deps.
     let in_sess_check = json_stdout(&xqua(

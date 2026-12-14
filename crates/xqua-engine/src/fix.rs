@@ -771,6 +771,7 @@ mod tests {
             sandbox: "off".to_string(),
             uplifted_bins: Vec::new(),
             uplifted_artifacts: None,
+            target_dir: PathBuf::new(),
             rustc: PathBuf::new(),
             diagnostics: DiagnosticsReport {
                 total_raw: errors + warnings,

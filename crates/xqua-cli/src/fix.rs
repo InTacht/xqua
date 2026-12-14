@@ -226,7 +226,8 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &FixArgs, cwd: &Path) -> Resul
             )?;
             let cas = Cas::new(home, host);
             let config = home.config(host)?;
-            let plan = xqua_engine::plan(host, home, &cas, &ctx, &engine_args, &config)?;
+            let plan =
+                xqua_engine::plan_with_cwd(host, home, &cas, &ctx, &engine_args, &config, cwd)?;
             let progress = xqua_engine::resolve_progress_level(
                 engine_args.progress(),
                 engine_args.quiet(),

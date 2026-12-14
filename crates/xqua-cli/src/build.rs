@@ -506,7 +506,7 @@ pub fn execute_bridge(
     let root = ctx.root.clone();
     let checkout_id = ctx.checkout_id.clone();
     let cas = Cas::new(home, host);
-    let plan = xqua_bridge::plan(host, home, &cas, &ctx, args)?;
+    let plan = xqua_bridge::plan_with_cwd(host, home, &cas, &ctx, args, cwd)?;
 
     let actor = actor_for(context);
     let subject = subject_for(context);
@@ -576,6 +576,9 @@ pub fn execute_bridge(
         }
     };
     let spec = prepared.action_spec(inputs);
+    let containment = (ctx.session.is_some() || purpose == Purpose::Gate).then_some(root.as_path());
+    xqua_bridge::validate_target_dir_chain(containment, &bridge_paths.1, &bridge_paths.1, true)
+        .map_err(failed)?;
     for path in [
         &bridge_paths.0,
         &bridge_paths.1,
@@ -589,6 +592,8 @@ pub fn execute_bridge(
             )
         })?;
     }
+    xqua_bridge::validate_target_dir_chain(containment, &bridge_paths.1, &bridge_paths.1, true)
+        .map_err(failed)?;
     let config = home.config(host)?;
     let mut scheduler = Scheduler::new(home, host, Budget::from_config(&config));
     if let Ok(exe) = std::env::current_exe() {
@@ -770,6 +775,8 @@ pub struct EngineDone {
     pub root: PathBuf,
     /// The canonical Cargo workspace root for this run.
     pub workspace_root: PathBuf,
+    /// Effective target directory resolved for this run.
+    pub target_dir: PathBuf,
     /// Runnable test targets selected in the unit graph (for `xqua test --affected`).
     pub selected_test_targets: Vec<xqua_engine::AffectedTarget>,
     /// Checkable targets selected in the unit graph (for `xqua check|clippy --affected`).
@@ -862,8 +869,9 @@ pub fn execute_engine_with_read_patch(
     let root = ctx.root.clone();
     let cas = Cas::new(home, host);
     let config = home.config(host)?;
-    let plan = xqua_engine::plan(host, home, &cas, &ctx, args, &config)?;
+    let plan = xqua_engine::plan_with_cwd(host, home, &cas, &ctx, args, &config, cwd)?;
     let workspace_root = plan.workspace_root().to_path_buf();
+    let target_dir = plan.target_dir().to_path_buf();
     let enginekey = plan.enginekey().to_string();
     let actor = actor_for(context);
     let subject = subject_for(context);
@@ -1055,6 +1063,7 @@ pub fn execute_engine_with_read_patch(
         enginekey,
         root,
         workspace_root,
+        target_dir,
         selected_test_targets,
         selected_check_targets,
         network,
@@ -1342,6 +1351,7 @@ pub fn engine_value(done: &EngineDone, evidence: &str) -> Value {
         "receipt": run.receipt,
         "receipt_path": run.receipt_path,
         "enginekey": done.enginekey,
+        "target_dir": done.target_dir,
         "units": run.units.len(),
         "executed": run.executed,
         "fresh": run.fresh,
@@ -1780,7 +1790,7 @@ fn run_engine_affected(
         )?;
         let cas = Cas::new(home, host);
         let config = home.config(host)?;
-        let plan = xqua_engine::plan(host, home, &cas, &ctx, args, &config)?;
+        let plan = xqua_engine::plan_with_cwd(host, home, &cas, &ctx, args, &config, &cwd)?;
         let progress = xqua_engine::resolve_progress_level(
             args.progress(),
             args.quiet(),

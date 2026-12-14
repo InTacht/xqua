@@ -831,12 +831,7 @@ pub(crate) fn compile(
         xqua_os::env_upsert(
             &mut env,
             "CARGO_TARGET_TMPDIR",
-            plan.inputs
-                .workspace_root
-                .join("target")
-                .join("tmp")
-                .to_string_lossy()
-                .into_owned(),
+            plan.target_dir().join("tmp").to_string_lossy().into_owned(),
         );
     }
     if let Some(run) = own_run {
@@ -1137,12 +1132,7 @@ pub(crate) fn test_binary_env(
         xqua_os::env_upsert(
             &mut env,
             "CARGO_TARGET_TMPDIR",
-            plan.inputs
-                .workspace_root
-                .join("target")
-                .join("tmp")
-                .to_string_lossy()
-                .into_owned(),
+            plan.target_dir().join("tmp").to_string_lossy().into_owned(),
         );
         insert_bin_exes(plan, m, active_features, &mut env);
     }
@@ -1316,18 +1306,36 @@ mod tests {
             }),
         );
         let root = kit.root.clone();
+        let ctx = BridgeContext {
+            root: root.clone(),
+            cwd_rel: RelPath::parse(".").unwrap(),
+            checkout_id: "0".repeat(32),
+            session: None,
+            purpose,
+        };
+        let home_root = root.join(".fake-home");
+        let target_dir = xqua_bridge::resolve_target_dir(
+            &xqua_os::Host::real(),
+            &xqua_bridge::TargetDirRequest {
+                cli_target_dir: args.target_dir(),
+                env: xqua_bridge::TargetDirEnv::GateEmpty,
+                configs: &[],
+                caller_cwd: &root,
+                workspace_root: &root,
+                ctx_root: &root,
+                home_root: &home_root,
+                policy: xqua_bridge::PathPolicy::for_native(&ctx),
+                in_session_or_gate: purpose == Purpose::Gate,
+            },
+        )
+        .expect("test_plan target_dir");
+        let containment_root = (purpose == Purpose::Gate).then(|| root.clone());
         let clippy_driver = (args.mode == crate::Mode::Clippy)
             .then(|| PathBuf::from("/toolchain/bin/clippy-driver"));
         EnginePlan {
             args,
             manifest_dir: None,
-            ctx: BridgeContext {
-                root: root.clone(),
-                cwd_rel: RelPath::parse(".").unwrap(),
-                checkout_id: "0".repeat(32),
-                session: None,
-                purpose,
-            },
+            ctx,
             inputs: PlanInputs {
                 workspace_root: root.clone(),
                 toolchain_ceiling: root.clone(),
@@ -1399,6 +1407,8 @@ mod tests {
             write_plan_cache: false,
             cfgs_digest: String::new(),
             read_patch: xqua_os::ReadPatchMode::Auto,
+            target_dir,
+            containment_root,
         }
     }
 

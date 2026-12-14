@@ -241,6 +241,11 @@ pub(crate) fn write(
             "workspace_root".into(),
             json!(plan.inputs.workspace_root.to_string_lossy()),
         );
+        map.insert(
+            "target_dir".into(),
+            json!(plan.target_dir().to_string_lossy()),
+        );
+        map.insert("target_dir_source".into(), json!(plan.target_dir_source()));
         map.insert("external_path_deps".into(), json!(facts.external_path_deps));
         if let Some(why_rerun) = facts.why_rerun {
             map.insert("why_rerun".into(), json!(why_rerun));
@@ -260,8 +265,8 @@ pub(crate) fn write(
         .map_err(|e| Error::from_io("engine.receipt", e))?;
     let mut notes = Vec::new();
     let config = home.config(host)?;
-    let target_dir = plan.inputs.workspace_root.join("target");
-    let target_bytes = tree_bytes(&target_dir);
+    let target_dir = plan.target_dir();
+    let target_bytes = tree_bytes(target_dir);
     if target_bytes > config.build_target_budget_bytes {
         notes.push(Note {
             kind: "build.target_over_budget",

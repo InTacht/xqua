@@ -461,17 +461,31 @@ pub(crate) fn run(
             fallback_stderr: String::new(),
         });
     }
-    // Flush any deferred WAL journal frames on the coordinator thread before
-    // creating target/tmp or spawning any worker/signal threads.
-    host.barrier()?;
     let needs_tmp = !graph.doctests.is_empty()
         || test_units
             .iter()
             .any(|&u| matches!(graph.units[u].key.target, Target::Test(_)));
+    let tmp = plan.target_dir().join("tmp");
     if needs_tmp {
-        let tmp = plan.inputs.workspace_root.join("target/tmp");
+        xqua_bridge::validate_target_dir_chain(
+            plan.containment_root(),
+            plan.target_dir(),
+            &tmp,
+            true,
+        )?;
+    }
+    // Flush any deferred WAL journal frames on the coordinator thread before
+    // creating target/tmp or spawning any worker/signal threads.
+    host.barrier()?;
+    if needs_tmp {
         std::fs::create_dir_all(&tmp)
             .map_err(|e| Error::invariant("engine.test_io", e.to_string()))?;
+        xqua_bridge::validate_target_dir_chain(
+            plan.containment_root(),
+            plan.target_dir(),
+            &tmp,
+            true,
+        )?;
     }
 
     let mut suites = Vec::with_capacity(test_units.len());

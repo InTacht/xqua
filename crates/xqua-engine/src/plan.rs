@@ -10,7 +10,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use xqua_bridge::{BridgeContext, ConfigFile, PathPolicy, PlanInputs, PlanOptions, Purpose};
+use xqua_bridge::{
+    BridgeContext, ConfigFile, PathPolicy, PlanInputs, PlanOptions, Purpose, ResolvedTargetDir,
+    TargetDirEnv, TargetDirRequest, TargetDirSource, resolve_target_dir,
+};
 use xqua_build::{Budget, IN_ACTION_ENV, default_env};
 use xqua_cas::{
     Cas,
@@ -103,6 +106,10 @@ pub struct EnginePlan {
     pub(crate) cfgs_digest: String,
     /// Effective ReadPatch verification mode (`args.read_patch` or `config.build_read_patch`).
     pub(crate) read_patch: ReadPatchMode,
+    /// Validated effective target directory.
+    pub(crate) target_dir: ResolvedTargetDir,
+    /// Canonical containment root when `ctx.session.is_some() || ctx.purpose == Purpose::Gate`.
+    pub(crate) containment_root: Option<PathBuf>,
 }
 
 impl EnginePlan {
@@ -161,10 +168,25 @@ impl EnginePlan {
         self.read_patch
     }
 
-    /// Uplift directory: `<ws_root>/target/<target>/<profile-dir>` when `--target`
-    /// was explicitly passed, else `<ws_root>/target/<profile-dir>`.
+    /// Effective target directory.
+    pub fn target_dir(&self) -> &Path {
+        self.target_dir.path()
+    }
+
+    /// How `target_dir` was resolved.
+    pub fn target_dir_source(&self) -> TargetDirSource {
+        self.target_dir.source()
+    }
+
+    /// Canonical containment root in session or gate mode (`None` in standalone dev).
+    pub fn containment_root(&self) -> Option<&Path> {
+        self.containment_root.as_deref()
+    }
+
+    /// Uplift directory: `<target_dir>/<target>/<profile-dir>` when `--target`
+    /// was explicitly passed, else `<target_dir>/<profile-dir>`.
     pub fn target_profile_dir(&self) -> PathBuf {
-        let target_dir = self.inputs.workspace_root.join("target");
+        let target_dir = self.target_dir.path();
         if self.explicit_target {
             target_dir.join(&self.target).join(self.profile.dir())
         } else {
@@ -218,7 +240,7 @@ impl EnginePlan {
     }
 }
 
-fn canon_simplified(host: &Host<'_>, path: &Path) -> PathBuf {
+pub(crate) fn canon_simplified(host: &Host<'_>, path: &Path) -> PathBuf {
     let resolved = host
         .fs
         .canonicalize(path)
@@ -296,6 +318,22 @@ pub fn plan(
     args: &EngineArgs,
     config: &Config,
 ) -> Result<EnginePlan> {
+    let caller_cwd = ctx.root.join(ctx.cwd_rel.as_str());
+    plan_with_cwd(host, home, cas, ctx, args, config, &caller_cwd)
+}
+
+/// Plan one engine run with an explicit caller working directory (used for
+/// relative `--target-dir` and `CARGO_TARGET_DIR` in Dev runs; ignored in
+/// `Purpose::Gate`, which always anchors at `canon(ctx.root)`). Holds no lock.
+pub fn plan_with_cwd(
+    host: &Host<'_>,
+    home: &Home,
+    cas: &Cas<'_>,
+    ctx: &BridgeContext,
+    args: &EngineArgs,
+    config: &Config,
+    caller_cwd: &Path,
+) -> Result<EnginePlan> {
     if std::env::var_os(IN_ACTION_ENV).is_some() {
         return Err(refuse(
             "conformance.nested_engine",
@@ -325,13 +363,16 @@ pub fn plan(
             format!("cannot execute tests for non-host target `{target}`"),
         ));
     }
+    let canon_ctx_root = canon_simplified(host, &ctx.root);
+    let effective_cwd = match ctx.purpose {
+        Purpose::Gate => canon_ctx_root.clone(),
+        Purpose::Dev => caller_cwd.to_path_buf(),
+    };
     let validated_manifest_path = if let Some(raw) = &args.manifest_path {
-        let base = match ctx.purpose {
-            Purpose::Gate => ctx.root.clone(),
-            Purpose::Dev => ctx.root.join(ctx.cwd_rel.as_str()),
-        };
         Some(xqua_eco_rust::manifest::resolve_manifest_path(
-            host, &base, raw,
+            host,
+            &effective_cwd,
+            raw,
         )?)
     } else {
         None
@@ -357,6 +398,7 @@ pub fn plan(
     let options = PlanOptions {
         manifest_path: validated_manifest_path,
         path_policy,
+        caller_cwd: Some(effective_cwd.clone()),
     };
     let mut inputs = xqua_bridge::plan_inputs_with_options(host, home, cas, ctx, reuse, &options)?;
     let mut process_env: BTreeMap<String, String> = BTreeMap::new();
@@ -385,26 +427,31 @@ pub fn plan(
     let default_env = default_env(&BTreeMap::new());
     // The cargo home config cargo itself would load for this
     // environment, under the same deny rules as the repository's.
-    let cargo_home = xqua_os::env_get(&caller_env, "CARGO_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            xqua_os::env_get(&default_env, "HOME")
-                .filter(|home| !home.is_empty())
-                .or_else(|| {
-                    cfg!(windows)
-                        .then(|| xqua_os::env_get(&default_env, "USERPROFILE"))
-                        .flatten()
-                        .filter(|home| !home.is_empty())
-                })
-                .map(|home| Path::new(home).join(".cargo"))
-        });
-    let home_configs = match cargo_home {
-        Some(dir) => xqua_bridge::scan_cargo_home(host, &dir)?
-            .into_iter()
-            .filter(|config| !inputs.configs.iter().any(|seen| seen.path == config.path))
-            .collect(),
-        None => Vec::new(),
+    // Gates never load caller $CARGO_HOME configs.
+    let home_configs = if ctx.purpose == Purpose::Gate {
+        Vec::new()
+    } else {
+        let cargo_home = xqua_os::env_get(&caller_env, "CARGO_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                xqua_os::env_get(&default_env, "HOME")
+                    .filter(|home| !home.is_empty())
+                    .or_else(|| {
+                        cfg!(windows)
+                            .then(|| xqua_os::env_get(&default_env, "USERPROFILE"))
+                            .flatten()
+                            .filter(|home| !home.is_empty())
+                    })
+                    .map(|home| Path::new(home).join(".cargo"))
+            });
+        match cargo_home {
+            Some(dir) => xqua_bridge::scan_cargo_home(host, &dir)?
+                .into_iter()
+                .filter(|config| !inputs.configs.iter().any(|seen| seen.path == config.path))
+                .collect(),
+            None => Vec::new(),
+        }
     };
     if !home_configs.is_empty() {
         inputs.configs.extend(home_configs.iter().cloned());
@@ -423,11 +470,34 @@ pub fn plan(
                 .collect::<Vec<_>>(),
         );
     }
-    let (host_cfgs, sysroot) = probe_cfg(host, home, &inputs, None)?;
+    let in_session_or_gate = ctx.session.is_some() || ctx.purpose == Purpose::Gate;
+    let containment_root = in_session_or_gate.then_some(canon_ctx_root);
+    let target_dir = resolve_target_dir(
+        host,
+        &TargetDirRequest {
+            cli_target_dir: args.target_dir.as_deref(),
+            env: TargetDirEnv::for_purpose(ctx.purpose, &caller_env),
+            configs: &inputs.configs,
+            caller_cwd: &effective_cwd,
+            workspace_root: &inputs.workspace_root,
+            ctx_root: &ctx.root,
+            home_root: home.root(),
+            policy: path_policy,
+            in_session_or_gate,
+        },
+    )?;
+    let (host_cfgs, sysroot) =
+        probe_cfg(host, home, &inputs.toolchain, &inputs.workspace_root, None)?;
     let target_cfgs = if target == HOST_TRIPLE {
         host_cfgs.clone()
     } else {
-        let (cfgs, _) = probe_cfg(host, home, &inputs, Some(&target))?;
+        let (cfgs, _) = probe_cfg(
+            host,
+            home,
+            &inputs.toolchain,
+            &inputs.workspace_root,
+            Some(&target),
+        )?;
         verify_target_std(host, &sysroot, &target)?;
         cfgs
     };
@@ -527,6 +597,8 @@ pub fn plan(
         write_plan_cache,
         cfgs_digest,
         read_patch,
+        target_dir,
+        containment_root,
     })
 }
 
@@ -674,27 +746,28 @@ pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Re
 /// `rustc --print=sysroot --print=cfg [--target <triple>]`, cached per
 /// toolchain and target with `debug_assertions` removed (it is profile
 /// dependent).
-fn probe_cfg(
+pub(crate) fn probe_cfg(
     host: &Host<'_>,
     home: &Home,
-    inputs: &PlanInputs,
+    toolchain: &xqua_eco_rust::toolchain::ResolvedToolchain,
+    cwd: &Path,
     triple: Option<&str>,
 ) -> Result<(Vec<Cfg>, PathBuf)> {
     let effective = triple.unwrap_or(HOST_TRIPLE);
     let cache = home
         .path("build/engine/cfg")
-        .join(format!("{}-{effective}.txt", inputs.toolchain.identity.id));
+        .join(format!("{}-{effective}.txt", toolchain.identity.id));
     let text = match host.fs.read(&cache) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(_) => {
-            let mut cmd = std::process::Command::new(&inputs.toolchain.rustc);
+            let mut cmd = std::process::Command::new(&toolchain.rustc);
             cmd.args(["--print=sysroot", "--print=cfg"]);
             if let Some(target) = triple {
                 cmd.args(["--target", target]);
             }
             cmd.env_clear()
                 .envs(default_env(&BTreeMap::new()))
-                .current_dir(&inputs.workspace_root);
+                .current_dir(cwd);
             let output = xqua_os::spawn_probe(&mut cmd)
                 .map_err(|e| Error::from_io("engine.rustc_cfg", e))?;
             if !output.status.success() {
@@ -1149,48 +1222,9 @@ fn load_packages(
             if (entry.kind == BuildDepKind::Dev && !allow_dev) || !(ok_target || ok_host) {
                 continue;
             }
-            let mut candidates: Vec<usize> = lock_deps
-                .iter()
-                .filter(|id| id.name == entry.package)
-                .filter_map(|id| {
-                    lock.packages.iter().position(|pkg| {
-                        pkg.name == id.name
-                            && id
-                                .version
-                                .as_ref()
-                                .is_none_or(|v| *v == pkg.version.to_string())
-                            && id
-                                .source
-                                .as_ref()
-                                .is_none_or(|s| Some(s) == pkg.source.as_ref())
-                    })
-                })
-                .collect();
-            candidates.sort();
-            candidates.dedup();
-            if entry.path.is_some() {
-                candidates.retain(|&c| lock.packages[c].source.is_none());
-            } else {
-                candidates.retain(|&c| lock.packages[c].source.is_some());
-            }
-            if candidates.len() > 1
-                && let Some(req) = &entry.version_req
-            {
-                candidates.retain(|&c| req.matches(&lock.packages[c].version));
-            }
-            let resolved = match candidates.as_slice() {
-                [] => None,
-                [one] => Some(*one),
-                _ => {
-                    return Err(mismatch(format!(
-                        "`{}` matches {} Cargo.lock entries for `{}`",
-                        packages[p].manifest.name,
-                        candidates.len(),
-                        entry.package
-                    )));
-                }
-            };
-            let Some(dep_lidx) = resolved else {
+            let Some(dep_lidx) =
+                match_lock_dep(lock, lock_deps, &packages[p].manifest.name, &entry)?
+            else {
                 continue;
             };
             let dep = match by_lock.get(&dep_lidx) {
@@ -1209,6 +1243,55 @@ fn load_packages(
         }
     }
     Ok(packages)
+}
+
+pub(crate) fn match_lock_dep(
+    lock: &xqua_eco_rust::CargoLock,
+    lock_deps: &[xqua_eco_rust::PackageId],
+    pkg_name: &str,
+    entry: &xqua_eco_rust::build_manifest::BuildDep,
+) -> Result<Option<usize>> {
+    let mut candidates: Vec<usize> = lock_deps
+        .iter()
+        .filter(|id| id.name == entry.package)
+        .filter_map(|id| {
+            lock.packages.iter().position(|pkg| {
+                pkg.name == id.name
+                    && id
+                        .version
+                        .as_ref()
+                        .is_none_or(|v| *v == pkg.version.to_string())
+                    && id
+                        .source
+                        .as_ref()
+                        .is_none_or(|s| Some(s) == pkg.source.as_ref())
+            })
+        })
+        .collect();
+    candidates.sort();
+    candidates.dedup();
+    if entry.path.is_some() {
+        candidates.retain(|&c| lock.packages[c].source.is_none());
+    } else {
+        candidates.retain(|&c| lock.packages[c].source.is_some());
+    }
+    if candidates.len() > 1
+        && let Some(req) = &entry.version_req
+    {
+        candidates.retain(|&c| req.matches(&lock.packages[c].version));
+    }
+    match candidates.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(*one)),
+        _ => Err(refuse(
+            "conformance.lock_mismatch",
+            format!(
+                "`{pkg_name}` matches {} Cargo.lock entries for `{}`",
+                candidates.len(),
+                entry.package
+            ),
+        )),
+    }
 }
 
 /// cargo 1.97.1's package selection and feature requests.

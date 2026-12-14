@@ -106,6 +106,7 @@ pub struct EngineArgs {
     pub(crate) quiet: bool,
     pub(crate) progress: ProgressMode,
     pub(crate) manifest_path: Option<PathBuf>,
+    pub(crate) target_dir: Option<PathBuf>,
     pub(crate) why_rerun: bool,
     pub(crate) argv: Vec<String>,
     /// Enforce that the resolved build graph selects exactly one root binary.
@@ -192,6 +193,7 @@ impl EngineArgs {
             quiet: false,
             progress: ProgressMode::Auto,
             manifest_path: None,
+            target_dir: None,
             why_rerun: false,
             argv,
             single_bin: true,
@@ -308,6 +310,7 @@ impl EngineArgs {
             quiet,
             progress,
             manifest_path: None,
+            target_dir: None,
             why_rerun: false,
             argv,
             single_bin: false,
@@ -367,40 +370,53 @@ impl EngineArgs {
         self.manifest_path.as_deref()
     }
 
+    /// Optional `--target-dir`.
+    pub fn target_dir(&self) -> Option<&Path> {
+        self.target_dir.as_deref()
+    }
+
     /// Set `--manifest-path`, inserting or replacing `--manifest-path <path>`
     /// before `--` in `argv`.
     pub fn set_manifest_path(&mut self, path: PathBuf) {
-        let sep_pos = self
-            .argv
-            .iter()
-            .position(|t| t == "--")
-            .unwrap_or(self.argv.len());
-        let tail = self.argv.split_off(sep_pos);
-        let mut head = Vec::with_capacity(self.argv.len() + 2);
-        let mut i = 0;
-        while i < self.argv.len() {
-            if self.argv[i] == "--manifest-path" {
-                i += if i + 1 < self.argv.len() { 2 } else { 1 };
-                continue;
-            }
-            if self.argv[i].starts_with("--manifest-path=") {
-                i += 1;
-                continue;
-            }
-            head.push(std::mem::take(&mut self.argv[i]));
-            i += 1;
-        }
-        head.push("--manifest-path".to_string());
-        head.push(path.to_string_lossy().into_owned());
-        head.extend(tail);
-        self.argv = head;
+        upsert_argv_flag(&mut self.argv, "--manifest-path", &path);
         self.manifest_path = Some(path);
+    }
+
+    /// Set `--target-dir`, inserting or replacing `--target-dir <path>`
+    /// before `--` in `argv`.
+    pub fn set_target_dir(&mut self, path: PathBuf) {
+        upsert_argv_flag(&mut self.argv, "--target-dir", &path);
+        self.target_dir = Some(path);
     }
 
     /// The argv as given, `xqua` first.
     pub fn argv(&self) -> &[String] {
         &self.argv
     }
+}
+
+fn upsert_argv_flag(argv: &mut Vec<String>, flag: &str, path: &Path) {
+    let sep_pos = argv.iter().position(|t| t == "--").unwrap_or(argv.len());
+    let tail = argv.split_off(sep_pos);
+    let eq_prefix = format!("{flag}=");
+    let mut head = Vec::with_capacity(argv.len() + 2);
+    let mut i = 0;
+    while i < argv.len() {
+        if argv[i] == flag {
+            i += if i + 1 < argv.len() { 2 } else { 1 };
+            continue;
+        }
+        if argv[i].starts_with(&eq_prefix) {
+            i += 1;
+            continue;
+        }
+        head.push(std::mem::take(&mut argv[i]));
+        i += 1;
+    }
+    head.push(flag.to_string());
+    head.push(path.to_string_lossy().into_owned());
+    head.extend(tail);
+    *argv = head;
 }
 
 fn unsupported(token: &str) -> Error {
@@ -487,6 +503,7 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         quiet: false,
         progress: ProgressMode::Auto,
         manifest_path: None,
+        target_dir: None,
         why_rerun: false,
         argv: argv.to_vec(),
         single_bin: false,
@@ -600,6 +617,16 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
                 }
                 set_manifest_path_arg(&mut args, &raw)?;
             }
+            "--target-dir" => {
+                if args.target_dir.is_some() {
+                    return Err(unsupported("--target-dir"));
+                }
+                let raw = value(&mut index, token)?;
+                if raw == "--" {
+                    return Err(unsupported("--target-dir without a value"));
+                }
+                set_target_dir_arg(&mut args, &raw)?;
+            }
             _ => {
                 if let Some(name) = token.strip_prefix("--package=") {
                     args.packages.push(name.to_string());
@@ -619,6 +646,8 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
                     set_target(&mut args, triple)?;
                 } else if let Some(raw) = token.strip_prefix("--manifest-path=") {
                     set_manifest_path_arg(&mut args, raw)?;
+                } else if let Some(raw) = token.strip_prefix("--target-dir=") {
+                    set_target_dir_arg(&mut args, raw)?;
                 } else if let Some(raw) = token.strip_prefix("--progress=") {
                     if progress_set {
                         return Err(unsupported("--progress"));
@@ -820,6 +849,15 @@ fn set_manifest_path_arg(args: &mut EngineArgs, raw: &str) -> Result<()> {
     Ok(())
 }
 
+fn set_target_dir_arg(args: &mut EngineArgs, raw: &str) -> Result<()> {
+    if args.target_dir.is_some() {
+        return Err(unsupported("--target-dir"));
+    }
+    let path = xqua_bridge::validate_target_dir_raw(raw)?;
+    args.target_dir = Some(path);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -858,7 +896,6 @@ mod tests {
             "--examples",
             "--benches",
             "--message-format",
-            "--target-dir",
             "--config",
             "-Z",
             "+nightly",
@@ -1599,5 +1636,63 @@ mod tests {
         )
         .unwrap();
         assert!(!fix_args.why_rerun());
+    }
+
+    #[test]
+    fn test_engine_argv_target_dir() {
+        let args = parse_engine_argv(&argv("xqua build --target-dir out/custom"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(args.target_dir(), Some(Path::new("out/custom")));
+
+        let eq = parse_engine_argv(&argv("xqua clippy --target-dir=out/clippy -- -D warnings"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(eq.target_dir(), Some(Path::new("out/clippy")));
+
+        for bad in [
+            "xqua build --target-dir",
+            "xqua test --target-dir -- --nocapture",
+            "xqua build --target-dir a --target-dir b",
+            "xqua build --target-dir a --target-dir=b",
+            "xqua build --target-dir=a --target-dir=b",
+        ] {
+            let err = parse_engine_argv(&argv(bad)).unwrap_err();
+            assert_eq!(err.code, "conformance.argv_unsupported", "{bad}");
+            assert_eq!(err.exit, 2);
+        }
+
+        for invalid in ["xqua build --target-dir=", "xqua build --target-dir a\0b"] {
+            let tokens: Vec<String> = invalid.split(' ').map(str::to_string).collect();
+            let err = parse_engine_argv(&tokens).unwrap_err();
+            assert_eq!(err.code, "target_dir.path_invalid", "{invalid}");
+            assert_eq!(err.exit, 1);
+        }
+        let empty = vec![
+            "xqua".to_string(),
+            "build".to_string(),
+            "--target-dir".to_string(),
+            String::new(),
+        ];
+        let err = parse_engine_argv(&empty).unwrap_err();
+        assert_eq!(err.code, "target_dir.path_invalid");
+        assert_eq!(err.exit, 1);
+
+        let mut updated = parse_engine_argv(&argv("xqua test --target-dir=old/dir -- --nocapture"))
+            .unwrap()
+            .unwrap();
+        updated.set_target_dir(PathBuf::from("/new/dir"));
+        assert_eq!(updated.target_dir(), Some(Path::new("/new/dir")));
+        assert_eq!(
+            updated.argv(),
+            [
+                "xqua",
+                "test",
+                "--target-dir",
+                "/new/dir",
+                "--",
+                "--nocapture"
+            ]
+        );
     }
 }

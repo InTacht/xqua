@@ -35,6 +35,7 @@ mod gc;
 mod plan;
 pub mod plan_cache;
 mod receipt;
+pub mod target_dir;
 mod trash;
 mod vendor;
 mod vendor_stat;
@@ -43,16 +44,23 @@ mod vendor_stat;
 mod tests;
 
 pub use argv::{BridgeArgs, parse_bridge_argv};
-pub use config::{ConfigFile, EnvEntry, LinksOverride, scan_cargo_home};
+pub use config::{
+    ConfigFile, EnvEntry, LinksOverride, TargetDirConfig, scan_bounded, scan_cargo_home,
+    scan_for_dir,
+};
 pub use gc::{
     BridgeCleanArea, BridgeCleanReport, Keep, build_dir_bytes, clean_bridge,
     preflight as gc_preflight, preflight_gc, trash_dir,
 };
 pub use plan::{
     ClippyTool, PathPolicy, Plan, PlanInputs, PlanOptions, plan, plan_inputs, plan_inputs_with,
-    plan_inputs_with_options,
+    plan_inputs_with_options, plan_with_cwd,
 };
 pub use receipt::{Prepared, Receipt, prepare};
+pub use target_dir::{
+    ResolvedTargetDir, TargetDirEnv, TargetDirRequest, TargetDirSource, resolve_target_dir,
+    validate_target_dir_chain, validate_target_dir_raw,
+};
 pub use trash::{purge_trash, remove_tree, trash_now, tree_bytes};
 pub use vendor::{
     VendorHold, VendorPhase, VendorProgress, Verify as VendorVerify, hold_vendor,

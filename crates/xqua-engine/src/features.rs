@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use xqua_eco_rust::build_manifest::{BuildDepKind, BuildManifest, FeatureValue};
 use xqua_os::{Error, Result};
 
-use crate::graph::Package;
+use crate::graph::{Package, PlatformFilter};
 
 /// The activated features and optional dependencies.
 #[derive(Debug, Default)]
@@ -43,6 +43,53 @@ impl FeatureMap {
             && pkgs[pkg].dep_platform_ok(dep, host)
             && (!entry.optional || self.optional_on.contains(&(pkg, host, dep)))
     }
+
+    /// True when dependency entry `dep` of `pkg` is active under `filter`.
+    pub(crate) fn dep_active_with(
+        &self,
+        pkgs: &[Package],
+        pkg: usize,
+        host: bool,
+        dep: usize,
+        filter: &PlatformFilter<'_>,
+    ) -> bool {
+        let entry = &pkgs[pkg].manifest.deps[dep];
+        let kind_ok = entry.kind != BuildDepKind::Dev || self.dev_roots.contains(&(pkg, host));
+        pkgs[pkg].dep_pkgs[dep].is_some()
+            && kind_ok
+            && pkgs[pkg].dep_platform_ok_with(dep, host, filter)
+            && (!entry.optional || self.optional_on.contains(&(pkg, host, dep)))
+    }
+
+    /// True when dependency entry `dep` of `pkg` is active in either Normal or
+    /// Host context under `filter`.
+    pub(crate) fn dep_active_in_either(
+        &self,
+        pkgs: &[Package],
+        pkg: usize,
+        dep: usize,
+        filter: &PlatformFilter<'_>,
+    ) -> bool {
+        self.dep_active_with(pkgs, pkg, false, dep, filter)
+            || self.dep_active_with(pkgs, pkg, true, dep, filter)
+    }
+
+    /// Sorted union of active features for `pkg` across Normal and Host maps.
+    pub(crate) fn union_features(&self, pkg: usize) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        if let Some(normal) = self.feats.get(&(pkg, false)) {
+            set.extend(normal.iter().cloned());
+        }
+        if let Some(host) = self.feats.get(&(pkg, true)) {
+            set.extend(host.iter().cloned());
+        }
+        set.into_iter().collect()
+    }
+
+    /// All package indices reached in either Normal or Host map.
+    pub(crate) fn reached_packages(&self) -> BTreeSet<usize> {
+        self.reached.iter().map(|&(pkg, _)| pkg).collect()
+    }
 }
 
 /// What the caller asked for on one selected member.
@@ -57,6 +104,8 @@ struct Resolver<'a> {
     pkgs: &'a [Package],
     map: FeatureMap,
     include_dev: bool,
+    filter: Option<&'a PlatformFilter<'a>>,
+    v1_unified: bool,
     /// Tracks `(pkg, host)` pairs whose non-optional dev-deps have been activated.
     dev_activated: BTreeSet<(usize, bool)>,
     /// Weak `dep?/feat` waiting for the dependency to activate.
@@ -69,13 +118,49 @@ pub(crate) fn resolve(
     roots: &[(usize, Request)],
     include_dev: bool,
 ) -> Result<FeatureMap> {
+    resolve_inner(pkgs, roots, include_dev, None, false)
+}
+
+/// Resolve features using an explicit [`PlatformFilter`] (supporting multi-target
+/// union and unfiltered resolution).
+#[cfg(test)]
+pub(crate) fn resolve_with_filter(
+    pkgs: &[Package],
+    roots: &[(usize, Request)],
+    include_dev: bool,
+    filter: &PlatformFilter<'_>,
+) -> Result<FeatureMap> {
+    resolve_inner(pkgs, roots, include_dev, Some(filter), false)
+}
+
+/// Resolve features under Cargo V1-unified unfiltered semantics (single feature
+/// set per package across Normal, Build, Dev, and all `[target.<expr>]` edges).
+pub(crate) fn resolve_v1_unfiltered(
+    pkgs: &[Package],
+    roots: &[(usize, Request)],
+    include_dev: bool,
+) -> Result<FeatureMap> {
+    resolve_inner(pkgs, roots, include_dev, Some(&PlatformFilter::All), true)
+}
+
+fn resolve_inner(
+    pkgs: &[Package],
+    roots: &[(usize, Request)],
+    include_dev: bool,
+    filter: Option<&PlatformFilter<'_>>,
+    v1_unified: bool,
+) -> Result<FeatureMap> {
     let mut dev_roots = BTreeSet::new();
     if include_dev {
         for (pkg, _) in roots {
-            let host = pkgs[*pkg].is_proc_macro();
-            dev_roots.insert((*pkg, host));
-            if host {
+            if v1_unified {
                 dev_roots.insert((*pkg, false));
+            } else {
+                let host = pkgs[*pkg].is_proc_macro();
+                dev_roots.insert((*pkg, host));
+                if host {
+                    dev_roots.insert((*pkg, false));
+                }
             }
         }
     }
@@ -86,11 +171,17 @@ pub(crate) fn resolve(
             ..FeatureMap::default()
         },
         include_dev,
+        filter,
+        v1_unified,
         dev_activated: BTreeSet::new(),
         pending_weak: BTreeMap::new(),
     };
     for (pkg, request) in roots {
-        let host = pkgs[*pkg].is_proc_macro();
+        let host = if v1_unified {
+            false
+        } else {
+            pkgs[*pkg].is_proc_macro()
+        };
         let mut values = request.features.clone();
         if request.all {
             for name in pkgs[*pkg].manifest.features.keys() {
@@ -121,7 +212,7 @@ pub(crate) fn resolve(
             }
         }
         resolver.activate_pkg(*pkg, host, &values, request.default)?;
-        if include_dev && host {
+        if !v1_unified && include_dev && host {
             resolver.activate_pkg(*pkg, false, &values, request.default)?;
         }
     }
@@ -143,6 +234,21 @@ pub(crate) fn is_implicit_optional_feature(manifest: &BuildManifest, name: &str)
 }
 
 impl Resolver<'_> {
+    fn dep_platform_ok(&self, pkg: usize, dep: usize, host: bool) -> bool {
+        match self.filter {
+            None => self.pkgs[pkg].dep_platform_ok(dep, host),
+            Some(filter) => self.pkgs[pkg].dep_platform_ok_with(dep, host, filter),
+        }
+    }
+
+    fn dep_host(&self, host: bool, kind: BuildDepKind, target: usize) -> bool {
+        if self.v1_unified {
+            false
+        } else {
+            host || kind == BuildDepKind::Build || self.pkgs[target].is_proc_macro()
+        }
+    }
+
     fn activate_pkg(
         &mut self,
         pkg: usize,
@@ -182,7 +288,7 @@ impl Resolver<'_> {
         let dev_allowed = self.include_dev && self.map.dev_roots.contains(&(pkg, host));
         let Some(target) = self.pkgs[pkg].dep_pkgs[dep] else {
             if (entry.kind != BuildDepKind::Dev || dev_allowed)
-                && self.pkgs[pkg].dep_platform_ok(dep, host)
+                && self.dep_platform_ok(pkg, dep, host)
             {
                 return Err(Error::operational(
                     "conformance.lock_mismatch",
@@ -195,12 +301,11 @@ impl Resolver<'_> {
             return Ok(());
         };
         if (entry.kind == BuildDepKind::Dev && !dev_allowed)
-            || !self.pkgs[pkg].dep_platform_ok(dep, host)
+            || !self.dep_platform_ok(pkg, dep, host)
         {
             return Ok(());
         }
-        let dep_host =
-            host || entry.kind == BuildDepKind::Build || self.pkgs[target].is_proc_macro();
+        let dep_host = self.dep_host(host, entry.kind, target);
         let values: Vec<FeatureValue> = entry
             .features
             .iter()
@@ -260,11 +365,19 @@ impl Resolver<'_> {
                     if entry.optional {
                         let on = self.map.optional_on.contains(&(pkg, host, index));
                         if *weak && !on {
-                            self.pending_weak
-                                .entry((pkg, host, dep.clone()))
-                                .or_default()
-                                .insert(feature.clone());
-                            continue;
+                            if self.v1_unified {
+                                if self.pkgs[pkg].dep_pkgs[index].is_some()
+                                    && self.map.optional_on.insert((pkg, host, index))
+                                {
+                                    self.activate_edge(pkg, host, index)?;
+                                }
+                            } else {
+                                self.pending_weak
+                                    .entry((pkg, host, dep.clone()))
+                                    .or_default()
+                                    .insert(feature.clone());
+                                continue;
+                            }
                         }
                         if !*weak {
                             if self.pkgs[pkg].manifest.features.contains_key(dep) {
@@ -308,12 +421,11 @@ impl Resolver<'_> {
         let entry = &self.pkgs[pkg].manifest.deps[index];
         let (Some(target), true) = (
             self.pkgs[pkg].dep_pkgs[index],
-            self.pkgs[pkg].dep_platform_ok(index, host),
+            self.dep_platform_ok(pkg, index, host),
         ) else {
             return Ok(());
         };
-        let dep_host =
-            host || entry.kind == BuildDepKind::Build || self.pkgs[target].is_proc_macro();
+        let dep_host = self.dep_host(host, entry.kind, target);
         self.activate_pkg(target, dep_host, &[parse_feature(feature)], false)
     }
 
@@ -806,5 +918,76 @@ mod tests {
             );
             assert!(!map.features(hb, false).contains(&"suppressed".to_string()));
         }
+    }
+
+    #[test]
+    fn test_resolve_v1_unfiltered_and_platform_filter() {
+        use xqua_eco_rust::cfg::parse_cfg_list;
+
+        let mut kit = Kit::new("v1-filter");
+        kit.pkg(
+            "app",
+            true,
+            "[features]\n\
+             weak = [\"opt?/y\"]\n\
+             [dependencies]\n\
+             opt = { path = \"../opt\", optional = true }\n\
+             [build-dependencies]\n\
+             opt = { path = \"../opt\", features = [\"bfeat\"] }\n\
+             [target.'cfg(target_os = \"macos\")'.dependencies]\n\
+             mac_only = { path = \"../mac_only\" }\n\
+             [target.'cfg(target_os = \"windows\")'.dependencies]\n\
+             win_only = { path = \"../win_only\" }\n",
+            &[("src/lib.rs", ""), ("build.rs", "fn main() {}\n")],
+        )
+        .pkg("opt", false, "[features]\ny = []\nbfeat = []\n", &[])
+        .pkg(
+            "mac_only",
+            false,
+            "[features]\ndefault = [\"m\"]\nm = []\n",
+            &[],
+        )
+        .pkg("win_only", false, "", &[]);
+
+        let mut pkgs = kit.load();
+        // Wire dep_pkgs even for platform-gated deps so PlatformFilter can filter dynamically.
+        let names: Vec<String> = pkgs.iter().map(|p| p.manifest.name.clone()).collect();
+        for pkg in &mut pkgs {
+            for (idx, entry) in pkg.manifest.deps.iter().enumerate() {
+                pkg.dep_pkgs[idx] = names.iter().position(|n| n == &entry.package);
+            }
+        }
+        let (app, opt, mac_only, win_only) = (
+            find(&pkgs, "app"),
+            find(&pkgs, "opt"),
+            find(&pkgs, "mac_only"),
+            find(&pkgs, "win_only"),
+        );
+
+        let req = vec![(
+            app,
+            Request {
+                features: vec![parse_feature("weak")],
+                default: true,
+                all: false,
+            },
+        )];
+        let v1 = resolve_v1_unfiltered(&pkgs, &req, true).unwrap();
+        assert_eq!(v1.union_features(app), ["weak"]);
+        assert_eq!(v1.union_features(opt), ["bfeat", "y"]);
+        assert_eq!(v1.union_features(mac_only), ["default", "m"]);
+        assert!(v1.reached_packages().contains(&win_only));
+
+        let linux_cfgs = parse_cfg_list("target_os=\"linux\"\ntarget_arch=\"x86_64\"").unwrap();
+        let mac_cfgs = parse_cfg_list("target_os=\"macos\"\ntarget_arch=\"aarch64\"").unwrap();
+        let filter = PlatformFilter::Targets {
+            host_triple: "x86_64-unknown-linux-gnu",
+            host_cfgs: &linux_cfgs,
+            targets: &[("aarch64-apple-darwin".to_string(), mac_cfgs)],
+        };
+        let filtered = resolve_with_filter(&pkgs, &req, true, &filter).unwrap();
+        assert!(filtered.reached_packages().contains(&mac_only));
+        assert!(!filtered.reached_packages().contains(&win_only));
+        assert!(!filtered.dep_active_in_either(&pkgs, app, 3, &filter));
     }
 }

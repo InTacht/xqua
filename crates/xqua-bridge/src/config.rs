@@ -17,6 +17,15 @@ use sha2::{Digest, Sha256};
 use toml_edit::{DocumentMut, Item, TableLike};
 use xqua_os::{Error, Host, Result};
 
+/// A `[build].target-dir` entry parsed from one Cargo config file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TargetDirConfig {
+    /// Raw configured path string (validated non-empty, no NUL).
+    pub value: String,
+    /// Anchor directory for relative paths: parent of `.cargo/`, or `$CARGO_HOME`.
+    pub base: PathBuf,
+}
+
 /// One config file cargo would load.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ConfigFile {
@@ -37,6 +46,17 @@ pub struct ConfigFile {
     /// other than `"warn"`. The bridge passes them to cargo; the engine
     /// refuses them (`conformance.config_refused`).
     pub engine_unsupported: Vec<String>,
+    /// Parsed `[build].target-dir`, when present in this file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_dir: Option<TargetDirConfig>,
+    /// True when loaded from `$CARGO_HOME`.
+    #[serde(skip_serializing)]
+    pub from_cargo_home: bool,
+    /// 0-based precedence rank from `scan` (smaller = higher precedence:
+    /// deepest directory `.cargo/config` < `.cargo/config.toml` < parent ... < `$CARGO_HOME`).
+    /// Excluded from `flags_digest`; `ConfigFile` Vec remains sorted by `path` for digest stability.
+    #[serde(skip_serializing)]
+    pub scan_order: usize,
 }
 
 /// One `[env]` entry: a string, or `{ value, relative, force }`.
@@ -96,17 +116,55 @@ fn refuse(path: &Path, key: &str, why: &str) -> Error {
     )
 }
 
-/// Scan, read, and check every config file cargo would load for a run in
-/// `cwd` with `cargo_home`. Sorted by canonical path.
-pub(crate) fn scan(host: &Host<'_>, cwd: &Path, cargo_home: &Path) -> Result<Vec<ConfigFile>> {
+/// Scan, read, and check every `.cargo/config[.toml]` from `cwd` upward,
+/// optionally bounded at `ceiling` and optionally followed by `cargo_home`.
+pub fn scan_bounded(
+    host: &Host<'_>,
+    cwd: &Path,
+    ceiling: Option<&Path>,
+    cargo_home: Option<&Path>,
+) -> Result<Vec<ConfigFile>> {
+    let canon_ceil = ceiling.map(|c| {
+        host.fs
+            .canonicalize(c)
+            .map(xqua_os::simplify_windows_verbatim)
+            .unwrap_or_else(|_| xqua_eco_rust::manifest::normalize(c))
+    });
     let mut candidates = Vec::new();
     for dir in cwd.ancestors() {
-        candidates.push(dir.join(".cargo").join("config"));
-        candidates.push(dir.join(".cargo").join("config.toml"));
+        let canon_dir = canon_ceil.as_ref().map(|_| {
+            host.fs
+                .canonicalize(dir)
+                .map(xqua_os::simplify_windows_verbatim)
+                .unwrap_or_else(|_| xqua_eco_rust::manifest::normalize(dir))
+        });
+        if let (Some(ceil), Some(cd)) = (canon_ceil.as_deref(), canon_dir.as_deref())
+            && !cd.starts_with(ceil)
+        {
+            break;
+        }
+        candidates.push((dir.join(".cargo").join("config"), false));
+        candidates.push((dir.join(".cargo").join("config.toml"), false));
+        if let (Some(ceil), Some(cd)) = (canon_ceil.as_deref(), canon_dir.as_deref())
+            && cd == ceil
+        {
+            break;
+        }
     }
-    candidates.push(cargo_home.join("config"));
-    candidates.push(cargo_home.join("config.toml"));
+    if let Some(ch) = cargo_home {
+        candidates.push((ch.join("config"), true));
+        candidates.push((ch.join("config.toml"), true));
+    }
     read_checked(host, candidates)
+}
+
+/// Scan directory configs from `dir` upward plus optional `cargo_home`.
+pub fn scan_for_dir(
+    host: &Host<'_>,
+    dir: &Path,
+    cargo_home: Option<&Path>,
+) -> Result<Vec<ConfigFile>> {
+    scan_bounded(host, dir, None, cargo_home)
 }
 
 /// Scan, read, and check a caller's cargo home config (`config` and
@@ -115,14 +173,17 @@ pub(crate) fn scan(host: &Host<'_>, cwd: &Path, cargo_home: &Path) -> Result<Vec
 pub fn scan_cargo_home(host: &Host<'_>, cargo_home: &Path) -> Result<Vec<ConfigFile>> {
     read_checked(
         host,
-        vec![cargo_home.join("config"), cargo_home.join("config.toml")],
+        vec![
+            (cargo_home.join("config"), true),
+            (cargo_home.join("config.toml"), true),
+        ],
     )
 }
 
-fn read_checked(host: &Host<'_>, candidates: Vec<PathBuf>) -> Result<Vec<ConfigFile>> {
+fn read_checked(host: &Host<'_>, candidates: Vec<(PathBuf, bool)>) -> Result<Vec<ConfigFile>> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    for candidate in candidates {
+    for (scan_order, (candidate, from_cargo_home)) in candidates.into_iter().enumerate() {
         let Ok(meta) = host.fs.metadata(&candidate) else {
             continue;
         };
@@ -132,6 +193,7 @@ fn read_checked(host: &Host<'_>, candidates: Vec<PathBuf>) -> Result<Vec<ConfigF
         let canonical = host
             .fs
             .canonicalize(&candidate)
+            .map(xqua_os::simplify_windows_verbatim)
             .unwrap_or_else(|_| candidate.clone());
         if !seen.insert(canonical.clone()) {
             continue;
@@ -140,7 +202,10 @@ fn read_checked(host: &Host<'_>, candidates: Vec<PathBuf>) -> Result<Vec<ConfigF
             .fs
             .read(&candidate)
             .map_err(|e| Error::from_io("conformance.config_read", e))?;
-        out.push(check(&canonical, &bytes)?);
+        let mut cfg = check(&canonical, &bytes)?;
+        cfg.from_cargo_home = from_cargo_home;
+        cfg.scan_order = scan_order;
+        out.push(cfg);
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
@@ -172,6 +237,8 @@ pub(crate) fn check(path: &Path, bytes: &[u8]) -> Result<ConfigFile> {
             engine_unsupported.push(format!("profile.{name}"));
         }
     }
+    let mut target_dir = None;
+    let base = config_base(path);
     if let Some(build) = table_like(doc.get("build")) {
         if let Some(value) = build.get("warnings")
             && value.as_str() != Some("warn")
@@ -189,6 +256,22 @@ pub(crate) fn check(path: &Path, bytes: &[u8]) -> Result<ConfigFile> {
         }
         if let Some(value) = build.get("rustflags") {
             rustflags.push(format!("build.rustflags = {}", render(value)));
+        }
+        if let Some(value) = build.get("target-dir") {
+            let raw = value
+                .as_str()
+                .ok_or_else(|| refuse(path, "build.target-dir", "must be a UTF-8 string"))?;
+            if raw.is_empty() || raw.bytes().any(|b| b == 0) {
+                return Err(refuse(
+                    path,
+                    "build.target-dir",
+                    "must be non-empty without NUL bytes",
+                ));
+            }
+            target_dir = Some(TargetDirConfig {
+                value: raw.to_string(),
+                base: base.clone(),
+            });
         }
     }
     if let Some(targets) = table_like(doc.get("target")) {
@@ -226,7 +309,6 @@ pub(crate) fn check(path: &Path, bytes: &[u8]) -> Result<ConfigFile> {
             }
         }
     }
-    let base = config_base(path);
     if let Some(table) = table_like(doc.get("env")) {
         for (name, item) in table.iter() {
             let entry = env_entry(path, name, item, &base)?;
@@ -277,15 +359,22 @@ pub(crate) fn check(path: &Path, bytes: &[u8]) -> Result<ConfigFile> {
         env,
         links_overrides,
         engine_unsupported,
+        target_dir,
+        from_cargo_home: false,
+        scan_order: 0,
     })
 }
 
-/// The directory containing `.cargo/`: the config file's grandparent.
+/// The directory containing `.cargo/` (grandparent) when nested under `.cargo/`,
+/// else the config file's parent directory (`$CARGO_HOME`).
 fn config_base(path: &Path) -> PathBuf {
-    path.parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .unwrap_or_default()
+    match path.parent() {
+        Some(parent) if parent.file_name() == Some(std::ffi::OsStr::new(".cargo")) => {
+            parent.parent().map(Path::to_path_buf).unwrap_or_default()
+        }
+        Some(parent) => parent.to_path_buf(),
+        None => PathBuf::new(),
+    }
 }
 
 /// Type one `[env]` entry: a string, or a table with only `value`,
