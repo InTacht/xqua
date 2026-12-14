@@ -1,13 +1,13 @@
-//! Native test runner: executes compiled test binaries in parallel (or
-//! sequentially with `--sequential` / `-j 1`) and `rustdoc --test` doctests
-//! sequentially in Cargo order through [`Scheduler::run_ephemeral`].
+//! Native test runner: hermetic `TestResultRecord` CAS/remote lookup & caching,
+//! `seccomp-trace-v1` + Landlock impurity sensing, flake detection & rank-37
+//! quarantine, and deterministic output ordering.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -15,22 +15,79 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+use xqua_bridge::{Note, Purpose};
 use xqua_build::{
-    CancelToken, DiagnosticLevel, DiagnosticSpan, DiagnosticSummary, EphemeralOutcome,
-    EphemeralRequest, EphemeralStdio, ProcessOutcome, Scheduler, Sink, Stream,
-    parse_libtest_failure_diffs,
+    CancelToken, CaptureClock, DiagnosticLevel, DiagnosticSpan, DiagnosticSummary,
+    EphemeralOutcome, NormalizeConfig, ProcessOutcome, RemoteActionStore, Scheduler, Sink, Stream,
+    TracedEphemeralRequest, materialize_read_patch, parse_libtest_failure_diffs, tool_at,
 };
-use xqua_os::{Error, Host, Result};
+use xqua_cas::{
+    Cas, canonical_json,
+    hash::{DOMAIN_BLOB, hash_bytes, hex_encode},
+};
+use xqua_eco_rust::HOST_TRIPLE;
+use xqua_home::{FlakeDetectMode, Home, QuarantineMode, TestCacheMode, TestSandboxMode};
+use xqua_os::{
+    Error, Host, ReadPatchMode, ReadPatchStatus, Result, SandboxMode, SandboxPolicy, SandboxStatus,
+    TraceOutcome, TraceRequest,
+};
 
 use crate::{
-    graph::{DoctestPlan, Target, UnitGraph},
+    GateTestCacheMode,
+    exec::WhyRerunEntry,
+    graph::{Target, UnitGraph},
+    keys::Tokens,
     plan::EnginePlan,
-    rustc_args::{self, BuildMap, Layout},
+    quarantine::{self, FlakeLedger},
+    remote::RemoteRunStats,
+    rustc_args::{self, BuildMap, Layout, ResolvedTestEnv},
     script::Directives,
+    statcache::StatCache,
+    test_cache::{
+        self, BinTestKeyInputs, CacheLookup, DoctestKeyInputs, MAX_EVIDENCE_TEST_KEYS,
+        TEST_RESULT_SCHEMA, TestResultRecord, TestSuiteKey,
+    },
 };
 
-/// Summary of executed test suites and doctests for `--json` and receipts.
+/// Per-suite or per-doctest execution/replay/prune report.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TestSuiteReport {
+    pub suite: String,
+    pub kind: String,
+    pub status: String,
+    pub cache_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld_reason: Option<String>,
+    pub read_patch_status: String,
+    pub read_patch_entries: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub impure_samples: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_key: Option<String>,
+    #[serde(default)]
+    pub flaky: bool,
+    #[serde(default)]
+    pub quarantined: bool,
+    #[serde(default)]
+    pub passed: usize,
+    #[serde(default)]
+    pub failed: usize,
+    #[serde(default)]
+    pub ignored: usize,
+}
+
+/// Content-addressed CAS keys referenced by cached/replayed tests in this run.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TestCacheRoots {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blobs: Vec<String>,
+}
+
+/// Summary of executed, replayed, pruned, and quarantined test suites and doctests.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TestSummary {
     pub suites: usize,
     pub passed: usize,
@@ -39,6 +96,102 @@ pub struct TestSummary {
     pub doctests_passed: usize,
     pub doctests_failed: usize,
     pub no_run: bool,
+    #[serde(default)]
+    pub suites_executed: usize,
+    #[serde(default)]
+    pub suites_replayed: usize,
+    #[serde(default)]
+    pub suites_pruned: usize,
+    #[serde(default)]
+    pub suites_quarantined: usize,
+    #[serde(default)]
+    pub quarantined_failed: usize,
+    #[serde(default)]
+    pub flaky_suites: usize,
+    #[serde(default)]
+    pub doctests_executed: usize,
+    #[serde(default)]
+    pub doctests_replayed: usize,
+    #[serde(default)]
+    pub cache_withheld: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suite_reports: Vec<TestSuiteReport>,
+    #[serde(skip)]
+    pub test_cache_roots: Option<TestCacheRoots>,
+    #[serde(skip)]
+    pub test_witness_cap_exceeded: bool,
+}
+
+/// Exact proof counts derived from [`TestSummary::suite_reports`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TestProofCounts {
+    pub suites_executed: usize,
+    pub exec_passed: usize,
+    pub exec_failed: usize,
+    pub suites_replayed: usize,
+    pub replayed_passed: usize,
+    pub doc_exec_passed: usize,
+    pub doc_exec_total: usize,
+    pub doc_replayed_passed: usize,
+    pub untraced_suites: usize,
+    pub impure_suites: usize,
+}
+
+impl TestSummary {
+    /// Compute split `executed` vs `replayed_verified` counts for evidence proof summaries.
+    pub fn proof_counts(&self) -> TestProofCounts {
+        let mut counts = TestProofCounts {
+            suites_executed: self.suites_executed,
+            suites_replayed: self.suites_replayed,
+            ..TestProofCounts::default()
+        };
+        if self.suite_reports.is_empty() {
+            counts.exec_passed = self.passed;
+            counts.exec_failed = self.failed;
+            counts.doc_exec_passed = self.doctests_passed;
+            counts.doc_exec_total = self.doctests_passed + self.doctests_failed;
+            return counts;
+        }
+        for r in &self.suite_reports {
+            match r.status.as_str() {
+                "replayed_verified" => {
+                    if r.kind == "doctest" {
+                        counts.doc_replayed_passed += r.passed;
+                    } else {
+                        counts.replayed_passed += r.passed;
+                    }
+                }
+                "executed" | "quarantined_executed" => {
+                    if r.kind == "doctest" {
+                        counts.doc_exec_passed += r.passed;
+                        counts.doc_exec_total += r.passed + r.failed;
+                    } else {
+                        counts.exec_passed += r.passed;
+                        counts.exec_failed += r.failed;
+                    }
+                    if r.read_patch_status != "verified" {
+                        counts.untraced_suites += 1;
+                    }
+                    if r.withheld_reason
+                        .as_deref()
+                        .is_some_and(is_impurity_withheld)
+                    {
+                        counts.impure_suites += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        counts
+    }
+}
+
+fn is_impurity_withheld(reason: &str) -> bool {
+    reason.starts_with("unexpected_write:")
+        || reason.starts_with("network_attempt:")
+        || reason.starts_with("nondet_probe:")
+        || reason.starts_with("outside_root:")
+        || reason == "racy_read"
 }
 
 pub(crate) struct TestRunOutcome {
@@ -47,6 +200,12 @@ pub(crate) struct TestRunOutcome {
     pub(crate) summary: TestSummary,
     pub(crate) diagnostics: Vec<DiagnosticSummary>,
     pub(crate) fallback_stderr: String,
+    pub(crate) notes: Vec<Note>,
+    pub(crate) why_rerun: Vec<WhyRerunEntry>,
+    pub(crate) observed_read_patch_backend: Option<String>,
+    pub(crate) test_cache_roots: Option<TestCacheRoots>,
+    pub(crate) witness_cap_exceeded: bool,
+    pub(crate) remote_stats: Option<RemoteRunStats>,
 }
 
 fn parse_panic_location(ws_root: &Path, loc: &str) -> Option<DiagnosticSpan> {
@@ -117,17 +276,72 @@ impl Sink for NullSink {
 }
 
 struct SuiteSpec {
-    unit: usize,
+    suite_id: String,
+    unit_label: String,
     exe: PathBuf,
     header: String,
     workdir: PathBuf,
     argv: Vec<String>,
+    env: ResolvedTestEnv,
+    suite_key: TestSuiteKey,
+    scratch_dir: PathBuf,
+    allowed_external_ro: Vec<PathBuf>,
+    sandbox_policy: Option<SandboxPolicy>,
+    quarantined: bool,
+    suspected: bool,
+    cache_eligible: bool,
+    no_cache_reason: Option<(&'static str, String)>,
+}
+
+struct DoctestSpec {
+    dt_idx: usize,
+    suite_id: String,
+    unit_label: String,
+    crate_name: String,
+    program: PathBuf,
+    argv: Vec<String>,
+    workdir: PathBuf,
+    env: ResolvedTestEnv,
+    suite_key: TestSuiteKey,
+    scratch_dir: PathBuf,
+    allowed_external_ro: Vec<PathBuf>,
+    sandbox_policy: Option<SandboxPolicy>,
+    quarantined: bool,
+    suspected: bool,
+    cache_eligible: bool,
+    no_cache_reason: Option<(&'static str, String)>,
+}
+
+struct ExecutedCapture {
+    outcome: EphemeralOutcome,
+    sandbox_status: SandboxStatus,
+    trace: TraceOutcome,
+    t0: CaptureClock,
+    stale_reason: Option<(String, Option<String>)>,
+    remote_warning: Option<(String, String)>,
+}
+
+enum SuiteSlotResult {
+    Cancelled,
+    ReplayedLocal {
+        record: TestResultRecord,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    ReplayedRemote {
+        record: TestResultRecord,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        read_patch_bytes: Vec<u8>,
+        bytes_down: u64,
+    },
+    Executed(Box<ExecutedCapture>),
 }
 
 enum RunnerEvent {
     SuiteDone {
         suite_idx: usize,
-        outcome: EphemeralOutcome,
+        result: Box<SuiteSlotResult>,
     },
     SuiteError(Error),
     WorkerDone,
@@ -263,6 +477,24 @@ fn flush_suite_output(
     let _ = err.flush();
 }
 
+fn flush_replayed_output(header: &str, stdout: &[u8], stderr: &[u8], json_output: bool) {
+    let mut err = std::io::stderr().lock();
+    let mut out = (!json_output).then(|| std::io::stdout().lock());
+    if !header.is_empty() {
+        let _ = writeln!(err, "{header}");
+    }
+    if let Some(out_lock) = out.as_mut() {
+        let _ = out_lock.write_all(stdout);
+    } else {
+        let _ = err.write_all(stdout);
+    }
+    let _ = err.write_all(stderr);
+    if let Some(out_lock) = out.as_mut() {
+        let _ = out_lock.flush();
+    }
+    let _ = err.flush();
+}
+
 #[cfg(feature = "test-hooks")]
 fn maybe_test_worker_panic(suite_idx: usize) {
     if suite_idx == 0
@@ -361,6 +593,28 @@ fn ordered_test_units(graph: &UnitGraph) -> Vec<usize> {
     out
 }
 
+fn suite_id_for_unit(graph: &UnitGraph, unit: usize) -> String {
+    let key = &graph.units[unit].key;
+    let m = &graph.packages[key.pkg].manifest;
+    match key.target {
+        Target::LibTest => format!("{}::lib", m.name),
+        Target::BinTest(i) => format!("{}::bin:{}", m.name, m.bins[i].name),
+        Target::Test(i) => format!("{}::test:{}", m.name, m.tests[i].name),
+        _ => format!("{}::other", m.name),
+    }
+}
+
+fn target_label_for_unit(graph: &UnitGraph, unit: usize) -> String {
+    let key = &graph.units[unit].key;
+    let m = &graph.packages[key.pkg].manifest;
+    match key.target {
+        Target::LibTest => "lib".to_string(),
+        Target::BinTest(i) => format!("bin:{}", m.bins[i].name),
+        Target::Test(i) => format!("test:{}", m.tests[i].name),
+        _ => "other".to_string(),
+    }
+}
+
 fn display_source(plan: &EnginePlan, pkg: usize, rel: &Path) -> PathBuf {
     let abs = plan.graph.packages[pkg].manifest.dir.join(rel);
     abs.strip_prefix(&plan.inputs.workspace_root)
@@ -418,17 +672,556 @@ fn map_failure(outcome: ProcessOutcome) -> Option<(i32, &'static str, bool)> {
     }
 }
 
+fn capture_clock(scratch_dir: &Path, clock: &dyn xqua_os::Clock) -> CaptureClock {
+    let t0_path = scratch_dir.parent().unwrap_or(scratch_dir).join(".xqua-t0");
+    let wall_ns = i128::from(clock.wall_ms()) * 1_000_000;
+    if xqua_os::touch_mtime(&t0_path).is_ok()
+        && let Ok(Some(st)) = xqua_os::file_stat(&t0_path)
+    {
+        return CaptureClock {
+            dev: st.dev,
+            mtime_ns: st.mtime_ns,
+            t0_wall_ns: wall_ns,
+        };
+    }
+    CaptureClock {
+        dev: 0,
+        mtime_ns: 0,
+        t0_wall_ns: wall_ns,
+    }
+}
+
+fn ensure_tmp_and_barrier(
+    host: &Host<'_>,
+    plan: &EnginePlan,
+    tmp: &Path,
+    needs_tmp: bool,
+    tmp_ready: &Mutex<bool>,
+) -> Result<()> {
+    let mut guard = tmp_ready
+        .lock()
+        .map_err(|_| Error::invariant("engine.lock", "tmp_ready mutex poisoned"))?;
+    if !*guard {
+        host.barrier()?;
+        if needs_tmp {
+            std::fs::create_dir_all(tmp)
+                .map_err(|e| Error::invariant("engine.test_io", e.to_string()))?;
+            xqua_bridge::validate_target_dir_chain(
+                plan.containment_root(),
+                plan.target_dir(),
+                tmp,
+                true,
+            )?;
+        }
+        *guard = true;
+    }
+    Ok(())
+}
+
+fn ensure_scratch_dir(scratch_dir: &Path) -> Result<()> {
+    if let Some(parent) = scratch_dir.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| Error::invariant("engine.test_io", e.to_string()))?;
+    }
+    std::fs::create_dir_all(scratch_dir)
+        .map_err(|e| Error::invariant("engine.test_io", e.to_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_allowed_external_ro(
+    plan: &EnginePlan,
+    layout: &Layout,
+    tool_exe: &Path,
+    own_out_dir: Option<&Path>,
+    bin_exes: &BTreeMap<String, PathBuf>,
+    plugin_search_dirs: &[PathBuf],
+    tmp: &Path,
+    test_network: bool,
+) -> Vec<PathBuf> {
+    let mut allowed = Vec::new();
+    allowed.push(plan.sysroot.clone());
+    if let Some(dir) = xqua_os::toolchain_root(&plan.inputs.toolchain.rustc) {
+        allowed.push(dir);
+    }
+    if let Some(dir) = xqua_os::toolchain_link_root(&plan.inputs.toolchain.rustc) {
+        allowed.push(dir);
+    }
+    if let Some(dir) = xqua_os::toolchain_root(tool_exe)
+        && !allowed.contains(&dir)
+    {
+        allowed.push(dir);
+    }
+    if let Some(dir) = xqua_os::toolchain_link_root(tool_exe)
+        && !allowed.contains(&dir)
+    {
+        allowed.push(dir);
+    }
+    allowed.push(tool_exe.to_path_buf());
+    if let Some(parent) = tool_exe.parent() {
+        allowed.push(parent.to_path_buf());
+    }
+    allowed.push(layout.target_deps.clone());
+    allowed.push(layout.host_deps.clone());
+    allowed.push(plan.inputs.vendor_dir.clone());
+    if !layout.store_runs.as_os_str().is_empty() {
+        allowed.push(layout.store_runs.clone());
+    }
+    if let Some(out) = own_out_dir {
+        allowed.push(out.to_path_buf());
+    }
+    for path in bin_exes.values() {
+        if let Some(parent) = path.parent()
+            && !allowed.contains(&parent.to_path_buf())
+        {
+            allowed.push(parent.to_path_buf());
+        }
+    }
+    for dir in plugin_search_dirs {
+        if !allowed.contains(dir) {
+            allowed.push(dir.clone());
+        }
+    }
+    for pkg in &plan.graph.packages {
+        if pkg.registry.is_none()
+            && !pkg.manifest.dir.starts_with(&plan.inputs.workspace_root)
+            && !allowed.contains(&pkg.manifest.dir)
+        {
+            allowed.push(pkg.manifest.dir.clone());
+        }
+    }
+    if !tmp.starts_with(&plan.inputs.workspace_root) {
+        allowed.push(tmp.to_path_buf());
+    }
+    allowed.extend(xqua_os::system_optional_ro(test_network));
+    let virtual_rustc = PathBuf::from("/rustc");
+    if !virtual_rustc.exists() {
+        allowed.push(virtual_rustc);
+    }
+    let virtual_xq = PathBuf::from("/xq");
+    if !virtual_xq.exists() {
+        allowed.push(virtual_xq);
+    }
+    allowed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_test_sandbox_policy(
+    workspace_root: &Path,
+    test_sandbox_mode: TestSandboxMode,
+    test_network: bool,
+    strict_ro_workspace: bool,
+    allowed_external_ro: &[PathBuf],
+    scratch_dir: &Path,
+    tmp: &Path,
+) -> Option<SandboxPolicy> {
+    let mode = match test_sandbox_mode {
+        TestSandboxMode::Trace | TestSandboxMode::Off => return None,
+        TestSandboxMode::Auto => SandboxMode::Auto,
+        TestSandboxMode::Require => SandboxMode::Require,
+    };
+    let optional_ro = xqua_os::system_optional_ro(test_network);
+    let virtual_rustc = Path::new("/rustc");
+    let virtual_xq = Path::new("/xq");
+    let mut ro_paths: Vec<PathBuf> = allowed_external_ro
+        .iter()
+        .filter(|path| {
+            let p = path.as_path();
+            p != virtual_rustc
+                && p != virtual_xq
+                && p != tmp
+                && !optional_ro.iter().any(|opt| opt.as_path() == p)
+                && p.exists()
+        })
+        .cloned()
+        .collect();
+    let mut rw_paths = vec![scratch_dir.to_path_buf()];
+    if strict_ro_workspace {
+        ro_paths.push(workspace_root.to_path_buf());
+    } else {
+        rw_paths.push(workspace_root.to_path_buf());
+    }
+    Some(SandboxPolicy {
+        mode,
+        ro_paths,
+        rw_paths,
+        optional_ro_paths: optional_ro,
+        rw_files: vec![xqua_os::dev_null()],
+        network: test_network,
+    })
+}
+
+#[derive(Clone, Debug)]
+struct EvaluatedRun {
+    record: Option<TestResultRecord>,
+    read_patch_bytes: Option<Vec<u8>>,
+    read_patch_status: &'static str,
+    read_patch_backend: String,
+    read_patch_entries: u32,
+    cache_status: &'static str,
+    withheld_reason: Option<String>,
+    impure_samples: Vec<String>,
+    why_code: &'static str,
+    why_details: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_executed_capture(
+    host: &Host<'_>,
+    plan: &EnginePlan,
+    home: &Home,
+    suite_kind: &str,
+    unit_label: &str,
+    suite_key: &TestSuiteKey,
+    scratch_dir: &Path,
+    allowed_external_ro: &[PathBuf],
+    tmp: &Path,
+    env_isolated: bool,
+    quarantined: bool,
+    flaky: bool,
+    no_cache_reason: Option<(&'static str, String)>,
+    test_sandbox_mode: TestSandboxMode,
+    test_cache_mode: TestCacheMode,
+    effective_rp_mode: ReadPatchMode,
+    parsed: &ParsedOutput,
+    capture: &ExecutedCapture,
+) -> Result<EvaluatedRun> {
+    let empty_parent_stats = BTreeMap::new();
+    let exclude = [tmp.to_path_buf()];
+    let allowed_rw = [scratch_dir, tmp];
+    let norm_cfg = NormalizeConfig {
+        root: &plan.inputs.workspace_root,
+        scratch_dir,
+        home_root: home.root(),
+        exclude_under_root: &exclude,
+        allowed_external_ro,
+        allowed_rw_dirs: &allowed_rw,
+        exempt_home_root: false,
+        sense_impurities: effective_rp_mode != ReadPatchMode::Off,
+        pre_output_parent_stats: &empty_parent_stats,
+        t0: capture.t0,
+    };
+    let captured = materialize_read_patch(capture.trace.clone(), effective_rp_mode, &norm_cfg)?;
+    let rp_status = captured.status.as_str();
+    let rp_backend = captured.backend.label().to_string();
+    let rp_entries = captured
+        .patch
+        .as_ref()
+        .map_or(0, |p| u32::try_from(p.entries.len()).unwrap_or(u32::MAX));
+
+    let net_enforced = matches!(
+        capture.sandbox_status,
+        SandboxStatus::Enforced {
+            net_enforced: true,
+            ..
+        }
+    );
+
+    if matches!(
+        test_sandbox_mode,
+        TestSandboxMode::Auto | TestSandboxMode::Require
+    ) && test_cache_mode == TestCacheMode::Require
+        && !net_enforced
+    {
+        return Err(Error::operational(
+            "sandbox.unsupported",
+            "test cache = \"require\" with sandbox requires enforced network isolation",
+        ));
+    }
+
+    let mut impure_samples = Vec::new();
+    let mut withheld_reason: Option<String> = None;
+    let mut why_code = "test_cache_miss";
+    let mut why_details = Vec::new();
+
+    if let Some((code, reason)) = &no_cache_reason {
+        why_code = code;
+        withheld_reason = Some(reason.clone());
+    } else if !env_isolated {
+        why_code = "test_env_unisolated";
+        withheld_reason = Some("env_unisolated".to_string());
+    } else if quarantined {
+        why_code = "test_quarantined";
+        withheld_reason = Some("quarantined".to_string());
+    } else if flaky {
+        why_code = "test_flaky";
+        withheld_reason = Some("flaky".to_string());
+    } else if capture.outcome.stdout_truncated || capture.outcome.stderr_truncated {
+        withheld_reason = Some("output_truncated".to_string());
+    } else if captured.status != ReadPatchStatus::Verified {
+        why_code = "test_read_patch_unsupported";
+        withheld_reason = Some(match captured.status {
+            ReadPatchStatus::Off => "readpatch_off".to_string(),
+            ReadPatchStatus::Truncated => "readpatch_truncated".to_string(),
+            _ => "readpatch_untraced".to_string(),
+        });
+    } else if matches!(
+        test_sandbox_mode,
+        TestSandboxMode::Auto | TestSandboxMode::Require
+    ) && !net_enforced
+    {
+        why_code = "test_sandbox_net_unenforced";
+        withheld_reason = Some("sandbox_net_unenforced".to_string());
+    } else if let Some(patch) = &captured.patch {
+        if patch.unexpected_writes {
+            impure_samples = patch.unexpected_write_samples.clone();
+            why_code = "test_unexpected_write";
+            why_details = impure_samples.clone();
+            let first = impure_samples.first().map(String::as_str).unwrap_or("");
+            withheld_reason = Some(format!("unexpected_write:{first}"));
+        } else if patch.network_attempts {
+            impure_samples = patch.network_attempt_samples.clone();
+            why_code = "test_network_attempt";
+            why_details = impure_samples.clone();
+            let first = impure_samples.first().map(String::as_str).unwrap_or("");
+            withheld_reason = Some(format!("network_attempt:{first}"));
+        } else if patch.nondet_probes {
+            impure_samples = patch.nondet_probe_samples.clone();
+            why_code = "test_nondet_probe";
+            why_details = impure_samples.clone();
+            let first = impure_samples.first().map(String::as_str).unwrap_or("");
+            withheld_reason = Some(format!("nondet_probe:{first}"));
+        } else if patch.outside_root {
+            impure_samples = patch.outside_root_samples.clone();
+            why_code = "test_outside_root";
+            why_details = impure_samples.clone();
+            let first = impure_samples.first().map(String::as_str).unwrap_or("");
+            withheld_reason = Some(format!("outside_root:{first}"));
+        } else if patch.racy {
+            why_code = "test_racy_read";
+            withheld_reason = Some("racy_read".to_string());
+        }
+    }
+
+    if let Some((reason, path)) = &capture.stale_reason
+        && withheld_reason.is_none()
+        && no_cache_reason.is_none()
+    {
+        why_code = "test_read_patch_stale";
+        why_details.push(reason.clone());
+        if let Some(p) = path {
+            why_details.push(p.clone());
+        }
+    }
+
+    let exit_ok =
+        matches!(capture.outcome.outcome, ProcessOutcome::Exited { exit: 0 }) && parsed.failed == 0;
+    if !exit_ok && withheld_reason.is_none() && no_cache_reason.is_none() {
+        withheld_reason = Some("test_failed".to_string());
+    }
+
+    let can_cache = exit_ok
+        && withheld_reason.is_none()
+        && no_cache_reason.is_none()
+        && captured.status == ReadPatchStatus::Verified
+        && captured.patch.is_some();
+
+    if can_cache {
+        let patch = captured.patch.as_ref().expect("checked");
+        let rp_bytes = canonical_json(patch)?;
+        let rp_blob = hex_encode(&hash_bytes(DOMAIN_BLOB, &rp_bytes));
+        let stdout_blob = if capture.outcome.stdout.is_empty() {
+            String::new()
+        } else {
+            hex_encode(&hash_bytes(DOMAIN_BLOB, &capture.outcome.stdout))
+        };
+        let stderr_blob = if capture.outcome.stderr.is_empty() {
+            String::new()
+        } else {
+            hex_encode(&hash_bytes(DOMAIN_BLOB, &capture.outcome.stderr))
+        };
+        let record = TestResultRecord {
+            schema: TEST_RESULT_SCHEMA.to_string(),
+            v: 1,
+            kind: "test_result".to_string(),
+            key: suite_key.key.clone(),
+            suite_kind: suite_kind.to_string(),
+            unit: unit_label.to_string(),
+            target: plan.target.clone(),
+            replay_scope: suite_key.replay_scope.clone(),
+            test_args: suite_key.test_args.clone(),
+            env_digest: suite_key.env_digest.clone(),
+            passed: parsed.passed,
+            failed: 0,
+            ignored: parsed.ignored,
+            exit: 0,
+            stdout_blob,
+            stderr_blob,
+            duration_ms: capture.outcome.duration_ms,
+            sandbox: capture.outcome.sandbox.clone(),
+            net_enforced,
+            read_patch_status: rp_status.to_string(),
+            read_patch_backend: rp_backend.clone(),
+            read_patch_blob: rp_blob,
+            read_patch_entries: rp_entries,
+            created_at_ms: host.clock.wall_ms(),
+            session: plan
+                .ctx
+                .session
+                .clone()
+                .unwrap_or_else(|| "cli".to_string()),
+            checkout: plan.ctx.checkout_id.clone(),
+            host: HOST_TRIPLE.to_string(),
+        };
+        Ok(EvaluatedRun {
+            record: Some(record),
+            read_patch_bytes: Some(rp_bytes),
+            read_patch_status: rp_status,
+            read_patch_backend: rp_backend,
+            read_patch_entries: rp_entries,
+            cache_status: "cached",
+            withheld_reason: None,
+            impure_samples,
+            why_code,
+            why_details,
+        })
+    } else {
+        let cache_status = if no_cache_reason.is_some() {
+            "off"
+        } else {
+            "withheld"
+        };
+        Ok(EvaluatedRun {
+            record: None,
+            read_patch_bytes: None,
+            read_patch_status: rp_status,
+            read_patch_backend: rp_backend,
+            read_patch_entries: rp_entries,
+            cache_status,
+            withheld_reason,
+            impure_samples,
+            why_code,
+            why_details,
+        })
+    }
+}
+
+fn record_cache_root(
+    record: &TestResultRecord,
+    records: &mut BTreeSet<String>,
+    blobs: &mut BTreeSet<String>,
+) {
+    records.insert(record.key.clone());
+    if !record.read_patch_blob.is_empty() {
+        blobs.insert(record.read_patch_blob.clone());
+    }
+    if !record.stdout_blob.is_empty() {
+        blobs.insert(record.stdout_blob.clone());
+    }
+    if !record.stderr_blob.is_empty() {
+        blobs.insert(record.stderr_blob.clone());
+    }
+}
+
+fn build_bounded_cache_roots(
+    records: BTreeSet<String>,
+    blobs: BTreeSet<String>,
+) -> (Option<TestCacheRoots>, bool) {
+    if records.is_empty() && blobs.is_empty() {
+        return (None, false);
+    }
+    let total = records.len().saturating_add(blobs.len());
+    let cap_exceeded = total > MAX_EVIDENCE_TEST_KEYS;
+    let mut rec_vec = Vec::new();
+    let mut blob_vec = Vec::new();
+    let mut remaining = MAX_EVIDENCE_TEST_KEYS;
+    for r in records {
+        if remaining == 0 {
+            break;
+        }
+        rec_vec.push(r);
+        remaining -= 1;
+    }
+    for b in blobs {
+        if remaining == 0 {
+            break;
+        }
+        blob_vec.push(b);
+        remaining -= 1;
+    }
+    (
+        Some(TestCacheRoots {
+            records: rec_vec,
+            blobs: blob_vec,
+        }),
+        cap_exceeded,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_suite_traced(
+    host: &Host<'_>,
+    plan: &EnginePlan,
+    sched: &Scheduler<'_>,
+    cancel: &CancelToken,
+    tmp: &Path,
+    needs_tmp: bool,
+    tmp_ready: &Mutex<bool>,
+    program: &Path,
+    argv: &[String],
+    workdir: &Path,
+    env: &BTreeMap<String, String>,
+    scratch_dir: &Path,
+    mut sandbox_policy: Option<SandboxPolicy>,
+    effective_rp_mode: ReadPatchMode,
+    sink: Box<dyn Sink>,
+) -> Result<ExecutedCapture> {
+    ensure_tmp_and_barrier(host, plan, tmp, needs_tmp, tmp_ready)?;
+    ensure_scratch_dir(scratch_dir)?;
+    if needs_tmp
+        && tmp.exists()
+        && let Some(policy) = sandbox_policy.as_mut()
+        && !policy.rw_paths.iter().any(|p| p == tmp)
+    {
+        policy.rw_paths.push(tmp.to_path_buf());
+    }
+    let t0 = capture_clock(scratch_dir, host.clock);
+    let trace = (effective_rp_mode != ReadPatchMode::Off).then_some(TraceRequest {
+        mode: effective_rp_mode,
+        sense_impurities: true,
+    });
+    let traced = sched.run_ephemeral_traced(TracedEphemeralRequest {
+        program: program.to_path_buf(),
+        argv: argv.to_vec(),
+        workdir: workdir.to_path_buf(),
+        env: env.clone(),
+        cancel: Some(cancel.clone()),
+        sink,
+        sandbox: sandbox_policy,
+        stdio: xqua_build::EphemeralStdio::PipedNullStdin,
+        trace,
+    })?;
+    Ok(ExecutedCapture {
+        outcome: traced.outcome,
+        sandbox_status: traced.sandbox_status,
+        trace: traced.trace,
+        t0,
+        stale_reason: None,
+        remote_warning: None,
+    })
+}
+
 /// Run compiled test binaries (parallel by default) and doctests sequentially
-/// in Cargo order.
+/// in Cargo order, with hermetic CAS/remote caching, impurity sensing, and
+/// flake quarantine.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     host: &Host<'_>,
+    home: &Home,
+    cas: &Cas<'_>,
     plan: &EnginePlan,
     layout: &Layout,
     map: &BuildMap,
     runs: &[Option<Directives>],
     outs: &[PathBuf],
+    unit_keys: &[String],
+    tokens: &Tokens,
+    stat: &mut StatCache,
     sched: &Scheduler<'_>,
+    remote: Option<&dyn RemoteActionStore>,
+    mut remote_stats: Option<RemoteRunStats>,
+    sandbox_mode: SandboxMode,
+    sandbox_network: bool,
+    read_patch_mode: ReadPatchMode,
     cancel: &CancelToken,
     json_output: bool,
 ) -> Result<TestRunOutcome> {
@@ -442,16 +1235,75 @@ pub(crate) fn run(
             ),
         ));
     }
+
+    let is_gate = plan.ctx.purpose == Purpose::Gate;
+    let test_cfg = &plan.test_policy.config;
+    let (test_sandbox_mode, test_network) = if is_gate {
+        let sb = match sandbox_mode {
+            SandboxMode::Off => TestSandboxMode::Off,
+            SandboxMode::Auto => TestSandboxMode::Auto,
+            SandboxMode::Require => TestSandboxMode::Require,
+        };
+        (sb, sandbox_network)
+    } else {
+        (test_cfg.sandbox, test_cfg.network)
+    };
+    let effective_rp_mode = if test_sandbox_mode == TestSandboxMode::Off {
+        ReadPatchMode::Off
+    } else if test_cfg.cache == TestCacheMode::Require
+        && !plan.args.no_test_cache
+        && !(is_gate && plan.test_policy.gate_test_cache == GateTestCacheMode::Off)
+    {
+        ReadPatchMode::Require
+    } else {
+        read_patch_mode
+    };
+    let replay_scope = if is_gate
+        || (test_cfg.env_isolation == xqua_home::TestEnvIsolation::Strict
+            && matches!(
+                test_sandbox_mode,
+                TestSandboxMode::Auto | TestSandboxMode::Require
+            )
+            && !test_network)
+    {
+        "portable"
+    } else {
+        "local"
+    };
+    let sandbox_posture = (
+        test_sandbox_mode.as_str(),
+        test_network,
+        test_cfg.strict_ro_workspace,
+    );
+
     let test_units = ordered_test_units(graph);
     let mut summary = TestSummary {
-        suites: 0,
-        passed: 0,
-        failed: 0,
-        ignored: 0,
-        doctests_passed: 0,
-        doctests_failed: 0,
-        no_run: false,
+        suites_pruned: graph.pruned_suite_ids.len(),
+        ..TestSummary::default()
     };
+    for pruned_id in &graph.pruned_suite_ids {
+        let kind = if pruned_id.ends_with("::doctest") {
+            "doctest"
+        } else {
+            "bin_test"
+        };
+        summary.suite_reports.push(TestSuiteReport {
+            suite: pruned_id.clone(),
+            kind: kind.to_string(),
+            status: "pruned".to_string(),
+            cache_status: "off".to_string(),
+            withheld_reason: None,
+            read_patch_status: "off".to_string(),
+            read_patch_entries: 0,
+            impure_samples: Vec::new(),
+            test_key: None,
+            flaky: false,
+            quarantined: false,
+            passed: 0,
+            failed: 0,
+            ignored: 0,
+        });
+    }
     if test_units.is_empty() && graph.doctests.is_empty() {
         return Ok(TestRunOutcome {
             exit: 0,
@@ -459,8 +1311,22 @@ pub(crate) fn run(
             summary,
             diagnostics: Vec::new(),
             fallback_stderr: String::new(),
+            notes: Vec::new(),
+            why_rerun: Vec::new(),
+            observed_read_patch_backend: None,
+            test_cache_roots: None,
+            witness_cap_exceeded: false,
+            remote_stats,
         });
     }
+
+    let now_ms = host.clock.wall_ms();
+    let ws_key = quarantine::workspace_key(host, &plan.inputs.workspace_root);
+    let mut ledger = quarantine::load_ledger_readonly(host, home, &ws_key)?
+        .unwrap_or_else(|| FlakeLedger::empty(ws_key.clone()));
+    let mut ledger_dirty = ledger.expire_ttl(now_ms);
+    let mut ledger_ops: Vec<LedgerOp> = Vec::new();
+
     let needs_tmp = !graph.doctests.is_empty()
         || test_units
             .iter()
@@ -474,19 +1340,23 @@ pub(crate) fn run(
             true,
         )?;
     }
-    // Flush any deferred WAL journal frames on the coordinator thread before
-    // creating target/tmp or spawning any worker/signal threads.
-    host.barrier()?;
-    if needs_tmp {
-        std::fs::create_dir_all(&tmp)
-            .map_err(|e| Error::invariant("engine.test_io", e.to_string()))?;
-        xqua_bridge::validate_target_dir_chain(
-            plan.containment_root(),
-            plan.target_dir(),
-            &tmp,
-            true,
-        )?;
-    }
+    let tmp_ready = Mutex::new(false);
+    let cargo_bin = rustc_args::cargo_exe(plan).map(PathBuf::from);
+    let workers = effective_workers(plan.jobs, plan.args.sequential, test_units.len());
+
+    let global_no_cache_reason = if plan.args.no_test_cache {
+        Some(("test_no_cache_flag", "no_test_cache_flag".to_string()))
+    } else if is_gate && plan.test_policy.gate_test_cache == GateTestCacheMode::Off {
+        Some(("test_no_cache_flag", "gate_test_cache_off".to_string()))
+    } else if test_cfg.cache == TestCacheMode::Off {
+        Some(("test_no_cache_flag", "test_cache_off".to_string()))
+    } else if plan.args.rerun_flaky {
+        Some(("test_no_cache_flag", "rerun_flaky".to_string()))
+    } else if effective_rp_mode == ReadPatchMode::Off {
+        Some(("test_read_patch_unsupported", "readpatch_off".to_string()))
+    } else {
+        None
+    };
 
     let mut suites = Vec::with_capacity(test_units.len());
     for unit in test_units {
@@ -496,154 +1366,1239 @@ pub(crate) fn run(
                 format!("missing compiled binary for {}", graph.label(unit)),
             ));
         };
+        let suite_id = suite_id_for_unit(graph, unit);
+        let quarantined =
+            ledger.is_quarantined(&suite_id, &plan.test_policy.pinned_quarantine, now_ms);
+        if is_gate
+            && quarantined
+            && !plan.test_policy.gate_allow_quarantined
+            && !plan.args.rerun_flaky
+        {
+            return Err(Error::operational(
+                "gate.quarantined_test",
+                format!(
+                    "gate forbids quarantined suite `{suite_id}` (set allow_quarantined = true to permit)"
+                ),
+            ));
+        }
+        let suspected = ledger.is_suspected(&suite_id);
+        let u = &graph.units[unit];
+        let pkg_manifest = &graph.packages[u.key.pkg].manifest;
+        let is_it = matches!(u.key.target, Target::Test(_));
+        let own_run = graph.own_run(unit);
+        let out_dir = own_run.and_then(|r| outs.get(r).map(PathBuf::as_path));
+        let own_directive_envs = own_run
+            .and_then(|r| runs.get(r).and_then(|o| o.as_ref()))
+            .map(|d| d.envs.as_slice())
+            .unwrap_or(&[]);
+        let bin_exes = if is_it {
+            rustc_args::bin_exes_map(plan, pkg_manifest, &u.key.features)
+        } else {
+            BTreeMap::new()
+        };
+        let plugin_search_dirs: Vec<PathBuf> =
+            rustc_args::plugin_search_paths(plan, layout, &map.plugins[unit], runs, false)
+                .into_iter()
+                .map(PathBuf::from)
+                .collect();
+        let placeholder_scratch = home.path("build/scratch");
+        let mut base_env = rustc_args::resolve_test_env(
+            plan,
+            layout,
+            u.key.pkg,
+            &graph.crate_name(unit),
+            own_run,
+            &map.plugins[unit],
+            runs,
+            outs,
+            &u.key.features,
+            is_it,
+            Some(&placeholder_scratch),
+        );
+        apply_test_threads_env(&mut base_env.exec, plan.jobs, workers, &plan.args.test_args);
+        let target_label = target_label_for_unit(graph, unit);
+        let suite_key = test_cache::compute_bin_test_key(
+            &BinTestKeyInputs {
+                target: &plan.target,
+                package_name: &pkg_manifest.name,
+                target_label: &target_label,
+                exe: &exe,
+                bin_exes: &bin_exes,
+                plugin_search_dirs: &plugin_search_dirs,
+                out_dir,
+                own_directive_envs,
+                test_name: plan.args.test_name.as_deref(),
+                test_args: &plan.args.test_args,
+                workers,
+                env_exec: &base_env.exec,
+                tokens,
+                pkg_dir: &pkg_manifest.dir,
+                scratch_dir: &placeholder_scratch,
+                cargo_exe: cargo_bin.as_deref(),
+                isolation_mode: base_env.isolation_mode,
+                env_allowlist: &test_cfg.env_allowlist,
+                sandbox_posture,
+                replay_scope,
+            },
+            stat,
+        )?;
+        let scratch_dir = home.path("build/scratch").join(&suite_key.key).join("tmp");
+        let mut final_env = rustc_args::resolve_test_env(
+            plan,
+            layout,
+            u.key.pkg,
+            &graph.crate_name(unit),
+            own_run,
+            &map.plugins[unit],
+            runs,
+            outs,
+            &u.key.features,
+            is_it,
+            Some(&scratch_dir),
+        );
+        apply_test_threads_env(
+            &mut final_env.exec,
+            plan.jobs,
+            workers,
+            &plan.args.test_args,
+        );
+
+        let allowed_external_ro = build_allowed_external_ro(
+            plan,
+            layout,
+            &exe,
+            out_dir,
+            &bin_exes,
+            &plugin_search_dirs,
+            &tmp,
+            test_network,
+        );
+        let sandbox_policy = build_test_sandbox_policy(
+            &plan.inputs.workspace_root,
+            test_sandbox_mode,
+            test_network,
+            test_cfg.strict_ro_workspace,
+            &allowed_external_ro,
+            &scratch_dir,
+            &tmp,
+        );
         let header = format_suite_header(plan, unit, &exe);
         let mut argv = vec![exe.to_string_lossy().into_owned()];
         if let Some(name) = &plan.args.test_name {
             argv.push(name.clone());
         }
         argv.extend(plan.args.test_args.iter().cloned());
-        let workdir = graph.pkg(unit).manifest.dir.clone();
+        let workdir = pkg_manifest.dir.clone();
+        let no_cache_reason = global_no_cache_reason.clone().or_else(|| {
+            if quarantined {
+                Some(("test_quarantined", "quarantined".to_string()))
+            } else if suspected {
+                Some(("test_flaky", "suspected_flaky".to_string()))
+            } else if !final_env.env_isolated {
+                Some(("test_env_unisolated", "env_unisolated".to_string()))
+            } else {
+                None
+            }
+        });
+        let cache_eligible = no_cache_reason.is_none();
         suites.push(SuiteSpec {
-            unit,
+            suite_id,
+            unit_label: graph.label(unit),
             exe,
             header,
             workdir,
             argv,
+            env: final_env,
+            suite_key,
+            scratch_dir,
+            allowed_external_ro,
+            sandbox_policy,
+            quarantined,
+            suspected,
+            cache_eligible,
+            no_cache_reason,
         });
     }
 
-    let workers = effective_workers(plan.jobs, plan.args.sequential, suites.len());
+    let rustdoc_tool = if !graph.doctests.is_empty() {
+        Some(tool_at(
+            "rustdoc",
+            &plan.rustdoc,
+            plan.inputs.toolchain.identity.id.clone(),
+        )?)
+    } else {
+        None
+    };
+
+    let mut doctests = Vec::with_capacity(graph.doctests.len());
+    for (dt_idx, dt) in graph.doctests.iter().enumerate() {
+        let pkg_manifest = &graph.packages[dt.pkg].manifest;
+        let suite_id = format!("{}::doctest", pkg_manifest.name);
+        let quarantined =
+            ledger.is_quarantined(&suite_id, &plan.test_policy.pinned_quarantine, now_ms);
+        if is_gate
+            && quarantined
+            && !plan.test_policy.gate_allow_quarantined
+            && !plan.args.rerun_flaky
+        {
+            return Err(Error::operational(
+                "gate.quarantined_test",
+                format!(
+                    "gate forbids quarantined suite `{suite_id}` (set allow_quarantined = true to permit)"
+                ),
+            ));
+        }
+        let suspected = ledger.is_suspected(&suite_id);
+        let own_run = graph.own_run(dt.lib_unit);
+        let out_dir = own_run.and_then(|r| outs.get(r).map(PathBuf::as_path));
+        let own_directive_envs = own_run
+            .and_then(|r| runs.get(r).and_then(|o| o.as_ref()))
+            .map(|d| d.envs.as_slice())
+            .unwrap_or(&[]);
+        let plugin_search_dirs: Vec<PathBuf> =
+            rustc_args::plugin_search_paths(plan, layout, &dt.plugins, runs, false)
+                .into_iter()
+                .map(PathBuf::from)
+                .collect();
+        let placeholder_scratch = home.path("build/scratch");
+        let (base_inv, base_env, rustdoc_flags) = rustc_args::rustdoc_invocation_with_env(
+            plan,
+            layout,
+            dt,
+            runs,
+            outs,
+            Some(&placeholder_scratch),
+        );
+        let mut extern_digests = BTreeMap::new();
+        if let Some(key) = unit_keys.get(dt.lib_unit) {
+            extern_digests.insert(dt.crate_name.clone(), key.clone());
+        }
+        for dep in &dt.deps {
+            if let Some(name) = &dep.extern_name
+                && let Some(key) = unit_keys.get(dep.unit)
+            {
+                extern_digests.insert(name.clone(), key.clone());
+            }
+        }
+        let suite_key = test_cache::compute_doctest_key(
+            &DoctestKeyInputs {
+                target: &plan.target,
+                package_name: &pkg_manifest.name,
+                crate_name: &dt.crate_name,
+                lib_unit_key: unit_keys.get(dt.lib_unit).map(String::as_str).unwrap_or(""),
+                rustdoc: rustdoc_tool.as_ref().expect("rustdoc_tool"),
+                extern_digests: &extern_digests,
+                rustdoc_flags: &rustdoc_flags,
+                plugin_search_dirs: &plugin_search_dirs,
+                out_dir,
+                own_directive_envs,
+                test_name: plan.args.test_name.as_deref(),
+                test_args: &plan.args.test_args,
+                workers: 1,
+                env_exec: &base_inv.env,
+                tokens,
+                pkg_dir: &pkg_manifest.dir,
+                scratch_dir: &placeholder_scratch,
+                cargo_exe: cargo_bin.as_deref(),
+                isolation_mode: base_env.isolation_mode,
+                env_allowlist: &test_cfg.env_allowlist,
+                sandbox_posture,
+                replay_scope,
+            },
+            stat,
+        )?;
+        let scratch_dir = home.path("build/scratch").join(&suite_key.key).join("tmp");
+        let (inv, final_env, _) = rustc_args::rustdoc_invocation_with_env(
+            plan,
+            layout,
+            dt,
+            runs,
+            outs,
+            Some(&scratch_dir),
+        );
+        let allowed_external_ro = build_allowed_external_ro(
+            plan,
+            layout,
+            &plan.rustdoc,
+            out_dir,
+            &BTreeMap::new(),
+            &plugin_search_dirs,
+            &tmp,
+            test_network,
+        );
+        let sandbox_policy = build_test_sandbox_policy(
+            &plan.inputs.workspace_root,
+            test_sandbox_mode,
+            test_network,
+            test_cfg.strict_ro_workspace,
+            &allowed_external_ro,
+            &scratch_dir,
+            &tmp,
+        );
+        let no_cache_reason = global_no_cache_reason.clone().or_else(|| {
+            if quarantined {
+                Some(("test_quarantined", "quarantined".to_string()))
+            } else if suspected {
+                Some(("test_flaky", "suspected_flaky".to_string()))
+            } else if !final_env.env_isolated {
+                Some(("test_env_unisolated", "env_unisolated".to_string()))
+            } else {
+                None
+            }
+        });
+        let cache_eligible = no_cache_reason.is_none();
+        let unit_label = format!("{} {} (doctest)", pkg_manifest.name, pkg_manifest.version);
+        doctests.push(DoctestSpec {
+            dt_idx,
+            suite_id,
+            unit_label,
+            crate_name: dt.crate_name.clone(),
+            program: inv.program,
+            argv: inv.argv,
+            workdir: inv.cwd,
+            env: final_env,
+            suite_key,
+            scratch_dir,
+            allowed_external_ro,
+            sandbox_policy,
+            quarantined,
+            suspected,
+            cache_eligible,
+            no_cache_reason,
+        });
+    }
+
     let mut failure: Option<(i32, &'static str)> = None;
     let mut stopped = false;
     let mut diagnostics = Vec::new();
     let mut fallback_stderr = String::new();
+    let mut notes = Vec::new();
+    let mut why_rerun = Vec::new();
+    let mut observed_read_patch_backend: Option<String> = None;
+    let mut root_records = BTreeSet::new();
+    let mut root_blobs = BTreeSet::new();
+    let stat_mutex = Mutex::new(stat);
+
+    let flake_retries = if test_cfg.flake_detect != FlakeDetectMode::Off {
+        test_cfg.effective_flake_retries()
+    } else {
+        0
+    };
 
     if !suites.is_empty() {
+        let mut slot_results: Vec<Option<SuiteSlotResult>> =
+            (0..suites.len()).map(|_| None).collect();
+        let mut par_user_terminated = false;
+        let mut par_cancelled = false;
+
         if workers == 1 {
             let _bridge = SignalBridge::new(cancel);
-            for spec in &suites {
+            for (suite_idx, spec) in suites.iter().enumerate() {
                 if check_cancel(cancel) {
-                    if failure.is_none() {
-                        failure = Some((130, "cancelled"));
-                    }
+                    par_cancelled = true;
                     stopped = true;
                     break;
                 }
-                if !spec.header.is_empty() {
-                    eprintln!("{}", spec.header);
-                }
-                let u = &graph.units[spec.unit];
-                let is_it = matches!(u.key.target, Target::Test(_));
-                let env = rustc_args::test_binary_env(
-                    plan,
-                    layout,
-                    u.key.pkg,
-                    &graph.crate_name(spec.unit),
-                    graph.own_run(spec.unit),
-                    &map.plugins[spec.unit],
-                    runs,
-                    outs,
-                    &u.key.features,
-                    is_it,
-                );
-                let outcome = sched.run_ephemeral(EphemeralRequest {
-                    program: spec.exe.clone(),
-                    argv: spec.argv.clone(),
-                    workdir: spec.workdir.clone(),
-                    env,
-                    cancel: Some(cancel.clone()),
-                    sink: Box::new(TestSink { json_output }),
-                    sandbox: None,
-                    stdio: EphemeralStdio::PipedNullStdin,
-                })?;
-                if outcome.outcome == ProcessOutcome::Cancelled {
-                    if failure.is_none() {
-                        failure = Some((130, "cancelled"));
-                    }
-                    stopped = true;
-                    break;
-                }
-                let parsed = parse_test_output(&outcome.stdout);
-                summary.suites += 1;
-                summary.passed += parsed.passed;
-                summary.failed += parsed.failed;
-                summary.ignored += parsed.ignored;
-                if let Some((exit, state, _)) = map_failure(outcome.outcome) {
-                    let unit_label = graph.label(spec.unit);
-                    collect_suite_failure_diagnostics(
+                let lookup = if spec.cache_eligible {
+                    test_cache::lookup_cached_suite(
+                        cas,
+                        remote,
                         &plan.inputs.workspace_root,
-                        &unit_label,
-                        Some(unit_label.clone()),
-                        &outcome,
-                        &mut diagnostics,
-                        &mut fallback_stderr,
+                        &stat_mutex,
+                        &spec.suite_key,
+                        is_gate,
+                        test_sandbox_mode,
+                    )?
+                } else {
+                    CacheLookup::Miss {
+                        stale_reason: None,
+                        remote_warning: None,
+                    }
+                };
+                let slot_res = match lookup {
+                    CacheLookup::HitLocal {
+                        record,
+                        stdout,
+                        stderr,
+                    } => {
+                        flush_replayed_output(&spec.header, &stdout, &stderr, json_output);
+                        SuiteSlotResult::ReplayedLocal {
+                            record,
+                            stdout,
+                            stderr,
+                        }
+                    }
+                    CacheLookup::HitRemote {
+                        record,
+                        stdout,
+                        stderr,
+                        read_patch_bytes,
+                        bytes_down,
+                    } => {
+                        flush_replayed_output(&spec.header, &stdout, &stderr, json_output);
+                        SuiteSlotResult::ReplayedRemote {
+                            record,
+                            stdout,
+                            stderr,
+                            read_patch_bytes,
+                            bytes_down,
+                        }
+                    }
+                    CacheLookup::Miss {
+                        stale_reason,
+                        remote_warning,
+                    } => {
+                        if !spec.header.is_empty() {
+                            eprintln!("{}", spec.header);
+                        }
+                        let mut cap = execute_suite_traced(
+                            host,
+                            plan,
+                            sched,
+                            cancel,
+                            &tmp,
+                            needs_tmp,
+                            &tmp_ready,
+                            &spec.exe,
+                            &spec.argv,
+                            &spec.workdir,
+                            &spec.env.exec,
+                            &spec.scratch_dir,
+                            spec.sandbox_policy.clone(),
+                            effective_rp_mode,
+                            Box::new(TestSink { json_output }),
+                        )?;
+                        cap.stale_reason = stale_reason;
+                        cap.remote_warning = remote_warning;
+                        if cap.outcome.outcome == ProcessOutcome::Cancelled {
+                            SuiteSlotResult::Cancelled
+                        } else {
+                            SuiteSlotResult::Executed(Box::new(cap))
+                        }
+                    }
+                };
+                let will_retry = flake_retries > 0
+                    && matches!(
+                        &slot_res,
+                        SuiteSlotResult::Executed(cap)
+                            if matches!(cap.outcome.outcome, ProcessOutcome::Exited { exit } if exit != 0)
                     );
-                    if !parsed.failing.is_empty() {
-                        eprintln!(
-                            "error: test failed, failing tests: {}",
-                            parsed.failing.join(", ")
-                        );
+                let should_stop = matches!(slot_res, SuiteSlotResult::Cancelled)
+                    || (!plan.args.no_fail_fast
+                        && !will_retry
+                        && matches!(
+                            &slot_res,
+                            SuiteSlotResult::Executed(cap)
+                                if map_failure(cap.outcome.outcome).is_some()
+                                    && !(spec.quarantined
+                                        && !plan.args.rerun_flaky
+                                        && !is_gate
+                                        && test_cfg.quarantine_mode == QuarantineMode::Warn)
+                        ));
+                slot_results[suite_idx] = Some(slot_res);
+                if should_stop {
+                    if matches!(slot_results[suite_idx], Some(SuiteSlotResult::Cancelled)) {
+                        par_cancelled = true;
                     }
-                    if failure.is_none() {
-                        failure = Some((exit, state));
-                    }
-                    if !plan.args.no_fail_fast {
-                        stopped = true;
-                        break;
-                    }
+                    stopped = true;
+                    break;
                 }
             }
         } else {
-            let (par_failure, par_stopped) = run_parallel_suites(
+            let (user_term, cancelled, par_stopped) = run_parallel_suites(
+                host,
                 plan,
-                layout,
-                map,
-                runs,
-                outs,
+                cas,
+                remote,
                 sched,
                 cancel,
                 &suites,
                 workers,
+                flake_retries,
                 json_output,
-                &mut summary,
-                &mut diagnostics,
-                &mut fallback_stderr,
+                is_gate,
+                test_sandbox_mode,
+                effective_rp_mode,
+                test_cfg.quarantine_mode,
+                &tmp,
+                needs_tmp,
+                &tmp_ready,
+                &stat_mutex,
+                &mut slot_results,
             )?;
-            failure = par_failure;
+            par_user_terminated = user_term;
+            par_cancelled = cancelled;
             stopped = par_stopped;
+        }
+
+        // Coordinator post-join pass in deterministic suite_idx order:
+        // process replays, persist remote hits & clean local records, run flake retries.
+        let mut saw_cancelled = false;
+        for (suite_idx, spec) in suites.iter().enumerate() {
+            let Some(slot_res) = slot_results[suite_idx].take() else {
+                continue;
+            };
+            match slot_res {
+                SuiteSlotResult::Cancelled => {
+                    saw_cancelled = true;
+                    stopped = true;
+                }
+                SuiteSlotResult::ReplayedLocal { record, .. } => {
+                    if observed_read_patch_backend.is_none() {
+                        observed_read_patch_backend = Some(record.read_patch_backend.clone());
+                    }
+                    summary.suites += 1;
+                    summary.suites_replayed += 1;
+                    summary.passed += record.passed;
+                    summary.ignored += record.ignored;
+                    record_cache_root(&record, &mut root_records, &mut root_blobs);
+                    summary.suite_reports.push(TestSuiteReport {
+                        suite: spec.suite_id.clone(),
+                        kind: "bin_test".to_string(),
+                        status: "replayed_verified".to_string(),
+                        cache_status: "replayed_local".to_string(),
+                        withheld_reason: None,
+                        read_patch_status: record.read_patch_status,
+                        read_patch_entries: record.read_patch_entries,
+                        impure_samples: Vec::new(),
+                        test_key: Some(spec.suite_key.key.clone()),
+                        flaky: false,
+                        quarantined: false,
+                        passed: record.passed,
+                        failed: 0,
+                        ignored: record.ignored,
+                    });
+                }
+                SuiteSlotResult::ReplayedRemote {
+                    record,
+                    stdout,
+                    stderr,
+                    read_patch_bytes,
+                    bytes_down,
+                } => {
+                    ensure_tmp_and_barrier(host, plan, &tmp, false, &tmp_ready)?;
+                    test_cache::store_local_record(
+                        cas,
+                        &record,
+                        &read_patch_bytes,
+                        &stdout,
+                        &stderr,
+                    )?;
+                    if let Some(r) = remote {
+                        r.record_hit(bytes_down);
+                    }
+                    if let Some(rs) = remote_stats.as_mut() {
+                        rs.hits += 1;
+                        rs.bytes_down = rs.bytes_down.saturating_add(bytes_down);
+                    }
+                    if observed_read_patch_backend.is_none() {
+                        observed_read_patch_backend = Some(record.read_patch_backend.clone());
+                    }
+                    summary.suites += 1;
+                    summary.suites_replayed += 1;
+                    summary.passed += record.passed;
+                    summary.ignored += record.ignored;
+                    record_cache_root(&record, &mut root_records, &mut root_blobs);
+                    summary.suite_reports.push(TestSuiteReport {
+                        suite: spec.suite_id.clone(),
+                        kind: "bin_test".to_string(),
+                        status: "replayed_verified".to_string(),
+                        cache_status: "replayed_remote".to_string(),
+                        withheld_reason: None,
+                        read_patch_status: record.read_patch_status,
+                        read_patch_entries: record.read_patch_entries,
+                        impure_samples: Vec::new(),
+                        test_key: Some(spec.suite_key.key.clone()),
+                        flaky: false,
+                        quarantined: false,
+                        passed: record.passed,
+                        failed: 0,
+                        ignored: record.ignored,
+                    });
+                }
+                SuiteSlotResult::Executed(mut cap) => {
+                    if let Some((code, msg)) = cap.remote_warning.take() {
+                        if let Some(r) = remote {
+                            r.record_warning(&code, &msg);
+                        }
+                        if let Some(rs) = remote_stats.as_mut() {
+                            rs.errors += 1;
+                        }
+                        notes.push(Note {
+                            kind: "remote.warning",
+                            data: json!({ "code": code, "message": msg }),
+                        });
+                    }
+
+                    let mut parsed = parse_test_output(&cap.outcome.stdout);
+                    if workers == 1 {
+                        if cap.outcome.stdout_truncated || cap.outcome.stderr_truncated {
+                            eprintln!(
+                                "note: suite output truncated at budget.output_bytes; re-run with --sequential for untruncated streaming"
+                            );
+                        }
+                        if map_failure(cap.outcome.outcome).is_some() && !parsed.failing.is_empty()
+                        {
+                            eprintln!(
+                                "error: test failed, failing tests: {}",
+                                parsed.failing.join(", ")
+                            );
+                        }
+                    }
+
+                    let initial_failed_meta = map_failure(cap.outcome.outcome);
+                    let mut flaky = false;
+
+                    if let Some((_, _, _)) = initial_failed_meta {
+                        let can_retry =
+                            matches!(cap.outcome.outcome, ProcessOutcome::Exited { .. })
+                                && flake_retries > 0
+                                && !cancel.is_cancelled();
+                        if can_retry {
+                            for attempt in 0..flake_retries {
+                                if check_cancel(cancel) {
+                                    failure.get_or_insert((130, "cancelled"));
+                                    stopped = true;
+                                    break;
+                                }
+                                let retry_cap = execute_suite_traced(
+                                    host,
+                                    plan,
+                                    sched,
+                                    cancel,
+                                    &tmp,
+                                    needs_tmp,
+                                    &tmp_ready,
+                                    &spec.exe,
+                                    &spec.argv,
+                                    &spec.workdir,
+                                    &spec.env.exec,
+                                    &spec.scratch_dir,
+                                    spec.sandbox_policy.clone(),
+                                    effective_rp_mode,
+                                    Box::new(NullSink),
+                                )?;
+                                if retry_cap.outcome.outcome == ProcessOutcome::Cancelled {
+                                    failure.get_or_insert((130, "cancelled"));
+                                    stopped = true;
+                                    break;
+                                }
+                                if matches!(
+                                    retry_cap.outcome.outcome,
+                                    ProcessOutcome::Exited { exit: 0 }
+                                ) {
+                                    flaky = true;
+                                    let failing_names = parsed.failing.clone();
+                                    eprintln!(
+                                        "warning: flaky test suite `{}` passed on retry {} (uncached)",
+                                        spec.suite_id,
+                                        attempt + 1
+                                    );
+                                    notes.push(Note {
+                                        kind: "test.flaky_detected",
+                                        data: json!({
+                                            "suite": spec.suite_id,
+                                            "attempts": attempt + 2,
+                                            "failing_tests": failing_names,
+                                        }),
+                                    });
+                                    ledger_ops.push(LedgerOp::FlakyPass {
+                                        suite_id: spec.suite_id.clone(),
+                                        test_key: spec.suite_key.key.clone(),
+                                        failing_tests: failing_names,
+                                    });
+                                    ledger_dirty = true;
+                                    break;
+                                }
+                            }
+                        }
+                    } else if plan.args.rerun_flaky
+                        && (spec.quarantined || spec.suspected)
+                        && !plan.test_policy.pinned_quarantine.contains(&spec.suite_id)
+                    {
+                        ledger_ops.push(LedgerOp::RerunFlakyCleanPass {
+                            suite_id: spec.suite_id.clone(),
+                            test_key: spec.suite_key.key.clone(),
+                        });
+                        ledger_dirty = true;
+                    }
+
+                    let evaluated = evaluate_executed_capture(
+                        host,
+                        plan,
+                        home,
+                        "bin_test",
+                        &spec.unit_label,
+                        &spec.suite_key,
+                        &spec.scratch_dir,
+                        &spec.allowed_external_ro,
+                        &tmp,
+                        spec.env.env_isolated,
+                        spec.quarantined,
+                        flaky,
+                        spec.no_cache_reason.clone(),
+                        test_sandbox_mode,
+                        test_cfg.cache,
+                        effective_rp_mode,
+                        &parsed,
+                        &cap,
+                    )?;
+                    if observed_read_patch_backend.is_none()
+                        && evaluated.read_patch_backend != "off"
+                    {
+                        observed_read_patch_backend = Some(evaluated.read_patch_backend.clone());
+                    }
+
+                    summary.suites += 1;
+                    summary.suites_executed += 1;
+                    summary.passed += parsed.passed;
+                    summary.failed += parsed.failed;
+                    summary.ignored += parsed.ignored;
+                    if spec.quarantined {
+                        summary.suites_quarantined += 1;
+                    }
+                    if flaky {
+                        summary.flaky_suites += 1;
+                    }
+                    if evaluated.cache_status == "withheld" {
+                        summary.cache_withheld += 1;
+                    }
+
+                    let warn_lenient = spec.quarantined
+                        && !plan.args.rerun_flaky
+                        && !is_gate
+                        && test_cfg.quarantine_mode == QuarantineMode::Warn;
+
+                    if let Some((exit_code, state_name, _)) = initial_failed_meta {
+                        if warn_lenient {
+                            summary.quarantined_failed += 1;
+                            eprintln!(
+                                "warning: quarantined suite `{}` failed (uncached, unverified)",
+                                spec.suite_id
+                            );
+                        } else {
+                            collect_suite_failure_diagnostics(
+                                &plan.inputs.workspace_root,
+                                &spec.unit_label,
+                                Some(spec.unit_label.clone()),
+                                &cap.outcome,
+                                &mut diagnostics,
+                                &mut fallback_stderr,
+                            );
+                            failure.get_or_insert((exit_code, state_name));
+                            if !plan.args.no_fail_fast {
+                                stopped = true;
+                            }
+                        }
+                    }
+
+                    if let (Some(record), Some(rp_bytes)) =
+                        (&evaluated.record, &evaluated.read_patch_bytes)
+                    {
+                        ensure_tmp_and_barrier(host, plan, &tmp, false, &tmp_ready)?;
+                        test_cache::store_local_record(
+                            cas,
+                            record,
+                            rp_bytes,
+                            &cap.outcome.stdout,
+                            &cap.outcome.stderr,
+                        )?;
+                        record_cache_root(record, &mut root_records, &mut root_blobs);
+                        if let Some(r) = remote
+                            && r.can_write()
+                            && record.replay_scope == "portable"
+                        {
+                            match test_cache::push_remote_record(
+                                r,
+                                record,
+                                rp_bytes,
+                                &cap.outcome.stdout,
+                                &cap.outcome.stderr,
+                            ) {
+                                Ok(bytes_up) => {
+                                    if bytes_up > 0
+                                        && let Some(rs) = remote_stats.as_mut()
+                                    {
+                                        rs.pushes += 1;
+                                        rs.bytes_up = rs.bytes_up.saturating_add(bytes_up);
+                                    }
+                                }
+                                Err(err) => {
+                                    if r.is_required() {
+                                        return Err(err);
+                                    }
+                                    r.record_warning(&err.code, &err.message);
+                                    if let Some(rs) = remote_stats.as_mut() {
+                                        rs.errors += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if plan.args.why_rerun {
+                        why_rerun.push(WhyRerunEntry {
+                            unit: spec.suite_id.clone(),
+                            reason: evaluated.why_code.to_string(),
+                            details: evaluated.why_details.clone(),
+                            shared_hit: false,
+                        });
+                    }
+
+                    summary.suite_reports.push(TestSuiteReport {
+                        suite: spec.suite_id.clone(),
+                        kind: "bin_test".to_string(),
+                        status: if spec.quarantined {
+                            "quarantined_executed".to_string()
+                        } else {
+                            "executed".to_string()
+                        },
+                        cache_status: evaluated.cache_status.to_string(),
+                        withheld_reason: evaluated.withheld_reason,
+                        read_patch_status: evaluated.read_patch_status.to_string(),
+                        read_patch_entries: evaluated.read_patch_entries,
+                        impure_samples: evaluated.impure_samples,
+                        test_key: Some(spec.suite_key.key.clone()),
+                        flaky,
+                        quarantined: spec.quarantined,
+                        passed: parsed.passed,
+                        failed: parsed.failed,
+                        ignored: parsed.ignored,
+                    });
+                    // Avoid unused mut warning when parsed is read above
+                    let _ = &mut parsed;
+                }
+            }
+        }
+        if par_user_terminated {
+            failure = Some((130, "cancelled"));
+        } else if par_cancelled || saw_cancelled {
+            failure.get_or_insert((130, "cancelled"));
         }
     }
 
-    if !stopped && !graph.doctests.is_empty() {
+    if !stopped && !doctests.is_empty() {
         let _bridge = SignalBridge::new(cancel);
-        for dt in &graph.doctests {
+        for spec in &doctests {
             if check_cancel(cancel) {
                 if failure.is_none() {
                     failure = Some((130, "cancelled"));
                 }
                 break;
             }
-            run_doctest(
-                plan,
-                layout,
-                dt,
-                runs,
-                outs,
-                sched,
-                cancel,
-                json_output,
-                &mut summary,
-                &mut failure,
-                &mut stopped,
-                &mut diagnostics,
-                &mut fallback_stderr,
-            )?;
-            if stopped {
-                break;
+            let lookup = if spec.cache_eligible {
+                test_cache::lookup_cached_suite(
+                    cas,
+                    remote,
+                    &plan.inputs.workspace_root,
+                    &stat_mutex,
+                    &spec.suite_key,
+                    is_gate,
+                    test_sandbox_mode,
+                )?
+            } else {
+                CacheLookup::Miss {
+                    stale_reason: None,
+                    remote_warning: None,
+                }
+            };
+            match lookup {
+                CacheLookup::HitLocal {
+                    record,
+                    stdout,
+                    stderr,
+                } => {
+                    let header = format!("   Doc-tests {}", spec.crate_name);
+                    flush_replayed_output(&header, &stdout, &stderr, json_output);
+                    if observed_read_patch_backend.is_none() {
+                        observed_read_patch_backend = Some(record.read_patch_backend.clone());
+                    }
+                    summary.suites += 1;
+                    summary.suites_replayed += 1;
+                    summary.doctests_replayed += 1;
+                    summary.doctests_passed += record.passed;
+                    record_cache_root(&record, &mut root_records, &mut root_blobs);
+                    summary.suite_reports.push(TestSuiteReport {
+                        suite: spec.suite_id.clone(),
+                        kind: "doctest".to_string(),
+                        status: "replayed_verified".to_string(),
+                        cache_status: "replayed_local".to_string(),
+                        withheld_reason: None,
+                        read_patch_status: record.read_patch_status,
+                        read_patch_entries: record.read_patch_entries,
+                        impure_samples: Vec::new(),
+                        test_key: Some(spec.suite_key.key.clone()),
+                        flaky: false,
+                        quarantined: false,
+                        passed: record.passed,
+                        failed: 0,
+                        ignored: record.ignored,
+                    });
+                }
+                CacheLookup::HitRemote {
+                    record,
+                    stdout,
+                    stderr,
+                    read_patch_bytes,
+                    bytes_down,
+                } => {
+                    ensure_tmp_and_barrier(host, plan, &tmp, false, &tmp_ready)?;
+                    test_cache::store_local_record(
+                        cas,
+                        &record,
+                        &read_patch_bytes,
+                        &stdout,
+                        &stderr,
+                    )?;
+                    if let Some(r) = remote {
+                        r.record_hit(bytes_down);
+                    }
+                    if let Some(rs) = remote_stats.as_mut() {
+                        rs.hits += 1;
+                        rs.bytes_down = rs.bytes_down.saturating_add(bytes_down);
+                    }
+                    let header = format!("   Doc-tests {}", spec.crate_name);
+                    flush_replayed_output(&header, &stdout, &stderr, json_output);
+                    if observed_read_patch_backend.is_none() {
+                        observed_read_patch_backend = Some(record.read_patch_backend.clone());
+                    }
+                    summary.suites += 1;
+                    summary.suites_replayed += 1;
+                    summary.doctests_replayed += 1;
+                    summary.doctests_passed += record.passed;
+                    record_cache_root(&record, &mut root_records, &mut root_blobs);
+                    summary.suite_reports.push(TestSuiteReport {
+                        suite: spec.suite_id.clone(),
+                        kind: "doctest".to_string(),
+                        status: "replayed_verified".to_string(),
+                        cache_status: "replayed_remote".to_string(),
+                        withheld_reason: None,
+                        read_patch_status: record.read_patch_status,
+                        read_patch_entries: record.read_patch_entries,
+                        impure_samples: Vec::new(),
+                        test_key: Some(spec.suite_key.key.clone()),
+                        flaky: false,
+                        quarantined: false,
+                        passed: record.passed,
+                        failed: 0,
+                        ignored: record.ignored,
+                    });
+                }
+                CacheLookup::Miss {
+                    stale_reason,
+                    remote_warning,
+                } => {
+                    if let Some((code, msg)) = remote_warning {
+                        if let Some(r) = remote {
+                            r.record_warning(&code, &msg);
+                        }
+                        if let Some(rs) = remote_stats.as_mut() {
+                            rs.errors += 1;
+                        }
+                        notes.push(Note {
+                            kind: "remote.warning",
+                            data: json!({ "code": code, "message": msg }),
+                        });
+                    }
+                    eprintln!("   Doc-tests {}", spec.crate_name);
+                    let mut cap = execute_suite_traced(
+                        host,
+                        plan,
+                        sched,
+                        cancel,
+                        &tmp,
+                        needs_tmp,
+                        &tmp_ready,
+                        &spec.program,
+                        &spec.argv,
+                        &spec.workdir,
+                        &spec.env.exec,
+                        &spec.scratch_dir,
+                        spec.sandbox_policy.clone(),
+                        effective_rp_mode,
+                        Box::new(TestSink { json_output }),
+                    )?;
+                    cap.stale_reason = stale_reason;
+                    if cap.outcome.outcome == ProcessOutcome::Cancelled {
+                        if failure.is_none() {
+                            failure = Some((130, "cancelled"));
+                        }
+                        break;
+                    }
+                    let parsed = parse_test_output(&cap.outcome.stdout);
+                    let initial_failed_meta = map_failure(cap.outcome.outcome);
+                    let mut flaky = false;
+
+                    if initial_failed_meta.is_some() {
+                        let can_retry =
+                            matches!(cap.outcome.outcome, ProcessOutcome::Exited { .. })
+                                && flake_retries > 0
+                                && !cancel.is_cancelled();
+                        if can_retry {
+                            for attempt in 0..flake_retries {
+                                if check_cancel(cancel) {
+                                    failure.get_or_insert((130, "cancelled"));
+                                    stopped = true;
+                                    break;
+                                }
+                                let retry_cap = execute_suite_traced(
+                                    host,
+                                    plan,
+                                    sched,
+                                    cancel,
+                                    &tmp,
+                                    needs_tmp,
+                                    &tmp_ready,
+                                    &spec.program,
+                                    &spec.argv,
+                                    &spec.workdir,
+                                    &spec.env.exec,
+                                    &spec.scratch_dir,
+                                    spec.sandbox_policy.clone(),
+                                    effective_rp_mode,
+                                    Box::new(NullSink),
+                                )?;
+                                if retry_cap.outcome.outcome == ProcessOutcome::Cancelled {
+                                    failure.get_or_insert((130, "cancelled"));
+                                    stopped = true;
+                                    break;
+                                }
+                                if matches!(
+                                    retry_cap.outcome.outcome,
+                                    ProcessOutcome::Exited { exit: 0 }
+                                ) {
+                                    flaky = true;
+                                    let failing_names = parsed.failing.clone();
+                                    eprintln!(
+                                        "warning: flaky doctest `{}` passed on retry {} (uncached)",
+                                        spec.suite_id,
+                                        attempt + 1
+                                    );
+                                    notes.push(Note {
+                                        kind: "test.flaky_detected",
+                                        data: json!({
+                                            "suite": spec.suite_id,
+                                            "attempts": attempt + 2,
+                                            "failing_tests": failing_names,
+                                        }),
+                                    });
+                                    ledger_ops.push(LedgerOp::FlakyPass {
+                                        suite_id: spec.suite_id.clone(),
+                                        test_key: spec.suite_key.key.clone(),
+                                        failing_tests: failing_names,
+                                    });
+                                    ledger_dirty = true;
+                                    break;
+                                }
+                            }
+                        }
+                    } else if plan.args.rerun_flaky
+                        && (spec.quarantined || spec.suspected)
+                        && !plan.test_policy.pinned_quarantine.contains(&spec.suite_id)
+                    {
+                        ledger_ops.push(LedgerOp::RerunFlakyCleanPass {
+                            suite_id: spec.suite_id.clone(),
+                            test_key: spec.suite_key.key.clone(),
+                        });
+                        ledger_dirty = true;
+                    }
+
+                    let evaluated = evaluate_executed_capture(
+                        host,
+                        plan,
+                        home,
+                        "doctest",
+                        &spec.unit_label,
+                        &spec.suite_key,
+                        &spec.scratch_dir,
+                        &spec.allowed_external_ro,
+                        &tmp,
+                        spec.env.env_isolated,
+                        spec.quarantined,
+                        flaky,
+                        spec.no_cache_reason.clone(),
+                        test_sandbox_mode,
+                        test_cfg.cache,
+                        effective_rp_mode,
+                        &parsed,
+                        &cap,
+                    )?;
+                    if observed_read_patch_backend.is_none()
+                        && evaluated.read_patch_backend != "off"
+                    {
+                        observed_read_patch_backend = Some(evaluated.read_patch_backend.clone());
+                    }
+
+                    summary.suites += 1;
+                    summary.suites_executed += 1;
+                    summary.doctests_executed += 1;
+                    summary.doctests_passed += parsed.passed;
+                    summary.doctests_failed += parsed.failed;
+                    if spec.quarantined {
+                        summary.suites_quarantined += 1;
+                    }
+                    if flaky {
+                        summary.flaky_suites += 1;
+                    }
+                    if evaluated.cache_status == "withheld" {
+                        summary.cache_withheld += 1;
+                    }
+
+                    let warn_lenient = spec.quarantined
+                        && !plan.args.rerun_flaky
+                        && !is_gate
+                        && test_cfg.quarantine_mode == QuarantineMode::Warn;
+
+                    if let Some((exit_code, state_name, _)) = initial_failed_meta {
+                        if warn_lenient {
+                            summary.quarantined_failed += 1;
+                            eprintln!(
+                                "warning: quarantined suite `{}` failed (uncached, unverified)",
+                                spec.suite_id
+                            );
+                        } else {
+                            collect_suite_failure_diagnostics(
+                                &plan.inputs.workspace_root,
+                                &spec.unit_label,
+                                Some(spec.unit_label.clone()),
+                                &cap.outcome,
+                                &mut diagnostics,
+                                &mut fallback_stderr,
+                            );
+                            if !parsed.failing.is_empty() {
+                                eprintln!(
+                                    "error: doctest failed, failing tests: {}",
+                                    parsed.failing.join(", ")
+                                );
+                            }
+                            if failure.is_none() {
+                                failure = Some((exit_code, state_name));
+                            }
+                            if !plan.args.no_fail_fast {
+                                stopped = true;
+                            }
+                        }
+                    }
+
+                    if let (Some(record), Some(rp_bytes)) =
+                        (&evaluated.record, &evaluated.read_patch_bytes)
+                    {
+                        ensure_tmp_and_barrier(host, plan, &tmp, false, &tmp_ready)?;
+                        test_cache::store_local_record(
+                            cas,
+                            record,
+                            rp_bytes,
+                            &cap.outcome.stdout,
+                            &cap.outcome.stderr,
+                        )?;
+                        record_cache_root(record, &mut root_records, &mut root_blobs);
+                        if let Some(r) = remote
+                            && r.can_write()
+                            && record.replay_scope == "portable"
+                        {
+                            match test_cache::push_remote_record(
+                                r,
+                                record,
+                                rp_bytes,
+                                &cap.outcome.stdout,
+                                &cap.outcome.stderr,
+                            ) {
+                                Ok(bytes_up) => {
+                                    if bytes_up > 0
+                                        && let Some(rs) = remote_stats.as_mut()
+                                    {
+                                        rs.pushes += 1;
+                                        rs.bytes_up = rs.bytes_up.saturating_add(bytes_up);
+                                    }
+                                }
+                                Err(err) => {
+                                    if r.is_required() {
+                                        return Err(err);
+                                    }
+                                    r.record_warning(&err.code, &err.message);
+                                    if let Some(rs) = remote_stats.as_mut() {
+                                        rs.errors += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if plan.args.why_rerun {
+                        why_rerun.push(WhyRerunEntry {
+                            unit: spec.suite_id.clone(),
+                            reason: evaluated.why_code.to_string(),
+                            details: evaluated.why_details.clone(),
+                            shared_hit: false,
+                        });
+                    }
+
+                    summary.suite_reports.push(TestSuiteReport {
+                        suite: spec.suite_id.clone(),
+                        kind: "doctest".to_string(),
+                        status: if spec.quarantined {
+                            "quarantined_executed".to_string()
+                        } else {
+                            "executed".to_string()
+                        },
+                        cache_status: evaluated.cache_status.to_string(),
+                        withheld_reason: evaluated.withheld_reason,
+                        read_patch_status: evaluated.read_patch_status.to_string(),
+                        read_patch_entries: evaluated.read_patch_entries,
+                        impure_samples: evaluated.impure_samples,
+                        test_key: Some(spec.suite_key.key.clone()),
+                        flaky,
+                        quarantined: spec.quarantined,
+                        passed: parsed.passed,
+                        failed: parsed.failed,
+                        ignored: parsed.ignored,
+                    });
+
+                    if stopped {
+                        break;
+                    }
+                }
             }
+            let _ = spec.dt_idx;
         }
     }
 
+    if ledger_dirty {
+        quarantine::update_ledger(host, home, &ws_key, |l| {
+            let mut changed = l.expire_ttl(now_ms);
+            for op in &ledger_ops {
+                match op {
+                    LedgerOp::FlakyPass {
+                        suite_id,
+                        test_key,
+                        failing_tests,
+                    } => {
+                        l.record_flaky_pass(
+                            suite_id,
+                            test_key,
+                            failing_tests,
+                            now_ms,
+                            test_cfg.flake_detect,
+                            test_cfg.quarantine_threshold,
+                            test_cfg.quarantine_ttl_secs,
+                        );
+                        changed = true;
+                    }
+                    LedgerOp::RerunFlakyCleanPass { suite_id, test_key } => {
+                        if l.record_rerun_flaky_clean_pass(suite_id, test_key, now_ms) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            Ok(changed)
+        })?;
+    }
+
+    let (test_cache_roots, witness_cap_exceeded) =
+        build_bounded_cache_roots(root_records, root_blobs);
+    summary.test_cache_roots = test_cache_roots;
+    summary.test_witness_cap_exceeded = witness_cap_exceeded;
     let (exit, state) = failure.unwrap_or((0, "exited"));
     Ok(TestRunOutcome {
         exit,
@@ -651,39 +2606,78 @@ pub(crate) fn run(
         summary,
         diagnostics,
         fallback_stderr,
+        notes,
+        why_rerun,
+        observed_read_patch_backend,
+        test_cache_roots: None,
+        witness_cap_exceeded: false,
+        remote_stats,
     })
+}
+
+enum LedgerOp {
+    FlakyPass {
+        suite_id: String,
+        test_key: String,
+        failing_tests: Vec<String>,
+    },
+    RerunFlakyCleanPass {
+        suite_id: String,
+        test_key: String,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_parallel_suites(
+    host: &Host<'_>,
     plan: &EnginePlan,
-    layout: &Layout,
-    map: &BuildMap,
-    runs: &[Option<Directives>],
-    outs: &[PathBuf],
+    cas: &Cas<'_>,
+    remote: Option<&dyn RemoteActionStore>,
     sched: &Scheduler<'_>,
     cancel: &CancelToken,
     suites: &[SuiteSpec],
     workers: u32,
+    flake_retries: u32,
     json_output: bool,
-    summary: &mut TestSummary,
-    diagnostics: &mut Vec<DiagnosticSummary>,
-    fallback_stderr: &mut String,
-) -> Result<(Option<(i32, &'static str)>, bool)> {
-    let graph = &plan.graph;
+    is_gate: bool,
+    test_sandbox_mode: TestSandboxMode,
+    effective_rp_mode: ReadPatchMode,
+    quarantine_mode: QuarantineMode,
+    tmp: &Path,
+    needs_tmp: bool,
+    tmp_ready: &Mutex<bool>,
+    stat_mutex: &Mutex<&mut StatCache>,
+    slot_results: &mut [Option<SuiteSlotResult>],
+) -> Result<(bool, bool, bool)> {
     let (ev_tx, ev_rx) = mpsc::channel::<RunnerEvent>();
     let next_idx = AtomicUsize::new(0);
     let stop_dispatch = AtomicBool::new(false);
     let mut fatal_err: Option<Error> = None;
-    let mut primary_failure: Option<(i32, &'static str)> = None;
     let mut any_cancelled = false;
+    let mut any_failed = false;
     let mut user_terminated = false;
+    let mut next_flush_idx = 0usize;
+
+    let flush_slot = |idx: usize, slot: &SuiteSlotResult, json_output: bool| {
+        let header = &suites[idx].header;
+        match slot {
+            SuiteSlotResult::Cancelled => {}
+            SuiteSlotResult::ReplayedLocal { stdout, stderr, .. }
+            | SuiteSlotResult::ReplayedRemote { stdout, stderr, .. } => {
+                flush_replayed_output(header, stdout, stderr, json_output);
+            }
+            SuiteSlotResult::Executed(cap) => {
+                let parsed = parse_test_output(&cap.outcome.stdout);
+                flush_suite_output(header, &cap.outcome, &parsed.failing, json_output);
+            }
+        }
+    };
 
     std::thread::scope(|s| {
         for _ in 0..workers {
             let tx = ev_tx.clone();
             s.spawn(|| {
-                let _floor = xqua_os::rank_floor(91);
+                let _floor = xqua_os::rank_floor(28);
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut guard = WorkerPanicGuard {
                         armed: true,
@@ -699,47 +2693,110 @@ fn run_parallel_suites(
                         #[cfg(feature = "test-hooks")]
                         maybe_test_worker_panic(idx);
                         let spec = &suites[idx];
-                        let u = &graph.units[spec.unit];
-                        let is_it = matches!(u.key.target, Target::Test(_));
-                        let mut env = rustc_args::test_binary_env(
-                            plan,
-                            layout,
-                            u.key.pkg,
-                            &graph.crate_name(spec.unit),
-                            graph.own_run(spec.unit),
-                            &map.plugins[spec.unit],
-                            runs,
-                            outs,
-                            &u.key.features,
-                            is_it,
-                        );
-                        apply_test_threads_env(&mut env, plan.jobs, workers, &plan.args.test_args);
-                        match sched.run_ephemeral(EphemeralRequest {
-                            program: spec.exe.clone(),
-                            argv: spec.argv.clone(),
-                            workdir: spec.workdir.clone(),
-                            env,
-                            cancel: Some(cancel.clone()),
-                            sink: Box::new(NullSink),
-                            sandbox: None,
-                            stdio: EphemeralStdio::PipedNullStdin,
-                        }) {
-                            Ok(outcome) => {
+                        let lookup = if spec.cache_eligible {
+                            test_cache::lookup_cached_suite(
+                                cas,
+                                remote,
+                                &plan.inputs.workspace_root,
+                                stat_mutex,
+                                &spec.suite_key,
+                                is_gate,
+                                test_sandbox_mode,
+                            )
+                        } else {
+                            Ok(CacheLookup::Miss {
+                                stale_reason: None,
+                                remote_warning: None,
+                            })
+                        };
+                        let slot_result = match lookup {
+                            Ok(CacheLookup::HitLocal {
+                                record,
+                                stdout,
+                                stderr,
+                            }) => Ok(SuiteSlotResult::ReplayedLocal {
+                                record,
+                                stdout,
+                                stderr,
+                            }),
+                            Ok(CacheLookup::HitRemote {
+                                record,
+                                stdout,
+                                stderr,
+                                read_patch_bytes,
+                                bytes_down,
+                            }) => Ok(SuiteSlotResult::ReplayedRemote {
+                                record,
+                                stdout,
+                                stderr,
+                                read_patch_bytes,
+                                bytes_down,
+                            }),
+                            Ok(CacheLookup::Miss {
+                                stale_reason,
+                                remote_warning,
+                            }) => execute_suite_traced(
+                                host,
+                                plan,
+                                sched,
+                                cancel,
+                                tmp,
+                                needs_tmp,
+                                tmp_ready,
+                                &spec.exe,
+                                &spec.argv,
+                                &spec.workdir,
+                                &spec.env.exec,
+                                &spec.scratch_dir,
+                                spec.sandbox_policy.clone(),
+                                effective_rp_mode,
+                                Box::new(NullSink),
+                            )
+                            .map(|mut cap| {
+                                cap.stale_reason = stale_reason;
+                                cap.remote_warning = remote_warning;
+                                if cap.outcome.outcome == ProcessOutcome::Cancelled {
+                                    SuiteSlotResult::Cancelled
+                                } else {
+                                    SuiteSlotResult::Executed(Box::new(cap))
+                                }
+                            }),
+                            Err(err) => Err(err),
+                        };
+
+                        match slot_result {
+                            Ok(res) => {
+                                let warn_lenient = spec.quarantined
+                                    && !plan.args.rerun_flaky
+                                    && !is_gate
+                                    && quarantine_mode == QuarantineMode::Warn;
+                                let will_retry = flake_retries > 0
+                                    && matches!(
+                                        &res,
+                                        SuiteSlotResult::Executed(cap)
+                                            if matches!(cap.outcome.outcome, ProcessOutcome::Exited { exit } if exit != 0)
+                                    );
                                 if !plan.args.no_fail_fast
-                                    && (matches!(
-                                        outcome.outcome,
-                                        ProcessOutcome::Exited { exit } if exit != 0
-                                    ) || matches!(
-                                        outcome.outcome,
-                                        ProcessOutcome::Signaled { .. }
-                                    ))
+                                    && !warn_lenient
+                                    && !will_retry
+                                    && matches!(
+                                        &res,
+                                        SuiteSlotResult::Executed(cap)
+                                            if matches!(
+                                                cap.outcome.outcome,
+                                                ProcessOutcome::Exited { exit } if exit != 0
+                                            ) || matches!(
+                                                cap.outcome.outcome,
+                                                ProcessOutcome::Signaled { .. }
+                                            )
+                                    )
                                 {
                                     stop_dispatch.store(true, Ordering::Release);
                                     cancel.cancel();
                                 }
                                 let _ = tx.send(RunnerEvent::SuiteDone {
                                     suite_idx: idx,
-                                    outcome,
+                                    result: Box::new(res),
                                 });
                             }
                             Err(err) => {
@@ -766,37 +2823,36 @@ fn run_parallel_suites(
                 cancel.cancel();
             }
             match ev_rx.recv_timeout(Duration::from_millis(20)) {
-                Ok(RunnerEvent::SuiteDone { suite_idx, outcome }) => {
-                    if outcome.outcome == ProcessOutcome::Cancelled {
-                        any_cancelled = true;
-                    } else {
-                        let parsed = parse_test_output(&outcome.stdout);
-                        flush_suite_output(
-                            &suites[suite_idx].header,
-                            &outcome,
-                            &parsed.failing,
-                            json_output,
-                        );
-                        summary.suites += 1;
-                        summary.passed += parsed.passed;
-                        summary.failed += parsed.failed;
-                        summary.ignored += parsed.ignored;
-                        if let Some((exit, state, false)) = map_failure(outcome.outcome) {
-                            let unit_label = graph.label(suites[suite_idx].unit);
-                            collect_suite_failure_diagnostics(
-                                &plan.inputs.workspace_root,
-                                &unit_label,
-                                Some(unit_label.clone()),
-                                &outcome,
-                                diagnostics,
-                                fallback_stderr,
-                            );
-                            primary_failure.get_or_insert((exit, state));
-                            if !plan.args.no_fail_fast {
-                                stop_dispatch.store(true, Ordering::Release);
-                                cancel.cancel();
+                Ok(RunnerEvent::SuiteDone { suite_idx, result }) => {
+                    let result = *result;
+                    match &result {
+                        SuiteSlotResult::Cancelled => {
+                            any_cancelled = true;
+                        }
+                        SuiteSlotResult::Executed(cap) => {
+                            let warn_lenient = suites[suite_idx].quarantined
+                                && !plan.args.rerun_flaky
+                                && !is_gate
+                                && quarantine_mode == QuarantineMode::Warn;
+                            let will_retry = flake_retries > 0
+                                && matches!(cap.outcome.outcome, ProcessOutcome::Exited { exit } if exit != 0);
+                            if !warn_lenient && map_failure(cap.outcome.outcome).is_some() {
+                                any_failed = true;
+                                if !plan.args.no_fail_fast && !will_retry {
+                                    stop_dispatch.store(true, Ordering::Release);
+                                    cancel.cancel();
+                                }
                             }
                         }
+                        _ => {}
+                    }
+                    slot_results[suite_idx] = Some(result);
+                    while next_flush_idx < suites.len() {
+                        let Some(slot) = slot_results[next_flush_idx].as_ref() else {
+                            break;
+                        };
+                        flush_slot(next_flush_idx, slot, json_output);
+                        next_flush_idx += 1;
                     }
                 }
                 Ok(RunnerEvent::SuiteError(err)) => {
@@ -818,76 +2874,15 @@ fn run_parallel_suites(
     if let Some(err) = fatal_err {
         return Err(err);
     }
+    while next_flush_idx < suites.len() {
+        if let Some(slot) = slot_results[next_flush_idx].as_ref() {
+            flush_slot(next_flush_idx, slot, json_output);
+        }
+        next_flush_idx += 1;
+    }
     let cancelled = user_terminated || any_cancelled || cancel.is_cancelled();
-    let failure = primary_failure.or_else(|| cancelled.then_some((130, "cancelled")));
-    let stopped = failure.is_some() && (!plan.args.no_fail_fast || cancelled);
-    Ok((failure, stopped))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_doctest(
-    plan: &EnginePlan,
-    layout: &Layout,
-    dt: &DoctestPlan,
-    runs: &[Option<Directives>],
-    outs: &[PathBuf],
-    sched: &Scheduler<'_>,
-    cancel: &CancelToken,
-    json_output: bool,
-    summary: &mut TestSummary,
-    failure: &mut Option<(i32, &'static str)>,
-    stopped: &mut bool,
-    diagnostics: &mut Vec<DiagnosticSummary>,
-    fallback_stderr: &mut String,
-) -> Result<()> {
-    eprintln!("   Doc-tests {}", dt.crate_name);
-    let inv = rustc_args::rustdoc_invocation(plan, layout, dt, runs, outs);
-    let outcome = sched.run_ephemeral(EphemeralRequest {
-        program: inv.program,
-        argv: inv.argv,
-        workdir: inv.cwd,
-        env: inv.env,
-        cancel: Some(cancel.clone()),
-        sink: Box::new(TestSink { json_output }),
-        sandbox: None,
-        stdio: EphemeralStdio::PipedNullStdin,
-    })?;
-    if outcome.outcome == ProcessOutcome::Cancelled {
-        if failure.is_none() {
-            *failure = Some((130, "cancelled"));
-        }
-        *stopped = true;
-        return Ok(());
-    }
-    let parsed = parse_test_output(&outcome.stdout);
-    summary.suites += 1;
-    summary.doctests_passed += parsed.passed;
-    summary.doctests_failed += parsed.failed;
-    if let Some((exit, state, _)) = map_failure(outcome.outcome) {
-        let pkg = &plan.graph.packages[dt.pkg].manifest;
-        let unit_label = format!("{} {} (doctest)", pkg.name, pkg.version);
-        collect_suite_failure_diagnostics(
-            &plan.inputs.workspace_root,
-            &unit_label,
-            Some(unit_label.clone()),
-            &outcome,
-            diagnostics,
-            fallback_stderr,
-        );
-        if !parsed.failing.is_empty() {
-            eprintln!(
-                "error: doctest failed, failing tests: {}",
-                parsed.failing.join(", ")
-            );
-        }
-        if failure.is_none() {
-            *failure = Some((exit, state));
-        }
-        if !plan.args.no_fail_fast {
-            *stopped = true;
-        }
-    }
-    Ok(())
+    let stopped = (any_failed && !plan.args.no_fail_fast && flake_retries == 0) || cancelled;
+    Ok((user_terminated, cancelled, stopped))
 }
 
 #[cfg(test)]
@@ -1078,5 +3073,127 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         );
         assert!(diags2.is_empty());
         assert_eq!(fallback2, "custom harness aborted\n");
+    }
+
+    #[test]
+    fn test_summary_proof_counts_splits_executed_and_replayed() {
+        let summary = TestSummary {
+            suites: 3,
+            passed: 7,
+            failed: 1,
+            ignored: 0,
+            doctests_passed: 3,
+            doctests_failed: 0,
+            no_run: false,
+            suites_executed: 2,
+            suites_replayed: 1,
+            suites_pruned: 1,
+            suites_quarantined: 0,
+            quarantined_failed: 0,
+            flaky_suites: 0,
+            doctests_executed: 0,
+            doctests_replayed: 1,
+            cache_withheld: 1,
+            suite_reports: vec![
+                TestSuiteReport {
+                    suite: "app::lib".into(),
+                    kind: "bin_test".into(),
+                    status: "executed".into(),
+                    cache_status: "withheld".into(),
+                    withheld_reason: Some("unexpected_write:/tmp/x".into()),
+                    read_patch_status: "verified".into(),
+                    read_patch_entries: 1,
+                    impure_samples: vec!["/tmp/x".into()],
+                    test_key: None,
+                    flaky: false,
+                    quarantined: false,
+                    passed: 2,
+                    failed: 0,
+                    ignored: 0,
+                },
+                TestSuiteReport {
+                    suite: "app::test:it".into(),
+                    kind: "bin_test".into(),
+                    status: "replayed_verified".into(),
+                    cache_status: "replayed_local".into(),
+                    withheld_reason: None,
+                    read_patch_status: "verified".into(),
+                    read_patch_entries: 2,
+                    impure_samples: Vec::new(),
+                    test_key: None,
+                    flaky: false,
+                    quarantined: false,
+                    passed: 5,
+                    failed: 0,
+                    ignored: 0,
+                },
+                TestSuiteReport {
+                    suite: "app::doctest".into(),
+                    kind: "doctest".into(),
+                    status: "replayed_verified".into(),
+                    cache_status: "replayed_remote".into(),
+                    withheld_reason: None,
+                    read_patch_status: "verified".into(),
+                    read_patch_entries: 1,
+                    impure_samples: Vec::new(),
+                    test_key: None,
+                    flaky: false,
+                    quarantined: false,
+                    passed: 3,
+                    failed: 0,
+                    ignored: 0,
+                },
+            ],
+            test_cache_roots: None,
+            test_witness_cap_exceeded: false,
+        };
+        let counts = summary.proof_counts();
+        assert_eq!(counts.exec_passed, 2);
+        assert_eq!(counts.replayed_passed, 5);
+        assert_eq!(counts.doc_replayed_passed, 3);
+        assert_eq!(counts.impure_suites, 1);
+        assert_eq!(counts.untraced_suites, 0);
+    }
+
+    #[test]
+    fn test_build_test_sandbox_policy_filters_nonexistent_and_virtual_paths() {
+        let dir = xqua_test_support::scratch("sandbox-policy-filter");
+        let existing_ro = dir.join("existing_ro");
+        let missing_ro = dir.join("missing_ro");
+        let scratch = dir.join("scratch/tmp");
+        let tmp = dir.join("target/tmp");
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&existing_ro).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let mut allowed = vec![
+            existing_ro.clone(),
+            missing_ro.clone(),
+            PathBuf::from("/rustc"),
+            PathBuf::from("/xq"),
+            tmp.clone(),
+        ];
+        allowed.extend(xqua_os::system_optional_ro(false));
+
+        let pol = build_test_sandbox_policy(
+            &ws,
+            TestSandboxMode::Auto,
+            false,
+            false,
+            &allowed,
+            &scratch,
+            &tmp,
+        )
+        .expect("Auto returns Some");
+        assert!(pol.ro_paths.contains(&existing_ro));
+        assert!(!pol.ro_paths.contains(&missing_ro));
+        assert!(!pol.ro_paths.contains(&PathBuf::from("/rustc")));
+        assert!(!pol.ro_paths.contains(&PathBuf::from("/xq")));
+        assert!(!pol.ro_paths.contains(&tmp));
+        assert!(!pol.rw_paths.contains(&tmp));
+        assert!(pol.rw_paths.contains(&scratch));
+        for opt in xqua_os::system_optional_ro(false) {
+            assert!(!pol.ro_paths.contains(&opt));
+        }
     }
 }

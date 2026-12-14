@@ -38,17 +38,17 @@ pub use diag::{
 pub use policy::{inflight_ok, inflight_read_patch_ok, replay_ok};
 pub use readpatch::{
     CROSS_DEV_MARGIN_NS, CaptureClock, CapturedReadPatch, DirDigestResult, MARGIN_NS,
-    MAX_DIR_ENTRIES_HASH, MAX_READPATCH_ENTRIES, MAX_SYMLINK_DEPTH, NormalizeConfig,
-    READ_PATCH_VERSION, READPATCH_DIR_DOMAIN, ReadPatch, ReadPatchEntry, ReadPatchVerification,
-    ReplayPolicy, hash_dir_listing, hash_regular_file_blob, materialize_read_patch,
-    read_patch_status_allows_replay, verify_read_patch,
+    MAX_DIR_ENTRIES_HASH, MAX_IMPURITY_SAMPLES, MAX_OUTSIDE_ROOT_SAMPLES, MAX_READPATCH_ENTRIES,
+    MAX_SYMLINK_DEPTH, NormalizeConfig, READ_PATCH_VERSION, READPATCH_DIR_DOMAIN, ReadPatch,
+    ReadPatchEntry, ReadPatchVerification, ReplayPolicy, hash_dir_listing, hash_regular_file_blob,
+    materialize_read_patch, read_patch_status_allows_replay, verify_read_patch,
 };
 pub use remote::*;
 pub use result::{ResultRecord, load_result, store_result};
 pub use scheduler::{
     CancelToken, EphemeralOutcome, EphemeralRequest, EphemeralStdio, IN_ACTION_ENV, Outcome,
-    RUN_CANCELLED, RunRequest, Scheduler, Sink, SlotWait, Stream, default_env, parse_env,
-    parse_input,
+    RUN_CANCELLED, RunRequest, Scheduler, Sink, SlotWait, Stream, TracedEphemeralOutcome,
+    TracedEphemeralRequest, default_env, parse_env, parse_input,
 };
 pub use tree::{TreeInput, outputs_tree, tree_from_inputs, tree_from_paths};
 /// The crate's stable failure codes are constructed with [`xqua_os::Error`].

@@ -28,7 +28,7 @@ use xqua_home::{Config, Home};
 use xqua_os::{Error, Host, ReadPatchMode, Result, replace_unsynced};
 
 use crate::{
-    EngineArgs,
+    AffectedTarget, AffectedTargetKind, EngineArgs, GateTestCacheMode,
     features::{self, Request},
     flags,
     graph::{self, BuildInputs, Package, RegistryPkg, UnitGraph},
@@ -36,6 +36,51 @@ use crate::{
     profile::ProfileName,
     rustc_args,
 };
+
+/// Resolved `[test]` and gate test-cache/quarantine policy for an engine run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestPolicyConfig {
+    pub config: xqua_home::TestConfig,
+    pub pinned_quarantine: BTreeSet<String>,
+    pub gate_test_cache: GateTestCacheMode,
+    pub gate_allow_quarantined: bool,
+}
+
+impl TestPolicyConfig {
+    /// Resolve effective test policy from `EngineArgs`, home `Config`, and `Purpose`.
+    pub fn resolve(args: &EngineArgs, config: &Config, purpose: Purpose) -> Self {
+        let mut test_cfg = args
+            .test_config_override
+            .clone()
+            .unwrap_or_else(|| config.test.clone());
+        let gate_test_cache = if purpose == Purpose::Gate {
+            args.gate_test_cache.unwrap_or(GateTestCacheMode::Off)
+        } else {
+            GateTestCacheMode::Off
+        };
+        if purpose == Purpose::Gate {
+            test_cfg.env_isolation = xqua_home::TestEnvIsolation::Strict;
+            test_cfg.quarantine_mode = xqua_home::QuarantineMode::Strict;
+            test_cfg.filter_prune = false;
+            if args.no_test_cache || gate_test_cache == GateTestCacheMode::Off {
+                test_cfg.cache = xqua_home::TestCacheMode::Off;
+            }
+        } else {
+            if args.no_test_cache {
+                test_cfg.cache = xqua_home::TestCacheMode::Off;
+            }
+            if args.no_test_prune {
+                test_cfg.filter_prune = false;
+            }
+        }
+        Self {
+            config: test_cfg,
+            pinned_quarantine: args.pinned_quarantine.clone(),
+            gate_test_cache,
+            gate_allow_quarantined: args.gate_allow_quarantined,
+        }
+    }
+}
 
 /// One selected root binary target produced by a build.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,6 +162,8 @@ pub struct EnginePlan {
     /// True if `args.rustc_args` contains `--remap-path-prefix`, `-L`, `-l`,
     /// `-C linker=`, or `-C link-arg=@`.
     pub(crate) rustc_args_forces_checkout: bool,
+    /// Resolved `[test]` and gate test-cache/quarantine policy.
+    pub(crate) test_policy: TestPolicyConfig,
 }
 
 impl EnginePlan {
@@ -178,6 +225,11 @@ impl EnginePlan {
     /// Effective target directory.
     pub fn target_dir(&self) -> &Path {
         self.target_dir.path()
+    }
+
+    /// Resolved test policy configuration.
+    pub fn test_policy(&self) -> &TestPolicyConfig {
+        &self.test_policy
     }
 
     /// How `target_dir` was resolved.
@@ -384,6 +436,20 @@ pub fn plan_with_cwd(
             "the native engine runs on Linux, macOS, and Windows only",
         ));
     }
+    if ctx.purpose == Purpose::Gate {
+        crate::argv::reject_gate_test_overrides(&args.argv)?;
+        if args.rerun_flaky
+            || args.no_test_prune
+            || args.quarantine_list
+            || args.quarantine_clear.is_some()
+        {
+            return Err(Error::usage(
+                "gate.override_forbidden",
+                "a gate run never accepts --rerun-flaky, --no-test-prune, --quarantine-list, or --quarantine-clear",
+            ));
+        }
+    }
+    let test_policy = TestPolicyConfig::resolve(args, config, ctx.purpose);
     let explicit_target = args.target.is_some();
     let target = args
         .target
@@ -680,6 +746,7 @@ pub fn plan_with_cwd(
         containment_root,
         flags,
         rustc_args_forces_checkout,
+        test_policy,
     })
 }
 
@@ -752,20 +819,67 @@ pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Re
     let selection = select(host, &packages, args, &selection_dir, &root.default_members)?;
     let feature_map = features::resolve(&packages, &selection, include_dev)?;
     let selected: Vec<usize> = selection.iter().map(|(pkg, _)| *pkg).collect();
-    let graph = graph::build(
+    let filter_prune_active = plan.ctx.purpose == Purpose::Dev
+        && args.mode == crate::Mode::Test
+        && !args.no_run
+        && !args.no_test_prune
+        && plan.test_policy.config.filter_prune;
+    let effective_args;
+    let build_args = if !filter_prune_active
+        && (!args.pruned_targets.is_empty() || !args.pruned_doctests.is_empty())
+    {
+        effective_args = {
+            let mut cloned = args.clone();
+            cloned.pruned_targets.clear();
+            cloned.pruned_doctests.clear();
+            cloned
+        };
+        &effective_args
+    } else {
+        args
+    };
+    let mut graph = graph::build(
         packages,
         &BuildInputs {
             features: &feature_map,
             profiles: &root.profiles,
             profile: plan.profile.clone(),
             mode: args.mode,
-            args,
+            args: build_args,
             toolchain_id: &inputs.toolchain.identity.id,
             target: &plan.target,
             explicit_target: plan.explicit_target,
             selected: &selected,
         },
     )?;
+    if filter_prune_active && (!args.pruned_doctests.is_empty() || !args.pruned_targets.is_empty())
+    {
+        let mut kept_doctests = Vec::with_capacity(graph.doctests.len());
+        for dt in graph.doctests {
+            let manifest = &graph.packages[dt.pkg].manifest;
+            let pkg_name = &manifest.name;
+            let lib_name = manifest.lib.as_ref().map(|l| l.name.as_str());
+            let pruned = args.pruned_doctests.contains(pkg_name)
+                || args.pruned_targets.contains(&AffectedTarget {
+                    package: pkg_name.clone(),
+                    kind: AffectedTargetKind::Doctest,
+                    name: dt.crate_name.clone(),
+                })
+                || lib_name.is_some_and(|ln| {
+                    args.pruned_targets.contains(&AffectedTarget {
+                        package: pkg_name.clone(),
+                        kind: AffectedTargetKind::Doctest,
+                        name: ln.to_string(),
+                    })
+                });
+            if pruned {
+                graph.pruned_suite_ids.push(format!("{pkg_name}::doctest"));
+            } else {
+                kept_doctests.push(dt);
+            }
+        }
+        graph.doctests = kept_doctests;
+    }
     plan.graph = graph;
     if plan.args.single_bin {
         let bins = plan.root_bins();

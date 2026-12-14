@@ -9,6 +9,7 @@ use std::{
 use xqua_bridge::Purpose;
 use xqua_build::IN_ACTION_ENV;
 use xqua_eco_rust::{HOST_TRIPLE, cfg::Cfg};
+use xqua_home::TestEnvIsolation;
 
 use crate::{
     graph::{CompileKind, DoctestPlan, Lto, Target, UnitGraph, UnitMode},
@@ -483,7 +484,7 @@ fn edition(graph: &UnitGraph, unit: usize) -> String {
     }
 }
 
-fn plugin_search_paths(
+pub(crate) fn plugin_search_paths(
     plan: &EnginePlan,
     layout: &Layout,
     plugins: &[usize],
@@ -533,12 +534,12 @@ fn sorted_native_search_paths(
     library_paths.into_iter().map(|(_, v)| v).collect()
 }
 
-fn insert_bin_exes(
+pub(crate) fn bin_exes_map(
     plan: &EnginePlan,
     m: &xqua_eco_rust::build_manifest::BuildManifest,
     active_features: &[String],
-    env: &mut BTreeMap<String, String>,
-) {
+) -> BTreeMap<String, PathBuf> {
+    let mut out = BTreeMap::new();
     let bin_dir = plan.target_profile_dir();
     let naming = TargetNaming::from_cfgs(&plan.target_cfgs);
     for bin in &m.bins {
@@ -548,12 +549,23 @@ fn insert_bin_exes(
             .all(|f| active_features.iter().any(|af| af == f))
         {
             let filename = target_artifact_name(&naming, ArtifactKind::Bin, &bin.name);
-            xqua_os::env_upsert(
-                env,
-                &format!("CARGO_BIN_EXE_{}", bin.name),
-                bin_dir.join(filename).to_string_lossy().into_owned(),
+            out.insert(
+                format!("CARGO_BIN_EXE_{}", bin.name),
+                bin_dir.join(filename),
             );
         }
+    }
+    out
+}
+
+fn insert_bin_exes(
+    plan: &EnginePlan,
+    m: &xqua_eco_rust::build_manifest::BuildManifest,
+    active_features: &[String],
+    env: &mut BTreeMap<String, String>,
+) {
+    for (var, path) in bin_exes_map(plan, m, active_features) {
+        xqua_os::env_upsert(env, &var, path.to_string_lossy().into_owned());
     }
 }
 
@@ -892,7 +904,7 @@ fn declared_features(m: &xqua_eco_rust::build_manifest::BuildManifest) -> BTreeS
 
 /// `CARGO` as cargo sets it when `bin/cargo` exists in the toolchain; `None`
 /// for a Cargo-less toolchain so no nonexistent path enters the environment.
-fn cargo_exe(plan: &EnginePlan) -> Option<String> {
+pub(crate) fn cargo_exe(plan: &EnginePlan) -> Option<String> {
     let cargo = plan.inputs.toolchain.cargo.as_ref()?;
     let resolved = std::fs::canonicalize(cargo)
         .map(xqua_os::simplify_windows_verbatim)
@@ -1106,9 +1118,43 @@ pub(crate) fn script_env(
     }
 }
 
-/// Runtime environment for an ephemeral test binary or `rustdoc --test`.
+const SAFE_TEST_ENV_RUST_VARS: &[&str] = &[
+    "NO_COLOR",
+    "RUST_BACKTRACE",
+    "RUST_LOG",
+    "RUST_TEST_THREADS",
+    "RUST_TEST_NOCAPTURE",
+];
+
+const VOLATILE_TEST_ENV_VARS: &[&str] = &["PWD", "SHLVL", "_", "OLDPWD", "RANDOM", IN_ACTION_ENV];
+
+const RESERVED_ALLOWLIST_ENV_VARS: &[&str] =
+    &[IN_ACTION_ENV, "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"];
+
+/// Resolved runtime environment and isolation metadata for a test suite or doctest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedTestEnv {
+    pub(crate) exec: BTreeMap<String, String>,
+    pub(crate) env_isolated: bool,
+    pub(crate) isolation_mode: TestEnvIsolation,
+}
+
+fn strip_volatile_env(env: &mut BTreeMap<String, String>) {
+    for &key in VOLATILE_TEST_ENV_VARS {
+        xqua_os::env_remove(env, key);
+    }
+}
+
+fn is_reserved_allowlist_key(key: &str) -> bool {
+    RESERVED_ALLOWLIST_ENV_VARS
+        .iter()
+        .any(|reserved| key.eq_ignore_ascii_case(reserved))
+}
+
+/// Resolve the runtime environment for an ephemeral test binary or `rustdoc --test`
+/// according to `Purpose` and `[test].env_isolation`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn test_binary_env(
+pub(crate) fn resolve_test_env(
     plan: &EnginePlan,
     layout: &Layout,
     pkg_idx: usize,
@@ -1119,15 +1165,48 @@ pub(crate) fn test_binary_env(
     outs: &[PathBuf],
     active_features: &[String],
     is_integration_test: bool,
-) -> BTreeMap<String, String> {
-    let mut env = match plan.ctx.purpose {
-        Purpose::Dev => {
+    scratch_dir: Option<&Path>,
+) -> ResolvedTestEnv {
+    let isolation_mode = match plan.ctx.purpose {
+        Purpose::Gate => TestEnvIsolation::Strict,
+        Purpose::Dev => plan.test_policy.config.env_isolation,
+    };
+    let (mut env, env_isolated) = match (plan.ctx.purpose, isolation_mode) {
+        (Purpose::Gate, _) => {
+            let mut base = plan.default_env.clone();
+            strip_volatile_env(&mut base);
+            (base, true)
+        }
+        (Purpose::Dev, TestEnvIsolation::Fingerprint) => {
             let mut base = plan.caller_env.clone();
             xqua_os::env_remove(&mut base, IN_ACTION_ENV);
-            base
+            (base, true)
         }
-        Purpose::Gate => plan.default_env.clone(),
+        (Purpose::Dev, TestEnvIsolation::Strict) => {
+            let mut base = plan.default_env.clone();
+            strip_volatile_env(&mut base);
+            for &var in SAFE_TEST_ENV_RUST_VARS {
+                if let Some(val) = xqua_os::env_get(&plan.caller_env, var) {
+                    xqua_os::env_upsert(&mut base, var, val.to_string());
+                }
+            }
+            for allow in &plan.test_policy.config.env_allowlist {
+                if is_reserved_allowlist_key(allow) {
+                    continue;
+                }
+                if let Some(val) = xqua_os::env_get(&plan.caller_env, allow) {
+                    xqua_os::env_upsert(&mut base, allow, val.to_string());
+                }
+            }
+            (base, true)
+        }
+        (Purpose::Dev, TestEnvIsolation::Inherit) => {
+            let mut base = plan.caller_env.clone();
+            xqua_os::env_remove(&mut base, IN_ACTION_ENV);
+            (base, false)
+        }
     };
+
     let m = &plan.graph.packages[pkg_idx].manifest;
     if let Some(cargo) = cargo_exe(plan) {
         xqua_os::env_upsert(&mut env, "CARGO", cargo);
@@ -1158,6 +1237,17 @@ pub(crate) fn test_binary_env(
     for (name, value) in &plan.config_env {
         xqua_os::env_upsert(&mut env, name, value.clone());
     }
+    if let Some(scratch) = scratch_dir
+        && isolation_mode != TestEnvIsolation::Inherit
+    {
+        let scratch_str = scratch.to_string_lossy().into_owned();
+        if cfg!(windows) {
+            xqua_os::env_upsert(&mut env, "TEMP", scratch_str.clone());
+            xqua_os::env_upsert(&mut env, "TMP", scratch_str);
+        } else {
+            xqua_os::env_upsert(&mut env, "TMPDIR", scratch_str);
+        }
+    }
     let dylib_var = dylib_path_envvar();
     let mut search = plugin_search_paths(plan, layout, plugins, runs, false);
     if cfg!(windows) {
@@ -1172,23 +1262,70 @@ pub(crate) fn test_binary_env(
             search.push(bin.to_string_lossy().into_owned());
         }
     } else if plan.ctx.purpose == Purpose::Dev
+        && matches!(
+            isolation_mode,
+            TestEnvIsolation::Fingerprint | TestEnvIsolation::Inherit
+        )
         && let Some(caller_ld) = xqua_os::env_get(&plan.caller_env, dylib_var)
         && !caller_ld.is_empty()
     {
         search.push(caller_ld.to_string());
+    } else if plan.ctx.purpose == Purpose::Dev
+        && isolation_mode == TestEnvIsolation::Strict
+        && let Some(allow_ld) = xqua_os::env_get(&env, dylib_var)
+        && !allow_ld.is_empty()
+    {
+        search.push(allow_ld.to_string());
     }
     xqua_os::env_upsert(&mut env, dylib_var, search.join(dylib_path_sep()));
-    env
+    xqua_os::env_remove(&mut env, IN_ACTION_ENV);
+    ResolvedTestEnv {
+        exec: env,
+        env_isolated,
+        isolation_mode,
+    }
 }
 
-/// Build the `rustdoc --test` invocation for one [`DoctestPlan`].
-pub(crate) fn rustdoc_invocation(
+/// Runtime environment for an ephemeral test binary or `rustdoc --test`.
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn test_binary_env(
+    plan: &EnginePlan,
+    layout: &Layout,
+    pkg_idx: usize,
+    crate_name: &str,
+    own_run: Option<usize>,
+    plugins: &[usize],
+    runs: &[Option<Directives>],
+    outs: &[PathBuf],
+    active_features: &[String],
+    is_integration_test: bool,
+) -> BTreeMap<String, String> {
+    resolve_test_env(
+        plan,
+        layout,
+        pkg_idx,
+        crate_name,
+        own_run,
+        plugins,
+        runs,
+        outs,
+        active_features,
+        is_integration_test,
+        None,
+    )
+    .exec
+}
+
+/// Build the `rustdoc --test` invocation and normalized rustdoc flags for one [`DoctestPlan`].
+pub(crate) fn rustdoc_invocation_with_env(
     plan: &EnginePlan,
     layout: &Layout,
     dt: &DoctestPlan,
     runs: &[Option<Directives>],
     outs: &[PathBuf],
-) -> Invocation {
+    scratch_dir: Option<&Path>,
+) -> (Invocation, ResolvedTestEnv, Vec<String>) {
     let graph = &plan.graph;
     let pkg = &graph.packages[dt.pkg];
     let m = &pkg.manifest;
@@ -1231,6 +1368,8 @@ pub(crate) fn rustdoc_invocation(
             push(&["--extern", &format!("{name}={}", link.display())]);
         }
     }
+    let mut sorted_features = dt.features.clone();
+    sorted_features.sort();
     for feature in &dt.features {
         push(&["--cfg", &format!("feature=\"{feature}\"")]);
     }
@@ -1245,14 +1384,21 @@ pub(crate) fn rustdoc_invocation(
     ]);
     let own_run = graph.own_run(dt.lib_unit);
     let own_directives = own_run.and_then(|run| runs.get(run).cloned().flatten());
+    let mut sorted_cfgs = Vec::new();
+    let mut sorted_check_cfgs = vec!["cfg(docsrs,test)".to_string()];
+    sorted_check_cfgs.push(format!("cfg(feature, values({}))", declared.join(", ")));
     if let Some(directives) = &own_directives {
         for cfg in &directives.cfgs {
             push(&["--cfg", cfg]);
+            sorted_cfgs.push(cfg.clone());
         }
         for cfg in &directives.check_cfgs {
             push(&["--check-cfg", cfg]);
+            sorted_check_cfgs.push(cfg.clone());
         }
     }
+    sorted_cfgs.sort();
+    sorted_check_cfgs.sort();
     push(&["-C", "embed-bitcode=no"]);
     if let Some(test_name) = &plan.args.test_name {
         push(&["--test-args", test_name]);
@@ -1260,7 +1406,24 @@ pub(crate) fn rustdoc_invocation(
     for arg in &plan.args.test_args {
         push(&["--test-args", arg]);
     }
-    let env = test_binary_env(
+    let mut key_flags = Vec::new();
+    key_flags.push(format!("edition={}", dt.edition));
+    for ty in &dt.crate_types {
+        key_flags.push(format!("crate-type={ty}"));
+    }
+    key_flags.push(format!("crate-name={}", dt.crate_name));
+    for f in sorted_features {
+        key_flags.push(format!("feature={f}"));
+    }
+    for c in sorted_cfgs {
+        key_flags.push(format!("cfg={c}"));
+    }
+    for cc in sorted_check_cfgs {
+        key_flags.push(format!("check-cfg={cc}"));
+    }
+    key_flags.push("-C embed-bitcode=no".to_string());
+
+    let resolved_env = resolve_test_env(
         plan,
         layout,
         dt.pkg,
@@ -1271,13 +1434,30 @@ pub(crate) fn rustdoc_invocation(
         outs,
         &dt.features,
         false,
+        scratch_dir,
     );
-    Invocation {
-        program: plan.rustdoc.clone(),
-        argv: a,
-        cwd,
-        env,
-    }
+    (
+        Invocation {
+            program: plan.rustdoc.clone(),
+            argv: a,
+            cwd,
+            env: resolved_env.exec.clone(),
+        },
+        resolved_env,
+        key_flags,
+    )
+}
+
+/// Build the `rustdoc --test` invocation for one [`DoctestPlan`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn rustdoc_invocation(
+    plan: &EnginePlan,
+    layout: &Layout,
+    dt: &DoctestPlan,
+    runs: &[Option<Directives>],
+    outs: &[PathBuf],
+) -> Invocation {
+    rustdoc_invocation_with_env(plan, layout, dt, runs, outs, None).0
 }
 
 #[cfg(test)]
@@ -1340,6 +1520,8 @@ mod tests {
         let containment_root = (purpose == Purpose::Gate).then(|| root.clone());
         let clippy_driver = (args.mode == crate::Mode::Clippy)
             .then(|| PathBuf::from("/toolchain/bin/clippy-driver"));
+        let test_policy =
+            crate::plan::TestPolicyConfig::resolve(&args, &xqua_home::Config::default(), purpose);
         EnginePlan {
             args,
             manifest_dir: None,
@@ -1419,6 +1601,7 @@ mod tests {
             containment_root,
             flags: crate::flags::ResolvedFlags::default(),
             rustc_args_forces_checkout: false,
+            test_policy,
         }
     }
 
@@ -2545,5 +2728,139 @@ mod tests {
         assert!(cflags.starts_with("-O2 -DUSER_FLAG -ffile-prefix-map="));
         let cxxflags = senv.exec.get("CXXFLAGS").expect("CXXFLAGS");
         assert!(cxxflags.starts_with("-ffile-prefix-map="));
+    }
+
+    #[test]
+    fn test_resolve_test_env_isolation_modes() {
+        let mut kit = Kit::new("resolve-test-env");
+        kit.pkg("app", true, "", &[("src/lib.rs", "")]);
+        let args_parsed =
+            parse_engine_argv(&["xqua".into(), "test".into(), "-p".into(), "app".into()])
+                .unwrap()
+                .unwrap();
+        let (graph, _) = testkit::graph_args(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Test,
+            &args_parsed,
+        )
+        .unwrap();
+        let scratch = kit.root.join("scratch/tmp");
+
+        // 1. Purpose::Gate forces strict isolation: zero caller_env, TMPDIR=scratch, no XQUA_IN_ACTION.
+        let mut gate_plan = test_plan(&kit, "xqua test -p app", graph, Purpose::Gate);
+        gate_plan
+            .caller_env
+            .insert("AMBIENT_SECRET".into(), "leaked".into());
+        gate_plan
+            .caller_env
+            .insert(IN_ACTION_ENV.into(), "1".into());
+        gate_plan.test_policy.config.env_allowlist = vec!["AMBIENT_SECRET".into()];
+        let layout = Layout::new(&gate_plan);
+        let runs = vec![None; gate_plan.graph.units.len()];
+        let outs = vec![PathBuf::new(); gate_plan.graph.units.len()];
+        let genv = resolve_test_env(
+            &gate_plan,
+            &layout,
+            0,
+            "app",
+            None,
+            &[],
+            &runs,
+            &outs,
+            &[],
+            false,
+            Some(&scratch),
+        );
+        assert!(genv.env_isolated);
+        assert_eq!(genv.isolation_mode, TestEnvIsolation::Strict);
+        assert_eq!(xqua_os::env_get(&genv.exec, "AMBIENT_SECRET"), None);
+        assert_eq!(xqua_os::env_get(&genv.exec, IN_ACTION_ENV), None);
+        if !cfg!(windows) {
+            assert_eq!(
+                xqua_os::env_get(&genv.exec, "TMPDIR"),
+                Some(scratch.to_string_lossy().as_ref())
+            );
+        }
+
+        // 2. Purpose::Dev Strict forwards allowlist + safe Rust vars, strips unlisted + reserved.
+        let (graph2, _) = testkit::graph_args(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Test,
+            &args_parsed,
+        )
+        .unwrap();
+        let mut strict_plan = test_plan(&kit, "xqua test -p app", graph2, Purpose::Dev);
+        strict_plan.test_policy.config.env_isolation = TestEnvIsolation::Strict;
+        strict_plan.test_policy.config.env_allowlist = vec![
+            "ALLOWED_VAR".into(),
+            "LD_PRELOAD".into(),
+            IN_ACTION_ENV.into(),
+        ];
+        strict_plan
+            .caller_env
+            .insert("ALLOWED_VAR".into(), "ok".into());
+        strict_plan
+            .caller_env
+            .insert("RUST_BACKTRACE".into(), "1".into());
+        strict_plan
+            .caller_env
+            .insert("UNLISTED_VAR".into(), "no".into());
+        strict_plan
+            .caller_env
+            .insert("LD_PRELOAD".into(), "/bad.so".into());
+        let senv = resolve_test_env(
+            &strict_plan,
+            &layout,
+            0,
+            "app",
+            None,
+            &[],
+            &runs,
+            &outs,
+            &[],
+            false,
+            Some(&scratch),
+        );
+        assert!(senv.env_isolated);
+        assert_eq!(xqua_os::env_get(&senv.exec, "ALLOWED_VAR"), Some("ok"));
+        assert_eq!(xqua_os::env_get(&senv.exec, "RUST_BACKTRACE"), Some("1"));
+        assert_eq!(xqua_os::env_get(&senv.exec, "UNLISTED_VAR"), None);
+        assert_eq!(xqua_os::env_get(&senv.exec, "LD_PRELOAD"), None);
+        assert_eq!(xqua_os::env_get(&senv.exec, IN_ACTION_ENV), None);
+
+        // 3. Purpose::Dev Inherit marks env_isolated = false, never injects XQUA_IN_ACTION.
+        let (graph3, _) = testkit::graph_args(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Test,
+            &args_parsed,
+        )
+        .unwrap();
+        let mut inh_plan = test_plan(&kit, "xqua test -p app", graph3, Purpose::Dev);
+        inh_plan.test_policy.config.env_isolation = TestEnvIsolation::Inherit;
+        inh_plan
+            .caller_env
+            .insert("CUSTOM_RAW".into(), "raw".into());
+        let ienv = resolve_test_env(
+            &inh_plan,
+            &layout,
+            0,
+            "app",
+            None,
+            &[],
+            &runs,
+            &outs,
+            &[],
+            false,
+            Some(&scratch),
+        );
+        assert!(!ienv.env_isolated);
+        assert_eq!(xqua_os::env_get(&ienv.exec, "CUSTOM_RAW"), Some("raw"));
+        assert_eq!(xqua_os::env_get(&ienv.exec, IN_ACTION_ENV), None);
     }
 }

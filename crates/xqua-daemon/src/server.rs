@@ -1272,6 +1272,12 @@ mod tests {
             outside_root: false,
             outside_root_samples: Vec::new(),
             racy: false,
+            unexpected_writes: false,
+            unexpected_write_samples: Vec::new(),
+            network_attempts: false,
+            network_attempt_samples: Vec::new(),
+            nondet_probes: false,
+            nondet_probe_samples: Vec::new(),
         };
         let bytes = xqua_cas::canonical_json(&patch).expect("json");
         let patch_blob = cas.put_blob(&bytes).expect("put patch blob");

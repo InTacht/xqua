@@ -14,8 +14,7 @@ use std::{
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use xqua_build::{
-    ProcessOutcome, RemoteActionStore, RemoteObjKind, RemoteObjRef, ResultRecord, load_result,
-    store_result,
+    ProcessOutcome, RemoteActionStore, RemoteObjKind, RemoteObjRef, ResultRecord, store_result,
 };
 use xqua_cas::{
     BlobKey, Cas, TreeHash, canonical_json,
@@ -23,8 +22,8 @@ use xqua_cas::{
     validate_tree_entry_path, validate_tree_manifest,
 };
 use xqua_engine::{
-    RemoteRunStats, RemoteSharedEnvelope, RemoteSharedKind, RemoteSharedStore,
-    list_entries_for_push,
+    RemoteRunStats, RemoteSharedEnvelope, RemoteSharedKind, RemoteSharedStore, TEST_RESULT_SCHEMA,
+    TestResultRecord, list_entries_for_push,
 };
 use xqua_git::Git;
 use xqua_home::{Config, Home, RemoteMode};
@@ -960,18 +959,23 @@ fn run_push(
 
     if let Some(record_key) = key {
         let _ = validate_record_key(record_key)?;
-        let record = load_result(&cas, record_key)?.ok_or_else(|| {
-            Error::operational(
-                "cas.record_missing",
-                format!("record {record_key} is not in local CAS"),
-            )
-        })?;
-        push_action_record(&cas, client.as_ref(), &record, &mut stats)?;
+        let bytes = match cas.get_record(record_key) {
+            Ok(bytes) => bytes,
+            Err(err) if err.code == "cas.record_missing" || err.code == "cas.missing" => {
+                return Err(Error::operational(
+                    "cas.record_missing",
+                    format!("record {record_key} is not in local CAS"),
+                ));
+            }
+            Err(err) => return Err(err),
+        };
+        let record = decode_cas_record(record_key, &bytes, "result.corrupt")?;
+        push_cas_record(&cas, client.as_ref(), &record, &mut stats)?;
     }
 
     if all {
         for rec in list_exited_zero_records(home, host, &cas)? {
-            push_action_record(&cas, client.as_ref(), &rec, &mut stats)?;
+            push_cas_record(&cas, client.as_ref(), &rec, &mut stats)?;
         }
     }
 
@@ -1003,6 +1007,117 @@ fn run_push(
         stats.bytes_up
     );
     Ok(Output::new(data, human))
+}
+
+enum CasRecord {
+    Action(ResultRecord),
+    Test(TestResultRecord),
+}
+
+fn decode_cas_record(key: &str, bytes: &[u8], corrupt_code: &'static str) -> Result<CasRecord> {
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|e| Error::invariant(corrupt_code, format!("invalid record JSON: {e}")))?;
+    if value.get("schema").and_then(Value::as_str) == Some(TEST_RESULT_SCHEMA) {
+        let record: TestResultRecord = serde_json::from_slice(bytes).map_err(|e| {
+            Error::invariant(
+                corrupt_code,
+                format!("invalid test result record JSON: {e}"),
+            )
+        })?;
+        record.validate(key, corrupt_code)?;
+        return Ok(CasRecord::Test(record));
+    }
+    let record: ResultRecord = serde_json::from_slice(bytes)
+        .map_err(|e| Error::invariant(corrupt_code, format!("invalid record JSON: {e}")))?;
+    if record.key != key {
+        return Err(Error::invariant(
+            corrupt_code,
+            format!("record key mismatch for {key}"),
+        ));
+    }
+    Ok(CasRecord::Action(record))
+}
+
+fn push_cas_record(
+    cas: &Cas<'_>,
+    client: &dyn RemoteCas,
+    record: &CasRecord,
+    stats: &mut PushStats,
+) -> Result<()> {
+    match record {
+        CasRecord::Action(action) => push_action_record(cas, client, action, stats),
+        CasRecord::Test(test) => push_test_result_record(cas, client, test, stats),
+    }
+}
+
+fn push_test_result_record(
+    cas: &Cas<'_>,
+    client: &dyn RemoteCas,
+    record: &TestResultRecord,
+    stats: &mut PushStats,
+) -> Result<()> {
+    record.validate(&record.key, "result.corrupt")?;
+    if record.replay_scope != "portable" {
+        return Err(Error::operational(
+            "remote.push_non_portable",
+            format!(
+                "refusing to push non-portable test result record {}",
+                record.key
+            ),
+        ));
+    }
+    let mut blob_keys = BTreeSet::new();
+    for s in [
+        &record.stdout_blob,
+        &record.stderr_blob,
+        &record.read_patch_blob,
+    ] {
+        if !s.is_empty() {
+            blob_keys.insert(s.clone());
+        }
+    }
+    let mut refs: Vec<ObjectRef> = blob_keys
+        .iter()
+        .map(|k| ObjectRef {
+            kind: ObjectKind::Blob,
+            key: k.clone(),
+        })
+        .collect();
+    refs.push(ObjectRef {
+        kind: ObjectKind::Record,
+        key: record.key.clone(),
+    });
+    let mut missing_set = BTreeSet::new();
+    for chunk in refs.chunks(MAX_BATCH_KEYS) {
+        for r in client.find_missing(chunk)? {
+            missing_set.insert(r);
+        }
+    }
+    stats.skipped_existing += refs.len().saturating_sub(missing_set.len());
+    for bkey in &blob_keys {
+        let obj = ObjectRef {
+            kind: ObjectKind::Blob,
+            key: bkey.clone(),
+        };
+        if missing_set.contains(&obj) {
+            let key = BlobKey::parse(bkey.clone())?;
+            let bytes = cas.get_blob(&key)?;
+            client.put_blob(&key, &bytes)?;
+            stats.blobs_pushed += 1;
+            stats.bytes_up = stats.bytes_up.saturating_add(bytes.len() as u64);
+        }
+    }
+    let rec_obj = ObjectRef {
+        kind: ObjectKind::Record,
+        key: record.key.clone(),
+    };
+    if missing_set.contains(&rec_obj) {
+        let payload = canonical_json(record)?;
+        client.put_record(&record.key, &payload)?;
+        stats.records_pushed += 1;
+        stats.bytes_up = stats.bytes_up.saturating_add(payload.len() as u64);
+    }
+    Ok(())
 }
 
 fn push_action_record(
@@ -1174,11 +1289,7 @@ fn push_shared_item(
     Ok(())
 }
 
-fn list_exited_zero_records(
-    home: &Home,
-    host: &Host<'_>,
-    cas: &Cas<'_>,
-) -> Result<Vec<ResultRecord>> {
+fn list_exited_zero_records(home: &Home, host: &Host<'_>, cas: &Cas<'_>) -> Result<Vec<CasRecord>> {
     let index_root = home.path("cas/packs/index");
     let mut keys = Vec::new();
     let buckets = match host.fs.read_dir(&index_root) {
@@ -1203,10 +1314,19 @@ fn list_exited_zero_records(
     keys.sort();
     let mut records = Vec::new();
     for key in keys {
-        if let Ok(Some(record)) = load_result(cas, &key)
-            && matches!(record.outcome, ProcessOutcome::Exited { exit: 0 })
-        {
-            records.push(record);
+        let Ok(bytes) = cas.get_record(&key) else {
+            continue;
+        };
+        match decode_cas_record(&key, &bytes, "result.corrupt") {
+            Ok(CasRecord::Action(record))
+                if matches!(record.outcome, ProcessOutcome::Exited { exit: 0 }) =>
+            {
+                records.push(CasRecord::Action(record));
+            }
+            Ok(CasRecord::Test(record)) if record.replay_scope == "portable" => {
+                records.push(CasRecord::Test(record));
+            }
+            _ => {}
         }
     }
     Ok(records)
@@ -1279,76 +1399,129 @@ fn run_pull(
         })?;
         let _ = validate_record_payload(record_key, &payload, None)?;
         let mut bytes_down = payload.len() as u64;
-        let record: ResultRecord = serde_json::from_slice(&payload).map_err(|e| {
-            Error::invariant("remote.corrupt", format!("invalid remote record JSON: {e}"))
-        })?;
-        if record.key != record_key {
-            return Err(Error::invariant(
-                "remote.corrupt",
-                format!("remote record key mismatch for {record_key}"),
-            ));
-        }
-
+        let decoded = decode_cas_record(record_key, &payload, "remote.corrupt")?;
         let mut blobs_to_commit: Vec<Vec<u8>> = Vec::new();
-        for blob_str in [
-            &record.stdout_blob,
-            &record.stderr_blob,
-            &record.read_patch_blob,
-        ] {
-            if blob_str.is_empty() {
-                continue;
-            }
-            let blob_key = BlobKey::parse(blob_str.clone()).map_err(|e| {
-                Error::invariant("remote.corrupt", format!("invalid blob key: {}", e.message))
-            })?;
-            if let Some(bytes) =
-                fetch_and_verify_blob(&cas, client.as_ref(), &blob_key, &mut bytes_down)?
-            {
-                blobs_to_commit.push(bytes);
-            }
-        }
-        let tree_to_commit = if !record.output_tree.is_empty() {
-            let tree_key = TreeHash::parse(record.output_tree.clone()).map_err(|e| {
-                Error::invariant("remote.corrupt", format!("invalid tree key: {}", e.message))
-            })?;
-            let (tree_bytes, tree_pulled) =
-                fetch_and_verify_tree(&cas, client.as_ref(), &tree_key, &mut bytes_down)?;
-            for blob_key in parse_tree_file_blobs(&tree_bytes, false)? {
-                if let Some(bytes) =
-                    fetch_and_verify_blob(&cas, client.as_ref(), &blob_key, &mut bytes_down)?
-                {
-                    blobs_to_commit.push(bytes);
+        let mut tree_to_commit: Option<Vec<u8>> = None;
+        match decoded {
+            CasRecord::Action(record) => {
+                for blob_str in [
+                    &record.stdout_blob,
+                    &record.stderr_blob,
+                    &record.read_patch_blob,
+                ] {
+                    if blob_str.is_empty() {
+                        continue;
+                    }
+                    let blob_key = BlobKey::parse(blob_str.clone()).map_err(|e| {
+                        Error::invariant(
+                            "remote.corrupt",
+                            format!("invalid blob key: {}", e.message),
+                        )
+                    })?;
+                    if let Some(bytes) =
+                        fetch_and_verify_blob(&cas, client.as_ref(), &blob_key, &mut bytes_down)?
+                    {
+                        blobs_to_commit.push(bytes);
+                    }
                 }
+                if !record.output_tree.is_empty() {
+                    let tree_key = TreeHash::parse(record.output_tree.clone()).map_err(|e| {
+                        Error::invariant(
+                            "remote.corrupt",
+                            format!("invalid tree key: {}", e.message),
+                        )
+                    })?;
+                    let (tree_bytes, tree_pulled) =
+                        fetch_and_verify_tree(&cas, client.as_ref(), &tree_key, &mut bytes_down)?;
+                    for blob_key in parse_tree_file_blobs(&tree_bytes, false)? {
+                        if let Some(bytes) = fetch_and_verify_blob(
+                            &cas,
+                            client.as_ref(),
+                            &blob_key,
+                            &mut bytes_down,
+                        )? {
+                            blobs_to_commit.push(bytes);
+                        }
+                    }
+                    if tree_pulled {
+                        tree_to_commit = Some(tree_bytes);
+                    }
+                }
+                let blobs_pulled = blobs_to_commit.len();
+                let trees_pulled = usize::from(tree_to_commit.is_some());
+                for bytes in blobs_to_commit {
+                    cas.put_blob(&bytes)?;
+                }
+                if let Some(tree_bytes) = tree_to_commit {
+                    cas.put_tree(&tree_bytes)?;
+                }
+                store_result(&cas, &record)?;
+                let data = json!({
+                    "url": url,
+                    "kind": "record",
+                    "key": record_key,
+                    "blobs_pulled": blobs_pulled,
+                    "trees_pulled": trees_pulled,
+                    "bytes_down": bytes_down,
+                });
+                return Ok(Output::new(
+                    data,
+                    format!(
+                        "pulled record {} from {} (blobs={} trees={} bytes={})",
+                        record_key, url, blobs_pulled, trees_pulled, bytes_down
+                    ),
+                ));
             }
-            tree_pulled.then_some(tree_bytes)
-        } else {
-            None
-        };
-
-        let blobs_pulled = blobs_to_commit.len();
-        let trees_pulled = usize::from(tree_to_commit.is_some());
-        for bytes in blobs_to_commit {
-            cas.put_blob(&bytes)?;
+            CasRecord::Test(record) => {
+                if record.replay_scope != "portable" {
+                    return Err(Error::invariant(
+                        "remote.corrupt",
+                        format!("remote test result record {} is not portable", record.key),
+                    ));
+                }
+                for blob_str in [
+                    &record.stdout_blob,
+                    &record.stderr_blob,
+                    &record.read_patch_blob,
+                ] {
+                    if blob_str.is_empty() {
+                        continue;
+                    }
+                    let blob_key = BlobKey::parse(blob_str.clone()).map_err(|e| {
+                        Error::invariant(
+                            "remote.corrupt",
+                            format!("invalid blob key: {}", e.message),
+                        )
+                    })?;
+                    if let Some(bytes) =
+                        fetch_and_verify_blob(&cas, client.as_ref(), &blob_key, &mut bytes_down)?
+                    {
+                        blobs_to_commit.push(bytes);
+                    }
+                }
+                let blobs_pulled = blobs_to_commit.len();
+                for bytes in blobs_to_commit {
+                    cas.put_blob(&bytes)?;
+                }
+                let encoded = canonical_json(&record)?;
+                cas.put_record(&record.key, &encoded)?;
+                let data = json!({
+                    "url": url,
+                    "kind": "record",
+                    "key": record_key,
+                    "blobs_pulled": blobs_pulled,
+                    "trees_pulled": 0,
+                    "bytes_down": bytes_down,
+                });
+                return Ok(Output::new(
+                    data,
+                    format!(
+                        "pulled record {} from {} (blobs={} trees=0 bytes={})",
+                        record_key, url, blobs_pulled, bytes_down
+                    ),
+                ));
+            }
         }
-        if let Some(tree_bytes) = tree_to_commit {
-            cas.put_tree(&tree_bytes)?;
-        }
-        store_result(&cas, &record)?;
-        let data = json!({
-            "url": url,
-            "kind": "record",
-            "key": record_key,
-            "blobs_pulled": blobs_pulled,
-            "trees_pulled": trees_pulled,
-            "bytes_down": bytes_down,
-        });
-        return Ok(Output::new(
-            data,
-            format!(
-                "pulled record {} from {} (blobs={} trees={} bytes={})",
-                record_key, url, blobs_pulled, trees_pulled, bytes_down
-            ),
-        ));
     }
 
     if let Some(parts) = shared {

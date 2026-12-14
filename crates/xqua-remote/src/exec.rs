@@ -1271,7 +1271,10 @@ pub fn execute_request(
 
     let trace_req = match req.read_patch {
         ExecReadPatchMode::Off => None,
-        mode => Some(TraceRequest { mode: mode.to_os() }),
+        mode => Some(TraceRequest {
+            mode: mode.to_os(),
+            sense_impurities: false,
+        }),
     };
 
     let started = Instant::now();

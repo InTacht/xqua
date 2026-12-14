@@ -12,7 +12,12 @@ use xqua_os::{Error, FileMode, Fs, FsKind, Host, LockMode, Result, atomic_write,
 mod config;
 pub mod env;
 
-pub use config::{Config, DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, RemoteMode};
+pub use config::{
+    Config, DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, DEFAULT_QUARANTINE_THRESHOLD,
+    DEFAULT_QUARANTINE_TTL_SECS, FlakeDetectMode, MAX_FLAKE_RETRIES, MAX_QUARANTINE_THRESHOLD,
+    MAX_QUARANTINE_TTL_SECS, MIN_QUARANTINE_THRESHOLD, QuarantineMode, RemoteMode, TestCacheMode,
+    TestConfig, TestEnvIsolation, TestSandboxMode, invalid_test_env_allowlist_reason,
+};
 pub use env::{Env, MapEnv, RealEnv};
 
 /// The layout version this binary writes and understands.
@@ -69,6 +74,7 @@ pub const HOME_DIRS: &[&str] = &[
     "state/roots",
     "state/trash",
     "state/quarantine",
+    "state/test-quarantine",
     "intel/commits",
     "intel/locks",
     "intel/used",

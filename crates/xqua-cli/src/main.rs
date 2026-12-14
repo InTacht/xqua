@@ -719,6 +719,69 @@ fn run_bridge_cli(bridge: &build::BridgeCli) -> ! {
                     eprintln!("affected: 0 targets (nothing to {command})");
                     print_why_rerun(&data);
                 }
+            } else if let Some(entries) = data.get("entries").and_then(serde_json::Value::as_array)
+            {
+                let ws_key = data
+                    .get("workspace_key")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if entries.is_empty() {
+                    println!("quarantine: 0 entries (workspace_key={ws_key})");
+                } else {
+                    for entry in entries {
+                        let suite_id = entry
+                            .get("suite_id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        let state = entry
+                            .get("state")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        let pinned = entry
+                            .get("pinned")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        let flake_count = entry
+                            .get("flake_count")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0);
+                        let reason = entry
+                            .get("reason")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("-");
+                        println!(
+                            "{suite_id} state={state} pinned={pinned} flake_count={flake_count} reason={reason}"
+                        );
+                    }
+                }
+            } else if let Some(cleared) = data.get("cleared").and_then(serde_json::Value::as_array)
+            {
+                let target = data
+                    .get("target")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let cleared_names: Vec<&str> = cleared
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect();
+                let pinned_names: Vec<&str> = data
+                    .get("pinned_unchanged")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
+                    .unwrap_or_default();
+                let cleared_str = if cleared_names.is_empty() {
+                    "none".to_string()
+                } else {
+                    cleared_names.join(",")
+                };
+                let pinned_str = if pinned_names.is_empty() {
+                    "none".to_string()
+                } else {
+                    pinned_names.join(",")
+                };
+                println!(
+                    "quarantine-clear target={target} cleared={cleared_str} pinned_unchanged={pinned_str}"
+                );
             } else if data["engine"] == "native" {
                 let quiet = build::is_quiet_argv(&bridge.argv);
                 if !(quiet && exit == 0) {
@@ -748,13 +811,35 @@ fn run_bridge_cli(bridge: &build::BridgeCli) -> ! {
                             .get("no_run")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
+                        let suites_replayed = tests
+                            .get("suites_replayed")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let suites_pruned = tests
+                            .get("suites_pruned")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let suites_quarantined = tests
+                            .get("suites_quarantined")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
                         if no_run {
                             eprintln!("tests: no-run (0 suites executed)");
                         } else {
-                            eprintln!(
+                            let mut line = format!(
                                 "tests: suites={suites} passed={passed} failed={failed} ignored={ignored} doctests={doc_passed}/{}",
                                 doc_passed + doc_failed
                             );
+                            if suites_replayed > 0 {
+                                line.push_str(&format!(" replayed={suites_replayed}"));
+                            }
+                            if suites_pruned > 0 {
+                                line.push_str(&format!(" pruned={suites_pruned}"));
+                            }
+                            if suites_quarantined > 0 {
+                                line.push_str(&format!(" quarantined={suites_quarantined}"));
+                            }
+                            eprintln!("{line}");
                         }
                     }
                 }

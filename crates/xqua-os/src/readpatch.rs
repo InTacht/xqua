@@ -21,6 +21,9 @@ pub(crate) const TRACE_MAGIC: &[u8; 4] = b"XQT1";
 pub(crate) const TAG_PATH: u8 = 0x01;
 pub(crate) const TAG_DIR: u8 = 0x02;
 pub(crate) const TAG_WRITE_CREATE: u8 = 0x03;
+pub(crate) const TAG_WRITE_MUTATION: u8 = 0x04;
+pub(crate) const TAG_NET_ATTEMPT: u8 = 0x05;
+pub(crate) const TAG_NONDET_PROBE: u8 = 0x06;
 pub(crate) const FOOTER_OK: u8 = 0x80;
 pub(crate) const FOOTER_TRUNCATED: u8 = 0x81;
 pub(crate) const FOOTER_UNTRACED: u8 = 0x82;
@@ -146,6 +149,16 @@ pub enum RawTraceKind {
     /// `O_EXCL|O_APPEND|O_PATH|O_NOFOLLOW`), filtered against declared outputs
     /// in `materialize_read_patch` before falling back to parent existence.
     WriteCreate,
+    /// Filesystem mutation syscall observed when `sense_impurities == true`
+    /// (path bytes or `"fd:<n>"` for `ftruncate`).
+    WriteMutation,
+    /// Network socket/connect/bind/sendto/sendmsg attempt observed when
+    /// `sense_impurities == true` (e.g. `"socket:af_inet"`, `"unix:abstract"`,
+    /// or `"unix-path:<resolved>"`).
+    NetAttempt,
+    /// Nondeterministic escape probe observed when `sense_impurities == true`
+    /// (e.g. `"io_uring"`).
+    NondetProbe,
 }
 
 /// One deduplicated raw filesystem event from the syscall tracer.
@@ -241,6 +254,10 @@ pub enum TraceOutcome {
 pub struct TraceRequest {
     /// Requested enforcement mode.
     pub mode: ReadPatchMode,
+    /// When true (test suite execution), sense unexpected writes, network
+    /// socket/connect/bind/sendto/sendmsg attempts, and nondeterministic host
+    /// probes in addition to ReadPatch reads.
+    pub sense_impurities: bool,
 }
 
 enum TraceSource {
@@ -397,7 +414,8 @@ pub(crate) fn decode_trace_reader<R: Read>(mut reader: R) -> TraceOutcome {
 
         let tag = tag_buf[0];
         match tag {
-            TAG_PATH | TAG_DIR | TAG_WRITE_CREATE => {
+            TAG_PATH | TAG_DIR | TAG_WRITE_CREATE | TAG_WRITE_MUTATION | TAG_NET_ATTEMPT
+            | TAG_NONDET_PROBE => {
                 let len = match read_u32_le(&mut reader, &mut total_bytes) {
                     Ok(len) => len as usize,
                     Err(_) => {
@@ -434,7 +452,10 @@ pub(crate) fn decode_trace_reader<R: Read>(mut reader: R) -> TraceOutcome {
                         let kind = match tag {
                             TAG_PATH => RawTraceKind::Path,
                             TAG_DIR => RawTraceKind::Dir,
-                            _ => RawTraceKind::WriteCreate,
+                            TAG_WRITE_CREATE => RawTraceKind::WriteCreate,
+                            TAG_WRITE_MUTATION => RawTraceKind::WriteMutation,
+                            TAG_NET_ATTEMPT => RawTraceKind::NetAttempt,
+                            _ => RawTraceKind::NondetProbe,
                         };
                         events.push(RawTraceEvent { kind, abs_path });
                     }
@@ -575,6 +596,9 @@ mod tests {
         push_event(&mut stream, TAG_PATH, b"/work/a.txt");
         push_event(&mut stream, TAG_DIR, b"/work/dir");
         push_event(&mut stream, TAG_WRITE_CREATE, b"/work/out/res.txt");
+        push_event(&mut stream, TAG_WRITE_MUTATION, b"/work/mut.txt");
+        push_event(&mut stream, TAG_NET_ATTEMPT, b"socket:af_inet");
+        push_event(&mut stream, TAG_NONDET_PROBE, b"io_uring");
         stream.push(FOOTER_OK);
         assert_eq!(
             decode_trace_reader(Cursor::new(stream)),
@@ -592,6 +616,18 @@ mod tests {
                     RawTraceEvent {
                         kind: RawTraceKind::WriteCreate,
                         abs_path: b"/work/out/res.txt".to_vec(),
+                    },
+                    RawTraceEvent {
+                        kind: RawTraceKind::WriteMutation,
+                        abs_path: b"/work/mut.txt".to_vec(),
+                    },
+                    RawTraceEvent {
+                        kind: RawTraceKind::NetAttempt,
+                        abs_path: b"socket:af_inet".to_vec(),
+                    },
+                    RawTraceEvent {
+                        kind: RawTraceKind::NondetProbe,
+                        abs_path: b"io_uring".to_vec(),
                     },
                 ],
             }

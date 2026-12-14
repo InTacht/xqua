@@ -10,7 +10,7 @@ use xqua_git::DiffStatus;
 use xqua_os::{Error, Result};
 
 /// On-disk base index schema version.
-pub const INDEX_SCHEMA: u32 = 1;
+pub const INDEX_SCHEMA: u32 = 2;
 /// Parser version tag included in base index keys.
 pub const PARSER_VERSION: &str = "syn-3.0.10-v2";
 /// Maximum serialized base index size accepted on read (64 MiB).
@@ -172,6 +172,15 @@ pub struct ModDecl {
     pub in_cfg_test: bool,
 }
 
+/// One `#[test]` function discovered inside a `.rs` file.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ParsedTestFn {
+    /// Item path inside this file (enclosing inline `mod` names + `fn` name).
+    pub path: String,
+    /// 1-based starting line of the `#[test]` function.
+    pub line: u32,
+}
+
 /// Per-file parsed metadata (package-agnostic so shared files project cleanly).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileIndex {
@@ -182,6 +191,22 @@ pub struct FileIndex {
     pub static_includes: Vec<String>,
     pub has_dynamic_include: bool,
     pub non_test_hash: Option<String>,
+    /// All `#[test]` functions found inside this file with their file-local item path and line.
+    #[serde(default)]
+    pub test_fns: Vec<ParsedTestFn>,
+    /// True when conservative AST analysis saw macros or non-allowlisted attributes that may generate `#[test]`s.
+    #[serde(default)]
+    pub has_dynamic_tests: bool,
+    /// True when any doc comment in this file contains a fenced or indented doc-test code block.
+    #[serde(default)]
+    pub has_doc_blocks: bool,
+    /// True when non-literal `#[doc = ...]` attributes/macros prevent enumerating doc blocks statically.
+    #[serde(default)]
+    pub has_dynamic_doctests: bool,
+    /// Extracted doc-test candidate names in `"<rel_file> - <sym_path> (line <N>)"` format
+    /// (or `"<rel_file> - (line <N>)"` for file/crate-level docs).
+    #[serde(default)]
+    pub doc_test_candidates: Vec<String>,
 }
 
 /// Symbol category.
@@ -781,9 +806,16 @@ mod tests {
         }"#;
         let parsed: BaseIndexFile = serde_json::from_str(v1_json)
             .expect("v1 BaseIndexFile deserializes via serde(default)");
-        let sym = &parsed.payload.files["src/lib.rs"].symbols[0];
+        let file = &parsed.payload.files["src/lib.rs"];
+        assert!(file.test_fns.is_empty());
+        assert!(!file.has_dynamic_tests);
+        assert!(!file.has_doc_blocks);
+        assert!(!file.has_dynamic_doctests);
+        assert!(file.doc_test_candidates.is_empty());
+        let sym = &file.symbols[0];
         assert_eq!(sym.sig_end_line, 0);
         assert!(sym.refs.is_empty());
         assert_eq!(PARSER_VERSION, "syn-3.0.10-v2");
+        assert_eq!(INDEX_SCHEMA, 2);
     }
 }

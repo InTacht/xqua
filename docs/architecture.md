@@ -173,6 +173,9 @@ Canonical JSON (`canonical_json`) encodes UTF-8 with lexicographically sorted ke
 | `xqua/loop-pack/v1` | 64 | Canonical loop pack content digest (SHA-256) |
 | `xqua/shared-envelope/v1` | 64 | Canonical shared-unit remote envelope digest (`SharedUnitEnvelope`) |
 | `xqua/token-cmp/v1` | 64 | Fixed-width bearer token comparison digest (`ring::constant_time`) |
+| `xqua/test-result/v1` | 64 | Content-addressed test suite/doctest `TestSuiteKey` (`TestResultRecord`) |
+| `xqua/test-env/v1` | 64 | Normalized test environment digest (`env_digest`) |
+| `xqua/test-quarantine/v1` | 64 | Per-workspace flake ledger identifier (`state/test-quarantine/<ws_key>.json`) |
 
 `session_id` is 16 OS-random bytes encoded as 32 lowercase hex characters.
 
@@ -203,6 +206,7 @@ Contended blocking waits (`lock_with`) block in the kernel (on a duplicate file 
 | `33` | `loops/locks/store.lock` | Loop pack store `index.json` updates and `loops/staging/` orphan sweep |
 | `34` | `loops/locks/<2-hex>.lock` | Per-shard loop pack publish, verify, and read lock |
 | `35` | `run/slots/<n>.lock` | Cross-process job concurrency slot |
+| `37` | `state/test-quarantine/<ws_key>.lock` | Per-workspace test flake detection and quarantine ledger (`state/test-quarantine/<ws_key>.json`) |
 | `40` | `registry/locks/root/<name>.lock` | Per-workspace `state/roots/fetch-<id>` read-modify-write mutex (`Exclusive`) |
 | `50` | `cas/locks/<k[0..2]>/<k>` | CAS blob or tree publish/verify lock |
 | `60` | `cas/packs/<pack_id>.lock` | CAS record pack append/truncate/quarantine |
@@ -217,7 +221,7 @@ Additional rules:
   - CAS GC: `(20x, 29x, 30x, 50, 60)`
   - Package fetch: `(15, 24)` released, then `(15, 20s -> 29s -> drop 20s)` -> `(15, 29s, 50, 60)` -> `(15, 29s, 40x)`
   - Home migration: `(10, 80, 90)`
-  - Native engine run: `(19s)` -> `(20)` released -> `(21s, 23s)` -> release `19` -> `(26x)` -> per unit `(28, 35)` then `(28, 50, 60)` -> release `26, 23, 21` -> seal `(80, 90)`
+  - Native engine run: `(19s)` -> `(20)` released -> `(21s, 23s)` -> release `19` -> `(26x)` -> per unit `(28, 35)` then `(28, 50, 60)` -> optional test coordinator `(37)` -> release `26, 23, 21` -> seal `(80, 90)`
   - Journal commit (`Journal::commit`) and readers: take no ranked lock.
 - **Unranked try-only locks**:
   - Shared-store unit claim locks (`build/shared/claims/<pre>.lock`): unranked, `try_lock` only, inherited by the unit's supervisor process group.

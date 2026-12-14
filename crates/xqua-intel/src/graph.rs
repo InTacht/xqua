@@ -625,6 +625,21 @@ pub(crate) fn combine_qualified(prefix: &[String], local: &str) -> String {
     }
 }
 
+pub(crate) fn project_doc_candidate(prefix: &[String], raw: &str) -> String {
+    if prefix.is_empty() {
+        return raw.to_string();
+    }
+    let Some((file_part, rest)) = raw.split_once(" - ") else {
+        return raw.to_string();
+    };
+    let joined = prefix.join("::");
+    if rest.starts_with("(line ") {
+        format!("{file_part} - {joined} {rest}")
+    } else {
+        format!("{file_part} - {joined}::{rest}")
+    }
+}
+
 /// Reverse-dependency graph covering workspace members AND non-member path deps (R7).
 struct RevDepGraph<'a> {
     pkg_by_name: BTreeMap<&'a str, &'a IndexedPackage>,

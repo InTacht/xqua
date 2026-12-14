@@ -18,9 +18,9 @@ use serde_json::{Value, json};
 use xqua_bridge::{Note, Purpose, VendorHold};
 use xqua_build::{
     ActionSpec, DiagnosticSummary, DiagnosticsReport, ProcessOutcome, RUN_CANCELLED, ReadPatch,
-    ReadPatchEntry, ReadPatchVerification, RelPath, ReplayPolicy, ResultRecord, RunRequest,
-    Scheduler, Sink, SlotWait, Stream, ToolId, read_patch_status_allows_replay, tool_at,
-    verify_read_patch,
+    ReadPatchEntry, ReadPatchVerification, RelPath, RemoteActionStore, ReplayPolicy, ResultRecord,
+    RunRequest, Scheduler, Sink, SlotWait, Stream, ToolId, read_patch_status_allows_replay,
+    tool_at, verify_read_patch,
 };
 use xqua_cas::{BlobKey, Cas, Confirmed, RootConfirm};
 use xqua_home::{Config, Home};
@@ -56,7 +56,7 @@ use crate::{
         StoreHold,
     },
     statcache::StatCache,
-    test_run::{self, TestSummary},
+    test_run::{self, TestCacheRoots, TestSummary},
     uplift,
 };
 
@@ -276,6 +276,22 @@ pub struct EngineRun {
     pub remote: Option<RemoteRunStats>,
 }
 
+impl EngineRun {
+    /// Content-addressed test result record/blob roots for GC reachability (`Mode::Test`).
+    pub fn test_cache_roots(&self) -> Option<&TestCacheRoots> {
+        self.tests
+            .as_ref()
+            .and_then(|t| t.test_cache_roots.as_ref())
+    }
+
+    /// True when `test_cache_roots` exceeded `MAX_EVIDENCE_TEST_KEYS` and was truncated.
+    pub fn test_witness_cap_exceeded(&self) -> bool {
+        self.tests
+            .as_ref()
+            .is_some_and(|t| t.test_witness_cap_exceeded)
+    }
+}
+
 fn empty_diag_blob() -> &'static str {
     static EMPTY: LazyLock<String> = LazyLock::new(|| {
         let digest =
@@ -304,6 +320,7 @@ pub struct PreparedEngine {
     progress: ProgressLevel,
     read_patch_override: Option<ReadPatchMode>,
     remote: Option<Arc<dyn RemoteSharedStore>>,
+    remote_actions: Option<Arc<dyn RemoteActionStore>>,
 }
 
 impl PreparedEngine {
@@ -335,6 +352,11 @@ impl PreparedEngine {
     /// Attach a remote shared-unit store.
     pub fn set_remote(&mut self, remote: Arc<dyn RemoteSharedStore>) {
         self.remote = Some(remote);
+    }
+
+    /// Attach a remote action CAS store for portable `TestResultRecord` push/pull.
+    pub fn set_remote_actions(&mut self, remote: Arc<dyn RemoteActionStore>) {
+        self.remote_actions = Some(remote);
     }
 }
 
@@ -432,6 +454,7 @@ pub fn prepare(
         progress,
         read_patch_override: None,
         remote: None,
+        remote_actions: None,
     })
 }
 
@@ -809,6 +832,7 @@ impl PreparedEngine {
             progress,
             read_patch_override,
             remote,
+            remote_actions,
         } = self;
         let remote_stats = remote.as_ref().map(|r| RemoteRunStats {
             url: r.sanitized_url(),
@@ -1097,10 +1121,17 @@ impl PreparedEngine {
         } else {
             Ok(Vec::new())
         };
-        let save = co.stat.save();
-        loop_result?;
-        let uplifted_list = uplifted?;
-        save.map_err(io("engine.statcache"))?;
+        if let Err(err) = loop_result {
+            let _ = co.stat.save();
+            return Err(err);
+        }
+        let uplifted_list = match uplifted {
+            Ok(list) => list,
+            Err(err) => {
+                let _ = co.stat.save();
+                return Err(err);
+            }
+        };
         let noop_ms = (host.clock.mono_ns().saturating_sub(noop_start)) / 1_000_000;
         let (mut exit, mut state, diagnosis) = co.failure.clone().unwrap_or((0, "exited", None));
         if exit == 0 {
@@ -1121,29 +1152,46 @@ impl PreparedEngine {
                 );
             }
         }
+        let mut test_why_rerun = Vec::new();
         let tests = if plan.args.mode == Mode::Test {
             if plan.args.no_run || exit != 0 {
                 Some(TestSummary {
-                    suites: 0,
-                    passed: 0,
-                    failed: 0,
-                    ignored: 0,
-                    doctests_passed: 0,
-                    doctests_failed: 0,
+                    suites_pruned: if plan.args.no_run {
+                        0
+                    } else {
+                        plan.graph.pruned_suite_ids.len()
+                    },
                     no_run: plan.args.no_run,
+                    ..TestSummary::default()
                 })
             } else {
-                let mut outcome = test_run::run(
+                let mut outcome = match test_run::run(
                     host,
+                    home,
+                    cas,
                     &plan,
                     &layout,
                     &co.map,
                     &co.directives,
                     &co.run_out,
+                    &co.key,
+                    &co.tokens,
+                    &mut co.stat,
                     sched,
+                    remote_actions.as_deref(),
+                    co.remote_stats.take(),
+                    sandbox_mode,
+                    sandbox_network,
+                    read_patch_mode,
                     &cancel,
                     json_output,
-                )?;
+                ) {
+                    Ok(out) => out,
+                    Err(err) => {
+                        let _ = co.stat.save();
+                        return Err(err);
+                    }
+                };
                 if outcome.exit != 0 {
                     exit = outcome.exit;
                     state = outcome.state;
@@ -1152,11 +1200,20 @@ impl PreparedEngine {
                 if !outcome.fallback_stderr.is_empty() {
                     diag::append_fallback_stderr(&mut co.fallback_stderr, &outcome.fallback_stderr);
                 }
+                notes.append(&mut outcome.notes);
+                test_why_rerun = outcome.why_rerun;
+                if co.observed_read_patch_backend.is_none() {
+                    co.observed_read_patch_backend = outcome.observed_read_patch_backend;
+                }
+                let _ = outcome.test_cache_roots;
+                let _ = outcome.witness_cap_exceeded;
+                co.remote_stats = outcome.remote_stats;
                 Some(outcome.summary)
             }
         } else {
             None
         };
+        co.stat.save().map_err(io("engine.statcache"))?;
         for unit in 0..n {
             co.reports[unit].state = state_name(co.states[unit]);
             let facts = std::mem::take(&mut co.facts[unit]);
@@ -1177,7 +1234,8 @@ impl PreparedEngine {
         let fix_candidates = std::mem::take(&mut co.fix_candidates);
         let reports = co.reports;
         let why_rerun = plan.args.why_rerun.then(|| {
-            plan.graph
+            let mut entries = plan
+                .graph
                 .order
                 .iter()
                 .filter_map(|&unit| {
@@ -1191,7 +1249,9 @@ impl PreparedEngine {
                             shared_hit: reports[unit].shared.as_deref() == Some("hit"),
                         })
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            entries.extend(test_why_rerun);
+            entries
         });
         let executed = reports.iter().filter(|r| r.action_key.is_some()).count();
         let fresh = reports.iter().filter(|r| r.fresh).count();
@@ -1305,6 +1365,7 @@ impl PreparedEngine {
                 external_path_deps,
                 why_rerun: why_rerun.as_deref(),
                 remote: co.remote_stats.as_ref(),
+                test_cache_roots: tests.as_ref().and_then(|t| t.test_cache_roots.as_ref()),
             },
             &confirmed,
         )?;
@@ -5926,6 +5987,9 @@ fn relativize_ws_patch_to_pkg(
         };
         entries.push(converted);
     }
+    if patch.unexpected_writes || patch.network_attempts || patch.nondet_probes {
+        return None;
+    }
     entries.sort();
     Some(ReadPatch {
         v: patch.v,
@@ -5934,6 +5998,12 @@ fn relativize_ws_patch_to_pkg(
         outside_root: patch.outside_root,
         outside_root_samples: patch.outside_root_samples.clone(),
         racy: patch.racy,
+        unexpected_writes: false,
+        unexpected_write_samples: Vec::new(),
+        network_attempts: false,
+        network_attempt_samples: Vec::new(),
+        nondet_probes: false,
+        nondet_probe_samples: Vec::new(),
     })
 }
 
@@ -5996,6 +6066,12 @@ fn expand_pkg_patch_to_ws(patch: &ReadPatch, pkg_dir: &Path, ws_root: &Path) -> 
         outside_root: patch.outside_root,
         outside_root_samples: patch.outside_root_samples.clone(),
         racy: patch.racy,
+        unexpected_writes: patch.unexpected_writes,
+        unexpected_write_samples: patch.unexpected_write_samples.clone(),
+        network_attempts: patch.network_attempts,
+        network_attempt_samples: patch.network_attempt_samples.clone(),
+        nondet_probes: patch.nondet_probes,
+        nondet_probe_samples: patch.nondet_probe_samples.clone(),
     })
 }
 
@@ -6694,6 +6770,12 @@ mod tests {
             outside_root: false,
             outside_root_samples: Vec::new(),
             racy: false,
+            unexpected_writes: false,
+            unexpected_write_samples: Vec::new(),
+            network_attempts: false,
+            network_attempt_samples: Vec::new(),
+            nondet_probes: false,
+            nondet_probe_samples: Vec::new(),
         };
         let rel = relativize_ws_patch_to_pkg(&inside, ws, pkg).unwrap();
         assert_eq!(
@@ -6750,6 +6832,12 @@ mod tests {
             outside_root: false,
             outside_root_samples: Vec::new(),
             racy: false,
+            unexpected_writes: false,
+            unexpected_write_samples: Vec::new(),
+            network_attempts: false,
+            network_attempt_samples: Vec::new(),
+            nondet_probes: false,
+            nondet_probe_samples: Vec::new(),
         };
         let deep_rel = relativize_ws_patch_to_pkg(&deep_patch, ws, pkg_deep).unwrap();
         assert_eq!(
@@ -6771,6 +6859,12 @@ mod tests {
                 outside_root: false,
                 outside_root_samples: Vec::new(),
                 racy: false,
+                unexpected_writes: false,
+                unexpected_write_samples: Vec::new(),
+                network_attempts: false,
+                network_attempt_samples: Vec::new(),
+                nondet_probes: false,
+                nondet_probe_samples: Vec::new(),
             },
             ReadPatch {
                 v: 1,
@@ -6781,6 +6875,12 @@ mod tests {
                 outside_root: false,
                 outside_root_samples: Vec::new(),
                 racy: false,
+                unexpected_writes: false,
+                unexpected_write_samples: Vec::new(),
+                network_attempts: false,
+                network_attempt_samples: Vec::new(),
+                nondet_probes: false,
+                nondet_probe_samples: Vec::new(),
             },
             ReadPatch {
                 v: 1,
@@ -6791,6 +6891,12 @@ mod tests {
                 outside_root: false,
                 outside_root_samples: Vec::new(),
                 racy: false,
+                unexpected_writes: false,
+                unexpected_write_samples: Vec::new(),
+                network_attempts: false,
+                network_attempt_samples: Vec::new(),
+                nondet_probes: false,
+                nondet_probe_samples: Vec::new(),
             },
             ReadPatch {
                 v: 1,
@@ -6802,6 +6908,12 @@ mod tests {
                 outside_root: false,
                 outside_root_samples: Vec::new(),
                 racy: false,
+                unexpected_writes: false,
+                unexpected_write_samples: Vec::new(),
+                network_attempts: false,
+                network_attempt_samples: Vec::new(),
+                nondet_probes: false,
+                nondet_probe_samples: Vec::new(),
             },
             ReadPatch {
                 v: 1,
@@ -6812,6 +6924,12 @@ mod tests {
                 outside_root: false,
                 outside_root_samples: Vec::new(),
                 racy: false,
+                unexpected_writes: false,
+                unexpected_write_samples: Vec::new(),
+                network_attempts: false,
+                network_attempt_samples: Vec::new(),
+                nondet_probes: false,
+                nondet_probe_samples: Vec::new(),
             },
         ] {
             assert!(relativize_ws_patch_to_pkg(&rejected, ws, pkg).is_none());
@@ -6827,6 +6945,12 @@ mod tests {
             outside_root: false,
             outside_root_samples: Vec::new(),
             racy: false,
+            unexpected_writes: false,
+            unexpected_write_samples: Vec::new(),
+            network_attempts: false,
+            network_attempt_samples: Vec::new(),
+            nondet_probes: false,
+            nondet_probe_samples: Vec::new(),
         };
         assert!(relativize_ws_patch_to_pkg(&outside, ws, pkg).is_none());
 
@@ -6840,6 +6964,12 @@ mod tests {
             outside_root: false,
             outside_root_samples: Vec::new(),
             racy: false,
+            unexpected_writes: false,
+            unexpected_write_samples: Vec::new(),
+            network_attempts: false,
+            network_attempt_samples: Vec::new(),
+            nondet_probes: false,
+            nondet_probe_samples: Vec::new(),
         };
         assert!(relativize_ws_patch_to_pkg(&escaping_link, ws, pkg).is_none());
     }

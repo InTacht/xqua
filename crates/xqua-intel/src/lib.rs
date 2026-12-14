@@ -14,6 +14,7 @@ mod model;
 mod overlay;
 mod parse;
 mod store;
+mod test_prune;
 mod tree_fs;
 
 use std::{collections::BTreeSet, path::Path};
@@ -28,11 +29,15 @@ pub use model::{
     ImpactRequest, IndexReport, IndexedExternalDep, IndexedPackage, IndexedTarget,
     MAX_CONTEXT_BUDGET_BYTES, MAX_CONTEXT_HOPS, MAX_INDEX_FILE_BYTES, MAX_MOD_DEPTH,
     MAX_SYMBOL_REFS, MAX_SYMBOLS_LIMIT, MAX_TYPE_SIG_LINES, MIN_CONTEXT_BUDGET_BYTES, ModDecl,
-    PARSER_VERSION, ParseErrorEntry, ParseStatus, SymbolEntry, SymbolKind, SymbolQuery,
-    SymbolsReport, TargetKind, Visibility, WideningScope, normalize_fs_path, normalize_posix_rel,
-    to_workspace_rel, validate_rel_input,
+    PARSER_VERSION, ParseErrorEntry, ParseStatus, ParsedTestFn, SymbolEntry, SymbolKind,
+    SymbolQuery, SymbolsReport, TargetKind, Visibility, WideningScope, normalize_fs_path,
+    normalize_posix_rel, to_workspace_rel, validate_rel_input,
 };
 pub use store::base_index_key;
+pub use test_prune::{
+    PruneCandidateTarget, PruneTargetKind, TestFilterPrunePlan, TestFilterPruneRequest,
+    prune_test_targets_for_filter, prune_test_targets_with_payload,
+};
 use xqua_git::{DiffEntry, DiffStatus, Git};
 use xqua_home::{Config, Home};
 use xqua_os::{Error, Host, Result};

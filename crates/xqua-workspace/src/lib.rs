@@ -18,9 +18,9 @@ pub use config::{
     parse_document, render_task_template, validate_task_param_value,
 };
 pub use model::{
-    BuildConfig, CheckoutKind, CheckoutRecord, GateSpec, Member, MemberStatus,
+    BuildConfig, CheckoutKind, CheckoutRecord, GateSpec, GateTestCachePolicy, Member, MemberStatus,
     RemoteWorkspaceConfig, SigningPolicy, TaskParamSpec, TaskParamType, TaskSpec, TrustedKey,
-    Workspace, WorkspaceStatus,
+    Workspace, WorkspaceStatus, WorkspaceTestSpec,
 };
 pub use registry::{CheckoutStore, Registration, Registry, validate_name};
 pub use scope::{ScopeClassification, ScopePolicy, classify_paths, glob_match, validate_glob};

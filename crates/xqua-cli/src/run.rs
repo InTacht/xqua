@@ -213,7 +213,9 @@ pub fn run_in_with_daemon(
     // Likewise a declared `xqua build|check|test|clippy ...` without `--via`
     // runs the native engine in this process.
     let engine = match &gate_info {
-        Some(_) => xqua_engine::parse_engine_argv(&args.command)?,
+        Some(_) => {
+            xqua_engine::parse_engine_argv_for_purpose(&args.command, xqua_bridge::Purpose::Gate)?
+        }
         None => None,
     };
     let bridge = match (&gate_info, &engine) {
@@ -372,6 +374,25 @@ pub fn run_in_with_daemon(
         }
     };
 
+    if let (Some(engine), Some(gate)) = (&engine, &gate_info)
+        && engine.mode() == xqua_engine::Mode::Test
+    {
+        let config = home.config(host)?;
+        let test_cfg = gate.ws_test.resolve(&config.test);
+        if test_cfg.env_isolation == xqua_home::TestEnvIsolation::Inherit {
+            return Err(Error::operational(
+                "gate.env_inherit_forbidden",
+                "a test gate must not run with [test].env_isolation = \"inherit\"",
+            ));
+        }
+        if test_cfg.quarantine_mode == xqua_home::QuarantineMode::Warn {
+            return Err(Error::operational(
+                "gate.env_inherit_forbidden",
+                "a test gate must not run with [test].quarantine_mode = \"warn\"",
+            ));
+        }
+    }
+
     let actor = actor_for(&context);
     let subject = subject_for(&context);
     let events = EventLog::new(home, host);
@@ -407,6 +428,7 @@ pub fn run_in_with_daemon(
             &events,
             &args.command,
             args.json,
+            args.no_cache,
             cwd,
             crate::remote::RemoteFlags {
                 no_remote: args.no_remote,
@@ -544,6 +566,8 @@ pub fn run_in_with_daemon(
             &subject,
             &command,
             action_evidence,
+            args.no_cache,
+            None,
         )?;
     }
 
@@ -657,7 +681,12 @@ fn action_proof_summary(
     }
 }
 
-fn gate_proof_summary(gate: &PreparedGate, action_evidence: &str) -> VerificationSummary {
+fn gate_proof_summary(
+    gate: &PreparedGate,
+    action_evidence: &str,
+    command: &GateCommand,
+    engine_done: Option<&crate::build::EngineDone>,
+) -> VerificationSummary {
     let mut witnesses = BTreeMap::new();
     witnesses.insert("action_evidence".to_string(), action_evidence.to_string());
     witnesses.insert("argv_digest".to_string(), gate.spec.argv_digest.clone());
@@ -667,15 +696,45 @@ fn gate_proof_summary(gate: &PreparedGate, action_evidence: &str) -> Verificatio
         "input_tree".to_string(),
         gate.head_tree.as_str().to_string(),
     );
+    let mut executed = vec![format!("gate:{}", gate.spec.name)];
+    let mut replayed_verified = Vec::new();
+    let mut assumptions = vec![
+        format!("sandbox:{}", gate.spec.sandbox.as_str()),
+        format!("network:{}", gate.spec.network),
+        "gate:head_tree_verified_at_seal".to_string(),
+    ];
+    let mut unverified = Vec::new();
+    if let Some(done) = engine_done {
+        let eng = crate::build::engine_proof_summary(&command.argv, done);
+        for item in eng.executed {
+            if !executed.contains(&item) {
+                executed.push(item);
+            }
+        }
+        for item in eng.replayed_verified {
+            if !replayed_verified.contains(&item) {
+                replayed_verified.push(item);
+            }
+        }
+        for item in eng.assumptions {
+            if !assumptions.contains(&item) {
+                assumptions.push(item);
+            }
+        }
+        for item in eng.unverified {
+            if !unverified.contains(&item) {
+                unverified.push(item);
+            }
+        }
+        for (k, v) in eng.witnesses {
+            witnesses.entry(k).or_insert(v);
+        }
+    }
     VerificationSummary {
-        executed: vec![format!("gate:{}", gate.spec.name)],
-        replayed_verified: Vec::new(),
-        assumptions: vec![
-            format!("sandbox:{}", gate.spec.sandbox.as_str()),
-            format!("network:{}", gate.spec.network),
-            "gate:head_tree_verified_at_seal".to_string(),
-        ],
-        unverified: Vec::new(),
+        executed,
+        replayed_verified,
+        assumptions,
+        unverified,
         witnesses,
     }
 }
@@ -779,7 +838,22 @@ fn seal_gate(
     subject: &Subject,
     command: &GateCommand,
     action_evidence: String,
+    no_cache: bool,
+    engine_done: Option<&crate::build::EngineDone>,
 ) -> Result<()> {
+    if let Some(done) = engine_done
+        && (gate.effective_test_cache == xqua_workspace::GateTestCachePolicy::Off || no_cache)
+        && done
+            .run
+            .tests
+            .as_ref()
+            .is_some_and(|t| t.suites_replayed > 0 || t.doctests_replayed > 0)
+    {
+        return Err(Error::invariant(
+            "gate.cached_test_forbidden",
+            "a gate with test_cache = \"off\" (or --no-cache) must not replay cached test suites",
+        ));
+    }
     let session = context
         .session
         .as_ref()
@@ -813,7 +887,7 @@ fn seal_gate(
         return Err(tree_changed());
     }
     if matches!(command.outcome, ProcessOutcome::Exited { exit: 0 }) {
-        let proof = gate_proof_summary(gate, &action_evidence);
+        let proof = gate_proof_summary(gate, &action_evidence, command, engine_done);
         let body = GateEvidenceBody {
             gate_name: gate.spec.name.clone(),
             argv_digest: gate.spec.argv_digest.clone(),
@@ -822,6 +896,20 @@ fn seal_gate(
             exit: 0,
             action_evidence: xqua_session::EvidenceId::parse(action_evidence)?,
         };
+        let mut body_val = body.to_value();
+        if let Some(done) = engine_done
+            && let Some(roots) = done.run.test_cache_roots()
+            && (!roots.records.is_empty() || !roots.blobs.is_empty())
+            && let Some(map) = body_val.as_object_mut()
+        {
+            map.insert(
+                "test_cache_roots".to_string(),
+                json!({
+                    "records": roots.records,
+                    "blobs": roots.blobs,
+                }),
+            );
+        }
         let gate_body = EvidenceBody {
             v: 1,
             kind: "gate".to_string(),
@@ -837,7 +925,7 @@ fn seal_gate(
             exit: 0,
             started_at: command.started_at,
             ended_at: command.ended_at,
-            body: body.to_value(),
+            body: body_val,
             proof: Some(proof),
         };
         EvidenceLog::new(home, host).append(gate_body)?;
@@ -871,14 +959,27 @@ fn run_engine_gate(
     events: &EventLog<'_>,
     argv: &[String],
     json: bool,
+    no_cache: bool,
     cwd: &Path,
     remote_flags: crate::remote::RemoteFlags,
 ) -> Result<RunResult> {
+    let mut effective_engine = engine.clone();
+    let gate_test_cache = match gate.effective_test_cache {
+        xqua_workspace::GateTestCachePolicy::Off => xqua_engine::GateTestCacheMode::Off,
+        xqua_workspace::GateTestCachePolicy::VerifiedOnly => {
+            xqua_engine::GateTestCacheMode::VerifiedOnly
+        }
+    };
+    effective_engine.set_gate_test_cache(gate_test_cache);
+    effective_engine.set_gate_allow_quarantined(gate.spec.allow_quarantined);
+    if gate_test_cache == xqua_engine::GateTestCacheMode::Off || no_cache {
+        effective_engine.set_no_test_cache(true);
+    }
     let done = match crate::build::execute_engine_with_opts(
         home,
         host,
         context,
-        engine,
+        &effective_engine,
         xqua_bridge::Purpose::Gate,
         Some(inputs),
         json,
@@ -928,6 +1029,8 @@ fn run_engine_gate(
         subject,
         &command,
         action_evidence.clone(),
+        no_cache,
+        Some(&done),
     )?;
     let record = xqua_build::ResultRecord {
         key: format!("engine-{}", done.enginekey),
@@ -1124,6 +1227,8 @@ pub(crate) fn resolve_workspace_build_read_patch(
 struct PreparedGate {
     spec: xqua_workspace::GateSpec,
     ws_read_patch: Option<ReadPatchMode>,
+    ws_test: xqua_workspace::WorkspaceTestSpec,
+    effective_test_cache: xqua_workspace::GateTestCachePolicy,
     inputs: BTreeMap<Mount, xqua_cas::TreeHash>,
     commit: String,
     commit_tree: String,
@@ -1247,6 +1352,7 @@ fn prepare_gate(
             "--no-remote and --remote-require are forbidden in declared gate argvs",
         ));
     }
+    xqua_engine::reject_gate_test_overrides(&gate.argv)?;
     let git = Git::new(home, host);
     if !git.is_clean(&context.worktree)? {
         return Err(Error::usage(
@@ -1307,9 +1413,12 @@ fn prepare_gate(
     }
     let mut inputs = BTreeMap::new();
     inputs.insert(Mount::parse("worktree")?, head_tree.clone());
+    let effective_test_cache = workspace.effective_test_cache(name);
     Ok(PreparedGate {
         spec: gate.clone(),
         ws_read_patch: workspace.build.read_patch,
+        ws_test: workspace.test.clone(),
+        effective_test_cache,
         inputs,
         commit,
         commit_tree,

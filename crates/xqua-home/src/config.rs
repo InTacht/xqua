@@ -54,6 +54,264 @@ impl RemoteMode {
     }
 }
 
+/// Maximum allowed `[test].flake_retries` value.
+pub const MAX_FLAKE_RETRIES: u32 = 5;
+/// Minimum allowed `[test].quarantine_threshold` value.
+pub const MIN_QUARANTINE_THRESHOLD: u32 = 1;
+/// Maximum allowed `[test].quarantine_threshold` value.
+pub const MAX_QUARANTINE_THRESHOLD: u32 = 20;
+/// Maximum allowed `[test].quarantine_ttl_secs` value (365 days).
+pub const MAX_QUARANTINE_TTL_SECS: u64 = 31_536_000;
+/// Default `[test].quarantine_threshold` value.
+pub const DEFAULT_QUARANTINE_THRESHOLD: u32 = 2;
+/// Default `[test].quarantine_ttl_secs` value (7 days).
+pub const DEFAULT_QUARANTINE_TTL_SECS: u64 = 604_800;
+
+/// Test result caching mode (`[test].cache`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TestCacheMode {
+    /// Use cached hermetic test results when verified; execute live on miss or impurity.
+    #[default]
+    Auto,
+    /// Fail closed if hermetic caching/tracing cannot run.
+    Require,
+    /// Disable test result caching and replay.
+    Off,
+}
+
+impl TestCacheMode {
+    /// Canonical lowercase spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Require => "require",
+            Self::Off => "off",
+        }
+    }
+
+    /// Parse `"auto"`, `"require"`, or `"off"`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "auto" => Some(Self::Auto),
+            "require" => Some(Self::Require),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+/// Test execution sandbox posture (`[test].sandbox`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TestSandboxMode {
+    /// Run with live impurity tracing (`seccomp-trace-v1` on Linux) without Landlock network denial.
+    #[default]
+    Trace,
+    /// Enforce sandbox when supported (`net_enforced = true` for portable caching).
+    Auto,
+    /// Fail closed if enforced sandboxing is unsupported.
+    Require,
+    /// Disable test sandboxing and tracing (withholds caching).
+    Off,
+}
+
+impl TestSandboxMode {
+    /// Canonical lowercase spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Trace => "trace",
+            Self::Auto => "auto",
+            Self::Require => "require",
+            Self::Off => "off",
+        }
+    }
+
+    /// Parse `"trace"`, `"auto"`, `"require"`, or `"off"`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "trace" => Some(Self::Trace),
+            "auto" => Some(Self::Auto),
+            "require" => Some(Self::Require),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+/// Test environment isolation mode (`[test].env_isolation`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TestEnvIsolation {
+    /// Forward ambient caller env (minus `XQUA_IN_ACTION`) and fingerprint it into local keys.
+    #[default]
+    Fingerprint,
+    /// Forward only the safe baseline plus explicit `[test].env_allowlist` keys.
+    Strict,
+    /// Raw passthrough escape hatch (withholds caching; forbidden in gates).
+    Inherit,
+}
+
+impl TestEnvIsolation {
+    /// Canonical lowercase spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fingerprint => "fingerprint",
+            Self::Strict => "strict",
+            Self::Inherit => "inherit",
+        }
+    }
+
+    /// Parse `"fingerprint"`, `"strict"`, or `"inherit"`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "fingerprint" => Some(Self::Fingerprint),
+            "strict" => Some(Self::Strict),
+            "inherit" => Some(Self::Inherit),
+            _ => None,
+        }
+    }
+}
+
+/// Flake detection mode (`[test].flake_detect`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FlakeDetectMode {
+    /// Disabled (default).
+    #[default]
+    Off,
+    /// Retry failed suites to detect flakiness without auto-quarantining.
+    On,
+    /// Retry failed suites and auto-quarantine after reaching `quarantine_threshold`.
+    Quarantine,
+}
+
+impl FlakeDetectMode {
+    /// Canonical lowercase spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+            Self::Quarantine => "quarantine",
+        }
+    }
+
+    /// Parse `"off"`, `"on"`, or `"quarantine"`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "off" => Some(Self::Off),
+            "on" => Some(Self::On),
+            "quarantine" => Some(Self::Quarantine),
+            _ => None,
+        }
+    }
+}
+
+/// Quarantine enforcement mode (`[test].quarantine_mode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QuarantineMode {
+    /// Quarantined failures remain uncached and still fail the run (default).
+    #[default]
+    Strict,
+    /// Quarantined failures warn and do not fail dev runs unless `--rerun-flaky` is passed.
+    Warn,
+}
+
+impl QuarantineMode {
+    /// Canonical lowercase spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Warn => "warn",
+        }
+    }
+
+    /// Parse `"strict"` or `"warn"`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "strict" => Some(Self::Strict),
+            "warn" => Some(Self::Warn),
+            _ => None,
+        }
+    }
+}
+
+/// Home-wide `[test]` configuration in `config.toml`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestConfig {
+    /// Test result caching mode.
+    pub cache: TestCacheMode,
+    /// Test execution sandbox posture.
+    pub sandbox: TestSandboxMode,
+    /// Environment isolation policy for test suites.
+    pub env_isolation: TestEnvIsolation,
+    /// Caller environment variable names forwarded in `strict` mode (Dev only).
+    pub env_allowlist: Vec<String>,
+    /// Allow network access in sandboxed test runs. Default `false`.
+    pub network: bool,
+    /// Mount workspace root read-only under enforced sandboxes. Default `false`.
+    pub strict_ro_workspace: bool,
+    /// Built-in `-- <filter>` binary/doctest pruning in Dev. Default `true`.
+    pub filter_prune: bool,
+    /// Flake detection mode. Default `off`.
+    pub flake_detect: FlakeDetectMode,
+    /// Optional explicit retry count (`0..=5`); `None` resolves to `2` when `flake_detect != Off`, else `0`.
+    pub flake_retries: Option<u32>,
+    /// Flaky observations required before auto-quarantine (`1..=20`, default `2`).
+    pub quarantine_threshold: u32,
+    /// Auto-quarantine expiry in seconds (`0..=31_536_000`, default `604_800`).
+    pub quarantine_ttl_secs: u64,
+    /// Quarantine enforcement posture (`strict` or `warn`, default `strict`).
+    pub quarantine_mode: QuarantineMode,
+}
+
+impl Default for TestConfig {
+    fn default() -> Self {
+        Self {
+            cache: TestCacheMode::Auto,
+            sandbox: TestSandboxMode::Trace,
+            env_isolation: TestEnvIsolation::Fingerprint,
+            env_allowlist: Vec::new(),
+            network: false,
+            strict_ro_workspace: false,
+            filter_prune: true,
+            flake_detect: FlakeDetectMode::Off,
+            flake_retries: None,
+            quarantine_threshold: DEFAULT_QUARANTINE_THRESHOLD,
+            quarantine_ttl_secs: DEFAULT_QUARANTINE_TTL_SECS,
+            quarantine_mode: QuarantineMode::Strict,
+        }
+    }
+}
+
+impl TestConfig {
+    /// Effective retry count for failed suites: explicit `flake_retries`, or `2`
+    /// when `flake_detect != Off`, or `0` when `Off`.
+    pub fn effective_flake_retries(&self) -> u32 {
+        match self.flake_retries {
+            Some(n) => n,
+            None if self.flake_detect != FlakeDetectMode::Off => 2,
+            None => 0,
+        }
+    }
+}
+
+/// Return `Some(reason)` when `key` is forbidden or malformed in `[test].env_allowlist`.
+pub fn invalid_test_env_allowlist_reason(key: &str) -> Option<&'static str> {
+    if key.is_empty() {
+        return Some("[test].env_allowlist entries must not be empty");
+    }
+    if key.contains('=') {
+        return Some("[test].env_allowlist entries must not contain '='");
+    }
+    if key.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}') {
+        return Some("[test].env_allowlist entries must not contain control characters");
+    }
+    if key.eq_ignore_ascii_case("XQUA_IN_ACTION")
+        || key.eq_ignore_ascii_case("LD_PRELOAD")
+        || key.eq_ignore_ascii_case("DYLD_INSERT_LIBRARIES")
+    {
+        return Some("reserved or unsafe key in [test].env_allowlist");
+    }
+    None
+}
+
 /// Home configuration, one struct for `config.toml`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -149,6 +407,8 @@ pub struct Config {
     pub remote_max_concurrency: u32,
     /// Use path-style addressing for `s3://` remotes.
     pub remote_s3_path_style: bool,
+    /// Home-wide test execution, caching, and flake policy under `[test]`.
+    pub test: TestConfig,
 }
 
 impl Default for Config {
@@ -202,6 +462,7 @@ impl Default for Config {
             remote_max_blob_bytes: 256 * 1024 * 1024,
             remote_max_concurrency: 8,
             remote_s3_path_style: false,
+            test: TestConfig::default(),
         }
     }
 }
@@ -237,7 +498,7 @@ impl Config {
         for (key, _) in doc.iter() {
             if !matches!(
                 key,
-                "jobs" | "gc" | "daemon" | "registry" | "build" | "intel" | "remote"
+                "jobs" | "gc" | "daemon" | "registry" | "build" | "intel" | "remote" | "test"
             ) {
                 warnings.push(format!("unknown config key [{key}]"));
             }
@@ -250,6 +511,7 @@ impl Config {
         let build = table(&doc, "build", &mut warnings)?;
         let intel = table(&doc, "intel", &mut warnings)?;
         let remote = table(&doc, "remote", &mut warnings)?;
+        let test = table(&doc, "test", &mut warnings)?;
 
         let mut config = defaults.clone();
         if let Some(jobs) = jobs {
@@ -570,6 +832,9 @@ impl Config {
                 &mut warnings,
             );
         }
+        if let Some(test) = test {
+            config.test = parse_test_config(test, &defaults.test, &mut warnings)?;
+        }
         Ok((config, warnings))
     }
 
@@ -579,6 +844,15 @@ impl Config {
             toml_edit::Value::from(self.remote_url.as_deref().unwrap_or("")).to_string();
         let remote_token_env =
             toml_edit::Value::from(self.remote_token_env.as_deref().unwrap_or("")).to_string();
+        let mut allowlist_arr = toml_edit::Array::new();
+        for key in &self.test.env_allowlist {
+            allowlist_arr.push(key.as_str());
+        }
+        let env_allowlist = toml_edit::Value::Array(allowlist_arr).to_string();
+        let flake_retries_line = match self.test.flake_retries {
+            Some(n) => format!("flake_retries = {n}\n"),
+            None => String::new(),
+        };
         format!(
             "[jobs]\ncpu = {}\nmem_bytes = {}\nmem_per_job = {}\noutput_bytes = {}\n\n\
              [gc]\nbudget_bytes = {}\ngrace_secs = {}\n\n\
@@ -600,7 +874,12 @@ impl Config {
              allow_insecure_http = {}\nconnect_timeout_secs = {}\n\
              read_timeout_secs = {}\nrequest_timeout_secs = {}\n\
              retries = {}\nmax_blob_bytes = {}\nmax_concurrency = {}\n\
-             s3_path_style = {}\n",
+             s3_path_style = {}\n\n\
+             [test]\ncache = \"{}\"\nsandbox = \"{}\"\nenv_isolation = \"{}\"\n\
+             env_allowlist = {}\nnetwork = {}\nstrict_ro_workspace = {}\n\
+             filter_prune = {}\nflake_detect = \"{}\"\n{}\
+             quarantine_threshold = {}\nquarantine_ttl_secs = {}\n\
+             quarantine_mode = \"{}\"\n",
             self.jobs_cpu,
             self.mem_bytes,
             self.mem_per_job,
@@ -646,8 +925,195 @@ impl Config {
             self.remote_max_blob_bytes,
             self.remote_max_concurrency,
             self.remote_s3_path_style,
+            self.test.cache.as_str(),
+            self.test.sandbox.as_str(),
+            self.test.env_isolation.as_str(),
+            env_allowlist,
+            self.test.network,
+            self.test.strict_ro_workspace,
+            self.test.filter_prune,
+            self.test.flake_detect.as_str(),
+            flake_retries_line,
+            self.test.quarantine_threshold,
+            self.test.quarantine_ttl_secs,
+            self.test.quarantine_mode.as_str(),
         )
     }
+}
+
+fn parse_test_config(
+    table: &Table,
+    defaults: &TestConfig,
+    warnings: &mut Vec<String>,
+) -> Result<TestConfig> {
+    let cache = enum_field(
+        table,
+        "cache",
+        defaults.cache,
+        TestCacheMode::parse,
+        "auto, require, or off",
+    )?;
+    let sandbox = enum_field(
+        table,
+        "sandbox",
+        defaults.sandbox,
+        TestSandboxMode::parse,
+        "trace, auto, require, or off",
+    )?;
+    let env_isolation = enum_field(
+        table,
+        "env_isolation",
+        defaults.env_isolation,
+        TestEnvIsolation::parse,
+        "fingerprint, strict, or inherit",
+    )?;
+    let env_allowlist = test_env_allowlist_field(table, "env_allowlist")?;
+    let network = bool_field(table, "network", defaults.network, warnings)?;
+    let strict_ro_workspace = bool_field(
+        table,
+        "strict_ro_workspace",
+        defaults.strict_ro_workspace,
+        warnings,
+    )?;
+    let filter_prune = bool_field(table, "filter_prune", defaults.filter_prune, warnings)?;
+    let flake_detect = enum_field(
+        table,
+        "flake_detect",
+        defaults.flake_detect,
+        FlakeDetectMode::parse,
+        "off, on, or quarantine",
+    )?;
+    let flake_retries = match table.get("flake_retries") {
+        None => None,
+        Some(item) => {
+            let n = item
+                .as_integer()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v <= MAX_FLAKE_RETRIES)
+                .ok_or_else(|| {
+                    Error::operational(
+                        "config.type",
+                        format!(
+                            "flake_retries must be an integer between 0 and {MAX_FLAKE_RETRIES}"
+                        ),
+                    )
+                })?;
+            Some(n)
+        }
+    };
+    let quarantine_threshold = match table.get("quarantine_threshold") {
+        None => defaults.quarantine_threshold,
+        Some(item) => item
+            .as_integer()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| (MIN_QUARANTINE_THRESHOLD..=MAX_QUARANTINE_THRESHOLD).contains(&v))
+            .ok_or_else(|| {
+                Error::operational(
+                    "config.type",
+                    format!(
+                        "quarantine_threshold must be an integer between {MIN_QUARANTINE_THRESHOLD} and {MAX_QUARANTINE_THRESHOLD}"
+                    ),
+                )
+            })?,
+    };
+    let quarantine_ttl_secs = match table.get("quarantine_ttl_secs") {
+        None => defaults.quarantine_ttl_secs,
+        Some(item) => item
+            .as_integer()
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|&v| v <= MAX_QUARANTINE_TTL_SECS)
+            .ok_or_else(|| {
+                Error::operational(
+                    "config.type",
+                    format!(
+                        "quarantine_ttl_secs must be an integer between 0 and {MAX_QUARANTINE_TTL_SECS}"
+                    ),
+                )
+            })?,
+    };
+    let quarantine_mode = enum_field(
+        table,
+        "quarantine_mode",
+        defaults.quarantine_mode,
+        QuarantineMode::parse,
+        "strict or warn",
+    )?;
+    unknown_keys(
+        table,
+        &[
+            "cache",
+            "sandbox",
+            "env_isolation",
+            "env_allowlist",
+            "network",
+            "strict_ro_workspace",
+            "filter_prune",
+            "flake_detect",
+            "flake_retries",
+            "quarantine_threshold",
+            "quarantine_ttl_secs",
+            "quarantine_mode",
+        ],
+        "test",
+        warnings,
+    );
+    Ok(TestConfig {
+        cache,
+        sandbox,
+        env_isolation,
+        env_allowlist,
+        network,
+        strict_ro_workspace,
+        filter_prune,
+        flake_detect,
+        flake_retries,
+        quarantine_threshold,
+        quarantine_ttl_secs,
+        quarantine_mode,
+    })
+}
+
+fn enum_field<T>(
+    table: &Table,
+    key: &str,
+    default: T,
+    parse: fn(&str) -> Option<T>,
+    expected: &str,
+) -> Result<T> {
+    match table.get(key) {
+        None => Ok(default),
+        Some(item) => {
+            let text = item.as_str().ok_or_else(|| {
+                Error::operational("config.type", format!("{key} must be {expected}"))
+            })?;
+            parse(text).ok_or_else(|| {
+                Error::operational("config.type", format!("{key} must be {expected}"))
+            })
+        }
+    }
+}
+
+fn test_env_allowlist_field(table: &Table, key: &str) -> Result<Vec<String>> {
+    let Some(item) = table.get(key) else {
+        return Ok(Vec::new());
+    };
+    let array = item.as_array().ok_or_else(|| {
+        Error::operational("config.type", format!("{key} must be an array of strings"))
+    })?;
+    let mut out = Vec::with_capacity(array.len());
+    for value in array.iter() {
+        let s = value.as_str().ok_or_else(|| {
+            Error::operational("config.type", format!("{key} must contain only strings"))
+        })?;
+        if let Some(reason) = invalid_test_env_allowlist_reason(s) {
+            return Err(Error::operational(
+                "config.invalid_test_env_allowlist",
+                reason,
+            ));
+        }
+        out.push(s.to_string());
+    }
+    Ok(out)
 }
 
 fn table<'a>(
@@ -1073,6 +1539,206 @@ mod tests {
             b"[remote]\ns3_path_style = 1\n".as_slice(),
         ] {
             let err = Config::parse(bad).expect_err("invalid [remote] field refused");
+            assert_eq!(err.code, "config.type");
+            assert_eq!(err.exit, 2);
+        }
+    }
+
+    #[test]
+    fn test_home_config_test_defaults_roundtrip_and_validation() {
+        assert_eq!(TestCacheMode::default(), TestCacheMode::Auto);
+        assert_eq!(TestCacheMode::Auto.as_str(), "auto");
+        assert_eq!(TestCacheMode::Require.as_str(), "require");
+        assert_eq!(TestCacheMode::Off.as_str(), "off");
+        assert_eq!(TestCacheMode::parse("auto"), Some(TestCacheMode::Auto));
+        assert_eq!(
+            TestCacheMode::parse("require"),
+            Some(TestCacheMode::Require)
+        );
+        assert_eq!(TestCacheMode::parse("off"), Some(TestCacheMode::Off));
+        assert_eq!(TestCacheMode::parse("strict"), None);
+
+        assert_eq!(TestSandboxMode::default(), TestSandboxMode::Trace);
+        assert_eq!(TestSandboxMode::Trace.as_str(), "trace");
+        assert_eq!(TestSandboxMode::Auto.as_str(), "auto");
+        assert_eq!(TestSandboxMode::Require.as_str(), "require");
+        assert_eq!(TestSandboxMode::Off.as_str(), "off");
+        assert_eq!(
+            TestSandboxMode::parse("trace"),
+            Some(TestSandboxMode::Trace)
+        );
+        assert_eq!(TestSandboxMode::parse("auto"), Some(TestSandboxMode::Auto));
+        assert_eq!(
+            TestSandboxMode::parse("require"),
+            Some(TestSandboxMode::Require)
+        );
+        assert_eq!(TestSandboxMode::parse("off"), Some(TestSandboxMode::Off));
+        assert_eq!(TestSandboxMode::parse("none"), None);
+
+        assert_eq!(TestEnvIsolation::default(), TestEnvIsolation::Fingerprint);
+        assert_eq!(TestEnvIsolation::Fingerprint.as_str(), "fingerprint");
+        assert_eq!(TestEnvIsolation::Strict.as_str(), "strict");
+        assert_eq!(TestEnvIsolation::Inherit.as_str(), "inherit");
+        assert_eq!(
+            TestEnvIsolation::parse("fingerprint"),
+            Some(TestEnvIsolation::Fingerprint)
+        );
+        assert_eq!(
+            TestEnvIsolation::parse("strict"),
+            Some(TestEnvIsolation::Strict)
+        );
+        assert_eq!(
+            TestEnvIsolation::parse("inherit"),
+            Some(TestEnvIsolation::Inherit)
+        );
+        assert_eq!(TestEnvIsolation::parse("off"), None);
+
+        assert_eq!(FlakeDetectMode::default(), FlakeDetectMode::Off);
+        assert_eq!(FlakeDetectMode::Off.as_str(), "off");
+        assert_eq!(FlakeDetectMode::On.as_str(), "on");
+        assert_eq!(FlakeDetectMode::Quarantine.as_str(), "quarantine");
+        assert_eq!(FlakeDetectMode::parse("off"), Some(FlakeDetectMode::Off));
+        assert_eq!(FlakeDetectMode::parse("on"), Some(FlakeDetectMode::On));
+        assert_eq!(
+            FlakeDetectMode::parse("quarantine"),
+            Some(FlakeDetectMode::Quarantine)
+        );
+        assert_eq!(FlakeDetectMode::parse("auto"), None);
+
+        assert_eq!(QuarantineMode::default(), QuarantineMode::Strict);
+        assert_eq!(QuarantineMode::Strict.as_str(), "strict");
+        assert_eq!(QuarantineMode::Warn.as_str(), "warn");
+        assert_eq!(
+            QuarantineMode::parse("strict"),
+            Some(QuarantineMode::Strict)
+        );
+        assert_eq!(QuarantineMode::parse("warn"), Some(QuarantineMode::Warn));
+        assert_eq!(QuarantineMode::parse("off"), None);
+
+        let defaults = Config::default();
+        assert_eq!(defaults.test.cache, TestCacheMode::Auto);
+        assert_eq!(defaults.test.sandbox, TestSandboxMode::Trace);
+        assert_eq!(defaults.test.env_isolation, TestEnvIsolation::Fingerprint);
+        assert!(defaults.test.env_allowlist.is_empty());
+        assert!(!defaults.test.network);
+        assert!(!defaults.test.strict_ro_workspace);
+        assert!(defaults.test.filter_prune);
+        assert_eq!(defaults.test.flake_detect, FlakeDetectMode::Off);
+        assert_eq!(defaults.test.flake_retries, None);
+        assert_eq!(defaults.test.effective_flake_retries(), 0);
+        assert_eq!(defaults.test.quarantine_threshold, 2);
+        assert_eq!(defaults.test.quarantine_ttl_secs, 604_800);
+        assert_eq!(defaults.test.quarantine_mode, QuarantineMode::Strict);
+
+        let mut retries_cfg = defaults.test.clone();
+        retries_cfg.flake_detect = FlakeDetectMode::On;
+        assert_eq!(retries_cfg.effective_flake_retries(), 2);
+        retries_cfg.flake_detect = FlakeDetectMode::Quarantine;
+        assert_eq!(retries_cfg.effective_flake_retries(), 2);
+        retries_cfg.flake_retries = Some(0);
+        assert_eq!(retries_cfg.effective_flake_retries(), 0);
+        retries_cfg.flake_retries = Some(5);
+        assert_eq!(retries_cfg.effective_flake_retries(), 5);
+        retries_cfg.flake_detect = FlakeDetectMode::Off;
+        retries_cfg.flake_retries = Some(3);
+        assert_eq!(retries_cfg.effective_flake_retries(), 3);
+
+        // Render round-trips cleanly including flake_retries = None.
+        let (rendered, warnings) = Config::parse(defaults.render().as_bytes()).expect("render");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(rendered, defaults);
+
+        // Legacy v2 config without [test] adopts cleanly with zero warnings.
+        let (legacy, warnings) =
+            Config::parse(b"[jobs]\ncpu = 4\n[build]\nread_patch = \"auto\"\n").expect("legacy");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(legacy.test, TestConfig::default());
+
+        // Full [test] configuration parses and round-trips cleanly.
+        let (configured, warnings) = Config::parse(
+            b"[test]\n\
+              cache = \"require\"\n\
+              sandbox = \"auto\"\n\
+              env_isolation = \"strict\"\n\
+              env_allowlist = [\"MY_VAR\", \"TEST_MODE\"]\n\
+              network = true\n\
+              strict_ro_workspace = true\n\
+              filter_prune = false\n\
+              flake_detect = \"quarantine\"\n\
+              flake_retries = 0\n\
+              quarantine_threshold = 20\n\
+              quarantine_ttl_secs = 0\n\
+              quarantine_mode = \"warn\"\n",
+        )
+        .expect("configured test");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(configured.test.cache, TestCacheMode::Require);
+        assert_eq!(configured.test.sandbox, TestSandboxMode::Auto);
+        assert_eq!(configured.test.env_isolation, TestEnvIsolation::Strict);
+        assert_eq!(
+            configured.test.env_allowlist,
+            vec!["MY_VAR".to_string(), "TEST_MODE".to_string()]
+        );
+        assert!(configured.test.network);
+        assert!(configured.test.strict_ro_workspace);
+        assert!(!configured.test.filter_prune);
+        assert_eq!(configured.test.flake_detect, FlakeDetectMode::Quarantine);
+        assert_eq!(configured.test.flake_retries, Some(0));
+        assert_eq!(configured.test.effective_flake_retries(), 0);
+        assert_eq!(configured.test.quarantine_threshold, 20);
+        assert_eq!(configured.test.quarantine_ttl_secs, 0);
+        assert_eq!(configured.test.quarantine_mode, QuarantineMode::Warn);
+
+        let (rt, rt_warnings) = Config::parse(configured.render().as_bytes()).expect("roundtrip");
+        assert!(rt_warnings.is_empty(), "{rt_warnings:?}");
+        assert_eq!(rt, configured);
+
+        // Unknown key in [test] warns without failing.
+        let (_, warnings) = Config::parse(b"[test]\nfuture_key = 1\n").expect("unknown warns");
+        assert_eq!(
+            warnings,
+            vec!["unknown config key [test] future_key".to_string()]
+        );
+
+        // Reserved or unsafe env_allowlist keys fail with config.invalid_test_env_allowlist (exit 2).
+        for bad_env in [
+            b"[test]\nenv_allowlist = [\"XQUA_IN_ACTION\"]\n".as_slice(),
+            b"[test]\nenv_allowlist = [\"xqua_in_action\"]\n".as_slice(),
+            b"[test]\nenv_allowlist = [\"LD_PRELOAD\"]\n".as_slice(),
+            b"[test]\nenv_allowlist = [\"DYLD_INSERT_LIBRARIES\"]\n".as_slice(),
+            b"[test]\nenv_allowlist = [\"\"]\n".as_slice(),
+            b"[test]\nenv_allowlist = [\"FOO=BAR\"]\n".as_slice(),
+            b"[test]\nenv_allowlist = [\"A\\u0000B\"]\n".as_slice(),
+        ] {
+            let err = Config::parse(bad_env).expect_err("unsafe allowlist rejected");
+            assert_eq!(err.code, "config.invalid_test_env_allowlist");
+            assert_eq!(err.exit, 2);
+        }
+
+        // Invalid types, variants, and bounds fail with config.type (exit 2).
+        for bad in [
+            b"[test]\ncache = \"trace\"\n".as_slice(),
+            b"[test]\ncache = 1\n".as_slice(),
+            b"[test]\nsandbox = \"strict\"\n".as_slice(),
+            b"[test]\nsandbox = false\n".as_slice(),
+            b"[test]\nenv_isolation = \"off\"\n".as_slice(),
+            b"[test]\nenv_allowlist = \"FOO\"\n".as_slice(),
+            b"[test]\nenv_allowlist = [123]\n".as_slice(),
+            b"[test]\nnetwork = \"false\"\n".as_slice(),
+            b"[test]\nstrict_ro_workspace = 1\n".as_slice(),
+            b"[test]\nfilter_prune = \"yes\"\n".as_slice(),
+            b"[test]\nflake_detect = \"warn\"\n".as_slice(),
+            b"[test]\nflake_retries = -1\n".as_slice(),
+            b"[test]\nflake_retries = 6\n".as_slice(),
+            b"[test]\nflake_retries = \"2\"\n".as_slice(),
+            b"[test]\nquarantine_threshold = 0\n".as_slice(),
+            b"[test]\nquarantine_threshold = 21\n".as_slice(),
+            b"[test]\nquarantine_threshold = true\n".as_slice(),
+            b"[test]\nquarantine_ttl_secs = -1\n".as_slice(),
+            b"[test]\nquarantine_ttl_secs = 31536001\n".as_slice(),
+            b"[test]\nquarantine_mode = \"ignore\"\n".as_slice(),
+        ] {
+            let err = Config::parse(bad).expect_err("invalid [test] field refused");
             assert_eq!(err.code, "config.type");
             assert_eq!(err.exit, 2);
         }

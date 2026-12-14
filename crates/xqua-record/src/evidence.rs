@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use xqua_cas::{
     Journal, canonical_json,
-    hash::{evidence_id, hex_decode_32, hex_encode, is_hex16, pubkey_id},
+    hash::{evidence_id, hex_decode_32, hex_encode, is_hex16, is_hex64, pubkey_id},
     journal::{self, Draft, Kind},
 };
 use xqua_home::Home;
@@ -388,7 +388,7 @@ pub struct GateExpectation<'a> {
 }
 
 /// Verify report for the evidence chain.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EvidenceVerifyReport {
     /// Records checked.
     pub checked: usize,
@@ -400,6 +400,119 @@ pub struct EvidenceVerifyReport {
     pub journal_gaps: u64,
     /// Approval signatures cryptographically verified across the chain.
     pub signatures_verified: usize,
+    /// Records with structured verification summaries checked for proof consistency.
+    #[serde(default)]
+    pub proof_checked: usize,
+    /// Records asserting verified replay entries.
+    #[serde(default)]
+    pub replayed_verified_records: usize,
+    /// Records whose proof summary contains unverified entries.
+    #[serde(default)]
+    pub unverified_records: usize,
+}
+
+const DISALLOWED_TEST_REPLAY_ASSUMPTIONS: &[&str] = &[
+    "readpatch:off",
+    "readpatch_backend:off",
+    "readpatch_backend:unsupported",
+    "sandbox:off",
+    "sandbox:windows-restricted-v1",
+    "sandbox:windows-restricted-v2",
+    "sandbox:unsupported",
+    "sandbox:landlock-v1",
+    "sandbox:landlock-v2",
+    "sandbox:landlock-v3",
+];
+
+/// Validate structured `proof` consistency on a single evidence record.
+///
+/// Legacy records (`proof == None`) and compile-only replays (`engine:fresh_slots=...`)
+/// pass unchanged. Fails with `evidence.proof_inconsistent` (exit 4) when an
+/// `action` or `gate` record claims `tests:replayed_verified:` alongside
+/// disallowed sandbox/readpatch assumptions, unverified gate posture, or missing
+/// witness root bindings.
+pub fn verify_proof_consistency(record: &Evidence) -> Result<()> {
+    let Some(summary) = &record.body.proof else {
+        return Ok(());
+    };
+    let kind = record.body.kind.as_str();
+    if !matches!(kind, "action" | "gate") {
+        return Ok(());
+    }
+    let has_test_replay = summary
+        .replayed_verified
+        .iter()
+        .any(|entry| entry.starts_with("tests:replayed_verified:"));
+    if !has_test_replay {
+        return Ok(());
+    }
+    if let Some(bad) = summary
+        .assumptions
+        .iter()
+        .find(|a| DISALLOWED_TEST_REPLAY_ASSUMPTIONS.contains(&a.as_str()))
+    {
+        return Err(Error::invariant(
+            "evidence.proof_inconsistent",
+            format!(
+                "{kind} record {} asserts tests:replayed_verified under disallowed assumption {bad}",
+                record.id
+            ),
+        ));
+    }
+    match kind {
+        "gate" => {
+            if let Some(bad) = summary
+                .unverified
+                .iter()
+                .find(|u| matches!(u.as_str(), "readpatch:unverified" | "sandbox:unenforced"))
+            {
+                return Err(Error::invariant(
+                    "evidence.proof_inconsistent",
+                    format!(
+                        "gate record {} asserts tests:replayed_verified while unverified contains {bad}",
+                        record.id
+                    ),
+                ));
+            }
+            let valid_action_evidence = record
+                .body
+                .body
+                .get("action_evidence")
+                .and_then(Value::as_str)
+                .is_some_and(is_hex64);
+            if !valid_action_evidence {
+                return Err(Error::invariant(
+                    "evidence.proof_inconsistent",
+                    format!(
+                        "gate record {} asserts tests:replayed_verified without valid body.action_evidence",
+                        record.id
+                    ),
+                ));
+            }
+        }
+        "action" => {
+            let valid_roots = record
+                .body
+                .body
+                .get("test_cache_roots")
+                .and_then(|roots| roots.get("records"))
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    !arr.is_empty() && arr.iter().all(|item| item.as_str().is_some_and(is_hex64))
+                });
+            if !valid_roots {
+                return Err(Error::invariant(
+                    "evidence.proof_inconsistent",
+                    format!(
+                        "action record {} asserts tests:replayed_verified without valid non-empty body.test_cache_roots.records",
+                        record.id
+                    ),
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// The evidence chain for one home.
@@ -904,6 +1017,9 @@ impl<'a> EvidenceLog<'a> {
     pub fn verify(&self) -> Result<EvidenceVerifyReport> {
         let (raw, journal_segments, journal_gaps, known) = self.walk_raw_records()?;
         let mut signatures_verified = 0usize;
+        let mut proof_checked = 0usize;
+        let mut replayed_verified_records = 0usize;
+        let mut unverified_records = 0usize;
         for record in &raw {
             if let Some((gate_id, sig)) = parse_record_signature(record)? {
                 verify_approval_signature(
@@ -914,6 +1030,16 @@ impl<'a> EvidenceLog<'a> {
                 )?;
                 signatures_verified += 1;
             }
+            if let Some(summary) = &record.body.proof {
+                verify_proof_consistency(record)?;
+                proof_checked += 1;
+                if !summary.replayed_verified.is_empty() {
+                    replayed_verified_records += 1;
+                }
+                if !summary.unverified.is_empty() {
+                    unverified_records += 1;
+                }
+            }
         }
         let mut report = EvidenceVerifyReport {
             checked: raw.len(),
@@ -921,6 +1047,9 @@ impl<'a> EvidenceLog<'a> {
             journal_segments,
             journal_gaps,
             signatures_verified,
+            proof_checked,
+            replayed_verified_records,
+            unverified_records,
         };
         if let Ok(entries) = self.host.raw_fs().read_dir(&self.records_dir()) {
             for entry in entries {
@@ -1380,7 +1509,8 @@ mod tests {
             clock: &clock,
             fp: &fp,
         };
-        let env = MapEnv::new().with_var("XQUA_HOME", "/xqua");
+        let home_path = if cfg!(windows) { r"C:\xqua" } else { "/xqua" };
+        let env = MapEnv::new().with_var("XQUA_HOME", home_path);
         let home = Home::resolve(&env, &host).expect("home");
         home.ensure(&host).expect("ensure");
 
@@ -1412,5 +1542,218 @@ mod tests {
             .expect("records_readonly");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].id, ev.id);
+    }
+
+    fn setup_log<'a>(fs: &'a SimFs, clock: &'a SimClock, fp: &'a SimFaults) -> (Home, Host<'a>) {
+        let host = Host { fs, clock, fp };
+        let home_path = if cfg!(windows) { r"C:\xqua" } else { "/xqua" };
+        let env = MapEnv::new().with_var("XQUA_HOME", home_path);
+        let home = Home::resolve(&env, &host).expect("home");
+        home.ensure(&host).expect("ensure");
+        (home, host)
+    }
+
+    fn base_body(kind: &str, body: Value, proof: Option<VerificationSummary>) -> EvidenceBody {
+        EvidenceBody {
+            v: 1,
+            kind: kind.into(),
+            actor: Actor {
+                session: "s1".into(),
+                ..Actor::default()
+            },
+            subject: Subject {
+                session: "s1".into(),
+                repos: Vec::new(),
+            },
+            body,
+            proof,
+            ..EvidenceBody::default()
+        }
+    }
+
+    #[test]
+    fn verify_proof_consistency_accepts_legacy_and_valid_test_replays() {
+        let fs = SimFs::new();
+        let clock = SimClock::new();
+        let fp = SimFaults::new();
+        let (home, host) = setup_log(&fs, &clock, &fp);
+        let log = EvidenceLog::new(&home, &host);
+
+        // 1. Legacy record without proof.
+        log.append(base_body("action", json!({"ok": true}), None))
+            .expect("legacy");
+
+        // 2. Legacy compile-only replay without test_cache_roots.
+        log.append(base_body(
+            "action",
+            json!({"ok": true}),
+            Some(VerificationSummary {
+                replayed_verified: vec!["engine:fresh_slots=2".into()],
+                assumptions: vec!["sandbox:off".into(), "readpatch:off".into()],
+                ..VerificationSummary::default()
+            }),
+        ))
+        .expect("compile replay");
+
+        // 3. Valid action record with tests:replayed_verified and valid test_cache_roots.
+        let rec_hex = "ab".repeat(32);
+        let action_ev = log
+            .append(base_body(
+                "action",
+                json!({
+                    "test_cache_roots": {
+                        "records": [rec_hex],
+                        "blobs": ["cd".repeat(32)],
+                    }
+                }),
+                Some(VerificationSummary {
+                    replayed_verified: vec![
+                        "tests:replayed_verified:suites=1,passed=2,doctests=0".into(),
+                    ],
+                    assumptions: vec![
+                        "sandbox:landlock-v4".into(),
+                        "readpatch:auto".into(),
+                        "readpatch_backend:seccomp-trace-v1".into(),
+                    ],
+                    unverified: vec!["tests:ignored=1".into()],
+                    ..VerificationSummary::default()
+                }),
+            ))
+            .expect("valid action test replay");
+
+        // 4. Valid gate record with tests:replayed_verified, valid action_evidence, and NO enginekey.
+        log.append(base_body(
+            "gate",
+            json!({"action_evidence": action_ev.id}),
+            Some(VerificationSummary {
+                replayed_verified: vec![
+                    "tests:replayed_verified:suites=1,passed=2,doctests=0".into(),
+                ],
+                assumptions: vec![
+                    "sandbox:landlock-v4".into(),
+                    "readpatch:require".into(),
+                    "readpatch_backend:seccomp-trace-v1".into(),
+                ],
+                ..VerificationSummary::default()
+            }),
+        ))
+        .expect("valid gate test replay");
+
+        let report = log.verify().expect("verify consistent chain");
+        assert_eq!(report.checked, 4);
+        assert_eq!(report.proof_checked, 3);
+        assert_eq!(report.replayed_verified_records, 3);
+        assert_eq!(report.unverified_records, 1);
+    }
+
+    #[test]
+    fn verify_proof_consistency_rejects_contradictions() {
+        let valid_hex = "ef".repeat(32);
+        let disallowed = [
+            "readpatch:off",
+            "readpatch_backend:off",
+            "readpatch_backend:unsupported",
+            "sandbox:off",
+            "sandbox:windows-restricted-v1",
+            "sandbox:windows-restricted-v2",
+            "sandbox:unsupported",
+            "sandbox:landlock-v1",
+            "sandbox:landlock-v2",
+            "sandbox:landlock-v3",
+        ];
+
+        for bad_assumption in disallowed {
+            let fs = SimFs::new();
+            let clock = SimClock::new();
+            let fp = SimFaults::new();
+            let (home, host) = setup_log(&fs, &clock, &fp);
+            let log = EvidenceLog::new(&home, &host);
+            log.append(base_body(
+                "action",
+                json!({"test_cache_roots": {"records": [valid_hex]}}),
+                Some(VerificationSummary {
+                    replayed_verified: vec![
+                        "tests:replayed_verified:suites=1,passed=1,doctests=0".into(),
+                    ],
+                    assumptions: vec![bad_assumption.into()],
+                    ..VerificationSummary::default()
+                }),
+            ))
+            .expect("append");
+            let err = log.verify().expect_err("must reject disallowed assumption");
+            assert_eq!(
+                (err.code.as_str(), err.exit),
+                ("evidence.proof_inconsistent", 4)
+            );
+        }
+
+        // Action missing/empty/non-hex64 test_cache_roots.records -> proof_inconsistent.
+        for bad_body in [
+            json!({}),
+            json!({"test_cache_roots": {}}),
+            json!({"test_cache_roots": {"records": []}}),
+            json!({"test_cache_roots": {"records": ["not-hex64"]}}),
+        ] {
+            let fs = SimFs::new();
+            let clock = SimClock::new();
+            let fp = SimFaults::new();
+            let (home, host) = setup_log(&fs, &clock, &fp);
+            let log = EvidenceLog::new(&home, &host);
+            log.append(base_body(
+                "action",
+                bad_body,
+                Some(VerificationSummary {
+                    replayed_verified: vec![
+                        "tests:replayed_verified:suites=1,passed=1,doctests=0".into(),
+                    ],
+                    assumptions: vec!["sandbox:landlock-v4".into()],
+                    ..VerificationSummary::default()
+                }),
+            ))
+            .expect("append");
+            let err = log.verify().expect_err("must reject bad test_cache_roots");
+            assert_eq!(
+                (err.code.as_str(), err.exit),
+                ("evidence.proof_inconsistent", 4)
+            );
+        }
+
+        // Gate with unverified readpatch/sandbox or missing/non-hex64 action_evidence -> proof_inconsistent.
+        for (body, unverified) in [
+            (
+                json!({"action_evidence": valid_hex}),
+                vec!["readpatch:unverified".to_string()],
+            ),
+            (
+                json!({"action_evidence": valid_hex}),
+                vec!["sandbox:unenforced".to_string()],
+            ),
+            (json!({}), Vec::new()),
+            (json!({"action_evidence": "short"}), Vec::new()),
+        ] {
+            let fs = SimFs::new();
+            let clock = SimClock::new();
+            let fp = SimFaults::new();
+            let (home, host) = setup_log(&fs, &clock, &fp);
+            let log = EvidenceLog::new(&home, &host);
+            log.append(base_body(
+                "gate",
+                body,
+                Some(VerificationSummary {
+                    replayed_verified: vec![
+                        "tests:replayed_verified:suites=1,passed=1,doctests=0".into(),
+                    ],
+                    assumptions: vec!["sandbox:landlock-v4".into()],
+                    unverified,
+                    ..VerificationSummary::default()
+                }),
+            ))
+            .expect("append");
+            let err = log.verify().expect_err("must reject inconsistent gate");
+            assert_eq!(
+                (err.code.as_str(), err.exit),
+                ("evidence.proof_inconsistent", 4)
+            );
+        }
     }
 }
