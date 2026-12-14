@@ -28,6 +28,8 @@ pub struct Workspace {
     pub tasks: Vec<TaskSpec>,
     /// Build configuration declared under `[build]`.
     pub build: BuildConfig,
+    /// Remote CAS configuration declared under `[remote]`.
+    pub remote: RemoteWorkspaceConfig,
 }
 
 /// Workspace-wide `[build]` configuration declared in `xqua.toml`.
@@ -39,6 +41,23 @@ pub struct BuildConfig {
         serialize_with = "serialize_opt_read_patch_mode"
     )]
     pub read_patch: Option<ReadPatchMode>,
+}
+
+/// Workspace-wide `[remote]` configuration declared in `xqua.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct RemoteWorkspaceConfig {
+    /// Optional remote CAS URL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Optional remote CAS access mode (`"off"`, `"read"`, or `"read-write"`).
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_remote_mode"
+    )]
+    pub mode: Option<xqua_home::RemoteMode>,
+    /// Optional environment variable name holding the bearer token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_env: Option<String>,
 }
 
 /// One trusted Ed25519 public key declared under `[[gates.signing.trusted_keys]]`.
@@ -193,6 +212,16 @@ fn serialize_sandbox_mode<S: Serializer>(
 
 fn serialize_opt_read_patch_mode<S: Serializer>(
     mode: &Option<ReadPatchMode>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match mode {
+        Some(mode) => serializer.serialize_str(mode.as_str()),
+        None => serializer.serialize_none(),
+    }
+}
+
+fn serialize_opt_remote_mode<S: Serializer>(
+    mode: &Option<xqua_home::RemoteMode>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     match mode {

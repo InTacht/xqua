@@ -235,6 +235,9 @@ pub fn run_in(
     };
     checks.push(check("daemon", true, daemon_detail));
 
+    let (remote_ok, remote_detail) = crate::remote::doctor_check(&home, host, &config, cwd);
+    checks.push(check("remote", remote_ok, remote_detail));
+
     if let Some(start) = cwd
         && let Some(ws_root) = find_workspace_root(host, start)
     {

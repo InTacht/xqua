@@ -26,6 +26,7 @@ mod plan;
 mod profile;
 mod progress;
 mod receipt;
+pub mod remote;
 mod rustc_args;
 mod script;
 mod shared;
@@ -52,6 +53,8 @@ pub use plan::{
 pub use progress::{
     ProgressLevel, ProgressMode, ProgressReporter, SyncProgressReporter, resolve_progress_level,
 };
+pub use remote::*;
+pub use shared::{SharedPushItem, list_entries_for_push};
 pub use test_run::TestSummary;
 
 /// Check, build, test, clippy, or rustc.

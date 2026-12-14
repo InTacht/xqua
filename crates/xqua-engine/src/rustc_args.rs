@@ -792,6 +792,11 @@ pub(crate) fn compile(
                 &format!("{}=/xq/pkg", m.dir.display()),
             ]);
         }
+    } else {
+        push(&[
+            "--remap-path-prefix",
+            &format!("{}=/xq/vendor", plan.inputs.vendor_dir.display()),
+        ]);
     }
     if let Some(linker) = plan.linker_for(u.key.kind) {
         a.push("-C".into());

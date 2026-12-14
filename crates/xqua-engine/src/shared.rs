@@ -18,11 +18,21 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use xqua_bridge::Note;
-use xqua_cas::hash::{DOMAIN_BLOB, hash_stream, hex_encode};
+use xqua_cas::{
+    BlobKey, TreeHash,
+    hash::{DOMAIN_BLOB, DOMAIN_TREE, hash_bytes, hash_stream, hex_encode, is_hex64},
+    validate_tree_entry_path,
+};
 use xqua_home::{Config, Home};
 use xqua_os::{Clock, Error, Host, LockMode, RankedFile, Result};
 
-use crate::{keys, statcache::StatCache};
+use crate::{
+    keys,
+    remote::{
+        RemoteSharedEnvelope, RemoteSharedKind, RemoteSharedStore, build_remote_shared_envelope,
+    },
+    statcache::StatCache,
+};
 
 /// The scope of every `Shared` portable unit's keys.
 pub(crate) const PORTABLE_SCOPE: &str = "portable/v1";
@@ -129,6 +139,8 @@ pub(crate) struct FileRef {
     pub(crate) file: String,
     pub(crate) blob: String,
     pub(crate) bytes: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) exec: bool,
 }
 
 /// `u/<pre2>/<pre>/<key>/entry.json`.
@@ -857,6 +869,7 @@ impl Store {
             file: name.to_string(),
             blob: got,
             bytes,
+            exec: is_exec(src),
         })
     }
 
@@ -1040,6 +1053,481 @@ impl Store {
         }
         self.poison(Kind::Run, &entry.bs_pre)?;
         Ok(Published::Divergent { ours, theirs })
+    }
+
+    pub(crate) fn stage_and_publish_remote_compile(
+        &self,
+        host: &Host<'_>,
+        remote: &dyn RemoteSharedStore,
+        entry: CompileEntry,
+    ) -> Result<(Published, u64)> {
+        if entry.v != 1 || entry.kind != "compile" || !is_hex64(&entry.pre) || !is_hex64(&entry.key)
+        {
+            return Err(Error::invariant(
+                "remote.corrupt",
+                "invalid remote compile entry metadata",
+            ));
+        }
+        if self.poisoned_key(Kind::Compile, &entry.pre, &entry.key) {
+            return Ok((Published::Discarded, 0));
+        }
+        let mut files: Vec<&FileRef> = entry.outputs.values().collect();
+        files.push(&entry.diagnostics);
+        let mut seen_names = std::collections::BTreeSet::new();
+        let mut fetched: Vec<(String, Vec<u8>, bool)> = Vec::with_capacity(files.len());
+        let mut bytes_down = 0u64;
+        for file_ref in files {
+            if !is_safe_component(&file_ref.file)
+                || file_ref.file == "entry.json"
+                || !seen_names.insert(file_ref.file.clone())
+            {
+                return Err(Error::invariant(
+                    "remote.corrupt",
+                    format!("invalid remote compile file name {:?}", file_ref.file),
+                ));
+            }
+            let blob_key = BlobKey::parse(file_ref.blob.clone()).map_err(|e| {
+                Error::invariant(
+                    "remote.corrupt",
+                    format!("invalid remote compile blob key: {}", e.message),
+                )
+            })?;
+            let bytes = remote.get_blob(&blob_key)?.ok_or_else(|| {
+                Error::invariant(
+                    "remote.corrupt",
+                    format!("missing remote compile blob {blob_key}"),
+                )
+            })?;
+            if hex_encode(&hash_bytes(DOMAIN_BLOB, &bytes)) != blob_key.as_str() {
+                return Err(Error::invariant(
+                    "remote.hash_mismatch",
+                    format!("remote compile blob {blob_key} failed BLAKE3 check"),
+                ));
+            }
+            if bytes.len() as u64 != file_ref.bytes {
+                return Err(Error::invariant(
+                    "remote.corrupt",
+                    format!(
+                        "remote compile file {:?} byte length mismatch (expected {}, got {})",
+                        file_ref.file,
+                        file_ref.bytes,
+                        bytes.len()
+                    ),
+                ));
+            }
+            bytes_down = bytes_down.saturating_add(bytes.len() as u64);
+            fetched.push((file_ref.file.clone(), bytes, file_ref.exec));
+        }
+        host.barrier()?;
+        let stage = self.stage_dir()?;
+        let staged = (|| -> Result<()> {
+            for (name, bytes, exec) in &fetched {
+                let path = stage.join(name);
+                std::fs::write(&path, bytes).map_err(io("build.store_write"))?;
+                xqua_os::sync_file_path(&path).map_err(io("build.store_write"))?;
+                set_mode(&path, if *exec { 0o555 } else { 0o444 })
+                    .map_err(io("build.store_write"))?;
+            }
+            let entry_path = stage.join("entry.json");
+            std::fs::write(&entry_path, keys::canon(&entry)).map_err(io("build.store_write"))?;
+            xqua_os::sync_file_path(&entry_path).map_err(io("build.store_write"))?;
+            set_mode(&entry_path, 0o444).map_err(io("build.store_write"))?;
+            xqua_os::sync_dir_path(&stage).map_err(io("build.store_write"))
+        })();
+        if let Err(error) = staged {
+            self.discard(host, &stage);
+            return Err(error);
+        }
+        let dir = self.pre_dir(Kind::Compile, &entry.pre);
+        if self.poisoned_key(Kind::Compile, &entry.pre, &entry.key) {
+            self.discard(host, &stage);
+            return Ok((Published::Discarded, bytes_down));
+        }
+        let target = dir.join(&entry.key);
+        if Self::rename_stage(&stage, &target)? {
+            self.touch_used(Kind::Compile, &entry.pre, &entry.key);
+            self.ledger_add(&target);
+            return Ok((Published::New, bytes_down));
+        }
+        self.discard(host, &stage);
+        let theirs = std::fs::read(target.join("entry.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<CompileEntry>(&b).ok());
+        let digests = |e: &CompileEntry| -> String {
+            let mut all: BTreeMap<String, String> = e
+                .outputs
+                .iter()
+                .map(|(k, v)| (k.clone(), v.blob.clone()))
+                .collect();
+            all.insert("diagnostics".to_string(), e.diagnostics.blob.clone());
+            keys::key("xqua/shared-outputs/v1", &[&keys::canon(&all)])
+        };
+        let ours = digests(&entry);
+        let theirs = theirs.map(|t| digests(&t)).unwrap_or_default();
+        if ours == theirs {
+            return Ok((Published::Discarded, bytes_down));
+        }
+        self.poison_key(Kind::Compile, &entry.pre, &entry.key)?;
+        Ok((Published::Divergent { ours, theirs }, bytes_down))
+    }
+
+    pub(crate) fn stage_and_publish_remote_run(
+        &self,
+        host: &Host<'_>,
+        _claim: &Claim,
+        remote: &dyn RemoteSharedStore,
+        mut entry: RunEntry,
+        out_dir_tree: &str,
+        pkg_name: &str,
+    ) -> Result<(Published, u64)> {
+        if entry.v != 1
+            || entry.kind != "run"
+            || !is_hex64(&entry.bs_pre)
+            || !is_hex64(&entry.key)
+            || entry.directives.file != "directives"
+            || !is_safe_component(&entry.profile_dir)
+            || !is_safe_component(&entry.meta16)
+            || !is_safe_component(pkg_name)
+        {
+            return Err(Error::invariant(
+                "remote.corrupt",
+                "invalid remote run entry metadata",
+            ));
+        }
+        if self.poisoned(Kind::Run, &entry.bs_pre) || self.local(&entry.bs_pre) {
+            return Ok((Published::Discarded, 0));
+        }
+        let tree_hash = TreeHash::parse(out_dir_tree.to_string()).map_err(|e| {
+            Error::invariant(
+                "remote.corrupt",
+                format!("invalid out_dir_tree hash: {}", e.message),
+            )
+        })?;
+        let tree_bytes_raw = remote.get_tree(&tree_hash)?.ok_or_else(|| {
+            Error::invariant(
+                "remote.corrupt",
+                format!("missing remote out_dir_tree {tree_hash}"),
+            )
+        })?;
+        if hex_encode(&hash_bytes(DOMAIN_TREE, &tree_bytes_raw)) != tree_hash.as_str() {
+            return Err(Error::invariant(
+                "remote.hash_mismatch",
+                format!("remote out_dir_tree {tree_hash} failed BLAKE3 check"),
+            ));
+        }
+        let mut bytes_down = tree_bytes_raw.len() as u64;
+        let tree_val: serde_json::Value = serde_json::from_slice(&tree_bytes_raw).map_err(|e| {
+            Error::invariant("remote.corrupt", format!("out_dir_tree is not JSON: {e}"))
+        })?;
+        let entries = tree_val
+            .get("entries")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| {
+                Error::invariant("remote.corrupt", "out_dir_tree missing entries array")
+            })?;
+        let mut unpacked_files: Vec<(String, Vec<u8>, bool)> = Vec::with_capacity(entries.len());
+        for item in entries {
+            let kind = item
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    Error::invariant("remote.corrupt", "out_dir_tree entry missing kind")
+                })?;
+            if kind != "file" {
+                return Err(Error::invariant(
+                    "remote.corrupt",
+                    format!("out_dir_tree forbids non-file entry kind {kind:?}"),
+                ));
+            }
+            let path = item
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    Error::invariant("remote.corrupt", "out_dir_tree entry missing path")
+                })?;
+            validate_tree_entry_path(path).map_err(|why| {
+                Error::invariant(
+                    "remote.corrupt",
+                    format!("out_dir_tree path {path:?}: {why}"),
+                )
+            })?;
+            let blob_str = item
+                .get("blob")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    Error::invariant("remote.corrupt", "out_dir_tree entry missing blob")
+                })?;
+            let blob_key = BlobKey::parse(blob_str.to_string()).map_err(|e| {
+                Error::invariant(
+                    "remote.corrupt",
+                    format!("out_dir_tree invalid blob key: {}", e.message),
+                )
+            })?;
+            let expected_size = item.get("size").and_then(serde_json::Value::as_u64);
+            let exec = item
+                .get("exec")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let bytes = remote.get_blob(&blob_key)?.ok_or_else(|| {
+                Error::invariant(
+                    "remote.corrupt",
+                    format!("missing remote out_dir blob {blob_key}"),
+                )
+            })?;
+            if hex_encode(&hash_bytes(DOMAIN_BLOB, &bytes)) != blob_key.as_str() {
+                return Err(Error::invariant(
+                    "remote.hash_mismatch",
+                    format!("remote out_dir blob {blob_key} failed BLAKE3 check"),
+                ));
+            }
+            if let Some(size) = expected_size
+                && bytes.len() as u64 != size
+            {
+                return Err(Error::invariant(
+                    "remote.corrupt",
+                    format!("remote out_dir file {path:?} size mismatch"),
+                ));
+            }
+            bytes_down = bytes_down.saturating_add(bytes.len() as u64);
+            unpacked_files.push((path.to_string(), bytes, exec));
+        }
+        let dir_blob_key = BlobKey::parse(entry.directives.blob.clone()).map_err(|e| {
+            Error::invariant(
+                "remote.corrupt",
+                format!("invalid directives blob key: {}", e.message),
+            )
+        })?;
+        let directives_bytes = remote.get_blob(&dir_blob_key)?.ok_or_else(|| {
+            Error::invariant(
+                "remote.corrupt",
+                format!("missing remote directives blob {dir_blob_key}"),
+            )
+        })?;
+        if hex_encode(&hash_bytes(DOMAIN_BLOB, &directives_bytes)) != dir_blob_key.as_str() {
+            return Err(Error::invariant(
+                "remote.hash_mismatch",
+                format!("remote directives blob {dir_blob_key} failed BLAKE3 check"),
+            ));
+        }
+        if directives_bytes.len() as u64 != entry.directives.bytes {
+            return Err(Error::invariant(
+                "remote.corrupt",
+                "remote directives byte length mismatch",
+            ));
+        }
+        bytes_down = bytes_down.saturating_add(directives_bytes.len() as u64);
+
+        host.barrier()?;
+        let stage_root = self.stage_dir()?;
+        let out_rel = PathBuf::from(&entry.profile_dir)
+            .join("build")
+            .join(format!("{pkg_name}-{}", entry.meta16))
+            .join("out");
+        let staged_out = stage_root.join(&out_rel);
+        let stage_res = (|| -> Result<()> {
+            std::fs::create_dir_all(&staged_out).map_err(io("build.store_write"))?;
+            for (rel_path, bytes, exec) in &unpacked_files {
+                let mut dst = staged_out.clone();
+                for part in rel_path.split('/') {
+                    dst.push(part);
+                }
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent).map_err(io("build.store_write"))?;
+                }
+                std::fs::write(&dst, bytes).map_err(io("build.store_write"))?;
+                set_mode(&dst, if *exec { 0o755 } else { 0o644 })
+                    .map_err(io("build.store_write"))?;
+                xqua_os::sync_file_path(&dst).map_err(io("build.store_write"))?;
+            }
+            let got_out_digest = tree_digest(&staged_out).map_err(io("build.store_write"))?;
+            if got_out_digest != entry.out_dir {
+                return Err(Error::invariant(
+                    "remote.hash_mismatch",
+                    format!(
+                        "remote OUT_DIR digest mismatch (expected {}, got {got_out_digest})",
+                        entry.out_dir
+                    ),
+                ));
+            }
+            make_readonly(&stage_root).map_err(io("build.store_write"))?;
+            // Keep stage_root itself u+w so rename(2) can update its `..` entry;
+            // rename_stage sets 0o555 immediately after moving it into run_root.
+            set_mode(&stage_root, 0o755).map_err(io("build.store_write"))?;
+            Ok(())
+        })();
+        if let Err(error) = stage_res {
+            self.discard(host, &stage_root);
+            return Err(error);
+        }
+
+        host.barrier()?;
+        let pre_dir = self.pre_dir(Kind::Run, &entry.bs_pre);
+        let meta_target = pre_dir.join("meta");
+        if meta_target.exists() {
+            self.discard(host, &stage_root);
+            let theirs = std::fs::read(meta_target.join("entry.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<RunEntry>(&b).ok());
+            let digest = |e: &RunEntry| format!("{}:{}", e.directives.blob, e.out_dir);
+            let ours = digest(&entry);
+            let theirs = theirs.map(|t| digest(&t)).unwrap_or_default();
+            if ours == theirs {
+                return Ok((Published::Discarded, bytes_down));
+            }
+            self.poison(Kind::Run, &entry.bs_pre)?;
+            return Ok((Published::Divergent { ours, theirs }, bytes_down));
+        }
+
+        let run_root = self.run_root(&entry.bs_pre);
+        if run_root.exists() {
+            self.trash(host, &run_root, "build.store_write")?;
+        }
+        std::fs::create_dir_all(&pre_dir).map_err(io("build.store_write"))?;
+        if !Self::rename_stage(&stage_root, &run_root)? {
+            self.discard(host, &stage_root);
+            return Err(Error::operational(
+                "build.store_write",
+                "run root appeared unexpectedly while holding claim",
+            ));
+        }
+
+        let stage_meta = self.stage_dir()?;
+        let meta_res = (|| -> Result<()> {
+            let dir_dst = stage_meta.join("directives");
+            std::fs::write(&dir_dst, &directives_bytes).map_err(io("build.store_write"))?;
+            xqua_os::sync_file_path(&dir_dst).map_err(io("build.store_write"))?;
+            set_mode(&dir_dst, 0o444).map_err(io("build.store_write"))?;
+            entry.bytes = tree_bytes(&run_root) + directives_bytes.len() as u64;
+            let entry_dst = stage_meta.join("entry.json");
+            std::fs::write(&entry_dst, keys::canon(&entry)).map_err(io("build.store_write"))?;
+            xqua_os::sync_file_path(&entry_dst).map_err(io("build.store_write"))?;
+            set_mode(&entry_dst, 0o444).map_err(io("build.store_write"))?;
+            xqua_os::sync_dir_path(&stage_meta).map_err(io("build.store_write"))
+        })();
+        if let Err(error) = meta_res {
+            self.discard(host, &stage_meta);
+            return Err(error);
+        }
+        if Self::rename_stage(&stage_meta, &meta_target)? {
+            self.touch_used(Kind::Run, &entry.bs_pre, &entry.key);
+            self.ledger_add(&pre_dir);
+            return Ok((Published::New, bytes_down));
+        }
+        self.discard(host, &stage_meta);
+        let theirs = std::fs::read(meta_target.join("entry.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<RunEntry>(&b).ok());
+        let digest = |e: &RunEntry| format!("{}:{}", e.directives.blob, e.out_dir);
+        let ours = digest(&entry);
+        let theirs = theirs.map(|t| digest(&t)).unwrap_or_default();
+        if ours == theirs {
+            return Ok((Published::Discarded, bytes_down));
+        }
+        self.poison(Kind::Run, &entry.bs_pre)?;
+        Ok((Published::Divergent { ours, theirs }, bytes_down))
+    }
+
+    pub(crate) fn compile_push_item(&self, pre: &str, key: &str) -> Result<Option<SharedPushItem>> {
+        let dir = self.pre_dir(Kind::Compile, pre).join(key);
+        if self.poisoned_key(Kind::Compile, pre, key) {
+            return Ok(None);
+        }
+        let Ok(bytes) = std::fs::read(dir.join("entry.json")) else {
+            return Ok(None);
+        };
+        let Ok(entry) = serde_json::from_slice::<CompileEntry>(&bytes) else {
+            return Ok(None);
+        };
+        if entry.v != 1 || entry.pre != pre || entry.key != key {
+            return Ok(None);
+        }
+        let mut blobs = BTreeMap::new();
+        let mut blob_keys = Vec::new();
+        for file_ref in entry
+            .outputs
+            .values()
+            .chain(std::iter::once(&entry.diagnostics))
+        {
+            if !is_safe_component(&file_ref.file) {
+                return Ok(None);
+            }
+            let path = dir.join(&file_ref.file);
+            if !path.is_file() {
+                return Ok(None);
+            }
+            let Ok(blob_key) = BlobKey::parse(file_ref.blob.clone()) else {
+                return Ok(None);
+            };
+            blob_keys.push(file_ref.blob.clone());
+            blobs.insert(blob_key, path);
+        }
+        let entry_val = serde_json::to_value(&entry)
+            .map_err(|e| Error::operational("json.encode", e.to_string()))?;
+        let envelope = build_remote_shared_envelope(
+            RemoteSharedKind::Compile,
+            pre.to_string(),
+            key.to_string(),
+            entry_val,
+            String::new(),
+            blob_keys,
+        )?;
+        Ok(Some(SharedPushItem {
+            envelope,
+            blobs,
+            tree: None,
+        }))
+    }
+
+    pub(crate) fn run_push_item(
+        &self,
+        bs_pre: &str,
+        out_dir: &Path,
+        forbidden_paths: &[&Path],
+    ) -> Result<Option<SharedPushItem>> {
+        let pre_dir = self.pre_dir(Kind::Run, bs_pre);
+        if self.poisoned(Kind::Run, bs_pre) || self.local(bs_pre) {
+            return Ok(None);
+        }
+        let Ok(bytes) = std::fs::read(pre_dir.join("meta/entry.json")) else {
+            return Ok(None);
+        };
+        let Ok(entry) = serde_json::from_slice::<RunEntry>(&bytes) else {
+            return Ok(None);
+        };
+        if entry.v != 1 || entry.bs_pre != bs_pre || !is_hex64(&entry.key) {
+            return Ok(None);
+        }
+        let directives_path = pre_dir.join("meta/directives");
+        let Ok(directives_bytes) = std::fs::read(&directives_path) else {
+            return Ok(None);
+        };
+        if !is_portable_run_entry(&entry, &directives_bytes, forbidden_paths) {
+            return Ok(None);
+        }
+        let Some((tree_hash, tree_bytes, out_blobs)) = build_run_out_dir_tree(out_dir)? else {
+            return Ok(None);
+        };
+        let Ok(dir_blob_key) = BlobKey::parse(entry.directives.blob.clone()) else {
+            return Ok(None);
+        };
+        let mut blobs = out_blobs;
+        blobs.insert(dir_blob_key, directives_path);
+        let blob_keys: Vec<String> = blobs.keys().map(|k| k.as_str().to_string()).collect();
+        let entry_val = serde_json::to_value(&entry)
+            .map_err(|e| Error::operational("json.encode", e.to_string()))?;
+        let envelope = build_remote_shared_envelope(
+            RemoteSharedKind::Run,
+            bs_pre.to_string(),
+            entry.key.clone(),
+            entry_val,
+            tree_hash.as_str().to_string(),
+            blob_keys,
+        )?;
+        Ok(Some(SharedPushItem {
+            envelope,
+            blobs,
+            tree: Some((tree_hash, tree_bytes)),
+        }))
     }
 
     /// Restore u+w, then rename into `trash/` (deleted with no lock held).
@@ -1416,6 +1904,205 @@ pub(crate) fn preview_clean(root: &Path, budget: u64) -> (usize, u64) {
     (removed, reclaimed)
 }
 
+/// One portable shared-store entry prepared for upload to remote CAS.
+#[derive(Clone, Debug)]
+pub struct SharedPushItem {
+    pub envelope: RemoteSharedEnvelope,
+    pub blobs: BTreeMap<BlobKey, PathBuf>,
+    pub tree: Option<(TreeHash, Vec<u8>)>,
+}
+
+/// Enumerate all portable non-poisoned compile and run entries under `<home>/build/shared`
+/// for `xqua remote push --shared`.
+pub fn list_entries_for_push(home: &Home) -> Result<Vec<SharedPushItem>> {
+    let root = home.path("build/shared");
+    if !root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let store = Store { root: root.clone() };
+    let mut items = Vec::new();
+
+    for pre_dir in two_level(&root.join("u")) {
+        let Some(pre) = pre_dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_hex64(pre) || store.poisoned(Kind::Compile, pre) {
+            continue;
+        }
+        let Ok(read) = std::fs::read_dir(&pre_dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let Some(key) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if !is_hex64(&key) {
+                continue;
+            }
+            if let Some(item) = store.compile_push_item(pre, &key)? {
+                items.push(item);
+            }
+        }
+    }
+
+    let vendor_root = home.path("build/vendor");
+    let run_root_base = root.join("r");
+    let forbidden: [&Path; 3] = [home.root(), &run_root_base, &vendor_root];
+    for pre_dir in two_level(&root.join("r")) {
+        let Some(bs_pre) = pre_dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_hex64(bs_pre) || store.poisoned(Kind::Run, bs_pre) || store.local(bs_pre) {
+            continue;
+        }
+        let Ok(entry_bytes) = std::fs::read(pre_dir.join("meta/entry.json")) else {
+            continue;
+        };
+        let Ok(entry) = serde_json::from_slice::<RunEntry>(&entry_bytes) else {
+            continue;
+        };
+        let Some(out_dir) =
+            find_run_out_dir(&pre_dir.join("root"), &entry.profile_dir, &entry.meta16)
+        else {
+            continue;
+        };
+        if let Some(item) = store.run_push_item(bs_pre, &out_dir, &forbidden)? {
+            items.push(item);
+        }
+    }
+    Ok(items)
+}
+
+fn find_run_out_dir(run_root: &Path, profile_dir: &str, meta16: &str) -> Option<PathBuf> {
+    if !is_safe_component(profile_dir) || !is_safe_component(meta16) {
+        return None;
+    }
+    let build_dir = run_root.join(profile_dir).join("build");
+    let suffix = format!("-{meta16}");
+    let entries = std::fs::read_dir(build_dir).ok()?;
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.ends_with(&suffix) {
+            let out = entry.path().join("out");
+            if out.is_dir() {
+                return Some(out);
+            }
+        }
+    }
+    None
+}
+
+fn is_safe_component(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn is_portable_manifest_key(key: &str) -> bool {
+    key == "<package-tree>"
+        || key == "<PKG>"
+        || key.starts_with("<PKG>/")
+        || key.starts_with("<vendor:")
+}
+
+pub(crate) fn is_portable_run_entry(
+    entry: &RunEntry,
+    directives_bytes: &[u8],
+    forbidden_paths: &[&Path],
+) -> bool {
+    if !entry.manifest.keys().all(|k| is_portable_manifest_key(k)) {
+        return false;
+    }
+    let text = String::from_utf8_lossy(directives_bytes);
+    for path in forbidden_paths {
+        let raw = path.to_string_lossy();
+        if !raw.is_empty() && text.contains(raw.as_ref()) {
+            return false;
+        }
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            let clean = xqua_os::simplify_windows_verbatim(canon);
+            let s = clean.to_string_lossy();
+            if !s.is_empty() && text.contains(s.as_ref()) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+type RunOutDirTree = (TreeHash, Vec<u8>, BTreeMap<BlobKey, PathBuf>);
+
+fn build_run_out_dir_tree(out_dir: &Path) -> Result<Option<RunOutDirTree>> {
+    if !out_dir.is_dir() {
+        return Ok(None);
+    }
+    let mut files: Vec<(String, PathBuf, u64, BlobKey, bool)> = Vec::new();
+    let mut stack = vec![out_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let read = std::fs::read_dir(&dir).map_err(io("build.store_write"))?;
+        for item in read {
+            let item = item.map_err(io("build.store_write"))?;
+            let path = item.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(io("build.store_write"))?;
+            if meta.file_type().is_symlink() {
+                // Non-file entries are withheld from remote run push.
+                return Ok(None);
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let rel = path
+                    .strip_prefix(out_dir)
+                    .map_err(|e| Error::invariant("build.store_write", e.to_string()))?;
+                let parts: Vec<String> = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect();
+                let rel_posix = parts.join("/");
+                if validate_tree_entry_path(&rel_posix).is_err() {
+                    return Ok(None);
+                }
+                let blob_hex = blob_of(&path).map_err(io("build.store_write"))?;
+                let blob_key = BlobKey::parse(blob_hex)?;
+                let size = meta.len();
+                let exec = is_exec(&path);
+                files.push((rel_posix, path, size, blob_key, exec));
+            } else {
+                return Ok(None);
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let mut blobs = BTreeMap::new();
+    let mut entries = Vec::with_capacity(files.len());
+    for (rel_posix, path, size, blob_key, exec) in files {
+        entries.push(json!({
+            "path": rel_posix,
+            "kind": "file",
+            "size": size,
+            "blob": blob_key.as_str(),
+            "exec": exec,
+        }));
+        blobs.insert(blob_key, path);
+    }
+    let manifest_bytes = xqua_cas::canonical_json(&json!({"v": 1, "entries": entries}))?;
+    let tree_hex = hex_encode(&hash_bytes(DOMAIN_TREE, &manifest_bytes));
+    let tree_hash = TreeHash::parse(tree_hex)?;
+    Ok(Some((tree_hash, manifest_bytes, blobs)))
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -1464,6 +2151,7 @@ mod tests {
                 file: name.to_string(),
                 blob: blob_of(&path).expect("blob"),
                 bytes: 0,
+                exec: false,
             };
             if name == "diagnostics" {
                 diagnostics = Some(file);
@@ -1532,6 +2220,7 @@ mod tests {
                 file: "directives".to_string(),
                 blob: blob_of(&directives).expect("blob"),
                 bytes: 0,
+                exec: false,
             },
             out_dir: tree_digest(&out).expect("digest"),
             unit: "dep 0.1.0 (build-script run)".to_string(),
@@ -2289,5 +2978,234 @@ mod tests {
         assert!(run.read_patch_status.is_empty());
         assert!(run.read_patch_backend.is_empty());
         assert!(run.read_patch.is_none());
+        assert!(!run.directives.exec);
+    }
+
+    #[derive(Default)]
+    struct FakeSharedRemote {
+        blobs: std::sync::Mutex<BTreeMap<String, Vec<u8>>>,
+        trees: std::sync::Mutex<BTreeMap<String, Vec<u8>>>,
+    }
+
+    impl RemoteSharedStore for FakeSharedRemote {
+        fn sanitized_url(&self) -> String {
+            "https://shared.example.invalid".to_string()
+        }
+        fn can_read(&self) -> bool {
+            true
+        }
+        fn can_write(&self) -> bool {
+            true
+        }
+        fn is_required(&self) -> bool {
+            true
+        }
+        fn find_missing_blobs(&self, keys: &[BlobKey]) -> Result<Vec<BlobKey>> {
+            let map = self.blobs.lock().unwrap();
+            Ok(keys
+                .iter()
+                .filter(|k| !map.contains_key(k.as_str()))
+                .cloned()
+                .collect())
+        }
+        fn find_missing_trees(&self, keys: &[TreeHash]) -> Result<Vec<TreeHash>> {
+            let map = self.trees.lock().unwrap();
+            Ok(keys
+                .iter()
+                .filter(|k| !map.contains_key(k.as_str()))
+                .cloned()
+                .collect())
+        }
+        fn get_blob(&self, key: &BlobKey) -> Result<Option<Vec<u8>>> {
+            Ok(self.blobs.lock().unwrap().get(key.as_str()).cloned())
+        }
+        fn put_blob(&self, key: &BlobKey, bytes: &[u8]) -> Result<()> {
+            self.blobs
+                .lock()
+                .unwrap()
+                .insert(key.as_str().to_string(), bytes.to_vec());
+            Ok(())
+        }
+        fn get_tree(&self, key: &TreeHash) -> Result<Option<Vec<u8>>> {
+            Ok(self.trees.lock().unwrap().get(key.as_str()).cloned())
+        }
+        fn put_tree(&self, key: &TreeHash, bytes: &[u8]) -> Result<()> {
+            self.trees
+                .lock()
+                .unwrap()
+                .insert(key.as_str().to_string(), bytes.to_vec());
+            Ok(())
+        }
+        fn list_shared(&self, _kind: RemoteSharedKind, _pre: &str) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn get_shared(
+            &self,
+            _kind: RemoteSharedKind,
+            _pre: &str,
+            _key: &str,
+        ) -> Result<Option<RemoteSharedEnvelope>> {
+            Ok(None)
+        }
+        fn put_shared(&self, _envelope: &RemoteSharedEnvelope) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_remote_compile_restores_exec_bit_and_rejects_tamper() {
+        let (dir, store) = store("remote-compile-exec");
+        let host = Host::real();
+        let p = pre(60);
+        let k = pre(61);
+        let (mut entry, srcs) = outputs(&dir.join("out"), &p, &k, "exec-tag");
+        #[cfg(unix)]
+        set_mode(&srcs["link"], 0o755).unwrap();
+        let remote = FakeSharedRemote::default();
+        let mut link_bytes = Vec::new();
+        for (name, src) in &srcs {
+            let bytes = std::fs::read(src).unwrap();
+            let blob = hex_encode(&hash_bytes(DOMAIN_BLOB, &bytes));
+            remote
+                .blobs
+                .lock()
+                .unwrap()
+                .insert(blob.clone(), bytes.clone());
+            let fref = FileRef {
+                file: name.clone(),
+                blob,
+                bytes: bytes.len() as u64,
+                exec: name == "link",
+            };
+            if name == "diagnostics" {
+                entry.diagnostics = fref;
+            } else {
+                if name == "link" {
+                    link_bytes = bytes;
+                }
+                entry.outputs.insert(name.clone(), fref);
+            }
+        }
+        let (pub_res, down) = store
+            .stage_and_publish_remote_compile(&host, &remote, entry.clone())
+            .expect("publish remote compile");
+        assert_eq!(pub_res, Published::New);
+        assert!(down > 0);
+        let target = store.pre_dir(Kind::Compile, &p).join(&k);
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(&target.join("link")), 0o555);
+            assert_eq!(mode(&target.join("rmeta")), 0o444);
+        }
+        assert_eq!(std::fs::read(target.join("link")).unwrap(), link_bytes);
+
+        // Hash mismatch on remote blob fails with remote.hash_mismatch and leaves no dir.
+        let k2 = pre(62);
+        let mut bad_entry = entry;
+        bad_entry.key = k2.clone();
+        let bad_blob = bad_entry.outputs["link"].blob.clone();
+        remote
+            .blobs
+            .lock()
+            .unwrap()
+            .insert(bad_blob, b"tampered".to_vec());
+        let err = store
+            .stage_and_publish_remote_compile(&host, &remote, bad_entry)
+            .expect_err("tamper must fail");
+        assert_eq!(err.code, "remote.hash_mismatch");
+        assert!(!store.pre_dir(Kind::Compile, &p).join(&k2).exists());
+    }
+
+    #[test]
+    fn test_remote_run_rejects_non_file_tree_and_verifies_out_dir() {
+        let (dir, store) = store("remote-run");
+        let host = Host::real();
+        let bs = pre(70);
+        let rk = pre(71);
+        let (mut run, directives_path, out_dir) =
+            run_fixture(&store, &dir, &bs, &rk, "pub fn f() {}");
+        let directives_bytes = std::fs::read(&directives_path).unwrap();
+        let dir_blob = hex_encode(&hash_bytes(DOMAIN_BLOB, &directives_bytes));
+        run.directives = FileRef {
+            file: "directives".to_string(),
+            blob: dir_blob.clone(),
+            bytes: directives_bytes.len() as u64,
+            exec: false,
+        };
+        let (tree_hash, tree_bytes, out_blobs) = build_run_out_dir_tree(&out_dir)
+            .expect("tree")
+            .expect("some");
+        let remote = FakeSharedRemote::default();
+        remote
+            .blobs
+            .lock()
+            .unwrap()
+            .insert(dir_blob, directives_bytes);
+        for (bkey, bpath) in out_blobs {
+            remote
+                .blobs
+                .lock()
+                .unwrap()
+                .insert(bkey.as_str().to_string(), std::fs::read(bpath).unwrap());
+        }
+        remote
+            .trees
+            .lock()
+            .unwrap()
+            .insert(tree_hash.as_str().to_string(), tree_bytes);
+        // Clean local run_root so we test remote staging into a fresh store!
+        store.reset_run_root(&host, &bs).unwrap();
+
+        let claim = store.try_claim_keyed(&bs).unwrap().expect("claim");
+        let (pub_res, _) = store
+            .stage_and_publish_remote_run(
+                &host,
+                &claim,
+                &remote,
+                run.clone(),
+                tree_hash.as_str(),
+                "dep",
+            )
+            .expect("remote run");
+        assert_eq!(pub_res, Published::New);
+        assert!(
+            store
+                .pre_dir(Kind::Run, &bs)
+                .join("meta/entry.json")
+                .is_file()
+        );
+        drop(claim);
+
+        // Symlink entry in out_dir_tree must be rejected as remote.corrupt!
+        let bs2 = pre(72);
+        run.bs_pre = bs2.clone();
+        let bad_manifest = xqua_cas::canonical_json(&json!({
+            "v": 1,
+            "entries": [{
+                "path": "bad_link",
+                "kind": "symlink",
+                "size": 0,
+                "target": "/etc/passwd",
+                "exec": false
+            }]
+        }))
+        .unwrap();
+        let bad_tree_hex = hex_encode(&hash_bytes(DOMAIN_TREE, &bad_manifest));
+        remote
+            .trees
+            .lock()
+            .unwrap()
+            .insert(bad_tree_hex.clone(), bad_manifest);
+        let claim2 = store.try_claim_keyed(&bs2).unwrap().expect("claim2");
+        let err = store
+            .stage_and_publish_remote_run(&host, &claim2, &remote, run, &bad_tree_hex, "dep")
+            .expect_err("symlink entry must be rejected");
+        assert_eq!(err.code, "remote.corrupt");
+        assert!(
+            !store
+                .pre_dir(Kind::Run, &bs2)
+                .join("meta/entry.json")
+                .exists()
+        );
     }
 }

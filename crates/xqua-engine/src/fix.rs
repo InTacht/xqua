@@ -791,6 +791,7 @@ mod tests {
             read_patch_truncated: 0,
             external_path_deps: 0,
             why_rerun: None,
+            remote: None,
         }
     }
 

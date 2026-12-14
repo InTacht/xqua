@@ -288,11 +288,11 @@ jobs:
         shell: bash
         run: |
           xqua test -p xqua-cas --test concurrency
-          xqua test -p xqua-os -p xqua-home -p xqua-daemon -p xqua-eco-rust -p xqua-build -p xqua-bridge -p xqua-engine
+          xqua test -p xqua-os -p xqua-home -p xqua-daemon -p xqua-eco-rust -p xqua-build -p xqua-bridge -p xqua-engine -p xqua-remote
       - name: Test portable native engine CLI
         if: needs.changes.outputs.rust == 'true'
         shell: bash
-        run: xqua test -p xqua-cli --test init --test engine_portable --test exec --test sandbox --test readpatch --test daemon_autostart
+        run: xqua test -p xqua-cli --test init --test engine_portable --test exec --test sandbox --test readpatch --test daemon_autostart --test remote_cas
       - name: Simulation smoke
         if: needs.changes.outputs.rust == 'true'
         shell: bash

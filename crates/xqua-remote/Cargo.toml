@@ -1,0 +1,24 @@
+[package]
+name = "xqua-remote"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+description = "Remote CAS transports (file, https, s3, ssh) and pure-Rust xqua server."
+
+[dependencies]
+blake3 = { workspace = true }
+hex = { workspace = true }
+ring = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+ureq = { workspace = true }
+xqua-cas = { workspace = true }
+xqua-os = { workspace = true }
+
+[dev-dependencies]
+xqua-test-support = { workspace = true }

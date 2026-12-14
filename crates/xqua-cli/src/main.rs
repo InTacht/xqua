@@ -30,8 +30,10 @@ mod mcp;
 mod metadata;
 mod output;
 mod releases;
+mod remote;
 mod repo;
 mod run;
+mod server;
 mod session;
 mod store;
 mod task;
@@ -129,6 +131,10 @@ enum Cmd {
     Metadata(metadata::MetadataArgs),
     /// Project canonical loop skills, agents, and rules into a workspace.
     Agents(agents::AgentsArgs),
+    /// Manage remote CAS status, probes, pushes, and pulls.
+    Remote(remote::RemoteArgs),
+    /// Run the self-hostable HTTP/1.1 or `--stdio` remote CAS server.
+    Server(server::ServerArgs),
     /// Deterministic campaign runner (`xqua sim --suite qa|integration|security|all`).
     ///
     /// Compiled in by the default `sim` feature. Flags override `xqua.config.json`
@@ -624,6 +630,23 @@ fn main() -> anyhow::Result<()> {
             };
             drop(args);
             std::process::exit(exit);
+        }
+        Cmd::Remote(args) => {
+            let json = args.json();
+            let command = args.command();
+            let host = Host::real();
+            let result =
+                open_home(&host, timeout_ns).and_then(|home| remote::run(&home, &host, &args));
+            output::finish(command, json, result);
+            Ok(())
+        }
+        Cmd::Server(args) => {
+            let json = args.json;
+            let host = Host::real();
+            if let Err(error) = server::run(&host, &args, timeout_ns) {
+                output::finish("server", json, Err(error));
+            }
+            Ok(())
         }
         #[cfg(feature = "sim")]
         Cmd::Sim(args) => {

@@ -479,6 +479,15 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
     }
     if before_sep
         .iter()
+        .any(|token| token == "--remote-require" || token == "--no-remote")
+    {
+        return Err(Error::usage(
+            "gate.override_forbidden",
+            "a gate argv never accepts --remote-require or --no-remote; configure remote in xqua.toml or CLI",
+        ));
+    }
+    if before_sep
+        .iter()
         .any(|token| token == "--via" || token.starts_with("--via="))
     {
         return Ok(None);
@@ -994,6 +1003,25 @@ mod tests {
         }
         assert!(
             parse_engine_argv(&argv("xqua test -- --read-patch off"))
+                .unwrap()
+                .is_some()
+        );
+
+        // --remote-require and --no-remote before -- are forbidden on declared gate argvs.
+        for sub in ["build", "check", "lint", "clippy", "test", "rustc"] {
+            for bad in [
+                format!("xqua {sub} --remote-require"),
+                format!("xqua {sub} --no-remote"),
+                format!("xqua {sub} --via cargo --remote-require"),
+                format!("xqua {sub} --no-remote --via cargo"),
+            ] {
+                let err = parse_engine_argv(&argv(&bad)).unwrap_err();
+                assert_eq!(err.code, "gate.override_forbidden", "{bad}");
+                assert_eq!(err.exit, 1);
+            }
+        }
+        assert!(
+            parse_engine_argv(&argv("xqua test -- --remote-require --no-remote"))
                 .unwrap()
                 .is_some()
         );

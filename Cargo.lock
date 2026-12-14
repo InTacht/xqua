@@ -1012,6 +1012,7 @@ dependencies = [
  "xqua-mcp",
  "xqua-os",
  "xqua-record",
+ "xqua-remote",
  "xqua-session",
  "xqua-sim",
  "xqua-test-support",
@@ -1171,6 +1172,22 @@ dependencies = [
  "xqua-home",
  "xqua-os",
  "xqua-os-sim",
+]
+
+[[package]]
+name = "xqua-remote"
+version = "0.5.0"
+dependencies = [
+ "blake3",
+ "hex",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2",
+ "ureq",
+ "xqua-cas",
+ "xqua-os",
+ "xqua-test-support",
 ]
 
 [[package]]

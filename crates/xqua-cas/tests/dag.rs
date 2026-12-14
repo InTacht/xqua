@@ -84,6 +84,7 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
             "xqua-mcp",
             "xqua-os",
             "xqua-record",
+            "xqua-remote",
             "xqua-session",
             "xqua-sim",
             "xqua-workspace",
@@ -214,6 +215,17 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
             "xqua-os",
         ],
         "xqua-cas" => &["blake3", "serde", "serde_json", "xqua-home", "xqua-os"],
+        "xqua-remote" => &[
+            "blake3",
+            "hex",
+            "ring",
+            "serde",
+            "serde_json",
+            "sha2",
+            "ureq",
+            "xqua-cas",
+            "xqua-os",
+        ],
         "xqua-home" => &["toml_edit", "xqua-os"],
         "xqua-os" => &["libc", "windows-sys"],
         "xqua-rs" => &[],
@@ -441,5 +453,67 @@ fn test_dag_allowlist_rejects_new_edges() {
         )
         .is_err(),
         "xqua-loops -> xqua-os-sim is refused"
+    );
+    // xqua-remote stays decoupled from home/workspace/sim, and network-free crates
+    // never depend on xqua-remote or ureq.
+    assert!(
+        check_crate(
+            "xqua-cas",
+            "[dependencies]\nxqua-remote = { workspace = true }\n"
+        )
+        .is_err(),
+        "xqua-cas -> xqua-remote is refused"
+    );
+    assert!(
+        check_crate("xqua-cas", "[dependencies]\nureq = { workspace = true }\n").is_err(),
+        "xqua-cas -> ureq is refused"
+    );
+    assert!(
+        check_crate(
+            "xqua-build",
+            "[dependencies]\nxqua-remote = { workspace = true }\n"
+        )
+        .is_err(),
+        "xqua-build -> xqua-remote is refused"
+    );
+    assert!(
+        check_crate(
+            "xqua-engine",
+            "[dependencies]\nxqua-remote = { workspace = true }\n"
+        )
+        .is_err(),
+        "xqua-engine -> xqua-remote is refused"
+    );
+    assert!(
+        check_crate(
+            "xqua-daemon",
+            "[dependencies]\nxqua-remote = { workspace = true }\n"
+        )
+        .is_err(),
+        "xqua-daemon -> xqua-remote is refused"
+    );
+    assert!(
+        check_crate(
+            "xqua-remote",
+            "[dependencies]\nxqua-os-sim = { workspace = true }\n"
+        )
+        .is_err(),
+        "xqua-remote -> xqua-os-sim is refused"
+    );
+    assert!(
+        check_crate(
+            "xqua-remote",
+            "[dependencies]\nxqua-workspace = { workspace = true }\n"
+        )
+        .is_err(),
+        "xqua-remote -> xqua-workspace is refused"
+    );
+    assert!(
+        check_crate(
+            "xqua-remote",
+            "[dependencies]\nxqua-home = { workspace = true }\n"
+        )
+        .is_err(),
+        "xqua-remote -> xqua-home is refused"
     );
 }

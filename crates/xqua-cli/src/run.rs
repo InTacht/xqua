@@ -63,6 +63,12 @@ pub struct RunArgs {
     /// Allow TCP bind and connect. Refused with --gate.
     #[arg(long)]
     pub network: bool,
+    /// Disable remote CAS for this invocation.
+    #[arg(long = "no-remote")]
+    pub no_remote: bool,
+    /// Fail closed on any remote CAS error or unavailability.
+    #[arg(long = "remote-require")]
+    pub remote_require: bool,
     /// Print the JSON envelope.
     #[arg(long)]
     pub json: bool,
@@ -75,8 +81,12 @@ pub struct RunArgs {
 pub struct RunResult {
     /// The result record.
     pub record: xqua_build::ResultRecord,
-    /// True when a stored result was replayed.
+    /// True when a stored result was replayed (local or remote).
     pub replayed: bool,
+    /// Sanitized remote URL when replayed from remote CAS.
+    pub remote_origin: Option<String>,
+    /// Remote CAS statistics when remote CAS was active.
+    pub remote: Option<xqua_engine::RemoteRunStats>,
 }
 
 impl RunResult {
@@ -398,9 +408,20 @@ pub fn run_in_with_daemon(
             &args.command,
             args.json,
             cwd,
+            crate::remote::RemoteFlags {
+                no_remote: args.no_remote,
+                remote_require: args.remote_require,
+            },
         );
     }
     let config = home.config(host)?;
+    let remote_flags = crate::remote::RemoteFlags {
+        no_remote: args.no_remote,
+        remote_require: args.remote_require,
+    };
+    let remote_resolved =
+        crate::remote::resolve_remote(home, host, Some(&context), cwd, &config, remote_flags)?;
+    let remote_adapter = crate::remote::open_remote_adapter(&remote_resolved)?;
     let (mode, network, read_patch) = match gate_info.as_ref() {
         Some(gate) => {
             let rp = gate
@@ -450,6 +471,7 @@ pub fn run_in_with_daemon(
                 read_patch,
                 args.json,
                 allow_auto_start,
+                remote_adapter.clone(),
             )
             .map(|outcome| (spec, outcome))
         }
@@ -471,12 +493,38 @@ pub fn run_in_with_daemon(
         }
     };
     let record = outcome.record().clone();
-    let replayed = matches!(outcome, Outcome::Replayed(_));
+    let replayed = outcome.is_replayed();
+    let remote_origin = outcome.remote_origin().map(str::to_string);
     // The action may have outlasted `--lock-timeout`; it bounds each wait.
     let home = &home.renew_lock_deadline(host.clock.mono_ns());
     let events = EventLog::new(home, host);
 
-    let action_evidence = seal_action(home, host, &actor, &subject, &spec, &record, replayed)?;
+    if let Some(ref adapter) = remote_adapter {
+        for (code, message) in adapter.take_warnings() {
+            let kind = if code == "remote.hash_mismatch" || code == "remote.corrupt" {
+                "remote.hash_mismatch"
+            } else {
+                "remote.degraded"
+            };
+            let _ = events.append(
+                kind,
+                actor.clone(),
+                subject.clone(),
+                json!({"key": record.key, "code": code, "message": message}),
+            );
+        }
+    }
+
+    let action_evidence = seal_action_with_remote(
+        home,
+        host,
+        &actor,
+        &subject,
+        &spec,
+        &record,
+        replayed,
+        remote_origin.as_deref(),
+    )?;
 
     if let Some(gate) = gate_info {
         let command = GateCommand {
@@ -509,17 +557,25 @@ pub fn run_in_with_daemon(
                 "exit": record.outcome.exit_code(),
                 "state": record.outcome.as_str(),
                 "sandbox": record.sandbox,
+                "replayed": replayed,
+                "remote_origin": remote_origin,
             }),
         )
         .map_err(crate::output::event_after_change)?;
 
-    Ok(RunResult { record, replayed })
+    Ok(RunResult {
+        record,
+        replayed,
+        remote_origin,
+        remote: remote_adapter.as_deref().map(|a| a.stats_snapshot()),
+    })
 }
 
 fn action_proof_summary(
     spec: &ActionSpec,
     record: &xqua_build::ResultRecord,
     replayed: bool,
+    remote_origin: Option<&str>,
 ) -> VerificationSummary {
     let sandbox = if record.sandbox.is_empty() {
         "off"
@@ -537,22 +593,27 @@ fn action_proof_summary(
         record.read_patch_backend.as_str()
     };
     let (executed, mut replayed_verified) = if replayed {
-        (
-            Vec::new(),
-            vec![format!("action:cas_replay:{}", spec.tool.invoked)],
-        )
+        let label = if remote_origin.is_some() {
+            format!("action:remote_cas_replay:{}", spec.tool.invoked)
+        } else {
+            format!("action:cas_replay:{}", spec.tool.invoked)
+        };
+        (Vec::new(), vec![label])
     } else {
         (vec![format!("action:{}", spec.tool.invoked)], Vec::new())
     };
     if replayed && rp_status == "verified" {
         replayed_verified.push(format!("readpatch:entries={}", record.read_patch_entries));
     }
-    let assumptions = vec![
+    let mut assumptions = vec![
         format!("sandbox:{sandbox}"),
         format!("network:{}", record.network),
         format!("readpatch:{rp_status}"),
         format!("readpatch_backend:{rp_backend}"),
     ];
+    if let Some(origin) = remote_origin {
+        assumptions.push(format!("remote:{origin}"));
+    }
     let mut unverified = Vec::new();
     let exit = record.outcome.evidence_exit();
     if exit != 0 {
@@ -583,6 +644,9 @@ fn action_proof_summary(
             "read_patch_blob".to_string(),
             record.read_patch_blob.clone(),
         );
+    }
+    if let Some(origin) = remote_origin {
+        witnesses.insert("remote_origin".to_string(), origin.to_string());
     }
     VerificationSummary {
         executed,
@@ -627,7 +691,45 @@ pub(crate) fn seal_action(
     record: &xqua_build::ResultRecord,
     replayed: bool,
 ) -> Result<String> {
+    seal_action_with_remote(home, host, actor, subject, spec, record, replayed, None)
+}
+
+/// Seal one action evidence record with optional remote CAS replay origin.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn seal_action_with_remote(
+    home: &Home,
+    host: &Host<'_>,
+    actor: &Actor,
+    subject: &Subject,
+    spec: &ActionSpec,
+    record: &xqua_build::ResultRecord,
+    replayed: bool,
+    remote_origin: Option<&str>,
+) -> Result<String> {
     let evidence = EvidenceLog::new(home, host);
+    let mut body = json!({
+        "key": record.key,
+        "state": record.outcome.as_str(),
+        "exit": record.outcome.exit_code(),
+        "stdout_blob": record.stdout_blob,
+        "stderr_blob": record.stderr_blob,
+        "stdout_truncated": record.stdout_truncated,
+        "stderr_truncated": record.stderr_truncated,
+        "output_tree": record.output_tree,
+        "session": record.session,
+        "checkout": record.checkout,
+        "sandbox": record.sandbox,
+        "network": record.network,
+        "read_patch_status": record.read_patch_status,
+        "read_patch_backend": record.read_patch_backend,
+        "read_patch_blob": record.read_patch_blob,
+        "read_patch_entries": record.read_patch_entries,
+    });
+    if let Some(origin) = remote_origin
+        && let Some(map) = body.as_object_mut()
+    {
+        map.insert("remote_origin".to_string(), json!(origin));
+    }
     let action_body = EvidenceBody {
         v: 1,
         kind: "action".to_string(),
@@ -653,25 +755,8 @@ pub(crate) fn seal_action(
         exit: record.outcome.evidence_exit(),
         started_at: record.started_at,
         ended_at: record.ended_at,
-        body: json!({
-            "key": record.key,
-            "state": record.outcome.as_str(),
-            "exit": record.outcome.exit_code(),
-            "stdout_blob": record.stdout_blob,
-            "stderr_blob": record.stderr_blob,
-            "stdout_truncated": record.stdout_truncated,
-            "stderr_truncated": record.stderr_truncated,
-            "output_tree": record.output_tree,
-            "session": record.session,
-            "checkout": record.checkout,
-            "sandbox": record.sandbox,
-            "network": record.network,
-            "read_patch_status": record.read_patch_status,
-            "read_patch_backend": record.read_patch_backend,
-            "read_patch_blob": record.read_patch_blob,
-            "read_patch_entries": record.read_patch_entries,
-        }),
-        proof: Some(action_proof_summary(spec, record, replayed)),
+        body,
+        proof: Some(action_proof_summary(spec, record, replayed, remote_origin)),
     };
     Ok(evidence.append(action_body)?.id)
 }
@@ -787,8 +872,9 @@ fn run_engine_gate(
     argv: &[String],
     json: bool,
     cwd: &Path,
+    remote_flags: crate::remote::RemoteFlags,
 ) -> Result<RunResult> {
-    let done = match crate::build::execute_engine_with_read_patch(
+    let done = match crate::build::execute_engine_with_opts(
         home,
         host,
         context,
@@ -800,6 +886,7 @@ fn run_engine_gate(
         gate.spec.network,
         cwd,
         gate.spec.read_patch.or(gate.ws_read_patch),
+        remote_flags,
     ) {
         Ok(done) => done,
         Err(error) => {
@@ -911,6 +998,8 @@ fn run_engine_gate(
     Ok(RunResult {
         record,
         replayed: false,
+        remote_origin: None,
+        remote: done.run.remote,
     })
 }
 
@@ -928,9 +1017,13 @@ fn execute(
     read_patch: ReadPatchMode,
     json: bool,
     allow_auto_start: bool,
+    remote_adapter: Option<std::sync::Arc<crate::remote::CliRemoteAdapter>>,
 ) -> Result<Outcome> {
     let policy = xqua_daemon::auto_start_policy(config);
-    let can_try_daemon = if matches!(policy, xqua_daemon::DaemonPolicy::DisabledByEnv { .. }) {
+    // Bypass xquad when remote CAS is active (credentials stay in-process).
+    let can_try_daemon = if remote_adapter.is_some()
+        || matches!(policy, xqua_daemon::DaemonPolicy::DisabledByEnv { .. })
+    {
         false
     } else if allow_auto_start {
         matches!(
@@ -981,6 +1074,9 @@ fn execute(
     // takes its whole process tree with it.
     if let Ok(exe) = std::env::current_exe() {
         scheduler = scheduler.with_supervisor(exe);
+    }
+    if let Some(remote) = remote_adapter {
+        scheduler = scheduler.with_remote(remote);
     }
     scheduler.execute(RunRequest {
         spec: spec.clone(),
@@ -1069,6 +1165,27 @@ fn gate_argv_carries_why_rerun(argv: &[String]) -> bool {
         .any(|token| token == "--why-rerun" || token.starts_with("--why-rerun="))
 }
 
+fn gate_argv_carries_remote_override(argv: &[String]) -> bool {
+    if argv.len() < 2 || argv[0] != "xqua" {
+        return false;
+    }
+    if !matches!(
+        argv[1].as_str(),
+        "build" | "check" | "test" | "lint" | "clippy" | "rustc" | "run" | "task"
+    ) {
+        return false;
+    }
+    argv[2..]
+        .iter()
+        .take_while(|token| token.as_str() != "--")
+        .any(|token| {
+            token == "--no-remote"
+                || token == "--remote-require"
+                || token.starts_with("--no-remote=")
+                || token.starts_with("--remote-require=")
+        })
+}
+
 fn prepare_gate(
     home: &Home,
     host: &Host<'_>,
@@ -1122,6 +1239,12 @@ fn prepare_gate(
         return Err(Error::usage(
             "gate.override_forbidden",
             "--why-rerun is forbidden in declared gate argvs",
+        ));
+    }
+    if gate_argv_carries_remote_override(&gate.argv) {
+        return Err(Error::usage(
+            "gate.override_forbidden",
+            "--no-remote and --remote-require are forbidden in declared gate argvs",
         ));
     }
     let git = Git::new(home, host);
@@ -1364,7 +1487,7 @@ pub fn result_value(result: &RunResult) -> Value {
     } else {
         result.record.read_patch_backend.as_str()
     };
-    json!({
+    let mut value = json!({
         "key": result.record.key,
         "replayed": result.replayed,
         "state": result.record.outcome.as_str(),
@@ -1381,7 +1504,19 @@ pub fn result_value(result: &RunResult) -> Value {
         "read_patch_backend": read_patch_backend,
         "read_patch_blob": result.record.read_patch_blob,
         "read_patch_entries": result.record.read_patch_entries,
-    })
+    });
+    if let Some(ref origin) = result.remote_origin
+        && let Some(map) = value.as_object_mut()
+    {
+        map.insert("remote_replayed".to_string(), json!(true));
+        map.insert("remote_origin".to_string(), json!(origin));
+    }
+    if let Some(ref remote) = result.remote
+        && let Some(map) = value.as_object_mut()
+    {
+        map.insert("remote".to_string(), json!(remote));
+    }
+    value
 }
 
 /// Human summary for a run result, printed to stderr so action output stays
@@ -1392,13 +1527,22 @@ pub fn human_summary(result: &RunResult) -> String {
     } else {
         result.record.sandbox.as_str()
     };
-    format!(
-        "exit={} state={} sandbox={} key={}",
-        result.exit_code(),
-        result.record.outcome.as_str(),
-        sandbox,
-        result.record.key
-    )
+    match &result.remote_origin {
+        Some(origin) => format!(
+            "exit={} state={} sandbox={} key={} remote={origin}",
+            result.exit_code(),
+            result.record.outcome.as_str(),
+            sandbox,
+            result.record.key
+        ),
+        None => format!(
+            "exit={} state={} sandbox={} key={}",
+            result.exit_code(),
+            result.record.outcome.as_str(),
+            sandbox,
+            result.record.key
+        ),
+    }
 }
 
 pub(crate) fn resolve_action_tool(

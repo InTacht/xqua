@@ -321,6 +321,7 @@ fn parse_workspace_bytes(bytes: &[u8], root: &Path) -> Result<Workspace> {
         signing: config.signing,
         tasks: config.tasks,
         build: config.build,
+        remote: config.remote,
     })
 }
 

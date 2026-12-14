@@ -44,11 +44,16 @@ use crate::{
     plan::{EnginePlan, RootBin, UpliftedArtifact},
     progress::{ProgressLevel, ProgressReporter, SyncProgressReporter, UnitDisplay, UnitOutcome},
     receipt,
+    remote::{
+        RemoteRunStats, RemoteSharedEnvelope, RemoteSharedKind, RemoteSharedStore,
+        verify_remote_shared_envelope,
+    },
     rustc_args::{self, BuildMap, Invocation, Layout},
     script::{self, Directives},
     shared::{
         self, Claim, CompileEntry, Corrupt, Entry, FallbackWhy, FileRef, Kind, Lookup,
-        PORTABLE_SCOPE, Placement, Producer, Published, RunEntry, Scope, Store, StoreHold,
+        PORTABLE_SCOPE, Placement, Producer, Published, RunEntry, Scope, SharedPushItem, Store,
+        StoreHold,
     },
     statcache::StatCache,
     test_run::{self, TestSummary},
@@ -195,6 +200,9 @@ pub struct UnitReport {
     /// Why this unit missed its local slot when `--why-rerun` is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerun_reason: Option<RerunReason>,
+    /// True when satisfied from a remote shared-unit cache.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote_hit: bool,
 }
 
 /// What one engine run did.
@@ -264,6 +272,8 @@ pub struct EngineRun {
     pub external_path_deps: usize,
     /// Per-unit rerun attribution when `--why-rerun` was passed (`None` otherwise).
     pub why_rerun: Option<Vec<WhyRerunEntry>>,
+    /// Remote shared-cache statistics (`Some` when remote is configured).
+    pub remote: Option<RemoteRunStats>,
 }
 
 fn empty_diag_blob() -> &'static str {
@@ -293,6 +303,7 @@ pub struct PreparedEngine {
     json_output: bool,
     progress: ProgressLevel,
     read_patch_override: Option<ReadPatchMode>,
+    remote: Option<Arc<dyn RemoteSharedStore>>,
 }
 
 impl PreparedEngine {
@@ -319,6 +330,11 @@ impl PreparedEngine {
     /// Override the ReadPatch verification mode for this run.
     pub fn set_read_patch(&mut self, mode: ReadPatchMode) {
         self.read_patch_override = Some(mode);
+    }
+
+    /// Attach a remote shared-unit store.
+    pub fn set_remote(&mut self, remote: Arc<dyn RemoteSharedStore>) {
+        self.remote = Some(remote);
     }
 }
 
@@ -415,6 +431,7 @@ pub fn prepare(
         json_output: false,
         progress,
         read_patch_override: None,
+        remote: None,
     })
 }
 
@@ -524,11 +541,12 @@ enum PublishWork {
         entry: Box<RunEntry>,
         directives: PathBuf,
         out_dir: PathBuf,
+        remote_push: bool,
     },
 }
 
 /// One worker job: execute a unit, fetch a store entry into a unit's
-/// output paths, or publish a unit's outputs.
+/// output paths, probe/fetch remote shared cache, or publish a unit's outputs.
 enum Job {
     Exec(Box<ExecJob>),
     Fetch {
@@ -540,6 +558,23 @@ enum Job {
         unit: usize,
         claim: Option<Claim>,
         work: PublishWork,
+    },
+    RemoteProbe {
+        unit: usize,
+        kind: Kind,
+        pre: String,
+    },
+    RemoteFetchCompile {
+        unit: usize,
+        entry: Box<CompileEntry>,
+        dest: BTreeMap<String, PathBuf>,
+    },
+    RemoteFetchRun {
+        unit: usize,
+        claim: Claim,
+        entry: Box<RunEntry>,
+        out_dir_tree: String,
+        pkg_name: String,
     },
 }
 
@@ -561,6 +596,19 @@ enum Event {
         unit: usize,
         run: bool,
         result: Box<Result<Published>>,
+        remote_push: Option<Result<u64>>,
+    },
+    RemoteProbed {
+        unit: usize,
+        result: Box<Result<Vec<(RemoteSharedEnvelope, Entry)>>>,
+    },
+    RemoteFetchedCompile {
+        unit: usize,
+        result: Box<Result<(Published, u64, Option<Corrupt>)>>,
+    },
+    RemoteFetchedRun {
+        unit: usize,
+        result: Box<Result<(Published, u64)>>,
     },
 }
 
@@ -678,6 +726,10 @@ struct Coordinator<'r> {
     cached_read_patch_probe: Option<ReadPatchProbe>,
     observed_read_patch_backend: Option<String>,
     why_rerun: bool,
+    remote: Option<Arc<dyn RemoteSharedStore>>,
+    remote_stats: Option<RemoteRunStats>,
+    remote_probed: Vec<bool>,
+    remote_fetching_run: Vec<Option<RunEntry>>,
 }
 
 fn is_terminal(state: State) -> bool {
@@ -756,7 +808,12 @@ impl PreparedEngine {
             json_output,
             progress,
             read_patch_override,
+            remote,
         } = self;
+        let remote_stats = remote.as_ref().map(|r| RemoteRunStats {
+            url: r.sanitized_url(),
+            ..RemoteRunStats::default()
+        });
         let read_patch_mode = read_patch_override.unwrap_or(plan.read_patch);
         let predicted = xqua_os::predict_status(&SandboxPolicy {
             mode: sandbox_mode,
@@ -825,6 +882,7 @@ impl PreparedEngine {
             .unwrap_or_default();
         let tokens = Tokens::new(&[
             (&plan.engine_dir, "<ENGINE>"),
+            (&layout.store_runs, "<STORE_RUNS>"),
             (&plan.inputs.vendor_dir, "<VENDOR>"),
             (&plan.inputs.workspace_root, "<WS>"),
             (&toolchain_root, "<TOOLCHAIN>"),
@@ -884,6 +942,7 @@ impl PreparedEngine {
                     read_patch_entries: 0,
                     read_patch_outside_root_samples: Vec::new(),
                     rerun_reason: None,
+                    remote_hit: false,
                 })
                 .collect(),
             remaining: remaining_path(&plan.graph),
@@ -933,6 +992,10 @@ impl PreparedEngine {
             cached_read_patch_probe: None,
             observed_read_patch_backend: None,
             why_rerun: plan.args.why_rerun,
+            remote: remote.clone(),
+            remote_stats,
+            remote_probed: vec![false; n],
+            remote_fetching_run: vec![None; n],
             plan: &plan,
         };
         let noop_start = host.clock.mono_ns();
@@ -977,9 +1040,24 @@ impl PreparedEngine {
                         store: store.sentinel(&format!("{}-w{worker}", plan.enginekey)),
                     };
                     let store = &store;
+                    let remote = remote.as_deref();
+                    let home_root = home.root();
+                    let vendor_dir = plan.inputs.vendor_dir.as_path();
+                    let workspace_root = plan.inputs.workspace_root.as_path();
                     scope.spawn(move || {
                         worker_loop(
-                            host, sched, store, &job_rx, ev_tx, cancel, &session, &checkout,
+                            host,
+                            sched,
+                            store,
+                            remote,
+                            home_root,
+                            vendor_dir,
+                            workspace_root,
+                            &job_rx,
+                            ev_tx,
+                            cancel,
+                            &session,
+                            &checkout,
                             &clocks,
                         )
                     });
@@ -1226,6 +1304,7 @@ impl PreparedEngine {
                 read_patch_truncated,
                 external_path_deps,
                 why_rerun: why_rerun.as_deref(),
+                remote: co.remote_stats.as_ref(),
             },
             &confirmed,
         )?;
@@ -1282,6 +1361,7 @@ impl PreparedEngine {
             read_patch_truncated,
             external_path_deps,
             why_rerun,
+            remote: co.remote_stats,
         })
     }
 }
@@ -1310,6 +1390,10 @@ fn worker_loop(
     host: &Host<'_>,
     sched: &Scheduler<'_>,
     store: &Store,
+    remote: Option<&dyn RemoteSharedStore>,
+    home_root: &Path,
+    vendor_dir: &Path,
+    workspace_root: &Path,
     jobs: &Mutex<Receiver<Job>>,
     events: Sender<Event>,
     cancel: xqua_build::CancelToken,
@@ -1334,7 +1418,20 @@ fn worker_loop(
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let mut guard = PanicGuard::arm(&job, &events);
             let event = run_job(
-                job, host, sched, store, &events, &cancel, session, checkout, clocks, &floor,
+                job,
+                host,
+                sched,
+                store,
+                remote,
+                home_root,
+                vendor_dir,
+                workspace_root,
+                &events,
+                &cancel,
+                session,
+                checkout,
+                clocks,
+                &floor,
             );
             guard.disarm();
             let _ = events.send(event);
@@ -1356,6 +1453,9 @@ enum PanicKind {
     Exec,
     Fetch,
     Publish { run: bool },
+    RemoteProbe,
+    RemoteFetchCompile,
+    RemoteFetchRun,
 }
 
 impl<'e> PanicGuard<'e> {
@@ -1369,6 +1469,9 @@ impl<'e> PanicGuard<'e> {
                     run: matches!(work, PublishWork::Run { .. }),
                 },
             ),
+            Job::RemoteProbe { unit, .. } => (*unit, PanicKind::RemoteProbe),
+            Job::RemoteFetchCompile { unit, .. } => (*unit, PanicKind::RemoteFetchCompile),
+            Job::RemoteFetchRun { unit, .. } => (*unit, PanicKind::RemoteFetchRun),
         };
         PanicGuard {
             events,
@@ -1402,9 +1505,64 @@ impl Drop for PanicGuard<'_> {
                 unit,
                 run,
                 result: Box::new(Err(error)),
+                remote_push: None,
+            },
+            PanicKind::RemoteProbe => Event::RemoteProbed {
+                unit,
+                result: Box::new(Err(error)),
+            },
+            PanicKind::RemoteFetchCompile => Event::RemoteFetchedCompile {
+                unit,
+                result: Box::new(Err(error)),
+            },
+            PanicKind::RemoteFetchRun => Event::RemoteFetchedRun {
+                unit,
+                result: Box::new(Err(error)),
             },
         });
     }
+}
+
+enum PublishRemoteMeta {
+    Compile {
+        pre: String,
+        key: String,
+    },
+    Run {
+        bs_pre: String,
+        out_dir: PathBuf,
+        allowed: bool,
+    },
+}
+
+fn push_shared_item(remote: &dyn RemoteSharedStore, item: SharedPushItem) -> Result<u64> {
+    const MAX_BATCH: usize = 256;
+    let blob_keys: Vec<BlobKey> = item.blobs.keys().cloned().collect();
+    let mut missing_blobs = Vec::new();
+    for chunk in blob_keys.chunks(MAX_BATCH) {
+        missing_blobs.extend(remote.find_missing_blobs(chunk)?);
+    }
+    let mut bytes_up = 0u64;
+    for key in missing_blobs {
+        if let Some(path) = item.blobs.get(&key) {
+            let bytes = std::fs::read(path).map_err(io("build.store_read"))?;
+            remote.put_blob(&key, &bytes)?;
+            bytes_up = bytes_up.saturating_add(bytes.len() as u64);
+        }
+    }
+    if let Some((tree_hash, tree_bytes)) = item.tree {
+        let missing_trees = remote.find_missing_trees(std::slice::from_ref(&tree_hash))?;
+        if !missing_trees.is_empty() {
+            remote.put_tree(&tree_hash, &tree_bytes)?;
+            bytes_up = bytes_up.saturating_add(tree_bytes.len() as u64);
+        }
+    }
+    let env_len = serde_json::to_vec(&item.envelope)
+        .map(|v| v.len() as u64)
+        .unwrap_or(0);
+    remote.put_shared(&item.envelope)?;
+    bytes_up = bytes_up.saturating_add(env_len);
+    Ok(bytes_up)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1413,6 +1571,10 @@ fn run_job(
     host: &Host<'_>,
     sched: &Scheduler<'_>,
     store: &Store,
+    remote: Option<&dyn RemoteSharedStore>,
+    home_root: &Path,
+    vendor_dir: &Path,
+    workspace_root: &Path,
     events: &Sender<Event>,
     cancel: &xqua_build::CancelToken,
     session: &str,
@@ -1476,6 +1638,22 @@ fn run_job(
             result: Box::new(store.fetch(&entry, &dest)),
         },
         Job::Publish { unit, claim, work } => {
+            let meta = match &work {
+                PublishWork::Compile { entry, .. } => PublishRemoteMeta::Compile {
+                    pre: entry.pre.clone(),
+                    key: entry.key.clone(),
+                },
+                PublishWork::Run {
+                    entry,
+                    out_dir,
+                    remote_push,
+                    ..
+                } => PublishRemoteMeta::Run {
+                    bs_pre: entry.bs_pre.clone(),
+                    out_dir: out_dir.clone(),
+                    allowed: *remote_push,
+                },
+            };
             let (run, result) = match work {
                 PublishWork::Compile { entry, srcs } => (
                     false,
@@ -1485,16 +1663,153 @@ fn run_job(
                     entry,
                     directives,
                     out_dir,
+                    ..
                 } => (
                     true,
                     store.publish_run(host, claim.as_ref(), *entry, &directives, &out_dir),
                 ),
             };
-            // The requester's claim descriptor is released only now.
+            // The requester's claim descriptor is released only now, before remote push.
             drop(claim);
+            let remote_push = if matches!(result, Ok(Published::New))
+                && let Some(remote) = remote
+                && remote.can_write()
+            {
+                match meta {
+                    PublishRemoteMeta::Compile { pre, key } => {
+                        match store.compile_push_item(&pre, &key) {
+                            Ok(Some(item)) => Some(push_shared_item(remote, item)),
+                            Ok(None) => None,
+                            Err(err) => Some(Err(err)),
+                        }
+                    }
+                    PublishRemoteMeta::Run {
+                        bs_pre,
+                        out_dir,
+                        allowed: true,
+                    } => {
+                        let store_runs = store.root().join("r");
+                        let forbidden: [&Path; 4] =
+                            [home_root, &store_runs, vendor_dir, workspace_root];
+                        match store.run_push_item(&bs_pre, &out_dir, &forbidden) {
+                            Ok(Some(item)) => Some(push_shared_item(remote, item)),
+                            Ok(None) => None,
+                            Err(err) => Some(Err(err)),
+                        }
+                    }
+                    PublishRemoteMeta::Run { allowed: false, .. } => None,
+                }
+            } else {
+                None
+            };
             Event::Published {
                 unit,
                 run,
+                result: Box::new(result),
+                remote_push,
+            }
+        }
+        Job::RemoteProbe { unit, kind, pre } => {
+            let result = (|| -> Result<Vec<(RemoteSharedEnvelope, Entry)>> {
+                let Some(remote) = remote else {
+                    return Ok(Vec::new());
+                };
+                let rkind = match kind {
+                    Kind::Compile => RemoteSharedKind::Compile,
+                    Kind::Run => RemoteSharedKind::Run,
+                };
+                let keys = remote.list_shared(rkind, &pre)?;
+                let mut candidates = Vec::new();
+                for key in keys {
+                    let Some(env) = remote.get_shared(rkind, &pre, &key)? else {
+                        continue;
+                    };
+                    verify_remote_shared_envelope(&env, rkind, &pre, &key)?;
+                    let entry = match kind {
+                        Kind::Compile => {
+                            let ce: CompileEntry = serde_json::from_value(env.entry.clone())
+                                .map_err(|e| {
+                                    Error::invariant(
+                                        "remote.corrupt",
+                                        format!("invalid remote compile entry: {e}"),
+                                    )
+                                })?;
+                            if ce.v != 1 || ce.kind != "compile" || ce.pre != pre || ce.key != key {
+                                return Err(Error::invariant(
+                                    "remote.corrupt",
+                                    "remote compile entry key/pre mismatch",
+                                ));
+                            }
+                            Entry::Compile(Box::new(ce))
+                        }
+                        Kind::Run => {
+                            let re: RunEntry =
+                                serde_json::from_value(env.entry.clone()).map_err(|e| {
+                                    Error::invariant(
+                                        "remote.corrupt",
+                                        format!("invalid remote run entry: {e}"),
+                                    )
+                                })?;
+                            if re.v != 1 || re.kind != "run" || re.bs_pre != pre || re.key != key {
+                                return Err(Error::invariant(
+                                    "remote.corrupt",
+                                    "remote run entry key/pre mismatch",
+                                ));
+                            }
+                            Entry::Run(Box::new(re))
+                        }
+                    };
+                    candidates.push((env, entry));
+                }
+                Ok(candidates)
+            })();
+            Event::RemoteProbed {
+                unit,
+                result: Box::new(result),
+            }
+        }
+        Job::RemoteFetchCompile { unit, entry, dest } => {
+            let result = (|| -> Result<(Published, u64, Option<Corrupt>)> {
+                let remote = remote.ok_or_else(|| {
+                    Error::invariant("engine.remote_missing", "remote store missing during fetch")
+                })?;
+                let entry_clone = (*entry).clone();
+                let (published, bytes_down) =
+                    store.stage_and_publish_remote_compile(host, remote, *entry)?;
+                let corrupt = match published {
+                    Published::New | Published::Discarded => store.fetch(&entry_clone, &dest)?,
+                    Published::Divergent { .. } => None,
+                };
+                Ok((published, bytes_down, corrupt))
+            })();
+            Event::RemoteFetchedCompile {
+                unit,
+                result: Box::new(result),
+            }
+        }
+        Job::RemoteFetchRun {
+            unit,
+            claim,
+            entry,
+            out_dir_tree,
+            pkg_name,
+        } => {
+            let result = (|| -> Result<(Published, u64)> {
+                let remote = remote.ok_or_else(|| {
+                    Error::invariant("engine.remote_missing", "remote store missing during fetch")
+                })?;
+                store.stage_and_publish_remote_run(
+                    host,
+                    &claim,
+                    remote,
+                    *entry,
+                    &out_dir_tree,
+                    &pkg_name,
+                )
+            })();
+            drop(claim);
+            Event::RemoteFetchedRun {
+                unit,
                 result: Box::new(result),
             }
         }
@@ -1784,6 +2099,16 @@ impl Coordinator<'_> {
                     self.set(unit, Ev::Dispatched)?;
                     self.dispatched_at_ns[unit] = Some(self.host.clock.mono_ns());
                     let job = match lookup {
+                        Some(Lookup::Miss)
+                            if self.remote.as_ref().is_some_and(|r| r.can_read())
+                                && !self.remote_probed[unit] =>
+                        {
+                            Some(Job::RemoteProbe {
+                                unit,
+                                kind: self.kind(unit),
+                                pre: self.pre[unit].clone(),
+                            })
+                        }
                         Some(found) => self.resolve(unit, found)?,
                         None => Some(self.job(unit)?),
                     };
@@ -2043,7 +2368,12 @@ impl Coordinator<'_> {
                     }
                 }
             }
-            Event::Published { unit, run, result } => {
+            Event::Published {
+                unit,
+                run,
+                result,
+                remote_push,
+            } => {
                 self.publishing = self.publishing.checked_sub(1).ok_or_else(|| {
                     Error::invariant("engine.invalid_transition", "no publication was in flight")
                 })?;
@@ -2110,9 +2440,274 @@ impl Coordinator<'_> {
                             }
                         }
                     }
+                }
+                if let Some(push_res) = remote_push {
+                    match push_res {
+                        Ok(bytes_up) => {
+                            if let Some(ref mut stats) = self.remote_stats {
+                                stats.pushes += 1;
+                                stats.bytes_up = stats.bytes_up.saturating_add(bytes_up);
+                            }
+                        }
+                        Err(error) => {
+                            if let Some(ref mut stats) = self.remote_stats {
+                                stats.errors += 1;
+                            }
+                            let required = self.remote.as_ref().is_some_and(|r| r.is_required());
+                            if required {
+                                let code = error.code;
+                                eprintln!(
+                                    "error[{}]: {}: remote push failed: {}",
+                                    code,
+                                    self.graph().label(unit),
+                                    error.message
+                                );
+                                if run {
+                                    let ms = self.reports[unit].duration_ms;
+                                    self.fail(
+                                        unit,
+                                        error.exit,
+                                        "exited",
+                                        Some(code.clone()),
+                                        UnitOutcome::FailedCode(&code),
+                                        Some(ms),
+                                    )?;
+                                } else if self.failure.is_none() {
+                                    self.failure = Some((error.exit, "exited", Some(code)));
+                                }
+                                return Ok(());
+                            }
+                            eprintln!(
+                                "warning[{}]: {}: remote push failed: {}",
+                                error.code,
+                                self.graph().label(unit),
+                                error.message
+                            );
+                            self.notes.push(Note {
+                                kind: "remote.push_failed",
+                                data: json!({
+                                    "unit": self.graph().label(unit),
+                                    "code": error.code,
+                                    "message": error.message,
+                                }),
+                            });
+                        }
+                    }
+                }
+                if run {
                     self.set(unit, Ev::ExitOk)?;
                 }
                 Ok(())
+            }
+            Event::RemoteProbed { unit, result } => {
+                self.remote_probed[unit] = true;
+                let candidates = match *result {
+                    Ok(c) => c,
+                    Err(error) => {
+                        return self.handle_remote_error(unit, error, jobs, ensure);
+                    }
+                };
+                let kind = self.kind(unit);
+                let pre = self.pre[unit].clone();
+                let dest = self.output_paths(unit);
+                let profile_dir = self.plan.profile.dir().to_string();
+                let meta16 = self.graph().units[unit].metadata.clone();
+                let mut matched = None;
+                for (env, entry) in candidates {
+                    if self.store.poisoned_key(kind, &pre, entry.key()) {
+                        continue;
+                    }
+                    let Ok((rekeyed, _, _)) = self.rekey(unit, &entry) else {
+                        continue;
+                    };
+                    if rekeyed != entry.key() {
+                        continue;
+                    }
+                    if !self.shared_entry_read_patch_fresh(unit, &entry)? {
+                        continue;
+                    }
+                    match &entry {
+                        Entry::Compile(ce) => {
+                            let all_outputs = dest
+                                .keys()
+                                .filter(|k| k.as_str() != "diagnostics")
+                                .all(|k| ce.outputs.contains_key(k));
+                            if !all_outputs {
+                                continue;
+                            }
+                        }
+                        Entry::Run(re) => {
+                            if env.out_dir_tree.is_empty()
+                                || re.profile_dir != profile_dir
+                                || re.meta16 != meta16
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                    matched = Some((env, entry));
+                    break;
+                }
+                let Some((env, entry)) = matched else {
+                    let job = self.resolve(unit, Lookup::Miss)?;
+                    return self.dispatch_resolved(unit, job, jobs, ensure);
+                };
+                match entry {
+                    Entry::Compile(ce) => {
+                        self.fetching[unit] = Some((*ce).clone());
+                        self.send(
+                            jobs,
+                            Job::RemoteFetchCompile {
+                                unit,
+                                entry: ce,
+                                dest,
+                            },
+                            ensure,
+                        )
+                    }
+                    Entry::Run(re) => {
+                        let now = self.host.clock.mono_ns();
+                        let claim_key = self.claim_key(unit)?;
+                        match self.store.try_claim_keyed(&claim_key)? {
+                            Some(claim) => {
+                                if let Some(defer) = self.deferred[unit].take() {
+                                    self.facts[unit].claim_wait_ms =
+                                        now.saturating_sub(defer.since_ns) / 1_000_000;
+                                }
+                                match self.lookup(unit)? {
+                                    Lookup::Hit(local_entry) => {
+                                        drop(claim);
+                                        let job = self.hit(unit, local_entry)?;
+                                        self.dispatch_resolved(unit, job, jobs, ensure)
+                                    }
+                                    Lookup::Miss => {
+                                        let pkg_name = self.graph().pkg(unit).manifest.name.clone();
+                                        self.remote_fetching_run[unit] = Some((*re).clone());
+                                        self.send(
+                                            jobs,
+                                            Job::RemoteFetchRun {
+                                                unit,
+                                                claim,
+                                                entry: re,
+                                                out_dir_tree: env.out_dir_tree,
+                                                pkg_name,
+                                            },
+                                            ensure,
+                                        )
+                                    }
+                                    Lookup::Poisoned => {
+                                        drop(claim);
+                                        self.fall_back(unit, FallbackWhy::Poisoned)?;
+                                        let job = self.job(unit)?;
+                                        self.dispatch_resolved(unit, Some(job), jobs, ensure)
+                                    }
+                                    Lookup::Local => {
+                                        drop(claim);
+                                        self.fall_back(unit, FallbackWhy::Local)?;
+                                        let job = self.job(unit)?;
+                                        self.dispatch_resolved(unit, Some(job), jobs, ensure)
+                                    }
+                                    Lookup::OtherKey => {
+                                        drop(claim);
+                                        self.fall_back(unit, FallbackWhy::OtherKey)?;
+                                        let job = self.job(unit)?;
+                                        self.dispatch_resolved(unit, Some(job), jobs, ensure)
+                                    }
+                                }
+                            }
+                            None => {
+                                self.remote_probed[unit] = false;
+                                let job = self.defer_claim_busy(unit, now)?;
+                                self.dispatch_resolved(unit, job, jobs, ensure)
+                            }
+                        }
+                    }
+                }
+            }
+            Event::RemoteFetchedCompile { unit, result } => {
+                let entry = self.fetching[unit].take();
+                match (*result, entry) {
+                    (Ok((Published::Divergent { ours, theirs }, bytes_down, _)), Some(_)) => {
+                        if let Some(ref mut stats) = self.remote_stats {
+                            stats.bytes_down = stats.bytes_down.saturating_add(bytes_down);
+                        }
+                        self.notes.push(Note {
+                            kind: "build.shared_divergent",
+                            data: json!({
+                                "pre": self.pre[unit],
+                                "key": self.key[unit],
+                                "unit": self.graph().label(unit),
+                                "ours": ours,
+                                "theirs": theirs,
+                            }),
+                        });
+                        self.fall_back(unit, FallbackWhy::Poisoned)?;
+                        let job = self.job(unit)?;
+                        self.dispatch_resolved(unit, Some(job), jobs, ensure)
+                    }
+                    (Ok((_, bytes_down, None)), Some(entry)) => {
+                        if let Some(ref mut stats) = self.remote_stats {
+                            stats.hits += 1;
+                            stats.bytes_down = stats.bytes_down.saturating_add(bytes_down);
+                        }
+                        self.reports[unit].remote_hit = true;
+                        self.end_dispatch(unit)?;
+                        self.compile_hit_with_source(unit, &entry, true)
+                    }
+                    (Ok((_, bytes_down, Some(corrupt))), entry) => {
+                        if let Some(ref mut stats) = self.remote_stats {
+                            stats.bytes_down = stats.bytes_down.saturating_add(bytes_down);
+                        }
+                        let entry_key = entry.map(|e| e.key);
+                        self.corrupt(unit, Kind::Compile, entry_key.as_deref(), &corrupt)?;
+                        let job = self.job(unit)?;
+                        self.dispatched_at_ns[unit] = Some(self.host.clock.mono_ns());
+                        self.emit_unit_start(unit);
+                        self.send(jobs, job, ensure)
+                    }
+                    (Ok(_), None) => Err(Error::invariant(
+                        "engine.invalid_transition",
+                        "remote-fetched a compile unit with no entry",
+                    )),
+                    (Err(error), _) => self.handle_remote_error(unit, error, jobs, ensure),
+                }
+            }
+            Event::RemoteFetchedRun { unit, result } => {
+                let entry = self.remote_fetching_run[unit].take();
+                match (*result, entry) {
+                    (Ok((Published::Divergent { ours, theirs }, bytes_down)), Some(_)) => {
+                        if let Some(ref mut stats) = self.remote_stats {
+                            stats.bytes_down = stats.bytes_down.saturating_add(bytes_down);
+                        }
+                        self.notes.push(Note {
+                            kind: "build.shared_divergent",
+                            data: json!({
+                                "pre": self.pre[unit],
+                                "key": self.key[unit],
+                                "unit": self.graph().label(unit),
+                                "ours": ours,
+                                "theirs": theirs,
+                            }),
+                        });
+                        self.fall_back(unit, FallbackWhy::Poisoned)?;
+                        let job = self.job(unit)?;
+                        self.dispatch_resolved(unit, Some(job), jobs, ensure)
+                    }
+                    (Ok((_, bytes_down)), Some(entry)) => {
+                        if let Some(ref mut stats) = self.remote_stats {
+                            stats.hits += 1;
+                            stats.bytes_down = stats.bytes_down.saturating_add(bytes_down);
+                        }
+                        self.reports[unit].remote_hit = true;
+                        let job = self.run_hit_with_source(unit, entry, true)?;
+                        self.dispatch_resolved(unit, job, jobs, ensure)
+                    }
+                    (Ok(_), None) => Err(Error::invariant(
+                        "engine.invalid_transition",
+                        "remote-fetched a run unit with no entry",
+                    )),
+                    (Err(error), _) => self.handle_remote_error(unit, error, jobs, ensure),
+                }
             }
         }
     }
@@ -2561,6 +3156,116 @@ impl Coordinator<'_> {
         Ok(format!("{}-{fp16}", self.pre[unit]))
     }
 
+    fn dispatch_resolved(
+        &mut self,
+        unit: usize,
+        job: Option<Job>,
+        jobs: &Sender<Job>,
+        ensure: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        match job {
+            Some(job) => {
+                if matches!(job, Job::Exec(_)) {
+                    self.emit_unit_start(unit);
+                }
+                self.send(jobs, job, ensure)
+            }
+            None => self.end_dispatch(unit),
+        }
+    }
+
+    fn handle_remote_error(
+        &mut self,
+        unit: usize,
+        error: Error,
+        jobs: &Sender<Job>,
+        ensure: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        if let Some(ref mut stats) = self.remote_stats {
+            stats.errors += 1;
+        }
+        let required = self.remote.as_ref().is_some_and(|r| r.is_required());
+        if required {
+            self.end_dispatch(unit)?;
+            let code = error.code;
+            self.fail(
+                unit,
+                error.exit,
+                "exited",
+                Some(code.clone()),
+                UnitOutcome::FailedCode(&code),
+                None,
+            )?;
+            eprintln!(
+                "error[{}]: {}: {}",
+                code,
+                self.graph().label(unit),
+                error.message
+            );
+            return Ok(());
+        }
+        let note_kind = if error.code == "remote.hash_mismatch" || error.code == "remote.corrupt" {
+            "remote.hash_mismatch"
+        } else {
+            "remote.degraded"
+        };
+        eprintln!(
+            "warning[{}]: {}: {}; falling back to local build",
+            error.code,
+            self.graph().label(unit),
+            error.message
+        );
+        self.notes.push(Note {
+            kind: note_kind,
+            data: json!({
+                "unit": self.graph().label(unit),
+                "code": error.code,
+                "message": error.message,
+            }),
+        });
+        let job = self.resolve(unit, Lookup::Miss)?;
+        self.dispatch_resolved(unit, job, jobs, ensure)
+    }
+
+    fn defer_claim_busy(&mut self, unit: usize, now: u64) -> Result<Option<Job>> {
+        if self.deferred[unit].is_none() {
+            // As cargo's "Blocking waiting for file lock": the run
+            // is waiting on another producer, once per unit.
+            eprintln!(
+                "    Blocking waiting for the shared claim on {} (another run is building it)",
+                self.graph().label(unit)
+            );
+        }
+        let defer = self.deferred[unit].unwrap_or(Defer {
+            since_ns: now,
+            until_ns: now,
+            backoff_ms: 25,
+        });
+        let waited = now.saturating_sub(defer.since_ns);
+        if waited >= self.claim_wait_ns {
+            self.deferred[unit] = None;
+            self.facts[unit].claim_wait_ms = waited / 1_000_000;
+            if self.kind(unit) == Kind::Run {
+                // A run never bypasses: two producers never write one
+                // root.
+                self.fall_back(unit, FallbackWhy::ClaimWait)?;
+            } else {
+                // Duplicate work, never unsoundness: publication
+                // still renames onto an absent name only.
+                self.facts[unit].bypassed = true;
+            }
+            return self.job(unit).map(Some);
+        }
+        let backoff_ms = (defer.backoff_ms * 2).clamp(50, 1000);
+        self.deferred[unit] = Some(Defer {
+            since_ns: defer.since_ns,
+            until_ns: now + backoff_ms * 1_000_000,
+            backoff_ms,
+        });
+        self.set(unit, Ev::ClaimBusy)?;
+        Ok(None)
+    }
+
     /// Continue a dispatched shared unit after its first lookup: fetch a
     /// hit, or claim the pre, look up again under the claim, and execute.
     /// `None` when the unit finished here or was deferred.
@@ -2598,44 +3303,7 @@ impl Coordinator<'_> {
                     }
                 }
             }
-            None => {
-                if self.deferred[unit].is_none() {
-                    // As cargo's "Blocking waiting for file lock": the run
-                    // is waiting on another producer, once per unit.
-                    eprintln!(
-                        "    Blocking waiting for the shared claim on {} (another run is building it)",
-                        self.graph().label(unit)
-                    );
-                }
-                let defer = self.deferred[unit].unwrap_or(Defer {
-                    since_ns: now,
-                    until_ns: now,
-                    backoff_ms: 25,
-                });
-                let waited = now.saturating_sub(defer.since_ns);
-                if waited >= self.claim_wait_ns {
-                    self.deferred[unit] = None;
-                    self.facts[unit].claim_wait_ms = waited / 1_000_000;
-                    if self.kind(unit) == Kind::Run {
-                        // A run never bypasses: two producers never write one
-                        // root.
-                        self.fall_back(unit, FallbackWhy::ClaimWait)?;
-                    } else {
-                        // Duplicate work, never unsoundness: publication
-                        // still renames onto an absent name only.
-                        self.facts[unit].bypassed = true;
-                    }
-                    return self.job(unit).map(Some);
-                }
-                let backoff_ms = (defer.backoff_ms * 2).clamp(50, 1000);
-                self.deferred[unit] = Some(Defer {
-                    since_ns: defer.since_ns,
-                    until_ns: now + backoff_ms * 1_000_000,
-                    backoff_ms,
-                });
-                self.set(unit, Ev::ClaimBusy)?;
-                Ok(None)
-            }
+            None => self.defer_claim_busy(unit, now),
         }
     }
 
@@ -2652,20 +3320,33 @@ impl Coordinator<'_> {
         }
     }
 
-    fn shared_from(&self, unit: usize, key: &str, producer: &Producer) -> Value {
-        json!({
+    fn shared_from(&self, unit: usize, key: &str, producer: &Producer, remote: bool) -> Value {
+        let mut val = json!({
             "unit": self.graph().label(unit),
             "key": key,
             "checkout_id": producer.checkout_id,
             "session": producer.session,
             "purpose": producer.purpose,
-        })
+        });
+        if remote && let Some(obj) = val.as_object_mut() {
+            obj.insert("source".to_string(), json!("remote"));
+        }
+        val
     }
 
     /// A shared run hit: the root's `OUT_DIR` digest re-verifies through the
     /// stat cache, the directives are copied to the checkout side path, and the
     /// slot records the shared `out_dir`.
     fn run_hit(&mut self, unit: usize, entry: RunEntry) -> Result<Option<Job>> {
+        self.run_hit_with_source(unit, entry, false)
+    }
+
+    fn run_hit_with_source(
+        &mut self,
+        unit: usize,
+        entry: RunEntry,
+        remote: bool,
+    ) -> Result<Option<Job>> {
         self.dispatched_at_ns[unit].get_or_insert_with(|| self.host.clock.mono_ns());
         let out = self.run_out[unit].clone();
         let tree = self
@@ -2752,7 +3433,7 @@ impl Coordinator<'_> {
                 .get_or_insert_with(|| entry.read_patch_backend.clone());
         }
         self.facts[unit].result = Some("hit".to_string());
-        self.facts[unit].from = Some(self.shared_from(unit, &key, &entry.producer));
+        self.facts[unit].from = Some(self.shared_from(unit, &key, &entry.producer, remote));
         self.set(unit, Ev::SharedHit)?;
         Ok(None)
     }
@@ -2760,6 +3441,15 @@ impl Coordinator<'_> {
     /// A compile whose every destination byte was verified: write the slot
     /// (action key `shared:<key>`) and release its consumers at once.
     fn compile_hit(&mut self, unit: usize, entry: &CompileEntry) -> Result<()> {
+        self.compile_hit_with_source(unit, entry, false)
+    }
+
+    fn compile_hit_with_source(
+        &mut self,
+        unit: usize,
+        entry: &CompileEntry,
+        remote: bool,
+    ) -> Result<()> {
         let (key, manifest, env_deps) =
             self.rekey(unit, &Entry::Compile(Box::new(entry.clone())))?;
         let stable = self.stable_eligible(unit, &manifest);
@@ -2824,7 +3514,7 @@ impl Coordinator<'_> {
                 .get_or_insert_with(|| entry.read_patch_backend.clone());
         }
         self.facts[unit].result = Some("hit".to_string());
-        self.facts[unit].from = Some(self.shared_from(unit, &key, &entry.producer));
+        self.facts[unit].from = Some(self.shared_from(unit, &key, &entry.producer, remote));
         self.set(unit, Ev::SharedHit)
     }
 
@@ -2846,7 +3536,7 @@ impl Coordinator<'_> {
             .unwrap_or(&empty);
         if self.scope[unit] == Scope::Portable {
             return xqua_os::env_get(env, name)
-                .map(str::to_string)
+                .map(|v| self.tokens.apply(v))
                 .unwrap_or_else(|| UNSET.to_string());
         }
         if self.graph().units[unit].key.target == Target::Run {
@@ -2955,6 +3645,14 @@ impl Coordinator<'_> {
             .registry
             .as_ref()
             .map(|r| r.dir.to_string_lossy().into_owned());
+        let portable_vendor_dir = pkg.registry.as_ref().map(|r| {
+            let pkg_dir_name = r
+                .dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            format!("<VENDOR>/{}/{pkg_dir_name}", self.plan.inputs.vendor_id)
+        });
         let checkout = self.plan.ctx.checkout_id.clone();
         let static_portable = self.static_portable(unit);
         if u.key.target == Target::Run {
@@ -2979,6 +3677,7 @@ impl Coordinator<'_> {
                     .values()
                     .any(|v| v.contains("<WS>") || v.contains("<PKG>"));
             let vendor_dir = registry_dir.as_deref().unwrap_or("");
+            let portable_vendor = portable_vendor_dir.as_deref().unwrap_or("");
             let (pre, parts, env, out, scope, placement) = if portable {
                 let env = rustc_args::script_env(
                     self.plan,
@@ -2996,7 +3695,7 @@ impl Coordinator<'_> {
                     script_digest: &script_digest,
                     env_norm: &norm,
                     scope: PORTABLE_SCOPE,
-                    vendor_pkg_dir: vendor_dir,
+                    vendor_pkg_dir: portable_vendor,
                     portable_run: Some((&meta16, profile_dir)),
                 };
                 let shared_pre = shared_bs.key();
@@ -3206,7 +3905,7 @@ impl Coordinator<'_> {
             .and_then(|i| invocation.argv.get(i + 1))
             .cloned()
             .unwrap_or_default();
-        let crate_root = if is_ext {
+        let crate_root = if is_ext || pkg.registry.is_some() {
             unit_tokens.apply(&raw_crate_root)
         } else {
             raw_crate_root
@@ -3254,6 +3953,11 @@ impl Coordinator<'_> {
         };
         let effective_target = unit_target(self.plan, unit);
         let pre_in = |scope: &str| {
+            let vendor_pkg_dir = if scope == PORTABLE_SCOPE {
+                portable_vendor_dir.as_deref().unwrap_or("")
+            } else {
+                registry_dir.as_deref().unwrap_or("")
+            };
             let rp = RustcPre {
                 toolchain_id: &self.plan.inputs.toolchain.identity.id,
                 target: effective_target,
@@ -3266,7 +3970,7 @@ impl Coordinator<'_> {
                 script_digests: &script_digests,
                 linker_id: &linker,
                 crate_root: &crate_root,
-                vendor_pkg_dir: registry_dir.as_deref().unwrap_or(""),
+                vendor_pkg_dir,
                 caller_reads: &caller_reads,
             };
             (rp.key(), rp.parts())
@@ -3645,11 +4349,18 @@ impl Coordinator<'_> {
     }
 
     fn vendor_entry(&self, unit: usize) -> Option<(String, String)> {
-        self.graph()
-            .pkg(unit)
-            .registry
-            .as_ref()
-            .map(|r| (format!("<vendor:{}>", r.dir.display()), r.tree.clone()))
+        let vendor_id = &self.plan.inputs.vendor_id;
+        self.graph().pkg(unit).registry.as_ref().map(|r| {
+            let pkg_dir_name = r
+                .dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (
+                format!("<vendor:{vendor_id}/{pkg_dir_name}>"),
+                r.tree.clone(),
+            )
+        })
     }
 
     /// The current digest of one manifest entry.
@@ -3673,6 +4384,19 @@ impl Coordinator<'_> {
                 return Ok(ABSENT.to_string());
             }
             let mut out = self.graph().pkg(unit).manifest.dir.clone();
+            for part in rel.split('/') {
+                out.push(part);
+            }
+            out
+        } else if let Some(rel) = name.strip_prefix("<STORE_RUNS>/") {
+            if rel.is_empty()
+                || rel
+                    .split('/')
+                    .any(|p| p.is_empty() || p == "." || p == "..")
+            {
+                return Ok(ABSENT.to_string());
+            }
+            let mut out = self.layout.store_runs.clone();
             for part in rel.split('/') {
                 out.push(part);
             }
@@ -4444,9 +5168,30 @@ impl Coordinator<'_> {
         let mut outputs: BTreeMap<String, String> = BTreeMap::new();
         let mut outside_pkg = false;
         let mut env_checkout_leak = false;
+        let mut run_remote_withhold = false;
         if is_run {
             let stdout = self.blob(&record.stdout_blob);
             let text = String::from_utf8_lossy(&stdout).into_owned();
+            let store_runs = self.store.root().join("r");
+            let forbidden_paths: [&Path; 4] = [
+                &self.home_root,
+                &store_runs,
+                &self.plan.inputs.vendor_dir,
+                &self.plan.inputs.workspace_root,
+            ];
+            for path in &forbidden_paths {
+                let raw = path.to_string_lossy();
+                if !raw.is_empty() && text.contains(raw.as_ref()) {
+                    run_remote_withhold = true;
+                }
+                if let Ok(canon) = std::fs::canonicalize(path) {
+                    let clean = xqua_os::simplify_windows_verbatim(canon);
+                    let s = clean.to_string_lossy();
+                    if !s.is_empty() && text.contains(s.as_ref()) {
+                        run_remote_withhold = true;
+                    }
+                }
+            }
             std::fs::write(self.side_path(unit, "directives"), &stdout)
                 .map_err(io("engine.directives"))?;
             let pkg = graph.pkg(unit).manifest.clone();
@@ -4479,13 +5224,30 @@ impl Coordinator<'_> {
                 let tree = self.package_tree(unit, &mut window)?;
                 manifest.insert("<package-tree>".to_string(), tree);
             } else {
+                let portable_scope = self.scope[unit] == Scope::Portable;
+                let canon_pkg = if portable_scope {
+                    xqua_os::simplify_windows_verbatim(
+                        std::fs::canonicalize(&pkg.dir).unwrap_or_else(|_| pkg.dir.clone()),
+                    )
+                } else {
+                    PathBuf::new()
+                };
                 for rel in &directives.rerun_paths {
                     let path = pkg.dir.join(rel);
                     let digest = self
                         .stat
                         .path(&path, &mut window)
                         .map_err(io("engine.hash"))?;
-                    manifest.insert(path.to_string_lossy().into_owned(), digest);
+                    if portable_scope {
+                        if let Some(pkg_rel) = resolve_within_pkg(&path, &canon_pkg) {
+                            manifest.insert(pkg_rel, digest);
+                        } else {
+                            run_remote_withhold = true;
+                            manifest.insert(path.to_string_lossy().into_owned(), digest);
+                        }
+                    } else {
+                        manifest.insert(path.to_string_lossy().into_owned(), digest);
+                    }
                 }
             }
             for name in &directives.rerun_envs {
@@ -4579,17 +5341,22 @@ impl Coordinator<'_> {
                     .path(path, &mut window)
                     .map_err(io("engine.hash"))?;
                 let key_name = if shared && is_path_pkg {
-                    match resolve_within_pkg(path, &canon_pkg).or_else(|| {
-                        is_clippy
-                            .then(|| resolve_within_ws_clippy(path, &canon_pkg, &canon_ws))
-                            .flatten()
-                    }) {
+                    match resolve_within_pkg(path, &canon_pkg)
+                        .or_else(|| resolve_within_store_runs(path, &self.layout.store_runs))
+                        .or_else(|| {
+                            is_clippy
+                                .then(|| resolve_within_ws_clippy(path, &canon_pkg, &canon_ws))
+                                .flatten()
+                        }) {
                         Some(pkg_rel) => pkg_rel,
                         None => {
                             outside_pkg = true;
                             path.to_string_lossy().into_owned()
                         }
                     }
+                } else if shared {
+                    resolve_within_store_runs(path, &self.layout.store_runs)
+                        .unwrap_or_else(|| path.to_string_lossy().into_owned())
                 } else {
                     path.to_string_lossy().into_owned()
                 };
@@ -4824,6 +5591,7 @@ impl Coordinator<'_> {
             file: name.to_string(),
             blob: blob.to_string(),
             bytes: 0,
+            exec: false,
         };
         if is_run {
             let entry = RunEntry {
@@ -4853,6 +5621,7 @@ impl Coordinator<'_> {
                     entry: Box::new(entry),
                     directives: self.side_path(unit, "directives"),
                     out_dir: self.run_out[unit].clone(),
+                    remote_push: !run_remote_withhold,
                 },
             }));
         }
@@ -4949,6 +5718,32 @@ fn lexical_clean(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+fn resolve_within_store_runs(path: &Path, store_runs: &Path) -> Option<String> {
+    if store_runs.as_os_str().is_empty() {
+        return None;
+    }
+    let rel = if let Ok(rel) = path.strip_prefix(store_runs) {
+        rel.to_path_buf()
+    } else {
+        let canon_runs =
+            xqua_os::simplify_windows_verbatim(std::fs::canonicalize(store_runs).ok()?);
+        let lexical = xqua_os::simplify_windows_verbatim(lexical_clean(path));
+        let canon_path = xqua_os::simplify_windows_verbatim(std::fs::canonicalize(&lexical).ok()?);
+        if canon_path != lexical {
+            return None;
+        }
+        canon_path.strip_prefix(&canon_runs).ok()?.to_path_buf()
+    };
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if parts.is_empty() || parts.iter().any(|p| p.is_empty() || p == "." || p == "..") {
+        return None;
+    }
+    Some(format!("<STORE_RUNS>/{}", parts.join("/")))
 }
 
 /// Normalize `path` as `<PKG>` or `<PKG>/<rel>` iff it resolves inside
@@ -5555,6 +6350,215 @@ mod tests {
         finished.disarm();
         drop(finished);
         assert!(rx.try_recv().is_err());
+
+        for kind in [
+            PanicKind::RemoteProbe,
+            PanicKind::RemoteFetchCompile,
+            PanicKind::RemoteFetchRun,
+        ] {
+            let panicked = catch_unwind(AssertUnwindSafe(|| {
+                let _guard = PanicGuard {
+                    events: &tx,
+                    armed: Some((9, kind)),
+                };
+                panic!("remote worker panic");
+            }));
+            assert!(panicked.is_err());
+            let ev = rx.try_recv().expect("panic event");
+            match (kind, ev) {
+                (PanicKind::RemoteProbe, Event::RemoteProbed { unit: 9, result }) => {
+                    assert_eq!(result.unwrap_err().code, "engine.worker_panic");
+                }
+                (
+                    PanicKind::RemoteFetchCompile,
+                    Event::RemoteFetchedCompile { unit: 9, result },
+                ) => {
+                    assert_eq!(result.unwrap_err().code, "engine.worker_panic");
+                }
+                (PanicKind::RemoteFetchRun, Event::RemoteFetchedRun { unit: 9, result }) => {
+                    assert_eq!(result.unwrap_err().code, "engine.worker_panic");
+                }
+                _ => panic!("unexpected panic event"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_portable_run_withholds_host_path_directives_and_non_pkg_manifest() {
+        use crate::shared::is_portable_run_entry;
+        let dir = xqua_test_support::scratch("portable-run-withhold");
+        let home_dir = dir.join("home");
+        let run_root = home_dir.join("build/shared/r/aa/bb/root");
+        let vendor_dir = home_dir.join("build/vendor/dirs/v1");
+        let ws_root = dir.join("ws");
+        let entry = RunEntry {
+            v: 1,
+            kind: "run".to_string(),
+            bs_pre: "a".repeat(64),
+            key: "b".repeat(64),
+            meta16: "0123456789abcdef".to_string(),
+            profile_dir: "debug".to_string(),
+            manifest: BTreeMap::from([("<PKG>/build.rs".to_string(), "h1".to_string())]),
+            env_deps: BTreeMap::new(),
+            directives: FileRef {
+                file: "directives".to_string(),
+                blob: "c".repeat(64),
+                bytes: 10,
+                exec: false,
+            },
+            out_dir: "t:1".to_string(),
+            unit: "dep 0.1.0 (build-script run)".to_string(),
+            producer: Producer {
+                checkout_id: "c".to_string(),
+                session: "cli".to_string(),
+                purpose: "dev".to_string(),
+                run: "r1".to_string(),
+            },
+            created_ms: 1,
+            bytes: 0,
+            read_patch_status: "verified".to_string(),
+            read_patch_backend: "seccomp-trace-v1".to_string(),
+            read_patch: None,
+        };
+        let forbidden: [&Path; 4] = [&home_dir, &run_root, &vendor_dir, &ws_root];
+        assert!(is_portable_run_entry(
+            &entry,
+            b"cargo:rustc-cfg=foo\n",
+            &forbidden
+        ));
+        assert!(!is_portable_run_entry(
+            &entry,
+            format!("cargo:rustc-link-search={}/lib\n", run_root.display()).as_bytes(),
+            &forbidden
+        ));
+        assert!(!is_portable_run_entry(
+            &entry,
+            format!("cargo:rustc-env=WS={}\n", ws_root.display()).as_bytes(),
+            &forbidden
+        ));
+
+        let mut bad_manifest = entry;
+        bad_manifest
+            .manifest
+            .insert("/etc/outside".to_string(), "d1".to_string());
+        assert!(!is_portable_run_entry(
+            &bad_manifest,
+            b"cargo:rustc-cfg=foo\n",
+            &forbidden
+        ));
+    }
+
+    #[test]
+    fn test_push_shared_item_batches_blobs_and_trees() {
+        use std::sync::Mutex;
+
+        use xqua_cas::TreeHash;
+        struct FakeRemote {
+            missing_blob_batches: Mutex<Vec<usize>>,
+            pushed_blobs: Mutex<Vec<String>>,
+            pushed_trees: Mutex<Vec<String>>,
+            pushed_envs: Mutex<Vec<String>>,
+        }
+        impl RemoteSharedStore for FakeRemote {
+            fn sanitized_url(&self) -> String {
+                "https://fake.invalid".to_string()
+            }
+            fn can_read(&self) -> bool {
+                true
+            }
+            fn can_write(&self) -> bool {
+                true
+            }
+            fn is_required(&self) -> bool {
+                true
+            }
+            fn find_missing_blobs(&self, keys: &[BlobKey]) -> Result<Vec<BlobKey>> {
+                self.missing_blob_batches.lock().unwrap().push(keys.len());
+                Ok(keys.to_vec())
+            }
+            fn find_missing_trees(&self, keys: &[TreeHash]) -> Result<Vec<TreeHash>> {
+                Ok(keys.to_vec())
+            }
+            fn get_blob(&self, _key: &BlobKey) -> Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn put_blob(&self, key: &BlobKey, _bytes: &[u8]) -> Result<()> {
+                self.pushed_blobs
+                    .lock()
+                    .unwrap()
+                    .push(key.as_str().to_string());
+                Ok(())
+            }
+            fn get_tree(&self, _key: &TreeHash) -> Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn put_tree(&self, key: &TreeHash, _bytes: &[u8]) -> Result<()> {
+                self.pushed_trees
+                    .lock()
+                    .unwrap()
+                    .push(key.as_str().to_string());
+                Ok(())
+            }
+            fn list_shared(&self, _kind: RemoteSharedKind, _pre: &str) -> Result<Vec<String>> {
+                Ok(Vec::new())
+            }
+            fn get_shared(
+                &self,
+                _kind: RemoteSharedKind,
+                _pre: &str,
+                _key: &str,
+            ) -> Result<Option<RemoteSharedEnvelope>> {
+                Ok(None)
+            }
+            fn put_shared(&self, envelope: &RemoteSharedEnvelope) -> Result<()> {
+                self.pushed_envs.lock().unwrap().push(envelope.key.clone());
+                Ok(())
+            }
+        }
+
+        let dir = xqua_test_support::scratch("push-shared-item");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_a = dir.join("a.bin");
+        std::fs::write(&file_a, b"payload-a").unwrap();
+        let blob_a_hex = xqua_cas::hash::hex_encode(&xqua_cas::hash::hash_bytes(
+            xqua_cas::hash::DOMAIN_BLOB,
+            b"payload-a",
+        ));
+        let blob_a = BlobKey::parse(blob_a_hex.clone()).unwrap();
+        let tree_bytes = b"{\"entries\":[],\"v\":1}".to_vec();
+        let tree_hex = xqua_cas::hash::hex_encode(&xqua_cas::hash::hash_bytes(
+            xqua_cas::hash::DOMAIN_TREE,
+            &tree_bytes,
+        ));
+        let tree_hash = TreeHash::parse(tree_hex.clone()).unwrap();
+        let pre = "1".repeat(64);
+        let key = "2".repeat(64);
+        let env = crate::remote::build_remote_shared_envelope(
+            RemoteSharedKind::Run,
+            pre,
+            key.clone(),
+            json!({"v": 1}),
+            tree_hex.clone(),
+            vec![blob_a_hex.clone()],
+        )
+        .unwrap();
+        let item = SharedPushItem {
+            envelope: env,
+            blobs: BTreeMap::from([(blob_a, file_a)]),
+            tree: Some((tree_hash, tree_bytes)),
+        };
+        let remote = FakeRemote {
+            missing_blob_batches: Mutex::new(Vec::new()),
+            pushed_blobs: Mutex::new(Vec::new()),
+            pushed_trees: Mutex::new(Vec::new()),
+            pushed_envs: Mutex::new(Vec::new()),
+        };
+        let bytes_up = push_shared_item(&remote, item).unwrap();
+        assert!(bytes_up > 0);
+        assert_eq!(*remote.missing_blob_batches.lock().unwrap(), vec![1]);
+        assert_eq!(*remote.pushed_blobs.lock().unwrap(), vec![blob_a_hex]);
+        assert_eq!(*remote.pushed_trees.lock().unwrap(), vec![tree_hex]);
+        assert_eq!(*remote.pushed_envs.lock().unwrap(), vec![key]);
     }
 
     #[test]

@@ -133,7 +133,9 @@ fn test_action_result_nonzero_replays() {
         Outcome::Executed(record) => {
             assert_eq!(record.outcome, ProcessOutcome::Exited { exit: 3 })
         }
-        Outcome::Replayed(_) => panic!("the first run must execute"),
+        Outcome::Replayed(_) | Outcome::RemoteReplayed { .. } => {
+            panic!("the first run must execute")
+        }
     }
     let second = scheduler
         .execute(RunRequest {
@@ -155,7 +157,7 @@ fn test_action_result_nonzero_replays() {
         })
         .expect("second run");
     match second {
-        Outcome::Replayed(record) => {
+        Outcome::Replayed(record) | Outcome::RemoteReplayed { record, .. } => {
             assert_eq!(record.outcome, ProcessOutcome::Exited { exit: 3 })
         }
         Outcome::Executed(_) => panic!("a nonzero finished result must replay"),
@@ -214,7 +216,9 @@ fn test_action_result_cancelled_not_replayed() {
             ProcessOutcome::Cancelled,
             "a cancelled run is recorded as cancelled"
         ),
-        Outcome::Replayed(_) => panic!("the first run must execute"),
+        Outcome::Replayed(_) | Outcome::RemoteReplayed { .. } => {
+            panic!("the first run must execute")
+        }
     }
 
     let token = CancelToken::new();
@@ -245,7 +249,9 @@ fn test_action_result_cancelled_not_replayed() {
             ProcessOutcome::Cancelled,
             "the second run executes instead of replaying a cancelled result"
         ),
-        Outcome::Replayed(_) => panic!("a cancelled result must never replay"),
+        Outcome::Replayed(_) | Outcome::RemoteReplayed { .. } => {
+            panic!("a cancelled result must never replay")
+        }
     }
     let lines = fs::read_to_string(&counter).expect("counter");
     assert_eq!(

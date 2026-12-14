@@ -1938,7 +1938,8 @@ fn is_reserved_device(component: &str) -> bool {
     matches!(rest, Some(digit) if digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit() && digit != "0")
 }
 
-fn validate_tree_manifest(manifest: &[u8]) -> Result<()> {
+/// Validate that a raw tree manifest is valid JSON whose entries all carry safe paths.
+pub fn validate_tree_manifest(manifest: &[u8]) -> Result<()> {
     let value: Value = serde_json::from_slice(manifest)
         .map_err(|e| Error::invariant("cas.corrupt", format!("tree manifest is not JSON: {e}")))?;
     let entries = value

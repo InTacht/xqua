@@ -33,7 +33,7 @@ use crate::{
     output::Output,
     run::{
         Context, action_sandbox, actor_for, list_files, resolve_action_tool, resolve_context,
-        seal_action, subject_for, validate_paths,
+        seal_action_with_remote, subject_for, validate_paths,
     },
 };
 
@@ -82,6 +82,12 @@ pub enum TaskCmd {
         /// Input verification mode: auto, require, or off.
         #[arg(long = "read-patch", value_name = "MODE")]
         read_patch: Option<String>,
+        /// Disable remote CAS for this invocation.
+        #[arg(long = "no-remote")]
+        no_remote: bool,
+        /// Fail closed on any remote CAS error or unavailability.
+        #[arg(long = "remote-require")]
+        remote_require: bool,
         /// Print the JSON envelope.
         #[arg(long)]
         json: bool,
@@ -129,6 +135,8 @@ pub struct TaskRunRequest<'a> {
     pub no_cache: bool,
     pub jobs: Option<u32>,
     pub read_patch: Option<ReadPatchMode>,
+    pub no_remote: bool,
+    pub remote_require: bool,
     pub json: bool,
     pub excerpt_budget: usize,
     pub allow_daemon_auto_start: bool,
@@ -178,6 +186,8 @@ pub fn run(home: &Home, host: &Host<'_>, args: &TaskArgs) -> Result<TaskRunOutpu
             no_cache,
             jobs,
             read_patch,
+            no_remote,
+            remote_require,
             json,
         } => {
             let cli_read_patch = match read_patch {
@@ -201,6 +211,8 @@ pub fn run(home: &Home, host: &Host<'_>, args: &TaskArgs) -> Result<TaskRunOutpu
                     no_cache: *no_cache,
                     jobs: *jobs,
                     read_patch: cli_read_patch,
+                    no_remote: *no_remote,
+                    remote_require: *remote_require,
                     json: *json,
                     excerpt_budget: DEFAULT_EXCERPT_CAP_BYTES,
                     allow_daemon_auto_start: true,
@@ -889,6 +901,18 @@ pub fn run_task_in(
     let (secret_map, redact_values) = collect_closure_secrets(&closure)?;
 
     let config = home.config(host)?;
+    let remote_resolved = crate::remote::resolve_remote(
+        home,
+        host,
+        Some(&tc.context),
+        &tc.ws_root,
+        &config,
+        crate::remote::RemoteFlags {
+            no_remote: req.no_remote,
+            remote_require: req.remote_require,
+        },
+    )?;
+    let remote_adapter = crate::remote::open_remote_adapter(&remote_resolved)?;
     let budget = Budget::from_config(&config);
     let jobs = validate_jobs(req.jobs, budget.max_jobs())?;
 
@@ -974,7 +998,9 @@ pub fn run_task_in(
     let has_cacheable = closure
         .iter()
         .any(|t| t.secrets.is_empty() && t.cache && !t.side_effect);
-    let use_daemon = if has_cacheable {
+    let use_daemon = if remote_adapter.is_some() {
+        false
+    } else if has_cacheable {
         if req.allow_daemon_auto_start {
             matches!(
                 xqua_daemon::ensure_auto(home, &config),
@@ -1039,6 +1065,7 @@ pub fn run_task_in(
                             &dep_no_output_tree,
                             &cancel,
                             use_daemon,
+                            remote_adapter.clone(),
                         );
                         let trigger_cancel = match &res {
                             Ok(r) => r.exit != 0,
@@ -1130,6 +1157,21 @@ pub fn run_task_in(
 
     let home_end = home.renew_lock_deadline(host.clock.mono_ns());
     let events = EventLog::new(&home_end, host);
+    if let Some(ref adapter) = remote_adapter {
+        for (code, message) in adapter.take_warnings() {
+            let kind = if code == "remote.hash_mismatch" || code == "remote.corrupt" {
+                "remote.hash_mismatch"
+            } else {
+                "remote.degraded"
+            };
+            let _ = events.append(
+                kind,
+                actor.clone(),
+                subject.clone(),
+                json!({"task": req.name, "code": code, "message": message}),
+            );
+        }
+    }
     if let Some(err) = fatal_err {
         let _ = events.append(
             "task.failed",
@@ -1160,12 +1202,17 @@ pub fn run_task_in(
             .map_err(crate::output::event_after_change)?;
     }
 
-    let data = json!({
+    let mut data = json!({
         "task": req.name,
         "dry_run": false,
         "exit": final_exit,
         "waves": wave_json,
     });
+    if let Some(ref adapter) = remote_adapter
+        && let Some(map) = data.as_object_mut()
+    {
+        map.insert("remote".to_string(), json!(adapter.stats_snapshot()));
+    }
     let human = format!(
         "task={} exit={} waves={}",
         req.name,
@@ -1200,6 +1247,7 @@ fn run_worker_guarded(
     dep_no_output_tree: &BTreeSet<String>,
     cancel: &CancelToken,
     use_daemon: bool,
+    remote_adapter: Option<Arc<crate::remote::CliRemoteAdapter>>,
 ) -> Result<TaskExecutionResult> {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut guard = WorkerPanicGuard {
@@ -1225,6 +1273,7 @@ fn run_worker_guarded(
             dep_no_output_tree,
             cancel,
             use_daemon,
+            remote_adapter,
         );
         guard.armed = false;
         res
@@ -1261,6 +1310,7 @@ fn execute_single_task(
     dep_no_output_tree: &BTreeSet<String>,
     cancel: &CancelToken,
     use_daemon: bool,
+    remote_adapter: Option<Arc<crate::remote::CliRemoteAdapter>>,
 ) -> Result<TaskExecutionResult> {
     let use_cache = task.secrets.is_empty() && task.cache && !task.side_effect;
     let buffer_output = wave_len > 1 || req.json || !task.secrets.is_empty();
@@ -1273,6 +1323,9 @@ fn execute_single_task(
     let mut scheduler = Scheduler::new(home, host, *budget);
     if let Ok(exe) = std::env::current_exe() {
         scheduler = scheduler.with_supervisor(exe);
+    }
+    if let Some(remote) = remote_adapter {
+        scheduler = scheduler.with_remote(remote);
     }
 
     let cap = budget.output_bytes.min(usize::MAX as u64) as usize;
@@ -1376,7 +1429,8 @@ fn execute_single_task(
         };
 
         let (mut redacted_stdout, mut redacted_stderr) = finish_sink_state(sink_state);
-        let replayed = matches!(outcome, Outcome::Replayed(_));
+        let replayed = outcome.is_replayed();
+        let remote_origin = outcome.remote_origin().map(str::to_string);
         let record = outcome.record().clone();
         let exit = record.outcome.exit_code();
         let cancelled = matches!(record.outcome, ProcessOutcome::Cancelled);
@@ -1424,7 +1478,16 @@ fn execute_single_task(
         }
 
         let seal_home = home.renew_lock_deadline(host.clock.mono_ns());
-        let evidence_id = seal_action(&seal_home, host, actor, subject, &spec, &record, replayed)?;
+        let evidence_id = seal_action_with_remote(
+            &seal_home,
+            host,
+            actor,
+            subject,
+            &spec,
+            &record,
+            replayed,
+            remote_origin.as_deref(),
+        )?;
         let sandbox_label = if record.sandbox.is_empty() {
             "off".to_string()
         } else {
@@ -1435,7 +1498,7 @@ fn execute_single_task(
                 && !task.outputs.is_empty()
                 && record.output_tree.is_empty();
 
-        let json_entry = json!({
+        let mut json_entry = json!({
             "name": task.name,
             "mode": "cached",
             "exit": exit,
@@ -1454,6 +1517,12 @@ fn execute_single_task(
             "stdout_blob": record.stdout_blob,
             "stderr_blob": record.stderr_blob,
         });
+        if let Some(ref origin) = remote_origin
+            && let Some(map) = json_entry.as_object_mut()
+        {
+            map.insert("remote_replayed".to_string(), json!(true));
+            map.insert("remote_origin".to_string(), json!(origin));
+        }
 
         return Ok(TaskExecutionResult {
             name: task.name.clone(),

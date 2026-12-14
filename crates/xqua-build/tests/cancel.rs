@@ -109,7 +109,9 @@ fn test_scheduler_cancel_tree() {
     handle.join().expect("canceller");
     match outcome {
         Outcome::Executed(record) => assert_eq!(record.outcome, ProcessOutcome::Cancelled),
-        Outcome::Replayed(_) => panic!("the first run must execute"),
+        Outcome::Replayed(_) | Outcome::RemoteReplayed { .. } => {
+            panic!("the first run must execute")
+        }
     }
     let before = fs::read_to_string(&ticks)
         .unwrap_or_default()
@@ -291,7 +293,9 @@ fn probed_run(tag: &str, argv: &[&str], cancel_ms: Option<u64>) -> (ProcessOutco
     }
     let record = match outcome {
         Outcome::Executed(record) => record,
-        Outcome::Replayed(_) => panic!("the first run must execute"),
+        Outcome::Replayed(_) | Outcome::RemoteReplayed { .. } => {
+            panic!("the first run must execute")
+        }
     };
     let probed = fs
         .probed
