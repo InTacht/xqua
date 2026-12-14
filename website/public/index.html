@@ -109,7 +109,7 @@
     <div class="stat">
       <span class="mono">Version</span>
       <div class="v acc">__XQUA_VERSION__</div>
-      <span class="mono">22 crates behind one CLI, plus an optional daemon.</span>
+      <span class="mono">23 crates behind one CLI, plus an optional daemon and remote server.</span>
     </div>
     <div class="stat">
       <span class="mono">Platforms</span>
@@ -262,7 +262,7 @@ xqua session land &lt;session_id&gt;</code></pre>
       <article data-r>
         <span class="mono">xqua-intel</span>
         <h3>Offline symbol graph and <code>--affected</code> builds.</h3>
-        <p>Per-commit <code>syn</code> symbol indexes under <code>&lt;home&gt;/intel/commits/</code> combine with an in-memory live worktree overlay. <code>xqua intel context &lt;symbol&gt;</code> extracts byte-budgeted 1-hop caller/callee cones, while <code>check</code>, <code>clippy</code>, and <code>test --affected</code> skip unaffected crates cleanly.</p>
+        <p>One-shot <code>xqua init</code> configures MCP, agent rules, and warm indexes while <code>xqua doctor</code> checks setup readiness. Offline per-commit <code>syn</code> symbol indexes under <code>&lt;home&gt;/intel/commits/</code> combine with an in-memory live worktree overlay so <code>xqua intel context</code> extracts byte-budgeted cones and <code>check</code>, <code>lint</code>, and <code>test --affected</code> skip unaffected crates cleanly.</p>
         <span class="chip a">--affected &amp; context</span>
       </article>
       <article data-r style="--d:100ms">
@@ -309,7 +309,7 @@ xqua test --workspace --affected
 xqua session fork &lt;session_id&gt; --slug alt-impl
 xqua task run build --param target=prod
 xqua mcp --in &lt;session_id&gt;</code></pre>
-        <div class="code-note"><span>v0.5.0 Agentic &amp; Trust Stack</span><span>#![forbid(unsafe_code)] MCP facade</span></div>
+        <div class="code-note"><span>v0.5.1 Agentic &amp; Trust Stack</span><span>#![forbid(unsafe_code)] MCP facade</span></div>
       </div>
     </div>
   </div>
@@ -337,11 +337,11 @@ xqua mcp --in &lt;session_id&gt;</code></pre>
       <div class="copy" data-r>
         <span class="figtag"><i>cache</i> one store per home</span>
         <h3>The cache belongs to the home, not the checkout.</h3>
-        <p>Compiled registry libraries, proc-macros, path packages (libraries, binaries, and build scripts), build-script binaries, and build-script outputs are shared in <code>&lt;home&gt;/build/shared/</code> across checkouts and sessions sharing one home. Compile-time workspace paths normalize cleanly via <code>--remap-path-prefix</code>, and bounded parallel <code>xqua test</code> executes compiled binaries concurrently.</p>
+        <p>Compiled registry libraries, proc-macros, path packages (libraries, binaries, and build scripts), build-script binaries, and build-script outputs share in <code>&lt;home&gt;/build/shared/</code> across checkouts and sessions, or remotely across teams via <code>xqua server</code> and <code>xqua remote</code> (<code>file://</code>, <code>https://</code>, SigV4 <code>s3://</code>, <code>ssh://</code>). Normalized path tokens preserve hits across hosts, while bounded parallel <code>xqua test</code> executes compiled binaries concurrently.</p>
         <ul class="facts">
-          <li><b>01</b><span><strong>Native <code>xqua lint</code>, <code>fix</code>, <code>check</code>, <code>build</code> &amp; <code>test</code></strong>: canonical <code>xqua lint</code> (<code>clippy</code> alias), <code>--exclude</code>, <code>--manifest-path</code> with scoped external path deps, <code>--why-rerun</code> attribution, and <code>artifacts[]</code> JSON reporting.</span></li>
-          <li><b>02</b><span><strong>Affected checks, custom profiles &amp; cross targets</strong>: <code>check|lint|test --affected</code> skip untouched crates; supports custom profiles, <code>cdylib</code>/<code>staticlib</code>, and <code>--target</code> WASM.</span></li>
-          <li><b>03</b><span><strong>Sandboxed fmt, lock update &amp; <code>--via cargo</code></strong>: <code>xqua fmt</code> and <code>xqua lock --update</code> run under Linux Landlock / macOS Seatbelt isolation; <code>--via cargo</code> covers unsupported Cargo surfaces.</span></li>
+          <li><b>01</b><span><strong>Native <code>xqua lint</code>, <code>fix</code>, <code>metadata</code>, <code>rustc</code> &amp; <code>artifacts[]</code></strong>: canonical <code>xqua lint</code> (<code>clippy</code> alias), <code>--exclude</code>, <code>--manifest-path</code> with external path deps, <code>--target-dir</code> uplift, <code>--why-rerun</code>, and structured <code>artifacts[]</code> JSON reporting.</span></li>
+          <li><b>02</b><span><strong>Affected checks, custom profiles &amp; cross targets</strong>: <code>check|lint|test --affected</code> skip untouched crates; supports 5-tier cross-target <code>rustflags</code>, custom linkers, <code>Lto::Thin</code> + mixed <code>cdylib+rlib</code>/<code>staticlib+rlib</code> LTO, and <code>--target</code> WASM.</span></li>
+          <li><b>03</b><span><strong>Remote CAS, Linux offload &amp; sandboxed tools</strong>: four-transport zero-trust <code>RemoteCas</code>, self-hostable <code>xqua server</code>, opt-in <code>xqua remote exec</code> Linux offload (Landlock + <code>seccomp-trace-v1</code>), and sandboxed <code>xqua fmt</code> / <code>lock --update</code>.</span></li>
           <li><b>04</b><span><strong>Cargo-less toolchain adoption &amp; parallel sparse fetch</strong>: <code>xqua fetch</code> verifies dual SHA-256 hashes and publishes CAS trees concurrently; <code>xqua toolchain resolve</code> adopts <code>bin/rustc</code> even without <code>bin/cargo</code>.</span></li>
           <li><b>05</b><span><strong>Live progress, diff compression &amp; bounded disk</strong>: pure-ASCII <code>--progress</code>, deduplicated cascade errors, <code>TestFailureDiff</code> summaries, and <code>[gc].budget_bytes</code> pruning via <code>xqua clean</code>.</span></li>
         </ul>
@@ -387,8 +387,8 @@ xqua clean --keep-latest 2          <span class="c"># trim old engine build gene
     <div class="trust" data-r>
       <div><span class="mono">platforms</span><span>Verified on Linux (<code>x86_64</code>, <code>aarch64</code>), macOS Apple Silicon (<code>aarch64</code>), and Windows (<code>x86_64</code> MSVC). Intel macOS unsupported.</span></div>
       <div><span class="mono">not native</span><span><code>[patch]</code>, <code>[replace]</code>, git deps, alternate registries, <code>--examples</code>, <code>--benches</code>, <code>dylib</code> roots, and <code>xqua clippy --fix</code> stay on <code>--via cargo</code>.</span></div>
-      <div><span class="mono">cross targets</span><span>Single <code>--target</code> works with <code>rust-lld</code> (including WASM) or host linkers; custom cross linkers stay on <code>--via cargo</code>.</span></div>
-      <div><span class="mono">sandboxing</span><span>Linux Landlock (<code>landlock-vN</code>) + <code>seccomp-trace-v1</code> two-phase <code>ReadPatch</code>; native macOS Seatbelt (<code>seatbelt-v1</code>); honest Windows Job Object fallback (<code>windows-restricted-v1</code>) failing closed under <code>require</code>.</span></div>
+      <div><span class="mono">cross targets</span><span>Supports target-scoped <code>rustflags</code>, custom linkers (<code>linker_id</code>), WASM, <code>Lto::Thin</code>, mixed <code>cdylib+rlib</code>/<code>staticlib+rlib</code>, and <code>xqua rustc</code>; Android/iOS archive assembly stays on <code>--via cargo</code>.</span></div>
+      <div><span class="mono">sandboxing</span><span>Linux Landlock (<code>landlock-vN</code>) + <code>seccomp-trace-v1</code> two-phase <code>ReadPatch</code>; native macOS Seatbelt (<code>seatbelt-v1</code>); hardened Windows restricted-token + Job fallback (<code>windows-restricted-v2</code>) failing closed under <code>require</code>.</span></div>
     </div>
   </div>
   <div class="rule-note mono"><span>No performance numbers on this page</span><span>Promotional benchmarks await bare-metal Linux</span></div>
@@ -523,15 +523,15 @@ xqua clean --keep-latest 2          <span class="c"># trim old engine build gene
   <div class="sec-body">
     <div class="cards3">
       <article data-r>
-        <span class="mono">wave 3b · planned (v0.5.1)</span>
-        <h3><code>xqua server</code>, <code>remote</code> &amp; cross-targets.</h3>
-        <p>Add 4-transport remote CAS + self-hostable <code>xqua server</code>, <code>xqua remote</code> Linux offload + Windows sandbox hardening, target-scoped <code>rustflags</code>/WASM + LTO, native <code>xqua metadata</code>, cross-linkers, and <code>--target-dir</code>.</p>
+        <span class="mono">wave 3c · planned (v0.5.2)</span>
+        <h3><code>affected-live</code> test caching &amp; quarantine.</h3>
+        <p>Add content-addressed <code>TestResultRecord</code> caching gated by <code>seccomp-trace-v1</code> impurity sensing, opt-in flake quarantine, honest <code>EvidenceBody.proof</code> split, and built-in <code>-- &lt;filter&gt;</code> binary pruning.</p>
         <span class="chip a">planned · not shipped</span>
       </article>
       <article data-r style="--d:100ms">
         <span class="mono">wave 3c · planned (v0.5.2)</span>
-        <h3><code>affected-live</code> &amp; <code>xqua &#123;test, sim, prove&#125;</code>.</h3>
-        <p>Add 4-pillar <code>affected-live</code> test caching with flake quarantine + <code>seccomp-trace-v1</code> impurity sensing, and <code>xqua prove</code> backed by CAS-cached fuzzing, simulation, and SMT/Lean 4 proofs.</p>
+        <h3><code>xqua &#123;test, sim, prove&#125;</code> correctness trio.</h3>
+        <p>Unify CAS-cached coverage and property fuzzing (with crash-to-test promotion), seeded deterministic simulation harnesses, and SMT/pinned Lean 4 formal contracts.</p>
         <span class="chip">planned · not shipped</span>
       </article>
       <article data-r style="--d:200ms">
