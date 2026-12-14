@@ -2679,26 +2679,25 @@ fn test_engine_refusals() {
         "conformance.nested_engine"
     );
     assert_eq!(
-        refused(&fx, &["build"], &[("RUSTFLAGS", "-Copt-level=1")]),
-        "conformance.rustflags"
+        refused(&fx, &["build"], &[("RUSTFLAGS", "-Zthreads=1")]),
+        "conformance.rustflags_refused"
     );
-    // cargo's env config that changes a host build and that the
-    // engine does not apply.
+    // Dangerous/invalid rustflags and empty linkers in env fail closed.
     for (name, value, code) in [
         (
             "CARGO_BUILD_RUSTFLAGS",
-            "-Copt-level=1",
-            "conformance.rustflags",
+            "-C extra_filename=-x",
+            "conformance.rustflags_refused",
         ),
         (
             "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
-            "-Copt-level=1",
-            "conformance.rustflags",
+            "@argfile",
+            "conformance.rustflags_refused",
         ),
         (
             "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
-            "cc",
-            "conformance.linker",
+            "",
+            "conformance.linker_refused",
         ),
         (
             "CARGO_PROFILE_DEV_OPT_LEVEL",
@@ -2752,8 +2751,8 @@ exit 0
     for (n, (file, text, code)) in [
         (
             "config.toml",
-            "[build]\nrustflags = [\"-Copt-level=1\"]\n".to_string(),
-            "conformance.rustflags",
+            "[build]\nrustflags = [\"-Zthreads=1\"]\n".to_string(),
+            "conformance.rustflags_refused",
         ),
         (
             "config.toml",
@@ -2762,13 +2761,13 @@ exit 0
         ),
         (
             "config.toml",
-            format!("{host_target}\nlinker = \"{decoy}\"\n"),
-            "conformance.linker",
+            format!("{host_target}\nlinker = \"\"\n"),
+            "conformance.config_refused",
         ),
         (
             "config.toml",
-            format!("{host_target}\nrustflags = [\"-Copt-level=1\"]\n"),
-            "conformance.rustflags",
+            format!("{host_target}\nrustflags = [\"--out-dir\", \"/tmp\"]\n"),
+            "conformance.rustflags_refused",
         ),
         (
             "config.toml",
@@ -2866,7 +2865,7 @@ exit 0
     with(
         "Cargo.toml",
         "",
-        "[workspace]\nresolver = \"2\"\nmembers = [\"app\", \"util\", \"sys\", \"pm\"]\n\n[profile.dev]\nlto = \"thin\"\n",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"app\", \"util\", \"sys\", \"pm\"]\n\n[profile.dev]\nlto = \"bogus\"\n",
         &["build"],
         "conformance.profile_key",
     );
@@ -2877,25 +2876,6 @@ exit 0
         &["build"],
         "conformance.target_kind",
     );
-    // One merged `util` unit reached as bitcode by the LTO bin and as object
-    // code by app's build script cannot be one rlib.
-    {
-        let app = fx.ws.join("app/Cargo.toml");
-        let saved = std::fs::read(&app).expect("app manifest");
-        edit(
-            "app/Cargo.toml",
-            "[dependencies]\n",
-            "[build-dependencies]\nutil = { path = \"../util\" }\n\n[dependencies]\n",
-        );
-        with(
-            "Cargo.toml",
-            "",
-            "[workspace]\nresolver = \"2\"\nmembers = [\"app\", \"util\", \"sys\", \"pm\"]\n\n[profile.dev]\nlto = true\n",
-            &["build"],
-            "conformance.lto_shape",
-        );
-        std::fs::write(&app, saved).expect("restore app");
-    }
     with(
         "util/Cargo.toml",
         "edition = \"2021\"\n",
@@ -2922,16 +2902,16 @@ exit 0
     with(
         ".cargo/config.toml",
         "",
-        "[target.x86_64-unknown-linux-gnu]\nlinker = \"cc\"\n",
+        "[target.x86_64-unknown-linux-gnu]\nlinker = \"\"\n",
         &["build"],
-        "conformance.linker",
+        "conformance.config_refused",
     );
     with(
         ".cargo/config.toml",
         "",
-        "[build]\nrustflags = [\"-Copt-level=1\"]\n",
+        "[build]\nrustflags = [\"-Cincremental=/tmp\"]\n",
         &["build"],
-        "conformance.rustflags",
+        "conformance.rustflags_refused",
     );
     with(
         ".cargo/config.toml",
@@ -4028,14 +4008,21 @@ lto = true
     assert_eq!(bad.status.code(), Some(2), "{}", stderr(&bad));
     assert_eq!(error_code(&bad), "conformance.target_kind");
 
-    // Mixed cdylib+rlib with LTO=true is refused with conformance.lto_shape.
+    // Mixed cdylib+rlib with LTO=true succeeds and uplifts libmixed_cdy.so.
     let mixed_lto = xqua(
         &home,
         &ws,
         &["build", "-p", "mixed_cdy", "--profile", "lto_rel", "--json"],
     );
-    assert_eq!(mixed_lto.status.code(), Some(2), "{}", stderr(&mixed_lto));
-    assert_eq!(error_code(&mixed_lto), "conformance.lto_shape");
+    ok(&mixed_lto, "build -p mixed_cdy --profile lto_rel");
+    assert!(ws.join("target/lto_rel/libmixed_cdy.so").is_file());
+    assert!(
+        json(&mixed_lto)["data"]["artifacts"]
+            .as_array()
+            .expect("mixed lto artifacts")
+            .iter()
+            .any(|a| a["kind"] == "cdylib" && a["profile"] == "lto_rel")
+    );
 }
 
 #[test]
