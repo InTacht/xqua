@@ -752,7 +752,7 @@ pub(crate) fn digest_user_linker_inputs(
     ))))
 }
 
-const EXACT_CROSS_ENV_KEYS: [&str; 37] = [
+const EXACT_CROSS_ENV_KEYS: [&str; 28] = [
     "CC",
     "CXX",
     "AR",
@@ -781,18 +781,9 @@ const EXACT_CROSS_ENV_KEYS: [&str; 37] = [
     "PKG_CONFIG_LIBDIR",
     "PKG_CONFIG_SYSROOT_DIR",
     "PKG_CONFIG_ALLOW_CROSS",
-    "PKG_CONFIG_ALL_STATIC",
-    "SDKROOT",
-    "DEVELOPER_DIR",
-    "MACOSX_DEPLOYMENT_TARGET",
-    "IPHONEOS_DEPLOYMENT_TARGET",
-    "TVOS_DEPLOYMENT_TARGET",
-    "WATCHOS_DEPLOYMENT_TARGET",
-    "XROS_DEPLOYMENT_TARGET",
-    "ANDROID_NDK_HOME",
 ];
 
-const EXTRA_EXACT_CROSS_ENV_KEY: &str = "ANDROID_NDK_ROOT";
+const EXTRA_EXACT_CROSS_ENV_KEY: &str = "PKG_CONFIG_ALL_STATIC";
 
 const SUFFIXED_CROSS_ENV_PREFIXES: [&str; 14] = [
     "CC_",
@@ -817,6 +808,22 @@ fn is_cross_env_key(name: &str, host_triple: &str, target_triple: &str) -> bool 
     } else {
         std::borrow::Cow::Borrowed(name)
     };
+    match key.as_ref() {
+        "ANDROID_NDK_HOME" | "ANDROID_NDK_ROOT" => {
+            return target_triple.contains("android");
+        }
+        "IPHONEOS_DEPLOYMENT_TARGET" => return target_triple.contains("-apple-ios"),
+        "TVOS_DEPLOYMENT_TARGET" => return target_triple.contains("-apple-tvos"),
+        "WATCHOS_DEPLOYMENT_TARGET" => return target_triple.contains("-apple-watchos"),
+        "XROS_DEPLOYMENT_TARGET" => {
+            return target_triple.contains("-apple-xros")
+                || target_triple.contains("-apple-visionos");
+        }
+        "SDKROOT" | "DEVELOPER_DIR" | "MACOSX_DEPLOYMENT_TARGET" => {
+            return host_triple.contains("apple") || target_triple.contains("apple");
+        }
+        _ => {}
+    }
     if EXACT_CROSS_ENV_KEYS.contains(&key.as_ref()) || key.as_ref() == EXTRA_EXACT_CROSS_ENV_KEY {
         return true;
     }
@@ -1669,5 +1676,52 @@ mod tests {
         let canon_inc = canonicalize_simplified(&ext_inc).unwrap();
         assert!(cross_roots.contains(&canon_sysroot), "{cross_roots:?}");
         assert!(cross_roots.contains(&canon_inc), "{cross_roots:?}");
+
+        // Target-scoped platform SDK vars must NOT leak into unrelated host targets
+        // (e.g. GitHub ubuntu-24.04 ANDROID_NDK_HOME / ANDROID_NDK_ROOT on Linux builds).
+        let platform_env = BTreeMap::from([
+            ("ANDROID_NDK_HOME".to_string(), "/ndk".to_string()),
+            ("ANDROID_NDK_ROOT".to_string(), "/ndk-root".to_string()),
+            ("IPHONEOS_DEPLOYMENT_TARGET".to_string(), "15.0".to_string()),
+            ("SDKROOT".to_string(), "/sdk".to_string()),
+        ]);
+        assert!(
+            collect_cross_script_env(
+                Purpose::Dev,
+                &platform_env,
+                "x86_64-unknown-linux-gnu",
+                "x86_64-unknown-linux-gnu",
+            )
+            .is_empty()
+        );
+        let android = collect_cross_script_env(
+            Purpose::Dev,
+            &platform_env,
+            "x86_64-unknown-linux-gnu",
+            "aarch64-linux-android",
+        );
+        assert_eq!(
+            android.get("ANDROID_NDK_HOME").map(String::as_str),
+            Some("/ndk")
+        );
+        assert_eq!(
+            android.get("ANDROID_NDK_ROOT").map(String::as_str),
+            Some("/ndk-root")
+        );
+        assert!(!android.contains_key("IPHONEOS_DEPLOYMENT_TARGET"));
+        assert!(!android.contains_key("SDKROOT"));
+
+        let ios = collect_cross_script_env(
+            Purpose::Dev,
+            &platform_env,
+            "aarch64-apple-darwin",
+            "aarch64-apple-ios",
+        );
+        assert_eq!(
+            ios.get("IPHONEOS_DEPLOYMENT_TARGET").map(String::as_str),
+            Some("15.0")
+        );
+        assert_eq!(ios.get("SDKROOT").map(String::as_str), Some("/sdk"));
+        assert!(!ios.contains_key("ANDROID_NDK_HOME"));
     }
 }
