@@ -1,15 +1,18 @@
 //! The bridge argv: `xqua <sub> --via cargo [CARGO_ARG...]`, and the caller
 //! cargo argument refusals.
 
+use std::path::{Path, PathBuf};
+
 use xqua_os::{Error, Result};
 
-use crate::Sub;
+use crate::{Sub, target_dir::validate_target_dir_raw};
 
 /// A parsed bridge invocation. Built only by [`parse_bridge_argv`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BridgeArgs {
     sub: Sub,
     cargo_args: Vec<String>,
+    target_dir: Option<PathBuf>,
 }
 
 impl BridgeArgs {
@@ -22,6 +25,33 @@ impl BridgeArgs {
     pub fn cargo_args(&self) -> &[String] {
         &self.cargo_args
     }
+
+    /// The `--target-dir` argument value when present before `--`.
+    pub fn target_dir(&self) -> Option<&Path> {
+        self.target_dir.as_deref()
+    }
+}
+
+fn extract_target_dir(args: &[String]) -> Option<PathBuf> {
+    let mut index = 0;
+    while index < args.len() {
+        let token = args[index].as_str();
+        if token == "--" {
+            break;
+        }
+        if token == "--target-dir" {
+            let next = args.get(index + 1).map(String::as_str)?;
+            if next == "--" {
+                return None;
+            }
+            return validate_target_dir_raw(next).ok();
+        }
+        if let Some(raw) = token.strip_prefix("--target-dir=") {
+            return validate_target_dir_raw(raw).ok();
+        }
+        index += 1;
+    }
+    None
 }
 
 fn unsupported() -> Error {
@@ -98,9 +128,12 @@ pub fn parse_bridge_argv(argv: &[String]) -> Result<Option<BridgeArgs>> {
     if !before.is_empty() {
         return Err(unsupported());
     }
+    let cargo_args = argv.get(rest..).unwrap_or(&[]).to_vec();
+    let target_dir = extract_target_dir(&cargo_args);
     Ok(Some(BridgeArgs {
         sub,
-        cargo_args: argv.get(rest..).unwrap_or(&[]).to_vec(),
+        cargo_args,
+        target_dir,
     }))
 }
 
@@ -111,6 +144,8 @@ pub(crate) struct CargoArgs {
     pub(crate) passed: Vec<String>,
     /// The single `--target` value, when present.
     pub(crate) target: Option<String>,
+    /// The single `--target-dir` value, stripped from `passed`.
+    pub(crate) target_dir: Option<PathBuf>,
 }
 
 fn refused(form: &str) -> Error {
@@ -123,9 +158,10 @@ fn refused(form: &str) -> Error {
 /// Apply the argv refusals. Scanning stops at the first literal `--`; that
 /// token and everything after it reach cargo unchanged.
 pub(crate) fn check_cargo_args(args: &[String]) -> Result<CargoArgs> {
-    const VALUED: [&str; 3] = ["--config", "--target-dir", "--manifest-path"];
+    const VALUED: [&str; 2] = ["--config", "--manifest-path"];
     let mut passed = Vec::new();
     let mut target: Option<String> = None;
+    let mut target_dir: Option<PathBuf> = None;
     let mut index = 0;
     while index < args.len() {
         let token = args[index].as_str();
@@ -135,6 +171,29 @@ pub(crate) fn check_cargo_args(args: &[String]) -> Result<CargoArgs> {
         }
         if token == "--why-rerun" || token.starts_with("--why-rerun=") {
             return Err(refused("--why-rerun"));
+        }
+        if token == "--target-dir" {
+            let next = args
+                .get(index + 1)
+                .map(String::as_str)
+                .filter(|v| *v != "--")
+                .ok_or_else(|| refused("--target-dir without a value"))?;
+            let path = validate_target_dir_raw(next)?;
+            if target_dir.is_some() {
+                return Err(refused("a second --target-dir"));
+            }
+            target_dir = Some(path);
+            index += 2;
+            continue;
+        }
+        if let Some(raw) = token.strip_prefix("--target-dir=") {
+            let path = validate_target_dir_raw(raw)?;
+            if target_dir.is_some() {
+                return Err(refused("a second --target-dir"));
+            }
+            target_dir = Some(path);
+            index += 1;
+            continue;
         }
         for option in VALUED {
             if token == option {
@@ -184,7 +243,11 @@ pub(crate) fn check_cargo_args(args: &[String]) -> Result<CargoArgs> {
             target = Some(value);
         }
     }
-    Ok(CargoArgs { passed, target })
+    Ok(CargoArgs {
+        passed,
+        target,
+        target_dir,
+    })
 }
 
 #[cfg(test)]

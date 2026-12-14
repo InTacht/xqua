@@ -20,7 +20,12 @@ use xqua_fetch::LockedTree;
 use xqua_home::Home;
 use xqua_os::{Error, Host, Result};
 
-use crate::{BridgeArgs, BridgeContext, Purpose, Sub, argv::check_cargo_args, config::ConfigFile};
+use crate::{
+    BridgeArgs, BridgeContext, Purpose, Sub,
+    argv::check_cargo_args,
+    config::ConfigFile,
+    target_dir::{TargetDirEnv, TargetDirRequest, TargetDirSource, resolve_target_dir},
+};
 
 /// Everything a bridge run needs, resolved and refused before any lock.
 #[derive(Clone, Debug)]
@@ -61,8 +66,10 @@ pub struct Plan {
     pub build_dir: PathBuf,
     /// `<home>/build/vendor/dirs/<vendor_id>`.
     pub vendor_dir: PathBuf,
-    /// `<root>/target`.
+    /// Resolved effective target directory.
     pub target_dir: PathBuf,
+    /// How `target_dir` was resolved.
+    pub target_dir_source: TargetDirSource,
     /// `CARGO_BUILD_JOBS`.
     pub jobs: u32,
     /// True when `xqua.lock` has no pin for this host.
@@ -89,6 +96,21 @@ pub fn plan(
     ctx: &BridgeContext,
     args: &BridgeArgs,
 ) -> Result<Plan> {
+    let caller_cwd = ctx.root.join(ctx.cwd_rel.as_str());
+    plan_with_cwd(host, home, cas, ctx, args, &caller_cwd)
+}
+
+/// Plan one bridge run with an explicit caller working directory (used for
+/// relative `--target-dir` and `CARGO_TARGET_DIR` in Dev runs; ignored in
+/// `Purpose::Gate`, which always anchors at `canon(ctx.root)`).
+pub fn plan_with_cwd(
+    host: &Host<'_>,
+    home: &Home,
+    cas: &Cas<'_>,
+    ctx: &BridgeContext,
+    args: &BridgeArgs,
+    caller_cwd: &Path,
+) -> Result<Plan> {
     // 1. Nesting: refused before anything else, including any lock.
     if std::env::var_os(IN_ACTION_ENV).is_some() {
         return Err(Error::operational(
@@ -98,7 +120,28 @@ pub fn plan(
             ),
         ));
     }
-    let inputs = plan_inputs(host, home, cas, ctx)?;
+    let canon_ctx_root = canon_simplified(host, &ctx.root).map_err(|e| {
+        Error::operational(
+            "conformance.external_path_dependency",
+            format!("{} cannot be resolved: {e}", ctx.root.display()),
+        )
+    })?;
+    let effective_cwd = match ctx.purpose {
+        Purpose::Gate => canon_ctx_root,
+        Purpose::Dev => caller_cwd.to_path_buf(),
+    };
+    let inputs = plan_inputs_with_options(
+        host,
+        home,
+        cas,
+        ctx,
+        None,
+        &PlanOptions {
+            manifest_path: None,
+            path_policy: PathPolicy::strict_bridge(),
+            caller_cwd: Some(effective_cwd.clone()),
+        },
+    )?;
 
     // 6. Caller argv.
     let cargo_args = check_cargo_args(args.cargo_args())?;
@@ -119,6 +162,32 @@ pub fn plan(
         configs,
         ..
     } = inputs;
+
+    let mut caller_env = BTreeMap::new();
+    if ctx.purpose == Purpose::Dev {
+        for (name, value) in std::env::vars_os() {
+            if let (Ok(name), Ok(value)) = (name.into_string(), value.into_string()) {
+                xqua_os::env_upsert(&mut caller_env, &name, value);
+            }
+        }
+    }
+    let resolved_target = resolve_target_dir(
+        host,
+        &TargetDirRequest {
+            cli_target_dir: cargo_args.target_dir.as_deref(),
+            env: TargetDirEnv::for_purpose(ctx.purpose, &caller_env),
+            configs: &configs,
+            caller_cwd: &effective_cwd,
+            workspace_root: &workspace_root,
+            ctx_root: &ctx.root,
+            home_root: home.root(),
+            policy: PathPolicy::strict_bridge(),
+            in_session_or_gate: ctx.session.is_some() || ctx.purpose == Purpose::Gate,
+        },
+    )?;
+    let target_dir = resolved_target.path().to_path_buf();
+    let target_dir_source = resolved_target.source();
+
     let cargo_bin = toolchain.cargo.as_ref().ok_or_else(|| {
         Error::operational(
             "toolchain.component_missing",
@@ -138,7 +207,6 @@ pub fn plan(
         &flags_digest,
     );
     let build_dir = home.path("build/cargo/dirs").join(&buildkey);
-    let target_dir = ctx.root.join("target");
 
     let mut path_packages = BTreeSet::new();
     let mut packages = BTreeMap::new();
@@ -211,8 +279,9 @@ pub fn plan(
         }
         _ => None,
     };
-    env.insert("CARGO_HOME".to_string(), path_text(&cargo_home));
-    env.insert("CARGO_TARGET_DIR".to_string(), path_text(&target_dir));
+    xqua_os::env_upsert(&mut env, "CARGO_HOME", path_text(&cargo_home));
+    xqua_os::env_upsert(&mut env, "CARGO_TARGET_DIR", path_text(&target_dir));
+    xqua_os::env_remove(&mut env, "CARGO_BUILD_TARGET_DIR");
     env.insert("CARGO_BUILD_BUILD_DIR".to_string(), path_text(&build_dir));
     env.insert("CARGO_NET_OFFLINE".to_string(), "true".to_string());
     env.insert("CARGO_BUILD_JOBS".to_string(), jobs.to_string());
@@ -256,6 +325,7 @@ pub fn plan(
         build_dir,
         vendor_dir,
         target_dir,
+        target_dir_source,
         jobs,
         unpinned,
         clippy,
@@ -337,6 +407,10 @@ pub struct PlanOptions {
     pub manifest_path: Option<PathBuf>,
     /// Containment policy for workspace and transitive path dependencies.
     pub path_policy: PathPolicy,
+    /// Actual caller working directory (used for relative `--target-dir` and
+    /// `CARGO_TARGET_DIR` when `--manifest-path` anchors `ctx.cwd_rel` elsewhere).
+    /// In `Purpose::Gate`, ignored (gates always anchor at `canon(ctx.root)`).
+    pub caller_cwd: Option<PathBuf>,
 }
 
 /// Planning steps 2 to 5, 7, and 8: lock, workspace, path roots, config scan,
@@ -497,7 +571,12 @@ pub fn plan_inputs_with_options(
 
     // 5. Config scan.
     let cargo_home = home.path("build/cargo-homes").join(&ctx.checkout_id);
-    let configs = crate::config::scan(host, &config_scan_dir, &cargo_home)?;
+    let scan_home = match ctx.purpose {
+        Purpose::Gate => None,
+        Purpose::Dev => Some(cargo_home.as_path()),
+    };
+    let configs =
+        crate::config::scan_bounded(host, &config_scan_dir, containment_ceiling, scan_home)?;
 
     // 7. Bounded toolchain & `xqua.lock` discovery.
     // A gate probes once per run; a dev run replays the last probe while the

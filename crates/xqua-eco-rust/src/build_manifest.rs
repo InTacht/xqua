@@ -326,7 +326,7 @@ pub struct ProfileToml {
     pub package: BTreeMap<String, ProfileToml>,
 }
 
-fn parse_error(path: &Path, why: impl std::fmt::Display) -> Error {
+pub(crate) fn parse_error(path: &Path, why: impl std::fmt::Display) -> Error {
     Error::operational("manifest.parse", format!("{}: {why}", path.display()))
 }
 
@@ -337,11 +337,11 @@ fn profile_refused(why: impl std::fmt::Display) -> Error {
     )
 }
 
-fn as_table(item: Option<&Item>) -> Option<&dyn TableLike> {
+pub(crate) fn as_table(item: Option<&Item>) -> Option<&dyn TableLike> {
     item.and_then(Item::as_table_like)
 }
 
-fn string_list(item: &Item, path: &Path, what: &str) -> Result<Vec<String>> {
+pub(crate) fn string_list(item: &Item, path: &Path, what: &str) -> Result<Vec<String>> {
     let array = item
         .as_array()
         .ok_or_else(|| parse_error(path, format!("{what} must be an array of strings")))?;
@@ -397,21 +397,21 @@ pub fn relative_to(from: &Path, to: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
-fn path_text(path: &Path) -> String {
+pub(crate) fn path_text(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
 /// What one manifest inherits from its workspace root.
-struct Root<'a> {
-    dir: &'a Path,
-    package: Option<&'a dyn TableLike>,
-    dependencies: Option<&'a dyn TableLike>,
-    lints: Option<&'a dyn TableLike>,
+pub(crate) struct Root<'a> {
+    pub(crate) dir: &'a Path,
+    pub(crate) package: Option<&'a dyn TableLike>,
+    pub(crate) dependencies: Option<&'a dyn TableLike>,
+    pub(crate) lints: Option<&'a dyn TableLike>,
 }
 
 /// A `[package]` value, either its own or inherited through
 /// `<key>.workspace = true`; `true` in the pair means inherited.
-fn package_item<'a>(
+pub(crate) fn package_item<'a>(
     package: &'a dyn TableLike,
     key: &str,
     root: Option<&Root<'a>>,
@@ -435,7 +435,7 @@ fn package_item<'a>(
     Ok(Some((inherited, true)))
 }
 
-fn package_string(
+pub(crate) fn package_string(
     package: &dyn TableLike,
     key: &str,
     root: Option<&Root<'_>>,
@@ -461,13 +461,20 @@ pub fn parse_build_manifest(
     parse_build_manifest_with_root(host, path, workspace.map(|ws| ws.manifest_path.as_path()))
 }
 
-/// Parse one package manifest with optional workspace-root manifest path for
-/// inheritance, avoiding loading unrelated sibling members of external workspaces.
-pub fn parse_build_manifest_with_root(
+pub(crate) struct LoadedDocs {
+    pub(crate) manifest_path: PathBuf,
+    pub(crate) dir: PathBuf,
+    pub(crate) doc: DocumentMut,
+    pub(crate) root_dir: PathBuf,
+    pub(crate) root_doc: Option<DocumentMut>,
+    pub(crate) has_ws_manifest: bool,
+}
+
+pub(crate) fn load_manifest_docs(
     host: &Host<'_>,
     path: &Path,
     workspace_root_manifest: Option<&Path>,
-) -> Result<BuildManifest> {
+) -> Result<LoadedDocs> {
     let manifest_path = normalize(path);
     let dir = manifest_path
         .parent()
@@ -486,18 +493,51 @@ pub fn parse_build_manifest_with_root(
             .unwrap_or_else(|| PathBuf::from(".")),
         None => dir.clone(),
     };
-    let root_source: Option<&DocumentMut> = match (&root_doc, &ws_manifest) {
+    Ok(LoadedDocs {
+        manifest_path,
+        dir,
+        doc,
+        root_dir,
+        root_doc,
+        has_ws_manifest: ws_manifest.is_some(),
+    })
+}
+
+pub(crate) fn root_from_docs<'a>(docs: &'a LoadedDocs) -> Option<Root<'a>> {
+    let root_source: Option<&DocumentMut> = match (&docs.root_doc, docs.has_ws_manifest) {
         (Some(root), _) => Some(root),
-        (None, Some(_)) => Some(&doc),
-        (None, None) => doc.get("workspace").map(|_| &doc),
+        (None, true) => Some(&docs.doc),
+        (None, false) => docs.doc.get("workspace").map(|_| &docs.doc),
     };
     let ws_table = root_source.and_then(|root| as_table(root.get("workspace")));
-    let root = ws_table.map(|ws| Root {
-        dir: &root_dir,
+    ws_table.map(|ws| Root {
+        dir: &docs.root_dir,
         package: as_table(ws.get("package")),
         dependencies: as_table(ws.get("dependencies")),
         lints: as_table(ws.get("lints")),
-    });
+    })
+}
+
+/// Parse one package manifest with optional workspace-root manifest path for
+/// inheritance, avoiding loading unrelated sibling members of external workspaces.
+pub fn parse_build_manifest_with_root(
+    host: &Host<'_>,
+    path: &Path,
+    workspace_root_manifest: Option<&Path>,
+) -> Result<BuildManifest> {
+    let docs = load_manifest_docs(host, path, workspace_root_manifest)?;
+    parse_build_manifest_from_docs(host, &docs)
+}
+
+pub(crate) fn parse_build_manifest_from_docs(
+    host: &Host<'_>,
+    docs: &LoadedDocs,
+) -> Result<BuildManifest> {
+    let manifest_path = docs.manifest_path.clone();
+    let dir = docs.dir.clone();
+    let doc = &docs.doc;
+    let root_dir = &docs.root_dir;
+    let root = root_from_docs(docs);
     let root = root.as_ref();
 
     let package = as_table(doc.get("package"))
@@ -565,7 +605,7 @@ pub fn parse_build_manifest_with_root(
             (None, Some(false)) => String::new(),
             (None, Some(true)) => {
                 if inherited {
-                    let found = infer_readme(host, &root_dir);
+                    let found = infer_readme(host, root_dir);
                     if found.is_empty() {
                         found
                     } else {
@@ -586,14 +626,14 @@ pub fn parse_build_manifest_with_root(
     };
     fields.insert("README".to_string(), readme);
 
-    let deps = parse_deps(&doc, &dir, root, &manifest_path)?;
-    let mut features = parse_features(&doc, &manifest_path)?;
+    let deps = parse_deps(doc, &dir, root, &manifest_path)?;
+    let mut features = parse_features(doc, &manifest_path)?;
     add_implicit_features(&mut features, &deps);
-    let (lints, check_cfg) = parse_lints(&doc, root, &manifest_path)?;
+    let (lints, check_cfg) = parse_lints(doc, root, &manifest_path)?;
     let build = parse_build_script(host, package, &dir, &manifest_path)?;
-    let lib = parse_lib(host, &doc, package, &name, &edition, &dir, &manifest_path)?;
-    let bins = parse_bins(host, &doc, package, &name, &edition, &dir, &manifest_path)?;
-    let tests = parse_tests(host, &doc, package, &edition, &dir, &manifest_path)?;
+    let lib = parse_lib(host, doc, package, &name, &edition, &dir, &manifest_path)?;
+    let bins = parse_bins(host, doc, package, &name, &edition, &dir, &manifest_path)?;
+    let tests = parse_tests(host, doc, package, &edition, &dir, &manifest_path)?;
 
     Ok(BuildManifest {
         name,
@@ -615,11 +655,11 @@ pub fn parse_build_manifest_with_root(
     })
 }
 
-fn exists_file(host: &Host<'_>, path: &Path) -> bool {
+pub(crate) fn exists_file(host: &Host<'_>, path: &Path) -> bool {
     host.fs.metadata(path).is_ok_and(|meta| !meta.is_dir)
 }
 
-fn exists_dir(host: &Host<'_>, path: &Path) -> bool {
+pub(crate) fn exists_dir(host: &Host<'_>, path: &Path) -> bool {
     host.fs.metadata(path).is_ok_and(|meta| meta.is_dir)
 }
 
@@ -660,7 +700,12 @@ fn bool_key(table: &dyn TableLike, keys: &[&str]) -> Option<bool> {
         .and_then(Item::as_bool)
 }
 
-fn bool_or_true(table: Option<&dyn TableLike>, key: &str, path: &Path, what: &str) -> Result<bool> {
+pub(crate) fn bool_or_true(
+    table: Option<&dyn TableLike>,
+    key: &str,
+    path: &Path,
+    what: &str,
+) -> Result<bool> {
     match table.and_then(|t| t.get(key)) {
         None => Ok(true),
         Some(item) => item
@@ -669,7 +714,7 @@ fn bool_or_true(table: Option<&dyn TableLike>, key: &str, path: &Path, what: &st
     }
 }
 
-fn array_of_tables<'a>(
+pub(crate) fn array_of_tables<'a>(
     doc: &'a DocumentMut,
     key: &str,
     path: &Path,

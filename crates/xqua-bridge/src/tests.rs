@@ -213,8 +213,10 @@ fn test_bridge_arg_refusals() {
     for refused in [
         s(&["--config", "build.jobs=1"]),
         s(&["--config=build.jobs=1"]),
-        s(&["--target-dir", "/x"]),
-        s(&["--target-dir=/x"]),
+        s(&["--target-dir", "a", "--target-dir", "b"]),
+        s(&["--target-dir=a", "--target-dir", "b"]),
+        s(&["--target-dir"]),
+        s(&["--target-dir", "--", "--nocapture"]),
         s(&["--manifest-path", "Cargo.toml"]),
         s(&["--manifest-path=Cargo.toml"]),
         s(&["-Zunstable-options"]),
@@ -232,6 +234,34 @@ fn test_bridge_arg_refusals() {
         assert_eq!(error.code, "conformance.argv_refused", "{refused:?}");
         assert_eq!(error.exit, 2);
     }
+    for invalid_td in [
+        s(&["--target-dir", ""]),
+        s(&["--target-dir="]),
+        s(&["--target-dir=a\0b"]),
+    ] {
+        let error = check_cargo_args(&invalid_td).expect_err(&format!("{invalid_td:?} must fail"));
+        assert_eq!(error.code, "target_dir.path_invalid", "{invalid_td:?}");
+        assert_eq!(error.exit, 1);
+    }
+    let td_stripped = check_cargo_args(&s(&["--release", "--target-dir", "out/td", "--", "-v"]))
+        .expect("target-dir accepted and stripped");
+    assert_eq!(td_stripped.target_dir.as_deref(), Some(Path::new("out/td")));
+    assert_eq!(td_stripped.passed, s(&["--release", "--", "-v"]));
+    let td_eq = check_cargo_args(&s(&["--target-dir=/abs/td"])).expect("target-dir= accepted");
+    assert_eq!(td_eq.target_dir.as_deref(), Some(Path::new("/abs/td")));
+    assert!(td_eq.passed.is_empty());
+
+    let parsed_td = parse_bridge_argv(&s(&[
+        "xqua",
+        "build",
+        "--via",
+        "cargo",
+        "--target-dir",
+        "custom-td",
+    ]))
+    .expect("parse")
+    .expect("bridge");
+    assert_eq!(parsed_td.target_dir(), Some(Path::new("custom-td")));
     // After `--`, every form reaches cargo unchanged.
     let after = s(&[
         "-p",
@@ -390,7 +420,7 @@ fn test_bridge_config_refused() {
                 cargo_dir.join("config")
             };
             std::fs::write(&file, text).expect("config");
-            let error = config::scan(&host, &worktree, &cargo_home)
+            let error = config::scan_for_dir(&host, &worktree, Some(&cargo_home))
                 .expect_err(&format!("{place}: {key} must refuse"));
             assert_eq!(error.code, "conformance.config_refused", "{place}: {key}");
             assert_eq!(error.exit, 2);
@@ -414,7 +444,8 @@ fn test_bridge_config_refused() {
          [profile.dev]\nopt-level = 1\n",
     )
     .expect("multi-target config");
-    let found = config::scan(&host, &worktree, &cargo_home).expect("multi-target config passes");
+    let found = config::scan_for_dir(&host, &worktree, Some(&cargo_home))
+        .expect("multi-target config passes");
     assert_eq!(found.len(), 1);
     assert_eq!(
         found[0].linkers,
@@ -1460,6 +1491,7 @@ fn fake_plan(home: &Home, root: &Path, buildkey: &str, purpose: Purpose) -> Plan
         build_dir: home.path("build/cargo/dirs").join(buildkey),
         vendor_dir: vendor::dir(home, VID),
         target_dir: root.join("target"),
+        target_dir_source: crate::TargetDirSource::WorkspaceDefault,
         jobs: 1,
         unpinned: false,
         clippy: None,
@@ -2273,6 +2305,7 @@ fn test_path_policy_for_native_and_prelock_containment() {
         &PlanOptions {
             manifest_path: Some(gpui.join("Cargo.toml")),
             path_policy: PathPolicy::StrictWorkspace,
+            caller_cwd: None,
         },
     )
     .expect_err("strict refuses manifest_path");
@@ -2289,6 +2322,7 @@ fn test_path_policy_for_native_and_prelock_containment() {
         &PlanOptions {
             manifest_path: Some(outside.join("Cargo.toml")),
             path_policy: PathPolicy::ContainmentRoot,
+            caller_cwd: None,
         },
     )
     .expect_err("containment refuses outside manifest_path");
@@ -2342,6 +2376,7 @@ fn test_path_policy_for_native_and_prelock_containment() {
         &PlanOptions {
             manifest_path: Some(esc_ws_dir.join("Cargo.toml")),
             path_policy: PathPolicy::ContainmentRoot,
+            caller_cwd: None,
         },
     )
     .expect_err("escaping transitive dep refused before validate_lock");
@@ -2362,4 +2397,322 @@ fn test_path_policy_for_native_and_prelock_containment() {
     assert!(
         plan_cache::load_for_target_at(&host, &home, &gpui, xqua_eco_rust::HOST_TRIPLE).is_none()
     );
+}
+
+#[test]
+fn test_target_dir_config_precedence_and_safety() {
+    use crate::target_dir::{
+        TargetDirEnv, TargetDirRequest, TargetDirSource, resolve_target_dir,
+        validate_target_dir_chain,
+    };
+
+    let dir = scratch("target-dir-unit");
+    let host = real_host();
+    let ws = dir.join("ws");
+    let sub = ws.join("crates/gpui");
+    let cargo_home = dir.join("cargo-home");
+    let absent_home = dir.join("absent-xqua-home");
+    std::fs::create_dir_all(ws.join(".cargo")).expect("mkdir");
+    std::fs::create_dir_all(sub.join(".cargo")).expect("mkdir");
+    std::fs::create_dir_all(&cargo_home).expect("mkdir");
+    std::fs::write(
+        ws.join(".cargo/config.toml"),
+        "[build]\ntarget-dir = \"ws-cfg-target\"\n",
+    )
+    .expect("write");
+    std::fs::write(
+        sub.join(".cargo/config.toml"),
+        "[build]\ntarget-dir = \"../../target\"\n",
+    )
+    .expect("write");
+    std::fs::write(
+        cargo_home.join("config.toml"),
+        "[build]\ntarget-dir = \"home-target\"\n",
+    )
+    .expect("write");
+
+    // Invalid [build].target-dir in config is refused with conformance.config_refused.
+    for bad in ["[build]\ntarget-dir = \"\"\n", "[build]\ntarget-dir = 42\n"] {
+        let err = config::check(&ws.join(".cargo/config.toml"), bad.as_bytes())
+            .expect_err("bad config target-dir");
+        assert_eq!(err.code, "conformance.config_refused");
+        assert_eq!(err.exit, 2);
+    }
+
+    // Config base fix: $CARGO_HOME/config.toml anchors relative paths at $CARGO_HOME.
+    let home_only = config::scan_cargo_home(&host, &cargo_home).expect("scan cargo home");
+    assert_eq!(home_only.len(), 1);
+    assert!(home_only[0].from_cargo_home);
+    assert_eq!(
+        home_only[0].target_dir.as_ref().expect("td").base,
+        std::fs::canonicalize(&cargo_home).expect("canon")
+    );
+
+    // Bounded config scan stops at ceiling.
+    let bounded = config::scan_bounded(&host, &sub, Some(&sub), None).expect("bounded");
+    assert_eq!(bounded.len(), 1);
+    assert_eq!(
+        bounded[0].target_dir.as_ref().expect("td").value,
+        "../../target"
+    );
+
+    let all_cfgs = config::scan_bounded(&host, &sub, None, Some(&cargo_home)).expect("all cfgs");
+    let caller_env = BTreeMap::from([
+        ("CARGO_TARGET_DIR".to_string(), "env-ctd".to_string()),
+        ("CARGO_BUILD_TARGET_DIR".to_string(), "env-cbtd".to_string()),
+    ]);
+
+    // 1. CLI wins over env + config + default.
+    let cli_res = resolve_target_dir(
+        &host,
+        &TargetDirRequest {
+            cli_target_dir: Some(Path::new("cli-td")),
+            env: TargetDirEnv::Dev(&caller_env),
+            configs: &all_cfgs,
+            caller_cwd: &ws,
+            workspace_root: &ws,
+            ctx_root: &ws,
+            home_root: &absent_home,
+            policy: PathPolicy::AllowExternalDeps,
+            in_session_or_gate: false,
+        },
+    )
+    .expect("cli");
+    assert_eq!(cli_res.source(), TargetDirSource::Cli);
+    assert_eq!(
+        cli_res.path(),
+        std::fs::canonicalize(&ws).unwrap().join("cli-td")
+    );
+
+    // 2. CARGO_TARGET_DIR beats CARGO_BUILD_TARGET_DIR.
+    let env_res = resolve_target_dir(
+        &host,
+        &TargetDirRequest {
+            cli_target_dir: None,
+            env: TargetDirEnv::Dev(&caller_env),
+            configs: &all_cfgs,
+            caller_cwd: &ws,
+            workspace_root: &ws,
+            ctx_root: &ws,
+            home_root: &absent_home,
+            policy: PathPolicy::AllowExternalDeps,
+            in_session_or_gate: false,
+        },
+    )
+    .expect("env ctd");
+    assert_eq!(env_res.source(), TargetDirSource::EnvCargoTargetDir);
+    assert_eq!(
+        env_res.path(),
+        std::fs::canonicalize(&ws).unwrap().join("env-ctd")
+    );
+
+    // 3. CARGO_BUILD_TARGET_DIR beats config.
+    let env_build_only =
+        BTreeMap::from([("CARGO_BUILD_TARGET_DIR".to_string(), "env-cbtd".to_string())]);
+    let cbtd_res = resolve_target_dir(
+        &host,
+        &TargetDirRequest {
+            cli_target_dir: None,
+            env: TargetDirEnv::Dev(&env_build_only),
+            configs: &all_cfgs,
+            caller_cwd: &ws,
+            workspace_root: &ws,
+            ctx_root: &ws,
+            home_root: &absent_home,
+            policy: PathPolicy::AllowExternalDeps,
+            in_session_or_gate: false,
+        },
+    )
+    .expect("env cbtd");
+    assert_eq!(cbtd_res.source(), TargetDirSource::EnvCargoBuildTargetDir);
+
+    // 4. Deepest config wins (`crates/gpui/.cargo/config.toml` `../../target` -> `<ws>/target`).
+    let cfg_res = resolve_target_dir(
+        &host,
+        &TargetDirRequest {
+            cli_target_dir: None,
+            env: TargetDirEnv::GateEmpty,
+            configs: &all_cfgs,
+            caller_cwd: &ws,
+            workspace_root: &ws,
+            ctx_root: &ws,
+            home_root: &absent_home,
+            policy: PathPolicy::ContainmentRoot,
+            in_session_or_gate: true,
+        },
+    )
+    .expect("cfg");
+    assert_eq!(cfg_res.source(), TargetDirSource::CargoConfig);
+    assert_eq!(
+        cfg_res.path(),
+        std::fs::canonicalize(&ws).unwrap().join("target")
+    );
+
+    // 5. Gate ignores ambient env and excludes $CARGO_HOME configs.
+    let home_cfg_only = config::scan_cargo_home(&host, &cargo_home).expect("home only");
+    let gate_res = resolve_target_dir(
+        &host,
+        &TargetDirRequest {
+            cli_target_dir: None,
+            env: TargetDirEnv::GateEmpty,
+            configs: &home_cfg_only,
+            caller_cwd: &ws,
+            workspace_root: &ws,
+            ctx_root: &ws,
+            home_root: &absent_home,
+            policy: PathPolicy::ContainmentRoot,
+            in_session_or_gate: true,
+        },
+    )
+    .expect("gate ignores cargo home config");
+    assert_eq!(gate_res.source(), TargetDirSource::WorkspaceDefault);
+
+    // 6. Unsafe root checks (including absent home_root).
+    for unsafe_path in [
+        Path::new("."),
+        Path::new(".."),
+        absent_home.as_path(),
+        &absent_home.join("sub"),
+    ] {
+        let err = resolve_target_dir(
+            &host,
+            &TargetDirRequest {
+                cli_target_dir: Some(unsafe_path),
+                env: TargetDirEnv::GateEmpty,
+                configs: &[],
+                caller_cwd: &ws,
+                workspace_root: &ws,
+                ctx_root: &ws,
+                home_root: &absent_home,
+                policy: PathPolicy::AllowExternalDeps,
+                in_session_or_gate: false,
+            },
+        )
+        .expect_err(&format!("{unsafe_path:?} must fail unsafe_root"));
+        assert_eq!(err.code, "target_dir.unsafe_root", "{unsafe_path:?}");
+        assert_eq!(err.exit, 2);
+    }
+
+    // 7. Containment outside ctx_root in session/gate.
+    let outside_err = resolve_target_dir(
+        &host,
+        &TargetDirRequest {
+            cli_target_dir: Some(Path::new("../outside-target")),
+            env: TargetDirEnv::GateEmpty,
+            configs: &[],
+            caller_cwd: &ws,
+            workspace_root: &ws,
+            ctx_root: &ws,
+            home_root: &absent_home,
+            policy: PathPolicy::ContainmentRoot,
+            in_session_or_gate: true,
+        },
+    )
+    .expect_err("outside containment");
+    assert_eq!(
+        outside_err.code,
+        "conformance.target_dir_outside_containment"
+    );
+
+    // 8. Regular file at target_dir -> target_dir.not_directory.
+    let reg_file = ws.join("not-a-dir");
+    std::fs::write(&reg_file, "x").expect("write");
+    let nd_err = resolve_target_dir(
+        &host,
+        &TargetDirRequest {
+            cli_target_dir: Some(Path::new("not-a-dir")),
+            env: TargetDirEnv::GateEmpty,
+            configs: &[],
+            caller_cwd: &ws,
+            workspace_root: &ws,
+            ctx_root: &ws,
+            home_root: &absent_home,
+            policy: PathPolicy::AllowExternalDeps,
+            in_session_or_gate: false,
+        },
+    )
+    .expect_err("regular file");
+    assert_eq!(nd_err.code, "target_dir.not_directory");
+
+    // 9. Symlink checks (both resolve_target_dir and validate_target_dir_chain).
+    #[cfg(unix)]
+    {
+        let outside_dir = dir.join("outside-dir");
+        std::fs::create_dir_all(&outside_dir).expect("mkdir");
+        let link_td = ws.join("link-td");
+        std::os::unix::fs::symlink(&outside_dir, &link_td).expect("symlink");
+
+        // Final symlink refused in Dev mode.
+        let sym_err = resolve_target_dir(
+            &host,
+            &TargetDirRequest {
+                cli_target_dir: Some(Path::new("link-td")),
+                env: TargetDirEnv::GateEmpty,
+                configs: &[],
+                caller_cwd: &ws,
+                workspace_root: &ws,
+                ctx_root: &ws,
+                home_root: &absent_home,
+                policy: PathPolicy::AllowExternalDeps,
+                in_session_or_gate: false,
+            },
+        )
+        .expect_err("final symlink");
+        assert_eq!(sym_err.code, "target_dir.symlink_refused");
+
+        // Intermediate symlink inside root refused even in Dev mode.
+        let sym_mid_err = resolve_target_dir(
+            &host,
+            &TargetDirRequest {
+                cli_target_dir: Some(Path::new("link-td/sub")),
+                env: TargetDirEnv::GateEmpty,
+                configs: &[],
+                caller_cwd: &ws,
+                workspace_root: &ws,
+                ctx_root: &ws,
+                home_root: &absent_home,
+                policy: PathPolicy::AllowExternalDeps,
+                in_session_or_gate: false,
+            },
+        )
+        .expect_err("in-root intermediate symlink");
+        assert_eq!(sym_mid_err.code, "target_dir.symlink_refused");
+
+        // Symlinked caller_cwd outside root still canonicalizes anchor first.
+        let cwd_link = dir.join("cwd-link");
+        std::os::unix::fs::symlink(&ws, &cwd_link).expect("cwd symlink");
+        let sym_cwd_res = resolve_target_dir(
+            &host,
+            &TargetDirRequest {
+                cli_target_dir: Some(Path::new("target/from-link")),
+                env: TargetDirEnv::GateEmpty,
+                configs: &[],
+                caller_cwd: &cwd_link,
+                workspace_root: &ws,
+                ctx_root: &ws,
+                home_root: &absent_home,
+                policy: PathPolicy::ContainmentRoot,
+                in_session_or_gate: true,
+            },
+        )
+        .expect("canonicalizes anchor before containment check");
+        assert_eq!(
+            sym_cwd_res.path(),
+            std::fs::canonicalize(&ws).unwrap().join("target/from-link")
+        );
+
+        // validate_target_dir_chain catches symlink at target_dir or leaf.
+        let real_td = std::fs::canonicalize(&ws).unwrap().join("real-td");
+        std::fs::create_dir_all(real_td.join("debug")).expect("mkdir");
+        let bin_link = real_td.join("debug/app");
+        std::os::unix::fs::symlink(outside_dir.join("evil"), &bin_link).expect("symlink");
+        let chain_err = validate_target_dir_chain(
+            Some(&std::fs::canonicalize(&ws).unwrap()),
+            &real_td,
+            &bin_link,
+            false,
+        )
+        .expect_err("leaf symlink");
+        assert_eq!(chain_err.code, "target_dir.symlink_refused");
+    }
 }
