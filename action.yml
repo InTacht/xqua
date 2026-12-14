@@ -57,7 +57,7 @@ runs:
     - name: Cache xqua binary
       id: cache-bin
       if: inputs.cache == 'true' && (steps.resolve-unix.outputs.local-hit || steps.resolve-win.outputs.local-hit) != 'true'
-      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.resolve-unix.outputs.install-dir || steps.resolve-win.outputs.install-dir }}
         key: xqua-bin-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.resolve-unix.outputs.version || steps.resolve-win.outputs.version }}

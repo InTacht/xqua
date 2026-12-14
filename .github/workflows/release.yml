@@ -109,7 +109,7 @@ jobs:
           rustup toolchain install "$RUST_STABLE" --profile minimal --target "${{ matrix.triple }}"
           rustup default "$RUST_STABLE"
       - name: Restore xqua release cache
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.workspace }}/.xqua-rel
           key: xqua-rel-v1-${{ matrix.triple }}-${{ env.RUST_STABLE }}-${{ hashFiles('Cargo.lock') }}
