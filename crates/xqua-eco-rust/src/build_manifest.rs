@@ -285,7 +285,7 @@ pub struct Profiles {
 }
 
 /// `lto` values the engine supports.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Lto {
     /// `false`: no LTO, cargo's default.
     False,
@@ -295,6 +295,8 @@ pub enum Lto {
     True,
     /// `"fat"`: `-C lto=fat`.
     Fat,
+    /// `"thin"`: `-C lto=thin`.
+    Thin,
 }
 
 /// One profile table as written, values normalized to rustc spellings.
@@ -1681,7 +1683,12 @@ fn parse_profile(table: &dyn TableLike, at: &str, level: Level) -> Result<Profil
                     (_, Some("off")) => Lto::Off,
                     (Some(true), _) => Lto::True,
                     (_, Some("fat")) => Lto::Fat,
-                    _ => return Err(profile_refused(format!("`{at}.lto` other than off or fat"))),
+                    (_, Some("thin")) => Lto::Thin,
+                    _ => {
+                        return Err(profile_refused(format!(
+                            "`{at}.lto` other than off, fat, or thin"
+                        )));
+                    }
                 };
                 out.lto = Some(value);
             }

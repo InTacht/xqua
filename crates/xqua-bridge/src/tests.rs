@@ -2701,3 +2701,176 @@ fn test_target_dir_config_precedence_and_safety() {
         assert_eq!(chain_err.code, "target_dir.symlink_refused");
     }
 }
+
+#[test]
+fn test_rustc_sub_typed_rustflags_linkers_lto_thin_and_gate_isolation() {
+    use xqua_eco_rust::build_manifest::{Lto, parse_root};
+
+    use crate::{TargetLinker, TargetRustflags, argv::check_cargo_args_for};
+
+    let s = |items: &[&str]| -> Vec<String> { items.iter().map(|v| (*v).to_string()).collect() };
+
+    // 1. Lto::Thin preserves Copy and parses "thin" cleanly.
+    let dir = scratch("shard-a-unit");
+    let host = real_host();
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).expect("mkdir");
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = []\n\n[profile.release]\nlto = \"thin\"\n",
+    )
+    .expect("write Cargo.toml");
+    let root = parse_root(&host, &ws.join("Cargo.toml")).expect("parse_root");
+    let lto: Lto = root.profiles.release.lto.expect("lto present");
+    let lto_copy: Lto = lto;
+    assert_eq!(lto, Lto::Thin);
+    assert_eq!(lto_copy, Lto::Thin);
+
+    // 2. Sub::Rustc parsing, bridge argv, and --crate-type pass-through vs non-rustc refusal.
+    assert_eq!(Sub::parse("rustc"), Some(Sub::Rustc));
+    assert_eq!(Sub::Rustc.as_str(), "rustc");
+    assert!(
+        parse_bridge_argv(&s(&["xqua", "rustc", "--crate-type", "staticlib"]))
+            .expect("native rustc")
+            .is_none()
+    );
+    let bridge_rustc = parse_bridge_argv(&s(&[
+        "xqua",
+        "rustc",
+        "--via",
+        "cargo",
+        "-p",
+        "pkg",
+        "--crate-type",
+        "staticlib",
+        "--",
+        "--cfg",
+        "custom_flag",
+    ]))
+    .expect("parse bridge rustc")
+    .expect("Some(BridgeArgs)");
+    assert_eq!(bridge_rustc.sub(), Sub::Rustc);
+    let checked_rustc = check_cargo_args_for(Sub::Rustc, bridge_rustc.cargo_args())
+        .expect("rustc allows --crate-type");
+    assert_eq!(
+        checked_rustc.passed,
+        s(&[
+            "-p",
+            "pkg",
+            "--crate-type",
+            "staticlib",
+            "--",
+            "--cfg",
+            "custom_flag"
+        ])
+    );
+    let checked_eq = check_cargo_args_for(Sub::Rustc, &s(&["--crate-type=cdylib"]))
+        .expect("rustc allows --crate-type=");
+    assert_eq!(checked_eq.passed, s(&["--crate-type=cdylib"]));
+    for other_sub in [Sub::Build, Sub::Check, Sub::Test, Sub::Clippy] {
+        for args in [
+            s(&["--crate-type", "staticlib"]),
+            s(&["--crate-type=staticlib"]),
+        ] {
+            let err = check_cargo_args_for(other_sub, &args)
+                .expect_err(&format!("{other_sub:?} must refuse {args:?}"));
+            assert_eq!(err.code, "conformance.argv_refused");
+            assert_eq!(err.exit, 2);
+        }
+        let after_sep = check_cargo_args_for(other_sub, &s(&["--", "--crate-type", "staticlib"]))
+            .expect("after -- passes through");
+        assert_eq!(after_sep.passed, s(&["--", "--crate-type", "staticlib"]));
+    }
+    let missing_val = check_cargo_args_for(Sub::Rustc, &s(&["--crate-type", "--", "-v"]))
+        .expect_err("missing --crate-type value");
+    assert_eq!(missing_val.code, "conformance.argv_refused");
+
+    // 3. Typed [build].rustflags, [target.*].rustflags, [target.*].linker, and ALIAS_REFUSED "rustc".
+    let cfg_path = xqua_os::simplify_windows_verbatim(ws.join(".cargo/config.toml"));
+    let expected_base = xqua_os::simplify_windows_verbatim(ws.clone());
+    let parsed_str = config::check(
+        &cfg_path,
+        b"[build]\nrustflags = \" -C opt-level=2\t--cfg  foo \"\n\
+          [target.wasm32-unknown-unknown]\nrustflags = [\"-C\", \"link-arg=-zstack-size=8388608\"]\n\
+          [target.'cfg(unix)']\nlinker = \"tools/ld.sh\"\n",
+    )
+    .expect("valid typed config");
+    assert_eq!(
+        parsed_str.build_rustflags,
+        Some(s(&["-C", "opt-level=2", "--cfg", "foo"]))
+    );
+    assert_eq!(
+        parsed_str.target_rustflags,
+        vec![TargetRustflags {
+            target: "wasm32-unknown-unknown".to_string(),
+            flags: s(&["-C", "link-arg=-zstack-size=8388608"]),
+        }]
+    );
+    assert_eq!(
+        parsed_str.target_linkers,
+        vec![TargetLinker {
+            target: "cfg(unix)".to_string(),
+            linker: "tools/ld.sh".to_string(),
+            base: expected_base,
+        }]
+    );
+    // Serialized JSON omits typed internal fields so ConfigFile JSON remains backward-compatible.
+    let serialized = serde_json::to_value(&parsed_str).expect("serialize ConfigFile");
+    assert!(serialized.get("build_rustflags").is_none());
+    assert!(serialized.get("target_rustflags").is_none());
+    assert!(serialized.get("target_linkers").is_none());
+
+    let home_cfg = xqua_os::simplify_windows_verbatim(dir.join("cargo-home/config.toml"));
+    let home_base = xqua_os::simplify_windows_verbatim(dir.join("cargo-home"));
+    let parsed_home = config::check(
+        &home_cfg,
+        b"[build]\nrustflags = [\"-D\", \"warnings\"]\n\
+          [target.x86_64-unknown-linux-gnu]\nlinker = \"clang\"\n",
+    )
+    .expect("home config");
+    assert_eq!(parsed_home.build_rustflags, Some(s(&["-D", "warnings"])));
+    assert_eq!(
+        parsed_home.target_linkers,
+        vec![TargetLinker {
+            target: "x86_64-unknown-linux-gnu".to_string(),
+            linker: "clang".to_string(),
+            base: home_base,
+        }]
+    );
+
+    for bad_cfg in [
+        b"[build]\nrustflags = 42\n".as_slice(),
+        b"[build]\nrustflags = [\"-D\", 1]\n".as_slice(),
+        b"[build]\nrustflags = \"-D\\u0000warnings\"\n".as_slice(),
+        b"[build]\nrustflags = [\"-D\\u0000warnings\"]\n".as_slice(),
+        b"[target.x86_64-unknown-linux-gnu]\nrustflags = true\n".as_slice(),
+        b"[target.x86_64-unknown-linux-gnu]\nrustflags = [\"ok\", false]\n".as_slice(),
+        b"[target.x86_64-unknown-linux-gnu]\nrustflags = \"a\\u0000b\"\n".as_slice(),
+        b"[target.x86_64-unknown-linux-gnu]\nlinker = \"\"\n".as_slice(),
+        b"[target.x86_64-unknown-linux-gnu]\nlinker = 123\n".as_slice(),
+        b"[target.x86_64-unknown-linux-gnu]\nlinker = \"ld\\u0000\"\n".as_slice(),
+        b"[alias]\nrustc = \"build\"\n".as_slice(),
+    ] {
+        let err = config::check(&cfg_path, bad_cfg).expect_err("invalid config must refuse");
+        assert_eq!(err.code, "conformance.config_refused");
+        assert_eq!(err.exit, 2);
+    }
+
+    // 4. Gate RUSTFLAGS isolation: ambient RUSTFLAGS never enters Gate flags_digest.
+    let configs = vec![(
+        cfg_path.to_string_lossy().into_owned(),
+        parsed_str.sha256.clone(),
+    )];
+    let gate_rf = plan::effective_rustflags_with(Purpose::Gate, |_| Some("-Dwarnings".to_string()));
+    let dev_rf = plan::effective_rustflags_with(Purpose::Dev, |_| Some("-Dwarnings".to_string()));
+    assert_eq!(gate_rf, None);
+    assert_eq!(dev_rf.as_deref(), Some("-Dwarnings"));
+    assert_eq!(
+        crate::flags_digest(gate_rf.as_deref(), &configs),
+        crate::flags_digest(None, &configs)
+    );
+    assert_ne!(
+        crate::flags_digest(dev_rf.as_deref(), &configs),
+        crate::flags_digest(None, &configs)
+    );
+}

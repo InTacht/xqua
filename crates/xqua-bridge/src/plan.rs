@@ -22,7 +22,7 @@ use xqua_os::{Error, Host, Result};
 
 use crate::{
     BridgeArgs, BridgeContext, Purpose, Sub,
-    argv::check_cargo_args,
+    argv::check_cargo_args_for,
     config::ConfigFile,
     target_dir::{TargetDirEnv, TargetDirRequest, TargetDirSource, resolve_target_dir},
 };
@@ -144,7 +144,7 @@ pub fn plan_with_cwd(
     )?;
 
     // 6. Caller argv.
-    let cargo_args = check_cargo_args(args.cargo_args())?;
+    let cargo_args = check_cargo_args_for(args.sub(), args.cargo_args())?;
     let target = cargo_args
         .target
         .clone()
@@ -198,7 +198,7 @@ pub fn plan_with_cwd(
             ),
         )
     })?;
-    let rustflags = std::env::var("RUSTFLAGS").ok();
+    let rustflags = effective_rustflags_with(ctx.purpose, |name| std::env::var(name).ok());
     let cargo_home = home.path("build/cargo-homes").join(&ctx.checkout_id);
     let buildkey = crate::buildkey(
         &ctx.checkout_id,
@@ -277,7 +277,7 @@ pub fn plan_with_cwd(
             let file_hash = xqua_build::tool_at("cargo-clippy", &path, String::new())?.file_hash;
             Some(ClippyTool { path, file_hash })
         }
-        _ => None,
+        Sub::Build | Sub::Check | Sub::Test | Sub::Rustc => None,
     };
     xqua_os::env_upsert(&mut env, "CARGO_HOME", path_text(&cargo_home));
     xqua_os::env_upsert(&mut env, "CARGO_TARGET_DIR", path_text(&target_dir));
@@ -634,7 +634,7 @@ pub fn plan_inputs_with_options(
         None => xqua_fetch::locked_registry_trees(host, home, cas, &lock)?,
     };
 
-    let rustflags = std::env::var("RUSTFLAGS").ok();
+    let rustflags = effective_rustflags_with(ctx.purpose, |name| std::env::var(name).ok());
     let digest_inputs: Vec<(String, String)> = configs
         .iter()
         .map(|config| {
@@ -662,6 +662,16 @@ pub fn plan_inputs_with_options(
         flags_digest,
         toolchain_ceiling,
     })
+}
+
+pub(crate) fn effective_rustflags_with<F>(purpose: Purpose, lookup: F) -> Option<String>
+where
+    F: FnOnce(&str) -> Option<String>,
+{
+    match purpose {
+        Purpose::Dev => lookup("RUSTFLAGS"),
+        Purpose::Gate => None,
+    }
 }
 
 impl Plan {

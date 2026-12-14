@@ -61,7 +61,7 @@ fn unsupported() -> Error {
     )
 }
 
-/// Parse `xqua <build|check|test|lint|clippy> --via cargo [CARGO_ARG...]`.
+/// Parse `xqua <build|check|test|lint|clippy|rustc> --via cargo [CARGO_ARG...]`.
 ///
 /// `Ok(None)` means the argv is not a bridge run: not an xqua build subcommand
 /// at all (the first element is not exactly `xqua`, or the second is not one
@@ -155,9 +155,9 @@ fn refused(form: &str) -> Error {
     )
 }
 
-/// Apply the argv refusals. Scanning stops at the first literal `--`; that
-/// token and everything after it reach cargo unchanged.
-pub(crate) fn check_cargo_args(args: &[String]) -> Result<CargoArgs> {
+/// Apply the argv refusals for `sub`. Scanning stops at the first literal `--`;
+/// that token and everything after it reach cargo unchanged.
+pub(crate) fn check_cargo_args_for(sub: Sub, args: &[String]) -> Result<CargoArgs> {
     const VALUED: [&str; 2] = ["--config", "--manifest-path"];
     let mut passed = Vec::new();
     let mut target: Option<String> = None;
@@ -171,6 +171,27 @@ pub(crate) fn check_cargo_args(args: &[String]) -> Result<CargoArgs> {
         }
         if token == "--why-rerun" || token.starts_with("--why-rerun=") {
             return Err(refused("--why-rerun"));
+        }
+        if token == "--crate-type" {
+            if sub != Sub::Rustc {
+                return Err(refused("--crate-type"));
+            }
+            let value = args
+                .get(index + 1)
+                .filter(|v| v.as_str() != "--")
+                .ok_or_else(|| refused("--crate-type without a value"))?;
+            passed.push(token.to_string());
+            passed.push(value.clone());
+            index += 2;
+            continue;
+        }
+        if token.starts_with("--crate-type=") {
+            if sub != Sub::Rustc {
+                return Err(refused(token));
+            }
+            passed.push(token.to_string());
+            index += 1;
+            continue;
         }
         if token == "--target-dir" {
             let next = args
@@ -248,6 +269,11 @@ pub(crate) fn check_cargo_args(args: &[String]) -> Result<CargoArgs> {
         target,
         target_dir,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn check_cargo_args(args: &[String]) -> Result<CargoArgs> {
+    check_cargo_args_for(Sub::Build, args)
 }
 
 #[cfg(test)]
