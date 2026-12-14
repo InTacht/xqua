@@ -1226,7 +1226,9 @@ fn test_daemon_submit_outcome_cancel_and_replay() {
     .expect("cancelled action delivers cancelled result frame");
     match outcome {
         Outcome::Executed(rec) => assert_eq!(rec.outcome, ProcessOutcome::Cancelled),
-        Outcome::Replayed(_) => panic!("cancelled result must not be marked Replayed"),
+        Outcome::Replayed(_) | Outcome::RemoteReplayed { .. } => {
+            panic!("cancelled result must not be marked Replayed")
+        }
     }
 }
 

@@ -11,8 +11,51 @@ const GIB: u64 = 1024 * 1024 * 1024;
 /// Default daemon idle exit timeout in seconds (`0` disables idle exit).
 pub const DEFAULT_DAEMON_IDLE_TIMEOUT_SECS: u64 = 900;
 
+/// Remote CAS access mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RemoteMode {
+    /// Remote CAS disabled.
+    #[default]
+    Off,
+    /// Pull-only remote cache (typical for PR CI and read-only devs).
+    ReadOnly,
+    /// Pull on miss and push on write (typical for main CI).
+    ReadWrite,
+}
+
+impl RemoteMode {
+    /// Canonical lowercase spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::ReadOnly => "read",
+            Self::ReadWrite => "read-write",
+        }
+    }
+
+    /// Parse `"off"`, `"read"`, or `"read-write"`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "off" => Some(Self::Off),
+            "read" => Some(Self::ReadOnly),
+            "read-write" => Some(Self::ReadWrite),
+            _ => None,
+        }
+    }
+
+    /// True when remote reads/pulls are permitted.
+    pub fn can_read(self) -> bool {
+        matches!(self, Self::ReadOnly | Self::ReadWrite)
+    }
+
+    /// True when remote writes/pushes are permitted.
+    pub fn can_write(self) -> bool {
+        matches!(self, Self::ReadWrite)
+    }
+}
+
 /// Home configuration, one struct for `config.toml`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     /// Total job slots.
     pub jobs_cpu: u32,
@@ -84,6 +127,28 @@ pub struct Config {
     pub intel_max_file_bytes: u64,
     /// Maximum `.rs` files indexed in one workspace.
     pub intel_max_files: u32,
+    /// Remote CAS URL (`None` when unset or empty).
+    pub remote_url: Option<String>,
+    /// Remote CAS access mode.
+    pub remote_mode: RemoteMode,
+    /// Environment variable name holding the remote bearer token.
+    pub remote_token_env: Option<String>,
+    /// Allow plaintext `http://` to non-loopback hosts.
+    pub remote_allow_insecure_http: bool,
+    /// Remote connect timeout in seconds.
+    pub remote_connect_timeout_secs: u64,
+    /// Remote read timeout in seconds.
+    pub remote_read_timeout_secs: u64,
+    /// Total remote request timeout in seconds.
+    pub remote_request_timeout_secs: u64,
+    /// Total remote request attempts.
+    pub remote_retries: u32,
+    /// Maximum remote blob size in bytes.
+    pub remote_max_blob_bytes: u64,
+    /// Maximum concurrent remote requests.
+    pub remote_max_concurrency: u32,
+    /// Use path-style addressing for `s3://` remotes.
+    pub remote_s3_path_style: bool,
 }
 
 impl Default for Config {
@@ -126,6 +191,17 @@ impl Default for Config {
             intel_max_commits: 64,
             intel_max_file_bytes: 4 * 1024 * 1024,
             intel_max_files: 50_000,
+            remote_url: None,
+            remote_mode: RemoteMode::Off,
+            remote_token_env: None,
+            remote_allow_insecure_http: false,
+            remote_connect_timeout_secs: 10,
+            remote_read_timeout_secs: 30,
+            remote_request_timeout_secs: 120,
+            remote_retries: 3,
+            remote_max_blob_bytes: 256 * 1024 * 1024,
+            remote_max_concurrency: 8,
+            remote_s3_path_style: false,
         }
     }
 }
@@ -161,7 +237,7 @@ impl Config {
         for (key, _) in doc.iter() {
             if !matches!(
                 key,
-                "jobs" | "gc" | "daemon" | "registry" | "build" | "intel"
+                "jobs" | "gc" | "daemon" | "registry" | "build" | "intel" | "remote"
             ) {
                 warnings.push(format!("unknown config key [{key}]"));
             }
@@ -173,8 +249,9 @@ impl Config {
         let registry = table(&doc, "registry", &mut warnings)?;
         let build = table(&doc, "build", &mut warnings)?;
         let intel = table(&doc, "intel", &mut warnings)?;
+        let remote = table(&doc, "remote", &mut warnings)?;
 
-        let mut config = defaults;
+        let mut config = defaults.clone();
         if let Some(jobs) = jobs {
             config.jobs_cpu = u32_field(jobs, "cpu", defaults.jobs_cpu, &mut warnings)?;
             config.mem_bytes = u64_field(jobs, "mem_bytes", defaults.mem_bytes, &mut warnings)?;
@@ -408,11 +485,100 @@ impl Config {
                 &mut warnings,
             );
         }
+        if let Some(remote) = remote {
+            for forbidden in ["token", "secret", "password"] {
+                if remote.contains_key(forbidden) {
+                    return Err(Error::operational(
+                        "config.remote_token_forbidden",
+                        format!(
+                            "[remote].{forbidden} is forbidden in config.toml; set token_env or XQUA_REMOTE_TOKEN instead"
+                        ),
+                    ));
+                }
+            }
+            config.remote_url = optional_non_empty_str_field(remote, "url")?;
+            config.remote_mode = remote_mode_field(remote, "mode", defaults.remote_mode)?;
+            config.remote_token_env = optional_non_empty_str_field(remote, "token_env")?;
+            if let Some(ref var) = config.remote_token_env
+                && !is_valid_env_var_name(var)
+            {
+                return Err(Error::operational(
+                    "config.type",
+                    "token_env must match ^[A-Za-z_][A-Za-z0-9_]{0,127}$",
+                ));
+            }
+            config.remote_allow_insecure_http = bool_field(
+                remote,
+                "allow_insecure_http",
+                defaults.remote_allow_insecure_http,
+                &mut warnings,
+            )?;
+            config.remote_connect_timeout_secs = u64_field(
+                remote,
+                "connect_timeout_secs",
+                defaults.remote_connect_timeout_secs,
+                &mut warnings,
+            )?;
+            config.remote_read_timeout_secs = u64_field(
+                remote,
+                "read_timeout_secs",
+                defaults.remote_read_timeout_secs,
+                &mut warnings,
+            )?;
+            config.remote_request_timeout_secs = u64_field(
+                remote,
+                "request_timeout_secs",
+                defaults.remote_request_timeout_secs,
+                &mut warnings,
+            )?;
+            config.remote_retries =
+                u32_field(remote, "retries", defaults.remote_retries, &mut warnings)?;
+            config.remote_max_blob_bytes = u64_field(
+                remote,
+                "max_blob_bytes",
+                defaults.remote_max_blob_bytes,
+                &mut warnings,
+            )?;
+            config.remote_max_concurrency = u32_field(
+                remote,
+                "max_concurrency",
+                defaults.remote_max_concurrency,
+                &mut warnings,
+            )?;
+            config.remote_s3_path_style = bool_field(
+                remote,
+                "s3_path_style",
+                defaults.remote_s3_path_style,
+                &mut warnings,
+            )?;
+            unknown_keys(
+                remote,
+                &[
+                    "url",
+                    "mode",
+                    "token_env",
+                    "allow_insecure_http",
+                    "connect_timeout_secs",
+                    "read_timeout_secs",
+                    "request_timeout_secs",
+                    "retries",
+                    "max_blob_bytes",
+                    "max_concurrency",
+                    "s3_path_style",
+                ],
+                "remote",
+                &mut warnings,
+            );
+        }
         Ok((config, warnings))
     }
 
     /// Render the canonical default file.
     pub fn render(&self) -> String {
+        let remote_url =
+            toml_edit::Value::from(self.remote_url.as_deref().unwrap_or("")).to_string();
+        let remote_token_env =
+            toml_edit::Value::from(self.remote_token_env.as_deref().unwrap_or("")).to_string();
         format!(
             "[jobs]\ncpu = {}\nmem_bytes = {}\nmem_per_job = {}\noutput_bytes = {}\n\n\
              [gc]\nbudget_bytes = {}\ngrace_secs = {}\n\n\
@@ -429,7 +595,12 @@ impl Config {
              sandbox = \"{}\"\n\
              read_patch = \"{}\"\n\n\
              [intel]\nbudget_bytes = {}\nmax_commits = {}\n\
-             max_file_bytes = {}\nmax_files = {}\n",
+             max_file_bytes = {}\nmax_files = {}\n\n\
+             [remote]\nurl = {}\nmode = \"{}\"\ntoken_env = {}\n\
+             allow_insecure_http = {}\nconnect_timeout_secs = {}\n\
+             read_timeout_secs = {}\nrequest_timeout_secs = {}\n\
+             retries = {}\nmax_blob_bytes = {}\nmax_concurrency = {}\n\
+             s3_path_style = {}\n",
             self.jobs_cpu,
             self.mem_bytes,
             self.mem_per_job,
@@ -464,6 +635,17 @@ impl Config {
             self.intel_max_commits,
             self.intel_max_file_bytes,
             self.intel_max_files,
+            remote_url,
+            self.remote_mode.as_str(),
+            remote_token_env,
+            self.remote_allow_insecure_http,
+            self.remote_connect_timeout_secs,
+            self.remote_read_timeout_secs,
+            self.remote_request_timeout_secs,
+            self.remote_retries,
+            self.remote_max_blob_bytes,
+            self.remote_max_concurrency,
+            self.remote_s3_path_style,
         )
     }
 }
@@ -545,6 +727,52 @@ fn mode_field<T>(table: &Table, key: &str, default: T, parse: fn(&str) -> Option
             })
         }
     }
+}
+
+fn remote_mode_field(table: &Table, key: &str, default: RemoteMode) -> Result<RemoteMode> {
+    match table.get(key) {
+        None => Ok(default),
+        Some(item) => {
+            let text = item.as_str().ok_or_else(|| {
+                Error::operational(
+                    "config.type",
+                    format!("{key} must be off, read, or read-write"),
+                )
+            })?;
+            RemoteMode::parse(text).ok_or_else(|| {
+                Error::operational(
+                    "config.type",
+                    format!("{key} must be off, read, or read-write"),
+                )
+            })
+        }
+    }
+}
+
+fn optional_non_empty_str_field(table: &Table, key: &str) -> Result<Option<String>> {
+    match table.get(key) {
+        None => Ok(None),
+        Some(item) => {
+            let text = item.as_str().ok_or_else(|| {
+                Error::operational("config.type", format!("{key} must be a string"))
+            })?;
+            if text.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(text.to_string()))
+            }
+        }
+    }
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
 fn unknown_keys(table: &Table, known: &[&str], section: &str, warnings: &mut Vec<String>) {
@@ -713,6 +941,140 @@ mod tests {
         ] {
             let err = Config::parse(bad).expect_err("invalid idle_timeout_secs refused");
             assert_eq!(err.code, "config.type");
+        }
+    }
+
+    #[test]
+    fn test_home_config_remote_defaults_roundtrip_and_validation() {
+        assert_eq!(RemoteMode::default(), RemoteMode::Off);
+        assert_eq!(RemoteMode::Off.as_str(), "off");
+        assert_eq!(RemoteMode::ReadOnly.as_str(), "read");
+        assert_eq!(RemoteMode::ReadWrite.as_str(), "read-write");
+        assert_eq!(RemoteMode::parse("off"), Some(RemoteMode::Off));
+        assert_eq!(RemoteMode::parse("read"), Some(RemoteMode::ReadOnly));
+        assert_eq!(RemoteMode::parse("read-write"), Some(RemoteMode::ReadWrite));
+        assert_eq!(RemoteMode::parse("write"), None);
+        assert!(!RemoteMode::Off.can_read());
+        assert!(!RemoteMode::Off.can_write());
+        assert!(RemoteMode::ReadOnly.can_read());
+        assert!(!RemoteMode::ReadOnly.can_write());
+        assert!(RemoteMode::ReadWrite.can_read());
+        assert!(RemoteMode::ReadWrite.can_write());
+
+        let defaults = Config::default();
+        assert_eq!(defaults.remote_url, None);
+        assert_eq!(defaults.remote_mode, RemoteMode::Off);
+        assert_eq!(defaults.remote_token_env, None);
+        assert!(!defaults.remote_allow_insecure_http);
+        assert_eq!(defaults.remote_connect_timeout_secs, 10);
+        assert_eq!(defaults.remote_read_timeout_secs, 30);
+        assert_eq!(defaults.remote_request_timeout_secs, 120);
+        assert_eq!(defaults.remote_retries, 3);
+        assert_eq!(defaults.remote_max_blob_bytes, 256 * 1024 * 1024);
+        assert_eq!(defaults.remote_max_concurrency, 8);
+        assert!(!defaults.remote_s3_path_style);
+
+        let (rendered, warnings) = Config::parse(defaults.render().as_bytes()).expect("render");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(rendered, defaults);
+
+        // Legacy v2 config without [remote] parses cleanly with zero warnings.
+        let (legacy, warnings) =
+            Config::parse(b"[jobs]\ncpu = 2\n[gc]\nbudget_bytes = 2048\n").expect("legacy");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(legacy.remote_mode, RemoteMode::Off);
+        assert_eq!(legacy.remote_url, None);
+        assert_eq!(legacy.remote_token_env, None);
+        assert_eq!(legacy.remote_max_blob_bytes, 256 * 1024 * 1024);
+
+        // Explicit [remote] parses and round-trips cleanly.
+        let (configured, warnings) = Config::parse(
+            b"[remote]\n\
+              url = \"https://cache.example.com/team\"\n\
+              mode = \"read-write\"\n\
+              token_env = \"_CI_TOKEN_1\"\n\
+              allow_insecure_http = true\n\
+              connect_timeout_secs = 5\n\
+              read_timeout_secs = 15\n\
+              request_timeout_secs = 60\n\
+              retries = 5\n\
+              max_blob_bytes = 1048576\n\
+              max_concurrency = 4\n\
+              s3_path_style = true\n",
+        )
+        .expect("configured remote");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            configured.remote_url.as_deref(),
+            Some("https://cache.example.com/team")
+        );
+        assert_eq!(configured.remote_mode, RemoteMode::ReadWrite);
+        assert_eq!(configured.remote_token_env.as_deref(), Some("_CI_TOKEN_1"));
+        assert!(configured.remote_allow_insecure_http);
+        assert_eq!(configured.remote_connect_timeout_secs, 5);
+        assert_eq!(configured.remote_read_timeout_secs, 15);
+        assert_eq!(configured.remote_request_timeout_secs, 60);
+        assert_eq!(configured.remote_retries, 5);
+        assert_eq!(configured.remote_max_blob_bytes, 1_048_576);
+        assert_eq!(configured.remote_max_concurrency, 4);
+        assert!(configured.remote_s3_path_style);
+
+        let (rt, rt_warnings) = Config::parse(configured.render().as_bytes()).expect("roundtrip");
+        assert!(rt_warnings.is_empty(), "{rt_warnings:?}");
+        assert_eq!(rt, configured);
+
+        // Empty url / token_env normalize to None.
+        let (empty_opt, warnings) =
+            Config::parse(b"[remote]\nurl = \"\"\nmode = \"read\"\ntoken_env = \"\"\n")
+                .expect("empty optional strings");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(empty_opt.remote_url, None);
+        assert_eq!(empty_opt.remote_mode, RemoteMode::ReadOnly);
+        assert_eq!(empty_opt.remote_token_env, None);
+
+        // Unknown non-secret key warns rather than fails.
+        let (_, warnings) = Config::parse(b"[remote]\nfuture_opt = 1\n").expect("unknown warns");
+        assert_eq!(
+            warnings,
+            vec!["unknown config key [remote] future_opt".to_string()]
+        );
+
+        // Raw secret keys are refused fail-closed with exit 2.
+        for forbidden in ["token", "secret", "password"] {
+            let input = format!("[remote]\n{forbidden} = \"raw-secret\"\n");
+            let err = Config::parse(input.as_bytes()).expect_err("forbidden key refused");
+            assert_eq!(err.code, "config.remote_token_forbidden");
+            assert_eq!(err.exit, 2);
+        }
+
+        // Valid boundary length for token_env (128 chars).
+        let max_env = "A".repeat(128);
+        let (max_cfg, warnings) =
+            Config::parse(format!("[remote]\ntoken_env = \"{max_env}\"\n").as_bytes())
+                .expect("128-char env var");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(max_cfg.remote_token_env.as_deref(), Some(max_env.as_str()));
+
+        // Invalid token_env, mode, and types are refused with config.type.
+        let too_long_env = format!("[remote]\ntoken_env = \"{}\"\n", "A".repeat(129));
+        for bad in [
+            b"[remote]\ntoken_env = \"1BAD\"\n".as_slice(),
+            b"[remote]\ntoken_env = \"BAD-VAR\"\n".as_slice(),
+            b"[remote]\ntoken_env = \"BAD=VAR\"\n".as_slice(),
+            b"[remote]\ntoken_env = \" \"\n".as_slice(),
+            b"[remote]\ntoken_env = 42\n".as_slice(),
+            too_long_env.as_bytes(),
+            b"[remote]\nurl = 42\n".as_slice(),
+            b"[remote]\nmode = \"readwrite\"\n".as_slice(),
+            b"[remote]\nmode = true\n".as_slice(),
+            b"[remote]\nallow_insecure_http = \"yes\"\n".as_slice(),
+            b"[remote]\nretries = -1\n".as_slice(),
+            b"[remote]\nmax_concurrency = -1\n".as_slice(),
+            b"[remote]\ns3_path_style = 1\n".as_slice(),
+        ] {
+            let err = Config::parse(bad).expect_err("invalid [remote] field refused");
+            assert_eq!(err.code, "config.type");
+            assert_eq!(err.exit, 2);
         }
     }
 }

@@ -12,7 +12,7 @@
 //! supervision is required`.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
     path::{Path, PathBuf},
     process::ExitStatus,
@@ -24,7 +24,11 @@ use std::{
     time::Duration,
 };
 
-use xqua_cas::{BlobKey, Cas, canonical_json};
+use xqua_cas::{
+    BlobKey, Cas, TreeHash, canonical_json,
+    hash::{DOMAIN_BLOB, DOMAIN_TREE, hash_bytes, hex_encode},
+    validate_tree_entry_path,
+};
 use xqua_home::Home;
 use xqua_os::{
     Clock, Error, FileMode, Fs, Host, LockHandle, LockMode, ProcessTree, RankedFile,
@@ -39,6 +43,7 @@ use crate::{
         ReplayPolicy, collect_output_parent_stats, hash_dir_listing, hash_regular_file_blob,
         materialize_read_patch, read_patch_status_allows_replay, verify_read_patch,
     },
+    remote::{RemoteActionStore, RemoteObjKind, RemoteObjRef},
     result::{ResultRecord, load_result, store_result},
     tree::outputs_tree,
 };
@@ -227,15 +232,40 @@ struct Collected {
 pub enum Outcome {
     /// A stored finished result was returned without executing.
     Replayed(ResultRecord),
+    /// A finished result was pulled from remote CAS, verified, stored locally, and replayed.
+    RemoteReplayed {
+        record: ResultRecord,
+        remote: String,
+    },
     /// The action executed and its result was stored.
     Executed(ResultRecord),
 }
 
 impl Outcome {
-    /// The result record in either case.
+    /// The result record in any case.
     pub fn record(&self) -> &ResultRecord {
         match self {
-            Outcome::Replayed(record) | Outcome::Executed(record) => record,
+            Outcome::Replayed(record)
+            | Outcome::RemoteReplayed { record, .. }
+            | Outcome::Executed(record) => record,
+        }
+    }
+
+    /// True when the result was replayed from local or remote CAS without executing.
+    pub fn is_replayed(&self) -> bool {
+        matches!(self, Outcome::Replayed(_) | Outcome::RemoteReplayed { .. })
+    }
+
+    /// True when the result was pulled from remote CAS.
+    pub fn is_remote_replayed(&self) -> bool {
+        matches!(self, Outcome::RemoteReplayed { .. })
+    }
+
+    /// Sanitized remote URL when replayed from remote CAS.
+    pub fn remote_origin(&self) -> Option<&str> {
+        match self {
+            Outcome::RemoteReplayed { remote, .. } => Some(remote.as_str()),
+            _ => None,
         }
     }
 }
@@ -246,6 +276,7 @@ pub struct Scheduler<'a> {
     host: &'a Host<'a>,
     budget: Budget,
     supervisor: Option<PathBuf>,
+    remote: Option<Arc<dyn RemoteActionStore>>,
 }
 
 impl<'a> Scheduler<'a> {
@@ -256,6 +287,7 @@ impl<'a> Scheduler<'a> {
             host,
             budget,
             supervisor: None,
+            remote: None,
         }
     }
 
@@ -266,6 +298,12 @@ impl<'a> Scheduler<'a> {
     /// without a supervisor spawns the command directly.
     pub fn with_supervisor(mut self, exe: PathBuf) -> Self {
         self.supervisor = Some(exe);
+        self
+    }
+
+    /// Attach a remote action CAS store for pull-on-miss and push-on-exit-0.
+    pub fn with_remote(mut self, remote: Arc<dyn RemoteActionStore>) -> Self {
+        self.remote = Some(remote);
         self
     }
 
@@ -355,6 +393,30 @@ impl<'a> Scheduler<'a> {
             && self.read_patch_replay_ok(&home, &record, read_patch, rp_root)?
         {
             return Ok(Outcome::Replayed(record));
+        }
+
+        if !no_cache
+            && let Some(ref remote) = self.remote
+            && remote.can_read()
+        {
+            match self.try_remote_pull(
+                &home,
+                remote.as_ref(),
+                &key,
+                &spec,
+                sandbox.as_ref(),
+                read_patch,
+                rp_root,
+            ) {
+                Ok(Some(outcome)) => return Ok(outcome),
+                Ok(None) => {}
+                Err(error) => {
+                    if remote.is_required() {
+                        return Err(error);
+                    }
+                    remote.record_warning(&error.code, &error.message);
+                }
+            }
         }
 
         if read_patch == ReadPatchMode::Require && !self.read_patch_supported() {
@@ -630,6 +692,18 @@ impl<'a> Scheduler<'a> {
         }
         store_result(&cas, &record)?;
         let _ = self.host.fs.remove_file(&marker);
+        // Release rank 28 before remote push so waiting local peers can replay immediately.
+        drop(lock_file);
+        if matches!(record.outcome, ProcessOutcome::Exited { exit: 0 })
+            && let Some(ref remote) = self.remote
+            && remote.can_write()
+            && let Err(error) = try_remote_push(&cas, remote.as_ref(), &record)
+        {
+            if remote.is_required() {
+                return Err(error);
+            }
+            remote.record_warning(&error.code, &error.message);
+        }
         Ok(Outcome::Executed(record))
     }
 
@@ -747,6 +821,198 @@ impl<'a> Scheduler<'a> {
                 Ok(verification == ReadPatchVerification::Fresh)
             }
         }
+    }
+
+    fn remote_read_patch_policy_ok(&self, record: &ResultRecord, mode: ReadPatchMode) -> bool {
+        if mode == ReadPatchMode::Off {
+            return true;
+        }
+        if mode == ReadPatchMode::Require {
+            return record.read_patch_status == "verified" && !record.read_patch_blob.is_empty();
+        }
+        let policy = match record.read_patch_status.as_str() {
+            "verified" => ReplayPolicy::VerifyBlob,
+            "untraced" | "" => {
+                let backend = if self.supervisor.is_some() {
+                    self.host.fs.read_patch_probe().backend
+                } else {
+                    ReadPatchBackend::Unsupported
+                };
+                read_patch_status_allows_replay(&record.read_patch_status, mode, backend)
+            }
+            other => read_patch_status_allows_replay(other, mode, ReadPatchBackend::Unsupported),
+        };
+        match policy {
+            ReplayPolicy::SkipPhase2 => true,
+            ReplayPolicy::MustReexecute => false,
+            ReplayPolicy::VerifyBlob => !record.read_patch_blob.is_empty(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_remote_pull(
+        &self,
+        home: &Home,
+        remote: &dyn RemoteActionStore,
+        key: &ActionKey,
+        spec: &ActionSpec,
+        sandbox: Option<&SandboxPolicy>,
+        read_patch: ReadPatchMode,
+        rp_root: &Path,
+    ) -> Result<Option<Outcome>> {
+        let Some(payload) = remote.get_record(&key.key)? else {
+            return Ok(None);
+        };
+        let mut bytes_down = payload.len() as u64;
+        let record: ResultRecord = serde_json::from_slice(&payload).map_err(|e| {
+            Error::invariant("remote.corrupt", format!("invalid remote record JSON: {e}"))
+        })?;
+        let expected_outputs: Vec<&str> = spec.outputs.iter().map(RelPath::as_str).collect();
+        let actual_outputs: Vec<&str> = record.outputs.iter().map(String::as_str).collect();
+        if record.key != key.key
+            || record.platform_key != key.platform_key
+            || record.task_key != key.task_key
+            || actual_outputs != expected_outputs
+        {
+            return Err(Error::invariant(
+                "remote.corrupt",
+                format!("remote record {} metadata mismatch", key.key),
+            ));
+        }
+        if !record.outcome.is_replayable() || !crate::policy::replay_ok(&record, sandbox) {
+            return Ok(None);
+        }
+        if !self.remote_read_patch_policy_ok(&record, read_patch) {
+            return Ok(None);
+        }
+        let cas = Cas::new(home, self.host);
+
+        let read_patch_bytes = if !record.read_patch_blob.is_empty() {
+            let rp_key = BlobKey::parse(record.read_patch_blob.clone()).map_err(|e| {
+                Error::invariant(
+                    "remote.corrupt",
+                    format!("invalid read_patch_blob key: {}", e.message),
+                )
+            })?;
+            let (bytes, from_remote) = match cas.get_blob(&rp_key) {
+                Ok(b) => (b, false),
+                Err(e) if e.code == "cas.missing" => {
+                    let b = remote.get_blob(&rp_key)?.ok_or_else(|| {
+                        Error::invariant(
+                            "remote.corrupt",
+                            format!("missing remote read_patch_blob {rp_key}"),
+                        )
+                    })?;
+                    verify_remote_blob(&rp_key, &b)?;
+                    bytes_down = bytes_down.saturating_add(b.len() as u64);
+                    (b, true)
+                }
+                Err(e) => return Err(e),
+            };
+            let patch: ReadPatch = serde_json::from_slice(&bytes).map_err(|e| {
+                Error::invariant(
+                    "remote.corrupt",
+                    format!("corrupt remote read_patch_blob {rp_key}: {e}"),
+                )
+            })?;
+            if read_patch != ReadPatchMode::Off {
+                let verification = verify_read_patch(
+                    rp_root,
+                    &patch,
+                    &mut |path| hash_regular_file_blob(path),
+                    &mut |path| match hash_dir_listing(path) {
+                        Ok(DirDigestResult::Digest(digest)) => Ok(Some(digest)),
+                        Ok(DirDigestResult::Truncated) => Ok(None),
+                        Err(e) if e.code == "io.not_found" => Ok(None),
+                        Err(e) => Err(e),
+                    },
+                )?;
+                if verification != ReadPatchVerification::Fresh {
+                    return Ok(None);
+                }
+            }
+            from_remote.then_some(bytes)
+        } else {
+            if read_patch == ReadPatchMode::Require {
+                return Ok(None);
+            }
+            None
+        };
+
+        let mut blobs_to_commit: Vec<Vec<u8>> = Vec::new();
+        for blob_str in [&record.stdout_blob, &record.stderr_blob] {
+            if blob_str.is_empty() {
+                continue;
+            }
+            let blob_key = BlobKey::parse(blob_str.clone()).map_err(|e| {
+                Error::invariant("remote.corrupt", format!("invalid blob key: {}", e.message))
+            })?;
+            if let Some(bytes) = fetch_and_verify_blob(&cas, remote, &blob_key, &mut bytes_down)? {
+                blobs_to_commit.push(bytes);
+            }
+        }
+        if let Some(bytes) = read_patch_bytes {
+            blobs_to_commit.push(bytes);
+        }
+
+        if !spec.outputs.is_empty()
+            && matches!(record.outcome, ProcessOutcome::Exited { exit: 0 })
+            && record.output_tree.is_empty()
+        {
+            return Err(Error::invariant(
+                "remote.corrupt",
+                format!("remote record {} missing output_tree", key.key),
+            ));
+        }
+        let tree_to_commit = if !record.output_tree.is_empty() {
+            let tree_key = TreeHash::parse(record.output_tree.clone()).map_err(|e| {
+                Error::invariant("remote.corrupt", format!("invalid tree key: {}", e.message))
+            })?;
+            let (tree_bytes, tree_from_remote) = match cas.get_tree(&tree_key) {
+                Ok(b) => (b, false),
+                Err(e) if e.code == "cas.missing" => {
+                    let b = remote.get_tree(&tree_key)?.ok_or_else(|| {
+                        Error::invariant(
+                            "remote.corrupt",
+                            format!("missing remote output_tree {tree_key}"),
+                        )
+                    })?;
+                    if hex_encode(&hash_bytes(DOMAIN_TREE, &b)) != tree_key.as_str() {
+                        return Err(Error::invariant(
+                            "remote.hash_mismatch",
+                            format!("remote output_tree {tree_key} failed BLAKE3 check"),
+                        ));
+                    }
+                    bytes_down = bytes_down.saturating_add(b.len() as u64);
+                    (b, true)
+                }
+                Err(e) => return Err(e),
+            };
+            let tree_blobs = parse_and_validate_tree_blobs(&tree_bytes)?;
+            for blob_key in tree_blobs {
+                if let Some(bytes) =
+                    fetch_and_verify_blob(&cas, remote, &blob_key, &mut bytes_down)?
+                {
+                    blobs_to_commit.push(bytes);
+                }
+            }
+            tree_from_remote.then_some(tree_bytes)
+        } else {
+            None
+        };
+
+        for bytes in blobs_to_commit {
+            cas.put_blob(&bytes)?;
+        }
+        if let Some(tree_bytes) = tree_to_commit {
+            cas.put_tree(&tree_bytes)?;
+        }
+        store_result(&cas, &record)?;
+        remote.record_hit(bytes_down);
+        Ok(Some(Outcome::RemoteReplayed {
+            record,
+            remote: remote.sanitized_url(),
+        }))
     }
 
     fn spawn_and_collect(
@@ -1220,6 +1486,178 @@ pub fn parse_input(text: &str) -> Result<(crate::action::Mount, RelPath)> {
     Ok((crate::action::Mount::parse(mount)?, RelPath::parse(path)?))
 }
 
+fn verify_remote_blob(key: &BlobKey, bytes: &[u8]) -> Result<()> {
+    if hex_encode(&hash_bytes(DOMAIN_BLOB, bytes)) != key.as_str() {
+        return Err(Error::invariant(
+            "remote.hash_mismatch",
+            format!("remote blob {key} failed BLAKE3 check"),
+        ));
+    }
+    Ok(())
+}
+
+fn fetch_and_verify_blob(
+    cas: &Cas<'_>,
+    remote: &dyn RemoteActionStore,
+    key: &BlobKey,
+    bytes_down: &mut u64,
+) -> Result<Option<Vec<u8>>> {
+    match cas.get_blob(key) {
+        Ok(_) => Ok(None),
+        Err(e) if e.code == "cas.missing" => {
+            let bytes = remote.get_blob(key)?.ok_or_else(|| {
+                Error::invariant("remote.corrupt", format!("missing remote blob {key}"))
+            })?;
+            verify_remote_blob(key, &bytes)?;
+            *bytes_down = bytes_down.saturating_add(bytes.len() as u64);
+            Ok(Some(bytes))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn parse_and_validate_tree_blobs(manifest: &[u8]) -> Result<Vec<BlobKey>> {
+    let value: serde_json::Value = serde_json::from_slice(manifest).map_err(|e| {
+        Error::invariant("remote.corrupt", format!("tree manifest is not JSON: {e}"))
+    })?;
+    let entries = value
+        .get("entries")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| Error::invariant("remote.corrupt", "tree manifest has no entries array"))?;
+    let mut blobs = Vec::new();
+    for entry in entries {
+        let path = entry
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| Error::invariant("remote.corrupt", "tree manifest entry has no path"))?;
+        validate_tree_entry_path(path).map_err(|why| {
+            Error::invariant(
+                "remote.corrupt",
+                format!("tree manifest entry {path:?}: {why}"),
+            )
+        })?;
+        let kind = entry
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| Error::invariant("remote.corrupt", "tree manifest entry has no kind"))?;
+        match kind {
+            "file" => {
+                let blob_str = entry
+                    .get("blob")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| Error::invariant("remote.corrupt", "file entry has no blob"))?;
+                let blob_key = BlobKey::parse(blob_str.to_string()).map_err(|e| {
+                    Error::invariant(
+                        "remote.corrupt",
+                        format!("invalid tree blob key: {}", e.message),
+                    )
+                })?;
+                blobs.push(blob_key);
+            }
+            "symlink" => {
+                if entry
+                    .get("target")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none()
+                {
+                    return Err(Error::invariant(
+                        "remote.corrupt",
+                        "symlink entry has no target",
+                    ));
+                }
+            }
+            other => {
+                return Err(Error::invariant(
+                    "remote.corrupt",
+                    format!("unsupported tree entry kind {other:?}"),
+                ));
+            }
+        }
+    }
+    Ok(blobs)
+}
+
+fn try_remote_push(
+    cas: &Cas<'_>,
+    remote: &dyn RemoteActionStore,
+    record: &ResultRecord,
+) -> Result<()> {
+    const MAX_BATCH: usize = 256;
+    let mut blob_keys: BTreeSet<String> = BTreeSet::new();
+    for blob_str in [
+        &record.stdout_blob,
+        &record.stderr_blob,
+        &record.read_patch_blob,
+    ] {
+        if !blob_str.is_empty() {
+            blob_keys.insert(blob_str.clone());
+        }
+    }
+    let tree_bytes = if !record.output_tree.is_empty() {
+        let tree_key = TreeHash::parse(record.output_tree.clone())?;
+        let bytes = cas.get_tree(&tree_key)?;
+        for blob in parse_and_validate_tree_blobs(&bytes)? {
+            blob_keys.insert(blob.as_str().to_string());
+        }
+        Some((tree_key, bytes))
+    } else {
+        None
+    };
+    let mut refs: Vec<RemoteObjRef> = blob_keys
+        .iter()
+        .map(|k| RemoteObjRef {
+            kind: RemoteObjKind::Blob,
+            key: k.clone(),
+        })
+        .collect();
+    if let Some((ref tree_key, _)) = tree_bytes {
+        refs.push(RemoteObjRef {
+            kind: RemoteObjKind::Tree,
+            key: tree_key.as_str().to_string(),
+        });
+    }
+    refs.push(RemoteObjRef {
+        kind: RemoteObjKind::Record,
+        key: record.key.clone(),
+    });
+
+    let mut missing = Vec::new();
+    for chunk in refs.chunks(MAX_BATCH) {
+        missing.extend(remote.find_missing(chunk)?);
+    }
+
+    let mut bytes_up = 0u64;
+    let missing_blobs: BTreeSet<&str> = missing
+        .iter()
+        .filter(|r| r.kind == RemoteObjKind::Blob)
+        .map(|r| r.key.as_str())
+        .collect();
+    for key_str in &missing_blobs {
+        let key = BlobKey::parse((*key_str).to_string())?;
+        let bytes = cas.get_blob(&key)?;
+        remote.put_blob(&key, &bytes)?;
+        bytes_up = bytes_up.saturating_add(bytes.len() as u64);
+    }
+    if let Some((ref tree_key, ref bytes)) = tree_bytes
+        && missing
+            .iter()
+            .any(|r| r.kind == RemoteObjKind::Tree && r.key == tree_key.as_str())
+    {
+        remote.put_tree(tree_key, bytes)?;
+        bytes_up = bytes_up.saturating_add(bytes.len() as u64);
+    }
+    if missing
+        .iter()
+        .any(|r| r.kind == RemoteObjKind::Record && r.key == record.key)
+    {
+        let payload = canonical_json(record)?;
+        remote.put_record(&record.key, &payload)?;
+        bytes_up = bytes_up.saturating_add(payload.len() as u64);
+    }
+    remote.record_push(bytes_up);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1586,5 +2024,373 @@ mod tests {
             .expect_err("corrupt blob");
         assert_eq!(err.code, "readpatch.corrupt");
         assert_eq!(err.exit, xqua_os::EXIT_INVARIANT);
+    }
+
+    #[derive(Default)]
+    struct FakeRemoteState {
+        blobs: BTreeMap<String, Vec<u8>>,
+        trees: BTreeMap<String, Vec<u8>>,
+        records: BTreeMap<String, Vec<u8>>,
+        calls: usize,
+        hits: usize,
+        pushes: usize,
+        warnings: Vec<(String, String)>,
+    }
+
+    struct FakeRemote {
+        url: String,
+        read: bool,
+        write: bool,
+        required: bool,
+        state: Mutex<FakeRemoteState>,
+    }
+
+    impl FakeRemote {
+        fn new(read: bool, write: bool, required: bool) -> Arc<Self> {
+            Arc::new(Self {
+                url: "https://cache.example.invalid".to_string(),
+                read,
+                write,
+                required,
+                state: Mutex::new(FakeRemoteState::default()),
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.state.lock().unwrap().calls
+        }
+
+        fn reset_calls(&self) {
+            self.state.lock().unwrap().calls = 0;
+        }
+    }
+
+    impl RemoteActionStore for FakeRemote {
+        fn sanitized_url(&self) -> String {
+            self.url.clone()
+        }
+        fn can_read(&self) -> bool {
+            self.read
+        }
+        fn can_write(&self) -> bool {
+            self.write
+        }
+        fn is_required(&self) -> bool {
+            self.required
+        }
+        fn find_missing(&self, refs: &[RemoteObjRef]) -> Result<Vec<RemoteObjRef>> {
+            let mut st = self.state.lock().unwrap();
+            st.calls += 1;
+            Ok(refs
+                .iter()
+                .filter(|r| match r.kind {
+                    RemoteObjKind::Blob => !st.blobs.contains_key(&r.key),
+                    RemoteObjKind::Tree => !st.trees.contains_key(&r.key),
+                    RemoteObjKind::Record => !st.records.contains_key(&r.key),
+                })
+                .cloned()
+                .collect())
+        }
+        fn get_blob(&self, key: &BlobKey) -> Result<Option<Vec<u8>>> {
+            let mut st = self.state.lock().unwrap();
+            st.calls += 1;
+            Ok(st.blobs.get(key.as_str()).cloned())
+        }
+        fn put_blob(&self, key: &BlobKey, bytes: &[u8]) -> Result<()> {
+            let mut st = self.state.lock().unwrap();
+            st.calls += 1;
+            st.blobs.insert(key.as_str().to_string(), bytes.to_vec());
+            Ok(())
+        }
+        fn get_tree(&self, key: &TreeHash) -> Result<Option<Vec<u8>>> {
+            let mut st = self.state.lock().unwrap();
+            st.calls += 1;
+            Ok(st.trees.get(key.as_str()).cloned())
+        }
+        fn put_tree(&self, key: &TreeHash, bytes: &[u8]) -> Result<()> {
+            let mut st = self.state.lock().unwrap();
+            st.calls += 1;
+            st.trees.insert(key.as_str().to_string(), bytes.to_vec());
+            Ok(())
+        }
+        fn get_record(&self, key: &str) -> Result<Option<Vec<u8>>> {
+            let mut st = self.state.lock().unwrap();
+            st.calls += 1;
+            Ok(st.records.get(key).cloned())
+        }
+        fn put_record(&self, key: &str, payload: &[u8]) -> Result<()> {
+            let mut st = self.state.lock().unwrap();
+            st.calls += 1;
+            st.records.insert(key.to_string(), payload.to_vec());
+            Ok(())
+        }
+        fn record_hit(&self, _bytes_down: u64) {
+            self.state.lock().unwrap().hits += 1;
+        }
+        fn record_push(&self, _bytes_up: u64) {
+            self.state.lock().unwrap().pushes += 1;
+        }
+        fn record_warning(&self, code: &str, message: &str) {
+            self.state
+                .lock()
+                .unwrap()
+                .warnings
+                .push((code.to_string(), message.to_string()));
+        }
+    }
+
+    struct NullSink;
+    impl Sink for NullSink {
+        fn data(&mut self, _stream: Stream, _bytes: &[u8]) {}
+    }
+
+    fn test_home_and_spec(tag: &str, cmd: &str) -> (PathBuf, Home, ActionSpec) {
+        let dir = xqua_test_support::scratch(tag);
+        let home_dir = dir.join("home");
+        std::fs::create_dir_all(&home_dir).expect("home");
+        let env_map =
+            xqua_home::MapEnv::new().with_var("XQUA_HOME", home_dir.to_string_lossy().into_owned());
+        let host = Host::real();
+        let home = Home::resolve(&env_map, &host).expect("resolve");
+        home.ensure(&host).expect("ensure");
+        let env = default_env(&BTreeMap::new());
+        let path = env.get("PATH").cloned().unwrap_or_default();
+        let spec = ActionSpec {
+            tool: crate::action::resolve_tool("sh", &path).expect("sh"),
+            argv: vec!["sh".into(), "-c".into(), cmd.into()],
+            cwd: RelPath::parse(".").unwrap(),
+            inputs: BTreeMap::new(),
+            env,
+            host: "h".to_string(),
+            target: "t".to_string(),
+            outputs: Vec::new(),
+        };
+        (dir, home, spec)
+    }
+
+    fn test_budget() -> Budget {
+        Budget {
+            cpu: 1,
+            mem_bytes: 1 << 30,
+            mem_per_job: 1 << 30,
+            output_bytes: 1 << 20,
+        }
+    }
+
+    fn run_req(spec: ActionSpec, workdir: &Path, no_cache: bool) -> RunRequest {
+        RunRequest {
+            spec,
+            workdir: workdir.to_path_buf(),
+            session: "s".to_string(),
+            checkout: "c".to_string(),
+            no_cache,
+            cancel: None,
+            slot_wait: SlotWait::Deadline,
+            base_env: BTreeMap::new(),
+            scratch: None,
+            inherit: Vec::new(),
+            sink: Box::new(NullSink),
+            sandbox: None,
+            read_patch: ReadPatchMode::Auto,
+            read_patch_allowed_ro: Vec::new(),
+            read_patch_root: None,
+        }
+    }
+
+    #[test]
+    fn test_remote_push_pull_stdout_stderr_and_warm_zero_calls() {
+        let (dir_a, home_a, spec) =
+            test_home_and_spec("sched-rem-a", "echo hello-out; echo hello-err >&2");
+        let (dir_b, home_b, _) =
+            test_home_and_spec("sched-rem-b", "echo hello-out; echo hello-err >&2");
+        let host = Host::real();
+        let remote = FakeRemote::new(true, true, true);
+
+        let sched_a = Scheduler::new(&home_a, &host, test_budget()).with_remote(remote.clone());
+        let out_a = sched_a
+            .execute(run_req(spec.clone(), &dir_a, false))
+            .expect("run a");
+        assert!(matches!(out_a, Outcome::Executed(_)));
+        assert_eq!(remote.state.lock().unwrap().pushes, 1);
+
+        let sched_b = Scheduler::new(&home_b, &host, test_budget()).with_remote(remote.clone());
+        let out_b = sched_b
+            .execute(run_req(spec.clone(), &dir_b, false))
+            .expect("run b");
+        assert!(out_b.is_remote_replayed());
+        assert!(out_b.is_replayed());
+        assert_eq!(out_b.remote_origin(), Some("https://cache.example.invalid"));
+        let cas_b = Cas::new(&home_b, &host);
+        let rec_b = out_b.record();
+        assert_eq!(
+            cas_b
+                .get_blob(&BlobKey::parse(rec_b.stdout_blob.clone()).unwrap())
+                .unwrap(),
+            b"hello-out\n"
+        );
+        assert_eq!(
+            cas_b
+                .get_blob(&BlobKey::parse(rec_b.stderr_blob.clone()).unwrap())
+                .unwrap(),
+            b"hello-err\n"
+        );
+
+        // Warm local hit on home_b makes zero remote calls.
+        remote.reset_calls();
+        let out_warm = sched_b
+            .execute(run_req(spec, &dir_b, false))
+            .expect("warm run b");
+        assert!(matches!(out_warm, Outcome::Replayed(_)));
+        assert!(!out_warm.is_remote_replayed());
+        assert_eq!(remote.calls(), 0);
+    }
+
+    #[test]
+    fn test_remote_no_cache_skips_pull() {
+        let (dir_a, home_a, spec) = test_home_and_spec("sched-rem-nc-a", "echo ran");
+        let (dir_b, home_b, _) = test_home_and_spec("sched-rem-nc-b", "echo ran");
+        let host = Host::real();
+        let remote = FakeRemote::new(true, true, false);
+        let sched_a = Scheduler::new(&home_a, &host, test_budget()).with_remote(remote.clone());
+        sched_a
+            .execute(run_req(spec.clone(), &dir_a, false))
+            .expect("run a");
+
+        // Read-only remote + no_cache=true => 0 remote calls and executes locally.
+        let (blobs, trees, records) = {
+            let st = remote.state.lock().unwrap();
+            (st.blobs.clone(), st.trees.clone(), st.records.clone())
+        };
+        let ro_remote = FakeRemote::new(true, false, true);
+        {
+            let mut st = ro_remote.state.lock().unwrap();
+            st.blobs = blobs;
+            st.trees = trees;
+            st.records = records;
+        }
+        let sched_b = Scheduler::new(&home_b, &host, test_budget()).with_remote(ro_remote.clone());
+        let out = sched_b
+            .execute(run_req(spec, &dir_b, true))
+            .expect("no_cache run");
+        assert!(matches!(out, Outcome::Executed(_)));
+        assert_eq!(ro_remote.calls(), 0);
+    }
+
+    #[test]
+    fn test_remote_rejects_weak_sandbox_and_readpatch_require() {
+        let (dir_a, home_a, spec) = test_home_and_spec("sched-rem-pol-a", "echo ok");
+        let (dir_b, home_b, _) = test_home_and_spec("sched-rem-pol-b", "echo ok");
+        let host = Host::real();
+        let remote = FakeRemote::new(true, true, true);
+        let sched_a = Scheduler::new(&home_a, &host, test_budget()).with_remote(remote.clone());
+        let out_a = sched_a
+            .execute(run_req(spec.clone(), &dir_a, false))
+            .expect("seed");
+        assert!(matches!(out_a, Outcome::Executed(_)));
+
+        // SandboxMode::Require rejects remote record with sandbox="off"/"".
+        let sched_b = Scheduler::new(&home_b, &host, test_budget()).with_remote(remote.clone());
+        let mut req_sb = run_req(spec.clone(), &dir_b, false);
+        req_sb.sandbox = Some(SandboxPolicy {
+            mode: SandboxMode::Require,
+            ..SandboxPolicy::default()
+        });
+        let key = sched_b.key(&spec).unwrap();
+        let res_sb = sched_b
+            .try_remote_pull(
+                &home_b,
+                remote.as_ref(),
+                &key,
+                &spec,
+                req_sb.sandbox.as_ref(),
+                ReadPatchMode::Auto,
+                &dir_b,
+            )
+            .expect("policy rejection is Ok(None)");
+        assert!(res_sb.is_none());
+
+        // ReadPatchMode::Require rejects remote untraced record.
+        let res_rp = sched_b
+            .try_remote_pull(
+                &home_b,
+                remote.as_ref(),
+                &key,
+                &spec,
+                None,
+                ReadPatchMode::Require,
+                &dir_b,
+            )
+            .expect("policy rejection is Ok(None)");
+        assert!(res_rp.is_none());
+        assert!(
+            load_result(&Cas::new(&home_b, &host), &key.key)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_remote_corrupt_readpatch_and_hash_mismatch_write_zero_local_cas_bytes() {
+        let (dir_a, home_a, spec) = test_home_and_spec("sched-rem-cor-a", "echo ok");
+        let (dir_b, home_b, _) = test_home_and_spec("sched-rem-cor-b", "echo ok");
+        let host = Host::real();
+        let remote = FakeRemote::new(true, true, true);
+        let sched_a = Scheduler::new(&home_a, &host, test_budget()).with_remote(remote.clone());
+        let out_a = sched_a
+            .execute(run_req(spec.clone(), &dir_a, false))
+            .expect("seed");
+        let mut rec = out_a.record().clone();
+
+        // Corrupt read_patch_blob (valid BLAKE3 hash of invalid JSON).
+        let bad_rp_bytes = b"{not-valid-readpatch".to_vec();
+        let bad_rp_key = hex_encode(&hash_bytes(DOMAIN_BLOB, &bad_rp_bytes));
+        rec.read_patch_status = "verified".to_string();
+        rec.read_patch_blob = bad_rp_key.clone();
+        {
+            let mut st = remote.state.lock().unwrap();
+            st.blobs.insert(bad_rp_key, bad_rp_bytes);
+            st.records
+                .insert(rec.key.clone(), canonical_json(&rec).unwrap());
+        }
+        let sched_b = Scheduler::new(&home_b, &host, test_budget()).with_remote(remote.clone());
+        let err = sched_b
+            .execute(run_req(spec.clone(), &dir_b, false))
+            .expect_err("corrupt read_patch_blob must fail closed");
+        assert_eq!(err.code, "remote.corrupt");
+        assert!(
+            Cas::new(&home_b, &host)
+                .get_blob(&BlobKey::parse(rec.stdout_blob.clone()).unwrap())
+                .is_err()
+        );
+        assert!(
+            load_result(&Cas::new(&home_b, &host), &rec.key)
+                .unwrap()
+                .is_none()
+        );
+
+        // Tamper stdout_blob bytes to trigger remote.hash_mismatch with 0 local CAS writes.
+        rec.read_patch_status.clear();
+        rec.read_patch_blob.clear();
+        {
+            let mut st = remote.state.lock().unwrap();
+            st.records
+                .insert(rec.key.clone(), canonical_json(&rec).unwrap());
+            st.blobs
+                .insert(rec.stdout_blob.clone(), b"tampered-stdout".to_vec());
+        }
+        let err = sched_b
+            .execute(run_req(spec, &dir_b, false))
+            .expect_err("hash mismatch must fail closed");
+        assert_eq!(err.code, "remote.hash_mismatch");
+        assert!(
+            Cas::new(&home_b, &host)
+                .get_blob(&BlobKey::parse(rec.stderr_blob.clone()).unwrap())
+                .is_err()
+        );
+        assert!(
+            load_result(&Cas::new(&home_b, &host), &rec.key)
+                .unwrap()
+                .is_none()
+        );
     }
 }

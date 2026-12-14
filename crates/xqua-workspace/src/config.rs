@@ -14,18 +14,27 @@ use toml_edit::{
 };
 use xqua_cas::hash::{argv_digest, hex_decode_32, is_hex16, pubkey_id};
 use xqua_git::{GitRef, RepoId, validate_oid};
+use xqua_home::RemoteMode;
 use xqua_os::{Error, ReadPatchMode, Result, SandboxMode};
 
 use crate::{
     model::{
-        BuildConfig, GateSpec, Member, SigningPolicy, TaskParamSpec, TaskParamType, TaskSpec,
-        TrustedKey,
+        BuildConfig, GateSpec, Member, RemoteWorkspaceConfig, SigningPolicy, TaskParamSpec,
+        TaskParamType, TaskSpec, TrustedKey,
     },
     scope::{ScopePolicy, validate_glob},
 };
 
 /// Tables xqua parses with types.
-const DEFINED_TABLES: &[&str] = &["workspace", "sessions", "gates", "scope", "tasks", "build"];
+const DEFINED_TABLES: &[&str] = &[
+    "workspace",
+    "sessions",
+    "gates",
+    "scope",
+    "tasks",
+    "build",
+    "remote",
+];
 /// Tables xqua accepts and preserves but does not interpret.
 pub const RESERVED_TABLES: &[&str] = &["toolchains", "packages", "loops", "intel", "sim"];
 /// Task table keys accepted in `[[tasks]]`.
@@ -79,6 +88,8 @@ pub struct WorkspaceConfig {
     pub tasks: Vec<TaskSpec>,
     /// `[build]`, default when the table is absent.
     pub build: BuildConfig,
+    /// `[remote]`, default when the table is absent.
+    pub remote: RemoteWorkspaceConfig,
 }
 
 /// Parse a document that has already been read.
@@ -211,6 +222,7 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
     }
     let tasks = parse_tasks(doc.get("tasks"))?;
     let build = parse_build(doc.get("build"))?;
+    let remote = parse_remote(doc.get("remote"))?;
 
     Ok(WorkspaceConfig {
         name,
@@ -221,6 +233,7 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
         signing,
         tasks,
         build,
+        remote,
     })
 }
 
@@ -234,6 +247,123 @@ fn parse_build(item: Option<&Item>) -> Result<BuildConfig> {
     check_keys(table, &["read_patch"], "build")?;
     let read_patch = optional_read_patch_item(table.get("read_patch"), "build.read_patch")?;
     Ok(BuildConfig { read_patch })
+}
+
+fn parse_remote(item: Option<&Item>) -> Result<RemoteWorkspaceConfig> {
+    let Some(item) = item else {
+        return Ok(RemoteWorkspaceConfig::default());
+    };
+    let table = item
+        .as_table_like()
+        .ok_or_else(|| invalid_schema("[remote] must be a table"))?;
+    for forbidden in [
+        "token",
+        "secret",
+        "password",
+        "access_key",
+        "secret_key",
+        "aws_secret_access_key",
+    ] {
+        if table.contains_key(forbidden) {
+            return Err(Error::operational(
+                "workspace.remote_token_forbidden",
+                format!(
+                    "[remote].{forbidden} is forbidden in xqua.toml; set token_env or XQUA_REMOTE_TOKEN instead"
+                ),
+            ));
+        }
+    }
+    check_keys(table, &["url", "mode", "token_env"], "remote")?;
+
+    let url = match table.get("url") {
+        None => None,
+        Some(item) => {
+            let raw = item
+                .as_str()
+                .ok_or_else(|| invalid_schema("[remote].url must be a string"))?;
+            if raw.trim().is_empty() || raw.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}') {
+                return Err(invalid_schema(
+                    "[remote].url must be a non-empty string without control characters",
+                ));
+            }
+            reject_embedded_remote_credentials(raw)?;
+            Some(raw.to_string())
+        }
+    };
+
+    let mode = match table.get("mode") {
+        None => None,
+        Some(item) => {
+            let raw = item
+                .as_str()
+                .ok_or_else(|| invalid_schema("[remote].mode must be off, read, or read-write"))?;
+            let parsed = RemoteMode::parse(raw)
+                .ok_or_else(|| invalid_schema("[remote].mode must be off, read, or read-write"))?;
+            Some(parsed)
+        }
+    };
+
+    let token_env = match table.get("token_env") {
+        None => None,
+        Some(item) => {
+            let raw = item
+                .as_str()
+                .ok_or_else(|| invalid_schema("[remote].token_env must be a string"))?;
+            if !is_valid_env_var_name(raw) {
+                return Err(invalid_schema(
+                    "[remote].token_env must match ^[A-Za-z_][A-Za-z0-9_]{0,127}$",
+                ));
+            }
+            Some(raw.to_string())
+        }
+    };
+
+    Ok(RemoteWorkspaceConfig {
+        url,
+        mode,
+        token_env,
+    })
+}
+
+fn reject_embedded_remote_credentials(url: &str) -> Result<()> {
+    if url.contains('?') || url.contains('#') {
+        return Err(Error::operational(
+            "workspace.remote_token_forbidden",
+            "[remote].url must not contain query parameters or fragments",
+        ));
+    }
+    let lower = url.to_ascii_lowercase();
+    if (lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("s3://"))
+        && url.contains('@')
+    {
+        return Err(Error::operational(
+            "workspace.remote_token_forbidden",
+            "[remote].url must not contain embedded credentials",
+        ));
+    }
+    if lower.starts_with("ssh://") {
+        let rest = &url[6..];
+        let authority = rest.split('/').next().unwrap_or(rest);
+        if let Some((userinfo, _)) = authority.rsplit_once('@')
+            && userinfo.contains(':')
+        {
+            return Err(Error::operational(
+                "workspace.remote_token_forbidden",
+                "[remote].url must not contain an embedded ssh password",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
 fn parse_signing(item: Option<&Item>) -> Result<SigningPolicy> {
@@ -1424,7 +1554,7 @@ mod tests {
         RESERVED_TABLES, init_text, parse, render_task_template, validate_task_param_value,
     };
     use crate::{
-        model::{BuildConfig, TaskParamSpec, TaskParamType, Workspace},
+        model::{BuildConfig, RemoteWorkspaceConfig, TaskParamSpec, TaskParamType, Workspace},
         scope::ScopePolicy,
     };
 
@@ -1557,6 +1687,7 @@ mod tests {
             signing: cfg.signing,
             tasks: cfg.tasks,
             build: cfg.build,
+            remote: cfg.remote,
         };
         assert_eq!(ws.task("build").map(|t| t.name.as_str()), Some("build"));
         assert_eq!(ws.task("missing"), None);
@@ -2142,6 +2273,133 @@ mod tests {
         ] {
             let err = parse(&with_tasks(bad)).expect_err("invalid read_patch");
             assert_eq!(err.code, "workspace.invalid_schema", "case: {bad}");
+        }
+    }
+
+    #[test]
+    fn remote_workspace_config_validation_and_security_guards() {
+        use xqua_home::RemoteMode;
+
+        assert!(!RESERVED_TABLES.contains(&"remote"));
+
+        let absent = parse(&with_tasks("")).expect("absent [remote]");
+        assert_eq!(absent.remote, RemoteWorkspaceConfig::default());
+
+        let empty = parse(&with_tasks("[remote]\n")).expect("empty [remote]");
+        assert_eq!(empty.remote, RemoteWorkspaceConfig::default());
+
+        for (raw, expected) in [
+            ("off", RemoteMode::Off),
+            ("read", RemoteMode::ReadOnly),
+            ("read-write", RemoteMode::ReadWrite),
+        ] {
+            let parsed = parse(&with_tasks(&format!(
+                "[remote]\nurl = \"https://cache.example.com/ci\"\nmode = \"{raw}\"\ntoken_env = \"CI_REMOTE_TOKEN\"\n"
+            )))
+            .expect("valid [remote]");
+            assert_eq!(
+                parsed.remote,
+                RemoteWorkspaceConfig {
+                    url: Some("https://cache.example.com/ci".to_string()),
+                    mode: Some(expected),
+                    token_env: Some("CI_REMOTE_TOKEN".to_string()),
+                }
+            );
+        }
+
+        // Inline table and allowed SSH user@host and file:// and s3:// URLs.
+        let inline = parse(&format!(
+            "remote = {{ url = \"ssh://builder@cache.internal:2222/var/cache\", mode = \"read\", token_env = \"_TOK\" }}\n\n{}",
+            with_tasks("")
+        ))
+        .expect("inline remote");
+        assert_eq!(
+            inline.remote.url.as_deref(),
+            Some("ssh://builder@cache.internal:2222/var/cache")
+        );
+        assert_eq!(inline.remote.mode, Some(RemoteMode::ReadOnly));
+        assert_eq!(inline.remote.token_env.as_deref(), Some("_TOK"));
+
+        for allowed_url in [
+            "file:///var/cache/xqua",
+            "http://127.0.0.1:7878/prefix",
+            "https://cache.example.com/v1",
+            "s3://team-cache-bucket/prefix",
+            "ssh://cache.internal/srv/xqua",
+            "ssh://ci@cache.internal/srv/xqua",
+            "ssh://ci@cache.internal:2222/srv/xqua",
+        ] {
+            let parsed = parse(&with_tasks(&format!("[remote]\nurl = \"{allowed_url}\"\n")))
+                .expect("allowed url");
+            assert_eq!(parsed.remote.url.as_deref(), Some(allowed_url));
+        }
+
+        // Forbidden credential keys fail closed with exit 2.
+        for key in [
+            "token",
+            "secret",
+            "password",
+            "access_key",
+            "secret_key",
+            "aws_secret_access_key",
+        ] {
+            let err = parse(&with_tasks(&format!("[remote]\n{key} = \"raw\"\n")))
+                .expect_err("forbidden secret key");
+            assert_eq!(err.code, "workspace.remote_token_forbidden");
+            assert_eq!(err.exit, 2);
+        }
+
+        // Embedded credential URLs fail closed with exit 2.
+        for bad_url in [
+            "http://user@cache.example.com",
+            "https://user:pass@cache.example.com/v1",
+            "HTTP://token@127.0.0.1:7878",
+            "s3://AKIA123:secret@bucket/prefix",
+            "ssh://user:pass@cache.internal/srv/xqua",
+            "SSH://user:pass@cache.internal:2222/srv/xqua",
+            "https://cache.example.com/v1?token=abc",
+            "https://cache.example.com/v1#secret",
+            "file:///var/cache/xqua?x=1",
+        ] {
+            let err = parse(&with_tasks(&format!("[remote]\nurl = \"{bad_url}\"\n")))
+                .expect_err("embedded credential url refused");
+            assert_eq!(
+                err.code, "workspace.remote_token_forbidden",
+                "url: {bad_url}"
+            );
+            assert_eq!(err.exit, 2);
+        }
+
+        // Unknown keys in [remote].
+        let unknown = parse(&with_tasks("[remote]\nallow_insecure_http = true\n"))
+            .expect_err("unknown remote key");
+        assert_eq!(unknown.code, "workspace.unknown_key");
+        assert_eq!(unknown.exit, 2);
+
+        // Invalid schema / types / token_env / mode.
+        let too_long = format!("[remote]\ntoken_env = \"{}\"\n", "A".repeat(129));
+        for bad in [
+            "remote = \"https://cache.example.com\"\n",
+            "[remote]\nurl = 123\n",
+            "[remote]\nurl = \"\"\n",
+            "[remote]\nurl = \"   \"\n",
+            "[remote]\nurl = \"https://cache.example.com\\n\"\n",
+            "[remote]\nmode = \"write\"\n",
+            "[remote]\nmode = true\n",
+            "[remote]\ntoken_env = \"\"\n",
+            "[remote]\ntoken_env = \"1BAD\"\n",
+            "[remote]\ntoken_env = \"BAD-ENV\"\n",
+            "[remote]\ntoken_env = 7\n",
+            &too_long,
+        ] {
+            let doc = if bad.starts_with("remote =") {
+                format!("{bad}\n{}", with_tasks(""))
+            } else {
+                with_tasks(bad)
+            };
+            let err = parse(&doc).expect_err("invalid [remote] schema");
+            assert_eq!(err.code, "workspace.invalid_schema", "case: {bad}");
+            assert_eq!(err.exit, 2);
         }
     }
 }

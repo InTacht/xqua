@@ -464,6 +464,8 @@ impl CliMcpHandler {
                 base,
                 parse_error: None,
                 read_patch,
+                no_remote: false,
+                remote_require: false,
                 cwd: Some(call_cwd),
             };
             let (raw_data, exit) = build::run_bridge(&home, host, &cli)?;
@@ -658,6 +660,8 @@ impl CliMcpHandler {
                         sandbox: None,
                         read_patch: None,
                         network: false,
+                        no_remote: false,
+                        remote_require: false,
                         json: true,
                         command: gate_spec.argv.clone(),
                     };
@@ -880,6 +884,8 @@ impl CliMcpHandler {
                             no_cache,
                             jobs,
                             read_patch,
+                            no_remote: false,
+                            remote_require: false,
                             json: true,
                             excerpt_budget: detail.excerpt_budget(),
                             allow_daemon_auto_start: false,
@@ -1025,6 +1031,8 @@ fn validate_build_extra_args(
         "--network",
         "--read-patch",
         "--why-rerun",
+        "--no-remote",
+        "--remote-require",
         "--manifest-path",
         "--target-dir",
         "-V",
@@ -1039,6 +1047,8 @@ fn validate_build_extra_args(
         "--sandbox=",
         "--read-patch=",
         "--why-rerun=",
+        "--no-remote=",
+        "--remote-require=",
         "--manifest-path=",
         "--target-dir=",
     ];
@@ -1130,6 +1140,7 @@ fn project_build_data(
                 "tests",
                 "affected",
                 "why_rerun",
+                "remote",
             ] {
                 if let Some(v) = raw.get(key) {
                     out.insert(key.to_string(), v.clone());

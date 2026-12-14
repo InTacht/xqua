@@ -788,7 +788,9 @@ pub fn submit_with_read_patch(
         cancel: None,
     };
     match submit_outcome(home, spec, &opts, sink)? {
-        Outcome::Replayed(record) | Outcome::Executed(record) => Ok(record),
+        Outcome::Replayed(record)
+        | Outcome::RemoteReplayed { record, .. }
+        | Outcome::Executed(record) => Ok(record),
     }
 }
 

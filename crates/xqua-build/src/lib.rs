@@ -20,6 +20,7 @@ mod action;
 mod diag;
 mod policy;
 mod readpatch;
+mod remote;
 mod result;
 mod scheduler;
 mod tree;
@@ -42,6 +43,7 @@ pub use readpatch::{
     ReplayPolicy, hash_dir_listing, hash_regular_file_blob, materialize_read_patch,
     read_patch_status_allows_replay, verify_read_patch,
 };
+pub use remote::*;
 pub use result::{ResultRecord, load_result, store_result};
 pub use scheduler::{
     CancelToken, EphemeralOutcome, EphemeralRequest, EphemeralStdio, IN_ACTION_ENV, Outcome,

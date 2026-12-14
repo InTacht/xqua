@@ -38,6 +38,7 @@ xqua-loops = { workspace = true }
 xqua-mcp = { workspace = true }
 xqua-os = { workspace = true }
 xqua-record = { workspace = true }
+xqua-remote = { workspace = true }
 xqua-session = { workspace = true }
 xqua-workspace = { workspace = true }
 xqua-sim = { workspace = true, optional = true }

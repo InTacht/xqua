@@ -98,6 +98,8 @@ impl Tokens {
                     applied = "<REMAP_WS>=/xq/ws".to_string();
                 } else if applied == "<PKG>=/xq/pkg" {
                     applied = "<REMAP_PKG>=/xq/pkg".to_string();
+                } else if applied == "<VENDOR>=/xq/vendor" {
+                    applied = "<REMAP_VENDOR>=/xq/vendor".to_string();
                 }
                 out.push(applied);
                 index += 2;
@@ -815,6 +817,24 @@ mod tests {
         assert!(!a_norm.iter().any(|s| s.contains("<PKG>")));
         let sub = norm(&pkg_a, "/worktrees/alpha/ext/sub=/xq/pkg");
         assert_eq!(sub, ["--remap-path-prefix", "<PKG>/sub=/xq/pkg"]);
+    }
+
+    #[test]
+    fn test_tokens_remap_vendor_prefix_normalized() {
+        let vendor_a = PathBuf::from("/home/alice/.xqua/build/vendor/dirs/aaaa");
+        let vendor_b = PathBuf::from("/ci/.xqua/build/vendor/dirs/aaaa");
+        let norm = |vendor: &Path, val: &str| {
+            let tokens = Tokens::new(&[(vendor, "<VENDOR>")]);
+            tokens.argv(&["--remap-path-prefix".to_string(), val.to_string()])
+        };
+        let a_norm = norm(
+            &vendor_a,
+            "/home/alice/.xqua/build/vendor/dirs/aaaa=/xq/vendor",
+        );
+        let b_norm = norm(&vendor_b, "/ci/.xqua/build/vendor/dirs/aaaa=/xq/vendor");
+        assert_eq!(a_norm, ["--remap-path-prefix", "<REMAP_VENDOR>=/xq/vendor"]);
+        assert_eq!(a_norm, b_norm);
+        assert!(!a_norm.iter().any(|s| s.contains("<VENDOR>")));
     }
 
     #[test]

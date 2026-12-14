@@ -1,6 +1,6 @@
 # Architecture
 
-`xqua` is organized as a 22-crate Rust workspace (edition 2024, MSRV 1.97) backing a single-binary CLI (`xqua`) that also serves as an auto-started, idle-reaped local scheduler daemon (`xqua --xqua-internal-daemon` / `xquad`). Every production subsystem separates pure domain logic from operating-system side effects behind a single injected seam (`xqua_os::Host`), uses one framed BLAKE3 content-ID scheme, and enforces a strict global file-lock rank order at runtime.
+`xqua` is organized as a 23-crate Rust workspace (edition 2024, MSRV 1.97) backing a single-binary CLI (`xqua`) that also serves as an auto-started, idle-reaped local scheduler daemon (`xqua --xqua-internal-daemon` / `xquad`). Every production subsystem separates pure domain logic from operating-system side effects behind a single injected seam (`xqua_os::Host`), uses one framed BLAKE3 content-ID scheme, and enforces a strict global file-lock rank order at runtime.
 
 ## Workspace Layout and Dependency DAG
 
@@ -26,7 +26,8 @@
 | `xqua-intel` | Library | `#![forbid(unsafe_code)]` | Offline per-commit Rust symbol index (`<home>/intel/commits/`), pure `GitTreeFs` commit indexing, in-memory worktree overlay, byte-budgeted context cones (`xqua intel context`), and conservative affected-target impact analysis (`xqua intel`, `xqua check|clippy|test --affected`). |
 | `xqua-loops` | Library | `#![forbid(unsafe_code)]` | Content-addressed loop pack store (`<home>/loops/`), canonical SHA-256 hashing (`xqua/loop-pack/v1`), byte-budget enforcement, and deterministic workspace agent projections (`xqua loops`, `xqua agents sync`). |
 | `xqua-mcp` | Library | `#![forbid(unsafe_code)]` | Pure deterministic stdio MCP protocol, JSON-RPC 2.0 lifecycle, static 7-tool catalog, `xqua_discover` progressive loader, and byte-budget truncation with zero workspace dependencies (`xqua mcp`). |
-| `xqua-cli` | `xqua` binary | Safe Rust | Top-level CLI dispatch (including `xqua task`, `xqua fix`, `xqua intel`), JSON envelope (`v: 1`), supervisor entrypoint, and self-update (`xqua upgrade`). |
+| `xqua-remote` | Library | `#![forbid(unsafe_code)]` | Four-transport zero-trust `RemoteCas` (`file://`, `https://`, `s3://` with pure-Rust SigV4, `ssh://` over `--stdio`), `XQR1` record framing, `SharedUnitEnvelope`, and pure-Rust HTTP/1.1 & `--stdio` `xqua server` over lock-free `ObjectStore` with `StorageIndex` LRU eviction. |
+| `xqua-cli` | `xqua` binary | Safe Rust | Top-level CLI dispatch (including `xqua task`, `xqua fix`, `xqua intel`, `xqua remote`, `xqua server`), JSON envelope (`v: 1`), supervisor entrypoint, and self-update (`xqua upgrade`). |
 | `xqua-test-support` | Test-only library | Safe Rust | Isolated target-directory homes, lock fixtures, and `std`-only HTTP/1.1 fixture registry. Zero production dependencies. |
 
 The dependency graph is enforced by `crates/xqua-cas/tests/dag.rs` (`test_dag_no_sim_in_production`), which parses every workspace manifest against a closed production allowlist:
@@ -39,6 +40,7 @@ xqua-cli
  ├── xqua-intel ── xqua-eco-rust, xqua-git, xqua-home, (xqua-cas hash only)
  ├── xqua-loops ── xqua-home, xqua-os, (xqua-cas canonical_json/is_hex64 only)
  ├── xqua-mcp (zero workspace deps)
+ ├── xqua-remote ── xqua-cas, xqua-os
  ├── xqua-engine ── xqua-bridge ── xqua-fetch ── xqua-eco-rust ── (xqua-cas hash only)
  └── xqua-record ── xqua-cas ── xqua-home ── xqua-os (libc / windows-sys)
 
@@ -52,7 +54,8 @@ Key DAG invariants:
 - `xqua-rs` keeps an empty `[dependencies]` table.
 - `xqua-os-sim` is strictly a `[dev-dependencies]` edge; listing it under `[dependencies]` or `[target.*.dependencies]` fails the DAG test.
 - `xqua-git` and `xqua-eco-rust` depend on `xqua-cas` only for its pure BLAKE3 hashing and canonical JSON helpers; neither performs CAS storage writes.
-- `xqua-fetch` is the only library crate with a network client (`ureq`), with no async runtime. `xqua-cli` uses `ureq` as well, only for `xqua upgrade`.
+- `xqua-fetch` and `xqua-remote` are the only library crates permitted network clients (`ureq`), with no async runtime (`xqua-cli` also uses `ureq` for `xqua upgrade`). `xqua-cas`, `xqua-build`, `xqua-engine`, `xqua-daemon`, `xqua-workspace`, and `xqua-home` remain strictly network-free via trait dependency inversion (`RemoteActionStore`, `RemoteSharedStore`).
+- `xqua-remote` never depends on `xqua-home`, `xqua-workspace`, or `xqua-os-sim`.
 - `xqua-bridge` and `xqua-engine` never depend on `xqua-session` or `xqua-record`; `xqua-cli` resolves session context and seals evidence/events around builds.
 - `xqua-engine` never depends on `toml_edit`; all TOML config scanning stays in `xqua-bridge` and `xqua-eco-rust`.
 
@@ -168,6 +171,8 @@ Canonical JSON (`canonical_json`) encodes UTF-8 with lexicographically sorted ke
 | `xqua/intel-file/v1` | 64 | Source file content digest in `FileIndex` |
 | `xqua/intel-nontest/v1` | 64 | Span-independent non-`#[cfg(test)]` AST digest |
 | `xqua/loop-pack/v1` | 64 | Canonical loop pack content digest (SHA-256) |
+| `xqua/shared-envelope/v1` | 64 | Canonical shared-unit remote envelope digest (`SharedUnitEnvelope`) |
+| `xqua/token-cmp/v1` | 64 | Fixed-width bearer token comparison digest (`ring::constant_time`) |
 
 `session_id` is 16 OS-random bytes encoded as 32 lowercase hex characters.
 
@@ -225,6 +230,16 @@ Additional rules:
 - **Single-user transport and liveness**: On Unix, listens on `<home>/run/xquad.sock` (`0600` inside `0700` `run/`, bounded to `103` bytes on macOS/BSD and `107` on Linux) and verifies peer UID via `SO_PEERCRED` / `getpeereid`. On Windows, listens on deterministic Named Pipe `\\.\pipe\xqua-d-<hash16>` created with `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, explicit `TokenUser` Owner + `TokenUser`-only DACL, overlapped full-duplex I/O, client `GetSecurityInfo` Owner SID verification, and detached spawning isolated via `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (`\\.\NUL` only). Liveness uses an exclusive OS file lock on `<home>/run/xquad.lock` (never a PID file); probes try `run/xquad.lock` shared, while concurrent daemons race on `run/xquad.instance.lock`.
 - **Wire protocol & version adoption**: Length-prefixed (`u32_be`, 8 MiB cap) UTF-8 JSON frames. Handshake exchanges `hello {v: 1, client_version, proto: 1}` and `welcome {v: 1, daemon_id, daemon_version, transport, idle_timeout_secs, proto_min, proto_max}`. If a mismatched-version daemon is idle, `ensure_auto` sends `shutdown {if_idle: true}` (or status-checked `shutdown` for pre-`v0.5.0` daemons) and spawns the current binary; busy mismatched daemons fall back locally.
 - **Requests, fairness & fallback**: Requests are `submit_action`, `cancel_action`, `subscribe_events {since}`, `status`, and `shutdown {if_idle}`. Responses are `queued`, `attached`, `stdout`, `stderr`, `result`, `event`, `status`, and `error {code, message, exit}`. Live `stdout`/`stderr` chunks use `data_hex`. Actions queue FIFO per session and run round-robin across active sessions, capping any session at `max(1, max_jobs / active_sessions)` while a peer waits. Secret-bearing tasks never touch `xquad` IPC, `RUN_CANCELLED` propagates cleanly on wave fail-fast, and connection failures fall back locally. If `xquad` dies mid-action, Unix death pipes and Windows kill-on-close Job Objects terminate action trees and release rank-28 locks.
+
+## Remote CAS and Self-Hostable `xqua server`
+
+`xqua-remote` provides a four-transport remote content-addressed cache (`file://`, `https://` / loopback or explicit `http://`, `s3://` with pure-Rust AWS SigV4 via `ring::hmac` + `sha2`, and `ssh://` piping framed binary payloads to `xqua server --stdio`) alongside a zero-external-database HTTP/1.1 server (`xqua server`).
+
+- **Zero-trust content verification & honest trust boundary**: Every blob (`xqua/blob/v1`), tree manifest (`xqua/tree/v1` + `validate_tree_manifest`), action record (`xqua/record/v1` + `XQR1` framing + `record.key` + `ReadPatch` check), and shared unit envelope (`xqua/shared-envelope/v1` + file-only `OUT_DIR` tree digest) is BLAKE3-verified on both server `PUT` and client `GET` before any byte is stored locally or executed against. Remote hits pass through the same `SandboxMode`, `ReadPatchMode`, `rekey`, and poison checks as local hits.
+  - `ceiling: remote action records and shared envelopes are BLAKE3 integrity-checked but not producer-signed, revisit: Wave 3c/Wave 4 attested remote records`.
+  - `ceiling: xqua run/task with remote CAS active runs via in-process Scheduler rather than forwarding remote bearer/AWS secrets into xquad, revisit: if xquad gains per-request credential isolation`.
+- **RBAC, bind safety & LRU eviction**: Non-loopback `xqua server --listen` binds without `--write-token-env` and without `--read-only` refuse startup (`server.insecure_bind`). Bearer tokens are compared via constant-time BLAKE3 + `ring::constant_time::verify_slices_are_equal`, separating read-only pull tokens from read-write push tokens. Storage uses a lock-free sharded `ObjectStore` (`v1/{blobs,trees,records,shared,tmp}`) with `StorageIndex` referencer-first LRU eviction (`shared -> records -> trees -> blobs`) that skips objects pinned by `inflight_reads`.
+- **Lazy startup & 2-fsync warm no-op preservation**: Remote clients connect lazily on cache miss or push; warm local no-op builds issue zero network requests and preserve the 2-fsync budget.
 
 ## Planned Ecosystems (Not Yet Shipped)
 

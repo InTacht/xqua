@@ -575,7 +575,7 @@ fn run_job(shared: Arc<Shared>, job: Job) {
     };
     let outcome = scheduler.execute(request);
     let message: JobOutcome = match outcome {
-        Ok(Outcome::Replayed(record)) => Ok(JobResult {
+        Ok(Outcome::Replayed(record) | Outcome::RemoteReplayed { record, .. }) => Ok(JobResult {
             record,
             replayed: true,
         }),

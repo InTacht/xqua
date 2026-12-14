@@ -56,6 +56,12 @@ pub struct BridgeCliArgs {
     /// Explain why each rebuilt unit was stale and re-executed.
     #[arg(long = "why-rerun")]
     pub why_rerun: bool,
+    /// Disable remote CAS for this invocation.
+    #[arg(long = "no-remote")]
+    pub no_remote: bool,
+    /// Fail closed on any remote CAS error or unavailability.
+    #[arg(long = "remote-require")]
+    pub remote_require: bool,
     /// Arguments passed to cargo.
     #[arg(
         trailing_var_arg = true,
@@ -84,6 +90,10 @@ pub struct BridgeCli {
     pub parse_error: Option<(&'static str, String)>,
     /// `--read-patch <auto|require|off>` override.
     pub read_patch: Option<ReadPatchMode>,
+    /// `--no-remote`.
+    pub no_remote: bool,
+    /// `--remote-require`.
+    pub remote_require: bool,
     /// Explicit caller working directory override (used by `xqua mcp`).
     pub cwd: Option<PathBuf>,
 }
@@ -134,6 +144,8 @@ pub fn split_argv(raw: &[OsString]) -> Option<BridgeCli> {
     let mut affected = false;
     let mut base = None;
     let mut read_patch = None;
+    let mut no_remote = false;
+    let mut remote_require = false;
     let mut parse_error: Option<(&'static str, String)> = None;
     let mut seen_via = false;
     index += 1;
@@ -244,6 +256,12 @@ pub fn split_argv(raw: &[OsString]) -> Option<BridgeCli> {
                 None => {}
             }
             index += 1;
+        } else if token == "--no-remote" {
+            no_remote = true;
+            index += 1;
+        } else if token == "--remote-require" {
+            remote_require = true;
+            index += 1;
         } else {
             argv.push(token.to_string());
             index += 1;
@@ -259,6 +277,8 @@ pub fn split_argv(raw: &[OsString]) -> Option<BridgeCli> {
         base,
         parse_error,
         read_patch,
+        no_remote,
+        remote_require,
         cwd: None,
     })
 }
@@ -672,6 +692,12 @@ pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Valu
     if let Some((code, msg)) = &cli.parse_error {
         return Err(Error::usage(*code, msg.clone()));
     }
+    if cli.no_remote && cli.remote_require {
+        return Err(Error::usage(
+            "remote.conflicting_flags",
+            "--no-remote cannot be combined with --remote-require",
+        ));
+    }
     let sub = cli.argv.get(1).map(String::as_str).unwrap_or("");
     if cli.affected && !matches!(sub, "check" | "lint" | "clippy" | "test") {
         return Err(Error::usage(
@@ -797,42 +823,9 @@ pub struct ExecBuild {
     pub root: PathBuf,
 }
 
-/// Plan, collect, prepare, and execute one engine run, appending its events.
-/// The caller seals the action evidence. `inputs` is a gate's committed-HEAD
-/// tree; a dev run hashes the worktree's file list like `xqua run`. With
-/// `json`, test output routes to stderr so stdout stays pure JSON.
+/// Execute one engine run with optional `read_patch` and `RemoteFlags` overrides.
 #[allow(clippy::too_many_arguments)]
-pub fn execute_engine(
-    home: &Home,
-    host: &Host<'_>,
-    context: &Context,
-    args: &xqua_engine::EngineArgs,
-    purpose: Purpose,
-    inputs: Option<BTreeMap<Mount, TreeHash>>,
-    json: bool,
-    sandbox_mode: xqua_os::SandboxMode,
-    network: bool,
-    cwd: &Path,
-) -> Result<EngineDone> {
-    execute_engine_with_read_patch(
-        home,
-        host,
-        context,
-        args,
-        purpose,
-        inputs,
-        json,
-        sandbox_mode,
-        network,
-        cwd,
-        None,
-    )
-}
-
-/// Like [`execute_engine`], applying an optional gate/workspace `read_patch`
-/// override when the CLI did not pass `--read-patch`.
-#[allow(clippy::too_many_arguments)]
-pub fn execute_engine_with_read_patch(
+pub fn execute_engine_with_opts(
     home: &Home,
     host: &Host<'_>,
     context: &Context,
@@ -844,6 +837,7 @@ pub fn execute_engine_with_read_patch(
     network: bool,
     cwd: &Path,
     read_patch_override: Option<ReadPatchMode>,
+    remote_flags: crate::remote::RemoteFlags,
 ) -> Result<EngineDone> {
     if purpose == Purpose::Gate && host.deferred().is_some() {
         return Err(Error::invariant(
@@ -869,6 +863,15 @@ pub fn execute_engine_with_read_patch(
     let root = ctx.root.clone();
     let cas = Cas::new(home, host);
     let config = home.config(host)?;
+    let remote_resolved = crate::remote::resolve_remote(
+        home,
+        host,
+        Some(context),
+        policy_dir,
+        &config,
+        remote_flags,
+    )?;
+    let remote_store = crate::remote::open_remote_adapter(&remote_resolved)?;
     let plan = xqua_engine::plan_with_cwd(host, home, &cas, &ctx, args, &config, cwd)?;
     let workspace_root = plan.workspace_root().to_path_buf();
     let target_dir = plan.target_dir().to_path_buf();
@@ -971,6 +974,9 @@ pub fn execute_engine_with_read_patch(
     let cas = Cas::new(home, host);
     let events = EventLog::new(home, host);
     prepared.set_json_output(json);
+    if let Some(remote_store) = remote_store {
+        prepared.set_remote(remote_store);
+    }
     emit_engine_notes(&events, host, &actor, &subject, prepared.take_notes());
     let inputs = match (inputs, hashed) {
         (Some(inputs), _) => inputs,
@@ -1131,12 +1137,20 @@ fn engine_proof_summary(argv: &[String], done: &EngineDone) -> VerificationSumma
     if run.shared_hits > 0 {
         replayed_verified.push(format!("engine:shared_store_hits={}", run.shared_hits));
     }
+    if let Some(remote) = &run.remote
+        && remote.hits > 0
+    {
+        replayed_verified.push(format!("engine:remote_shared_hits={}", remote.hits));
+    }
     let mut assumptions = vec![
         format!("sandbox:{}", run.sandbox),
         format!("network:{}", done.network),
         format!("readpatch:{}", run.read_patch_mode),
         format!("readpatch_backend:{}", run.read_patch_backend),
     ];
+    if let Some(remote) = &run.remote {
+        assumptions.push(format!("remote:{}", remote.url));
+    }
     if run.racy > 0 {
         assumptions.push(format!("engine:racy_units={}", run.racy));
     }
@@ -1185,6 +1199,11 @@ fn engine_proof_summary(argv: &[String], done: &EngineDone) -> VerificationSumma
     if run.external_path_deps > 0 {
         unverified.push("inputs:external_path_deps_outside_worktree".to_string());
     }
+    if let Some(remote) = &run.remote
+        && remote.errors > 0
+    {
+        unverified.push(format!("remote:errors={}", remote.errors));
+    }
     let mut witnesses = BTreeMap::new();
     witnesses.insert("enginekey".to_string(), done.enginekey.clone());
     witnesses.insert(
@@ -1205,6 +1224,11 @@ fn engine_proof_summary(argv: &[String], done: &EngineDone) -> VerificationSumma
             "external_path_deps".to_string(),
             run.external_path_deps.to_string(),
         );
+    }
+    if let Some(remote) = &run.remote {
+        witnesses.insert("remote_url".to_string(), remote.url.clone());
+        witnesses.insert("remote_hits".to_string(), remote.hits.to_string());
+        witnesses.insert("remote_pushes".to_string(), remote.pushes.to_string());
     }
     VerificationSummary {
         executed,
@@ -1270,6 +1294,11 @@ fn action_body(
                     "external_path_deps".to_string(),
                     json!(run.external_path_deps),
                 );
+            }
+            if let Some(remote) = &run.remote
+                && let Some(map) = value.as_object_mut()
+            {
+                map.insert("remote".to_string(), json!(remote));
             }
             value
         },
@@ -1397,6 +1426,11 @@ pub fn engine_value(done: &EngineDone, evidence: &str) -> Value {
     {
         map.insert("why_rerun".to_string(), json!(why_rerun));
     }
+    if let Some(remote) = &run.remote
+        && let Some(map) = data.as_object_mut()
+    {
+        map.insert("remote".to_string(), json!(remote));
+    }
     data
 }
 
@@ -1472,6 +1506,32 @@ pub fn run_engine_exec_with_affected(
     cwd: &Path,
     affected: Option<AffectedProofMeta>,
 ) -> Result<ExecBuild> {
+    run_engine_exec_with_opts(
+        home,
+        host,
+        context,
+        args,
+        json,
+        sandbox_mode,
+        cwd,
+        affected,
+        crate::remote::RemoteFlags::default(),
+    )
+}
+
+/// Like [`run_engine_exec_with_affected`], passing explicit [`crate::remote::RemoteFlags`].
+#[allow(clippy::too_many_arguments)]
+pub fn run_engine_exec_with_opts(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    args: &xqua_engine::EngineArgs,
+    json: bool,
+    sandbox_mode: xqua_os::SandboxMode,
+    cwd: &Path,
+    affected: Option<AffectedProofMeta>,
+    remote_flags: crate::remote::RemoteFlags,
+) -> Result<ExecBuild> {
     #[cfg(feature = "test-hooks")]
     let raw_hook_fs = WalFailFs::new(host.fs);
     #[cfg(feature = "test-hooks")]
@@ -1483,7 +1543,7 @@ pub fn run_engine_exec_with_affected(
     let wal_fs = xqua_os::WalFs::new(base_fs, &wal);
     let dev_host = Host::new(&wal_fs, host.clock, host.fp);
     let finish = (|| -> Result<ExecBuild> {
-        let mut done = execute_engine(
+        let mut done = execute_engine_with_opts(
             home,
             &dev_host,
             context,
@@ -1494,6 +1554,8 @@ pub fn run_engine_exec_with_affected(
             sandbox_mode,
             false,
             cwd,
+            None,
+            remote_flags,
         )?;
         done.affected_proof = affected;
         let home = &home.renew_lock_deadline(dev_host.clock.mono_ns());
@@ -1559,7 +1621,20 @@ fn run_engine(
         args
     };
     let sandbox_mode = home.config(host)?.build_sandbox;
-    let built = run_engine_exec(home, host, &context, args, cli.json, sandbox_mode, &cwd)?;
+    let built = run_engine_exec_with_opts(
+        home,
+        host,
+        &context,
+        args,
+        cli.json,
+        sandbox_mode,
+        &cwd,
+        None,
+        crate::remote::RemoteFlags {
+            no_remote: cli.no_remote,
+            remote_require: cli.remote_require,
+        },
+    )?;
     let exit = built.done.run.exit;
     Ok((built.data, exit))
 }
@@ -1859,7 +1934,7 @@ fn run_engine_affected(
         widened: impact.widened.as_str().to_string(),
         selected_count,
     };
-    let built = run_engine_exec_with_affected(
+    let built = run_engine_exec_with_opts(
         home,
         host,
         &context,
@@ -1868,6 +1943,10 @@ fn run_engine_affected(
         sandbox_mode,
         &cwd,
         Some(affected_proof),
+        crate::remote::RemoteFlags {
+            no_remote: cli.no_remote,
+            remote_require: cli.remote_require,
+        },
     )?;
     let affected = if is_check_mode {
         let selected_targets: Vec<xqua_intel::AffectedCheckTarget> = built
@@ -2376,6 +2455,8 @@ mod tests {
                 base: None,
                 parse_error: None,
                 read_patch: None,
+                no_remote: false,
+                remote_require: false,
                 cwd: None,
             })
         );
@@ -2414,6 +2495,8 @@ mod tests {
                 base: None,
                 parse_error: None,
                 read_patch: None,
+                no_remote: false,
+                remote_require: false,
                 cwd: None,
             })
         );
@@ -2435,6 +2518,8 @@ mod tests {
                 base: None,
                 parse_error: None,
                 read_patch: None,
+                no_remote: false,
+                remote_require: false,
                 cwd: None,
             })
         );
@@ -2457,6 +2542,8 @@ mod tests {
                 base: None,
                 parse_error: None,
                 read_patch: None,
+                no_remote: false,
+                remote_require: false,
                 cwd: None,
             })
         );
@@ -2480,6 +2567,8 @@ mod tests {
                 base: None,
                 parse_error: None,
                 read_patch: None,
+                no_remote: false,
+                remote_require: false,
                 cwd: None,
             })
         );
@@ -2512,6 +2601,8 @@ mod tests {
                 base: None,
                 parse_error: None,
                 read_patch: None,
+                no_remote: false,
+                remote_require: false,
                 cwd: None,
             })
         );
@@ -2584,6 +2675,42 @@ mod tests {
         assert_eq!(
             lint.argv,
             vec!["xqua", "lint", "--workspace", "--exclude", "b"]
+        );
+
+        let rem = split_argv(&os(&[
+            "xqua",
+            "build",
+            "--no-remote",
+            "--remote-require",
+            "--via",
+            "--no-remote",
+            "--",
+            "--no-remote",
+            "--remote-require",
+        ]))
+        .unwrap();
+        assert!(rem.no_remote);
+        assert!(rem.remote_require);
+        assert_eq!(
+            rem.argv,
+            vec![
+                "xqua",
+                "build",
+                "--via",
+                "--no-remote",
+                "--",
+                "--no-remote",
+                "--remote-require",
+            ]
+        );
+
+        let via_remote_guard =
+            split_argv(&os(&["xqua", "check", "--via", "--remote-require"])).unwrap();
+        assert!(!via_remote_guard.remote_require);
+        assert!(!via_remote_guard.no_remote);
+        assert_eq!(
+            via_remote_guard.argv,
+            vec!["xqua", "check", "--via", "--remote-require"]
         );
     }
 

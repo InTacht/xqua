@@ -96,6 +96,7 @@ pub(crate) struct Facts<'a> {
     pub(crate) read_patch_truncated: usize,
     pub(crate) external_path_deps: usize,
     pub(crate) why_rerun: Option<&'a [WhyRerunEntry]>,
+    pub(crate) remote: Option<&'a crate::remote::RemoteRunStats>,
 }
 
 /// A written receipt.
@@ -265,6 +266,9 @@ pub(crate) fn write(
         map.insert("external_path_deps".into(), json!(facts.external_path_deps));
         if let Some(why_rerun) = facts.why_rerun {
             map.insert("why_rerun".into(), json!(why_rerun));
+        }
+        if let Some(remote) = facts.remote {
+            map.insert("remote".into(), json!(remote));
         }
         if let Some((path, file_hash)) = facts.clippy_driver {
             map.insert(

@@ -525,6 +525,7 @@ fn test_spawn_sites_enumerated() {
         "xqua-git/src/git.rs",
         "xqua-daemon/src/client.rs",
         "xqua-cli/src/upgrade.rs",
+        "xqua-remote/src/ssh.rs",
     ];
     let mut offenders = Vec::new();
     for entry in std::fs::read_dir(&crates).expect("crates").flatten() {
