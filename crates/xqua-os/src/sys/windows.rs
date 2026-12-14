@@ -46,9 +46,9 @@ use windows_sys::Win32::{
         FILE_SHARE_WRITE, FILE_TYPE_UNKNOWN, FileBasicInfo, GetDiskFreeSpaceExW, GetDriveTypeW,
         GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
         LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, OPEN_EXISTING,
-        PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
-        SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY, SearchPathW,
-        UnlockFileEx, WriteFile,
+        PIPE_ACCESS_DUPLEX, PIPE_ACCESS_INBOUND, ReadFile, SECURITY_IDENTIFICATION,
+        SECURITY_SQOS_PRESENT, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
+        SYMBOLIC_LINK_FLAG_DIRECTORY, SearchPathW, UnlockFileEx, WriteFile,
     },
     System::{
         Console::{
@@ -59,9 +59,8 @@ use windows_sys::Win32::{
         IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
         JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject},
         Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, CreatePipe, PIPE_READMODE_BYTE,
-            PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
-            WaitNamedPipeW,
+            ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
         },
         Threading::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateEventW,
@@ -136,7 +135,7 @@ pub fn unlock(file: &File) -> io::Result<()> {
     let error = io::Error::last_os_error();
     if error.raw_os_error() == Some(ERROR_IO_PENDING as i32) {
         let mut bytes = 0u32;
-        let done = unsafe { GetOverlappedResult(handle, &mut op, &mut bytes, 1) };
+        let done = unsafe { GetOverlappedResult(handle, &op, &mut bytes, 1) };
         if done != 0 {
             return Ok(());
         }
@@ -476,18 +475,71 @@ fn wrap_win_setup(restrict_job: bool, stage: &str, err: io::Error) -> io::Error 
     }
 }
 
+// Create a single-instance owner-only pipe pair where the parent read end is
+// overlapped (`FILE_FLAG_OVERLAPPED`) and the child write end is synchronous.
+// Rust std `ChildStdout`/`ChildStderr` execute overlapped `ReadFileEx` + `SleepEx`
+// and deadlock indefinitely on synchronous `CreatePipe` handles.
 fn create_non_inheritable_pipe() -> io::Result<(HandleGuard, HandleGuard)> {
-    let sa = SECURITY_ATTRIBUTES {
+    let sec = PipeSecurity::current_user()?;
+    let sa = sec.security_attributes();
+    let client_sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: std::ptr::null_mut(),
         bInheritHandle: 0,
     };
-    let mut read_h: HANDLE = std::ptr::null_mut();
-    let mut write_h: HANDLE = std::ptr::null_mut();
-    if unsafe { CreatePipe(&mut read_h, &mut write_h, &sa, 0) } == 0 {
-        return Err(io::Error::last_os_error());
+    let pid = std::process::id();
+    for attempt in 0..4u8 {
+        let rand = random_16()?;
+        let mut hex = String::with_capacity(32);
+        for b in rand {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        let pipe_name = format!(r"\\.\pipe\xqua-stdio-{pid}-{hex}");
+        let wide_name = wide_str(&pipe_name);
+        let read_h = unsafe {
+            CreateNamedPipeW(
+                wide_name.as_ptr(),
+                PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                PIPE_BUFFER_SIZE,
+                PIPE_BUFFER_SIZE,
+                0,
+                &sa,
+            )
+        };
+        if read_h == INVALID_HANDLE_VALUE || read_h.is_null() {
+            let err = io::Error::last_os_error();
+            let raw = err.raw_os_error();
+            if attempt < 3
+                && (raw == Some(ERROR_ACCESS_DENIED as i32) || raw == Some(ERROR_PIPE_BUSY as i32))
+            {
+                continue;
+            }
+            return Err(err);
+        }
+        let read_guard = HandleGuard(read_h);
+        let write_h = unsafe {
+            CreateFileW(
+                wide_name.as_ptr(),
+                GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                0,
+                &client_sa,
+                OPEN_EXISTING,
+                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                std::ptr::null_mut(),
+            )
+        };
+        if write_h == INVALID_HANDLE_VALUE || write_h.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok((read_guard, HandleGuard(write_h)));
     }
-    Ok((HandleGuard(read_h), HandleGuard(write_h)))
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "exhausted retries creating unique stdio named pipe",
+    ))
 }
 
 fn set_raw_inheritable(handle: HANDLE, inheritable: bool) -> io::Result<()> {
@@ -577,7 +629,7 @@ impl SysChild {
             ));
         }
         let job_guard = HandleGuard(job);
-        super::windows_sandbox::apply_job_restrictions(job_guard.0, spec.restrict_job)?;
+        super::windows_sandbox::apply_job_extended_limits(job_guard.0, spec.restrict_job)?;
 
         let (stdout_read_guard, stdout_write_init, stderr_read_guard, stderr_write_init) =
             match spec.stdio {
@@ -830,6 +882,10 @@ impl SysChild {
         if unsafe { AssignProcessToJobObject(job_guard.0, pi_guard.process) } == 0 {
             let err = io::Error::last_os_error();
             return Err(wrap_win_setup(spec.restrict_job, "assign_job", err));
+        }
+
+        if spec.restrict_job {
+            super::windows_sandbox::apply_job_ui_restrictions(job_guard.0)?;
         }
 
         if unsafe { ResumeThread(pi_guard.thread) } == u32::MAX {
@@ -1365,9 +1421,16 @@ fn upper_utf16_ascii(units: &[u16]) -> Vec<u16> {
         .collect()
 }
 
+fn is_valid_win_env_key(units: &[u16]) -> bool {
+    !units.is_empty()
+        && !units.contains(&0)
+        && units != [b'=' as u16]
+        && !units[1..].contains(&(b'=' as u16))
+}
+
 fn validate_env_key(key: &OsStr) -> io::Result<Vec<u16>> {
     let units: Vec<u16> = key.encode_wide().collect();
-    if units.is_empty() || units.contains(&0) || units.contains(&(b'=' as u16)) {
+    if !is_valid_win_env_key(&units) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid Windows environment variable name",
@@ -1412,14 +1475,16 @@ fn encode_env_map(map: BTreeMap<Vec<u16>, (Vec<u16>, Vec<u16>)>) -> (Vec<u16>, O
     (block, child_path)
 }
 
+type WinEnvMap = BTreeMap<Vec<u16>, (Vec<u16>, Vec<u16>)>;
+
 fn build_win_env_map_from(
     base: impl Iterator<Item = (OsString, OsString)>,
     command: &Command,
-) -> io::Result<BTreeMap<Vec<u16>, (Vec<u16>, Vec<u16>)>> {
-    let mut map: BTreeMap<Vec<u16>, (Vec<u16>, Vec<u16>)> = BTreeMap::new();
+) -> io::Result<WinEnvMap> {
+    let mut map: WinEnvMap = BTreeMap::new();
     for (k, v) in base {
         let k_units: Vec<u16> = k.encode_wide().collect();
-        if k_units.is_empty() || k_units.contains(&0) || k_units.contains(&(b'=' as u16)) {
+        if !is_valid_win_env_key(&k_units) {
             continue;
         }
         let v_units: Vec<u16> = v.encode_wide().collect();
@@ -2548,6 +2613,29 @@ mod tests {
                 "ZZZ=last".to_string(),
             ]
         );
+
+        let mut exact = BTreeMap::new();
+        exact.insert("=C:".to_string(), r"C:\work".to_string());
+        exact.insert("FOO".to_string(), "bar".to_string());
+        let (exact_block, _, is_exact) =
+            build_env_block_and_path(&EnvSpec::Exact(&exact)).expect("exact drive-cwd key");
+        assert!(is_exact);
+        let exact_entries: Vec<String> = exact_block[..exact_block.len() - 2]
+            .split(|&u| u == 0)
+            .map(String::from_utf16_lossy)
+            .collect();
+        assert_eq!(
+            exact_entries,
+            vec![r"=C:=C:\work".to_string(), "FOO=bar".to_string()]
+        );
+
+        for bad in ["", "=", "A=B"] {
+            let mut bad_map = BTreeMap::new();
+            bad_map.insert(bad.to_string(), "v".to_string());
+            let err = build_env_block_and_path(&EnvSpec::Exact(&bad_map))
+                .expect_err("invalid key must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "key={bad:?}");
+        }
     }
 
     #[test]
@@ -2929,7 +3017,7 @@ mod tests {
                         stdio: crate::process::SupervisedStdio::PipedNullStdin,
                     })
                     .expect("spawn grandchild");
-                println!("GRANDCHILD_PID={}", grandchild.id());
+                println!("\nGRANDCHILD_PID={}", grandchild.id());
                 std::io::stdout().flush().expect("flush stdout");
                 let _ = grandchild.wait();
             }
@@ -2969,6 +3057,7 @@ mod tests {
             "dump_args" => {
                 let raw: Vec<String> = std::env::args().collect();
                 let sep = raw.iter().position(|a| a == "--").expect("arg separator");
+                println!();
                 for arg in &raw[sep + 1..] {
                     println!("ARG:{arg}");
                 }
@@ -3011,6 +3100,46 @@ mod tests {
         .expect("spawn_direct probe")
     }
 
+    fn drain_pipe(
+        reader: Option<impl std::io::Read + Send + 'static>,
+    ) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = reader {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        })
+    }
+
+    fn wait_and_collect_probe(
+        tree: &mut crate::process::ProcessTree,
+        limit: Duration,
+    ) -> (ExitStatus, String, String) {
+        let out_h = drain_pipe(tree.take_stdout());
+        let err_h = drain_pipe(tree.take_stderr());
+        let deadline = Instant::now() + limit;
+        let status = loop {
+            if let Some(status) = tree.try_wait().expect("try_wait") {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = tree.kill();
+                let _ = tree.wait();
+                let out = String::from_utf8_lossy(&out_h.join().unwrap_or_default()).into_owned();
+                let err = String::from_utf8_lossy(&err_h.join().unwrap_or_default()).into_owned();
+                panic!(
+                    "probe timed out after {:?}\nstdout:\n{out}\nstderr:\n{err}",
+                    limit
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let out = String::from_utf8_lossy(&out_h.join().unwrap_or_default()).into_owned();
+        let err = String::from_utf8_lossy(&err_h.join().unwrap_or_default()).into_owned();
+        (status, out, err)
+    }
+
     #[test]
     fn test_windows_restricted_token_drops_elevation_admin_and_privileges() {
         let mut tree = spawn_probe_tree(
@@ -3025,8 +3154,11 @@ mod tests {
                 kind: crate::WINDOWS_FALLBACK_LABEL
             }
         );
-        let status = tree.wait().expect("wait");
-        assert!(status.success(), "restricted probe failed: {status}");
+        let (status, out, err) = wait_and_collect_probe(&mut tree, Duration::from_secs(15));
+        assert!(
+            status.success(),
+            "restricted probe failed: {status}\nstdout:\n{out}\nstderr:\n{err}"
+        );
     }
 
     #[test]
@@ -3037,13 +3169,19 @@ mod tests {
             BTreeMap::new(),
             &[],
         );
-        let status = tree.wait().expect("wait");
-        assert!(status.success(), "nested Auto -> Auto failed: {status}");
+        let (status, out, err) = wait_and_collect_probe(&mut tree, Duration::from_secs(15));
+        assert!(
+            status.success(),
+            "nested Auto -> Auto failed: {status}\nstdout:\n{out}\nstderr:\n{err}"
+        );
     }
 
     #[test]
     fn test_windows_job_prevents_breakaway_and_kills_descendants() {
-        use std::io::{BufRead, BufReader};
+        use std::{
+            io::{BufRead, BufReader},
+            sync::mpsc,
+        };
 
         use windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE;
 
@@ -3054,18 +3192,40 @@ mod tests {
                 BTreeMap::new(),
                 &[],
             );
+            let err_h = drain_pipe(tree.take_stderr());
             let stdout = tree.take_stdout().expect("piped stdout");
-            let mut reader = BufReader::new(stdout);
-            let mut pid_line = String::new();
-            let mut grandchild_pid = None;
-            while reader.read_line(&mut pid_line).expect("read stdout") > 0 {
-                if let Some(rest) = pid_line.trim().strip_prefix("GRANDCHILD_PID=") {
-                    grandchild_pid = Some(rest.parse::<u32>().expect("grandchild pid"));
-                    break;
+            let (pid_tx, pid_rx) = mpsc::channel();
+            let out_h = std::thread::spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut all = String::new();
+                let mut line = String::new();
+                let mut sent = false;
+                while reader.read_line(&mut line).expect("read stdout") > 0 {
+                    all.push_str(&line);
+                    if !sent
+                        && let Some(rest) = line.trim().strip_prefix("GRANDCHILD_PID=")
+                        && let Ok(pid) = rest.parse::<u32>()
+                    {
+                        let _ = pid_tx.send(pid);
+                        sent = true;
+                    }
+                    line.clear();
                 }
-                pid_line.clear();
-            }
-            let gc_pid = grandchild_pid.expect("child must report GRANDCHILD_PID");
+                all
+            });
+            let gc_pid = match pid_rx.recv_timeout(Duration::from_secs(15)) {
+                Ok(pid) => pid,
+                Err(recv_err) => {
+                    let _ = tree.kill();
+                    let status = tree.wait();
+                    let out = out_h.join().unwrap_or_default();
+                    let err =
+                        String::from_utf8_lossy(&err_h.join().unwrap_or_default()).into_owned();
+                    panic!(
+                        "child failed to report GRANDCHILD_PID ({recv_err:?}, status={status:?}, kill_explicitly={kill_explicitly})\nstdout:\n{out}\nstderr:\n{err}"
+                    );
+                }
+            };
             let gc_handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, gc_pid) };
             let gc_guard = HandleGuard(gc_handle);
 
@@ -3083,6 +3243,8 @@ mod tests {
                     "grandchild pid {gc_pid} survived (kill_explicitly={kill_explicitly})"
                 );
             }
+            let _ = out_h.join();
+            let _ = err_h.join();
         }
     }
 
@@ -3142,8 +3304,11 @@ mod tests {
             env,
             &[&allowed_file],
         );
-        let status = tree.wait().expect("wait");
-        assert!(status.success(), "handle isolation check failed: {status}");
+        let (status, out, err) = wait_and_collect_probe(&mut tree, Duration::from_secs(15));
+        assert!(
+            status.success(),
+            "handle isolation check failed: {status}\nstdout:\n{out}\nstderr:\n{err}"
+        );
 
         let mut after_flags: u32 = 0;
         assert_ne!(
@@ -3182,8 +3347,11 @@ mod tests {
             env,
             &[],
         );
-        let status = tree.wait().expect("wait");
-        assert!(status.success(), "env_clear isolation failed: {status}");
+        let (status, out, err) = wait_and_collect_probe(&mut tree, Duration::from_secs(15));
+        assert!(
+            status.success(),
+            "env_clear isolation failed: {status}\nstdout:\n{out}\nstderr:\n{err}"
+        );
     }
 
     #[test]
@@ -3222,14 +3390,15 @@ mod tests {
             &[],
         );
         assert_eq!(tree.sandbox_status(), &crate::sandbox::SandboxStatus::Off);
-        let status = tree.wait().expect("wait");
-        assert!(status.success(), "Off mode probe failed: {status}");
+        let (status, out, err) = wait_and_collect_probe(&mut tree, Duration::from_secs(15));
+        assert!(
+            status.success(),
+            "Off mode probe failed: {status}\nstdout:\n{out}\nstderr:\n{err}"
+        );
     }
 
     #[test]
     fn test_windows_batch_script_execution_and_newline_rejection() {
-        use std::io::Read;
-
         let dir = xqua_test_support::scratch("win-bat-exec");
         let script = dir.join("probe.cmd");
         let exe = std::env::current_exe().expect("current_exe");
@@ -3266,15 +3435,10 @@ mod tests {
             stdio: crate::process::SupervisedStdio::PipedNullStdin,
         })
         .expect("spawn .cmd");
-        let mut stdout = String::new();
-        tree.take_stdout()
-            .expect("stdout")
-            .read_to_string(&mut stdout)
-            .expect("read stdout");
-        let status = tree.wait().expect("wait");
+        let (status, stdout, stderr) = wait_and_collect_probe(&mut tree, Duration::from_secs(15));
         assert!(
             status.success(),
-            "batch script failed: {status}, stdout={stdout}"
+            "batch script failed: {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
         let lines: Vec<&str> = stdout
             .lines()

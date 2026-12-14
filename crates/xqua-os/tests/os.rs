@@ -11,9 +11,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(unix)]
+use xqua_os::ProcessTree;
 use xqua_os::{
-    Clock, FileMode, Fs, FsKind, LockHandle, LockMode, ProcessTree, RealClock, RealFs, Sharing,
-    atomic_write, classify_mounts, lock, probe, share_file, short_path,
+    Clock, FileMode, Fs, FsKind, LockHandle, LockMode, RealClock, RealFs, Sharing, atomic_write,
+    classify_mounts, lock, probe, share_file, short_path,
 };
 
 fn scratch(tag: &str) -> PathBuf {

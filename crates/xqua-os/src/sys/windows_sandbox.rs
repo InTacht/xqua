@@ -109,6 +109,7 @@ fn append_bat_arg(cmd: &mut Vec<u16>, arg: &[u16]) -> io::Result<()> {
         ));
     }
     let quote = arg.is_empty()
+        || arg.last() == Some(&(b'\\' as u16))
         || arg.iter().any(|&u| {
             u <= 0x7f
                 && matches!(
@@ -198,8 +199,9 @@ mod win {
 
     use windows_sys::Win32::{
         Foundation::{
-            CloseHandle, ERROR_BAD_LENGTH, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
-            GENERIC_ALL, HANDLE, INVALID_HANDLE_VALUE,
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH, ERROR_INSUFFICIENT_BUFFER,
+            ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, GENERIC_ALL, HANDLE,
+            INVALID_HANDLE_VALUE,
         },
         Security::{
             ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, CheckTokenMembership,
@@ -221,7 +223,7 @@ mod win {
                 JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
                 JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
                 JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation,
-                SetInformationJobObject,
+                QueryInformationJobObject, SetInformationJobObject,
             },
             SystemInformation::GetSystemDirectoryW,
             SystemServices::SE_GROUP_INTEGRITY,
@@ -285,7 +287,7 @@ mod win {
         Ok(PreparedSandbox::with_windows(status, restrict_job))
     }
 
-    pub(crate) fn apply_job_restrictions(job: HANDLE, restrict_job: bool) -> io::Result<()> {
+    pub(crate) fn apply_job_extended_limits(job: HANDLE, restrict_job: bool) -> io::Result<()> {
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             | if restrict_job {
@@ -310,34 +312,55 @@ mod win {
                 err
             });
         }
+        Ok(())
+    }
 
-        if restrict_job {
-            const UILIMIT_ALL: u32 = JOB_OBJECT_UILIMIT_HANDLES
-                | JOB_OBJECT_UILIMIT_READCLIPBOARD
-                | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
-                | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
-                | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
-                | JOB_OBJECT_UILIMIT_GLOBALATOMS
-                | JOB_OBJECT_UILIMIT_DESKTOP
-                | JOB_OBJECT_UILIMIT_EXITWINDOWS;
-            let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
-                UIRestrictionsClass: UILIMIT_ALL,
+    pub(crate) fn apply_job_ui_restrictions(job: HANDLE) -> io::Result<()> {
+        const UILIMIT_ALL: u32 = JOB_OBJECT_UILIMIT_HANDLES
+            | JOB_OBJECT_UILIMIT_READCLIPBOARD
+            | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+            | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+            | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+            | JOB_OBJECT_UILIMIT_GLOBALATOMS
+            | JOB_OBJECT_UILIMIT_DESKTOP
+            | JOB_OBJECT_UILIMIT_EXITWINDOWS;
+        let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+            UIRestrictionsClass: UILIMIT_ALL,
+        };
+        let ui_size = std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32;
+        let ok = unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectBasicUIRestrictions,
+                (&ui as *const JOBOBJECT_BASIC_UI_RESTRICTIONS).cast(),
+                ui_size,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error().map(|c| c as u32),
+            Some(ERROR_NOT_SUPPORTED | ERROR_ACCESS_DENIED)
+        ) {
+            let mut ambient = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+                UIRestrictionsClass: 0,
             };
-            let ui_size = std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32;
-            let ok = unsafe {
-                SetInformationJobObject(
-                    job,
+            let q_ok = unsafe {
+                QueryInformationJobObject(
+                    std::ptr::null_mut(),
                     JobObjectBasicUIRestrictions,
-                    (&ui as *const JOBOBJECT_BASIC_UI_RESTRICTIONS).cast(),
+                    (&mut ambient as *mut JOBOBJECT_BASIC_UI_RESTRICTIONS).cast(),
                     ui_size,
+                    std::ptr::null_mut(),
                 )
             };
-            if ok == 0 {
-                return Err(setup_failed("job_ui_limits", io::Error::last_os_error()));
+            if q_ok != 0 && (ambient.UIRestrictionsClass & UILIMIT_ALL) == UILIMIT_ALL {
+                return Ok(());
             }
         }
-
-        Ok(())
+        Err(setup_failed("job_ui_limits", err))
     }
 
     pub(crate) fn resolve_cmd_exe() -> io::Result<PathBuf> {
@@ -456,7 +479,7 @@ mod win {
 
     fn read_token_struct<T: Copy>(buf: &[usize], returned: usize, stage: &str) -> io::Result<T> {
         let size = std::mem::size_of::<T>();
-        if returned < size || buf.len() * std::mem::size_of::<usize>() < size {
+        if returned < size || std::mem::size_of_val(buf) < size {
             return Err(setup_failed(
                 stage,
                 io::Error::new(
@@ -739,9 +762,12 @@ mod win {
 
 #[cfg(windows)]
 pub(crate) use win::{
-    HandleGuard, apply_job_restrictions, create_restricted_primary_token, predict_status,
-    prepare_sandbox, query_token_elevation, query_token_info, resolve_cmd_exe, setup_failed,
+    HandleGuard, apply_job_extended_limits, apply_job_ui_restrictions,
+    create_restricted_primary_token, predict_status, prepare_sandbox, resolve_cmd_exe,
+    setup_failed,
 };
+#[cfg(all(windows, test))]
+pub(crate) use win::{query_token_elevation, query_token_info};
 
 #[cfg(test)]
 mod tests {
@@ -810,7 +836,7 @@ mod tests {
         .expect("valid batch command line");
         assert_eq!(
             from_utf16_nul(&cmd),
-            r#"cmd.exe /e:ON /v:OFF /d /c ""C:\tools\run.cmd" """&exit 99&""" %%cd:~,%USERNAME%%cd:~,% a\ "a&b" "a b\\"""#
+            r#"cmd.exe /e:ON /v:OFF /d /c ""C:\tools\run.cmd" """&exit 99&""" %%cd:~,%USERNAME%%cd:~,% "a\\" "a&b" "a b\\"""#
         );
 
         assert_eq!(

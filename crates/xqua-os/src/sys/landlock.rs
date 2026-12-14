@@ -9,7 +9,11 @@
 
 use std::{io, path::Path, process::Command};
 
-use crate::sandbox::{SandboxBackend, SandboxMode, SandboxPolicy, SandboxStatus};
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+use crate::sandbox::SandboxBackend;
+#[cfg(any(not(windows), test))]
+use crate::sandbox::SandboxMode;
+use crate::sandbox::{SandboxPolicy, SandboxStatus};
 
 /// Decide the Linux Landlock status for `mode` given a probed ABI.
 /// `network` false on ABI below 4 cannot deny TCP, so `Require` fails.

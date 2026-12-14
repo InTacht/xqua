@@ -4078,20 +4078,30 @@ impl Coordinator<'_> {
                 let _ = std::fs::remove_dir_all(&out);
             }
             std::fs::create_dir_all(&out).map_err(io("engine.out_dir"))?;
-            // cargo runs the hard-linked `build-script-build` name.
+            // cargo runs the hard-linked `build-script-build` name on Unix; on
+            // Windows, hard-linking an executed binary pins the inode and can
+            // trigger LNK1104 on the next relink of `build_script_build-<hash>.exe`.
             let compile = graph.script_compile(unit);
             let built = rustc_args::artifacts(graph, &self.layout, compile)
                 .link
                 .unwrap_or_default();
-            let _ = std::fs::remove_file(&invocation.program);
-            std::fs::hard_link(&built, &invocation.program)
-                .or_else(|_| std::fs::copy(&built, &invocation.program).map(|_| ()))
-                .map_err(|e| {
-                    Error::from_io(
-                        "engine.script_bin",
-                        std::io::Error::new(e.kind(), format!("{}: {e}", built.display())),
-                    )
-                })?;
+            #[cfg(not(windows))]
+            let stage_res = {
+                let _ = std::fs::remove_file(&invocation.program);
+                std::fs::hard_link(&built, &invocation.program)
+                    .or_else(|_| std::fs::copy(&built, &invocation.program).map(|_| ()))
+            };
+            #[cfg(windows)]
+            let stage_res = {
+                unlink_stale_file(&invocation.program);
+                std::fs::copy(&built, &invocation.program).map(|_| ())
+            };
+            stage_res.map_err(|e| {
+                Error::from_io(
+                    "engine.script_bin",
+                    std::io::Error::new(e.kind(), format!("{}: {e}", built.display())),
+                )
+            })?;
             tool_at(&invocation.argv[0], &invocation.program, String::new())?
         } else {
             if matches!(graph.units[unit].key.target, Target::Test(_)) {
@@ -4111,8 +4121,10 @@ impl Coordinator<'_> {
                     true,
                 )?;
             }
-            let out = rustc_args::artifacts(graph, &self.layout, unit).out_dir;
-            std::fs::create_dir_all(&out).map_err(io("engine.out_dir"))?;
+            let art = rustc_args::artifacts(graph, &self.layout, unit);
+            std::fs::create_dir_all(&art.out_dir).map_err(io("engine.out_dir"))?;
+            #[cfg(windows)]
+            unlink_stale_link_outputs(&art);
             if graph.units[unit].key.mode == UnitMode::Clippy {
                 self.clippy_tool
                     .clone()
@@ -5406,6 +5418,43 @@ fn rerun_env(plan: &EnginePlan, name: &str) -> String {
         .unwrap_or_else(|| UNSET.to_string())
 }
 
+#[cfg(windows)]
+fn unlink_stale_file(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(windows)]
+fn unlink_stale_link_outputs(art: &rustc_args::Artifacts) {
+    for path in [&art.link, &art.cdylib, &art.staticlib]
+        .into_iter()
+        .flatten()
+    {
+        unlink_stale_file(path);
+        let is_pe = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("dll"));
+        if !is_pe {
+            continue;
+        }
+        unlink_stale_file(&path.with_extension("pdb"));
+        if let (Some(parent), Some(stem)) =
+            (path.parent(), path.file_stem().and_then(|s| s.to_str()))
+            && stem.contains('-')
+        {
+            unlink_stale_file(&parent.join(format!("{}.pdb", stem.replace('-', "_"))));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5837,5 +5886,57 @@ mod tests {
             Some(bare_tool)
         );
         assert_eq!(resolve_explicit_linker("missing-ld", &path_env, &cwd), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_unlink_stale_link_outputs_clears_exe_readonly_dll_and_pdbs() {
+        let dir = xqua_test_support::scratch("unlink-stale-link-outputs");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let exe = dir.join("demo-bin-1234.exe");
+        let exe_pdb_dash = dir.join("demo-bin-1234.pdb");
+        let exe_pdb_under = dir.join("demo_bin_1234.pdb");
+        let dll = dir.join("demo_cdylib.dll");
+        let dll_pdb = dir.join("demo_cdylib.pdb");
+        let staticlib = dir.join("demo_static.lib");
+        let keep = dir.join("keep.txt");
+
+        for p in [
+            &exe,
+            &exe_pdb_dash,
+            &exe_pdb_under,
+            &dll,
+            &dll_pdb,
+            &staticlib,
+            &keep,
+        ] {
+            std::fs::write(p, b"old").unwrap();
+        }
+        let mut perms = std::fs::metadata(&dll).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&dll, perms).unwrap();
+
+        let art = rustc_args::Artifacts {
+            out_dir: dir.clone(),
+            rmeta: None,
+            link: Some(exe.clone()),
+            cdylib: Some(dll.clone()),
+            staticlib: Some(staticlib.clone()),
+            dep_info: dir.join("demo.d"),
+        };
+        unlink_stale_link_outputs(&art);
+
+        for p in [
+            &exe,
+            &exe_pdb_dash,
+            &exe_pdb_under,
+            &dll,
+            &dll_pdb,
+            &staticlib,
+        ] {
+            assert!(!p.exists(), "expected {} to be unlinked", p.display());
+        }
+        assert!(keep.exists(), "unrelated file must remain untouched");
     }
 }

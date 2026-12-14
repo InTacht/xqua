@@ -159,6 +159,7 @@ impl ProcessTree {
             foreground,
             prepared.restrict_job(),
         )?;
+        #[allow(clippy::drop_non_drop)]
         drop(prepared);
         Ok(Self {
             inner,
@@ -241,7 +242,6 @@ impl ProcessTree {
                 restrict_job: prepared.restrict_job(),
             };
             let inner = crate::sys::SysChild::spawn_win(&win_spec)?;
-            drop(prepared);
             Ok(Self {
                 inner,
                 sandbox: status,
