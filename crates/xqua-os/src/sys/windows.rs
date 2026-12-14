@@ -2575,8 +2575,8 @@ mod tests {
             Security::{
                 CheckTokenMembership, CreateWellKnownSid, LUID_AND_ATTRIBUTES,
                 LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, SECURITY_MAX_SID_SIZE,
-                TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TokenElevation,
-                TokenIntegrityLevel, TokenPrivileges, WinBuiltinAdministratorsSid,
+                TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TokenIntegrityLevel, TokenPrivileges,
+                WinBuiltinAdministratorsSid,
             },
             System::{
                 JobObjects::IsProcessInJob,
@@ -2600,14 +2600,8 @@ mod tests {
         );
         let token_guard = HandleGuard(token);
 
-        let (elev_buf, elev_len) = super::super::windows_sandbox::query_token_info(
-            token_guard.0,
-            TokenElevation,
-            "test_elev",
-        )
-        .expect("TokenElevation");
-        assert!(elev_len >= std::mem::size_of::<TOKEN_ELEVATION>());
-        let elev = unsafe { std::ptr::read_unaligned(elev_buf.as_ptr().cast::<TOKEN_ELEVATION>()) };
+        let elev = super::super::windows_sandbox::query_token_elevation(token_guard.0, "test_elev")
+            .expect("TokenElevation");
         assert_eq!(
             elev.TokenIsElevated, 0,
             "restricted child must not be elevated"

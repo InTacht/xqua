@@ -198,8 +198,8 @@ mod win {
 
     use windows_sys::Win32::{
         Foundation::{
-            CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, GENERIC_ALL, HANDLE,
-            INVALID_HANDLE_VALUE,
+            CloseHandle, ERROR_BAD_LENGTH, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
+            GENERIC_ALL, HANDLE, INVALID_HANDLE_VALUE,
         },
         Security::{
             ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, CheckTokenMembership,
@@ -380,7 +380,10 @@ mod win {
             ));
         }
         let err = io::Error::last_os_error();
-        if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
+        let code = err.raw_os_error();
+        if code != Some(ERROR_INSUFFICIENT_BUFFER as i32)
+            && !(code == Some(ERROR_BAD_LENGTH as i32) && needed > 0)
+        {
             return Err(setup_failed(stage, err));
         }
         let byte_len = usize::try_from(needed).map_err(|_| {
@@ -427,6 +430,30 @@ mod win {
         Ok((buf, returned_len))
     }
 
+    pub(crate) fn query_token_elevation(token: HANDLE, stage: &str) -> io::Result<TOKEN_ELEVATION> {
+        let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                (&mut elev as *mut TOKEN_ELEVATION).cast(),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut returned,
+            )
+        };
+        if ok == 0 {
+            return Err(setup_failed(stage, io::Error::last_os_error()));
+        }
+        if (returned as usize) < std::mem::size_of::<TOKEN_ELEVATION>() {
+            return Err(setup_failed(
+                stage,
+                io::Error::new(io::ErrorKind::InvalidData, "short TokenElevation response"),
+            ));
+        }
+        Ok(elev)
+    }
+
     fn read_token_struct<T: Copy>(buf: &[usize], returned: usize, stage: &str) -> io::Result<T> {
         let size = std::mem::size_of::<T>();
         if returned < size || buf.len() * std::mem::size_of::<usize>() < size {
@@ -468,9 +495,7 @@ mod win {
         }
         let base_guard = HandleGuard(base_token);
 
-        let (elev_buf, elev_len) =
-            query_token_info(base_guard.0, TokenElevation, "token_elevation")?;
-        let elev: TOKEN_ELEVATION = read_token_struct(&elev_buf, elev_len, "token_elevation")?;
+        let elev = query_token_elevation(base_guard.0, "token_elevation")?;
         let is_elevated = elev.TokenIsElevated != 0;
 
         let mut admin_sid = [0u32; MAX_SID_WORDS];
@@ -715,7 +740,7 @@ mod win {
 #[cfg(windows)]
 pub(crate) use win::{
     HandleGuard, apply_job_restrictions, create_restricted_primary_token, predict_status,
-    prepare_sandbox, query_token_info, resolve_cmd_exe, setup_failed,
+    prepare_sandbox, query_token_elevation, query_token_info, resolve_cmd_exe, setup_failed,
 };
 
 #[cfg(test)]
