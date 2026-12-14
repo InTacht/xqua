@@ -297,7 +297,7 @@ pub(crate) fn artifacts(graph: &UnitGraph, layout: &Layout, unit: usize) -> Arti
             None,
         ),
         (Target::Lib, _) => {
-            let rmeta = graph.has_rlib(unit).then_some(lib_meta);
+            let rmeta = graph.is_pure_rlib(unit).then_some(lib_meta);
             let link = graph
                 .has_rlib(unit)
                 .then(|| out_dir.join(format!("lib{stem}.rlib")));
@@ -341,11 +341,13 @@ pub(crate) fn uses_rmeta(graph: &UnitGraph, consumer: usize, dep: usize) -> bool
     if graph.pkg(dep).is_proc_macro() {
         return false;
     }
+    let d = &graph.units[dep];
+    if d.key.mode == UnitMode::Build && !graph.is_pure_rlib(dep) {
+        return false;
+    }
     let c = &graph.units[consumer];
-    matches!(
-        graph.units[dep].key.mode,
-        UnitMode::Check | UnitMode::Clippy
-    ) || matches!(c.key.mode, UnitMode::Check | UnitMode::Clippy)
+    matches!(d.key.mode, UnitMode::Check | UnitMode::Clippy)
+        || matches!(c.key.mode, UnitMode::Check | UnitMode::Clippy)
         || (graph.is_pure_rlib(consumer) && c.key.mode == UnitMode::Build)
 }
 
@@ -612,24 +614,7 @@ pub(crate) fn compile(
         _ => false,
     };
     if !is_test {
-        let crate_types: Vec<String> = match u.key.target {
-            Target::Lib if pkg.is_proc_macro() => vec!["proc-macro".into()],
-            Target::Lib if !u.root => {
-                let ty = m
-                    .lib
-                    .as_ref()
-                    .and_then(|lib| rust_linkable_crate_type(&lib.crate_types))
-                    .unwrap_or("lib");
-                vec![ty.into()]
-            }
-            Target::Lib => m
-                .lib
-                .as_ref()
-                .map(|lib| lib.crate_types.clone())
-                .unwrap_or_else(|| vec!["lib".into()]),
-            _ => vec!["bin".into()],
-        };
-        for ty in &crate_types {
+        for ty in &graph.effective_crate_types(unit) {
             push(&["--crate-type", ty]);
         }
     }
@@ -808,6 +793,12 @@ pub(crate) fn compile(
             ]);
         }
     }
+    if let Some(linker) = plan.linker_for(u.key.kind) {
+        a.push("-C".into());
+        a.push(format!("linker={}", linker.arg));
+    }
+    a.extend(u.key.extra_rustc_args.iter().cloned());
+    a.extend(plan.rustflags_for(u.key.kind).iter().cloned());
     if is_clippy {
         a.extend(plan.args.clippy_args.iter().cloned());
     }
@@ -999,7 +990,11 @@ pub(crate) fn script_env(
     for (name, value) in cfg_env(cfgs, profile.debug_assertions) {
         xqua_os::env_upsert(&mut env, &name, value);
     }
-    xqua_os::env_upsert(&mut env, "CARGO_ENCODED_RUSTFLAGS", String::new());
+    xqua_os::env_upsert(
+        &mut env,
+        "CARGO_ENCODED_RUSTFLAGS",
+        plan.rustflags_for(u.key.kind).join("\x1f"),
+    );
     xqua_os::env_upsert(
         &mut env,
         "DEBUG",
@@ -1076,6 +1071,9 @@ pub(crate) fn script_env(
             }
         }
     }
+    for (name, value) in &plan.flags.cross_script_env {
+        xqua_os::env_upsert(&mut env, name, value.clone());
+    }
     for (name, value) in &plan.config_env {
         xqua_os::env_upsert(&mut env, name, value.clone());
     }
@@ -1086,8 +1084,13 @@ pub(crate) fn script_env(
             m.dir.display(),
             out.display()
         );
-        xqua_os::env_upsert(&mut env, "CFLAGS", flags.clone());
-        xqua_os::env_upsert(&mut env, "CXXFLAGS", flags);
+        for var in ["CFLAGS", "CXXFLAGS"] {
+            let merged = match xqua_os::env_get(&env, var) {
+                Some(existing) if !existing.is_empty() => format!("{existing} {flags}"),
+                _ => flags.clone(),
+            };
+            xqua_os::env_upsert(&mut env, var, merged);
+        }
     }
     let keyed_dylib_path = xqua_os::env_get(&plan.config_env, dylib_var)
         .is_none()
@@ -1409,6 +1412,8 @@ mod tests {
             read_patch: xqua_os::ReadPatchMode::Auto,
             target_dir,
             containment_root,
+            flags: crate::flags::ResolvedFlags::default(),
+            rustc_args_forces_checkout: false,
         }
     }
 
@@ -2348,5 +2353,192 @@ mod tests {
             senv.exec.get("CARGO_CFG_FEATURE").map(String::as_str),
             Some("allocator-api2,via-dep")
         );
+    }
+
+    #[test]
+    fn test_mixed_cdylib_rlib_artifacts_and_uses_rmeta() {
+        let mut kit = Kit::new("mixed-cdylib-rlib-art");
+        kit.pkg(
+            "mix",
+            true,
+            "[lib]\ncrate-type = [\"cdylib\", \"rlib\"]\n[dependencies]\ndep = { path = \"../dep\" }\n",
+            &[("src/lib.rs", "")],
+        )
+        .pkg("dep", false, "", &[("src/lib.rs", "")]);
+
+        let (graph, _, _) = testkit::graph_argv(
+            kit.load(),
+            &["mix"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &["xqua", "build", "-p", "mix"],
+        )
+        .unwrap();
+        let plan = test_plan(&kit, "xqua build -p mix", graph, Purpose::Dev);
+        let layout = Layout::new(&plan);
+        let mix = (0..plan.graph.units.len())
+            .find(|&u| plan.graph.pkg(u).manifest.name == "mix")
+            .unwrap();
+        let dep = (0..plan.graph.units.len())
+            .find(|&u| plan.graph.pkg(u).manifest.name == "dep")
+            .unwrap();
+
+        let mix_art = artifacts(&plan.graph, &layout, mix);
+        assert!(mix_art.rmeta.is_none(), "mixed root must not claim rmeta");
+        assert!(mix_art.link.is_some(), "mixed root must produce .rlib");
+        assert!(mix_art.cdylib.is_some(), "mixed root must produce cdylib");
+        assert!(!uses_rmeta(&plan.graph, mix, dep));
+        assert!(!uses_rmeta(&plan.graph, dep, mix));
+
+        let dep_art = artifacts(&plan.graph, &layout, dep);
+        assert!(dep_art.rmeta.is_some(), "pure rlib dep produces rmeta");
+    }
+
+    #[test]
+    fn test_compile_linker_extra_args_and_rustflags_ordering() {
+        let mut kit = Kit::new("rustc-order");
+        kit.pkg(
+            "libpkg",
+            true,
+            "[lib]\ncrate-type = [\"rlib\"]\n[dependencies]\ndep = { path = \"../dep\" }\n",
+            &[("src/lib.rs", "")],
+        )
+        .pkg("dep", false, "", &[("src/lib.rs", "")]);
+
+        let argv_vec = [
+            "xqua",
+            "rustc",
+            "-p",
+            "libpkg",
+            "--crate-type",
+            "staticlib",
+            "--",
+            "--cfg",
+            "extra_flag",
+        ];
+        let mut profiles = Profiles::default();
+        profiles.release.lto = Some(xqua_eco_rust::build_manifest::Lto::Thin);
+        let (graph, _, _) = testkit::graph_argv(
+            kit.load(),
+            &["libpkg"],
+            &profiles,
+            ProfileName::Release,
+            &argv_vec,
+        )
+        .unwrap();
+        let mut plan = test_plan(
+            &kit,
+            "xqua rustc -p libpkg --crate-type staticlib -- --cfg extra_flag",
+            graph,
+            Purpose::Dev,
+        );
+        plan.flags.host_linker = Some(crate::flags::ResolvedLinker {
+            arg: "/opt/custom/ld".into(),
+            base: kit.root.clone(),
+        });
+        plan.flags.target_linker = plan.flags.host_linker.clone();
+        plan.flags.host_rustflags = vec!["--cfg".into(), "from_rustflags".into()];
+        plan.flags.target_rustflags = plan.flags.host_rustflags.clone();
+        let layout = Layout::new(&plan);
+        let map = build_map(&plan.graph);
+        let n = plan.graph.units.len();
+        let runs: Vec<Option<Directives>> = vec![None; n];
+        let outs: Vec<PathBuf> = vec![kit.root.join("out"); n];
+        let root = (0..n)
+            .find(|&u| plan.graph.pkg(u).manifest.name == "libpkg")
+            .unwrap();
+        let dep = (0..n)
+            .find(|&u| plan.graph.pkg(u).manifest.name == "dep")
+            .unwrap();
+
+        let inv = compile(&plan, &layout, &map, root, &runs, &outs);
+        assert!(
+            inv.argv
+                .windows(2)
+                .any(|w| w == ["--crate-type", "staticlib"])
+        );
+        assert!(!inv.argv.windows(2).any(|w| w == ["--crate-type", "rlib"]));
+        assert!(inv.argv.windows(2).any(|w| w == ["-C", "lto=thin"]));
+
+        let linker_pos = inv
+            .argv
+            .windows(2)
+            .position(|w| w == ["-C", "linker=/opt/custom/ld"])
+            .expect("linker flag");
+        let extra_pos = inv
+            .argv
+            .windows(2)
+            .position(|w| w == ["--cfg", "extra_flag"])
+            .expect("extra_rustc_args flag");
+        let rustflags_pos = inv
+            .argv
+            .windows(2)
+            .position(|w| w == ["--cfg", "from_rustflags"])
+            .expect("rustflags flag");
+        assert!(
+            linker_pos < extra_pos,
+            "linker must precede extra_rustc_args"
+        );
+        assert!(
+            extra_pos < rustflags_pos,
+            "extra_rustc_args must precede rustflags (R5)"
+        );
+
+        let dep_inv = compile(&plan, &layout, &map, dep, &runs, &outs);
+        assert!(!dep_inv.argv.iter().any(|a| a == "extra_flag"));
+        assert!(
+            dep_inv
+                .argv
+                .windows(2)
+                .any(|w| w == ["--crate-type", "lib"])
+        );
+    }
+
+    #[test]
+    fn test_script_env_rustflags_cross_env_and_cflags_append() {
+        let (kit, mut plan, run) = script_plan("script-cross-env");
+        plan.flags.host_rustflags = vec!["--cfg".into(), "wasm_custom".into()];
+        plan.flags.target_rustflags = plan.flags.host_rustflags.clone();
+        plan.flags
+            .cross_script_env
+            .insert("CC_x86_64_unknown_linux_gnu".into(), "/ndk/clang".into());
+        plan.flags
+            .cross_script_env
+            .insert("CFLAGS".into(), "-O2 -DUSER_FLAG".into());
+        plan.flags
+            .cross_script_env
+            .insert("SHARED_VAR".into(), "from_cross".into());
+        plan.config_env
+            .insert("SHARED_VAR".into(), "from_config".into());
+        plan.host_cfgs = vec![
+            Cfg::KeyPair("target_arch".into(), "x86_64".into()),
+            Cfg::KeyPair("target_os".into(), "linux".into()),
+            Cfg::KeyPair("target_env".into(), "gnu".into()),
+        ];
+        plan.target_cfgs = plan.host_cfgs.clone();
+
+        let layout = Layout::new(&plan);
+        let out = kit.root.join("out");
+        let runs = vec![None; plan.graph.units.len()];
+        let senv = script_env(&plan, &layout, run, &runs, &out, 1);
+        assert_eq!(
+            senv.exec.get("CARGO_ENCODED_RUSTFLAGS").map(String::as_str),
+            Some("--cfg\x1fwasm_custom")
+        );
+        assert_eq!(
+            senv.exec
+                .get("CC_x86_64_unknown_linux_gnu")
+                .map(String::as_str),
+            Some("/ndk/clang")
+        );
+        assert_eq!(
+            senv.exec.get("SHARED_VAR").map(String::as_str),
+            Some("from_config"),
+            "config_env must override cross_script_env"
+        );
+        let cflags = senv.exec.get("CFLAGS").expect("CFLAGS");
+        assert!(cflags.starts_with("-O2 -DUSER_FLAG -ffile-prefix-map="));
+        let cxxflags = senv.exec.get("CXXFLAGS").expect("CXXFLAGS");
+        assert!(cxxflags.starts_with("-ffile-prefix-map="));
     }
 }

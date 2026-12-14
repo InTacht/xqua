@@ -105,6 +105,22 @@ pub(crate) struct Written {
     pub(crate) notes: Vec<Note>,
 }
 
+#[derive(Serialize)]
+struct ReceiptFlags<'a> {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    host: &'a Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    target: &'a Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ReceiptLinker<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<&'a str>,
+}
+
 /// Rewrite the owner file, then write the receipt view unsynced (the
 /// authoritative receipt frame is committed through the journal).
 pub(crate) fn write(
@@ -255,6 +271,30 @@ pub(crate) fn write(
                 "clippy_driver".into(),
                 json!({"path": path.to_string_lossy(), "file_hash": file_hash}),
             );
+        }
+        if !plan.flags.host_rustflags.is_empty() || !plan.flags.target_rustflags.is_empty() {
+            map.insert(
+                "rustflags".into(),
+                json!(ReceiptFlags {
+                    host: &plan.flags.host_rustflags,
+                    target: &plan.flags.target_rustflags,
+                }),
+            );
+        }
+        if plan.flags.host_linker.is_some() || plan.flags.target_linker.is_some() {
+            map.insert(
+                "linker".into(),
+                json!(ReceiptLinker {
+                    host: plan.flags.host_linker.as_ref().map(|l| l.arg.as_str()),
+                    target: plan.flags.target_linker.as_ref().map(|l| l.arg.as_str()),
+                }),
+            );
+        }
+        if !plan.args.crate_types.is_empty() {
+            map.insert("crate_types".into(), json!(plan.args.crate_types));
+        }
+        if !plan.args.rustc_args.is_empty() {
+            map.insert("rustc_args".into(), json!(plan.args.rustc_args));
         }
     }
     let path = home.path("build/receipts").join(format!(

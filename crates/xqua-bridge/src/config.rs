@@ -26,6 +26,27 @@ pub struct TargetDirConfig {
     pub base: PathBuf,
 }
 
+/// A typed `[build].rustflags` or `[target.<t>].rustflags` entry parsed from
+/// one Cargo config file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetRustflags {
+    /// The target key, a triple or `cfg(..)`.
+    pub target: String,
+    /// Parsed flag tokens (ASCII whitespace-split from string, or string array).
+    pub flags: Vec<String>,
+}
+
+/// A typed `[target.<t>].linker` entry parsed from one Cargo config file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetLinker {
+    /// The target key, a triple or `cfg(..)`.
+    pub target: String,
+    /// Non-empty linker value without NUL bytes.
+    pub linker: String,
+    /// Anchor directory for relative paths: parent of `.cargo/`, or `$CARGO_HOME`.
+    pub base: PathBuf,
+}
+
 /// One config file cargo would load.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ConfigFile {
@@ -57,6 +78,15 @@ pub struct ConfigFile {
     /// Excluded from `flags_digest`; `ConfigFile` Vec remains sorted by `path` for digest stability.
     #[serde(skip_serializing)]
     pub scan_order: usize,
+    /// Parsed `[build].rustflags`, when present in this file.
+    #[serde(skip_serializing)]
+    pub build_rustflags: Option<Vec<String>>,
+    /// Every parsed `[target.<name>].rustflags` entry, in file order.
+    #[serde(skip_serializing)]
+    pub target_rustflags: Vec<TargetRustflags>,
+    /// Every parsed `[target.<name>].linker` entry, in file order.
+    #[serde(skip_serializing)]
+    pub target_linkers: Vec<TargetLinker>,
 }
 
 /// One `[env]` entry: a string, or `{ value, relative, force }`.
@@ -104,7 +134,7 @@ const BUILD_REFUSED: [&str; 5] = [
     "rustdoc",
     "target",
 ];
-const ALIAS_REFUSED: [&str; 4] = ["build", "check", "test", "clippy"];
+const ALIAS_REFUSED: [&str; 5] = ["build", "check", "test", "clippy", "rustc"];
 
 fn refuse(path: &Path, key: &str, why: &str) -> Error {
     Error::operational(
@@ -229,6 +259,9 @@ pub(crate) fn check(path: &Path, bytes: &[u8]) -> Result<ConfigFile> {
     }
     let mut rustflags = Vec::new();
     let mut linkers = Vec::new();
+    let mut build_rustflags = None;
+    let mut target_rustflags = Vec::new();
+    let mut target_linkers = Vec::new();
     let mut env = Vec::new();
     let mut links_overrides = Vec::new();
     let mut engine_unsupported = Vec::new();
@@ -255,6 +288,8 @@ pub(crate) fn check(path: &Path, bytes: &[u8]) -> Result<ConfigFile> {
             }
         }
         if let Some(value) = build.get("rustflags") {
+            let parsed = parse_rustflags_item(path, "build.rustflags", value)?;
+            build_rustflags = Some(parsed);
             rustflags.push(format!("build.rustflags = {}", render(value)));
         }
         if let Some(value) = build.get("target-dir") {
@@ -287,10 +322,28 @@ pub(crate) fn check(path: &Path, bytes: &[u8]) -> Result<ConfigFile> {
                 ));
             }
             if let Some(value) = target.get("rustflags") {
-                rustflags.push(format!("target.{name}.rustflags = {}", render(value)));
+                let key = format!("target.{name}.rustflags");
+                let flags = parse_rustflags_item(path, &key, value)?;
+                target_rustflags.push(TargetRustflags {
+                    target: name.to_string(),
+                    flags,
+                });
+                rustflags.push(format!("{key} = {}", render(value)));
             }
             if let Some(value) = target.get("linker") {
-                linkers.push(format!("target.{name}.linker = {}", render(value)));
+                let key = format!("target.{name}.linker");
+                let raw = value
+                    .as_str()
+                    .ok_or_else(|| refuse(path, &key, "must be a UTF-8 string"))?;
+                if raw.is_empty() || raw.bytes().any(|b| b == 0) {
+                    return Err(refuse(path, &key, "must be non-empty without NUL bytes"));
+                }
+                linkers.push(format!("{key} = {}", render(value)));
+                target_linkers.push(TargetLinker {
+                    target: name.to_string(),
+                    linker: raw.to_string(),
+                    base: base.clone(),
+                });
             }
             for (links, table) in target.iter() {
                 if TARGET_KEYS.contains(&links) {
@@ -362,7 +415,33 @@ pub(crate) fn check(path: &Path, bytes: &[u8]) -> Result<ConfigFile> {
         target_dir,
         from_cargo_home: false,
         scan_order: 0,
+        build_rustflags,
+        target_rustflags,
+        target_linkers,
     })
+}
+
+fn parse_rustflags_item(path: &Path, key: &str, item: &Item) -> Result<Vec<String>> {
+    if let Some(text) = item.as_str() {
+        if text.bytes().any(|b| b == 0) {
+            return Err(refuse(path, key, "must not contain NUL bytes"));
+        }
+        return Ok(text.split_ascii_whitespace().map(str::to_string).collect());
+    }
+    if let Some(array) = item.as_array() {
+        let mut out = Vec::with_capacity(array.len());
+        for elem in array.iter() {
+            let val = elem
+                .as_str()
+                .ok_or_else(|| refuse(path, key, "array elements must be UTF-8 strings"))?;
+            if val.bytes().any(|b| b == 0) {
+                return Err(refuse(path, key, "must not contain NUL bytes"));
+            }
+            out.push(val.to_string());
+        }
+        return Ok(out);
+    }
+    Err(refuse(path, key, "must be a string or array of strings"))
 }
 
 /// The directory containing `.cargo/` (grandparent) when nested under `.cargo/`,

@@ -1,5 +1,5 @@
 //! The native build engine: `xqua build`, `xqua check`, `xqua test`, `xqua lint`,
-//! and `xqua clippy` without cargo.
+//! `xqua clippy`, and `xqua rustc` without cargo.
 //!
 //! xqua plans units from the manifests plus the existing `Cargo.lock`, runs
 //! `rustc`, `clippy-driver`, build scripts, and tests itself through the
@@ -15,6 +15,7 @@ mod diag;
 mod exec;
 mod features;
 pub mod fix;
+mod flags;
 mod gc;
 mod generations;
 mod graph;
@@ -53,7 +54,7 @@ pub use progress::{
 };
 pub use test_run::TestSummary;
 
-/// Check, build, test, or clippy.
+/// Check, build, test, clippy, or rustc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Mode {
     /// `xqua check`: metadata only for target units.
@@ -64,16 +65,19 @@ pub enum Mode {
     Test,
     /// `xqua clippy`: metadata only via `clippy-driver`.
     Clippy,
+    /// `xqua rustc`: single-target build with optional crate-type override and extra rustc args.
+    Rustc,
 }
 
 impl Mode {
-    /// Check, build, test, or lint (`clippy`).
+    /// Check, build, test, lint (`clippy`), or `rustc`.
     pub fn as_str(self) -> &'static str {
         match self {
             Mode::Check => "check",
             Mode::Build => "build",
             Mode::Test => "test",
             Mode::Clippy => "clippy",
+            Mode::Rustc => "rustc",
         }
     }
 }

@@ -1,5 +1,5 @@
-//! `xqua build|check|test|lint|clippy` (the native engine) and
-//! `xqua build|check|test|lint|clippy --via cargo` (the temporary cargo bridge).
+//! `xqua build|check|test|lint|clippy|rustc` (the native engine) and
+//! `xqua build|check|test|lint|clippy|rustc --via cargo` (the temporary cargo bridge).
 //!
 //! The CLI resolves the session, checkout, and root, hands the bridge a plain
 //! context, appends the events the bridge reports, runs the one cargo action
@@ -47,7 +47,7 @@ pub struct BridgeCliArgs {
     #[arg(long)]
     pub json: bool,
     /// `cargo` runs the temporary bridge; without `--via` the native engine
-    /// runs `build`, `check`, `test`, `lint`, and `clippy`.
+    /// runs `build`, `check`, `test`, `lint`, `clippy`, and `rustc`.
     #[arg(long, value_name = "ENGINE")]
     pub via: Option<String>,
     /// Input verification mode: auto, require, or off.
@@ -101,7 +101,7 @@ pub fn is_quiet_argv(argv: &[String]) -> bool {
     false
 }
 
-/// Recognize `xqua [--lock-timeout N] <build|check|test|lint|clippy> ...` before
+/// Recognize `xqua [--lock-timeout N] <build|check|test|lint|clippy|rustc> ...` before
 /// clap sees it. `None` hands the argv to clap (any other command, `--help`,
 /// or a non-UTF-8 argument).
 pub fn split_argv(raw: &[OsString]) -> Option<BridgeCli> {
@@ -1915,7 +1915,7 @@ fn run_bridge_affected(
     let is_check_mode = match args.sub() {
         xqua_bridge::Sub::Check | xqua_bridge::Sub::Clippy => true,
         xqua_bridge::Sub::Test => false,
-        xqua_bridge::Sub::Build => {
+        xqua_bridge::Sub::Build | xqua_bridge::Sub::Rustc => {
             return Err(Error::usage(
                 "intel.unsupported_affected_subcommand",
                 "--affected is only supported on `xqua check`, `xqua lint`, `xqua clippy`, and `xqua test`",

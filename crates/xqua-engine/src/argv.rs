@@ -115,6 +115,10 @@ pub struct EngineArgs {
     pub affected_filter: Option<AffectedFilter>,
     /// Optional ReadPatch mode override for engine execution.
     pub read_patch: Option<ReadPatchMode>,
+    /// Optional `--crate-type` override for `Mode::Rustc`.
+    pub crate_types: Vec<String>,
+    /// Extra `rustc` arguments passed after `--` in `Mode::Rustc`.
+    pub rustc_args: Vec<String>,
 }
 
 impl EngineArgs {
@@ -199,6 +203,8 @@ impl EngineArgs {
             single_bin: true,
             affected_filter: None,
             read_patch: None,
+            crate_types: Vec::new(),
+            rustc_args: Vec::new(),
         })
     }
 
@@ -316,6 +322,8 @@ impl EngineArgs {
             single_bin: false,
             affected_filter,
             read_patch: None,
+            crate_types: Vec::new(),
+            rustc_args: Vec::new(),
         })
     }
 
@@ -442,6 +450,7 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         "check" => Mode::Check,
         "test" => Mode::Test,
         "lint" | "clippy" => Mode::Clippy,
+        "rustc" => Mode::Rustc,
         _ => return Ok(None),
     };
     let rest = &argv[2..];
@@ -509,6 +518,8 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         single_bin: false,
         affected_filter: None,
         read_patch: None,
+        crate_types: Vec::new(),
+        rustc_args: Vec::new(),
     };
     let mut progress_set = false;
     let mut index = 0;
@@ -524,6 +535,7 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
             match mode {
                 Mode::Test => args.test_args = rest[index + 1..].to_vec(),
                 Mode::Clippy => parse_clippy_tail(&rest[index + 1..], &mut args)?,
+                Mode::Rustc => args.rustc_args = rest[index + 1..].to_vec(),
                 Mode::Build | Mode::Check => return Err(unsupported("--")),
             }
             break;
@@ -562,6 +574,13 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
                     return Err(unsupported(token));
                 }
                 args.no_deps = true;
+            }
+            "--crate-type" => {
+                if mode != Mode::Rustc {
+                    return Err(unsupported(token));
+                }
+                let raw = value(&mut index, token)?;
+                push_crate_types(&mut args.crate_types, &raw)?;
             }
             "--doc" | "--no-run" | "--no-fail-fast" | "--sequential" => {
                 if mode != Mode::Test {
@@ -648,6 +667,11 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
                     set_manifest_path_arg(&mut args, raw)?;
                 } else if let Some(raw) = token.strip_prefix("--target-dir=") {
                     set_target_dir_arg(&mut args, raw)?;
+                } else if let Some(raw) = token.strip_prefix("--crate-type=") {
+                    if mode != Mode::Rustc {
+                        return Err(unsupported(token));
+                    }
+                    push_crate_types(&mut args.crate_types, raw)?;
                 } else if let Some(raw) = token.strip_prefix("--progress=") {
                     if progress_set {
                         return Err(unsupported("--progress"));
@@ -797,6 +821,32 @@ fn push_features(out: &mut Vec<String>, list: &str) {
             .filter(|part| !part.is_empty())
             .map(str::to_string),
     );
+}
+
+fn push_crate_types(out: &mut Vec<String>, raw: &str) -> Result<()> {
+    if raw.is_empty() {
+        return Err(unsupported("--crate-type"));
+    }
+    for ty in raw.split(',') {
+        if ty.is_empty() {
+            return Err(unsupported("--crate-type"));
+        }
+        match ty {
+            "lib" | "rlib" | "cdylib" | "staticlib" | "proc-macro" | "bin" => {
+                if !out.iter().any(|existing| existing == ty) {
+                    out.push(ty.to_string());
+                }
+            }
+            "dylib" => {
+                return Err(Error::operational(
+                    "conformance.target_kind",
+                    "crate-type `dylib` is not supported by the native engine; use --via cargo",
+                ));
+            }
+            _ => return Err(unsupported(&format!("--crate-type {ty}"))),
+        }
+    }
+    Ok(())
 }
 
 fn parse_jobs(text: &str) -> Result<u32> {
@@ -1694,5 +1744,51 @@ mod tests {
                 "--nocapture"
             ]
         );
+    }
+
+    #[test]
+    fn test_engine_argv_rustc() {
+        let parsed = parse_engine_argv(&argv(
+            "xqua rustc --release -p flow-ios --lib --crate-type staticlib,rlib --crate-type=staticlib -- --cfg custom_flag -C link-arg=-zstack-size=4096",
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.mode, Mode::Rustc);
+        assert!(parsed.release);
+        assert_eq!(parsed.packages, ["flow-ios"]);
+        assert!(parsed.lib);
+        assert_eq!(parsed.crate_types, ["staticlib", "rlib"]);
+        assert_eq!(
+            parsed.rustc_args,
+            ["--cfg", "custom_flag", "-C", "link-arg=-zstack-size=4096"]
+        );
+
+        assert!(
+            parse_engine_argv(&argv("xqua rustc --via cargo -- --cfg foo"))
+                .unwrap()
+                .is_none()
+        );
+
+        for sub in ["build", "check", "test", "clippy"] {
+            let err = parse_engine_argv(&argv(&format!("xqua {sub} --crate-type staticlib")))
+                .unwrap_err();
+            assert_eq!(err.code, "conformance.argv_unsupported", "{sub}");
+        }
+
+        for bad in [
+            "xqua rustc --crate-type",
+            "xqua rustc --crate-type=",
+            "xqua rustc --crate-type staticlib,",
+            "xqua rustc --crate-type bogus",
+        ] {
+            let err = parse_engine_argv(&argv(bad)).unwrap_err();
+            assert_eq!(err.code, "conformance.argv_unsupported", "{bad}");
+        }
+
+        let err_dylib = parse_engine_argv(&argv("xqua rustc --crate-type dylib")).unwrap_err();
+        assert_eq!(err_dylib.code, "conformance.target_kind");
+
+        let err_affected = parse_engine_argv(&argv("xqua rustc --affected")).unwrap_err();
+        assert_eq!(err_affected.code, "gate.affected_forbidden");
     }
 }

@@ -329,6 +329,18 @@ fn test_build_manifest_parse() {
         vec![FeatureValue::Dep("opt-y".to_string())]
     );
 
+    // `lto = "thin"` parses cleanly as `Lto::Thin`.
+    {
+        let dir = xqua_test_support::scratch("profile-lto-thin");
+        write(
+            &dir,
+            "Cargo.toml",
+            "[workspace]\nmembers = []\n\n[profile.release]\nlto = \"thin\"\n",
+        );
+        let root = parse_root(&host, &dir.join("Cargo.toml")).expect("lto thin");
+        assert_eq!(root.profiles.release.lto, Some(Lto::Thin));
+    }
+
     // Profile refusals.
     for (body, needle) in [
         (
@@ -336,7 +348,7 @@ fn test_build_manifest_parse() {
             "split-debuginfo",
         ),
         ("[profile.dev]\nrpath = true\n", "rpath"),
-        ("[profile.release]\nlto = \"thin\"\n", "lto"),
+        ("[profile.release]\nlto = \"bogus\"\n", "lto"),
         ("[profile.dev]\ntrim-paths = true\n", "trim-paths"),
         ("[profile.custom]\ninherits = \"release\"\n", "custom"),
         (
@@ -783,6 +795,10 @@ opt-level = "z"
 strip = true
 panic = "abort"
 lto = "thin"
+
+[profile.bad_web]
+inherits = "release"
+lto = "bogus"
 "#,
     );
 
@@ -808,8 +824,12 @@ lto = "thin"
         }
     }
 
-    // Active `web` hits its unsupported `lto = "thin"` and is refused.
-    let err = parse_root_for_profile(&host, &manifest, Some("web")).expect_err("active web");
+    // Active `web` parses its `lto = "thin"` cleanly; active `bad_web` hits its
+    // unsupported `lto = "bogus"` and is refused.
+    let web = parse_root_for_profile(&host, &manifest, Some("web")).expect("active web");
+    assert_eq!(web.profiles.custom["web"].lto, Some(Lto::Thin));
+    let err =
+        parse_root_for_profile(&host, &manifest, Some("bad_web")).expect_err("active bad_web");
     assert_eq!(err.code, "conformance.profile_key");
 
     // Active `test` inheriting a valid custom profile resolves it; `dev` still ignores both.

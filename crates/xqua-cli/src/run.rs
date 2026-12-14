@@ -1043,7 +1043,7 @@ fn gate_argv_carries_affected(argv: &[String]) -> bool {
     }
     if !matches!(
         argv[1].as_str(),
-        "build" | "check" | "test" | "lint" | "clippy"
+        "build" | "check" | "test" | "lint" | "clippy" | "rustc"
     ) {
         return false;
     }
@@ -1059,7 +1059,7 @@ fn gate_argv_carries_why_rerun(argv: &[String]) -> bool {
     }
     if !matches!(
         argv[1].as_str(),
-        "build" | "check" | "test" | "lint" | "clippy"
+        "build" | "check" | "test" | "lint" | "clippy" | "rustc"
     ) {
         return false;
     }

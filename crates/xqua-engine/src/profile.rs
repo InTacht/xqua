@@ -95,6 +95,7 @@ pub(crate) enum LtoSetting {
     Off,
     True,
     Fat,
+    Thin,
 }
 
 impl From<Lto> for LtoSetting {
@@ -104,6 +105,7 @@ impl From<Lto> for LtoSetting {
             Lto::Off => LtoSetting::Off,
             Lto::True => LtoSetting::True,
             Lto::Fat => LtoSetting::Fat,
+            Lto::Thin => LtoSetting::Thin,
         }
     }
 }
@@ -369,6 +371,23 @@ mod tests {
             ProfileName::from_cli(Mode::Test, false, Some("release")),
             ProfileName::Release
         );
+        assert_eq!(
+            ProfileName::from_cli(Mode::Rustc, false, None),
+            ProfileName::Dev
+        );
+        assert_eq!(
+            ProfileName::from_cli(Mode::Rustc, true, None),
+            ProfileName::Release
+        );
+        assert_eq!(
+            ProfileName::from_cli(Mode::Rustc, false, Some("web")),
+            ProfileName::Custom("web".into())
+        );
+
+        let mut thin_profiles = Profiles::default();
+        thin_profiles.release.lto = Some(Lto::Thin);
+        let thin = resolve(&thin_profiles, &ProfileName::Release, "a", true, false);
+        assert_eq!(thin.lto, LtoSetting::Thin);
 
         let mut profiles = Profiles::default();
         profiles.dev.opt_level = Some("1".to_string());

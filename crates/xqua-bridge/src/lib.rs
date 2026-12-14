@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! The temporary `--via cargo` bridge.
 //!
-//! `xqua build|check|test|lint|clippy --via cargo` runs the pinned stock cargo as
+//! `xqua build|check|test|lint|clippy|rustc --via cargo` runs the pinned stock cargo as
 //! one top-level scheduler action over sources `xqua fetch` already put into
 //! the CAS. The bridge never resolves, downloads, or vendors git, patch, or
 //! external path packages, and it shares no artifact between checkouts. Any
@@ -45,8 +45,8 @@ mod tests;
 
 pub use argv::{BridgeArgs, parse_bridge_argv};
 pub use config::{
-    ConfigFile, EnvEntry, LinksOverride, TargetDirConfig, scan_bounded, scan_cargo_home,
-    scan_for_dir,
+    ConfigFile, EnvEntry, LinksOverride, TargetDirConfig, TargetLinker, TargetRustflags,
+    scan_bounded, scan_cargo_home, scan_for_dir,
 };
 pub use gc::{
     BridgeCleanArea, BridgeCleanReport, Keep, build_dir_bytes, clean_bridge,
@@ -78,6 +78,8 @@ pub enum Sub {
     Test,
     /// `cargo clippy`.
     Clippy,
+    /// `cargo rustc`.
+    Rustc,
 }
 
 impl Sub {
@@ -88,6 +90,7 @@ impl Sub {
             "check" => Some(Sub::Check),
             "test" => Some(Sub::Test),
             "lint" | "clippy" => Some(Sub::Clippy),
+            "rustc" => Some(Sub::Rustc),
             _ => None,
         }
     }
@@ -99,6 +102,7 @@ impl Sub {
             Sub::Check => "check",
             Sub::Test => "test",
             Sub::Clippy => "clippy",
+            Sub::Rustc => "rustc",
         }
     }
 }

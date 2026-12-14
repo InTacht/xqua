@@ -106,6 +106,8 @@ enum Cmd {
     Lint(build::BridgeCliArgs),
     /// Backward-compatible alias for `lint`.
     Clippy(build::BridgeCliArgs),
+    /// Build one target on the native engine with crate-type or extra rustc flags, or run `cargo rustc` (`--via cargo`).
+    Rustc(build::BridgeCliArgs),
     /// Apply safe machine-applicable compiler or clippy fixes transactionally.
     Fix(fix::FixArgs),
     /// Format Rust sources via `cargo fmt` with toolchain and Landlock isolation.
@@ -367,7 +369,12 @@ fn main() -> anyhow::Result<()> {
             output::finish(command, json, result);
             Ok(())
         }
-        Cmd::Build(_) | Cmd::Check(_) | Cmd::Test(_) | Cmd::Lint(_) | Cmd::Clippy(_) => {
+        Cmd::Build(_)
+        | Cmd::Check(_)
+        | Cmd::Test(_)
+        | Cmd::Lint(_)
+        | Cmd::Clippy(_)
+        | Cmd::Rustc(_) => {
             // Reached only for forms `split_argv` hands back, such as a
             // non-UTF-8 argument.
             output::finish(

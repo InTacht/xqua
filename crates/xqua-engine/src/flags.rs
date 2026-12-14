@@ -1,0 +1,1727 @@
+//! Rustflags, linker, and Dev cross-toolchain environment resolution.
+//!
+//! Implements Cargo 1.100.1 precedence for rustflags (5 tiers) and linkers
+//! (3 tiers), fail-closed flag validation, and bounded Dev-only sandbox RO
+//! root discovery.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Component, Path, PathBuf},
+};
+
+use xqua_bridge::{ConfigFile, Purpose};
+use xqua_cas::hash::{hash, hex_encode};
+use xqua_eco_rust::cfg::{Cfg, Platform};
+use xqua_os::{Error, Result};
+
+use crate::{keys, statcache::StatCache};
+
+/// Maximum number of user rustflags or extra `xqua rustc --` tokens accepted.
+pub(crate) const MAX_RUSTFLAGS_TOKENS: usize = 256;
+
+/// Maximum combined byte length of user rustflags or extra `xqua rustc --` tokens.
+pub(crate) const MAX_RUSTFLAGS_BYTES: usize = 32 * 1024;
+
+/// Maximum number of canonical external RO roots granted per unit in Dev mode.
+const MAX_EXTERNAL_RO_ROOTS: usize = 64;
+
+/// A resolved custom linker from Cargo config or `CARGO_TARGET_<T>_LINKER`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ResolvedLinker {
+    /// Value emitted to `-C linker=<arg>` (resolved against config base or cwd
+    /// if relative with a path separator; bare executable name kept verbatim).
+    pub(crate) arg: String,
+    /// Anchor directory for resolving relative paths with separators.
+    pub(crate) base: PathBuf,
+}
+
+/// Resolved rustflags, linkers, checkout-scope flags, and Dev cross-toolchain
+/// build-script env for one engine plan.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ResolvedFlags {
+    pub(crate) host_rustflags: Vec<String>,
+    pub(crate) target_rustflags: Vec<String>,
+    pub(crate) host_linker: Option<ResolvedLinker>,
+    pub(crate) target_linker: Option<ResolvedLinker>,
+    /// True if host rustflags include `--remap-path-prefix`, `-L`, `-l`,
+    /// `-C linker=`, or `-C link-arg=@`.
+    pub(crate) host_forces_checkout: bool,
+    /// True if target rustflags include `--remap-path-prefix`, `-L`, `-l`,
+    /// `-C linker=`, or `-C link-arg=@`.
+    pub(crate) target_forces_checkout: bool,
+    /// Dev-only forwarded C/cross-toolchain env vars for `Target::Run` (empty in Gate).
+    pub(crate) cross_script_env: BTreeMap<String, String>,
+}
+
+/// Audit summary produced by [`validate_rustflags`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FlagsAudit {
+    pub(crate) linker_override: Option<String>,
+    pub(crate) forces_checkout: bool,
+    pub(crate) extra_ro_hints: Vec<PathBuf>,
+    pub(crate) response_files: Vec<PathBuf>,
+}
+
+/// Extracted user `-L` search directories and `@file` linker response files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UserLinkerInputs {
+    pub(crate) lib_dirs: Vec<PathBuf>,
+    pub(crate) response_files: Vec<PathBuf>,
+}
+
+/// Uppercase triple suffix for `CARGO_TARGET_<T>_*` env vars (`-` and `.` -> `_`).
+pub(crate) fn env_triple_upper(triple: &str) -> String {
+    triple.to_ascii_uppercase().replace(['-', '.'], "_")
+}
+
+fn refuse_rustflags(why: impl std::fmt::Display) -> Error {
+    Error::operational(
+        "conformance.rustflags_refused",
+        format!("{why}; use --via cargo"),
+    )
+}
+
+fn refuse_linker(why: impl std::fmt::Display) -> Error {
+    Error::operational(
+        "conformance.linker_refused",
+        format!("{why}; use --via cargo"),
+    )
+}
+
+fn is_flag_or_eq(tok: &str, flag: &str) -> bool {
+    tok == flag
+        || tok
+            .strip_prefix(flag)
+            .is_some_and(|rest| rest.starts_with('='))
+}
+
+fn is_apple_dyld_token(token: &str) -> bool {
+    token.starts_with("@rpath")
+        || token.starts_with("@loader_path")
+        || token.starts_with("@executable_path")
+}
+
+/// Extract a response file path from a single linker arg (`@file` or `-Wl,@file`).
+/// Returns `Some("")` if `@` appears with an empty path, and ignores Apple dyld
+/// `@rpath` / `@loader_path` / `@executable_path` tokens.
+fn extract_rsp_from_link_arg(arg: &str) -> Option<&str> {
+    if let Some(rest) = arg.strip_prefix('@') {
+        if !is_apple_dyld_token(arg) {
+            return Some(rest);
+        }
+        return None;
+    }
+    if let Some(wl) = arg.strip_prefix("-Wl,") {
+        for part in wl.split(',') {
+            if let Some(rest) = part.strip_prefix('@')
+                && !is_apple_dyld_token(part)
+            {
+                return Some(rest);
+            }
+        }
+    }
+    None
+}
+
+fn parse_search_dir(spec: &str) -> PathBuf {
+    if let Some((kind, path)) = spec.split_once('=')
+        && matches!(
+            kind,
+            "dependency" | "crate" | "native" | "framework" | "all"
+        )
+    {
+        return PathBuf::from(path);
+    }
+    PathBuf::from(spec)
+}
+
+fn is_forbidden_codegen_key(normalized_key: &str) -> bool {
+    matches!(
+        normalized_key,
+        "metadata"
+            | "extra-filename"
+            | "incremental"
+            | "lto"
+            | "embed-bitcode"
+            | "linker-plugin-lto"
+            | "save-temps"
+            | "profile-use"
+            | "profile-generate"
+    )
+}
+
+fn audit_codegen_option(
+    opt: &str,
+    purpose: Purpose,
+    origin: &str,
+    audit: &mut FlagsAudit,
+) -> Result<()> {
+    let (raw_key, val_opt) = match opt.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (opt, None),
+    };
+    let key = raw_key.replace('_', "-");
+    if is_forbidden_codegen_key(&key) {
+        return Err(refuse_rustflags(format!(
+            "{origin}: `-C {opt}` is owned by xqua and cannot be overridden"
+        )));
+    }
+    if key == "linker" {
+        let Some(val) = val_opt else {
+            return Err(refuse_linker(format!(
+                "{origin}: `-C {opt}` is missing a linker value"
+            )));
+        };
+        if val.trim().is_empty() || val.contains('\0') {
+            return Err(refuse_linker(format!(
+                "{origin}: `-C {opt}` has an empty or invalid linker value"
+            )));
+        }
+        if purpose == Purpose::Gate {
+            return Err(refuse_linker(format!(
+                "{origin}: custom `-C linker=...` is forbidden in Gate mode"
+            )));
+        }
+        audit.linker_override = Some(val.to_string());
+        audit.forces_checkout = true;
+    } else if key == "link-arg" {
+        if let Some(val) = val_opt
+            && let Some(rsp) = extract_rsp_from_link_arg(val)
+        {
+            if purpose == Purpose::Gate {
+                return Err(refuse_rustflags(format!(
+                    "{origin}: response-file linker arg `{val}` is forbidden in Gate mode"
+                )));
+            }
+            audit.forces_checkout = true;
+            if !rsp.is_empty() {
+                audit.response_files.push(PathBuf::from(rsp));
+            }
+        }
+    } else if key == "link-args"
+        && let Some(val) = val_opt
+    {
+        for piece in val.split_ascii_whitespace() {
+            if let Some(rsp) = extract_rsp_from_link_arg(piece) {
+                if purpose == Purpose::Gate {
+                    return Err(refuse_rustflags(format!(
+                        "{origin}: response-file linker arg `{piece}` is forbidden in Gate mode"
+                    )));
+                }
+                audit.forces_checkout = true;
+                if !rsp.is_empty() {
+                    audit.response_files.push(PathBuf::from(rsp));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate rustflags or `xqua rustc -- <extra>` tokens fail-closed.
+pub(crate) fn validate_rustflags(
+    tokens: &[String],
+    purpose: Purpose,
+    origin: &str,
+) -> Result<FlagsAudit> {
+    if tokens.len() > MAX_RUSTFLAGS_TOKENS {
+        return Err(refuse_rustflags(format!(
+            "{origin}: {} tokens exceeds limit of {MAX_RUSTFLAGS_TOKENS}",
+            tokens.len()
+        )));
+    }
+    let total_bytes: usize = tokens.iter().map(String::len).sum();
+    if total_bytes > MAX_RUSTFLAGS_BYTES {
+        return Err(refuse_rustflags(format!(
+            "{origin}: {total_bytes} bytes exceeds limit of {MAX_RUSTFLAGS_BYTES}"
+        )));
+    }
+    for tok in tokens {
+        if tok.contains('\0') {
+            return Err(refuse_rustflags(format!("{origin}: NUL byte in rustflag")));
+        }
+    }
+
+    let mut audit = FlagsAudit::default();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok.starts_with('@') {
+            return Err(refuse_rustflags(format!(
+                "{origin}: response file `{tok}` is not allowed"
+            )));
+        }
+        if !tok.starts_with('-') {
+            return Err(refuse_rustflags(format!(
+                "{origin}: unexpected positional argument `{tok}`"
+            )));
+        }
+        if tok == "-Z" || tok.starts_with("-Z") {
+            return Err(refuse_rustflags(format!(
+                "{origin}: unstable `-Z` flag `{tok}` is not supported"
+            )));
+        }
+        if is_flag_or_eq(tok, "--out-dir")
+            || tok == "-o"
+            || (tok.starts_with("-o") && !tok.starts_with("--"))
+            || is_flag_or_eq(tok, "--emit")
+            || is_flag_or_eq(tok, "--crate-name")
+            || is_flag_or_eq(tok, "--crate-type")
+            || is_flag_or_eq(tok, "--target")
+            || is_flag_or_eq(tok, "--error-format")
+            || is_flag_or_eq(tok, "--json")
+            || is_flag_or_eq(tok, "--sysroot")
+            || is_flag_or_eq(tok, "--extern")
+            || is_flag_or_eq(tok, "--print")
+            || is_flag_or_eq(tok, "--explain")
+            || matches!(
+                tok,
+                "-v" | "-V" | "--version" | "--verbose" | "-h" | "--help"
+            )
+        {
+            return Err(refuse_rustflags(format!(
+                "{origin}: flag `{tok}` is owned by xqua or unsafe"
+            )));
+        }
+
+        if tok == "-C" || tok == "--codegen" {
+            let Some(opt) = tokens.get(i + 1).map(String::as_str) else {
+                return Err(refuse_rustflags(format!(
+                    "{origin}: `{tok}` is missing its codegen option"
+                )));
+            };
+            audit_codegen_option(opt, purpose, origin, &mut audit)?;
+            i += 2;
+            continue;
+        }
+        if let Some(opt) = tok
+            .strip_prefix("--codegen=")
+            .or_else(|| tok.strip_prefix("-C"))
+        {
+            if opt.is_empty() {
+                return Err(refuse_rustflags(format!(
+                    "{origin}: empty codegen option `{tok}`"
+                )));
+            }
+            audit_codegen_option(opt, purpose, origin, &mut audit)?;
+            i += 1;
+            continue;
+        }
+
+        if tok == "--remap-path-prefix" {
+            if tokens.get(i + 1).is_none() {
+                return Err(refuse_rustflags(format!(
+                    "{origin}: `--remap-path-prefix` is missing a value"
+                )));
+            }
+            if purpose == Purpose::Gate {
+                return Err(refuse_rustflags(format!(
+                    "{origin}: `--remap-path-prefix` is forbidden in Gate mode"
+                )));
+            }
+            audit.forces_checkout = true;
+            i += 2;
+            continue;
+        }
+        if tok.starts_with("--remap-path-prefix=") {
+            if purpose == Purpose::Gate {
+                return Err(refuse_rustflags(format!(
+                    "{origin}: `--remap-path-prefix` is forbidden in Gate mode"
+                )));
+            }
+            audit.forces_checkout = true;
+            i += 1;
+            continue;
+        }
+
+        if tok == "-L" {
+            let Some(val) = tokens.get(i + 1).map(String::as_str) else {
+                return Err(refuse_rustflags(format!(
+                    "{origin}: `-L` is missing a search path"
+                )));
+            };
+            if purpose == Purpose::Gate {
+                return Err(refuse_rustflags(format!(
+                    "{origin}: external `-L` flag is forbidden in Gate mode"
+                )));
+            }
+            audit.forces_checkout = true;
+            audit.extra_ro_hints.push(parse_search_dir(val));
+            i += 2;
+            continue;
+        }
+        if let Some(val) = tok.strip_prefix("-L") {
+            if purpose == Purpose::Gate {
+                return Err(refuse_rustflags(format!(
+                    "{origin}: external `-L` flag is forbidden in Gate mode"
+                )));
+            }
+            audit.forces_checkout = true;
+            audit.extra_ro_hints.push(parse_search_dir(val));
+            i += 1;
+            continue;
+        }
+
+        if tok == "-l" {
+            if tokens.get(i + 1).is_none() {
+                return Err(refuse_rustflags(format!(
+                    "{origin}: `-l` is missing a library name"
+                )));
+            }
+            audit.forces_checkout = true;
+            i += 2;
+            continue;
+        }
+        if tok.starts_with("-l") {
+            audit.forces_checkout = true;
+            i += 1;
+            continue;
+        }
+
+        if matches!(
+            tok,
+            "--cfg"
+                | "--check-cfg"
+                | "--edition"
+                | "--color"
+                | "--diagnostic-width"
+                | "--cap-lints"
+                | "-A"
+                | "-W"
+                | "-D"
+                | "-F"
+                | "--allow"
+                | "--warn"
+                | "--deny"
+                | "--forbid"
+                | "--force-warn"
+        ) {
+            if tokens.get(i + 1).is_none() {
+                return Err(refuse_rustflags(format!(
+                    "{origin}: `{tok}` is missing a value"
+                )));
+            }
+            i += 2;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    Ok(audit)
+}
+
+/// Resolve rustflags for a single `(triple, cfgs)` using Cargo 1.100.1 5-tier precedence.
+fn resolve_rustflags_for_triple(
+    purpose: Purpose,
+    sorted_configs: &[&ConfigFile],
+    caller_env: &BTreeMap<String, String>,
+    triple: &str,
+    cfgs: &[Cfg],
+) -> Vec<String> {
+    if purpose == Purpose::Dev {
+        if let Some(raw) = xqua_os::env_get(caller_env, "CARGO_ENCODED_RUSTFLAGS") {
+            if raw.is_empty() {
+                return Vec::new();
+            }
+            return raw.split('\x1f').map(str::to_string).collect();
+        }
+        if let Some(raw) = xqua_os::env_get(caller_env, "RUSTFLAGS") {
+            return raw.split_ascii_whitespace().map(str::to_string).collect();
+        }
+    }
+
+    // Tier 3: concatenate matching [target.<triple>].rustflags and
+    // [target.'cfg(...)'].rustflags lowest-to-highest, then append
+    // CARGO_TARGET_<UPPER>_RUSTFLAGS last.
+    let mut tier3 = Vec::new();
+    for cfg_file in sorted_configs.iter().rev() {
+        for entry in &cfg_file.target_rustflags {
+            let matches = if entry.target.starts_with("cfg(") {
+                Platform::parse(&entry.target).is_ok_and(|p| p.matches(triple, cfgs))
+            } else {
+                entry.target == triple
+            };
+            if matches {
+                tier3.extend(entry.flags.iter().cloned());
+            }
+        }
+    }
+    if purpose == Purpose::Dev {
+        let env_key = format!("CARGO_TARGET_{}_RUSTFLAGS", env_triple_upper(triple));
+        if let Some(raw) = xqua_os::env_get(caller_env, &env_key) {
+            tier3.extend(raw.split_ascii_whitespace().map(str::to_string));
+        }
+    }
+    if !tier3.is_empty() {
+        return tier3;
+    }
+
+    // Merged Tier 4/5: [build].rustflags lowest-to-highest + CARGO_BUILD_RUSTFLAGS.
+    let mut build_flags = Vec::new();
+    for cfg_file in sorted_configs.iter().rev() {
+        if let Some(flags) = &cfg_file.build_rustflags {
+            build_flags.extend(flags.iter().cloned());
+        }
+    }
+    if purpose == Purpose::Dev
+        && let Some(raw) = xqua_os::env_get(caller_env, "CARGO_BUILD_RUSTFLAGS")
+    {
+        build_flags.extend(raw.split_ascii_whitespace().map(str::to_string));
+    }
+    build_flags
+}
+
+fn resolve_linker_path(raw: &str, base: &Path) -> ResolvedLinker {
+    let p = Path::new(raw);
+    let arg = if (raw.contains('/') || raw.contains('\\')) && p.is_relative() {
+        base.join(p).to_string_lossy().into_owned()
+    } else {
+        raw.to_string()
+    };
+    ResolvedLinker {
+        arg,
+        base: base.to_path_buf(),
+    }
+}
+
+/// Resolve linker for a single `(triple, cfgs)` using Cargo 1.100.1 3-tier precedence.
+fn resolve_linker_for_triple(
+    purpose: Purpose,
+    sorted_configs: &[&ConfigFile],
+    caller_env: &BTreeMap<String, String>,
+    effective_cwd: &Path,
+    triple: &str,
+    cfgs: &[Cfg],
+) -> Result<Option<ResolvedLinker>> {
+    if purpose == Purpose::Dev {
+        let env_key = format!("CARGO_TARGET_{}_LINKER", env_triple_upper(triple));
+        if let Some(raw) = xqua_os::env_get(caller_env, &env_key) {
+            if raw.trim().is_empty() || raw.contains('\0') {
+                return Err(refuse_linker(format!(
+                    "{env_key} is empty or contains invalid characters"
+                )));
+            }
+            return Ok(Some(resolve_linker_path(raw, effective_cwd)));
+        }
+    }
+
+    // Tier 2: highest-precedence exact [target.<triple>].linker.
+    for cfg_file in sorted_configs {
+        for entry in &cfg_file.target_linkers {
+            if !entry.target.starts_with("cfg(") && entry.target == triple {
+                if purpose == Purpose::Gate {
+                    return Err(refuse_linker(format!(
+                        "{}: `[target.{triple}].linker` is forbidden in Gate mode",
+                        cfg_file.path.display()
+                    )));
+                }
+                return Ok(Some(resolve_linker_path(&entry.linker, &entry.base)));
+            }
+        }
+    }
+
+    // Tier 3: unique matching [target.'cfg(...)'].linker across ALL configs.
+    let mut matched_cfgs: BTreeMap<&str, (&ConfigFile, &str, &Path)> = BTreeMap::new();
+    for cfg_file in sorted_configs {
+        for entry in &cfg_file.target_linkers {
+            if entry.target.starts_with("cfg(")
+                && Platform::parse(&entry.target).is_ok_and(|p| p.matches(triple, cfgs))
+            {
+                matched_cfgs.entry(entry.target.as_str()).or_insert((
+                    *cfg_file,
+                    entry.linker.as_str(),
+                    entry.base.as_path(),
+                ));
+            }
+        }
+    }
+    if matched_cfgs.len() > 1 {
+        let keys: Vec<&str> = matched_cfgs.keys().copied().collect();
+        return Err(refuse_linker(format!(
+            "multiple `[target.'cfg(...)'].linker` entries match `{triple}`: {}",
+            keys.join(", ")
+        )));
+    }
+    if let Some((cfg_file, linker, base)) = matched_cfgs.into_values().next() {
+        if purpose == Purpose::Gate {
+            return Err(refuse_linker(format!(
+                "{}: custom target linker is forbidden in Gate mode",
+                cfg_file.path.display()
+            )));
+        }
+        return Ok(Some(resolve_linker_path(linker, base)));
+    }
+
+    Ok(None)
+}
+
+/// Resolve host and target rustflags, linkers, and Dev cross-toolchain script env.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_flags(
+    purpose: Purpose,
+    configs: &[ConfigFile],
+    caller_env: &BTreeMap<String, String>,
+    effective_cwd: &Path,
+    host_triple: &str,
+    host_cfgs: &[Cfg],
+    target_triple: &str,
+    target_cfgs: &[Cfg],
+    explicit_target: bool,
+) -> Result<ResolvedFlags> {
+    let mut sorted: Vec<&ConfigFile> = configs.iter().collect();
+    sorted.sort_by_key(|c| (c.from_cargo_home, c.scan_order));
+
+    let target_rustflags =
+        resolve_rustflags_for_triple(purpose, &sorted, caller_env, target_triple, target_cfgs);
+    let target_audit = validate_rustflags(&target_rustflags, purpose, "target rustflags")?;
+
+    let (host_rustflags, host_audit) = if explicit_target {
+        (Vec::new(), FlagsAudit::default())
+    } else {
+        (target_rustflags.clone(), target_audit.clone())
+    };
+
+    let host_linker = resolve_linker_for_triple(
+        purpose,
+        &sorted,
+        caller_env,
+        effective_cwd,
+        host_triple,
+        host_cfgs,
+    )?;
+    let target_linker = if target_triple == host_triple && target_cfgs == host_cfgs {
+        host_linker.clone()
+    } else {
+        resolve_linker_for_triple(
+            purpose,
+            &sorted,
+            caller_env,
+            effective_cwd,
+            target_triple,
+            target_cfgs,
+        )?
+    };
+
+    let cross_script_env =
+        collect_cross_script_env(purpose, caller_env, host_triple, target_triple);
+
+    Ok(ResolvedFlags {
+        host_rustflags,
+        target_rustflags,
+        host_linker,
+        target_linker,
+        host_forces_checkout: host_audit.forces_checkout,
+        target_forces_checkout: target_audit.forces_checkout,
+        cross_script_env,
+    })
+}
+
+/// Extract last `-C linker=<p>` / `-Clinker=<p>` / `--codegen linker=<p>` /
+/// `--codegen=linker=<p>` from `extra_args` followed by `flags` (matching
+/// argv order where `flags` appear after `extra_args`), falling back to `configured`.
+pub(crate) fn effective_linker_arg<'a>(
+    configured: Option<&'a ResolvedLinker>,
+    flags: &'a [String],
+    extra_args: &'a [String],
+) -> Option<&'a str> {
+    let mut override_linker: Option<&'a str> = None;
+    let combined: Vec<&'a String> = extra_args.iter().chain(flags.iter()).collect();
+    let mut i = 0;
+    while i < combined.len() {
+        let tok = combined[i].as_str();
+        let opt = if tok == "-C" || tok == "--codegen" {
+            i += 1;
+            combined.get(i).map(|s| s.as_str())
+        } else {
+            tok.strip_prefix("--codegen=")
+                .or_else(|| tok.strip_prefix("-C"))
+        };
+        if let Some(opt) = opt
+            && let Some((raw_key, val)) = opt.split_once('=')
+            && raw_key.replace('_', "-") == "linker"
+            && !val.trim().is_empty()
+        {
+            override_linker = Some(val);
+        }
+        i += 1;
+    }
+    override_linker.or_else(|| configured.map(|l| l.arg.as_str()))
+}
+
+/// Extract user `-L` search directories and `-C link-arg=@...` /
+/// `-C link-args=@...` response files, resolved against `cwd`.
+pub(crate) fn extract_user_linker_inputs(
+    flags: &[String],
+    extra_args: &[String],
+    cwd: &Path,
+) -> UserLinkerInputs {
+    let mut out = UserLinkerInputs::default();
+    let mut seen_dirs = BTreeSet::new();
+    let mut seen_rsps = BTreeSet::new();
+    let anchor = |p: PathBuf| -> PathBuf { if p.is_relative() { cwd.join(p) } else { p } };
+
+    let combined: Vec<&String> = extra_args.iter().chain(flags.iter()).collect();
+    let mut i = 0;
+    while i < combined.len() {
+        let tok = combined[i].as_str();
+        if tok == "-L" {
+            if let Some(val) = combined.get(i + 1) {
+                let dir = anchor(parse_search_dir(val));
+                if seen_dirs.insert(dir.clone()) {
+                    out.lib_dirs.push(dir);
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = tok.strip_prefix("-L") {
+            let dir = anchor(parse_search_dir(val));
+            if seen_dirs.insert(dir.clone()) {
+                out.lib_dirs.push(dir);
+            }
+            i += 1;
+            continue;
+        }
+
+        let opt = if tok == "-C" || tok == "--codegen" {
+            i += 1;
+            combined.get(i).map(|s| s.as_str())
+        } else {
+            tok.strip_prefix("--codegen=")
+                .or_else(|| tok.strip_prefix("-C"))
+        };
+        if let Some(opt) = opt
+            && let Some((raw_key, val)) = opt.split_once('=')
+        {
+            let key = raw_key.replace('_', "-");
+            if key == "link-arg" {
+                if let Some(rsp) = extract_rsp_from_link_arg(val)
+                    && !rsp.is_empty()
+                {
+                    let p = anchor(PathBuf::from(rsp));
+                    if seen_rsps.insert(p.clone()) {
+                        out.response_files.push(p);
+                    }
+                }
+            } else if key == "link-args" {
+                for piece in val.split_ascii_whitespace() {
+                    if let Some(rsp) = extract_rsp_from_link_arg(piece)
+                        && !rsp.is_empty()
+                    {
+                        let p = anchor(PathBuf::from(rsp));
+                        if seen_rsps.insert(p.clone()) {
+                            out.response_files.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Digest user `-L` directory trees and `-C link-arg=@file` response files via
+/// `StatCache` so any mutation invalidates the build cache cleanly. Returns
+/// `None` when neither `-L` dirs nor `@file` response files are present.
+pub(crate) fn digest_user_linker_inputs(
+    stat: &mut StatCache,
+    cwd: &Path,
+    flags: &[String],
+    extra_args: &[String],
+) -> std::io::Result<Option<String>> {
+    let inputs = extract_user_linker_inputs(flags, extra_args, cwd);
+    if inputs.lib_dirs.is_empty() && inputs.response_files.is_empty() {
+        return Ok(None);
+    }
+    let mut dir_digests = Vec::with_capacity(inputs.lib_dirs.len());
+    for dir in &inputs.lib_dirs {
+        let digest = stat.path(dir, &mut |_, _| {})?;
+        dir_digests.push((dir.to_string_lossy().into_owned(), digest));
+    }
+    let mut rsp_digests = Vec::with_capacity(inputs.response_files.len());
+    for rsp in &inputs.response_files {
+        let digest = stat.path(rsp, &mut |_, _| {})?;
+        rsp_digests.push((rsp.to_string_lossy().into_owned(), digest));
+    }
+    let payload = keys::canon(&(dir_digests, rsp_digests));
+    Ok(Some(hex_encode(&hash(
+        "xqua/user-linker-inputs/v1",
+        &[&payload],
+    ))))
+}
+
+const EXACT_CROSS_ENV_KEYS: [&str; 28] = [
+    "CC",
+    "CXX",
+    "AR",
+    "RANLIB",
+    "CFLAGS",
+    "CXXFLAGS",
+    "CPPFLAGS",
+    "LDFLAGS",
+    "CRATE_CC_NO_DEFAULTS",
+    "TARGET_CC",
+    "TARGET_CXX",
+    "TARGET_AR",
+    "TARGET_CFLAGS",
+    "TARGET_CXXFLAGS",
+    "HOST_CC",
+    "HOST_CXX",
+    "HOST_AR",
+    "HOST_CFLAGS",
+    "HOST_CXXFLAGS",
+    "BINDGEN_EXTRA_CLANG_ARGS",
+    "LIBCLANG_PATH",
+    "CLANG_PATH",
+    "LLVM_CONFIG_PATH",
+    "PKG_CONFIG",
+    "PKG_CONFIG_PATH",
+    "PKG_CONFIG_LIBDIR",
+    "PKG_CONFIG_SYSROOT_DIR",
+    "PKG_CONFIG_ALLOW_CROSS",
+];
+
+const EXTRA_EXACT_CROSS_ENV_KEY: &str = "PKG_CONFIG_ALL_STATIC";
+
+const SUFFIXED_CROSS_ENV_PREFIXES: [&str; 14] = [
+    "CC_",
+    "CXX_",
+    "AR_",
+    "RANLIB_",
+    "CFLAGS_",
+    "CXXFLAGS_",
+    "CPPFLAGS_",
+    "LDFLAGS_",
+    "CRATE_CC_NO_DEFAULTS_",
+    "BINDGEN_EXTRA_CLANG_ARGS_",
+    "PKG_CONFIG_PATH_",
+    "PKG_CONFIG_LIBDIR_",
+    "PKG_CONFIG_SYSROOT_DIR_",
+    "PKG_CONFIG_ALLOW_CROSS_",
+];
+
+fn is_cross_env_key(name: &str, host_triple: &str, target_triple: &str) -> bool {
+    let key: std::borrow::Cow<'_, str> = if cfg!(windows) {
+        std::borrow::Cow::Owned(name.to_ascii_uppercase())
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    };
+    match key.as_ref() {
+        "ANDROID_NDK_HOME" | "ANDROID_NDK_ROOT" => {
+            return target_triple.contains("android");
+        }
+        "IPHONEOS_DEPLOYMENT_TARGET" => return target_triple.contains("-apple-ios"),
+        "TVOS_DEPLOYMENT_TARGET" => return target_triple.contains("-apple-tvos"),
+        "WATCHOS_DEPLOYMENT_TARGET" => return target_triple.contains("-apple-watchos"),
+        "XROS_DEPLOYMENT_TARGET" => {
+            return target_triple.contains("-apple-xros")
+                || target_triple.contains("-apple-visionos");
+        }
+        "SDKROOT" | "DEVELOPER_DIR" | "MACOSX_DEPLOYMENT_TARGET" => {
+            return host_triple.contains("apple") || target_triple.contains("apple");
+        }
+        _ => {}
+    }
+    if EXACT_CROSS_ENV_KEYS.contains(&key.as_ref()) || key.as_ref() == EXTRA_EXACT_CROSS_ENV_KEY {
+        return true;
+    }
+    let host_dash = host_triple.to_string();
+    let host_under = host_triple.replace(['-', '.'], "_");
+    let host_upper = env_triple_upper(host_triple);
+    let target_dash = target_triple.to_string();
+    let target_under = target_triple.replace(['-', '.'], "_");
+    let target_upper = env_triple_upper(target_triple);
+    let suffixes = [
+        host_dash.as_str(),
+        host_under.as_str(),
+        host_upper.as_str(),
+        target_dash.as_str(),
+        target_under.as_str(),
+        target_upper.as_str(),
+    ];
+    for prefix in SUFFIXED_CROSS_ENV_PREFIXES {
+        if let Some(rest) = key.strip_prefix(prefix) {
+            if cfg!(windows) {
+                let upper = rest.to_ascii_uppercase();
+                if upper == host_upper || upper == target_upper {
+                    return true;
+                }
+            } else if suffixes.contains(&rest) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Curated allowlist of C/cross-toolchain env vars forwarded to `script_env`
+/// in `Purpose::Dev` only. Returns an empty map in `Purpose::Gate`.
+pub(crate) fn collect_cross_script_env(
+    purpose: Purpose,
+    caller_env: &BTreeMap<String, String>,
+    host_triple: &str,
+    target_triple: &str,
+) -> BTreeMap<String, String> {
+    if purpose == Purpose::Gate {
+        return BTreeMap::new();
+    }
+    let mut out = BTreeMap::new();
+    for (name, value) in caller_env {
+        if !value.contains('\0') && is_cross_env_key(name, host_triple, target_triple) {
+            xqua_os::env_upsert(&mut out, name, value.clone());
+        }
+    }
+    out
+}
+
+/// Split a shell-quoted flag string (e.g. `BINDGEN_EXTRA_CLANG_ARGS` or `CFLAGS`)
+/// into unquoted tokens (`--sysroot="..."`, `-idirafter "..."`).
+fn split_shell_tokens(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' | '\n' | '\r' => {
+                if in_token {
+                    out.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            '\'' => {
+                in_token = true;
+                for inner in chars.by_ref() {
+                    if inner == '\'' {
+                        break;
+                    }
+                    cur.push(inner);
+                }
+            }
+            '"' => {
+                in_token = true;
+                while let Some(inner) = chars.next() {
+                    if inner == '"' {
+                        break;
+                    }
+                    if inner == '\\' && matches!(chars.peek(), Some('"' | '\\')) {
+                        if let Some(escaped) = chars.next() {
+                            cur.push(escaped);
+                        }
+                    } else {
+                        cur.push(inner);
+                    }
+                }
+            }
+            '\\' if cfg!(unix) => {
+                in_token = true;
+                if let Some(escaped) = chars.next() {
+                    cur.push(escaped);
+                }
+            }
+            other => {
+                in_token = true;
+                cur.push(other);
+            }
+        }
+    }
+    if in_token {
+        out.push(cur);
+    }
+    out
+}
+
+fn resolve_executable(raw: &str, path_env: &str, cwd: &Path) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        let p = PathBuf::from(trimmed);
+        return Some(if p.is_relative() { cwd.join(p) } else { p });
+    }
+    for dir in std::env::split_paths(path_env) {
+        let candidate = dir.join(trimmed);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        if candidate.extension().is_none() {
+            let exe = dir.join(format!("{trimmed}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+fn push_tool_roots(exe: &Path, candidates: &mut Vec<PathBuf>) {
+    if let Some(root) = xqua_os::toolchain_root(exe) {
+        candidates.push(root);
+    }
+    if let Some(link_root) = xqua_os::toolchain_link_root(exe) {
+        candidates.push(link_root);
+    }
+}
+
+fn canonicalize_simplified(path: &Path) -> Option<PathBuf> {
+    let canon = std::fs::canonicalize(path).ok()?;
+    Some(xqua_os::simplify_windows_verbatim(canon))
+}
+
+fn safe_external_ro_root(
+    candidate: &Path,
+    canon_home_root: &Path,
+    user_homes: &[PathBuf],
+) -> Option<PathBuf> {
+    let canon = canonicalize_simplified(candidate)?;
+    if !canon.is_absolute() {
+        return None;
+    }
+    let normal_count = canon
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .count();
+    if normal_count < 2 {
+        return None;
+    }
+    if canon.starts_with(canon_home_root) {
+        return None;
+    }
+    for user_home in user_homes {
+        if user_home.starts_with(&canon) {
+            return None;
+        }
+        if let Ok(rel) = canon.strip_prefix(user_home)
+            && let Some(Component::Normal(first)) = rel.components().next()
+            && first.to_string_lossy().starts_with('.')
+        {
+            return None;
+        }
+    }
+    Some(canon)
+}
+
+fn is_tool_env_var(upper_key: &str) -> bool {
+    matches!(
+        upper_key,
+        "CC" | "CXX"
+            | "AR"
+            | "RANLIB"
+            | "TARGET_CC"
+            | "TARGET_CXX"
+            | "TARGET_AR"
+            | "HOST_CC"
+            | "HOST_CXX"
+            | "HOST_AR"
+            | "CLANG_PATH"
+            | "LLVM_CONFIG_PATH"
+            | "PKG_CONFIG"
+    ) || upper_key.starts_with("CC_")
+        || upper_key.starts_with("CXX_")
+        || upper_key.starts_with("AR_")
+        || upper_key.starts_with("RANLIB_")
+}
+
+fn is_dir_env_var(upper_key: &str) -> bool {
+    matches!(
+        upper_key,
+        "LIBCLANG_PATH"
+            | "SDKROOT"
+            | "DEVELOPER_DIR"
+            | "ANDROID_NDK_HOME"
+            | "ANDROID_NDK_ROOT"
+            | "PKG_CONFIG_SYSROOT_DIR"
+    ) || upper_key.starts_with("PKG_CONFIG_SYSROOT_DIR_")
+}
+
+fn is_path_list_env_var(upper_key: &str) -> bool {
+    matches!(upper_key, "PKG_CONFIG_PATH" | "PKG_CONFIG_LIBDIR")
+        || upper_key.starts_with("PKG_CONFIG_PATH_")
+        || upper_key.starts_with("PKG_CONFIG_LIBDIR_")
+}
+
+fn is_flags_env_var(upper_key: &str) -> bool {
+    matches!(
+        upper_key,
+        "BINDGEN_EXTRA_CLANG_ARGS"
+            | "CFLAGS"
+            | "CXXFLAGS"
+            | "CPPFLAGS"
+            | "LDFLAGS"
+            | "TARGET_CFLAGS"
+            | "TARGET_CXXFLAGS"
+            | "HOST_CFLAGS"
+            | "HOST_CXXFLAGS"
+    ) || upper_key.starts_with("BINDGEN_EXTRA_CLANG_ARGS_")
+        || upper_key.starts_with("CFLAGS_")
+        || upper_key.starts_with("CXXFLAGS_")
+        || upper_key.starts_with("CPPFLAGS_")
+        || upper_key.starts_with("LDFLAGS_")
+}
+
+fn extract_flag_dir_paths(val: &str, cwd: &Path, candidates: &mut Vec<PathBuf>) {
+    let tokens = split_shell_tokens(val);
+    let anchor = |raw: &str| -> PathBuf {
+        let p = PathBuf::from(raw);
+        if p.is_relative() { cwd.join(p) } else { p }
+    };
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if let Some(dir) = tok.strip_prefix("--sysroot=") {
+            if !dir.is_empty() {
+                candidates.push(anchor(dir));
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(
+            tok,
+            "--sysroot" | "-isysroot" | "-isystem" | "-idirafter" | "-I" | "-L"
+        ) {
+            if let Some(dir) = tokens.get(i + 1)
+                && !dir.is_empty()
+            {
+                candidates.push(anchor(dir));
+            }
+            i += 2;
+            continue;
+        }
+        for prefix in ["-isysroot", "-isystem", "-idirafter", "-I", "-L"] {
+            if let Some(dir) = tok.strip_prefix(prefix)
+                && !dir.is_empty()
+            {
+                candidates.push(anchor(dir));
+                break;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Collect bounded, validated external RO roots for sandbox + ReadPatch
+/// (max 64 unique canonical roots).
+///
+/// In `Purpose::Gate`, always returns an empty `Vec`.
+/// In `Purpose::Dev`, derives roots strictly from `linker_arg` and caller-trusted
+/// `cross_script_env`, never repo `.cargo/config.toml` `-L` paths. Rejects `/`,
+/// single-component dirs, `$HOME`, ancestors of `$HOME`, any `$HOME/.*`, and
+/// `starts_with(home_root)`.
+pub(crate) fn collect_safe_external_ro_roots(
+    purpose: Purpose,
+    linker_arg: Option<&str>,
+    cross_script_env: &BTreeMap<String, String>,
+    path_env: &str,
+    cwd: &Path,
+    home_root: &Path,
+) -> Vec<PathBuf> {
+    let vars: &[&str] = if cfg!(windows) {
+        &["HOME", "USERPROFILE"]
+    } else {
+        &["HOME"]
+    };
+    let mut user_homes = Vec::new();
+    for var in vars {
+        if let Some(raw) = std::env::var_os(var)
+            && !raw.is_empty()
+            && let Some(canon) = canonicalize_simplified(Path::new(&raw))
+        {
+            user_homes.push(canon);
+        }
+    }
+    collect_safe_external_ro_roots_with_homes(
+        purpose,
+        linker_arg,
+        cross_script_env,
+        path_env,
+        cwd,
+        home_root,
+        &user_homes,
+    )
+}
+
+fn collect_safe_external_ro_roots_with_homes(
+    purpose: Purpose,
+    linker_arg: Option<&str>,
+    cross_script_env: &BTreeMap<String, String>,
+    path_env: &str,
+    cwd: &Path,
+    home_root: &Path,
+    user_homes: &[PathBuf],
+) -> Vec<PathBuf> {
+    if purpose == Purpose::Gate {
+        return Vec::new();
+    }
+
+    let mut candidates = Vec::new();
+
+    if let Some(raw) = linker_arg
+        && let Some(exe) = resolve_executable(raw, path_env, cwd)
+    {
+        push_tool_roots(&exe, &mut candidates);
+    }
+
+    for (name, val) in cross_script_env {
+        let upper = name.to_ascii_uppercase();
+        if is_tool_env_var(&upper) {
+            let tokens = split_shell_tokens(val);
+            if let Some(first) = tokens.first()
+                && let Some(exe) = resolve_executable(first, path_env, cwd)
+            {
+                push_tool_roots(&exe, &mut candidates);
+            } else if let Some(exe) = resolve_executable(val, path_env, cwd) {
+                push_tool_roots(&exe, &mut candidates);
+            }
+        } else if is_dir_env_var(&upper) {
+            let p = PathBuf::from(val);
+            candidates.push(if p.is_relative() { cwd.join(p) } else { p });
+        } else if is_path_list_env_var(&upper) {
+            for entry in std::env::split_paths(val) {
+                candidates.push(if entry.is_relative() {
+                    cwd.join(entry)
+                } else {
+                    entry
+                });
+            }
+        } else if is_flags_env_var(&upper) {
+            extract_flag_dir_paths(val, cwd, &mut candidates);
+        }
+    }
+
+    let canon_home_root = canonicalize_simplified(home_root)
+        .unwrap_or_else(|| xqua_os::simplify_windows_verbatim(home_root.to_path_buf()));
+
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for candidate in candidates {
+        if out.len() >= MAX_EXTERNAL_RO_ROOTS {
+            break;
+        }
+        if let Some(safe) = safe_external_ro_root(&candidate, &canon_home_root, user_homes)
+            && seen.insert(safe.clone())
+        {
+            out.push(safe);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use xqua_bridge::{TargetLinker, TargetRustflags};
+    use xqua_eco_rust::cfg::parse_cfg_list;
+
+    use super::*;
+
+    fn vec_s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn empty_cfg(scan_order: usize, from_cargo_home: bool) -> ConfigFile {
+        ConfigFile {
+            path: PathBuf::from(format!("/cfg/{scan_order}/config.toml")),
+            sha256: "00".repeat(32),
+            linkers: Vec::new(),
+            rustflags: Vec::new(),
+            env: Vec::new(),
+            links_overrides: Vec::new(),
+            engine_unsupported: Vec::new(),
+            target_dir: None,
+            from_cargo_home,
+            scan_order,
+            build_rustflags: None,
+            target_rustflags: Vec::new(),
+            target_linkers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_env_triple_upper() {
+        assert_eq!(
+            env_triple_upper("x86_64-unknown-linux-gnu"),
+            "X86_64_UNKNOWN_LINUX_GNU"
+        );
+        assert_eq!(
+            env_triple_upper("thumbv7em-none-eabihf"),
+            "THUMBV7EM_NONE_EABIHF"
+        );
+        assert_eq!(
+            env_triple_upper("x86_64-pc-windows-msvc"),
+            "X86_64_PC_WINDOWS_MSVC"
+        );
+        assert_eq!(
+            env_triple_upper("riscv32i-unknown-none-elf"),
+            "RISCV32I_UNKNOWN_NONE_ELF"
+        );
+        assert_eq!(
+            env_triple_upper("aarch64-apple-ios.sim"),
+            "AARCH64_APPLE_IOS_SIM"
+        );
+    }
+
+    #[test]
+    fn test_validate_rustflags_refuses_dangerous_and_normalized_underscore() {
+        for bad in [
+            vec_s(&["@argfile"]),
+            vec_s(&["-Z", "threads=8"]),
+            vec_s(&["-Zmacro-backtrace"]),
+            vec_s(&["--out-dir", "/tmp"]),
+            vec_s(&["--out-dir=/tmp"]),
+            vec_s(&["-o", "/tmp/a"]),
+            vec_s(&["-o/tmp/a"]),
+            vec_s(&["--emit", "llvm-ir"]),
+            vec_s(&["--emit=asm"]),
+            vec_s(&["--crate-name=foo"]),
+            vec_s(&["--crate-type=staticlib"]),
+            vec_s(&["--target=wasm32-unknown-unknown"]),
+            vec_s(&["--error-format=short"]),
+            vec_s(&["--json=artifacts"]),
+            vec_s(&["--sysroot", "/evil"]),
+            vec_s(&["--sysroot=/evil"]),
+            vec_s(&["--extern", "foo=/evil/libfoo.rlib"]),
+            vec_s(&["--extern=foo=/evil"]),
+            vec_s(&["--print", "cfg"]),
+            vec_s(&["--print=sysroot"]),
+            vec_s(&["-v"]),
+            vec_s(&["-V"]),
+            vec_s(&["--version"]),
+            vec_s(&["-h"]),
+            vec_s(&["--help"]),
+            vec_s(&["--explain", "E0001"]),
+            vec_s(&["-C", "metadata=foo"]),
+            vec_s(&["-C", "extra_filename=bar"]),
+            vec_s(&["--codegen", "extra-filename=bar"]),
+            vec_s(&["--codegen=incremental=/tmp"]),
+            vec_s(&["-Clto=fat"]),
+            vec_s(&["-Cembed_bitcode=no"]),
+            vec_s(&["-C", "linker_plugin_lto"]),
+            vec_s(&["-C", "save_temps"]),
+            vec_s(&["-C", "profile_use=/tmp/p"]),
+            vec_s(&["-C", "profile_generate=/tmp/p"]),
+            vec_s(&["stray_positional"]),
+            vec_s(&["--cfg", "foo", "stray"]),
+            vec_s(&["-C"]),
+            vec_s(&["--cfg"]),
+            vec_s(&["a\0b"]),
+        ] {
+            let err = validate_rustflags(&bad, Purpose::Dev, "test").unwrap_err();
+            assert_eq!(err.code, "conformance.rustflags_refused", "{bad:?}");
+        }
+
+        // Caps: > 256 tokens or > 32 KiB.
+        let too_many = vec!["-O".to_string(); MAX_RUSTFLAGS_TOKENS + 1];
+        assert_eq!(
+            validate_rustflags(&too_many, Purpose::Dev, "test")
+                .unwrap_err()
+                .code,
+            "conformance.rustflags_refused"
+        );
+        let too_big = vec![format!("--cfg=a=\"{}\"", "x".repeat(MAX_RUSTFLAGS_BYTES))];
+        assert_eq!(
+            validate_rustflags(&too_big, Purpose::Dev, "test")
+                .unwrap_err()
+                .code,
+            "conformance.rustflags_refused"
+        );
+
+        // Linker errors.
+        for bad_linker in [
+            vec_s(&["-C", "linker="]),
+            vec_s(&["--codegen=linker="]),
+            vec_s(&["-C", "linker"]),
+            vec_s(&["-C", "linker=   "]),
+        ] {
+            let err = validate_rustflags(&bad_linker, Purpose::Dev, "test").unwrap_err();
+            assert_eq!(err.code, "conformance.linker_refused", "{bad_linker:?}");
+        }
+
+        // Gate refuses custom linker, -L, --remap-path-prefix, and -C link-arg=@...
+        assert_eq!(
+            validate_rustflags(&vec_s(&["-C", "linker=clang"]), Purpose::Gate, "test")
+                .unwrap_err()
+                .code,
+            "conformance.linker_refused"
+        );
+        for gate_bad in [
+            vec_s(&["-L", "/opt/lib"]),
+            vec_s(&["-Lnative=/opt/lib"]),
+            vec_s(&["--remap-path-prefix", "/a=/b"]),
+            vec_s(&["-C", "link-arg=@rsp.txt"]),
+            vec_s(&["-C", "link-args=-foo -Wl,@rsp.txt"]),
+        ] {
+            assert_eq!(
+                validate_rustflags(&gate_bad, Purpose::Gate, "test")
+                    .unwrap_err()
+                    .code,
+                "conformance.rustflags_refused",
+                "{gate_bad:?}"
+            );
+        }
+
+        // Valid Dev flags including -O, --cfg, -l, -L, --remap-path-prefix,
+        // -C link-arg, and Apple @rpath.
+        let ok = validate_rustflags(
+            &vec_s(&[
+                "-O",
+                "--cfg",
+                "getrandom_backend=\"custom\"",
+                "--check-cfg",
+                "cfg(custom)",
+                "-C",
+                "link-arg=-zstack-size=8388608",
+                "-C",
+                "link-arg=-Wl,-rpath,@loader_path",
+            ]),
+            Purpose::Gate,
+            "test",
+        )
+        .unwrap();
+        assert!(!ok.forces_checkout);
+        assert!(ok.linker_override.is_none());
+
+        let dev_audit = validate_rustflags(
+            &vec_s(&[
+                "-L",
+                "native=/opt/lib",
+                "-C",
+                "link-arg=@rsp.txt",
+                "--codegen=linker=./pwn.sh",
+            ]),
+            Purpose::Dev,
+            "test",
+        )
+        .unwrap();
+        assert!(dev_audit.forces_checkout);
+        assert_eq!(dev_audit.linker_override.as_deref(), Some("./pwn.sh"));
+        assert_eq!(dev_audit.extra_ro_hints, [PathBuf::from("/opt/lib")]);
+        assert_eq!(dev_audit.response_files, [PathBuf::from("rsp.txt")]);
+    }
+
+    #[test]
+    fn test_precedence_5_tier_rustflags_and_3_tier_linker() {
+        let target = "x86_64-unknown-linux-gnu";
+        let cfgs = parse_cfg_list("unix\ntarget_os=\"linux\"\n").unwrap();
+
+        let mut repo_cfg = empty_cfg(0, false);
+        repo_cfg.build_rustflags = Some(vec_s(&["--cfg", "from_build_repo"]));
+        repo_cfg.target_rustflags.push(TargetRustflags {
+            target: target.to_string(),
+            flags: vec_s(&["--cfg", "from_target_repo"]),
+        });
+        repo_cfg.target_rustflags.push(TargetRustflags {
+            target: "cfg(unix)".to_string(),
+            flags: vec_s(&["--cfg", "from_cfg_repo"]),
+        });
+
+        let mut home_cfg = empty_cfg(0, true);
+        home_cfg.build_rustflags = Some(vec_s(&["--cfg", "from_build_home"]));
+        home_cfg.target_rustflags.push(TargetRustflags {
+            target: target.to_string(),
+            flags: vec_s(&["--cfg", "from_target_home"]),
+        });
+
+        let configs = vec![repo_cfg, home_cfg];
+        let cwd = Path::new("/ws");
+
+        // Tier 3: home < repo, plus CARGO_TARGET_<T>_RUSTFLAGS last.
+        let env = BTreeMap::from([(
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS".to_string(),
+            "--cfg from_target_env".to_string(),
+        )]);
+        let res = resolve_flags(
+            Purpose::Dev,
+            &configs,
+            &env,
+            cwd,
+            target,
+            &cfgs,
+            target,
+            &cfgs,
+            true,
+        )
+        .unwrap();
+        assert!(res.host_rustflags.is_empty());
+        assert_eq!(
+            res.target_rustflags,
+            vec_s(&[
+                "--cfg",
+                "from_target_home",
+                "--cfg",
+                "from_target_repo",
+                "--cfg",
+                "from_cfg_repo",
+                "--cfg",
+                "from_target_env",
+            ])
+        );
+
+        // Tier 2 RUSTFLAGS overrides Tier 3; empty RUSTFLAGS yields [].
+        let env_rf = BTreeMap::from([
+            ("RUSTFLAGS".to_string(), "--cfg from_rustflags".to_string()),
+            (
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS".to_string(),
+                "--cfg ignored".to_string(),
+            ),
+        ]);
+        let res = resolve_flags(
+            Purpose::Dev,
+            &configs,
+            &env_rf,
+            cwd,
+            target,
+            &cfgs,
+            target,
+            &cfgs,
+            false,
+        )
+        .unwrap();
+        assert_eq!(res.target_rustflags, vec_s(&["--cfg", "from_rustflags"]));
+        assert_eq!(res.host_rustflags, res.target_rustflags);
+
+        // Tier 1 CARGO_ENCODED_RUSTFLAGS="" overrides RUSTFLAGS with [].
+        let env_enc = BTreeMap::from([
+            ("CARGO_ENCODED_RUSTFLAGS".to_string(), String::new()),
+            ("RUSTFLAGS".to_string(), "--cfg ignored".to_string()),
+        ]);
+        let res = resolve_flags(
+            Purpose::Dev,
+            &configs,
+            &env_enc,
+            cwd,
+            target,
+            &cfgs,
+            target,
+            &cfgs,
+            false,
+        )
+        .unwrap();
+        assert!(res.target_rustflags.is_empty());
+
+        // Tier 4/5: [build].rustflags lowest-to-highest + CARGO_BUILD_RUSTFLAGS.
+        let mut build_only_repo = empty_cfg(0, false);
+        build_only_repo.build_rustflags = Some(vec_s(&["--cfg", "b_repo"]));
+        let mut build_only_home = empty_cfg(0, true);
+        build_only_home.build_rustflags = Some(vec_s(&["--cfg", "b_home"]));
+        let env_build = BTreeMap::from([("CARGO_BUILD_RUSTFLAGS".to_string(), String::new())]);
+        let res = resolve_flags(
+            Purpose::Dev,
+            &[build_only_repo, build_only_home],
+            &env_build,
+            cwd,
+            target,
+            &cfgs,
+            target,
+            &cfgs,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            res.target_rustflags,
+            vec_s(&["--cfg", "b_home", "--cfg", "b_repo"])
+        );
+
+        // Linker: multiple distinct matching cfg(...) linkers refuse conformance.linker_refused.
+        let mut cfg_a = empty_cfg(0, false);
+        cfg_a.target_linkers.push(TargetLinker {
+            target: "cfg(unix)".to_string(),
+            linker: "ld-a".to_string(),
+            base: PathBuf::from("/ws"),
+        });
+        let mut cfg_b = empty_cfg(0, true);
+        cfg_b.target_linkers.push(TargetLinker {
+            target: "cfg(target_os = \"linux\")".to_string(),
+            linker: "ld-b".to_string(),
+            base: PathBuf::from("/home"),
+        });
+        let err = resolve_flags(
+            Purpose::Dev,
+            &[cfg_a.clone(), cfg_b.clone()],
+            &BTreeMap::new(),
+            cwd,
+            target,
+            &cfgs,
+            target,
+            &cfgs,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "conformance.linker_refused");
+
+        // Empty CARGO_TARGET_<T>_LINKER fails closed.
+        let err = resolve_flags(
+            Purpose::Dev,
+            &[],
+            &BTreeMap::from([(
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER".to_string(),
+                "   ".to_string(),
+            )]),
+            cwd,
+            target,
+            &cfgs,
+            target,
+            &cfgs,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "conformance.linker_refused");
+    }
+
+    #[test]
+    fn test_effective_linker_arg_order_and_codegen_variants() {
+        let configured = ResolvedLinker {
+            arg: "cfg-ld".to_string(),
+            base: PathBuf::from("/ws"),
+        };
+        let extra = vec_s(&["--codegen", "linker=extra-ld"]);
+        let flags = vec_s(&["--codegen=linker=flags-ld"]);
+        assert_eq!(
+            effective_linker_arg(Some(&configured), &flags, &extra),
+            Some("flags-ld")
+        );
+        assert_eq!(
+            effective_linker_arg(Some(&configured), &[], &extra),
+            Some("extra-ld")
+        );
+        assert_eq!(
+            effective_linker_arg(Some(&configured), &[], &[]),
+            Some("cfg-ld")
+        );
+    }
+
+    #[test]
+    fn test_collect_safe_external_ro_roots_filters_unsafe_and_unquotes() {
+        let base = xqua_test_support::scratch("safe-ro-roots");
+        let home_root = base.join("xqua-home");
+        let fake_home = base.join("fake-user-home");
+        let dot_ssh = fake_home.join(".ssh");
+        let ok_dir = base.join("opt/my sysroot");
+        std::fs::create_dir_all(&home_root).unwrap();
+        std::fs::create_dir_all(&dot_ssh).unwrap();
+        std::fs::create_dir_all(&ok_dir).unwrap();
+        let canon_fake_home = canonicalize_simplified(&fake_home).unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "BINDGEN_EXTRA_CLANG_ARGS".to_string(),
+            format!(
+                "--sysroot=\"{}\" -idirafter \"{}\" -idirafter \"{}\" -I/",
+                ok_dir.display(),
+                home_root.display(),
+                dot_ssh.display(),
+            ),
+        );
+        env.insert("SDKROOT".to_string(), "/".to_string());
+
+        // Gate always returns empty.
+        assert!(
+            collect_safe_external_ro_roots_with_homes(
+                Purpose::Gate,
+                Some("/bin/sh"),
+                &env,
+                "",
+                &base,
+                &home_root,
+                std::slice::from_ref(&canon_fake_home),
+            )
+            .is_empty()
+        );
+
+        let roots = collect_safe_external_ro_roots_with_homes(
+            Purpose::Dev,
+            None,
+            &env,
+            "",
+            &base,
+            &home_root,
+            &[canon_fake_home],
+        );
+        let canon_ok = xqua_os::simplify_windows_verbatim(std::fs::canonicalize(&ok_dir).unwrap());
+        assert_eq!(roots, vec![canon_ok]);
+
+        // Also verify triple-suffixed BINDGEN_EXTRA_CLANG_ARGS_* and CC_* resolve cleanly.
+        let ext_sysroot = base.join("ext/sysroot");
+        let ext_inc = base.join("ext/extra inc");
+        let fake_cc = base.join("ext/bin/fake-cc");
+        std::fs::create_dir_all(&ext_sysroot).unwrap();
+        std::fs::create_dir_all(&ext_inc).unwrap();
+        std::fs::create_dir_all(fake_cc.parent().unwrap()).unwrap();
+        std::fs::write(&fake_cc, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut cross_env = BTreeMap::new();
+        cross_env.insert(
+            "CC_x86_64_unknown_linux_gnu".to_string(),
+            fake_cc.display().to_string(),
+        );
+        cross_env.insert(
+            "BINDGEN_EXTRA_CLANG_ARGS_x86_64_unknown_linux_gnu".to_string(),
+            format!(
+                "--sysroot=\"{}\" -idirafter \"{}\"",
+                ext_sysroot.display(),
+                ext_inc.display()
+            ),
+        );
+        let cross_roots = collect_safe_external_ro_roots_with_homes(
+            Purpose::Dev,
+            None,
+            &cross_env,
+            "",
+            &base,
+            &home_root,
+            &[canonicalize_simplified(&fake_home).unwrap()],
+        );
+        let canon_sysroot = canonicalize_simplified(&ext_sysroot).unwrap();
+        let canon_inc = canonicalize_simplified(&ext_inc).unwrap();
+        assert!(cross_roots.contains(&canon_sysroot), "{cross_roots:?}");
+        assert!(cross_roots.contains(&canon_inc), "{cross_roots:?}");
+
+        // Target-scoped platform SDK vars must NOT leak into unrelated host targets
+        // (e.g. GitHub ubuntu-24.04 ANDROID_NDK_HOME / ANDROID_NDK_ROOT on Linux builds).
+        let platform_env = BTreeMap::from([
+            ("ANDROID_NDK_HOME".to_string(), "/ndk".to_string()),
+            ("ANDROID_NDK_ROOT".to_string(), "/ndk-root".to_string()),
+            ("IPHONEOS_DEPLOYMENT_TARGET".to_string(), "15.0".to_string()),
+            ("SDKROOT".to_string(), "/sdk".to_string()),
+        ]);
+        assert!(
+            collect_cross_script_env(
+                Purpose::Dev,
+                &platform_env,
+                "x86_64-unknown-linux-gnu",
+                "x86_64-unknown-linux-gnu",
+            )
+            .is_empty()
+        );
+        let android = collect_cross_script_env(
+            Purpose::Dev,
+            &platform_env,
+            "x86_64-unknown-linux-gnu",
+            "aarch64-linux-android",
+        );
+        assert_eq!(
+            android.get("ANDROID_NDK_HOME").map(String::as_str),
+            Some("/ndk")
+        );
+        assert_eq!(
+            android.get("ANDROID_NDK_ROOT").map(String::as_str),
+            Some("/ndk-root")
+        );
+        assert!(!android.contains_key("IPHONEOS_DEPLOYMENT_TARGET"));
+        assert!(!android.contains_key("SDKROOT"));
+
+        let ios = collect_cross_script_env(
+            Purpose::Dev,
+            &platform_env,
+            "aarch64-apple-darwin",
+            "aarch64-apple-ios",
+        );
+        assert_eq!(
+            ios.get("IPHONEOS_DEPLOYMENT_TARGET").map(String::as_str),
+            Some("15.0")
+        );
+        assert_eq!(ios.get("SDKROOT").map(String::as_str), Some("/sdk"));
+        assert!(!ios.contains_key("ANDROID_NDK_HOME"));
+    }
+}
