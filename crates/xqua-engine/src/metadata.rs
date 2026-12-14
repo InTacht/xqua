@@ -1050,7 +1050,7 @@ mod tests {
         assert!(meta.workspace_default_members[0].ends_with("#my-app@0.1.0"));
         assert_eq!(
             PathBuf::from(&meta.target_directory),
-            std::fs::canonicalize(&ws).unwrap().join("target")
+            crate::plan::canon_simplified(&host, &ws).join("target")
         );
         assert_eq!(meta.build_directory, meta.target_directory);
         assert_eq!(meta.metadata["custom"]["flag"], true);
