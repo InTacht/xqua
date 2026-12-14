@@ -6,6 +6,7 @@ use xqua_cas::{Cas, Journal, journal::Kind};
 use xqua_daemon::DaemonPolicy;
 use xqua_git::Git;
 use xqua_home::{Config, HOME_VERSION, Home, RealEnv};
+use xqua_intel::{IndexFreshness, index_status};
 use xqua_os::{FsKind, Host, LockMode, Result, lock_with, probe};
 use xqua_record::{JournalUpgrade, Receipts, legacy_after_base};
 
@@ -234,6 +235,14 @@ pub fn run_in(
     };
     checks.push(check("daemon", true, daemon_detail));
 
+    if let Some(start) = cwd
+        && let Some(ws_root) = find_workspace_root(host, start)
+    {
+        checks.push(check_agent_mcp(host, &ws_root));
+        checks.push(check_agent_rules(host, &ws_root));
+        checks.push(check_intel_index(&home, host, &ws_root));
+    }
+
     let all_ok = checks.iter().all(|entry| entry.ok);
     let data = json!({
         "home": home.root().display().to_string(),
@@ -322,4 +331,110 @@ fn missing_lock_files(home: &Home, host: &Host<'_>) -> Vec<&'static str> {
         }
     }
     missing
+}
+
+fn find_workspace_root(host: &Host<'_>, start: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut cur = start.to_path_buf();
+    loop {
+        let has_xqua = !host.fs.is_symlink(&cur.join("xqua.toml")).unwrap_or(false)
+            && matches!(host.fs.metadata(&cur.join("xqua.toml")), Ok(m) if !m.is_dir);
+        let has_cargo = !host.fs.is_symlink(&cur.join("Cargo.toml")).unwrap_or(false)
+            && matches!(host.fs.metadata(&cur.join("Cargo.toml")), Ok(m) if !m.is_dir);
+        if has_xqua || has_cargo {
+            return Some(cur);
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+fn read_regular_non_symlink(host: &Host<'_>, path: &std::path::Path) -> Option<Vec<u8>> {
+    if host.fs.is_symlink(path).unwrap_or(false) {
+        return None;
+    }
+    let meta = host.fs.metadata(path).ok()?;
+    if meta.is_dir {
+        return None;
+    }
+    host.fs.read(path).ok()
+}
+
+fn check_agent_mcp(host: &Host<'_>, ws_root: &std::path::Path) -> Check {
+    let mut configured = Vec::new();
+    for (rel, container_key) in [
+        (".mcp.json", "mcpServers"),
+        (".cursor/mcp.json", "mcpServers"),
+        (".vscode/mcp.json", "servers"),
+    ] {
+        let path = ws_root.join(rel);
+        if let Some(bytes) = read_regular_non_symlink(host, &path)
+            && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+            && val.get(container_key).and_then(|m| m.get("xqua")).is_some()
+        {
+            configured.push(rel);
+        }
+    }
+    let detail = if configured.is_empty() {
+        "not configured (run xqua init)".to_string()
+    } else {
+        format!("configured=[{}]", configured.join(", "))
+    };
+    check("agent_mcp", true, detail)
+}
+
+fn check_agent_rules(host: &Host<'_>, ws_root: &std::path::Path) -> Check {
+    let mut configured = Vec::new();
+    for rel in [
+        ".agents/rules/xqua.md",
+        ".agents/skills/xqua/SKILL.md",
+        ".cursor/rules/xqua.mdc",
+        ".claude/rules/xqua.md",
+    ] {
+        if read_regular_non_symlink(host, &ws_root.join(rel)).is_some() {
+            configured.push(rel);
+        }
+    }
+    for rel in [
+        "AGENTS.md",
+        "CLAUDE.md",
+        ".github/copilot-instructions.md",
+        ".windsurfrules",
+    ] {
+        if let Some(bytes) = read_regular_non_symlink(host, &ws_root.join(rel))
+            && let Ok(text) = std::str::from_utf8(&bytes)
+            && text.contains("<!-- xqua:start -->")
+        {
+            configured.push(rel);
+        }
+    }
+    let detail = if configured.is_empty() {
+        "not configured (run xqua init)".to_string()
+    } else {
+        format!("configured=[{}]", configured.join(", "))
+    };
+    check("agent_rules", true, detail)
+}
+
+fn check_intel_index(home: &Home, host: &Host<'_>, ws_root: &std::path::Path) -> Check {
+    let detail = match index_status(home, host, ws_root) {
+        Ok(IndexFreshness::Fresh {
+            base_commit,
+            index_key,
+        }) => {
+            let short = &base_commit[..base_commit.len().min(12)];
+            format!("fresh commit={short} key={index_key}")
+        }
+        Ok(IndexFreshness::Missing {
+            base_commit,
+            index_key: _,
+        }) => {
+            let short = &base_commit[..base_commit.len().min(12)];
+            format!("missing commit={short} (run xqua intel index)")
+        }
+        Ok(IndexFreshness::NotGit) => "not_git".to_string(),
+        Ok(IndexFreshness::NotRust) => "not_rust".to_string(),
+        Err(err) => format!("error ({}: {})", err.code, err.message),
+    };
+    check("intel_index", true, detail)
 }

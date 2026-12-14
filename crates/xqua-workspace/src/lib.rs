@@ -21,7 +21,7 @@ pub use model::{
     BuildConfig, CheckoutKind, CheckoutRecord, GateSpec, Member, MemberStatus, SigningPolicy,
     TaskParamSpec, TaskParamType, TaskSpec, TrustedKey, Workspace, WorkspaceStatus,
 };
-pub use registry::{CheckoutStore, Registration, Registry};
+pub use registry::{CheckoutStore, Registration, Registry, validate_name};
 pub use scope::{ScopeClassification, ScopePolicy, classify_paths, glob_match, validate_glob};
 pub use service::Workspaces;
 /// The crate's stable failure codes are constructed with [`xqua_os::Error`].

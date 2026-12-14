@@ -284,7 +284,7 @@ impl<'a> CheckoutStore<'a> {
 }
 
 /// Validate a workspace name used as a file stem.
-pub(crate) fn validate_name(name: &str) -> Result<()> {
+pub fn validate_name(name: &str) -> Result<()> {
     let safe = !name.is_empty()
         && name != "."
         && name != ".."

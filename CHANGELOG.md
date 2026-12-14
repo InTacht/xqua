@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Added
+
+- `xqua-workspace`, `xqua-intel`, and `xqua-cli`: add one-shot `xqua init` automatic workspace and agentic setup (`--name`, `--agents`, `--no-agents`/`--skip-agents`, `--no-index`, `--check`, `--json`), detecting Rust/Cargo workspace markers for non-destructive `xqua.toml` bootstrapping, safely merging MCP server entries (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`), generating compact Antigravity/Cursor/Claude rules and skills alongside marker-fenced (`<!-- xqua:start -->`/`<!-- xqua:end -->`) `AGENTS.md`/`CLAUDE.md`/Copilot/Windsurf sections with `[loops].sha256` coexistence and fail-closed symlink/JSON/marker guards, warming `xqua intel index`, and exposing read-only `agent_mcp`, `agent_rules`, and `intel_index` readiness checks in `xqua doctor` (`xqua_intel::index_status`).
+
+### Fixed
+
+- `xqua-os`, `xqua-build`, and `xqua-engine`: harden Windows subprocess sandboxing to `"windows-restricted-v2"` (`CREATE_SUSPENDED` Job assignment before `ResumeThread` with post-assign `UILIMIT_ALL` ancestor verification, `CreateRestrictedToken` `<= Medium` integrity and `TokenDefaultDacl`, `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, `DirectCommand` `EnvSpec::Exact`, `.bat` trailing-backslash quoting, and monotonic v1 cache refusal), switch Windows stdio pipes to overlapped owner-only `CreateNamedPipeW` + synchronous `CreateFileW` compatible with Rust `1.100` `ChildPipe`, allow valid leading-`=` drive-CWD env keys, unlink stale Windows link outputs before relink (and copy `build-script-build.exe`), add rollback-safe rename-aside replacement in `xqua_os::replace_file` for executed PE binaries, and resolve Windows-only clippy lints.
+
 ## [0.5.0] - 2026-12-13
 
 ### Added

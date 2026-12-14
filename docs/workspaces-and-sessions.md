@@ -2,6 +2,20 @@
 
 `xqua` manages multi-repository workspaces, isolated bare git stores, crash-recoverable work and review sessions, fast-forward gated landing, and a tamper-evident evidence chain and event log.
 
+## One-Shot Project Initialization (`xqua init`)
+
+Run `xqua init [DIR]` to bootstrap `xqua` and configure coding agents in one idempotent step:
+
+- **Non-destructive `xqua.toml` creation**: When `xqua.toml` does not exist, `xqua init` inspects repository markers (`Cargo.toml`, `[workspace]`, `Cargo.lock`, `.github/workflows`) and generates a schema-1 config with `[scope]`, Rust `[gates]`, and starter `--affected` `[[tasks]]`, then registers the workspace in the home. Existing `xqua.toml` files are validated and left completely untouched.
+- **Auto-detected agentic wiring**: Without inspecting `$HOME`, `xqua init` always configures baseline `.mcp.json`, `.agents/rules/xqua.md`, `.agents/skills/xqua/SKILL.md`, and `AGENTS.md`, and automatically configures detected workspace editors (`.cursor/`, `CLAUDE.md`/`.claude/`, `.vscode/`, `.github/copilot-instructions.md`, `.windsurf`/`.windsurfrules`). Existing MCP servers and Markdown guidance outside `<!-- xqua:start -->` .. `<!-- xqua:end -->` markers are preserved verbatim.
+- **Flags & coexistence**:
+  - `--name <NAME>`: explicit workspace name override when creating `xqua.toml`.
+  - `--agents <LIST>` (`all`, `mcp`, `antigravity`, `agents-md`, `cursor`, `claude`, `vscode`, `copilot`, `windsurf`) or `--no-agents` / `--skip-agents`.
+  - `--no-index`: skip warming the offline `xqua intel` symbol index.
+  - `--check`: verify workspace config and agentic files without writing or mutating indexes (exits `0` in sync, `2` on drift).
+  - Workspaces pinning `[loops].sha256` keep `xqua agents sync`-managed files untouched while updating `.mcp.json` and `.agents/rules/xqua.md`.
+- **Fail-closed safety & readiness checks**: Refuses symlinks (`init.symlink_refused`), invalid JSON (`init.invalid_json`), and malformed markers (`init.malformed_markers`) before any disk writes. `xqua doctor` reports read-only `agent_mcp`, `agent_rules`, and `intel_index` readiness checks whenever invoked inside a workspace.
+
 ## Workspace Configuration (`xqua.toml`)
 
 Projects operated by `xqua` store their shareable configuration in `xqua.toml` (`crates/xqua-workspace`).

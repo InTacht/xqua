@@ -21,6 +21,7 @@ mod fetch;
 mod fix;
 mod fmt;
 mod home;
+mod init;
 mod intel;
 mod key;
 mod lock;
@@ -76,6 +77,8 @@ enum Cmd {
     Repo(repo::RepoArgs),
     /// Manage workspaces.
     Workspace(workspace::WorkspaceArgs),
+    /// Initialize xqua workspace config, agentic MCP/rules setup, and offline index.
+    Init(init::InitArgs),
     /// Manage sessions.
     Session(session::SessionArgs),
     /// Run an action through the scheduler and seal evidence.
@@ -222,6 +225,35 @@ fn main() -> anyhow::Result<()> {
                 open_home(&host, timeout_ns).and_then(|home| workspace::run(&home, &host, &args));
             output::finish(command, json, result);
             Ok(())
+        }
+        Cmd::Init(args) => {
+            let json = args.json();
+            let command = args.command();
+            let exit = {
+                let host = Host::real();
+                let result =
+                    open_home(&host, timeout_ns).and_then(|home| init::run(&home, &host, &args));
+                match result {
+                    Ok(init::InitResult::Exit { data, human, exit }) => {
+                        if json {
+                            output::print_data(command, exit == 0, data);
+                        } else if !human.is_empty() {
+                            if exit == 0 {
+                                println!("{human}");
+                            } else {
+                                eprintln!("{human}");
+                            }
+                        }
+                        exit
+                    }
+                    Err(error) => {
+                        output::finish(command, json, Err(error));
+                        return Ok(());
+                    }
+                }
+            };
+            drop(args);
+            std::process::exit(exit);
         }
         Cmd::Session(args) => {
             let json = args.json();
