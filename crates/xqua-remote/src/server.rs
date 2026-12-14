@@ -2,7 +2,7 @@
 
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
     sync::{
         Arc,
@@ -440,13 +440,18 @@ fn reject_503(mut stream: TcpStream) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
     let body =
         br#"{"v":1,"code":"remote.unavailable","message":"server connection limit reached"}"#;
-    let resp = format!(
+    let mut resp = format!(
         "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
         body.len()
-    );
-    let _ = stream.write_all(resp.as_bytes());
-    let _ = stream.write_all(body);
+    )
+    .into_bytes();
+    resp.extend_from_slice(body);
+    let _ = stream.write_all(&resp);
     let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut drain = [0u8; 512];
+    let _ = stream.read(&mut drain);
 }
 
 struct ParsedRequest {

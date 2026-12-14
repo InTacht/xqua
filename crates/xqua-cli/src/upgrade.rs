@@ -164,7 +164,7 @@ fn replace_cli_dir(
     }
     #[cfg(windows)]
     {
-        schedule_windows_replace(&staged_exe, current_exe)?;
+        replace_windows_exe(&staged_exe, current_exe)?;
     }
     let _ = fs::remove_dir_all(&staging);
     Ok(())
@@ -184,23 +184,22 @@ fn cli_entry_name(path: &Path) -> Option<&str> {
 }
 
 #[cfg(windows)]
-fn schedule_windows_replace(staged: &Path, current: &Path) -> anyhow::Result<()> {
-    use std::process::Command;
-    let pending = current.with_extension("new.exe");
-    fs::copy(staged, &pending)?;
-    let script = format!(
-        "ping 127.0.0.1 -n 3 >NUL & move /Y \"{}\" \"{}\"",
-        pending.display(),
-        current.display()
-    );
-    Command::new("cmd")
-        .args(["/C", &script])
-        .spawn()
-        .context("scheduling the Windows CLI replace")?;
-    println!(
-        "the new CLI will replace {} in a few seconds",
-        current.display()
-    );
+fn replace_windows_exe(staged: &Path, current: &Path) -> anyhow::Result<()> {
+    let primary = current.with_extension("old.exe");
+    let _ = fs::remove_file(&primary);
+    let backup = if !primary.exists() {
+        primary
+    } else {
+        let pid_backup = current.with_extension(format!("{}.old.exe", std::process::id()));
+        let _ = fs::remove_file(&pid_backup);
+        pid_backup
+    };
+    fs::rename(current, &backup).with_context(|| format!("replacing {}", current.display()))?;
+    if let Err(err) = fs::rename(staged, current) {
+        let _ = fs::rename(&backup, current);
+        bail!("installing the new CLI failed ({err}); the previous binary was restored");
+    }
+    let _ = fs::remove_file(&backup);
     Ok(())
 }
 
@@ -326,12 +325,12 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(windows))]
     fn a_pinned_version_downloads_and_installs() {
         let archive = releases::archive_name().unwrap();
+        let exe_name = if cfg!(windows) { "xqua.exe" } else { "xqua" };
         let version = Version::new(0, 3, 0);
         let bytes = tarball_bytes(&[
-            ("xqua", b"new"),
+            (exe_name, b"new"),
             ("LICENSE", b"license"),
             ("THIRD_PARTY_NOTICES.md", b"notices"),
         ]);
@@ -350,7 +349,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("xqua-install-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("xqua");
+        let exe = dir.join(exe_name);
         fs::write(&exe, b"old").unwrap();
         let tar_path = dir.join("release.tar.gz");
         client
@@ -360,7 +359,7 @@ mod tests {
                 &client.sha256(&version, &archive).unwrap(),
             )
             .unwrap();
-        replace_cli_dir(&tar_path, &dir, "xqua", &exe).unwrap();
+        replace_cli_dir(&tar_path, &dir, exe_name, &exe).unwrap();
         assert_eq!(fs::read(&exe).unwrap(), b"new");
         assert!(!dir.join("LICENSE").exists());
         assert!(!dir.join("THIRD_PARTY_NOTICES.md").exists());
@@ -382,30 +381,73 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(windows))]
     fn an_archive_keeps_only_the_cli() {
         let dir = std::env::temp_dir().join(format!("xqua-extract-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        let exe_name = if cfg!(windows) { "xqua.exe" } else { "xqua" };
         let tar_path = dir.join("release.tar.gz");
         fs::write(
             &tar_path,
             tarball_bytes(&[
-                ("bin/xqua", b"new"),
+                (&format!("bin/{exe_name}"), b"new"),
                 ("bin/doc", b"skip"),
                 ("bin/agent", b"skip"),
-                ("nested/dir/xqua", b"skip"),
+                (&format!("nested/dir/{exe_name}"), b"skip"),
             ]),
         )
         .unwrap();
-        let exe = dir.join("xqua");
+        let exe = dir.join(exe_name);
         fs::write(&exe, b"old").unwrap();
-        replace_cli_dir(&tar_path, &dir, "xqua", &exe).unwrap();
+        replace_cli_dir(&tar_path, &dir, exe_name, &exe).unwrap();
         assert_eq!(fs::read(&exe).unwrap(), b"new");
         assert!(!dir.join("doc").exists());
         assert!(!dir.join("agent").exists());
         assert!(!dir.join(".xqua-upgrade").exists());
         assert!(!dir.join("xqua.old").exists());
+        assert!(!dir.join("xqua.old.exe").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_replace_works_over_open_exe_and_stale_old_exe() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("xqua-win-replace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("xqua.exe");
+        let stale_old = dir.join("xqua.old.exe");
+        let staged = dir.join("xqua.staged.exe");
+        fs::write(&exe, b"old-running").unwrap();
+        fs::write(&stale_old, b"still-locked").unwrap();
+        fs::write(&staged, b"new-binary").unwrap();
+
+        // Simulate Windows image mapping (FILE_SHARE_READ | FILE_SHARE_DELETE) on current exe
+        // and non-deletable stale old.exe (FILE_SHARE_READ only).
+        let _running_exe = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 4)
+            .open(&exe)
+            .unwrap();
+        let locked_old = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&stale_old)
+            .unwrap();
+
+        replace_windows_exe(&staged, &exe).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"new-binary");
+        assert!(stale_old.exists());
+        assert!(
+            !dir.join(format!("xqua.{}.old.exe", std::process::id()))
+                .exists()
+                || fs::read(dir.join(format!("xqua.{}.old.exe", std::process::id()))).unwrap()
+                    == b"old-running"
+        );
+        drop(locked_old);
+        drop(_running_exe);
         let _ = fs::remove_dir_all(&dir);
     }
 }
