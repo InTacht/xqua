@@ -37,6 +37,57 @@ use xqua_git::{DiffEntry, DiffStatus, Git};
 use xqua_home::{Config, Home};
 use xqua_os::{Error, Host, Result};
 
+/// Read-only status of the offline symbol index for a workspace directory.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum IndexFreshness {
+    /// Cached commit index exists for `HEAD`.
+    Fresh {
+        base_commit: String,
+        index_key: String,
+    },
+    /// Git commit `HEAD` is known, but its commit index has not been built yet.
+    Missing {
+        base_commit: String,
+        index_key: String,
+    },
+    /// Directory is not inside a git repository with a resolved `HEAD`.
+    NotGit,
+    /// Directory is not inside a Rust Cargo workspace.
+    NotRust,
+}
+
+/// Inspect cached index freshness for `start_dir` without mutating the home or
+/// acquiring any locks.
+pub fn index_status(home: &Home, host: &Host<'_>, start_dir: &Path) -> Result<IndexFreshness> {
+    let ws_git = match overlay::resolve_workspace_git(home, host, start_dir) {
+        Ok(ctx) => ctx,
+        Err(err) if err.code == "intel.not_workspace" || err.code.starts_with("manifest.") => {
+            return Ok(IndexFreshness::NotRust);
+        }
+        Err(err) => return Err(err),
+    };
+    if ws_git.repo_root.is_none() {
+        return Ok(IndexFreshness::NotGit);
+    }
+    let Some((base_commit, tree_oid)) = ws_git.head else {
+        return Ok(IndexFreshness::NotGit);
+    };
+    let index_key = store::base_index_key(&tree_oid, &ws_git.workspace_rel);
+    let path = home.path("intel/commits").join(format!("{index_key}.json"));
+    if host.fs.metadata(&path).is_ok() {
+        Ok(IndexFreshness::Fresh {
+            base_commit,
+            index_key,
+        })
+    } else {
+        Ok(IndexFreshness::Missing {
+            base_commit,
+            index_key,
+        })
+    }
+}
+
 /// Index the workspace (commit base index + in-memory overlay, or explicit `--rev`).
 pub fn index_workspace(
     home: &Home,
