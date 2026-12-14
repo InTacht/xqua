@@ -322,6 +322,8 @@ fn parse_workspace_bytes(bytes: &[u8], root: &Path) -> Result<Workspace> {
         tasks: config.tasks,
         build: config.build,
         remote: config.remote,
+        test: config.test,
+        gates_test_cache: config.gates_test_cache,
     })
 }
 

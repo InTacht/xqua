@@ -53,7 +53,8 @@ mod imp {
     use crate::readpatch::{
         FOOTER_OK, FOOTER_SETUP_ERROR, FOOTER_TRUNCATED, FOOTER_UNTRACED, MAX_TRACE_EVENTS_RAW,
         MAX_TRACE_PATH_BYTES, MAX_TRACE_PIPE_BYTES, RawTraceKind, ReadPatchBackend, ReadPatchMode,
-        ReadPatchProbe, TAG_DIR, TAG_PATH, TAG_WRITE_CREATE, TRACE_MAGIC, TraceSetupErrorKind,
+        ReadPatchProbe, TAG_DIR, TAG_NET_ATTEMPT, TAG_NONDET_PROBE, TAG_PATH, TAG_WRITE_CREATE,
+        TAG_WRITE_MUTATION, TRACE_MAGIC, TraceSetupErrorKind,
     };
 
     const TRACE_DATA_FOREIGN_ARCH: u32 = 0xFFFF;
@@ -71,6 +72,8 @@ mod imp {
 
     const NR_OPENAT2: u32 = 437;
     const NR_FACCESSAT2: u32 = 439;
+    const NR_IO_URING_SETUP: u32 = 425;
+    const NR_IO_URING_ENTER: u32 = 426;
 
     #[cfg(target_arch = "x86_64")]
     const INTERCEPTED_SYSCALLS: &[u32] = &[
@@ -93,6 +96,44 @@ mod imp {
         libc::SYS_chdir as u32,
     ];
 
+    #[cfg(target_arch = "x86_64")]
+    const IMPURITY_INTERCEPTED_SYSCALLS: &[u32] = &[
+        libc::SYS_creat as u32,
+        libc::SYS_unlink as u32,
+        libc::SYS_unlinkat as u32,
+        libc::SYS_mkdir as u32,
+        libc::SYS_mkdirat as u32,
+        libc::SYS_rmdir as u32,
+        libc::SYS_rename as u32,
+        libc::SYS_renameat as u32,
+        libc::SYS_renameat2 as u32,
+        libc::SYS_link as u32,
+        libc::SYS_linkat as u32,
+        libc::SYS_symlink as u32,
+        libc::SYS_symlinkat as u32,
+        libc::SYS_truncate as u32,
+        libc::SYS_ftruncate as u32,
+        libc::SYS_utimensat as u32,
+        libc::SYS_chmod as u32,
+        libc::SYS_fchmodat as u32,
+        libc::SYS_chown as u32,
+        libc::SYS_fchownat as u32,
+        libc::SYS_lchown as u32,
+        libc::SYS_setxattr as u32,
+        libc::SYS_lsetxattr as u32,
+        libc::SYS_removexattr as u32,
+        libc::SYS_lremovexattr as u32,
+        libc::SYS_mknod as u32,
+        libc::SYS_mknodat as u32,
+        NR_IO_URING_SETUP,
+        NR_IO_URING_ENTER,
+        libc::SYS_socket as u32,
+        libc::SYS_connect as u32,
+        libc::SYS_bind as u32,
+        libc::SYS_sendto as u32,
+        libc::SYS_sendmsg as u32,
+    ];
+
     #[cfg(target_arch = "aarch64")]
     const INTERCEPTED_SYSCALLS: &[u32] = &[
         libc::SYS_openat as u32,
@@ -108,12 +149,46 @@ mod imp {
         libc::SYS_chdir as u32,
     ];
 
+    #[cfg(target_arch = "aarch64")]
+    const IMPURITY_INTERCEPTED_SYSCALLS: &[u32] = &[
+        libc::SYS_unlinkat as u32,
+        libc::SYS_mkdirat as u32,
+        libc::SYS_renameat as u32,
+        libc::SYS_renameat2 as u32,
+        libc::SYS_linkat as u32,
+        libc::SYS_symlinkat as u32,
+        libc::SYS_truncate as u32,
+        libc::SYS_ftruncate as u32,
+        libc::SYS_utimensat as u32,
+        libc::SYS_fchmodat as u32,
+        libc::SYS_fchownat as u32,
+        libc::SYS_setxattr as u32,
+        libc::SYS_lsetxattr as u32,
+        libc::SYS_removexattr as u32,
+        libc::SYS_lremovexattr as u32,
+        libc::SYS_mknodat as u32,
+        NR_IO_URING_SETUP,
+        NR_IO_URING_ENTER,
+        libc::SYS_socket as u32,
+        libc::SYS_connect as u32,
+        libc::SYS_bind as u32,
+        libc::SYS_sendto as u32,
+        libc::SYS_sendmsg as u32,
+    ];
+
     fn bpf(code: u16, jt: u8, jf: u8, k: u32) -> libc::sock_filter {
         libc::sock_filter { code, jt, jf, k }
     }
 
-    pub(crate) fn build_seccomp_filter() -> Vec<libc::sock_filter> {
-        let mut insns = Vec::with_capacity(INTERCEPTED_SYSCALLS.len() + 8);
+    pub(crate) fn build_seccomp_filter(sense_impurities: bool) -> Vec<libc::sock_filter> {
+        let extra = if sense_impurities {
+            IMPURITY_INTERCEPTED_SYSCALLS
+        } else {
+            &[]
+        };
+        let total_syscalls = INTERCEPTED_SYSCALLS.len() + extra.len();
+        debug_assert!(total_syscalls <= usize::from(u8::MAX));
+        let mut insns = Vec::with_capacity(total_syscalls + 8);
         // [0] Load seccomp_data.arch (offset 4)
         insns.push(bpf(BPF_LD_W_ABS, 0, 0, 4));
         // [1] If arch matches, skip foreign-arch return
@@ -142,9 +217,9 @@ mod imp {
         }
 
         let base = insns.len();
-        let allow_idx = base + INTERCEPTED_SYSCALLS.len();
+        let allow_idx = base + total_syscalls;
         let trace_idx = allow_idx + 1;
-        for (offset, &nr) in INTERCEPTED_SYSCALLS.iter().enumerate() {
+        for (offset, &nr) in INTERCEPTED_SYSCALLS.iter().chain(extra.iter()).enumerate() {
             let idx = base + offset;
             let jt = (trace_idx - (idx + 1)) as u8;
             insns.push(bpf(BPF_JMP_JEQ_K, jt, 0, nr));
@@ -461,6 +536,9 @@ mod imp {
                 RawTraceKind::Path => TAG_PATH,
                 RawTraceKind::Dir => TAG_DIR,
                 RawTraceKind::WriteCreate => TAG_WRITE_CREATE,
+                RawTraceKind::WriteMutation => TAG_WRITE_MUTATION,
+                RawTraceKind::NetAttempt => TAG_NET_ATTEMPT,
+                RawTraceKind::NondetProbe => TAG_NONDET_PROBE,
             };
             let key = (tag, abs_path);
             if self.seen.contains(&key) {
@@ -619,7 +697,7 @@ mod imp {
     }
 
     pub fn supervise_trace(mut args: Vec<OsString>) -> ! {
-        if args.len() < 7 {
+        if args.len() < 8 {
             eprintln!("xqua supervisor: malformed trace invocation");
             std::process::exit(2);
         }
@@ -659,9 +737,17 @@ mod imp {
                 std::process::exit(2);
             }
         };
-        let invoked = args.remove(5);
-        let tool = PathBuf::from(args.remove(5));
-        let rest = args.split_off(5);
+        let sense_impurities = match args[5].to_str() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => {
+                eprintln!("xqua supervisor: bad impurity flag");
+                std::process::exit(2);
+            }
+        };
+        let invoked = args.remove(6);
+        let tool = PathBuf::from(args.remove(6));
+        let rest = args.split_off(6);
 
         let _ = set_cloexec_raw(death_fd);
         let _ = set_cloexec_raw(trace_fd);
@@ -740,7 +826,7 @@ mod imp {
         let mut envp_ptrs: Vec<*const libc::c_char> = c_envp.iter().map(|s| s.as_ptr()).collect();
         envp_ptrs.push(std::ptr::null());
 
-        let mut bpf_insns = build_seccomp_filter();
+        let mut bpf_insns = build_seccomp_filter(sense_impurities);
         let bpf_prog = libc::sock_fprog {
             len: bpf_insns.len() as libc::c_ushort,
             filter: bpf_insns.as_mut_ptr(),
@@ -1108,7 +1194,7 @@ mod imp {
         crate::sys::unix::install_traced_supervisor_signals(foreground, child);
         spawn_traced_death_watcher(watch);
 
-        let root_status = run_ptrace_loop(child, &mut stream);
+        let root_status = run_ptrace_loop(child, &mut stream, sense_impurities);
         stream.finish(root_status);
         if let Some(raw) = root_status {
             exit_from_raw_wait_status(raw);
@@ -1123,7 +1209,11 @@ mod imp {
         Running,
     }
 
-    fn run_ptrace_loop(root_pid: libc::pid_t, stream: &mut TraceStream) -> Option<libc::c_int> {
+    fn run_ptrace_loop(
+        root_pid: libc::pid_t,
+        stream: &mut TraceStream,
+        sense_impurities: bool,
+    ) -> Option<libc::c_int> {
         let mut tracked_tids: HashMap<libc::pid_t, TidState> = HashMap::new();
         tracked_tids.insert(root_pid, TidState::Running);
         let mut root_status: Option<libc::c_int> = None;
@@ -1220,7 +1310,7 @@ mod imp {
                 if msg_ok && (msg as u32) == TRACE_DATA_FOREIGN_ARCH {
                     stream.mark_untraced(0, "foreign_syscall_abi");
                 } else if stream.active() {
-                    observe_seccomp_stop(pid, stream);
+                    observe_seccomp_stop(pid, stream, sense_impurities);
                 }
                 unsafe {
                     libc::ptrace(libc::PTRACE_CONT, pid, 0, 0);
@@ -1531,16 +1621,32 @@ mod imp {
             && (flags & forbidden) == 0
     }
 
+    pub(crate) fn is_write_mutation_open(flags: u64) -> bool {
+        if (flags & (libc::O_PATH as u64)) != 0 {
+            return false;
+        }
+        let acc = flags & (libc::O_ACCMODE as u64);
+        let write_flags = (libc::O_CREAT | libc::O_TRUNC | libc::O_APPEND) as u64;
+        acc != (libc::O_RDONLY as u64) || (flags & write_flags) != 0
+    }
+
     fn record_open(
         tid: libc::pid_t,
         dirfd: libc::c_int,
         path_addr: u64,
         flags: Option<u64>,
+        sense_impurities: bool,
         stream: &mut TraceStream,
     ) {
         match resolve_at(tid, dirfd, path_addr, false) {
             Ok(Some(abs)) => {
-                if flags.is_some_and(is_write_only_create_trunc) {
+                if sense_impurities {
+                    if flags.is_some_and(is_write_mutation_open) {
+                        stream.emit(RawTraceKind::WriteMutation, abs);
+                    } else {
+                        stream.emit(RawTraceKind::Path, abs);
+                    }
+                } else if flags.is_some_and(is_write_only_create_trunc) {
                     stream.emit(RawTraceKind::WriteCreate, abs);
                 } else {
                     stream.emit(RawTraceKind::Path, abs);
@@ -1551,6 +1657,212 @@ mod imp {
             Err(ProcReadError::AccessDenied(err)) => {
                 stream.mark_untraced(err, "procfs_access_denied");
             }
+        }
+    }
+
+    fn record_mutation(
+        tid: libc::pid_t,
+        dirfd: libc::c_int,
+        path_addr: u64,
+        allow_empty: bool,
+        stream: &mut TraceStream,
+    ) {
+        match resolve_at(tid, dirfd, path_addr, allow_empty) {
+            Ok(Some(abs)) => stream.emit(RawTraceKind::WriteMutation, abs),
+            Ok(None) => {}
+            Err(ProcReadError::PathTooLong) => stream.mark_truncated("path_too_long"),
+            Err(ProcReadError::AccessDenied(err)) => {
+                stream.mark_untraced(err, "procfs_access_denied");
+            }
+        }
+    }
+
+    fn record_utimensat(
+        tid: libc::pid_t,
+        dirfd: libc::c_int,
+        path_addr: u64,
+        stream: &mut TraceStream,
+    ) {
+        if path_addr == 0 {
+            match resolve_proc_fd(tid, dirfd) {
+                Ok(Some(abs)) => stream.emit(RawTraceKind::WriteMutation, abs),
+                Ok(None) if dirfd >= 0 => {
+                    stream.emit(
+                        RawTraceKind::WriteMutation,
+                        format!("fd:{dirfd}").into_bytes(),
+                    );
+                }
+                Ok(None) => {}
+                Err(ProcReadError::PathTooLong) => stream.mark_truncated("path_too_long"),
+                Err(ProcReadError::AccessDenied(err)) => {
+                    stream.mark_untraced(err, "procfs_access_denied");
+                }
+            }
+        } else {
+            record_mutation(tid, dirfd, path_addr, false, stream);
+        }
+    }
+
+    fn emit_af_tag(domain: libc::c_int, stream: &mut TraceStream) {
+        match domain {
+            libc::AF_INET => stream.emit(RawTraceKind::NetAttempt, b"socket:af_inet".to_vec()),
+            libc::AF_INET6 => stream.emit(RawTraceKind::NetAttempt, b"socket:af_inet6".to_vec()),
+            libc::AF_NETLINK => {
+                stream.emit(RawTraceKind::NetAttempt, b"socket:af_netlink".to_vec())
+            }
+            libc::AF_PACKET => stream.emit(RawTraceKind::NetAttempt, b"socket:af_packet".to_vec()),
+            libc::AF_VSOCK => stream.emit(RawTraceKind::NetAttempt, b"socket:af_vsock".to_vec()),
+            _ => {}
+        }
+    }
+
+    fn resolve_unix_sun_path(tid: libc::pid_t, raw_sun: &[u8]) -> Result<Vec<u8>, ProcReadError> {
+        if raw_sun.starts_with(b"/") {
+            if raw_sun.len() > MAX_TRACE_PATH_BYTES {
+                return Err(ProcReadError::PathTooLong);
+            }
+            return Ok(raw_sun.to_vec());
+        }
+        let Some(mut base) = resolve_proc_fd(tid, libc::AT_FDCWD)? else {
+            return Ok(raw_sun.to_vec());
+        };
+        if base.last() != Some(&b'/') {
+            base.push(b'/');
+        }
+        base.extend_from_slice(raw_sun);
+        if base.len() > MAX_TRACE_PATH_BYTES {
+            return Err(ProcReadError::PathTooLong);
+        }
+        Ok(base)
+    }
+
+    fn record_sockaddr(tid: libc::pid_t, addr: u64, addrlen: u64, stream: &mut TraceStream) {
+        if addr == 0 || addrlen < 2 {
+            return;
+        }
+        let cap = std::mem::size_of::<libc::sockaddr_un>();
+        let read_len = (addrlen as usize).min(cap);
+        let mut buf = [0u8; std::mem::size_of::<libc::sockaddr_un>()];
+        if !read_tracee_bytes(tid, addr, &mut buf[..read_len]) {
+            return;
+        }
+        let family = u16::from_ne_bytes([buf[0], buf[1]]) as libc::c_int;
+        if family != libc::AF_UNIX {
+            emit_af_tag(family, stream);
+            return;
+        }
+        if read_len <= 2 {
+            return;
+        }
+        if buf[2] == 0 {
+            stream.emit(RawTraceKind::NetAttempt, b"unix:abstract".to_vec());
+            return;
+        }
+        let raw_sun = &buf[2..read_len];
+        let sun_len = raw_sun
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(raw_sun.len());
+        if sun_len == 0 {
+            return;
+        }
+        match resolve_unix_sun_path(tid, &raw_sun[..sun_len]) {
+            Ok(resolved) => {
+                let mut payload = Vec::with_capacity(b"unix-path:".len() + resolved.len());
+                payload.extend_from_slice(b"unix-path:");
+                payload.extend_from_slice(&resolved);
+                stream.emit(RawTraceKind::NetAttempt, payload);
+            }
+            Err(ProcReadError::PathTooLong) => stream.mark_truncated("path_too_long"),
+            Err(ProcReadError::AccessDenied(err)) => {
+                stream.mark_untraced(err, "procfs_access_denied");
+            }
+        }
+    }
+
+    fn record_sendmsg(tid: libc::pid_t, msg_ptr: u64, stream: &mut TraceStream) {
+        if msg_ptr == 0 {
+            return;
+        }
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        let msg_bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                (&mut msg as *mut libc::msghdr).cast::<u8>(),
+                std::mem::size_of::<libc::msghdr>(),
+            )
+        };
+        if !read_tracee_bytes(tid, msg_ptr, msg_bytes) {
+            return;
+        }
+        if !msg.msg_name.is_null() && msg.msg_namelen > 0 {
+            record_sockaddr(
+                tid,
+                msg.msg_name as usize as u64,
+                u64::from(msg.msg_namelen),
+                stream,
+            );
+        }
+    }
+
+    fn observe_common_impurity_syscall(
+        tid: libc::pid_t,
+        args: &SyscallArgs,
+        stream: &mut TraceStream,
+    ) {
+        match args.nr as i64 {
+            libc::SYS_unlinkat | libc::SYS_mkdirat | libc::SYS_fchmodat | libc::SYS_mknodat => {
+                record_mutation(tid, args.a[0] as libc::c_int, args.a[1], false, stream);
+            }
+            libc::SYS_renameat | libc::SYS_renameat2 => {
+                record_mutation(tid, args.a[0] as libc::c_int, args.a[1], false, stream);
+                record_mutation(tid, args.a[2] as libc::c_int, args.a[3], false, stream);
+            }
+            libc::SYS_linkat => {
+                let empty_old = (args.a[4] as libc::c_int & libc::AT_EMPTY_PATH) != 0;
+                record_mutation(tid, args.a[0] as libc::c_int, args.a[1], empty_old, stream);
+                record_mutation(tid, args.a[2] as libc::c_int, args.a[3], false, stream);
+            }
+            libc::SYS_symlinkat => {
+                record_mutation(tid, args.a[1] as libc::c_int, args.a[2], false, stream);
+            }
+            libc::SYS_truncate
+            | libc::SYS_setxattr
+            | libc::SYS_lsetxattr
+            | libc::SYS_removexattr
+            | libc::SYS_lremovexattr => {
+                record_mutation(tid, libc::AT_FDCWD, args.a[0], false, stream);
+            }
+            libc::SYS_ftruncate => {
+                record_fd(
+                    tid,
+                    args.a[0] as libc::c_int,
+                    RawTraceKind::WriteMutation,
+                    stream,
+                );
+            }
+            libc::SYS_utimensat => {
+                record_utimensat(tid, args.a[0] as libc::c_int, args.a[1], stream);
+            }
+            libc::SYS_fchownat => {
+                let empty = (args.a[4] as libc::c_int & libc::AT_EMPTY_PATH) != 0;
+                record_mutation(tid, args.a[0] as libc::c_int, args.a[1], empty, stream);
+            }
+            n if n == i64::from(NR_IO_URING_SETUP) || n == i64::from(NR_IO_URING_ENTER) => {
+                stream.emit(RawTraceKind::NondetProbe, b"io_uring".to_vec());
+            }
+            libc::SYS_socket => {
+                emit_af_tag(args.a[0] as libc::c_int, stream);
+            }
+            libc::SYS_connect | libc::SYS_bind => {
+                record_sockaddr(tid, args.a[1], args.a[2], stream);
+            }
+            libc::SYS_sendto => {
+                record_sockaddr(tid, args.a[4], args.a[5], stream);
+            }
+            libc::SYS_sendmsg => {
+                record_sendmsg(tid, args.a[1], stream);
+            }
+            _ => {}
         }
     }
 
@@ -1571,12 +1883,12 @@ mod imp {
         }
     }
 
-    fn record_dir_fd(tid: libc::pid_t, fd: libc::c_int, stream: &mut TraceStream) {
+    fn record_fd(tid: libc::pid_t, fd: libc::c_int, kind: RawTraceKind, stream: &mut TraceStream) {
         if fd < 0 {
             return;
         }
         match resolve_proc_fd(tid, fd) {
-            Ok(Some(abs)) => stream.emit(RawTraceKind::Dir, abs),
+            Ok(Some(abs)) => stream.emit(kind, abs),
             Ok(None) => {}
             Err(ProcReadError::PathTooLong) => stream.mark_truncated("path_too_long"),
             Err(ProcReadError::AccessDenied(err)) => {
@@ -1585,7 +1897,8 @@ mod imp {
         }
     }
 
-    fn observe_seccomp_stop(tid: libc::pid_t, stream: &mut TraceStream) {
+    // `ceiling: multi-threaded seccomp-ptrace reads user-space path/sockaddr buffers at syscall entry, which is vulnerable to an intentional in-process pointer-overwrite race across threads; revisit: seccomp_unotify + process_vm_readv or Landlock strict RO`.
+    fn observe_seccomp_stop(tid: libc::pid_t, stream: &mut TraceStream, sense_impurities: bool) {
         let Some(args) = read_syscall_args(tid) else {
             return;
         };
@@ -1598,7 +1911,14 @@ mod imp {
         #[cfg(target_arch = "x86_64")]
         match args.nr as i64 {
             libc::SYS_open => {
-                record_open(tid, libc::AT_FDCWD, args.a[0], Some(args.a[1]), stream);
+                record_open(
+                    tid,
+                    libc::AT_FDCWD,
+                    args.a[0],
+                    Some(args.a[1]),
+                    sense_impurities,
+                    stream,
+                );
             }
             libc::SYS_openat => {
                 record_open(
@@ -1606,12 +1926,20 @@ mod imp {
                     args.a[0] as libc::c_int,
                     args.a[1],
                     Some(args.a[2]),
+                    sense_impurities,
                     stream,
                 );
             }
             n if n == i64::from(NR_OPENAT2) => {
                 let flags = read_openat2_flags(tid, args.a[2], args.a[3]);
-                record_open(tid, args.a[0] as libc::c_int, args.a[1], flags, stream);
+                record_open(
+                    tid,
+                    args.a[0] as libc::c_int,
+                    args.a[1],
+                    flags,
+                    sense_impurities,
+                    stream,
+                );
             }
             libc::SYS_stat
             | libc::SYS_lstat
@@ -1640,7 +1968,29 @@ mod imp {
                 record_path(tid, args.a[0] as libc::c_int, args.a[1], empty, stream);
             }
             libc::SYS_getdents | libc::SYS_getdents64 => {
-                record_dir_fd(tid, args.a[0] as libc::c_int, stream);
+                record_fd(tid, args.a[0] as libc::c_int, RawTraceKind::Dir, stream);
+            }
+            libc::SYS_creat
+            | libc::SYS_unlink
+            | libc::SYS_mkdir
+            | libc::SYS_rmdir
+            | libc::SYS_chmod
+            | libc::SYS_chown
+            | libc::SYS_lchown
+            | libc::SYS_mknod
+                if sense_impurities =>
+            {
+                record_mutation(tid, libc::AT_FDCWD, args.a[0], false, stream);
+            }
+            libc::SYS_rename | libc::SYS_link if sense_impurities => {
+                record_mutation(tid, libc::AT_FDCWD, args.a[0], false, stream);
+                record_mutation(tid, libc::AT_FDCWD, args.a[1], false, stream);
+            }
+            libc::SYS_symlink if sense_impurities => {
+                record_mutation(tid, libc::AT_FDCWD, args.a[1], false, stream);
+            }
+            _ if sense_impurities => {
+                observe_common_impurity_syscall(tid, &args, stream);
             }
             _ => {}
         }
@@ -1653,12 +2003,20 @@ mod imp {
                     args.a[0] as libc::c_int,
                     args.a[1],
                     Some(args.a[2]),
+                    sense_impurities,
                     stream,
                 );
             }
             n if n == i64::from(NR_OPENAT2) => {
                 let flags = read_openat2_flags(tid, args.a[2], args.a[3]);
-                record_open(tid, args.a[0] as libc::c_int, args.a[1], flags, stream);
+                record_open(
+                    tid,
+                    args.a[0] as libc::c_int,
+                    args.a[1],
+                    flags,
+                    sense_impurities,
+                    stream,
+                );
             }
             libc::SYS_execve | libc::SYS_chdir => {
                 record_path(tid, libc::AT_FDCWD, args.a[0], false, stream);
@@ -1682,7 +2040,10 @@ mod imp {
                 record_path(tid, args.a[0] as libc::c_int, args.a[1], empty, stream);
             }
             libc::SYS_getdents64 => {
-                record_dir_fd(tid, args.a[0] as libc::c_int, stream);
+                record_fd(tid, args.a[0] as libc::c_int, RawTraceKind::Dir, stream);
+            }
+            _ if sense_impurities => {
+                observe_common_impurity_syscall(tid, &args, stream);
             }
             _ => {}
         }
@@ -1706,24 +2067,29 @@ mod imp {
 
         #[test]
         fn bpf_filter_builds_and_has_x32_and_arch_guards() {
-            let insns = build_seccomp_filter();
-            assert!(!insns.is_empty());
-            assert_eq!(insns[0].code, BPF_LD_W_ABS);
-            assert_eq!(insns[0].k, 4);
-            assert_eq!(insns[1].k, EXPECTED_AUDIT_ARCH);
+            let base_insns = build_seccomp_filter(false);
+            let imp_insns = build_seccomp_filter(true);
+            assert!(imp_insns.len() > base_insns.len());
+            assert_eq!(base_insns[0].code, BPF_LD_W_ABS);
+            assert_eq!(base_insns[0].k, 4);
+            assert_eq!(base_insns[1].k, EXPECTED_AUDIT_ARCH);
             assert_eq!(
-                insns[2].k,
+                base_insns[2].k,
                 libc::SECCOMP_RET_TRACE | TRACE_DATA_FOREIGN_ARCH
             );
             #[cfg(target_arch = "x86_64")]
             {
-                assert_eq!(insns[4].code, BPF_JMP_JSET_K);
-                assert_eq!(insns[4].k, X32_SYSCALL_BIT);
+                assert_eq!(base_insns[4].code, BPF_JMP_JSET_K);
+                assert_eq!(base_insns[4].k, X32_SYSCALL_BIT);
                 assert_eq!(
-                    insns[5].k,
+                    base_insns[5].k,
                     libc::SECCOMP_RET_TRACE | TRACE_DATA_FOREIGN_ARCH
                 );
             }
+            assert!(!base_insns.iter().any(|i| i.k == libc::SYS_socket as u32));
+            assert!(imp_insns.iter().any(|i| i.k == libc::SYS_socket as u32));
+            assert!(imp_insns.iter().any(|i| i.k == NR_IO_URING_SETUP));
+            assert!(imp_insns.iter().any(|i| i.k == NR_IO_URING_ENTER));
         }
 
         #[test]
@@ -1747,6 +2113,35 @@ mod imp {
         }
 
         #[test]
+        fn write_mutation_open_filter_matches_spec_rules() {
+            assert!(!is_write_mutation_open(libc::O_RDONLY as u64));
+            assert!(!is_write_mutation_open(
+                (libc::O_PATH | libc::O_WRONLY | libc::O_CREAT) as u64
+            ));
+            assert!(is_write_mutation_open(libc::O_WRONLY as u64));
+            assert!(is_write_mutation_open(libc::O_RDWR as u64));
+            assert!(is_write_mutation_open(
+                (libc::O_RDONLY | libc::O_CREAT) as u64
+            ));
+            assert!(is_write_mutation_open(
+                (libc::O_RDONLY | libc::O_TRUNC) as u64
+            ));
+            assert!(is_write_mutation_open(
+                (libc::O_RDONLY | libc::O_APPEND) as u64
+            ));
+        }
+
+        #[test]
+        #[ignore]
+        fn supervise_trace_test_helper() {
+            let Ok(raw) = std::env::var("XQUA_OS_TEST_TRACE_ARGS") else {
+                return;
+            };
+            let args: Vec<OsString> = raw.split('\n').map(OsString::from).collect();
+            supervise_trace(args);
+        }
+
+        #[test]
         fn deleted_suffix_stripped_cleanly() {
             assert_eq!(strip_deleted_suffix(b"/work/dir (deleted)"), b"/work/dir");
             assert_eq!(strip_deleted_suffix(b"/work/dir"), b"/work/dir");
@@ -1756,6 +2151,154 @@ mod imp {
         fn live_seccomp_probe_in_libtest() {
             let probe = probe_read_patch();
             assert!(!probe.detail.is_empty());
+        }
+
+        #[test]
+        fn live_seccomp_impurity_sensing_roundtrip() {
+            if probe_read_patch().backend != ReadPatchBackend::SeccompTraceV1 {
+                return;
+            }
+            use std::os::unix::{io::AsRawFd, process::CommandExt};
+
+            let dir = xqua_test_support::scratch("trace-impurity-live");
+            let write_target = dir.join("mutated.txt");
+            let link_src = dir.join("src.txt");
+            let link_dst = dir.join("hardlink.txt");
+            let sym_dst = dir.join("symlink.txt");
+            let renamed_dst = dir.join("renamed.txt");
+            let trunc_file = dir.join("trunc.txt");
+            let sock_path = dir.join("local.sock");
+            std::fs::write(&link_src, b"hello").expect("write src");
+            std::fs::write(&trunc_file, b"0123456789").expect("write trunc");
+
+            let (death_r_fd, death_w_fd) = raw_pipe_cloexec().expect("death pipe");
+            let (trace_r_fd, trace_w_fd) = raw_pipe_cloexec().expect("trace pipe");
+            let death_r = unsafe { File::from_raw_fd(death_r_fd) };
+            let death_w = unsafe { File::from_raw_fd(death_w_fd) };
+            let trace_r = unsafe { File::from_raw_fd(trace_r_fd) };
+            let trace_w = unsafe { File::from_raw_fd(trace_w_fd) };
+
+            let script = format!(
+                concat!(
+                    "printf hi > '{wt}'; ",
+                    "ln '{ls}' '{ld}'; ",
+                    "ln -s '{ls}' '{sd}'; ",
+                    "mv '{ld}' '{rd}'; ",
+                    "rm -f '{sd}' '{rd}'; ",
+                    "truncate -s 2 '{tf}'; ",
+                    "python3 -c \"import socket; ",
+                    "s=socket.socket(socket.AF_INET,socket.SOCK_STREAM); s.close(); ",
+                    "u=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM); ",
+                    "u.bind(b'\\\\0xqua-abs'); u.close(); ",
+                    "u2=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM); ",
+                    "u2.bind('{sp}'); u2.close()\" >/dev/null 2>&1 || true"
+                ),
+                wt = write_target.display(),
+                ls = link_src.display(),
+                ld = link_dst.display(),
+                sd = sym_dst.display(),
+                rd = renamed_dst.display(),
+                tf = trunc_file.display(),
+                sp = sock_path.display(),
+            );
+            let trace_args = [
+                death_r.as_raw_fd().to_string(),
+                trace_w.as_raw_fd().to_string(),
+                "-1".to_string(),
+                "require".to_string(),
+                "0".to_string(),
+                "1".to_string(),
+                "sh".to_string(),
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                script,
+            ]
+            .join("\n");
+
+            let exe = std::env::current_exe().expect("current_exe");
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args([
+                "--ignored",
+                "--exact",
+                "sys::trace::imp::tests::supervise_trace_test_helper",
+                "--test-threads=1",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .env("XQUA_OS_TEST_TRACE_ARGS", trace_args);
+            let d_fd = death_r.as_raw_fd();
+            let t_fd = trace_w.as_raw_fd();
+            unsafe {
+                cmd.pre_exec(move || {
+                    for fd in [d_fd, t_fd] {
+                        let flags = libc::fcntl(fd, libc::F_GETFD);
+                        if flags < 0
+                            || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
+                        {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            let mut child = cmd.spawn().expect("spawn trace helper");
+            drop(death_r);
+            drop(trace_w);
+
+            let outcome = crate::readpatch::decode_trace_reader(trace_r);
+            let status = child.wait().expect("wait helper");
+            drop(death_w);
+            assert!(status.success(), "helper exit status: {status}");
+
+            let crate::readpatch::TraceOutcome::Captured { events, .. } = outcome else {
+                panic!("expected Captured outcome, got {outcome:?}");
+            };
+            let has = |kind: RawTraceKind, needle: &str| {
+                events.iter().any(|ev| {
+                    ev.kind == kind && String::from_utf8_lossy(&ev.abs_path).contains(needle)
+                })
+            };
+            assert!(
+                has(RawTraceKind::WriteMutation, "mutated.txt"),
+                "missing open write mutation: {events:?}"
+            );
+            assert!(
+                has(RawTraceKind::WriteMutation, "src.txt"),
+                "missing link source mutation: {events:?}"
+            );
+            assert!(
+                has(RawTraceKind::WriteMutation, "hardlink.txt"),
+                "missing link dest / rename src mutation: {events:?}"
+            );
+            assert!(
+                has(RawTraceKind::WriteMutation, "symlink.txt"),
+                "missing symlink dest mutation: {events:?}"
+            );
+            assert!(
+                has(RawTraceKind::WriteMutation, "renamed.txt"),
+                "missing rename dest / unlink mutation: {events:?}"
+            );
+            assert!(
+                has(RawTraceKind::WriteMutation, "trunc.txt"),
+                "missing truncate/ftruncate mutation: {events:?}"
+            );
+            // Only assert network events if python3 was present on the host.
+            if std::path::Path::new("/usr/bin/python3").exists() {
+                assert!(
+                    has(RawTraceKind::NetAttempt, "socket:af_inet"),
+                    "missing AF_INET socket attempt: {events:?}"
+                );
+                assert!(
+                    has(RawTraceKind::NetAttempt, "unix:abstract"),
+                    "missing abstract AF_UNIX attempt: {events:?}"
+                );
+                assert!(
+                    has(RawTraceKind::NetAttempt, "unix-path:")
+                        && has(RawTraceKind::NetAttempt, "local.sock"),
+                    "missing filesystem AF_UNIX attempt: {events:?}"
+                );
+            }
         }
     }
 }

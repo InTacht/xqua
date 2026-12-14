@@ -25,12 +25,14 @@ pub mod metadata;
 mod plan;
 mod profile;
 mod progress;
+mod quarantine;
 mod receipt;
 pub mod remote;
 mod rustc_args;
 mod script;
 mod shared;
 mod statcache;
+mod test_cache;
 mod test_run;
 #[cfg(test)]
 mod testkit;
@@ -38,7 +40,8 @@ mod uplift;
 
 pub use argv::{
     AffectedCheckTarget, AffectedFilter, AffectedTarget, AffectedTargetKind, CheckTargetKind,
-    EngineArgs, parse_engine_argv,
+    EngineArgs, GateTestCacheMode, ParsedTestFilter, parse_engine_argv,
+    parse_engine_argv_for_purpose, parse_libtest_filter, reject_gate_test_overrides,
 };
 pub use exec::{
     EngineRun, MAX_WHY_DETAILS, PreparedEngine, RerunReason, UnitReport, WhyRerunEntry, prepare,
@@ -48,14 +51,24 @@ pub use gc::{CleanAreaReport, CleanOptions, CleanReport, CleanScope, clean, pref
 pub use graph::UnitGraph;
 pub use metadata::{MetadataMode, MetadataOptions, run_metadata};
 pub use plan::{
-    EnginePlan, RootBin, UpliftedArtifact, enginekey, enginekey_for_workspace, plan, plan_with_cwd,
+    EnginePlan, RootBin, TestPolicyConfig, UpliftedArtifact, enginekey, enginekey_for_workspace,
+    plan, plan_with_cwd,
 };
 pub use progress::{
     ProgressLevel, ProgressMode, ProgressReporter, SyncProgressReporter, resolve_progress_level,
 };
+pub use quarantine::{
+    FlakeHistoryEvent, FlakeLedger, MAX_FAILING_NAMES, MAX_FLAKE_HISTORY_PER_SUITE,
+    MAX_QUARANTINE_ENTRIES_PER_WORKSPACE, QUARANTINE_KEY_DOMAIN, QUARANTINE_SCHEMA,
+    QuarantineClearReport, QuarantineEntryView, QuarantineListReport, SuiteFlakeEntry,
+    SuiteQuarantineState, quarantine_clear, quarantine_list,
+};
 pub use remote::*;
 pub use shared::{SharedPushItem, list_entries_for_push};
-pub use test_run::TestSummary;
+pub use test_cache::{
+    MAX_EVIDENCE_TEST_KEYS, TEST_RESULT_DOMAIN, TEST_RESULT_SCHEMA, TestResultRecord, TestSuiteKey,
+};
+pub use test_run::{TestCacheRoots, TestProofCounts, TestSuiteReport, TestSummary};
 
 /// Check, build, test, clippy, or rustc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

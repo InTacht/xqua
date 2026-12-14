@@ -274,6 +274,12 @@ impl CliMcpHandler {
                 "`lint`, `clippy`, and `dry_run` are only supported for op `fix`, not `{op}`"
             )));
         }
+        if op != "test" && (args.contains_key("no_test_cache") || args.contains_key("rerun_flaky"))
+        {
+            return Err(ToolCallError::InvalidParams(format!(
+                "`no_test_cache` and `rerun_flaky` are only supported for op `test`, not `{op}`"
+            )));
+        }
         let session = opt_str(args, "session");
         let explicit_cwd = opt_str(args, "cwd");
         let manifest_path = opt_str(args, "manifest_path");
@@ -284,6 +290,8 @@ impl CliMcpHandler {
         let affected = opt_bool(args, "affected").unwrap_or(false);
         let base = opt_str(args, "base");
         let no_run = opt_bool(args, "no_run").unwrap_or(false);
+        let no_test_cache = opt_bool(args, "no_test_cache").unwrap_or(false);
+        let rerun_flaky = opt_bool(args, "rerun_flaky").unwrap_or(false);
         let why_rerun = opt_bool(args, "why_rerun").unwrap_or(false);
         let via = opt_str(args, "via").unwrap_or_else(|| "native".to_string());
         let read_patch = match opt_str(args, "read_patch") {
@@ -415,6 +423,12 @@ impl CliMcpHandler {
         }
         if no_run {
             argv.push("--no-run".to_string());
+        }
+        if no_test_cache {
+            argv.push("--no-test-cache".to_string());
+        }
+        if rerun_flaky {
+            argv.push("--rerun-flaky".to_string());
         }
         if why_rerun {
             argv.push("--why-rerun".to_string());

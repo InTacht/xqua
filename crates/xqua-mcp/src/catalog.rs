@@ -437,6 +437,16 @@ const BUILD_PROPS: &[PropSpec] = &[
         required: false,
     },
     PropSpec {
+        name: "no_test_cache",
+        kind: PropKind::Bool,
+        required: false,
+    },
+    PropSpec {
+        name: "rerun_flaky",
+        kind: PropKind::Bool,
+        required: false,
+    },
+    PropSpec {
         name: "via",
         kind: PropKind::StrEnum(BUILD_VIA_ENUM),
         required: false,
@@ -913,6 +923,8 @@ const BUILD_OPS: &[OpDoc] = &[
             "affected",
             "base",
             "no_run",
+            "no_test_cache",
+            "rerun_flaky",
             "via",
             "read_patch",
             "why_rerun",
@@ -923,6 +935,8 @@ const BUILD_OPS: &[OpDoc] = &[
             ("via", "native"),
             ("affected", "false"),
             ("no_run", "false"),
+            ("no_test_cache", "false"),
+            ("rerun_flaky", "false"),
             ("detail", "compact"),
         ],
         notes: "exclude requires workspace=true; base requires affected=true; reserved flags in extra_args before -- return -32602.",
@@ -933,7 +947,7 @@ const BUILD_OPS: &[OpDoc] = &[
             "conformance.unsupported",
             "run.cwd_outside_session",
         ],
-        cli: "xqua test [--in <SESSION>] [--via cargo] [--affected] [--base <REF>] [-p <PKG>] [--workspace] [--exclude <PKG>] [--no-run] --json",
+        cli: "xqua test [--in <SESSION>] [--via cargo] [--affected] [--base <REF>] [-p <PKG>] [--workspace] [--exclude <PKG>] [--no-run] [--no-test-cache] [--rerun-flaky] --json",
     },
     OpDoc {
         op: "fix",
@@ -1581,6 +1595,14 @@ pub fn validate_tool_arguments(
         return Err("`why_rerun` is not supported for `xqua_build` op `fix`".to_string());
     }
 
+    if args.contains_key("no_test_cache") && tool == ToolName::XquaBuild && op != Some("test") {
+        return Err("`no_test_cache` is only supported for `xqua_build` op `test`".to_string());
+    }
+
+    if args.contains_key("rerun_flaky") && tool == ToolName::XquaBuild && op != Some("test") {
+        return Err("`rerun_flaky` is only supported for `xqua_build` op `test`".to_string());
+    }
+
     Ok(ValidatedCall { tool, op, detail })
 }
 
@@ -2088,7 +2110,7 @@ mod tests {
     const GOLDEN_TOOLS_LIST_BYTES: &str = concat!(
         r#"{"tools":[{"description":"Load full parameter docs, error codes, and CLI equivalents for any xqua tool or op.","inputSchema":{"additionalProperties":false,"properties":{"detail":{"enum":["compact","full"],"type":"string"},"op":{"type":"string"},"tool":{"enum":["xqua_discover","xqua_intel","xqua_build","xqua_fmt","xqua_session","xqua_gate","xqua_workspace"],"type":"string"}},"required":[],"type":"object"},"name":"xqua_discover"},"#,
         r#"{"description":"Offline Rust symbol index, symbol search, and affected-target impact analysis.","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"budget_bytes":{"maximum":65536,"minimum":1024,"type":"integer"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"file":{"type":"string"},"files":{"items":{"type":"string"},"type":"array"},"hops":{"maximum":2,"minimum":0,"type":"integer"},"include_tests":{"type":"boolean"},"kinds":{"items":{"type":"string"},"type":"array"},"limit":{"maximum":500,"minimum":1,"type":"integer"},"op":{"enum":["index","symbols","impact","context"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"public_only":{"type":"boolean"},"query":{"type":"string"},"rebuild":{"type":"boolean"},"rev":{"type":"string"},"session":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_intel"},"#,
-        r#"{"description":"Run native or --via cargo check, build, lint, clippy, test, or fix (with optional affected=true).","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"clippy":{"type":"boolean"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"dry_run":{"type":"boolean"},"exclude":{"items":{"type":"string"},"type":"array"},"extra_args":{"items":{"type":"string"},"type":"array"},"lint":{"type":"boolean"},"manifest_path":{"type":"string"},"no_run":{"type":"boolean"},"op":{"enum":["check","build","lint","clippy","test","fix"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"read_patch":{"enum":["auto","require","off"],"type":"string"},"release":{"type":"boolean"},"session":{"type":"string"},"via":{"enum":["native","cargo"],"type":"string"},"why_rerun":{"type":"boolean"},"workspace":{"type":"boolean"}},"required":["op"],"type":"object"},"name":"xqua_build"},"#,
+        r#"{"description":"Run native or --via cargo check, build, lint, clippy, test, or fix (with optional affected=true).","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"clippy":{"type":"boolean"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"dry_run":{"type":"boolean"},"exclude":{"items":{"type":"string"},"type":"array"},"extra_args":{"items":{"type":"string"},"type":"array"},"lint":{"type":"boolean"},"manifest_path":{"type":"string"},"no_run":{"type":"boolean"},"no_test_cache":{"type":"boolean"},"op":{"enum":["check","build","lint","clippy","test","fix"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"read_patch":{"enum":["auto","require","off"],"type":"string"},"release":{"type":"boolean"},"rerun_flaky":{"type":"boolean"},"session":{"type":"string"},"via":{"enum":["native","cargo"],"type":"string"},"why_rerun":{"type":"boolean"},"workspace":{"type":"boolean"}},"required":["op"],"type":"object"},"name":"xqua_build"},"#,
         r#"{"description":"Check or apply Rust formatting via cargo fmt (check=true read-only by default).","inputSchema":{"additionalProperties":false,"properties":{"all":{"type":"boolean"},"check":{"type":"boolean"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"session":{"type":"string"},"toolchain":{"type":"string"}},"required":[],"type":"object"},"name":"xqua_fmt"},"#,
         r#"{"description":"Manage xqua sessions: ls, status, new, open, snapshot, snapshots, restore, fork, stats, gate, land, reconcile, abandon, recover.","inputSchema":{"additionalProperties":false,"properties":{"base":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"fetch":{"type":"boolean"},"id":{"type":"string"},"kind":{"enum":["work","review"],"type":"string"},"label":{"type":"string"},"op":{"enum":["ls","status","new","open","snapshot","snapshots","restore","fork","stats","gate","land","reconcile","abandon","recover"],"type":"string"},"open":{"type":"boolean"},"repos":{"items":{"type":"string"},"type":"array"},"slug":{"type":"string"},"snapshot_id":{"type":"string"},"workspace":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_session"},"#,
         r#"{"description":"Run workspace-declared gates and inspect, verify, or approve sealed evidence.","inputSchema":{"additionalProperties":false,"properties":{"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"evidence_id":{"type":"string"},"from":{"type":"string"},"gate":{"type":"string"},"kind":{"type":"string"},"no_cache":{"type":"boolean"},"op":{"enum":["run","evidence_ls","evidence_show","evidence_verify","evidence_approve"],"type":"string"},"reviewer_session":{"type":"string"},"session":{"type":"string"},"sign_key":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_gate"},"#,
@@ -2602,5 +2624,36 @@ mod tests {
                 "expected invalid for {bad_sess:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_build_test_cache_and_rerun_flaky_validation() {
+        let mut valid = BTreeMap::new();
+        valid.insert("op".to_string(), json!("test"));
+        valid.insert("no_test_cache".to_string(), json!(true));
+        valid.insert("rerun_flaky".to_string(), json!(false));
+        let call = validate_tool_arguments(ToolName::XquaBuild, &valid).unwrap();
+        assert_eq!(call.op, Some("test"));
+
+        for key in ["no_test_cache", "rerun_flaky"] {
+            for non_test_op in ["check", "build", "lint", "clippy", "fix"] {
+                let mut bad = BTreeMap::new();
+                bad.insert("op".to_string(), json!(non_test_op));
+                bad.insert(key.to_string(), json!(true));
+                assert!(validate_tool_arguments(ToolName::XquaBuild, &bad).is_err());
+            }
+            let mut bad_type = BTreeMap::new();
+            bad_type.insert("op".to_string(), json!("test"));
+            bad_type.insert(key.to_string(), json!("true"));
+            assert!(validate_tool_arguments(ToolName::XquaBuild, &bad_type).is_err());
+        }
+
+        let mut disc = BTreeMap::new();
+        disc.insert("tool".to_string(), json!("xqua_build"));
+        disc.insert("op".to_string(), json!("test"));
+        let doc = handle_discover(&disc, DetailLevel::Full).unwrap();
+        let opt = doc["operation"]["optional_args"].as_array().unwrap();
+        assert!(opt.contains(&json!("no_test_cache")));
+        assert!(opt.contains(&json!("rerun_flaky")));
     }
 }

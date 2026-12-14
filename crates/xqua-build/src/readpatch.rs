@@ -28,6 +28,9 @@ pub const MAX_SYMLINK_DEPTH: usize = 40;
 pub const MAX_DIR_ENTRIES_HASH: usize = 65_536;
 /// Maximum deterministic sample paths recorded when `outside_root` triggers.
 pub const MAX_OUTSIDE_ROOT_SAMPLES: usize = 4;
+/// Maximum deterministic sample strings recorded per impurity flag (`unexpected_writes`,
+/// `network_attempts`, `nondet_probes`).
+pub const MAX_IMPURITY_SAMPLES: usize = 4;
 /// Domain separation prefix for `hash_dir_listing`.
 pub const READPATCH_DIR_DOMAIN: &str = "xqua/readpatch-dir/v1";
 /// Same-device racy window margin (1 s, matching `xqua-engine/src/clock.rs`).
@@ -40,6 +43,17 @@ const SYSTEM_TREES: &[&str] = &[
     "/var/run",
 ];
 const KERNEL_PSEUDO_FS: &[&str] = &["/proc", "/sys", "/dev"];
+const NONDET_HOST_PROBES: &[&str] = &[
+    "/etc/machine-id",
+    "/var/lib/dbus/machine-id",
+    "/etc/hostname",
+    "/proc/uptime",
+    "/proc/loadavg",
+    "/proc/stat",
+    "/proc/meminfo",
+    "/proc/sys/kernel/random/boot_id",
+    "/proc/sys/kernel/random/uuid",
+];
 
 /// Canonical observed input set for one traced execution.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +74,24 @@ pub struct ReadPatch {
     /// pre-spawn racy modification window.
     #[serde(default)]
     pub racy: bool,
+    /// True when a traced test mutated a path outside `allowed_rw_dirs` (excluding `/dev/null`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unexpected_writes: bool,
+    /// Up to `MAX_IMPURITY_SAMPLES` deterministic sample paths/reasons for `unexpected_writes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unexpected_write_samples: Vec<String>,
+    /// True when a traced test attempted non-local network activity or external/abstract Unix sockets.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network_attempts: bool,
+    /// Up to `MAX_IMPURITY_SAMPLES` deterministic sample targets for `network_attempts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_attempt_samples: Vec<String>,
+    /// True when a traced test probed nondeterministic host state or `io_uring`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nondet_probes: bool,
+    /// Up to `MAX_IMPURITY_SAMPLES` deterministic sample paths/reasons for `nondet_probes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nondet_probe_samples: Vec<String>,
 }
 
 /// One normalized observed filesystem fact relative to the action root.
@@ -171,6 +203,15 @@ pub struct NormalizeConfig<'a> {
     pub exclude_under_root: &'a [PathBuf],
     /// Additional allowed read-only external prefixes that do not trigger `outside_root`.
     pub allowed_external_ro: &'a [PathBuf],
+    /// Allowed read-write directories (e.g. `[scratch_dir, target_tmp]`) for test impurity sensing.
+    pub allowed_rw_dirs: &'a [&'a Path],
+    /// When `true` (compile/build actions), `$XQUA_HOME` is exempted from workspace and
+    /// external read tracking. When `false` (test suites), test accesses into non-exempt
+    /// `$XQUA_HOME` dirs set `outside_root = true`.
+    pub exempt_home_root: bool,
+    /// When `true` (test suites), classify `WriteMutation`, `NetAttempt`, `NondetProbe`,
+    /// and nondeterministic host probes into `ReadPatch` impurity flags.
+    pub sense_impurities: bool,
     /// Pre-spawn `Option<FileStat>` map for declared output ancestor directories
     /// under `root`: `Some(st)` when the directory existed before spawn, or
     /// `None` when a strict subdirectory ancestor (`!= "."`) did not yet exist.
@@ -336,10 +377,14 @@ pub fn materialize_read_patch(
     let home_prefixes = expand_prefixes(&[cfg.home_root]);
     let exclude_prefixes = expand_root_excludes(cfg.root, &canonical_root, cfg.exclude_under_root);
     let allowed_ro_prefixes = expand_allowed_ro(&canonical_root, cfg.allowed_external_ro);
+    let allowed_rw_prefixes = expand_prefixes(cfg.allowed_rw_dirs);
 
     let mut observed_symlinks: BTreeMap<String, (String, FileStat)> = BTreeMap::new();
     let mut observed_paths: BTreeMap<String, ObservedFlags> = BTreeMap::new();
     let mut outside_samples: BTreeSet<String> = BTreeSet::new();
+    let mut unexpected_write_samples: BTreeSet<String> = BTreeSet::new();
+    let mut network_attempt_samples: BTreeSet<String> = BTreeSet::new();
+    let mut nondet_probe_samples: BTreeSet<String> = BTreeSet::new();
 
     for event in events {
         match process_raw_event(
@@ -350,13 +395,24 @@ pub fn materialize_read_patch(
             &home_prefixes,
             &exclude_prefixes,
             &allowed_ro_prefixes,
+            &allowed_rw_prefixes,
+            cfg.exempt_home_root,
+            cfg.sense_impurities,
             &mut observed_symlinks,
             &mut observed_paths,
         ) {
-            Ok(sample) => {
-                if let Some(sample) = sample {
-                    outside_samples.insert(sample);
-                }
+            Ok(EventEffect::None) => {}
+            Ok(EventEffect::OutsideRoot(sample)) => {
+                outside_samples.insert(sample);
+            }
+            Ok(EventEffect::UnexpectedWrite(sample)) => {
+                unexpected_write_samples.insert(sample);
+            }
+            Ok(EventEffect::NetAttempt(sample)) => {
+                network_attempt_samples.insert(sample);
+            }
+            Ok(EventEffect::NondetProbe(sample)) => {
+                nondet_probe_samples.insert(sample);
             }
             Err(TruncateReason::NonUtf8Path) => {
                 return Ok(CapturedReadPatch {
@@ -504,6 +560,21 @@ pub fn materialize_read_patch(
         .into_iter()
         .take(MAX_OUTSIDE_ROOT_SAMPLES)
         .collect();
+    let unexpected_writes = !unexpected_write_samples.is_empty();
+    let unexpected_write_samples: Vec<String> = unexpected_write_samples
+        .into_iter()
+        .take(MAX_IMPURITY_SAMPLES)
+        .collect();
+    let network_attempts = !network_attempt_samples.is_empty();
+    let network_attempt_samples: Vec<String> = network_attempt_samples
+        .into_iter()
+        .take(MAX_IMPURITY_SAMPLES)
+        .collect();
+    let nondet_probes = !nondet_probe_samples.is_empty();
+    let nondet_probe_samples: Vec<String> = nondet_probe_samples
+        .into_iter()
+        .take(MAX_IMPURITY_SAMPLES)
+        .collect();
 
     Ok(CapturedReadPatch {
         status: ReadPatchStatus::Verified,
@@ -515,6 +586,12 @@ pub fn materialize_read_patch(
             outside_root,
             outside_root_samples,
             racy,
+            unexpected_writes,
+            unexpected_write_samples,
+            network_attempts,
+            network_attempt_samples,
+            nondet_probes,
+            nondet_probe_samples,
         }),
         detail: String::new(),
     })
@@ -522,6 +599,67 @@ pub fn materialize_read_patch(
 
 enum TruncateReason {
     NonUtf8Path,
+}
+
+enum EventEffect {
+    None,
+    OutsideRoot(String),
+    UnexpectedWrite(String),
+    NetAttempt(String),
+    NondetProbe(String),
+}
+
+fn resolve_symlinks_only(
+    raw_path: &Path,
+) -> std::result::Result<std::result::Result<PathBuf, String>, TruncateReason> {
+    let mut queue: VecDeque<PathStep> = raw_path.components().map(step_from_component).collect();
+    let mut cur = PathBuf::new();
+    let mut depth = 0usize;
+
+    while let Some(step) = queue.pop_front() {
+        match step {
+            PathStep::Prefix(prefix) => cur.push(prefix),
+            PathStep::Root => cur.push(std::path::MAIN_SEPARATOR.to_string()),
+            PathStep::Cur => {}
+            PathStep::Parent => {
+                cur.pop();
+            }
+            PathStep::Normal(name) => {
+                cur.push(&name);
+                if is_kernel_pseudo_fs(&cur)
+                    && !(cur == Path::new("/dev") && !queue.is_empty())
+                    && cur != Path::new("/dev/null")
+                {
+                    return Ok(Err(raw_path.to_string_lossy().into_owned()));
+                }
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        depth += 1;
+                        if depth > MAX_SYMLINK_DEPTH {
+                            return Ok(Err(format!("symlink_loop:{}", cur.display())));
+                        }
+                        let target = match std::fs::read_link(&cur) {
+                            Ok(t) => t,
+                            Err(_) => return Ok(Err(format!("readlink_err:{}", cur.display()))),
+                        };
+                        if target.is_absolute() {
+                            cur = PathBuf::new();
+                        } else {
+                            cur.pop();
+                        }
+                        for comp in target.components().rev() {
+                            queue.push_front(step_from_component(comp));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) if is_absent_io(&err) => {}
+                    Err(_) => return Ok(Err(format!("stat_err:{}", cur.display()))),
+                }
+            }
+        }
+    }
+
+    Ok(Ok(cur))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -533,17 +671,90 @@ fn process_raw_event(
     home_prefixes: &[PathBuf],
     exclude_prefixes: &[PathBuf],
     allowed_ro_prefixes: &[PathBuf],
+    allowed_rw_prefixes: &[PathBuf],
+    exempt_home_root: bool,
+    sense_impurities: bool,
     observed_symlinks: &mut BTreeMap<String, (String, FileStat)>,
     observed_paths: &mut BTreeMap<String, ObservedFlags>,
-) -> std::result::Result<Option<String>, TruncateReason> {
+) -> std::result::Result<EventEffect, TruncateReason> {
     if event.abs_path.is_empty() {
-        return Ok(None);
+        return Ok(EventEffect::None);
     }
+
+    match event.kind {
+        RawTraceKind::NetAttempt => {
+            if !sense_impurities {
+                return Ok(EventEffect::None);
+            }
+            if let Some(raw_sock) = event.abs_path.strip_prefix(b"unix-path:") {
+                let raw_path = xqua_os::simplify_windows_verbatim(
+                    bytes_to_path(raw_sock).ok_or(TruncateReason::NonUtf8Path)?,
+                );
+                if !raw_path.is_absolute() {
+                    return Ok(EventEffect::NetAttempt(format!(
+                        "unix:{}",
+                        raw_path.display()
+                    )));
+                }
+                let resolved = match resolve_symlinks_only(&raw_path)? {
+                    Ok(p) => p,
+                    Err(err_sample) => return Ok(EventEffect::NetAttempt(err_sample)),
+                };
+                if matches_any_prefix(&resolved, allowed_rw_prefixes) {
+                    return Ok(EventEffect::None);
+                }
+                return Ok(EventEffect::NetAttempt(format!(
+                    "unix:{}",
+                    resolved.display()
+                )));
+            }
+            let label = std::str::from_utf8(&event.abs_path)
+                .map_err(|_| TruncateReason::NonUtf8Path)?
+                .to_string();
+            return Ok(EventEffect::NetAttempt(label));
+        }
+        RawTraceKind::NondetProbe => {
+            if !sense_impurities {
+                return Ok(EventEffect::None);
+            }
+            let label = std::str::from_utf8(&event.abs_path)
+                .map_err(|_| TruncateReason::NonUtf8Path)?
+                .to_string();
+            return Ok(EventEffect::NondetProbe(label));
+        }
+        RawTraceKind::WriteMutation => {
+            if !sense_impurities {
+                return Ok(EventEffect::None);
+            }
+            let raw_path = xqua_os::simplify_windows_verbatim(
+                bytes_to_path(&event.abs_path).ok_or(TruncateReason::NonUtf8Path)?,
+            );
+            if !raw_path.is_absolute() {
+                return Ok(EventEffect::UnexpectedWrite(
+                    raw_path.to_string_lossy().into_owned(),
+                ));
+            }
+            let resolved = match resolve_symlinks_only(&raw_path)? {
+                Ok(p) => p,
+                Err(err_sample) => return Ok(EventEffect::UnexpectedWrite(err_sample)),
+            };
+            if resolved == Path::new("/dev/null")
+                || matches_any_prefix(&resolved, allowed_rw_prefixes)
+            {
+                return Ok(EventEffect::None);
+            }
+            return Ok(EventEffect::UnexpectedWrite(
+                resolved.to_string_lossy().into_owned(),
+            ));
+        }
+        RawTraceKind::Path | RawTraceKind::Dir | RawTraceKind::WriteCreate => {}
+    }
+
     let raw_path = xqua_os::simplify_windows_verbatim(
         bytes_to_path(&event.abs_path).ok_or(TruncateReason::NonUtf8Path)?,
     );
     if !raw_path.is_absolute() {
-        return Ok(None);
+        return Ok(EventEffect::None);
     }
 
     let mut queue: VecDeque<PathStep> = raw_path.components().map(step_from_component).collect();
@@ -560,8 +771,14 @@ fn process_raw_event(
             }
             PathStep::Normal(name) => {
                 cur.push(&name);
-                if is_kernel_pseudo_fs(&cur) && !path_is_inside(&cur, canonical_root) {
-                    return Ok(None);
+                if sense_impurities && is_nondet_host_probe(&cur) {
+                    return Ok(EventEffect::NondetProbe(cur.to_string_lossy().into_owned()));
+                }
+                if is_kernel_pseudo_fs(&cur)
+                    && !path_is_inside(&cur, canonical_root)
+                    && !(sense_impurities && is_nondet_probe_prefix(&cur))
+                {
+                    return Ok(EventEffect::None);
                 }
                 match std::fs::symlink_metadata(&cur) {
                     Ok(meta) if meta.file_type().is_symlink() => {
@@ -573,6 +790,7 @@ fn process_raw_event(
                                 scratch_prefixes,
                                 home_prefixes,
                                 exclude_prefixes,
+                                exempt_home_root,
                             )
                         {
                             let rel = cur
@@ -582,7 +800,11 @@ fn process_raw_event(
                                 rel_to_slash_utf8(rel).ok_or(TruncateReason::NonUtf8Path)?;
                             let target = match std::fs::read_link(&cur) {
                                 Ok(t) => t,
-                                Err(_) => return Ok(Some(format!("readlink_err:{rel_str}"))),
+                                Err(_) => {
+                                    return Ok(EventEffect::OutsideRoot(format!(
+                                        "readlink_err:{rel_str}"
+                                    )));
+                                }
                             };
                             let target_str = target.to_str().ok_or(TruncateReason::NonUtf8Path)?;
                             if let Ok(Some(st)) = file_stat(&cur) {
@@ -592,7 +814,9 @@ fn process_raw_event(
                             }
                             depth += 1;
                             if depth > MAX_SYMLINK_DEPTH {
-                                return Ok(Some(format!("symlink_loop:{rel_str}")));
+                                return Ok(EventEffect::OutsideRoot(format!(
+                                    "symlink_loop:{rel_str}"
+                                )));
                             }
                             if target.is_absolute() {
                                 cur = PathBuf::new();
@@ -605,12 +829,18 @@ fn process_raw_event(
                         } else {
                             depth += 1;
                             if depth > MAX_SYMLINK_DEPTH {
-                                return Ok(Some(format!("symlink_loop:{}", cur.display())));
+                                return Ok(EventEffect::OutsideRoot(format!(
+                                    "symlink_loop:{}",
+                                    cur.display()
+                                )));
                             }
                             let target = match std::fs::read_link(&cur) {
                                 Ok(t) => t,
                                 Err(_) => {
-                                    return Ok(Some(format!("readlink_err:{}", cur.display())));
+                                    return Ok(EventEffect::OutsideRoot(format!(
+                                        "readlink_err:{}",
+                                        cur.display()
+                                    )));
                                 }
                             };
                             if target.is_absolute() {
@@ -627,7 +857,10 @@ fn process_raw_event(
                     Err(err) if is_absent_io(&err) => {}
                     Err(_) => {
                         if path_is_inside(&cur, canonical_root) {
-                            return Ok(Some(format!("stat_err:{}", cur.display())));
+                            return Ok(EventEffect::OutsideRoot(format!(
+                                "stat_err:{}",
+                                cur.display()
+                            )));
                         }
                     }
                 }
@@ -642,8 +875,9 @@ fn process_raw_event(
             scratch_prefixes,
             home_prefixes,
             exclude_prefixes,
+            exempt_home_root,
         ) {
-            return Ok(None);
+            return Ok(EventEffect::None);
         }
         if event.kind == RawTraceKind::WriteCreate {
             let parent = cur.parent().unwrap_or(&cur);
@@ -654,6 +888,7 @@ fn process_raw_event(
                     scratch_prefixes,
                     home_prefixes,
                     exclude_prefixes,
+                    exempt_home_root,
                 )
             {
                 let parent_rel = parent
@@ -665,21 +900,26 @@ fn process_raw_event(
                     observed_paths.entry(parent_rel_str).or_default().path = true;
                 }
             }
-            return Ok(None);
+            return Ok(EventEffect::None);
         }
         let rel = cur
             .strip_prefix(canonical_root)
             .expect("cur starts with canonical_root");
         let rel_str = rel_to_slash_utf8(rel).ok_or(TruncateReason::NonUtf8Path)?;
         if observed_symlinks.contains_key(&rel_str) {
-            return Ok(None);
+            return Ok(EventEffect::None);
         }
         let entry = observed_paths.entry(rel_str).or_default();
         match event.kind {
             RawTraceKind::Path | RawTraceKind::WriteCreate => entry.path = true,
             RawTraceKind::Dir => entry.dir = true,
+            RawTraceKind::WriteMutation | RawTraceKind::NetAttempt | RawTraceKind::NondetProbe => {}
         }
-        return Ok(None);
+        return Ok(EventEffect::None);
+    }
+
+    if sense_impurities && is_nondet_host_probe(&cur) {
+        return Ok(EventEffect::NondetProbe(cur.to_string_lossy().into_owned()));
     }
 
     // Outside canonical_root: check ancestor exemption, scratch, home, allowed RO,
@@ -688,20 +928,21 @@ fn process_raw_event(
     if is_strict_ancestor(&cur, canonical_root)
         || is_strict_ancestor(&cur, lexical_root)
         || is_strict_ancestor_of_any(&cur, scratch_prefixes)
-        || is_strict_ancestor_of_any(&cur, home_prefixes)
+        || (exempt_home_root && is_strict_ancestor_of_any(&cur, home_prefixes))
         || is_strict_ancestor_of_any(&cur, allowed_ro_prefixes)
     {
-        return Ok(None);
+        return Ok(EventEffect::None);
     }
     if matches_any_prefix(&cur, scratch_prefixes)
-        || matches_any_prefix(&cur, home_prefixes)
+        || (exempt_home_root && matches_any_prefix(&cur, home_prefixes))
         || matches_any_prefix(&cur, allowed_ro_prefixes)
         || is_immutable_system_tree(&cur)
+        || is_absent_terminfo_probe(&cur)
     {
-        return Ok(None);
+        return Ok(EventEffect::None);
     }
 
-    Ok(Some(cur.to_string_lossy().into_owned()))
+    Ok(EventEffect::OutsideRoot(cur.to_string_lossy().into_owned()))
 }
 
 fn should_skip_inside_root(
@@ -710,13 +951,15 @@ fn should_skip_inside_root(
     scratch_prefixes: &[PathBuf],
     home_prefixes: &[PathBuf],
     exclude_prefixes: &[PathBuf],
+    exempt_home_root: bool,
 ) -> bool {
     if !matches_any_prefix(canonical_root, scratch_prefixes)
         && matches_any_prefix(resolved, scratch_prefixes)
     {
         return true;
     }
-    if !matches_any_prefix(canonical_root, home_prefixes)
+    if exempt_home_root
+        && !matches_any_prefix(canonical_root, home_prefixes)
         && matches_any_prefix(resolved, home_prefixes)
     {
         return true;
@@ -824,6 +1067,24 @@ where
         return Ok(ReadPatchVerification::Stale {
             reason: "racy_capture".to_string(),
             path: None,
+        });
+    }
+    if patch.unexpected_writes {
+        return Ok(ReadPatchVerification::Stale {
+            reason: "unexpected_writes".to_string(),
+            path: patch.unexpected_write_samples.first().cloned(),
+        });
+    }
+    if patch.network_attempts {
+        return Ok(ReadPatchVerification::Stale {
+            reason: "network_attempts".to_string(),
+            path: patch.network_attempt_samples.first().cloned(),
+        });
+    }
+    if patch.nondet_probes {
+        return Ok(ReadPatchVerification::Stale {
+            reason: "nondet_probes".to_string(),
+            path: patch.nondet_probe_samples.first().cloned(),
         });
     }
     let canonical_root = canonicalize_lenient(root);
@@ -1091,6 +1352,29 @@ fn is_kernel_pseudo_fs(path: &Path) -> bool {
         .any(|tree| path_is_inside(path, Path::new(tree)))
 }
 
+fn is_nondet_host_probe(path: &Path) -> bool {
+    NONDET_HOST_PROBES
+        .iter()
+        .any(|probe| path == Path::new(probe))
+}
+
+fn is_nondet_probe_prefix(path: &Path) -> bool {
+    NONDET_HOST_PROBES
+        .iter()
+        .any(|probe| is_strict_ancestor(path, Path::new(probe)))
+}
+
+fn is_absent_terminfo_probe(path: &Path) -> bool {
+    let mut prefix = PathBuf::new();
+    for comp in path.components() {
+        prefix.push(comp);
+        if comp == Component::Normal(OsStr::new(".terminfo")) {
+            return matches!(std::fs::symlink_metadata(&prefix), Err(ref e) if is_absent_io(e));
+        }
+    }
+    false
+}
+
 fn matches_any_prefix(path: &Path, prefixes: &[PathBuf]) -> bool {
     prefixes.iter().any(|prefix| path_is_inside(path, prefix))
 }
@@ -1256,6 +1540,9 @@ mod tests {
             home_root: home,
             exclude_under_root: excludes,
             allowed_external_ro: allowed,
+            allowed_rw_dirs: &[],
+            exempt_home_root: true,
+            sense_impurities: false,
             pre_output_parent_stats,
             t0,
         }
@@ -1949,6 +2236,12 @@ mod tests {
             outside_root: false,
             outside_root_samples: Vec::new(),
             racy: false,
+            unexpected_writes: false,
+            unexpected_write_samples: Vec::new(),
+            network_attempts: false,
+            network_attempt_samples: Vec::new(),
+            nondet_probes: false,
+            nondet_probe_samples: Vec::new(),
         };
         let mut called = false;
         let res = verify_read_patch(
@@ -2106,9 +2399,366 @@ mod tests {
             .collect();
         assert_eq!(ext_patch.outside_root_samples, expected_samples);
 
-        // Legacy v0.4.1 ReadPatch JSON without outside_root_samples deserializes cleanly.
+        // Legacy v0.4.1 ReadPatch JSON without outside_root_samples or impurity fields deserializes cleanly.
         let legacy = r#"{"v":1,"backend":"seccomp-trace-v1","entries":[],"outside_root":false,"racy":false}"#;
         let decoded: ReadPatch = serde_json::from_str(legacy).expect("legacy deser");
         assert!(decoded.outside_root_samples.is_empty());
+        assert!(!decoded.unexpected_writes);
+        assert!(decoded.unexpected_write_samples.is_empty());
+        assert!(!decoded.network_attempts);
+        assert!(decoded.network_attempt_samples.is_empty());
+        assert!(!decoded.nondet_probes);
+        assert!(decoded.nondet_probe_samples.is_empty());
+        assert!(!json_str.contains("unexpected_writes"));
+        assert!(!json_str.contains("network_attempts"));
+        assert!(!json_str.contains("nondet_probes"));
+    }
+
+    #[test]
+    fn test_impurity_sensing_writes_net_nondet_and_home_exemption() {
+        let dir = xqua_test_support::scratch("rp-impurities");
+        let ws = dir.join("ws");
+        let target_tmp = ws.join("target/tmp");
+        let home = dir.join("home");
+        let scratch = home.join("build/scratch/t1/tmp");
+        let ro_vendor = home.join("build/vendor");
+        fs::create_dir_all(&target_tmp).expect("target_tmp");
+        fs::create_dir_all(&scratch).expect("scratch");
+        fs::create_dir_all(&ro_vendor).expect("vendor");
+        fs::write(ws.join("data.txt"), b"ok").expect("data");
+        fs::write(ro_vendor.join("lib.rs"), b"// lib").expect("vendor lib");
+        let home_secret_dir = home.join("state");
+        fs::create_dir_all(&home_secret_dir).expect("home state");
+        fs::write(home_secret_dir.join("secret.json"), b"{}").expect("secret");
+        let t0 = clean_clock_for(&ws.join("data.txt"));
+        let empty = BTreeMap::new();
+        let rw_dirs = [scratch.as_path(), target_tmp.as_path()];
+        let excludes = [PathBuf::from("target/tmp")];
+        let allowed_ro = [ro_vendor.clone()];
+
+        let test_cfg = NormalizeConfig {
+            root: &ws,
+            scratch_dir: &scratch,
+            home_root: &home,
+            exclude_under_root: &excludes,
+            allowed_external_ro: &allowed_ro,
+            allowed_rw_dirs: &rw_dirs,
+            exempt_home_root: false,
+            sense_impurities: true,
+            pre_output_parent_stats: &empty,
+            t0,
+        };
+
+        // 1. Clean run: writes in scratch/target_tmp, /dev/null, allowed unix sock in scratch,
+        // allowed system/proc paths (/proc/self/maps, /proc/thread-self/stat, /etc/localtime,
+        // /etc/ld.so.cache, /dev/urandom, /dev/zero), and allowed_ro vendor read all stay clean.
+        let mut clean_events = vec![
+            RawTraceEvent {
+                kind: RawTraceKind::Path,
+                abs_path: ws
+                    .join("data.txt")
+                    .to_string_lossy()
+                    .into_owned()
+                    .into_bytes(),
+            },
+            RawTraceEvent {
+                kind: RawTraceKind::Path,
+                abs_path: ro_vendor
+                    .join("lib.rs")
+                    .to_string_lossy()
+                    .into_owned()
+                    .into_bytes(),
+            },
+            RawTraceEvent {
+                kind: RawTraceKind::WriteMutation,
+                abs_path: scratch
+                    .join("out.txt")
+                    .to_string_lossy()
+                    .into_owned()
+                    .into_bytes(),
+            },
+            RawTraceEvent {
+                kind: RawTraceKind::WriteMutation,
+                abs_path: target_tmp
+                    .join("it.txt")
+                    .to_string_lossy()
+                    .into_owned()
+                    .into_bytes(),
+            },
+            RawTraceEvent {
+                kind: RawTraceKind::NetAttempt,
+                abs_path: format!("unix-path:{}", scratch.join("ipc.sock").display()).into_bytes(),
+            },
+            RawTraceEvent {
+                kind: RawTraceKind::NetAttempt,
+                abs_path: format!("unix-path:{}", target_tmp.join("ipc2.sock").display())
+                    .into_bytes(),
+            },
+        ];
+        if cfg!(target_os = "linux") {
+            clean_events.extend([
+                RawTraceEvent {
+                    kind: RawTraceKind::WriteMutation,
+                    abs_path: b"/dev/null".to_vec(),
+                },
+                RawTraceEvent {
+                    kind: RawTraceKind::Path,
+                    abs_path: b"/proc/self/maps".to_vec(),
+                },
+                RawTraceEvent {
+                    kind: RawTraceKind::Path,
+                    abs_path: b"/proc/thread-self/stat".to_vec(),
+                },
+                RawTraceEvent {
+                    kind: RawTraceKind::Path,
+                    abs_path: b"/etc/ld.so.cache".to_vec(),
+                },
+                RawTraceEvent {
+                    kind: RawTraceKind::Path,
+                    abs_path: b"/etc/localtime".to_vec(),
+                },
+                RawTraceEvent {
+                    kind: RawTraceKind::Path,
+                    abs_path: b"/dev/urandom".to_vec(),
+                },
+                RawTraceEvent {
+                    kind: RawTraceKind::Path,
+                    abs_path: b"/dev/zero".to_vec(),
+                },
+            ]);
+        }
+        let clean = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: clean_events,
+            },
+            ReadPatchMode::Auto,
+            &test_cfg,
+        )
+        .expect("clean");
+        let clean_patch = clean.patch.expect("clean patch");
+        assert!(!clean_patch.outside_root);
+        assert!(!clean_patch.racy);
+        assert!(!clean_patch.unexpected_writes);
+        assert!(!clean_patch.network_attempts);
+        assert!(!clean_patch.nondet_probes);
+
+        // 2. Non-exempt home access sets outside_root = true when exempt_home_root == false.
+        let home_leak = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: vec![RawTraceEvent {
+                    kind: RawTraceKind::Path,
+                    abs_path: home_secret_dir
+                        .join("secret.json")
+                        .to_string_lossy()
+                        .into_owned()
+                        .into_bytes(),
+                }],
+            },
+            ReadPatchMode::Auto,
+            &test_cfg,
+        )
+        .expect("home_leak");
+        assert!(home_leak.patch.expect("home leak patch").outside_root);
+
+        // 2b. Absent external .terminfo probe is ignored, while existing .terminfo triggers outside_root.
+        let ext_terminfo = dir.join("user_home/.terminfo");
+        let absent_terminfo = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: vec![RawTraceEvent {
+                    kind: RawTraceKind::Path,
+                    abs_path: ext_terminfo
+                        .join("x/xterm-256color")
+                        .to_string_lossy()
+                        .into_owned()
+                        .into_bytes(),
+                }],
+            },
+            ReadPatchMode::Auto,
+            &test_cfg,
+        )
+        .expect("absent_terminfo");
+        assert!(
+            !absent_terminfo
+                .patch
+                .expect("absent terminfo patch")
+                .outside_root
+        );
+
+        fs::create_dir_all(ext_terminfo.join("x")).expect("create terminfo");
+        fs::write(ext_terminfo.join("x/xterm-256color"), b"data").expect("write terminfo");
+        let existing_terminfo = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: vec![RawTraceEvent {
+                    kind: RawTraceKind::Path,
+                    abs_path: ext_terminfo
+                        .join("x/xterm-256color")
+                        .to_string_lossy()
+                        .into_owned()
+                        .into_bytes(),
+                }],
+            },
+            ReadPatchMode::Auto,
+            &test_cfg,
+        )
+        .expect("existing_terminfo");
+        assert!(
+            existing_terminfo
+                .patch
+                .expect("existing terminfo patch")
+                .outside_root
+        );
+
+        // 3. Unexpected writes (workspace file + fd:<n>), network attempts (inet, abstract unix,
+        // outside unix path), and nondet probes (io_uring, and on Unix /proc/uptime,
+        // /etc/machine-id, /proc/sys/kernel/random/boot_id) all set flags and make
+        // verify_read_patch return Stale.
+        let mut impure_events = vec![
+            RawTraceEvent {
+                kind: RawTraceKind::WriteMutation,
+                abs_path: ws
+                    .join("dirty.txt")
+                    .to_string_lossy()
+                    .into_owned()
+                    .into_bytes(),
+            },
+            RawTraceEvent {
+                kind: RawTraceKind::WriteMutation,
+                abs_path: b"fd:7".to_vec(),
+            },
+            RawTraceEvent {
+                kind: RawTraceKind::NetAttempt,
+                abs_path: b"socket:af_inet".to_vec(),
+            },
+            RawTraceEvent {
+                kind: RawTraceKind::NetAttempt,
+                abs_path: b"unix:abstract".to_vec(),
+            },
+            RawTraceEvent {
+                kind: RawTraceKind::NetAttempt,
+                abs_path: format!("unix-path:{}", ws.join("escape.sock").display()).into_bytes(),
+            },
+            RawTraceEvent {
+                kind: RawTraceKind::NondetProbe,
+                abs_path: b"io_uring".to_vec(),
+            },
+        ];
+        if cfg!(target_os = "linux") {
+            impure_events.extend([
+                RawTraceEvent {
+                    kind: RawTraceKind::Path,
+                    abs_path: b"/proc/uptime".to_vec(),
+                },
+                RawTraceEvent {
+                    kind: RawTraceKind::Path,
+                    abs_path: b"/etc/machine-id".to_vec(),
+                },
+                RawTraceEvent {
+                    kind: RawTraceKind::Path,
+                    abs_path: b"/proc/sys/kernel/random/boot_id".to_vec(),
+                },
+            ]);
+        }
+        let impure = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: impure_events,
+            },
+            ReadPatchMode::Auto,
+            &test_cfg,
+        )
+        .expect("impure");
+        let impure_patch = impure.patch.expect("impure patch");
+        assert!(impure_patch.unexpected_writes);
+        assert!(
+            impure_patch
+                .unexpected_write_samples
+                .iter()
+                .any(|s| s == "fd:7")
+        );
+        assert!(impure_patch.network_attempts);
+        assert!(
+            impure_patch
+                .network_attempt_samples
+                .iter()
+                .any(|s| s == "socket:af_inet")
+        );
+        assert!(
+            impure_patch
+                .network_attempt_samples
+                .iter()
+                .any(|s| s == "unix:abstract")
+        );
+        assert!(
+            impure_patch
+                .network_attempt_samples
+                .iter()
+                .any(|s| s.starts_with("unix:") && s.contains("escape.sock"))
+        );
+        assert!(impure_patch.nondet_probes);
+        assert!(
+            impure_patch
+                .nondet_probe_samples
+                .iter()
+                .any(|s| s == "io_uring")
+        );
+        if cfg!(target_os = "linux") {
+            assert!(
+                impure_patch
+                    .nondet_probe_samples
+                    .iter()
+                    .any(|s| s == "/proc/uptime")
+            );
+            assert!(
+                impure_patch
+                    .nondet_probe_samples
+                    .iter()
+                    .any(|s| s == "/etc/machine-id")
+            );
+            assert!(
+                impure_patch
+                    .nondet_probe_samples
+                    .iter()
+                    .any(|s| s == "/proc/sys/kernel/random/boot_id")
+            );
+        }
+
+        assert_eq!(
+            verify_read_patch(&ws, &impure_patch, &mut |_| Ok(None), &mut |_| Ok(None))
+                .expect("verify"),
+            ReadPatchVerification::Stale {
+                reason: "unexpected_writes".to_string(),
+                path: impure_patch.unexpected_write_samples.first().cloned(),
+            }
+        );
+        let net_only = ReadPatch {
+            unexpected_writes: false,
+            unexpected_write_samples: Vec::new(),
+            ..impure_patch.clone()
+        };
+        assert_eq!(
+            verify_read_patch(&ws, &net_only, &mut |_| Ok(None), &mut |_| Ok(None))
+                .expect("verify"),
+            ReadPatchVerification::Stale {
+                reason: "network_attempts".to_string(),
+                path: net_only.network_attempt_samples.first().cloned(),
+            }
+        );
+        let nondet_only = ReadPatch {
+            network_attempts: false,
+            network_attempt_samples: Vec::new(),
+            ..net_only
+        };
+        assert_eq!(
+            verify_read_patch(&ws, &nondet_only, &mut |_| Ok(None), &mut |_| Ok(None))
+                .expect("verify"),
+            ReadPatchVerification::Stale {
+                reason: "nondet_probes".to_string(),
+                path: nondet_only.nondet_probe_samples.first().cloned(),
+            }
+        );
     }
 }

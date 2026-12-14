@@ -188,6 +188,41 @@ pub struct EphemeralRequest {
     pub stdio: EphemeralStdio,
 }
 
+/// One request to run a traced, sandboxed, slot-governed ephemeral process
+/// (e.g. a compiled test binary or `rustdoc --test` doctest).
+pub struct TracedEphemeralRequest {
+    /// Executable path.
+    pub program: PathBuf,
+    /// Full argv (`argv[0]` is passed as `arg0` on Unix).
+    pub argv: Vec<String>,
+    /// Working directory for the process.
+    pub workdir: PathBuf,
+    /// Complete environment for the process (never augmented with
+    /// `XQUA_IN_ACTION` or a scheduler-assigned `TMPDIR`).
+    pub env: BTreeMap<String, String>,
+    /// Optional cancellation handle.
+    pub cancel: Option<CancelToken>,
+    /// Live output consumer.
+    pub sink: Box<dyn Sink>,
+    /// Optional OS sandbox policy for this spawn.
+    pub sandbox: Option<SandboxPolicy>,
+    /// Standard I/O and process-group wiring.
+    pub stdio: EphemeralStdio,
+    /// Optional `ReadPatch` syscall tracing request.
+    pub trace: Option<TraceRequest>,
+}
+
+/// Captured result of a traced ephemeral execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TracedEphemeralOutcome {
+    /// Process exit/signal/cancel outcome, captured output, and sandbox label.
+    pub outcome: EphemeralOutcome,
+    /// Detailed sandbox status recorded at spawn.
+    pub sandbox_status: SandboxStatus,
+    /// Raw `XQT1` trace outcome (`Off`, `Captured`, `Untraced`, `Truncated`, or `Aborted`).
+    pub trace: TraceOutcome,
+}
+
 /// Captured result of an ephemeral execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EphemeralOutcome {
@@ -520,7 +555,10 @@ impl<'a> Scheduler<'a> {
                 sandbox: sandbox.clone(),
                 use_supervisor: true,
                 stdio: EphemeralStdio::PipedNullStdin,
-                trace: Some(TraceRequest { mode: read_patch }),
+                trace: Some(TraceRequest {
+                    mode: read_patch,
+                    sense_impurities: false,
+                }),
             },
             cancel,
             sink,
@@ -600,6 +638,9 @@ impl<'a> Scheduler<'a> {
                         home_root: home.root(),
                         exclude_under_root: &exclude_under_root,
                         allowed_external_ro: &allowed_ro,
+                        allowed_rw_dirs: &[],
+                        exempt_home_root: true,
+                        sense_impurities: false,
                         pre_output_parent_stats: &pre_output_parent_stats,
                         t0,
                     },
@@ -757,6 +798,100 @@ impl<'a> Scheduler<'a> {
                 request.sink,
             )?
             .outcome)
+    }
+
+    /// Run a non-cached, slot-governed ephemeral child process (such as a compiled
+    /// test binary or `rustdoc --test` doctest) with optional sandboxing and
+    /// `ReadPatch` syscall tracing after enforcing the write-ahead barrier.
+    pub fn run_ephemeral_traced(
+        &self,
+        request: TracedEphemeralRequest,
+    ) -> Result<TracedEphemeralOutcome> {
+        self.host.barrier()?;
+        let Some(invoked) = request.argv.first() else {
+            return Err(Error::operational(
+                "run.spawn",
+                "an ephemeral execution needs a non-empty argv",
+            ));
+        };
+        let cancelled_outcome = |sandbox: &Option<SandboxPolicy>| TracedEphemeralOutcome {
+            outcome: EphemeralOutcome {
+                outcome: ProcessOutcome::Cancelled,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                duration_ms: 0,
+                sandbox: if sandbox.is_none() {
+                    "off".to_string()
+                } else {
+                    "cancelled".to_string()
+                },
+            },
+            sandbox_status: SandboxStatus::Off,
+            trace: TraceOutcome::Off,
+        };
+        if request
+            .cancel
+            .as_ref()
+            .is_some_and(CancelToken::is_cancelled)
+        {
+            return Ok(cancelled_outcome(&request.sandbox));
+        }
+        if request
+            .trace
+            .is_some_and(|req| req.mode == ReadPatchMode::Require)
+            && !self.read_patch_supported()
+        {
+            return Err(Error::operational(
+                "readpatch.unsupported",
+                "read-patch require cannot trace on this host/scheduler; pass --read-patch auto or --read-patch off",
+            ));
+        }
+        let slot = match request.cancel.as_ref() {
+            Some(token) => match self.acquire_slot_until(Some(token))? {
+                Some(slot) => slot,
+                None => return Ok(cancelled_outcome(&request.sandbox)),
+            },
+            None => {
+                let home = self.home.renew_lock_deadline(self.host.clock.mono_ns());
+                self.acquire_slot(home.lock_deadline_ns())?
+            }
+        };
+        let trace_active = request
+            .trace
+            .is_some_and(|req| req.mode != ReadPatchMode::Off);
+        let collected = self.spawn_and_collect(
+            SpawnParams {
+                tool_path: &request.program,
+                invoked,
+                argv: &request.argv,
+                cwd: &request.workdir,
+                env: &request.env,
+                inherit: &[],
+                sandbox: request.sandbox,
+                use_supervisor: trace_active,
+                stdio: request.stdio,
+                trace: request.trace,
+            },
+            request.cancel,
+            request.sink,
+        );
+        drop(slot);
+        let collected = collected?;
+        if let TraceOutcome::SetupError {
+            kind,
+            errno,
+            ref reason,
+        } = collected.trace
+        {
+            return Err(map_trace_setup_error(kind, errno, reason));
+        }
+        Ok(TracedEphemeralOutcome {
+            outcome: collected.outcome,
+            sandbox_status: collected.sandbox,
+            trace: collected.trace,
+        })
     }
 
     fn read_patch_supported(&self) -> bool {
@@ -1069,15 +1204,18 @@ impl<'a> Scheduler<'a> {
                     None
                     | Some(TraceRequest {
                         mode: ReadPatchMode::Off,
+                        ..
                     }) => TraceHandle::off(),
                     Some(TraceRequest {
                         mode: ReadPatchMode::Auto,
+                        ..
                     }) => TraceHandle::immediate(TraceOutcome::Untraced {
                         backend: ReadPatchBackend::Unsupported,
                         reason: "no supervisor configured".to_string(),
                     }),
                     Some(TraceRequest {
                         mode: ReadPatchMode::Require,
+                        ..
                     }) => TraceHandle::immediate(TraceOutcome::SetupError {
                         kind: TraceSetupErrorKind::Unsupported,
                         errno: 0,
@@ -1327,7 +1465,13 @@ fn non_exited_read_patch_fields(
 
 fn map_spawn(error: std::io::Error) -> Error {
     let message = error.to_string();
-    if error.kind() == std::io::ErrorKind::Unsupported || message.contains("sandbox.unsupported") {
+    if let Some(rest) = message.strip_prefix("readpatch.unsupported:") {
+        Error::operational("readpatch.unsupported", rest.trim().to_string())
+    } else if message.contains("readpatch.unsupported:") {
+        Error::operational("readpatch.unsupported", message)
+    } else if error.kind() == std::io::ErrorKind::Unsupported
+        || message.contains("sandbox.unsupported")
+    {
         Error::operational(
             "sandbox.unsupported",
             "OS sandbox cannot enforce the requested policy",
@@ -2392,5 +2536,137 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn test_map_spawn_preserves_readpatch_unsupported() {
+        let rp_err = map_spawn(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "readpatch.unsupported: seccomp-trace-v1 is only supported on Linux x86_64/aarch64",
+        ));
+        assert_eq!(rp_err.code, "readpatch.unsupported");
+
+        let sb_err = map_spawn(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "sandbox unsupported",
+        ));
+        assert_eq!(sb_err.code, "sandbox.unsupported");
+    }
+
+    #[test]
+    fn test_run_ephemeral_traced_slot_cancel_env_and_trace() {
+        let (dir, home, _spec) = test_home_and_spec("sched-eph-traced", "echo ok");
+        let host = Host::real();
+        let sh = crate::action::resolve_tool("sh", &std::env::var("PATH").unwrap_or_default())
+            .expect("sh")
+            .tool_path;
+
+        // 1. Require without supervisor fails closed with readpatch.unsupported.
+        let sched = Scheduler::new(&home, &host, test_budget());
+        let err = sched
+            .run_ephemeral_traced(TracedEphemeralRequest {
+                program: sh.clone(),
+                argv: vec!["sh".into(), "-c".into(), "echo ok".into()],
+                workdir: dir.clone(),
+                env: default_env(&BTreeMap::new()),
+                cancel: None,
+                sink: Box::new(NullSink),
+                sandbox: None,
+                stdio: EphemeralStdio::PipedNullStdin,
+                trace: Some(TraceRequest {
+                    mode: ReadPatchMode::Require,
+                    sense_impurities: true,
+                }),
+            })
+            .expect_err("require without supervisor must fail");
+        assert_eq!(err.code, "readpatch.unsupported");
+
+        // 2. Auto without supervisor takes and releases rank 35, preserves env, returns Untraced.
+        let mut child_env = default_env(&BTreeMap::new());
+        child_env.insert("TMPDIR".to_string(), "/custom/test-tmp".to_string());
+        let floor = xqua_os::rank_floor(35);
+        let out = sched
+            .run_ephemeral_traced(TracedEphemeralRequest {
+                program: sh.clone(),
+                argv: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "printf '%s|%s' \"${XQUA_IN_ACTION:-unset}\" \"${TMPDIR:-unset}\"".into(),
+                ],
+                workdir: dir.clone(),
+                env: child_env,
+                cancel: Some(CancelToken::new()),
+                sink: Box::new(NullSink),
+                sandbox: None,
+                stdio: EphemeralStdio::PipedNullStdin,
+                trace: Some(TraceRequest {
+                    mode: ReadPatchMode::Auto,
+                    sense_impurities: true,
+                }),
+            })
+            .expect("run_ephemeral_traced auto");
+        assert_eq!(floor.taken(), vec![35]);
+        drop(floor);
+        assert_eq!(out.outcome.outcome, ProcessOutcome::Exited { exit: 0 });
+        assert_eq!(
+            String::from_utf8_lossy(&out.outcome.stdout),
+            "unset|/custom/test-tmp"
+        );
+        assert!(matches!(
+            out.trace,
+            TraceOutcome::Untraced {
+                backend: ReadPatchBackend::Unsupported,
+                ..
+            }
+        ));
+
+        // 3. Slot held on another thread + CancelToken cancels slot wait cleanly without spawning.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let slot_path = home.path("run/slots/0.lock");
+        let holder_fs = host.fs;
+        std::thread::scope(|s| {
+            let slot_path_ref = &slot_path;
+            let h = s.spawn(move || {
+                let slot_lock =
+                    xqua_os::try_lock_with(holder_fs, slot_path_ref, LockMode::Exclusive)
+                        .expect("try lock")
+                        .expect("slot 0 free after run_ephemeral_traced");
+                locked_tx.send(()).expect("send locked");
+                let _ = release_rx.recv();
+                drop(slot_lock);
+            });
+            locked_rx.recv().expect("recv locked");
+
+            let cancel = CancelToken::new();
+            let canceller = cancel.clone();
+            let marker = dir.join("must-not-run");
+            let killer = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(30));
+                canceller.cancel();
+            });
+            let cancelled = sched
+                .run_ephemeral_traced(TracedEphemeralRequest {
+                    program: sh,
+                    argv: vec![
+                        "sh".into(),
+                        "-c".into(),
+                        format!("touch {}", marker.display()),
+                    ],
+                    workdir: dir,
+                    env: default_env(&BTreeMap::new()),
+                    cancel: Some(cancel),
+                    sink: Box::new(NullSink),
+                    sandbox: None,
+                    stdio: EphemeralStdio::PipedNullStdin,
+                    trace: None,
+                })
+                .expect("cancelled slot wait");
+            killer.join().expect("killer");
+            let _ = release_tx.send(());
+            h.join().expect("holder");
+            assert_eq!(cancelled.outcome.outcome, ProcessOutcome::Cancelled);
+            assert!(!marker.exists(), "cancelled slot wait must not spawn");
+        });
     }
 }

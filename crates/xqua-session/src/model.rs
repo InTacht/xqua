@@ -676,11 +676,11 @@ pub struct BuildStats {
 }
 
 /// Test execution metrics in `SessionStats`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TestStats {
     /// Executed test runs (excluding `--no-run` and compile-only failures).
     pub runs: u64,
-    /// Total test suites executed.
+    /// Total test suites across runs.
     pub suites: u64,
     /// Passed tests.
     pub passed: u64,
@@ -692,6 +692,16 @@ pub struct TestStats {
     pub doctests_passed: u64,
     /// Failed doctests.
     pub doctests_failed: u64,
+    /// Test suites executed live.
+    pub suites_executed: u64,
+    /// Test suites replayed from verified cache records.
+    pub suites_replayed_verified: u64,
+    /// Test suites pruned by filter or affected selection.
+    pub suites_pruned: u64,
+    /// Quarantined test suites executed uncached.
+    pub suites_quarantined: u64,
+    /// Test cache hit rate in integer parts per million (`0..=1_000_000`).
+    pub test_cache_hit_rate_ppm: u32,
 }
 
 /// Evidence metrics in `SessionStats`.

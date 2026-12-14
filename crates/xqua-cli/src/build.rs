@@ -715,6 +715,9 @@ pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Valu
         if let Some(mode) = cli.read_patch {
             engine.set_read_patch(mode);
         }
+        if engine.quarantine_list() || engine.quarantine_clear().is_some() {
+            return run_quarantine_cmd(home, host, cli, &engine);
+        }
         if cli.affected {
             return run_engine_affected(home, host, cli, &mut engine);
         }
@@ -813,6 +816,223 @@ pub struct EngineDone {
     pub affected_proof: Option<AffectedProofMeta>,
 }
 
+pub(crate) fn resolve_workspace_for_policy(
+    home: &Home,
+    host: &Host<'_>,
+    context: Option<&Context>,
+    policy_dir: &Path,
+) -> Result<Option<xqua_workspace::Workspace>> {
+    let workspaces = xqua_workspace::Workspaces::new(home, host);
+    if let Some(ctx) = context
+        && let Some(rec) = &ctx.session
+        && !rec.workspace.is_empty()
+    {
+        return Ok(Some(workspaces.load(&rec.workspace)?));
+    }
+    workspaces.find_nearest(policy_dir)
+}
+
+fn apply_dev_filter_prune(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    cwd: &Path,
+    args: &mut xqua_engine::EngineArgs,
+) -> Result<()> {
+    if args.mode() != xqua_engine::Mode::Test || has_no_run_flag(args) || args.no_test_prune() {
+        return Ok(());
+    }
+    let config = home.config(host)?;
+    let policy_dir_buf = args
+        .manifest_path()
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf);
+    let policy_dir = policy_dir_buf.as_deref().unwrap_or(cwd);
+    let ws_policy = resolve_workspace_for_policy(home, host, Some(context), policy_dir)?;
+    let filter_prune = ws_policy
+        .as_ref()
+        .and_then(|ws| ws.test.filter_prune)
+        .unwrap_or(config.test.filter_prune);
+    if !filter_prune {
+        return Ok(());
+    }
+    let parsed_filter = xqua_engine::parse_libtest_filter(args);
+    if (parsed_filter.filters.is_empty() && parsed_filter.skips.is_empty())
+        || parsed_filter.list_only
+        || parsed_filter.unknown_flag
+    {
+        return Ok(());
+    }
+    let start_dir = args.manifest_path().unwrap_or(cwd);
+    if let Some((pruned_targets, pruned_doctests)) =
+        compute_filter_prune(home, host, start_dir, &parsed_filter)?
+    {
+        args.set_filter_prune(pruned_targets, pruned_doctests);
+    }
+    Ok(())
+}
+
+fn has_no_run_flag(args: &xqua_engine::EngineArgs) -> bool {
+    args.argv()
+        .iter()
+        .take_while(|t| t.as_str() != "--")
+        .any(|t| t == "--no-run")
+}
+
+fn compute_filter_prune(
+    home: &Home,
+    host: &Host<'_>,
+    start_dir: &Path,
+    parsed: &xqua_engine::ParsedTestFilter,
+) -> Result<Option<(BTreeSet<xqua_engine::AffectedTarget>, BTreeSet<String>)>> {
+    let Ok((_, root_manifest)) = xqua_eco_rust::manifest::discover_root(host, Some(start_dir))
+    else {
+        return Ok(None);
+    };
+    let Ok(ws) = xqua_eco_rust::manifest::load_workspace(host, &root_manifest) else {
+        return Ok(None);
+    };
+    let mut candidates = Vec::new();
+    for member in &ws.members {
+        let Ok(manifest) = xqua_eco_rust::build_manifest::parse_build_manifest(
+            host,
+            &member.manifest_path,
+            Some(&ws),
+        ) else {
+            return Ok(None);
+        };
+        if let Some(lib) = &manifest.lib {
+            if lib.test {
+                candidates.push(xqua_intel::PruneCandidateTarget {
+                    pkg: manifest.name.clone(),
+                    kind: xqua_intel::PruneTargetKind::Lib,
+                    name: lib.name.clone(),
+                    harness: lib.harness,
+                });
+            }
+            if lib.doctest
+                && !lib.proc_macro
+                && lib
+                    .crate_types
+                    .iter()
+                    .any(|ct| matches!(ct.as_str(), "lib" | "rlib" | "dylib"))
+            {
+                candidates.push(xqua_intel::PruneCandidateTarget {
+                    pkg: manifest.name.clone(),
+                    kind: xqua_intel::PruneTargetKind::Doctest,
+                    name: lib.name.clone(),
+                    harness: true,
+                });
+            }
+        }
+        for bin in &manifest.bins {
+            if bin.test {
+                candidates.push(xqua_intel::PruneCandidateTarget {
+                    pkg: manifest.name.clone(),
+                    kind: xqua_intel::PruneTargetKind::Bin,
+                    name: bin.name.clone(),
+                    harness: bin.harness,
+                });
+            }
+        }
+        for test in &manifest.tests {
+            candidates.push(xqua_intel::PruneCandidateTarget {
+                pkg: manifest.name.clone(),
+                kind: xqua_intel::PruneTargetKind::Test,
+                name: test.name.clone(),
+                harness: test.harness,
+            });
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let req = xqua_intel::TestFilterPruneRequest {
+        filters: parsed.filters.clone(),
+        exact: parsed.exact,
+        skips: parsed.skips.clone(),
+        list_only: parsed.list_only,
+        unknown_flag: parsed.unknown_flag,
+        include_doctests: true,
+        candidates,
+    };
+    let plan = xqua_intel::prune_test_targets_for_filter(home, host, start_dir, &req)?;
+    let mut pruned_targets = BTreeSet::new();
+    let mut pruned_doctests = BTreeSet::new();
+    for target in plan.pruned_targets {
+        let kind = match target.kind {
+            xqua_intel::PruneTargetKind::Lib => xqua_engine::AffectedTargetKind::Lib,
+            xqua_intel::PruneTargetKind::Bin => xqua_engine::AffectedTargetKind::Bin,
+            xqua_intel::PruneTargetKind::Test => xqua_engine::AffectedTargetKind::Test,
+            xqua_intel::PruneTargetKind::Doctest => {
+                pruned_doctests.insert(target.pkg.clone());
+                xqua_engine::AffectedTargetKind::Doctest
+            }
+        };
+        pruned_targets.insert(xqua_engine::AffectedTarget {
+            package: target.pkg,
+            kind,
+            name: target.name,
+        });
+    }
+    Ok(Some((pruned_targets, pruned_doctests)))
+}
+
+fn run_quarantine_cmd(
+    home: &Home,
+    host: &Host<'_>,
+    cli: &BridgeCli,
+    engine: &xqua_engine::EngineArgs,
+) -> Result<(Value, i32)> {
+    let cwd = effective_cwd(cli)?;
+    let (context, canon_mp) = resolve_context_for_manifest(
+        home,
+        host,
+        cli.input.as_deref(),
+        &cwd,
+        engine.manifest_path(),
+    )?;
+    let policy_dir_buf = canon_mp
+        .as_deref()
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf);
+    let policy_dir = policy_dir_buf.as_deref().unwrap_or(&cwd);
+    let start_dir = canon_mp.as_deref().unwrap_or(&cwd);
+    let ws_policy = resolve_workspace_for_policy(home, host, Some(&context), policy_dir)?;
+    let ws_root = if context.session.is_some() {
+        let bound = canon_simplified(host, &context.worktree);
+        match xqua_eco_rust::manifest::discover_root_bounded(host, Some(start_dir), Some(&bound)) {
+            Ok((root, _)) => root,
+            Err(err) => match ws_policy.as_ref() {
+                Some(ws) => ws.root.clone(),
+                None => return Err(err),
+            },
+        }
+    } else {
+        match xqua_eco_rust::manifest::discover_root(host, Some(start_dir)) {
+            Ok((root, _)) => root,
+            Err(err) => match ws_policy.as_ref() {
+                Some(ws) => ws.root.clone(),
+                None => return Err(err),
+            },
+        }
+    };
+    let pinned: BTreeSet<String> = ws_policy
+        .as_ref()
+        .map(|ws| ws.test.quarantine.iter().cloned().collect())
+        .unwrap_or_default();
+    if let Some(target) = engine.quarantine_clear() {
+        let report = xqua_engine::quarantine_clear(host, home, &ws_root, &pinned, target)?;
+        let data = serde_json::to_value(&report)
+            .map_err(|e| Error::operational("test.quarantine_encode", e.to_string()))?;
+        return Ok((data, 0));
+    }
+    let report = xqua_engine::quarantine_list(host, home, &ws_root, &pinned)?;
+    let data = serde_json::to_value(&report)
+        .map_err(|e| Error::operational("test.quarantine_encode", e.to_string()))?;
+    Ok((data, 0))
+}
+
 /// Result of a native engine build invoked by `xqua exec` or `xqua xtask`.
 pub struct ExecBuild {
     /// The engine run details.
@@ -847,14 +1067,10 @@ pub fn execute_engine_with_opts(
     }
     let (ctx, canon_mp) =
         build_context_for_manifest(home, host, context, purpose, cwd, args.manifest_path())?;
-    let mut effective_args;
-    let args = if let Some(mp) = &canon_mp {
-        effective_args = args.clone();
+    let mut effective_args = args.clone();
+    if let Some(mp) = &canon_mp {
         effective_args.set_manifest_path(mp.clone());
-        &effective_args
-    } else {
-        args
-    };
+    }
     let policy_dir_buf = canon_mp
         .as_deref()
         .and_then(|p| p.parent())
@@ -863,6 +1079,13 @@ pub fn execute_engine_with_opts(
     let root = ctx.root.clone();
     let cas = Cas::new(home, host);
     let config = home.config(host)?;
+    let ws_policy = resolve_workspace_for_policy(home, host, Some(context), policy_dir)?;
+    if let Some(ws) = &ws_policy {
+        let resolved_test = ws.test.resolve(&config.test);
+        effective_args.set_test_config_override(resolved_test);
+        effective_args.set_pinned_quarantine(ws.test.quarantine.iter().cloned().collect());
+    }
+    let args = &effective_args;
     let remote_resolved = crate::remote::resolve_remote(
         home,
         host,
@@ -974,8 +1197,10 @@ pub fn execute_engine_with_opts(
     let cas = Cas::new(home, host);
     let events = EventLog::new(home, host);
     prepared.set_json_output(json);
+    let remote_adapter = remote_store.clone();
     if let Some(remote_store) = remote_store {
-        prepared.set_remote(remote_store);
+        prepared.set_remote(remote_store.clone());
+        prepared.set_remote_actions(remote_store);
     }
     emit_engine_notes(&events, host, &actor, &subject, prepared.take_notes());
     let inputs = match (inputs, hashed) {
@@ -1014,6 +1239,23 @@ pub fn execute_engine_with_opts(
     // The build may have outlasted `--lock-timeout`; it bounds each wait.
     let home = &home.renew_lock_deadline(host.clock.mono_ns());
     let events = EventLog::new(home, host);
+    if let Some(ref adapter) = remote_adapter {
+        for (code, message) in adapter.take_warnings() {
+            let kind = if code == "remote.hash_mismatch" || code == "remote.corrupt" {
+                "remote.hash_mismatch"
+            } else {
+                "remote.degraded"
+            };
+            let _ = emit_engine_event(
+                &events,
+                host,
+                kind,
+                actor.clone(),
+                subject.clone(),
+                json!({"enginekey": enginekey, "code": code, "message": message}),
+            );
+        }
+    }
     // A successful dev run batches the receipt, build.completed, run notes,
     // and evidence into one journal append in `run_engine`.
     let batch = purpose == Purpose::Dev && host.deferred().is_some() && run.exit == 0;
@@ -1111,25 +1353,14 @@ fn emit_engine_notes(
     }
 }
 
-fn engine_proof_summary(argv: &[String], done: &EngineDone) -> VerificationSummary {
+pub(crate) fn engine_proof_summary(argv: &[String], done: &EngineDone) -> VerificationSummary {
     let run = &done.run;
     let sub = argv.get(1).map(String::as_str).unwrap_or("build");
     let mut executed = Vec::new();
     if run.executed > 0 {
         executed.push(format!("engine:{sub}:executed={}", run.executed));
     }
-    if let Some(t) = &run.tests
-        && !t.no_run
-    {
-        executed.push(format!(
-            "tests:suites={},passed={},failed={},doctests={}/{}",
-            t.suites,
-            t.passed,
-            t.failed,
-            t.doctests_passed,
-            t.doctests_passed + t.doctests_failed
-        ));
-    }
+    let test_counts = run.tests.as_ref().map(|t| t.proof_counts());
     let mut replayed_verified = Vec::new();
     if run.fresh > 0 {
         replayed_verified.push(format!("engine:fresh_slots={}", run.fresh));
@@ -1141,6 +1372,31 @@ fn engine_proof_summary(argv: &[String], done: &EngineDone) -> VerificationSumma
         && remote.hits > 0
     {
         replayed_verified.push(format!("engine:remote_shared_hits={}", remote.hits));
+    }
+    if let (Some(t), Some(counts)) = (&run.tests, test_counts)
+        && !t.no_run
+    {
+        if counts.suites_executed > 0 || t.doctests_executed > 0 {
+            executed.push(format!(
+                "tests:suites={},passed={},failed={},doctests={}/{}",
+                counts.suites_executed,
+                counts.exec_passed,
+                counts.exec_failed,
+                counts.doc_exec_passed,
+                counts.doc_exec_total,
+            ));
+        }
+        let all_replayed_verified = t
+            .suite_reports
+            .iter()
+            .filter(|r| r.status == "replayed_verified")
+            .all(|r| r.read_patch_status == "verified");
+        if (t.suites_replayed > 0 || t.doctests_replayed > 0) && all_replayed_verified {
+            replayed_verified.push(format!(
+                "tests:replayed_verified:suites={},passed={},doctests={}",
+                counts.suites_replayed, counts.replayed_passed, counts.doc_replayed_passed,
+            ));
+        }
     }
     let mut assumptions = vec![
         format!("sandbox:{}", run.sandbox),
@@ -1180,6 +1436,29 @@ fn engine_proof_summary(argv: &[String], done: &EngineDone) -> VerificationSumma
         if t.ignored > 0 {
             unverified.push(format!("tests:ignored={}", t.ignored));
         }
+        if let Some(counts) = test_counts {
+            if counts.untraced_suites > 0 {
+                unverified.push(format!("tests:untraced_suites={}", counts.untraced_suites));
+            }
+            if counts.impure_suites > 0 {
+                unverified.push(format!("tests:impure_suites={}", counts.impure_suites));
+            }
+        }
+        if t.suites_quarantined > 0 {
+            unverified.push(format!("tests:quarantined={}", t.suites_quarantined));
+        }
+        if t.quarantined_failed > 0 {
+            unverified.push(format!("tests:quarantined_failed={}", t.quarantined_failed));
+        }
+        if t.flaky_suites > 0 {
+            unverified.push(format!("tests:flaky={}", t.flaky_suites));
+        }
+        if t.suites_pruned > 0 && done.affected_proof.is_none() {
+            unverified.push(format!("tests:pruned_by_filter={}", t.suites_pruned));
+        }
+    }
+    if run.test_witness_cap_exceeded() {
+        unverified.push("test_witness_cap_exceeded".to_string());
     }
     if !xqua_os::is_enforced_sandbox_label(&run.sandbox) {
         unverified.push("sandbox:unenforced".to_string());
@@ -1189,6 +1468,8 @@ fn engine_proof_summary(argv: &[String], done: &EngineDone) -> VerificationSumma
     }
     if run.read_patch_untraced > 0 {
         unverified.push(format!("readpatch:unverified={}", run.read_patch_untraced));
+    } else if test_counts.is_some_and(|c| c.untraced_suites > 0) && run.read_patch_mode != "off" {
+        unverified.push("readpatch:unverified".to_string());
     }
     if run.read_patch_truncated > 0 {
         unverified.push(format!("readpatch:truncated={}", run.read_patch_truncated));
@@ -1286,6 +1567,18 @@ fn action_body(
                 && let Some(map) = value.as_object_mut()
             {
                 map.insert("tests".to_string(), json!(tests));
+            }
+            if let Some(roots) = run.test_cache_roots()
+                && (!roots.records.is_empty() || !roots.blobs.is_empty())
+                && let Some(map) = value.as_object_mut()
+            {
+                map.insert(
+                    "test_cache_roots".to_string(),
+                    json!({
+                        "records": roots.records,
+                        "blobs": roots.blobs,
+                    }),
+                );
             }
             if run.external_path_deps > 0
                 && let Some(map) = value.as_object_mut()
@@ -1612,20 +1905,17 @@ fn run_engine(
     let cwd = effective_cwd(cli)?;
     let (context, canon_mp) =
         resolve_context_for_manifest(home, host, cli.input.as_deref(), &cwd, args.manifest_path())?;
-    let mut effective_args;
-    let args = if let Some(mp) = canon_mp {
-        effective_args = args.clone();
+    let mut effective_args = args.clone();
+    if let Some(mp) = canon_mp {
         effective_args.set_manifest_path(mp);
-        &effective_args
-    } else {
-        args
-    };
+    }
+    apply_dev_filter_prune(home, host, &context, &cwd, &mut effective_args)?;
     let sandbox_mode = home.config(host)?.build_sandbox;
     let built = run_engine_exec_with_opts(
         home,
         host,
         &context,
-        args,
+        &effective_args,
         cli.json,
         sandbox_mode,
         &cwd,
@@ -1929,6 +2219,7 @@ fn run_engine_affected(
     }
 
     let sandbox_mode = home.config(host)?.build_sandbox;
+    apply_dev_filter_prune(home, host, &context, &cwd, args)?;
     let affected_proof = AffectedProofMeta {
         base_commit: impact.base_commit.clone().unwrap_or_default(),
         widened: impact.widened.as_str().to_string(),

@@ -174,6 +174,14 @@ fn lock_rank(path: &Path) -> Option<u8> {
     {
         return Some(35);
     }
+    // rank 37: state/test-quarantine/<ws_key>.lock
+    if name.strip_suffix(".lock").is_some_and(|s| !s.is_empty())
+        && path
+            .parent()
+            .is_some_and(|parent| parent.ends_with("state/test-quarantine"))
+    {
+        return Some(37);
+    }
     // rank 40: registry/locks/root/<name>.lock
     if path
         .parent()
@@ -766,5 +774,75 @@ mod tests {
             lock_rank(Path::new("/x/registry/locks/other/fetch-0123.lock")),
             None
         );
+    }
+
+    #[test]
+    fn test_lock_rank_mapping_and_order_test_quarantine() {
+        assert_eq!(
+            lock_rank(Path::new("/x/state/test-quarantine/0123456789abcdef.lock")),
+            Some(37)
+        );
+        assert_eq!(
+            lock_rank(Path::new("/x/state/test-quarantine/0123456789abcdef.json")),
+            None
+        );
+        assert_eq!(lock_rank(Path::new("/x/state/test-quarantine/.lock")), None);
+        assert_eq!(
+            lock_rank(Path::new("/x/other/test-quarantine/abc.lock")),
+            None
+        );
+        assert_eq!(lock_rank(Path::new("/x/state/test-quarantine")), None);
+
+        let dir = xqua_test_support::scratch("quarantine-lock-order");
+        let slot = dir.join("run/slots/0.lock");
+        let quarantine = dir.join("state/test-quarantine/ws01.lock");
+        let root_lock = dir.join("registry/locks/root/fetch.lock");
+        let fs = crate::RealFs;
+        let clock = crate::RealClock;
+
+        // Ascending 35 -> 37 -> 40 succeeds.
+        let g35 = super::lock_with(&fs, &slot, crate::seam::LockMode::Exclusive, None, &clock)
+            .expect("rank 35");
+        let g37 = super::try_lock_with(&fs, &quarantine, crate::seam::LockMode::Exclusive)
+            .expect("rank 37 after 35")
+            .expect("uncontended");
+        let g40 = super::try_lock_with(&fs, &root_lock, crate::seam::LockMode::Exclusive)
+            .expect("rank 40 after 37")
+            .expect("uncontended");
+        drop(g40);
+        drop(g37);
+        drop(g35);
+
+        // Descending 37 -> 35 fails with lock.order.
+        let g37 = super::lock_with(
+            &fs,
+            &quarantine,
+            crate::seam::LockMode::Exclusive,
+            None,
+            &clock,
+        )
+        .expect("rank 37");
+        let err = super::try_lock_with(&fs, &slot, crate::seam::LockMode::Exclusive)
+            .err()
+            .expect("rank 35 after 37 must fail");
+        assert_eq!(err.code, "lock.order");
+        assert_eq!(err.exit, crate::EXIT_INVARIANT);
+        drop(g37);
+
+        // Descending 40 -> 37 fails with lock.order.
+        let g40 = super::lock_with(
+            &fs,
+            &root_lock,
+            crate::seam::LockMode::Exclusive,
+            None,
+            &clock,
+        )
+        .expect("rank 40");
+        let err = super::try_lock_with(&fs, &quarantine, crate::seam::LockMode::Exclusive)
+            .err()
+            .expect("rank 37 after 40 must fail");
+        assert_eq!(err.code, "lock.order");
+        assert_eq!(err.exit, crate::EXIT_INVARIANT);
+        drop(g40);
     }
 }

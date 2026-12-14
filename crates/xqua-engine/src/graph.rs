@@ -243,6 +243,7 @@ pub struct UnitGraph {
     pub(crate) doctests: Vec<DoctestPlan>,
     pub(crate) test_bin_deps: BTreeSet<usize>,
     pub(crate) selected: Vec<usize>,
+    pub(crate) pruned_suite_ids: Vec<String>,
 }
 
 impl UnitGraph {
@@ -255,6 +256,7 @@ impl UnitGraph {
             doctests: Vec::new(),
             test_bin_deps: BTreeSet::new(),
             selected: Vec::new(),
+            pruned_suite_ids: Vec::new(),
         }
     }
 
@@ -662,6 +664,19 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
         || args.all_targets;
     let mut pre_roots = Vec::new();
     let mut pre_doctests = Vec::new();
+    let mut pruned_suite_ids = Vec::new();
+    let filter_prune_targets = args.mode == Mode::Test
+        && !args.no_run
+        && !args.no_test_prune
+        && !args.pruned_targets.is_empty();
+    let is_pruned = |pkg_name: &str, kind: AffectedTargetKind, name: &str| -> bool {
+        filter_prune_targets
+            && args.pruned_targets.contains(&AffectedTarget {
+                package: pkg_name.to_string(),
+                kind,
+                name: name.to_string(),
+            })
+    };
     if inputs.mode == Mode::Rustc {
         let mut candidates = Vec::new();
         for &pkg in inputs.selected {
@@ -831,7 +846,11 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                                     &lib.name,
                                 )
                             {
-                                pre_roots.push(builder.lib_test_unit(pkg, mode)?);
+                                if is_pruned(&manifest.name, AffectedTargetKind::Lib, &lib.name) {
+                                    pruned_suite_ids.push(format!("{}::lib", manifest.name));
+                                } else {
+                                    pre_roots.push(builder.lib_test_unit(pkg, mode)?);
+                                }
                             }
                             if lib.doctest
                                 && packages[pkg].has_rust_linkable_lib()
@@ -853,7 +872,18 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                                     &manifest.bins[index].name,
                                 )
                             {
-                                pre_roots.push(builder.bin_test_unit(pkg, index, mode)?);
+                                if is_pruned(
+                                    &manifest.name,
+                                    AffectedTargetKind::Bin,
+                                    &manifest.bins[index].name,
+                                ) {
+                                    pruned_suite_ids.push(format!(
+                                        "{}::bin:{}",
+                                        manifest.name, manifest.bins[index].name
+                                    ));
+                                } else {
+                                    pre_roots.push(builder.bin_test_unit(pkg, index, mode)?);
+                                }
                             }
                         }
                         for &index in &active_tests {
@@ -862,12 +892,23 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                                 AffectedTargetKind::Test,
                                 &manifest.tests[index].name,
                             ) {
-                                pre_roots.push(builder.test_unit(
-                                    pkg,
-                                    index,
-                                    mode,
-                                    &active_bins,
-                                )?);
+                                if is_pruned(
+                                    &manifest.name,
+                                    AffectedTargetKind::Test,
+                                    &manifest.tests[index].name,
+                                ) {
+                                    pruned_suite_ids.push(format!(
+                                        "{}::test:{}",
+                                        manifest.name, manifest.tests[index].name
+                                    ));
+                                } else {
+                                    pre_roots.push(builder.test_unit(
+                                        pkg,
+                                        index,
+                                        mode,
+                                        &active_bins,
+                                    )?);
+                                }
                             }
                         }
                     } else if args.doc {
@@ -893,7 +934,11 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                                 &lib.name,
                             )
                         {
-                            pre_roots.push(builder.lib_test_unit(pkg, mode)?);
+                            if is_pruned(&manifest.name, AffectedTargetKind::Lib, &lib.name) {
+                                pruned_suite_ids.push(format!("{}::lib", manifest.name));
+                            } else {
+                                pre_roots.push(builder.lib_test_unit(pkg, mode)?);
+                            }
                         }
                         for &index in &active_bins {
                             let bin_selected = args.bins
@@ -907,7 +952,18 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                                     &manifest.bins[index].name,
                                 )
                             {
-                                pre_roots.push(builder.bin_test_unit(pkg, index, mode)?);
+                                if is_pruned(
+                                    &manifest.name,
+                                    AffectedTargetKind::Bin,
+                                    &manifest.bins[index].name,
+                                ) {
+                                    pruned_suite_ids.push(format!(
+                                        "{}::bin:{}",
+                                        manifest.name, manifest.bins[index].name
+                                    ));
+                                } else {
+                                    pre_roots.push(builder.bin_test_unit(pkg, index, mode)?);
+                                }
                             }
                         }
                         for &index in &active_tests {
@@ -920,12 +976,23 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                                     &manifest.tests[index].name,
                                 )
                             {
-                                pre_roots.push(builder.test_unit(
-                                    pkg,
-                                    index,
-                                    mode,
-                                    &active_bins,
-                                )?);
+                                if is_pruned(
+                                    &manifest.name,
+                                    AffectedTargetKind::Test,
+                                    &manifest.tests[index].name,
+                                ) {
+                                    pruned_suite_ids.push(format!(
+                                        "{}::test:{}",
+                                        manifest.name, manifest.tests[index].name
+                                    ));
+                                } else {
+                                    pre_roots.push(builder.test_unit(
+                                        pkg,
+                                        index,
+                                        mode,
+                                        &active_bins,
+                                    )?);
+                                }
                             }
                         }
                     }
@@ -933,7 +1000,11 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                     if let Some(lib) = &manifest.lib {
                         pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
                         if lib.test {
-                            pre_roots.push(builder.lib_test_unit(pkg, mode)?);
+                            if is_pruned(&manifest.name, AffectedTargetKind::Lib, &lib.name) {
+                                pruned_suite_ids.push(format!("{}::lib", manifest.name));
+                            } else {
+                                pre_roots.push(builder.lib_test_unit(pkg, mode)?);
+                            }
                         }
                         if lib.doctest && packages[pkg].has_rust_linkable_lib() {
                             pre_doctests.push(builder.doctest_plan(pkg)?);
@@ -942,11 +1013,33 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                     for &index in &active_bins {
                         pre_roots.push(builder.bin_unit(pkg, index, mode)?);
                         if manifest.bins[index].test {
-                            pre_roots.push(builder.bin_test_unit(pkg, index, mode)?);
+                            if is_pruned(
+                                &manifest.name,
+                                AffectedTargetKind::Bin,
+                                &manifest.bins[index].name,
+                            ) {
+                                pruned_suite_ids.push(format!(
+                                    "{}::bin:{}",
+                                    manifest.name, manifest.bins[index].name
+                                ));
+                            } else {
+                                pre_roots.push(builder.bin_test_unit(pkg, index, mode)?);
+                            }
                         }
                     }
                     for &index in &active_tests {
-                        pre_roots.push(builder.test_unit(pkg, index, mode, &active_bins)?);
+                        if is_pruned(
+                            &manifest.name,
+                            AffectedTargetKind::Test,
+                            &manifest.tests[index].name,
+                        ) {
+                            pruned_suite_ids.push(format!(
+                                "{}::test:{}",
+                                manifest.name, manifest.tests[index].name
+                            ));
+                        } else {
+                            pre_roots.push(builder.test_unit(pkg, index, mode, &active_bins)?);
+                        }
                     }
                 } else if args.doc {
                     if let Some(lib) = &manifest.lib
@@ -964,9 +1057,14 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                         pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
                     }
                     if (args.lib || args.tests || args.all_targets)
-                        && manifest.lib.as_ref().is_some_and(|l| l.test)
+                        && let Some(lib) = &manifest.lib
+                        && lib.test
                     {
-                        pre_roots.push(builder.lib_test_unit(pkg, mode)?);
+                        if is_pruned(&manifest.name, AffectedTargetKind::Lib, &lib.name) {
+                            pruned_suite_ids.push(format!("{}::lib", manifest.name));
+                        } else {
+                            pre_roots.push(builder.lib_test_unit(pkg, mode)?);
+                        }
                     }
                     for &index in &active_bins {
                         let bin_selected = args.bins
@@ -976,7 +1074,18 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                             pre_roots.push(builder.bin_unit(pkg, index, mode)?);
                         }
                         if (bin_selected || args.tests) && manifest.bins[index].test {
-                            pre_roots.push(builder.bin_test_unit(pkg, index, mode)?);
+                            if is_pruned(
+                                &manifest.name,
+                                AffectedTargetKind::Bin,
+                                &manifest.bins[index].name,
+                            ) {
+                                pruned_suite_ids.push(format!(
+                                    "{}::bin:{}",
+                                    manifest.name, manifest.bins[index].name
+                                ));
+                            } else {
+                                pre_roots.push(builder.bin_test_unit(pkg, index, mode)?);
+                            }
                         }
                     }
                     for &index in &active_tests {
@@ -984,7 +1093,23 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                             || args.all_targets
                             || args.test.contains(&manifest.tests[index].name)
                         {
-                            pre_roots.push(builder.test_unit(pkg, index, mode, &active_bins)?);
+                            if is_pruned(
+                                &manifest.name,
+                                AffectedTargetKind::Test,
+                                &manifest.tests[index].name,
+                            ) {
+                                pruned_suite_ids.push(format!(
+                                    "{}::test:{}",
+                                    manifest.name, manifest.tests[index].name
+                                ));
+                            } else {
+                                pre_roots.push(builder.test_unit(
+                                    pkg,
+                                    index,
+                                    mode,
+                                    &active_bins,
+                                )?);
+                            }
                         }
                     }
                 }
@@ -1110,6 +1235,7 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
         pre_doctests,
         &test_bin_deps,
         inputs,
+        pruned_suite_ids,
     )
 }
 
@@ -1761,6 +1887,7 @@ fn share(
     pre_doctests: Vec<PreDoctest>,
     pre_test_bin_deps: &BTreeSet<usize>,
     inputs: &BuildInputs<'_>,
+    pruned_suite_ids: Vec<String>,
 ) -> Result<UnitGraph> {
     let heights = pre_heights(&pre)?;
     let mut visit: Vec<usize> = (0..pre.len()).collect();
@@ -1869,6 +1996,7 @@ fn share(
         doctests,
         test_bin_deps,
         selected: inputs.selected.to_vec(),
+        pruned_suite_ids,
     };
     sort_deps(&mut graph);
     validate_extern_deps(&graph)?;
@@ -3904,6 +4032,67 @@ mod tests {
         assert_ne!(
             rustc_g.units[r_lib].metadata, build_g.units[b_lib].metadata,
             "root metadata must differ when crate_type_override/extra_rustc_args are set"
+        );
+    }
+
+    #[test]
+    fn test_filter_prune_skips_pruned_test_targets() {
+        let mut kit = Kit::new("filter-prune-graph");
+        kit.pkg(
+            "app",
+            true,
+            "[[test]]\nname = \"it_a\"\npath = \"tests/it_a.rs\"\n\
+             [[test]]\nname = \"it_b\"\npath = \"tests/it_b.rs\"\n",
+            &[
+                ("src/lib.rs", ""),
+                ("src/main.rs", "fn main() {}\n"),
+                ("tests/it_a.rs", ""),
+                ("tests/it_b.rs", ""),
+            ],
+        );
+        let mut args = crate::parse_engine_argv(&[
+            "xqua".into(),
+            "test".into(),
+            "-p".into(),
+            "app".into(),
+            "--".into(),
+            "only_b".into(),
+        ])
+        .unwrap()
+        .unwrap();
+        let mut pruned = BTreeSet::new();
+        pruned.insert(AffectedTarget {
+            package: "app".into(),
+            kind: AffectedTargetKind::Lib,
+            name: "app".into(),
+        });
+        pruned.insert(AffectedTarget {
+            package: "app".into(),
+            kind: AffectedTargetKind::Bin,
+            name: "app".into(),
+        });
+        pruned.insert(AffectedTarget {
+            package: "app".into(),
+            kind: AffectedTargetKind::Test,
+            name: "it_a".into(),
+        });
+        args.set_filter_prune(pruned, BTreeSet::new());
+
+        let (g, _) = testkit::graph_args(
+            kit.load(),
+            &["app"],
+            &Profiles::default(),
+            ProfileName::Test,
+            &args,
+        )
+        .unwrap();
+        assert!(units_of(&g, "app", Target::LibTest).is_empty());
+        assert!(units_of(&g, "app", Target::BinTest(0)).is_empty());
+        assert!(units_of(&g, "app", Target::Test(0)).is_empty());
+        assert_eq!(units_of(&g, "app", Target::Test(1)).len(), 1);
+        assert_eq!(
+            g.pruned_suite_ids,
+            vec!["app::lib", "app::bin:app", "app::test:it_a"]
         );
     }
 }

@@ -162,7 +162,8 @@ impl SysChild {
                 "an action needs a non-empty argv",
             ));
         }
-        let trace_mode = spec.trace.map(|TraceRequest { mode }| mode);
+        let trace_mode = spec.trace.map(|TraceRequest { mode, .. }| mode);
+        let sense_impurities = spec.trace.is_some_and(|req| req.sense_impurities);
         #[cfg(not(all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
@@ -237,6 +238,7 @@ impl SysChild {
                 None => "-1".to_string(),
             };
             let fg_flag = if foreground { "1" } else { "0" };
+            let impurity_flag = if sense_impurities { "1" } else { "0" };
             command
                 .arg(super::trace::SUPERVISE_TRACE_FLAG)
                 .arg(fd.to_string())
@@ -244,6 +246,7 @@ impl SysChild {
                 .arg(ll_fd_arg)
                 .arg(mode.as_str())
                 .arg(fg_flag)
+                .arg(impurity_flag)
                 .arg(&spec.argv[0])
                 .arg(spec.tool_path)
                 .args(&spec.argv[1..]);

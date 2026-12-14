@@ -538,6 +538,11 @@ fn stats_output(stats: &SessionStats) -> Output {
             "ignored": stats.tests.ignored,
             "doctests_passed": stats.tests.doctests_passed,
             "doctests_failed": stats.tests.doctests_failed,
+            "suites_executed": stats.tests.suites_executed,
+            "suites_replayed_verified": stats.tests.suites_replayed_verified,
+            "suites_pruned": stats.tests.suites_pruned,
+            "suites_quarantined": stats.tests.suites_quarantined,
+            "test_cache_hit_rate_ppm": stats.tests.test_cache_hit_rate_ppm,
         },
         "evidence": {
             "total": stats.evidence.total,
@@ -554,7 +559,7 @@ fn stats_output(stats: &SessionStats) -> Output {
         "session={} slug={} state={} repos={}\n\
          snapshots: count={} unique_blobs={} overlay_bytes={}\n\
          builds: runs={} ok={} fail={} units={} exec={} fresh={} shared_hits={} hit_rate_ppm={} duration_ms={}\n\
-         tests: runs={} suites={} passed={} failed={} ignored={} doctests={}/{}\n\
+         tests: runs={} suites={} executed={} replayed_verified={} pruned={} quarantined={} hit_rate_ppm={} passed={} failed={} ignored={} doctests={}/{}\n\
          evidence: total={} actions={} gates={} approvals={} signed={}\n\
          events: total={}",
         stats.session.id,
@@ -575,6 +580,11 @@ fn stats_output(stats: &SessionStats) -> Output {
         stats.builds.total_duration_ms,
         stats.tests.runs,
         stats.tests.suites,
+        stats.tests.suites_executed,
+        stats.tests.suites_replayed_verified,
+        stats.tests.suites_pruned,
+        stats.tests.suites_quarantined,
+        stats.tests.test_cache_hit_rate_ppm,
         stats.tests.passed,
         stats.tests.failed,
         stats.tests.ignored,

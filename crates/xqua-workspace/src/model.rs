@@ -30,6 +30,127 @@ pub struct Workspace {
     pub build: BuildConfig,
     /// Remote CAS configuration declared under `[remote]`.
     pub remote: RemoteWorkspaceConfig,
+    /// Test configuration declared under `[test]`.
+    pub test: WorkspaceTestSpec,
+    /// Workspace-wide gate test-cache policy declared under `[gates].test_cache`.
+    pub gates_test_cache: GateTestCachePolicy,
+}
+
+/// Test-result cache policy for gate execution (`[gates].test_cache` and `[[gates.checks]].test_cache`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateTestCachePolicy {
+    /// Forbid replaying cached test results in gates (default).
+    #[default]
+    Off,
+    /// Allow replaying only verified hermetic test records (`read_patch = "verified"`, `net_enforced = true`).
+    VerifiedOnly,
+}
+
+impl GateTestCachePolicy {
+    /// Canonical lowercase spelling (`"off"` or `"verified_only"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::VerifiedOnly => "verified_only",
+        }
+    }
+
+    /// Parse `"off"` or `"verified_only"`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "off" => Some(Self::Off),
+            "verified_only" => Some(Self::VerifiedOnly),
+            _ => None,
+        }
+    }
+}
+
+/// Workspace-wide `[test]` configuration declared in `xqua.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct WorkspaceTestSpec {
+    /// Optional test result caching mode override.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_test_cache_mode"
+    )]
+    pub cache: Option<xqua_home::TestCacheMode>,
+    /// Optional test execution sandbox posture override.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_test_sandbox_mode"
+    )]
+    pub sandbox: Option<xqua_home::TestSandboxMode>,
+    /// Optional environment isolation policy override.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_test_env_isolation"
+    )]
+    pub env_isolation: Option<xqua_home::TestEnvIsolation>,
+    /// Additional caller environment variable names forwarded in `strict` mode (Dev only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_allowlist: Vec<String>,
+    /// Optional network allowance override in sandboxed test runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<bool>,
+    /// Optional strict read-only workspace mount override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strict_ro_workspace: Option<bool>,
+    /// Optional `-- <filter>` binary/doctest pruning override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter_prune: Option<bool>,
+    /// Optional flake detection mode override.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_flake_detect_mode"
+    )]
+    pub flake_detect: Option<xqua_home::FlakeDetectMode>,
+    /// Optional explicit retry count (`0..=5`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flake_retries: Option<u32>,
+    /// Optional auto-quarantine threshold (`1..=20`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quarantine_threshold: Option<u32>,
+    /// Optional auto-quarantine TTL in seconds (`0..=31_536_000`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quarantine_ttl_secs: Option<u64>,
+    /// Optional quarantine enforcement mode (`strict` or `warn`).
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_quarantine_mode"
+    )]
+    pub quarantine_mode: Option<xqua_home::QuarantineMode>,
+    /// Declarative quarantined suite identifiers (`pkg::kind:name`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quarantine: Vec<String>,
+}
+
+impl WorkspaceTestSpec {
+    /// Merge workspace `[test]` overrides over a home `TestConfig` baseline.
+    pub fn resolve(&self, base: &xqua_home::TestConfig) -> xqua_home::TestConfig {
+        let mut env_allowlist = base.env_allowlist.clone();
+        for key in &self.env_allowlist {
+            if !env_allowlist.iter().any(|existing| existing == key) {
+                env_allowlist.push(key.clone());
+            }
+        }
+        xqua_home::TestConfig {
+            cache: self.cache.unwrap_or(base.cache),
+            sandbox: self.sandbox.unwrap_or(base.sandbox),
+            env_isolation: self.env_isolation.unwrap_or(base.env_isolation),
+            env_allowlist,
+            network: self.network.unwrap_or(base.network),
+            strict_ro_workspace: self.strict_ro_workspace.unwrap_or(base.strict_ro_workspace),
+            filter_prune: self.filter_prune.unwrap_or(base.filter_prune),
+            flake_detect: self.flake_detect.unwrap_or(base.flake_detect),
+            flake_retries: self.flake_retries.or(base.flake_retries),
+            quarantine_threshold: self
+                .quarantine_threshold
+                .unwrap_or(base.quarantine_threshold),
+            quarantine_ttl_secs: self.quarantine_ttl_secs.unwrap_or(base.quarantine_ttl_secs),
+            quarantine_mode: self.quarantine_mode.unwrap_or(base.quarantine_mode),
+        }
+    }
 }
 
 /// Workspace-wide `[build]` configuration declared in `xqua.toml`.
@@ -99,6 +220,15 @@ impl Workspace {
     /// Every declared check name.
     pub fn gate_names(&self) -> Vec<String> {
         self.gates.iter().map(|gate| gate.name.clone()).collect()
+    }
+
+    /// Effective test-result cache policy for `check_name`: check-level
+    /// `[[gates.checks]].test_cache` overrides `[gates].test_cache`, which
+    /// defaults to `GateTestCachePolicy::Off`.
+    pub fn effective_test_cache(&self, check_name: &str) -> GateTestCachePolicy {
+        self.gate(check_name)
+            .and_then(|gate| gate.test_cache)
+            .unwrap_or(self.gates_test_cache)
     }
 }
 
@@ -201,6 +331,16 @@ pub struct GateSpec {
         serialize_with = "serialize_opt_read_patch_mode"
     )]
     pub read_patch: Option<ReadPatchMode>,
+    /// Optional test-result cache policy override for this gate check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_cache: Option<GateTestCachePolicy>,
+    /// Allow this gate check to execute when quarantined suites exist. Default false.
+    #[serde(skip_serializing_if = "is_false")]
+    pub allow_quarantined: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn serialize_sandbox_mode<S: Serializer>(
@@ -222,6 +362,56 @@ fn serialize_opt_read_patch_mode<S: Serializer>(
 
 fn serialize_opt_remote_mode<S: Serializer>(
     mode: &Option<xqua_home::RemoteMode>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match mode {
+        Some(mode) => serializer.serialize_str(mode.as_str()),
+        None => serializer.serialize_none(),
+    }
+}
+
+fn serialize_opt_test_cache_mode<S: Serializer>(
+    mode: &Option<xqua_home::TestCacheMode>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match mode {
+        Some(mode) => serializer.serialize_str(mode.as_str()),
+        None => serializer.serialize_none(),
+    }
+}
+
+fn serialize_opt_test_sandbox_mode<S: Serializer>(
+    mode: &Option<xqua_home::TestSandboxMode>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match mode {
+        Some(mode) => serializer.serialize_str(mode.as_str()),
+        None => serializer.serialize_none(),
+    }
+}
+
+fn serialize_opt_test_env_isolation<S: Serializer>(
+    mode: &Option<xqua_home::TestEnvIsolation>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match mode {
+        Some(mode) => serializer.serialize_str(mode.as_str()),
+        None => serializer.serialize_none(),
+    }
+}
+
+fn serialize_opt_flake_detect_mode<S: Serializer>(
+    mode: &Option<xqua_home::FlakeDetectMode>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match mode {
+        Some(mode) => serializer.serialize_str(mode.as_str()),
+        None => serializer.serialize_none(),
+    }
+}
+
+fn serialize_opt_quarantine_mode<S: Serializer>(
+    mode: &Option<xqua_home::QuarantineMode>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     match mode {

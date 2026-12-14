@@ -287,7 +287,7 @@ impl ProcessTree {
                 ReadPatchBackend, ReadPatchMode, TraceHandle, TraceOutcome, TraceRequest,
             };
 
-            let trace_mode = spec.trace.map(|TraceRequest { mode }| mode);
+            let trace_mode = spec.trace.map(|TraceRequest { mode, .. }| mode);
             if trace_mode == Some(ReadPatchMode::Require) {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,

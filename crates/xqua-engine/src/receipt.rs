@@ -9,7 +9,7 @@ use xqua_home::Home;
 use xqua_os::{Error, FileMode, Host, Result, atomic_write, replace_unsynced};
 
 use crate::{
-    TestSummary,
+    TestCacheRoots, TestSummary,
     exec::{UnitReport, WhyRerunEntry},
     keys,
     plan::EnginePlan,
@@ -97,6 +97,7 @@ pub(crate) struct Facts<'a> {
     pub(crate) external_path_deps: usize,
     pub(crate) why_rerun: Option<&'a [WhyRerunEntry]>,
     pub(crate) remote: Option<&'a crate::remote::RemoteRunStats>,
+    pub(crate) test_cache_roots: Option<&'a TestCacheRoots>,
 }
 
 /// A written receipt.
@@ -238,6 +239,9 @@ pub(crate) fn write(
         map.insert("shared_from".into(), json!(facts.shared_from));
         if let Some(tests) = facts.tests {
             map.insert("tests".into(), json!(tests));
+        }
+        if let Some(roots) = facts.test_cache_roots {
+            map.insert("test_cache_roots".into(), json!(roots));
         }
         map.insert("diagnostics".into(), json!(facts.diagnostics));
         map.insert("read_patch_mode".into(), json!(facts.read_patch_mode));

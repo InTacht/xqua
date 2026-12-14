@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use xqua_bridge::Purpose;
 use xqua_os::{Error, ReadPatchMode, Result};
 
 use crate::{Mode, progress::ProgressMode};
@@ -75,6 +76,24 @@ impl AffectedFilter {
     }
 }
 
+/// Test-result cache replay policy for `Purpose::Gate`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GateTestCacheMode {
+    #[default]
+    Off,
+    VerifiedOnly,
+}
+
+/// Structured `libtest` filter and flags extracted from `EngineArgs`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedTestFilter {
+    pub filters: Vec<String>,
+    pub exact: bool,
+    pub skips: Vec<String>,
+    pub list_only: bool,
+    pub unknown_flag: bool,
+}
+
 /// A parsed engine invocation. Built only by [`parse_engine_argv`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineArgs {
@@ -99,6 +118,11 @@ pub struct EngineArgs {
     pub(crate) no_run: bool,
     pub(crate) no_fail_fast: bool,
     pub(crate) sequential: bool,
+    pub(crate) no_test_cache: bool,
+    pub(crate) rerun_flaky: bool,
+    pub(crate) no_test_prune: bool,
+    pub(crate) quarantine_list: bool,
+    pub(crate) quarantine_clear: Option<String>,
     pub(crate) test_name: Option<String>,
     pub(crate) test_args: Vec<String>,
     pub(crate) no_deps: bool,
@@ -119,6 +143,18 @@ pub struct EngineArgs {
     pub crate_types: Vec<String>,
     /// Extra `rustc` arguments passed after `--` in `Mode::Rustc`.
     pub rustc_args: Vec<String>,
+    /// Optional resolved workspace `[test]` policy merged over home `config.test`.
+    pub test_config_override: Option<xqua_home::TestConfig>,
+    /// Declarative pinned suites from `xqua.toml` `[test].quarantine`.
+    pub pinned_quarantine: BTreeSet<String>,
+    /// Explicit gate test-cache policy (`None` in Dev).
+    pub gate_test_cache: Option<GateTestCacheMode>,
+    /// Whether `[[gates.checks]].allow_quarantined` permits quarantined suites in Gate.
+    pub gate_allow_quarantined: bool,
+    /// Targets pruned by `-- <filter>` AST analysis (`xqua-intel`).
+    pub pruned_targets: BTreeSet<AffectedTarget>,
+    /// Package names whose doctests were pruned by `-- <filter>` AST analysis.
+    pub pruned_doctests: BTreeSet<String>,
 }
 
 impl EngineArgs {
@@ -190,6 +226,11 @@ impl EngineArgs {
             no_run: false,
             no_fail_fast: false,
             sequential: false,
+            no_test_cache: false,
+            rerun_flaky: false,
+            no_test_prune: false,
+            quarantine_list: false,
+            quarantine_clear: None,
             test_name: None,
             test_args: Vec::new(),
             no_deps: false,
@@ -205,6 +246,12 @@ impl EngineArgs {
             read_patch: None,
             crate_types: Vec::new(),
             rustc_args: Vec::new(),
+            test_config_override: None,
+            pinned_quarantine: BTreeSet::new(),
+            gate_test_cache: None,
+            gate_allow_quarantined: false,
+            pruned_targets: BTreeSet::new(),
+            pruned_doctests: BTreeSet::new(),
         })
     }
 
@@ -309,6 +356,11 @@ impl EngineArgs {
             no_run: false,
             no_fail_fast: false,
             sequential: false,
+            no_test_cache: false,
+            rerun_flaky: false,
+            no_test_prune: false,
+            quarantine_list: false,
+            quarantine_clear: None,
             test_name: None,
             test_args: Vec::new(),
             no_deps: false,
@@ -324,6 +376,12 @@ impl EngineArgs {
             read_patch: None,
             crate_types: Vec::new(),
             rustc_args: Vec::new(),
+            test_config_override: None,
+            pinned_quarantine: BTreeSet::new(),
+            gate_test_cache: None,
+            gate_allow_quarantined: false,
+            pruned_targets: BTreeSet::new(),
+            pruned_doctests: BTreeSet::new(),
         })
     }
 
@@ -401,6 +459,76 @@ impl EngineArgs {
     pub fn argv(&self) -> &[String] {
         &self.argv
     }
+
+    /// `--no-test-cache`.
+    pub fn no_test_cache(&self) -> bool {
+        self.no_test_cache
+    }
+
+    /// Override `--no-test-cache`.
+    pub fn set_no_test_cache(&mut self, on: bool) {
+        self.no_test_cache = on;
+    }
+
+    /// `--rerun-flaky`.
+    pub fn rerun_flaky(&self) -> bool {
+        self.rerun_flaky
+    }
+
+    /// `--no-test-prune`.
+    pub fn no_test_prune(&self) -> bool {
+        self.no_test_prune
+    }
+
+    /// `--quarantine-list`.
+    pub fn quarantine_list(&self) -> bool {
+        self.quarantine_list
+    }
+
+    /// `--quarantine-clear <SUITE_ID|all>`.
+    pub fn quarantine_clear(&self) -> Option<&str> {
+        self.quarantine_clear.as_deref()
+    }
+
+    /// Optional positional test filter before `--`.
+    pub fn test_name(&self) -> Option<&str> {
+        self.test_name.as_deref()
+    }
+
+    /// Arguments forwarded after `--` in `Mode::Test`.
+    pub fn test_args(&self) -> &[String] {
+        &self.test_args
+    }
+
+    /// Set resolved workspace `[test]` policy overrides.
+    pub fn set_test_config_override(&mut self, cfg: xqua_home::TestConfig) {
+        self.test_config_override = Some(cfg);
+    }
+
+    /// Set declarative pinned quarantine suite IDs from `xqua.toml` `[test].quarantine`.
+    pub fn set_pinned_quarantine(&mut self, suites: BTreeSet<String>) {
+        self.pinned_quarantine = suites;
+    }
+
+    /// Set gate test-cache policy (`Off` or `VerifiedOnly`).
+    pub fn set_gate_test_cache(&mut self, mode: GateTestCacheMode) {
+        self.gate_test_cache = Some(mode);
+    }
+
+    /// Set whether `[[gates.checks]].allow_quarantined` permits quarantined suites in Gate.
+    pub fn set_gate_allow_quarantined(&mut self, allow: bool) {
+        self.gate_allow_quarantined = allow;
+    }
+
+    /// Set targets and doctests pruned by `-- <filter>` AST analysis.
+    pub fn set_filter_prune(
+        &mut self,
+        targets: BTreeSet<AffectedTarget>,
+        doctests: BTreeSet<String>,
+    ) {
+        self.pruned_targets = targets;
+        self.pruned_doctests = doctests;
+    }
 }
 
 fn upsert_argv_flag(argv: &mut Vec<String>, flag: &str, path: &Path) {
@@ -432,6 +560,108 @@ fn unsupported(token: &str) -> Error {
         "conformance.argv_unsupported",
         format!("`{token}` is not supported by the native engine; use --via cargo"),
     )
+}
+
+/// Reject test-cache and quarantine CLI overrides when parsing a gate argv.
+pub fn reject_gate_test_overrides(argv: &[String]) -> Result<()> {
+    if argv.len() < 2 || argv[0] != "xqua" {
+        return Ok(());
+    }
+    let rest = &argv[2..];
+    let before_sep = match rest.iter().position(|t| t == "--") {
+        Some(pos) => &rest[..pos],
+        None => rest,
+    };
+    if before_sep.iter().any(|token| {
+        matches!(
+            token.as_str(),
+            "--no-test-cache"
+                | "--rerun-flaky"
+                | "--no-test-prune"
+                | "--quarantine-list"
+                | "--quarantine-clear"
+        ) || token.starts_with("--quarantine-clear=")
+    }) {
+        return Err(Error::usage(
+            "gate.override_forbidden",
+            "a gate argv never accepts --no-test-cache, --rerun-flaky, --no-test-prune, --quarantine-list, or --quarantine-clear",
+        ));
+    }
+    Ok(())
+}
+
+/// Parse `xqua <build|check|test|lint|clippy> ...` enforcing gate restrictions when
+/// `purpose == Purpose::Gate`.
+pub fn parse_engine_argv_for_purpose(
+    argv: &[String],
+    purpose: Purpose,
+) -> Result<Option<EngineArgs>> {
+    if purpose == Purpose::Gate {
+        reject_gate_test_overrides(argv)?;
+    }
+    parse_engine_argv(argv)
+}
+
+/// Extract structured `libtest` filter and flags from `args.test_name` and `args.test_args`.
+pub fn parse_libtest_filter(args: &EngineArgs) -> ParsedTestFilter {
+    let mut out = ParsedTestFilter::default();
+    if let Some(name) = &args.test_name {
+        out.filters.push(name.clone());
+    }
+    let mut after_sep = false;
+    let mut i = 0;
+    while i < args.test_args.len() {
+        let token = args.test_args[i].as_str();
+        if after_sep {
+            out.filters.push(token.to_string());
+            i += 1;
+            continue;
+        }
+        if token == "--" {
+            after_sep = true;
+            i += 1;
+            continue;
+        }
+        match token {
+            "--exact" => out.exact = true,
+            "--list" => out.list_only = true,
+            "--ignored" | "--include-ignored" | "--nocapture" | "--show-output" | "--quiet"
+            | "-q" | "--ensure-time" => {}
+            "--skip" => {
+                if let Some(val) = args.test_args.get(i + 1) {
+                    out.skips.push(val.clone());
+                    i += 2;
+                    continue;
+                }
+                out.unknown_flag = true;
+            }
+            "--format" | "--color" | "--test-threads" | "--logfile" | "-Z" | "--shuffle-seed" => {
+                if args.test_args.get(i + 1).is_some() {
+                    i += 2;
+                    continue;
+                }
+                out.unknown_flag = true;
+            }
+            _ => {
+                if let Some(val) = token.strip_prefix("--skip=") {
+                    out.skips.push(val.to_string());
+                } else if token.starts_with("--format=")
+                    || token.starts_with("--color=")
+                    || token.starts_with("--test-threads=")
+                    || token.starts_with("--logfile=")
+                    || token.starts_with("-Z")
+                    || token.starts_with("--shuffle-seed=")
+                {
+                } else if token.starts_with('-') {
+                    out.unknown_flag = true;
+                } else {
+                    out.filters.push(token.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 /// Parse `xqua <build|check|test|lint|clippy> ...`.
@@ -514,6 +744,11 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         no_run: false,
         no_fail_fast: false,
         sequential: false,
+        no_test_cache: false,
+        rerun_flaky: false,
+        no_test_prune: false,
+        quarantine_list: false,
+        quarantine_clear: None,
         test_name: None,
         test_args: Vec::new(),
         no_deps: false,
@@ -529,6 +764,12 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         read_patch: None,
         crate_types: Vec::new(),
         rustc_args: Vec::new(),
+        test_config_override: None,
+        pinned_quarantine: BTreeSet::new(),
+        gate_test_cache: None,
+        gate_allow_quarantined: false,
+        pruned_targets: BTreeSet::new(),
+        pruned_doctests: BTreeSet::new(),
     };
     let mut progress_set = false;
     let mut index = 0;
@@ -591,7 +832,8 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
                 let raw = value(&mut index, token)?;
                 push_crate_types(&mut args.crate_types, &raw)?;
             }
-            "--doc" | "--no-run" | "--no-fail-fast" | "--sequential" => {
+            "--doc" | "--no-run" | "--no-fail-fast" | "--sequential" | "--no-test-cache"
+            | "--rerun-flaky" | "--no-test-prune" | "--quarantine-list" => {
                 if mode != Mode::Test {
                     return Err(unsupported(token));
                 }
@@ -600,8 +842,25 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
                     "--no-run" => args.no_run = true,
                     "--no-fail-fast" => args.no_fail_fast = true,
                     "--sequential" => args.sequential = true,
+                    "--no-test-cache" => args.no_test_cache = true,
+                    "--rerun-flaky" => args.rerun_flaky = true,
+                    "--no-test-prune" => args.no_test_prune = true,
+                    "--quarantine-list" => args.quarantine_list = true,
                     _ => unreachable!(),
                 }
+            }
+            "--quarantine-clear" => {
+                if mode != Mode::Test {
+                    return Err(unsupported(token));
+                }
+                if args.quarantine_clear.is_some() {
+                    return Err(Error::usage(
+                        "test.conflicting_flags",
+                        "--quarantine-clear cannot be specified more than once",
+                    ));
+                }
+                let raw = value(&mut index, token)?;
+                set_quarantine_clear(&mut args, &raw)?;
             }
             "-p" | "--package" => {
                 let name = value(&mut index, token)?;
@@ -690,6 +949,17 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
                     };
                     args.progress = parsed;
                     progress_set = true;
+                } else if let Some(raw) = token.strip_prefix("--quarantine-clear=") {
+                    if mode != Mode::Test {
+                        return Err(unsupported(token));
+                    }
+                    if args.quarantine_clear.is_some() {
+                        return Err(Error::usage(
+                            "test.conflicting_flags",
+                            "--quarantine-clear cannot be specified more than once",
+                        ));
+                    }
+                    set_quarantine_clear(&mut args, raw)?;
                 } else if !token.starts_with('-') {
                     if mode != Mode::Test || args.test_name.is_some() {
                         return Err(unsupported(token));
@@ -721,7 +991,45 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
     {
         return Err(unsupported("--doc with target selectors"));
     }
+    if args.quarantine_list && args.quarantine_clear.is_some() {
+        return Err(Error::usage(
+            "test.conflicting_flags",
+            "--quarantine-list cannot be combined with --quarantine-clear",
+        ));
+    }
+    if (args.quarantine_list || args.quarantine_clear.is_some())
+        && (args.no_test_cache
+            || args.rerun_flaky
+            || args.no_test_prune
+            || args.no_run
+            || args.no_fail_fast
+            || args.sequential
+            || args.doc
+            || args.test_name.is_some()
+            || !args.test_args.is_empty())
+    {
+        return Err(Error::usage(
+            "test.conflicting_flags",
+            "--quarantine-list and --quarantine-clear cannot be combined with test execution flags or filters",
+        ));
+    }
     Ok(Some(args))
+}
+
+fn set_quarantine_clear(args: &mut EngineArgs, raw: &str) -> Result<()> {
+    if raw.is_empty()
+        || raw == "--"
+        || raw.starts_with('-')
+        || raw.contains('\0')
+        || raw.chars().any(char::is_whitespace)
+    {
+        return Err(Error::usage(
+            "test.bad_quarantine_target",
+            "--quarantine-clear requires <SUITE_ID> or `all`",
+        ));
+    }
+    args.quarantine_clear = Some(raw.to_string());
+    Ok(())
 }
 
 fn is_valid_lint_name(name: &str) -> bool {
@@ -1818,5 +2126,107 @@ mod tests {
 
         let err_affected = parse_engine_argv(&argv("xqua rustc --affected")).unwrap_err();
         assert_eq!(err_affected.code, "gate.affected_forbidden");
+    }
+
+    #[test]
+    fn test_cache_quarantine_flags_and_gate_refusals() {
+        let ok = parse_engine_argv(&argv(
+            "xqua test --no-test-cache --rerun-flaky --no-test-prune my_test -- --exact",
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(ok.no_test_cache());
+        assert!(ok.rerun_flaky());
+        assert!(ok.no_test_prune());
+        assert_eq!(ok.test_name(), Some("my_test"));
+        assert_eq!(ok.test_args(), ["--exact"]);
+
+        let qlist = parse_engine_argv(&argv("xqua test --quarantine-list"))
+            .unwrap()
+            .unwrap();
+        assert!(qlist.quarantine_list());
+        assert_eq!(qlist.quarantine_clear(), None);
+
+        let qclear = parse_engine_argv(&argv("xqua test --quarantine-clear app::test:it"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(qclear.quarantine_clear(), Some("app::test:it"));
+
+        let qclear_eq = parse_engine_argv(&argv("xqua test --quarantine-clear=all"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(qclear_eq.quarantine_clear(), Some("all"));
+
+        for sub in ["build", "check", "clippy", "rustc"] {
+            for flag in [
+                "--no-test-cache",
+                "--rerun-flaky",
+                "--no-test-prune",
+                "--quarantine-list",
+                "--quarantine-clear=all",
+            ] {
+                let err = parse_engine_argv(&argv(&format!("xqua {sub} {flag}"))).unwrap_err();
+                assert_eq!(err.code, "conformance.argv_unsupported", "{sub} {flag}");
+            }
+        }
+
+        for conflict in [
+            "xqua test --quarantine-list --quarantine-clear all",
+            "xqua test --quarantine-list --no-test-cache",
+            "xqua test --quarantine-clear all --rerun-flaky",
+            "xqua test --quarantine-list my_filter",
+            "xqua test --quarantine-clear=all -- --nocapture",
+            "xqua test --quarantine-clear all --quarantine-clear other",
+        ] {
+            let err = parse_engine_argv(&argv(conflict)).unwrap_err();
+            assert_eq!(err.code, "test.conflicting_flags", "{conflict}");
+            assert_eq!(err.exit, 1);
+        }
+
+        for gate_bad in [
+            "xqua test --no-test-cache",
+            "xqua test --rerun-flaky",
+            "xqua test --no-test-prune",
+            "xqua test --quarantine-list",
+            "xqua test --quarantine-clear all",
+            "xqua test --quarantine-clear=app::lib",
+            "xqua test --via cargo --no-test-cache",
+        ] {
+            let err = parse_engine_argv_for_purpose(&argv(gate_bad), Purpose::Gate).unwrap_err();
+            assert_eq!(err.code, "gate.override_forbidden", "{gate_bad}");
+            assert_eq!(err.exit, 1);
+        }
+        assert!(
+            parse_engine_argv_for_purpose(&argv("xqua test -- --no-test-cache"), Purpose::Gate)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn test_parse_libtest_filter() {
+        let a = parse_engine_argv(&argv(
+            "xqua test mod::alpha -- --exact --skip beta --skip=gamma --format json --test-threads=4 --nocapture extra",
+        ))
+        .unwrap()
+        .unwrap();
+        let f = parse_libtest_filter(&a);
+        assert_eq!(f.filters, ["mod::alpha", "extra"]);
+        assert!(f.exact);
+        assert_eq!(f.skips, ["beta", "gamma"]);
+        assert!(!f.list_only);
+        assert!(!f.unknown_flag);
+
+        let listed = parse_engine_argv(&argv("xqua test -- --list"))
+            .unwrap()
+            .unwrap();
+        let fl = parse_libtest_filter(&listed);
+        assert!(fl.list_only);
+
+        let custom = parse_engine_argv(&argv("xqua test -- --custom-harness-flag"))
+            .unwrap()
+            .unwrap();
+        let fc = parse_libtest_filter(&custom);
+        assert!(fc.unknown_flag);
     }
 }

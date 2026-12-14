@@ -14,13 +14,17 @@ use toml_edit::{
 };
 use xqua_cas::hash::{argv_digest, hex_decode_32, is_hex16, pubkey_id};
 use xqua_git::{GitRef, RepoId, validate_oid};
-use xqua_home::RemoteMode;
+use xqua_home::{
+    FlakeDetectMode, MAX_FLAKE_RETRIES, MAX_QUARANTINE_THRESHOLD, MAX_QUARANTINE_TTL_SECS,
+    MIN_QUARANTINE_THRESHOLD, QuarantineMode, RemoteMode, TestCacheMode, TestEnvIsolation,
+    TestSandboxMode, invalid_test_env_allowlist_reason,
+};
 use xqua_os::{Error, ReadPatchMode, Result, SandboxMode};
 
 use crate::{
     model::{
-        BuildConfig, GateSpec, Member, RemoteWorkspaceConfig, SigningPolicy, TaskParamSpec,
-        TaskParamType, TaskSpec, TrustedKey,
+        BuildConfig, GateSpec, GateTestCachePolicy, Member, RemoteWorkspaceConfig, SigningPolicy,
+        TaskParamSpec, TaskParamType, TaskSpec, TrustedKey, WorkspaceTestSpec,
     },
     scope::{ScopePolicy, validate_glob},
 };
@@ -34,6 +38,7 @@ const DEFINED_TABLES: &[&str] = &[
     "tasks",
     "build",
     "remote",
+    "test",
 ];
 /// Tables xqua accepts and preserves but does not interpret.
 pub const RESERVED_TABLES: &[&str] = &["toolchains", "packages", "loops", "intel", "sim"];
@@ -90,6 +95,23 @@ pub struct WorkspaceConfig {
     pub build: BuildConfig,
     /// `[remote]`, default when the table is absent.
     pub remote: RemoteWorkspaceConfig,
+    /// `[test]`, default when the table is absent.
+    pub test: WorkspaceTestSpec,
+    /// `[gates].test_cache`, default `Off` when absent.
+    pub gates_test_cache: GateTestCachePolicy,
+}
+
+impl WorkspaceConfig {
+    /// Effective test-result cache policy for `check_name`: check-level
+    /// `[[gates.checks]].test_cache` overrides `[gates].test_cache`, which
+    /// defaults to `GateTestCachePolicy::Off`.
+    pub fn effective_test_cache(&self, check_name: &str) -> GateTestCachePolicy {
+        self.gates
+            .iter()
+            .find(|gate| gate.name == check_name)
+            .and_then(|gate| gate.test_cache)
+            .unwrap_or(self.gates_test_cache)
+    }
 }
 
 /// Parse a document that has already been read.
@@ -162,11 +184,16 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
     let mut required = Vec::new();
     let mut gates = Vec::new();
     let mut signing = SigningPolicy::default();
+    let mut gates_test_cache = GateTestCachePolicy::Off;
     if let Some(item) = doc.get("gates") {
         let gates_table = item.as_table().ok_or_else(|| {
             Error::operational("workspace.invalid_schema", "[gates] must be a table")
         })?;
-        check_keys(gates_table, &["required", "checks", "signing"], "gates")?;
+        check_keys(
+            gates_table,
+            &["required", "checks", "signing", "test_cache"],
+            "gates",
+        )?;
         if let Some(item) = gates_table.get("required") {
             let array = item.as_array().ok_or_else(|| {
                 Error::operational(
@@ -192,6 +219,9 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
             parse_checks(item, &mut gates)?;
         }
         signing = parse_signing(gates_table.get("signing"))?;
+        gates_test_cache =
+            optional_gate_test_cache_item(gates_table.get("test_cache"), "gates.test_cache")?
+                .unwrap_or(GateTestCachePolicy::Off);
     }
 
     let mut seen = std::collections::BTreeSet::new();
@@ -223,6 +253,7 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
     let tasks = parse_tasks(doc.get("tasks"))?;
     let build = parse_build(doc.get("build"))?;
     let remote = parse_remote(doc.get("remote"))?;
+    let test = parse_test(doc.get("test"))?;
 
     Ok(WorkspaceConfig {
         name,
@@ -234,6 +265,119 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
         tasks,
         build,
         remote,
+        test,
+        gates_test_cache,
+    })
+}
+
+fn parse_test(item: Option<&Item>) -> Result<WorkspaceTestSpec> {
+    let Some(item) = item else {
+        return Ok(WorkspaceTestSpec::default());
+    };
+    let table = item
+        .as_table_like()
+        .ok_or_else(|| invalid_schema("[test] must be a table"))?;
+    check_keys(
+        table,
+        &[
+            "cache",
+            "sandbox",
+            "env_isolation",
+            "env_allowlist",
+            "network",
+            "strict_ro_workspace",
+            "filter_prune",
+            "flake_detect",
+            "flake_retries",
+            "quarantine_threshold",
+            "quarantine_ttl_secs",
+            "quarantine_mode",
+            "quarantine",
+        ],
+        "test",
+    )?;
+
+    let cache = optional_enum(
+        table.get("cache"),
+        TestCacheMode::parse,
+        "[test].cache must be auto, require, or off",
+    )?;
+    let sandbox = optional_enum(
+        table.get("sandbox"),
+        TestSandboxMode::parse,
+        "[test].sandbox must be trace, auto, require, or off",
+    )?;
+    let env_isolation = optional_enum(
+        table.get("env_isolation"),
+        TestEnvIsolation::parse,
+        "[test].env_isolation must be fingerprint, strict, or inherit",
+    )?;
+    let env_allowlist = optional_strings(table.get("env_allowlist"), "[test].env_allowlist")?;
+    for key in &env_allowlist {
+        if let Some(reason) = invalid_test_env_allowlist_reason(key) {
+            return Err(Error::operational(
+                "workspace.invalid_test_env_allowlist",
+                reason,
+            ));
+        }
+    }
+    let network = optional_opt_bool(table.get("network"), "[test].network")?;
+    let strict_ro_workspace = optional_opt_bool(
+        table.get("strict_ro_workspace"),
+        "[test].strict_ro_workspace",
+    )?;
+    let filter_prune = optional_opt_bool(table.get("filter_prune"), "[test].filter_prune")?;
+    let flake_detect = optional_enum(
+        table.get("flake_detect"),
+        FlakeDetectMode::parse,
+        "[test].flake_detect must be off, on, or quarantine",
+    )?;
+    let flake_retries = optional_u32_range(
+        table.get("flake_retries"),
+        0,
+        MAX_FLAKE_RETRIES,
+        "[test].flake_retries",
+    )?;
+    let quarantine_threshold = optional_u32_range(
+        table.get("quarantine_threshold"),
+        MIN_QUARANTINE_THRESHOLD,
+        MAX_QUARANTINE_THRESHOLD,
+        "[test].quarantine_threshold",
+    )?;
+    let quarantine_ttl_secs = optional_u64_range(
+        table.get("quarantine_ttl_secs"),
+        0,
+        MAX_QUARANTINE_TTL_SECS,
+        "[test].quarantine_ttl_secs",
+    )?;
+    let quarantine_mode = optional_enum(
+        table.get("quarantine_mode"),
+        QuarantineMode::parse,
+        "[test].quarantine_mode must be strict or warn",
+    )?;
+    let quarantine = optional_strings(table.get("quarantine"), "[test].quarantine")?;
+    for entry in &quarantine {
+        if entry.is_empty() || entry.chars().any(|ch| (ch as u32) < 0x20 || ch == '\u{7f}') {
+            return Err(invalid_schema(
+                "[test].quarantine entries must be non-empty strings without control characters",
+            ));
+        }
+    }
+
+    Ok(WorkspaceTestSpec {
+        cache,
+        sandbox,
+        env_isolation,
+        env_allowlist,
+        network,
+        strict_ro_workspace,
+        filter_prune,
+        flake_detect,
+        flake_retries,
+        quarantine_threshold,
+        quarantine_ttl_secs,
+        quarantine_mode,
+        quarantine,
     })
 }
 
@@ -676,37 +820,59 @@ fn gate_from_table(table: &Table) -> Result<GateSpec> {
     check_gate_keys(table.iter().map(|(key, _)| key), "gate check")?;
     let name = required_str(table.get("name"), "gate name")?;
     let argv = argv_from_item(table.get("argv"))?;
-    let network = optional_bool_item(table.get("network"))?;
+    let network = optional_bool_item(table.get("network"), "gate network")?;
     let sandbox = optional_sandbox_item(table.get("sandbox"))?;
     let read_patch = optional_read_patch_item(table.get("read_patch"), "gate read_patch")?;
-    Ok(gate(name, argv, network, sandbox, read_patch))
+    let test_cache = optional_gate_test_cache_item(table.get("test_cache"), "gate test_cache")?;
+    let allow_quarantined =
+        optional_bool_item(table.get("allow_quarantined"), "gate allow_quarantined")?;
+    Ok(gate(
+        name,
+        argv,
+        network,
+        sandbox,
+        read_patch,
+        test_cache,
+        allow_quarantined,
+    ))
 }
 
 fn gate_from_inline(table: &InlineTable) -> Result<GateSpec> {
     check_gate_keys(table.iter().map(|(key, _)| key), "gate check")?;
     let name = required_inline_str(table.get("name"), "gate name")?;
     let argv = argv_from_inline(table.get("argv"))?;
-    let network = optional_bool_value(table.get("network"))?;
+    let network = optional_bool_value(table.get("network"), "gate network")?;
     let sandbox = optional_sandbox_value(table.get("sandbox"))?;
     let read_patch = optional_read_patch_value(table.get("read_patch"), "gate read_patch")?;
-    Ok(gate(name, argv, network, sandbox, read_patch))
+    let test_cache = optional_gate_test_cache_value(table.get("test_cache"), "gate test_cache")?;
+    let allow_quarantined =
+        optional_bool_value(table.get("allow_quarantined"), "gate allow_quarantined")?;
+    Ok(gate(
+        name,
+        argv,
+        network,
+        sandbox,
+        read_patch,
+        test_cache,
+        allow_quarantined,
+    ))
 }
 
-fn optional_bool_item(item: Option<&Item>) -> Result<bool> {
+fn optional_bool_item(item: Option<&Item>, what: &str) -> Result<bool> {
     match item {
         None => Ok(false),
-        Some(item) => item.as_bool().ok_or_else(|| {
-            Error::operational("workspace.invalid_schema", "gate network must be a boolean")
-        }),
+        Some(item) => item
+            .as_bool()
+            .ok_or_else(|| invalid_schema(format!("{what} must be a boolean"))),
     }
 }
 
-fn optional_bool_value(item: Option<&Value>) -> Result<bool> {
+fn optional_bool_value(item: Option<&Value>, what: &str) -> Result<bool> {
     match item {
         None => Ok(false),
-        Some(value) => value.as_bool().ok_or_else(|| {
-            Error::operational("workspace.invalid_schema", "gate network must be a boolean")
-        }),
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| invalid_schema(format!("{what} must be a boolean"))),
     }
 }
 
@@ -741,7 +907,16 @@ fn parse_sandbox(text: Option<&str>) -> Result<SandboxMode> {
 
 fn check_gate_keys<'a>(keys: impl Iterator<Item = &'a str>, what: &str) -> Result<()> {
     for key in keys {
-        if !matches!(key, "name" | "argv" | "network" | "sandbox" | "read_patch") {
+        if !matches!(
+            key,
+            "name"
+                | "argv"
+                | "network"
+                | "sandbox"
+                | "read_patch"
+                | "test_cache"
+                | "allow_quarantined"
+        ) {
             return Err(Error::operational(
                 "workspace.unknown_key",
                 format!("unknown key {key} in a {what}"),
@@ -757,6 +932,8 @@ fn gate(
     network: bool,
     sandbox: SandboxMode,
     read_patch: Option<ReadPatchMode>,
+    test_cache: Option<GateTestCachePolicy>,
+    allow_quarantined: bool,
 ) -> GateSpec {
     GateSpec {
         argv_digest: argv_digest(&argv),
@@ -765,6 +942,8 @@ fn gate(
         network,
         sandbox,
         read_patch,
+        test_cache,
+        allow_quarantined,
     }
 }
 
@@ -908,6 +1087,79 @@ fn parse_read_patch(text: Option<&str>, what: &str) -> Result<ReadPatchMode> {
     };
     ReadPatchMode::parse(text)
         .ok_or_else(|| invalid_schema(format!("{what} must be auto, require, or off")))
+}
+
+fn optional_gate_test_cache_item(
+    item: Option<&Item>,
+    what: &str,
+) -> Result<Option<GateTestCachePolicy>> {
+    match item {
+        None => Ok(None),
+        Some(item) => parse_gate_test_cache(item.as_str(), what).map(Some),
+    }
+}
+
+fn optional_gate_test_cache_value(
+    value: Option<&Value>,
+    what: &str,
+) -> Result<Option<GateTestCachePolicy>> {
+    match value {
+        None => Ok(None),
+        Some(value) => parse_gate_test_cache(value.as_str(), what).map(Some),
+    }
+}
+
+fn parse_gate_test_cache(text: Option<&str>, what: &str) -> Result<GateTestCachePolicy> {
+    let Some(text) = text else {
+        return Err(invalid_schema(format!(
+            "{what} must be off or verified_only"
+        )));
+    };
+    GateTestCachePolicy::parse(text)
+        .ok_or_else(|| invalid_schema(format!("{what} must be off or verified_only")))
+}
+
+fn optional_enum<T>(
+    item: Option<&Item>,
+    parse: fn(&str) -> Option<T>,
+    msg: &str,
+) -> Result<Option<T>> {
+    let Some(item) = item else {
+        return Ok(None);
+    };
+    let text = item.as_str().ok_or_else(|| invalid_schema(msg))?;
+    parse(text).map(Some).ok_or_else(|| invalid_schema(msg))
+}
+
+fn optional_opt_bool(item: Option<&Item>, what: &str) -> Result<Option<bool>> {
+    let Some(item) = item else {
+        return Ok(None);
+    };
+    item.as_bool()
+        .map(Some)
+        .ok_or_else(|| invalid_schema(format!("{what} must be a boolean")))
+}
+
+fn optional_u32_range(item: Option<&Item>, min: u32, max: u32, what: &str) -> Result<Option<u32>> {
+    let Some(item) = item else {
+        return Ok(None);
+    };
+    item.as_integer()
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| (min..=max).contains(&v))
+        .map(Some)
+        .ok_or_else(|| invalid_schema(format!("{what} must be an integer between {min} and {max}")))
+}
+
+fn optional_u64_range(item: Option<&Item>, min: u64, max: u64, what: &str) -> Result<Option<u64>> {
+    let Some(item) = item else {
+        return Ok(None);
+    };
+    item.as_integer()
+        .and_then(|v| u64::try_from(v).ok())
+        .filter(|&v| (min..=max).contains(&v))
+        .map(Some)
+        .ok_or_else(|| invalid_schema(format!("{what} must be an integer between {min} and {max}")))
 }
 
 fn is_valid_task_name(name: &str) -> bool {
@@ -1688,6 +1940,8 @@ mod tests {
             tasks: cfg.tasks,
             build: cfg.build,
             remote: cfg.remote,
+            test: cfg.test,
+            gates_test_cache: cfg.gates_test_cache,
         };
         assert_eq!(ws.task("build").map(|t| t.name.as_str()), Some("build"));
         assert_eq!(ws.task("missing"), None);
@@ -2398,6 +2652,296 @@ mod tests {
                 with_tasks(bad)
             };
             let err = parse(&doc).expect_err("invalid [remote] schema");
+            assert_eq!(err.code, "workspace.invalid_schema", "case: {bad}");
+            assert_eq!(err.exit, 2);
+        }
+    }
+
+    #[test]
+    fn workspace_test_section_validation_precedence_and_compat() {
+        use xqua_home::{
+            FlakeDetectMode, QuarantineMode, TestCacheMode, TestConfig, TestEnvIsolation,
+            TestSandboxMode,
+        };
+
+        use super::DEFINED_TABLES;
+        use crate::model::WorkspaceTestSpec;
+
+        assert!(DEFINED_TABLES.contains(&"test"));
+        assert!(!RESERVED_TABLES.contains(&"test"));
+
+        // Legacy xqua.toml without [test] adopts cleanly.
+        let absent = parse(&with_tasks("")).expect("absent [test]");
+        assert_eq!(absent.test, WorkspaceTestSpec::default());
+
+        let empty = parse(&with_tasks("[test]\n")).expect("empty [test]");
+        assert_eq!(empty.test, WorkspaceTestSpec::default());
+
+        // Full [test] configuration parses cleanly.
+        let full = parse(&with_tasks(
+            "[test]\n\
+             cache = \"require\"\n\
+             sandbox = \"auto\"\n\
+             env_isolation = \"strict\"\n\
+             env_allowlist = [\"APP_ENV\", \"CUSTOM_FLAG\"]\n\
+             network = true\n\
+             strict_ro_workspace = true\n\
+             filter_prune = false\n\
+             flake_detect = \"quarantine\"\n\
+             flake_retries = 0\n\
+             quarantine_threshold = 5\n\
+             quarantine_ttl_secs = 31536000\n\
+             quarantine_mode = \"warn\"\n\
+             quarantine = [\"app::test:net_it\", \"util::lib\"]\n",
+        ))
+        .expect("full [test]");
+        assert_eq!(full.test.cache, Some(TestCacheMode::Require));
+        assert_eq!(full.test.sandbox, Some(TestSandboxMode::Auto));
+        assert_eq!(full.test.env_isolation, Some(TestEnvIsolation::Strict));
+        assert_eq!(
+            full.test.env_allowlist,
+            vec!["APP_ENV".to_string(), "CUSTOM_FLAG".to_string()]
+        );
+        assert_eq!(full.test.network, Some(true));
+        assert_eq!(full.test.strict_ro_workspace, Some(true));
+        assert_eq!(full.test.filter_prune, Some(false));
+        assert_eq!(full.test.flake_detect, Some(FlakeDetectMode::Quarantine));
+        assert_eq!(full.test.flake_retries, Some(0));
+        assert_eq!(full.test.quarantine_threshold, Some(5));
+        assert_eq!(full.test.quarantine_ttl_secs, Some(31_536_000));
+        assert_eq!(full.test.quarantine_mode, Some(QuarantineMode::Warn));
+        assert_eq!(
+            full.test.quarantine,
+            vec!["app::test:net_it".to_string(), "util::lib".to_string()]
+        );
+
+        // Inline table and sparse Option<u32> flake_retries precedence over home config.
+        let sparse = parse(&format!(
+            "test = {{ env_allowlist = [\"WS_VAR\", \"HOME_VAR\"], flake_detect = \"on\" }}\n\n{}",
+            with_tasks("")
+        ))
+        .expect("sparse inline [test]");
+        assert_eq!(sparse.test.flake_retries, None);
+        let mut home_base = TestConfig {
+            cache: TestCacheMode::Off,
+            env_allowlist: vec!["HOME_VAR".to_string()],
+            flake_retries: Some(4),
+            ..TestConfig::default()
+        };
+        let resolved = sparse.test.resolve(&home_base);
+        assert_eq!(resolved.cache, TestCacheMode::Off);
+        assert_eq!(resolved.flake_detect, FlakeDetectMode::On);
+        assert_eq!(resolved.flake_retries, Some(4));
+        assert_eq!(resolved.effective_flake_retries(), 4);
+        assert_eq!(
+            resolved.env_allowlist,
+            vec!["HOME_VAR".to_string(), "WS_VAR".to_string()]
+        );
+
+        home_base.flake_retries = None;
+        let resolved_default_retries = sparse.test.resolve(&home_base);
+        assert_eq!(resolved_default_retries.flake_retries, None);
+        assert_eq!(resolved_default_retries.effective_flake_retries(), 2);
+
+        // Reserved / unsafe env_allowlist keys fail with workspace.invalid_test_env_allowlist (exit 2).
+        for bad_env in [
+            "[test]\nenv_allowlist = [\"XQUA_IN_ACTION\"]\n",
+            "[test]\nenv_allowlist = [\"xqua_in_action\"]\n",
+            "[test]\nenv_allowlist = [\"LD_PRELOAD\"]\n",
+            "[test]\nenv_allowlist = [\"DYLD_INSERT_LIBRARIES\"]\n",
+            "[test]\nenv_allowlist = [\"\"]\n",
+            "[test]\nenv_allowlist = [\"K=V\"]\n",
+            "[test]\nenv_allowlist = [\"A\\u0000B\"]\n",
+        ] {
+            let err = parse(&with_tasks(bad_env)).expect_err("unsafe allowlist refused");
+            assert_eq!(err.code, "workspace.invalid_test_env_allowlist");
+            assert_eq!(err.exit, 2);
+        }
+
+        // Unknown key in [test] fails with workspace.unknown_key (exit 2).
+        let unknown = parse(&with_tasks("[test]\nextra = true\n")).expect_err("unknown [test] key");
+        assert_eq!(unknown.code, "workspace.unknown_key");
+        assert_eq!(unknown.exit, 2);
+
+        // Invalid types, variants, and bounds fail with workspace.invalid_schema (exit 2).
+        for bad in [
+            "test = \"auto\"\n",
+            "[test]\ncache = \"trace\"\n",
+            "[test]\ncache = 1\n",
+            "[test]\nsandbox = \"strict\"\n",
+            "[test]\nenv_isolation = \"off\"\n",
+            "[test]\nenv_allowlist = \"FOO\"\n",
+            "[test]\nenv_allowlist = [1]\n",
+            "[test]\nnetwork = \"no\"\n",
+            "[test]\nstrict_ro_workspace = 0\n",
+            "[test]\nfilter_prune = \"true\"\n",
+            "[test]\nflake_detect = \"warn\"\n",
+            "[test]\nflake_retries = -1\n",
+            "[test]\nflake_retries = 6\n",
+            "[test]\nflake_retries = \"2\"\n",
+            "[test]\nquarantine_threshold = 0\n",
+            "[test]\nquarantine_threshold = 21\n",
+            "[test]\nquarantine_ttl_secs = -1\n",
+            "[test]\nquarantine_ttl_secs = 31536001\n",
+            "[test]\nquarantine_mode = \"ignore\"\n",
+            "[test]\nquarantine = \"app::lib\"\n",
+            "[test]\nquarantine = [\"\"]\n",
+            "[test]\nquarantine = [\"app::test\\u0000it\"]\n",
+        ] {
+            let doc = if bad.starts_with("test =") {
+                format!("{bad}\n{}", with_tasks(""))
+            } else {
+                with_tasks(bad)
+            };
+            let err = parse(&doc).expect_err("invalid [test] schema");
+            assert_eq!(err.code, "workspace.invalid_schema", "case: {bad}");
+            assert_eq!(err.exit, 2);
+        }
+    }
+
+    #[test]
+    fn gates_test_cache_allow_quarantined_and_canonical_json_compat() {
+        use xqua_cas::canonical_json;
+        use xqua_os::SandboxMode;
+
+        use crate::model::{GateSpec, GateTestCachePolicy};
+
+        assert_eq!(GateTestCachePolicy::default(), GateTestCachePolicy::Off);
+        assert_eq!(GateTestCachePolicy::Off.as_str(), "off");
+        assert_eq!(GateTestCachePolicy::VerifiedOnly.as_str(), "verified_only");
+        assert_eq!(
+            GateTestCachePolicy::parse("off"),
+            Some(GateTestCachePolicy::Off)
+        );
+        assert_eq!(
+            GateTestCachePolicy::parse("verified_only"),
+            Some(GateTestCachePolicy::VerifiedOnly)
+        );
+        assert_eq!(GateTestCachePolicy::parse("auto"), None);
+
+        // Absent [gates].test_cache and check-level fields default cleanly and preserve canonical JSON.
+        let legacy = parse(&with_scope("")).expect("legacy gates");
+        assert_eq!(legacy.gates_test_cache, GateTestCachePolicy::Off);
+        assert_eq!(legacy.gates[0].test_cache, None);
+        assert!(!legacy.gates[0].allow_quarantined);
+        assert_eq!(
+            legacy.effective_test_cache("check"),
+            GateTestCachePolicy::Off
+        );
+        assert_eq!(
+            legacy.effective_test_cache("unknown"),
+            GateTestCachePolicy::Off
+        );
+
+        let canon_bytes = canonical_json(&legacy.gates[0]).expect("canonical gate");
+        let canon_str = String::from_utf8(canon_bytes).expect("utf8");
+        assert!(!canon_str.contains("test_cache"), "{canon_str}");
+        assert!(!canon_str.contains("allow_quarantined"), "{canon_str}");
+        #[derive(serde::Serialize)]
+        struct LegacyGateWire<'a> {
+            name: &'a str,
+            argv: &'a [String],
+            argv_digest: &'a str,
+            network: bool,
+            sandbox: &'a str,
+        }
+        let expected_legacy_bytes = canonical_json(&LegacyGateWire {
+            name: "check",
+            argv: &["true".to_string()],
+            argv_digest: &legacy.gates[0].argv_digest,
+            network: false,
+            sandbox: SandboxMode::Auto.as_str(),
+        })
+        .expect("legacy canonical");
+        assert_eq!(canon_str.as_bytes(), expected_legacy_bytes.as_slice());
+
+        // [gates].test_cache = "verified_only" inherited by check without override, overridden by check = "off".
+        let parsed = parse(&with_tasks(
+            "[gates]\n\
+             required = [\"unit\", \"e2e\"]\n\
+             test_cache = \"verified_only\"\n\
+             [[gates.checks]]\n\
+             name = \"unit\"\n\
+             argv = [\"xqua\", \"test\"]\n\
+             [[gates.checks]]\n\
+             name = \"e2e\"\n\
+             argv = [\"xqua\", \"test\", \"--test\", \"e2e\"]\n\
+             test_cache = \"off\"\n\
+             allow_quarantined = true\n",
+        ))
+        .expect("gate overrides");
+        assert_eq!(parsed.gates_test_cache, GateTestCachePolicy::VerifiedOnly);
+        assert_eq!(parsed.gates[0].test_cache, None);
+        assert!(!parsed.gates[0].allow_quarantined);
+        assert_eq!(parsed.gates[1].test_cache, Some(GateTestCachePolicy::Off));
+        assert!(parsed.gates[1].allow_quarantined);
+        assert_eq!(
+            parsed.effective_test_cache("unit"),
+            GateTestCachePolicy::VerifiedOnly
+        );
+        assert_eq!(parsed.effective_test_cache("e2e"), GateTestCachePolicy::Off);
+        assert_eq!(
+            parsed.effective_test_cache("missing"),
+            GateTestCachePolicy::VerifiedOnly
+        );
+
+        let ws = Workspace {
+            name: parsed.name.clone(),
+            root: PathBuf::from("/tmp/ws"),
+            members: parsed.members.clone(),
+            gates: parsed.gates.clone(),
+            required: parsed.required.clone(),
+            scope: parsed.scope.clone(),
+            signing: parsed.signing.clone(),
+            tasks: parsed.tasks.clone(),
+            build: parsed.build,
+            remote: parsed.remote.clone(),
+            test: parsed.test.clone(),
+            gates_test_cache: parsed.gates_test_cache,
+        };
+        assert_eq!(
+            ws.effective_test_cache("unit"),
+            GateTestCachePolicy::VerifiedOnly
+        );
+        assert_eq!(ws.effective_test_cache("e2e"), GateTestCachePolicy::Off);
+
+        // Inline check-level test_cache = "verified_only" overrides [gates].test_cache = "off".
+        let inline = parse(&with_tasks(
+            "[gates]\n\
+             required = [\"fast\"]\n\
+             test_cache = \"off\"\n\
+             checks = [{ name = \"fast\", argv = [\"true\"], test_cache = \"verified_only\", allow_quarantined = true }]\n",
+        ))
+        .expect("inline gate test_cache");
+        assert_eq!(
+            inline.effective_test_cache("fast"),
+            GateTestCachePolicy::VerifiedOnly
+        );
+        let inline_json =
+            String::from_utf8(canonical_json(&inline.gates[0]).expect("canon")).expect("utf8");
+        assert!(inline_json.contains("\"test_cache\":\"verified_only\""));
+        assert!(inline_json.contains("\"allow_quarantined\":true"));
+
+        // Ensure GateSpec type compiles with explicit test_cache serialization when Off.
+        let explicit_off = GateSpec {
+            test_cache: Some(GateTestCachePolicy::Off),
+            ..inline.gates[0].clone()
+        };
+        let off_json =
+            String::from_utf8(canonical_json(&explicit_off).expect("canon")).expect("utf8");
+        assert!(off_json.contains("\"test_cache\":\"off\""));
+
+        // Invalid values fail with workspace.invalid_schema (exit 2).
+        for bad in [
+            "[gates]\nrequired = []\ntest_cache = \"auto\"\n",
+            "[gates]\nrequired = []\ntest_cache = true\n",
+            "[gates]\nrequired = []\n[[gates.checks]]\nname = \"c\"\nargv = [\"true\"]\ntest_cache = \"auto\"\n",
+            "[gates]\nrequired = []\n[[gates.checks]]\nname = \"c\"\nargv = [\"true\"]\ntest_cache = 1\n",
+            "[gates]\nrequired = []\n[[gates.checks]]\nname = \"c\"\nargv = [\"true\"]\nallow_quarantined = \"yes\"\n",
+            "[gates]\nrequired = []\nchecks = [{ name = \"c\", argv = [\"true\"], test_cache = \"bad\" }]\n",
+            "[gates]\nrequired = []\nchecks = [{ name = \"c\", argv = [\"true\"], allow_quarantined = 1 }]\n",
+        ] {
+            let err = parse(&with_tasks(bad)).expect_err("invalid gate test_cache schema");
             assert_eq!(err.code, "workspace.invalid_schema", "case: {bad}");
             assert_eq!(err.exit, 2);
         }
