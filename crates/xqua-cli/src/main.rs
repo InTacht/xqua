@@ -26,6 +26,7 @@ mod key;
 mod lock;
 mod loops;
 mod mcp;
+mod metadata;
 mod output;
 mod releases;
 mod repo;
@@ -119,6 +120,8 @@ enum Cmd {
     Mcp(mcp::McpArgs),
     /// Manage content-addressed loop packs under `<home>/loops/`.
     Loops(loops::LoopsArgs),
+    /// Emit Cargo-compatible metadata JSON natively without invoking `cargo`.
+    Metadata(metadata::MetadataArgs),
     /// Project canonical loop skills, agents, and rules into a workspace.
     Agents(agents::AgentsArgs),
     /// Deterministic campaign runner (`xqua sim --suite qa|integration|security|all`).
@@ -483,6 +486,43 @@ fn main() -> anyhow::Result<()> {
             } else {
                 std::process::exit(code);
             }
+        }
+        Cmd::Metadata(args) => {
+            let json = args.json;
+            let no_deps = args.no_deps;
+            let host = Host::real();
+            let result = metadata::validate_args(&args)
+                .and_then(|()| {
+                    if no_deps {
+                        resolve_home(&host, timeout_ns)
+                    } else {
+                        open_home(&host, timeout_ns)
+                    }
+                })
+                .and_then(|home| metadata::run(&home, &host, &args));
+            if json {
+                output::finish(
+                    "metadata",
+                    true,
+                    result.map(|meta| {
+                        output::Output::new(
+                            serde_json::to_value(meta).expect("encode metadata"),
+                            String::new(),
+                        )
+                    }),
+                );
+            } else {
+                match result {
+                    Ok(meta) => {
+                        println!("{}", serde_json::to_string(&meta).expect("encode metadata"));
+                    }
+                    Err(error) => {
+                        eprintln!("xqua: {}: {}", error.code, error.message);
+                        std::process::exit(error.exit);
+                    }
+                }
+            }
+            Ok(())
         }
         Cmd::Loops(args) => {
             let json = args.json();

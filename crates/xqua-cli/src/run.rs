@@ -210,9 +210,13 @@ pub fn run_in_with_daemon(
         (Some(_), None) => xqua_bridge::parse_bridge_argv(&args.command)?,
         _ => None,
     };
-    let rel_target = if let Some(eng) = &engine {
-        if let Some(raw_mp) = eng.manifest_path() {
-            let canon_wt = crate::build::canon_simplified(host, &context.worktree);
+    let rel_target = if let Some((cli_target_dir, raw_manifest_path)) = engine
+        .as_ref()
+        .map(|eng| (eng.target_dir(), eng.manifest_path()))
+        .or_else(|| bridge.as_ref().map(|br| (br.target_dir(), None)))
+    {
+        let canon_wt = crate::build::canon_simplified(host, &context.worktree);
+        let (canon_ws, config_scan_dir) = if let Some(raw_mp) = raw_manifest_path {
             let canon_mp = xqua_eco_rust::manifest::resolve_manifest_path(host, &canon_wt, raw_mp)?;
             if !canon_mp.starts_with(&canon_wt) {
                 return Err(Error::operational(
@@ -240,23 +244,62 @@ pub fn run_in_with_daemon(
                     ),
                 ));
             }
-            let rel = canon_ws.strip_prefix(&canon_wt).map_err(|_| {
-                Error::operational(
-                    "conformance.external_path_dependency",
-                    "gate workspace root outside worktree",
-                )
-            })?;
-            let rel_ws = rel.to_string_lossy().replace('\\', "/");
-            if rel_ws.is_empty() || rel_ws == "." {
-                "target".to_string()
-            } else {
-                format!("{rel_ws}/target")
-            }
+            let scan_dir = canon_mp.parent().unwrap_or(&canon_wt).to_path_buf();
+            (canon_ws, scan_dir)
         } else {
-            "target".to_string()
+            let (ws_root_raw, _) = xqua_eco_rust::manifest::discover_root_bounded(
+                host,
+                Some(&canon_wt),
+                Some(&canon_wt),
+            )?;
+            let canon_ws = crate::build::canon_simplified(host, &ws_root_raw);
+            if !canon_ws.starts_with(&canon_wt) {
+                return Err(Error::operational(
+                    "conformance.external_path_dependency",
+                    format!(
+                        "gate workspace root {} is outside session worktree {}",
+                        canon_ws.display(),
+                        canon_wt.display()
+                    ),
+                ));
+            }
+            (canon_ws, canon_wt.clone())
+        };
+        let configs = xqua_bridge::scan_bounded(host, &config_scan_dir, Some(&canon_wt), None)?;
+        let resolved = xqua_bridge::resolve_target_dir(
+            host,
+            &xqua_bridge::TargetDirRequest {
+                cli_target_dir,
+                env: xqua_bridge::TargetDirEnv::GateEmpty,
+                configs: &configs,
+                caller_cwd: &canon_wt,
+                workspace_root: &canon_ws,
+                ctx_root: &canon_wt,
+                home_root: home.root(),
+                policy: xqua_bridge::PathPolicy::ContainmentRoot,
+                in_session_or_gate: true,
+            },
+        )?;
+        let rel = resolved.path().strip_prefix(&canon_wt).map_err(|_| {
+            Error::operational(
+                "conformance.target_dir_outside_containment",
+                format!(
+                    "target-dir {} resolves outside containment root {}",
+                    resolved.path().display(),
+                    canon_wt.display()
+                ),
+            )
+        })?;
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if rel_str.is_empty() || rel_str == "." {
+            return Err(Error::operational(
+                "target_dir.unsafe_root",
+                "target-dir must not equal the worktree root",
+            ));
         }
+        rel_str
     } else {
-        "target".to_string()
+        String::new()
     };
     if (bridge.is_some() || engine.is_some())
         && !Git::new(home, host).is_dir_ignored(&context.worktree, &rel_target)?

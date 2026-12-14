@@ -32,6 +32,9 @@ pub struct ExecArgs {
     /// Path to Cargo.toml.
     #[arg(long = "manifest-path", value_name = "PATH")]
     pub manifest_path: Option<PathBuf>,
+    /// Directory for all generated artifacts.
+    #[arg(long = "target-dir", value_name = "PATH")]
+    pub target_dir: Option<PathBuf>,
     /// Package containing the binary to build and execute.
     #[arg(short = 'p', long = "package")]
     pub package: Option<String>,
@@ -86,6 +89,9 @@ pub struct XtaskArgs {
     /// Build in release mode.
     #[arg(short = 'r', long = "release")]
     pub release: bool,
+    /// Directory for all generated artifacts.
+    #[arg(long = "target-dir", value_name = "PATH")]
+    pub target_dir: Option<PathBuf>,
     /// Space- or comma-separated features to activate.
     #[arg(short = 'F', long = "features")]
     pub features: Vec<String>,
@@ -131,6 +137,7 @@ impl XtaskArgs {
         ExecArgs {
             in_session: self.in_session,
             manifest_path: None,
+            target_dir: self.target_dir,
             package: Some("xtask".to_string()),
             bin: Some("xtask".to_string()),
             release: self.release,
@@ -201,6 +208,10 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
     )?;
     if let Some(mp) = canon_mp {
         engine_args.set_manifest_path(mp);
+    }
+    if let Some(td) = &args.target_dir {
+        let valid_td = xqua_bridge::validate_target_dir_raw(&td.to_string_lossy())?;
+        engine_args.set_target_dir(valid_td);
     }
 
     // Phase 1: native build with network = false; flushes WAL barrier and drops
@@ -279,6 +290,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
         let policy = exec_sandbox(
             &built.root,
             &built.done.workspace_root,
+            &built.done.target_dir,
             &canon_cwd,
             guard.path(),
             &built.done.run.rustc,
@@ -361,9 +373,11 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
 /// Phase 2 OS sandbox policy for `xqua exec` and `xqua xtask`.
 ///
 /// `ceiling: default sandbox keeps $XQUA_HOME and $HOME outside rw_paths; xtasks invoking nested xqua pass --sandbox off, revisit: scoped nested-xqua RPC`.
+#[allow(clippy::too_many_arguments)]
 fn exec_sandbox(
     root: &Path,
     workspace_root: &Path,
+    target_dir: &Path,
     cwd: &Path,
     scratch_tmp: &Path,
     rustc: &Path,
@@ -383,6 +397,9 @@ fn exec_sandbox(
     let mut rw_paths = vec![root.to_path_buf()];
     if workspace_root != root {
         rw_paths.push(workspace_root.to_path_buf());
+    }
+    if !target_dir.starts_with(root) && !target_dir.starts_with(workspace_root) {
+        rw_paths.push(target_dir.to_path_buf());
     }
     rw_paths.push(scratch_tmp.to_path_buf());
     SandboxPolicy {
@@ -406,6 +423,7 @@ mod tests {
         let xtask = XtaskArgs {
             in_session: Some("sess-1".into()),
             release: true,
+            target_dir: Some(PathBuf::from("custom-target")),
             features: vec!["a,b".into()],
             no_default_features: true,
             all_features: false,
@@ -421,6 +439,7 @@ mod tests {
         let lowered = xtask.into_exec();
         assert_eq!(lowered.in_session.as_deref(), Some("sess-1"));
         assert_eq!(lowered.manifest_path, None);
+        assert_eq!(lowered.target_dir, Some(PathBuf::from("custom-target")));
         assert_eq!(lowered.package.as_deref(), Some("xtask"));
         assert_eq!(lowered.bin.as_deref(), Some("xtask"));
         assert!(lowered.release);
@@ -441,7 +460,16 @@ mod tests {
         let ws = PathBuf::from("/tmp/ws");
         let tmp = PathBuf::from("/tmp/scratch");
         let rustc = PathBuf::from("/nonexistent/rustc");
-        let pol = exec_sandbox(&ws, &ws, &ws, &tmp, &rustc, SandboxMode::Require, false);
+        let pol = exec_sandbox(
+            &ws,
+            &ws,
+            &ws.join("target"),
+            &ws,
+            &tmp,
+            &rustc,
+            SandboxMode::Require,
+            false,
+        );
         assert!(!pol.network);
         assert_eq!(pol.mode, SandboxMode::Require);
         assert_eq!(pol.rw_paths, [ws.clone(), tmp.clone()]);
@@ -450,9 +478,11 @@ mod tests {
 
         let sub_ws = PathBuf::from("/tmp/ws/crates/sub");
         let outside_cwd = PathBuf::from("/tmp/other");
+        let ext_target = PathBuf::from("/tmp/ext-target");
         let sub_pol = exec_sandbox(
             &ws,
             &sub_ws,
+            &ext_target,
             &outside_cwd,
             &tmp,
             &rustc,
@@ -461,7 +491,7 @@ mod tests {
         );
         assert!(sub_pol.network);
         assert_eq!(sub_pol.mode, SandboxMode::Auto);
-        assert_eq!(sub_pol.rw_paths, [ws, sub_ws, tmp]);
+        assert_eq!(sub_pol.rw_paths, [ws, sub_ws, ext_target, tmp]);
         assert_eq!(sub_pol.ro_paths, [outside_cwd]);
     }
 }

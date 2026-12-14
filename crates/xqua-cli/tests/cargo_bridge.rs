@@ -739,7 +739,9 @@ fn test_bridge_env_hygiene() {
     assert_eq!(env["XQUA_IN_ACTION"], "1");
     assert_eq!(
         Path::new(&env["CARGO_TARGET_DIR"]),
-        std::fs::canonicalize(&fx.ws).unwrap().join("target")
+        std::fs::canonicalize(&fx.dir)
+            .unwrap()
+            .join("ambient-target")
     );
     assert!(env["CARGO_HOME"].contains("/build/cargo-homes/"));
     assert!(env["CARGO_BUILD_BUILD_DIR"].contains("/build/cargo/dirs/"));
@@ -1099,7 +1101,7 @@ fn test_bridge_refusals() {
     // Argv refusals through the CLI.
     for extra in [
         &["--config", "x=1"][..],
-        &["--target-dir", "elsewhere"][..],
+        &["--target-dir", "a", "--target-dir", "b"][..],
         &["--manifest-path=app/Cargo.toml"][..],
         &["-Zunstable-options"][..],
         &["+nightly"][..],
