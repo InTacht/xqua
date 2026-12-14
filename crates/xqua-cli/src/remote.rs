@@ -1,7 +1,8 @@
 //! `xqua remote status|test|push|pull`, config resolution, and CAS adapters.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -19,18 +20,21 @@ use xqua_build::{
 use xqua_cas::{
     BlobKey, Cas, TreeHash, canonical_json,
     hash::{DOMAIN_BLOB, DOMAIN_TREE, hash_bytes, hex_encode, is_hex64},
-    validate_tree_manifest,
+    validate_tree_entry_path, validate_tree_manifest,
 };
 use xqua_engine::{
     RemoteRunStats, RemoteSharedEnvelope, RemoteSharedKind, RemoteSharedStore,
     list_entries_for_push,
 };
+use xqua_git::Git;
 use xqua_home::{Config, Home, RemoteMode};
-use xqua_os::{Error, Host, Result};
+use xqua_os::{Error, Host, Result, atomic_write_mode};
 use xqua_remote::{
-    ClientConfig, MAX_BATCH_KEYS, ObjectKind, ObjectRef, RedactedSecret, RemoteCas, RemoteUrl,
-    SharedKind, SharedUnitEnvelope, parse_url, validate_record_key, validate_record_payload,
-    verify_shared_envelope,
+    ClientConfig, DEFAULT_EXEC_TIMEOUT_SECS, ExecReadPatchMode, ExecRequest, ExecSandboxMode,
+    MAX_BATCH_KEYS, MAX_EXEC_ARGV, MAX_EXEC_ARGV_BYTES, MAX_EXEC_ENV_BYTES, MAX_EXEC_ENV_VARS,
+    MAX_EXEC_OUTPUTS, MAX_EXEC_WORKSPACE_FILES, ObjectKind, ObjectRef, RedactedSecret, RemoteCas,
+    RemoteUrl, SharedKind, SharedUnitEnvelope, open_http, parse_url, validate_exec_env_pair,
+    validate_record_key, validate_record_payload, verify_shared_envelope,
 };
 use xqua_workspace::{RemoteWorkspaceConfig, Workspaces};
 
@@ -97,6 +101,45 @@ pub enum RemoteCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Execute a command inside a sandboxed `xqua server --exec` workspace.
+    Exec {
+        /// Relative output file path(s) to fetch back after execution.
+        #[arg(long = "out", value_name = "PATH")]
+        out: Vec<String>,
+        /// Remote execution timeout in seconds.
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
+        /// Remote sandbox enforcement (`auto` or `require`, default `auto`).
+        #[arg(long, default_value = "auto", value_name = "MODE")]
+        sandbox: String,
+        /// Remote ReadPatch verification mode (`auto`, `require`, or `off`, default `auto`).
+        #[arg(long = "read-patch", default_value = "auto", value_name = "MODE")]
+        read_patch: String,
+        /// Environment variable(s) passed to the remote command (`KEY=VAL`).
+        #[arg(long = "env", value_name = "KEY=VAL")]
+        env: Vec<String>,
+        /// Print the JSON envelope instead of streaming raw stdout/stderr.
+        #[arg(long)]
+        json: bool,
+        /// Command and arguments to execute remotely after `--`.
+        #[arg(
+            last = true,
+            required = true,
+            allow_hyphen_values = true,
+            value_name = "CMD"
+        )]
+        cmd: Vec<String>,
+    },
+}
+
+/// Outcome of `xqua remote`.
+pub enum RemoteResult {
+    Output(Output),
+    Exit {
+        data: Value,
+        human: String,
+        exit: i32,
+    },
 }
 
 impl RemoteArgs {
@@ -107,6 +150,7 @@ impl RemoteArgs {
             RemoteCmd::Test { .. } => "remote.test",
             RemoteCmd::Push { .. } => "remote.push",
             RemoteCmd::Pull { .. } => "remote.pull",
+            RemoteCmd::Exec { .. } => "remote.exec",
         }
     }
 
@@ -116,7 +160,8 @@ impl RemoteArgs {
             RemoteCmd::Status { json }
             | RemoteCmd::Test { json }
             | RemoteCmd::Push { json, .. }
-            | RemoteCmd::Pull { json, .. } => *json,
+            | RemoteCmd::Pull { json, .. }
+            | RemoteCmd::Exec { json, .. } => *json,
         }
     }
 }
@@ -721,14 +766,14 @@ pub(crate) fn doctor_check(
 }
 
 /// Run `xqua remote`.
-pub fn run(home: &Home, host: &Host<'_>, args: &RemoteArgs) -> Result<Output> {
+pub fn run(home: &Home, host: &Host<'_>, args: &RemoteArgs) -> Result<RemoteResult> {
     let cwd = std::env::current_dir().map_err(|e| Error::from_io("run.cwd", e))?;
     let config = home.config(host)?;
     let resolved = resolve_remote(home, host, None, &cwd, &config, RemoteFlags::default())?;
 
     match &args.cmd {
-        RemoteCmd::Status { .. } => run_status(&resolved),
-        RemoteCmd::Test { .. } => run_test(host, &resolved),
+        RemoteCmd::Status { .. } => run_status(&resolved).map(RemoteResult::Output),
+        RemoteCmd::Test { .. } => run_test(host, &resolved).map(RemoteResult::Output),
         RemoteCmd::Push {
             key,
             blob,
@@ -743,7 +788,8 @@ pub fn run(home: &Home, host: &Host<'_>, args: &RemoteArgs) -> Result<Output> {
             blob.as_deref(),
             *shared,
             *all,
-        ),
+        )
+        .map(RemoteResult::Output),
         RemoteCmd::Pull {
             key, blob, shared, ..
         } => run_pull(
@@ -753,6 +799,18 @@ pub fn run(home: &Home, host: &Host<'_>, args: &RemoteArgs) -> Result<Output> {
             key.as_deref(),
             blob.as_deref(),
             shared.as_deref(),
+        )
+        .map(RemoteResult::Output),
+        RemoteCmd::Exec {
+            out,
+            timeout,
+            sandbox,
+            read_patch,
+            env,
+            json,
+            cmd,
+        } => run_exec(
+            home, host, &cwd, &resolved, out, *timeout, sandbox, read_patch, env, *json, cmd,
         ),
     }
 }
@@ -1417,6 +1475,648 @@ fn run_pull(
         "remote.pull_target_required",
         "specify --key, --blob, or --shared",
     ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_exec(
+    home: &Home,
+    host: &Host<'_>,
+    cwd: &Path,
+    resolved: &ResolvedRemote,
+    outs: &[String],
+    timeout: Option<u64>,
+    sandbox_str: &str,
+    read_patch_str: &str,
+    env_pairs: &[String],
+    json_mode: bool,
+    cmd: &[String],
+) -> Result<RemoteResult> {
+    let sandbox_mode = ExecSandboxMode::parse(sandbox_str).ok_or_else(|| {
+        Error::usage(
+            "remote.exec_invalid_request",
+            format!("invalid --sandbox {sandbox_str:?}; expected auto or require"),
+        )
+    })?;
+    let read_patch_mode = ExecReadPatchMode::parse(read_patch_str).ok_or_else(|| {
+        Error::usage(
+            "remote.exec_invalid_request",
+            format!("invalid --read-patch {read_patch_str:?}; expected auto, require, or off"),
+        )
+    })?;
+    if let Some(t) = timeout
+        && !(1..=3600).contains(&t)
+    {
+        return Err(Error::usage(
+            "remote.exec_invalid_request",
+            format!("--timeout {t} must be between 1 and 3600"),
+        ));
+    }
+    if cmd.is_empty() || cmd.len() > MAX_EXEC_ARGV || cmd[0].is_empty() {
+        return Err(Error::usage(
+            "remote.exec_invalid_request",
+            format!("command must have 1..={MAX_EXEC_ARGV} non-empty arguments"),
+        ));
+    }
+    let mut argv_bytes = 0usize;
+    for arg in cmd {
+        if arg.contains('\0') {
+            return Err(Error::usage(
+                "remote.exec_invalid_request",
+                "command argument contains NUL byte",
+            ));
+        }
+        argv_bytes = argv_bytes.saturating_add(arg.len());
+        if argv_bytes > MAX_EXEC_ARGV_BYTES {
+            return Err(Error::usage(
+                "remote.exec_invalid_request",
+                "command arguments exceed 64 KiB cap",
+            ));
+        }
+    }
+    if outs.len() > MAX_EXEC_OUTPUTS {
+        return Err(Error::usage(
+            "remote.exec_invalid_request",
+            format!("--out exceeds {MAX_EXEC_OUTPUTS} paths"),
+        ));
+    }
+    let mut declared_outs = BTreeSet::new();
+    for out in outs {
+        validate_tree_entry_path(out).map_err(|why| {
+            Error::usage(
+                "remote.exec_invalid_request",
+                format!("invalid --out {out:?}: {why}"),
+            )
+        })?;
+        declared_outs.insert(out.clone());
+    }
+    if env_pairs.len() > MAX_EXEC_ENV_VARS {
+        return Err(Error::usage(
+            "remote.exec_invalid_request",
+            format!("--env exceeds {MAX_EXEC_ENV_VARS} variables"),
+        ));
+    }
+    let mut env_map = BTreeMap::new();
+    let mut env_bytes = 0usize;
+    for pair in env_pairs {
+        let Some((key, val)) = pair.split_once('=') else {
+            return Err(Error::usage(
+                "remote.exec_invalid_request",
+                format!("invalid --env {pair:?}; expected KEY=VAL"),
+            ));
+        };
+        validate_exec_env_pair(key, val)?;
+        env_bytes = env_bytes
+            .saturating_add(key.len())
+            .saturating_add(val.len());
+        if env_bytes > MAX_EXEC_ENV_BYTES {
+            return Err(Error::usage(
+                "remote.exec_invalid_request",
+                "--env exceeds 64 KiB byte cap",
+            ));
+        }
+        env_map.insert(key.to_string(), val.to_string());
+    }
+
+    if !resolved.is_active() {
+        return Err(Error::operational(
+            "remote.not_configured",
+            "no active remote CAS configured",
+        ));
+    }
+    let Some(ref parsed_url) = resolved.parsed_url else {
+        return Err(Error::operational(
+            "remote.not_configured",
+            "no remote URL configured",
+        ));
+    };
+    if !matches!(parsed_url, RemoteUrl::Http { .. }) {
+        return Err(Error::operational(
+            "remote.exec_unsupported_transport",
+            "xqua remote exec requires an http:// or https:// remote URL",
+        ));
+    }
+
+    let mut client_config = resolved.client_config.clone();
+    if let Some(exec_tok) = env_nonempty("XQUA_REMOTE_EXEC_TOKEN").and_then(RedactedSecret::new) {
+        client_config.token = Some(exec_tok);
+    } else if client_config.token.is_none()
+        && let Some(ref var) = resolved.missing_token_env
+    {
+        return Err(Error::operational(
+            "remote.auth_missing",
+            format!("remote token environment variable {var} is unset or empty"),
+        ));
+    }
+
+    let http = open_http(parsed_url, client_config)?;
+    let url = http.sanitized_url();
+    let (caps, server_exec_timeout_secs) = http.exec_health()?;
+    if !caps.capabilities.iter().any(|c| c == "exec-v1") {
+        return Err(Error::operational(
+            "remote.exec_disabled",
+            format!("remote server {url} does not advertise exec-v1"),
+        ));
+    }
+    let default_timeout_secs = server_exec_timeout_secs.unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS);
+
+    let snapshot = snapshot_workspace_and_upload(home, host, cwd, &http, resolved.max_blob_bytes)?;
+
+    let req = ExecRequest {
+        v: 1,
+        workspace_tree: snapshot.tree_hash.clone(),
+        argv: cmd.to_vec(),
+        cwd: ".".to_string(),
+        env: env_map,
+        outputs: declared_outs.iter().cloned().collect(),
+        timeout_secs: timeout,
+        sandbox: sandbox_mode,
+        read_patch: read_patch_mode,
+    };
+    let resp = http.exec(&req, default_timeout_secs)?;
+
+    if sandbox_mode == ExecSandboxMode::Require {
+        let abi_ok = parse_landlock_abi(&resp.sandbox).is_some_and(|abi| abi >= 4);
+        let tags_bad = resp
+            .unverified
+            .iter()
+            .any(|t| t == "sandbox:unenforced" || t == "network:unenforced");
+        if !abi_ok || !resp.net_enforced || resp.network || tags_bad {
+            return Err(Error::invariant(
+                "remote.exec_sandbox_unverified",
+                format!(
+                    "remote exec did not enforce Landlock ABI >= 4 without network (sandbox={}, net_enforced={}, network={})",
+                    resp.sandbox, resp.net_enforced, resp.network
+                ),
+            ));
+        }
+    }
+    if read_patch_mode == ExecReadPatchMode::Require {
+        let rp_bad = resp.read_patch_status != "verified"
+            || resp
+                .unverified
+                .iter()
+                .any(|t| t == "readpatch:unverified" || t == "readpatch:truncated");
+        if rp_bad {
+            return Err(Error::invariant(
+                "remote.exec_readpatch_unverified",
+                format!(
+                    "remote exec did not return verified ReadPatch trace (status={})",
+                    resp.read_patch_status
+                ),
+            ));
+        }
+    }
+
+    let mut bytes_down = 0u64;
+    let stdout_key = BlobKey::parse(&resp.stdout_blob)?;
+    let stdout_bytes = http.get_blob(&stdout_key)?.ok_or_else(|| {
+        Error::invariant(
+            "remote.corrupt",
+            format!("missing remote stdout_blob {}", resp.stdout_blob),
+        )
+    })?;
+    bytes_down = bytes_down.saturating_add(stdout_bytes.len() as u64);
+
+    let stderr_key = BlobKey::parse(&resp.stderr_blob)?;
+    let stderr_bytes = http.get_blob(&stderr_key)?.ok_or_else(|| {
+        Error::invariant(
+            "remote.corrupt",
+            format!("missing remote stderr_blob {}", resp.stderr_blob),
+        )
+    })?;
+    bytes_down = bytes_down.saturating_add(stderr_bytes.len() as u64);
+
+    let pending_outputs = if resp.output_tree.is_empty() {
+        Vec::new()
+    } else {
+        let tree_key = TreeHash::parse(&resp.output_tree)?;
+        let tree_bytes = http.get_tree(&tree_key)?.ok_or_else(|| {
+            Error::invariant(
+                "remote.corrupt",
+                format!("missing remote output_tree {}", resp.output_tree),
+            )
+        })?;
+        bytes_down = bytes_down.saturating_add(tree_bytes.len() as u64);
+        verify_and_fetch_outputs(
+            host,
+            cwd,
+            &http,
+            &tree_bytes,
+            &declared_outs,
+            &mut bytes_down,
+        )?
+    };
+
+    let outputs_written = pending_outputs.len();
+    for out in pending_outputs {
+        let parent = out.dst.parent().unwrap_or(cwd);
+        let mode = if out.exec { 0o755 } else { 0o644 };
+        atomic_write_mode(host.fs, parent, &out.dst, &out.bytes, mode)
+            .map_err(|e| Error::from_io("remote.exec_write_output", e))?;
+    }
+
+    if !json_mode {
+        if !stdout_bytes.is_empty() {
+            let mut out = io::stdout().lock();
+            out.write_all(&stdout_bytes)
+                .map_err(|e| Error::from_io("remote.stdout", e))?;
+            out.flush()
+                .map_err(|e| Error::from_io("remote.stdout", e))?;
+        }
+        if !stderr_bytes.is_empty() {
+            let mut err = io::stderr().lock();
+            err.write_all(&stderr_bytes)
+                .map_err(|e| Error::from_io("remote.stderr", e))?;
+            err.flush()
+                .map_err(|e| Error::from_io("remote.stderr", e))?;
+        }
+    }
+
+    let data = json!({
+        "url": url,
+        "state": resp.state,
+        "exit_code": resp.exit_code,
+        "duration_ms": resp.duration_ms,
+        "worker_host": resp.worker_host,
+        "sandbox": resp.sandbox,
+        "network": resp.network,
+        "net_enforced": resp.net_enforced,
+        "read_patch_status": resp.read_patch_status,
+        "read_patch_backend": resp.read_patch_backend,
+        "read_patch_entries": resp.read_patch_entries,
+        "unverified": resp.unverified,
+        "workspace_tree": snapshot.tree_hash,
+        "stdout_blob": resp.stdout_blob,
+        "stderr_blob": resp.stderr_blob,
+        "stdout_truncated": resp.stdout_truncated,
+        "stderr_truncated": resp.stderr_truncated,
+        "output_tree": resp.output_tree,
+        "outputs_written": outputs_written,
+        "blobs_uploaded": snapshot.blobs_uploaded,
+        "blobs_skipped": snapshot.blobs_skipped,
+        "bytes_up": snapshot.bytes_up,
+        "bytes_down": bytes_down,
+    });
+    let human = format!(
+        "remote exec {} state={} exit={} duration_ms={} sandbox={} read_patch={} outputs={}",
+        url,
+        resp.state,
+        resp.exit_code,
+        resp.duration_ms,
+        resp.sandbox,
+        resp.read_patch_status,
+        outputs_written
+    );
+    Ok(RemoteResult::Exit {
+        data,
+        human,
+        exit: resp.exit_code,
+    })
+}
+
+fn parse_landlock_abi(label: &str) -> Option<u32> {
+    label
+        .strip_prefix("landlock-v")
+        .and_then(|s| s.parse::<u32>().ok())
+}
+
+struct WorkspaceSnapshot {
+    tree_hash: String,
+    blobs_uploaded: usize,
+    blobs_skipped: usize,
+    bytes_up: u64,
+}
+
+fn collect_workspace_files(home: &Home, host: &Host<'_>, cwd: &Path) -> Result<Vec<String>> {
+    let candidates = match Git::new(home, host).list_files(cwd) {
+        Ok(paths) => paths,
+        Err(_) => walk_workspace_files(host, cwd)?,
+    };
+    let mut files = BTreeSet::new();
+    for rel in candidates {
+        let Ok(segments) = validate_tree_entry_path(&rel) else {
+            continue;
+        };
+        let mut cur = cwd.to_path_buf();
+        let mut symlink_hit = false;
+        for seg in segments {
+            cur.push(seg);
+            if host.fs.is_symlink(&cur).unwrap_or(true) {
+                symlink_hit = true;
+                break;
+            }
+        }
+        if symlink_hit {
+            continue;
+        }
+        if host.fs.is_regular_file(&cur).unwrap_or(false) {
+            files.insert(rel);
+            if files.len() > MAX_EXEC_WORKSPACE_FILES {
+                return Err(Error::operational(
+                    "remote.exec_workspace_too_large",
+                    format!("workspace exceeds {MAX_EXEC_WORKSPACE_FILES} files"),
+                ));
+            }
+        }
+    }
+    Ok(files.into_iter().collect())
+}
+
+fn walk_workspace_files(host: &Host<'_>, root: &Path) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        if host.fs.is_symlink(&dir).unwrap_or(true) {
+            continue;
+        }
+        let entries = host
+            .fs
+            .read_dir(&dir)
+            .map_err(|e| Error::from_io("remote.snapshot", e))?;
+        for entry in entries {
+            if entry.name == ".git" || entry.name == "target" {
+                continue;
+            }
+            let full = dir.join(&entry.name);
+            if host.fs.is_symlink(&full).unwrap_or(true) {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{prefix}/{}", entry.name)
+            };
+            if entry.is_dir {
+                stack.push((full, rel));
+            } else if host.fs.is_regular_file(&full).unwrap_or(false) {
+                out.push(rel);
+                if out.len() > MAX_EXEC_WORKSPACE_FILES {
+                    return Err(Error::operational(
+                        "remote.exec_workspace_too_large",
+                        format!("workspace exceeds {MAX_EXEC_WORKSPACE_FILES} files"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn snapshot_workspace_and_upload(
+    home: &Home,
+    host: &Host<'_>,
+    cwd: &Path,
+    http: &xqua_remote::HttpTransport,
+    max_blob_bytes: u64,
+) -> Result<WorkspaceSnapshot> {
+    let files = collect_workspace_files(home, host, cwd)?;
+    if files.is_empty() {
+        return Ok(WorkspaceSnapshot {
+            tree_hash: String::new(),
+            blobs_uploaded: 0,
+            blobs_skipped: 0,
+            bytes_up: 0,
+        });
+    }
+
+    let mut entries = Vec::with_capacity(files.len());
+    let mut blobs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for rel in files {
+        let mut full = cwd.to_path_buf();
+        for seg in rel.split('/') {
+            full.push(seg);
+        }
+        let meta = host
+            .fs
+            .metadata(&full)
+            .map_err(|e| Error::from_io("remote.snapshot", e))?;
+        if meta.len > max_blob_bytes {
+            return Err(Error::operational(
+                "remote.exec_workspace_too_large",
+                format!("file {rel:?} exceeds max_blob_bytes ({max_blob_bytes})"),
+            ));
+        }
+        let bytes = host
+            .fs
+            .read(&full)
+            .map_err(|e| Error::from_io("remote.snapshot", e))?;
+        let blob_hex = hex_encode(&hash_bytes(DOMAIN_BLOB, &bytes));
+        let exec = host
+            .fs
+            .file_mode(&full)
+            .ok()
+            .flatten()
+            .is_some_and(|m| m & 0o111 != 0);
+        entries.push(json!({
+            "path": rel,
+            "kind": "file",
+            "size": bytes.len() as u64,
+            "blob": blob_hex,
+            "exec": exec,
+        }));
+        blobs.entry(blob_hex).or_insert(bytes);
+    }
+
+    entries.sort_by(|a, b| {
+        let left = a.get("path").and_then(Value::as_str).unwrap_or("");
+        let right = b.get("path").and_then(Value::as_str).unwrap_or("");
+        left.as_bytes().cmp(right.as_bytes())
+    });
+    let manifest = canonical_json(&json!({"v": 1, "entries": entries}))?;
+    let tree_hex = hex_encode(&hash_bytes(DOMAIN_TREE, &manifest));
+
+    let mut refs: Vec<ObjectRef> = blobs
+        .keys()
+        .map(|k| ObjectRef {
+            kind: ObjectKind::Blob,
+            key: k.clone(),
+        })
+        .collect();
+    refs.push(ObjectRef {
+        kind: ObjectKind::Tree,
+        key: tree_hex.clone(),
+    });
+
+    let mut missing_set = BTreeSet::new();
+    for chunk in refs.chunks(MAX_BATCH_KEYS) {
+        for r in http.find_missing(chunk)? {
+            missing_set.insert(r);
+        }
+    }
+
+    let mut blobs_uploaded = 0usize;
+    let mut blobs_skipped = 0usize;
+    let mut bytes_up = 0u64;
+    for (blob_hex, bytes) in &blobs {
+        let obj = ObjectRef {
+            kind: ObjectKind::Blob,
+            key: blob_hex.clone(),
+        };
+        if missing_set.contains(&obj) {
+            let key = BlobKey::parse(blob_hex.clone())?;
+            http.put_blob(&key, bytes)?;
+            blobs_uploaded += 1;
+            bytes_up = bytes_up.saturating_add(bytes.len() as u64);
+        } else {
+            blobs_skipped += 1;
+        }
+    }
+    let tree_obj = ObjectRef {
+        kind: ObjectKind::Tree,
+        key: tree_hex.clone(),
+    };
+    if missing_set.contains(&tree_obj) {
+        let key = TreeHash::parse(tree_hex.clone())?;
+        http.put_tree(&key, &manifest)?;
+        bytes_up = bytes_up.saturating_add(manifest.len() as u64);
+    }
+
+    Ok(WorkspaceSnapshot {
+        tree_hash: tree_hex,
+        blobs_uploaded,
+        blobs_skipped,
+        bytes_up,
+    })
+}
+
+struct PendingOutput {
+    dst: PathBuf,
+    bytes: Vec<u8>,
+    exec: bool,
+}
+
+fn verify_and_fetch_outputs(
+    host: &Host<'_>,
+    cwd: &Path,
+    http: &xqua_remote::HttpTransport,
+    tree_bytes: &[u8],
+    declared_outs: &BTreeSet<String>,
+    bytes_down: &mut u64,
+) -> Result<Vec<PendingOutput>> {
+    validate_tree_manifest(tree_bytes).map_err(|e| {
+        Error::invariant(
+            "remote.corrupt",
+            format!("invalid output_tree: {}", e.message),
+        )
+    })?;
+    let doc: Value = serde_json::from_slice(tree_bytes)
+        .map_err(|e| Error::invariant("remote.corrupt", format!("output_tree JSON error: {e}")))?;
+    let entries = doc
+        .get("entries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Error::invariant("remote.corrupt", "output_tree missing entries"))?;
+
+    let canon_cwd = host
+        .fs
+        .canonicalize(cwd)
+        .map_err(|e| Error::from_io("remote.exec_output_escape", e))?;
+
+    let mut pending = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let path = entry
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::invariant("remote.corrupt", "output entry missing path"))?;
+        let segments = validate_tree_entry_path(path).map_err(|why| {
+            Error::invariant(
+                "remote.corrupt",
+                format!("invalid output path {path:?}: {why}"),
+            )
+        })?;
+        if !declared_outs.contains(path) {
+            return Err(Error::invariant(
+                "remote.exec_undeclared_output",
+                format!("server returned undeclared output {path:?}"),
+            ));
+        }
+        let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
+        if kind != "file" {
+            return Err(Error::invariant(
+                "remote.corrupt",
+                format!("output entry {path:?} has non-file kind {kind:?}"),
+            ));
+        }
+        let expected_size = entry
+            .get("size")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| Error::invariant("remote.corrupt", "output entry missing size"))?;
+        let blob_hex = entry
+            .get("blob")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::invariant("remote.corrupt", "output entry missing blob"))?;
+        let exec = entry.get("exec").and_then(Value::as_bool).unwrap_or(false);
+        let blob_key = BlobKey::parse(blob_hex.to_string())?;
+        let bytes = http.get_blob(&blob_key)?.ok_or_else(|| {
+            Error::invariant(
+                "remote.corrupt",
+                format!("missing remote output blob {blob_hex} for {path:?}"),
+            )
+        })?;
+        if bytes.len() as u64 != expected_size {
+            return Err(Error::invariant(
+                "remote.corrupt",
+                format!("output {path:?} size mismatch"),
+            ));
+        }
+        *bytes_down = bytes_down.saturating_add(bytes.len() as u64);
+
+        let mut cur = cwd.to_path_buf();
+        let mut deepest_existing = canon_cwd.clone();
+        for seg in segments {
+            cur.push(seg);
+            if host.fs.is_symlink(&cur).unwrap_or(false) {
+                return Err(Error::invariant(
+                    "remote.symlink_refused",
+                    format!(
+                        "local output path {} traverses or targets a symlink",
+                        cur.display()
+                    ),
+                ));
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    return Err(Error::invariant(
+                        "remote.symlink_refused",
+                        format!("local output path {} is a symlink", cur.display()),
+                    ));
+                }
+                let canon_cur = host
+                    .fs
+                    .canonicalize(&cur)
+                    .map_err(|e| Error::from_io("remote.exec_output_escape", e))?;
+                if !canon_cur.starts_with(&canon_cwd) {
+                    return Err(Error::invariant(
+                        "remote.exec_output_escape",
+                        format!("local output path {} escapes workspace", cur.display()),
+                    ));
+                }
+                deepest_existing = canon_cur;
+            }
+        }
+        if !deepest_existing.starts_with(&canon_cwd) {
+            return Err(Error::invariant(
+                "remote.exec_output_escape",
+                format!("local output path {path:?} escapes workspace"),
+            ));
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&cur)
+            && meta.file_type().is_dir()
+        {
+            return Err(Error::invariant(
+                "remote.exec_output_escape",
+                format!(
+                    "local output target {} is an existing directory",
+                    cur.display()
+                ),
+            ));
+        }
+        pending.push(PendingOutput {
+            dst: cur,
+            bytes,
+            exec,
+        });
+    }
+    Ok(pending)
 }
 
 fn verify_blob_bytes(key: &BlobKey, bytes: &[u8]) -> Result<()> {

@@ -22,12 +22,18 @@ use xqua_os::{Error, Result, install_termination_flag, termination_requested};
 
 use crate::{
     ObjectKind, ObjectRef, SharedKind,
+    exec::{
+        ExecConcurrencyGuard, ExecRequest, ExecServerConfig, MAX_EXEC_REQUEST_BYTES,
+        execute_request, sweep_stale_exec_tmp, validate_exec_server_config,
+    },
     frame::{
         MAX_BATCH_KEYS, MAX_RECORD_BYTES, MAX_SHARED_ENVELOPE_BYTES, MAX_TREE_BYTES,
         SharedUnitEnvelope, validate_record_payload, verify_shared_envelope,
     },
     secret::{RedactedSecret, constant_time_secrets_eq, constant_time_token_eq},
-    store::{IndexedObject, ObjectStore, StorageIndex, find_missing_in_store},
+    store::{
+        IndexedObject, ObjectStore, STALE_PART_MAX_AGE_SECS, StorageIndex, find_missing_in_store,
+    },
     url::normalize_http_prefix,
 };
 
@@ -105,6 +111,12 @@ impl ServerMetrics {
     }
 }
 
+struct ExecServerState {
+    config: ExecServerConfig,
+    token: Option<RedactedSecret>,
+    active_execs: Arc<AtomicUsize>,
+}
+
 struct ServerState {
     store: ObjectStore,
     index: Arc<StorageIndex>,
@@ -115,6 +127,8 @@ struct ServerState {
     max_bytes: u64,
     max_blob_bytes: u64,
     ui: bool,
+    exec: Option<ExecServerState>,
+    stop: Arc<AtomicBool>,
     metrics: ServerMetrics,
 }
 
@@ -230,6 +244,15 @@ impl std::fmt::Debug for ServerHandle {
 
 /// Validate configuration, scan `<data-dir>`, bind TCP listener, and spawn the HTTP server.
 pub fn start_server(config: ServerConfig) -> Result<ServerHandle> {
+    start_server_with_exec(config, None)
+}
+
+/// Validate configuration (plus optional `exec-v1` offload), scan `<data-dir>`,
+/// bind TCP listener, and spawn the HTTP server.
+pub fn start_server_with_exec(
+    config: ServerConfig,
+    exec: Option<ExecServerConfig>,
+) -> Result<ServerHandle> {
     if config.max_bytes < 1_024 {
         return Err(Error::usage(
             "server.bad_max_bytes",
@@ -251,7 +274,54 @@ pub fn start_server(config: ServerConfig) -> Result<ServerHandle> {
         ));
     }
     let prefix = normalize_http_prefix(&config.prefix)?;
-    if !config.listen.ip().is_loopback() && config.write_token.is_none() && !config.read_only {
+
+    if let Some(ref exec_cfg) = exec {
+        if config.read_only {
+            return Err(Error::usage(
+                "server.conflicting_flags",
+                "--exec cannot be combined with --read-only",
+            ));
+        }
+        validate_exec_server_config(exec_cfg)?;
+        if let Some(ref et) = exec_cfg.exec_token {
+            if let Some(ref rt) = config.read_token
+                && constant_time_secrets_eq(rt, et)
+            {
+                return Err(Error::usage(
+                    "server.duplicate_tokens",
+                    "exec token and read token must be distinct",
+                ));
+            }
+            if let Some(ref wt) = config.write_token
+                && constant_time_secrets_eq(wt, et)
+            {
+                return Err(Error::usage(
+                    "server.duplicate_tokens",
+                    "exec token and write token must be distinct",
+                ));
+            }
+        } else {
+            if !config.listen.ip().is_loopback() {
+                return Err(Error::operational(
+                    "server.insecure_exec_bind",
+                    "non-loopback --exec bind requires --exec-token-env",
+                ));
+            }
+            if config.read_token.is_some() || config.write_token.is_some() {
+                return Err(Error::operational(
+                    "server.insecure_exec_bind",
+                    "--exec with --read-token-env or --write-token-env requires --exec-token-env",
+                ));
+            }
+        }
+    }
+
+    let has_exec_token = exec.as_ref().and_then(|e| e.exec_token.as_ref()).is_some();
+    if !config.listen.ip().is_loopback()
+        && config.write_token.is_none()
+        && !has_exec_token
+        && !config.read_only
+    {
         return Err(Error::operational(
             "server.insecure_bind",
             "non-loopback bind requires --write-token-env or --read-only",
@@ -262,6 +332,9 @@ pub fn start_server(config: ServerConfig) -> Result<ServerHandle> {
 
     let store = ObjectStore::new(config.data_dir);
     let index = StorageIndex::scan_store(&store)?;
+    if exec.is_some() {
+        let _ = sweep_stale_exec_tmp(&store, STALE_PART_MAX_AGE_SECS)?;
+    }
 
     let listener = TcpListener::bind(config.listen)
         .map_err(|e| Error::operational("server.bind_failed", format!("bind failed: {e}")))?;
@@ -272,6 +345,15 @@ pub fn start_server(config: ServerConfig) -> Result<ServerHandle> {
         Error::operational("server.bind_failed", format!("nonblocking failed: {e}"))
     })?;
 
+    let stop = Arc::new(AtomicBool::new(false));
+    let exec_state = exec.map(|mut cfg| {
+        let token = cfg.exec_token.take();
+        ExecServerState {
+            config: cfg,
+            token,
+            active_execs: Arc::new(AtomicUsize::new(0)),
+        }
+    });
     let state = Arc::new(ServerState {
         store,
         index,
@@ -282,9 +364,10 @@ pub fn start_server(config: ServerConfig) -> Result<ServerHandle> {
         max_bytes: config.max_bytes,
         max_blob_bytes: config.max_blob_bytes,
         ui: config.ui,
+        exec: exec_state,
+        stop: Arc::clone(&stop),
         metrics: ServerMetrics::new(),
     });
-    let stop = Arc::new(AtomicBool::new(false));
     let active_conns = Arc::new(AtomicUsize::new(0));
 
     let accept_state = Arc::clone(&state);
@@ -401,24 +484,37 @@ fn handle_connection(stream: TcpStream, state: &ServerState) {
     };
 
     if (req.method == "GET" || is_head) && route == "/v1/health" {
-        let body = serde_json::to_vec(&json!({
+        let mut caps = vec!["cas-v1", "shared-v1"];
+        let mut payload = json!({
             "v": 1,
             "status": "ok",
             "server_version": env!("CARGO_PKG_VERSION"),
             "protocol": "xqua-remote-v1",
-            "capabilities": ["cas-v1", "shared-v1"],
+            "capabilities": caps,
             "auth": {
                 "read_auth_required": state.read_token.is_some(),
-                "write_auth_required": state.write_token.is_some(),
-                "read_only": state.read_only || (state.write_token.is_none() && state.read_token.is_some()),
+                "write_auth_required": state.write_token.is_some()
+                    || state.exec.as_ref().is_some_and(|e| e.token.is_some()),
+                "read_only": if state.exec.is_some() {
+                    false
+                } else {
+                    state.read_only || (state.write_token.is_none() && state.read_token.is_some())
+                },
+                "exec_enabled": state.exec.is_some(),
+                "exec_auth_required": state.exec.as_ref().is_some_and(|e| e.token.is_some()),
             }
-        }))
-        .unwrap_or_default();
+        });
+        if let Some(ref exec_state) = state.exec {
+            caps.push("exec-v1");
+            payload["capabilities"] = json!(caps);
+            payload["exec_timeout_secs"] = json!(exec_state.config.timeout_secs);
+        }
+        let body = serde_json::to_vec(&payload).unwrap_or_default();
         let _ = write_response(&mut writer, 200, "application/json", &[], &body, is_head);
         return;
     }
 
-    if let Err((status, code, msg)) = authorize(&req, state) {
+    if let Err((status, code, msg)) = authorize(&req, &route, state) {
         let _ = write_json_error(&mut writer, status, code, msg, is_head);
         return;
     }
@@ -703,6 +799,7 @@ fn strip_prefix(target: &str, prefix: &str) -> Option<String> {
 
 fn authorize<'a>(
     req: &ParsedRequest,
+    route: &str,
     state: &'a ServerState,
 ) -> std::result::Result<(), (u16, &'static str, &'a str)> {
     let presented = extract_bearer_token(&req.headers);
@@ -714,15 +811,46 @@ fn authorize<'a>(
         .write_token
         .as_ref()
         .is_some_and(|wt| presented.is_some_and(|p| constant_time_token_eq(p, wt)));
+    let et_match = state
+        .exec
+        .as_ref()
+        .and_then(|e| e.token.as_ref())
+        .is_some_and(|et| presented.is_some_and(|p| constant_time_token_eq(p, et)));
+
+    let any_read = rt_match || wt_match || et_match;
+    let any_write = wt_match || et_match;
 
     // 401 always takes precedence over 403 when read_token is required.
-    if state.read_token.is_some() && !(rt_match || wt_match) {
+    if state.read_token.is_some() && !any_read {
         return Err((401, "remote.unauthorized", "unauthorized"));
     }
 
+    if route == "/v1/exec" {
+        let Some(ref exec_state) = state.exec else {
+            return Err((
+                403,
+                "remote.exec_disabled",
+                "remote exec is disabled on this server",
+            ));
+        };
+        if exec_state.token.is_some() && !et_match {
+            if rt_match || wt_match {
+                return Err((
+                    403,
+                    "remote.forbidden",
+                    "read or write token cannot execute",
+                ));
+            }
+            return Err((401, "remote.unauthorized", "unauthorized"));
+        }
+        return Ok(());
+    }
+
     if req.method == "PUT" {
-        if state.write_token.is_some() {
-            if !wt_match {
+        let write_auth_required =
+            state.write_token.is_some() || state.exec.as_ref().is_some_and(|e| e.token.is_some());
+        if write_auth_required {
+            if !any_write {
                 if state.read_token.is_some() {
                     if state.read_only {
                         return Err((403, "remote.read_only", "server is read-only"));
@@ -798,6 +926,21 @@ fn dispatch_route<R: BufRead, W: Write>(
         return;
     }
 
+    if route == "/v1/exec" {
+        if req.method != "POST" {
+            let _ = write_json_error(
+                writer,
+                405,
+                "remote.protocol",
+                "method not allowed",
+                is_head,
+            );
+            return;
+        }
+        handle_exec(req, reader, writer, state);
+        return;
+    }
+
     if let Some(key) = route.strip_prefix("/v1/blobs/") {
         if !is_hex64(key) {
             let _ = write_json_error(writer, 400, "remote.corrupt", "invalid blob key", is_head);
@@ -867,6 +1010,86 @@ fn dispatch_route<R: BufRead, W: Write>(
     }
 
     let _ = write_json_error(writer, 404, "remote.not_found", "unknown route", is_head);
+}
+
+fn handle_exec<R: BufRead, W: Write>(
+    req: &ParsedRequest,
+    reader: &mut R,
+    writer: &mut W,
+    state: &ServerState,
+) {
+    let Some(ref exec_state) = state.exec else {
+        let _ = write_json_error(
+            writer,
+            403,
+            "remote.exec_disabled",
+            "remote exec is disabled on this server",
+            false,
+        );
+        return;
+    };
+    let len = req.content_length.unwrap_or(0);
+    if len > MAX_EXEC_REQUEST_BYTES as u64 {
+        let _ = write_json_error(
+            writer,
+            413,
+            "remote.body_too_large",
+            "exec request body exceeds 256 KiB cap",
+            false,
+        );
+        return;
+    }
+    let body = match read_exact_body(reader, len) {
+        Ok(b) => b,
+        Err(msg) => {
+            let _ = write_json_error(writer, 400, "remote.protocol", &msg, false);
+            return;
+        }
+    };
+    let parsed: ExecRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = write_json_error(
+                writer,
+                400,
+                "remote.exec_invalid_request",
+                &format!("invalid exec-v1 request JSON: {e}"),
+                false,
+            );
+            return;
+        }
+    };
+    let Some(_guard) = ExecConcurrencyGuard::try_acquire(
+        &exec_state.active_execs,
+        exec_state.config.max_concurrent,
+    ) else {
+        let _ = write_json_error_with_headers(
+            writer,
+            503,
+            "remote.exec_busy",
+            "max concurrent remote exec limit reached",
+            &[("Retry-After", "1")],
+            false,
+        );
+        return;
+    };
+    match execute_request(
+        &parsed,
+        &state.store,
+        &state.index,
+        state.max_bytes,
+        state.max_blob_bytes,
+        &exec_state.config,
+        &state.stop,
+    ) {
+        Ok(resp) => {
+            let resp_bytes = serde_json::to_vec(&resp).unwrap_or_default();
+            let _ = write_response(writer, 200, "application/json", &[], &resp_bytes, false);
+        }
+        Err(err) => {
+            let _ = write_error_from_xqua(writer, &err, false);
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1431,15 +1654,28 @@ fn read_exact_body<R: Read>(reader: &mut R, len: u64) -> std::result::Result<Vec
 
 fn write_error_from_xqua<W: Write>(writer: &mut W, err: &Error, is_head: bool) -> io::Result<()> {
     let status = match err.code.as_str() {
-        "remote.hash_mismatch" | "remote.corrupt" => 400,
-        "remote.body_too_large" => 413,
-        "remote.quota_exceeded" => 507,
+        "remote.hash_mismatch"
+        | "remote.corrupt"
+        | "remote.exec_invalid_request"
+        | "remote.exec_symlink_refused"
+        | "remote.exec_tool_not_found"
+        | "remote.exec_missing_output"
+        | "remote.exec_output_escape" => 400,
         "remote.unauthorized" => 401,
-        "remote.forbidden" | "remote.read_only" => 403,
+        "remote.forbidden" | "remote.read_only" | "remote.exec_disabled" => 403,
         "remote.not_found" => 404,
+        "remote.body_too_large" | "remote.exec_workspace_too_large" => 413,
+        "remote.exec_sandbox_unsupported" | "remote.exec_readpatch_unsupported" => 501,
+        "remote.exec_busy" => 503,
+        "remote.quota_exceeded" => 507,
         _ => 500,
     };
-    write_json_error(writer, status, &err.code, &err.message, is_head)
+    let extra: &[(&str, &str)] = if status == 503 {
+        &[("Retry-After", "1")]
+    } else {
+        &[]
+    };
+    write_json_error_with_headers(writer, status, &err.code, &err.message, extra, is_head)
 }
 
 fn write_json_error<W: Write>(
@@ -1449,13 +1685,31 @@ fn write_json_error<W: Write>(
     message: &str,
     is_head: bool,
 ) -> io::Result<()> {
+    write_json_error_with_headers(writer, status, code, message, &[], is_head)
+}
+
+fn write_json_error_with_headers<W: Write>(
+    writer: &mut W,
+    status: u16,
+    code: &str,
+    message: &str,
+    extra_headers: &[(&str, &str)],
+    is_head: bool,
+) -> io::Result<()> {
     let body = serde_json::to_vec(&json!({
         "v": 1,
         "code": code,
         "message": message,
     }))
     .unwrap_or_default();
-    write_response(writer, status, "application/json", &[], &body, is_head)
+    write_response(
+        writer,
+        status,
+        "application/json",
+        extra_headers,
+        &body,
+        is_head,
+    )
 }
 
 fn write_response<W: Write>(
@@ -1506,7 +1760,9 @@ fn reason_phrase(status: u16) -> &'static str {
 
 fn render_ui_html(state: &ServerState) -> String {
     let s = state.stats();
-    let mode = if state.read_only || (state.write_token.is_none() && state.read_token.is_some()) {
+    let has_write_token =
+        state.write_token.is_some() || state.exec.as_ref().is_some_and(|e| e.token.is_some());
+    let mode = if state.read_only || (!has_write_token && state.read_token.is_some()) {
         "read-only"
     } else {
         "read-write"
@@ -1518,12 +1774,17 @@ fn render_ui_html(state: &ServerState) -> String {
     };
     let write_auth = if state.read_only {
         "disabled"
-    } else if state.write_token.is_some() {
+    } else if has_write_token {
         "bearer required"
     } else if state.read_token.is_some() {
         "disabled (read token only)"
     } else {
         "open"
+    };
+    let capabilities = if state.exec.is_some() {
+        "cas-v1, shared-v1, exec-v1"
+    } else {
+        "cas-v1, shared-v1"
     };
     format!(
         "<!DOCTYPE html>
@@ -1541,7 +1802,7 @@ th {{ color: #94a3b8; font-weight: 600; }}
 </head>
 <body>
 <h1>xqua remote CAS server (v{})</h1>
-<p>Protocol: xqua-remote-v1 | Capabilities: cas-v1, shared-v1 | Mode: {mode}</p>
+<p>Protocol: xqua-remote-v1 | Capabilities: {capabilities} | Mode: {mode}</p>
 <table>
 <tr><th>Read Auth</th><td>{read_auth}</td></tr>
 <tr><th>Write Auth</th><td>{write_auth}</td></tr>

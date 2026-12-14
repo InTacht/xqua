@@ -634,11 +634,31 @@ fn main() -> anyhow::Result<()> {
         Cmd::Remote(args) => {
             let json = args.json();
             let command = args.command();
-            let host = Host::real();
-            let result =
-                open_home(&host, timeout_ns).and_then(|home| remote::run(&home, &host, &args));
-            output::finish(command, json, result);
-            Ok(())
+            let exit = {
+                let host = Host::real();
+                let result =
+                    open_home(&host, timeout_ns).and_then(|home| remote::run(&home, &host, &args));
+                match result {
+                    Ok(remote::RemoteResult::Output(output)) => {
+                        output::finish(command, json, Ok(output));
+                        return Ok(());
+                    }
+                    Ok(remote::RemoteResult::Exit { data, human, exit }) => {
+                        if json {
+                            output::print_data(command, exit == 0, data);
+                        } else if !human.is_empty() {
+                            eprintln!("{human}");
+                        }
+                        exit
+                    }
+                    Err(error) => {
+                        output::finish(command, json, Err(error));
+                        return Ok(());
+                    }
+                }
+            };
+            drop(args);
+            std::process::exit(exit);
         }
         Cmd::Server(args) => {
             let json = args.json;
