@@ -41,7 +41,7 @@ fn xqua_env(home: &Path, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Out
     cmd.output().expect("run xqua")
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(windows))]
 fn ok_json(out: &Output, what: &str) -> Value {
     assert!(
         out.status.success(),
