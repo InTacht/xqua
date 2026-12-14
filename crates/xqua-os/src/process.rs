@@ -49,6 +49,27 @@ pub struct SupervisedCommand<'a> {
     pub trace: Option<crate::readpatch::TraceRequest>,
 }
 
+/// A command with exact environment and stdio mode, spawned without an
+/// intermediate supervisor.
+pub struct DirectCommand<'a> {
+    /// Full argv; `argv[0]` is passed as `arg0` on Unix when `invoked` is empty.
+    pub argv: &'a [String],
+    /// Resolved executable path.
+    pub tool_path: &'a Path,
+    /// Invoked binary name passed to `arg0` on Unix.
+    pub invoked: &'a str,
+    /// Working directory for the command.
+    pub cwd: &'a Path,
+    /// Exact environment (equivalent to `env_clear()` + inserting every pair).
+    pub env: &'a BTreeMap<String, String>,
+    /// File handles inherited by the child (e.g., action lock, shared-store claim).
+    pub inherit: &'a [&'a std::fs::File],
+    /// OS sandbox policy; `None` spawns without sandbox (`SandboxStatus::Off`).
+    pub sandbox: Option<&'a crate::sandbox::SandboxPolicy>,
+    /// Standard I/O and foreground process-group mode.
+    pub stdio: SupervisedStdio,
+}
+
 /// A child process plus the group or job that owns its descendants.
 pub struct ProcessTree {
     inner: crate::sys::SysChild,
@@ -57,11 +78,17 @@ pub struct ProcessTree {
 
 impl ProcessTree {
     /// Spawn `cmd` as a new process tree, with no sandbox.
+    ///
+    /// Callers needing piped stdio or `env_clear()` isolation on Windows must
+    /// use [`ProcessTree::spawn_direct`] or [`ProcessTree::spawn_supervised_traced`].
     pub fn spawn(cmd: &mut Command) -> io::Result<Self> {
         Self::spawn_with_sandbox(cmd, Path::new(""), None)
     }
 
     /// Spawn `cmd` under `sandbox`. `tool_path` is the file the child executes.
+    ///
+    /// Callers needing piped stdio or `env_clear()` isolation on Windows must
+    /// use [`ProcessTree::spawn_direct`] or [`ProcessTree::spawn_supervised_traced`].
     pub fn spawn_with_sandbox(
         cmd: &mut Command,
         tool_path: &Path,
@@ -73,6 +100,9 @@ impl ProcessTree {
     /// Spawn `cmd` under `sandbox`, letting the child inherit `inherit`.
     /// On Windows handle inheritance is serialized under `SPAWN_INHERIT_LOCK`
     /// and reset before the lock is released.
+    ///
+    /// Callers needing piped stdio or `env_clear()` isolation on Windows must
+    /// use [`ProcessTree::spawn_direct`] or [`ProcessTree::spawn_supervised_traced`].
     pub fn spawn_with_inherit(
         cmd: &mut Command,
         tool_path: &Path,
@@ -85,6 +115,9 @@ impl ProcessTree {
     /// Spawn `cmd` in the caller's foreground process group under `sandbox`,
     /// without creating a new process group on Unix. `tool_path` is the file
     /// the child executes.
+    ///
+    /// Callers needing piped stdio or `env_clear()` isolation on Windows must
+    /// use [`ProcessTree::spawn_direct`] or [`ProcessTree::spawn_supervised_traced`].
     pub fn spawn_foreground(
         cmd: &mut Command,
         tool_path: &Path,
@@ -95,6 +128,9 @@ impl ProcessTree {
 
     /// Spawn `cmd` in the caller's foreground process group under `sandbox`,
     /// letting the child inherit `inherit`.
+    ///
+    /// Callers needing piped stdio or `env_clear()` isolation on Windows must
+    /// use [`ProcessTree::spawn_direct`] or [`ProcessTree::spawn_supervised_traced`].
     pub fn spawn_foreground_with_inherit(
         cmd: &mut Command,
         tool_path: &Path,
@@ -123,6 +159,7 @@ impl ProcessTree {
             foreground,
             prepared.restrict_job(),
         )?;
+        #[allow(clippy::drop_non_drop)]
         drop(prepared);
         Ok(Self {
             inner,
@@ -133,6 +170,83 @@ impl ProcessTree {
     /// The sandbox status recorded for this tree.
     pub fn sandbox_status(&self) -> &crate::sandbox::SandboxStatus {
         &self.sandbox
+    }
+
+    /// Spawn a command directly with exact environment and stdio mode.
+    pub fn spawn_direct(spec: &DirectCommand<'_>) -> io::Result<Self> {
+        if spec.argv.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "an action needs a non-empty argv",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::{os::unix::process::CommandExt, process::Stdio};
+
+            let mut cmd = Command::new(spec.tool_path);
+            let arg0 = if spec.invoked.is_empty() {
+                &spec.argv[0]
+            } else {
+                spec.invoked
+            };
+            cmd.arg0(arg0)
+                .args(&spec.argv[1..])
+                .current_dir(spec.cwd)
+                .env_clear();
+            match spec.stdio {
+                SupervisedStdio::PipedNullStdin => {
+                    cmd.stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+                }
+                SupervisedStdio::PipedInheritStdin => {
+                    cmd.stdin(Stdio::inherit())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+                }
+                SupervisedStdio::InheritForeground => {
+                    cmd.stdin(Stdio::inherit())
+                        .stdout(Stdio::inherit())
+                        .stderr(Stdio::inherit());
+                }
+            }
+            for (name, value) in spec.env {
+                cmd.env(name, value);
+            }
+            Self::spawn_inner(
+                &mut cmd,
+                spec.tool_path,
+                spec.sandbox,
+                spec.inherit,
+                spec.stdio == SupervisedStdio::InheritForeground,
+            )
+        }
+        #[cfg(windows)]
+        {
+            let prepared = match spec.sandbox {
+                Some(policy) => crate::sys::prepare_sandbox(policy, spec.tool_path, None)?,
+                None => crate::sys::PreparedSandbox::inactive(),
+            };
+            let status = prepared.status();
+            let args: Vec<&std::ffi::OsStr> =
+                spec.argv[1..].iter().map(std::ffi::OsStr::new).collect();
+            let cwd = (!spec.cwd.as_os_str().is_empty()).then_some(spec.cwd);
+            let win_spec = crate::sys::WinSpawnSpec {
+                program: spec.tool_path.as_os_str(),
+                args,
+                cwd,
+                env: crate::sys::EnvSpec::Exact(spec.env),
+                inherit: spec.inherit,
+                stdio: spec.stdio,
+                restrict_job: prepared.restrict_job(),
+            };
+            let inner = crate::sys::SysChild::spawn_win(&win_spec)?;
+            Ok(Self {
+                inner,
+                sandbox: status,
+            })
+        }
     }
 
     /// Spawn `spec` behind an intermediate supervisor.
@@ -169,8 +283,6 @@ impl ProcessTree {
         }
         #[cfg(not(unix))]
         {
-            use std::process::Stdio;
-
             use crate::readpatch::{
                 ReadPatchBackend, ReadPatchMode, TraceHandle, TraceOutcome, TraceRequest,
             };
@@ -182,35 +294,16 @@ impl ProcessTree {
                     "readpatch.unsupported: seccomp-trace-v1 is only supported on Linux x86_64/aarch64; use --read-patch auto or --read-patch off",
                 ));
             }
-            let mut cmd = Command::new(spec.tool_path);
-            cmd.args(&spec.argv[1..]).current_dir(spec.cwd).env_clear();
-            match spec.stdio {
-                SupervisedStdio::PipedNullStdin => {
-                    cmd.stdin(Stdio::null())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped());
-                }
-                SupervisedStdio::PipedInheritStdin => {
-                    cmd.stdin(Stdio::inherit())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped());
-                }
-                SupervisedStdio::InheritForeground => {
-                    cmd.stdin(Stdio::inherit())
-                        .stdout(Stdio::inherit())
-                        .stderr(Stdio::inherit());
-                }
-            }
-            for (name, value) in spec.env {
-                cmd.env(name, value);
-            }
-            let tree = Self::spawn_inner(
-                &mut cmd,
-                spec.tool_path,
-                spec.sandbox,
-                spec.inherit,
-                spec.stdio == SupervisedStdio::InheritForeground,
-            )?;
+            let tree = Self::spawn_direct(&DirectCommand {
+                argv: spec.argv,
+                tool_path: spec.tool_path,
+                invoked: &spec.argv[0],
+                cwd: spec.cwd,
+                env: spec.env,
+                inherit: spec.inherit,
+                sandbox: spec.sandbox,
+                stdio: spec.stdio,
+            })?;
             let status = tree.sandbox_status().clone();
             let trace = if trace_mode == Some(ReadPatchMode::Auto) {
                 TraceHandle::immediate(TraceOutcome::Untraced {

@@ -1,7 +1,7 @@
 //! Sandbox policy types. Linux enforcement lives in `sys::landlock`, macOS
-//! Seatbelt enforcement in `sys::seatbelt`, and Windows Job restrictions in
-//! `sys::windows_sandbox`. These types stay free of `serde`; callers that speak
-//! JSON encode them.
+//! Seatbelt enforcement in `sys::seatbelt`, and Windows restricted-token and
+//! Job Object restrictions in `sys::windows_sandbox`. These types stay free of
+//! `serde`; callers that speak JSON encode them.
 
 use std::path::{Path, PathBuf};
 
@@ -64,7 +64,7 @@ pub enum SandboxStatus {
     },
     /// Partial OS restriction fallback (not full filesystem/network containment).
     Fallback {
-        /// Stable fallback label, such as `windows-restricted-v1`.
+        /// Stable fallback label, such as `windows-restricted-v2`.
         kind: &'static str,
     },
     /// The OS cannot enforce sandboxing under `Auto`.
@@ -74,7 +74,7 @@ pub enum SandboxStatus {
 }
 
 impl SandboxStatus {
-    /// Receipt label: `landlock-vN`, `seatbelt-v1`, `windows-restricted-v1`,
+    /// Receipt label: `landlock-vN`, `seatbelt-v1`, `windows-restricted-v2`,
     /// `unsupported`, or `off`.
     pub fn label(&self) -> String {
         match self {
@@ -99,8 +99,8 @@ impl SandboxStatus {
 }
 
 /// True when `label` names an enforced OS sandbox (`landlock-vN` with `N >= 1`,
-/// or `seatbelt-v1`). Partial fallbacks (`windows-restricted-v1`), `unsupported`,
-/// `off`, and empty strings return `false`.
+/// or `seatbelt-v1`). Partial fallbacks (`windows-restricted-v1`,
+/// `windows-restricted-v2`), `unsupported`, `off`, and empty strings return `false`.
 pub fn is_enforced_sandbox_label(label: &str) -> bool {
     if label == "seatbelt-v1" {
         return true;
@@ -344,6 +344,7 @@ mod tests {
         assert!(!is_enforced_sandbox_label("landlock-v"));
         assert!(!is_enforced_sandbox_label("landlock-v4a"));
         assert!(!is_enforced_sandbox_label("windows-restricted-v1"));
+        assert!(!is_enforced_sandbox_label("windows-restricted-v2"));
         assert!(!is_enforced_sandbox_label("unsupported"));
         assert!(!is_enforced_sandbox_label("off"));
         assert!(!is_enforced_sandbox_label(""));
@@ -356,10 +357,10 @@ mod tests {
         assert_eq!(sb.label(), "seatbelt-v1");
 
         let fb = SandboxStatus::Fallback {
-            kind: "windows-restricted-v1",
+            kind: crate::WINDOWS_FALLBACK_LABEL,
         };
         assert!(!fb.is_enforced());
-        assert_eq!(fb.label(), "windows-restricted-v1");
+        assert_eq!(fb.label(), "windows-restricted-v2");
     }
 
     #[test]

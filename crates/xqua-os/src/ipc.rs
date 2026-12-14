@@ -146,6 +146,7 @@ mod tests {
     struct ScratchDir(PathBuf);
 
     impl ScratchDir {
+        #[cfg_attr(not(unix), allow(dead_code))]
         fn new(tag: &str) -> Self {
             Self(xqua_test_support::scratch(tag))
         }

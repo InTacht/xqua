@@ -2,14 +2,18 @@
 //!
 //! Linux applies Landlock in `pre_exec` with two async-signal-safe calls; macOS
 //! prepares an SBPL profile for `sys::seatbelt` inside the supervisor; Windows
-//! delegates to `sys::windows_sandbox` for honest Job Object fallback under
-//! `Auto` and fails closed under `Require`.
+//! delegates to `sys::windows_sandbox` for honest restricted-token and Job
+//! Object fallback under `Auto` and fails closed under `Require`.
 
 #![allow(unsafe_code)]
 
 use std::{io, path::Path, process::Command};
 
-use crate::sandbox::{SandboxBackend, SandboxMode, SandboxPolicy, SandboxStatus};
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+use crate::sandbox::SandboxBackend;
+#[cfg(any(not(windows), test))]
+use crate::sandbox::SandboxMode;
+use crate::sandbox::{SandboxPolicy, SandboxStatus};
 
 /// Decide the Linux Landlock status for `mode` given a probed ABI.
 /// `network` false on ABI below 4 cannot deny TCP, so `Require` fails.

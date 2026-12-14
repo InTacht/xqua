@@ -43,7 +43,8 @@ pub use lock::{
 };
 pub use probe::spawn_probe;
 pub use process::{
-    DetachedChild, ProcessTree, SupervisedCommand, SupervisedStdio, kill_pid, spawn_detached,
+    DetachedChild, DirectCommand, ProcessTree, SupervisedCommand, SupervisedStdio, kill_pid,
+    spawn_detached,
 };
 pub use readpatch::{
     MAX_TRACE_EVENTS_RAW, MAX_TRACE_PATH_BYTES, MAX_TRACE_PIPE_BYTES, RawTraceEvent, RawTraceKind,
@@ -64,9 +65,10 @@ pub use seam::{
 pub use sharing::{DirLink, FsCaps, Sharing, probe, share_file};
 pub use short::short_path;
 pub use sys::{
-    FileStat, PreparedSandbox, file_stat, inherit_in_child, install_termination_flag, kill_group,
-    predict_status, prepare_sandbox, probe_landlock_abi, require_satisfiable,
-    run_supervisor_if_requested, set_inheritable, terminate_pid, termination_requested,
+    FileStat, PreparedSandbox, WINDOWS_FALLBACK_LABEL, file_stat, inherit_in_child,
+    install_termination_flag, kill_group, predict_status, prepare_sandbox, probe_landlock_abi,
+    require_satisfiable, run_supervisor_if_requested, set_inheritable, terminate_pid,
+    termination_requested,
 };
 pub use trash::trash;
 pub use wal::{Commit, Deferred, WalFs, WriteAhead, barrier};

@@ -436,6 +436,10 @@ Caused by:\n\
             diagnose(101, "windows-restricted-v1", eperm_msg.as_bytes(), &plan),
             None
         );
+        assert_eq!(
+            diagnose(101, "windows-restricted-v2", eperm_msg.as_bytes(), &plan),
+            None
+        );
         assert_eq!(diagnose(101, "off", eperm_msg.as_bytes(), &plan), None);
         assert_eq!(
             diagnose(101, "unsupported", eperm_msg.as_bytes(), &plan),

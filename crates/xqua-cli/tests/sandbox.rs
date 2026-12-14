@@ -729,13 +729,15 @@ mod windows_sandbox {
 
     #[test]
     fn test_windows_auto_fallback_require_refusal_off_and_proof() {
+        assert_eq!(xqua_os::WINDOWS_FALLBACK_LABEL, "windows-restricted-v2");
         let fx = fixture("win-sandbox");
 
         let (auto_out, auto_json) = run_json(&fx, &["--sandbox", "auto", "--", BIN, "--version"]);
         assert!(auto_out.status.success(), "{auto_json}");
         assert_eq!(auto_json["ok"], true, "{auto_json}");
         assert_eq!(
-            auto_json["data"]["sandbox"], "windows-restricted-v1",
+            auto_json["data"]["sandbox"],
+            xqua_os::WINDOWS_FALLBACK_LABEL,
             "{auto_json}"
         );
         assert_eq!(auto_json["data"]["replayed"], false, "{auto_json}");
@@ -792,7 +794,8 @@ mod windows_sandbox {
         assert!(auto_out.status.success(), "{auto_json}");
         assert_eq!(auto_json["data"]["replayed"], false, "{auto_json}");
         assert_eq!(
-            auto_json["data"]["sandbox"], "windows-restricted-v1",
+            auto_json["data"]["sandbox"],
+            xqua_os::WINDOWS_FALLBACK_LABEL,
             "{auto_json}"
         );
 
@@ -806,5 +809,51 @@ mod windows_sandbox {
         assert!(closed_out.status.success(), "{closed_json}");
         assert_eq!(closed_json["data"]["replayed"], false, "{closed_json}");
         assert_eq!(closed_json["data"]["network"], false, "{closed_json}");
+    }
+
+    #[test]
+    fn test_windows_run_env_clear_isolation() {
+        let fx = fixture("win-env-clear");
+        let out = command(&fx.home, &fx.worktree)
+            .env("XQUA_HOST_SECRET_CANARY", "must-not-leak")
+            .args([
+                "run",
+                "--in",
+                &fx.session,
+                "--sandbox",
+                "auto",
+                "--env",
+                "XQUA_EXPLICIT_VAR=visible",
+                "--",
+                "cmd.exe",
+                "/d",
+                "/c",
+                "set",
+            ])
+            .output()
+            .expect("run cmd.exe set");
+        assert!(
+            out.status.success(),
+            "cmd.exe set failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stdout.lines().any(|line| line
+                .trim()
+                .eq_ignore_ascii_case("XQUA_EXPLICIT_VAR=visible")),
+            "explicit --env missing under Windows sandbox: stdout={stdout:?}"
+        );
+        assert!(
+            !stdout.contains("XQUA_HOST_SECRET_CANARY"),
+            "host canary leaked into Windows sandboxed child: stdout={stdout:?}"
+        );
+        let expected_tag = format!("sandbox={}", xqua_os::WINDOWS_FALLBACK_LABEL);
+        assert!(
+            stderr.contains(&expected_tag),
+            "expected {expected_tag} in stderr summary: {stderr:?}"
+        );
     }
 }

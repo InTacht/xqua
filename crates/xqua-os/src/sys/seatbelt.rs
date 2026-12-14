@@ -56,20 +56,22 @@ fn setup_msg(msg: &str) -> io::Error {
 }
 
 fn is_missing(error: &io::Error) -> bool {
-    if matches!(
+    let by_kind = matches!(
         error.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-    ) {
-        return true;
-    }
+    );
     #[cfg(unix)]
-    if matches!(
-        error.raw_os_error(),
-        Some(code) if code == libc::ENOENT || code == libc::ENOTDIR
-    ) {
-        return true;
+    {
+        by_kind
+            || matches!(
+                error.raw_os_error(),
+                Some(code) if code == libc::ENOENT || code == libc::ENOTDIR
+            )
     }
-    false
+    #[cfg(not(unix))]
+    {
+        by_kind
+    }
 }
 
 fn has_control_bytes(s: &str) -> bool {

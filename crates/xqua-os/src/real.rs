@@ -493,10 +493,53 @@ pub fn touch_mtime(path: &Path) -> io::Result<()> {
     fs::write(path, stamp)
 }
 
+#[cfg(windows)]
+fn try_rename_aside_replace(from: &Path, to: &Path) -> Option<io::Result<()>> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let meta = fs::symlink_metadata(to).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let parent = to.parent()?;
+    let name = to
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
+    let pid = std::process::id();
+    let mut bak = None;
+    for _ in 0..8 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let cand = parent.join(format!(".{name}.xqua-old-{pid}-{seq}.tmp"));
+        if fs::symlink_metadata(&cand).is_err() {
+            bak = Some(cand);
+            break;
+        }
+    }
+    let bak = bak?;
+    if fs::rename(to, &bak).is_err() {
+        return None;
+    }
+    match fs::rename(from, to) {
+        Ok(()) => {
+            let _ = fs::remove_file(&bak);
+            Some(Ok(()))
+        }
+        Err(err) => {
+            let _ = fs::rename(&bak, to);
+            Some(Err(err))
+        }
+    }
+}
+
 /// Rename `from` onto `to`, replacing an existing destination.
 ///
-/// On Windows, renaming over a read-only file fails with `PermissionDenied`;
-/// this clears the destination's read-only attribute once and retries once.
+/// On Windows, renaming over a read-only file or an already-executed PE binary
+/// fails with `PermissionDenied` (`ERROR_ACCESS_DENIED`); this clears the
+/// destination's read-only attribute and falls back to moving an existing
+/// destination file aside (rolling back on error) alongside sharing retries.
 pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -506,8 +549,8 @@ pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
         }
 
         match fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(first) if !is_win_access_or_sharing(&first) => return Err(first),
+            Ok(()) => Ok(()),
+            Err(first) if !is_win_access_or_sharing(&first) => Err(first),
             Err(first) => {
                 let mut cleared_readonly = false;
                 if let Ok(meta) = fs::symlink_metadata(to)
@@ -521,13 +564,53 @@ pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
                         cleared_readonly = true;
                     }
                 }
+                let mut last_err = if cleared_readonly {
+                    match fs::rename(from, to) {
+                        Ok(()) => return Ok(()),
+                        Err(err) if !is_win_access_or_sharing(&err) => {
+                            if let Ok(meta) = fs::symlink_metadata(to) {
+                                let mut perms = meta.permissions();
+                                perms.set_readonly(true);
+                                let _ = fs::set_permissions(to, perms);
+                            }
+                            return Err(err);
+                        }
+                        Err(err) => err,
+                    }
+                } else {
+                    first
+                };
+                if let Some(aside_res) = try_rename_aside_replace(from, to) {
+                    match aside_res {
+                        Ok(()) => return Ok(()),
+                        Err(err) if !is_win_access_or_sharing(&err) => {
+                            if cleared_readonly && let Ok(meta) = fs::symlink_metadata(to) {
+                                let mut perms = meta.permissions();
+                                perms.set_readonly(true);
+                                let _ = fs::set_permissions(to, perms);
+                            }
+                            return Err(err);
+                        }
+                        Err(err) => last_err = err,
+                    }
+                }
                 const BACKOFF_MS: [u64; 4] = [5, 15, 40, 80];
-                let mut last_err = first;
                 for ms in BACKOFF_MS {
                     match fs::rename(from, to) {
                         Ok(()) => return Ok(()),
                         Err(err) if is_win_access_or_sharing(&err) => {
-                            last_err = err;
+                            if let Some(aside_res) = try_rename_aside_replace(from, to) {
+                                match aside_res {
+                                    Ok(()) => return Ok(()),
+                                    Err(aside_err) if !is_win_access_or_sharing(&aside_err) => {
+                                        last_err = aside_err;
+                                        break;
+                                    }
+                                    Err(aside_err) => last_err = aside_err,
+                                }
+                            } else {
+                                last_err = err;
+                            }
                             std::thread::sleep(std::time::Duration::from_millis(ms));
                         }
                         Err(err) => {
@@ -624,4 +707,43 @@ pub fn simplify_windows_verbatim(path: std::path::PathBuf) -> std::path::PathBuf
         }
     }
     std::path::PathBuf::from(candidate)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+
+    #[test]
+    fn test_replace_file_over_executed_pe_binary() {
+        let dir = xqua_test_support::scratch("replace-executed-pe");
+        let target = dir.join("target.exe");
+        let exe = std::env::current_exe().expect("current_exe");
+        fs::copy(&exe, &target).expect("copy exe");
+
+        let out = Command::new(&target)
+            .arg("--list")
+            .output()
+            .expect("execute target.exe");
+        assert!(out.status.success(), "target.exe --list must exit 0");
+
+        let replacement = dir.join("new.tmp");
+        fs::write(&replacement, b"replacement-payload").expect("write tmp");
+        replace_file(&replacement, &target).expect("replace executed pe");
+
+        assert_eq!(
+            fs::read(&target).expect("read target"),
+            b"replacement-payload"
+        );
+        assert!(!replacement.exists(), "source temp must be moved");
+        for entry in fs::read_dir(&dir).expect("read_dir") {
+            let name = entry.expect("entry").file_name();
+            assert!(
+                !name.to_string_lossy().contains(".xqua-old-"),
+                "backup file must not remain: {}",
+                name.to_string_lossy()
+            );
+        }
+    }
 }
