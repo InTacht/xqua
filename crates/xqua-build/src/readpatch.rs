@@ -2495,7 +2495,7 @@ mod tests {
                     .into_bytes(),
             },
         ];
-        if cfg!(unix) {
+        if cfg!(target_os = "linux") {
             clean_events.extend([
                 RawTraceEvent {
                     kind: RawTraceKind::WriteMutation,
@@ -2646,7 +2646,7 @@ mod tests {
                 abs_path: b"io_uring".to_vec(),
             },
         ];
-        if cfg!(unix) {
+        if cfg!(target_os = "linux") {
             impure_events.extend([
                 RawTraceEvent {
                     kind: RawTraceKind::Path,
@@ -2705,7 +2705,7 @@ mod tests {
                 .iter()
                 .any(|s| s == "io_uring")
         );
-        if cfg!(unix) {
+        if cfg!(target_os = "linux") {
             assert!(
                 impure_patch
                     .nondet_probe_samples
