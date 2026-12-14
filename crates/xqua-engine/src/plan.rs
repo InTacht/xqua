@@ -30,7 +30,9 @@ use xqua_os::{Error, Host, ReadPatchMode, Result, replace_unsynced};
 use crate::{
     EngineArgs,
     features::{self, Request},
+    flags,
     graph::{self, BuildInputs, Package, RegistryPkg, UnitGraph},
+    keys,
     profile::ProfileName,
     rustc_args,
 };
@@ -110,6 +112,11 @@ pub struct EnginePlan {
     pub(crate) target_dir: ResolvedTargetDir,
     /// Canonical containment root when `ctx.session.is_some() || ctx.purpose == Purpose::Gate`.
     pub(crate) containment_root: Option<PathBuf>,
+    /// Resolved rustflags, linkers, and Dev cross-toolchain script env.
+    pub(crate) flags: flags::ResolvedFlags,
+    /// True if `args.rustc_args` contains `--remap-path-prefix`, `-L`, `-l`,
+    /// `-C linker=`, or `-C link-arg=@`.
+    pub(crate) rustc_args_forces_checkout: bool,
 }
 
 impl EnginePlan {
@@ -181,6 +188,31 @@ impl EnginePlan {
     /// Canonical containment root in session or gate mode (`None` in standalone dev).
     pub fn containment_root(&self) -> Option<&Path> {
         self.containment_root.as_deref()
+    }
+
+    pub(crate) fn rustflags_for(&self, kind: graph::CompileKind) -> &[String] {
+        match kind {
+            graph::CompileKind::Host => &self.flags.host_rustflags,
+            graph::CompileKind::Target => &self.flags.target_rustflags,
+        }
+    }
+
+    pub(crate) fn linker_for(&self, kind: graph::CompileKind) -> Option<&flags::ResolvedLinker> {
+        match kind {
+            graph::CompileKind::Host => self.flags.host_linker.as_ref(),
+            graph::CompileKind::Target => self.flags.target_linker.as_ref(),
+        }
+    }
+
+    pub(crate) fn unit_forces_checkout(&self, unit: usize) -> bool {
+        let u = &self.graph.units[unit];
+        let linker_configured = self.linker_for(u.key.kind).is_some();
+        let flags_force = match u.key.kind {
+            graph::CompileKind::Host => self.flags.host_forces_checkout,
+            graph::CompileKind::Target => self.flags.target_forces_checkout,
+        };
+        let extra_force = !u.key.extra_rustc_args.is_empty() && self.rustc_args_forces_checkout;
+        linker_configured || flags_force || extra_force
     }
 
     /// Uplift directory: `<target_dir>/<target>/<profile-dir>` when `--target`
@@ -407,15 +439,13 @@ pub fn plan_with_cwd(
             xqua_os::env_upsert(&mut process_env, &name, value);
         }
     }
-    check_env(&process_env, HOST_TRIPLE, args.mode)?;
-    if target != HOST_TRIPLE {
-        check_env(&process_env, &target, args.mode)?;
-    }
+    check_rustc_override_env(&process_env)?;
     // A gate builds from the engine's fixed environment only.
     let mut caller_env = match ctx.purpose {
         Purpose::Gate => BTreeMap::new(),
         Purpose::Dev => process_env,
     };
+    check_env(&caller_env, args.mode)?;
     if inputs.toolchain.cargo.is_none() {
         xqua_os::env_remove(&mut caller_env, "CARGO");
     }
@@ -457,7 +487,9 @@ pub fn plan_with_cwd(
         inputs.configs.extend(home_configs.iter().cloned());
         inputs.configs.sort_by(|a, b| a.path.cmp(&b.path));
         inputs.flags_digest = xqua_bridge::flags_digest(
-            std::env::var("RUSTFLAGS").ok().as_deref(),
+            (ctx.purpose == Purpose::Dev)
+                .then(|| xqua_os::env_get(&caller_env, "RUSTFLAGS"))
+                .flatten(),
             &inputs
                 .configs
                 .iter()
@@ -486,9 +518,9 @@ pub fn plan_with_cwd(
             in_session_or_gate,
         },
     )?;
-    let (host_cfgs, sysroot) =
+    let (mut host_cfgs, sysroot) =
         probe_cfg(host, home, &inputs.toolchain, &inputs.workspace_root, None)?;
-    let target_cfgs = if target == HOST_TRIPLE {
+    let mut target_cfgs = if target == HOST_TRIPLE {
         host_cfgs.clone()
     } else {
         let (cfgs, _) = probe_cfg(
@@ -501,20 +533,67 @@ pub fn plan_with_cwd(
         verify_target_std(host, &sysroot, &target)?;
         cfgs
     };
+    let rustc_args_forces_checkout = if !args.rustc_args.is_empty() {
+        flags::validate_rustflags(&args.rustc_args, ctx.purpose, "xqua rustc --")?.forces_checkout
+    } else {
+        false
+    };
+    let flags = flags::resolve_flags(
+        ctx.purpose,
+        &inputs.configs,
+        &caller_env,
+        &effective_cwd,
+        HOST_TRIPLE,
+        &host_cfgs,
+        &target,
+        &target_cfgs,
+        explicit_target,
+    )?;
+    if !flags.target_rustflags.is_empty() {
+        target_cfgs = probe_cfg_with_flags(
+            host,
+            home,
+            &inputs.toolchain,
+            &inputs.workspace_root,
+            Some(&target),
+            &flags.target_rustflags,
+        )?;
+        if !explicit_target {
+            host_cfgs = target_cfgs.clone();
+        }
+    }
     check_configs(&inputs, HOST_TRIPLE, &host_cfgs)?;
-    if target != HOST_TRIPLE {
+    if target != HOST_TRIPLE || target_cfgs != host_cfgs {
         check_configs(&inputs, &target, &target_cfgs)?;
     }
     let profile = ProfileName::from_cli(args.mode, args.release, args.profile.as_deref());
     let root_manifest = inputs.workspace.manifest_path.clone();
     let root =
         build_manifest::parse_root_for_profile(host, &root_manifest, Some(profile.as_str()))?;
+    let engine_flags_digest = if flags.host_rustflags.is_empty()
+        && flags.target_rustflags.is_empty()
+        && flags.host_linker.is_none()
+        && flags.target_linker.is_none()
+    {
+        inputs.flags_digest.clone()
+    } else {
+        let payload = keys::canon(&(
+            &flags.host_rustflags,
+            &flags.target_rustflags,
+            flags.host_linker.as_ref().map(|l| &l.arg),
+            flags.target_linker.as_ref().map(|l| &l.arg),
+        ));
+        hex_encode(&hash(
+            "xqua/engine-flags/v1",
+            &[inputs.flags_digest.as_bytes(), &payload],
+        ))
+    };
     let enginekey = enginekey_for_workspace(
         host,
         &ctx.checkout_id,
         &inputs.toolchain.identity.id,
         &target,
-        &inputs.flags_digest,
+        &engine_flags_digest,
         &ctx.root,
         &inputs.workspace_root,
     );
@@ -542,7 +621,7 @@ pub fn plan_with_cwd(
     } else {
         None
     };
-    let cfgs_digest = if target == HOST_TRIPLE {
+    let cfgs_digest = if target == HOST_TRIPLE && host_cfgs == target_cfgs {
         xqua_bridge::plan_cache::cfgs_digest(&host_cfgs)
     } else {
         let host_d = xqua_bridge::plan_cache::cfgs_digest(&host_cfgs);
@@ -599,6 +678,8 @@ pub fn plan_with_cwd(
         read_patch,
         target_dir,
         containment_root,
+        flags,
+        rustc_args_forces_checkout,
     })
 }
 
@@ -711,7 +792,7 @@ pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Re
             }
         }
     }
-    for u in &plan.graph.units {
+    for (id, u) in plan.graph.units.iter().enumerate() {
         if u.key.target != graph::Target::Lib {
             continue;
         }
@@ -719,24 +800,21 @@ pub(crate) fn resolve(host: &Host<'_>, home: &Home, plan: &mut EnginePlan) -> Re
         let Some(lib) = &pkg.manifest.lib else {
             continue;
         };
-        let unsupported = if lib.proc_macro || lib.crate_types.iter().any(|ty| ty == "proc-macro") {
-            !lib.proc_macro || lib.crate_types.as_slice() != ["proc-macro"]
+        let effective = plan.graph.effective_crate_types(id);
+        let unsupported = if lib.proc_macro || effective.iter().any(|ty| ty == "proc-macro") {
+            !lib.proc_macro || effective.as_slice() != ["proc-macro"]
         } else if u.root {
-            lib.crate_types.is_empty()
-                || lib
-                    .crate_types
+            effective.is_empty()
+                || effective
                     .iter()
                     .any(|ty| !matches!(ty.as_str(), "lib" | "rlib" | "cdylib" | "staticlib"))
         } else {
-            rustc_args::rust_linkable_crate_type(&lib.crate_types).is_none()
+            rustc_args::rust_linkable_crate_type(&effective).is_none()
         };
         if unsupported {
             return Err(refuse(
                 "conformance.target_kind",
-                format!(
-                    "`{}` builds crate-type {:?}",
-                    pkg.manifest.name, lib.crate_types
-                ),
+                format!("`{}` builds crate-type {effective:?}", pkg.manifest.name),
             ));
         }
     }
@@ -804,6 +882,76 @@ pub(crate) fn probe_cfg(
     Ok((cfgs, sysroot))
 }
 
+/// Re-probe `rustc --print=sysroot --print=cfg [--target <triple>] <rustflags...>`,
+/// parsing and validating `parse_cfg_list` BEFORE caching to disk.
+pub(crate) fn probe_cfg_with_flags(
+    host: &Host<'_>,
+    home: &Home,
+    toolchain: &xqua_eco_rust::toolchain::ResolvedToolchain,
+    cwd: &Path,
+    triple: Option<&str>,
+    rustflags: &[String],
+) -> Result<Vec<Cfg>> {
+    let effective = triple.unwrap_or(HOST_TRIPLE);
+    let canon = keys::canon(&rustflags);
+    let flags_hash16 = hex_trunc(&hash("xqua/cfg-probe/v1", &[&canon]), 8);
+    let cache = home.path("build/engine/cfg").join(format!(
+        "{}-{effective}-{flags_hash16}.txt",
+        toolchain.identity.id
+    ));
+    let parse_text = |text: &str| -> Result<Vec<Cfg>> {
+        let mut lines = text.lines();
+        let _sysroot = lines.next().ok_or_else(|| {
+            Error::operational(
+                "conformance.rustflags_refused",
+                "rustc --print=cfg produced empty output with rustflags",
+            )
+        })?;
+        let rest: Vec<&str> = lines.collect();
+        let cfgs = parse_cfg_list(&rest.join("\n")).map_err(|err| {
+            Error::operational(
+                "conformance.rustflags_refused",
+                format!("rustc --print=cfg produced invalid cfg output with rustflags: {err}"),
+            )
+        })?;
+        Ok(cfgs
+            .into_iter()
+            .filter(|cfg| !matches!(cfg, Cfg::Name(name) if name == "debug_assertions"))
+            .collect())
+    };
+    if let Ok(bytes) = host.fs.read(&cache) {
+        let text = String::from_utf8_lossy(&bytes);
+        if let Ok(cfgs) = parse_text(&text) {
+            return Ok(cfgs);
+        }
+    }
+    let mut cmd = std::process::Command::new(&toolchain.rustc);
+    cmd.args(["--print=sysroot", "--print=cfg"]);
+    if let Some(target) = triple {
+        cmd.args(["--target", target]);
+    }
+    cmd.args(rustflags);
+    cmd.env_clear()
+        .envs(default_env(&BTreeMap::new()))
+        .current_dir(cwd);
+    let output =
+        xqua_os::spawn_probe(&mut cmd).map_err(|e| Error::from_io("engine.rustc_cfg", e))?;
+    if !output.status.success() {
+        return Err(Error::operational(
+            "conformance.rustflags_refused",
+            format!(
+                "rustc --print=cfg failed with rustflags: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let cfgs = parse_text(&text)?;
+    let _ = host.fs.create_dir_all(cache.parent().unwrap_or(&cache));
+    let _ = replace_unsynced(host.fs, &home.cas_tmp(), &cache, text.as_bytes());
+    Ok(cfgs)
+}
+
 /// Fail closed when `<sysroot>/lib/rustlib/<target>/lib` has no `.rlib`
 /// (installed `rust-std` target component), even on a cfg-cache hit.
 fn verify_target_std(host: &Host<'_>, sysroot: &Path, target: &str) -> Result<()> {
@@ -825,11 +973,11 @@ fn verify_target_std(host: &Host<'_>, sysroot: &Path, target: &str) -> Result<()
     Ok(())
 }
 
-/// Names rustc 1.97.1 reads from its environment without recording them as
+/// Names rustc reads from its environment without recording them as
 /// dep-info `env-dep` lines. `RUSTC_BOOTSTRAP` and
 /// `RUSTC_FORCE_RUSTC_VERSION` change the rlib; `RUSTC_LOG` changes only
 /// stderr; `RUSTC_ICE` and `SOURCE_DATE_EPOCH` changed nothing on probe.
-/// On macOS, `SDKROOT`, `DEVELOPER_DIR`, and `MACOSX_DEPLOYMENT_TARGET`
+/// On macOS, `SDKROOT`, `DEVELOPER_DIR`, and Apple deployment target vars
 /// affect Apple toolchain and linker selection. All are keyed, so no
 /// forwarded name can change an output unseen.
 fn rustc_reads(name: &str) -> bool {
@@ -839,7 +987,13 @@ fn rustc_reads(name: &str) -> bool {
             || (cfg!(target_os = "macos")
                 && matches!(
                     key,
-                    "SDKROOT" | "DEVELOPER_DIR" | "MACOSX_DEPLOYMENT_TARGET"
+                    "SDKROOT"
+                        | "DEVELOPER_DIR"
+                        | "MACOSX_DEPLOYMENT_TARGET"
+                        | "IPHONEOS_DEPLOYMENT_TARGET"
+                        | "TVOS_DEPLOYMENT_TARGET"
+                        | "WATCHOS_DEPLOYMENT_TARGET"
+                        | "XROS_DEPLOYMENT_TARGET"
                 ))
     };
     if cfg!(windows) {
@@ -866,27 +1020,7 @@ fn check_clippy_env(env: &BTreeMap<String, String>) -> Result<()> {
     Ok(())
 }
 
-/// cargo 1.97.1's environment config that changes a host build and that
-/// the engine does not implement. Every other `CARGO_*` name is
-/// inert for a host build or check here: layout (`CARGO_TARGET_DIR`,
-/// `CARGO_BUILD_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR`), width
-/// (`CARGO_BUILD_JOBS`), the rustc cache (`CARGO_INCREMENTAL`,
-/// `CARGO_BUILD_INCREMENTAL`), cargo's own `.d` files
-/// (`CARGO_BUILD_DEP_INFO_BASEDIR`), doc and run settings (`*RUSTDOCFLAGS`,
-/// `*_RUNNER`), the pinned compiler (`CARGO_BUILD_RUSTC`, wrappers,
-/// `CARGO_BUILD_RUSTDOC`), network, registry, and resolver settings (the
-/// engine builds offline from `Cargo.lock`), output and UX settings, other
-/// targets' keys, and names stable cargo ignores (`CARGO_UNSTABLE_*`,
-/// `CARGO_HOST_*`, `CARGO_TARGET_APPLIES_TO_HOST`, `CARGO_SOURCE_*`,
-/// `CARGO_PATCH_*`; probed on 1.97.1).
-fn check_env(env: &BTreeMap<String, String>, triple: &str, mode: crate::Mode) -> Result<()> {
-    if mode == crate::Mode::Clippy {
-        check_clippy_env(env)?;
-    }
-    let host = format!(
-        "CARGO_TARGET_{}_",
-        triple.to_ascii_uppercase().replace(['-', '.'], "_")
-    );
+fn check_rustc_override_env(env: &BTreeMap<String, String>) -> Result<()> {
     for (name, value) in env {
         if value.is_empty() {
             continue;
@@ -896,7 +1030,7 @@ fn check_env(env: &BTreeMap<String, String>, triple: &str, mode: crate::Mode) ->
         } else {
             std::borrow::Cow::Borrowed(name.as_str())
         };
-        let code = if matches!(
+        if matches!(
             key.as_ref(),
             "RUSTC"
                 | "RUSTDOC"
@@ -907,65 +1041,50 @@ fn check_env(env: &BTreeMap<String, String>, triple: &str, mode: crate::Mode) ->
                 | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"
                 | "CARGO_BUILD_RUSTDOC"
         ) {
-            // The engine runs the pinned toolchain's own rustc.
-            "conformance.rustc_override"
-        } else if matches!(
-            key.as_ref(),
-            "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS" | "CARGO_BUILD_RUSTFLAGS"
-        ) || key.strip_prefix(&host) == Some("RUSTFLAGS")
-        {
-            "conformance.rustflags"
-        } else if key.strip_prefix(&host) == Some("LINKER") {
-            "conformance.linker"
-        } else if key.starts_with("CARGO_PROFILE_")
-            || key == "CARGO_BUILD_TARGET"
-            || (key == "CARGO_BUILD_WARNINGS" && value != "warn")
-        {
-            "conformance.config_refused"
-        } else {
-            continue;
-        };
-        return Err(refuse(
-            code,
-            format!("{name} is set; the native engine does not apply it"),
-        ));
+            return Err(refuse(
+                "conformance.rustc_override",
+                format!("{name} is set; the native engine does not apply it"),
+            ));
+        }
     }
     Ok(())
 }
 
-/// The rustflags, linker, links-override, and engine-unsupported key
-/// refusals.
+/// cargo 1.100.1's environment config that changes a build and that
+/// the engine does not implement.
+fn check_env(env: &BTreeMap<String, String>, mode: crate::Mode) -> Result<()> {
+    check_rustc_override_env(env)?;
+    if mode == crate::Mode::Clippy {
+        check_clippy_env(env)?;
+    }
+    for (name, value) in env {
+        if value.is_empty() {
+            continue;
+        }
+        let key: std::borrow::Cow<'_, str> = if cfg!(windows) {
+            std::borrow::Cow::Owned(name.to_ascii_uppercase())
+        } else {
+            std::borrow::Cow::Borrowed(name.as_str())
+        };
+        if key.starts_with("CARGO_PROFILE_")
+            || key == "CARGO_BUILD_TARGET"
+            || (key == "CARGO_BUILD_WARNINGS" && value != "warn")
+        {
+            return Err(refuse(
+                "conformance.config_refused",
+                format!("{name} is set; the native engine does not apply it"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The links-override and engine-unsupported key refusals.
 fn check_configs(inputs: &PlanInputs, triple: &str, cfgs: &[Cfg]) -> Result<()> {
     let applies = |name: &str| -> bool {
         Platform::parse(name).is_ok_and(|platform| platform.matches(triple, cfgs))
     };
-    // `target.<name>.<key> = value`, where `<name>` may contain dots.
-    let target_name = |line: &str, key: &str| -> Option<String> {
-        let head = line.split(" = ").next()?;
-        let inner = head
-            .strip_prefix("target.")?
-            .strip_suffix(&format!(".{key}"))?;
-        Some(inner.trim_matches(['"', '\'']).to_string())
-    };
     for config in &inputs.configs {
-        for line in &config.rustflags {
-            let refused = line.starts_with("build.rustflags")
-                || target_name(line, "rustflags").is_some_and(|name| applies(&name));
-            if refused {
-                return Err(refuse(
-                    "conformance.rustflags",
-                    format!("{}: `{line}` applies to `{triple}`", config.path.display()),
-                ));
-            }
-        }
-        for line in &config.linkers {
-            if target_name(line, "linker").is_some_and(|name| applies(&name)) {
-                return Err(refuse(
-                    "conformance.linker",
-                    format!("{}: `{line}` applies to `{triple}`", config.path.display()),
-                ));
-            }
-        }
         if let Some(key) = config.engine_unsupported.first() {
             return Err(refuse(
                 "conformance.config_refused",
@@ -1208,7 +1327,7 @@ fn load_packages(
                 .platform
                 .as_ref()
                 .is_none_or(|platform| platform.matches(target_triple, target_cfgs));
-            let ok_host = if target_triple == host_triple {
+            let ok_host = if target_triple == host_triple && target_cfgs == host_cfgs {
                 ok_target
             } else {
                 entry
@@ -1452,26 +1571,10 @@ mod tests {
         let host = "x86_64-unknown-linux-gnu";
         let code_in = |mode: crate::Mode, name: &str, value: &str| {
             let env = BTreeMap::from([(name.to_string(), value.to_string())]);
-            check_env(&env, host, mode).err().map(|error| error.code)
+            check_env(&env, mode).err().map(|error| error.code)
         };
         let code = |name: &str, value: &str| code_in(crate::Mode::Check, name, value);
         for (name, value, want) in [
-            ("RUSTFLAGS", "-Copt-level=1", "conformance.rustflags"),
-            (
-                "CARGO_BUILD_RUSTFLAGS",
-                "-Copt-level=1",
-                "conformance.rustflags",
-            ),
-            (
-                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
-                "-Copt-level=1",
-                "conformance.rustflags",
-            ),
-            (
-                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
-                "cc",
-                "conformance.linker",
-            ),
             (
                 "CARGO_PROFILE_DEV_OPT_LEVEL",
                 "2",
@@ -1507,6 +1610,14 @@ mod tests {
             assert_eq!(code(name, value).as_deref(), Some(want), "{name}");
         }
         for (name, value) in [
+            ("RUSTFLAGS", "-Copt-level=1"),
+            ("CARGO_ENCODED_RUSTFLAGS", "-Copt-level=1"),
+            ("CARGO_BUILD_RUSTFLAGS", "-Copt-level=1"),
+            (
+                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+                "-Copt-level=1",
+            ),
+            ("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", "cc"),
             ("CARGO_BUILD_WARNINGS", "warn"),
             ("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER", "cc"),
             ("CARGO_TARGET_DIR", "/t"),
@@ -1536,7 +1647,12 @@ mod tests {
                 Some("conformance.config_refused"),
                 "{name}={value:?}"
             );
-            for other in [crate::Mode::Check, crate::Mode::Build, crate::Mode::Test] {
+            for other in [
+                crate::Mode::Check,
+                crate::Mode::Build,
+                crate::Mode::Test,
+                crate::Mode::Rustc,
+            ] {
                 assert_eq!(code_in(other, name, value), None, "{other:?} {name}");
             }
         }

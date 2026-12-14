@@ -177,3 +177,18 @@ pub(crate) fn graph_args(
     )?;
     Ok((graph, map))
 }
+
+/// Resolve features and build a graph from raw CLI arguments (including `xqua rustc --crate-type ...`).
+#[cfg(test)]
+pub(crate) fn graph_argv(
+    packages: Vec<Package>,
+    selected: &[&str],
+    profiles: &Profiles,
+    profile: ProfileName,
+    argv: &[&str],
+) -> xqua_os::Result<(UnitGraph, FeatureMap, EngineArgs)> {
+    let owned: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+    let args = parse_engine_argv(&owned)?.expect("valid engine argv");
+    let (graph, map) = graph_args(packages, selected, profiles, profile, &args)?;
+    Ok((graph, map, args))
+}

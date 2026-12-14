@@ -38,9 +38,10 @@ impl FeatureMap {
     pub(crate) fn dep_active(&self, pkgs: &[Package], pkg: usize, host: bool, dep: usize) -> bool {
         let entry = &pkgs[pkg].manifest.deps[dep];
         let kind_ok = entry.kind != BuildDepKind::Dev || self.dev_roots.contains(&(pkg, host));
+        let platform_host = host || entry.kind == BuildDepKind::Build;
         pkgs[pkg].dep_pkgs[dep].is_some()
             && kind_ok
-            && pkgs[pkg].dep_platform_ok(dep, host)
+            && pkgs[pkg].dep_platform_ok(dep, platform_host)
             && (!entry.optional || self.optional_on.contains(&(pkg, host, dep)))
     }
 
@@ -235,8 +236,12 @@ pub(crate) fn is_implicit_optional_feature(manifest: &BuildManifest, name: &str)
 
 impl Resolver<'_> {
     fn dep_platform_ok(&self, pkg: usize, dep: usize, host: bool) -> bool {
+        let entry = &self.pkgs[pkg].manifest.deps[dep];
         match self.filter {
-            None => self.pkgs[pkg].dep_platform_ok(dep, host),
+            None => {
+                let platform_host = host || (!self.v1_unified && entry.kind == BuildDepKind::Build);
+                self.pkgs[pkg].dep_platform_ok(dep, platform_host)
+            }
             Some(filter) => self.pkgs[pkg].dep_platform_ok_with(dep, host, filter),
         }
     }
@@ -722,16 +727,18 @@ mod tests {
             find(&pkgs, "pm"),
         );
         // Simulate target = wasm32, host = linux:
-        // On `app`: `target_dep` and `bd` match target only; `host_only_dep` matches host only.
+        // On `app`: `target_dep` matches target only; `host_only_dep` and `bd`
+        // (`[build-dependencies]`) match host only (`Cargo` evaluates build-dep
+        // platform conditions against `host_cfgs`).
         {
             let p = &mut pkgs[app];
             for (i, dep) in p.manifest.deps.iter().enumerate() {
                 match dep.name.as_str() {
-                    "target_dep" | "bd" => {
+                    "target_dep" => {
                         p.dep_platform_ok_target[i] = true;
                         p.dep_platform_ok_host[i] = false;
                     }
-                    "host_only_dep" => {
+                    "host_only_dep" | "bd" => {
                         p.dep_platform_ok_target[i] = false;
                         p.dep_platform_ok_host[i] = true;
                     }
@@ -761,7 +768,7 @@ mod tests {
         // `app` normal dep `target_dep` activates in target map; `host_only_dep` does not.
         assert!(map.reached.contains(&(target_dep, false)));
         assert!(!map.reached.contains(&(host_only_dep, false)));
-        // `[target.<cfg>.build-dependencies]` (`bd`) evaluates against target mask and activates in host map.
+        // `[target.<cfg>.build-dependencies]` (`bd`) evaluates against host mask and activates in host map.
         assert!(map.reached.contains(&(bd, true)));
         // `pm` evaluates its deps against host mask: `host_only_dep` activates in host, `target_dep` does not.
         assert!(map.reached.contains(&(host_only_dep, true)));

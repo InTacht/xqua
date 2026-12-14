@@ -35,6 +35,7 @@ use crate::{
     clock::{self, Sentinel, Stat},
     depinfo,
     diag::{self, FixCandidate},
+    flags,
     graph::{CompileKind, Target, UnitGraph, UnitMode},
     keys::{
         self, ABSENT, BS_KEY, BsPre, ENV_UNKEYED, PreParts, RUSTC_KEY, RustcPre, SCRIPT_OUT,
@@ -237,7 +238,7 @@ pub struct EngineRun {
     /// Root binaries uplifted when `exit == 0`; empty otherwise.
     pub uplifted_bins: Vec<RootBin>,
     /// Root artifacts (`bin`, `cdylib`, `staticlib`) uplifted in `Mode::Build`
-    /// (`Some([])` when build fails, `None` in non-build modes).
+    /// and `Mode::Rustc` (`Some([])` when build fails, `None` in other modes).
     pub uplifted_artifacts: Option<Vec<UpliftedArtifact>>,
     /// Effective target directory resolved for this run.
     pub target_dir: PathBuf,
@@ -614,6 +615,7 @@ struct Coordinator<'r> {
     host: &'r Host<'r>,
     cas: &'r Cas<'r>,
     plan: &'r EnginePlan,
+    home_root: PathBuf,
     layout: Layout,
     map: BuildMap,
     tokens: Tokens,
@@ -845,6 +847,7 @@ impl PreparedEngine {
         let mut co = Coordinator {
             host,
             cas,
+            home_root: home.root().to_path_buf(),
             layout: layout.clone(),
             map: rustc_args::build_map(&plan.graph),
             tokens,
@@ -1010,7 +1013,7 @@ impl PreparedEngine {
         });
         let uplifted = if loop_result.is_ok()
             && co.failure.is_none()
-            && matches!(plan.args.mode, Mode::Build | Mode::Test)
+            && matches!(plan.args.mode, Mode::Build | Mode::Test | Mode::Rustc)
         {
             uplift::uplift_roots(host, &plan, &layout, &mut co.stat)
         } else {
@@ -1239,7 +1242,7 @@ impl PreparedEngine {
         } else {
             Vec::new()
         };
-        let uplifted_artifacts = if plan.args.mode == Mode::Build {
+        let uplifted_artifacts = if matches!(plan.args.mode, Mode::Build | Mode::Rustc) {
             Some(if exit == 0 { uplifted_list } else { Vec::new() })
         } else {
             None
@@ -2226,7 +2229,48 @@ impl Coordinator<'_> {
                 anc = dir.parent();
             }
         }
+        for root in self.external_ro_roots(unit, is_run) {
+            if !allowed.contains(&root) {
+                allowed.push(root);
+            }
+        }
         allowed
+    }
+
+    fn external_ro_roots(&self, unit: usize, is_run: bool) -> Vec<PathBuf> {
+        let graph = self.graph();
+        let u = &graph.units[unit];
+        let linker_arg = if is_run {
+            None
+        } else {
+            flags::effective_linker_arg(
+                self.plan.linker_for(u.key.kind),
+                self.plan.rustflags_for(u.key.kind),
+                &u.key.extra_rustc_args,
+            )
+        };
+        let empty_env = BTreeMap::new();
+        let cross_env = if is_run {
+            &self.plan.flags.cross_script_env
+        } else {
+            &empty_env
+        };
+        let inv = self.invocations[unit].as_ref();
+        let path_env = inv
+            .and_then(|i| xqua_os::env_get(&i.env, "PATH"))
+            .or_else(|| xqua_os::env_get(&self.plan.caller_env, "PATH"))
+            .unwrap_or_default();
+        let cwd = inv
+            .map(|i| i.cwd.as_path())
+            .unwrap_or(self.plan.inputs.workspace_root.as_path());
+        flags::collect_safe_external_ro_roots(
+            self.plan.ctx.purpose,
+            linker_arg,
+            cross_env,
+            path_env,
+            cwd,
+            &self.home_root,
+        )
     }
 
     fn read_patch_backend(&mut self) -> ReadPatchBackend {
@@ -2846,7 +2890,7 @@ impl Coordinator<'_> {
 
     /// Static portability: registry units (non-clippy `Lib`, `BuildScript`,
     /// `Run`) and path compile units (`Lib`, `Bin`, `BuildScript` across
-    /// `Check`, `Build`, `Clippy`) whose every read run is portable.
+    /// `Check`, `Build`, `Clippy`) whose closure, read runs, and flags stay portable.
     fn static_portable(&self, unit: usize) -> bool {
         let graph = self.graph();
         let u = &graph.units[unit];
@@ -2862,11 +2906,27 @@ impl Coordinator<'_> {
                 Target::Lib | Target::Bin(_) | Target::BuildScript
             )
         };
-        target_ok
-            && self
-                .reads(unit)
-                .iter()
-                .all(|&run| self.scope[run] == Scope::Portable)
+        if !target_ok || self.plan.unit_forces_checkout(unit) {
+            return false;
+        }
+        if u.key.target == Target::Run {
+            if !self.plan.flags.cross_script_env.is_empty() {
+                return false;
+            }
+            let compile = graph.script_compile(unit);
+            if compile == unit || self.scope[compile] != Scope::Portable {
+                return false;
+            }
+        } else if !self
+            .closure(unit)
+            .iter()
+            .all(|&dep| self.scope[dep] == Scope::Portable)
+        {
+            return false;
+        }
+        self.reads(unit)
+            .iter()
+            .all(|&run| self.scope[run] == Scope::Portable)
     }
 
     /// True when a run this unit reads is not shared this run.
@@ -3092,8 +3152,18 @@ impl Coordinator<'_> {
                 }
             }
         }
+        let user_inputs = flags::digest_user_linker_inputs(
+            &mut self.stat,
+            &invocation.cwd,
+            self.plan.rustflags_for(u.key.kind),
+            &u.key.extra_rustc_args,
+        )
+        .map_err(io("engine.hash"))?;
+        if let Some(ref digest) = user_inputs {
+            script_digests.insert("user:linker-inputs".to_string(), digest.clone());
+        }
         let linker = if link {
-            self.linker_id(unit, &invocation)?
+            self.linker_id(unit, &invocation, user_inputs.as_deref())?
         } else {
             String::new()
         };
@@ -3232,35 +3302,89 @@ impl Coordinator<'_> {
         Ok(())
     }
 
-    /// `linker_id`: for wasm targets, `rust-lld` + toolchain id + target + link
-    /// args; on Linux, `cc` on PATH; on macOS, `cc`/`clang` + `xcrun` SDK info
-    /// using `invocation.env`; on Windows MSVC, `link.exe` via `VCTOOLSINSTALLDIR`,
-    /// PATH (excluding Git/MSYS `usr/bin/link.exe`), or `vswhere.exe` + MSVC env;
-    /// on Windows GNU, `gcc.exe`/`cc.exe` on PATH.
-    fn linker_id(&mut self, unit: usize, invocation: &Invocation) -> Result<String> {
-        let target = unit_target(self.plan, unit);
-        let base = if target.starts_with("wasm32-") || target.starts_with("wasm64-") {
+    /// `linker_id`: explicit user/config/env linker hashed purely via filesystem
+    /// (`ABSENT` when missing, zero unsandboxed `spawn_probe`); else for wasm
+    /// targets `rust-lld` + toolchain id + target; else host linker probe.
+    fn linker_id(
+        &mut self,
+        unit: usize,
+        invocation: &Invocation,
+        user_inputs: Option<&str>,
+    ) -> Result<String> {
+        let plan = self.plan;
+        let u = &plan.graph.units[unit];
+        let kind = u.key.kind;
+        let flags = plan.rustflags_for(kind);
+        let extra = &u.key.extra_rustc_args;
+        let target = unit_target(plan, unit);
+        let explicit = flags::effective_linker_arg(plan.linker_for(kind), flags, extra);
+        let base = if let Some(raw_linker) = explicit {
+            let path_env = xqua_os::env_get(&invocation.env, "PATH").unwrap_or_default();
+            let env_fp = keys::key(
+                keys::LINKER,
+                &[
+                    b"explicit-linker",
+                    raw_linker.as_bytes(),
+                    invocation.cwd.to_string_lossy().as_bytes(),
+                    path_env.as_bytes(),
+                ],
+            );
+            let cache_key = (target.to_string(), env_fp);
+            if let Some(cached) = self.linker.get(&cache_key) {
+                cached.clone()
+            } else {
+                let resolved = resolve_explicit_linker(raw_linker, path_env, &invocation.cwd);
+                let base_key = match resolved {
+                    Some(path) => {
+                        let canon = self
+                            .host
+                            .fs
+                            .canonicalize(&path)
+                            .map(xqua_os::simplify_windows_verbatim)
+                            .unwrap_or_else(|_| xqua_os::simplify_windows_verbatim(path));
+                        let digest = self
+                            .stat
+                            .file(&canon)
+                            .map_err(io("engine.linker"))?
+                            .map(|h| h.blob)
+                            .unwrap_or_else(|| ABSENT.to_string());
+                        keys::key(
+                            keys::LINKER,
+                            &[
+                                b"explicit-linker",
+                                raw_linker.as_bytes(),
+                                canon.to_string_lossy().as_bytes(),
+                                digest.as_bytes(),
+                            ],
+                        )
+                    }
+                    None => keys::key(
+                        keys::LINKER,
+                        &[b"explicit-linker", raw_linker.as_bytes(), ABSENT.as_bytes()],
+                    ),
+                };
+                self.linker.insert(cache_key, base_key.clone());
+                base_key
+            }
+        } else if target.starts_with("wasm32-") || target.starts_with("wasm64-") {
             keys::key(
                 keys::LINKER,
                 &[
                     b"rust-lld",
-                    self.plan.inputs.toolchain.identity.id.as_bytes(),
+                    plan.inputs.toolchain.identity.id.as_bytes(),
                     target.as_bytes(),
                 ],
             )
         } else {
             self.probe_host_linker(target, &invocation.env)?
         };
-        let link_args: Vec<&String> = invocation
-            .argv
-            .windows(2)
-            .filter(|w| w[0] == "-C" && w[1].starts_with("link-arg="))
-            .map(|w| &w[1])
-            .collect();
-        Ok(keys::key(
-            keys::LINKER,
-            &[base.as_bytes(), &keys::canon(&link_args)],
-        ))
+        let link_args = collect_link_args(&invocation.argv);
+        let link_args_canon = keys::canon(&link_args);
+        let mut parts: Vec<&[u8]> = vec![base.as_bytes(), &link_args_canon];
+        if let Some(inputs_digest) = user_inputs {
+            parts.push(inputs_digest.as_bytes());
+        }
+        Ok(keys::key(keys::LINKER, &parts))
     }
 
     #[cfg(target_os = "macos")]
@@ -3273,6 +3397,10 @@ impl Coordinator<'_> {
         let sdkroot = xqua_os::env_get(env, "SDKROOT").unwrap_or_default();
         let dev_dir = xqua_os::env_get(env, "DEVELOPER_DIR").unwrap_or_default();
         let deploy = xqua_os::env_get(env, "MACOSX_DEPLOYMENT_TARGET").unwrap_or_default();
+        let iphone_deploy = xqua_os::env_get(env, "IPHONEOS_DEPLOYMENT_TARGET").unwrap_or_default();
+        let tv_deploy = xqua_os::env_get(env, "TVOS_DEPLOYMENT_TARGET").unwrap_or_default();
+        let watch_deploy = xqua_os::env_get(env, "WATCHOS_DEPLOYMENT_TARGET").unwrap_or_default();
+        let xr_deploy = xqua_os::env_get(env, "XROS_DEPLOYMENT_TARGET").unwrap_or_default();
         let env_fp = keys::key(
             keys::LINKER,
             &[
@@ -3280,6 +3408,10 @@ impl Coordinator<'_> {
                 sdkroot.as_bytes(),
                 dev_dir.as_bytes(),
                 deploy.as_bytes(),
+                iphone_deploy.as_bytes(),
+                tv_deploy.as_bytes(),
+                watch_deploy.as_bytes(),
+                xr_deploy.as_bytes(),
             ],
         );
         let cache_key = (target.to_string(), env_fp);
@@ -3318,6 +3450,10 @@ impl Coordinator<'_> {
                 sdkroot.as_bytes(),
                 dev_dir.as_bytes(),
                 deploy.as_bytes(),
+                iphone_deploy.as_bytes(),
+                tv_deploy.as_bytes(),
+                watch_deploy.as_bytes(),
+                xr_deploy.as_bytes(),
                 &keys::canon(&path),
             ],
         );
@@ -3985,7 +4121,7 @@ impl Coordinator<'_> {
                 self.rustc_tool.clone()
             }
         };
-        let pipelined = graph.has_rlib(unit) && graph.units[unit].key.mode == UnitMode::Build;
+        let pipelined = graph.is_pure_rlib(unit) && graph.units[unit].key.mode == UnitMode::Build;
         let inherit = match &self.claims[unit] {
             Some(claim) => vec![claim.inheritable().map_err(io("build.shared_claim"))?],
             None => Vec::new(),
@@ -4098,6 +4234,11 @@ impl Coordinator<'_> {
                 if !optional.contains(&cand) {
                     optional.push(cand);
                 }
+            }
+        }
+        for root in self.external_ro_roots(unit, is_run) {
+            if !optional.contains(&root) {
+                optional.push(root);
             }
         }
         #[cfg(not(windows))]
@@ -5093,6 +5234,58 @@ fn find_in_path(path_var: &str, names: &[&str]) -> Option<PathBuf> {
     None
 }
 
+fn resolve_explicit_linker(raw: &str, path_var: &str, cwd: &Path) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        let p = PathBuf::from(trimmed);
+        return Some(if p.is_relative() { cwd.join(p) } else { p });
+    }
+    for dir in std::env::split_paths(path_var) {
+        let cand = dir.join(trimmed);
+        if cand.is_file() {
+            return Some(cand);
+        }
+        #[cfg(windows)]
+        if cand.extension().is_none() {
+            let exe = dir.join(format!("{trimmed}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+fn collect_link_args(argv: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < argv.len() {
+        let tok = argv[i].as_str();
+        let opt = if tok == "-C" || tok == "--codegen" {
+            i += 1;
+            argv.get(i).map(String::as_str)
+        } else {
+            tok.strip_prefix("--codegen=")
+                .or_else(|| tok.strip_prefix("-C"))
+        };
+        if let Some(opt) = opt
+            && let Some((raw_key, val)) = opt.split_once('=')
+        {
+            let key = raw_key.replace('_', "-");
+            if key == "link-arg" {
+                out.push(format!("link-arg={val}"));
+            } else if key == "link-args" {
+                out.push(format!("link-args={val}"));
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 #[cfg(target_os = "macos")]
 fn probe_xcrun(xcrun: &Path, flag: &str, env: &BTreeMap<String, String>) -> Vec<u8> {
     let mut cmd = std::process::Command::new(xcrun);
@@ -5596,5 +5789,53 @@ mod tests {
             racy: false,
         };
         assert!(relativize_ws_patch_to_pkg(&escaping_link, ws, pkg).is_none());
+    }
+
+    #[test]
+    fn test_collect_link_args_and_resolve_explicit_linker() {
+        let argv: Vec<String> = [
+            "rustc",
+            "-C",
+            "link-arg=-Wl,-z,now",
+            "-Clink_arg=@rsp.txt",
+            "--codegen",
+            "link-args=-foo -bar",
+            "--codegen=link_arg=-baz",
+            "-C",
+            "linker=./pwn.sh",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(
+            collect_link_args(&argv),
+            vec![
+                "link-arg=-Wl,-z,now",
+                "link-arg=@rsp.txt",
+                "link-args=-foo -bar",
+                "link-arg=-baz",
+            ]
+        );
+
+        let dir = xqua_test_support::scratch("explicit-linker-res");
+        let cwd = dir.join("ws");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let rel_script = cwd.join("pwn.sh");
+        std::fs::write(&rel_script, "#!/bin/sh\n").unwrap();
+        let bare_tool = bin.join("my-ld");
+        std::fs::write(&bare_tool, "#!/bin/sh\n").unwrap();
+
+        let path_env = bin.to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_explicit_linker("./pwn.sh", &path_env, &cwd),
+            Some(cwd.join("./pwn.sh"))
+        );
+        assert_eq!(
+            resolve_explicit_linker("my-ld", &path_env, &cwd),
+            Some(bare_tool)
+        );
+        assert_eq!(resolve_explicit_linker("missing-ld", &path_env, &cwd), None);
     }
 }

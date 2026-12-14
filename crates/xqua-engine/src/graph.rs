@@ -21,6 +21,7 @@ use crate::{
     AffectedCheckTarget, AffectedFilter, AffectedTarget, AffectedTargetKind, CheckTargetKind,
     EngineArgs, Mode,
     features::FeatureMap,
+    keys,
     profile::{self, LtoSetting, Profile, ProfileName},
 };
 
@@ -179,6 +180,8 @@ pub(crate) struct UnitKey {
     pub(crate) mode: UnitMode,
     pub(crate) profile: Profile,
     pub(crate) features: Vec<String>,
+    pub(crate) crate_type_override: Option<Vec<String>>,
+    pub(crate) extra_rustc_args: Vec<String>,
 }
 
 /// cargo's per-unit LTO decision.
@@ -420,6 +423,44 @@ impl UnitGraph {
         }
     }
 
+    /// Effective crate types for a unit, accounting for `crate_type_override`
+    /// on a `Mode::Rustc` root and Rust-linkable selection on non-root libs.
+    pub(crate) fn effective_crate_types(&self, unit: usize) -> Vec<String> {
+        let u = &self.units[unit];
+        let pkg = self.pkg(unit);
+        match u.key.target {
+            Target::Lib if pkg.is_proc_macro() => vec!["proc-macro".to_string()],
+            Target::Lib if u.root => {
+                if let Some(override_types) = &u.key.crate_type_override {
+                    override_types.clone()
+                } else {
+                    pkg.manifest
+                        .lib
+                        .as_ref()
+                        .map(|lib| lib.crate_types.clone())
+                        .unwrap_or_else(|| vec!["lib".to_string()])
+                }
+            }
+            Target::Lib => {
+                let ty = pkg
+                    .manifest
+                    .lib
+                    .as_ref()
+                    .and_then(|lib| crate::rustc_args::rust_linkable_crate_type(&lib.crate_types))
+                    .unwrap_or("lib");
+                vec![ty.to_string()]
+            }
+            Target::Bin(_)
+            | Target::BuildScript
+            | Target::LibTest
+            | Target::BinTest(_)
+            | Target::Test(_) => {
+                vec!["bin".to_string()]
+            }
+            Target::Run => Vec::new(),
+        }
+    }
+
     /// True when this `Target::Lib` unit emits an rlib (non-proc-macro lib
     /// with `lib` or `rlib` crate-type; non-root libs are always Rust-linkable).
     pub(crate) fn has_rlib(&self, unit: usize) -> bool {
@@ -427,14 +468,9 @@ impl UnitGraph {
         if u.key.target != Target::Lib || self.pkg(unit).is_proc_macro() {
             return false;
         }
-        if !u.root {
-            return true;
-        }
-        self.pkg(unit).manifest.lib.as_ref().is_some_and(|lib| {
-            lib.crate_types
-                .iter()
-                .any(|ty| matches!(ty.as_str(), "lib" | "rlib"))
-        })
+        self.effective_crate_types(unit)
+            .iter()
+            .any(|ty| matches!(ty.as_str(), "lib" | "rlib"))
     }
 
     /// True when this root `Target::Lib` unit emits a `cdylib`.
@@ -444,11 +480,9 @@ impl UnitGraph {
             && u.key.target == Target::Lib
             && !self.pkg(unit).is_proc_macro()
             && self
-                .pkg(unit)
-                .manifest
-                .lib
-                .as_ref()
-                .is_some_and(|lib| lib.crate_types.iter().any(|ty| ty == "cdylib"))
+                .effective_crate_types(unit)
+                .iter()
+                .any(|ty| ty == "cdylib")
     }
 
     /// True when this root `Target::Lib` unit emits a `staticlib`.
@@ -458,11 +492,9 @@ impl UnitGraph {
             && u.key.target == Target::Lib
             && !self.pkg(unit).is_proc_macro()
             && self
-                .pkg(unit)
-                .manifest
-                .lib
-                .as_ref()
-                .is_some_and(|lib| lib.crate_types.iter().any(|ty| ty == "staticlib"))
+                .effective_crate_types(unit)
+                .iter()
+                .any(|ty| ty == "staticlib")
     }
 
     /// True when this `Target::Lib` unit emits only `lib`/`rlib` (no `cdylib`,
@@ -591,10 +623,10 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
         }
     }
     match (inputs.mode, &inputs.args.affected_filter) {
-        (Mode::Build, Some(_)) => {
+        (Mode::Build | Mode::Rustc, Some(_)) => {
             return Err(Error::invariant(
                 "engine.affected_build_forbidden",
-                "affected_filter is forbidden in Mode::Build",
+                "affected_filter is forbidden in Mode::Build and Mode::Rustc",
             ));
         }
         (Mode::Test, Some(AffectedFilter::Check(_)))
@@ -618,7 +650,7 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
     let mode = match inputs.mode {
         Mode::Check => UnitMode::Check,
         Mode::Clippy => UnitMode::Clippy,
-        Mode::Build | Mode::Test => UnitMode::Build,
+        Mode::Build | Mode::Test | Mode::Rustc => UnitMode::Build,
     };
     let args = inputs.args;
     let any_selector = args.lib
@@ -630,41 +662,217 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
         || args.all_targets;
     let mut pre_roots = Vec::new();
     let mut pre_doctests = Vec::new();
-    for &pkg in inputs.selected {
-        let manifest = &packages[pkg].manifest;
-        let active = &active_map[&pkg];
-        let active_bins: Vec<usize> = manifest
-            .bins
-            .iter()
-            .enumerate()
-            .filter(|(_, bin)| bin.required_features.iter().all(|f| active.contains(f)))
-            .map(|(i, _)| i)
-            .collect();
-        let active_tests: Vec<usize> = manifest
-            .tests
-            .iter()
-            .enumerate()
-            .filter(|(_, test)| test.required_features.iter().all(|f| active.contains(f)))
-            .map(|(i, _)| i)
-            .collect();
-        let host = packages[pkg].is_proc_macro();
+    if inputs.mode == Mode::Rustc {
+        let mut candidates = Vec::new();
+        for &pkg in inputs.selected {
+            let manifest = &packages[pkg].manifest;
+            let active = &active_map[&pkg];
+            let active_bins: Vec<usize> = manifest
+                .bins
+                .iter()
+                .enumerate()
+                .filter(|(_, bin)| bin.required_features.iter().all(|f| active.contains(f)))
+                .map(|(i, _)| i)
+                .collect();
+            let active_tests: Vec<usize> = manifest
+                .tests
+                .iter()
+                .enumerate()
+                .filter(|(_, test)| test.required_features.iter().all(|f| active.contains(f)))
+                .map(|(i, _)| i)
+                .collect();
+            let host = packages[pkg].is_proc_macro();
+            if !any_selector {
+                if manifest.lib.is_some() {
+                    candidates.push(RustcCandidate::Lib { pkg, host });
+                }
+                for index in active_bins {
+                    candidates.push(RustcCandidate::Bin { pkg, index });
+                }
+            } else {
+                if (args.lib || args.tests || args.all_targets) && manifest.lib.is_some() {
+                    candidates.push(RustcCandidate::Lib { pkg, host });
+                }
+                if (args.tests || args.all_targets) && manifest.lib.as_ref().is_some_and(|l| l.test)
+                {
+                    candidates.push(RustcCandidate::LibTest { pkg });
+                }
+                for &index in &active_bins {
+                    if args.bins
+                        || args.all_targets
+                        || args.bin.contains(&manifest.bins[index].name)
+                    {
+                        candidates.push(RustcCandidate::Bin { pkg, index });
+                    }
+                    if (args.tests || args.all_targets) && manifest.bins[index].test {
+                        candidates.push(RustcCandidate::BinTest { pkg, index });
+                    }
+                }
+                for index in active_tests {
+                    if args.tests
+                        || args.all_targets
+                        || args.test.contains(&manifest.tests[index].name)
+                    {
+                        candidates.push(RustcCandidate::Test { pkg, index });
+                    }
+                }
+            }
+        }
+        match candidates.as_slice() {
+            [] => {
+                return Err(Error::operational(
+                    "build.target_not_found",
+                    "no target selected for xqua rustc",
+                ));
+            }
+            [only] => {
+                let crate_type_override = if !args.crate_types.is_empty() {
+                    let RustcCandidate::Lib { pkg, host } = only else {
+                        return Err(Error::operational(
+                            "conformance.rustc_crate_type_target",
+                            "--crate-type can only be used with a library target",
+                        ));
+                    };
+                    if *host
+                        || !args.crate_types.iter().all(|ty| {
+                            matches!(ty.as_str(), "lib" | "rlib" | "cdylib" | "staticlib")
+                        })
+                    {
+                        return Err(Error::operational(
+                            "conformance.target_kind",
+                            format!(
+                                "`{}` builds crate-type {:?}; use --via cargo",
+                                packages[*pkg].manifest.name, args.crate_types
+                            ),
+                        ));
+                    }
+                    Some(args.crate_types.clone())
+                } else {
+                    None
+                };
+                let extra_args = args.rustc_args.clone();
+                let root = match *only {
+                    RustcCandidate::Lib { pkg, host } => builder.lib_unit_with(
+                        pkg,
+                        host,
+                        mode,
+                        false,
+                        crate_type_override,
+                        extra_args,
+                    )?,
+                    RustcCandidate::LibTest { pkg } => {
+                        builder.lib_test_unit_with(pkg, mode, extra_args)?
+                    }
+                    RustcCandidate::Bin { pkg, index } => {
+                        builder.bin_unit_with(pkg, index, mode, extra_args)?
+                    }
+                    RustcCandidate::BinTest { pkg, index } => {
+                        builder.bin_test_unit_with(pkg, index, mode, extra_args)?
+                    }
+                    RustcCandidate::Test { pkg, index } => {
+                        let manifest = &packages[pkg].manifest;
+                        let active = &active_map[&pkg];
+                        let active_bins: Vec<usize> = manifest
+                            .bins
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, bin)| {
+                                bin.required_features.iter().all(|f| active.contains(f))
+                            })
+                            .map(|(i, _)| i)
+                            .collect();
+                        builder.test_unit_with(pkg, index, mode, &active_bins, extra_args)?
+                    }
+                };
+                pre_roots.push(root);
+            }
+            many => {
+                let labels: Vec<String> = many.iter().map(|c| c.label(&packages)).collect();
+                return Err(Error::operational(
+                    "conformance.rustc_multiple_targets",
+                    format!(
+                        "xqua rustc requires a single target, found {}: {}",
+                        many.len(),
+                        labels.join(", ")
+                    ),
+                ));
+            }
+        }
+    } else {
+        for &pkg in inputs.selected {
+            let manifest = &packages[pkg].manifest;
+            let active = &active_map[&pkg];
+            let active_bins: Vec<usize> = manifest
+                .bins
+                .iter()
+                .enumerate()
+                .filter(|(_, bin)| bin.required_features.iter().all(|f| active.contains(f)))
+                .map(|(i, _)| i)
+                .collect();
+            let active_tests: Vec<usize> = manifest
+                .tests
+                .iter()
+                .enumerate()
+                .filter(|(_, test)| test.required_features.iter().all(|f| active.contains(f)))
+                .map(|(i, _)| i)
+                .collect();
+            let host = packages[pkg].is_proc_macro();
 
-        if inputs.mode == Mode::Test {
-            if let Some(filter @ AffectedFilter::Test(_)) = &args.affected_filter {
-                // R8: gate test-target insertion BEFORE interning into builder.pre so
-                // unaffected targets and their exclusive dependencies are never compiled.
-                if !any_selector {
-                    if let Some(lib) = &manifest.lib {
-                        if lib.test
-                            && filter.contains_test(
-                                &manifest.name,
-                                AffectedTargetKind::Lib,
-                                &lib.name,
-                            )
-                        {
-                            pre_roots.push(builder.lib_test_unit(pkg, mode)?);
+            if inputs.mode == Mode::Test {
+                if let Some(filter @ AffectedFilter::Test(_)) = &args.affected_filter {
+                    // R8: gate test-target insertion BEFORE interning into builder.pre so
+                    // unaffected targets and their exclusive dependencies are never compiled.
+                    if !any_selector {
+                        if let Some(lib) = &manifest.lib {
+                            if lib.test
+                                && filter.contains_test(
+                                    &manifest.name,
+                                    AffectedTargetKind::Lib,
+                                    &lib.name,
+                                )
+                            {
+                                pre_roots.push(builder.lib_test_unit(pkg, mode)?);
+                            }
+                            if lib.doctest
+                                && packages[pkg].has_rust_linkable_lib()
+                                && filter.contains_test(
+                                    &manifest.name,
+                                    AffectedTargetKind::Doctest,
+                                    &lib.name,
+                                )
+                            {
+                                pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
+                                pre_doctests.push(builder.doctest_plan(pkg)?);
+                            }
                         }
-                        if lib.doctest
+                        for &index in &active_bins {
+                            if manifest.bins[index].test
+                                && filter.contains_test(
+                                    &manifest.name,
+                                    AffectedTargetKind::Bin,
+                                    &manifest.bins[index].name,
+                                )
+                            {
+                                pre_roots.push(builder.bin_test_unit(pkg, index, mode)?);
+                            }
+                        }
+                        for &index in &active_tests {
+                            if filter.contains_test(
+                                &manifest.name,
+                                AffectedTargetKind::Test,
+                                &manifest.tests[index].name,
+                            ) {
+                                pre_roots.push(builder.test_unit(
+                                    pkg,
+                                    index,
+                                    mode,
+                                    &active_bins,
+                                )?);
+                            }
+                        }
+                    } else if args.doc {
+                        if let Some(lib) = &manifest.lib
+                            && lib.doctest
                             && packages[pkg].has_rust_linkable_lib()
                             && filter.contains_test(
                                 &manifest.name,
@@ -675,45 +883,88 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                             pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
                             pre_doctests.push(builder.doctest_plan(pkg)?);
                         }
-                    }
-                    for &index in &active_bins {
-                        if manifest.bins[index].test
+                    } else {
+                        if (args.lib || args.tests || args.all_targets)
+                            && let Some(lib) = &manifest.lib
+                            && lib.test
                             && filter.contains_test(
                                 &manifest.name,
-                                AffectedTargetKind::Bin,
-                                &manifest.bins[index].name,
+                                AffectedTargetKind::Lib,
+                                &lib.name,
                             )
                         {
+                            pre_roots.push(builder.lib_test_unit(pkg, mode)?);
+                        }
+                        for &index in &active_bins {
+                            let bin_selected = args.bins
+                                || args.all_targets
+                                || args.bin.contains(&manifest.bins[index].name);
+                            if (bin_selected || args.tests)
+                                && manifest.bins[index].test
+                                && filter.contains_test(
+                                    &manifest.name,
+                                    AffectedTargetKind::Bin,
+                                    &manifest.bins[index].name,
+                                )
+                            {
+                                pre_roots.push(builder.bin_test_unit(pkg, index, mode)?);
+                            }
+                        }
+                        for &index in &active_tests {
+                            if (args.tests
+                                || args.all_targets
+                                || args.test.contains(&manifest.tests[index].name))
+                                && filter.contains_test(
+                                    &manifest.name,
+                                    AffectedTargetKind::Test,
+                                    &manifest.tests[index].name,
+                                )
+                            {
+                                pre_roots.push(builder.test_unit(
+                                    pkg,
+                                    index,
+                                    mode,
+                                    &active_bins,
+                                )?);
+                            }
+                        }
+                    }
+                } else if !any_selector {
+                    if let Some(lib) = &manifest.lib {
+                        pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
+                        if lib.test {
+                            pre_roots.push(builder.lib_test_unit(pkg, mode)?);
+                        }
+                        if lib.doctest && packages[pkg].has_rust_linkable_lib() {
+                            pre_doctests.push(builder.doctest_plan(pkg)?);
+                        }
+                    }
+                    for &index in &active_bins {
+                        pre_roots.push(builder.bin_unit(pkg, index, mode)?);
+                        if manifest.bins[index].test {
                             pre_roots.push(builder.bin_test_unit(pkg, index, mode)?);
                         }
                     }
                     for &index in &active_tests {
-                        if filter.contains_test(
-                            &manifest.name,
-                            AffectedTargetKind::Test,
-                            &manifest.tests[index].name,
-                        ) {
-                            pre_roots.push(builder.test_unit(pkg, index, mode, &active_bins)?);
-                        }
+                        pre_roots.push(builder.test_unit(pkg, index, mode, &active_bins)?);
                     }
                 } else if args.doc {
                     if let Some(lib) = &manifest.lib
                         && lib.doctest
                         && packages[pkg].has_rust_linkable_lib()
-                        && filter.contains_test(
-                            &manifest.name,
-                            AffectedTargetKind::Doctest,
-                            &lib.name,
-                        )
                     {
                         pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
                         pre_doctests.push(builder.doctest_plan(pkg)?);
                     }
                 } else {
+                    let want_lib = args.tests
+                        || args.all_targets
+                        || (args.lib && manifest.lib.as_ref().is_some_and(|l| !l.test));
+                    if want_lib && manifest.lib.is_some() {
+                        pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
+                    }
                     if (args.lib || args.tests || args.all_targets)
-                        && let Some(lib) = &manifest.lib
-                        && lib.test
-                        && filter.contains_test(&manifest.name, AffectedTargetKind::Lib, &lib.name)
+                        && manifest.lib.as_ref().is_some_and(|l| l.test)
                     {
                         pre_roots.push(builder.lib_test_unit(pkg, mode)?);
                     }
@@ -721,11 +972,74 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                         let bin_selected = args.bins
                             || args.all_targets
                             || args.bin.contains(&manifest.bins[index].name);
-                        if (bin_selected || args.tests)
-                            && manifest.bins[index].test
-                            && filter.contains_test(
+                        if bin_selected {
+                            pre_roots.push(builder.bin_unit(pkg, index, mode)?);
+                        }
+                        if (bin_selected || args.tests) && manifest.bins[index].test {
+                            pre_roots.push(builder.bin_test_unit(pkg, index, mode)?);
+                        }
+                    }
+                    for &index in &active_tests {
+                        if args.tests
+                            || args.all_targets
+                            || args.test.contains(&manifest.tests[index].name)
+                        {
+                            pre_roots.push(builder.test_unit(pkg, index, mode, &active_bins)?);
+                        }
+                    }
+                }
+            } else if let Some(filter @ AffectedFilter::Check(_)) = &args.affected_filter {
+                if !any_selector {
+                    if let Some(lib) = &manifest.lib
+                        && filter.contains_check(&manifest.name, CheckTargetKind::Lib, &lib.name)
+                    {
+                        pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
+                    }
+                    for &index in &active_bins {
+                        if filter.contains_check(
+                            &manifest.name,
+                            CheckTargetKind::Bin,
+                            &manifest.bins[index].name,
+                        ) {
+                            pre_roots.push(builder.bin_unit(pkg, index, mode)?);
+                        }
+                    }
+                } else {
+                    if (args.lib || args.tests || args.all_targets)
+                        && let Some(lib) = &manifest.lib
+                        && filter.contains_check(&manifest.name, CheckTargetKind::Lib, &lib.name)
+                    {
+                        pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
+                    }
+                    if (args.tests || args.all_targets)
+                        && let Some(lib) = &manifest.lib
+                        && lib.test
+                        && filter.contains_check(
+                            &manifest.name,
+                            CheckTargetKind::LibTest,
+                            &lib.name,
+                        )
+                    {
+                        pre_roots.push(builder.lib_test_unit(pkg, mode)?);
+                    }
+                    for &index in &active_bins {
+                        let bin_selected = args.bins
+                            || args.all_targets
+                            || args.bin.contains(&manifest.bins[index].name);
+                        if bin_selected
+                            && filter.contains_check(
                                 &manifest.name,
-                                AffectedTargetKind::Bin,
+                                CheckTargetKind::Bin,
+                                &manifest.bins[index].name,
+                            )
+                        {
+                            pre_roots.push(builder.bin_unit(pkg, index, mode)?);
+                        }
+                        if (args.tests || args.all_targets)
+                            && manifest.bins[index].test
+                            && filter.contains_check(
+                                &manifest.name,
+                                CheckTargetKind::BinTest,
                                 &manifest.bins[index].name,
                             )
                         {
@@ -736,9 +1050,9 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                         if (args.tests
                             || args.all_targets
                             || args.test.contains(&manifest.tests[index].name))
-                            && filter.contains_test(
+                            && filter.contains_check(
                                 &manifest.name,
-                                AffectedTargetKind::Test,
+                                CheckTargetKind::Test,
                                 &manifest.tests[index].name,
                             )
                         {
@@ -747,52 +1061,31 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                     }
                 }
             } else if !any_selector {
-                if let Some(lib) = &manifest.lib {
+                if manifest.lib.is_some() {
+                    // A selected proc macro is a host unit in the requested mode
+                    // (cargo checks it with `--emit=dep-info,metadata`); only its
+                    // uses as a dependency are forced to build.
                     pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
-                    if lib.test {
-                        pre_roots.push(builder.lib_test_unit(pkg, mode)?);
-                    }
-                    if lib.doctest && packages[pkg].has_rust_linkable_lib() {
-                        pre_doctests.push(builder.doctest_plan(pkg)?);
-                    }
                 }
                 for &index in &active_bins {
                     pre_roots.push(builder.bin_unit(pkg, index, mode)?);
-                    if manifest.bins[index].test {
-                        pre_roots.push(builder.bin_test_unit(pkg, index, mode)?);
-                    }
-                }
-                for &index in &active_tests {
-                    pre_roots.push(builder.test_unit(pkg, index, mode, &active_bins)?);
-                }
-            } else if args.doc {
-                if let Some(lib) = &manifest.lib
-                    && lib.doctest
-                    && packages[pkg].has_rust_linkable_lib()
-                {
-                    pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
-                    pre_doctests.push(builder.doctest_plan(pkg)?);
                 }
             } else {
-                let want_lib = args.tests
-                    || args.all_targets
-                    || (args.lib && manifest.lib.as_ref().is_some_and(|l| !l.test));
-                if want_lib && manifest.lib.is_some() {
+                if (args.lib || args.tests || args.all_targets) && manifest.lib.is_some() {
                     pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
                 }
-                if (args.lib || args.tests || args.all_targets)
-                    && manifest.lib.as_ref().is_some_and(|l| l.test)
+                if (args.tests || args.all_targets) && manifest.lib.as_ref().is_some_and(|l| l.test)
                 {
                     pre_roots.push(builder.lib_test_unit(pkg, mode)?);
                 }
                 for &index in &active_bins {
-                    let bin_selected = args.bins
+                    if args.bins
                         || args.all_targets
-                        || args.bin.contains(&manifest.bins[index].name);
-                    if bin_selected {
+                        || args.bin.contains(&manifest.bins[index].name)
+                    {
                         pre_roots.push(builder.bin_unit(pkg, index, mode)?);
                     }
-                    if (bin_selected || args.tests) && manifest.bins[index].test {
+                    if (args.tests || args.all_targets) && manifest.bins[index].test {
                         pre_roots.push(builder.bin_test_unit(pkg, index, mode)?);
                     }
                 }
@@ -803,105 +1096,6 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
                     {
                         pre_roots.push(builder.test_unit(pkg, index, mode, &active_bins)?);
                     }
-                }
-            }
-        } else if let Some(filter @ AffectedFilter::Check(_)) = &args.affected_filter {
-            if !any_selector {
-                if let Some(lib) = &manifest.lib
-                    && filter.contains_check(&manifest.name, CheckTargetKind::Lib, &lib.name)
-                {
-                    pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
-                }
-                for &index in &active_bins {
-                    if filter.contains_check(
-                        &manifest.name,
-                        CheckTargetKind::Bin,
-                        &manifest.bins[index].name,
-                    ) {
-                        pre_roots.push(builder.bin_unit(pkg, index, mode)?);
-                    }
-                }
-            } else {
-                if (args.lib || args.tests || args.all_targets)
-                    && let Some(lib) = &manifest.lib
-                    && filter.contains_check(&manifest.name, CheckTargetKind::Lib, &lib.name)
-                {
-                    pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
-                }
-                if (args.tests || args.all_targets)
-                    && let Some(lib) = &manifest.lib
-                    && lib.test
-                    && filter.contains_check(&manifest.name, CheckTargetKind::LibTest, &lib.name)
-                {
-                    pre_roots.push(builder.lib_test_unit(pkg, mode)?);
-                }
-                for &index in &active_bins {
-                    let bin_selected = args.bins
-                        || args.all_targets
-                        || args.bin.contains(&manifest.bins[index].name);
-                    if bin_selected
-                        && filter.contains_check(
-                            &manifest.name,
-                            CheckTargetKind::Bin,
-                            &manifest.bins[index].name,
-                        )
-                    {
-                        pre_roots.push(builder.bin_unit(pkg, index, mode)?);
-                    }
-                    if (args.tests || args.all_targets)
-                        && manifest.bins[index].test
-                        && filter.contains_check(
-                            &manifest.name,
-                            CheckTargetKind::BinTest,
-                            &manifest.bins[index].name,
-                        )
-                    {
-                        pre_roots.push(builder.bin_test_unit(pkg, index, mode)?);
-                    }
-                }
-                for &index in &active_tests {
-                    if (args.tests
-                        || args.all_targets
-                        || args.test.contains(&manifest.tests[index].name))
-                        && filter.contains_check(
-                            &manifest.name,
-                            CheckTargetKind::Test,
-                            &manifest.tests[index].name,
-                        )
-                    {
-                        pre_roots.push(builder.test_unit(pkg, index, mode, &active_bins)?);
-                    }
-                }
-            }
-        } else if !any_selector {
-            if manifest.lib.is_some() {
-                // A selected proc macro is a host unit in the requested mode
-                // (cargo checks it with `--emit=dep-info,metadata`); only its
-                // uses as a dependency are forced to build.
-                pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
-            }
-            for &index in &active_bins {
-                pre_roots.push(builder.bin_unit(pkg, index, mode)?);
-            }
-        } else {
-            if (args.lib || args.tests || args.all_targets) && manifest.lib.is_some() {
-                pre_roots.push(builder.lib_unit_in(pkg, host, mode, false)?);
-            }
-            if (args.tests || args.all_targets) && manifest.lib.as_ref().is_some_and(|l| l.test) {
-                pre_roots.push(builder.lib_test_unit(pkg, mode)?);
-            }
-            for &index in &active_bins {
-                if args.bins || args.all_targets || args.bin.contains(&manifest.bins[index].name) {
-                    pre_roots.push(builder.bin_unit(pkg, index, mode)?);
-                }
-                if (args.tests || args.all_targets) && manifest.bins[index].test {
-                    pre_roots.push(builder.bin_test_unit(pkg, index, mode)?);
-                }
-            }
-            for &index in &active_tests {
-                if args.tests || args.all_targets || args.test.contains(&manifest.tests[index].name)
-                {
-                    pre_roots.push(builder.test_unit(pkg, index, mode, &active_bins)?);
                 }
             }
         }
@@ -917,6 +1111,37 @@ pub(crate) fn build(packages: Vec<Package>, inputs: &BuildInputs<'_>) -> Result<
         &test_bin_deps,
         inputs,
     )
+}
+
+enum RustcCandidate {
+    Lib { pkg: usize, host: bool },
+    LibTest { pkg: usize },
+    Bin { pkg: usize, index: usize },
+    BinTest { pkg: usize, index: usize },
+    Test { pkg: usize, index: usize },
+}
+
+impl RustcCandidate {
+    fn label(&self, packages: &[Package]) -> String {
+        match *self {
+            RustcCandidate::Lib { pkg, .. } => format!("{} (lib)", packages[pkg].manifest.name),
+            RustcCandidate::LibTest { pkg } => {
+                format!("{} (lib test)", packages[pkg].manifest.name)
+            }
+            RustcCandidate::Bin { pkg, index } => {
+                let m = &packages[pkg].manifest;
+                format!("{} (bin {})", m.name, m.bins[index].name)
+            }
+            RustcCandidate::BinTest { pkg, index } => {
+                let m = &packages[pkg].manifest;
+                format!("{} (bin {} test)", m.name, m.bins[index].name)
+            }
+            RustcCandidate::Test { pkg, index } => {
+                let m = &packages[pkg].manifest;
+                format!("{} (test {})", m.name, m.tests[index].name)
+            }
+        }
+    }
 }
 
 impl Builder<'_> {
@@ -1033,6 +1258,18 @@ impl Builder<'_> {
         mode: UnitMode,
         profile_host: bool,
     ) -> Result<usize> {
+        self.lib_unit_with(pkg, for_host, mode, profile_host, None, Vec::new())
+    }
+
+    fn lib_unit_with(
+        &mut self,
+        pkg: usize,
+        for_host: bool,
+        mode: UnitMode,
+        profile_host: bool,
+        crate_type_override: Option<Vec<String>>,
+        extra_rustc_args: Vec<String>,
+    ) -> Result<usize> {
         let profile = self.profile(pkg, profile_host);
         let key = UnitKey {
             pkg,
@@ -1041,6 +1278,8 @@ impl Builder<'_> {
             mode,
             profile: profile.clone(),
             features: self.inputs.features.features(pkg, for_host),
+            crate_type_override,
+            extra_rustc_args,
         };
         let (id, new) = self.intern(key.clone(), for_host);
         if !new {
@@ -1062,6 +1301,16 @@ impl Builder<'_> {
     }
 
     fn bin_unit(&mut self, pkg: usize, bin: usize, mode: UnitMode) -> Result<usize> {
+        self.bin_unit_with(pkg, bin, mode, Vec::new())
+    }
+
+    fn bin_unit_with(
+        &mut self,
+        pkg: usize,
+        bin: usize,
+        mode: UnitMode,
+        extra_rustc_args: Vec<String>,
+    ) -> Result<usize> {
         let profile = self.profile(pkg, false);
         let key = UnitKey {
             pkg,
@@ -1070,6 +1319,8 @@ impl Builder<'_> {
             mode,
             profile: profile.clone(),
             features: self.inputs.features.features(pkg, false),
+            crate_type_override: None,
+            extra_rustc_args,
         };
         let (id, new) = self.intern(key.clone(), false);
         if !new {
@@ -1102,6 +1353,15 @@ impl Builder<'_> {
     }
 
     fn lib_test_unit(&mut self, pkg: usize, mode: UnitMode) -> Result<usize> {
+        self.lib_test_unit_with(pkg, mode, Vec::new())
+    }
+
+    fn lib_test_unit_with(
+        &mut self,
+        pkg: usize,
+        mode: UnitMode,
+        extra_rustc_args: Vec<String>,
+    ) -> Result<usize> {
         let profile = self.profile(pkg, false);
         let key = UnitKey {
             pkg,
@@ -1110,6 +1370,8 @@ impl Builder<'_> {
             mode,
             profile: profile.clone(),
             features: self.inputs.features.features(pkg, false),
+            crate_type_override: None,
+            extra_rustc_args,
         };
         let (id, new) = self.intern(key.clone(), false);
         if !new {
@@ -1132,6 +1394,16 @@ impl Builder<'_> {
     }
 
     fn bin_test_unit(&mut self, pkg: usize, bin: usize, mode: UnitMode) -> Result<usize> {
+        self.bin_test_unit_with(pkg, bin, mode, Vec::new())
+    }
+
+    fn bin_test_unit_with(
+        &mut self,
+        pkg: usize,
+        bin: usize,
+        mode: UnitMode,
+        extra_rustc_args: Vec<String>,
+    ) -> Result<usize> {
         let profile = self.profile(pkg, false);
         let key = UnitKey {
             pkg,
@@ -1140,6 +1412,8 @@ impl Builder<'_> {
             mode,
             profile: profile.clone(),
             features: self.inputs.features.features(pkg, false),
+            crate_type_override: None,
+            extra_rustc_args,
         };
         let (id, new) = self.intern(key.clone(), false);
         if !new {
@@ -1179,6 +1453,17 @@ impl Builder<'_> {
         mode: UnitMode,
         active_bins: &[usize],
     ) -> Result<usize> {
+        self.test_unit_with(pkg, test, mode, active_bins, Vec::new())
+    }
+
+    fn test_unit_with(
+        &mut self,
+        pkg: usize,
+        test: usize,
+        mode: UnitMode,
+        active_bins: &[usize],
+        extra_rustc_args: Vec<String>,
+    ) -> Result<usize> {
         let profile = self.profile(pkg, false);
         let key = UnitKey {
             pkg,
@@ -1187,6 +1472,8 @@ impl Builder<'_> {
             mode,
             profile: profile.clone(),
             features: self.inputs.features.features(pkg, false),
+            crate_type_override: None,
+            extra_rustc_args,
         };
         let (id, new) = self.intern(key.clone(), false);
         if !new {
@@ -1269,6 +1556,8 @@ impl Builder<'_> {
             mode: UnitMode::Run,
             profile: parent.run_subset(),
             features: features.to_vec(),
+            crate_type_override: None,
+            extra_rustc_args: Vec::new(),
         };
         let (id, new) = self.intern(key, for_host);
         if !new {
@@ -1310,6 +1599,8 @@ impl Builder<'_> {
             mode: UnitMode::Build,
             profile: self.profile(pkg, true),
             features: features.to_vec(),
+            crate_type_override: None,
+            extra_rustc_args: Vec::new(),
         };
         let (id, new) = self.intern(key, true);
         if !new {
@@ -1353,6 +1644,8 @@ impl Builder<'_> {
             mode: UnitMode::Clippy,
             profile: self.profile(pkg, true),
             features: features.to_vec(),
+            crate_type_override: None,
+            extra_rustc_args: Vec::new(),
         };
         let (id, new) = self.intern(key, true);
         if !new {
@@ -1762,7 +2055,7 @@ fn emit(graph: &UnitGraph, id: usize) -> &'static str {
     match (key.target, key.mode) {
         (Target::Run, _) => "",
         (_, UnitMode::Check | UnitMode::Clippy) => "dep-info,metadata",
-        (Target::Lib, _) if graph.has_rlib(id) => "dep-info,metadata,link",
+        (Target::Lib, _) if graph.is_pure_rlib(id) => "dep-info,metadata,link",
         _ => "dep-info,link",
     }
 }
@@ -1774,25 +2067,8 @@ fn is_test_unit(target: Target) -> bool {
     )
 }
 
-/// cargo 1.97.1's `lto::generate`, over the final graph.
+/// cargo 1.100.1's `lto::generate`, over the final graph.
 fn lto(graph: &mut UnitGraph, roots: &[usize]) -> Result<()> {
-    for &root in roots {
-        if graph.has_rlib(root)
-            && (graph.has_cdylib(root) || graph.has_staticlib(root))
-            && matches!(
-                graph.units[root].key.profile.lto,
-                LtoSetting::True | LtoSetting::Fat
-            )
-        {
-            return Err(Error::operational(
-                "conformance.lto_shape",
-                format!(
-                    "{} combines rlib with cdylib/staticlib under lto; use --via cargo",
-                    graph.label(root)
-                ),
-            ));
-        }
-    }
     let mut map: BTreeMap<usize, Lto> = BTreeMap::new();
     for &root in roots {
         let lto = match graph.units[root].key.profile.lto {
@@ -1814,25 +2090,14 @@ fn lto(graph: &mut UnitGraph, roots: &[usize]) -> Result<()> {
     for dt in &graph.doctests {
         let dt_lto = match graph.units[dt.lib_unit].key.profile.lto {
             LtoSetting::False => Lto::OnlyObject,
-            LtoSetting::Off | LtoSetting::True | LtoSetting::Fat => Lto::Off,
+            LtoSetting::Off | LtoSetting::True | LtoSetting::Fat | LtoSetting::Thin => Lto::Off,
         };
         calculate(graph, &mut map, dt.lib_unit, dt_lto);
         for dep in &dt.deps {
             calculate(graph, &mut map, dep.unit, Lto::OnlyObject);
         }
     }
-    let has_tests =
-        !graph.doctests.is_empty() || graph.units.iter().any(|u| is_test_unit(u.key.target));
     for (id, value) in map {
-        if value == Lto::ObjectAndBitcode && !graph.target_for_host(id) && !has_tests {
-            return Err(Error::operational(
-                "conformance.lto_shape",
-                format!(
-                    "{} would need object code and bitcode in one rlib; use --via cargo",
-                    graph.label(id)
-                ),
-            ));
-        }
         graph.units[id].lto = value;
     }
     Ok(())
@@ -1862,11 +2127,12 @@ fn calculate(graph: &UnitGraph, map: &mut BTreeMap<usize, Lto>, id: usize, paren
     } else if is_test_unit(graph.units[id].key.target) {
         match graph.units[id].key.profile.lto {
             LtoSetting::False => Lto::OnlyObject,
-            LtoSetting::Off | LtoSetting::True | LtoSetting::Fat => Lto::Off,
+            LtoSetting::Off | LtoSetting::True | LtoSetting::Fat | LtoSetting::Thin => Lto::Off,
         }
     } else if lto_eligible(graph, id) {
         match graph.units[id].key.profile.lto {
             LtoSetting::Fat => Lto::Run(Some("fat")),
+            LtoSetting::Thin => Lto::Run(Some("thin")),
             LtoSetting::Off => Lto::Off,
             LtoSetting::True => Lto::Run(None),
             LtoSetting::False => Lto::OnlyObject,
@@ -1938,7 +2204,7 @@ fn metadata(graph: &mut UnitGraph, toolchain_id: &str, target_triple: &str) -> R
         let features = key.features.join(",");
         let version = pkg.manifest.version.to_string();
         let deps = dep_meta.join(",");
-        let fields: [&[u8]; 11] = [
+        let base_fields: [&[u8]; 11] = [
             pkg.manifest.name.as_bytes(),
             version.as_bytes(),
             pkg.source_text.as_bytes(),
@@ -1951,8 +2217,22 @@ fn metadata(graph: &mut UnitGraph, toolchain_id: &str, target_triple: &str) -> R
             toolchain_id.as_bytes(),
             deps.as_bytes(),
         ];
-        let meta = hex_trunc(&hash("xqua/rustc-meta/v1", &fields), 8);
-        let extra = hex_trunc(&hash("xqua/rustc-extra/v1", &fields), 8);
+        let (meta, extra) = if key.crate_type_override.is_none() && key.extra_rustc_args.is_empty()
+        {
+            (
+                hex_trunc(&hash("xqua/rustc-meta/v1", &base_fields), 8),
+                hex_trunc(&hash("xqua/rustc-extra/v1", &base_fields), 8),
+            )
+        } else {
+            let override_bytes = keys::canon(&(&key.crate_type_override, &key.extra_rustc_args));
+            let mut extended: Vec<&[u8]> = base_fields.to_vec();
+            extended.push(b"rustc-override");
+            extended.push(&override_bytes);
+            (
+                hex_trunc(&hash("xqua/rustc-meta/v1", &extended), 8),
+                hex_trunc(&hash("xqua/rustc-extra/v1", &extended), 8),
+            )
+        };
         check_collision(&mut seen, &meta, id)?;
         graph.units[id].metadata = meta;
         graph.units[id].extra = extra;
@@ -2136,14 +2416,27 @@ mod tests {
         .unwrap();
         let bin = units_of(&graph, "app", Target::Bin(0))[0];
         assert_eq!(graph.units[bin].lto, Lto::Run(Some("fat")));
+        // lto = "thin" names the kind.
+        profiles.release.lto = Some(xqua_eco_rust::build_manifest::Lto::Thin);
+        let (graph, _) = testkit::graph(
+            kit.load(),
+            &["app"],
+            &profiles,
+            ProfileName::Release,
+            Mode::Build,
+        )
+        .unwrap();
+        let bin = units_of(&graph, "app", Target::Bin(0))[0];
+        assert_eq!(graph.units[bin].lto, Lto::Run(Some("thin")));
         // Dev with lto: `shared` is one merged unit reached as bitcode from the
-        // bin and as object code from the build script, which one rlib
-        // cannot be: refused before any rustc runs.
+        // bin and as object code from the build script, so it builds both
+        // object and bitcode cleanly.
         let mut dev = Profiles::default();
         dev.dev.lto = Some(xqua_eco_rust::build_manifest::Lto::True);
-        let error =
-            testkit::graph(kit.load(), &["app"], &dev, ProfileName::Dev, Mode::Build).unwrap_err();
-        assert_eq!(error.code, "conformance.lto_shape");
+        let (dev_graph, _) =
+            testkit::graph(kit.load(), &["app"], &dev, ProfileName::Dev, Mode::Build).unwrap();
+        let shared = units_of(&dev_graph, "shared", Target::Lib)[0];
+        assert_eq!(dev_graph.units[shared].lto, Lto::ObjectAndBitcode);
         // lto = "off" never refuses.
         dev.dev.lto = Some(xqua_eco_rust::build_manifest::Lto::Off);
         testkit::graph(kit.load(), &["app"], &dev, ProfileName::Dev, Mode::Build).unwrap();
@@ -2660,8 +2953,8 @@ mod tests {
         assert_eq!(gs.units[slib].emit, "dep-info,link");
         assert_eq!(gs.units[slib].lto, Lto::Run(None));
 
-        // Mixed rlib+cdylib: succeeds without LTO, emits dep-info,metadata,link, bin links own lib;
-        // refuses LTO true/fat with conformance.lto_shape.
+        // Mixed rlib+cdylib: succeeds without LTO and with LTO, emits dep-info,link
+        // (never metadata), bin links own lib, and LTO uses ObjectAndBitcode.
         let (gm, _) = testkit::graph(
             kit.load(),
             &["mixed"],
@@ -2675,18 +2968,33 @@ mod tests {
         assert!(gm.has_rlib(mlib));
         assert!(gm.has_cdylib(mlib));
         assert!(!gm.is_pure_rlib(mlib));
-        assert_eq!(gm.units[mlib].emit, "dep-info,metadata,link");
+        assert_eq!(gm.units[mlib].emit, "dep-info,link");
         assert!(gm.units[mbin].deps.iter().any(|d| d.unit == mlib));
 
-        let err = testkit::graph(
+        let (gm_lto, _) = testkit::graph(
             kit.load(),
             &["mixed"],
             &lto_profiles,
             ProfileName::Release,
             Mode::Build,
         )
-        .unwrap_err();
-        assert_eq!(err.code, "conformance.lto_shape");
+        .unwrap();
+        let mlib_lto = units_of(&gm_lto, "mixed", Target::Lib)[0];
+        assert_eq!(gm_lto.units[mlib_lto].lto, Lto::ObjectAndBitcode);
+        assert_eq!(gm_lto.units[mlib_lto].emit, "dep-info,link");
+
+        let mut thin_profiles = Profiles::default();
+        thin_profiles.release.lto = Some(xqua_eco_rust::build_manifest::Lto::Thin);
+        let (gm_thin, _) = testkit::graph(
+            kit.load(),
+            &["mixed"],
+            &thin_profiles,
+            ProfileName::Release,
+            Mode::Build,
+        )
+        .unwrap();
+        let mlib_thin = units_of(&gm_thin, "mixed", Target::Lib)[0];
+        assert_eq!(gm_thin.units[mlib_thin].lto, Lto::ObjectAndBitcode);
 
         // Workspace selecting both pure_cdylib and bad_consumer refuses conformance.target_kind.
         let err = testkit::graph(
@@ -3430,6 +3738,8 @@ mod tests {
             mode: UnitMode::Build,
             profile: profile.clone(),
             features: Vec::new(),
+            crate_type_override: None,
+            extra_rustc_args: Vec::new(),
         };
         let cyclic = vec![
             PreUnit {
@@ -3468,5 +3778,132 @@ mod tests {
         let err = resolve_id(&[Some(0)], 5).unwrap_err();
         assert_eq!(err.code, "engine.unit_cycle");
         assert_eq!(err.exit, 4);
+    }
+
+    #[test]
+    fn test_rustc_mode_single_target_override_and_metadata() {
+        let mut kit = Kit::new("rustc-mode");
+        kit.pkg(
+            "mix",
+            true,
+            "[lib]\ncrate-type = [\"cdylib\", \"rlib\"]\n[dependencies]\ndep = { path = \"../dep\" }\n",
+            &[("src/lib.rs", ""), ("src/main.rs", "fn main() {}\n")],
+        )
+        .pkg("dep", false, "", &[("src/lib.rs", "")])
+        .pkg(
+            "pm",
+            true,
+            "[lib]\nproc-macro = true\n",
+            &[("src/lib.rs", "")],
+        )
+        .pkg("empty", true, "", &[]);
+
+        let parse = |text: &str| {
+            let argv: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+            crate::parse_engine_argv(&argv).unwrap().unwrap()
+        };
+
+        // 0 targets -> build.target_not_found.
+        let err = testkit::graph_args(
+            kit.load(),
+            &["empty"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &parse("xqua rustc --bin missing"),
+        );
+        // `--bin missing` already caught at bin check, while `--bins` on lib-only `empty` hits 0 candidates.
+        assert_eq!(err.unwrap_err().code, "build.target_not_found");
+        let err = testkit::graph_args(
+            kit.load(),
+            &["empty"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &parse("xqua rustc --bins"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "build.target_not_found");
+
+        // > 1 targets -> conformance.rustc_multiple_targets.
+        let err = testkit::graph_args(
+            kit.load(),
+            &["mix"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &parse("xqua rustc"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "conformance.rustc_multiple_targets");
+
+        // --crate-type on bin -> conformance.rustc_crate_type_target.
+        let err = testkit::graph_args(
+            kit.load(),
+            &["mix"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &parse("xqua rustc --bin mix --crate-type staticlib"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "conformance.rustc_crate_type_target");
+
+        // --crate-type on proc-macro or requesting proc-macro/bin -> conformance.target_kind.
+        let err = testkit::graph_args(
+            kit.load(),
+            &["pm"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &parse("xqua rustc --lib --crate-type staticlib"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "conformance.target_kind");
+        let err = testkit::graph_args(
+            kit.load(),
+            &["mix"],
+            &Profiles::default(),
+            ProfileName::Dev,
+            &parse("xqua rustc --lib --crate-type bin"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "conformance.target_kind");
+
+        // Single lib root with --crate-type staticlib + lto=fat + extra args:
+        // root runs LTO fat, dep is OnlyBitcode and matches xqua build metadata.
+        let mut fat = Profiles::default();
+        fat.release.lto = Some(xqua_eco_rust::build_manifest::Lto::Fat);
+        let (build_g, _) = testkit::graph_args(
+            kit.load(),
+            &["mix"],
+            &fat,
+            ProfileName::Release,
+            &parse("xqua build --release --lib"),
+        )
+        .unwrap();
+        let (rustc_g, _) = testkit::graph_args(
+            kit.load(),
+            &["mix"],
+            &fat,
+            ProfileName::Release,
+            &parse("xqua rustc --release --lib --crate-type staticlib -- --cfg custom_flag"),
+        )
+        .unwrap();
+
+        let r_lib = units_of(&rustc_g, "mix", Target::Lib)[0];
+        let r_dep = units_of(&rustc_g, "dep", Target::Lib)[0];
+        let b_lib = units_of(&build_g, "mix", Target::Lib)[0];
+        let b_dep = units_of(&build_g, "dep", Target::Lib)[0];
+
+        assert_eq!(rustc_g.effective_crate_types(r_lib), ["staticlib"]);
+        assert_eq!(rustc_g.units[r_lib].emit, "dep-info,link");
+        assert_eq!(rustc_g.units[r_lib].lto, Lto::Run(Some("fat")));
+        assert_eq!(rustc_g.units[r_dep].lto, Lto::OnlyBitcode);
+        assert!(rustc_g.units[r_dep].key.crate_type_override.is_none());
+        assert!(rustc_g.units[r_dep].key.extra_rustc_args.is_empty());
+        assert_eq!(
+            rustc_g.units[r_dep].metadata, build_g.units[b_dep].metadata,
+            "dependency metadata must match xqua build for 100% cache reuse"
+        );
+        assert_ne!(
+            rustc_g.units[r_lib].metadata, build_g.units[b_lib].metadata,
+            "root metadata must differ when crate_type_override/extra_rustc_args are set"
+        );
     }
 }
