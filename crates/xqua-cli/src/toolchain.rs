@@ -52,9 +52,6 @@ pub enum ToolchainCmd {
         /// Show the Lean 4 toolchain instead of Rust.
         #[arg(long)]
         lean: bool,
-        /// Explicit Lean channel override (requires `--lean`).
-        #[arg(long, value_name = "C")]
-        channel: Option<String>,
         /// Lake project directory (requires `--lean`).
         #[arg(long, value_name = "DIR")]
         lake_dir: Option<PathBuf>,
@@ -137,29 +134,17 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ToolchainArgs) -> Result<Output>
         }
         ToolchainCmd::Show {
             lean,
-            channel,
             lake_dir,
             manifest_path,
             ..
         } => {
             if *lean {
-                return show_lean_cmd(
-                    host,
-                    channel.as_deref(),
-                    lake_dir.as_deref(),
-                    manifest_path.as_deref(),
-                );
+                return show_lean_cmd(host, lake_dir.as_deref(), manifest_path.as_deref());
             }
             if lake_dir.is_some() {
                 return Err(Error::usage(
                     "toolchain.invalid_arg",
                     "--lake-dir requires --lean",
-                ));
-            }
-            if channel.is_some() {
-                return Err(Error::usage(
-                    "toolchain.invalid_arg",
-                    "--channel on `toolchain show` requires --lean",
                 ));
             }
             let (root, _) = xqua_eco_rust::manifest::discover_root(host, manifest_path.as_deref())?;
@@ -536,7 +521,6 @@ fn resolve_lean_cmd(
 
 fn show_lean_cmd(
     host: &Host<'_>,
-    channel: Option<&str>,
     lake_dir: Option<&Path>,
     manifest_path: Option<&Path>,
 ) -> Result<Output> {
@@ -544,7 +528,7 @@ fn show_lean_cmd(
     let probe = RealProbe;
     let lock = XquaLock::load(host, &root.join("xqua.lock"))?;
     let (probe_root, effective_channel) =
-        effective_lean_context(host, &root, lake_dir, channel, lock.as_ref())?;
+        effective_lean_context(host, &root, lake_dir, None, lock.as_ref())?;
     let resolved = toolchain::resolve_lean(
         host,
         &probe,
