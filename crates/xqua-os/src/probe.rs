@@ -1,9 +1,20 @@
-//! Read-only probe spawns, which bypass the write-ahead barrier.
+//! Read-only probe spawns, which bypass the write-ahead barrier, plus the
+//! `cargo` shim pass-through exec and binary identity check.
 
 use std::{
-    io,
+    ffi::OsString,
+    io::{self, Read},
+    path::Path,
     process::{Command, Output},
 };
+
+/// Prefix of the 31-byte static binary marker embedded in `xqua` binaries.
+/// Kept split from [`XQUA_SHIM_MARKER_SUFFIX`] so libraries linking `xqua-os`
+/// (including unit test binaries) do not embed the full sentinel in `.rodata`.
+pub const XQUA_SHIM_MARKER_PREFIX: &[u8] = b"XQUA_MULTICALL_";
+
+/// Suffix of the 31-byte static binary marker embedded in `xqua` binaries.
+pub const XQUA_SHIM_MARKER_SUFFIX: &[u8] = b"SHIM_V1_SENTINEL";
 
 /// Run a read-only probe (`rustc --print`, `cc --version`, `rustup which`)
 /// and collect its output. A probe changes nothing a crash could lose, so it
@@ -23,5 +34,168 @@ pub fn spawn_probe(command: &mut Command) -> io::Result<Output> {
     #[cfg(not(windows))]
     {
         command.output()
+    }
+}
+
+/// Replace the current process on Unix (`exec`) or run inheriting all stdio
+/// handles on Windows, forwarding `XQUA_SHIM_BYPASS=1` and incremented
+/// `XQUA_SHIM_DEPTH`. Used strictly by the `cargo` shim fallback path.
+pub fn exec_passthrough(program: &Path, argv: &[OsString], next_depth: u32) -> io::Error {
+    let Some((_, rest)) = argv.split_first() else {
+        return io::Error::new(io::ErrorKind::InvalidInput, "empty argv");
+    };
+    let mut cmd = Command::new(program);
+    cmd.args(rest)
+        .env("XQUA_SHIM_BYPASS", "1")
+        .env("XQUA_SHIM_DEPTH", next_depth.to_string());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.arg0(program);
+        cmd.exec()
+    }
+    #[cfg(not(unix))]
+    {
+        use std::process::Stdio;
+        cmd.stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        #[cfg(windows)]
+        let child = crate::sys::spawn_serialized(&mut cmd);
+        #[cfg(not(windows))]
+        let child = cmd.spawn();
+        match child {
+            Ok(mut child) => match child.wait() {
+                Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+                Err(err) => err,
+            },
+            Err(err) => err,
+        }
+    }
+}
+
+/// True when `candidate` is this `xqua` binary (via canonicalized path or
+/// `(dev, ino)` match against `current_exe()`) or another `xqua` binary copy
+/// containing the static 31-byte `XQUA_MULTICALL_SHIM_V1_SENTINEL` marker.
+pub fn is_xqua_shim_binary(candidate: &Path) -> bool {
+    if let Ok(exe) = std::env::current_exe() {
+        let exe_canon =
+            crate::simplify_windows_verbatim(std::fs::canonicalize(&exe).unwrap_or(exe));
+        let cand_canon = std::fs::canonicalize(candidate)
+            .ok()
+            .map(crate::simplify_windows_verbatim);
+        if cand_canon.as_ref() == Some(&exe_canon) {
+            return true;
+        }
+        if let Ok(Some(exe_stat)) = crate::file_stat(&exe_canon)
+            && (exe_stat.dev != 0 || exe_stat.ino != 0)
+        {
+            let cand_target = cand_canon.as_deref().unwrap_or(candidate);
+            if let Ok(Some(cand_stat)) = crate::file_stat(cand_target)
+                && !cand_stat.is_dir
+                && cand_stat.dev == exe_stat.dev
+                && cand_stat.ino == exe_stat.ino
+            {
+                return true;
+            }
+        }
+    }
+    binary_contains_shim_marker(candidate)
+}
+
+fn binary_contains_shim_marker(candidate: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(candidate) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(candidate) else {
+        return false;
+    };
+    let marker_len = XQUA_SHIM_MARKER_PREFIX.len() + XQUA_SHIM_MARKER_SUFFIX.len();
+    let mut marker = Vec::with_capacity(marker_len);
+    marker.extend_from_slice(std::hint::black_box(XQUA_SHIM_MARKER_PREFIX));
+    marker.extend_from_slice(std::hint::black_box(XQUA_SHIM_MARKER_SUFFIX));
+
+    const CHUNK_BYTES: usize = 64 * 1024;
+    let overlap = marker_len - 1;
+    let mut buf = vec![0u8; overlap + CHUNK_BYTES];
+    let mut carry = 0usize;
+    loop {
+        let read_bytes = match file.read(&mut buf[carry..]) {
+            Ok(0) => return false,
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        };
+        let valid = carry + read_bytes;
+        if buf[..valid]
+            .windows(marker_len)
+            .any(|window| window == marker.as_slice())
+        {
+            return true;
+        }
+        carry = valid.min(overlap);
+        buf.copy_within(valid - carry..valid, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{ffi::OsString, io, path::Path};
+
+    use super::{
+        XQUA_SHIM_MARKER_PREFIX, XQUA_SHIM_MARKER_SUFFIX, exec_passthrough, is_xqua_shim_binary,
+    };
+
+    #[test]
+    fn test_is_xqua_shim_binary_identity_and_marker() {
+        let exe = std::env::current_exe().expect("current_exe");
+        assert!(is_xqua_shim_binary(&exe));
+
+        let dir = xqua_test_support::scratch("shim-identity");
+        assert!(!is_xqua_shim_binary(&dir));
+        assert!(!is_xqua_shim_binary(&dir.join("missing")));
+
+        let hardlink = dir.join("cargo-hardlink");
+        if std::fs::hard_link(&exe, &hardlink).is_ok() {
+            assert!(is_xqua_shim_binary(&hardlink));
+        }
+
+        #[cfg(unix)]
+        {
+            let symlink = dir.join("cargo-symlink");
+            std::os::unix::fs::symlink(&exe, &symlink).expect("symlink");
+            assert!(is_xqua_shim_binary(&symlink));
+        }
+
+        // Marker spanning the 64 KiB chunk boundary must still be detected.
+        let copy_shim = dir.join("cargo-copy-boundary");
+        let mut payload = vec![0x7fu8; 64 * 1024 + 512];
+        let offset = 64 * 1024 - 10;
+        let prefix_len = XQUA_SHIM_MARKER_PREFIX.len();
+        payload[offset..offset + prefix_len].copy_from_slice(XQUA_SHIM_MARKER_PREFIX);
+        payload[offset + prefix_len..offset + prefix_len + XQUA_SHIM_MARKER_SUFFIX.len()]
+            .copy_from_slice(XQUA_SHIM_MARKER_SUFFIX);
+        std::fs::write(&copy_shim, &payload).expect("write marker copy");
+        assert!(is_xqua_shim_binary(&copy_shim));
+
+        let non_shim = dir.join("real-cargo");
+        let mut partial = vec![0x20u8; 256];
+        partial[10..10 + prefix_len].copy_from_slice(XQUA_SHIM_MARKER_PREFIX);
+        partial[80..80 + XQUA_SHIM_MARKER_SUFFIX.len()].copy_from_slice(XQUA_SHIM_MARKER_SUFFIX);
+        std::fs::write(&non_shim, &partial).expect("write non-shim");
+        assert!(!is_xqua_shim_binary(&non_shim));
+    }
+
+    #[test]
+    fn test_exec_passthrough_error_paths() {
+        let err = exec_passthrough(Path::new("/bin/true"), &[], 1);
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let missing = xqua_test_support::scratch("exec-missing").join("no-such-cargo");
+        let err = exec_passthrough(&missing, &[OsString::from("cargo")], 2);
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 }

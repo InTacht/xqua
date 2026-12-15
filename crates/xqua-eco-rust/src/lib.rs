@@ -16,6 +16,7 @@ pub mod ids;
 pub mod lock;
 pub mod manifest;
 pub mod metadata;
+pub mod resolve;
 pub mod toolchain;
 pub mod toolchain_cache;
 pub mod xqua_lock;

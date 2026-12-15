@@ -175,6 +175,7 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Resul
         "RUSTFMT".to_string(),
         rustfmt_path.to_string_lossy().into_owned(),
     );
+    env.insert("XQUA_SHIM_BYPASS".to_string(), "1".to_string());
     let tmp_str = tmp_dir.to_string_lossy().into_owned();
     #[cfg(windows)]
     {

@@ -483,7 +483,16 @@ pub(crate) fn load_manifest_docs(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     let doc = read_document(host, &manifest_path)?;
-    let ws_manifest = workspace_root_manifest.map(normalize);
+    let ws_manifest = workspace_root_manifest.map(|p| {
+        let p = normalize(p);
+        if p.file_name() != Some(std::ffi::OsStr::new("Cargo.toml"))
+            && host.fs.metadata(&p).is_ok_and(|m| m.is_dir)
+        {
+            p.join("Cargo.toml")
+        } else {
+            p
+        }
+    });
     let root_doc: Option<DocumentMut> = match &ws_manifest {
         Some(ws_mp) if *ws_mp != manifest_path => Some(read_document(host, ws_mp)?),
         _ => None,
@@ -1030,7 +1039,8 @@ fn parse_features(doc: &DocumentMut, path: &Path) -> Result<BTreeMap<String, Vec
     Ok(out)
 }
 
-fn parse_feature_value(text: &str) -> FeatureValue {
+/// Parse one `[features]` entry value (`dep:<name>`, `<dep>/<feat>`, `<dep>?/<feat>`, or `<feat>`).
+pub fn parse_feature_value(text: &str) -> FeatureValue {
     if let Some(dep) = text.strip_prefix("dep:") {
         return FeatureValue::Dep(dep.to_string());
     }

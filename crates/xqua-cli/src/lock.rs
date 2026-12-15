@@ -1,8 +1,9 @@
 //! `xqua lock`: serialize `Cargo.lock` byte for byte, check canonical form, or
-//! update `Cargo.lock` from `Cargo.toml` through the adopted toolchain's cargo.
+//! generate/update `Cargo.lock` from `Cargo.toml` via the native sparse
+//! resolver (or `--via cargo`).
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -10,10 +11,14 @@ use clap::Args;
 use serde_json::{Value, json};
 use xqua_build::{Budget, EphemeralRequest, EphemeralStdio, Scheduler, default_env};
 use xqua_eco_rust::{
-    CargoLock, manifest,
+    CargoLock,
+    build_manifest::{parse_build_manifest_with_root, parse_root},
+    manifest,
+    resolve::{ResolveRequest, ResolverVersion, UpdateSpec, parse_msrv, preflight_native_support},
     toolchain::{self, RealProbe},
     xqua_lock::XquaLock,
 };
+use xqua_fetch::index_client::{IndexResolveOptions, resolve_lock};
 use xqua_home::{Config, Home};
 use xqua_os::{Error, Host, Result, SandboxMode, SandboxPolicy};
 use xqua_record::{Actor, EventLog, Subject};
@@ -34,9 +39,12 @@ pub struct LockArgs {
     /// Directory or Cargo.toml to discover the workspace from.
     #[arg(long, value_name = "P")]
     pub manifest_path: Option<PathBuf>,
-    /// Update `Cargo.lock` from `Cargo.toml` using the adopted toolchain's cargo.
+    /// Update `Cargo.lock` from `Cargo.toml`.
     #[arg(long)]
     pub update: bool,
+    /// Generate a fresh `Cargo.lock` v4 from `Cargo.toml`.
+    #[arg(long)]
+    pub generate: bool,
     /// Package spec to update (repeatable; requires `--update`).
     #[arg(
         short = 'p',
@@ -48,10 +56,19 @@ pub struct LockArgs {
     /// Exact version for the single `--package` spec (requires `--update`).
     #[arg(long, value_name = "VER", allow_hyphen_values = true)]
     pub precise: Option<String>,
-    /// Resolve without network access (requires `--update`).
+    /// Resolve without network access (requires `--update` or `--generate`).
     #[arg(long)]
     pub offline: bool,
-    /// Sandbox mode for `--update`: auto, require, or off.
+    /// Bypass index cache TTL and revalidate via conditional GET (requires `--update` or `--generate`).
+    #[arg(long)]
+    pub refresh: bool,
+    /// Sparse registry URL override (crates.io or loopback test registry).
+    #[arg(long, value_name = "URL")]
+    pub registry: Option<String>,
+    /// Resolution engine override (`cargo` delegates to the adopted toolchain's `bin/cargo`).
+    #[arg(long, value_name = "ENGINE")]
+    pub via: Option<String>,
+    /// Sandbox mode for `--via cargo`: auto, require, or off.
     #[arg(long, value_name = "MODE")]
     pub sandbox: Option<String>,
     /// Print the JSON envelope.
@@ -63,7 +80,7 @@ pub struct LockArgs {
 pub enum LockResult {
     /// Standard `--check` or canonicalize output (exits 0).
     Output(Output),
-    /// `--update` child process result (exits with `exit`; JSON `"ok": exit == 0`).
+    /// `--update` / `--generate` result (exits with `exit`; JSON `"ok": exit == 0`).
     Exit {
         /// JSON `data` payload.
         data: Value,
@@ -75,10 +92,27 @@ pub enum LockResult {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct UpdateOpts {
-    packages: Vec<String>,
-    precise: Option<String>,
+enum ResolveKind {
+    Generate,
+    Update {
+        packages: Vec<String>,
+        precise: Option<String>,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ResolveEngine {
+    Native,
+    Cargo,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ResolveOpts {
+    kind: ResolveKind,
     offline: bool,
+    refresh: bool,
+    registry: Option<String>,
+    engine: ResolveEngine,
     sandbox: SandboxMode,
 }
 
@@ -86,26 +120,36 @@ struct UpdateOpts {
 enum LockMode {
     Check,
     Canonicalize,
-    Update(UpdateOpts),
+    Resolve(ResolveOpts),
 }
 
 impl LockArgs {
     fn into_mode(self, default_sandbox: SandboxMode) -> Result<LockMode> {
-        if self.check && self.update {
+        if self.check && (self.update || self.generate) {
             return Err(Error::usage(
                 "lock.conflicting_flags",
-                "--check cannot be combined with --update",
+                "--check cannot be combined with --update or --generate",
             ));
         }
-        let has_update_flag = !self.package.is_empty()
+        if self.update && self.generate {
+            return Err(Error::usage(
+                "lock.conflicting_flags",
+                "--generate cannot be combined with --update",
+            ));
+        }
+        let is_resolve = self.update || self.generate;
+        let has_resolve_flag = !self.package.is_empty()
             || self.precise.is_some()
             || self.offline
+            || self.refresh
+            || self.registry.is_some()
+            || self.via.is_some()
             || self.sandbox.is_some();
-        if !self.update {
-            if has_update_flag {
+        if !is_resolve {
+            if has_resolve_flag {
                 return Err(Error::usage(
                     "lock.update_required",
-                    "--package, --precise, --offline, and --sandbox require --update",
+                    "--package, --precise, --offline, --refresh, --registry, --via, and --sandbox require --update or --generate",
                 ));
             }
             return Ok(if self.check {
@@ -113,6 +157,18 @@ impl LockArgs {
             } else {
                 LockMode::Canonicalize
             });
+        }
+        if self.generate && (!self.package.is_empty() || self.precise.is_some()) {
+            return Err(Error::usage(
+                "lock.update_required",
+                "--package and --precise require --update",
+            ));
+        }
+        if self.offline && self.refresh {
+            return Err(Error::usage(
+                "lock.conflicting_flags",
+                "--offline cannot be combined with --refresh",
+            ));
         }
         if self.precise.is_some() && self.package.len() != 1 {
             return Err(Error::usage(
@@ -136,16 +192,44 @@ impl LockArgs {
                 format!("invalid --precise value {ver:?}"),
             ));
         }
+        if let Some(url) = &self.registry
+            && (url.is_empty() || url.starts_with('-'))
+        {
+            return Err(Error::usage(
+                "lock.bad_arg",
+                format!("invalid --registry value {url:?}"),
+            ));
+        }
         let sandbox = match &self.sandbox {
             Some(text) => SandboxMode::parse(text).ok_or_else(|| {
                 Error::usage("lock.bad_sandbox", "sandbox must be auto, require, or off")
             })?,
             None => default_sandbox,
         };
-        Ok(LockMode::Update(UpdateOpts {
-            packages: self.package,
-            precise: self.precise,
+        let engine = match self.via.as_deref() {
+            None => ResolveEngine::Native,
+            Some("cargo") => ResolveEngine::Cargo,
+            Some(_) => {
+                return Err(Error::operational(
+                    "conformance.unsupported",
+                    "the only --via engine is cargo; omit --via for the native resolver or pass --via cargo",
+                ));
+            }
+        };
+        let kind = if self.generate {
+            ResolveKind::Generate
+        } else {
+            ResolveKind::Update {
+                packages: self.package,
+                precise: self.precise,
+            }
+        };
+        Ok(LockMode::Resolve(ResolveOpts {
+            kind,
             offline: self.offline,
+            refresh: self.refresh,
+            registry: self.registry,
+            engine,
             sandbox,
         }))
     }
@@ -178,7 +262,10 @@ pub fn run(home: &Home, host: &Host<'_>, args: &LockArgs) -> Result<LockResult> 
         LockMode::Canonicalize => {
             run_check_or_canonicalize(home, host, args, false).map(LockResult::Output)
         }
-        LockMode::Update(opts) => run_update(home, host, &config, args, &opts),
+        LockMode::Resolve(opts) => match opts.engine {
+            ResolveEngine::Native => run_native_resolve(home, host, &config, args, &opts),
+            ResolveEngine::Cargo => run_update_via_cargo(home, host, &config, args, &opts),
+        },
     }
 }
 
@@ -272,23 +359,251 @@ fn run_check_or_canonicalize(
     ))
 }
 
-// ceiling: xqua lock --update delegates resolution to the adopted toolchain
-// bin/cargo (requiring a cargo component), revisit: Section F.18 native
-// sparse-index resolver behind the same CLI contract.
-fn run_update(
+fn resolver_label(v: ResolverVersion) -> &'static str {
+    match v {
+        ResolverVersion::V1 => "1",
+        ResolverVersion::V2 => "2",
+        ResolverVersion::V3 => "3",
+    }
+}
+
+fn run_native_resolve(
     home: &Home,
     host: &Host<'_>,
     config: &Config,
     args: &LockArgs,
-    opts: &UpdateOpts,
+    opts: &ResolveOpts,
 ) -> Result<LockResult> {
     let (root_dir, _root_manifest) = manifest::discover_root(host, args.manifest_path.as_deref())?;
-    let workspace_root = host
-        .fs
-        .canonicalize(&root_dir)
-        .map_err(|e| Error::from_io("lock.read", e))?;
+    let workspace_root = xqua_os::simplify_windows_verbatim(
+        host.fs
+            .canonicalize(&root_dir)
+            .map_err(|e| Error::from_io("lock.read", e))?,
+    );
     let canon_manifest = workspace_root.join("Cargo.toml");
     let workspace = manifest::load_workspace(host, &canon_manifest)?;
+
+    let (generate_fresh, packages, precise_raw): (bool, &[String], Option<&str>) = match &opts.kind
+    {
+        ResolveKind::Generate => (true, &[], None),
+        ResolveKind::Update { packages, precise } => {
+            (false, packages.as_slice(), precise.as_deref())
+        }
+    };
+
+    let lock_path = workspace_root.join("Cargo.lock");
+    let before_bytes = match host.fs.read(&lock_path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(Error::from_io("lock.read", e)),
+    };
+    if before_bytes.is_none() && !packages.is_empty() {
+        return Err(Error::operational(
+            "lock.missing",
+            format!(
+                "{} does not exist; generate it before updating specific packages",
+                lock_path.display()
+            ),
+        ));
+    }
+
+    let update_specs = packages
+        .iter()
+        .map(|s| UpdateSpec::parse(s))
+        .collect::<Result<Vec<_>>>()?;
+    let precise = precise_raw
+        .map(semver::Version::parse)
+        .transpose()
+        .map_err(|e| {
+            Error::usage(
+                "lock.bad_arg",
+                format!(
+                    "invalid --precise version {:?}: {e}",
+                    precise_raw.unwrap_or("")
+                ),
+            )
+        })?;
+
+    let existing_lock = if !generate_fresh && before_bytes.is_some() {
+        Some(CargoLock::load(host, &lock_path)?)
+    } else {
+        None
+    };
+
+    preflight_native_support(
+        host,
+        &workspace,
+        existing_lock.as_ref(),
+        generate_fresh,
+        opts.registry.as_deref(),
+    )?;
+
+    let root_info = parse_root(host, &canon_manifest)?;
+    let closure = manifest::path_closure_manifests(host, &workspace)?;
+    let path_packages = closure
+        .into_iter()
+        .map(|(_, own_ws_root, m)| {
+            parse_build_manifest_with_root(host, &m.path, Some(&own_ws_root))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let member_dirs: BTreeSet<PathBuf> = workspace
+        .members
+        .iter()
+        .map(|m| manifest::normalize(&m.dir))
+        .collect();
+    let mut msrv_cap = path_packages
+        .iter()
+        .filter(|p| member_dirs.contains(&manifest::normalize(&p.dir)))
+        .filter_map(|p| p.rust_version.as_deref().and_then(parse_msrv))
+        .max();
+    if msrv_cap.is_none()
+        && let Some(xqua_lock) = XquaLock::load(host, &workspace_root.join("xqua.lock"))?
+        && let Some(pin) = xqua_lock.pin_for(xqua_eco_rust::HOST_TRIPLE)
+    {
+        msrv_cap = parse_msrv(&pin.release);
+    }
+
+    let mode_label = if generate_fresh { "generate" } else { "update" };
+    let events = EventLog::new(home, host);
+    events
+        .append(
+            "lock.requested",
+            actor(),
+            subject(),
+            json!({
+                "path": lock_path.display().to_string(),
+                "mode": mode_label,
+                "engine": "native",
+                "offline": opts.offline,
+                "refresh": opts.refresh,
+                "packages": packages,
+                "precise": precise_raw,
+            }),
+        )
+        .map_err(|e| {
+            Error::operational(
+                "event.append_failed",
+                format!("change aborted, requested event failed: {}", e.message),
+            )
+        })?;
+
+    let started_ns = host.clock.mono_ns();
+    let request = ResolveRequest {
+        workspace: &workspace,
+        root_info: &root_info,
+        path_packages,
+        existing_lock: existing_lock.as_ref(),
+        generate_fresh,
+        update_specs,
+        precise,
+        msrv_cap,
+    };
+    let index_opts = IndexResolveOptions {
+        registry: opts.registry.clone(),
+        offline: opts.offline,
+        refresh: opts.refresh,
+        jobs: Some(config.jobs_cpu),
+    };
+
+    let post = (|| -> Result<(CargoLock, ResolverVersion, Vec<u8>)> {
+        let outcome = resolve_lock(host, home, &request, &index_opts)?;
+        workspace.validate_lock_with_registry(host, &outcome.lock, opts.registry.as_deref())?;
+        let _ = outcome.lock.write(host, &home.cas_tmp(), &lock_path)?;
+        let after_bytes = host
+            .fs
+            .read(&lock_path)
+            .map_err(|e| Error::from_io("lock.read", e))?;
+        Ok((outcome.lock, outcome.resolver_version, after_bytes))
+    })();
+    let duration_ms = host.clock.mono_ns().saturating_sub(started_ns) / 1_000_000;
+
+    let (lock, resolver_version, after_bytes) = match post {
+        Ok(ok) => ok,
+        Err(error) => {
+            return Err(rollback_and_fail(
+                home,
+                host,
+                &events,
+                &lock_path,
+                before_bytes.as_deref(),
+                error,
+            ));
+        }
+    };
+
+    let changed = before_bytes.as_deref() != Some(after_bytes.as_slice());
+    let version = lock.version.number();
+    let packages_count = lock.packages.len();
+    let resolver = resolver_label(resolver_version);
+
+    events
+        .append(
+            "lock.completed",
+            actor(),
+            subject(),
+            json!({
+                "path": lock_path.display().to_string(),
+                "mode": mode_label,
+                "engine": "native",
+                "version": version,
+                "packages": packages_count,
+                "changed": changed,
+            }),
+        )
+        .map_err(event_after_change)?;
+
+    let data = json!({
+        "exit": 0,
+        "path": lock_path.display().to_string(),
+        "version": version,
+        "packages": packages_count,
+        "changed": changed,
+        "offline": opts.offline,
+        "engine": "native",
+        "resolver": resolver,
+        "sandbox": "in-process",
+        "duration_ms": duration_ms,
+        "stderr": "",
+        "stderr_truncated": false,
+    });
+    let human = lock_human_summary(&lock_path, changed, version, packages_count);
+    Ok(LockResult::Exit {
+        data,
+        human,
+        exit: 0,
+    })
+}
+
+fn run_update_via_cargo(
+    home: &Home,
+    host: &Host<'_>,
+    config: &Config,
+    args: &LockArgs,
+    opts: &ResolveOpts,
+) -> Result<LockResult> {
+    if opts.registry.is_some() {
+        return Err(Error::operational(
+            "conformance.registry_unsupported",
+            "--registry is only supported by the native resolver; omit --via cargo",
+        ));
+    }
+
+    let (root_dir, _root_manifest) = manifest::discover_root(host, args.manifest_path.as_deref())?;
+    let workspace_root = xqua_os::simplify_windows_verbatim(
+        host.fs
+            .canonicalize(&root_dir)
+            .map_err(|e| Error::from_io("lock.read", e))?,
+    );
+    let canon_manifest = workspace_root.join("Cargo.toml");
+    let workspace = manifest::load_workspace(host, &canon_manifest)?;
+
+    let (generate_fresh, packages, precise) = match &opts.kind {
+        ResolveKind::Generate => (true, &[][..], None),
+        ResolveKind::Update { packages, precise } => {
+            (false, packages.as_slice(), precise.as_deref())
+        }
+    };
 
     let xqua_lock = XquaLock::load(host, &workspace_root.join("xqua.lock"))?;
     let recorded = toolchain::recorded_channel(
@@ -315,7 +630,7 @@ fn run_update(
         Error::operational(
             "toolchain.component_missing",
             format!(
-                "toolchain {} has no cargo binary; xqua lock --update requires cargo",
+                "toolchain {} has no cargo binary; xqua lock --via cargo requires cargo",
                 resolved.channel
             ),
         )
@@ -336,7 +651,7 @@ fn run_update(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(Error::from_io("lock.read", e)),
     };
-    if before_bytes.is_none() && !opts.packages.is_empty() {
+    if before_bytes.is_none() && !packages.is_empty() {
         return Err(Error::operational(
             "lock.missing",
             format!(
@@ -388,6 +703,7 @@ fn run_update(
         "CARGO_REGISTRIES_CRATES_IO_PROTOCOL".to_string(),
         "sparse".to_string(),
     );
+    env.insert("XQUA_SHIM_BYPASS".to_string(), "1".to_string());
     let tmp_str = tmp_dir.to_string_lossy().into_owned();
     #[cfg(windows)]
     {
@@ -404,7 +720,14 @@ fn run_update(
         env.insert("CARGO_NET_OFFLINE".to_string(), "true".to_string());
     }
 
-    let argv = build_cargo_argv(before_bytes.is_some(), &canon_manifest, opts);
+    let argv = build_cargo_argv(
+        !generate_fresh && before_bytes.is_some(),
+        &canon_manifest,
+        opts.offline,
+        packages,
+        precise,
+    );
+    let mode_label = if generate_fresh { "generate" } else { "update" };
     let events = EventLog::new(home, host);
     events
         .append(
@@ -413,10 +736,11 @@ fn run_update(
             subject(),
             json!({
                 "path": lock_path.display().to_string(),
-                "mode": "update",
+                "mode": mode_label,
+                "engine": "cargo",
                 "offline": opts.offline,
-                "packages": opts.packages,
-                "precise": opts.precise,
+                "packages": packages,
+                "precise": precise,
             }),
         )
         .map_err(|e| {
@@ -433,7 +757,7 @@ fn run_update(
     let run_result = scheduler.run_ephemeral(EphemeralRequest {
         program: canon_cargo,
         argv,
-        workdir: workspace_root.clone(),
+        workdir: workspace_root,
         env,
         cancel: None,
         sandbox: Some(sandbox),
@@ -491,6 +815,7 @@ fn run_update(
             "packages": Value::Null,
             "changed": false,
             "offline": opts.offline,
+            "engine": "cargo",
             "toolchain": resolved.channel,
             "sandbox": outcome.sandbox,
             "duration_ms": outcome.duration_ms,
@@ -531,7 +856,7 @@ fn run_update(
 
     let changed = before_bytes.as_deref() != Some(after_bytes.as_slice());
     let version = lock.version.number();
-    let packages = lock.packages.len();
+    let packages_count = lock.packages.len();
     events
         .append(
             "lock.completed",
@@ -539,9 +864,10 @@ fn run_update(
             subject(),
             json!({
                 "path": lock_path.display().to_string(),
-                "mode": "update",
+                "mode": mode_label,
+                "engine": "cargo",
                 "version": version,
-                "packages": packages,
+                "packages": packages_count,
                 "changed": changed,
             }),
         )
@@ -551,16 +877,26 @@ fn run_update(
         "exit": 0,
         "path": lock_path.display().to_string(),
         "version": version,
-        "packages": packages,
+        "packages": packages_count,
         "changed": changed,
         "offline": opts.offline,
+        "engine": "cargo",
         "toolchain": resolved.channel,
         "sandbox": outcome.sandbox,
         "duration_ms": outcome.duration_ms,
         "stderr": stderr_text,
         "stderr_truncated": outcome.stderr_truncated,
     });
-    let human = if changed {
+    let human = lock_human_summary(&lock_path, changed, version, packages_count);
+    Ok(LockResult::Exit {
+        data,
+        human,
+        exit: 0,
+    })
+}
+
+fn lock_human_summary(lock_path: &Path, changed: bool, version: i64, packages: usize) -> String {
+    if changed {
         format!(
             "{} updated (version {} packages={})",
             lock_path.display(),
@@ -574,12 +910,7 @@ fn run_update(
             version,
             packages
         )
-    };
-    Ok(LockResult::Exit {
-        data,
-        human,
-        exit: 0,
-    })
+    }
 }
 
 fn rollback_and_fail(
@@ -652,8 +983,14 @@ fn sandbox_error(error: std::io::Error) -> Error {
     }
 }
 
-fn build_cargo_argv(has_lock: bool, manifest_path: &Path, opts: &UpdateOpts) -> Vec<String> {
-    let subcmd = if has_lock {
+fn build_cargo_argv(
+    use_update: bool,
+    manifest_path: &Path,
+    offline: bool,
+    packages: &[String],
+    precise: Option<&str>,
+) -> Vec<String> {
+    let subcmd = if use_update {
         "update"
     } else {
         "generate-lockfile"
@@ -664,16 +1001,16 @@ fn build_cargo_argv(has_lock: bool, manifest_path: &Path, opts: &UpdateOpts) -> 
         "--manifest-path".to_string(),
         manifest_path.to_string_lossy().into_owned(),
     ];
-    if opts.offline {
+    if offline {
         argv.push("--offline".to_string());
     }
-    for spec in &opts.packages {
+    for spec in packages {
         argv.push("-p".to_string());
         argv.push(spec.clone());
     }
-    if let Some(ver) = &opts.precise {
+    if let Some(ver) = precise {
         argv.push("--precise".to_string());
-        argv.push(ver.clone());
+        argv.push(ver.to_string());
     }
     argv
 }
@@ -725,9 +1062,13 @@ mod tests {
             check: false,
             manifest_path: None,
             update: false,
+            generate: false,
             package: Vec::new(),
             precise: None,
             offline: false,
+            refresh: false,
+            registry: None,
+            via: None,
             sandbox: None,
             json: false,
         }
@@ -754,30 +1095,104 @@ mod tests {
         upd.precise = Some("1.0.210".into());
         upd.offline = true;
         upd.sandbox = Some("require".into());
+        upd.via = Some("cargo".into());
         assert_eq!(
             upd.into_mode(SandboxMode::Auto).unwrap(),
-            LockMode::Update(UpdateOpts {
-                packages: vec!["serde".into()],
-                precise: Some("1.0.210".into()),
+            LockMode::Resolve(ResolveOpts {
+                kind: ResolveKind::Update {
+                    packages: vec!["serde".into()],
+                    precise: Some("1.0.210".into()),
+                },
                 offline: true,
+                refresh: false,
+                registry: None,
+                engine: ResolveEngine::Cargo,
                 sandbox: SandboxMode::Require,
+            })
+        );
+
+        let mut gen_args = base_args();
+        gen_args.generate = true;
+        gen_args.refresh = true;
+        gen_args.registry = Some("http://127.0.0.1:8080/".into());
+        assert_eq!(
+            gen_args.into_mode(SandboxMode::Auto).unwrap(),
+            LockMode::Resolve(ResolveOpts {
+                kind: ResolveKind::Generate,
+                offline: false,
+                refresh: true,
+                registry: Some("http://127.0.0.1:8080/".into()),
+                engine: ResolveEngine::Native,
+                sandbox: SandboxMode::Auto,
             })
         );
     }
 
     #[test]
     fn test_into_mode_rejects_illegal_combinations() {
-        let mut conflict = base_args();
-        conflict.check = true;
-        conflict.update = true;
-        let err = conflict.into_mode(SandboxMode::Auto).unwrap_err();
-        assert_eq!(err.code, "lock.conflicting_flags");
-        assert_eq!(err.exit, xqua_os::EXIT_USAGE);
+        for mut conflict in [
+            {
+                let mut a = base_args();
+                a.check = true;
+                a.update = true;
+                a
+            },
+            {
+                let mut a = base_args();
+                a.check = true;
+                a.generate = true;
+                a
+            },
+            {
+                let mut a = base_args();
+                a.generate = true;
+                a.update = true;
+                a
+            },
+            {
+                let mut a = base_args();
+                a.update = true;
+                a.offline = true;
+                a.refresh = true;
+                a
+            },
+            {
+                let mut a = base_args();
+                a.generate = true;
+                a.offline = true;
+                a.refresh = true;
+                a
+            },
+        ] {
+            let err = conflict.clone().into_mode(SandboxMode::Auto).unwrap_err();
+            assert_eq!(err.code, "lock.conflicting_flags");
+            assert_eq!(err.exit, xqua_os::EXIT_USAGE);
+            conflict.json = true;
+            assert_eq!(
+                conflict.into_mode(SandboxMode::Auto).unwrap_err().code,
+                "lock.conflicting_flags"
+            );
+        }
 
         for args in [
             {
                 let mut a = base_args();
                 a.offline = true;
+                a
+            },
+            {
+                let mut a = base_args();
+                a.refresh = true;
+                a
+            },
+            {
+                let mut a = base_args();
+                a.registry = Some("http://127.0.0.1:8080/".into());
+                a
+            },
+            {
+                let mut a = base_args();
+                a.via = Some("cargo".into());
                 a
             },
             {
@@ -795,14 +1210,22 @@ mod tests {
                 a.sandbox = Some("off".into());
                 a
             },
+            {
+                let mut a = base_args();
+                a.generate = true;
+                a.package = vec!["foo".into()];
+                a
+            },
+            {
+                let mut a = base_args();
+                a.generate = true;
+                a.precise = Some("1.0.0".into());
+                a
+            },
         ] {
             let err = args.clone().into_mode(SandboxMode::Auto).unwrap_err();
             assert_eq!(err.code, "lock.update_required");
             assert_eq!(err.exit, xqua_os::EXIT_USAGE);
-            let mut with_check = args;
-            with_check.check = true;
-            let err = with_check.into_mode(SandboxMode::Auto).unwrap_err();
-            assert_eq!(err.code, "lock.update_required");
         }
 
         let mut no_pkg_precise = base_args();
@@ -843,6 +1266,13 @@ mod tests {
             let err = b.into_mode(SandboxMode::Auto).unwrap_err();
             assert_eq!(err.code, "lock.bad_arg", "precise {bad:?}");
             assert_eq!(err.exit, xqua_os::EXIT_USAGE);
+
+            let mut c = base_args();
+            c.generate = true;
+            c.registry = Some(bad.into());
+            let err = c.into_mode(SandboxMode::Auto).unwrap_err();
+            assert_eq!(err.code, "lock.bad_arg", "registry {bad:?}");
+            assert_eq!(err.exit, xqua_os::EXIT_USAGE);
         }
 
         let mut bad_sb = base_args();
@@ -851,19 +1281,20 @@ mod tests {
         let err = bad_sb.into_mode(SandboxMode::Auto).unwrap_err();
         assert_eq!(err.code, "lock.bad_sandbox");
         assert_eq!(err.exit, xqua_os::EXIT_USAGE);
+
+        let mut bad_via = base_args();
+        bad_via.update = true;
+        bad_via.via = Some("npm".into());
+        let err = bad_via.into_mode(SandboxMode::Auto).unwrap_err();
+        assert_eq!(err.code, "conformance.unsupported");
+        assert_eq!(err.exit, xqua_os::EXIT_OPERATIONAL);
     }
 
     #[test]
     fn test_build_cargo_argv() {
         let manifest = PathBuf::from("/ws/Cargo.toml");
-        let gen_opts = UpdateOpts {
-            packages: Vec::new(),
-            precise: None,
-            offline: true,
-            sandbox: SandboxMode::Auto,
-        };
         assert_eq!(
-            build_cargo_argv(false, &manifest, &gen_opts),
+            build_cargo_argv(false, &manifest, true, &[], None),
             [
                 "cargo",
                 "generate-lockfile",
@@ -873,14 +1304,8 @@ mod tests {
             ]
         );
 
-        let upd_opts = UpdateOpts {
-            packages: vec!["serde".into()],
-            precise: Some("1.0.210".into()),
-            offline: false,
-            sandbox: SandboxMode::Require,
-        };
         assert_eq!(
-            build_cargo_argv(true, &manifest, &upd_opts),
+            build_cargo_argv(true, &manifest, false, &["serde".into()], Some("1.0.210")),
             [
                 "cargo",
                 "update",

@@ -41,7 +41,10 @@ pub use lock::{
     DEFAULT_LOCK_TIMEOUT_NS, RankFloor, RankedFile, flock_excludes, lock, lock_file, lock_with,
     rank_floor, try_lock, try_lock_file, try_lock_with,
 };
-pub use probe::spawn_probe;
+pub use probe::{
+    XQUA_SHIM_MARKER_PREFIX, XQUA_SHIM_MARKER_SUFFIX, exec_passthrough, is_xqua_shim_binary,
+    spawn_probe,
+};
 pub use process::{
     DetachedChild, DirectCommand, ProcessTree, SupervisedCommand, SupervisedStdio, kill_pid,
     spawn_detached,

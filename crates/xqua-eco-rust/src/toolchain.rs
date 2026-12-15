@@ -541,7 +541,7 @@ fn resolve_path(
             format!("{} has no bin/rustc", dir.display()),
         )
     })?;
-    let cargo = resolve_path_bin(host, &dir, "cargo")?;
+    let cargo = resolve_path_bin(host, &dir, "cargo")?.filter(|p| !xqua_os::is_xqua_shim_binary(p));
     let version = probe.rustc_version(&rustc)?;
     let cargo_version = match &cargo {
         Some(c) => Some(probe.cargo_version(c)?),
@@ -649,18 +649,29 @@ fn toml_string(value: &str) -> String {
 pub struct RealProbe;
 
 impl RealProbe {
-    fn run_raw(path: &Path, args: &[&str]) -> Result<std::process::Output> {
+    fn run_raw_with_env(
+        path: &Path,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Result<std::process::Output> {
         let mut cmd = Command::new(path);
         cmd.args(args)
             .env_remove("RUSTUP_TOOLCHAIN")
             .env_remove("RUSTC")
             .env_remove("CARGO");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
         xqua_os::spawn_probe(&mut cmd)
             .map_err(|e| Error::operational("toolchain.probe", e.to_string()))
     }
 
-    fn command(path: &Path, args: &[&str]) -> Result<std::process::Output> {
-        let output = Self::run_raw(path, args)?;
+    fn command_with_env(
+        path: &Path,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Result<std::process::Output> {
+        let output = Self::run_raw_with_env(path, args, extra_env)?;
         if !output.status.success() {
             return Err(Error::operational(
                 "toolchain.probe",
@@ -676,19 +687,30 @@ impl RealProbe {
         Ok(output)
     }
 
+    fn command(path: &Path, args: &[&str]) -> Result<std::process::Output> {
+        Self::command_with_env(path, args, &[])
+    }
+
     fn rustup_bin() -> Result<PathBuf> {
         which_on_path("rustup")
             .ok_or_else(|| Error::operational("toolchain.probe", "rustup was not found on PATH"))
     }
 
-    fn rustup(args: &[&str]) -> Result<std::process::Output> {
+    fn rustup_with_env(args: &[&str], extra_env: &[(&str, &str)]) -> Result<std::process::Output> {
         let rustup = Self::rustup_bin()?;
-        Self::command(&rustup, args)
+        Self::command_with_env(&rustup, args, extra_env)
     }
 
-    fn rustup_raw(args: &[&str]) -> Result<(PathBuf, std::process::Output)> {
+    fn rustup(args: &[&str]) -> Result<std::process::Output> {
+        Self::rustup_with_env(args, &[])
+    }
+
+    fn rustup_raw_with_env(
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Result<(PathBuf, std::process::Output)> {
         let rustup = Self::rustup_bin()?;
-        let output = Self::run_raw(&rustup, args)?;
+        let output = Self::run_raw_with_env(&rustup, args, extra_env)?;
         Ok((rustup, output))
     }
 }
@@ -724,7 +746,12 @@ impl ToolchainProbe for RealProbe {
                 ));
             }
         };
-        let output = Self::rustup(&["which", "--toolchain", channel, tool])?;
+        let extra_env: &[(&str, &str)] = if tool == "cargo" {
+            &[("XQUA_SHIM_BYPASS", "1")]
+        } else {
+            &[]
+        };
+        let output = Self::rustup_with_env(&["which", "--toolchain", channel, tool], extra_env)?;
         let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if text.is_empty() {
             return Err(Error::operational(
@@ -732,12 +759,22 @@ impl ToolchainProbe for RealProbe {
                 format!("rustup which {tool} returned nothing"),
             ));
         }
-        Ok(PathBuf::from(text))
+        let path = PathBuf::from(text);
+        if tool == "cargo" && xqua_os::is_xqua_shim_binary(&path) {
+            return Err(Error::operational(
+                "toolchain.probe",
+                format!(
+                    "rustup which cargo resolved to an xqua shim at {}",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(path)
     }
 
     fn which_cargo(&self, channel: &str) -> Result<Option<PathBuf>> {
         let args = ["which", "--toolchain", channel, "cargo"];
-        let (rustup, output) = Self::rustup_raw(&args)?;
+        let (rustup, output) = Self::rustup_raw_with_env(&args, &[("XQUA_SHIM_BYPASS", "1")])?;
         if output.status.success() {
             let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if text.is_empty() {
@@ -747,7 +784,7 @@ impl ToolchainProbe for RealProbe {
                 ));
             }
             let path = PathBuf::from(text);
-            return Ok(path.is_file().then_some(path));
+            return Ok((path.is_file() && !xqua_os::is_xqua_shim_binary(&path)).then_some(path));
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
         let lower = stderr.to_ascii_lowercase();
@@ -793,7 +830,7 @@ impl ToolchainProbe for RealProbe {
     }
 
     fn cargo_version(&self, cargo: &Path) -> Result<CargoVersion> {
-        let output = Self::command(cargo, &["-V"])?;
+        let output = Self::command_with_env(cargo, &["-V"], &[("XQUA_SHIM_BYPASS", "1")])?;
         Ok(CargoVersion {
             stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
             stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
@@ -1413,5 +1450,66 @@ mod lean_tests {
             RealProbe.lake_version(&lake).expect("lake ver"),
             "Lake version 5.0.0-src (Lean version 4.14.0)"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_real_probe_cargo_version_injects_shim_bypass_and_path_skips_shim() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::{RealProbe, ToolchainProbe, resolve};
+
+        let dir = xqua_test_support::scratch("real-probe-shim-bypass");
+        let bin = dir.join("tc/bin");
+        std::fs::create_dir_all(&bin).expect("bin");
+        let rustc = bin.join("rustc");
+        std::fs::write(
+            &rustc,
+            format!(
+                "#!/bin/sh\necho 'release: 1.97.1'\necho 'commit-hash: abc123'\necho 'host: {}'\n",
+                crate::HOST_TRIPLE
+            ),
+        )
+        .expect("rustc");
+        std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let cargo_probe = bin.join("cargo-probe");
+        std::fs::write(
+            &cargo_probe,
+            "#!/bin/sh\nif [ \"$XQUA_SHIM_BYPASS\" != \"1\" ]; then exit 99; fi\necho 'cargo 1.97.1 (test)'\n",
+        )
+        .expect("cargo_probe");
+        std::fs::set_permissions(&cargo_probe, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        let cv = RealProbe
+            .cargo_version(&cargo_probe)
+            .expect("cargo_version with bypass");
+        assert_eq!(cv.stdout, "cargo 1.97.1 (test)");
+
+        // Put a synthetic xqua shim at tc/bin/cargo carrying the static sentinel: resolve_path skips it.
+        let sentinel = [
+            xqua_os::XQUA_SHIM_MARKER_PREFIX,
+            xqua_os::XQUA_SHIM_MARKER_SUFFIX,
+        ]
+        .concat();
+        let mut fake_shim = b"#!/bin/sh\n# ".to_vec();
+        fake_shim.extend_from_slice(&sentinel);
+        fake_shim.push(b'\n');
+        let shim_cargo = bin.join("cargo");
+        std::fs::write(&shim_cargo, &fake_shim).expect("shim cargo");
+        std::fs::set_permissions(&shim_cargo, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        std::fs::write(
+            ws.join("rust-toolchain.toml"),
+            format!("[toolchain]\npath = {:?}\n", dir.join("tc")),
+        )
+        .expect("toolchain toml");
+        let host = Host::real();
+        let resolved =
+            resolve(&host, &RealProbe, &ws, None, crate::HOST_TRIPLE).expect("resolve path");
+        assert!(resolved.cargo.is_none(), "shim cargo must be skipped");
     }
 }

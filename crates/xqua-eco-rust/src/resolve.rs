@@ -1,0 +1,3508 @@
+//! Cargo-independent native Rust sparse dependency resolver (PubGrub/CDCL).
+//!
+//! Pure deterministic resolution using `BTreeMap`/`BTreeSet` only, zero network
+//! types, and `#![forbid(unsafe_code)]` inherited from the crate root.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    path::{Path, PathBuf},
+};
+
+use semver::{Version, VersionReq};
+use toml_edit::{DocumentMut, Item};
+use xqua_os::{Error, Host, Result};
+
+use crate::{
+    build_manifest::{BuildDepKind, BuildManifest, FeatureValue, RootInfo, parse_feature_value},
+    lock::{CargoLock, LockPackage, LockSource, LockVersion, PackageId},
+    manifest::{
+        DepKind, Workspace, is_crates_io_source, normalize, normalize_loopback_registry_url,
+        path_closure_manifests,
+    },
+};
+
+/// Upper bound on CDCL solver steps before failing closed with `lock.solver_limit`.
+pub const MAX_SOLVER_STEPS: usize = 1_000_000;
+
+/// Maximum crate index entries queued per parallel prefetch wave.
+pub const MAX_INDEX_PREFETCH_BATCH: usize = 64;
+
+/// Cargo resolver behavior version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ResolverVersion {
+    /// Legacy unified features across normal, dev, and build dependencies.
+    V1,
+    /// Split normal vs host (dev/build) feature activation.
+    V2,
+    /// Split normal vs host feature activation plus MSRV-aware candidate ranking.
+    V3,
+}
+
+/// One dependency edge from a sparse index version entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexDep {
+    /// Dependency table key / rename.
+    pub name: String,
+    /// Actual crate name (`package` field else `name`).
+    pub package: String,
+    /// SemVer requirement.
+    pub req: VersionReq,
+    /// Requested features on the target crate.
+    pub features: Vec<String>,
+    /// `optional = true`.
+    pub optional: bool,
+    /// `default-features`.
+    pub default_features: bool,
+    /// Optional target cfg/triple expression.
+    pub target: Option<String>,
+    /// Dependency kind (`normal`, `dev`, `build`).
+    pub kind: DepKind,
+    /// Sparse index `"registry"` field if non-default.
+    pub registry: Option<String>,
+}
+
+/// One version record parsed from a sparse index file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexCrateVersion {
+    /// Crate name.
+    pub name: String,
+    /// Normalized SemVer version.
+    pub vers: Version,
+    /// Dependency edges declared by this version.
+    pub deps: Vec<IndexDep>,
+    /// 64-lowercase-hex SHA-256 checksum.
+    pub cksum: String,
+    /// Merged `features` and `features2` plus implicit optional-dep features.
+    pub features: BTreeMap<String, Vec<FeatureValue>>,
+    /// Whether this version is yanked.
+    pub yanked: bool,
+    /// `package.links` value, if any.
+    pub links: Option<String>,
+    /// `package.rust-version` normalized to SemVer, if present.
+    pub rust_version: Option<Version>,
+}
+
+/// Network-free index abstraction implemented by `xqua-fetch::index_client`.
+pub trait IndexSource {
+    /// Canonical `LockSource` wire/model for packages from this registry.
+    fn lock_source(&self) -> LockSource;
+    /// Return all parsed versions (`v <= 2`) sorted descending by `vers`, or
+    /// empty if crate exists with no supported versions, or `registry.index_missing`.
+    fn versions(&mut self, crate_name: &str) -> Result<&[IndexCrateVersion]>;
+    /// Optional hint allowing bounded parallel prefetch before solver propagation.
+    fn prefetch(&mut self, crate_names: &[String]) -> Result<()>;
+}
+
+/// Parsed `-p <SPEC>` update selector (`<name>`, `<name>@<ver>`, or `<name>:<ver>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateSpec {
+    /// Crate name.
+    pub name: String,
+    /// Optional exact version pin.
+    pub version: Option<Version>,
+}
+
+impl UpdateSpec {
+    /// Parse `<name>`, `<name>@<ver>`, or `<name>:<ver>` (matching Cargo package-id specs).
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            return Err(Error::usage(
+                "lock.bad_arg",
+                format!("invalid package spec {raw:?}"),
+            ));
+        }
+        let split = trimmed.split_once('@').or_else(|| trimmed.split_once(':'));
+        match split {
+            None => {
+                if !is_valid_pkg_name(trimmed) {
+                    return Err(Error::usage(
+                        "lock.bad_arg",
+                        format!("invalid package spec {raw:?}"),
+                    ));
+                }
+                Ok(Self {
+                    name: trimmed.to_string(),
+                    version: None,
+                })
+            }
+            Some((name, ver_str)) => {
+                if !is_valid_pkg_name(name) || ver_str.is_empty() {
+                    return Err(Error::usage(
+                        "lock.bad_arg",
+                        format!("invalid package spec {raw:?}"),
+                    ));
+                }
+                let version = Version::parse(ver_str).map_err(|e| {
+                    Error::usage(
+                        "lock.bad_arg",
+                        format!("invalid version in package spec {raw:?}: {e}"),
+                    )
+                })?;
+                Ok(Self {
+                    name: name.to_string(),
+                    version: Some(version),
+                })
+            }
+        }
+    }
+}
+
+fn is_valid_pkg_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Inputs to native dependency resolution.
+#[derive(Clone, Debug)]
+pub struct ResolveRequest<'a> {
+    /// Loaded workspace.
+    pub workspace: &'a Workspace,
+    /// Root manifest metadata (`resolver`, `default-members`, profiles).
+    pub root_info: &'a RootInfo,
+    /// Parsed `BuildManifest` for every workspace member and reachable path dep.
+    pub path_packages: Vec<BuildManifest>,
+    /// Existing `Cargo.lock`, when present.
+    pub existing_lock: Option<&'a CargoLock>,
+    /// `true` for `xqua lock --generate` (fresh v4 resolution ignoring existing lock).
+    pub generate_fresh: bool,
+    /// Package specs passed via `-p`.
+    pub update_specs: Vec<UpdateSpec>,
+    /// Exact target version passed via `--precise`.
+    pub precise: Option<Version>,
+    /// Optional MSRV cap for `ResolverVersion::V3`.
+    pub msrv_cap: Option<Version>,
+}
+
+/// Result of native dependency resolution.
+#[derive(Clone, Debug)]
+pub struct ResolveOutcome {
+    /// Canonical resolved lockfile model.
+    pub lock: CargoLock,
+    /// Number of packages in `lock.packages`.
+    pub resolved_crates: usize,
+    /// Effective Cargo resolver version used.
+    pub resolver_version: ResolverVersion,
+}
+
+/// SemVer compatibility bucket used as the solver identity granularity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CompatBucket {
+    /// `0.0.p`
+    ZeroZeroPatch(u64),
+    /// `0.m.*` where `m > 0`
+    ZeroMinor(u64),
+    /// `M.*.*` where `M > 0`
+    Major(u64),
+}
+
+impl CompatBucket {
+    fn from_version(v: &Version) -> Self {
+        if v.major > 0 {
+            Self::Major(v.major)
+        } else if v.minor > 0 {
+            Self::ZeroMinor(v.minor)
+        } else {
+            Self::ZeroZeroPatch(v.patch)
+        }
+    }
+}
+
+/// Verify that the workspace, existing lockfile, `.cargo/config*`, and env vars
+/// stay within the native sparse resolver's supported surface.
+pub fn preflight_native_support(
+    host: &Host<'_>,
+    workspace: &Workspace,
+    existing_lock: Option<&CargoLock>,
+    generate_fresh: bool,
+    allow_custom_registry_url: Option<&str>,
+) -> Result<()> {
+    let allowed_custom_norm = match allow_custom_registry_url {
+        None => None,
+        Some(url) => {
+            let trimmed = url.trim().trim_end_matches('/');
+            if trimmed == "https://index.crates.io" {
+                None
+            } else {
+                let norm = normalize_loopback_registry_url(url).ok_or_else(|| {
+                    Error::operational(
+                        "conformance.registry_unsupported",
+                        format!(
+                            "custom registry {url:?} is not supported by native resolver; rerun with --via cargo"
+                        ),
+                    )
+                })?;
+                Some(norm)
+            }
+        }
+    };
+
+    let member_dirs: BTreeSet<PathBuf> = workspace
+        .members
+        .iter()
+        .map(|m| canon_or_norm(host, &m.dir))
+        .collect();
+    let closure = path_closure_manifests(host, workspace)?;
+    for (pkg_dir, _own_ws_root, manifest) in &closure {
+        let is_member = member_dirs.contains(pkg_dir);
+        for dep in &manifest.dependencies {
+            if dep.kind == DepKind::Dev && !is_member {
+                continue;
+            }
+            if dep.git.is_some() {
+                return Err(Error::operational(
+                    "conformance.git_unsupported",
+                    format!(
+                        "{}: dependency `{}` uses git, which is unsupported by native resolver; rerun with --via cargo",
+                        manifest.path.display(),
+                        dep.name
+                    ),
+                ));
+            }
+            if let Some(reg) = &dep.registry
+                && reg != "crates-io"
+            {
+                return Err(Error::operational(
+                    "conformance.registry_unsupported",
+                    format!(
+                        "{}: dependency `{}` uses alternate registry `{reg}`, which is unsupported by native resolver; rerun with --via cargo",
+                        manifest.path.display(),
+                        dep.name
+                    ),
+                ));
+            }
+        }
+    }
+
+    if !generate_fresh && let Some(lock) = existing_lock {
+        if !lock.patch_unused.is_empty() {
+            return Err(Error::operational(
+                "conformance.patch_unsupported",
+                "existing Cargo.lock contains [[patch.unused]]; rerun with --via cargo",
+            ));
+        }
+        for pkg in &lock.packages {
+            if pkg.replace.is_some() {
+                return Err(Error::operational(
+                    "conformance.replace_unsupported",
+                    format!(
+                        "existing Cargo.lock package `{} {}` uses replace; rerun with --via cargo",
+                        pkg.name, pkg.version
+                    ),
+                ));
+            }
+            if let Some(source) = &pkg.source {
+                match source {
+                    LockSource::Git { .. } => {
+                        return Err(Error::operational(
+                            "conformance.git_unsupported",
+                            format!(
+                                "existing Cargo.lock package `{} {}` uses git; rerun with --via cargo",
+                                pkg.name, pkg.version
+                            ),
+                        ));
+                    }
+                    LockSource::Registry { .. } => {
+                        if !is_crates_io_source(source) {
+                            return Err(Error::operational(
+                                "conformance.registry_unsupported",
+                                format!(
+                                    "existing Cargo.lock package `{} {}` uses an alternate registry; rerun with --via cargo",
+                                    pkg.name, pkg.version
+                                ),
+                            ));
+                        }
+                    }
+                    LockSource::Sparse { url, .. } => {
+                        let custom_ok = allowed_custom_norm.as_deref().is_some_and(|allowed| {
+                            normalize_loopback_registry_url(url).as_deref() == Some(allowed)
+                        });
+                        if !is_crates_io_source(source) && !custom_ok {
+                            return Err(Error::operational(
+                                "conformance.registry_unsupported",
+                                format!(
+                                    "existing Cargo.lock package `{} {}` uses an alternate registry; rerun with --via cargo",
+                                    pkg.name, pkg.version
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    scan_cargo_configs(host, &workspace.root)?;
+    scan_cargo_env_overrides()?;
+    Ok(())
+}
+
+fn canon_or_norm(host: &Host<'_>, path: &Path) -> PathBuf {
+    host.fs
+        .canonicalize(path)
+        .map(xqua_os::simplify_windows_verbatim)
+        .unwrap_or_else(|_| normalize(path))
+}
+
+fn scan_cargo_configs(host: &Host<'_>, workspace_root: &Path) -> Result<()> {
+    let mut candidates = BTreeSet::new();
+    for start in [
+        normalize(workspace_root),
+        canon_or_norm(host, workspace_root),
+    ] {
+        let mut cur = start;
+        loop {
+            candidates.insert(cur.join(".cargo/config.toml"));
+            candidates.insert(cur.join(".cargo/config"));
+            if !cur.pop() {
+                break;
+            }
+        }
+    }
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cargo"))
+        });
+    if let Some(ch) = cargo_home {
+        candidates.insert(ch.join("config.toml"));
+        candidates.insert(ch.join("config"));
+    }
+
+    for path in candidates {
+        let bytes = match host.fs.read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => continue,
+        };
+        let text = std::str::from_utf8(&bytes).map_err(|_| {
+            Error::operational(
+                "conformance.config_override_unsupported",
+                format!(
+                    "{}: non-UTF-8 Cargo config is unsupported by native resolver; rerun with --via cargo",
+                    path.display()
+                ),
+            )
+        })?;
+        let doc = text.parse::<DocumentMut>().map_err(|e| {
+            Error::operational(
+                "conformance.config_override_unsupported",
+                format!(
+                    "{}: failed to parse Cargo config ({e}); rerun with --via cargo",
+                    path.display()
+                ),
+            )
+        })?;
+        if doc.get("patch").is_some() {
+            return Err(Error::operational(
+                "conformance.patch_unsupported",
+                format!(
+                    "{}: [patch] in Cargo config is unsupported by native resolver; rerun with --via cargo",
+                    path.display()
+                ),
+            ));
+        }
+        if doc
+            .get("source")
+            .and_then(Item::as_table_like)
+            .is_some_and(|t| !t.is_empty())
+        {
+            return Err(Error::operational(
+                "conformance.config_override_unsupported",
+                format!(
+                    "{}: [source] override in Cargo config is unsupported by native resolver; rerun with --via cargo",
+                    path.display()
+                ),
+            ));
+        }
+        if let Some(registries) = doc.get("registries").and_then(Item::as_table_like)
+            && !is_only_crates_io_sparse_protocol(registries)
+        {
+            return Err(Error::operational(
+                "conformance.config_override_unsupported",
+                format!(
+                    "{}: [registries] override in Cargo config is unsupported by native resolver; rerun with --via cargo",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_only_crates_io_sparse_protocol(registries: &dyn toml_edit::TableLike) -> bool {
+    if registries.is_empty() {
+        return true;
+    }
+    if registries.len() != 1 {
+        return false;
+    }
+    let Some(crates_io) = registries.get("crates-io").and_then(Item::as_table_like) else {
+        return false;
+    };
+    crates_io.len() == 1
+        && crates_io
+            .get("protocol")
+            .and_then(Item::as_str)
+            .is_some_and(|p| p == "sparse")
+}
+
+fn scan_cargo_env_overrides() -> Result<()> {
+    let vars: BTreeMap<String, String> = std::env::vars().collect();
+    for (key, value) in vars {
+        let upper = key.to_ascii_uppercase();
+        if upper == "CARGO_REGISTRIES_CRATES_IO_PROTOCOL" && value.eq_ignore_ascii_case("sparse") {
+            continue;
+        }
+        if upper.starts_with("CARGO_SOURCE_")
+            || upper.starts_with("CARGO_REGISTRIES_")
+            || upper.starts_with("CARGO_PATCH_")
+        {
+            return Err(Error::operational(
+                "conformance.config_override_unsupported",
+                format!(
+                    "environment override `{key}` is unsupported by native resolver; rerun with --via cargo"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Select Cargo resolver version (`V1` / `V2` / `V3`) from root config and member editions.
+pub fn select_resolver_version(
+    workspace: &Workspace,
+    root_info: &RootInfo,
+    path_packages: &[BuildManifest],
+) -> Result<ResolverVersion> {
+    if let Some(raw) = &root_info.resolver {
+        return match raw.as_str() {
+            "1" => Ok(ResolverVersion::V1),
+            "2" => Ok(ResolverVersion::V2),
+            "3" => Ok(ResolverVersion::V3),
+            other => Err(Error::operational(
+                "manifest.parse",
+                format!("unsupported workspace resolver {other:?}"),
+            )),
+        };
+    }
+    let member_dirs: BTreeSet<PathBuf> = workspace
+        .members
+        .iter()
+        .map(|m| normalize(&m.dir))
+        .collect();
+    let mut max_edition: u32 = 2015;
+    for pkg in path_packages {
+        if !member_dirs.contains(&normalize(&pkg.dir)) {
+            continue;
+        }
+        if let Ok(ed) = pkg.edition.parse::<u32>() {
+            max_edition = max_edition.max(ed);
+        }
+    }
+    if max_edition >= 2024 {
+        Ok(ResolverVersion::V3)
+    } else if max_edition >= 2021 {
+        Ok(ResolverVersion::V2)
+    } else {
+        Ok(ResolverVersion::V1)
+    }
+}
+
+/// Parse an MSRV string such as `"1.85"` or `"1.85.0"` into a `semver::Version`.
+pub fn parse_msrv(raw: &str) -> Option<Version> {
+    let trimmed = raw.trim();
+    if let Ok(v) = Version::parse(trimmed) {
+        return Some(v);
+    }
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(Version::new(major, minor, 0))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PkgSource {
+    Path(PathBuf),
+    Registry,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PkgKey {
+    name: String,
+    source: PkgSource,
+    bucket: CompatBucket,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SelKey {
+    parent: PkgKey,
+    parent_ver: usize,
+    dep_idx: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Atom {
+    Pkg(PkgKey, usize),
+    Sel(SelKey, CompatBucket),
+}
+
+#[derive(Clone, Debug)]
+struct SolverDep {
+    name: String,
+    package: String,
+    req: VersionReq,
+    path: Option<PathBuf>,
+    features: Vec<String>,
+    optional: bool,
+    default_features: bool,
+    kind: DepKind,
+    registry: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct SolverPkgVer {
+    name: String,
+    vers: Version,
+    source: PkgSource,
+    checksum: Option<String>,
+    deps: Vec<SolverDep>,
+    features: BTreeMap<String, Vec<FeatureValue>>,
+    links: Option<String>,
+    is_workspace_member: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Policy {
+    resolver_version: ResolverVersion,
+    msrv_cap: Option<Version>,
+    /// Locked versions from `existing_lock` keyed by `(name, bucket)` for crates
+    /// NOT targeted by `update_specs`. Ranked first and exempt from yanked checks.
+    locked_preferred: BTreeMap<(String, CompatBucket), BTreeSet<Version>>,
+    /// `--precise <VER>` restrictions keyed by `(name, optional_bucket)`.
+    precise_pins: BTreeMap<(String, Option<CompatBucket>), Version>,
+    /// Buckets disallowed because `--precise <VER>` moved the single locked
+    /// package to another compatibility bucket.
+    disallowed_buckets: BTreeSet<(String, CompatBucket)>,
+}
+
+impl Policy {
+    fn build(request: &ResolveRequest<'_>, resolver_version: ResolverVersion) -> Result<Self> {
+        let mut locked_preferred: BTreeMap<(String, CompatBucket), BTreeSet<Version>> =
+            BTreeMap::new();
+        let mut precise_pins = BTreeMap::new();
+        let mut disallowed_buckets = BTreeSet::new();
+
+        if !request.generate_fresh
+            && !request.update_specs.is_empty()
+            && request.existing_lock.is_none()
+        {
+            return Err(Error::operational(
+                "lock.missing",
+                "Cargo.lock does not exist",
+            ));
+        }
+
+        if let Some(lock) = request.existing_lock
+            && !request.generate_fresh
+            && !request.update_specs.is_empty()
+        {
+            for spec in &request.update_specs {
+                let lock_matches: Vec<&LockPackage> = lock
+                    .packages
+                    .iter()
+                    .filter(|p| {
+                        p.name == spec.name && spec.version.as_ref().is_none_or(|v| &p.version == v)
+                    })
+                    .collect();
+                let path_matches = request.path_packages.iter().any(|p| {
+                    p.name == spec.name && spec.version.as_ref().is_none_or(|v| &p.version == v)
+                });
+                if lock_matches.is_empty() && !path_matches {
+                    return Err(Error::operational(
+                        "lock.package_not_found",
+                        format!("package specification `{}` matched no packages", spec.name),
+                    ));
+                }
+                if request.precise.is_some() && spec.version.is_none() && lock_matches.len() > 1 {
+                    return Err(Error::operational(
+                        "lock.ambiguous_package_spec",
+                        format!(
+                            "specification `{}` is ambiguous; multiple versions exist in Cargo.lock",
+                            spec.name
+                        ),
+                    ));
+                }
+                if let Some(prec) = &request.precise {
+                    let target_bucket = CompatBucket::from_version(prec);
+                    let spec_bucket = spec.version.as_ref().map(CompatBucket::from_version);
+                    if let Some(sb) = spec_bucket {
+                        if sb != target_bucket {
+                            disallowed_buckets.insert((spec.name.clone(), sb));
+                        }
+                    } else {
+                        for m in &lock_matches {
+                            let lb = CompatBucket::from_version(&m.version);
+                            if lb != target_bucket {
+                                disallowed_buckets.insert((spec.name.clone(), lb));
+                            }
+                        }
+                    }
+                    precise_pins.insert((spec.name.clone(), spec_bucket), prec.clone());
+                }
+            }
+
+            let unlocked_all: BTreeSet<String> = request
+                .update_specs
+                .iter()
+                .filter(|s| s.version.is_none())
+                .map(|s| s.name.clone())
+                .collect();
+            let unlocked_buckets: BTreeSet<(String, CompatBucket)> = request
+                .update_specs
+                .iter()
+                .filter_map(|s| {
+                    s.version
+                        .as_ref()
+                        .map(|v| (s.name.clone(), CompatBucket::from_version(v)))
+                })
+                .collect();
+
+            for pkg in &lock.packages {
+                if pkg.source.is_none() {
+                    continue;
+                }
+                let bucket = CompatBucket::from_version(&pkg.version);
+                if unlocked_all.contains(&pkg.name)
+                    || unlocked_buckets.contains(&(pkg.name.clone(), bucket))
+                {
+                    continue;
+                }
+                locked_preferred
+                    .entry((pkg.name.clone(), bucket))
+                    .or_default()
+                    .insert(pkg.version.clone());
+            }
+        }
+
+        let msrv_cap = request.msrv_cap.clone().or_else(|| {
+            if resolver_version == ResolverVersion::V3 {
+                // Fall back to the highest declared member MSRV if caller didn't pass one.
+                request
+                    .path_packages
+                    .iter()
+                    .filter_map(|p| p.rust_version.as_deref().and_then(parse_msrv))
+                    .max()
+            } else {
+                None
+            }
+        });
+
+        Ok(Self {
+            resolver_version,
+            msrv_cap,
+            locked_preferred,
+            precise_pins,
+            disallowed_buckets,
+        })
+    }
+
+    fn version_permitted(&self, crate_name: &str, ver: &IndexCrateVersion) -> bool {
+        let bucket = CompatBucket::from_version(&ver.vers);
+        if self
+            .disallowed_buckets
+            .contains(&(crate_name.to_string(), bucket))
+        {
+            return false;
+        }
+        if let Some(prec) = self
+            .precise_pins
+            .get(&(crate_name.to_string(), Some(bucket)))
+            .or_else(|| self.precise_pins.get(&(crate_name.to_string(), None)))
+        {
+            if &ver.vers == prec {
+                return true;
+            }
+            if CompatBucket::from_version(prec) == bucket
+                || self
+                    .precise_pins
+                    .contains_key(&(crate_name.to_string(), None))
+            {
+                return false;
+            }
+        }
+        if !ver.yanked {
+            return true;
+        }
+        self.locked_preferred
+            .get(&(crate_name.to_string(), bucket))
+            .is_some_and(|set| set.contains(&ver.vers))
+    }
+
+    fn rank_versions(
+        &self,
+        crate_name: &str,
+        bucket: CompatBucket,
+        slice: &[IndexCrateVersion],
+        indices: &BTreeSet<usize>,
+    ) -> Vec<usize> {
+        let mut ranked: Vec<usize> = indices.iter().copied().collect();
+        let locked = self.locked_preferred.get(&(crate_name.to_string(), bucket));
+        ranked.sort_by(|&a, &b| {
+            let va = &slice[a];
+            let vb = &slice[b];
+            // 1. Locked version from existing Cargo.lock first (if untouched by -p).
+            let a_locked = locked.is_some_and(|set| set.contains(&va.vers));
+            let b_locked = locked.is_some_and(|set| set.contains(&vb.vers));
+            b_locked
+                .cmp(&a_locked)
+                // 2. Under V3 with MSRV cap, versions with rust_version <= msrv_cap (or None) come first.
+                .then_with(|| {
+                    if self.resolver_version == ResolverVersion::V3
+                        && let Some(cap) = &self.msrv_cap
+                    {
+                        let a_msrv_ok = va.rust_version.as_ref().is_none_or(|rv| rv <= cap);
+                        let b_msrv_ok = vb.rust_version.as_ref().is_none_or(|rv| rv <= cap);
+                        b_msrv_ok.cmp(&a_msrv_ok)
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                // 3. Non-yanked before yanked.
+                .then_with(|| va.yanked.cmp(&vb.yanked))
+                // 4. Canonical index slice order (smallest index = newest SemVer).
+                .then_with(|| a.cmp(&b))
+        });
+        ranked
+    }
+
+    fn rank_buckets(
+        &self,
+        crate_name: &str,
+        slice: &[IndexCrateVersion],
+        bucket_matches: &BTreeMap<CompatBucket, BTreeSet<usize>>,
+    ) -> Vec<CompatBucket> {
+        let mut buckets: Vec<CompatBucket> = bucket_matches.keys().copied().collect();
+        buckets.sort_by(|&ba, &bb| {
+            let a_locked = self
+                .locked_preferred
+                .contains_key(&(crate_name.to_string(), ba));
+            let b_locked = self
+                .locked_preferred
+                .contains_key(&(crate_name.to_string(), bb));
+            b_locked
+                .cmp(&a_locked)
+                .then_with(|| {
+                    if self.resolver_version == ResolverVersion::V3
+                        && let Some(cap) = &self.msrv_cap
+                    {
+                        let a_msrv = bucket_matches[&ba]
+                            .iter()
+                            .any(|&i| slice[i].rust_version.as_ref().is_none_or(|rv| rv <= cap));
+                        let b_msrv = bucket_matches[&bb]
+                            .iter()
+                            .any(|&i| slice[i].rust_version.as_ref().is_none_or(|rv| rv <= cap));
+                        b_msrv.cmp(&a_msrv)
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                // Newest compatibility bucket first.
+                .then_with(|| bb.cmp(&ba))
+        });
+        buckets
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ReasonId(usize);
+
+#[derive(Clone, Debug)]
+enum ReasonEntry {
+    Root,
+    Atoms(Vec<Atom>),
+    Union(Vec<ReasonId>),
+}
+
+#[derive(Clone, Debug)]
+struct PkgState {
+    allow_absent: bool,
+    allow_absent_reason: Option<ReasonId>,
+    versions: BTreeSet<usize>,
+    all_versions: BTreeSet<usize>,
+    pruned_reasons: BTreeMap<usize, ReasonId>,
+    assigned: Option<usize>,
+    assigned_level: u32,
+    assigned_reason: Option<ReasonId>,
+}
+
+#[derive(Clone, Debug)]
+struct SelState {
+    allow_absent: bool,
+    allow_absent_reason: Option<ReasonId>,
+    buckets: BTreeSet<CompatBucket>,
+    all_buckets: BTreeSet<CompatBucket>,
+    bucket_order: Vec<CompatBucket>,
+    pruned_reasons: BTreeMap<CompatBucket, ReasonId>,
+    assigned: Option<CompatBucket>,
+    assigned_level: u32,
+    assigned_reason: Option<ReasonId>,
+}
+
+#[derive(Clone, Debug)]
+struct SingleEdgeRule {
+    parent: PkgKey,
+    parent_ver: usize,
+    child: PkgKey,
+    valid_set: BTreeSet<usize>,
+    desc: String,
+}
+
+#[derive(Clone, Debug)]
+struct MultiEdgeRule {
+    buckets: BTreeMap<CompatBucket, (PkgKey, BTreeSet<usize>)>,
+    desc: String,
+}
+
+#[derive(Clone, Debug)]
+struct Nogood {
+    atoms: Vec<Atom>,
+    reason_desc: String,
+}
+
+#[derive(Clone, Debug)]
+enum TrailOp {
+    PkgAllowAbsent {
+        key: PkgKey,
+        prev_allow: bool,
+        prev_reason: Option<ReasonId>,
+    },
+    PkgPrune {
+        key: PkgKey,
+        ver: usize,
+    },
+    PkgAssign {
+        key: PkgKey,
+    },
+    SelAllowAbsent {
+        key: SelKey,
+        prev_allow: bool,
+        prev_reason: Option<ReasonId>,
+    },
+    SelPrune {
+        key: SelKey,
+        bucket: CompatBucket,
+    },
+    SelAssign {
+        key: SelKey,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct Conflict {
+    atoms: BTreeSet<Atom>,
+    summary: String,
+}
+
+struct Solver<'a> {
+    policy: Policy,
+    index: &'a mut dyn IndexSource,
+    active_lock_source: LockSource,
+    registry_urls_eq: Vec<String>,
+    /// Path packages keyed by normalized directory.
+    path_by_dir: BTreeMap<PathBuf, (PkgKey, SolverPkgVer)>,
+    /// Cached registry crate index slices sorted descending by `vers`.
+    crate_indices: BTreeMap<String, Vec<IndexCrateVersion>>,
+    /// Converted `SolverPkgVer` for registry crates, keyed by `(name, idx)`.
+    registry_vers: BTreeMap<(String, usize), SolverPkgVer>,
+    /// Solver package domain state.
+    pkgs: BTreeMap<PkgKey, PkgState>,
+    /// Multi-bucket selector state.
+    sels: BTreeMap<SelKey, SelState>,
+    /// Links index: `links_name -> Vec<(PkgKey, ver_idx)>`.
+    links_index: BTreeMap<String, BTreeSet<(PkgKey, usize)>>,
+    /// Expanded `(PkgKey, ver_idx)` pairs.
+    expanded: BTreeSet<(PkgKey, usize)>,
+    /// Edge rules keyed by index.
+    single_rules: Vec<SingleEdgeRule>,
+    multi_rules: BTreeMap<SelKey, MultiEdgeRule>,
+    /// Learned nogoods (excluding conjunction of all atoms).
+    nogoods: Vec<Nogood>,
+    /// Unit nogoods (at level 0).
+    unit_bans: BTreeSet<Atom>,
+    /// Reason arena.
+    reasons: Vec<ReasonEntry>,
+    /// Undo trail and decision-level checkpoints.
+    trail: Vec<TrailOp>,
+    true_atoms: Vec<(Atom, u32)>,
+    atom_trail_pos: BTreeMap<Atom, usize>,
+    level_checkpoints: Vec<(
+        usize, // trail_len
+        usize, // true_len
+        usize, // reasons_len
+    )>,
+    current_level: u32,
+    steps: usize,
+    /// Optional alternate-registry errors attached to specific `(PkgKey, ver_idx)`.
+    alt_registry_errors: BTreeMap<(PkgKey, usize), String>,
+    /// Last level-0 conflict explanation for `lock.unresolvable`.
+    last_conflict_summary: String,
+}
+
+impl<'a> Solver<'a> {
+    fn new(
+        request: &ResolveRequest<'_>,
+        policy: Policy,
+        index: &'a mut dyn IndexSource,
+    ) -> Result<Self> {
+        let active_lock_source = index.lock_source();
+        let mut registry_urls_eq = Vec::new();
+        match &active_lock_source {
+            LockSource::Registry { url, .. } => {
+                registry_urls_eq.push(url.clone());
+                if url == "https://github.com/rust-lang/crates.io-index" {
+                    registry_urls_eq.push("https://index.crates.io/".to_string());
+                    registry_urls_eq.push("https://index.crates.io".to_string());
+                }
+            }
+            LockSource::Sparse { url, .. } => {
+                registry_urls_eq.push(url.trim_end_matches('/').to_string());
+                if is_crates_io_source(&active_lock_source) {
+                    registry_urls_eq
+                        .push("https://github.com/rust-lang/crates.io-index".to_string());
+                }
+            }
+            LockSource::Git { .. } => {}
+        }
+
+        let member_dirs: BTreeSet<PathBuf> = request
+            .workspace
+            .members
+            .iter()
+            .map(|m| normalize(&m.dir))
+            .collect();
+
+        let mut path_by_dir = BTreeMap::new();
+        for pkg in &request.path_packages {
+            let dir = normalize(&pkg.dir);
+            let is_member = member_dirs.contains(&dir);
+            let pkg_key = PkgKey {
+                name: pkg.name.clone(),
+                source: PkgSource::Path(dir.clone()),
+                bucket: CompatBucket::from_version(&pkg.version),
+            };
+            let deps = pkg
+                .deps
+                .iter()
+                .filter(|d| is_member || d.kind != BuildDepKind::Dev)
+                .map(|d| SolverDep {
+                    name: d.name.clone(),
+                    package: d.package.clone(),
+                    req: d.version_req.clone().unwrap_or(VersionReq::STAR),
+                    path: d.path.as_ref().map(|p| normalize(p)),
+                    features: d.features.clone(),
+                    optional: d.optional,
+                    default_features: d.default_features,
+                    kind: match d.kind {
+                        BuildDepKind::Normal => DepKind::Normal,
+                        BuildDepKind::Dev => DepKind::Dev,
+                        BuildDepKind::Build => DepKind::Build,
+                    },
+                    registry: None,
+                })
+                .collect();
+            let spv = SolverPkgVer {
+                name: pkg.name.clone(),
+                vers: pkg.version.clone(),
+                source: PkgSource::Path(dir.clone()),
+                checksum: None,
+                deps,
+                features: pkg.features.clone(),
+                links: pkg.links.clone(),
+                is_workspace_member: is_member,
+            };
+            path_by_dir.insert(dir, (pkg_key, spv));
+        }
+
+        // Defensive fallback if caller constructed ResolveRequest with empty path_packages.
+        for member in &request.workspace.members {
+            let dir = normalize(&member.dir);
+            path_by_dir.entry(dir.clone()).or_insert_with(|| {
+                let pkg_key = PkgKey {
+                    name: member.name.clone(),
+                    source: PkgSource::Path(dir.clone()),
+                    bucket: CompatBucket::from_version(&member.version),
+                };
+                let deps = member
+                    .dependencies
+                    .iter()
+                    .map(|d| SolverDep {
+                        name: d.name.clone(),
+                        package: d.package.clone(),
+                        req: d.version_req.clone().unwrap_or(VersionReq::STAR),
+                        path: d.path.as_ref().map(|p| normalize(p)),
+                        features: Vec::new(),
+                        optional: false,
+                        default_features: true,
+                        kind: d.kind,
+                        registry: d.registry.clone(),
+                    })
+                    .collect();
+                let spv = SolverPkgVer {
+                    name: member.name.clone(),
+                    vers: member.version.clone(),
+                    source: PkgSource::Path(dir),
+                    checksum: None,
+                    deps,
+                    features: BTreeMap::new(),
+                    links: None,
+                    is_workspace_member: true,
+                };
+                (pkg_key, spv)
+            });
+        }
+
+        Ok(Self {
+            policy,
+            index,
+            active_lock_source,
+            registry_urls_eq,
+            path_by_dir,
+            crate_indices: BTreeMap::new(),
+            registry_vers: BTreeMap::new(),
+            pkgs: BTreeMap::new(),
+            sels: BTreeMap::new(),
+            links_index: BTreeMap::new(),
+            expanded: BTreeSet::new(),
+            single_rules: Vec::new(),
+            multi_rules: BTreeMap::new(),
+            nogoods: Vec::new(),
+            unit_bans: BTreeSet::new(),
+            reasons: vec![ReasonEntry::Root],
+            trail: Vec::new(),
+            true_atoms: Vec::new(),
+            atom_trail_pos: BTreeMap::new(),
+            level_checkpoints: Vec::new(),
+            current_level: 0,
+            steps: 0,
+            alt_registry_errors: BTreeMap::new(),
+            last_conflict_summary: String::new(),
+        })
+    }
+
+    fn root_reason(&self) -> ReasonId {
+        ReasonId(0)
+    }
+
+    fn intern_atoms_reason(&mut self, atoms: Vec<Atom>) -> ReasonId {
+        if atoms.is_empty() {
+            return self.root_reason();
+        }
+        let id = ReasonId(self.reasons.len());
+        self.reasons.push(ReasonEntry::Atoms(atoms));
+        id
+    }
+
+    fn intern_union_reason(&mut self, ids: Vec<ReasonId>) -> ReasonId {
+        let non_root: Vec<ReasonId> = ids.into_iter().filter(|id| id.0 != 0).collect();
+        if non_root.is_empty() {
+            return self.root_reason();
+        }
+        if non_root.len() == 1 {
+            return non_root[0];
+        }
+        let id = ReasonId(self.reasons.len());
+        self.reasons.push(ReasonEntry::Union(non_root));
+        id
+    }
+
+    fn expand_reason_atoms(&self, id: ReasonId, out: &mut BTreeSet<Atom>) {
+        let mut stack = vec![id];
+        let mut seen = BTreeSet::new();
+        while let Some(cur) = stack.pop() {
+            if cur.0 == 0 || !seen.insert(cur) {
+                continue;
+            }
+            if let Some(entry) = self.reasons.get(cur.0) {
+                match entry {
+                    ReasonEntry::Root => {}
+                    ReasonEntry::Atoms(atoms) => {
+                        for atom in atoms {
+                            out.insert(atom.clone());
+                        }
+                    }
+                    ReasonEntry::Union(children) => {
+                        for &c in children {
+                            stack.push(c);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn pkg_ver(&self, key: &PkgKey, idx: usize) -> &SolverPkgVer {
+        match &key.source {
+            PkgSource::Path(dir) => &self.path_by_dir[dir].1,
+            PkgSource::Registry => &self.registry_vers[&(key.name.clone(), idx)],
+        }
+    }
+
+    fn prefetch_missing(&mut self, names: &[String]) -> Result<()> {
+        let missing: Vec<String> = names
+            .iter()
+            .filter(|n| !self.crate_indices.contains_key(*n))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for chunk in missing.chunks(MAX_INDEX_PREFETCH_BATCH) {
+            self.index.prefetch(chunk)?;
+        }
+        for name in missing {
+            self.ensure_crate_loaded(&name)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_crate_loaded(&mut self, name: &str) -> Result<()> {
+        if self.crate_indices.contains_key(name) {
+            return Ok(());
+        }
+        let slice = self.index.versions(name)?.to_vec();
+        for (idx, ver) in slice.iter().enumerate() {
+            let deps = ver
+                .deps
+                .iter()
+                .filter(|d| d.kind != DepKind::Dev)
+                .map(|d| SolverDep {
+                    name: d.name.clone(),
+                    package: d.package.clone(),
+                    req: d.req.clone(),
+                    path: None,
+                    features: d.features.clone(),
+                    optional: d.optional,
+                    default_features: d.default_features,
+                    kind: d.kind,
+                    registry: d.registry.clone(),
+                })
+                .collect();
+            self.registry_vers.insert(
+                (name.to_string(), idx),
+                SolverPkgVer {
+                    name: ver.name.clone(),
+                    vers: ver.vers.clone(),
+                    source: PkgSource::Registry,
+                    checksum: Some(ver.cksum.clone()),
+                    deps,
+                    features: ver.features.clone(),
+                    links: ver.links.clone(),
+                    is_workspace_member: false,
+                },
+            );
+        }
+        self.crate_indices.insert(name.to_string(), slice);
+        Ok(())
+    }
+
+    fn ensure_registry_pkg(&mut self, name: &str, bucket: CompatBucket) -> Result<PkgKey> {
+        self.ensure_crate_loaded(name)?;
+        let key = PkgKey {
+            name: name.to_string(),
+            source: PkgSource::Registry,
+            bucket,
+        };
+        if self.pkgs.contains_key(&key) {
+            return Ok(key);
+        }
+        let slice = &self.crate_indices[name];
+        let mut initial_versions = BTreeSet::new();
+        let mut links_to_register: Vec<(String, usize)> = Vec::new();
+        for (idx, ver) in slice.iter().enumerate() {
+            if CompatBucket::from_version(&ver.vers) != bucket {
+                continue;
+            }
+            if !self.policy.version_permitted(name, ver) {
+                continue;
+            }
+            if self.unit_bans.contains(&Atom::Pkg(key.clone(), idx)) {
+                continue;
+            }
+            initial_versions.insert(idx);
+            if let Some(link) = &ver.links {
+                links_to_register.push((link.clone(), idx));
+            }
+        }
+        self.pkgs.insert(
+            key.clone(),
+            PkgState {
+                allow_absent: true,
+                allow_absent_reason: None,
+                versions: initial_versions.clone(),
+                all_versions: initial_versions,
+                pruned_reasons: BTreeMap::new(),
+                assigned: None,
+                assigned_level: 0,
+                assigned_reason: None,
+            },
+        );
+        for (link, idx) in links_to_register {
+            self.links_index
+                .entry(link)
+                .or_default()
+                .insert((key.clone(), idx));
+        }
+        Ok(key)
+    }
+
+    fn is_active_registry(&self, reg_url: &str) -> bool {
+        let trimmed = reg_url.trim().trim_end_matches('/');
+        if self
+            .registry_urls_eq
+            .iter()
+            .any(|u| u.trim_end_matches('/') == trimmed)
+        {
+            return true;
+        }
+        if let LockSource::Sparse { url, .. } = &self.active_lock_source
+            && let (Some(a), Some(b)) = (
+                normalize_loopback_registry_url(url),
+                normalize_loopback_registry_url(reg_url),
+            )
+        {
+            return a == b;
+        }
+        false
+    }
+
+    fn set_pkg_allow_absent_false(
+        &mut self,
+        key: &PkgKey,
+        reason: ReasonId,
+    ) -> std::result::Result<(), Conflict> {
+        let state = self.pkgs.get_mut(key).expect("pkg exists");
+        if !state.allow_absent {
+            return Ok(());
+        }
+        if self.current_level > 0 {
+            self.trail.push(TrailOp::PkgAllowAbsent {
+                key: key.clone(),
+                prev_allow: true,
+                prev_reason: state.allow_absent_reason,
+            });
+        }
+        state.allow_absent = false;
+        state.allow_absent_reason = Some(reason);
+        if state.versions.is_empty() {
+            let reason_ids: Vec<ReasonId> = state
+                .all_versions
+                .iter()
+                .filter_map(|v| state.pruned_reasons.get(v).copied())
+                .collect();
+            let mut atoms = BTreeSet::new();
+            self.expand_reason_atoms(reason, &mut atoms);
+            for rid in reason_ids {
+                self.expand_reason_atoms(rid, &mut atoms);
+            }
+            return Err(Conflict {
+                atoms,
+                summary: format!("no matching versions remain for `{}`", key.name),
+            });
+        }
+        Ok(())
+    }
+
+    fn prune_pkg_ver(
+        &mut self,
+        key: &PkgKey,
+        ver: usize,
+        reason: ReasonId,
+        summary_hint: &str,
+    ) -> std::result::Result<(), Conflict> {
+        let state = self.pkgs.get_mut(key).expect("pkg exists");
+        if !state.versions.contains(&ver) {
+            return Ok(());
+        }
+        if state.assigned == Some(ver) {
+            let mut atoms = BTreeSet::new();
+            atoms.insert(Atom::Pkg(key.clone(), ver));
+            self.expand_reason_atoms(reason, &mut atoms);
+            return Err(Conflict {
+                atoms,
+                summary: summary_hint.to_string(),
+            });
+        }
+        if self.current_level > 0 {
+            self.trail.push(TrailOp::PkgPrune {
+                key: key.clone(),
+                ver,
+            });
+        } else if reason.0 == 0 {
+            self.unit_bans.insert(Atom::Pkg(key.clone(), ver));
+        }
+        state.versions.remove(&ver);
+        state.pruned_reasons.insert(ver, reason);
+        if state.versions.is_empty() && !state.allow_absent {
+            let allow_absent_reason = state.allow_absent_reason;
+            let rids: Vec<ReasonId> = state
+                .all_versions
+                .iter()
+                .filter_map(|v| state.pruned_reasons.get(v).copied())
+                .collect();
+            let mut atoms = BTreeSet::new();
+            if let Some(ar) = allow_absent_reason {
+                self.expand_reason_atoms(ar, &mut atoms);
+            }
+            for rid in rids {
+                self.expand_reason_atoms(rid, &mut atoms);
+            }
+            return Err(Conflict {
+                atoms,
+                summary: summary_hint.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn assign_pkg_ver(
+        &mut self,
+        key: &PkgKey,
+        ver: usize,
+        reason: ReasonId,
+    ) -> std::result::Result<(), Conflict> {
+        let state = self.pkgs.get(key).expect("pkg exists");
+        if state.assigned == Some(ver) {
+            return Ok(());
+        }
+        if !state.versions.contains(&ver) {
+            let mut atoms = BTreeSet::new();
+            if let Some(pr) = state.pruned_reasons.get(&ver).copied() {
+                self.expand_reason_atoms(pr, &mut atoms);
+            }
+            self.expand_reason_atoms(reason, &mut atoms);
+            return Err(Conflict {
+                atoms,
+                summary: format!("conflict selecting `{}`", key.name),
+            });
+        }
+        let others: Vec<usize> = state
+            .versions
+            .iter()
+            .copied()
+            .filter(|&w| w != ver)
+            .collect();
+        for w in others {
+            self.prune_pkg_ver(key, w, reason, "conflict narrowing package")?;
+        }
+        let state = self.pkgs.get_mut(key).expect("pkg exists");
+        if self.current_level > 0 {
+            self.trail.push(TrailOp::PkgAssign { key: key.clone() });
+        }
+        state.assigned = Some(ver);
+        state.assigned_level = self.current_level;
+        state.assigned_reason = Some(reason);
+        let atom = Atom::Pkg(key.clone(), ver);
+        let pos = self.true_atoms.len();
+        self.true_atoms.push((atom.clone(), self.current_level));
+        self.atom_trail_pos.insert(atom, pos);
+        Ok(())
+    }
+
+    fn set_sel_allow_absent_false(
+        &mut self,
+        key: &SelKey,
+        reason: ReasonId,
+    ) -> std::result::Result<(), Conflict> {
+        let state = self.sels.get_mut(key).expect("sel exists");
+        if !state.allow_absent {
+            return Ok(());
+        }
+        if self.current_level > 0 {
+            self.trail.push(TrailOp::SelAllowAbsent {
+                key: key.clone(),
+                prev_allow: true,
+                prev_reason: state.allow_absent_reason,
+            });
+        }
+        state.allow_absent = false;
+        state.allow_absent_reason = Some(reason);
+        if state.buckets.is_empty() {
+            let rids: Vec<ReasonId> = state
+                .all_buckets
+                .iter()
+                .filter_map(|b| state.pruned_reasons.get(b).copied())
+                .collect();
+            let mut atoms = BTreeSet::new();
+            self.expand_reason_atoms(reason, &mut atoms);
+            for rid in rids {
+                self.expand_reason_atoms(rid, &mut atoms);
+            }
+            return Err(Conflict {
+                atoms,
+                summary: format!(
+                    "no compatibility bucket satisfies dependency from `{}`",
+                    key.parent.name
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn prune_sel_bucket(
+        &mut self,
+        key: &SelKey,
+        bucket: CompatBucket,
+        reason: ReasonId,
+        summary_hint: &str,
+    ) -> std::result::Result<(), Conflict> {
+        let state = self.sels.get_mut(key).expect("sel exists");
+        if !state.buckets.contains(&bucket) {
+            return Ok(());
+        }
+        if state.assigned == Some(bucket) {
+            let mut atoms = BTreeSet::new();
+            atoms.insert(Atom::Sel(key.clone(), bucket));
+            self.expand_reason_atoms(reason, &mut atoms);
+            return Err(Conflict {
+                atoms,
+                summary: summary_hint.to_string(),
+            });
+        }
+        if self.current_level > 0 {
+            self.trail.push(TrailOp::SelPrune {
+                key: key.clone(),
+                bucket,
+            });
+        } else if reason.0 == 0 {
+            self.unit_bans.insert(Atom::Sel(key.clone(), bucket));
+        }
+        state.buckets.remove(&bucket);
+        state.pruned_reasons.insert(bucket, reason);
+        if state.buckets.is_empty() && !state.allow_absent {
+            let allow_absent_reason = state.allow_absent_reason;
+            let rids: Vec<ReasonId> = state
+                .all_buckets
+                .iter()
+                .filter_map(|b| state.pruned_reasons.get(b).copied())
+                .collect();
+            let mut atoms = BTreeSet::new();
+            if let Some(ar) = allow_absent_reason {
+                self.expand_reason_atoms(ar, &mut atoms);
+            }
+            for rid in rids {
+                self.expand_reason_atoms(rid, &mut atoms);
+            }
+            return Err(Conflict {
+                atoms,
+                summary: summary_hint.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn assign_sel_bucket(
+        &mut self,
+        key: &SelKey,
+        bucket: CompatBucket,
+        reason: ReasonId,
+    ) -> std::result::Result<(), Conflict> {
+        let state = self.sels.get(key).expect("sel exists");
+        if state.assigned == Some(bucket) {
+            return Ok(());
+        }
+        if !state.buckets.contains(&bucket) {
+            let mut atoms = BTreeSet::new();
+            if let Some(pr) = state.pruned_reasons.get(&bucket).copied() {
+                self.expand_reason_atoms(pr, &mut atoms);
+            }
+            self.expand_reason_atoms(reason, &mut atoms);
+            return Err(Conflict {
+                atoms,
+                summary: format!(
+                    "conflict selecting compatibility bucket for `{}`",
+                    key.parent.name
+                ),
+            });
+        }
+        let others: Vec<CompatBucket> = state
+            .buckets
+            .iter()
+            .copied()
+            .filter(|&b| b != bucket)
+            .collect();
+        for b in others {
+            self.prune_sel_bucket(key, b, reason, "conflict narrowing selector")?;
+        }
+        let state = self.sels.get_mut(key).expect("sel exists");
+        if self.current_level > 0 {
+            self.trail.push(TrailOp::SelAssign { key: key.clone() });
+        }
+        state.assigned = Some(bucket);
+        state.assigned_level = self.current_level;
+        state.assigned_reason = Some(reason);
+        let atom = Atom::Sel(key.clone(), bucket);
+        let pos = self.true_atoms.len();
+        self.true_atoms.push((atom.clone(), self.current_level));
+        self.atom_trail_pos.insert(atom, pos);
+        Ok(())
+    }
+
+    fn push_decision(&mut self, atom: Atom) -> std::result::Result<(), Conflict> {
+        self.current_level += 1;
+        self.level_checkpoints
+            .push((self.trail.len(), self.true_atoms.len(), self.reasons.len()));
+        let rid = self.intern_atoms_reason(vec![atom.clone()]);
+        match &atom {
+            Atom::Pkg(k, v) => {
+                // Note: assign_pkg_ver pushes atom to true_atoms, and other versions get reason {atom}.
+                // Wait: for the decision atom itself, its assigned_reason is Decision (empty further expansion),
+                // while pruned other versions get reason `{atom}`? Actually, if `atom` is the decision,
+                // its trail_pos is the minimum at current_level, so 1-UIP never expands the decision atom!
+                self.assign_pkg_ver(k, *v, rid)?;
+            }
+            Atom::Sel(k, b) => {
+                self.assign_sel_bucket(k, *b, rid)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn backtrack_to(&mut self, target_level: u32) {
+        while self.current_level > target_level {
+            let (trail_len, true_len, reasons_len) =
+                self.level_checkpoints.pop().expect("checkpoint");
+            while self.trail.len() > trail_len {
+                match self.trail.pop().expect("trail") {
+                    TrailOp::PkgAllowAbsent {
+                        key,
+                        prev_allow,
+                        prev_reason,
+                    } => {
+                        let st = self.pkgs.get_mut(&key).expect("pkg");
+                        st.allow_absent = prev_allow;
+                        st.allow_absent_reason = prev_reason;
+                    }
+                    TrailOp::PkgPrune { key, ver } => {
+                        let st = self.pkgs.get_mut(&key).expect("pkg");
+                        st.versions.insert(ver);
+                        st.pruned_reasons.remove(&ver);
+                    }
+                    TrailOp::PkgAssign { key } => {
+                        let st = self.pkgs.get_mut(&key).expect("pkg");
+                        st.assigned = None;
+                        st.assigned_level = 0;
+                        st.assigned_reason = None;
+                    }
+                    TrailOp::SelAllowAbsent {
+                        key,
+                        prev_allow,
+                        prev_reason,
+                    } => {
+                        let st = self.sels.get_mut(&key).expect("sel");
+                        st.allow_absent = prev_allow;
+                        st.allow_absent_reason = prev_reason;
+                    }
+                    TrailOp::SelPrune { key, bucket } => {
+                        let st = self.sels.get_mut(&key).expect("sel");
+                        st.buckets.insert(bucket);
+                        st.pruned_reasons.remove(&bucket);
+                    }
+                    TrailOp::SelAssign { key } => {
+                        let st = self.sels.get_mut(&key).expect("sel");
+                        st.assigned = None;
+                        st.assigned_level = 0;
+                        st.assigned_reason = None;
+                    }
+                }
+            }
+            while self.true_atoms.len() > true_len {
+                let (atom, _) = self.true_atoms.pop().expect("true_atom");
+                self.atom_trail_pos.remove(&atom);
+            }
+            self.reasons.truncate(reasons_len);
+            self.current_level -= 1;
+        }
+    }
+
+    fn atom_reason_atoms(&self, atom: &Atom) -> BTreeSet<Atom> {
+        let mut out = BTreeSet::new();
+        match atom {
+            Atom::Pkg(k, v) => {
+                let st = &self.pkgs[k];
+                if let Some(ar) = st.allow_absent_reason {
+                    self.expand_reason_atoms(ar, &mut out);
+                }
+                for w in &st.all_versions {
+                    if w != v
+                        && let Some(pr) = st.pruned_reasons.get(w).copied()
+                    {
+                        self.expand_reason_atoms(pr, &mut out);
+                    }
+                }
+                if let Some(ar) = st.assigned_reason {
+                    self.expand_reason_atoms(ar, &mut out);
+                }
+            }
+            Atom::Sel(k, b) => {
+                let st = &self.sels[k];
+                if let Some(ar) = st.allow_absent_reason {
+                    self.expand_reason_atoms(ar, &mut out);
+                }
+                for ob in &st.all_buckets {
+                    if ob != b
+                        && let Some(pr) = st.pruned_reasons.get(ob).copied()
+                    {
+                        self.expand_reason_atoms(pr, &mut out);
+                    }
+                }
+                if let Some(ar) = st.assigned_reason {
+                    self.expand_reason_atoms(ar, &mut out);
+                }
+            }
+        }
+        out.remove(atom);
+        out
+    }
+
+    fn atom_level(&self, atom: &Atom) -> u32 {
+        match atom {
+            Atom::Pkg(k, _) => self.pkgs[k].assigned_level,
+            Atom::Sel(k, _) => self.sels[k].assigned_level,
+        }
+    }
+
+    /// Resolve a conflict via 1-UIP, learn a nogood, backjump, and prune the UIP atom.
+    fn resolve_conflict(&mut self, conflict: Conflict) -> Result<()> {
+        if self.current_level == 0 || conflict.atoms.is_empty() {
+            self.last_conflict_summary = conflict.summary;
+            return Err(Error::operational(
+                "lock.unresolvable",
+                self.last_conflict_summary.clone(),
+            ));
+        }
+
+        let mut clause: BTreeSet<Atom> = conflict
+            .atoms
+            .into_iter()
+            .filter(|a| self.atom_level(a) > 0)
+            .collect();
+        if clause.is_empty() {
+            self.last_conflict_summary = conflict.summary;
+            return Err(Error::operational(
+                "lock.unresolvable",
+                self.last_conflict_summary.clone(),
+            ));
+        }
+
+        loop {
+            let max_lvl = clause.iter().map(|a| self.atom_level(a)).max().unwrap_or(0);
+            if max_lvl == 0 {
+                self.last_conflict_summary = conflict.summary;
+                return Err(Error::operational(
+                    "lock.unresolvable",
+                    self.last_conflict_summary.clone(),
+                ));
+            }
+            let at_max: Vec<Atom> = clause
+                .iter()
+                .filter(|a| self.atom_level(a) == max_lvl)
+                .cloned()
+                .collect();
+            if at_max.len() <= 1 {
+                break;
+            }
+            // Pick highest trail_pos atom at max_lvl (guaranteed not to be the decision atom).
+            let pivot = at_max
+                .into_iter()
+                .max_by_key(|a| self.atom_trail_pos.get(a).copied().unwrap_or(0))
+                .expect("at least 2 atoms");
+            clause.remove(&pivot);
+            let reason_atoms = self.atom_reason_atoms(&pivot);
+            for ra in reason_atoms {
+                if self.atom_level(&ra) > 0 {
+                    clause.insert(ra);
+                }
+            }
+        }
+
+        if clause.is_empty() {
+            self.last_conflict_summary = conflict.summary;
+            return Err(Error::operational(
+                "lock.unresolvable",
+                self.last_conflict_summary.clone(),
+            ));
+        }
+
+        let levels: Vec<u32> = clause.iter().map(|a| self.atom_level(a)).collect();
+        let max_lvl = *levels.iter().max().expect("non-empty");
+        let backjump_lvl = levels
+            .iter()
+            .copied()
+            .filter(|&l| l < max_lvl)
+            .max()
+            .unwrap_or(0);
+        let uip_atom = clause
+            .iter()
+            .find(|a| self.atom_level(a) == max_lvl)
+            .cloned()
+            .expect("uip atom");
+
+        let nogood_atoms: Vec<Atom> = clause.iter().cloned().collect();
+        self.nogoods.push(Nogood {
+            atoms: nogood_atoms.clone(),
+            reason_desc: conflict.summary.clone(),
+        });
+
+        self.backtrack_to(backjump_lvl);
+
+        // Unit-propagate the UIP exclusion at backjump_lvl.
+        let other_atoms: Vec<Atom> = nogood_atoms
+            .into_iter()
+            .filter(|a| a != &uip_atom)
+            .collect();
+        let rid = self.intern_atoms_reason(other_atoms);
+        if let Err(next_conflict) = match &uip_atom {
+            Atom::Pkg(k, v) => self.prune_pkg_ver(k, *v, rid, &conflict.summary),
+            Atom::Sel(k, b) => self.prune_sel_bucket(k, *b, rid, &conflict.summary),
+        } {
+            return self.resolve_conflict(next_conflict);
+        }
+        Ok(())
+    }
+
+    fn expand_assigned_pkg(
+        &mut self,
+        key: &PkgKey,
+        ver_idx: usize,
+    ) -> Result<std::result::Result<(), Conflict>> {
+        if !self.expanded.insert((key.clone(), ver_idx)) {
+            return Ok(Ok(()));
+        }
+        let spv = self.pkg_ver(key, ver_idx).clone();
+        // Prefetch any uncached registry dependency crates in one bounded wave.
+        let needed_crates: Vec<String> = spv
+            .deps
+            .iter()
+            .filter(|d| d.path.is_none())
+            .map(|d| d.package.clone())
+            .collect();
+        self.prefetch_missing(&needed_crates)?;
+
+        for (dep_idx, dep) in spv.deps.iter().enumerate() {
+            if let Some(reg) = &dep.registry
+                && !self.is_active_registry(reg)
+            {
+                self.alt_registry_errors.insert(
+                    (key.clone(), ver_idx),
+                    format!(
+                        "`{} {}` depends on `{}` from alternate registry `{reg}`; rerun with --via cargo",
+                        spv.name, spv.vers, dep.package
+                    ),
+                );
+            }
+            if let Some(dep_path) = &dep.path {
+                let Some((child_key, child_ver)) = self.path_by_dir.get(dep_path).cloned() else {
+                    let msg = format!(
+                        "path dependency `{}` of `{} {}` is missing from path closure",
+                        dep.package, spv.name, spv.vers
+                    );
+                    let rid = self.root_reason();
+                    if let Err(c) = self.prune_pkg_ver(key, ver_idx, rid, &msg) {
+                        return Ok(Err(c));
+                    }
+                    continue;
+                };
+                if !dep.req.matches(&child_ver.vers)
+                    || (!dep.optional && !direct_features_exist(&child_ver.features, &dep.features))
+                {
+                    let msg = format!(
+                        "`{} {}` requires `{} {}` which is incompatible with path package `{} {}`",
+                        spv.name, spv.vers, dep.package, dep.req, child_ver.name, child_ver.vers
+                    );
+                    let rid = self.root_reason();
+                    if let Err(c) = self.prune_pkg_ver(key, ver_idx, rid, &msg) {
+                        return Ok(Err(c));
+                    }
+                    continue;
+                }
+                self.single_rules.push(SingleEdgeRule {
+                    parent: key.clone(),
+                    parent_ver: ver_idx,
+                    child: child_key,
+                    valid_set: BTreeSet::from([0]),
+                    desc: format!("`{} {}` requires `{}`", spv.name, spv.vers, dep.package),
+                });
+                continue;
+            }
+
+            let slice = match self.crate_indices.get(&dep.package) {
+                Some(s) => s,
+                None => continue,
+            };
+            let mut bucket_matches: BTreeMap<CompatBucket, BTreeSet<usize>> = BTreeMap::new();
+            for (idx, ver) in slice.iter().enumerate() {
+                if !self.policy.version_permitted(&dep.package, ver) {
+                    continue;
+                }
+                if !dep.req.matches(&ver.vers) {
+                    continue;
+                }
+                if !dep.optional && !direct_features_exist(&ver.features, &dep.features) {
+                    continue;
+                }
+                let bucket = CompatBucket::from_version(&ver.vers);
+                bucket_matches.entry(bucket).or_default().insert(idx);
+            }
+
+            if bucket_matches.is_empty() {
+                let msg = format!(
+                    "`{} {}` requires `{} {}` (no matching non-yanked versions)",
+                    spv.name, spv.vers, dep.package, dep.req
+                );
+                let rid = self.root_reason();
+                if let Err(c) = self.prune_pkg_ver(key, ver_idx, rid, &msg) {
+                    return Ok(Err(c));
+                }
+                continue;
+            }
+
+            if bucket_matches.len() == 1 {
+                let (bucket, valid_set) = bucket_matches.into_iter().next().expect("1 bucket");
+                let child_key = self.ensure_registry_pkg(&dep.package, bucket)?;
+                self.single_rules.push(SingleEdgeRule {
+                    parent: key.clone(),
+                    parent_ver: ver_idx,
+                    child: child_key,
+                    valid_set,
+                    desc: format!(
+                        "`{} {}` requires `{} {}`",
+                        spv.name, spv.vers, dep.package, dep.req
+                    ),
+                });
+            } else {
+                let bucket_order = self
+                    .policy
+                    .rank_buckets(&dep.package, slice, &bucket_matches);
+                let mut child_buckets = BTreeMap::new();
+                let mut all_buckets = BTreeSet::new();
+                for (bucket, valid_set) in bucket_matches {
+                    let child_key = self.ensure_registry_pkg(&dep.package, bucket)?;
+                    all_buckets.insert(bucket);
+                    child_buckets.insert(bucket, (child_key, valid_set));
+                }
+                let sel_key = SelKey {
+                    parent: key.clone(),
+                    parent_ver: ver_idx,
+                    dep_idx,
+                };
+                let sel_buckets: BTreeSet<CompatBucket> = all_buckets
+                    .iter()
+                    .copied()
+                    .filter(|b| !self.unit_bans.contains(&Atom::Sel(sel_key.clone(), *b)))
+                    .collect();
+                self.sels.insert(
+                    sel_key.clone(),
+                    SelState {
+                        allow_absent: true,
+                        allow_absent_reason: None,
+                        buckets: sel_buckets,
+                        all_buckets,
+                        bucket_order,
+                        pruned_reasons: BTreeMap::new(),
+                        assigned: None,
+                        assigned_level: 0,
+                        assigned_reason: None,
+                    },
+                );
+                self.multi_rules.insert(
+                    sel_key,
+                    MultiEdgeRule {
+                        buckets: child_buckets,
+                        desc: format!(
+                            "`{} {}` requires `{} {}`",
+                            spv.name, spv.vers, dep.package, dep.req
+                        ),
+                    },
+                );
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    fn propagate(&mut self) -> Result<std::result::Result<(), Conflict>> {
+        loop {
+            self.steps += 1;
+            if self.steps > MAX_SOLVER_STEPS {
+                return Err(Error::operational(
+                    "lock.solver_limit",
+                    format!(
+                        "dependency resolution exceeded {MAX_SOLVER_STEPS} solver steps; narrow -p scope or rerun with --via cargo"
+                    ),
+                ));
+            }
+            let mut changed = false;
+
+            // 1. Assign any required (`!allow_absent`) singleton PkgKey / SelKey.
+            let singleton_pkgs: Vec<(PkgKey, usize)> = self
+                .pkgs
+                .iter()
+                .filter_map(|(k, st)| {
+                    if !st.allow_absent && st.assigned.is_none() && st.versions.len() == 1 {
+                        st.versions.iter().next().copied().map(|v| (k.clone(), v))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for (k, v) in singleton_pkgs {
+                let rid = self.build_pkg_singleton_reason(&k, v);
+                if let Err(c) = self.assign_pkg_ver(&k, v, rid) {
+                    return Ok(Err(c));
+                }
+                changed = true;
+            }
+
+            let singleton_sels: Vec<(SelKey, CompatBucket)> = self
+                .sels
+                .iter()
+                .filter_map(|(k, st)| {
+                    if !st.allow_absent && st.assigned.is_none() && st.buckets.len() == 1 {
+                        st.buckets.iter().next().copied().map(|b| (k.clone(), b))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for (k, b) in singleton_sels {
+                let rid = self.build_sel_singleton_reason(&k, b);
+                if let Err(c) = self.assign_sel_bucket(&k, b, rid) {
+                    return Ok(Err(c));
+                }
+                changed = true;
+            }
+
+            // 2. Expand newly assigned PkgKeys.
+            let to_expand: Vec<(PkgKey, usize)> = self
+                .pkgs
+                .iter()
+                .filter_map(|(k, st)| {
+                    st.assigned
+                        .filter(|&v| !self.expanded.contains(&(k.clone(), v)))
+                        .map(|v| (k.clone(), v))
+                })
+                .collect();
+            for (k, v) in to_expand {
+                match self.expand_assigned_pkg(&k, v)? {
+                    Ok(()) => changed = true,
+                    Err(c) => return Ok(Err(c)),
+                }
+            }
+
+            // 3. Enforce SingleEdgeRules (forward & reverse).
+            for rule_idx in 0..self.single_rules.len() {
+                let rule = self.single_rules[rule_idx].clone();
+                let parent_st = &self.pkgs[&rule.parent];
+                if parent_st.assigned == Some(rule.parent_ver) {
+                    let parent_atom = Atom::Pkg(rule.parent.clone(), rule.parent_ver);
+                    let rid = self.intern_atoms_reason(vec![parent_atom]);
+                    let was_allowed = self.pkgs[&rule.child].allow_absent;
+                    if let Err(c) = self.set_pkg_allow_absent_false(&rule.child, rid) {
+                        return Ok(Err(c));
+                    }
+                    if was_allowed {
+                        changed = true;
+                    }
+                    let to_prune: Vec<usize> = self.pkgs[&rule.child]
+                        .versions
+                        .iter()
+                        .copied()
+                        .filter(|v| !rule.valid_set.contains(v))
+                        .collect();
+                    for v in to_prune {
+                        if let Err(c) = self.prune_pkg_ver(&rule.child, v, rid, &rule.desc) {
+                            return Ok(Err(c));
+                        }
+                        changed = true;
+                    }
+                } else if parent_st.versions.contains(&rule.parent_ver) {
+                    let child_st = &self.pkgs[&rule.child];
+                    if child_st.versions.is_disjoint(&rule.valid_set) {
+                        let rids: Vec<ReasonId> = rule
+                            .valid_set
+                            .iter()
+                            .filter_map(|v| child_st.pruned_reasons.get(v).copied())
+                            .collect();
+                        let rid = self.intern_union_reason(rids);
+                        if let Err(c) =
+                            self.prune_pkg_ver(&rule.parent, rule.parent_ver, rid, &rule.desc)
+                        {
+                            return Ok(Err(c));
+                        }
+                        changed = true;
+                    }
+                }
+            }
+
+            // 4. Enforce MultiEdgeRules (forward & reverse).
+            let sel_keys: Vec<SelKey> = self.multi_rules.keys().cloned().collect();
+            for sel_key in sel_keys {
+                let rule = self.multi_rules[&sel_key].clone();
+                let parent_st = &self.pkgs[&sel_key.parent];
+                if parent_st.assigned == Some(sel_key.parent_ver) {
+                    let parent_atom = Atom::Pkg(sel_key.parent.clone(), sel_key.parent_ver);
+                    let rid = self.intern_atoms_reason(vec![parent_atom]);
+                    let was_allowed = self.sels[&sel_key].allow_absent;
+                    if let Err(c) = self.set_sel_allow_absent_false(&sel_key, rid) {
+                        return Ok(Err(c));
+                    }
+                    if was_allowed {
+                        changed = true;
+                    }
+                }
+                let sel_assigned = self.sels[&sel_key].assigned;
+                if let Some(chosen_b) = sel_assigned {
+                    if let Some((child_key, valid_set)) = rule.buckets.get(&chosen_b) {
+                        let sel_atom = Atom::Sel(sel_key.clone(), chosen_b);
+                        let rid = self.intern_atoms_reason(vec![sel_atom]);
+                        let was_allowed = self.pkgs[child_key].allow_absent;
+                        if let Err(c) = self.set_pkg_allow_absent_false(child_key, rid) {
+                            return Ok(Err(c));
+                        }
+                        if was_allowed {
+                            changed = true;
+                        }
+                        let to_prune: Vec<usize> = self.pkgs[child_key]
+                            .versions
+                            .iter()
+                            .copied()
+                            .filter(|v| !valid_set.contains(v))
+                            .collect();
+                        for v in to_prune {
+                            if let Err(c) = self.prune_pkg_ver(child_key, v, rid, &rule.desc) {
+                                return Ok(Err(c));
+                            }
+                            changed = true;
+                        }
+                    }
+                } else {
+                    for (b, (child_key, valid_set)) in &rule.buckets {
+                        if !self.sels[&sel_key].buckets.contains(b) {
+                            continue;
+                        }
+                        let child_st = &self.pkgs[child_key];
+                        if child_st.versions.is_disjoint(valid_set) {
+                            let rids: Vec<ReasonId> = valid_set
+                                .iter()
+                                .filter_map(|v| child_st.pruned_reasons.get(v).copied())
+                                .collect();
+                            let rid = self.intern_union_reason(rids);
+                            if let Err(c) = self.prune_sel_bucket(&sel_key, *b, rid, &rule.desc) {
+                                return Ok(Err(c));
+                            }
+                            changed = true;
+                        }
+                    }
+                    if self.sels[&sel_key].buckets.is_empty()
+                        && self.pkgs[&sel_key.parent]
+                            .versions
+                            .contains(&sel_key.parent_ver)
+                    {
+                        let sel_st = &self.sels[&sel_key];
+                        let rids: Vec<ReasonId> = sel_st
+                            .all_buckets
+                            .iter()
+                            .filter_map(|b| sel_st.pruned_reasons.get(b).copied())
+                            .collect();
+                        let rid = self.intern_union_reason(rids);
+                        if let Err(c) =
+                            self.prune_pkg_ver(&sel_key.parent, sel_key.parent_ver, rid, &rule.desc)
+                        {
+                            return Ok(Err(c));
+                        }
+                        changed = true;
+                    }
+                }
+            }
+
+            // 5. Enforce `links` uniqueness.
+            let link_groups: Vec<(String, Vec<(PkgKey, usize)>)> = self
+                .links_index
+                .iter()
+                .map(|(l, set)| (l.clone(), set.iter().cloned().collect()))
+                .collect();
+            for (link_name, members) in link_groups {
+                let active: Vec<(PkgKey, usize)> = members
+                    .iter()
+                    .filter(|(k, v)| self.pkgs.get(k).is_some_and(|st| st.assigned == Some(*v)))
+                    .cloned()
+                    .collect();
+                if active.len() >= 2 {
+                    let mut atoms = BTreeSet::new();
+                    for (k, v) in active.iter().take(2) {
+                        atoms.insert(Atom::Pkg(k.clone(), *v));
+                    }
+                    return Ok(Err(Conflict {
+                        atoms,
+                        summary: format!("multiple packages claim links = \"{link_name}\""),
+                    }));
+                }
+                if let Some((act_k, act_v)) = active.first() {
+                    let rid = self.intern_atoms_reason(vec![Atom::Pkg(act_k.clone(), *act_v)]);
+                    for (other_k, other_v) in &members {
+                        if other_k != act_k
+                            && self
+                                .pkgs
+                                .get(other_k)
+                                .is_some_and(|st| st.versions.contains(other_v))
+                        {
+                            if let Err(c) = self.prune_pkg_ver(
+                                other_k,
+                                *other_v,
+                                rid,
+                                &format!("multiple packages claim links = \"{link_name}\""),
+                            ) {
+                                return Ok(Err(c));
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+            }
+
+            // 6. Enforce learned nogoods.
+            for ng_idx in 0..self.nogoods.len() {
+                let ng = self.nogoods[ng_idx].clone();
+                let mut satisfied = false;
+                let mut unassigned = Vec::new();
+                let mut true_atoms = Vec::new();
+                for atom in &ng.atoms {
+                    if self.is_atom_false(atom) {
+                        satisfied = true;
+                        break;
+                    } else if self.is_atom_true(atom) {
+                        true_atoms.push(atom.clone());
+                    } else {
+                        unassigned.push(atom.clone());
+                    }
+                }
+                if satisfied {
+                    continue;
+                }
+                if unassigned.is_empty() {
+                    return Ok(Err(Conflict {
+                        atoms: true_atoms.into_iter().collect(),
+                        summary: ng.reason_desc,
+                    }));
+                }
+                if unassigned.len() == 1 {
+                    let target = &unassigned[0];
+                    let rid = self.intern_atoms_reason(true_atoms);
+                    if let Err(c) = match target {
+                        Atom::Pkg(k, v) => self.prune_pkg_ver(k, *v, rid, &ng.reason_desc),
+                        Atom::Sel(k, b) => self.prune_sel_bucket(k, *b, rid, &ng.reason_desc),
+                    } {
+                        return Ok(Err(c));
+                    }
+                    changed = true;
+                }
+            }
+
+            if !changed {
+                return Ok(Ok(()));
+            }
+        }
+    }
+
+    fn build_pkg_singleton_reason(&mut self, key: &PkgKey, keep: usize) -> ReasonId {
+        let st = &self.pkgs[key];
+        let mut ids = Vec::new();
+        if let Some(ar) = st.allow_absent_reason {
+            ids.push(ar);
+        }
+        let prunes: Vec<ReasonId> = st
+            .all_versions
+            .iter()
+            .filter(|&&w| w != keep)
+            .filter_map(|w| st.pruned_reasons.get(w).copied())
+            .collect();
+        ids.extend(prunes);
+        self.intern_union_reason(ids)
+    }
+
+    fn build_sel_singleton_reason(&mut self, key: &SelKey, keep: CompatBucket) -> ReasonId {
+        let st = &self.sels[key];
+        let mut ids = Vec::new();
+        if let Some(ar) = st.allow_absent_reason {
+            ids.push(ar);
+        }
+        let prunes: Vec<ReasonId> = st
+            .all_buckets
+            .iter()
+            .filter(|&&b| b != keep)
+            .filter_map(|b| st.pruned_reasons.get(b).copied())
+            .collect();
+        ids.extend(prunes);
+        self.intern_union_reason(ids)
+    }
+
+    fn is_atom_true(&self, atom: &Atom) -> bool {
+        match atom {
+            Atom::Pkg(k, v) => self.pkgs.get(k).is_some_and(|st| st.assigned == Some(*v)),
+            Atom::Sel(k, b) => self.sels.get(k).is_some_and(|st| st.assigned == Some(*b)),
+        }
+    }
+
+    fn is_atom_false(&self, atom: &Atom) -> bool {
+        match atom {
+            Atom::Pkg(k, v) => self.pkgs.get(k).is_some_and(|st| {
+                !st.versions.contains(v) || (st.assigned.is_some() && st.assigned != Some(*v))
+            }),
+            Atom::Sel(k, b) => self.sels.get(k).is_some_and(|st| {
+                !st.buckets.contains(b) || (st.assigned.is_some() && st.assigned != Some(*b))
+            }),
+        }
+    }
+
+    fn pick_next_decision(&self) -> Option<Atom> {
+        // MRV across unassigned required (`!allow_absent`) SelKeys and PkgKeys.
+        let mut best: Option<(usize, u8, Atom)> = None;
+        for (sel_key, st) in &self.sels {
+            if st.allow_absent || st.assigned.is_some() {
+                continue;
+            }
+            let dom_len = st.buckets.len();
+            if dom_len < 2 {
+                continue;
+            }
+            let first_b = st
+                .bucket_order
+                .iter()
+                .copied()
+                .find(|b| st.buckets.contains(b))?;
+            let cand = (dom_len, 0u8, Atom::Sel(sel_key.clone(), first_b));
+            if best.as_ref().is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
+                best = Some(cand);
+            }
+        }
+        for (pkg_key, st) in &self.pkgs {
+            if st.allow_absent || st.assigned.is_some() {
+                continue;
+            }
+            let dom_len = st.versions.len();
+            if dom_len < 2 {
+                continue;
+            }
+            let first_v = match &pkg_key.source {
+                PkgSource::Path(_) => *st.versions.iter().next()?,
+                PkgSource::Registry => {
+                    let slice = &self.crate_indices[&pkg_key.name];
+                    let ranked = self.policy.rank_versions(
+                        &pkg_key.name,
+                        pkg_key.bucket,
+                        slice,
+                        &st.versions,
+                    );
+                    *ranked.first()?
+                }
+            };
+            let cand = (dom_len, 1u8, Atom::Pkg(pkg_key.clone(), first_v));
+            if best.as_ref().is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
+                best = Some(cand);
+            }
+        }
+        best.map(|(_, _, a)| a)
+    }
+
+    /// Least-fixpoint feature unification check (`V1` vs `V2`/`V3`).
+    fn check_features_fixpoint(&self) -> std::result::Result<(), Conflict> {
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum FeatureCtx {
+            Unified,
+            Normal,
+            Host,
+        }
+
+        let is_v1 = self.policy.resolver_version == ResolverVersion::V1;
+        let target_ctx = |parent_ctx: FeatureCtx, kind: DepKind| -> FeatureCtx {
+            if is_v1 {
+                FeatureCtx::Unified
+            } else if parent_ctx == FeatureCtx::Host || kind != DepKind::Normal {
+                FeatureCtx::Host
+            } else {
+                FeatureCtx::Normal
+            }
+        };
+
+        type PendingWeakEntry = (Vec<String>, bool, String, BTreeSet<Atom>);
+        type PendingWeakMap = BTreeMap<(PkgKey, FeatureCtx), Vec<PendingWeakEntry>>;
+
+        let mut active_pkg_ctx: BTreeMap<(PkgKey, FeatureCtx), BTreeSet<Atom>> = BTreeMap::new();
+        let mut active_features: BTreeSet<(PkgKey, FeatureCtx, String)> = BTreeSet::new();
+        let mut pending_weak: PendingWeakMap = BTreeMap::new();
+        let mut pkg_queue: VecDeque<(PkgKey, FeatureCtx, BTreeSet<Atom>)> = VecDeque::new();
+        let mut feat_queue: VecDeque<(PkgKey, FeatureCtx, String, BTreeSet<Atom>)> =
+            VecDeque::new();
+
+        let resolve_dep_target = |parent_key: &PkgKey,
+                                  parent_ver: usize,
+                                  dep_idx: usize,
+                                  dep: &SolverDep|
+         -> Option<(PkgKey, usize)> {
+            if let Some(p) = &dep.path {
+                let (ck, _) = &self.path_by_dir[p];
+                return self
+                    .pkgs
+                    .get(ck)
+                    .and_then(|st| st.assigned.map(|v| (ck.clone(), v)));
+            }
+            let slice = self.crate_indices.get(&dep.package)?;
+            let mut matching_buckets = BTreeSet::new();
+            for ver in slice {
+                if self.policy.version_permitted(&dep.package, ver)
+                    && dep.req.matches(&ver.vers)
+                    && (dep.optional || direct_features_exist(&ver.features, &dep.features))
+                {
+                    matching_buckets.insert(CompatBucket::from_version(&ver.vers));
+                }
+            }
+            let bucket = if matching_buckets.len() > 1 {
+                let sel_key = SelKey {
+                    parent: parent_key.clone(),
+                    parent_ver,
+                    dep_idx,
+                };
+                self.sels.get(&sel_key)?.assigned?
+            } else {
+                matching_buckets.into_iter().next()?
+            };
+            let ck = PkgKey {
+                name: dep.package.clone(),
+                source: PkgSource::Registry,
+                bucket,
+            };
+            let cv = self.pkgs.get(&ck)?.assigned?;
+            Some((ck, cv))
+        };
+
+        // Seed workspace members.
+        for (pkg_key, spv) in self.path_by_dir.values() {
+            if spv.is_workspace_member {
+                let ctx = if is_v1 {
+                    FeatureCtx::Unified
+                } else {
+                    FeatureCtx::Normal
+                };
+                let mut causal = BTreeSet::new();
+                if self.atom_level(&Atom::Pkg(pkg_key.clone(), 0)) > 0 {
+                    causal.insert(Atom::Pkg(pkg_key.clone(), 0));
+                }
+                pkg_queue.push_back((pkg_key.clone(), ctx, causal.clone()));
+                if spv.features.contains_key("default") {
+                    feat_queue.push_back((pkg_key.clone(), ctx, "default".to_string(), causal));
+                }
+            }
+        }
+
+        while !pkg_queue.is_empty() || !feat_queue.is_empty() {
+            while let Some((pk, ctx, causal)) = pkg_queue.pop_front() {
+                if active_pkg_ctx.contains_key(&(pk.clone(), ctx)) {
+                    continue;
+                }
+                active_pkg_ctx.insert((pk.clone(), ctx), causal.clone());
+                let pv = self.pkgs[&pk].assigned.expect("assigned");
+                let spv = self.pkg_ver(&pk, pv).clone();
+                if let Some(waiting) = pending_weak.get(&(pk.clone(), ctx)) {
+                    for (dep_feats, dep_def, wfeat, wcausal) in waiting {
+                        let mut combined = causal.clone();
+                        combined.extend(wcausal.iter().cloned());
+                        if *dep_def && spv.features.contains_key("default") {
+                            feat_queue.push_back((
+                                pk.clone(),
+                                ctx,
+                                "default".to_string(),
+                                combined.clone(),
+                            ));
+                        }
+                        for df in dep_feats {
+                            feat_queue.push_back((pk.clone(), ctx, df.clone(), combined.clone()));
+                        }
+                        feat_queue.push_back((pk.clone(), ctx, wfeat.clone(), combined));
+                    }
+                }
+                for (dep_idx, dep) in spv.deps.iter().enumerate() {
+                    if dep.optional {
+                        continue;
+                    }
+                    let Some((ck, cv)) = resolve_dep_target(&pk, pv, dep_idx, dep) else {
+                        continue;
+                    };
+                    let child_ctx = target_ctx(ctx, dep.kind);
+                    let mut edge_causal = causal.clone();
+                    if self.atom_level(&Atom::Pkg(pk.clone(), pv)) > 0 {
+                        edge_causal.insert(Atom::Pkg(pk.clone(), pv));
+                    }
+                    if self.atom_level(&Atom::Pkg(ck.clone(), cv)) > 0 {
+                        edge_causal.insert(Atom::Pkg(ck.clone(), cv));
+                    }
+                    if !active_pkg_ctx.contains_key(&(ck.clone(), child_ctx)) {
+                        pkg_queue.push_back((ck.clone(), child_ctx, edge_causal.clone()));
+                    }
+                    let child_spv = self.pkg_ver(&ck, cv);
+                    if dep.default_features && child_spv.features.contains_key("default") {
+                        feat_queue.push_back((
+                            ck.clone(),
+                            child_ctx,
+                            "default".to_string(),
+                            edge_causal.clone(),
+                        ));
+                    }
+                    for raw_f in &dep.features {
+                        match parse_feature_value(raw_f) {
+                            FeatureValue::Feature(f) => {
+                                feat_queue.push_back((
+                                    ck.clone(),
+                                    child_ctx,
+                                    f,
+                                    edge_causal.clone(),
+                                ));
+                            }
+                            FeatureValue::Dep(sub_d) => {
+                                feat_queue.push_back((
+                                    ck.clone(),
+                                    child_ctx,
+                                    format!("dep:{sub_d}"),
+                                    edge_causal.clone(),
+                                ));
+                            }
+                            FeatureValue::DepFeature { .. } => {
+                                feat_queue.push_back((
+                                    ck.clone(),
+                                    child_ctx,
+                                    raw_f.clone(),
+                                    edge_causal.clone(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some((pk, ctx, feat_name, causal)) = feat_queue.pop_front() {
+                if !active_features.insert((pk.clone(), ctx, feat_name.clone())) {
+                    continue;
+                }
+                let pv = self.pkgs[&pk].assigned.expect("assigned");
+                let spv = self.pkg_ver(&pk, pv).clone();
+                let values = if let Some(rest) = feat_name.strip_prefix("dep:") {
+                    vec![FeatureValue::Dep(rest.to_string())]
+                } else if feat_name.contains('/') {
+                    vec![parse_feature_value(&feat_name)]
+                } else if let Some(list) = spv.features.get(&feat_name) {
+                    list.clone()
+                } else {
+                    let mut atoms = causal;
+                    if self.atom_level(&Atom::Pkg(pk.clone(), pv)) > 0 {
+                        atoms.insert(Atom::Pkg(pk.clone(), pv));
+                    }
+                    return Err(Conflict {
+                        atoms,
+                        summary: format!(
+                            "`{} {}` does not have feature `{feat_name}`",
+                            spv.name, spv.vers
+                        ),
+                    });
+                };
+
+                for val in values {
+                    match val {
+                        FeatureValue::Feature(sub) => {
+                            feat_queue.push_back((pk.clone(), ctx, sub, causal.clone()));
+                        }
+                        FeatureValue::Dep(dep_name) => {
+                            let matching: Vec<(usize, SolverDep)> = spv
+                                .deps
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, d)| d.name == dep_name)
+                                .map(|(i, d)| (i, d.clone()))
+                                .collect();
+                            if matching.is_empty() {
+                                return Err(Conflict {
+                                    atoms: causal,
+                                    summary: format!(
+                                        "`{} {}` feature `{feat_name}` references missing dependency `dep:{dep_name}`",
+                                        spv.name, spv.vers
+                                    ),
+                                });
+                            }
+                            for (dep_idx, dep) in matching {
+                                let Some((ck, cv)) = resolve_dep_target(&pk, pv, dep_idx, &dep)
+                                else {
+                                    continue;
+                                };
+                                let child_ctx = target_ctx(ctx, dep.kind);
+                                let mut edge_causal = causal.clone();
+                                if self.atom_level(&Atom::Pkg(pk.clone(), pv)) > 0 {
+                                    edge_causal.insert(Atom::Pkg(pk.clone(), pv));
+                                }
+                                if self.atom_level(&Atom::Pkg(ck.clone(), cv)) > 0 {
+                                    edge_causal.insert(Atom::Pkg(ck.clone(), cv));
+                                }
+                                if !active_pkg_ctx.contains_key(&(ck.clone(), child_ctx)) {
+                                    pkg_queue.push_back((
+                                        ck.clone(),
+                                        child_ctx,
+                                        edge_causal.clone(),
+                                    ));
+                                }
+                                let child_spv = self.pkg_ver(&ck, cv);
+                                if dep.default_features
+                                    && child_spv.features.contains_key("default")
+                                {
+                                    feat_queue.push_back((
+                                        ck.clone(),
+                                        child_ctx,
+                                        "default".to_string(),
+                                        edge_causal.clone(),
+                                    ));
+                                }
+                                for req_f in &dep.features {
+                                    feat_queue.push_back((
+                                        ck.clone(),
+                                        child_ctx,
+                                        req_f.clone(),
+                                        edge_causal.clone(),
+                                    ));
+                                }
+                            }
+                        }
+                        FeatureValue::DepFeature {
+                            dep: dep_name,
+                            feature,
+                            weak,
+                        } => {
+                            let matching: Vec<(usize, SolverDep)> = spv
+                                .deps
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, d)| d.name == dep_name)
+                                .map(|(i, d)| (i, d.clone()))
+                                .collect();
+                            if matching.is_empty() {
+                                return Err(Conflict {
+                                    atoms: causal,
+                                    summary: format!(
+                                        "`{} {}` feature `{feat_name}` references missing dependency `{dep_name}`",
+                                        spv.name, spv.vers
+                                    ),
+                                });
+                            }
+                            for (dep_idx, dep) in matching {
+                                let Some((ck, cv)) = resolve_dep_target(&pk, pv, dep_idx, &dep)
+                                else {
+                                    continue;
+                                };
+                                let child_ctx = target_ctx(ctx, dep.kind);
+                                let mut edge_causal = causal.clone();
+                                if self.atom_level(&Atom::Pkg(pk.clone(), pv)) > 0 {
+                                    edge_causal.insert(Atom::Pkg(pk.clone(), pv));
+                                }
+                                if self.atom_level(&Atom::Pkg(ck.clone(), cv)) > 0 {
+                                    edge_causal.insert(Atom::Pkg(ck.clone(), cv));
+                                }
+                                if !weak {
+                                    if dep.optional {
+                                        if !active_pkg_ctx.contains_key(&(ck.clone(), child_ctx)) {
+                                            pkg_queue.push_back((
+                                                ck.clone(),
+                                                child_ctx,
+                                                edge_causal.clone(),
+                                            ));
+                                        }
+                                        let child_spv = self.pkg_ver(&ck, cv);
+                                        if dep.default_features
+                                            && child_spv.features.contains_key("default")
+                                        {
+                                            feat_queue.push_back((
+                                                ck.clone(),
+                                                child_ctx,
+                                                "default".to_string(),
+                                                edge_causal.clone(),
+                                            ));
+                                        }
+                                        for req_f in &dep.features {
+                                            feat_queue.push_back((
+                                                ck.clone(),
+                                                child_ctx,
+                                                req_f.clone(),
+                                                edge_causal.clone(),
+                                            ));
+                                        }
+                                    }
+                                    feat_queue.push_back((
+                                        ck,
+                                        child_ctx,
+                                        feature.clone(),
+                                        edge_causal,
+                                    ));
+                                } else {
+                                    pending_weak
+                                        .entry((ck.clone(), child_ctx))
+                                        .or_default()
+                                        .push((
+                                            dep.features.clone(),
+                                            dep.default_features,
+                                            feature.clone(),
+                                            edge_causal.clone(),
+                                        ));
+                                    if let Some(pkg_causal) =
+                                        active_pkg_ctx.get(&(ck.clone(), child_ctx))
+                                    {
+                                        let mut combined = edge_causal;
+                                        combined.extend(pkg_causal.iter().cloned());
+                                        let child_spv = self.pkg_ver(&ck, cv);
+                                        if dep.default_features
+                                            && child_spv.features.contains_key("default")
+                                        {
+                                            feat_queue.push_back((
+                                                ck.clone(),
+                                                child_ctx,
+                                                "default".to_string(),
+                                                combined.clone(),
+                                            ));
+                                        }
+                                        for req_f in &dep.features {
+                                            feat_queue.push_back((
+                                                ck.clone(),
+                                                child_ctx,
+                                                req_f.clone(),
+                                                combined.clone(),
+                                            ));
+                                        }
+                                        feat_queue.push_back((
+                                            ck,
+                                            child_ctx,
+                                            feature.clone(),
+                                            combined,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn solve(mut self, request: &ResolveRequest<'_>) -> Result<ResolveOutcome> {
+        // Seed pinned path packages at decision level 0.
+        let path_entries: Vec<(PkgKey, SolverPkgVer)> =
+            self.path_by_dir.values().cloned().collect();
+        for (pkg_key, spv) in &path_entries {
+            self.pkgs.insert(
+                pkg_key.clone(),
+                PkgState {
+                    allow_absent: false,
+                    allow_absent_reason: Some(self.root_reason()),
+                    versions: BTreeSet::from([0]),
+                    all_versions: BTreeSet::from([0]),
+                    pruned_reasons: BTreeMap::new(),
+                    assigned: None,
+                    assigned_level: 0,
+                    assigned_reason: Some(self.root_reason()),
+                },
+            );
+            if let Some(link) = &spv.links {
+                self.links_index
+                    .entry(link.clone())
+                    .or_default()
+                    .insert((pkg_key.clone(), 0));
+            }
+        }
+
+        // Prefetch all direct registry deps of path packages in bounded waves.
+        let initial_crates: Vec<String> = path_entries
+            .iter()
+            .flat_map(|(_, spv)| spv.deps.iter())
+            .filter(|d| d.path.is_none())
+            .map(|d| d.package.clone())
+            .collect();
+        self.prefetch_missing(&initial_crates)?;
+
+        loop {
+            match self.propagate()? {
+                Ok(()) => {}
+                Err(conflict) => {
+                    self.resolve_conflict(conflict)?;
+                    continue;
+                }
+            }
+            if let Some(decision) = self.pick_next_decision() {
+                if let Err(conflict) = self.push_decision(decision) {
+                    self.resolve_conflict(conflict)?;
+                }
+                continue;
+            }
+            // Candidate assignment reached: check features via least-fixpoint.
+            if let Err(feat_conflict) = self.check_features_fixpoint() {
+                self.resolve_conflict(feat_conflict)?;
+                continue;
+            }
+            break;
+        }
+
+        // Check for any resolved dependency targeting an alternate registry.
+        for (pkg_key, st) in &self.pkgs {
+            if !st.allow_absent
+                && let Some(ver_idx) = st.assigned
+                && let Some(err_msg) = self.alt_registry_errors.get(&(pkg_key.clone(), ver_idx))
+            {
+                return Err(Error::operational(
+                    "conformance.registry_unsupported",
+                    err_msg.clone(),
+                ));
+            }
+        }
+
+        self.build_outcome(request)
+    }
+
+    fn build_outcome(&self, request: &ResolveRequest<'_>) -> Result<ResolveOutcome> {
+        let mut packages = Vec::new();
+        let active_pkgs: Vec<(PkgKey, usize)> = self
+            .pkgs
+            .iter()
+            .filter_map(|(k, st)| {
+                if !st.allow_absent {
+                    st.assigned.map(|v| (k.clone(), v))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        for (pkg_key, ver_idx) in &active_pkgs {
+            let spv = self.pkg_ver(pkg_key, *ver_idx);
+            let source = match spv.source {
+                PkgSource::Path(_) => None,
+                PkgSource::Registry => Some(self.active_lock_source.clone()),
+            };
+            let mut dep_ids = BTreeSet::new();
+            for (dep_idx, dep) in spv.deps.iter().enumerate() {
+                let child_key_ver = if let Some(p) = &dep.path {
+                    let (ck, _) = &self.path_by_dir[p];
+                    self.pkgs[ck].assigned.map(|v| (ck.clone(), v))
+                } else {
+                    let slice = &self.crate_indices[&dep.package];
+                    let mut matching_buckets = BTreeSet::new();
+                    for ver in slice {
+                        if self.policy.version_permitted(&dep.package, ver)
+                            && dep.req.matches(&ver.vers)
+                            && (dep.optional || direct_features_exist(&ver.features, &dep.features))
+                        {
+                            matching_buckets.insert(CompatBucket::from_version(&ver.vers));
+                        }
+                    }
+                    let bucket = if matching_buckets.len() > 1 {
+                        let sel_key = SelKey {
+                            parent: pkg_key.clone(),
+                            parent_ver: *ver_idx,
+                            dep_idx,
+                        };
+                        self.sels[&sel_key].assigned
+                    } else {
+                        matching_buckets.into_iter().next()
+                    };
+                    bucket.and_then(|b| {
+                        let ck = PkgKey {
+                            name: dep.package.clone(),
+                            source: PkgSource::Registry,
+                            bucket: b,
+                        };
+                        self.pkgs
+                            .get(&ck)
+                            .and_then(|st| st.assigned.map(|v| (ck, v)))
+                    })
+                };
+                if let Some((ck, cv)) = child_key_ver {
+                    let cspv = self.pkg_ver(&ck, cv);
+                    let child_source = match cspv.source {
+                        PkgSource::Path(_) => None,
+                        PkgSource::Registry => Some(self.active_lock_source.clone()),
+                    };
+                    dep_ids.insert(PackageId {
+                        name: cspv.name.clone(),
+                        version: Some(cspv.vers.to_string()),
+                        source: child_source,
+                    });
+                }
+            }
+            packages.push(LockPackage {
+                name: spv.name.clone(),
+                version: spv.vers.clone(),
+                source,
+                checksum: spv.checksum.clone(),
+                dependencies: dep_ids.into_iter().collect(),
+                replace: None,
+            });
+        }
+
+        let (version, header_comments) = if !request.generate_fresh
+            && let Some(existing) = request.existing_lock
+        {
+            (existing.version, existing.header_comments.clone())
+        } else {
+            (LockVersion::V4, Vec::new())
+        };
+
+        let lock = CargoLock {
+            version,
+            packages,
+            patch_unused: Vec::new(),
+            metadata: None,
+            header_comments,
+        };
+        let resolved_crates = lock.packages.len();
+        Ok(ResolveOutcome {
+            lock,
+            resolved_crates,
+            resolver_version: self.policy.resolver_version,
+        })
+    }
+}
+
+fn direct_features_exist(
+    target_features: &BTreeMap<String, Vec<FeatureValue>>,
+    requested: &[String],
+) -> bool {
+    requested.iter().all(|raw| {
+        if let Some(dep_name) = raw.strip_prefix("dep:") {
+            // Check if any feature activates that dep or it exists as a key.
+            target_features.contains_key(dep_name)
+                || target_features
+                    .values()
+                    .flatten()
+                    .any(|v| matches!(v, FeatureValue::Dep(d) if d == dep_name))
+        } else if let Some((dep, _)) = raw.split_once('/') {
+            let dep = dep.strip_suffix('?').unwrap_or(dep);
+            target_features.contains_key(dep)
+                || target_features
+                    .values()
+                    .flatten()
+                    .any(|v| matches!(v, FeatureValue::Dep(d) if d == dep))
+        } else {
+            target_features.contains_key(raw)
+        }
+    })
+}
+
+/// Run Cargo-independent dependency resolution over a network-free [`IndexSource`].
+pub fn resolve(
+    request: &ResolveRequest<'_>,
+    index: &mut dyn IndexSource,
+) -> Result<ResolveOutcome> {
+    let resolver_version =
+        select_resolver_version(request.workspace, request.root_info, &request.path_packages)?;
+    let policy = Policy::build(request, resolver_version)?;
+    let solver = Solver::new(request, policy, index)?;
+    solver.solve(request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        build_manifest::{parse_build_manifest_with_root, parse_root},
+        manifest::{load_workspace, path_closure_manifests},
+    };
+
+    struct FakeIndex {
+        source: LockSource,
+        crates: BTreeMap<String, Vec<IndexCrateVersion>>,
+        prefetched: Vec<Vec<String>>,
+    }
+
+    impl FakeIndex {
+        fn new(source: LockSource) -> Self {
+            Self {
+                source,
+                crates: BTreeMap::new(),
+                prefetched: Vec::new(),
+            }
+        }
+
+        fn insert(&mut self, mut ver: IndexCrateVersion) {
+            // Add implicit optional features just like sparse index reader.
+            let named: BTreeSet<String> = ver
+                .features
+                .values()
+                .flatten()
+                .filter_map(|v| match v {
+                    FeatureValue::Dep(d) => Some(d.clone()),
+                    _ => None,
+                })
+                .collect();
+            for dep in &ver.deps {
+                if dep.optional
+                    && dep.kind != DepKind::Dev
+                    && !named.contains(&dep.name)
+                    && !ver.features.contains_key(&dep.name)
+                {
+                    ver.features
+                        .insert(dep.name.clone(), vec![FeatureValue::Dep(dep.name.clone())]);
+                }
+            }
+            let list = self.crates.entry(ver.name.clone()).or_default();
+            list.push(ver);
+            list.sort_by(|a, b| b.vers.cmp(&a.vers));
+        }
+    }
+
+    impl IndexSource for FakeIndex {
+        fn lock_source(&self) -> LockSource {
+            self.source.clone()
+        }
+
+        fn versions(&mut self, crate_name: &str) -> Result<&[IndexCrateVersion]> {
+            self.crates
+                .get(crate_name)
+                .map(Vec::as_slice)
+                .ok_or_else(|| {
+                    Error::operational(
+                        "registry.index_missing",
+                        format!("missing crate {crate_name}"),
+                    )
+                })
+        }
+
+        fn prefetch(&mut self, crate_names: &[String]) -> Result<()> {
+            if !crate_names.is_empty() {
+                self.prefetched.push(crate_names.to_vec());
+            }
+            Ok(())
+        }
+    }
+
+    fn mk_ver(name: &str, v: &str) -> IndexCrateVersion {
+        IndexCrateVersion {
+            name: name.to_string(),
+            vers: Version::parse(v).expect("ver"),
+            deps: Vec::new(),
+            cksum: "a".repeat(64),
+            features: BTreeMap::new(),
+            yanked: false,
+            links: None,
+            rust_version: None,
+        }
+    }
+
+    fn mk_dep(name: &str, req: &str) -> IndexDep {
+        IndexDep {
+            name: name.to_string(),
+            package: name.to_string(),
+            req: VersionReq::parse(req).expect("req"),
+            features: Vec::new(),
+            optional: false,
+            default_features: true,
+            target: None,
+            kind: DepKind::Normal,
+            registry: None,
+        }
+    }
+
+    fn load_test_ws(
+        dir: &Path,
+        root_toml: &str,
+        files: &[(&str, &str)],
+    ) -> (Workspace, RootInfo, Vec<BuildManifest>) {
+        std::fs::create_dir_all(dir).expect("mkdir");
+        std::fs::write(dir.join("Cargo.toml"), root_toml).expect("root toml");
+        for (rel, body) in files {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            std::fs::write(p, body).expect("write");
+        }
+        let host = Host::real();
+        let ws = load_workspace(&host, &dir.join("Cargo.toml")).expect("ws");
+        let root_info = parse_root(&host, &ws.manifest_path).expect("root info");
+        let closure = path_closure_manifests(&host, &ws).expect("closure");
+        let path_packages = closure
+            .into_iter()
+            .map(|(_, own_ws_root, m)| {
+                parse_build_manifest_with_root(&host, &m.path, Some(&own_ws_root))
+                    .expect("build manifest")
+            })
+            .collect();
+        (ws, root_info, path_packages)
+    }
+
+    #[test]
+    fn test_update_spec_parse() {
+        assert_eq!(
+            UpdateSpec::parse("serde").expect("bare"),
+            UpdateSpec {
+                name: "serde".to_string(),
+                version: None,
+            }
+        );
+        assert_eq!(
+            UpdateSpec::parse("serde@1.0.210").expect("@ver"),
+            UpdateSpec {
+                name: "serde".to_string(),
+                version: Some(Version::new(1, 0, 210)),
+            }
+        );
+        assert_eq!(
+            UpdateSpec::parse("serde:1.0.210").expect(":ver"),
+            UpdateSpec {
+                name: "serde".to_string(),
+                version: Some(Version::new(1, 0, 210)),
+            }
+        );
+        assert_eq!(
+            UpdateSpec::parse("").expect_err("empty").code,
+            "lock.bad_arg"
+        );
+        assert_eq!(
+            UpdateSpec::parse("serde@bad").expect_err("bad ver").code,
+            "lock.bad_arg"
+        );
+    }
+
+    #[test]
+    fn test_multi_bucket_backtracking_and_links_uniqueness() {
+        let dir = xqua_test_support::scratch("resolve-multibucket-links");
+        let (ws, root_info, path_packages) = load_test_ws(
+            &dir,
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nfoo = \">=1.0, <3.0\"\nbar = \"^1.0\"\n",
+            &[("src/lib.rs", "pub fn f() {}\n")],
+        );
+
+        let mut index = FakeIndex::new(LockSource::registry(
+            "https://github.com/rust-lang/crates.io-index",
+        ));
+        // foo 2.0.0 and 1.0.0 both claim links = "libfoo"; bar 1.1.0 requires foo ^2.0
+        // (wait: bar 1.1.0 requires non-existent or links collision, while bar 1.0.0 requires foo ^1.0).
+        // Because app requires foo >=1.0,<3.0, SelKey tries Major(2) first, then backjumps to Major(1)
+        // when bar 1.1.0 fails and bar 1.0.0 requires foo ^1.0 (which collides on links with foo 2.0.0!).
+        let mut foo2 = mk_ver("foo", "2.0.0");
+        foo2.links = Some("libfoo".to_string());
+        let mut foo1 = mk_ver("foo", "1.0.0");
+        foo1.links = Some("libfoo".to_string());
+        index.insert(foo2);
+        index.insert(foo1);
+
+        let mut bar11 = mk_ver("bar", "1.1.0");
+        bar11.deps.push(mk_dep("missing_dep", "^1.0"));
+        let mut bar10 = mk_ver("bar", "1.0.0");
+        bar10.deps.push(mk_dep("foo", "^1.0"));
+        index.insert(bar11);
+        index.insert(bar10);
+        index.crates.insert("missing_dep".to_string(), Vec::new());
+
+        let req = ResolveRequest {
+            workspace: &ws,
+            root_info: &root_info,
+            path_packages,
+            existing_lock: None,
+            generate_fresh: true,
+            update_specs: Vec::new(),
+            precise: None,
+            msrv_cap: None,
+        };
+        let outcome = resolve(&req, &mut index).expect("resolve multi-bucket");
+        assert_eq!(outcome.resolver_version, ResolverVersion::V2);
+        let foo_pkg = outcome
+            .lock
+            .packages
+            .iter()
+            .find(|p| p.name == "foo")
+            .expect("foo");
+        assert_eq!(foo_pkg.version, Version::new(1, 0, 0));
+        let bar_pkg = outcome
+            .lock
+            .packages
+            .iter()
+            .find(|p| p.name == "bar")
+            .expect("bar");
+        assert_eq!(bar_pkg.version, Version::new(1, 0, 0));
+    }
+
+    #[test]
+    fn test_resolver_v1_vs_v2_weak_dep_features_and_v3_msrv() {
+        // 1. V1 unifies Normal + Host so `b?/need` fires when `b` is Normal and `a` is Build;
+        // V2 isolates Normal vs Host so `b?/need` does NOT fire in Host, allowing b@1.0.0 (no `need`).
+        let dir_v1 = xqua_test_support::scratch("resolve-v1-weak");
+        let (ws1, ri1, pp1) = load_test_ws(
+            &dir_v1,
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2018\"\n\n\
+             [dependencies]\nb = \"^1.0\"\n\n\
+             [build-dependencies]\na = { version = \"^1.0\", features = [\"use_b\"] }\n",
+            &[("src/lib.rs", "pub fn f() {}\n")],
+        );
+        let dir_v2 = xqua_test_support::scratch("resolve-v2-weak");
+        let (ws2, ri2, pp2) = load_test_ws(
+            &dir_v2,
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nb = \"^1.0\"\n\n\
+             [build-dependencies]\na = { version = \"^1.0\", features = [\"use_b\"] }\n",
+            &[("src/lib.rs", "pub fn f() {}\n")],
+        );
+
+        let mut index = FakeIndex::new(LockSource::registry(
+            "https://github.com/rust-lang/crates.io-index",
+        ));
+        let mut a = mk_ver("a", "1.0.0");
+        let mut b_opt = mk_dep("b", "^1.0");
+        b_opt.optional = true;
+        a.deps.push(b_opt);
+        a.features.insert(
+            "use_b".to_string(),
+            vec![FeatureValue::DepFeature {
+                dep: "b".to_string(),
+                feature: "need".to_string(),
+                weak: true,
+            }],
+        );
+        index.insert(a);
+
+        // b@1.1.0 lacks `need`, b@1.0.0 has `need` (Wait: put `need` ONLY on 1.0.0 so V1 must pick 1.0.0 while V2 picks 1.1.0!).
+        let b11 = mk_ver("b", "1.1.0");
+        let mut b10 = mk_ver("b", "1.0.0");
+        b10.features.insert("need".to_string(), Vec::new());
+        index.insert(b11);
+        index.insert(b10);
+
+        let out1 = resolve(
+            &ResolveRequest {
+                workspace: &ws1,
+                root_info: &ri1,
+                path_packages: pp1,
+                existing_lock: None,
+                generate_fresh: true,
+                update_specs: Vec::new(),
+                precise: None,
+                msrv_cap: None,
+            },
+            &mut index,
+        )
+        .expect("v1 resolves");
+        assert_eq!(out1.resolver_version, ResolverVersion::V1);
+        assert_eq!(
+            out1.lock
+                .packages
+                .iter()
+                .find(|p| p.name == "b")
+                .expect("b")
+                .version,
+            Version::new(1, 0, 0)
+        );
+
+        let out2 = resolve(
+            &ResolveRequest {
+                workspace: &ws2,
+                root_info: &ri2,
+                path_packages: pp2,
+                existing_lock: None,
+                generate_fresh: true,
+                update_specs: Vec::new(),
+                precise: None,
+                msrv_cap: None,
+            },
+            &mut index,
+        )
+        .expect("v2 resolves");
+        assert_eq!(out2.resolver_version, ResolverVersion::V2);
+        assert_eq!(
+            out2.lock
+                .packages
+                .iter()
+                .find(|p| p.name == "b")
+                .expect("b")
+                .version,
+            Version::new(1, 1, 0)
+        );
+
+        // 2. V3 MSRV preference: edition 2024 selects V3 and picks 1.0.0 (MSRV 1.80) over 1.2.0 (MSRV 1.99).
+        let dir_v3 = xqua_test_support::scratch("resolve-v3-msrv");
+        let (ws3, ri3, pp3) = load_test_ws(
+            &dir_v3,
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.85\"\n\n\
+             [dependencies]\nmsrvpkg = \"^1.0\"\n",
+            &[("src/lib.rs", "pub fn f() {}\n")],
+        );
+        let mut m12 = mk_ver("msrvpkg", "1.2.0");
+        m12.rust_version = Some(Version::new(1, 99, 0));
+        let mut m10 = mk_ver("msrvpkg", "1.0.0");
+        m10.rust_version = Some(Version::new(1, 80, 0));
+        index.insert(m12);
+        index.insert(m10);
+
+        let out3 = resolve(
+            &ResolveRequest {
+                workspace: &ws3,
+                root_info: &ri3,
+                path_packages: pp3,
+                existing_lock: None,
+                generate_fresh: true,
+                update_specs: Vec::new(),
+                precise: None,
+                msrv_cap: Some(Version::new(1, 85, 0)),
+            },
+            &mut index,
+        )
+        .expect("v3 resolves");
+        assert_eq!(out3.resolver_version, ResolverVersion::V3);
+        assert_eq!(
+            out3.lock
+                .packages
+                .iter()
+                .find(|p| p.name == "msrvpkg")
+                .expect("msrvpkg")
+                .version,
+            Version::new(1, 0, 0)
+        );
+    }
+
+    #[test]
+    fn test_locked_update_precise_and_preflight_refusals() {
+        let dir = xqua_test_support::scratch("resolve-locked-precise-preflight");
+        let (ws, root_info, path_packages) = load_test_ws(
+            &dir,
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nleaf = \"^1.0\"\nstay = \"^1.0\"\n",
+            &[("src/lib.rs", "pub fn f() {}\n")],
+        );
+        let mut index = FakeIndex::new(LockSource::registry(
+            "https://github.com/rust-lang/crates.io-index",
+        ));
+        index.insert(mk_ver("leaf", "1.2.0"));
+        let mut leaf_yanked = mk_ver("leaf", "1.0.5");
+        leaf_yanked.yanked = true;
+        index.insert(leaf_yanked);
+
+        index.insert(mk_ver("stay", "1.5.0"));
+        let mut stay_yanked = mk_ver("stay", "1.0.0");
+        stay_yanked.yanked = true;
+        index.insert(stay_yanked);
+
+        let existing_lock = CargoLock {
+            version: LockVersion::V3,
+            packages: vec![
+                LockPackage {
+                    name: "app".to_string(),
+                    version: Version::new(0, 1, 0),
+                    source: None,
+                    checksum: None,
+                    dependencies: vec![
+                        PackageId {
+                            name: "leaf".to_string(),
+                            version: Some("1.2.0".to_string()),
+                            source: None,
+                        },
+                        PackageId {
+                            name: "stay".to_string(),
+                            version: Some("1.0.0".to_string()),
+                            source: None,
+                        },
+                    ],
+                    replace: None,
+                },
+                LockPackage {
+                    name: "leaf".to_string(),
+                    version: Version::new(1, 2, 0),
+                    source: Some(index.lock_source()),
+                    checksum: Some("a".repeat(64)),
+                    dependencies: Vec::new(),
+                    replace: None,
+                },
+                LockPackage {
+                    name: "stay".to_string(),
+                    version: Version::new(1, 0, 0),
+                    source: Some(index.lock_source()),
+                    checksum: Some("a".repeat(64)),
+                    dependencies: Vec::new(),
+                    replace: None,
+                },
+            ],
+            patch_unused: Vec::new(),
+            metadata: None,
+            header_comments: Vec::new(),
+        };
+
+        // `--precise 1.0.5` selects yanked leaf@1.0.5 while keeping locked yanked stay@1.0.0 and V3.
+        let out = resolve(
+            &ResolveRequest {
+                workspace: &ws,
+                root_info: &root_info,
+                path_packages: path_packages.clone(),
+                existing_lock: Some(&existing_lock),
+                generate_fresh: false,
+                update_specs: vec![UpdateSpec::parse("leaf").expect("spec")],
+                precise: Some(Version::new(1, 0, 5)),
+                msrv_cap: None,
+            },
+            &mut index,
+        )
+        .expect("precise update");
+        assert_eq!(out.lock.version, LockVersion::V3);
+        assert_eq!(
+            out.lock
+                .packages
+                .iter()
+                .find(|p| p.name == "leaf")
+                .expect("leaf")
+                .version,
+            Version::new(1, 0, 5)
+        );
+        assert_eq!(
+            out.lock
+                .packages
+                .iter()
+                .find(|p| p.name == "stay")
+                .expect("stay")
+                .version,
+            Version::new(1, 0, 0)
+        );
+
+        // Preflight refuses .cargo/config.toml [source.*] override.
+        let host = Host::real();
+        preflight_native_support(&host, &ws, Some(&existing_lock), false, None)
+            .expect("clean preflight");
+        std::fs::create_dir_all(dir.join(".cargo")).expect(".cargo");
+        std::fs::write(
+            dir.join(".cargo/config.toml"),
+            "[source.crates-io]\nreplace-with = \"vendored\"\n",
+        )
+        .expect("config");
+        let err = preflight_native_support(&host, &ws, Some(&existing_lock), false, None)
+            .expect_err("config override");
+        assert_eq!(err.code, "conformance.config_override_unsupported");
+    }
+
+    #[test]
+    fn test_alt_registry_in_index_dep_and_unresolvable_error() {
+        let dir = xqua_test_support::scratch("resolve-alt-reg-unsat");
+        let (ws, root_info, path_packages) = load_test_ws(
+            &dir,
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nalt = \"^1.0\"\n",
+            &[("src/lib.rs", "pub fn f() {}\n")],
+        );
+        let mut index = FakeIndex::new(LockSource::registry(
+            "https://github.com/rust-lang/crates.io-index",
+        ));
+        let mut alt = mk_ver("alt", "1.0.0");
+        let mut d = mk_dep("priv", "^1.0");
+        d.registry = Some("https://private.example.com/index".to_string());
+        alt.deps.push(d);
+        index.insert(alt);
+        index.insert(mk_ver("priv", "1.0.0"));
+
+        let err = resolve(
+            &ResolveRequest {
+                workspace: &ws,
+                root_info: &root_info,
+                path_packages: path_packages.clone(),
+                existing_lock: None,
+                generate_fresh: true,
+                update_specs: Vec::new(),
+                precise: None,
+                msrv_cap: None,
+            },
+            &mut index,
+        )
+        .expect_err("alt registry refused");
+        assert_eq!(err.code, "conformance.registry_unsupported");
+
+        // Unresolvable crate returns `lock.unresolvable`.
+        let dir2 = xqua_test_support::scratch("resolve-unsat");
+        let (ws2, ri2, pp2) = load_test_ws(
+            &dir2,
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nnope = \"^9.0\"\n",
+            &[("src/lib.rs", "pub fn f() {}\n")],
+        );
+        index.insert(mk_ver("nope", "1.0.0"));
+        let err = resolve(
+            &ResolveRequest {
+                workspace: &ws2,
+                root_info: &ri2,
+                path_packages: pp2,
+                existing_lock: None,
+                generate_fresh: true,
+                update_specs: Vec::new(),
+                precise: None,
+                msrv_cap: None,
+            },
+            &mut index,
+        )
+        .expect_err("unsat");
+        assert_eq!(err.code, "lock.unresolvable");
+
+        // Universal closure includes optional deps & member dev-deps, ignores non-member dev-deps,
+        // prefetches frontier crates, and passes CargoLock serialize + validate_lock.
+        let dir3 = xqua_test_support::scratch("resolve-universal-closure");
+        let ext_dir = dir3.join("ext");
+        std::fs::create_dir_all(ext_dir.join("src")).expect("ext");
+        std::fs::write(
+            ext_dir.join("Cargo.toml"),
+            "[package]\nname = \"ext\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nreg_opt = { version = \"^1.0\", optional = true }\n\
+             [dev-dependencies]\next_dev_only = \"^1.0\"\n",
+        )
+        .expect("ext toml");
+        std::fs::write(ext_dir.join("src/lib.rs"), "pub fn e() {}\n").expect("ext lib");
+        let ws3_dir = dir3.join("ws");
+        let (ws3, ri3, pp3) = load_test_ws(
+            &ws3_dir,
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\next = { path = \"../ext\" }\n\
+             [dev-dependencies]\nmem_dev = \"^1.0\"\n",
+            &[("src/lib.rs", "pub fn f() {}\n")],
+        );
+        index.insert(mk_ver("reg_opt", "1.0.0"));
+        index.insert(mk_ver("mem_dev", "1.0.0"));
+        index.insert(mk_ver("ext_dev_only", "1.0.0"));
+        index.prefetched.clear();
+
+        let out = resolve(
+            &ResolveRequest {
+                workspace: &ws3,
+                root_info: &ri3,
+                path_packages: pp3,
+                existing_lock: None,
+                generate_fresh: true,
+                update_specs: Vec::new(),
+                precise: None,
+                msrv_cap: None,
+            },
+            &mut index,
+        )
+        .expect("universal closure");
+        assert!(!index.prefetched.is_empty(), "prefetch must be invoked");
+        let names: BTreeSet<&str> = out.lock.packages.iter().map(|p| p.name.as_str()).collect();
+        assert!(names.contains("app"));
+        assert!(names.contains("ext"));
+        assert!(names.contains("reg_opt"));
+        assert!(names.contains("mem_dev"));
+        assert!(!names.contains("ext_dev_only"));
+
+        let serialized = out.lock.serialize().expect("serialize");
+        let reparsed = CargoLock::parse(serialized.as_bytes()).expect("reparse");
+        ws3.validate_lock(&Host::real(), &reparsed)
+            .expect("validate_lock");
+    }
+}

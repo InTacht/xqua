@@ -546,4 +546,15 @@ fn test_dag_allowlist_rejects_new_edges() {
             "xqua-prove -> {forbidden} is refused"
         );
     }
+    // xqua-eco-rust stays network-free and simulation-free (no ureq, xqua-fetch, remote, or sim).
+    for forbidden in ["ureq", "xqua-fetch", "xqua-remote", "xqua-os-sim"] {
+        assert!(
+            check_crate(
+                "xqua-eco-rust",
+                &format!("[dependencies]\n{forbidden} = {{ workspace = true }}\n")
+            )
+            .is_err(),
+            "xqua-eco-rust -> {forbidden} is refused"
+        );
+    }
 }

@@ -288,7 +288,7 @@ jobs:
       - name: Test portable native engine CLI
         if: needs.changes.outputs.rust == 'true'
         shell: bash
-        run: xqua test -p xqua-cli --read-patch off --test init --test engine_portable --test exec --test sandbox --test readpatch --test daemon_autostart --test remote_cas --test remote_exec --test test_cache --test prove
+        run: xqua test -p xqua-cli --read-patch off --test init --test engine_portable --test exec --test sandbox --test readpatch --test daemon_autostart --test remote_cas --test remote_exec --test test_cache --test prove --test lock_update --test shim
       - name: Simulation smoke
         if: needs.changes.outputs.rust == 'true'
         shell: bash

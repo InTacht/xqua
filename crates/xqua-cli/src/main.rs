@@ -36,6 +36,7 @@ mod repo;
 mod run;
 mod server;
 mod session;
+mod shim;
 mod store;
 mod task;
 mod toolchain;
@@ -136,6 +137,8 @@ enum Cmd {
     Remote(remote::RemoteArgs),
     /// Run the self-hostable HTTP/1.1 or `--stdio` remote CAS server.
     Server(server::ServerArgs),
+    /// Install, uninstall, or inspect the transparent `cargo` multi-call shim.
+    Shim(shim::ShimArgs),
     /// Unified fuzz, DST simulation, and Lean 4 / Rust formal verification (`xqua prove`).
     Prove(prove::ProveArgs),
     /// Deterministic campaign runner (`xqua sim --suite qa|integration|security|all`).
@@ -146,7 +149,10 @@ enum Cmd {
     Sim(xqua_sim::cli::SimArgs),
 }
 
+const XQUA_SHIM_BINARY_MARKER: &[u8] = b"XQUA_MULTICALL_SHIM_V1_SENTINEL";
+
 fn main() -> anyhow::Result<()> {
+    std::hint::black_box(XQUA_SHIM_BINARY_MARKER);
     // Hidden mode: this process was re-executed as an action supervisor.
     xqua_os::run_supervisor_if_requested();
     // Hidden mode: this process was re-executed as the local scheduler daemon.
@@ -156,9 +162,14 @@ fn main() -> anyhow::Result<()> {
     {
         std::process::exit(xqua_daemon::serve());
     }
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(arg0) = raw.first()
+        && shim::is_cargo_invocation(arg0)
+    {
+        shim::dispatch_cargo_shim(&raw);
+    }
     // The bridge subcommands pass their argv to cargo unchanged, including a
     // literal `--`, so they are split before clap sees them.
-    let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Some(bridge) = build::split_argv(&raw) {
         run_bridge_cli(&bridge);
     }
@@ -671,6 +682,21 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Cmd::Shim(args) => {
+            let json = args.json();
+            let command = args.command();
+            let host = Host::real();
+            let result = match &args.cmd {
+                shim::ShimCmd::Status { .. } => {
+                    resolve_home(&host, timeout_ns).and_then(|home| shim::run(&home, &host, &args))
+                }
+                shim::ShimCmd::Install { .. } | shim::ShimCmd::Uninstall { .. } => {
+                    open_home(&host, timeout_ns).and_then(|home| shim::run(&home, &host, &args))
+                }
+            };
+            output::finish(command, json, result);
+            Ok(())
+        }
         Cmd::Prove(args) => {
             let json = args.json;
             let host = Host::real();
@@ -739,148 +765,8 @@ fn run_bridge_cli(bridge: &build::BridgeCli) -> ! {
         Ok((data, exit)) => {
             if bridge.json {
                 output::print_data(&command, exit == 0, data);
-            } else if data
-                .get("affected")
-                .and_then(|a| a.get("skipped_all"))
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-            {
-                let quiet = build::is_quiet_argv(&bridge.argv);
-                if !(quiet && exit == 0) {
-                    eprintln!("affected: 0 targets (nothing to {command})");
-                    print_why_rerun(&data);
-                }
-            } else if let Some(entries) = data.get("entries").and_then(serde_json::Value::as_array)
-            {
-                let ws_key = data
-                    .get("workspace_key")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
-                if entries.is_empty() {
-                    println!("quarantine: 0 entries (workspace_key={ws_key})");
-                } else {
-                    for entry in entries {
-                        let suite_id = entry
-                            .get("suite_id")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("");
-                        let state = entry
-                            .get("state")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("");
-                        let pinned = entry
-                            .get("pinned")
-                            .and_then(serde_json::Value::as_bool)
-                            .unwrap_or(false);
-                        let flake_count = entry
-                            .get("flake_count")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(0);
-                        let reason = entry
-                            .get("reason")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("-");
-                        println!(
-                            "{suite_id} state={state} pinned={pinned} flake_count={flake_count} reason={reason}"
-                        );
-                    }
-                }
-            } else if let Some(cleared) = data.get("cleared").and_then(serde_json::Value::as_array)
-            {
-                let target = data
-                    .get("target")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
-                let cleared_names: Vec<&str> = cleared
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .collect();
-                let pinned_names: Vec<&str> = data
-                    .get("pinned_unchanged")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
-                    .unwrap_or_default();
-                let cleared_str = if cleared_names.is_empty() {
-                    "none".to_string()
-                } else {
-                    cleared_names.join(",")
-                };
-                let pinned_str = if pinned_names.is_empty() {
-                    "none".to_string()
-                } else {
-                    pinned_names.join(",")
-                };
-                println!(
-                    "quarantine-clear target={target} cleared={cleared_str} pinned_unchanged={pinned_str}"
-                );
-            } else if data["engine"] == "native" {
-                let quiet = build::is_quiet_argv(&bridge.argv);
-                if !(quiet && exit == 0) {
-                    eprintln!(
-                        "exit={exit} enginekey={} units={} executed={} fresh={} racy={}",
-                        data["enginekey"].as_str().unwrap_or(""),
-                        data["units"],
-                        data["executed"],
-                        data["fresh"],
-                        data["racy"]
-                    );
-                    print_why_rerun(&data);
-                    if let Some(tests) = data.get("tests").and_then(serde_json::Value::as_object) {
-                        let suites = tests.get("suites").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let passed = tests.get("passed").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let failed = tests.get("failed").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let ignored = tests.get("ignored").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let doc_passed = tests
-                            .get("doctests_passed")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        let doc_failed = tests
-                            .get("doctests_failed")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        let no_run = tests
-                            .get("no_run")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        let suites_replayed = tests
-                            .get("suites_replayed")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        let suites_pruned = tests
-                            .get("suites_pruned")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        let suites_quarantined = tests
-                            .get("suites_quarantined")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        if no_run {
-                            eprintln!("tests: no-run (0 suites executed)");
-                        } else {
-                            let mut line = format!(
-                                "tests: suites={suites} passed={passed} failed={failed} ignored={ignored} doctests={doc_passed}/{}",
-                                doc_passed + doc_failed
-                            );
-                            if suites_replayed > 0 {
-                                line.push_str(&format!(" replayed={suites_replayed}"));
-                            }
-                            if suites_pruned > 0 {
-                                line.push_str(&format!(" pruned={suites_pruned}"));
-                            }
-                            if suites_quarantined > 0 {
-                                line.push_str(&format!(" quarantined={suites_quarantined}"));
-                            }
-                            eprintln!("{line}");
-                        }
-                    }
-                }
             } else {
-                eprintln!(
-                    "exit={exit} key={} buildkey={} vendor_id={}",
-                    data["key"].as_str().unwrap_or(""),
-                    data["buildkey"].as_str().unwrap_or(""),
-                    data["vendor_id"].as_str().unwrap_or("")
-                );
+                print_bridge_human_summary(bridge, &data, exit);
             }
             std::process::exit(exit);
         }
@@ -888,6 +774,155 @@ fn run_bridge_cli(bridge: &build::BridgeCli) -> ! {
             output::finish(&command, bridge.json, Err(error));
             std::process::exit(1);
         }
+    }
+}
+
+pub(crate) fn print_bridge_human_summary(
+    bridge: &build::BridgeCli,
+    data: &serde_json::Value,
+    exit: i32,
+) {
+    let command = bridge.argv.get(1).map(String::as_str).unwrap_or("");
+    if data
+        .get("affected")
+        .and_then(|a| a.get("skipped_all"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        let quiet = build::is_quiet_argv(&bridge.argv);
+        if !(quiet && exit == 0) {
+            eprintln!("affected: 0 targets (nothing to {command})");
+            print_why_rerun(data);
+        }
+    } else if let Some(entries) = data.get("entries").and_then(serde_json::Value::as_array) {
+        let ws_key = data
+            .get("workspace_key")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if entries.is_empty() {
+            println!("quarantine: 0 entries (workspace_key={ws_key})");
+        } else {
+            for entry in entries {
+                let suite_id = entry
+                    .get("suite_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let state = entry
+                    .get("state")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let pinned = entry
+                    .get("pinned")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let flake_count = entry
+                    .get("flake_count")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let reason = entry
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("-");
+                println!(
+                    "{suite_id} state={state} pinned={pinned} flake_count={flake_count} reason={reason}"
+                );
+            }
+        }
+    } else if let Some(cleared) = data.get("cleared").and_then(serde_json::Value::as_array) {
+        let target = data
+            .get("target")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let cleared_names: Vec<&str> = cleared
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        let pinned_names: Vec<&str> = data
+            .get("pinned_unchanged")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
+            .unwrap_or_default();
+        let cleared_str = if cleared_names.is_empty() {
+            "none".to_string()
+        } else {
+            cleared_names.join(",")
+        };
+        let pinned_str = if pinned_names.is_empty() {
+            "none".to_string()
+        } else {
+            pinned_names.join(",")
+        };
+        println!(
+            "quarantine-clear target={target} cleared={cleared_str} pinned_unchanged={pinned_str}"
+        );
+    } else if data["engine"] == "native" {
+        let quiet = build::is_quiet_argv(&bridge.argv);
+        if !(quiet && exit == 0) {
+            eprintln!(
+                "exit={exit} enginekey={} units={} executed={} fresh={} racy={}",
+                data["enginekey"].as_str().unwrap_or(""),
+                data["units"],
+                data["executed"],
+                data["fresh"],
+                data["racy"]
+            );
+            print_why_rerun(data);
+            if let Some(tests) = data.get("tests").and_then(serde_json::Value::as_object) {
+                let suites = tests.get("suites").and_then(|v| v.as_u64()).unwrap_or(0);
+                let passed = tests.get("passed").and_then(|v| v.as_u64()).unwrap_or(0);
+                let failed = tests.get("failed").and_then(|v| v.as_u64()).unwrap_or(0);
+                let ignored = tests.get("ignored").and_then(|v| v.as_u64()).unwrap_or(0);
+                let doc_passed = tests
+                    .get("doctests_passed")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let doc_failed = tests
+                    .get("doctests_failed")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let no_run = tests
+                    .get("no_run")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let suites_replayed = tests
+                    .get("suites_replayed")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let suites_pruned = tests
+                    .get("suites_pruned")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let suites_quarantined = tests
+                    .get("suites_quarantined")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                if no_run {
+                    eprintln!("tests: no-run (0 suites executed)");
+                } else {
+                    let mut line = format!(
+                        "tests: suites={suites} passed={passed} failed={failed} ignored={ignored} doctests={doc_passed}/{}",
+                        doc_passed + doc_failed
+                    );
+                    if suites_replayed > 0 {
+                        line.push_str(&format!(" replayed={suites_replayed}"));
+                    }
+                    if suites_pruned > 0 {
+                        line.push_str(&format!(" pruned={suites_pruned}"));
+                    }
+                    if suites_quarantined > 0 {
+                        line.push_str(&format!(" quarantined={suites_quarantined}"));
+                    }
+                    eprintln!("{line}");
+                }
+            }
+        }
+    } else {
+        eprintln!(
+            "exit={exit} key={} buildkey={} vendor_id={}",
+            data["key"].as_str().unwrap_or(""),
+            data["buildkey"].as_str().unwrap_or(""),
+            data["vendor_id"].as_str().unwrap_or("")
+        );
     }
 }
 
@@ -925,14 +960,14 @@ fn print_why_rerun(data: &serde_json::Value) {
     }
 }
 
-fn resolve_home(host: &Host<'_>, timeout_ns: u64) -> xqua_os::Result<Home> {
+pub(crate) fn resolve_home(host: &Host<'_>, timeout_ns: u64) -> xqua_os::Result<Home> {
     let deadline = Some(host.clock.mono_ns().saturating_add(timeout_ns));
     Ok(Home::resolve(&RealEnv, host)?
         .with_lock_deadline(deadline)
         .with_lock_timeout(Some(timeout_ns)))
 }
 
-fn open_home(host: &Host<'_>, timeout_ns: u64) -> xqua_os::Result<Home> {
+pub(crate) fn open_home(host: &Host<'_>, timeout_ns: u64) -> xqua_os::Result<Home> {
     let deadline = Some(host.clock.mono_ns().saturating_add(timeout_ns));
     let home = resolve_home(host, timeout_ns)?;
     home.ensure_with(host, deadline, Some(&xqua_record::JournalUpgrade))?;

@@ -342,9 +342,10 @@ pub fn resolve_tool_in_env(
     path: &str,
     declared_env: &BTreeMap<String, String>,
 ) -> Result<ToolId> {
-    let located = which(invoked, path).ok_or_else(|| {
-        Error::operational("tool.unresolved", format!("{invoked} is not on PATH"))
-    })?;
+    let located = which_filtered(invoked, path, |candidate| {
+        invoked != "cargo" || !xqua_os::is_xqua_shim_binary(candidate)
+    })
+    .ok_or_else(|| Error::operational("tool.unresolved", format!("{invoked} is not on PATH")))?;
     let real = std::fs::canonicalize(&located).unwrap_or_else(|_| located.clone());
 
     if RUSTUP_PROXIED_TOOLS.contains(&invoked) && is_rustup_proxy(&real) {
@@ -475,15 +476,26 @@ fn version_output(invoked: &str, tool_path: &Path) -> Result<(Vec<u8>, Vec<u8>)>
     };
     let mut cmd = Command::new(tool_path);
     cmd.args(args);
+    if invoked == "cargo" {
+        cmd.env("XQUA_SHIM_BYPASS", "1");
+    }
     let output = xqua_os::spawn_probe(&mut cmd).map_err(|e| Error::from_io("tool.version", e))?;
     Ok((output.stdout, output.stderr))
 }
 
 /// Find `name` on `path`. A name containing a separator is used as given.
 pub fn which(name: &str, path: &str) -> Option<PathBuf> {
+    which_filtered(name, path, |_| true)
+}
+
+fn which_filtered(
+    name: &str,
+    path: &str,
+    mut accept: impl FnMut(&Path) -> bool,
+) -> Option<PathBuf> {
     if name.contains('/') || name.contains('\\') {
         let candidate = PathBuf::from(name);
-        return is_executable(&candidate).then_some(candidate);
+        return (is_executable(&candidate) && accept(&candidate)).then_some(candidate);
     }
     let separator = if cfg!(windows) { ';' } else { ':' };
     for dir in path.split(separator) {
@@ -491,14 +503,14 @@ pub fn which(name: &str, path: &str) -> Option<PathBuf> {
             continue;
         }
         let candidate = Path::new(dir).join(name);
-        if is_executable(&candidate) {
+        if is_executable(&candidate) && accept(&candidate) {
             return Some(candidate);
         }
         #[cfg(windows)]
         {
             for ext in ["exe", "cmd", "bat", "com"] {
                 let with_ext = Path::new(dir).join(format!("{name}.{ext}"));
-                if is_executable(&with_ext) {
+                if is_executable(&with_ext) && accept(&with_ext) {
                     return Some(with_ext);
                 }
             }
@@ -519,5 +531,55 @@ fn is_executable(path: &Path) -> bool {
     #[cfg(not(unix))]
     {
         meta.is_file()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_tool, version_output};
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_cargo_skips_shim_and_version_output_sets_bypass() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = xqua_test_support::scratch("action-shim-filter");
+        let shim_dir = dir.join("shim-bin");
+        let real_dir = dir.join("real-bin");
+        std::fs::create_dir_all(&shim_dir).expect("shim dir");
+        std::fs::create_dir_all(&real_dir).expect("real dir");
+
+        let shim_cargo = shim_dir.join("cargo");
+        let mut shim_bytes = b"#!/bin/sh\n# ".to_vec();
+        shim_bytes.extend_from_slice(xqua_os::XQUA_SHIM_MARKER_PREFIX);
+        shim_bytes.extend_from_slice(xqua_os::XQUA_SHIM_MARKER_SUFFIX);
+        shim_bytes.extend_from_slice(b"\nexit 99\n");
+        std::fs::write(&shim_cargo, &shim_bytes).expect("write shim");
+        std::fs::set_permissions(&shim_cargo, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod shim");
+
+        let real_cargo = real_dir.join("cargo");
+        std::fs::write(
+            &real_cargo,
+            "#!/bin/sh\nprintf 'bypass=%s\\n' \"$XQUA_SHIM_BYPASS\"\n",
+        )
+        .expect("write real cargo");
+        std::fs::set_permissions(&real_cargo, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod real");
+
+        let path = format!("{}:{}", shim_dir.display(), real_dir.display());
+        let resolved = resolve_tool("cargo", &path).expect("resolves real cargo past shim");
+        assert_eq!(
+            resolved.tool_path,
+            std::fs::canonicalize(&real_cargo).expect("canonical real cargo")
+        );
+
+        let (stdout, _) = version_output("cargo", &real_cargo).expect("version output");
+        assert_eq!(stdout, b"bypass=1\n");
+
+        let shim_only_path = shim_dir.to_string_lossy().into_owned();
+        let err = resolve_tool("cargo", &shim_only_path)
+            .expect_err("shim-only PATH must fail with tool.unresolved");
+        assert_eq!(err.code, "tool.unresolved");
     }
 }
