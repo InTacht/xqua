@@ -39,7 +39,10 @@ fn xqua(home: &Path, cwd: &Path, args: &[&str]) -> Output {
         .current_dir(cwd)
         .args(args)
         .env("XQUA_HOME", home)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env_remove("XQUA_IN_ACTION")
@@ -134,7 +137,15 @@ fn compile_stub(dir: &Path) -> Vec<u8> {
         .status()
         .expect("rustc");
     assert!(status.success(), "rustc stub failed");
-    fs::read(&out).expect("stub bytes")
+    let bytes = fs::read(&out).expect("stub bytes");
+    // `lib/tsc.exe` is executed as a Windows image. A shell script at that
+    // path cannot start. `MZ` is the PE DOS header.
+    #[cfg(windows)]
+    assert!(
+        bytes.starts_with(b"MZ"),
+        "windows tsgo fixture must be a PE executable"
+    );
+    bytes
 }
 
 fn make_tgz(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {

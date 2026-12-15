@@ -197,9 +197,8 @@ pub fn resolve_locked_js_tool(
         }
         path
     } else if spec.source == "path" {
-        let exe = std::env::consts::EXE_SUFFIX;
         let tc_dir = js_toolchain_dir(home_root, spec);
-        let in_home = tc_dir.join("bin").join(format!("{}{}", spec.tool, exe));
+        let in_home = first_tool_file(host, &tc_dir.join("bin"), &spec.tool);
         let in_pkg = if spec.tool == "tsgo" {
             tsgo_npm_package_for_host(&spec.host)
                 .ok()
@@ -207,8 +206,8 @@ pub fn resolve_locked_js_tool(
         } else {
             None
         };
-        if host.fs.metadata(&in_home).is_ok_and(|m| !m.is_dir) {
-            in_home
+        if let Some(path) = in_home {
+            path
         } else if let Some(p) = in_pkg.filter(|p| host.fs.metadata(p).is_ok_and(|m| !m.is_dir)) {
             p
         } else if let Some(on_path) = which_on_path(&spec.tool) {
@@ -281,19 +280,50 @@ fn looks_like_semver_prefix(s: &str) -> bool {
         && min.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// File names tried, in order, for a tool stem.
+///
+/// Unix tools are extensionless. Windows JS tools are real PE binaries
+/// (`.exe`) or batch shims (`.cmd`, then `.bat`). `xqua-os` runs `.cmd` and
+/// `.bat` through `cmd.exe`.
+fn tool_file_names(name: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") {
+            vec![name.to_string()]
+        } else {
+            vec![
+                format!("{name}.exe"),
+                format!("{name}.cmd"),
+                format!("{name}.bat"),
+            ]
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        vec![name.to_string()]
+    }
+}
+
+fn is_installed_file(host: &Host<'_>, path: &Path) -> bool {
+    host.fs.metadata(path).is_ok_and(|m| !m.is_dir)
+}
+
+fn first_tool_file(host: &Host<'_>, dir: &Path, tool: &str) -> Option<PathBuf> {
+    tool_file_names(tool)
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find(|path| is_installed_file(host, path))
+}
+
 fn which_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    let exe = std::env::consts::EXE_SUFFIX;
-    let exe_name = format!("{name}{exe}");
+    let names = tool_file_names(name);
     for dir in std::env::split_paths(&path) {
-        let candidate = dir.join(&exe_name);
-        if candidate.is_file() && !is_xqua_shim_binary(&candidate) {
-            return Some(candidate);
-        }
-        if !exe.is_empty() {
-            let bare = dir.join(name);
-            if bare.is_file() && !is_xqua_shim_binary(&bare) {
-                return Some(bare);
+        for file_name in &names {
+            let candidate = dir.join(file_name);
+            if candidate.is_file() && !is_xqua_shim_binary(&candidate) {
+                return Some(candidate);
             }
         }
     }
@@ -368,6 +398,61 @@ mod tests {
                 .code,
             "toolchain.mismatch"
         );
+    }
+
+    #[test]
+    fn test_resolve_path_source_uses_platform_tool_filename() {
+        let dir = xqua_test_support::scratch("eco-js-path-tool");
+        let host = Host::real();
+        let body: &[u8] = if cfg!(windows) {
+            b"@echo off\r\necho Version 1.0.0\r\n"
+        } else {
+            b"#!/bin/sh\necho Version 1.0.0\n"
+        };
+        let bin_tmp = dir.join("tmp-bin");
+        std::fs::write(&bin_tmp, body).expect("write");
+        let bin_hash = hash_tool_binary(&host, &bin_tmp).expect("hash");
+        let spec = JsToolchainSpec {
+            tool: "node".to_string(),
+            host: "test-host".to_string(),
+            version: "1.0.0".to_string(),
+            source: "path".to_string(),
+            binary_hash: bin_hash,
+            npm_package: None,
+            integrity: None,
+            registry: None,
+        };
+        let bin_dir = js_toolchain_dir(&dir, &spec).join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("mkdir");
+        let file_name = if cfg!(windows) { "node.cmd" } else { "node" };
+        let installed = bin_dir.join(file_name);
+        std::fs::write(&installed, body).expect("install");
+
+        let resolved = resolve_locked_js_tool(&host, &dir, &spec).expect("resolve");
+        assert_eq!(resolved, installed);
+
+        #[cfg(windows)]
+        {
+            let exe = bin_dir.join("node.exe");
+            std::fs::write(&exe, b"MZ-preferred").expect("exe");
+            let exe_hash = hash_tool_binary(&host, &exe).expect("exe hash");
+            let exe_spec = JsToolchainSpec {
+                binary_hash: exe_hash,
+                ..spec.clone()
+            };
+            assert_eq!(
+                resolve_locked_js_tool(&host, &dir, &exe_spec).expect("exe wins"),
+                exe
+            );
+            std::fs::remove_file(&exe).expect("rm exe");
+            std::fs::remove_file(&installed).expect("rm cmd");
+            let bat = bin_dir.join("node.bat");
+            std::fs::write(&bat, body).expect("bat");
+            assert_eq!(
+                resolve_locked_js_tool(&host, &dir, &spec).expect("bat"),
+                bat
+            );
+        }
     }
 
     #[test]

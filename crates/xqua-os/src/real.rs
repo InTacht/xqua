@@ -111,7 +111,12 @@ impl Fs for RealFs {
         fs::read_link(p)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn read_link(&self, p: &Path) -> io::Result<PathBuf> {
+        fs::read_link(p)
+    }
+
+    #[cfg(all(not(unix), not(windows)))]
     fn read_link(&self, _p: &Path) -> io::Result<PathBuf> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -124,7 +129,12 @@ impl Fs for RealFs {
         std::os::unix::fs::symlink(target, link)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn create_symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+
+    #[cfg(all(not(unix), not(windows)))]
     fn create_symlink(&self, _target: &Path, _link: &Path) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,

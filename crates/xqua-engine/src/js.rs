@@ -1742,11 +1742,17 @@ mod tests {
         let shadow = prepared.shadow_ws();
         assert!(host.fs.is_symlink(&shadow.join("package.json")).unwrap());
         assert!(host.fs.is_symlink(&shadow.join("node_modules")).unwrap());
-        let linked = host.fs.read_link(&shadow.join("src")).unwrap();
+        let linked =
+            xqua_os::simplify_windows_verbatim(host.fs.read_link(&shadow.join("src")).unwrap());
         assert_eq!(linked, ws.join("src"));
         let shim = prepared.nm_dir().join("node_modules/.bin/left-pad");
         let shim_text = String::from_utf8(host.fs.read(&shim).unwrap()).unwrap();
-        assert!(shim_text.contains("../left-pad/bin/left-pad.js"));
+        let rel = if cfg!(windows) {
+            "..\\left-pad\\bin\\left-pad.js"
+        } else {
+            "../left-pad/bin/left-pad.js"
+        };
+        assert!(shim_text.contains(rel), "shim missing {rel}: {shim_text}");
         #[cfg(unix)]
         {
             let mode = host.fs.file_mode(&shim).unwrap().unwrap() & 0o777;
@@ -1984,7 +1990,14 @@ mod tests {
     }
 
     fn install_tools(host: &Host<'_>, home: &Home) -> String {
-        let body = b"#!/bin/sh\necho 'src/app.ts(2,1): error TS2322: bad'\nexit 1\n";
+        // Unix: a `#!/bin/sh` script. Windows: a `.cmd` batch file. `(` and `)`
+        // are caret-escaped so cmd.exe does not treat them as a block; the
+        // carets are not part of the echoed diagnostic line.
+        let body: &[u8] = if cfg!(windows) {
+            b"@echo off\r\necho src/app.ts^(2,1^): error TS2322: bad\r\nexit /b 1\r\n"
+        } else {
+            b"#!/bin/sh\necho 'src/app.ts(2,1): error TS2322: bad'\nexit 1\n"
+        };
         let tmp = home.path("build/js/tmp").join("tool-body");
         host.fs.create_dir_all(tmp.parent().unwrap()).unwrap();
         if host.fs.metadata(&tmp).is_ok() {
@@ -2005,7 +2018,12 @@ mod tests {
             };
             let bin_dir = js_toolchain_dir(home.root(), &spec).join("bin");
             host.fs.create_dir_all(&bin_dir).unwrap();
-            let dest = bin_dir.join(tool);
+            let file_name = if cfg!(windows) {
+                format!("{tool}.cmd")
+            } else {
+                tool.to_string()
+            };
+            let dest = bin_dir.join(file_name);
             if host.fs.metadata(&dest).is_ok() {
                 host.fs.remove_file(&dest).unwrap();
             }

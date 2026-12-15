@@ -848,6 +848,26 @@ fn js_tool_names(js: bool, tsgo: bool, tool: Option<&str>) -> Result<Vec<String>
     ))
 }
 
+fn staged_js_tool_file_name(tool: &str, bin: &Path) -> String {
+    #[cfg(windows)]
+    {
+        let ext = bin
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase());
+        match ext.as_deref() {
+            Some("cmd") => format!("{tool}.cmd"),
+            Some("bat") => format!("{tool}.bat"),
+            _ => format!("{tool}.exe"),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = bin;
+        tool.to_string()
+    }
+}
+
 fn stage_js_tool(
     home: &Home,
     host: &Host<'_>,
@@ -878,7 +898,7 @@ fn stage_js_tool(
     host.fs
         .create_dir_all(&dest_dir)
         .map_err(|e| Error::from_io("toolchain.install", e))?;
-    let dest = dest_dir.join(format!("{}{}", tool, std::env::consts::EXE_SUFFIX));
+    let dest = dest_dir.join(staged_js_tool_file_name(tool, bin));
     xqua_os::atomic_write(
         host.fs,
         &home.cas_tmp(),
