@@ -19,6 +19,7 @@ mod flags;
 mod gc;
 mod generations;
 mod graph;
+pub mod js;
 mod keys;
 mod lints;
 pub mod metadata;
@@ -49,6 +50,10 @@ pub use exec::{
 pub use fix::{FixOptions, FixReport, MAX_FIX_ITERATIONS, run_fix};
 pub use gc::{CleanAreaReport, CleanOptions, CleanReport, CleanScope, clean, preflight_gc};
 pub use graph::UnitGraph;
+pub use js::{
+    JsMode, JsOwnerRecord, JsPrepared, JsReadPatch, JsRun, JsRunOptions, JsUnitReport, js_nm_key,
+    prepare_js, run_js,
+};
 pub use metadata::{MetadataMode, MetadataOptions, run_metadata};
 pub use plan::{
     EnginePlan, RootBin, TestPolicyConfig, UpliftedArtifact, enginekey, enginekey_for_workspace,

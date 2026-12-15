@@ -60,7 +60,7 @@ pub use real::{
 };
 pub use sandbox::{
     SandboxBackend, SandboxMode, SandboxPolicy, SandboxStatus, dev_null, is_enforced_sandbox_label,
-    system_optional_ro, toolchain_link_root, toolchain_root,
+    js_nm_root, js_store_root, system_optional_ro, toolchain_link_root, toolchain_root,
 };
 pub use seam::{
     Clock, DirEntry, Failpoints, Fault, FileMode, Fs, FsKind, Host, LockHandle, LockMode, Meta,

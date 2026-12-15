@@ -33,6 +33,14 @@
 - Rank `22` (`state/xqua-lock.lock`) serializes `xqua.lock` read-modify-write and re-probes after writing (`toolchain.path_changed` retry). `--locked` refuses missing or mismatched pins (`toolchain.pin_missing`, `toolchain.pin_stale`).
 - **Lean 4 toolchain pinning (`[[toolchain.lean]]`)**: `xqua toolchain resolve --lean [--channel <C>] [--lake-dir <DIR>] [--locked]` and `xqua toolchain show --lean` discover `lean` and `lake` (via `elan which` or `PATH`), hash both executables (`DOMAIN_TOOL`) and `<toolchain>/lib/lean` (`xqua/lean-lib/v1`), and record `[[toolchain.lean]]` (`host`, `channel`, `version`, `lean_hash`, `lake_hash`, `source`) inside `xqua.lock` under rank `22` without bumping `XQUA_LOCK_VERSION` (`1`). Any version or BLAKE3 hash mismatch fails closed with `prove.lean_toolchain_mismatch` (exit `4`).
 
+## JavaScript and TypeScript (`xqua-eco-js`)
+
+`xqua check|build|test|lint|fmt` accept `--eco rust|js|all` (and `--eco=<value>`). A Rust workspace stays on the native engine. A `package.json` / `tsconfig.json` workspace runs `xqua_engine::js` inside `SandboxPolicy` with `network = false`. A polyglot tree runs Rust, drops that prepared state, then runs JS, and seals one merged evidence body with `ecosystem: "polyglot"`. `xqua rustc` and `--via cargo` on a JS target return `eco.unsupported_flag`. `xqua fix` on a JS-only workspace returns `fix.eco_unsupported`.
+
+`xqua fetch` reads `Cargo.lock`, `package-lock.json`, and `[[toolchain.js]]` pins with `source = "npm"`. npm tarballs require `sha512-` or `sha256-` integrity. `sha1-` is `npm.integrity_weak`. Lifecycle scripts are never executed. `xqua toolchain resolve --tsgo --fetch` finishes that fetch before it acquires rank `22` `state/xqua-lock.lock`. `xqua lock --check` validates `package-lock.json` lockfileVersion 2 or 3, integrity, and workspace members. `--generate` and `--update` on a JS-only workspace return `lock.js_generate_unsupported`.
+
+Virtual `node_modules` live under `<home>/build/js/nm/<nm_key>`. The worktree is not given a `node_modules` directory. `xqua clean` reports `js_dirs`, `js_nm`, `js_store`, and `js_trash`.
+
 ## The `--via cargo` Bridge (`xqua-bridge`)
 
 For unsupported target kinds, flags, or projects requiring stock Cargo, `xqua build|check|test|clippy --via cargo [CARGO_ARG...]` runs `cargo` as a single foreground action:

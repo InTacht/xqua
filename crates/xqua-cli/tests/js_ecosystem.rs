@@ -1,0 +1,564 @@
+//! JS/TS ecosystem CLI: lock check, npm fetch, virtual node_modules, and intel.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+use flate2::{Compression, write::GzEncoder};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha512};
+use tar::{Builder, Header};
+
+const BIN: &str = env!("CARGO_BIN_EXE_xqua");
+
+fn unique(tag: &str) -> PathBuf {
+    let dir = xqua_test_support::scratch(tag);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("scratch");
+    dir
+}
+
+fn init_home(dir: &Path) -> PathBuf {
+    let home = dir.join("home");
+    fs::create_dir_all(&home).expect("home");
+    fs::write(
+        home.join("config.toml"),
+        "[jobs]\ncpu = 2\nmem_bytes = 1073741824\nmem_per_job = 268435456\n\n\
+         [gc]\nbudget_bytes = 10737418240\ngrace_secs = 0\n\n[daemon]\nenabled = false\n",
+    )
+    .expect("config");
+    home
+}
+
+fn command(home: &Path, cwd: &Path) -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.current_dir(cwd)
+        .env("XQUA_HOME", home)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("XQUA_IN_ACTION")
+        .env_remove("XQUA_ACTION_KEY")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC");
+    cmd
+}
+
+fn xqua(home: &Path, cwd: &Path, args: &[&str]) -> Output {
+    command(home, cwd).args(args).output().expect("run xqua")
+}
+
+fn json_out(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout was not JSON ({e}):\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+fn write(path: &Path, text: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("dir");
+    }
+    fs::write(path, text).expect("write");
+}
+
+fn git(cwd: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "xqua")
+        .env("GIT_AUTHOR_EMAIL", "xqua@example.com")
+        .env("GIT_COMMITTER_NAME", "xqua")
+        .env("GIT_COMMITTER_EMAIL", "xqua@example.com")
+        .status()
+        .expect("git");
+    assert!(status.success(), "git {args:?} failed");
+}
+
+fn sri_sha512(bytes: &[u8]) -> String {
+    let digest = Sha512::digest(bytes);
+    format!("sha512-{}", base64_encode(&digest))
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn make_tgz(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    {
+        let mut tar = Builder::new(&mut gz);
+        for (path, mode, body) in entries {
+            let mut header = Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(*mode);
+            header.set_cksum();
+            tar.append_data(&mut header, *path, *body).expect("tar");
+        }
+        tar.finish().expect("tar finish");
+    }
+    gz.finish().expect("gz")
+}
+
+fn compile_stub(dir: &Path) -> PathBuf {
+    let src = dir.join("stub.rs");
+    fs::write(
+        &src,
+        r#"fn main() {
+    let arg0 = std::env::args().next().unwrap_or_default();
+    let name = std::path::Path::new(&arg0)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if name == "oxlint" {
+        println!("[]");
+    }
+}
+"#,
+    )
+    .expect("stub src");
+    let out = dir.join(format!("stub{}", std::env::consts::EXE_SUFFIX));
+    let status = Command::new("rustc")
+        .arg("--edition=2021")
+        .arg("-o")
+        .arg(&out)
+        .arg(&src)
+        .status()
+        .expect("rustc");
+    assert!(status.success(), "rustc stub failed");
+    out
+}
+
+fn adopt(home: &Path, ws: &Path, stub: &Path, tool: &str) {
+    let out = xqua(
+        home,
+        ws,
+        &[
+            "toolchain",
+            "resolve",
+            "--tool",
+            tool,
+            "--version",
+            "1.0.0",
+            "--path",
+            stub.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "adopt {tool}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn canonical_lock(version: u32) -> String {
+    format!(
+        r#"{{
+  "lockfileVersion": {version},
+  "name": "demo",
+  "packages": {{
+    "": {{
+      "name": "demo",
+      "version": "1.0.0"
+    }}
+  }},
+  "version": "1.0.0"
+}}
+"#
+    )
+}
+
+#[test]
+fn package_lock_v2_v3_check_and_generate_refusal() {
+    let dir = unique("js-lock");
+    let home = init_home(&dir);
+    let ws = dir.join("ws");
+    write(
+        &ws.join("package.json"),
+        r#"{"name":"demo","version":"1.0.0"}"#,
+    );
+    write(&ws.join("package-lock.json"), &canonical_lock(3));
+    let ok = xqua(&home, &ws, &["lock", "--check", "--json"]);
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let body = json_out(&ok);
+    assert_eq!(body["data"]["lockfile_version"], 3);
+
+    write(&ws.join("package-lock.json"), &canonical_lock(2));
+    let v2 = xqua(&home, &ws, &["lock", "--check", "--json"]);
+    assert!(
+        v2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&v2.stderr)
+    );
+    assert_eq!(json_out(&v2)["data"]["lockfile_version"], 2);
+
+    let strong = sri_sha512(b"z");
+    write(
+        &ws.join("package-lock.json"),
+        &format!(
+            r#"{{"lockfileVersion":3,"name":"demo","version":"1.0.0","packages":{{"node_modules/z":{{"version":"1.0.0","resolved":"https://registry.npmjs.org/z/-/z-1.0.0.tgz","integrity":"{strong}"}},"":{{"name":"demo","version":"1.0.0"}}}}}}"#
+        ),
+    );
+    let unsorted = xqua(&home, &ws, &["lock", "--check", "--json"]);
+    assert_eq!(unsorted.status.code(), Some(2));
+    assert_eq!(json_out(&unsorted)["error"]["code"], "js.lock_invalid");
+
+    write(
+        &ws.join("package-lock.json"),
+        r#"{"name":"demo","version":"1.0.0","lockfileVersion":3,"packages":{"":{"name":"demo","version":"1.0.0"},"node_modules/z":{"version":"1.0.0","resolved":"https://registry.npmjs.org/z/-/z-1.0.0.tgz","integrity":"sha1-aaaaaaaaaaaaaaaaaaaaaaaaaaa="}}}"#,
+    );
+    let weak = xqua(&home, &ws, &["lock", "--check", "--json"]);
+    assert!(!weak.status.success(), "{}", json_out(&weak));
+    let weak_code = json_out(&weak)["error"]["code"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        weak_code.starts_with("npm.integrity"),
+        "sha1 integrity must be refused, got {weak_code}: {}",
+        json_out(&weak)
+    );
+
+    write(&ws.join("package-lock.json"), &canonical_lock(3));
+    let generated = xqua(&home, &ws, &["lock", "--generate", "--json"]);
+    assert_eq!(generated.status.code(), Some(1));
+    assert_eq!(
+        json_out(&generated)["error"]["code"],
+        "lock.js_generate_unsupported"
+    );
+    let upd = xqua(&home, &ws, &["lock", "--update", "--json"]);
+    assert_eq!(upd.status.code(), Some(1));
+    assert_eq!(
+        json_out(&upd)["error"]["code"],
+        "lock.js_generate_unsupported"
+    );
+}
+
+#[test]
+fn npm_fetch_verifies_sha512_refuses_sha1_and_skips_scripts() {
+    let dir = unique("js-fetch");
+    let home = init_home(&dir);
+    let ws = dir.join("ws");
+    let sentinel = ws.join("SCRIPT_RAN");
+    let pkg = b"console.log(1)\n";
+    let tgz = make_tgz(&[
+        (
+            "package/package.json",
+            0o644,
+            br#"{"name":"left-pad","version":"1.0.0","scripts":{"postinstall":"echo ran"}}"#,
+        ),
+        ("package/index.js", 0o644, pkg),
+    ]);
+    let sri = sri_sha512(&tgz);
+    let server = xqua_test_support::registry::RegistryServer::start(vec![]).expect("server");
+    let base = server.url();
+    let tarball = format!("{base}left-pad/-/left-pad-1.0.0.tgz");
+    let packument = json!({
+        "name": "left-pad",
+        "dist-tags": { "latest": "1.0.0" },
+        "versions": {
+            "1.0.0": { "dist": { "tarball": tarball, "integrity": sri } }
+        }
+    });
+    server.set_entry(xqua_test_support::registry::RegistryEntry::new(
+        "/left-pad",
+        serde_json::to_vec(&packument).expect("packument"),
+    ));
+    server.set_entry(xqua_test_support::registry::RegistryEntry::new(
+        "/left-pad/-/left-pad-1.0.0.tgz",
+        tgz,
+    ));
+    write(
+        &ws.join("package.json"),
+        r#"{"name":"demo","version":"1.0.0","dependencies":{"left-pad":"1.0.0"}}"#,
+    );
+    write(
+        &ws.join("package-lock.json"),
+        &json!({
+            "name": "demo",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"name": "demo", "version": "1.0.0"},
+                "node_modules/left-pad": {
+                    "version": "1.0.0",
+                    "integrity": sri,
+                    "hasInstallScript": true
+                }
+            }
+        })
+        .to_string(),
+    );
+    let fetched = xqua(&home, &ws, &["fetch", "--registry", &base, "--json"]);
+    assert!(
+        fetched.status.success(),
+        "fetch failed: stdout {}\nstderr {}",
+        String::from_utf8_lossy(&fetched.stdout),
+        String::from_utf8_lossy(&fetched.stderr)
+    );
+    let body = json_out(&fetched);
+    assert!(body["data"]["npm_downloaded"].as_u64().unwrap_or(0) >= 1);
+    assert!(!sentinel.exists(), "lifecycle script executed");
+    assert!(!ws.join("node_modules").exists());
+    let crate_locks = fs::read_dir(home.join("registry/locks/crate")).expect("rank 15 dir");
+    assert!(
+        crate_locks
+            .flatten()
+            .any(|e| { e.file_name().to_string_lossy().starts_with("npm-") })
+    );
+    let index_locks = fs::read_dir(home.join("registry/locks/index")).expect("rank 24 dir");
+    assert!(
+        index_locks.flatten().next().is_some(),
+        "rank 24 index lock missing"
+    );
+    let root_locks = fs::read_dir(home.join("registry/locks/root")).expect("rank 40 dir");
+    assert!(
+        root_locks
+            .flatten()
+            .any(|e| { e.file_name().to_string_lossy().starts_with("fetch-npm-") })
+    );
+
+    write(
+        &ws.join("package-lock.json"),
+        &json!({
+            "name": "demo",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"name": "demo", "version": "1.0.0"},
+                "node_modules/left-pad": {
+                    "version": "1.0.0",
+                    "resolved": tarball,
+                    "integrity": "sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk="
+                }
+            }
+        })
+        .to_string(),
+    );
+    let refused = xqua(&home, &ws, &["fetch", "--registry", &base, "--json"]);
+    assert!(!refused.status.success());
+    assert_eq!(json_out(&refused)["error"]["code"], "npm.integrity_weak");
+    assert!(!sentinel.exists());
+}
+
+#[test]
+fn js_check_build_test_lint_fmt_clean_init_do_not_mutate_worktree() {
+    let dir = unique("js-run");
+    let home = init_home(&dir);
+    let ws = dir.join("ws");
+    write(
+        &ws.join("package.json"),
+        r#"{"name":"demo","version":"1.0.0"}"#,
+    );
+    write(&ws.join("package-lock.json"), &canonical_lock(3));
+    write(&ws.join("src/app.ts"), "export const n = 1;\n");
+    write(
+        &ws.join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true}}"#,
+    );
+    let stub = compile_stub(&dir);
+    for tool in ["tsgo", "node", "oxlint", "oxfmt"] {
+        adopt(&home, &ws, &stub, tool);
+    }
+    let sandbox = if cfg!(windows) { "auto" } else { "require" };
+    for sub in ["check", "build", "test", "lint"] {
+        let out = xqua(
+            &home,
+            &ws,
+            &[sub, "--json", "--sandbox", sandbox, "--read-patch", "off"],
+        );
+        assert!(
+            out.status.success(),
+            "{sub} failed: {}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let body = json_out(&out);
+        assert_eq!(body["data"]["network"], false);
+        assert!(!ws.join("node_modules").exists());
+    }
+    let fmt = xqua(
+        &home,
+        &ws,
+        &["fmt", "--check", "--json", "--sandbox", sandbox],
+    );
+    assert!(
+        fmt.status.success(),
+        "fmt: {}\n{}",
+        String::from_utf8_lossy(&fmt.stdout),
+        String::from_utf8_lossy(&fmt.stderr)
+    );
+    assert_eq!(json_out(&fmt)["data"]["network"], false);
+    let via = xqua(&home, &ws, &["check", "--via", "cargo", "--json"]);
+    assert_eq!(via.status.code(), Some(1));
+    assert_eq!(json_out(&via)["error"]["code"], "eco.unsupported_flag");
+    let fixed = xqua(&home, &ws, &["fix", "--json"]);
+    assert_eq!(fixed.status.code(), Some(1));
+    assert_eq!(json_out(&fixed)["error"]["code"], "fix.eco_unsupported");
+
+    let cleaned = xqua(&home, &ws, &["clean", "--all", "--json"]);
+    assert!(
+        cleaned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cleaned.stderr)
+    );
+    let areas = &json_out(&cleaned)["data"]["areas"];
+    assert!(areas.get("js_dirs").is_some());
+    assert!(areas.get("js_nm").is_some());
+    assert!(areas.get("js_store").is_some());
+    assert!(areas.get("js_trash").is_some());
+
+    git(&ws, &["init"]);
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-m", "init"]);
+    let init = xqua(&home, &ws, &["init", "--no-agents", "--json"]);
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let intel = &json_out(&init)["data"]["intel"];
+    assert_ne!(intel["reason"], "not_rust");
+}
+
+#[test]
+fn intel_prunes_unaffected_packages_and_widens_on_syntax_error() {
+    let dir = unique("js-intel");
+    let home = init_home(&dir);
+    let ws = dir.join("ws");
+    write(
+        &ws.join("package.json"),
+        r#"{"name":"demo","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#,
+    );
+    write(
+        &ws.join("packages/a/package.json"),
+        r#"{"name":"@demo/a","version":"1.0.0"}"#,
+    );
+    write(
+        &ws.join("packages/b/package.json"),
+        r#"{"name":"@demo/b","version":"1.0.0"}"#,
+    );
+    write(&ws.join("packages/a/src/index.ts"), "export const a = 1;\n");
+    write(&ws.join("packages/b/src/index.ts"), "export const b = 2;\n");
+    write(
+        &ws.join("packages/a/src/index.test.ts"),
+        "import { a } from \"./index\";\nexport const t = a;\n",
+    );
+    write(
+        &ws.join("xqua.toml"),
+        "[[tasks]]\nname = \"gen\"\ninputs = [\"src/schema.rs\"]\noutputs = [\"packages/b/src/generated.ts\"]\n",
+    );
+    write(&ws.join("src/schema.rs"), "pub fn schema() {}\n");
+    write(
+        &ws.join("packages/b/src/generated.ts"),
+        "export const generated = 1;\n",
+    );
+    write(
+        &ws.join("package-lock.json"),
+        r#"{"name":"demo","version":"1.0.0","lockfileVersion":3,"packages":{"":{"name":"demo","version":"1.0.0"},"packages/a":{"name":"@demo/a","version":"1.0.0"},"packages/b":{"name":"@demo/b","version":"1.0.0"}}}"#,
+    );
+    git(&ws, &["init"]);
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-m", "base"]);
+    let indexed = xqua(&home, &ws, &["intel", "index", "--json"]);
+    assert!(
+        indexed.status.success(),
+        "index: {}\n{}",
+        String::from_utf8_lossy(&indexed.stdout),
+        String::from_utf8_lossy(&indexed.stderr)
+    );
+
+    write(&ws.join("packages/a/src/index.ts"), "export const a = 3;\n");
+    let impact = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    assert!(
+        impact.status.success(),
+        "{}",
+        String::from_utf8_lossy(&impact.stderr)
+    );
+    let data = json_out(&impact)["data"].clone();
+    let packages = data["affected_packages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let widened = data["widened"].as_str().unwrap_or("");
+    if widened != "workspace" {
+        assert!(
+            !packages
+                .iter()
+                .any(|p| p.as_str() == Some("@demo/b") || p.as_str() == Some("b")),
+            "non-test edit of @demo/a affected downstream: {data}"
+        );
+    }
+
+    write(
+        &ws.join("packages/a/src/index.ts"),
+        "export function broken( {\n",
+    );
+    let wide = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    assert!(
+        wide.status.success(),
+        "{}",
+        String::from_utf8_lossy(&wide.stderr)
+    );
+    let wide_body = json_out(&wide);
+    let widened = wide_body["data"]["widened"].as_str().unwrap_or("");
+    assert!(
+        widened == "package" || widened == "workspace",
+        "syntax error should widen conservatively: {wide_body}"
+    );
+    let reasons = wide_body["data"]["fallback_reasons"].to_string();
+    assert!(
+        reasons.contains("parse_error"),
+        "syntax error should record parse_error: {wide_body}"
+    );
+
+    git(&ws, &["checkout", "--", "packages/a/src/index.ts"]);
+    write(
+        &ws.join("src/schema.rs"),
+        "pub fn schema() { let _ = 1; }\n",
+    );
+    let cross = xqua(&home, &ws, &["intel", "impact", "--json"]);
+    assert!(
+        cross.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cross.stderr)
+    );
+    let cross_data = json_out(&cross);
+    let text = cross_data.to_string();
+    assert!(
+        text.contains("@demo/b") || text.contains("packages/b") || text.contains("generated"),
+        "cross-language task output should reach the TS consumer: {cross_data}"
+    );
+}

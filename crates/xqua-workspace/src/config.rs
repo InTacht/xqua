@@ -23,8 +23,8 @@ use xqua_os::{Error, ReadPatchMode, Result, SandboxMode};
 
 use crate::{
     model::{
-        BuildConfig, GateSpec, GateTestCachePolicy, Member, ProveFormalSpec, ProveFuzzEngine,
-        ProveFuzzSpec, ProveSimKind, ProveSimSpec, ProveSpec, ProveTargetKind,
+        BuildConfig, GateSpec, GateTestCachePolicy, JsWorkspaceConfig, Member, ProveFormalSpec,
+        ProveFuzzEngine, ProveFuzzSpec, ProveSimKind, ProveSimSpec, ProveSpec, ProveTargetKind,
         RemoteWorkspaceConfig, RustFormalBackend, SigningPolicy, TaskParamSpec, TaskParamType,
         TaskSpec, TrustedKey, WorkspaceTestSpec,
     },
@@ -42,6 +42,7 @@ const DEFINED_TABLES: &[&str] = &[
     "remote",
     "test",
     "prove",
+    "js",
 ];
 /// Tables xqua accepts and preserves but does not interpret.
 pub const RESERVED_TABLES: &[&str] = &["toolchains", "packages", "loops", "intel", "sim"];
@@ -104,6 +105,8 @@ pub struct WorkspaceConfig {
     pub gates_test_cache: GateTestCachePolicy,
     /// `[prove]`, default when the table is absent.
     pub prove: ProveSpec,
+    /// `[js]`, default when the table is absent.
+    pub js: JsWorkspaceConfig,
 }
 
 impl WorkspaceConfig {
@@ -260,6 +263,7 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
     let remote = parse_remote(doc.get("remote"))?;
     let test = parse_test(doc.get("test"))?;
     let prove = parse_prove(doc.get("prove"))?;
+    let js = parse_js(doc.get("js"))?;
 
     Ok(WorkspaceConfig {
         name,
@@ -274,6 +278,7 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
         test,
         gates_test_cache,
         prove,
+        js,
     })
 }
 
@@ -699,6 +704,81 @@ fn parse_build(item: Option<&Item>) -> Result<BuildConfig> {
     check_keys(table, &["read_patch"], "build")?;
     let read_patch = optional_read_patch_item(table.get("read_patch"), "build.read_patch")?;
     Ok(BuildConfig { read_patch })
+}
+
+fn parse_js(item: Option<&Item>) -> Result<JsWorkspaceConfig> {
+    let Some(item) = item else {
+        return Ok(JsWorkspaceConfig::default());
+    };
+    let table = item
+        .as_table_like()
+        .ok_or_else(|| invalid_schema("[js] must be a table"))?;
+    check_keys(
+        table,
+        &[
+            "package_manager",
+            "projects",
+            "test_runner",
+            "linter",
+            "formatter",
+        ],
+        "js",
+    )?;
+    let package_manager = optional_enum_str(
+        table.get("package_manager"),
+        "[js].package_manager",
+        &["npm"],
+    )?;
+    let projects = optional_strings(table.get("projects"), "[js].projects")?;
+    for project in &projects {
+        if !is_rel_path_safe(project)
+            || project.ends_with('/')
+            || project.contains('*')
+            || project.contains('?')
+        {
+            return Err(invalid_schema(format!(
+                "[js].projects entry {project:?} must be a safe repo-relative path"
+            )));
+        }
+    }
+    let test_runner = optional_enum_str(
+        table.get("test_runner"),
+        "[js].test_runner",
+        &["auto", "node", "bun", "deno", "vitest"],
+    )?;
+    let linter = optional_enum_str(
+        table.get("linter"),
+        "[js].linter",
+        &["auto", "oxlint", "biome", "eslint"],
+    )?;
+    let formatter = optional_enum_str(
+        table.get("formatter"),
+        "[js].formatter",
+        &["auto", "oxfmt", "biome", "prettier"],
+    )?;
+    Ok(JsWorkspaceConfig {
+        package_manager,
+        projects,
+        test_runner,
+        linter,
+        formatter,
+    })
+}
+
+fn optional_enum_str(item: Option<&Item>, what: &str, allowed: &[&str]) -> Result<Option<String>> {
+    let Some(item) = item else {
+        return Ok(None);
+    };
+    let raw = item
+        .as_str()
+        .ok_or_else(|| invalid_schema(format!("{what} must be a string")))?;
+    if !allowed.contains(&raw) {
+        return Err(invalid_schema(format!(
+            "{what} must be one of {}, got {raw:?}",
+            allowed.join(", ")
+        )));
+    }
+    Ok(Some(raw.to_string()))
 }
 
 fn parse_remote(item: Option<&Item>) -> Result<RemoteWorkspaceConfig> {
@@ -2211,7 +2291,10 @@ mod tests {
         RESERVED_TABLES, init_text, parse, render_task_template, validate_task_param_value,
     };
     use crate::{
-        model::{BuildConfig, RemoteWorkspaceConfig, TaskParamSpec, TaskParamType, Workspace},
+        model::{
+            BuildConfig, JsWorkspaceConfig, RemoteWorkspaceConfig, TaskParamSpec, TaskParamType,
+            Workspace,
+        },
         scope::ScopePolicy,
     };
 
@@ -2347,6 +2430,7 @@ mod tests {
             remote: cfg.remote,
             test: cfg.test,
             gates_test_cache: cfg.gates_test_cache,
+            js: cfg.js,
         };
         assert_eq!(ws.task("build").map(|t| t.name.as_str()), Some("build"));
         assert_eq!(ws.task("missing"), None);
@@ -3303,6 +3387,7 @@ mod tests {
             remote: parsed.remote.clone(),
             test: parsed.test.clone(),
             gates_test_cache: parsed.gates_test_cache,
+            js: parsed.js.clone(),
         };
         assert_eq!(
             ws.effective_test_cache("unit"),
@@ -3347,6 +3432,51 @@ mod tests {
             "[gates]\nrequired = []\nchecks = [{ name = \"c\", argv = [\"true\"], allow_quarantined = 1 }]\n",
         ] {
             let err = parse(&with_tasks(bad)).expect_err("invalid gate test_cache schema");
+            assert_eq!(err.code, "workspace.invalid_schema", "case: {bad}");
+            assert_eq!(err.exit, 2);
+        }
+    }
+
+    #[test]
+    fn js_workspace_config_defaults_and_validation() {
+        let omitted = parse(&with_scope("")).expect("omitted [js]");
+        assert_eq!(omitted.js, JsWorkspaceConfig::default());
+
+        let valid = parse(&with_tasks(
+            "[js]\n\
+             package_manager = \"npm\"\n\
+             projects = [\"examples/starter/tsconfig.json\", \"examples/play/tsconfig.json\"]\n\
+             test_runner = \"node\"\n\
+             linter = \"oxlint\"\n\
+             formatter = \"oxfmt\"\n",
+        ))
+        .expect("valid [js]");
+        assert_eq!(valid.js.package_manager.as_deref(), Some("npm"));
+        assert_eq!(
+            valid.js.projects,
+            vec![
+                "examples/starter/tsconfig.json".to_string(),
+                "examples/play/tsconfig.json".to_string()
+            ]
+        );
+        assert_eq!(valid.js.test_runner.as_deref(), Some("node"));
+        assert_eq!(valid.js.linter.as_deref(), Some("oxlint"));
+        assert_eq!(valid.js.formatter.as_deref(), Some("oxfmt"));
+
+        let unknown_key =
+            parse(&with_tasks("[js]\nunknown = true\n")).expect_err("unknown [js] key rejected");
+        assert_eq!(unknown_key.code, "workspace.unknown_key");
+
+        for bad in [
+            "[js]\npackage_manager = \"pnpm\"\n",
+            "[js]\ntest_runner = \"jest\"\n",
+            "[js]\nlinter = \"tslint\"\n",
+            "[js]\nformatter = \"dprint\"\n",
+            "[js]\nprojects = [\"../escape/tsconfig.json\"]\n",
+            "[js]\nprojects = [\"/abs/tsconfig.json\"]\n",
+            "[js]\nprojects = [\"examples/*/tsconfig.json\"]\n",
+        ] {
+            let err = parse(&with_tasks(bad)).expect_err("invalid [js] schema");
             assert_eq!(err.code, "workspace.invalid_schema", "case: {bad}");
             assert_eq!(err.exit, 2);
         }

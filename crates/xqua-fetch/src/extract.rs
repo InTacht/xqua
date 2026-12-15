@@ -66,6 +66,11 @@ impl StagedCrate {
     }
 }
 
+enum RootMode<'a> {
+    Crate { expected_root: &'a str },
+    Npm { top_dir: Option<String> },
+}
+
 /// Extract a `.crate` tar stream into `staging`. The caller owns the unique
 /// staging path and removes it after publishing.
 pub fn extract(
@@ -76,13 +81,49 @@ pub fn extract(
     staging: &Path,
     limits: &Limits,
 ) -> Result<StagedCrate> {
+    let expected_root = format!("{name}-{version}");
+    extract_with_mode(
+        host,
+        reader,
+        staging,
+        limits,
+        RootMode::Crate {
+            expected_root: &expected_root,
+        },
+    )
+}
+
+/// Extract an npm `.tgz` tar stream into `staging`, enforcing a single
+/// consistent `top_dir` stripped from every entry. The caller owns the unique
+/// staging path and removes it after publishing.
+pub fn extract_npm_tarball(
+    host: &Host<'_>,
+    reader: &mut dyn Read,
+    staging: &Path,
+    limits: &Limits,
+) -> Result<StagedCrate> {
+    extract_with_mode(
+        host,
+        reader,
+        staging,
+        limits,
+        RootMode::Npm { top_dir: None },
+    )
+}
+
+fn extract_with_mode(
+    host: &Host<'_>,
+    reader: &mut dyn Read,
+    staging: &Path,
+    limits: &Limits,
+    mut root_mode: RootMode<'_>,
+) -> Result<StagedCrate> {
     host.fs
         .create_dir_all(staging)
         .map_err(|e| Error::from_io("crate.staging", e))?;
     host.fp
         .check("crate.extract.after_staging")
         .map_err(Error::from_fault)?;
-    let expected_root = format!("{name}-{version}");
     // Spool the decompressed archive once so every header's type flag is
     // checked before the tar crate can interpret a sparse or device entry.
     let spooled = staging.join(".xqua-archive.tar");
@@ -142,20 +183,45 @@ pub fn extract(
             ));
         }
         let (root, rest) = components.split_first().expect("validated non-empty");
-        if *root != expected_root {
-            return Err(Error::invariant(
-                "crate.tree_conflict",
-                format!("the archive root is {root}, not {expected_root}"),
-            ));
-        }
-        if rest.is_empty() {
-            if is_dir {
-                continue;
+        match &mut root_mode {
+            RootMode::Crate { expected_root } => {
+                if *root != *expected_root {
+                    return Err(Error::invariant(
+                        "crate.tree_conflict",
+                        format!("the archive root is {root}, not {expected_root}"),
+                    ));
+                }
+                if rest.is_empty() {
+                    if is_dir {
+                        continue;
+                    }
+                    return Err(Error::invariant(
+                        "crate.tree_conflict",
+                        format!("{path}: the package root is a regular file"),
+                    ));
+                }
             }
-            return Err(Error::invariant(
-                "crate.tree_conflict",
-                format!("{path}: the package root is a regular file"),
-            ));
+            RootMode::Npm { top_dir } => {
+                if rest.is_empty() && !is_dir {
+                    return Err(Error::invariant(
+                        "npm.tarball_invalid",
+                        format!("{path}: bare root file is not allowed in an npm tarball"),
+                    ));
+                }
+                match top_dir {
+                    None => *top_dir = Some((*root).to_string()),
+                    Some(expected) if *root != expected => {
+                        return Err(Error::invariant(
+                            "npm.tarball_invalid",
+                            format!("the archive root is {root}, not {expected}"),
+                        ));
+                    }
+                    Some(_) => {}
+                }
+                if rest.is_empty() {
+                    continue;
+                }
+            }
         }
         let relative = rest.join("/");
         validate_path(&relative)?;
@@ -240,6 +306,12 @@ pub fn extract(
         host.fp
             .check(&format!("crate.extract.after_file.{file_index}"))
             .map_err(Error::from_fault)?;
+    }
+    if matches!(root_mode, RootMode::Npm { top_dir: None }) {
+        return Err(Error::invariant(
+            "npm.tarball_invalid",
+            "npm tarball has no entries",
+        ));
     }
     let _ = host.fs.remove_file(&spooled);
     Ok(StagedCrate {
@@ -583,6 +655,22 @@ impl TreePaths {
         Ok(())
     }
 
+    fn record_parent_dirs(&mut self, path: &str) -> Result<()> {
+        let mut prefix = String::new();
+        let mut parts = path.split('/').peekable();
+        while let Some(component) = parts.next() {
+            if parts.peek().is_some() {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(component);
+                self.record_case(&prefix)?;
+                self.dirs.insert(prefix.clone());
+            }
+        }
+        Ok(())
+    }
+
     fn insert_file(&mut self, path: &str) -> Result<()> {
         if self.dirs.contains(path) {
             return Err(Error::invariant(
@@ -592,17 +680,7 @@ impl TreePaths {
         }
         self.check_ancestors(path)?;
         self.record_case(path)?;
-        let mut prefix = String::new();
-        let mut parts = path.split('/').peekable();
-        while let Some(component) = parts.next() {
-            if parts.peek().is_some() {
-                if !prefix.is_empty() {
-                    prefix.push('/');
-                }
-                prefix.push_str(component);
-                self.dirs.insert(prefix.clone());
-            }
-        }
+        self.record_parent_dirs(path)?;
         if !self.files.insert(path.to_string()) {
             return Err(Error::invariant(
                 "crate.tree_conflict",
@@ -621,6 +699,7 @@ impl TreePaths {
         }
         self.check_ancestors(path)?;
         self.record_case(path)?;
+        self.record_parent_dirs(path)?;
         if !self.dirs.insert(path.to_string()) {
             return Err(Error::invariant(
                 "crate.tree_conflict",
@@ -633,7 +712,30 @@ impl TreePaths {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_path;
+    use std::io::Cursor;
+
+    use flate2::{Compression, write::GzEncoder};
+    use tar::{Builder, Header};
+    use xqua_os::Host;
+
+    use super::{Limits, extract_npm_tarball, validate_path};
+
+    fn make_tgz(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut tar = Builder::new(&mut gz);
+            for (path, mode, body) in entries {
+                let mut header = Header::new_gnu();
+                header.set_size(body.len() as u64);
+                header.set_mode(*mode);
+                header.set_cksum();
+                tar.append_data(&mut header, *path, *body)
+                    .expect("append tar entry");
+            }
+            tar.finish().expect("finish tar");
+        }
+        gz.finish().expect("finish gz")
+    }
 
     #[test]
     fn test_validate_path_rejects_nul_and_devices() {
@@ -645,5 +747,64 @@ mod tests {
         assert_eq!(error.code, "crate.unsafe_entry");
         let error = validate_path("alpha-1.0.0/x.").expect_err("dot");
         assert_eq!(error.code, "crate.unsafe_entry");
+    }
+
+    #[test]
+    fn test_extract_npm_tarball_strips_single_top_dir_and_tracks_exec() {
+        let dir = xqua_test_support::scratch("extract-npm-ok");
+        let staging = dir.join("staging");
+        let tgz = make_tgz(&[
+            ("package/package.json", 0o644, b"{\"name\":\"pkg\"}"),
+            ("package/lib/tsc", 0o755, b"#!/bin/sh\necho ok\n"),
+        ]);
+        let host = Host::real();
+        let mut dec = flate2::read::GzDecoder::new(Cursor::new(tgz));
+        let staged =
+            extract_npm_tarball(&host, &mut dec, &staging, &Limits::default()).expect("extract");
+        assert_eq!(staged.files.len(), 2);
+        let pkg = staged
+            .files
+            .iter()
+            .find(|f| f.path == "package.json")
+            .expect("package.json");
+        assert!(!pkg.exec);
+        let tsc = staged
+            .files
+            .iter()
+            .find(|f| f.path == "lib/tsc")
+            .expect("lib/tsc");
+        assert!(tsc.exec);
+    }
+
+    #[test]
+    fn test_extract_npm_tarball_rejects_bare_file_multi_root_and_implicit_dir_case() {
+        let host = Host::real();
+
+        // Bare root file rejected.
+        let dir = xqua_test_support::scratch("extract-npm-bare");
+        let tgz = make_tgz(&[("index.js", 0o644, b"export {};")]);
+        let mut dec = flate2::read::GzDecoder::new(Cursor::new(tgz));
+        let err = extract_npm_tarball(&host, &mut dec, &dir.join("s"), &Limits::default())
+            .expect_err("bare root file");
+        assert_eq!(err.code, "npm.tarball_invalid");
+
+        // Mismatched top-level directories rejected.
+        let dir = xqua_test_support::scratch("extract-npm-multi");
+        let tgz = make_tgz(&[("a/x.js", 0o644, b"1"), ("b/x.js", 0o644, b"2")]);
+        let mut dec = flate2::read::GzDecoder::new(Cursor::new(tgz));
+        let err = extract_npm_tarball(&host, &mut dec, &dir.join("s"), &Limits::default())
+            .expect_err("multi root");
+        assert_eq!(err.code, "npm.tarball_invalid");
+
+        // Implicit parent directory case collision rejected.
+        let dir = xqua_test_support::scratch("extract-npm-case");
+        let tgz = make_tgz(&[
+            ("package/lib/a.js", 0o644, b"1"),
+            ("package/LIB/b.js", 0o644, b"2"),
+        ]);
+        let mut dec = flate2::read::GzDecoder::new(Cursor::new(tgz));
+        let err = extract_npm_tarball(&host, &mut dec, &dir.join("s"), &Limits::default())
+            .expect_err("implicit dir case collision");
+        assert_eq!(err.code, "crate.tree_conflict");
     }
 }

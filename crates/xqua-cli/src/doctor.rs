@@ -234,6 +234,7 @@ pub fn run_in(
         )
     };
     checks.push(check("daemon", true, daemon_detail));
+    checks.push(js_home_check(&home, host));
 
     let (remote_ok, remote_detail) = crate::remote::doctor_check(&home, host, &config, cwd);
     checks.push(check("remote", remote_ok, remote_detail));
@@ -343,7 +344,17 @@ fn find_workspace_root(host: &Host<'_>, start: &std::path::Path) -> Option<std::
             && matches!(host.fs.metadata(&cur.join("xqua.toml")), Ok(m) if !m.is_dir);
         let has_cargo = !host.fs.is_symlink(&cur.join("Cargo.toml")).unwrap_or(false)
             && matches!(host.fs.metadata(&cur.join("Cargo.toml")), Ok(m) if !m.is_dir);
-        if has_xqua || has_cargo {
+        let has_js = !host
+            .fs
+            .is_symlink(&cur.join("package.json"))
+            .unwrap_or(false)
+            && matches!(host.fs.metadata(&cur.join("package.json")), Ok(m) if !m.is_dir);
+        let has_ts = !host
+            .fs
+            .is_symlink(&cur.join("tsconfig.json"))
+            .unwrap_or(false)
+            && matches!(host.fs.metadata(&cur.join("tsconfig.json")), Ok(m) if !m.is_dir);
+        if has_xqua || has_cargo || has_js || has_ts {
             return Some(cur);
         }
         if !cur.pop() {
@@ -361,6 +372,17 @@ fn read_regular_non_symlink(host: &Host<'_>, path: &std::path::Path) -> Option<V
         return None;
     }
     host.fs.read(path).ok()
+}
+
+fn js_home_check(home: &Home, host: &Host<'_>) -> Check {
+    let toolchain = home.path("toolchains/js");
+    let store = home.path("build/js/store");
+    let present = host.fs.metadata(&toolchain).is_ok() || host.fs.metadata(&store).is_ok();
+    if present {
+        check("js_home", true, "present")
+    } else {
+        check("js_home", true, "unused")
+    }
 }
 
 fn check_agent_mcp(host: &Host<'_>, ws_root: &std::path::Path) -> Check {

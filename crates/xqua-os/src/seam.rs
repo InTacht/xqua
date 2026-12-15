@@ -153,6 +153,15 @@ pub trait Fs: Send + Sync {
             "symlinks unsupported on this seam",
         ))
     }
+    /// Create a directory link at `dst` pointing to `src` (symlink on Unix,
+    /// symlink or junction on Windows). Defaults fail-closed (`Unsupported`)
+    /// on seams without directory-link support.
+    fn create_dir_link(&self, _src: &Path, _dst: &Path) -> io::Result<crate::DirLink> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "directory links unsupported on this seam",
+        ))
+    }
     /// Create a directory and all missing parents.
     fn create_dir_all(&self, p: &Path) -> io::Result<()>;
     /// Create a brand new file. Fails when the path exists.

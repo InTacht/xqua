@@ -28,6 +28,7 @@ xqua-bridge = { workspace = true }
 xqua-build = { workspace = true }
 xqua-cas = { workspace = true }
 xqua-daemon = { workspace = true }
+xqua-eco-js = { workspace = true }
 xqua-eco-rust = { workspace = true }
 xqua-engine = { workspace = true }
 xqua-fetch = { workspace = true }
@@ -53,5 +54,8 @@ tar = { workspace = true }
 ureq = { workspace = true }
 
 [dev-dependencies]
+flate2 = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+tar = { workspace = true }
 xqua-test-support = { workspace = true }

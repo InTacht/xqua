@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Added
+
+- `xqua-eco-js`, `xqua-fetch`, `xqua-engine`, `xqua-intel`, `xqua-workspace`, and `xqua-cli`: TypeScript/JavaScript workspaces (`package.json`, `package-lock.json` v2/v3, `tsconfig.json`) with `--eco rust|js|all`, hermetic npm CAS fetch (SHA-512 or SHA-256, no lifecycle scripts), `tsgo` adoption via `xqua toolchain resolve --tsgo --fetch` before rank-22 `xqua.lock` writes, virtual `node_modules` under `build/js`, and offline `check`/`build`/`test`/`lint`/`fmt` (`network = false`). `xqua lock --generate`/`--update` on JS-only workspaces returns `lock.js_generate_unsupported`. `INDEX_SCHEMA = 3` indexes JS/TS and polyglot graphs. Rank `21` also covers `build/js/nm/locks/*`, rank `23` covers `build/js/store/locks/*`, and rank `26` covers `build/js/locks/*`.
+
 ## [0.5.2] - 2026-12-15
 
 ### Added

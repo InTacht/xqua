@@ -250,16 +250,52 @@ pub fn system_optional_ro(network: bool) -> Vec<PathBuf> {
     }
 }
 
+fn js_toolchain_root_from_components(
+    components: &[std::path::Component<'_>],
+) -> Option<Option<PathBuf>> {
+    let mut acc = PathBuf::new();
+    for (index, component) in components.iter().enumerate() {
+        acc.push(component);
+        if component.as_os_str() == "toolchains" {
+            let next = components.get(index + 1)?;
+            if next.as_os_str() != "js" {
+                return None;
+            }
+            acc.push(next);
+            let Some(tool) = components.get(index + 2) else {
+                return Some(None);
+            };
+            if tool.as_os_str() == "bin" {
+                return Some(None);
+            }
+            let Some(entry) = components.get(index + 3) else {
+                return Some(None);
+            };
+            if components.get(index + 4).is_none() {
+                return Some(None);
+            }
+            acc.push(tool);
+            acc.push(entry);
+            return Some(Some(acc));
+        }
+    }
+    None
+}
+
 /// Directory a compiler or tool may read.
 ///
 /// A rustup proxy that lives in `~/.cargo/bin` is not a toolchain. Granting
 /// that directory would open the cargo home. The real toolchain is the
-/// `toolchains/<name>` directory once `rustc` has been resolved.
+/// `toolchains/<name>` directory once `rustc` has been resolved. Adopted JS
+/// toolchains resolve one level deeper to `toolchains/js/<tool>/<entry>`.
 pub fn toolchain_root(tool: &Path) -> Option<PathBuf> {
     let canon = std::fs::canonicalize(tool).ok()?;
     #[cfg(windows)]
     let canon = crate::simplify_windows_verbatim(canon);
     let components: Vec<_> = canon.components().collect();
+    if let Some(js_root) = js_toolchain_root_from_components(&components) {
+        return js_root;
+    }
     let mut acc = PathBuf::new();
     for (index, component) in components.iter().enumerate() {
         acc.push(component);
@@ -294,6 +330,10 @@ pub fn toolchain_root(tool: &Path) -> Option<PathBuf> {
 /// so the path toolchain directory has to be readable too. `~/.cargo` and
 /// `$HOME` are never returned.
 pub fn toolchain_link_root(tool: &Path) -> Option<PathBuf> {
+    let components: Vec<_> = tool.components().collect();
+    if let Some(js_root) = js_toolchain_root_from_components(&components) {
+        return js_root;
+    }
     let parent = tool.parent()?;
     if parent.file_name().and_then(|name| name.to_str()) != Some("bin") {
         return None;
@@ -303,6 +343,18 @@ pub fn toolchain_link_root(tool: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(root.to_path_buf())
+}
+
+/// Root of the unpacked read-only JS package store (`<home>/build/js/store`).
+#[allow(dead_code)] // Re-exported from xqua-os crate root at shard join.
+pub fn js_store_root(home_root: &Path) -> PathBuf {
+    home_root.join("build/js/store")
+}
+
+/// Root of materialized virtual `node_modules` trees (`<home>/build/js/nm`).
+#[allow(dead_code)] // Re-exported from xqua-os crate root at shard join.
+pub fn js_nm_root(home_root: &Path) -> PathBuf {
+    home_root.join("build/js/nm")
 }
 
 fn is_broad_root(path: &Path) -> bool {
@@ -368,5 +420,47 @@ mod tests {
         assert!(is_broad_root(Path::new("/System")));
         assert!(is_broad_root(Path::new("/Library")));
         assert!(is_broad_root(Path::new("/Applications")));
+    }
+
+    #[test]
+    fn js_toolchain_roots_narrow_to_single_entry() {
+        let dir = xqua_test_support::scratch("sandbox-js-root");
+        let rust_bin = dir.join("toolchains/1.97.1-x86_64/bin/rustc");
+        let tsgo_bin =
+            dir.join("toolchains/js/tsgo/7.0.2-linux-x64-0123456789abcdef/package/lib/tsc");
+        let node_bin = dir.join("toolchains/js/node/22.11.0-linux-x64-fedcba9876543210/bin/node");
+        let bad_js_bin = dir.join("toolchains/js/bin/node");
+        for path in [&rust_bin, &tsgo_bin, &node_bin, &bad_js_bin] {
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, b"").expect("touch");
+        }
+
+        assert_eq!(
+            toolchain_root(&rust_bin),
+            Some(dir.join("toolchains/1.97.1-x86_64"))
+        );
+        assert_eq!(
+            toolchain_root(&tsgo_bin),
+            Some(dir.join("toolchains/js/tsgo/7.0.2-linux-x64-0123456789abcdef"))
+        );
+        assert_eq!(
+            toolchain_root(&node_bin),
+            Some(dir.join("toolchains/js/node/22.11.0-linux-x64-fedcba9876543210"))
+        );
+        assert_eq!(toolchain_root(&bad_js_bin), None);
+        assert_eq!(toolchain_root(&dir.join("toolchains/js")), None);
+
+        assert_eq!(
+            toolchain_link_root(&tsgo_bin),
+            Some(dir.join("toolchains/js/tsgo/7.0.2-linux-x64-0123456789abcdef"))
+        );
+        assert_eq!(
+            toolchain_link_root(&node_bin),
+            Some(dir.join("toolchains/js/node/22.11.0-linux-x64-fedcba9876543210"))
+        );
+        assert_eq!(toolchain_link_root(&bad_js_bin), None);
+
+        assert_eq!(js_store_root(&dir), dir.join("build/js/store"));
+        assert_eq!(js_nm_root(&dir), dir.join("build/js/nm"));
     }
 }

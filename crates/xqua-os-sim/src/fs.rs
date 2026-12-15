@@ -11,7 +11,8 @@ use std::{
 };
 
 use xqua_os::{
-    DirEntry, FileMode, Fs, FsKind, LockHandle, LockMode, Meta, ReadPatchBackend, ReadPatchProbe,
+    DirEntry, DirLink, FileMode, Fs, FsKind, LockHandle, LockMode, Meta, ReadPatchBackend,
+    ReadPatchProbe,
 };
 use xqua_rs::{EphemeralFsConfig, NodeId, SimEphemeralFs, VirtualFile, VirtualFs};
 
@@ -386,6 +387,15 @@ impl Fs for SimFs {
         self.touch(&vp);
         self.created(&vp);
         Ok(())
+    }
+
+    fn create_dir_link(&self, src: &Path, dst: &Path) -> io::Result<DirLink> {
+        self.create_symlink(src, dst)?;
+        if cfg!(windows) {
+            Ok(DirLink::Junction)
+        } else {
+            Ok(DirLink::Symlink)
+        }
     }
 
     fn create_dir_all(&self, p: &Path) -> io::Result<()> {
@@ -895,5 +905,31 @@ mod tests {
         fs.power_loss(|_, _| Suffix::Keep);
         assert!(fs.is_symlink(link).expect("durable kept"));
         assert!(!fs.is_symlink(transient).expect("unsynced dropped"));
+    }
+
+    #[test]
+    fn dir_link_create_read_and_errors() {
+        let fs = SimFs::new();
+        let src = Path::new("/home/build/js/store/pkg01");
+        let dst = Path::new("/home/build/js/nm/key01/node_modules/pkg");
+        fs.create_dir_all(src).expect("mkdir src");
+        let kind = fs.create_dir_link(src, dst).expect("create_dir_link");
+        if cfg!(windows) {
+            assert_eq!(kind, DirLink::Junction);
+        } else {
+            assert_eq!(kind, DirLink::Symlink);
+        }
+        assert!(fs.is_symlink(dst).expect("is_symlink"));
+        assert_eq!(fs.read_link(dst).expect("read_link"), src);
+
+        let dup = fs
+            .create_dir_link(src, dst)
+            .expect_err("duplicate dir link");
+        assert_eq!(dup.kind(), io::ErrorKind::AlreadyExists);
+
+        let empty = fs
+            .create_dir_link(src, Path::new("/"))
+            .expect_err("empty vpath");
+        assert_eq!(empty.kind(), io::ErrorKind::InvalidInput);
     }
 }

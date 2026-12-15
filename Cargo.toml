@@ -16,6 +16,7 @@ members = [
     "crates/xqua-build",
     "crates/xqua-daemon",
     "crates/xqua-eco-rust",
+    "crates/xqua-eco-js",
     "crates/xqua-fetch",
     "crates/xqua-bridge",
     "crates/xqua-engine",
@@ -51,6 +52,7 @@ xqua-session = { path = "crates/xqua-session" }
 xqua-build = { path = "crates/xqua-build", version = "0.5.2" }
 xqua-daemon = { path = "crates/xqua-daemon", version = "0.5.2" }
 xqua-eco-rust = { path = "crates/xqua-eco-rust", version = "0.5.2" }
+xqua-eco-js = { path = "crates/xqua-eco-js" }
 xqua-fetch = { path = "crates/xqua-fetch", version = "0.5.2" }
 xqua-bridge = { path = "crates/xqua-bridge" }
 xqua-engine = { path = "crates/xqua-engine" }

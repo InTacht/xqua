@@ -1002,6 +1002,7 @@ dependencies = [
  "xqua-build",
  "xqua-cas",
  "xqua-daemon",
+ "xqua-eco-js",
  "xqua-eco-rust",
  "xqua-engine",
  "xqua-fetch",
@@ -1035,6 +1036,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "xqua-eco-js"
+version = "0.5.2"
+dependencies = [
+ "hex",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "toml_edit",
+ "xqua-cas",
+ "xqua-os",
+ "xqua-test-support",
+]
+
+[[package]]
 name = "xqua-eco-rust"
 version = "0.5.2"
 dependencies = [
@@ -1058,6 +1074,7 @@ dependencies = [
  "xqua-bridge",
  "xqua-build",
  "xqua-cas",
+ "xqua-eco-js",
  "xqua-eco-rust",
  "xqua-fetch",
  "xqua-home",
@@ -1077,6 +1094,7 @@ dependencies = [
  "tar",
  "ureq",
  "xqua-cas",
+ "xqua-eco-js",
  "xqua-eco-rust",
  "xqua-home",
  "xqua-os",
@@ -1114,6 +1132,7 @@ dependencies = [
  "serde_json",
  "syn",
  "xqua-cas",
+ "xqua-eco-js",
  "xqua-eco-rust",
  "xqua-git",
  "xqua-home",

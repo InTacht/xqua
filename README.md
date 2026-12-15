@@ -179,6 +179,7 @@ Building with `--no-default-features` omits the `sim` subcommand (`xqua check -p
 | `crates/xqua-build` | Action model, framed BLAKE3 action keys, CAS results, process-tree scheduler, ephemeral test runner. |
 | `crates/xqua-daemon` | Auto-started, idle-reaped `xquad` daemon (`Unix` socket + `Windows` named pipe) with single-user IPC, per-session fairness, and live output streaming. |
 | `crates/xqua-eco-rust` | Workspace discovery, manifest scope, `Cargo.lock` v3/v4 byte-identical I/O, `xqua.lock`, toolchain adoption. |
+| `crates/xqua-eco-js` | `package.json`, `package-lock.json` v2/v3, `tsconfig.json`, and `[[toolchain.js]]` pins. |
 | `crates/xqua-fetch` | Sparse registry index client, verified crate downloads, safe tar extraction, package records. |
 | `crates/xqua-bridge` | `--via cargo` compatibility bridge: plan refusals, read-only vendor dir, per-checkout build dirs. |
 | `crates/xqua-engine` | Native `build`/`check`/`test`/`lint`/`clippy` engine: unit graph, content keys, capacity/FIFO jobserver, stat caches, shared store. |
@@ -191,9 +192,7 @@ Building with `--no-default-features` omits the `sim` subcommand (`xqua check -p
 
 ## Planned Ecosystems (Not Yet Shipped)
 
-`xqua` currently ships for **Rust** (plus pinned Lean 4 project verification under `xqua prove formal`). Its OS seam (`xqua-os`), CAS and run journal (`xqua-cas`, `xqua-record`), git bare stores and gated sessions (`xqua-git`, `xqua-session`), action scheduler (`xqua-build`, `xquad`), proof engine (`xqua-prove`), remote CAS (`xqua-remote`), MCP facade (`xqua-mcp`), and loop packs (`xqua-loops`) are language-agnostic by design, and the following ecosystem integrations are **planned (not yet shipped)**:
-
-- **Wave 4 (`v0.6+`) native resolver & polyglot**: Cargo-independent native Rust sparse resolver + shims (`F.18`), followed by `TypeScript/JavaScript` (`package.json`, `pnpm-lock.yaml`, Node/Bun), `Python` (`pyproject.toml`, `pylock.toml`/`uv.lock`, hermetic virtualenvs), and `Go` (`go.mod`/`go.sum`) with polyglot `xqua-intel`.
+`xqua` ships for **Rust** and **TypeScript/JavaScript** (`package-lock.json` v2/v3, offline `tsgo`, `--eco rust|js|all`), plus pinned Lean 4 project verification under `xqua prove formal`. `pnpm-lock.yaml`, `yarn.lock`, and `bun.lock` fail closed (`js.lockfile_unsupported`). Python and Go ecosystems remain planned.
 
 ## Documentation
 

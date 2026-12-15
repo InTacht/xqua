@@ -255,6 +255,9 @@ fn subject() -> Subject {
 pub fn run(home: &Home, host: &Host<'_>, args: &LockArgs) -> Result<LockResult> {
     let config = home.config(host)?;
     let mode = args.clone().into_mode(config.build_sandbox)?;
+    if let Some(js) = js_lock_prelude(home, host, args, &mode)? {
+        return Ok(js);
+    }
     match mode {
         LockMode::Check => {
             run_check_or_canonicalize(home, host, args, true).map(LockResult::Output)
@@ -267,6 +270,95 @@ pub fn run(home: &Home, host: &Host<'_>, args: &LockArgs) -> Result<LockResult> 
             ResolveEngine::Cargo => run_update_via_cargo(home, host, &config, args, &opts),
         },
     }
+}
+
+fn js_lock_prelude(
+    home: &Home,
+    host: &Host<'_>,
+    args: &LockArgs,
+    mode: &LockMode,
+) -> Result<Option<LockResult>> {
+    let cwd = std::env::current_dir().map_err(|e| Error::from_io("lock.cwd", e))?;
+    let start = args
+        .manifest_path
+        .as_ref()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or(cwd);
+    let explicit = args
+        .manifest_path
+        .as_deref()
+        .filter(|p| host.fs.metadata(p).is_ok_and(|meta| !meta.is_dir));
+    let Ok(detected) = xqua_eco_js::discover_workspace(host, &start, None, explicit) else {
+        return Ok(None);
+    };
+    let js_only =
+        detected.kind == xqua_eco_js::EcosystemKind::Js && detected.cargo_manifest.is_none();
+    if js_only && matches!(mode, LockMode::Resolve(_)) {
+        return Err(Error::usage(
+            "lock.js_generate_unsupported",
+            "xqua lock --generate and --update do not resolve package-lock.json",
+        ));
+    }
+    let Some(lock_path) = detected.js_lock.clone() else {
+        return Ok(None);
+    };
+    if !matches!(mode, LockMode::Check | LockMode::Canonicalize) {
+        return Ok(None);
+    }
+    let check = matches!(mode, LockMode::Check);
+    let bytes = host
+        .fs
+        .read(&lock_path)
+        .map_err(|e| Error::from_io("lock.read", e))?;
+    let sorted = xqua_eco_js::PackageLock::check_canonical(&bytes)?;
+    if check && !sorted {
+        return Err(Error::operational(
+            "js.lock_invalid",
+            format!(
+                "{} is not in canonical form; run `xqua lock`",
+                lock_path.display()
+            ),
+        ));
+    }
+    if !check && !sorted {
+        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+            Error::operational("js.lock_invalid", format!("package-lock.json: {e}"))
+        })?;
+        let rendered = serde_json::to_vec_pretty(&value).map_err(|e| {
+            Error::operational("js.lock_invalid", format!("package-lock.json: {e}"))
+        })?;
+        xqua_os::atomic_write(
+            host.fs,
+            &home.cas_tmp(),
+            &lock_path,
+            &rendered,
+            xqua_os::FileMode::Private,
+        )?;
+    }
+    let parsed = xqua_eco_js::PackageLock::load(host, &lock_path)?;
+    if detected.js_manifest.is_some() {
+        let ws = xqua_eco_js::JsWorkspace::load(host, &detected.root)?;
+        parsed.validate_workspace(&ws)?;
+    }
+    if detected.cargo_lock.is_some() && !js_only {
+        return Ok(None);
+    }
+    let data = json!({
+        "path": lock_path.display().to_string(),
+        "lockfile_version": parsed.lockfile_version,
+        "packages": parsed.packages.len(),
+        "identical": sorted || !check,
+        "ecosystem": "js",
+    });
+    Ok(Some(LockResult::Output(Output::new(
+        data,
+        format!(
+            "{} lockfileVersion {} packages={}",
+            lock_path.display(),
+            parsed.lockfile_version,
+            parsed.packages.len()
+        ),
+    ))))
 }
 
 fn run_check_or_canonicalize(

@@ -67,6 +67,10 @@ fn command(home: &Path, cwd: &Path) -> Command {
         .env_remove("CARGO_BUILD_TARGET")
         .env_remove("CARGO_BUILD_WARNINGS")
         .env_remove("RUST_TEST_THREADS")
+        .env_remove("NO_COLOR")
+        .env_remove("RUST_BACKTRACE")
+        .env_remove("RUST_LOG")
+        .env_remove("RUST_TEST_NOCAPTURE")
         .env_remove("LD_LIBRARY_PATH")
         .env_remove("DYLD_LIBRARY_PATH")
         .env_remove("DYLD_FALLBACK_LIBRARY_PATH");

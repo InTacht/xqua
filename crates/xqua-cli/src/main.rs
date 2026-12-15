@@ -443,8 +443,19 @@ fn main() -> anyhow::Result<()> {
             let json = args.json;
             let exit = {
                 let host = Host::real();
-                let result =
-                    open_home(&host, timeout_ns).and_then(|home| fix::run(&home, &host, &args));
+                let result = open_home(&host, timeout_ns).and_then(|home| {
+                    if let Ok(cwd) = std::env::current_dir()
+                        && let Ok(detected) =
+                            xqua_eco_js::discover_workspace(&host, &cwd, None, None)
+                        && detected.kind == xqua_eco_js::EcosystemKind::Js
+                    {
+                        return Err(xqua_os::Error::usage(
+                            "fix.eco_unsupported",
+                            "xqua fix does not rewrite JavaScript or TypeScript workspaces",
+                        ));
+                    }
+                    fix::run(&home, &host, &args)
+                });
                 match result {
                     Ok((data, exit)) => {
                         if json {

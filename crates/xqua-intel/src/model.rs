@@ -10,9 +10,9 @@ use xqua_git::DiffStatus;
 use xqua_os::{Error, Result};
 
 /// On-disk base index schema version.
-pub const INDEX_SCHEMA: u32 = 2;
+pub const INDEX_SCHEMA: u32 = 3;
 /// Parser version tag included in base index keys.
-pub const PARSER_VERSION: &str = "syn-3.0.10-v2";
+pub const PARSER_VERSION: &str = "syn-3.0.10-js-v3";
 /// Maximum serialized base index size accepted on read (64 MiB).
 pub const MAX_INDEX_FILE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum `mod` recursion depth before conservative widening.
@@ -58,12 +58,78 @@ pub struct BaseIndexFile {
     pub payload: BaseIndexPayload,
 }
 
-/// Canonical indexed workspace payload for one commit tree.
+/// Source language of an indexed file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    #[default]
+    Rust,
+    Ts,
+    Js,
+}
+
+/// Cross-language producer-consumer task edge extracted from `xqua.toml` `[[tasks]]`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CrossLangEdge {
+    pub task_name: String,
+    pub producer_files: Vec<String>,
+    pub consumer_outputs: Vec<String>,
+    pub target_packages: Vec<String>,
+}
+
+/// Node in the bounded cross-language impact traversal.
+///
+/// `visited: BTreeSet<IntelGraphNode>` makes multi-hop Rust, task, and TS/JS
+/// chains terminate on cyclic `[[tasks]]` graphs.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IntelGraphNode {
+    RustPkg(String),
+    JsPkg(String),
+    TsProject(String),
+    Task(String),
+}
+
+/// One workspace JS/TS package discovered from `package.json`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct IndexedJsPackage {
+    pub name: String,
+    pub dir: String,
+    pub manifest_path: String,
+    pub local_deps: Vec<String>,
+    pub local_dev_deps: Vec<String>,
+    pub tsconfigs: Vec<String>,
+}
+
+/// One TypeScript project discovered from `tsconfig.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedTsProject {
+    pub path: String,
+    pub dir: String,
+    pub package: String,
+    pub extends: Vec<String>,
+    pub references: Vec<String>,
+    pub base_url: Option<String>,
+    pub paths: BTreeMap<String, Vec<String>>,
+    pub owned_files: Vec<String>,
+    pub test_files: Vec<String>,
+    pub conservative_wide: bool,
+    pub wide_reasons: Vec<String>,
+}
+
+/// Canonical indexed workspace payload for one commit tree.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BaseIndexPayload {
     pub packages: Vec<IndexedPackage>,
     pub external_deps: Vec<IndexedExternalDep>,
     pub files: BTreeMap<String, FileIndex>,
+    #[serde(default)]
+    pub js_packages: Vec<IndexedJsPackage>,
+    #[serde(default)]
+    pub ts_projects: Vec<IndexedTsProject>,
+    #[serde(default)]
+    pub cross_lang_edges: Vec<CrossLangEdge>,
+    #[serde(default)]
+    pub js_config_errors: Vec<String>,
 }
 
 /// One workspace member package in the index.
@@ -207,6 +273,15 @@ pub struct FileIndex {
     /// (or `"<rel_file> - (line <N>)"` for file/crate-level docs).
     #[serde(default)]
     pub doc_test_candidates: Vec<String>,
+    /// Source language of this file (`rust`, `ts`, or `js`).
+    #[serde(default)]
+    pub language: Language,
+    /// Normalized import/re-export specifiers extracted from JS/TS source.
+    #[serde(default)]
+    pub js_imports: Vec<String>,
+    /// True when JS/TS source contains a non-literal `import(...)` or `require(...)`.
+    #[serde(default)]
+    pub has_dynamic_import: bool,
 }
 
 /// Symbol category.
@@ -224,6 +299,10 @@ pub enum SymbolKind {
     Static,
     Mod,
     Macro,
+    Class,
+    Interface,
+    Variable,
+    Namespace,
 }
 
 impl SymbolKind {
@@ -241,10 +320,14 @@ impl SymbolKind {
             "static" => Ok(SymbolKind::Static),
             "mod" => Ok(SymbolKind::Mod),
             "macro" => Ok(SymbolKind::Macro),
+            "class" => Ok(SymbolKind::Class),
+            "interface" => Ok(SymbolKind::Interface),
+            "variable" => Ok(SymbolKind::Variable),
+            "namespace" => Ok(SymbolKind::Namespace),
             other => Err(Error::usage(
                 "intel.bad_kind",
                 format!(
-                    "unknown symbol kind {other:?}; expected one of fn, method, struct, enum, trait, impl, type_alias, const, static, mod, macro"
+                    "unknown symbol kind {other:?}; expected one of fn, method, struct, enum, trait, impl, type_alias, const, static, mod, macro, class, interface, variable, namespace"
                 ),
             )),
         }
@@ -264,6 +347,10 @@ impl SymbolKind {
             SymbolKind::Static => "static",
             SymbolKind::Mod => "mod",
             SymbolKind::Macro => "macro",
+            SymbolKind::Class => "class",
+            SymbolKind::Interface => "interface",
+            SymbolKind::Variable => "variable",
+            SymbolKind::Namespace => "namespace",
         }
     }
 }
@@ -812,10 +899,16 @@ mod tests {
         assert!(!file.has_doc_blocks);
         assert!(!file.has_dynamic_doctests);
         assert!(file.doc_test_candidates.is_empty());
+        assert_eq!(file.language, Language::Rust);
+        assert!(file.js_imports.is_empty());
+        assert!(!file.has_dynamic_import);
+        assert!(parsed.payload.js_packages.is_empty());
+        assert!(parsed.payload.ts_projects.is_empty());
+        assert!(parsed.payload.cross_lang_edges.is_empty());
         let sym = &file.symbols[0];
         assert_eq!(sym.sig_end_line, 0);
         assert!(sym.refs.is_empty());
-        assert_eq!(PARSER_VERSION, "syn-3.0.10-v2");
-        assert_eq!(INDEX_SCHEMA, 2);
+        assert_eq!(PARSER_VERSION, "syn-3.0.10-js-v3");
+        assert_eq!(INDEX_SCHEMA, 3);
     }
 }
