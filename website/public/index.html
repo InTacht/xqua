@@ -309,7 +309,7 @@ xqua test --workspace --affected
 xqua session fork &lt;session_id&gt; --slug alt-impl
 xqua task run build --param target=prod
 xqua mcp --in &lt;session_id&gt;</code></pre>
-        <div class="code-note"><span>v0.5.1 Agentic &amp; Trust Stack</span><span>#![forbid(unsafe_code)] MCP facade</span></div>
+        <div class="code-note"><span>v0.5.2 Agentic &amp; Proof Stack</span><span>#![forbid(unsafe_code)] MCP facade</span></div>
       </div>
     </div>
   </div>
@@ -340,7 +340,7 @@ xqua mcp --in &lt;session_id&gt;</code></pre>
         <p>Compiled registry libraries, proc-macros, path packages (libraries, binaries, and build scripts), build-script binaries, and build-script outputs share in <code>&lt;home&gt;/build/shared/</code> across checkouts and sessions, or remotely across teams via <code>xqua server</code> and <code>xqua remote</code> (<code>file://</code>, <code>https://</code>, SigV4 <code>s3://</code>, <code>ssh://</code>). Normalized path tokens preserve hits across hosts, while bounded parallel <code>xqua test</code> executes compiled binaries concurrently.</p>
         <ul class="facts">
           <li><b>01</b><span><strong>Native <code>xqua lint</code>, <code>fix</code>, <code>metadata</code>, <code>rustc</code> &amp; <code>artifacts[]</code></strong>: canonical <code>xqua lint</code> (<code>clippy</code> alias), <code>--exclude</code>, <code>--manifest-path</code> with external path deps, <code>--target-dir</code> uplift, <code>--why-rerun</code>, and structured <code>artifacts[]</code> JSON reporting.</span></li>
-          <li><b>02</b><span><strong>Affected checks, custom profiles &amp; cross targets</strong>: <code>check|lint|test --affected</code> skip untouched crates; supports 5-tier cross-target <code>rustflags</code>, custom linkers, <code>Lto::Thin</code> + mixed <code>cdylib+rlib</code>/<code>staticlib+rlib</code> LTO, and <code>--target</code> WASM.</span></li>
+          <li><b>02</b><span><strong>Affected checks, hermetic test caching &amp; cross targets</strong>: <code>check|lint|test --affected</code> skip untouched crates, <code>TestResultRecord</code> replays hermetic suites under <code>seccomp-trace-v1</code> impurity sensing and rank-<code>37</code> flake quarantine, plus 5-tier <code>rustflags</code>, custom linkers, mixed LTO, and WASM.</span></li>
           <li><b>03</b><span><strong>Remote CAS, Linux offload &amp; sandboxed tools</strong>: four-transport zero-trust <code>RemoteCas</code>, self-hostable <code>xqua server</code>, opt-in <code>xqua remote exec</code> Linux offload (Landlock + <code>seccomp-trace-v1</code>), and sandboxed <code>xqua fmt</code> / <code>lock --update</code>.</span></li>
           <li><b>04</b><span><strong>Cargo-less toolchain adoption &amp; parallel sparse fetch</strong>: <code>xqua fetch</code> verifies dual SHA-256 hashes and publishes CAS trees concurrently; <code>xqua toolchain resolve</code> adopts <code>bin/rustc</code> even without <code>bin/cargo</code>.</span></li>
           <li><b>05</b><span><strong>Live progress, diff compression &amp; bounded disk</strong>: pure-ASCII <code>--progress</code>, deduplicated cascade errors, <code>TestFailureDiff</code> summaries, and <code>[gc].budget_bytes</code> pruning via <code>xqua clean</code>.</span></li>
@@ -469,8 +469,8 @@ xqua clean --keep-latest 2          <span class="c"># trim old engine build gene
     <div class="side">
       <p class="lead" data-r style="--d:150ms"><code>xqua sim</code> runs three built-in smoke campaigns, <code>qa</code>, <code>integration</code> and <code>security</code>, each from a seed. They check the simulator itself, not your project. The same primitives sit under the simulated filesystem, clock and faults that xqua's own tests use to exercise crashes and I/O errors.</p>
       <div class="chips" data-r style="--d:260ms">
-        <span class="chip a">xqua sim</span>
-        <span class="chip c">seeded</span>
+        <span class="chip a">xqua sim &amp; prove</span>
+        <span class="chip c">seeded &amp; formal</span>
         <span class="chip">std only</span>
       </div>
     </div>
@@ -517,27 +517,27 @@ xqua clean --keep-latest 2          <span class="c"># trim old engine build gene
       <h2 data-split>Rust today. Polyglot by design.</h2>
     </div>
     <div class="side">
-      <p class="lead" data-r style="--d:150ms">xqua builds, lints, indexes, and tests Rust across Linux, macOS Apple Silicon, and Windows today. Everything in this section is on the planned roadmap and is not yet shipped.</p>
+      <p class="lead" data-r style="--d:150ms"><code>xqua sim</code> and <code>xqua prove</code> already ship deterministic simulation, CAS fuzzing, and pinned Lean 4 / Rust formal proofs in <code>v0.5.2</code>. Everything in this section is on the planned Wave 4 roadmap and is not yet shipped.</p>
     </div>
   </div>
   <div class="sec-body">
     <div class="cards3">
       <article data-r>
-        <span class="mono">wave 3c · planned (v0.5.2)</span>
-        <h3><code>affected-live</code> test caching &amp; quarantine.</h3>
-        <p>Add content-addressed <code>TestResultRecord</code> caching gated by <code>seccomp-trace-v1</code> impurity sensing, opt-in flake quarantine, honest <code>EvidenceBody.proof</code> split, and built-in <code>-- &lt;filter&gt;</code> binary pruning.</p>
+        <span class="mono">wave 4 · planned (v0.6)</span>
+        <h3>Cargo-independent Rust resolver (<code>F.18</code>).</h3>
+        <p>Resolve registry and workspace dependencies directly in Rust from the sparse index without invoking external <code>cargo</code> resolution, plus transparent cargo shims.</p>
         <span class="chip a">planned · not shipped</span>
       </article>
       <article data-r style="--d:100ms">
-        <span class="mono">wave 3c · planned (v0.5.2)</span>
-        <h3><code>xqua &#123;test, sim, prove&#125;</code> correctness trio.</h3>
-        <p>Unify CAS-cached coverage and property fuzzing (with crash-to-test promotion), seeded deterministic simulation harnesses, and SMT/pinned Lean 4 formal contracts.</p>
+        <span class="mono">wave 4 · planned (v0.6+)</span>
+        <h3>TypeScript/JS &amp; Python support.</h3>
+        <p>Carry the same CAS, gated sessions, <code>[[tasks]]</code>, <code>&#123;test, sim, prove&#125;</code>, <code>xqua lint</code>, and <code>xqua-intel</code> core natively to <code>package.json</code>/Node/Bun and <code>pyproject.toml</code>/hermetic virtualenvs.</p>
         <span class="chip">planned · not shipped</span>
       </article>
       <article data-r style="--d:200ms">
         <span class="mono">wave 4 · planned (v0.6+)</span>
-        <h3>Native resolver, TypeScript/JS, Python &amp; Go.</h3>
-        <p>Land a Cargo-independent native Rust resolver (<code>F.18</code>), then carry the same CAS, gated session, <code>[[tasks]]</code>, <code>&#123;test, sim, prove&#125;</code>, <code>xqua lint</code>, and <code>xqua-intel</code> core to TypeScript/JavaScript, Python, and Go.</p>
+        <h3>Go modules &amp; polyglot <code>xqua-intel</code>.</h3>
+        <p>Extend native hermetic execution to <code>go.mod</code>/<code>go.sum</code> and unify cross-language symbol graphs and conservative <code>--affected</code> test cones across polyglot monorepos.</p>
         <span class="chip c">planned · not shipped</span>
       </article>
     </div>

@@ -1,6 +1,6 @@
 [package]
 name = "xqua-prove"
-version = "0.5.1"
+version.workspace = true
 edition = "2024"
 rust-version = "1.97"
 authors.workspace = true

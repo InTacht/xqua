@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-15
+
+### Added
+
+- `xqua-os`, `xqua-build`, `xqua-engine`, `xqua-intel`, `xqua-home`, `xqua-workspace`, `xqua-record`, `xqua-session`, `xqua-mcp`, and `xqua-cli`: add 4-pillar `affected-live` hermetic `TestResultRecord` (`xqua.test_result.v1`) and `TestSuiteKey` (`xqua/test-result/v1`) CAS caching across unit, integration, and doc tests (`doctest_lib_key`), Linux `seccomp-trace-v1` impurity sensing (`unexpected_writes`, `network_attempts`, `nondet_probes`, `withheld_reason`), opt-in `[gates].test_cache` `"verified_only"` and rank-`37` per-workspace `FlakeLedger` quarantine (`--rerun-flaky`, `--no-test-cache`, `--no-test-prune`, `--quarantine-list`, `--quarantine-clear`), honest `EvidenceBody.proof` split (`executed_suites` vs `replayed_verified_records`), `test_cache_roots` GC tracking, `xqua session stats` hit-rate/replay telemetry, and `xqua-intel` `INDEX_SCHEMA = 2` AST `-- <filter>` binary pruning while preserving the 2-fsync warm no-op invariant (`9ab7419`, PR #106).
+- `xqua-prove`, `xqua-os`, `xqua-home`, `xqua-eco-rust`, `xqua-workspace`, `xqua-record`, `xqua-sim`, `xqua-mcp`, `xqua-cas`, and `xqua-cli`: add `#![forbid(unsafe_code)]` workspace crate `xqua-prove` (#24, zero new external dependencies) and unified `xqua prove` (`fuzz`, `sim`, `formal`, `promote`, `corpus`) supporting coverage/property fuzzing with rank-`18` BLAKE3 CAS corpus/GC root pinning, deterministic `ddmin` crash shrinking, protected/symlink-refusing regression test generation (`xqua prove promote`), built-in + workspace deterministic simulation (`xqua prove sim`), pinned Lean 4 verification (`[[toolchain.lean]]` in `xqua.lock`, `--trust=0`, isolated `<scratch>/lake_work`, `.olean` CAS cache, kernel audit rejecting `sorryAx`, untracked axioms, `unsafe`, and `@[implemented_by]`) plus optional Rust formal backends (`kani`, `anneal`, `smt`), Anneal-style `EvidenceBody.proof` separation (`proven`, `assumed`, `witness_digest`, `toolchain`), `--affected` selection, declared gate refusals (`gate.affected_forbidden`, `gate.override_forbidden`), and static 7-tool MCP catalog parity (`f8b49f9`, PR #108).
+
+### Changed
+
+- `README.md`, `CHANGELOG.md`, `docs/architecture.md`, `docs/build-engine.md`, `THIRD_PARTY_NOTICES.md`, and `website/public/index.html`: refresh crate layout (24 crates including `crates/xqua-prove`), CLI docs, notices, and `xqua.dev` copy for `v0.5.2` (Wave 3c complete).
+- Compatibility & Home Adoption: `HOME_VERSION` remains `2`, so existing `v0.5.x` and `v0.4.x` `~/.xqua` homes adopt cleanly with zero migration conflicts (`state/test-quarantine/` and `prove/{corpus,formal,locks}` are additive subdirectories); test result caching and `xqua prove` fail closed under degraded sandboxes without falsely claiming `"formal:"` or `"replayed_verified"` proofs. Upgrade from `v0.5.x` using `xqua upgrade` (or from `v0.4.x` using `xqua upgrade --major`). Mitigation: pass `--no-test-cache` or `--no-test-prune` to bypass cached test replay/pruning on a run, or disable `[test]` caching / `[prove]` blocks in `xqua.toml` and `config.toml`. Rollback to `v0.5.1`: run `xqua daemon stop` and install `v0.5.1` via `curl -fsSL https://xqua.dev/install.sh | sh -s -- v0.5.1` or `$env:XQUA_VERSION = "0.5.1"; irm https://xqua.dev/install.ps1 | iex`.
+
+### Fixed
+
+- `xqua-cli` and `xqua-remote`: replace Windows `cmd.exe /C "ping ... & move"` deferred upgrade replacer with immediate same-volume rename-aside (`replace_windows_exe` with stale cleanup and `<pid>.old.exe` fallback, removing `std::process::Command`), and send complete single-buffer `503` responses followed by `Shutdown::Write` + bounded socket drain in `xqua server` `reject_503` to prevent Winsock2 TCP `RST` truncation (`0802baa`, PR #107).
+- `xqua-engine`, `xqua-workspace`, and `xqua-cli`: drop `ensure` and `ev_tx` before draining `ev_rx` on coordinator error in `PreparedEngine::run` to prevent a single-threaded channel self-deadlock on pre-spawn errors, normalize Windows verbatim paths in workspace discovery tests, and keep `xqua toolchain show` free of `--channel` (`f8b49f9`, PR #108).
+
 ## [0.5.1] - 2026-12-14
 
 ### Added

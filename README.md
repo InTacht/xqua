@@ -6,9 +6,10 @@
 
 `xqua` is InTacht's developer toolchain for the AI era: a content-addressed workspace, session, action, and Rust build/test toolchain backed by deterministic simulation and a tamper-evident journal.
 
-## Capabilities (v0.5.1)
+## Capabilities (v0.5.2)
 
-- **Native Rust build, metadata, lint, fmt, fix, exec & test (`build`, `check`, `test`, `lint`/`clippy`, `fix`, `metadata`, `rustc`, `fmt`, `exec`, `xtask`, `clean`)**: Content-keyed compilation across Linux, macOS Apple Silicon, and Windows; cross-checkout path-package and registry sharing (`build/shared/`, cross-host `<VENDOR>` + `<PKG>` path normalization, `FileRef.exec`), two-phase ABFS `ReadPatch` build-script and proc-macro input verification (`--read-patch <auto|require|off>`, Linux `seccomp-trace-v1`), bounded parallel `xqua test` by default (`--sequential` opt-out), native `clippy-driver` linting (`xqua lint` with `clippy` alias), `--workspace --exclude <PKG>` member filtering, `--manifest-path <Cargo.toml>` and scoped external path dependencies in standalone dev builds, native `--target-dir` uplift and `xqua metadata --format-version 1`, cross-target `rustflags`/`linker_id`, `Lto::Thin`/mixed `cdylib+rlib`/`staticlib+rlib` LTO, `xqua rustc`, opt-in `--why-rerun` causal cache-miss attribution, uplifted `artifacts` JSON reporting on `build --json`, sandboxed `cargo fmt`, live stderr `--progress`, diagnostic cascade compression + `TestFailureDiff`, transactional `xqua fix --machine-applicable`, `xqua exec --network` granular TCP access, `[gc].budget_bytes` enforcement with per-slot generation pruning and `xqua clean`, plus a `--via cargo` compatibility bridge.
+- **Native Rust build, metadata, lint, fmt, fix, exec & test (`build`, `check`, `test`, `lint`/`clippy`, `fix`, `metadata`, `rustc`, `fmt`, `exec`, `xtask`, `clean`)**: Content-keyed compilation across Linux, macOS Apple Silicon, and Windows; cross-checkout path-package and registry sharing (`build/shared/`, cross-host `<VENDOR>` + `<PKG>` path normalization, `FileRef.exec`), two-phase ABFS `ReadPatch` build-script and proc-macro input verification (`--read-patch <auto|require|off>`, Linux `seccomp-trace-v1`), 4-pillar hermetic `TestResultRecord` caching with Linux `seccomp-trace-v1` impurity sensing, opt-in flake quarantine (`--rerun-flaky`), and AST `-- <filter>` binary pruning, bounded parallel `xqua test` by default (`--sequential` opt-out), native `clippy-driver` linting (`xqua lint` with `clippy` alias), `--workspace --exclude <PKG>` member filtering, `--manifest-path <Cargo.toml>` and scoped external path dependencies in standalone dev builds, native `--target-dir` uplift and `xqua metadata --format-version 1`, cross-target `rustflags`/`linker_id`, `Lto::Thin`/mixed `cdylib+rlib`/`staticlib+rlib` LTO, `xqua rustc`, opt-in `--why-rerun` causal cache-miss attribution, uplifted `artifacts` JSON reporting on `build --json`, sandboxed `cargo fmt`, live stderr `--progress`, diagnostic cascade compression + `TestFailureDiff`, transactional `xqua fix --machine-applicable`, `xqua exec --network` granular TCP access, `[gc].budget_bytes` enforcement with per-slot generation pruning and `xqua clean`, plus a `--via cargo` compatibility bridge.
+- **Unified verification trio (`prove`, `sim`, `test`)**: Dedicated `#![forbid(unsafe_code)]` engine (`xqua prove {fuzz,sim,formal,promote,corpus}`) uniting coverage/property fuzzing + BLAKE3 CAS corpus + deterministic `ddmin` crash shrinking + protected/symlink-refusing regression test promotion (`prove promote`), built-in + workspace deterministic simulation (`prove sim`), pinned Lean 4 formal verification (`[[toolchain.lean]]` in `xqua.lock`, `--trust=0`, isolated `<scratch>/lake_work`, `.olean` CAS cache, kernel audit rejecting `sorryAx`/untracked axioms/`unsafe`/`@[implemented_by]`), optional Rust formal backends (`kani`, `anneal`, `smt`), Anneal-style `EvidenceBody.proof` separation (`proven`/`assumed`/`unverified`/`witness_digest`/`toolchain`), `--affected` selection, and declared gate refusals (`gate.affected_forbidden`, `gate.override_forbidden`).
 - **Rust lock & registry (`fetch`, `lock`, `toolchain`)**: Byte-identical `Cargo.lock` v3/v4 serialization (`lock --check` and sandboxed `lock --update`), parallel sparse crates.io fetching (`20s -> 29s` turnstile publish gate + rank-40 per-root updates) with dual SHA-256 verification and safe tar extraction into CAS trees, and Cargo-optional `xqua.lock` toolchain pinning.
 - **Remote CAS, self-hostable `xqua server`, & Linux offload (`remote`, `server`)**: Four-transport zero-trust BLAKE3 `RemoteCas` (`file://`, `https://`/loopback `http://`, pure-Rust SigV4 `s3://`, `ssh://` `--stdio`, `--no-remote`/`--remote-require`), lock-free `ObjectStore` + `StorageIndex` LRU eviction (`--max-bytes`), HTTP/1.1 & `--stdio` `xqua server` (fail-closed bind, constant-time `read`/`write`/`exec` bearer RBAC, optional `--ui`), and opt-in `xqua remote exec` (`exec-v1` over `xqua server --exec` enforcing Landlock ABI >= 4 + `seccomp-trace-v1` `ReadPatch` and verified delta upload/`--out` restoration).
 - **Workspaces, typed tasks, snapshots & gated sessions (`workspace`, `task`, `repo`, `session`, `key`)**: Multi-repo `xqua.toml` workspaces, typed `[[tasks]]` and `[[tasks.params]]` (`xqua task ls|run`) with parallel topological `WAIT` barriers, declared CAS outputs, and sliding-tail redacted ephemeral `secrets`, isolated bare git mirrors, O(1) CAS session snapshots (`xqua session {snapshot,snapshots,restore}`) and `/bakeoff` session forking (`xqua session fork`), lockless zero-write `xqua session stats`, `[scope]` `protected` and `high_risk` path globs (requiring 2 distinct review sessions for high-risk diffs), Ed25519 signing keys (`xqua key {keygen,ls,show}` + `[gates.signing]` + `xqua evidence approve --sign-key`) and `EvidenceBody.proof` summaries (`executed`/`replayed_verified`/`unverified`), crash-recoverable session state machine (`pending.json`), `session reconcile` for PR-merged branches, and fast-forward gated landing.
@@ -45,10 +46,10 @@ Install a SHA-256 verified `xqua` binary on Linux (`x86_64`, `arm64`), macOS (`a
 ```yaml
 - uses: InTacht/xqua@v0
   with:
-    version: latest # or a pinned SemVer tag such as 0.5.1
+    version: latest # or a pinned SemVer tag such as 0.5.2
 ```
 
-`@v0` floats to the latest `v0.x` release; pin an exact tag (`InTacht/xqua@v0.5.1`) or a 40-character commit SHA when you need an immutable action ref. Set `cache: 'false'` in security-sensitive workflows to verify the archive against `SHA256SUMS` on every run instead of restoring from `actions/cache`.
+`@v0` floats to the latest `v0.x` release; pin an exact tag (`InTacht/xqua@v0.5.2`) or a 40-character commit SHA when you need an immutable action ref. Set `cache: 'false'` in security-sensitive workflows to verify the archive against `SHA256SUMS` on every run instead of restoring from `actions/cache`.
 
 ### Build from source
 
@@ -159,11 +160,11 @@ xqua build --release -p xqua-cli   # build release binary (includes xqua sim)
 
 Building with `--no-default-features` omits the `sim` subcommand (`xqua check -p xqua-cli --no-default-features`).
 
-## Workspace Layout (23 Crates)
+## Workspace Layout (24 Crates)
 
 | Crate | Purpose |
 | --- | --- |
-| `crates/xqua-cli` | The `xqua` binary dispatching all CLI subcommands (`remote`, `server`, `metadata`, `rustc`, `init`, etc.) and JSON envelopes. |
+| `crates/xqua-cli` | The `xqua` binary dispatching all CLI subcommands (`remote`, `server`, `prove`, `metadata`, `rustc`, `init`, etc.) and JSON envelopes. |
 | `crates/xqua-rs` | Portable `std`-only deterministic simulation primitives (`#![forbid(unsafe_code)]`, zero external deps). |
 | `crates/xqua-sim` | Campaign runner and the three built-in smoke suites behind `xqua sim`. |
 | `crates/xqua-sim-packs` | Simulated S3 and gRPC service packs over `xqua-rs`, a library with its own test campaign. Not linked into the `xqua` binary. |
@@ -184,14 +185,14 @@ Building with `--no-default-features` omits the `sim` subcommand (`xqua check -p
 | `crates/xqua-intel` | Offline per-commit Rust symbol index, in-memory worktree overlay, and conservative affected-test analysis (`xqua intel`, `xqua test --affected`). |
 | `crates/xqua-loops` | Content-addressed loop pack store, byte-budget enforcement, and deterministic workspace agent projections (`xqua loops`, `xqua agents sync`). |
 | `crates/xqua-mcp` | Pure deterministic stdio MCP protocol, 7-tool catalog, `xqua_discover`, and byte-budget truncation (`xqua mcp`). |
+| `crates/xqua-prove` | Coverage/property fuzzing + `ddmin` shrinker + `promote`, unified DST runner, and pinned Lean 4 / Rust formal verification (`xqua prove`). |
 | `crates/xqua-remote` | Four-transport zero-trust `RemoteCas` (`file://`, `https://`, SigV4 `s3://`, `ssh://`), `xqua server` (`--exec` offload), and lock-free `ObjectStore` with `StorageIndex` LRU eviction. |
 | `crates/xqua-test-support` | Test-only isolated homes, lock fixtures, and `std`-only HTTP/1.1 fixture registry. |
 
 ## Planned Ecosystems (Not Yet Shipped)
 
-`xqua` currently ships for **Rust**. Its OS seam (`xqua-os`), CAS and run journal (`xqua-cas`, `xqua-record`), git bare stores and gated sessions (`xqua-git`, `xqua-session`), action scheduler (`xqua-build`, `xquad`), remote CAS (`xqua-remote`), MCP facade (`xqua-mcp`), and loop packs (`xqua-loops`) are language-agnostic by design, and the following ecosystem integrations are **planned (not yet shipped)**:
+`xqua` currently ships for **Rust** (plus pinned Lean 4 project verification under `xqua prove formal`). Its OS seam (`xqua-os`), CAS and run journal (`xqua-cas`, `xqua-record`), git bare stores and gated sessions (`xqua-git`, `xqua-session`), action scheduler (`xqua-build`, `xquad`), proof engine (`xqua-prove`), remote CAS (`xqua-remote`), MCP facade (`xqua-mcp`), and loop packs (`xqua-loops`) are language-agnostic by design, and the following ecosystem integrations are **planned (not yet shipped)**:
 
-- **Wave 3c (`v0.5.2`) verified test caching & `xqua {test, sim, prove}`**: 4-pillar `affected-live` `TestResultRecord` caching with flake quarantine + `seccomp-trace-v1` impurity sensing, plus `xqua prove` combining CAS-cached fuzzing, simulation harnesses, and SMT/Lean 4 proofs.
 - **Wave 4 (`v0.6+`) native resolver & polyglot**: Cargo-independent native Rust sparse resolver + shims (`F.18`), followed by `TypeScript/JavaScript` (`package.json`, `pnpm-lock.yaml`, Node/Bun), `Python` (`pyproject.toml`, `pylock.toml`/`uv.lock`, hermetic virtualenvs), and `Go` (`go.mod`/`go.sum`) with polyglot `xqua-intel`.
 
 ## Documentation
