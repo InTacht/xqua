@@ -1198,20 +1198,33 @@ type ExternalRootCache = BTreeMap<
     ),
 >;
 
-/// The set of `(name, version)` path packages reachable from the members
-/// through path dependencies, following each external package's own workspace
-/// inheritance.
-pub fn path_closure(host: &Host<'_>, workspace: &Workspace) -> Result<BTreeSet<(String, String)>> {
-    let mut out = BTreeSet::new();
-    let member_dirs: BTreeSet<PathBuf> = workspace
-        .members
-        .iter()
-        .map(|m| canon_simplified(host, &m.dir).unwrap_or_else(|_| normalize(&m.dir)))
-        .collect();
+/// The sorted list of `(pkg_dir, own_workspace_root, Manifest)` packages
+/// reachable from the workspace members through path dependencies, following
+/// each external package's own workspace inheritance.
+pub fn path_closure_manifests(
+    host: &Host<'_>,
+    workspace: &Workspace,
+) -> Result<Vec<(PathBuf, PathBuf, Manifest)>> {
+    let ws_root =
+        canon_simplified(host, &workspace.root).unwrap_or_else(|_| normalize(&workspace.root));
+    let mut member_dirs = BTreeSet::new();
+    let mut out = Vec::new();
+    for member in &workspace.members {
+        let pkg_dir =
+            canon_simplified(host, &member.dir).unwrap_or_else(|_| normalize(&member.dir));
+        member_dirs.insert(pkg_dir.clone());
+        let manifest = parse_manifest(
+            host,
+            &member.manifest_path,
+            Some(&workspace.workspace_package),
+            Some(&workspace.root),
+            Some(&workspace.workspace_dependencies),
+        )?;
+        out.push((pkg_dir, ws_root.clone(), manifest));
+    }
     let mut seen = member_dirs.clone();
     let mut root_cache = BTreeMap::new();
     for member in &workspace.members {
-        out.insert((member.name.clone(), member.version.to_string()));
         for dep in &member.dependencies {
             if let Some(path) = &dep.path {
                 walk_path_dependency(
@@ -1225,6 +1238,30 @@ pub fn path_closure(host: &Host<'_>, workspace: &Workspace) -> Result<BTreeSet<(
             }
         }
     }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+/// The set of `(name, version)` path packages reachable from the members
+/// through path dependencies, following each external package's own workspace
+/// inheritance.
+pub fn path_closure(host: &Host<'_>, workspace: &Workspace) -> Result<BTreeSet<(String, String)>> {
+    let mut out = BTreeSet::new();
+    for (_, _, manifest) in path_closure_manifests(host, workspace)? {
+        let name = manifest.package_name.ok_or_else(|| {
+            Error::operational(
+                "manifest.path_missing",
+                format!("{} has no package name", manifest.path.display()),
+            )
+        })?;
+        let version = manifest.package_version.ok_or_else(|| {
+            Error::operational(
+                "manifest.parse",
+                format!("{} has no package version", manifest.path.display()),
+            )
+        })?;
+        out.insert((name, version.to_string()));
+    }
     Ok(out)
 }
 
@@ -1234,7 +1271,7 @@ fn walk_path_dependency(
     member_dirs: &BTreeSet<PathBuf>,
     root_cache: &mut ExternalRootCache,
     seen: &mut BTreeSet<PathBuf>,
-    out: &mut BTreeSet<(String, String)>,
+    out: &mut Vec<(PathBuf, PathBuf, Manifest)>,
 ) -> Result<()> {
     let dir = canon_simplified(host, dir).unwrap_or_else(|_| normalize(dir));
     if !seen.insert(dir.clone()) {
@@ -1277,21 +1314,22 @@ fn walk_path_dependency(
             Some(inherited_dependencies),
         )?
     };
-    let name = manifest.package_name.clone().ok_or_else(|| {
-        Error::operational(
+    if manifest.package_name.is_none() {
+        return Err(Error::operational(
             "manifest.path_missing",
             format!("{} has no package name", manifest_path.display()),
-        )
-    })?;
-    let version = manifest.package_version.clone().ok_or_else(|| {
-        Error::operational(
+        ));
+    }
+    if manifest.package_version.is_none() {
+        return Err(Error::operational(
             "manifest.parse",
             format!("{} has no package version", manifest_path.display()),
-        )
-    })?;
-    out.insert((name, version.to_string()));
+        ));
+    }
+    let deps = manifest.dependencies.clone();
+    out.push((dir.clone(), canon_root_dir, manifest));
     let is_member = member_dirs.contains(&dir);
-    for dep in &manifest.dependencies {
+    for dep in &deps {
         if dep.kind == DepKind::Dev && !is_member {
             continue;
         }
@@ -1313,12 +1351,101 @@ pub fn is_crates_io_source(source: &LockSource) -> bool {
     }
 }
 
+/// Normalize a loopback registry URL (`127.0.0.1`, `[::1]`, `localhost`) for
+/// exact comparison in `validate_lock_with_registry` and native resolution.
+pub fn normalize_loopback_registry_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    let (authority, path) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.contains('@') || path.contains('?') || path.contains('#') {
+        return None;
+    }
+    let (host, port) = if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        let host = authority[..=end].to_ascii_lowercase();
+        let tail = &authority[end + 1..];
+        let port = if tail.is_empty() {
+            None
+        } else {
+            let port_str = tail.strip_prefix(':')?;
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(port_str.parse::<u16>().ok()?)
+        };
+        (host, port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port_str))
+                if !port_str.is_empty() && port_str.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                (
+                    host.to_ascii_lowercase(),
+                    Some(port_str.parse::<u16>().ok()?),
+                )
+            }
+            _ => (authority.to_ascii_lowercase(), None),
+        }
+    };
+    if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
+        return None;
+    }
+    let path_trimmed = path.trim_end_matches('/');
+    let norm_path = if path_trimmed.is_empty() {
+        "/"
+    } else {
+        path_trimmed
+    };
+    match port {
+        Some(port) => Some(format!("{scheme}://{host}:{port}{norm_path}")),
+        None => Some(format!("{scheme}://{host}{norm_path}")),
+    }
+}
+
 // `validate_lock` needs the path closure, which needs the host seam.
 impl Workspace {
     /// Semantic validation with the host seam available for path closure.
     pub fn validate_lock(&self, host: &Host<'_>, lock: &CargoLock) -> Result<()> {
+        self.validate_lock_with_registry(host, lock, None)
+    }
+
+    /// Semantic validation accepting crates.io OR an exact normalized loopback
+    /// (`127.0.0.1`, `[::1]`, `localhost`) `LockSource::Sparse` URL when `Some`.
+    pub fn validate_lock_with_registry(
+        &self,
+        host: &Host<'_>,
+        lock: &CargoLock,
+        allow_custom_registry_url: Option<&str>,
+    ) -> Result<()> {
+        let allowed_custom = match allow_custom_registry_url {
+            None => None,
+            Some(url) => {
+                let trimmed = url.trim().trim_end_matches('/');
+                if trimmed == "https://index.crates.io" {
+                    None
+                } else {
+                    let norm = normalize_loopback_registry_url(url).ok_or_else(|| {
+                        Error::operational(
+                            "lock.registry_unsupported",
+                            format!("{url}: custom registry must be a loopback URL"),
+                        )
+                    })?;
+                    Some(norm)
+                }
+            }
+        };
         let closure = path_closure(host, self)?;
-        validate_lock_with_closure(self, lock, &closure)
+        validate_lock_with_closure(self, lock, &closure, allowed_custom.as_deref())
     }
 }
 
@@ -1326,6 +1453,7 @@ fn validate_lock_with_closure(
     workspace: &Workspace,
     lock: &CargoLock,
     closure: &BTreeSet<(String, String)>,
+    allowed_custom_sparse: Option<&str>,
 ) -> Result<()> {
     for package in &lock.packages {
         if package.replace.is_some() {
@@ -1345,8 +1473,28 @@ fn validate_lock_with_closure(
                         format!("{} {} is a git package", package.name, package.version),
                     ));
                 }
-                LockSource::Registry { .. } | LockSource::Sparse { .. } => {
+                LockSource::Registry { .. } => {
                     if !is_crates_io_source(source) {
+                        return Err(Error::operational(
+                            "lock.registry_unsupported",
+                            format!(
+                                "{} {} uses an unsupported registry source",
+                                package.name, package.version
+                            ),
+                        ));
+                    }
+                    if package.checksum.is_none() {
+                        return Err(Error::operational(
+                            "lock.checksum_missing",
+                            format!("{} {} has no checksum", package.name, package.version),
+                        ));
+                    }
+                }
+                LockSource::Sparse { url, .. } => {
+                    let custom_ok = allowed_custom_sparse.is_some_and(|allowed| {
+                        normalize_loopback_registry_url(url).as_deref() == Some(allowed)
+                    });
+                    if !is_crates_io_source(source) && !custom_ok {
                         return Err(Error::operational(
                             "lock.registry_unsupported",
                             format!(
@@ -1432,4 +1580,136 @@ fn validate_lock_with_closure(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lock::{LockPackage, LockVersion, PackageId};
+
+    #[test]
+    fn test_path_closure_manifests_and_validate_lock_with_registry() {
+        let dir = xqua_test_support::scratch("manifest-closure-registry");
+        let ext = dir.join("ext");
+        std::fs::create_dir_all(ext.join("sub/src")).expect("ext sub");
+        std::fs::write(
+            ext.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"sub\"]\n[workspace.package]\nversion = \"0.3.0\"\n",
+        )
+        .expect("ext ws");
+        std::fs::write(
+            ext.join("sub/Cargo.toml"),
+            "[package]\nname = \"ext-sub\"\nversion.workspace = true\n[dev-dependencies]\nmissing = { path = \"../nope\" }\n",
+        )
+        .expect("ext sub toml");
+        std::fs::write(ext.join("sub/src/lib.rs"), "pub fn ok() {}\n").expect("ext lib");
+
+        let ws_dir = dir.join("ws");
+        std::fs::create_dir_all(ws_dir.join("app/src")).expect("app");
+        std::fs::write(
+            ws_dir.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"app\"]\n",
+        )
+        .expect("ws");
+        std::fs::write(
+            ws_dir.join("app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\next-sub = { path = \"../../ext/sub\" }\nregpkg = \"1.0\"\n",
+        )
+        .expect("app toml");
+        std::fs::write(ws_dir.join("app/src/lib.rs"), "pub fn f() {}\n").expect("app lib");
+
+        let host = Host::real();
+        let ws = load_workspace(&host, &ws_dir.join("Cargo.toml")).expect("load ws");
+        let manifests = path_closure_manifests(&host, &ws).expect("closure manifests");
+        assert_eq!(manifests.len(), 2);
+        let names: BTreeSet<String> = manifests
+            .iter()
+            .filter_map(|(_, _, m)| m.package_name.clone())
+            .collect();
+        assert_eq!(
+            names,
+            BTreeSet::from(["app".to_string(), "ext-sub".to_string()])
+        );
+        // External sub package carries its own workspace root.
+        let ext_entry = manifests
+            .iter()
+            .find(|(_, _, m)| m.package_name.as_deref() == Some("ext-sub"))
+            .expect("ext entry");
+        assert_eq!(
+            ext_entry.1,
+            canon_simplified(&host, &ext).expect("canon ext")
+        );
+
+        let cksum = "a".repeat(64);
+        let mk_lock = |url: &str| CargoLock {
+            version: LockVersion::V4,
+            packages: vec![
+                LockPackage {
+                    name: "app".to_string(),
+                    version: Version::new(0, 1, 0),
+                    source: None,
+                    checksum: None,
+                    dependencies: vec![
+                        PackageId {
+                            name: "ext-sub".to_string(),
+                            version: Some("0.3.0".to_string()),
+                            source: None,
+                        },
+                        PackageId {
+                            name: "regpkg".to_string(),
+                            version: Some("1.0.0".to_string()),
+                            source: Some(LockSource::sparse(url)),
+                        },
+                    ],
+                    replace: None,
+                },
+                LockPackage {
+                    name: "ext-sub".to_string(),
+                    version: Version::new(0, 3, 0),
+                    source: None,
+                    checksum: None,
+                    dependencies: Vec::new(),
+                    replace: None,
+                },
+                LockPackage {
+                    name: "regpkg".to_string(),
+                    version: Version::new(1, 0, 0),
+                    source: Some(LockSource::sparse(url)),
+                    checksum: Some(cksum.clone()),
+                    dependencies: Vec::new(),
+                    replace: None,
+                },
+            ],
+            patch_unused: Vec::new(),
+            metadata: None,
+            header_comments: Vec::new(),
+        };
+
+        for (lock_url, allow_url) in [
+            ("http://127.0.0.1:8080/", "http://127.0.0.1:8080"),
+            ("http://[::1]:9090/", "http://[::1]:9090/"),
+            (
+                "http://localhost:7070/index/",
+                "http://LOCALHOST:7070/index",
+            ),
+        ] {
+            let lock = mk_lock(lock_url);
+            assert_eq!(
+                ws.validate_lock(&host, &lock)
+                    .expect_err("default crates.io only")
+                    .code,
+                "lock.registry_unsupported"
+            );
+            ws.validate_lock_with_registry(&host, &lock, Some(allow_url))
+                .expect("loopback sparse allowed");
+        }
+
+        let non_loopback = mk_lock("https://evil.example.com/");
+        assert_eq!(
+            ws.validate_lock_with_registry(&host, &non_loopback, Some("https://evil.example.com/"))
+                .expect_err("non-loopback refused")
+                .code,
+            "lock.registry_unsupported"
+        );
+    }
 }

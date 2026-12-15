@@ -10,12 +10,16 @@ pub mod cache;
 pub mod extract;
 pub mod fetch;
 pub mod index;
+pub mod index_client;
 pub mod registry_url;
 pub mod transport;
 
 pub use fetch::{
     FetchOptions, FetchProgress, FetchReport, LockedTree, locked_registry_trees, run, run_tracked,
     run_tracked_with_progress,
+};
+pub use index_client::{
+    IndexResolveOptions, SparseIndexClient, resolve_lock, resolve_lock_with_transport,
 };
 pub use registry_url::RegistryUrl;
 pub use transport::{HttpResponse, Transport, UreqTransport};
