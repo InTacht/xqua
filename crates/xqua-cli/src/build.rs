@@ -1517,6 +1517,7 @@ pub(crate) fn engine_proof_summary(argv: &[String], done: &EngineDone) -> Verifi
         assumptions,
         unverified,
         witnesses,
+        ..VerificationSummary::default()
     }
 }
 

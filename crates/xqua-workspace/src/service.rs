@@ -392,7 +392,10 @@ mod tests {
             .expect("find outer")
             .expect("workspace");
         assert_eq!(found.name, "outer");
-        assert_eq!(found.root, fs::canonicalize(&outer).expect("canon outer"));
+        assert_eq!(
+            found.root,
+            xqua_os::simplify_windows_verbatim(fs::canonicalize(&outer).expect("canon outer"))
+        );
         assert_eq!(found.build.read_patch, Some(ReadPatchMode::Require));
 
         // Inner xqua.toml shadows outer.

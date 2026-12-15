@@ -79,6 +79,18 @@ pub struct VerificationSummary {
     /// Content-addressed or cryptographic witness digests/keys.
     #[serde(default)]
     pub witnesses: BTreeMap<String, String>,
+    /// Formally proved, DST-checked, or bounded-fuzz-verified obligations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proven: Vec<String>,
+    /// Explicit axiomatic, bounded-horizon, or environmental trust assumptions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assumed: Vec<String>,
+    /// Canonical 64-hex BLAKE3 digest of the proof witness bundle/tree in CAS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness_digest: Option<String>,
+    /// Pinned verifier toolchain identity (e.g. "lean:4.14.0+rust:1.97.1").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolchain: Option<String>,
 }
 
 /// Cryptographic signature over an approval record.
@@ -424,13 +436,63 @@ const DISALLOWED_TEST_REPLAY_ASSUMPTIONS: &[&str] = &[
     "sandbox:landlock-v3",
 ];
 
+const DISALLOWED_FORMAL_PROVEN_ASSUMPTIONS: &[&str] = &[
+    "lean:sorry_allowed",
+    "lean:unpinned",
+    "network:true",
+    "sandbox:off",
+    "sandbox:unsupported",
+    "sandbox:windows-restricted-v1",
+    "sandbox:windows-restricted-v2",
+    "sandbox:landlock-v1",
+    "sandbox:landlock-v2",
+    "sandbox:landlock-v3",
+];
+
+fn check_gate_replay_evidence(
+    record: &Evidence,
+    summary: &VerificationSummary,
+    label: &str,
+) -> Result<()> {
+    if let Some(bad) = summary
+        .unverified
+        .iter()
+        .find(|u| matches!(u.as_str(), "readpatch:unverified" | "sandbox:unenforced"))
+    {
+        return Err(Error::invariant(
+            "evidence.proof_inconsistent",
+            format!(
+                "gate record {} asserts {label} while unverified contains {bad}",
+                record.id
+            ),
+        ));
+    }
+    let valid_action_evidence = record
+        .body
+        .body
+        .get("action_evidence")
+        .and_then(Value::as_str)
+        .is_some_and(is_hex64);
+    if !valid_action_evidence {
+        return Err(Error::invariant(
+            "evidence.proof_inconsistent",
+            format!(
+                "gate record {} asserts {label} without valid body.action_evidence",
+                record.id
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Validate structured `proof` consistency on a single evidence record.
 ///
 /// Legacy records (`proof == None`) and compile-only replays (`engine:fresh_slots=...`)
 /// pass unchanged. Fails with `evidence.proof_inconsistent` (exit 4) when an
-/// `action` or `gate` record claims `tests:replayed_verified:` alongside
-/// disallowed sandbox/readpatch assumptions, unverified gate posture, or missing
-/// witness root bindings.
+/// `action` or `gate` record claims `tests:replayed_verified:` or
+/// `prove:formal:replayed_verified` alongside disallowed assumptions, unverified
+/// gate posture, or missing witness bindings, or claims `proven` entries without
+/// a valid 64-hex `witness_digest` or under disallowed formal assumptions.
 pub fn verify_proof_consistency(record: &Evidence) -> Result<()> {
     let Some(summary) = &record.body.proof else {
         return Ok(());
@@ -439,78 +501,111 @@ pub fn verify_proof_consistency(record: &Evidence) -> Result<()> {
     if !matches!(kind, "action" | "gate") {
         return Ok(());
     }
+    if !summary.proven.is_empty() {
+        if !summary.witness_digest.as_deref().is_some_and(is_hex64) {
+            return Err(Error::invariant(
+                "evidence.proof_inconsistent",
+                format!(
+                    "{kind} record {} asserts proven entries without valid 64-hex witness_digest",
+                    record.id
+                ),
+            ));
+        }
+        if summary
+            .proven
+            .iter()
+            .any(|entry| entry.starts_with("formal:"))
+            && let Some(bad) = summary
+                .assumptions
+                .iter()
+                .find(|a| DISALLOWED_FORMAL_PROVEN_ASSUMPTIONS.contains(&a.as_str()))
+        {
+            return Err(Error::invariant(
+                "evidence.proof_inconsistent",
+                format!(
+                    "{kind} record {} asserts formal proven under disallowed assumption {bad}",
+                    record.id
+                ),
+            ));
+        }
+    }
     let has_test_replay = summary
         .replayed_verified
         .iter()
         .any(|entry| entry.starts_with("tests:replayed_verified:"));
-    if !has_test_replay {
-        return Ok(());
+    if has_test_replay {
+        if let Some(bad) = summary
+            .assumptions
+            .iter()
+            .find(|a| DISALLOWED_TEST_REPLAY_ASSUMPTIONS.contains(&a.as_str()))
+        {
+            return Err(Error::invariant(
+                "evidence.proof_inconsistent",
+                format!(
+                    "{kind} record {} asserts tests:replayed_verified under disallowed assumption {bad}",
+                    record.id
+                ),
+            ));
+        }
+        match kind {
+            "gate" => check_gate_replay_evidence(record, summary, "tests:replayed_verified")?,
+            "action" => {
+                let valid_roots = record
+                    .body
+                    .body
+                    .get("test_cache_roots")
+                    .and_then(|roots| roots.get("records"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        !arr.is_empty()
+                            && arr.iter().all(|item| item.as_str().is_some_and(is_hex64))
+                    });
+                if !valid_roots {
+                    return Err(Error::invariant(
+                        "evidence.proof_inconsistent",
+                        format!(
+                            "action record {} asserts tests:replayed_verified without valid non-empty body.test_cache_roots.records",
+                            record.id
+                        ),
+                    ));
+                }
+            }
+            _ => {}
+        }
     }
-    if let Some(bad) = summary
-        .assumptions
+    let has_formal_replay = summary
+        .replayed_verified
         .iter()
-        .find(|a| DISALLOWED_TEST_REPLAY_ASSUMPTIONS.contains(&a.as_str()))
-    {
-        return Err(Error::invariant(
-            "evidence.proof_inconsistent",
-            format!(
-                "{kind} record {} asserts tests:replayed_verified under disallowed assumption {bad}",
-                record.id
-            ),
-        ));
-    }
-    match kind {
-        "gate" => {
-            if let Some(bad) = summary
-                .unverified
-                .iter()
-                .find(|u| matches!(u.as_str(), "readpatch:unverified" | "sandbox:unenforced"))
-            {
-                return Err(Error::invariant(
-                    "evidence.proof_inconsistent",
-                    format!(
-                        "gate record {} asserts tests:replayed_verified while unverified contains {bad}",
-                        record.id
-                    ),
-                ));
-            }
-            let valid_action_evidence = record
-                .body
-                .body
-                .get("action_evidence")
-                .and_then(Value::as_str)
-                .is_some_and(is_hex64);
-            if !valid_action_evidence {
-                return Err(Error::invariant(
-                    "evidence.proof_inconsistent",
-                    format!(
-                        "gate record {} asserts tests:replayed_verified without valid body.action_evidence",
-                        record.id
-                    ),
-                ));
-            }
+        .any(|entry| entry == "prove:formal:replayed_verified");
+    if has_formal_replay {
+        if let Some(bad) = summary.assumptions.iter().find(|a| {
+            DISALLOWED_TEST_REPLAY_ASSUMPTIONS.contains(&a.as_str())
+                || matches!(a.as_str(), "network:true" | "lean:sorry_allowed")
+        }) {
+            return Err(Error::invariant(
+                "evidence.proof_inconsistent",
+                format!(
+                    "{kind} record {} asserts prove:formal:replayed_verified under disallowed assumption {bad}",
+                    record.id
+                ),
+            ));
         }
-        "action" => {
-            let valid_roots = record
-                .body
-                .body
-                .get("test_cache_roots")
-                .and_then(|roots| roots.get("records"))
-                .and_then(Value::as_array)
-                .is_some_and(|arr| {
-                    !arr.is_empty() && arr.iter().all(|item| item.as_str().is_some_and(is_hex64))
-                });
-            if !valid_roots {
-                return Err(Error::invariant(
-                    "evidence.proof_inconsistent",
-                    format!(
-                        "action record {} asserts tests:replayed_verified without valid non-empty body.test_cache_roots.records",
-                        record.id
-                    ),
-                ));
-            }
+        if kind == "gate" {
+            check_gate_replay_evidence(record, summary, "prove:formal:replayed_verified")?;
         }
-        _ => {}
+        if !summary
+            .witnesses
+            .get("formal_cert_record")
+            .is_some_and(|v| is_hex64(v))
+        {
+            return Err(Error::invariant(
+                "evidence.proof_inconsistent",
+                format!(
+                    "{kind} record {} asserts prove:formal:replayed_verified without valid 64-hex witnesses.formal_cert_record",
+                    record.id
+                ),
+            ));
+        }
     }
     Ok(())
 }

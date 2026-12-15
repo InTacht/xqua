@@ -216,7 +216,17 @@ const TOOL_NAME_ENUM: &[&str] = &[
 ];
 const DETAIL_ENUM: &[&str] = &["compact", "full"];
 const INTEL_OP_ENUM: &[&str] = &["index", "symbols", "impact", "context"];
-const BUILD_OP_ENUM: &[&str] = &["check", "build", "lint", "clippy", "test", "fix"];
+const BUILD_OP_ENUM: &[&str] = &[
+    "check",
+    "build",
+    "lint",
+    "clippy",
+    "test",
+    "fix",
+    "prove",
+    "prove_promote",
+];
+const PROVE_LANE_ENUM: &[&str] = &["all", "fuzz", "sim", "formal"];
 const BUILD_VIA_ENUM: &[&str] = &["native", "cargo"];
 const READ_PATCH_ENUM: &[&str] = &["auto", "require", "off"];
 const SESSION_OP_ENUM: &[&str] = &[
@@ -464,6 +474,31 @@ const BUILD_PROPS: &[PropSpec] = &[
     PropSpec {
         name: "extra_args",
         kind: PropKind::StrArray,
+        required: false,
+    },
+    PropSpec {
+        name: "prove_lane",
+        kind: PropKind::StrEnum(PROVE_LANE_ENUM),
+        required: false,
+    },
+    PropSpec {
+        name: "target",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "seed",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "require",
+        kind: PropKind::Bool,
+        required: false,
+    },
+    PropSpec {
+        name: "crash_id",
+        kind: PropKind::Str,
         required: false,
     },
     PropSpec {
@@ -987,6 +1022,67 @@ const BUILD_OPS: &[OpDoc] = &[
         ],
         cli: "xqua fix [--in <SESSION>] --machine-applicable [--lint] [--dry-run] [--affected] [--base <REF>] [-p <PKG>] [--workspace] [--exclude <PKG>] --json",
     },
+    OpDoc {
+        op: "prove",
+        summary: "Run fuzz, deterministic simulation (DST), or pinned Lean 4 / Rust formal verification lanes.",
+        required_args: &["op"],
+        optional_args: &[
+            "session",
+            "cwd",
+            "manifest_path",
+            "packages",
+            "exclude",
+            "workspace",
+            "affected",
+            "base",
+            "read_patch",
+            "prove_lane",
+            "target",
+            "seed",
+            "require",
+            "detail",
+        ],
+        defaults: &[
+            ("prove_lane", "all"),
+            ("affected", "false"),
+            ("require", "false"),
+            ("detail", "compact"),
+        ],
+        notes: "Executes declared [prove] lanes under sandbox isolation with network=false; full logs and payloads go to CAS.",
+        error_codes: &[
+            "prove.no_targets",
+            "prove.unknown_target",
+            "prove.fuzz_crash",
+            "prove.dst_failed",
+            "prove.nondeterminism_detected",
+            "prove.formal_failed",
+            "prove.lean_unpinned",
+            "prove.lean_toolchain_mismatch",
+            "prove.lean_sorry_detected",
+            "prove.lean_untracked_axiom",
+            "prove.unverified_required",
+            "intel.base_requires_affected",
+            "run.cwd_outside_session",
+        ],
+        cli: "xqua prove [fuzz|sim|formal] [--in <SESSION>] [--target <NAME>] [--seed <SEED>] [--affected] [--base <REF>] [--require] --json",
+    },
+    OpDoc {
+        op: "prove_promote",
+        summary: "Promote a CAS fuzz crash artifact into a deterministic #[test] regression file.",
+        required_args: &["op", "crash_id"],
+        optional_args: &["session", "cwd", "target", "detail"],
+        defaults: &[("detail", "compact")],
+        notes: "Enforces symlink containment and [scope].protected globs before writing files.",
+        error_codes: &[
+            "prove.crash_not_found",
+            "prove.crash_ambiguous",
+            "prove.promote_protected_path",
+            "prove.promote_exists",
+            "prove.symlink_refused",
+            "run.cwd_outside_session",
+        ],
+        cli: "xqua prove promote <CRASH_ID> [--in <SESSION>] [--target <NAME>] --json",
+    },
 ];
 
 const FMT_OPS: &[OpDoc] = &[OpDoc {
@@ -1330,7 +1426,7 @@ const OPERATION_TABLE: &[ToolSpec] = &[
     },
     ToolSpec {
         tool: ToolName::XquaBuild,
-        description: "Run native or --via cargo check, build, lint, clippy, test, or fix (with optional affected=true).",
+        description: "Run native or --via cargo check, build, lint, clippy, test, fix, prove, or prove_promote (with optional affected=true).",
         properties: BUILD_PROPS,
         operations: BUILD_OPS,
     },
@@ -1601,6 +1697,54 @@ pub fn validate_tool_arguments(
 
     if args.contains_key("rerun_flaky") && tool == ToolName::XquaBuild && op != Some("test") {
         return Err("`rerun_flaky` is only supported for `xqua_build` op `test`".to_string());
+    }
+
+    if tool == ToolName::XquaBuild {
+        let disallowed: &[&str] = match op {
+            Some("prove") => &[
+                "crash_id",
+                "why_rerun",
+                "extra_args",
+                "no_run",
+                "release",
+                "via",
+                "lint",
+                "clippy",
+                "dry_run",
+                "no_test_cache",
+                "rerun_flaky",
+            ],
+            Some("prove_promote") => &[
+                "why_rerun",
+                "extra_args",
+                "no_run",
+                "release",
+                "via",
+                "lint",
+                "clippy",
+                "dry_run",
+                "no_test_cache",
+                "rerun_flaky",
+                "prove_lane",
+                "seed",
+                "require",
+                "packages",
+                "exclude",
+                "workspace",
+                "all_targets",
+                "affected",
+                "base",
+            ],
+            _ => &["prove_lane", "seed", "require", "crash_id", "target"],
+        };
+        for key in disallowed {
+            if args.contains_key(*key) {
+                return Err(format!(
+                    "argument `{key}` is not supported for `xqua_build` op `{}`",
+                    op.unwrap_or("")
+                ));
+            }
+        }
     }
 
     Ok(ValidatedCall { tool, op, detail })
@@ -2110,7 +2254,7 @@ mod tests {
     const GOLDEN_TOOLS_LIST_BYTES: &str = concat!(
         r#"{"tools":[{"description":"Load full parameter docs, error codes, and CLI equivalents for any xqua tool or op.","inputSchema":{"additionalProperties":false,"properties":{"detail":{"enum":["compact","full"],"type":"string"},"op":{"type":"string"},"tool":{"enum":["xqua_discover","xqua_intel","xqua_build","xqua_fmt","xqua_session","xqua_gate","xqua_workspace"],"type":"string"}},"required":[],"type":"object"},"name":"xqua_discover"},"#,
         r#"{"description":"Offline Rust symbol index, symbol search, and affected-target impact analysis.","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"budget_bytes":{"maximum":65536,"minimum":1024,"type":"integer"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"file":{"type":"string"},"files":{"items":{"type":"string"},"type":"array"},"hops":{"maximum":2,"minimum":0,"type":"integer"},"include_tests":{"type":"boolean"},"kinds":{"items":{"type":"string"},"type":"array"},"limit":{"maximum":500,"minimum":1,"type":"integer"},"op":{"enum":["index","symbols","impact","context"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"public_only":{"type":"boolean"},"query":{"type":"string"},"rebuild":{"type":"boolean"},"rev":{"type":"string"},"session":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_intel"},"#,
-        r#"{"description":"Run native or --via cargo check, build, lint, clippy, test, or fix (with optional affected=true).","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"clippy":{"type":"boolean"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"dry_run":{"type":"boolean"},"exclude":{"items":{"type":"string"},"type":"array"},"extra_args":{"items":{"type":"string"},"type":"array"},"lint":{"type":"boolean"},"manifest_path":{"type":"string"},"no_run":{"type":"boolean"},"no_test_cache":{"type":"boolean"},"op":{"enum":["check","build","lint","clippy","test","fix"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"read_patch":{"enum":["auto","require","off"],"type":"string"},"release":{"type":"boolean"},"rerun_flaky":{"type":"boolean"},"session":{"type":"string"},"via":{"enum":["native","cargo"],"type":"string"},"why_rerun":{"type":"boolean"},"workspace":{"type":"boolean"}},"required":["op"],"type":"object"},"name":"xqua_build"},"#,
+        r#"{"description":"Run native or --via cargo check, build, lint, clippy, test, fix, prove, or prove_promote (with optional affected=true).","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"clippy":{"type":"boolean"},"crash_id":{"type":"string"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"dry_run":{"type":"boolean"},"exclude":{"items":{"type":"string"},"type":"array"},"extra_args":{"items":{"type":"string"},"type":"array"},"lint":{"type":"boolean"},"manifest_path":{"type":"string"},"no_run":{"type":"boolean"},"no_test_cache":{"type":"boolean"},"op":{"enum":["check","build","lint","clippy","test","fix","prove","prove_promote"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"prove_lane":{"enum":["all","fuzz","sim","formal"],"type":"string"},"read_patch":{"enum":["auto","require","off"],"type":"string"},"release":{"type":"boolean"},"require":{"type":"boolean"},"rerun_flaky":{"type":"boolean"},"seed":{"type":"string"},"session":{"type":"string"},"target":{"type":"string"},"via":{"enum":["native","cargo"],"type":"string"},"why_rerun":{"type":"boolean"},"workspace":{"type":"boolean"}},"required":["op"],"type":"object"},"name":"xqua_build"},"#,
         r#"{"description":"Check or apply Rust formatting via cargo fmt (check=true read-only by default).","inputSchema":{"additionalProperties":false,"properties":{"all":{"type":"boolean"},"check":{"type":"boolean"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"session":{"type":"string"},"toolchain":{"type":"string"}},"required":[],"type":"object"},"name":"xqua_fmt"},"#,
         r#"{"description":"Manage xqua sessions: ls, status, new, open, snapshot, snapshots, restore, fork, stats, gate, land, reconcile, abandon, recover.","inputSchema":{"additionalProperties":false,"properties":{"base":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"fetch":{"type":"boolean"},"id":{"type":"string"},"kind":{"enum":["work","review"],"type":"string"},"label":{"type":"string"},"op":{"enum":["ls","status","new","open","snapshot","snapshots","restore","fork","stats","gate","land","reconcile","abandon","recover"],"type":"string"},"open":{"type":"boolean"},"repos":{"items":{"type":"string"},"type":"array"},"slug":{"type":"string"},"snapshot_id":{"type":"string"},"workspace":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_session"},"#,
         r#"{"description":"Run workspace-declared gates and inspect, verify, or approve sealed evidence.","inputSchema":{"additionalProperties":false,"properties":{"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"evidence_id":{"type":"string"},"from":{"type":"string"},"gate":{"type":"string"},"kind":{"type":"string"},"no_cache":{"type":"boolean"},"op":{"enum":["run","evidence_ls","evidence_show","evidence_verify","evidence_approve"],"type":"string"},"reviewer_session":{"type":"string"},"session":{"type":"string"},"sign_key":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_gate"},"#,
@@ -2655,5 +2799,131 @@ mod tests {
         let opt = doc["operation"]["optional_args"].as_array().unwrap();
         assert!(opt.contains(&json!("no_test_cache")));
         assert!(opt.contains(&json!("rerun_flaky")));
+    }
+
+    #[test]
+    fn test_build_prove_and_promote_catalog_and_validation() {
+        for lane in ["all", "fuzz", "sim", "formal"] {
+            let mut valid = BTreeMap::new();
+            valid.insert("op".to_string(), json!("prove"));
+            valid.insert("prove_lane".to_string(), json!(lane));
+            valid.insert("target".to_string(), json!("fuzz_parse"));
+            valid.insert("seed".to_string(), json!("0x1234"));
+            valid.insert("require".to_string(), json!(true));
+            valid.insert("affected".to_string(), json!(true));
+            valid.insert("base".to_string(), json!("HEAD~1"));
+            valid.insert("read_patch".to_string(), json!("auto"));
+            let call = validate_tool_arguments(ToolName::XquaBuild, &valid).unwrap();
+            assert_eq!(call.op, Some("prove"));
+        }
+
+        let mut bad_lane = BTreeMap::new();
+        bad_lane.insert("op".to_string(), json!("prove"));
+        bad_lane.insert("prove_lane".to_string(), json!("bogus"));
+        assert!(validate_tool_arguments(ToolName::XquaBuild, &bad_lane).is_err());
+
+        for disallowed_on_prove in [
+            ("crash_id", json!("deadbeef")),
+            ("why_rerun", json!(true)),
+            ("extra_args", json!(["--nocapture"])),
+            ("no_run", json!(true)),
+            ("release", json!(true)),
+            ("via", json!("cargo")),
+            ("lint", json!(true)),
+            ("clippy", json!(true)),
+            ("dry_run", json!(true)),
+            ("no_test_cache", json!(true)),
+            ("rerun_flaky", json!(true)),
+        ] {
+            let mut bad = BTreeMap::new();
+            bad.insert("op".to_string(), json!("prove"));
+            bad.insert(disallowed_on_prove.0.to_string(), disallowed_on_prove.1);
+            assert!(
+                validate_tool_arguments(ToolName::XquaBuild, &bad).is_err(),
+                "prove must reject {}",
+                disallowed_on_prove.0
+            );
+        }
+
+        let mut valid_promote = BTreeMap::new();
+        valid_promote.insert("op".to_string(), json!("prove_promote"));
+        valid_promote.insert("crash_id".to_string(), json!("abcdef12"));
+        valid_promote.insert("target".to_string(), json!("fuzz_parse"));
+        valid_promote.insert("session".to_string(), json!("s1"));
+        let promote_call = validate_tool_arguments(ToolName::XquaBuild, &valid_promote).unwrap();
+        assert_eq!(promote_call.op, Some("prove_promote"));
+
+        for disallowed_on_promote in [
+            ("why_rerun", json!(true)),
+            ("extra_args", json!(["--nocapture"])),
+            ("no_run", json!(true)),
+            ("release", json!(true)),
+            ("via", json!("native")),
+            ("lint", json!(true)),
+            ("clippy", json!(true)),
+            ("dry_run", json!(true)),
+            ("no_test_cache", json!(true)),
+            ("rerun_flaky", json!(true)),
+            ("prove_lane", json!("fuzz")),
+            ("seed", json!("0x1")),
+            ("require", json!(true)),
+            ("packages", json!(["p"])),
+            ("exclude", json!(["p"])),
+            ("workspace", json!(true)),
+            ("all_targets", json!(true)),
+            ("affected", json!(true)),
+            ("base", json!("HEAD")),
+        ] {
+            let mut bad = BTreeMap::new();
+            bad.insert("op".to_string(), json!("prove_promote"));
+            bad.insert("crash_id".to_string(), json!("abcdef12"));
+            bad.insert(disallowed_on_promote.0.to_string(), disallowed_on_promote.1);
+            assert!(
+                validate_tool_arguments(ToolName::XquaBuild, &bad).is_err(),
+                "prove_promote must reject {}",
+                disallowed_on_promote.0
+            );
+        }
+
+        for other_op in ["check", "build", "lint", "clippy", "test", "fix"] {
+            for prove_arg in [
+                ("prove_lane", json!("fuzz")),
+                ("seed", json!("0x1")),
+                ("require", json!(true)),
+                ("crash_id", json!("abc")),
+                ("target", json!("t")),
+            ] {
+                let mut bad = BTreeMap::new();
+                bad.insert("op".to_string(), json!(other_op));
+                bad.insert(prove_arg.0.to_string(), prove_arg.1);
+                assert!(
+                    validate_tool_arguments(ToolName::XquaBuild, &bad).is_err(),
+                    "{other_op} must reject {}",
+                    prove_arg.0
+                );
+            }
+        }
+
+        let mut disc = BTreeMap::new();
+        disc.insert("tool".to_string(), json!("xqua_build"));
+        disc.insert("op".to_string(), json!("prove"));
+        let prove_doc = handle_discover(&disc, DetailLevel::Full).unwrap();
+        assert_eq!(prove_doc["operation"]["op"], json!("prove"));
+        assert!(
+            prove_doc["operation"]["optional_args"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("prove_lane"))
+        );
+
+        disc.insert("op".to_string(), json!("prove_promote"));
+        let promote_doc = handle_discover(&disc, DetailLevel::Full).unwrap();
+        assert_eq!(promote_doc["operation"]["op"], json!("prove_promote"));
+        assert!(
+            promote_doc["operation"]["required_args"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("crash_id"))
+        );
     }
 }

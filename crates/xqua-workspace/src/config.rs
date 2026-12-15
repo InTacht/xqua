@@ -23,8 +23,10 @@ use xqua_os::{Error, ReadPatchMode, Result, SandboxMode};
 
 use crate::{
     model::{
-        BuildConfig, GateSpec, GateTestCachePolicy, Member, RemoteWorkspaceConfig, SigningPolicy,
-        TaskParamSpec, TaskParamType, TaskSpec, TrustedKey, WorkspaceTestSpec,
+        BuildConfig, GateSpec, GateTestCachePolicy, Member, ProveFormalSpec, ProveFuzzEngine,
+        ProveFuzzSpec, ProveSimKind, ProveSimSpec, ProveSpec, ProveTargetKind,
+        RemoteWorkspaceConfig, RustFormalBackend, SigningPolicy, TaskParamSpec, TaskParamType,
+        TaskSpec, TrustedKey, WorkspaceTestSpec,
     },
     scope::{ScopePolicy, validate_glob},
 };
@@ -39,6 +41,7 @@ const DEFINED_TABLES: &[&str] = &[
     "build",
     "remote",
     "test",
+    "prove",
 ];
 /// Tables xqua accepts and preserves but does not interpret.
 pub const RESERVED_TABLES: &[&str] = &["toolchains", "packages", "loops", "intel", "sim"];
@@ -99,6 +102,8 @@ pub struct WorkspaceConfig {
     pub test: WorkspaceTestSpec,
     /// `[gates].test_cache`, default `Off` when absent.
     pub gates_test_cache: GateTestCachePolicy,
+    /// `[prove]`, default when the table is absent.
+    pub prove: ProveSpec,
 }
 
 impl WorkspaceConfig {
@@ -254,6 +259,7 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
     let build = parse_build(doc.get("build"))?;
     let remote = parse_remote(doc.get("remote"))?;
     let test = parse_test(doc.get("test"))?;
+    let prove = parse_prove(doc.get("prove"))?;
 
     Ok(WorkspaceConfig {
         name,
@@ -267,6 +273,308 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
         remote,
         test,
         gates_test_cache,
+        prove,
+    })
+}
+
+fn parse_prove(item: Option<&Item>) -> Result<ProveSpec> {
+    let Some(item) = item else {
+        return Ok(ProveSpec::default());
+    };
+    let table = item
+        .as_table_like()
+        .ok_or_else(|| invalid_schema("[prove] must be a table"))?;
+    check_keys(
+        table,
+        &[
+            "sandbox",
+            "read_patch",
+            "fail_on_unverified",
+            "fuzz",
+            "sim",
+            "formal",
+        ],
+        "prove",
+    )?;
+    let sandbox = optional_enum(
+        table.get("sandbox"),
+        SandboxMode::parse,
+        "[prove].sandbox must be auto, require, or off",
+    )?;
+    let read_patch = optional_read_patch_item(table.get("read_patch"), "[prove].read_patch")?;
+    let fail_on_unverified = optional_bool(
+        table.get("fail_on_unverified"),
+        "[prove].fail_on_unverified",
+    )?;
+    let fuzz = parse_prove_fuzz(table.get("fuzz"))?;
+    let sim = parse_prove_sim(table.get("sim"))?;
+    let formal = parse_prove_formal(table.get("formal"))?;
+    Ok(ProveSpec {
+        sandbox,
+        read_patch,
+        fail_on_unverified,
+        fuzz,
+        sim,
+        formal,
+    })
+}
+
+fn parse_prove_fuzz(item: Option<&Item>) -> Result<Vec<ProveFuzzSpec>> {
+    let tables = table_array(item, "[[prove.fuzz]]")?;
+    let mut seen_names = BTreeSet::new();
+    let mut out = Vec::with_capacity(tables.len());
+    for table in tables {
+        check_keys(
+            table,
+            &[
+                "name",
+                "package",
+                "target_kind",
+                "target",
+                "entry",
+                "engine",
+                "max_runs",
+                "max_input_bytes",
+                "timeout_ms",
+                "seed",
+                "promote_dir",
+                "inputs",
+            ],
+            "prove.fuzz",
+        )?;
+        let name = required_prove_target_name(table.get("name"), "prove.fuzz.name")?;
+        if !seen_names.insert(name.clone()) {
+            return Err(Error::operational(
+                "workspace.prove_duplicate_target",
+                format!("prove.fuzz target {name} is declared more than once"),
+            ));
+        }
+        let package = required_no_ctrl_str(table.get("package"), "prove.fuzz.package")?;
+        let target_kind = optional_enum(
+            table.get("target_kind"),
+            ProveTargetKind::parse,
+            "prove.fuzz.target_kind must be test, bin, or lib",
+        )?
+        .unwrap_or(ProveTargetKind::Test);
+        let target = required_no_ctrl_str(table.get("target"), "prove.fuzz.target")?;
+        let entry = optional_no_ctrl_str(table.get("entry"), "prove.fuzz.entry")?;
+        if target_kind == ProveTargetKind::Lib && entry.is_none() {
+            return Err(invalid_schema(format!(
+                "prove.fuzz target {name} with target_kind = \"lib\" requires entry"
+            )));
+        }
+        let engine = optional_enum(
+            table.get("engine"),
+            ProveFuzzEngine::parse,
+            "prove.fuzz.engine must be native or libfuzzer",
+        )?
+        .unwrap_or(ProveFuzzEngine::Native);
+        let max_runs =
+            optional_u64_range(table.get("max_runs"), 1, 10_000_000, "prove.fuzz.max_runs")?
+                .unwrap_or(10_000);
+        let max_input_bytes = optional_usize_range(
+            table.get("max_input_bytes"),
+            1,
+            16_777_216,
+            "prove.fuzz.max_input_bytes",
+        )?
+        .unwrap_or(65_536);
+        let timeout_ms = optional_u64_range(
+            table.get("timeout_ms"),
+            100,
+            3_600_000,
+            "prove.fuzz.timeout_ms",
+        )?
+        .unwrap_or(5_000);
+        let seed = optional_prove_seed(table.get("seed"), "prove.fuzz.seed")?;
+        let promote_dir = match table.get("promote_dir") {
+            None => "tests/regressions".to_string(),
+            Some(item) => validate_prove_rel_dir_item(item, "prove.fuzz.promote_dir")?,
+        };
+        let inputs = optional_strings(table.get("inputs"), "prove.fuzz.inputs")?;
+        for pattern in &inputs {
+            validate_glob(pattern)?;
+        }
+        out.push(ProveFuzzSpec {
+            name,
+            package,
+            target_kind,
+            target,
+            entry,
+            engine,
+            max_runs,
+            max_input_bytes,
+            timeout_ms,
+            seed,
+            promote_dir,
+            inputs,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_prove_sim(item: Option<&Item>) -> Result<Vec<ProveSimSpec>> {
+    let tables = table_array(item, "[[prove.sim]]")?;
+    let mut seen_names = BTreeSet::new();
+    let mut out = Vec::with_capacity(tables.len());
+    for table in tables {
+        check_keys(
+            table,
+            &[
+                "name",
+                "kind",
+                "package",
+                "target_kind",
+                "target",
+                "suite",
+                "seeds",
+                "ticks",
+                "nodes",
+                "seed",
+                "check_determinism",
+            ],
+            "prove.sim",
+        )?;
+        let name = required_prove_target_name(table.get("name"), "prove.sim.name")?;
+        if !seen_names.insert(name.clone()) {
+            return Err(Error::operational(
+                "workspace.prove_duplicate_target",
+                format!("prove.sim target {name} is declared more than once"),
+            ));
+        }
+        let kind = optional_enum(
+            table.get("kind"),
+            ProveSimKind::parse,
+            "prove.sim.kind must be workspace or builtin",
+        )?
+        .unwrap_or(ProveSimKind::Workspace);
+        let package = optional_no_ctrl_str(table.get("package"), "prove.sim.package")?;
+        let target_kind = optional_enum(
+            table.get("target_kind"),
+            ProveTargetKind::parse,
+            "prove.sim.target_kind must be test or bin",
+        )?
+        .unwrap_or(ProveTargetKind::Test);
+        if target_kind == ProveTargetKind::Lib {
+            return Err(invalid_schema(format!(
+                "prove.sim target {name} target_kind must be test or bin"
+            )));
+        }
+        let target = optional_no_ctrl_str(table.get("target"), "prove.sim.target")?;
+        let suite = optional_no_ctrl_str(table.get("suite"), "prove.sim.suite")?;
+        match kind {
+            ProveSimKind::Workspace => {
+                if package.is_none() || target.is_none() {
+                    return Err(invalid_schema(format!(
+                        "prove.sim target {name} with kind = \"workspace\" requires package and target"
+                    )));
+                }
+                if suite.is_some() {
+                    return Err(invalid_schema(format!(
+                        "prove.sim target {name} with kind = \"workspace\" must not set suite"
+                    )));
+                }
+            }
+            ProveSimKind::Builtin => {
+                if package.is_some() || target.is_some() {
+                    return Err(invalid_schema(format!(
+                        "prove.sim target {name} with kind = \"builtin\" must not set package or target"
+                    )));
+                }
+                if let Some(ref s) = suite
+                    && !matches!(s.as_str(), "qa" | "integration" | "security" | "all")
+                {
+                    return Err(invalid_schema(format!(
+                        "prove.sim target {name} suite must be qa, integration, security, or all"
+                    )));
+                }
+            }
+        }
+        let seeds =
+            optional_usize_range(table.get("seeds"), 1, 100_000, "prove.sim.seeds")?.unwrap_or(4);
+        let ticks =
+            optional_u64_range(table.get("ticks"), 1, 1_000_000, "prove.sim.ticks")?.unwrap_or(16);
+        let nodes =
+            optional_usize_range(table.get("nodes"), 1, 64, "prove.sim.nodes")?.unwrap_or(2);
+        let seed = optional_prove_seed(table.get("seed"), "prove.sim.seed")?;
+        let check_determinism = optional_opt_bool(
+            table.get("check_determinism"),
+            "prove.sim.check_determinism",
+        )?
+        .unwrap_or(true);
+        out.push(ProveSimSpec {
+            name,
+            kind,
+            package,
+            target_kind,
+            target,
+            suite,
+            seeds,
+            ticks,
+            nodes,
+            seed,
+            check_determinism,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_prove_formal(item: Option<&Item>) -> Result<ProveFormalSpec> {
+    let Some(item) = item else {
+        return Ok(ProveFormalSpec::default());
+    };
+    let table = item
+        .as_table_like()
+        .ok_or_else(|| invalid_schema("[prove.formal] must be a table"))?;
+    check_keys(
+        table,
+        &[
+            "lean_toolchain",
+            "lake_dir",
+            "lean_targets",
+            "forbid_sorry",
+            "allowed_axioms",
+            "rust_backend",
+            "rust_packages",
+            "require_verified",
+        ],
+        "prove.formal",
+    )?;
+    let lean_toolchain =
+        optional_no_ctrl_str(table.get("lean_toolchain"), "prove.formal.lean_toolchain")?;
+    let lake_dir = match table.get("lake_dir") {
+        None => None,
+        Some(item) => Some(validate_prove_rel_dir_item(item, "prove.formal.lake_dir")?),
+    };
+    let lean_targets =
+        optional_no_ctrl_strings(table.get("lean_targets"), "prove.formal.lean_targets")?;
+    let forbid_sorry =
+        optional_opt_bool(table.get("forbid_sorry"), "prove.formal.forbid_sorry")?.unwrap_or(true);
+    let allowed_axioms = match table.get("allowed_axioms") {
+        None => ProveFormalSpec::default().allowed_axioms,
+        Some(item) => optional_no_ctrl_strings(Some(item), "prove.formal.allowed_axioms")?,
+    };
+    let rust_backend = optional_enum(
+        table.get("rust_backend"),
+        RustFormalBackend::parse,
+        "prove.formal.rust_backend must be none, kani, anneal, or smt",
+    )?
+    .unwrap_or(RustFormalBackend::None);
+    let rust_packages =
+        optional_no_ctrl_strings(table.get("rust_packages"), "prove.formal.rust_packages")?;
+    let require_verified = optional_bool(
+        table.get("require_verified"),
+        "prove.formal.require_verified",
+    )?;
+    Ok(ProveFormalSpec {
+        lean_toolchain,
+        lake_dir,
+        lean_targets,
+        forbid_sorry,
+        allowed_axioms,
+        rust_backend,
+        rust_packages,
+        require_verified,
     })
 }
 
@@ -1160,6 +1468,103 @@ fn optional_u64_range(item: Option<&Item>, min: u64, max: u64, what: &str) -> Re
         .filter(|&v| (min..=max).contains(&v))
         .map(Some)
         .ok_or_else(|| invalid_schema(format!("{what} must be an integer between {min} and {max}")))
+}
+
+fn optional_usize_range(
+    item: Option<&Item>,
+    min: usize,
+    max: usize,
+    what: &str,
+) -> Result<Option<usize>> {
+    let Some(item) = item else {
+        return Ok(None);
+    };
+    item.as_integer()
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&v| (min..=max).contains(&v))
+        .map(Some)
+        .ok_or_else(|| invalid_schema(format!("{what} must be an integer between {min} and {max}")))
+}
+
+fn has_control_char(text: &str) -> bool {
+    text.chars().any(|ch| (ch as u32) < 0x20 || ch == '\u{7f}')
+}
+
+fn required_no_ctrl_str(item: Option<&Item>, what: &str) -> Result<String> {
+    item.and_then(Item::as_str)
+        .filter(|s| !s.is_empty() && !has_control_char(s))
+        .map(str::to_string)
+        .ok_or_else(|| {
+            invalid_schema(format!(
+                "{what} must be a non-empty string without control characters"
+            ))
+        })
+}
+
+fn optional_no_ctrl_str(item: Option<&Item>, what: &str) -> Result<Option<String>> {
+    let Some(item) = item else {
+        return Ok(None);
+    };
+    required_no_ctrl_str(Some(item), what).map(Some)
+}
+
+fn optional_no_ctrl_strings(item: Option<&Item>, what: &str) -> Result<Vec<String>> {
+    let items = optional_strings(item, what)?;
+    for entry in &items {
+        if entry.is_empty() || has_control_char(entry) {
+            return Err(invalid_schema(format!(
+                "{what} entries must be non-empty strings without control characters"
+            )));
+        }
+    }
+    Ok(items)
+}
+
+fn required_prove_target_name(item: Option<&Item>, what: &str) -> Result<String> {
+    let name = item
+        .and_then(Item::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 64 && is_valid_ident(s))
+        .ok_or_else(|| invalid_schema(format!("{what} must match ^[A-Za-z0-9_-]{{1,64}}$")))?;
+    Ok(name.to_string())
+}
+
+fn optional_prove_seed(item: Option<&Item>, what: &str) -> Result<Option<String>> {
+    let Some(item) = item else {
+        return Ok(None);
+    };
+    let raw = item
+        .as_str()
+        .ok_or_else(|| invalid_schema(format!("{what} must be a u64 decimal or 0x hex string")))?;
+    let valid = if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        !hex.is_empty()
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            && u64::from_str_radix(hex, 16).is_ok()
+    } else {
+        !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) && raw.parse::<u64>().is_ok()
+    };
+    if !valid {
+        return Err(invalid_schema(format!(
+            "{what} {raw:?} must parse as u64 decimal or 0x-prefixed hex"
+        )));
+    }
+    Ok(Some(raw.to_string()))
+}
+
+fn validate_prove_rel_dir_item(item: &Item, what: &str) -> Result<String> {
+    let raw = item
+        .as_str()
+        .ok_or_else(|| invalid_schema(format!("{what} must be a string")))?;
+    let trimmed = raw.strip_suffix('/').unwrap_or(raw);
+    if !is_rel_path_safe(trimmed)
+        || trimmed.ends_with('/')
+        || trimmed.contains('*')
+        || trimmed.contains('?')
+    {
+        return Err(invalid_schema(format!(
+            "{what} {raw:?} must be a safe repo-relative directory path"
+        )));
+    }
+    Ok(trimmed.to_string())
 }
 
 fn is_valid_task_name(name: &str) -> bool {

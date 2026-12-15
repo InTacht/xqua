@@ -35,6 +35,7 @@ use crate::{
     fix::{self, FixArgs},
     fmt::{self, FmtArgs},
     intel::{self, IntelArgs, IntelCmd},
+    prove,
     run::{self, RunArgs, path_contains},
     session::{self, SessionArgs, SessionCmd},
     task::{self, TaskRunRequest},
@@ -394,6 +395,115 @@ impl CliMcpHandler {
                     Ok(ToolOutcome::Ok { data })
                 } else {
                     Ok(ToolOutcome::NonZeroExit { exit, data })
+                }
+            })());
+        }
+
+        if op == "prove" {
+            let prove_lane = opt_str(args, "prove_lane");
+            let target = opt_str(args, "target");
+            let seed = opt_str(args, "seed");
+            let require = opt_bool(args, "require").unwrap_or(false);
+            let mut argv = vec!["xqua".to_string(), "prove".to_string()];
+            match prove_lane.as_deref() {
+                None | Some("all") => {}
+                Some("fuzz") => argv.push("fuzz".to_string()),
+                Some("sim") => argv.push("sim".to_string()),
+                Some("formal") => argv.push("formal".to_string()),
+                Some(other) => {
+                    return Err(ToolCallError::InvalidParams(format!(
+                        "invalid `prove_lane` value `{other}`; expected all, fuzz, sim, or formal"
+                    )));
+                }
+            }
+            if let Some(s) = &session {
+                argv.push("--in".to_string());
+                argv.push(s.clone());
+            }
+            if let Some(t) = &target {
+                argv.push("--target".to_string());
+                argv.push(t.clone());
+            }
+            if let Some(sd) = &seed {
+                argv.push("--seed".to_string());
+                argv.push(sd.clone());
+            }
+            if affected {
+                argv.push("--affected".to_string());
+            }
+            if let Some(b) = &base {
+                argv.push("--base".to_string());
+                argv.push(b.clone());
+            }
+            if require {
+                argv.push("--require".to_string());
+            }
+            if let Some(rp) = read_patch {
+                argv.push("--read-patch".to_string());
+                argv.push(rp.as_str().to_string());
+            }
+            argv.push("--json".to_string());
+            return Ok((|| {
+                let home = self.open_home(host)?;
+                let call_cwd = resolve_call_cwd(
+                    &home,
+                    host,
+                    &self.base_cwd,
+                    explicit_cwd.as_deref(),
+                    session.as_deref(),
+                )?;
+                let out = prove::run_argv(&home, host, &call_cwd, &argv, false)?;
+                let data = project_prove_data(out.data, detail);
+                if out.exit == 0 {
+                    Ok(ToolOutcome::Ok { data })
+                } else {
+                    Ok(ToolOutcome::NonZeroExit {
+                        exit: out.exit,
+                        data,
+                    })
+                }
+            })());
+        }
+
+        if op == "prove_promote" {
+            let crash_id = opt_str(args, "crash_id")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ToolCallError::InvalidParams("missing required `crash_id`".to_string())
+                })?;
+            let target = opt_str(args, "target");
+            let mut argv = vec![
+                "xqua".to_string(),
+                "prove".to_string(),
+                "promote".to_string(),
+                crash_id,
+            ];
+            if let Some(s) = &session {
+                argv.push("--in".to_string());
+                argv.push(s.clone());
+            }
+            if let Some(t) = &target {
+                argv.push("--target".to_string());
+                argv.push(t.clone());
+            }
+            argv.push("--json".to_string());
+            return Ok((|| {
+                let home = self.open_home(host)?;
+                let call_cwd = resolve_call_cwd(
+                    &home,
+                    host,
+                    &self.base_cwd,
+                    explicit_cwd.as_deref(),
+                    session.as_deref(),
+                )?;
+                let out = prove::run_argv(&home, host, &call_cwd, &argv, false)?;
+                if out.exit == 0 {
+                    Ok(ToolOutcome::Ok { data: out.data })
+                } else {
+                    Ok(ToolOutcome::NonZeroExit {
+                        exit: out.exit,
+                        data: out.data,
+                    })
                 }
             })());
         }
@@ -1232,6 +1342,252 @@ fn project_build_data(
             raw
         }
     }
+}
+
+const COMPACT_PROVE_MAX_BYTES: usize = 32_768;
+const COMPACT_CRASH_PREVIEW_BYTES: usize = 512;
+const COMPACT_GOAL_EXCERPTS_MAX: usize = 4;
+const COMPACT_GOAL_EXCERPT_BYTES: usize = 2_048;
+
+fn project_prove_data(raw: Value, detail: DetailLevel) -> Value {
+    if detail == DetailLevel::Full {
+        return raw;
+    }
+
+    let mut out = Map::new();
+    for key in [
+        "schema",
+        "ws_key",
+        "evidence",
+        "skipped_all",
+        "exit_code",
+        "failure_code",
+        "failure_message",
+        "affected",
+    ] {
+        if let Some(val) = raw.get(key) {
+            out.insert(key.to_string(), val.clone());
+        }
+    }
+    if let Some(summary) = raw.get("summary") {
+        out.insert("summary".to_string(), summary.clone());
+        if let Some(lanes) = summary.get("lanes_executed") {
+            out.insert("lanes".to_string(), lanes.clone());
+        }
+    }
+
+    if let Some(fuzz_arr) = raw.get("fuzz").and_then(Value::as_array) {
+        let projected: Vec<Value> = fuzz_arr
+            .iter()
+            .take(16)
+            .map(|entry| {
+                let mut obj = Map::new();
+                for k in [
+                    "target",
+                    "package",
+                    "engine",
+                    "runs_executed",
+                    "corpus_size",
+                    "new_corpus_entries",
+                    "unique_cov_digests",
+                    "passed",
+                    "duration_ms",
+                    "corpus_tree",
+                    "sandbox",
+                    "net_enforced",
+                    "read_patch_status",
+                    "impurities",
+                ] {
+                    if let Some(v) = entry.get(k) {
+                        obj.insert(k.to_string(), v.clone());
+                    }
+                }
+                if let Some(crashes) = entry.get("crashes").and_then(Value::as_array) {
+                    let proj_crashes: Vec<Value> = crashes
+                        .iter()
+                        .take(8)
+                        .map(|c| {
+                            let mut co = Map::new();
+                            for ck in [
+                                "crash_id",
+                                "target",
+                                "raw_blob",
+                                "minimized_blob",
+                                "raw_size",
+                                "minimized_size",
+                                "failure_sig",
+                                "panic_location",
+                                "repro_cmd",
+                                "seed_hex",
+                                "promoted_path",
+                            ] {
+                                if let Some(cv) = c.get(ck) {
+                                    co.insert(ck.to_string(), cv.clone());
+                                }
+                            }
+                            if let Some(hex) =
+                                c.get("minimized_preview_hex").and_then(Value::as_str)
+                            {
+                                let (prefix, _) = truncate_utf8(hex, COMPACT_CRASH_PREVIEW_BYTES);
+                                co.insert("minimized_preview_hex".to_string(), json!(prefix));
+                            }
+                            if let Some(msg) = c.get("panic_message").and_then(Value::as_str) {
+                                let (prefix, _) = truncate_utf8(msg, COMPACT_CRASH_PREVIEW_BYTES);
+                                co.insert("panic_message".to_string(), json!(prefix));
+                            }
+                            Value::Object(co)
+                        })
+                        .collect();
+                    obj.insert("crashes".to_string(), Value::Array(proj_crashes));
+                }
+                Value::Object(obj)
+            })
+            .collect();
+        out.insert("fuzz".to_string(), Value::Array(projected));
+    }
+
+    if let Some(sim_arr) = raw.get("sim").and_then(Value::as_array) {
+        let projected: Vec<Value> = sim_arr
+            .iter()
+            .take(16)
+            .map(|entry| {
+                let mut obj = Map::new();
+                for k in [
+                    "target",
+                    "kind",
+                    "passed",
+                    "check_determinism",
+                    "root_seed_hex",
+                    "seeds_total",
+                    "seeds_passed",
+                    "ticks",
+                    "nodes",
+                    "nondeterminism_detected",
+                    "suites_passed",
+                    "repro_banner",
+                    "sandbox",
+                    "net_enforced",
+                    "read_patch_status",
+                    "impurities",
+                    "duration_ms",
+                ] {
+                    if let Some(v) = entry.get(k) {
+                        obj.insert(k.to_string(), v.clone());
+                    }
+                }
+                if let Some(failed) = entry.get("failed_seeds").and_then(Value::as_array) {
+                    let proj_failed: Vec<Value> = failed
+                        .iter()
+                        .take(16)
+                        .map(|f| {
+                            let mut fo = Map::new();
+                            for fk in [
+                                "target",
+                                "seed_hex",
+                                "reason",
+                                "exit_code",
+                                "rng_trace_digest",
+                                "repro_cmd",
+                                "stdout_blob",
+                                "stderr_blob",
+                            ] {
+                                if let Some(fv) = f.get(fk) {
+                                    fo.insert(fk.to_string(), fv.clone());
+                                }
+                            }
+                            Value::Object(fo)
+                        })
+                        .collect();
+                    obj.insert("failed_seeds".to_string(), Value::Array(proj_failed));
+                }
+                Value::Object(obj)
+            })
+            .collect();
+        out.insert("sim".to_string(), Value::Array(projected));
+    }
+
+    if let Some(formal) = raw.get("formal").and_then(Value::as_object) {
+        let mut fobj = Map::new();
+        for k in [
+            "lean_configured",
+            "lean_available",
+            "lean_passed",
+            "replayed",
+            "toolchain",
+            "lake_dir",
+            "targets",
+            "theorems_verified_count",
+            "sorry_count",
+            "untracked_axioms",
+            "cert_record",
+            "olean_tree",
+            "audit_blob",
+            "log_blob",
+            "read_patch_blob",
+            "read_patch_status",
+            "sandbox",
+            "net_enforced",
+            "assumptions",
+            "rust_formal",
+        ] {
+            if let Some(v) = formal.get(k) {
+                fobj.insert(k.to_string(), v.clone());
+            }
+        }
+        if let Some(excerpts) = formal.get("goal_excerpts").and_then(Value::as_array) {
+            let capped: Vec<Value> = excerpts
+                .iter()
+                .take(COMPACT_GOAL_EXCERPTS_MAX)
+                .map(|g| {
+                    let mut go = Map::new();
+                    for gk in ["file", "line", "declaration"] {
+                        if let Some(gv) = g.get(gk) {
+                            go.insert(gk.to_string(), gv.clone());
+                        }
+                    }
+                    if let Some(txt) = g.get("excerpt").and_then(Value::as_str) {
+                        let (prefix, _) = truncate_utf8(txt, COMPACT_GOAL_EXCERPT_BYTES);
+                        go.insert("excerpt".to_string(), json!(prefix));
+                    }
+                    Value::Object(go)
+                })
+                .collect();
+            fobj.insert("goal_excerpts".to_string(), Value::Array(capped));
+        }
+        out.insert("formal".to_string(), Value::Object(fobj));
+    }
+
+    if let Some(proof) = raw.get("proof") {
+        out.insert("proof".to_string(), proof.clone());
+    }
+
+    let mut result = Value::Object(out);
+    if serde_json::to_vec(&result).map_or(0, |b| b.len()) > COMPACT_PROVE_MAX_BYTES
+        && let Some(obj) = result.as_object_mut()
+    {
+        if let Some(proof) = obj.get_mut("proof").and_then(Value::as_object_mut) {
+            proof.remove("witnesses");
+            for list_key in ["executed", "replayed_verified", "proven", "assumed"] {
+                if let Some(arr) = proof.get_mut(list_key).and_then(Value::as_array_mut) {
+                    arr.truncate(16);
+                }
+            }
+        }
+        if serde_json::to_vec(obj).map_or(0, |b| b.len()) > COMPACT_PROVE_MAX_BYTES {
+            if let Some(f) = obj.get_mut("formal").and_then(Value::as_object_mut) {
+                f.remove("goal_excerpts");
+                f.remove("targets");
+            }
+            if let Some(arr) = obj.get_mut("fuzz").and_then(Value::as_array_mut) {
+                arr.truncate(4);
+            }
+            if let Some(arr) = obj.get_mut("sim").and_then(Value::as_array_mut) {
+                arr.truncate(4);
+            }
+            obj.insert("truncated".to_string(), json!(true));
+        }
+    }
+    result
 }
 
 fn is_rustc_json_message(line: &str) -> bool {

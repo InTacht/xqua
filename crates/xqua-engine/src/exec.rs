@@ -1090,6 +1090,10 @@ impl PreparedEngine {
                 Ok(())
             };
             let result = co.drive(&job_tx, &ev_rx, &cancel, &mut ensure);
+            // Drop `ensure` and its unmoved `ev_tx` before draining `ev_rx`;
+            // otherwise an error returned before workers spawn self-deadlocks.
+            drop(ensure);
+            drop(ev_tx);
             drop(job_tx);
             // Drain events of units that were running when the loop returned
             // with an error; the scope joins every worker.

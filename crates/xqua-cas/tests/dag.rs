@@ -83,6 +83,7 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
             "xqua-loops",
             "xqua-mcp",
             "xqua-os",
+            "xqua-prove",
             "xqua-record",
             "xqua-remote",
             "xqua-session",
@@ -90,6 +91,16 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
             "xqua-workspace",
         ],
         "xqua-mcp" => &["serde", "serde_json"],
+        "xqua-prove" => &[
+            "serde",
+            "serde_json",
+            "xqua-build",
+            "xqua-cas",
+            "xqua-eco-rust",
+            "xqua-home",
+            "xqua-os",
+            "xqua-workspace",
+        ],
         "xqua-loops" => &[
             "hex",
             "serde",
@@ -516,4 +527,23 @@ fn test_dag_allowlist_rejects_new_edges() {
         .is_err(),
         "xqua-remote -> xqua-home is refused"
     );
+    // xqua-prove stays decoupled from sim, remote, ureq, and session crates.
+    assert!(
+        check_crate(
+            "xqua-prove",
+            "[dependencies]\nserde = { workspace = true }\nserde_json = { workspace = true }\nxqua-build = { workspace = true }\nxqua-cas = { workspace = true }\nxqua-eco-rust = { workspace = true }\nxqua-home = { workspace = true }\nxqua-os = { workspace = true }\nxqua-workspace = { workspace = true }\n"
+        )
+        .is_ok(),
+        "the allowed xqua-prove edges pass"
+    );
+    for forbidden in ["xqua-os-sim", "xqua-remote", "ureq", "xqua-session"] {
+        assert!(
+            check_crate(
+                "xqua-prove",
+                &format!("[dependencies]\n{forbidden} = {{ workspace = true }}\n")
+            )
+            .is_err(),
+            "xqua-prove -> {forbidden} is refused"
+        );
+    }
 }

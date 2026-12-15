@@ -222,10 +222,25 @@ pub fn run_in_with_daemon(
         (Some(_), None) => xqua_bridge::parse_bridge_argv(&args.command)?,
         _ => None,
     };
+    let is_prove_gate = gate_info.is_some()
+        && engine.is_none()
+        && bridge.is_none()
+        && matches!(args.command.as_slice(), [a, b, ..] if a == "xqua" && b == "prove");
+    let prove_needs_rust = if is_prove_gate {
+        crate::prove::gate_needs_rust_build(home, host, &context, &args.command)?
+    } else {
+        false
+    };
+    let prove_lake_dir = if is_prove_gate {
+        crate::prove::gate_materialize_lake_dir(home, host, &context, &args.command)?
+    } else {
+        None
+    };
     let rel_target = if let Some((cli_target_dir, raw_manifest_path)) = engine
         .as_ref()
         .map(|eng| (eng.target_dir(), eng.manifest_path()))
         .or_else(|| bridge.as_ref().map(|br| (br.target_dir(), None)))
+        .or_else(|| prove_needs_rust.then_some((None, None)))
     {
         let canon_wt = crate::build::canon_simplified(host, &context.worktree);
         let (canon_ws, config_scan_dir) = if let Some(raw_mp) = raw_manifest_path {
@@ -313,7 +328,7 @@ pub fn run_in_with_daemon(
     } else {
         String::new()
     };
-    if (bridge.is_some() || engine.is_some())
+    if (bridge.is_some() || engine.is_some() || prove_needs_rust)
         && !Git::new(home, host).is_dir_ignored(&context.worktree, &rel_target)?
     {
         return Err(Error::usage(
@@ -323,11 +338,21 @@ pub fn run_in_with_daemon(
             ),
         ));
     }
+    if let Some(rel_lake) = &prove_lake_dir
+        && !Git::new(home, host).is_dir_ignored(&context.worktree, rel_lake)?
+    {
+        return Err(Error::usage(
+            "gate.dirty_worktree",
+            format!(
+                "a prove formal gate with --materialize-olean writes {rel_lake}/, which git does not ignore here; add `/{rel_lake}` to .gitignore and commit it"
+            ),
+        ));
+    }
 
     // A plain action resolves its tool before anything is recorded.
-    let plain_spec = match (&bridge, &engine) {
-        (Some(_), _) | (_, Some(_)) => None,
-        (None, None) => {
+    let plain_spec = match (&bridge, &engine, is_prove_gate) {
+        (Some(_), _, _) | (_, Some(_), _) | (_, _, true) => None,
+        (None, None, false) => {
             let mut declared = BTreeMap::new();
             for text in &args.envs {
                 let (name, value) = parse_env(text)?;
@@ -434,6 +459,19 @@ pub fn run_in_with_daemon(
                 no_remote: args.no_remote,
                 remote_require: args.remote_require,
             },
+        );
+    }
+    if let (true, Some(gate)) = (is_prove_gate, &gate_info) {
+        return run_prove_gate(
+            home,
+            host,
+            &context,
+            gate,
+            &actor,
+            &subject,
+            &events,
+            &args.command,
+            args.no_cache,
         );
     }
     let config = home.config(host)?;
@@ -567,7 +605,7 @@ pub fn run_in_with_daemon(
             &command,
             action_evidence,
             args.no_cache,
-            None,
+            GateExtra::None,
         )?;
     }
 
@@ -678,6 +716,22 @@ fn action_proof_summary(
         assumptions,
         unverified,
         witnesses,
+        ..VerificationSummary::default()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GateExtra<'a> {
+    None,
+    Engine(&'a crate::build::EngineDone),
+    Prove(&'a crate::prove::ProveGateDone),
+}
+
+fn push_unique_items(target: &mut Vec<String>, items: Vec<String>) {
+    for item in items {
+        if !target.contains(&item) {
+            target.push(item);
+        }
     }
 }
 
@@ -685,7 +739,7 @@ fn gate_proof_summary(
     gate: &PreparedGate,
     action_evidence: &str,
     command: &GateCommand,
-    engine_done: Option<&crate::build::EngineDone>,
+    extra: GateExtra<'_>,
 ) -> VerificationSummary {
     let mut witnesses = BTreeMap::new();
     witnesses.insert("action_evidence".to_string(), action_evidence.to_string());
@@ -704,30 +758,35 @@ fn gate_proof_summary(
         "gate:head_tree_verified_at_seal".to_string(),
     ];
     let mut unverified = Vec::new();
-    if let Some(done) = engine_done {
-        let eng = crate::build::engine_proof_summary(&command.argv, done);
-        for item in eng.executed {
-            if !executed.contains(&item) {
-                executed.push(item);
+    let mut proven = Vec::new();
+    let mut assumed = Vec::new();
+    let mut witness_digest = None;
+    let mut toolchain = None;
+    match extra {
+        GateExtra::None => {}
+        GateExtra::Engine(done) => {
+            let eng = crate::build::engine_proof_summary(&command.argv, done);
+            push_unique_items(&mut executed, eng.executed);
+            push_unique_items(&mut replayed_verified, eng.replayed_verified);
+            push_unique_items(&mut assumptions, eng.assumptions);
+            push_unique_items(&mut unverified, eng.unverified);
+            for (k, v) in eng.witnesses {
+                witnesses.entry(k).or_insert(v);
             }
         }
-        for item in eng.replayed_verified {
-            if !replayed_verified.contains(&item) {
-                replayed_verified.push(item);
+        GateExtra::Prove(done) => {
+            let p = crate::prove::prove_proof_to_verification(&done.proof);
+            push_unique_items(&mut executed, p.executed);
+            push_unique_items(&mut replayed_verified, p.replayed_verified);
+            push_unique_items(&mut assumptions, p.assumptions);
+            push_unique_items(&mut unverified, p.unverified);
+            for (k, v) in p.witnesses {
+                witnesses.entry(k).or_insert(v);
             }
-        }
-        for item in eng.assumptions {
-            if !assumptions.contains(&item) {
-                assumptions.push(item);
-            }
-        }
-        for item in eng.unverified {
-            if !unverified.contains(&item) {
-                unverified.push(item);
-            }
-        }
-        for (k, v) in eng.witnesses {
-            witnesses.entry(k).or_insert(v);
+            proven = p.proven;
+            assumed = p.assumed;
+            witness_digest = p.witness_digest;
+            toolchain = p.toolchain;
         }
     }
     VerificationSummary {
@@ -736,6 +795,10 @@ fn gate_proof_summary(
         assumptions,
         unverified,
         witnesses,
+        proven,
+        assumed,
+        witness_digest,
+        toolchain,
     }
 }
 
@@ -839,9 +902,9 @@ fn seal_gate(
     command: &GateCommand,
     action_evidence: String,
     no_cache: bool,
-    engine_done: Option<&crate::build::EngineDone>,
+    extra: GateExtra<'_>,
 ) -> Result<()> {
-    if let Some(done) = engine_done
+    if let GateExtra::Engine(done) = extra
         && (gate.effective_test_cache == xqua_workspace::GateTestCachePolicy::Off || no_cache)
         && done
             .run
@@ -887,7 +950,7 @@ fn seal_gate(
         return Err(tree_changed());
     }
     if matches!(command.outcome, ProcessOutcome::Exited { exit: 0 }) {
-        let proof = gate_proof_summary(gate, &action_evidence, command, engine_done);
+        let proof = gate_proof_summary(gate, &action_evidence, command, extra);
         let body = GateEvidenceBody {
             gate_name: gate.spec.name.clone(),
             argv_digest: gate.spec.argv_digest.clone(),
@@ -897,18 +960,31 @@ fn seal_gate(
             action_evidence: xqua_session::EvidenceId::parse(action_evidence)?,
         };
         let mut body_val = body.to_value();
-        if let Some(done) = engine_done
-            && let Some(roots) = done.run.test_cache_roots()
-            && (!roots.records.is_empty() || !roots.blobs.is_empty())
-            && let Some(map) = body_val.as_object_mut()
-        {
-            map.insert(
-                "test_cache_roots".to_string(),
-                json!({
-                    "records": roots.records,
-                    "blobs": roots.blobs,
-                }),
-            );
+        match extra {
+            GateExtra::None => {}
+            GateExtra::Engine(done) => {
+                if let Some(roots) = done.run.test_cache_roots()
+                    && (!roots.records.is_empty() || !roots.blobs.is_empty())
+                    && let Some(map) = body_val.as_object_mut()
+                {
+                    map.insert(
+                        "test_cache_roots".to_string(),
+                        json!({
+                            "records": roots.records,
+                            "blobs": roots.blobs,
+                        }),
+                    );
+                }
+            }
+            GateExtra::Prove(done) => {
+                if (!done.roots.records.is_empty()
+                    || !done.roots.blobs.is_empty()
+                    || !done.roots.trees.is_empty())
+                    && let Some(map) = body_val.as_object_mut()
+                {
+                    map.insert("prove_roots".to_string(), json!(done.roots));
+                }
+            }
         }
         let gate_body = EvidenceBody {
             v: 1,
@@ -1030,7 +1106,7 @@ fn run_engine_gate(
         &command,
         action_evidence.clone(),
         no_cache,
-        Some(&done),
+        GateExtra::Engine(&done),
     )?;
     let record = xqua_build::ResultRecord {
         key: format!("engine-{}", done.enginekey),
@@ -1103,6 +1179,131 @@ fn run_engine_gate(
         replayed: false,
         remote_origin: None,
         remote: done.run.remote,
+    })
+}
+
+/// Run an in-process `xqua prove` declared gate against the verified HEAD
+/// input tree, sealing both the prove action evidence and the gate seal.
+#[allow(clippy::too_many_arguments)]
+fn run_prove_gate(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    gate: &PreparedGate,
+    actor: &Actor,
+    subject: &Subject,
+    events: &EventLog<'_>,
+    argv: &[String],
+    no_cache: bool,
+) -> Result<RunResult> {
+    let mut effective_argv = argv.to_vec();
+    if no_cache && !effective_argv.iter().any(|tok| tok == "--no-cache") {
+        effective_argv.push("--no-cache".to_string());
+    }
+    let started_at = host.clock.wall_ms();
+    let done = match crate::prove::run_gate_prove(
+        home,
+        host,
+        context,
+        &effective_argv,
+        gate.spec.sandbox,
+        gate.spec.network,
+    ) {
+        Ok(done) => done,
+        Err(error) => {
+            let _ = events.append(
+                "run.failed",
+                actor.clone(),
+                subject.clone(),
+                json!({"code": error.code}),
+            );
+            return Err(error);
+        }
+    };
+    let ended_at = host.clock.wall_ms();
+    let home = &home.renew_lock_deadline(host.clock.mono_ns());
+    let outcome = ProcessOutcome::Exited { exit: done.exit };
+    let command = GateCommand {
+        tool: "xqua".to_string(),
+        argv: effective_argv,
+        cwd: ".".to_string(),
+        started_at,
+        ended_at,
+        outcome,
+    };
+    seal_gate(
+        home,
+        host,
+        context,
+        gate,
+        actor,
+        subject,
+        &command,
+        done.action_evidence_id.clone(),
+        no_cache,
+        GateExtra::Prove(&done),
+    )?;
+    let record = xqua_build::ResultRecord {
+        key: format!("prove-{}", done.action_evidence_id),
+        platform_key: String::new(),
+        task_key: String::new(),
+        tool: ToolId {
+            invoked: "xqua".to_string(),
+            tool_path: std::env::current_exe().unwrap_or_default(),
+            file_hash: String::new(),
+            version_hash: String::new(),
+        },
+        argv: argv.to_vec(),
+        cwd: ".".to_string(),
+        env: BTreeMap::new(),
+        inputs: gate
+            .inputs
+            .iter()
+            .map(|(mount, tree)| (mount.as_str().to_string(), tree.as_str().to_string()))
+            .collect(),
+        outputs: Vec::new(),
+        output_tree: String::new(),
+        outcome,
+        stdout_blob: String::new(),
+        stderr_blob: String::new(),
+        stdout_truncated: false,
+        stderr_truncated: false,
+        started_at,
+        ended_at,
+        duration_ms: ended_at.saturating_sub(started_at),
+        session: context
+            .session
+            .as_ref()
+            .map(|s| s.id.clone())
+            .unwrap_or_default(),
+        checkout: context.checkout.clone(),
+        host: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
+        sandbox: gate.spec.sandbox.as_str().to_string(),
+        network: gate.spec.network,
+        read_patch_status: "verified".to_string(),
+        read_patch_backend: "xqua-prove".to_string(),
+        read_patch_blob: String::new(),
+        read_patch_entries: 0,
+    };
+    events
+        .append(
+            "run.completed",
+            actor.clone(),
+            subject.clone(),
+            json!({
+                "key": record.key,
+                "exit": done.exit,
+                "state": record.outcome.as_str(),
+                "sandbox": record.sandbox,
+                "evidence": done.action_evidence_id,
+            }),
+        )
+        .map_err(crate::output::event_after_change)?;
+    Ok(RunResult {
+        record,
+        replayed: false,
+        remote_origin: None,
+        remote: None,
     })
 }
 
@@ -1244,7 +1445,7 @@ fn gate_argv_carries_affected(argv: &[String]) -> bool {
     }
     if !matches!(
         argv[1].as_str(),
-        "build" | "check" | "test" | "lint" | "clippy" | "rustc"
+        "build" | "check" | "test" | "lint" | "clippy" | "rustc" | "prove"
     ) {
         return false;
     }
@@ -1260,7 +1461,7 @@ fn gate_argv_carries_why_rerun(argv: &[String]) -> bool {
     }
     if !matches!(
         argv[1].as_str(),
-        "build" | "check" | "test" | "lint" | "clippy" | "rustc"
+        "build" | "check" | "test" | "lint" | "clippy" | "rustc" | "prove"
     ) {
         return false;
     }
@@ -1353,6 +1554,7 @@ fn prepare_gate(
         ));
     }
     xqua_engine::reject_gate_test_overrides(&gate.argv)?;
+    xqua_prove::reject_gate_prove_overrides(&gate.argv)?;
     let git = Git::new(home, host);
     if !git.is_clean(&context.worktree)? {
         return Err(Error::usage(

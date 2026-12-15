@@ -18,8 +18,10 @@ pub use config::{
     parse_document, render_task_template, validate_task_param_value,
 };
 pub use model::{
-    BuildConfig, CheckoutKind, CheckoutRecord, GateSpec, GateTestCachePolicy, Member, MemberStatus,
-    RemoteWorkspaceConfig, SigningPolicy, TaskParamSpec, TaskParamType, TaskSpec, TrustedKey,
+    BuildConfig, CheckoutKind, CheckoutRecord, DEFAULT_PROVE_ALLOWED_AXIOMS, GateSpec,
+    GateTestCachePolicy, Member, MemberStatus, ProveFormalSpec, ProveFuzzEngine, ProveFuzzSpec,
+    ProveSimKind, ProveSimSpec, ProveSpec, ProveTargetKind, RemoteWorkspaceConfig,
+    RustFormalBackend, SigningPolicy, TaskParamSpec, TaskParamType, TaskSpec, TrustedKey,
     Workspace, WorkspaceStatus, WorkspaceTestSpec,
 };
 pub use registry::{CheckoutStore, Registration, Registry, validate_name};
