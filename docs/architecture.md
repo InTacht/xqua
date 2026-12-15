@@ -1,6 +1,6 @@
 # Architecture
 
-`xqua` is organized as a 24-crate Rust workspace (edition 2024, MSRV 1.97) backing a single-binary CLI (`xqua`) that also serves as an auto-started, idle-reaped local scheduler daemon (`xqua --xqua-internal-daemon` / `xquad`). Every production subsystem separates pure domain logic from operating-system side effects behind a single injected seam (`xqua_os::Host`), uses one framed BLAKE3 content-ID scheme, and enforces a strict global file-lock rank order at runtime.
+`xqua` is organized as a 25-crate Rust workspace (edition 2024, MSRV 1.97) backing a single-binary CLI (`xqua`) that also serves as an auto-started, idle-reaped local scheduler daemon (`xqua --xqua-internal-daemon` / `xquad`). Every production subsystem separates pure domain logic from operating-system side effects behind a single injected seam (`xqua_os::Host`), uses one framed BLAKE3 content-ID scheme, and enforces a strict global file-lock rank order at runtime.
 
 ## Workspace Layout and Dependency DAG
 
@@ -20,6 +20,7 @@
 | `xqua-build` | Library | `#![forbid(unsafe_code)]` | Action model, tool identity, framed action keys, CAS result records, process-tree scheduler, ephemeral test runner, and language-agnostic diagnostic compression (`diag`). |
 | `xqua-daemon` | Library + `xquad` binary | `#![forbid(unsafe_code)]` | Cross-platform auto-started idle-reaped scheduler daemon (`xquad`) with single-user IPC, per-session fairness, and live output streaming. |
 | `xqua-eco-rust` | Library | `#![forbid(unsafe_code)]` | Cargo workspace discovery, manifest scope, byte-identical `Cargo.lock` v3/v4 I/O, strict `xqua.lock`, and toolchain adoption/probe cache. |
+| `xqua-eco-js` | Library | `#![forbid(unsafe_code)]` | `package.json` / `package-lock.json` v2/v3 / `tsconfig.json` discovery, `[[toolchain.js]]` pins, and deterministic JS/TS syntax outlines. |
 | `xqua-fetch` | Library | `#![forbid(unsafe_code)]` | Sole crate permitted network access: sparse crates.io index client, verified tarball download, safe extraction into CAS trees, package records, and fetch roots. |
 | `xqua-bridge` | Library | Safe Rust | `--via cargo` compatibility bridge: plan/refusal checks, read-only vendor directory, per-checkout cargo build directory, GC, and receipts. |
 | `xqua-engine` | Library | `#![forbid(unsafe_code)]` | Native content-keyed build, test, and fix engine (`xqua build`, `check`, `test`, `clippy`, `fix`): unit graph, keys, capacity grants, jobserver FIFO, stat caches, shared output store, doctests, diagnostic parsing, transactional auto-fixes, and binary uplift. |
@@ -202,12 +203,12 @@ Contended blocking waits (`lock_with`) block in the kernel (on a duplicate file 
 | `18` | `prove/locks/<ws_key>.lock` | Per-workspace `xqua prove` corpus, crash index, formal index, and CAS GC root commits |
 | `19` | `build/shared/turnstile.lock` | Shared output store turnstile (queues new runs during forced shared GC) |
 | `20` | `state/roots.lock` | GC root registration/release (`Exclusive`), GC turnstile (`Exclusive`), and fetch publish entry gate (`Shared`) |
-| `21` | `build/vendor/locks/<vendor_id>.lock` | Vendor directory verification, materialization, and eviction |
+| `21` | `build/vendor/locks/<vendor_id>.lock` and `build/js/nm/locks/*` | Vendor directory verification, and virtual `node_modules` materialization |
 | `22` | `state/xqua-lock.lock` | `xqua.lock` read-modify-write and toolchain adoption |
-| `23` | `build/shared/store.lock` | Shared registry output store (`build/shared`) readers/publishers (`Shared`) and GC (`Exclusive`) |
+| `23` | `build/shared/store.lock` and `build/js/store/locks/*` | Shared registry output store and per-package unpacked JS store |
 | `24` | `registry/locks/index/<host>[...].lock` | Sparse index `config.json` and per-crate index cache |
 | `25` | `state/registry.lock` | Workspace registration, checkout registry, and git repo metadata |
-| `26` | `build/engine/locks/<enginekey>.lock` | Native engine build directory (waits up to `--lock-timeout`, default `120` s, `0` fails fast, then `engine.busy`) |
+| `26` | `build/engine/locks/<enginekey>.lock` and `build/js/locks/*` | Native engine and JS/TS build directory (waits up to `--lock-timeout`, default `120` s, `0` fails fast, then `engine.busy`) |
 | `27` | `build/cargo/locks/<buildkey>.lock` | `--via cargo` per-checkout build directory |
 | `28` | `build/actions/<key>/lock` | Single action key execution and result publication (inherited by supervisor group) |
 | `29` | `state/roots-publish.lock` | Parallel fetch publish gate (`Shared`) vs CAS GC drain (`Exclusive`) |

@@ -269,7 +269,7 @@ fn collect_suite_failure_diagnostics(
     }
 }
 
-struct NullSink;
+pub(crate) struct NullSink;
 
 impl Sink for NullSink {
     fn data(&mut self, _stream: Stream, _bytes: &[u8]) {}
@@ -656,14 +656,14 @@ fn format_suite_header(plan: &EnginePlan, unit: usize, exe: &Path) -> String {
     }
 }
 
-fn check_cancel(cancel: &CancelToken) -> bool {
+pub(crate) fn check_cancel(cancel: &CancelToken) -> bool {
     if xqua_os::termination_requested() && !cancel.is_cancelled() {
         cancel.cancel();
     }
     cancel.is_cancelled()
 }
 
-fn map_failure(outcome: ProcessOutcome) -> Option<(i32, &'static str, bool)> {
+pub(crate) fn map_failure(outcome: ProcessOutcome) -> Option<(i32, &'static str, bool)> {
     match outcome {
         ProcessOutcome::Exited { exit: 0 } => None,
         ProcessOutcome::Cancelled => Some((130, "cancelled", true)),
@@ -672,7 +672,7 @@ fn map_failure(outcome: ProcessOutcome) -> Option<(i32, &'static str, bool)> {
     }
 }
 
-fn capture_clock(scratch_dir: &Path, clock: &dyn xqua_os::Clock) -> CaptureClock {
+pub(crate) fn capture_clock(scratch_dir: &Path, clock: &dyn xqua_os::Clock) -> CaptureClock {
     let t0_path = scratch_dir.parent().unwrap_or(scratch_dir).join(".xqua-t0");
     let wall_ns = i128::from(clock.wall_ms()) * 1_000_000;
     if xqua_os::touch_mtime(&t0_path).is_ok()
@@ -718,7 +718,7 @@ fn ensure_tmp_and_barrier(
     Ok(())
 }
 
-fn ensure_scratch_dir(scratch_dir: &Path) -> Result<()> {
+pub(crate) fn ensure_scratch_dir(scratch_dir: &Path) -> Result<()> {
     if let Some(parent) = scratch_dir.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| Error::invariant("engine.test_io", e.to_string()))?;
@@ -805,7 +805,7 @@ fn build_allowed_external_ro(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_test_sandbox_policy(
+pub(crate) fn build_test_sandbox_policy(
     workspace_root: &Path,
     test_sandbox_mode: TestSandboxMode,
     test_network: bool,

@@ -11,9 +11,11 @@ pub mod extract;
 pub mod fetch;
 pub mod index;
 pub mod index_client;
+pub mod npm;
 pub mod registry_url;
 pub mod transport;
 
+pub use extract::extract_npm_tarball;
 pub use fetch::{
     FetchOptions, FetchProgress, FetchReport, LockedTree, locked_registry_trees, run, run_tracked,
     run_tracked_with_progress,
@@ -21,5 +23,11 @@ pub use fetch::{
 pub use index_client::{
     IndexResolveOptions, SparseIndexClient, resolve_lock, resolve_lock_with_transport,
 };
-pub use registry_url::RegistryUrl;
+pub use npm::{
+    LockedNpmPackage, MAX_NPM_PACKUMENT_BYTES, MAX_NPM_TARBALL_BYTES, NpmFetchReport,
+    NpmPackageRecord, fetch_npm_and_js_tools, fetch_npm_and_js_tools_with_transport,
+    fetch_tsgo_from_npm, fetch_tsgo_from_npm_with_transport, locked_npm_trees,
+    npm_package_record_key, npm_record_path, read_npm_record,
+};
+pub use registry_url::{RegistryUrl, is_allowed_npm_host};
 pub use transport::{HttpResponse, Transport, UreqTransport};

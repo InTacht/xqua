@@ -139,6 +139,17 @@ pub fn is_loopback(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
 }
 
+/// True when `host` is a loopback host or matches an allowed npm host
+/// case-insensitively (for example `"registry.npmjs.org"`).
+pub fn is_allowed_npm_host(host: &str, allowed_hosts: &[String]) -> bool {
+    let lower = host.to_ascii_lowercase();
+    !lower.is_empty()
+        && (is_loopback(&lower)
+            || allowed_hosts
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(&lower)))
+}
+
 /// Percent-encode one URL path segment with RFC 3986 unreserved characters
 /// kept and `+` encoded as `%2B`.
 pub fn encode_segment(value: &str) -> String {
@@ -152,4 +163,42 @@ pub fn encode_segment(value: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_allowed_npm_host() {
+        let allowed = vec![
+            "registry.npmjs.org".to_string(),
+            "Npm.Internal.Local".to_string(),
+        ];
+        assert!(is_allowed_npm_host("registry.npmjs.org", &allowed));
+        assert!(is_allowed_npm_host("REGISTRY.NPMJS.ORG", &allowed));
+        assert!(is_allowed_npm_host("npm.internal.local", &allowed));
+        assert!(is_allowed_npm_host("127.0.0.1", &allowed));
+        assert!(is_allowed_npm_host("localhost", &allowed));
+        assert!(is_allowed_npm_host("[::1]", &allowed));
+        assert!(!is_allowed_npm_host("evil.example", &allowed));
+        assert!(!is_allowed_npm_host("", &allowed));
+    }
+
+    #[test]
+    fn test_registry_url_refuses_userinfo_file_and_non_loopback_http() {
+        let err =
+            RegistryUrl::parse("https://user:pass@registry.npmjs.org/foo").expect_err("userinfo");
+        assert_eq!(err.code, "registry.host_refused");
+
+        let err = RegistryUrl::parse("file:///tmp/evil.tgz").expect_err("file");
+        assert_eq!(err.code, "registry.tls_required");
+
+        let err = RegistryUrl::parse("http://registry.npmjs.org/foo").expect_err("http");
+        assert_eq!(err.code, "registry.tls_required");
+
+        let loopback = RegistryUrl::parse("http://127.0.0.1:8080/foo").expect("loopback");
+        assert_eq!(loopback.host(), "127.0.0.1");
+        assert_eq!(loopback.port(), Some(8080));
+    }
 }

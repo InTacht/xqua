@@ -13,9 +13,9 @@ use crate::{
     graph,
     model::{
         BaseIndexPayload, ContextItem, ContextReport, ContextRepresentation, ContextRequest,
-        ContextRole, ImpactReport, ImpactRequest, IndexedPackage, MAX_CONTEXT_BUDGET_BYTES,
-        MAX_CONTEXT_HOPS, MAX_TYPE_SIG_LINES, MIN_CONTEXT_BUDGET_BYTES, ParseStatus, SymbolKind,
-        Visibility, collapse_rel_posix, normalize_fs_path, validate_rel_input,
+        ContextRole, ImpactReport, ImpactRequest, MAX_CONTEXT_BUDGET_BYTES, MAX_CONTEXT_HOPS,
+        MAX_TYPE_SIG_LINES, MIN_CONTEXT_BUDGET_BYTES, ParseStatus, SymbolKind, Visibility,
+        collapse_rel_posix, normalize_fs_path, validate_rel_input,
     },
     overlay,
 };
@@ -378,46 +378,54 @@ struct PkgReachability {
 }
 
 impl PkgReachability {
-    fn build(packages: &[IndexedPackage]) -> Self {
-        let mut by_name: BTreeMap<&str, &IndexedPackage> = BTreeMap::new();
+    fn build(payload: &BaseIndexPayload) -> Self {
+        let mut normal_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut dev_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut known = BTreeSet::new();
-        for pkg in packages {
-            by_name.insert(pkg.name.as_str(), pkg);
+        for pkg in &payload.packages {
             known.insert(pkg.name.clone());
+            let mut normal = pkg.normal_deps.clone();
+            normal.extend(pkg.build_deps.iter().cloned());
+            normal_deps.insert(pkg.name.clone(), normal);
+            dev_deps.insert(pkg.name.clone(), pkg.dev_deps.clone());
+        }
+        for pkg in &payload.js_packages {
+            known.insert(pkg.name.clone());
+            normal_deps.insert(pkg.name.clone(), pkg.local_deps.clone());
+            dev_deps.insert(pkg.name.clone(), pkg.local_dev_deps.clone());
         }
 
         let mut trans_normal_build: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for pkg in packages {
+        for name in &known {
             let mut visited = BTreeSet::new();
             let mut queue = VecDeque::new();
-            visited.insert(pkg.name.clone());
-            queue.push_back(pkg.name.as_str());
+            visited.insert(name.clone());
+            queue.push_back(name.clone());
             while let Some(cur) = queue.pop_front() {
-                if let Some(cur_pkg) = by_name.get(cur) {
-                    for dep in cur_pkg.normal_deps.iter().chain(cur_pkg.build_deps.iter()) {
+                if let Some(deps) = normal_deps.get(&cur) {
+                    for dep in deps {
                         if visited.insert(dep.clone()) {
-                            queue.push_back(dep.as_str());
+                            queue.push_back(dep.clone());
                         }
                     }
                 }
             }
-            trans_normal_build.insert(pkg.name.clone(), visited);
+            trans_normal_build.insert(name.clone(), visited);
         }
 
         let mut trans_with_dev: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for pkg in packages {
-            let mut set = trans_normal_build
-                .get(&pkg.name)
-                .cloned()
-                .unwrap_or_default();
-            for dev in &pkg.dev_deps {
-                if let Some(dev_trans) = trans_normal_build.get(dev) {
-                    set.extend(dev_trans.iter().cloned());
-                } else {
-                    set.insert(dev.clone());
+        for name in &known {
+            let mut set = trans_normal_build.get(name).cloned().unwrap_or_default();
+            if let Some(devs) = dev_deps.get(name) {
+                for dev in devs {
+                    if let Some(dev_trans) = trans_normal_build.get(dev) {
+                        set.extend(dev_trans.iter().cloned());
+                    } else {
+                        set.insert(dev.clone());
+                    }
                 }
             }
-            trans_with_dev.insert(pkg.name.clone(), set);
+            trans_with_dev.insert(name.clone(), set);
         }
 
         let mut rev_normal_build: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -514,9 +522,15 @@ fn project_context_symbols(
         let projections: Vec<(&str, Vec<String>)> = match file_projections.get(file_path.as_str()) {
             Some(set) => set.iter().cloned().collect(),
             None => {
-                let pkg_name = graph::deepest_enclosing_package(&payload.packages, file_path)
-                    .map(|p| p.name.as_str())
-                    .unwrap_or("");
+                let pkg_name = if file_idx.language != crate::model::Language::Rust {
+                    graph::deepest_js_package(&payload.js_packages, file_path)
+                        .map(|p| p.name.as_str())
+                        .unwrap_or("")
+                } else {
+                    graph::deepest_enclosing_package(&payload.packages, file_path)
+                        .map(|p| p.name.as_str())
+                        .unwrap_or("")
+                };
                 vec![(pkg_name, Vec::new())]
             }
         };
@@ -582,7 +596,7 @@ fn select_cone(
     file_filter: Option<&str>,
 ) -> (Vec<ProjectedSymbol>, Vec<ConeCandidate>) {
     let projected = project_context_symbols(payload, overlay_replaced, request.include_tests);
-    let reach = PkgReachability::build(&payload.packages);
+    let reach = PkgReachability::build(payload);
     let query_lower = query.map(str::to_ascii_lowercase);
 
     let mut candidates: Vec<ConeCandidate> = Vec::new();
@@ -988,8 +1002,8 @@ mod tests {
     use super::*;
     use crate::{
         model::{
-            BaseSource, ChangedSymbol, DEFAULT_CONTEXT_BUDGET_BYTES, IndexedTarget, TargetKind,
-            WideningScope,
+            BaseSource, ChangedSymbol, DEFAULT_CONTEXT_BUDGET_BYTES, IndexedPackage, IndexedTarget,
+            TargetKind, WideningScope,
         },
         parse::parse_rust_bytes,
     };
@@ -1127,6 +1141,7 @@ mod tests {
             ],
             external_deps: Vec::new(),
             files,
+            ..BaseIndexPayload::default()
         };
 
         // Query `entry` with hops = 2, include_tests = false:
@@ -1324,6 +1339,7 @@ pub fn mod_fn() -> i32 { helper() }
             packages: vec![make_pkg("a", "a", "a/src/lib.rs", vec![], vec![])],
             external_deps: Vec::new(),
             files,
+            ..BaseIndexPayload::default()
         };
 
         // Exact match ranks ahead of substring match.

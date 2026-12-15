@@ -42,6 +42,9 @@ pub struct FmtArgs {
     /// Sandbox mode: auto, require, or off.
     #[arg(long, value_name = "MODE")]
     pub sandbox: Option<String>,
+    /// Ecosystem selector: rust, js, or all.
+    #[arg(long, value_name = "ECO")]
+    pub eco: Option<String>,
     /// Print the JSON envelope.
     #[arg(long)]
     pub json: bool,
@@ -85,6 +88,55 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FmtArgs) -> Result<(Value, i32)>
 
 /// Run `xqua fmt` with an explicit caller working directory.
 pub fn run_in(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Result<(Value, i32)> {
+    let eco = match args.eco.as_deref() {
+        None => xqua_eco_js::EcosystemFilter::Auto,
+        Some("rust") => xqua_eco_js::EcosystemFilter::Rust,
+        Some("js") => xqua_eco_js::EcosystemFilter::Js,
+        Some("all") => xqua_eco_js::EcosystemFilter::All,
+        Some(_) => {
+            return Err(Error::usage(
+                "eco.unsupported_flag",
+                "eco must be rust, js, or all",
+            ));
+        }
+    };
+    let detected = xqua_eco_js::discover_workspace(host, cwd, None, None).ok();
+    let kind = detected.as_ref().map(|d| d.kind);
+    let run_js = match (eco, kind) {
+        (xqua_eco_js::EcosystemFilter::Js, _) => true,
+        (xqua_eco_js::EcosystemFilter::Rust, _) => false,
+        (_, Some(xqua_eco_js::EcosystemKind::Js)) => true,
+        (
+            xqua_eco_js::EcosystemFilter::All | xqua_eco_js::EcosystemFilter::Auto,
+            Some(xqua_eco_js::EcosystemKind::Polyglot),
+        ) => true,
+        _ => false,
+    };
+    let run_rust = !matches!(
+        (eco, kind),
+        (xqua_eco_js::EcosystemFilter::Js, _,) | (_, Some(xqua_eco_js::EcosystemKind::Js))
+    );
+    if run_rust && run_js {
+        let (rust_data, rust_exit) = run_rust_fmt(home, host, args, cwd)?;
+        let (js_data, js_exit) = run_js_fmt(home, host, args, cwd)?;
+        let exit = if rust_exit != 0 { rust_exit } else { js_exit };
+        return Ok((
+            json!({
+                "ecosystem": "polyglot",
+                "exit": exit,
+                "rust": rust_data,
+                "js": js_data,
+            }),
+            exit,
+        ));
+    }
+    if run_js {
+        return run_js_fmt(home, host, args, cwd);
+    }
+    run_rust_fmt(home, host, args, cwd)
+}
+
+fn run_rust_fmt(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Result<(Value, i32)> {
     let config = home.config(host)?;
     let sandbox_mode = match &args.sandbox {
         Some(text) => SandboxMode::parse(text).ok_or_else(|| {
@@ -227,6 +279,147 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Resul
         "all": args.all,
         "toolchain": toolchain_label,
         "sandbox": outcome.sandbox,
+        "duration_ms": outcome.duration_ms,
+    });
+    Ok((data, exit))
+}
+
+fn run_js_fmt(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Result<(Value, i32)> {
+    let config = home.config(host)?;
+    let sandbox_mode = match &args.sandbox {
+        Some(text) => SandboxMode::parse(text).ok_or_else(|| {
+            Error::usage("fmt.bad_sandbox", "sandbox must be auto, require, or off")
+        })?,
+        None => config.build_sandbox,
+    };
+    let context = resolve_context(home, host, args.in_session.as_deref(), cwd)?;
+    let detected = xqua_eco_js::discover_workspace(
+        host,
+        cwd,
+        context.session.as_ref().map(|_| context.worktree.as_path()),
+        None,
+    )?;
+    let workspace_root = host
+        .fs
+        .canonicalize(&detected.root)
+        .unwrap_or(detected.root);
+    if context.session.is_some()
+        && !crate::run::path_contains(host, &context.worktree, &workspace_root)
+    {
+        return Err(Error::usage(
+            "fmt.workspace_outside_session",
+            format!(
+                "workspace root {} is outside session worktree {}",
+                workspace_root.display(),
+                context.worktree.display()
+            ),
+        ));
+    }
+    let lock = XquaLock::load(host, &workspace_root.join("xqua.lock"))?;
+    let order = ["oxfmt", "biome", "prettier"];
+    let mut chosen: Option<xqua_eco_js::JsToolchainSpec> = None;
+    if let Some(lock) = &lock {
+        for name in order {
+            if let Some(pin) = lock.js_pin_for(name, xqua_eco_rust::HOST_TRIPLE) {
+                chosen = Some(xqua_eco_js::JsToolchainSpec {
+                    tool: pin.tool.clone(),
+                    host: pin.host.clone(),
+                    version: pin.version.clone(),
+                    source: pin.source.clone(),
+                    binary_hash: pin.binary_hash.clone(),
+                    npm_package: pin.npm_package.clone(),
+                    integrity: pin.integrity.clone(),
+                    registry: pin.registry.clone(),
+                });
+                break;
+            }
+        }
+    }
+    let spec = chosen.ok_or_else(|| {
+        Error::operational(
+            "toolchain.not_installed",
+            "no adopted oxfmt, biome, or prettier pin in xqua.lock",
+        )
+    })?;
+    let bin = xqua_eco_js::resolve_locked_js_tool(host, home.root(), &spec)?;
+    let mut argv = vec![bin.to_string_lossy().into_owned()];
+    match spec.tool.as_str() {
+        "biome" => {
+            argv.push("format".to_string());
+            if args.check {
+                argv.push("--check".to_string());
+            } else {
+                argv.push("--write".to_string());
+            }
+            argv.push(".".to_string());
+        }
+        "prettier" => {
+            if args.check {
+                argv.push("--check".to_string());
+            } else {
+                argv.push("--write".to_string());
+            }
+            argv.push(".".to_string());
+        }
+        _ => {
+            if args.check {
+                argv.push("--check".to_string());
+            }
+            argv.push(".".to_string());
+        }
+    }
+    let scratch = TempDirGuard::new(home, host)?;
+    let policy = SandboxPolicy {
+        mode: sandbox_mode,
+        ro_paths: {
+            let mut ro = vec![bin.clone()];
+            if args.check {
+                ro.push(workspace_root.clone());
+            }
+            ro
+        },
+        rw_paths: if args.check {
+            vec![scratch.path().to_path_buf()]
+        } else {
+            vec![workspace_root.clone(), scratch.path().to_path_buf()]
+        },
+        optional_ro_paths: xqua_os::system_optional_ro(false),
+        rw_files: vec![xqua_os::dev_null()],
+        network: false,
+    };
+    let mut env = BTreeMap::new();
+    env.insert(
+        "TMPDIR".to_string(),
+        scratch.path().to_string_lossy().into_owned(),
+    );
+    let mut scheduler = Scheduler::new(home, host, Budget::from_config(&config));
+    if let Ok(exe) = std::env::current_exe() {
+        scheduler = scheduler.with_supervisor(exe);
+    }
+    let outcome = scheduler.run_ephemeral(EphemeralRequest {
+        program: bin,
+        argv,
+        workdir: workspace_root,
+        env,
+        cancel: None,
+        sandbox: Some(policy),
+        stdio: EphemeralStdio::PipedNullStdin,
+        sink: if args.json {
+            Box::new(EnvelopeSink)
+        } else {
+            Box::new(CliSink)
+        },
+    })?;
+    drop(scratch);
+    let exit = outcome.outcome.exit_code();
+    let data = json!({
+        "ecosystem": "js",
+        "exit": exit,
+        "check": args.check,
+        "tool": spec.tool,
+        "sandbox": outcome.sandbox,
+        "network": false,
+        "replayed": false,
         "duration_ms": outcome.duration_ms,
     });
     Ok((data, exit))

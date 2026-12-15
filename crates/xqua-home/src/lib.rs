@@ -13,12 +13,13 @@ mod config;
 pub mod env;
 
 pub use config::{
-    Config, DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, DEFAULT_PROVE_FUZZ_MAX_RUNS,
-    DEFAULT_PROVE_FUZZ_TIMEOUT_MS, DEFAULT_QUARANTINE_THRESHOLD, DEFAULT_QUARANTINE_TTL_SECS,
-    FlakeDetectMode, MAX_FLAKE_RETRIES, MAX_PROVE_FUZZ_MAX_RUNS, MAX_PROVE_FUZZ_TIMEOUT_MS,
+    Config, DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, DEFAULT_NPM_METADATA_TTL_SECS,
+    DEFAULT_NPM_REGISTRY_URL, DEFAULT_PROVE_FUZZ_MAX_RUNS, DEFAULT_PROVE_FUZZ_TIMEOUT_MS,
+    DEFAULT_QUARANTINE_THRESHOLD, DEFAULT_QUARANTINE_TTL_SECS, FlakeDetectMode, JsConfig,
+    MAX_FLAKE_RETRIES, MAX_PROVE_FUZZ_MAX_RUNS, MAX_PROVE_FUZZ_TIMEOUT_MS,
     MAX_QUARANTINE_THRESHOLD, MAX_QUARANTINE_TTL_SECS, MIN_PROVE_FUZZ_MAX_RUNS,
-    MIN_PROVE_FUZZ_TIMEOUT_MS, MIN_QUARANTINE_THRESHOLD, ProveConfig, QuarantineMode, RemoteMode,
-    TestCacheMode, TestConfig, TestEnvIsolation, TestSandboxMode,
+    MIN_PROVE_FUZZ_TIMEOUT_MS, MIN_QUARANTINE_THRESHOLD, NpmRegistryConfig, ProveConfig,
+    QuarantineMode, RemoteMode, TestCacheMode, TestConfig, TestEnvIsolation, TestSandboxMode,
     invalid_test_env_allowlist_reason,
 };
 pub use env::{Env, MapEnv, RealEnv};
@@ -72,8 +73,19 @@ pub const HOME_DIRS: &[&str] = &[
     "registry/locks/index",
     "registry/locks/crate",
     "registry/locks/root",
+    "registry/npm",
     "pkgs",
     "toolchains",
+    "toolchains/js",
+    "build/js/store",
+    "build/js/store/locks",
+    "build/js/nm",
+    "build/js/nm/locks",
+    "build/js/dirs",
+    "build/js/locks",
+    "build/js/owners",
+    "build/js/tmp",
+    "build/js/trash",
     "state/roots",
     "state/trash",
     "state/quarantine",
@@ -88,6 +100,22 @@ pub const HOME_DIRS: &[&str] = &[
     "prove/formal",
     "prove/locks",
     "run",
+];
+
+/// JS/TS home directories ensured lazily on first JS use for pre-existing v2
+/// homes (also included in [`HOME_DIRS`] for fresh homes).
+pub const JS_HOME_DIRS: &[&str] = &[
+    "toolchains/js",
+    "build/js/store",
+    "build/js/store/locks",
+    "build/js/nm",
+    "build/js/nm/locks",
+    "build/js/dirs",
+    "build/js/locks",
+    "build/js/owners",
+    "build/js/tmp",
+    "build/js/trash",
+    "registry/npm",
 ];
 
 /// The result of one forward migration.
@@ -280,6 +308,25 @@ impl Home {
         Ok(())
     }
 
+    /// Lazily create JS/TS directories for a pre-existing v2 home without
+    /// migrating `version` or overwriting `config.toml`.
+    pub fn ensure_js_dirs(&self, host: &Host<'_>) -> Result<()> {
+        if JS_HOME_DIRS.iter().all(|dir| {
+            host.fs
+                .metadata(&self.root.join(dir))
+                .is_ok_and(|m| m.is_dir)
+        }) {
+            return Ok(());
+        }
+        for dir in JS_HOME_DIRS {
+            let path = self.root.join(dir);
+            host.fs
+                .create_dir_all(&path)
+                .map_err(|e| Error::from_io("home.create_dir", e))?;
+        }
+        Ok(())
+    }
+
     /// Read the layout version. A missing file is version 0.
     pub fn version(&self, host: &Host<'_>) -> Result<u32> {
         let path = self.root.join("version");
@@ -467,7 +514,10 @@ mod tests {
     use xqua_os::{FileMode, Fs, Host};
     use xqua_os_sim::{SimClock, SimFaults, SimFs};
 
-    use super::{HOME_DIRS, HOME_VERSION, Home, MapEnv, ProveConfig};
+    use super::{
+        HOME_DIRS, HOME_VERSION, Home, JS_HOME_DIRS, JsConfig, MapEnv, NpmRegistryConfig,
+        ProveConfig,
+    };
 
     #[test]
     fn test_home_prove_dirs_and_v2_adoption() {
@@ -524,6 +574,81 @@ mod tests {
         }
         let fresh_cfg = fresh.config(&host).expect("fresh config");
         assert_eq!(fresh_cfg.prove, ProveConfig::default());
+        assert_eq!(fresh.version(&host).expect("version"), 2);
+    }
+
+    #[test]
+    fn test_home_js_dirs_and_v2_adoption() {
+        assert_eq!(HOME_VERSION, 2);
+        for dir in JS_HOME_DIRS {
+            assert!(HOME_DIRS.contains(dir), "{dir} missing from HOME_DIRS");
+        }
+
+        let fs = SimFs::new();
+        let clock = SimClock::new();
+        let fp = SimFaults::new();
+        let host = Host {
+            fs: &fs,
+            clock: &clock,
+            fp: &fp,
+        };
+        let home_root = if cfg!(windows) {
+            r"C:\xqua-home-js-v2"
+        } else {
+            "/xqua-home-js-v2"
+        };
+        let env = MapEnv::new().with_var("XQUA_HOME", home_root);
+        let home = Home::resolve(&env, &host).expect("resolve");
+
+        // Pre-existing v2 home adopts cleanly without creating JS dirs on ensure().
+        fs.create_dir_all(home.root()).expect("mkdir");
+        fs.write_new(&home.path("version"), b"2\n", FileMode::Private)
+            .expect("version");
+        fs.write_new(
+            &home.path("config.toml"),
+            b"[jobs]\ncpu = 2\n",
+            FileMode::Private,
+        )
+        .expect("config");
+        home.ensure(&host).expect("v2 fast path");
+        assert!(!fs.exists(&home.path("toolchains/js")));
+        assert!(!fs.exists(&home.path("build/js")));
+        assert!(!fs.exists(&home.path("registry/npm")));
+        let cfg = home.config(&host).expect("load v2 config");
+        assert_eq!(cfg.registry_npm, NpmRegistryConfig::default());
+        assert_eq!(cfg.js, JsConfig::default());
+
+        // Lazy JS initialization creates JS directories without mutating version or config.toml.
+        home.ensure_js_dirs(&host).expect("ensure_js_dirs");
+        for dir in JS_HOME_DIRS {
+            assert!(
+                fs.metadata(&home.path(dir)).is_ok_and(|m| m.is_dir),
+                "{dir} must exist after ensure_js_dirs"
+            );
+        }
+        assert_eq!(home.version(&host).expect("version"), 2);
+        // Second call hits fast path cleanly.
+        home.ensure_js_dirs(&host)
+            .expect("ensure_js_dirs idempotent");
+
+        // Fresh home ensures all JS_HOME_DIRS and default [registry.npm]/[js] config.
+        let fresh_root = if cfg!(windows) {
+            r"C:\xqua-home-js-fresh"
+        } else {
+            "/xqua-home-js-fresh"
+        };
+        let env2 = MapEnv::new().with_var("XQUA_HOME", fresh_root);
+        let fresh = Home::resolve(&env2, &host).expect("resolve fresh");
+        fresh.ensure(&host).expect("ensure fresh");
+        for dir in JS_HOME_DIRS {
+            assert!(
+                fs.metadata(&fresh.path(dir)).is_ok_and(|m| m.is_dir),
+                "{dir} must exist in fresh home"
+            );
+        }
+        let fresh_cfg = fresh.config(&host).expect("fresh config");
+        assert_eq!(fresh_cfg.registry_npm, NpmRegistryConfig::default());
+        assert_eq!(fresh_cfg.js, JsConfig::default());
         assert_eq!(fresh.version(&host).expect("version"), 2);
     }
 }

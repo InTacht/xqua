@@ -7,8 +7,11 @@ use xqua_home::Home;
 use xqua_os::{Host, Result};
 
 use crate::{
-    graph::{combine_qualified, project_doc_candidate},
-    model::{BaseIndexPayload, IndexedPackage, IndexedTarget, ParseStatus, TargetKind},
+    graph::{combine_qualified, path_inside_dir, project_doc_candidate},
+    model::{
+        BaseIndexPayload, IndexedJsPackage, IndexedPackage, IndexedTarget, Language, ParseStatus,
+        TargetKind,
+    },
     overlay,
 };
 
@@ -128,6 +131,17 @@ pub fn prune_test_targets_with_payload(
                     continue;
                 }
                 let Some(pkg) = pkg else {
+                    if let Some(js_pkg) = payload.js_packages.iter().find(|p| p.name == cand.pkg) {
+                        match eval_js_tests(payload, js_pkg, cand, req) {
+                            TargetDecision::Keep => plan.kept_targets.push(cand.clone()),
+                            TargetDecision::KeepConservative => {
+                                plan.kept_targets.push(cand.clone());
+                                plan.conservative_keeps.push(cand.clone());
+                            }
+                            TargetDecision::Prune => plan.pruned_targets.push(cand.clone()),
+                        }
+                        continue;
+                    }
                     plan.kept_targets.push(cand.clone());
                     plan.conservative_keeps.push(cand.clone());
                     continue;
@@ -401,6 +415,84 @@ fn eval_pkg_doctest(
     TargetDecision::Prune
 }
 
+fn eval_js_tests(
+    payload: &BaseIndexPayload,
+    pkg: &IndexedJsPackage,
+    cand: &PruneCandidateTarget,
+    req: &TestFilterPruneRequest,
+) -> TargetDecision {
+    let mut files: Vec<String> = payload
+        .ts_projects
+        .iter()
+        .filter(|proj| proj.package == pkg.name)
+        .flat_map(|proj| proj.test_files.iter().cloned())
+        .collect();
+    if files.is_empty() {
+        for (path, idx) in &payload.files {
+            if idx.language != Language::Rust
+                && xqua_eco_js::is_js_test_file(path)
+                && path_inside_dir(path, &pkg.dir)
+            {
+                files.push(path.clone());
+            }
+        }
+    }
+    files.sort();
+    files.dedup();
+    if cand.name != pkg.name && cand.name != "test" {
+        let narrowed: Vec<String> = files
+            .iter()
+            .filter(|path| path.ends_with(&cand.name) || path.contains(&cand.name))
+            .cloned()
+            .collect();
+        if !narrowed.is_empty() {
+            files = narrowed;
+        }
+    }
+    if files.is_empty() {
+        return TargetDecision::KeepConservative;
+    }
+    for file_path in &files {
+        let Some(fidx) = payload.files.get(file_path) else {
+            return TargetDecision::KeepConservative;
+        };
+        if fidx.parse_status != ParseStatus::Ok || fidx.has_dynamic_import || fidx.has_dynamic_tests
+        {
+            return TargetDecision::KeepConservative;
+        }
+    }
+    for file_path in &files {
+        let fidx = &payload.files[file_path];
+        let file_hit = req.filters.is_empty()
+            || req
+                .filters
+                .iter()
+                .any(|filter| matches_libtest(file_path, filter, req.exact));
+        let file_skip = req
+            .skips
+            .iter()
+            .any(|skip| matches_libtest(file_path, skip, req.exact));
+        if file_hit && !file_skip && !fidx.test_fns.is_empty() {
+            return TargetDecision::Keep;
+        }
+        for test_fn in &fidx.test_fns {
+            let matches_filter = req.filters.is_empty()
+                || req
+                    .filters
+                    .iter()
+                    .any(|filter| matches_libtest(&test_fn.path, filter, req.exact));
+            let matches_skip = req
+                .skips
+                .iter()
+                .any(|skip| matches_libtest(&test_fn.path, skip, req.exact));
+            if matches_filter && !matches_skip {
+                return TargetDecision::Keep;
+            }
+        }
+    }
+    TargetDecision::Prune
+}
+
 fn matches_libtest(test_name: &str, pattern: &str, exact: bool) -> bool {
     if exact {
         test_name == pattern
@@ -551,6 +643,7 @@ fn cli_smoke() {}
             packages: vec![pkg_a],
             external_deps: Vec::new(),
             files,
+            ..BaseIndexPayload::default()
         };
         let candidates = vec![
             PruneCandidateTarget {
@@ -752,6 +845,7 @@ fn only_body_macro() {
             packages: vec![pkg_a],
             external_deps: Vec::new(),
             files,
+            ..BaseIndexPayload::default()
         };
         let candidates = vec![
             PruneCandidateTarget {
@@ -887,6 +981,7 @@ fn only_body_macro() {
             packages: vec![doc_pkg, nodoc_pkg, dyndoc_pkg],
             external_deps: Vec::new(),
             files,
+            ..BaseIndexPayload::default()
         };
         let candidates = vec![
             PruneCandidateTarget {
@@ -948,5 +1043,60 @@ fn only_body_macro() {
         );
         assert_eq!(skip_only.kept_doctests, vec!["doc_pkg", "dyndoc_pkg"]);
         assert_eq!(skip_only.pruned_targets, vec![candidates[1].clone()]);
+    }
+
+    #[test]
+    fn test_prune_js_test_file_keeps_rust_rules_intact() {
+        let test_src = "test(\"adds numbers\", () => {\n    return 1;\n});\n";
+        let mut files = BTreeMap::new();
+        files.insert(
+            "app/src/math.test.ts".into(),
+            crate::parse_js::parse_js_file_bytes(
+                "app/src/math.test.ts",
+                test_src.as_bytes(),
+                1024 * 1024,
+            ),
+        );
+        let payload = BaseIndexPayload {
+            packages: Vec::new(),
+            external_deps: Vec::new(),
+            files,
+            js_packages: vec![IndexedJsPackage {
+                name: "@acme/app".into(),
+                dir: "app".into(),
+                manifest_path: "app/package.json".into(),
+                local_deps: Vec::new(),
+                local_dev_deps: Vec::new(),
+                tsconfigs: vec!["app/tsconfig.json".into()],
+            }],
+            ..BaseIndexPayload::default()
+        };
+        let cand = PruneCandidateTarget {
+            pkg: "@acme/app".into(),
+            kind: PruneTargetKind::Test,
+            name: "@acme/app".into(),
+            harness: true,
+        };
+        let kept = prune_test_targets_with_payload(
+            &payload,
+            &TestFilterPruneRequest {
+                filters: vec!["adds numbers".into()],
+                candidates: vec![cand.clone()],
+                ..TestFilterPruneRequest::default()
+            },
+        );
+        assert_eq!(kept.kept_targets.len(), 1);
+        assert!(kept.pruned_targets.is_empty());
+
+        let pruned = prune_test_targets_with_payload(
+            &payload,
+            &TestFilterPruneRequest {
+                filters: vec!["missing".into()],
+                candidates: vec![cand],
+                ..TestFilterPruneRequest::default()
+            },
+        );
+        assert_eq!(pruned.pruned_targets.len(), 1);
+        assert!(pruned.kept_targets.is_empty());
     }
 }

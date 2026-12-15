@@ -237,6 +237,9 @@ impl Fs for WalFs<'_> {
     fn is_regular_file(&self, p: &Path) -> io::Result<bool> {
         self.raw.is_regular_file(p)
     }
+    fn create_dir_link(&self, src: &Path, dst: &Path) -> io::Result<crate::DirLink> {
+        self.raw.create_dir_link(src, dst)
+    }
     fn create_dir_all(&self, p: &Path) -> io::Result<()> {
         self.raw.create_dir_all(p)
     }

@@ -19,11 +19,17 @@ use clap::Args;
 use serde_json::{Value, json};
 use xqua_bridge::{BridgeArgs, BridgeContext, Note, Purpose};
 use xqua_build::{
-    ActionSpec, Budget, Mount, ResultRecord, RunRequest, Scheduler, Sink, Stream, tree_from_paths,
+    ActionSpec, Budget, DirDigestResult, Mount, ReadPatch, ReadPatchVerification, ResultRecord,
+    RunRequest, Scheduler, Sink, Stream, hash_dir_listing, hash_regular_file_blob, tree_from_paths,
+    verify_read_patch,
 };
-use xqua_cas::{Cas, TreeHash};
+use xqua_cas::{
+    BlobKey, Cas, TreeHash,
+    hash::{hash, hex_encode},
+};
+use xqua_eco_js::{EcosystemFilter, EcosystemKind, discover_workspace};
 use xqua_home::Home;
-use xqua_os::{Error, Host, ReadPatchMode, Result};
+use xqua_os::{Error, Host, ReadPatchMode, Result, SandboxMode};
 use xqua_record::{
     Actor, CommandSpec, EventLog, EvidenceBody, EvidenceLog, Receipts, Subject, VerificationSummary,
 };
@@ -96,6 +102,10 @@ pub struct BridgeCli {
     pub remote_require: bool,
     /// Explicit caller working directory override (used by `xqua mcp`).
     pub cwd: Option<PathBuf>,
+    /// `--eco <rust|js|all>`. `Auto` when omitted.
+    pub eco: EcosystemFilter,
+    /// `--sandbox <auto|require|off>` override.
+    pub sandbox: Option<SandboxMode>,
 }
 
 /// True when `-q` or `--quiet` appears in `argv` before `--`.
@@ -146,6 +156,8 @@ pub fn split_argv(raw: &[OsString]) -> Option<BridgeCli> {
     let mut read_patch = None;
     let mut no_remote = false;
     let mut remote_require = false;
+    let mut eco = EcosystemFilter::Auto;
+    let mut sandbox = None;
     let mut parse_error: Option<(&'static str, String)> = None;
     let mut seen_via = false;
     index += 1;
@@ -262,6 +274,80 @@ pub fn split_argv(raw: &[OsString]) -> Option<BridgeCli> {
         } else if token == "--remote-require" {
             remote_require = true;
             index += 1;
+        } else if token == "--eco" {
+            match raw.get(index + 1) {
+                Some(next) if next != "--" => {
+                    match parse_eco_filter(next) {
+                        Some(value) => eco = value,
+                        None if parse_error.is_none() => {
+                            parse_error = Some((
+                                "eco.unsupported_flag",
+                                "eco must be rust, js, or all".to_string(),
+                            ));
+                        }
+                        None => {}
+                    }
+                    index += 2;
+                }
+                _ => {
+                    if parse_error.is_none() {
+                        parse_error = Some((
+                            "eco.unsupported_flag",
+                            "--eco requires rust, js, or all".to_string(),
+                        ));
+                    }
+                    index += 1;
+                }
+            }
+        } else if let Some(value) = token.strip_prefix("--eco=") {
+            match parse_eco_filter(value) {
+                Some(parsed) => eco = parsed,
+                None if parse_error.is_none() => {
+                    parse_error = Some((
+                        "eco.unsupported_flag",
+                        "eco must be rust, js, or all".to_string(),
+                    ));
+                }
+                None => {}
+            }
+            index += 1;
+        } else if token == "--sandbox" {
+            match raw.get(index + 1) {
+                Some(next) if next != "--" => {
+                    match SandboxMode::parse(next) {
+                        Some(mode) => sandbox = Some(mode),
+                        None if parse_error.is_none() => {
+                            parse_error = Some((
+                                "fmt.bad_sandbox",
+                                "sandbox must be auto, require, or off".to_string(),
+                            ));
+                        }
+                        None => {}
+                    }
+                    index += 2;
+                }
+                _ => {
+                    if parse_error.is_none() {
+                        parse_error = Some((
+                            "fmt.bad_sandbox",
+                            "--sandbox requires auto, require, or off".to_string(),
+                        ));
+                    }
+                    index += 1;
+                }
+            }
+        } else if let Some(value) = token.strip_prefix("--sandbox=") {
+            match SandboxMode::parse(value) {
+                Some(mode) => sandbox = Some(mode),
+                None if parse_error.is_none() => {
+                    parse_error = Some((
+                        "fmt.bad_sandbox",
+                        "sandbox must be auto, require, or off".to_string(),
+                    ));
+                }
+                None => {}
+            }
+            index += 1;
         } else {
             argv.push(token.to_string());
             index += 1;
@@ -280,7 +366,18 @@ pub fn split_argv(raw: &[OsString]) -> Option<BridgeCli> {
         no_remote,
         remote_require,
         cwd: None,
+        eco,
+        sandbox,
     })
+}
+
+fn parse_eco_filter(value: &str) -> Option<EcosystemFilter> {
+    match value {
+        "rust" => Some(EcosystemFilter::Rust),
+        "js" => Some(EcosystemFilter::Js),
+        "all" => Some(EcosystemFilter::All),
+        _ => None,
+    }
 }
 
 fn effective_cwd(cli: &BridgeCli) -> Result<PathBuf> {
@@ -711,6 +808,22 @@ pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Valu
             "--base requires --affected",
         ));
     }
+    match classify_eco(home, host, cli)? {
+        EcoClass::Rust => {}
+        EcoClass::Js => return run_js_bridge(home, host, cli),
+        EcoClass::Polyglot => return run_polyglot_bridge(home, host, cli),
+    }
+    run_rust_bridge(home, host, cli, true)
+}
+
+/// Run the Rust native engine or `--via cargo` bridge.
+/// `seal` is false for the Rust phase of a polyglot run, which seals one merged record.
+fn run_rust_bridge(
+    home: &Home,
+    host: &Host<'_>,
+    cli: &BridgeCli,
+    seal: bool,
+) -> Result<(Value, i32)> {
     if let Some(mut engine) = xqua_engine::parse_engine_argv(&cli.argv)? {
         if let Some(mode) = cli.read_patch {
             engine.set_read_patch(mode);
@@ -719,9 +832,9 @@ pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Valu
             return run_quarantine_cmd(home, host, cli, &engine);
         }
         if cli.affected {
-            return run_engine_affected(home, host, cli, &mut engine);
+            return run_engine_affected(home, host, cli, &mut engine, seal);
         }
-        return run_engine(home, host, cli, &engine);
+        return run_engine(home, host, cli, &engine, seal);
     }
     let args = xqua_bridge::parse_bridge_argv(&cli.argv)?.ok_or_else(|| {
         Error::operational(
@@ -779,6 +892,612 @@ pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Valu
         "diagnosis": done.diagnosis,
     });
     Ok((data, exit))
+}
+
+enum EcoClass {
+    Rust,
+    Js,
+    Polyglot,
+}
+
+fn classify_eco(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<EcoClass> {
+    let sub = cli.argv.get(1).map(String::as_str).unwrap_or("");
+    let cwd = effective_cwd(cli)?;
+    let manifest = argv_flag_path(&cli.argv, "--manifest-path");
+    let context = resolve_context(home, host, cli.input.as_deref(), &cwd)?;
+    let ceiling = context.session.as_ref().map(|_| context.worktree.clone());
+    let detected = match discover_workspace(host, &cwd, ceiling.as_deref(), manifest.as_deref()) {
+        Ok(found) => found,
+        Err(err)
+            if err.code == "eco.not_workspace"
+                && matches!(cli.eco, EcosystemFilter::Auto | EcosystemFilter::Rust) =>
+        {
+            return Ok(EcoClass::Rust);
+        }
+        Err(err) => return Err(err),
+    };
+    if sub == "rustc" {
+        if cli.eco == EcosystemFilter::Js || detected.kind == EcosystemKind::Js {
+            return Err(Error::usage(
+                "eco.unsupported_flag",
+                "xqua rustc is not supported on a JavaScript/TypeScript target",
+            ));
+        }
+        return Ok(EcoClass::Rust);
+    }
+    let via_cargo = argv_has_via_cargo(&cli.argv);
+    if via_cargo && (cli.eco == EcosystemFilter::Js || detected.kind == EcosystemKind::Js) {
+        return Err(Error::usage(
+            "eco.unsupported_flag",
+            "--via cargo is not supported on a JavaScript/TypeScript target",
+        ));
+    }
+    match cli.eco {
+        EcosystemFilter::Rust => {
+            if detected.kind == EcosystemKind::Js {
+                return Err(Error::operational(
+                    "eco.not_workspace",
+                    "workspace is JavaScript/TypeScript only",
+                ));
+            }
+            Ok(EcoClass::Rust)
+        }
+        EcosystemFilter::Js => {
+            if detected.js_manifest.is_none()
+                && detected.js_lock.is_none()
+                && detected.tsconfigs.is_empty()
+            {
+                return Err(Error::operational(
+                    "eco.not_workspace",
+                    "workspace has no package.json or tsconfig.json",
+                ));
+            }
+            Ok(EcoClass::Js)
+        }
+        EcosystemFilter::Auto | EcosystemFilter::All => match detected.kind {
+            EcosystemKind::Rust => Ok(EcoClass::Rust),
+            EcosystemKind::Js => Ok(EcoClass::Js),
+            EcosystemKind::Polyglot => {
+                if manifest_selects_js(manifest.as_deref()) {
+                    Ok(EcoClass::Js)
+                } else if manifest_selects_rust(manifest.as_deref()) || via_cargo {
+                    Ok(EcoClass::Rust)
+                } else {
+                    Ok(EcoClass::Polyglot)
+                }
+            }
+        },
+    }
+}
+
+fn manifest_selects_js(path: Option<&Path>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    name == "package.json" || name == "tsconfig.json" || name.starts_with("tsconfig.")
+}
+
+fn manifest_selects_rust(path: Option<&Path>) -> bool {
+    path.and_then(|p| p.file_name()).and_then(|s| s.to_str()) == Some("Cargo.toml")
+}
+
+fn argv_has_via_cargo(argv: &[String]) -> bool {
+    let mut index = 0;
+    while index < argv.len() {
+        if argv[index] == "--" {
+            break;
+        }
+        if argv[index] == "--via" {
+            return argv.get(index + 1).map(String::as_str) == Some("cargo");
+        }
+        if argv[index] == "--via=cargo" {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn argv_flag_value(argv: &[String], flag: &str) -> Option<String> {
+    argv.windows(2)
+        .find(|pair| pair[0] == flag)
+        .map(|pair| pair[1].clone())
+}
+
+struct JsReplayIdentity<'a> {
+    tool_binary_hash: &'a str,
+    nm_key: &'a str,
+    mode: &'a str,
+    sandbox_mode: &'a str,
+    read_patch_mode: &'a str,
+    extra_args: &'a Value,
+    tsconfig_rel: &'a str,
+    worktree: &'a str,
+    source_digest: &'a str,
+}
+
+fn js_stamp_replayable(
+    cas: &Cas<'_>,
+    worktree: &Path,
+    stamp: &Value,
+    identity: &JsReplayIdentity<'_>,
+) -> bool {
+    if stamp.get("exit").and_then(|v| v.as_i64()) != Some(0) {
+        return false;
+    }
+    let same = stamp.get("tool_binary_hash").and_then(|v| v.as_str())
+        == Some(identity.tool_binary_hash)
+        && stamp.get("nm_key").and_then(|v| v.as_str()) == Some(identity.nm_key)
+        && stamp.get("mode").and_then(|v| v.as_str()) == Some(identity.mode)
+        && stamp.get("sandbox_mode").and_then(|v| v.as_str()) == Some(identity.sandbox_mode)
+        && stamp.get("read_patch_mode").and_then(|v| v.as_str()) == Some(identity.read_patch_mode)
+        && stamp.get("extra_args") == Some(identity.extra_args)
+        && stamp.get("tsconfig_rel").and_then(|v| v.as_str()) == Some(identity.tsconfig_rel)
+        && stamp.get("worktree").and_then(|v| v.as_str()) == Some(identity.worktree)
+        && stamp.get("source_digest").and_then(|v| v.as_str()) == Some(identity.source_digest);
+    if !same || identity.source_digest.is_empty() {
+        return false;
+    }
+    let status = stamp
+        .get("read_patch_status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if status == "verified" {
+        let blob = stamp
+            .get("read_patch_blob")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        return !blob.is_empty() && verify_stored_read_patch(cas, worktree, blob);
+    }
+    true
+}
+
+fn verify_stored_read_patch(cas: &Cas<'_>, worktree: &Path, blob: &str) -> bool {
+    let Ok(key) = BlobKey::parse(blob) else {
+        return false;
+    };
+    let Ok(bytes) = cas.get_blob(&key) else {
+        return false;
+    };
+    let Ok(patch) = serde_json::from_slice::<ReadPatch>(&bytes) else {
+        return false;
+    };
+    matches!(
+        verify_read_patch(worktree, &patch, &mut hash_regular_file_blob, &mut |path| {
+            match hash_dir_listing(path) {
+                Ok(DirDigestResult::Digest(digest)) => Ok(Some(digest)),
+                Ok(DirDigestResult::Truncated) => Ok(None),
+                Err(err) => Err(err),
+            }
+        },),
+        Ok(ReadPatchVerification::Fresh)
+    )
+}
+
+fn js_source_digest(host: &Host<'_>, root: &Path) -> Result<String> {
+    let mut rels = Vec::new();
+    collect_js_sources(host, root, root, &mut rels)?;
+    rels.sort();
+    let mut chunks = Vec::with_capacity(rels.len());
+    for rel in &rels {
+        let bytes = host
+            .fs
+            .read(&root.join(rel))
+            .map_err(|e| Error::from_io("js.replay", e))?;
+        let mut chunk = Vec::with_capacity(rel.len() + 1 + bytes.len());
+        chunk.extend_from_slice(rel.as_bytes());
+        chunk.push(0);
+        chunk.extend_from_slice(&bytes);
+        chunks.push(chunk);
+    }
+    let fields: Vec<&[u8]> = chunks.iter().map(|chunk| chunk.as_slice()).collect();
+    Ok(hex_encode(&hash("xqua/js-source/v1", &fields)))
+}
+
+fn collect_js_sources(
+    host: &Host<'_>,
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    let entries = host
+        .fs
+        .read_dir(dir)
+        .map_err(|e| Error::from_io("js.replay", e))?;
+    for entry in entries {
+        if entry.name == "node_modules" || entry.name == ".git" || entry.name == "target" {
+            continue;
+        }
+        let path = dir.join(&entry.name);
+        let linked = host.fs.is_symlink(&path).unwrap_or(false);
+        if entry.is_dir && !linked {
+            collect_js_sources(host, root, &path, out)?;
+            continue;
+        }
+        if is_js_source_name(&entry.name) {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push(rel);
+        }
+    }
+    Ok(())
+}
+
+fn is_js_source_name(name: &str) -> bool {
+    let ext = name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+    matches!(
+        ext,
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "json"
+    )
+}
+
+fn argv_flag_path(argv: &[String], flag: &str) -> Option<PathBuf> {
+    let mut index = 0;
+    let attached = format!("{flag}=");
+    while index < argv.len() {
+        if argv[index] == "--" {
+            break;
+        }
+        if argv[index] == flag {
+            return argv.get(index + 1).map(PathBuf::from);
+        }
+        if let Some(value) = argv[index].strip_prefix(&attached) {
+            return Some(PathBuf::from(value));
+        }
+        index += 1;
+    }
+    None
+}
+
+fn js_mode_from_sub(sub: &str) -> Result<xqua_engine::js::JsMode> {
+    match sub {
+        "check" => Ok(xqua_engine::js::JsMode::Check),
+        "build" => Ok(xqua_engine::js::JsMode::Build),
+        "test" => Ok(xqua_engine::js::JsMode::Test),
+        "lint" | "clippy" => Ok(xqua_engine::js::JsMode::Lint),
+        "rustc" => Err(Error::usage(
+            "eco.unsupported_flag",
+            "xqua rustc is not supported on a JavaScript/TypeScript target",
+        )),
+        other => Err(Error::usage(
+            "eco.unsupported_flag",
+            format!("`{other}` is not a JavaScript/TypeScript build command"),
+        )),
+    }
+}
+
+fn run_polyglot_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Value, i32)> {
+    let (rust_data, rust_exit) = run_rust_bridge(home, host, cli, false)?;
+    let (js_data, js_exit) = run_js_bridge_inner(home, host, cli, false)?;
+    let exit = if rust_exit != 0 { rust_exit } else { js_exit };
+    let cwd = effective_cwd(cli)?;
+    let context = resolve_context(home, host, cli.input.as_deref(), &cwd)?;
+    let started = host.clock.wall_ms();
+    let diagnostics = json!([
+        rust_data.get("diagnostics").cloned().unwrap_or(Value::Null),
+        js_data.get("diagnostics").cloned().unwrap_or(Value::Null),
+    ]);
+    let tests = json!([
+        rust_data.get("tests").cloned().unwrap_or(Value::Null),
+        js_data.get("tests").cloned().unwrap_or(Value::Null),
+    ]);
+    let artifacts = json!([
+        rust_data.get("artifacts").cloned().unwrap_or(Value::Null),
+        js_data.get("artifacts").cloned().unwrap_or(Value::Null),
+    ]);
+    let body = xqua_record::EvidenceBody {
+        v: 1,
+        kind: "action".to_string(),
+        actor: actor_for(&context),
+        subject: subject_for(&context),
+        command: xqua_record::CommandSpec {
+            tool: "xqua".to_string(),
+            argv: cli.argv.clone(),
+            cwd: ".".to_string(),
+        },
+        inputs: json!({}),
+        outputs: json!([]),
+        exit,
+        started_at: started,
+        ended_at: host.clock.wall_ms(),
+        body: json!({
+            "ecosystem": "polyglot",
+            "diagnostics": diagnostics,
+            "tests": tests,
+            "artifacts": artifacts,
+            "rust": {
+                "exit": rust_exit,
+                "evidence": rust_data.get("evidence").cloned().unwrap_or(Value::Null),
+                "state": rust_data.get("state").cloned().unwrap_or(Value::Null),
+            },
+            "js": {
+                "exit": js_exit,
+                "buildkey": js_data.get("buildkey").cloned().unwrap_or(Value::Null),
+                "nm_key": js_data.get("nm_key").cloned().unwrap_or(Value::Null),
+                "network": false,
+            },
+        }),
+        proof: None,
+    };
+    let evidence = xqua_record::EvidenceLog::new(home, host).append(body)?.id;
+    let data = json!({
+        "ecosystem": "polyglot",
+        "exit": exit,
+        "evidence": evidence,
+        "diagnostics": diagnostics,
+        "tests": tests,
+        "artifacts": artifacts,
+        "rust": rust_data,
+        "js": js_data,
+    });
+    Ok((data, exit))
+}
+
+fn run_js_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Value, i32)> {
+    run_js_bridge_inner(home, host, cli, true)
+}
+
+fn run_js_bridge_inner(
+    home: &Home,
+    host: &Host<'_>,
+    cli: &BridgeCli,
+    seal: bool,
+) -> Result<(Value, i32)> {
+    if argv_has_via_cargo(&cli.argv) {
+        return Err(Error::usage(
+            "eco.unsupported_flag",
+            "--via cargo is not supported on a JavaScript/TypeScript target",
+        ));
+    }
+    let sub = cli.argv.get(1).map(String::as_str).unwrap_or("");
+    let mode = js_mode_from_sub(sub)?;
+    let cwd = effective_cwd(cli)?;
+    let manifest = argv_flag_path(&cli.argv, "--manifest-path");
+    let context = resolve_context(home, host, cli.input.as_deref(), &cwd)?;
+    let ceiling = context
+        .session
+        .as_ref()
+        .map(|_| canon_simplified(host, &context.worktree));
+    if cli.affected {
+        let request = xqua_intel::ImpactRequest {
+            base_ref: cli.base.clone(),
+            session_base_commit: session_base_commit(&context),
+            ..xqua_intel::ImpactRequest::default()
+        };
+        if let Ok(impact) = xqua_intel::compute_impact(home, host, &cwd, &request) {
+            let widened = impact.widened == xqua_intel::WideningScope::Workspace;
+            let selected = match mode {
+                xqua_engine::js::JsMode::Test => !impact.affected_targets.is_empty(),
+                xqua_engine::js::JsMode::Check | xqua_engine::js::JsMode::Lint => {
+                    !impact.affected_check_packages.is_empty()
+                        || !impact.affected_check_targets.is_empty()
+                }
+                xqua_engine::js::JsMode::Build => true,
+            };
+            if !widened && !selected {
+                let data = json!({
+                    "ecosystem": "js",
+                    "engine": "js",
+                    "exit": 0,
+                    "replayed": false,
+                    "skipped": "affected",
+                    "widened": impact.widened.as_str(),
+                    "diagnostics": [],
+                    "tests": [],
+                    "artifacts": [],
+                    "network": false,
+                });
+                return Ok((data, 0));
+            }
+        }
+    }
+    let config = home.config(host)?;
+    let sandbox = cli.sandbox.unwrap_or(config.build_sandbox);
+    let read_patch = cli.read_patch.unwrap_or(config.build_read_patch);
+    let mut options = xqua_engine::js::JsRunOptions::new(mode, &cwd);
+    options.ceiling = ceiling;
+    options.manifest_path = manifest.clone();
+    options.sandbox = sandbox;
+    options.read_patch = read_patch;
+    if manifest_selects_js(manifest.as_deref())
+        && manifest
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| name.contains("tsconfig"))
+    {
+        options.tsconfig = manifest;
+    }
+    options.lint_tool = Some(xqua_build::JsLintTool::Oxlint);
+    options.test_runner = Some(xqua_build::JsTestRunner::Node);
+    if let Ok(exe) = std::env::current_exe() {
+        options.supervisor = Some(exe);
+    }
+    let cas = xqua_cas::Cas::new(home, host);
+    let prepared = xqua_engine::js::prepare_js(host, home, &cas, &options)?;
+    let buildkey = prepared.buildkey().to_string();
+    let nm_key = prepared.nm_key().to_string();
+    let network = prepared.sandbox_policy().network;
+    let worktree = prepared.worktree().to_path_buf();
+    let tool_binary_hash = prepared.action_spec().tool.file_hash.clone();
+    let extra_args = json!(prepared.action_spec().argv);
+    let tsconfig_rel = argv_flag_value(&prepared.action_spec().argv, "-p").unwrap_or_default();
+    let source_digest = js_source_digest(host, &worktree).unwrap_or_default();
+    let worktree_label = worktree.to_string_lossy().into_owned();
+    let stamp_path = home
+        .path("build/js/dirs")
+        .join(&buildkey)
+        .join("cli-replay.json");
+    let stored = host
+        .fs
+        .read(&stamp_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let replay_stamp = {
+        let identity = JsReplayIdentity {
+            tool_binary_hash: &tool_binary_hash,
+            nm_key: &nm_key,
+            mode: mode.as_str(),
+            sandbox_mode: sandbox.as_str(),
+            read_patch_mode: read_patch.as_str(),
+            extra_args: &extra_args,
+            tsconfig_rel: &tsconfig_rel,
+            worktree: &worktree_label,
+            source_digest: &source_digest,
+        };
+        stored.filter(|stamp| js_stamp_replayable(&cas, &worktree, stamp, &identity))
+    };
+    let (
+        unit_exit,
+        diagnostics,
+        tests,
+        outside_root,
+        nondet_probes,
+        read_patch_status,
+        from_replay,
+    ) = if let Some(stamp) = replay_stamp {
+        (
+            0,
+            stamp.get("diagnostics").cloned().unwrap_or(json!([])),
+            stamp.get("tests").cloned().unwrap_or(json!([])),
+            stamp
+                .get("outside_root")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            stamp
+                .get("nondet_probes")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            stamp
+                .get("read_patch_status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("replayed")
+                .to_string(),
+            true,
+        )
+    } else {
+        let unit = prepared.execute(host)?;
+        let diagnostics = json!(unit.diagnostics);
+        let tests = if mode == xqua_engine::js::JsMode::Test {
+            json!(xqua_build::parse_js_test_failures(
+                xqua_build::JsTestRunner::Node,
+                &unit.stdout,
+                &unit.stderr,
+            ))
+        } else {
+            json!([])
+        };
+        let read_patch_blob =
+            if unit.read_patch_status == "verified" && !unit.read_patch_canon.is_empty() {
+                cas.put_blob(unit.read_patch_canon.as_bytes())
+                    .map(|key| key.as_str().to_string())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+        let stamp_ok = unit.exit_code == 0
+            && !source_digest.is_empty()
+            && (unit.read_patch_status != "verified" || !read_patch_blob.is_empty());
+        let payload = json!({
+            "exit": unit.exit_code,
+            "diagnostics": diagnostics,
+            "tests": tests,
+            "outside_root": unit.outside_root,
+            "nondet_probes": unit.nondet_probes,
+            "read_patch_status": unit.read_patch_status,
+            "read_patch_blob": read_patch_blob,
+            "tool_binary_hash": tool_binary_hash,
+            "nm_key": nm_key.clone(),
+            "mode": mode.as_str(),
+            "sandbox_mode": sandbox.as_str(),
+            "read_patch_mode": read_patch.as_str(),
+            "extra_args": extra_args,
+            "tsconfig_rel": tsconfig_rel,
+            "worktree": worktree_label,
+            "source_digest": source_digest,
+        });
+        if stamp_ok {
+            if let Some(parent) = stamp_path.parent() {
+                let _ = host.fs.create_dir_all(parent);
+            }
+            if let Ok(bytes) = serde_json::to_vec(&payload) {
+                let _ = xqua_os::atomic_write(
+                    host.fs,
+                    &home.cas_tmp(),
+                    &stamp_path,
+                    &bytes,
+                    xqua_os::FileMode::Private,
+                );
+            }
+        }
+        (
+            unit.exit_code,
+            diagnostics,
+            tests,
+            unit.outside_root,
+            unit.nondet_probes,
+            unit.read_patch_status,
+            false,
+        )
+    };
+    drop(prepared);
+    let started = host.clock.wall_ms();
+    let evidence = if seal {
+        let body = xqua_record::EvidenceBody {
+            v: 1,
+            kind: "action".to_string(),
+            actor: actor_for(&context),
+            subject: subject_for(&context),
+            command: xqua_record::CommandSpec {
+                tool: "xqua".to_string(),
+                argv: cli.argv.clone(),
+                cwd: ".".to_string(),
+            },
+            inputs: json!({"nm_key": nm_key}),
+            outputs: json!([]),
+            exit: unit_exit,
+            started_at: started,
+            ended_at: host.clock.wall_ms(),
+            body: json!({
+                "ecosystem": "js",
+                "diagnostics": diagnostics,
+                "tests": tests,
+                "artifacts": [],
+                "js": {
+                    "exit": unit_exit,
+                    "buildkey": buildkey,
+                    "nm_key": nm_key,
+                    "network": network,
+                },
+            }),
+            proof: None,
+        };
+        xqua_record::EvidenceLog::new(home, host).append(body)?.id
+    } else {
+        String::new()
+    };
+    let data = json!({
+        "ecosystem": "js",
+        "engine": "js",
+        "exit": unit_exit,
+        "evidence": evidence,
+        "replayed": from_replay,
+        "buildkey": buildkey,
+        "nm_key": nm_key,
+        "network": network,
+        "diagnostics": diagnostics,
+        "tests": tests,
+        "artifacts": [],
+        "outside_root": outside_root,
+        "nondet_probes": nondet_probes,
+        "read_patch_status": read_patch_status,
+        "sandbox": sandbox.as_str(),
+    });
+    Ok((data, unit_exit))
 }
 
 /// Affected-scope metadata attached to [`EngineDone`] before sealing.
@@ -1810,6 +2529,7 @@ pub fn run_engine_exec_with_affected(
         cwd,
         affected,
         crate::remote::RemoteFlags::default(),
+        true,
     )
 }
 
@@ -1825,6 +2545,7 @@ pub fn run_engine_exec_with_opts(
     cwd: &Path,
     affected: Option<AffectedProofMeta>,
     remote_flags: crate::remote::RemoteFlags,
+    seal: bool,
 ) -> Result<ExecBuild> {
     #[cfg(feature = "test-hooks")]
     let raw_hook_fs = WalFailFs::new(host.fs);
@@ -1853,7 +2574,9 @@ pub fn run_engine_exec_with_opts(
         )?;
         done.affected_proof = affected;
         let home = &home.renew_lock_deadline(dev_host.clock.mono_ns());
-        let evidence = if done.run.exit == 0 {
+        let evidence = if !seal {
+            String::new()
+        } else if done.run.exit == 0 {
             seal_dev_success(
                 home,
                 &dev_host,
@@ -1902,6 +2625,7 @@ fn run_engine(
     host: &Host<'_>,
     cli: &BridgeCli,
     args: &xqua_engine::EngineArgs,
+    seal: bool,
 ) -> Result<(Value, i32)> {
     let cwd = effective_cwd(cli)?;
     let (context, canon_mp) =
@@ -1925,6 +2649,7 @@ fn run_engine(
             no_remote: cli.no_remote,
             remote_require: cli.remote_require,
         },
+        seal,
     )?;
     let exit = built.done.run.exit;
     Ok((built.data, exit))
@@ -2097,6 +2822,7 @@ fn run_engine_affected(
     host: &Host<'_>,
     cli: &BridgeCli,
     args: &mut xqua_engine::EngineArgs,
+    seal: bool,
 ) -> Result<(Value, i32)> {
     let cwd = effective_cwd(cli)?;
     let (context, canon_mp) =
@@ -2239,6 +2965,7 @@ fn run_engine_affected(
             no_remote: cli.no_remote,
             remote_require: cli.remote_require,
         },
+        seal,
     )?;
     let affected = if is_check_mode {
         let selected_targets: Vec<xqua_intel::AffectedCheckTarget> = built
@@ -2750,6 +3477,8 @@ mod tests {
                 no_remote: false,
                 remote_require: false,
                 cwd: None,
+                eco: xqua_eco_js::EcosystemFilter::Auto,
+                sandbox: None,
             })
         );
 
@@ -2790,6 +3519,8 @@ mod tests {
                 no_remote: false,
                 remote_require: false,
                 cwd: None,
+                eco: xqua_eco_js::EcosystemFilter::Auto,
+                sandbox: None,
             })
         );
 
@@ -2813,6 +3544,8 @@ mod tests {
                 no_remote: false,
                 remote_require: false,
                 cwd: None,
+                eco: xqua_eco_js::EcosystemFilter::Auto,
+                sandbox: None,
             })
         );
 
@@ -2837,6 +3570,8 @@ mod tests {
                 no_remote: false,
                 remote_require: false,
                 cwd: None,
+                eco: xqua_eco_js::EcosystemFilter::Auto,
+                sandbox: None,
             })
         );
 
@@ -2862,6 +3597,8 @@ mod tests {
                 no_remote: false,
                 remote_require: false,
                 cwd: None,
+                eco: xqua_eco_js::EcosystemFilter::Auto,
+                sandbox: None,
             })
         );
 
@@ -2896,6 +3633,8 @@ mod tests {
                 no_remote: false,
                 remote_require: false,
                 cwd: None,
+                eco: xqua_eco_js::EcosystemFilter::Auto,
+                sandbox: None,
             })
         );
 

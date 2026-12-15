@@ -6,6 +6,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+use xqua_eco_js::{JsWorkspace, TsConfig, is_js_test_file};
 use xqua_eco_rust::{
     build_manifest::{self, BuildDepKind, BuildScript},
     manifest::{self, Workspace},
@@ -13,12 +14,16 @@ use xqua_eco_rust::{
 use xqua_git::{DiffEntry, DiffStatus};
 use xqua_os::{Host, Result};
 
-use crate::model::{
-    AffectedCheckTarget, AffectedTarget, AffectedTargetKind, BaseIndexPayload, BaseSource,
-    ChangedFile, ChangedSymbol, CheckTargetKind, FileIndex, FileSymbol, ImpactReport,
-    IndexedExternalDep, IndexedPackage, IndexedTarget, MAX_MOD_DEPTH, ModDecl, ParseStatus,
-    SymbolEntry, SymbolQuery, SymbolsReport, TargetKind, WideningScope, diff_status_str,
-    join_rel_posix, normalize_fs_path, parent_rel_posix, to_workspace_rel,
+use crate::{
+    model::{
+        AffectedCheckTarget, AffectedTarget, AffectedTargetKind, BaseIndexPayload, BaseSource,
+        ChangedFile, ChangedSymbol, CheckTargetKind, CrossLangEdge, FileIndex, FileSymbol,
+        ImpactReport, IndexedExternalDep, IndexedJsPackage, IndexedPackage, IndexedTarget,
+        IndexedTsProject, IntelGraphNode, MAX_MOD_DEPTH, ModDecl, ParseStatus, SymbolEntry,
+        SymbolQuery, SymbolsReport, TargetKind, WideningScope, diff_status_str, join_rel_posix,
+        normalize_fs_path, parent_rel_posix, to_workspace_rel,
+    },
+    parse_js::is_js_ts_path,
 };
 
 /// Construct a [`BaseIndexPayload`] by loading manifests and discovering targets
@@ -30,13 +35,20 @@ pub fn build_payload_from_fs(
 ) -> Result<BaseIndexPayload> {
     let ws_root_norm = normalize_fs_path(ws_root);
     let root_manifest = ws_root_norm.join("Cargo.toml");
-    let workspace = manifest::load_workspace(fs_host, &root_manifest)?;
-    let (packages, external_deps) = build_packages_and_externals(fs_host, &workspace, &files)?;
-    Ok(BaseIndexPayload {
+    let (packages, external_deps) = if fs_host.fs.metadata(&root_manifest).is_ok() {
+        let workspace = manifest::load_workspace(fs_host, &root_manifest)?;
+        build_packages_and_externals(fs_host, &workspace, &files)?
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let mut payload = BaseIndexPayload {
         packages,
         external_deps,
         files,
-    })
+        ..BaseIndexPayload::default()
+    };
+    attach_js_index(fs_host, &ws_root_norm, &mut payload);
+    Ok(payload)
 }
 
 /// Re-walk module trees for existing packages against an updated effective `files` map
@@ -534,10 +546,17 @@ pub fn project_symbols(
         let projections: Vec<(&str, Vec<String>)> = match file_projections.get(file_path.as_str()) {
             Some(set) => set.iter().cloned().collect(),
             None => {
-                // Unowned file: attribute to deepest enclosing package if any.
-                let pkg_name = deepest_enclosing_package(&payload.packages, file_path)
-                    .map(|p| p.name.as_str())
-                    .unwrap_or("");
+                // Unowned file: JS/TS symbols bind to the deepest JS package,
+                // otherwise the deepest enclosing Cargo package.
+                let pkg_name = if file_idx.language != crate::model::Language::Rust {
+                    deepest_js_package(&payload.js_packages, file_path)
+                        .map(|p| p.name.as_str())
+                        .unwrap_or("")
+                } else {
+                    deepest_enclosing_package(&payload.packages, file_path)
+                        .map(|p| p.name.as_str())
+                        .unwrap_or("")
+                };
                 vec![(pkg_name, Vec::new())]
             }
         };
@@ -1118,6 +1137,16 @@ fn build_static_include_map(payload: &BaseIndexPayload) -> BTreeMap<String, BTre
     map
 }
 
+pub(crate) fn deepest_js_package<'a>(
+    packages: &'a [IndexedJsPackage],
+    path: &str,
+) -> Option<&'a IndexedJsPackage> {
+    packages
+        .iter()
+        .filter(|pkg| path_inside_dir(path, &pkg.dir))
+        .max_by_key(|pkg| pkg.dir.len())
+}
+
 pub(crate) fn deepest_enclosing_package<'a>(
     packages: &'a [IndexedPackage],
     rel_path: &str,
@@ -1175,6 +1204,1242 @@ fn non_test_mod_decls(file: &FileIndex) -> Vec<&ModDecl> {
     file.mod_decls.iter().filter(|d| !d.in_cfg_test).collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JsPropagate {
+    /// Production edit: reverse packages, tsconfig projects, and task edges.
+    Full,
+    /// `.test.ts` / `.spec.ts` body edit: owning package only.
+    TestLocal,
+}
+
+struct JsImpactIndex {
+    importers: BTreeMap<String, BTreeSet<String>>,
+    unresolved_files: BTreeSet<String>,
+}
+
+impl JsImpactIndex {
+    fn build(payload: &BaseIndexPayload) -> Self {
+        let mut importers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut unresolved_files = BTreeSet::new();
+        for (path, file) in &payload.files {
+            if file.language == crate::model::Language::Rust || file.parse_status != ParseStatus::Ok
+            {
+                continue;
+            }
+            for spec in &file.js_imports {
+                match resolve_js_specifier(payload, path, spec) {
+                    Some(resolved) => {
+                        importers.entry(resolved).or_default().insert(path.clone());
+                    }
+                    None => {
+                        unresolved_files.insert(path.clone());
+                    }
+                }
+            }
+        }
+        Self {
+            importers,
+            unresolved_files,
+        }
+    }
+}
+
+/// Resolve one ES/CJS import specifier against workspace files, package names,
+/// TypeScript `paths`, and NodeNext extension mapping.
+pub fn resolve_js_specifier(
+    payload: &BaseIndexPayload,
+    from_file: &str,
+    spec: &str,
+) -> Option<String> {
+    let spec = spec.trim();
+    if spec.is_empty() || spec == "<dynamic>" {
+        return None;
+    }
+    if spec.starts_with('.') {
+        let parent = parent_rel_posix(from_file);
+        let joined = join_rel_posix(parent, spec)?;
+        return first_existing(payload, &extension_candidates(&joined));
+    }
+    let mut alias_hits = Vec::new();
+    for proj in projects_owning_file(payload, from_file) {
+        alias_hits.extend(paths_candidates(proj, spec));
+    }
+    if let Some(hit) = first_existing(payload, &alias_hits) {
+        return Some(hit);
+    }
+    if let Some((pkg, sub)) = match_workspace_package(&payload.js_packages, spec) {
+        let base = if sub.is_empty() {
+            if pkg.dir.is_empty() || pkg.dir == "." {
+                "index".to_string()
+            } else {
+                format!("{}/index", pkg.dir)
+            }
+        } else if pkg.dir.is_empty() || pkg.dir == "." {
+            sub.clone()
+        } else {
+            format!("{}/{}", pkg.dir, sub)
+        };
+        if let Some(hit) = first_existing(payload, &extension_candidates(&base)) {
+            return Some(hit);
+        }
+        if sub.is_empty() {
+            let src_index = if pkg.dir.is_empty() || pkg.dir == "." {
+                "src/index".to_string()
+            } else {
+                format!("{}/src/index", pkg.dir)
+            };
+            if let Some(hit) = first_existing(payload, &extension_candidates(&src_index)) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+fn projects_owning_file<'a>(
+    payload: &'a BaseIndexPayload,
+    file: &str,
+) -> Vec<&'a IndexedTsProject> {
+    let mut projects: Vec<&IndexedTsProject> = payload
+        .ts_projects
+        .iter()
+        .filter(|proj| {
+            proj.owned_files.iter().any(|owned| owned == file) || path_inside_dir(file, &proj.dir)
+        })
+        .collect();
+    projects.sort_by(|a, b| b.dir.len().cmp(&a.dir.len()).then(a.path.cmp(&b.path)));
+    projects
+}
+
+fn paths_candidates(proj: &IndexedTsProject, spec: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (alias, targets) in &proj.paths {
+        let Some(rest) = alias_capture(alias, spec) else {
+            continue;
+        };
+        for target in targets {
+            let replaced = if target.contains('*') {
+                target.replace('*', &rest)
+            } else if rest.is_empty() {
+                target.clone()
+            } else {
+                continue;
+            };
+            let base = proj.base_url.as_deref().unwrap_or(".");
+            let Some(base_abs) = join_rel_posix(&proj.dir, base) else {
+                continue;
+            };
+            let Some(joined) = join_rel_posix(&base_abs, &replaced) else {
+                continue;
+            };
+            out.extend(extension_candidates(&joined));
+        }
+    }
+    out
+}
+
+fn alias_capture(alias: &str, spec: &str) -> Option<String> {
+    if let Some((pre, suf)) = alias.split_once('*') {
+        if spec.starts_with(pre) && spec.ends_with(suf) && spec.len() >= pre.len() + suf.len() {
+            let mid = &spec[pre.len()..spec.len() - suf.len()];
+            return Some(mid.to_string());
+        }
+        return None;
+    }
+    if alias == spec {
+        Some(String::new())
+    } else {
+        None
+    }
+}
+
+fn match_workspace_package<'a>(
+    packages: &'a [IndexedJsPackage],
+    spec: &str,
+) -> Option<(&'a IndexedJsPackage, String)> {
+    let mut best: Option<(&IndexedJsPackage, String)> = None;
+    for pkg in packages {
+        if pkg.name.is_empty() {
+            continue;
+        }
+        let sub = if spec == pkg.name {
+            String::new()
+        } else if let Some(rest) = spec.strip_prefix(&format!("{}/", pkg.name)) {
+            rest.to_string()
+        } else {
+            continue;
+        };
+        let better = best
+            .as_ref()
+            .is_none_or(|(cur, _)| pkg.name.len() > cur.name.len());
+        if better {
+            best = Some((pkg, sub));
+        }
+    }
+    best
+}
+
+fn extension_candidates(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(mapped) = nodenext_mapped(raw) {
+        out.extend(mapped);
+    } else {
+        out.push(raw.to_string());
+        for ext in [
+            ".ts", ".tsx", ".mts", ".cts", ".d.ts", ".js", ".jsx", ".mjs", ".cjs",
+        ] {
+            out.push(format!("{raw}{ext}"));
+        }
+        for ext in [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"] {
+            out.push(format!("{raw}/index{ext}"));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    out.retain(|item| seen.insert(item.clone()));
+    out
+}
+
+fn nodenext_mapped(raw: &str) -> Option<Vec<String>> {
+    const MAPS: &[(&str, &[&str])] = &[
+        (".js", &[".ts", ".tsx", ".d.ts"]),
+        (".jsx", &[".tsx", ".d.ts"]),
+        (".mjs", &[".mts", ".d.mts"]),
+        (".cjs", &[".cts", ".d.cts"]),
+    ];
+    for (from, tos) in MAPS {
+        let Some(stem) = raw.strip_suffix(from) else {
+            continue;
+        };
+        if stem.ends_with(".d") {
+            return None;
+        }
+        let mut out = Vec::new();
+        for ext in *tos {
+            out.push(format!("{stem}{ext}"));
+        }
+        out.push(raw.to_string());
+        return Some(out);
+    }
+    None
+}
+
+fn first_existing(payload: &BaseIndexPayload, candidates: &[String]) -> Option<String> {
+    candidates
+        .iter()
+        .find(|path| payload.files.contains_key(path.as_str()))
+        .cloned()
+}
+
+fn attach_js_index(fs_host: &Host<'_>, ws_root: &Path, payload: &mut BaseIndexPayload) {
+    let pkg_json = ws_root.join("package.json");
+    if fs_host.fs.metadata(&pkg_json).is_ok() {
+        match JsWorkspace::load(fs_host, ws_root) {
+            Ok(js_ws) => {
+                for member in js_ws.members.values() {
+                    payload.js_packages.push(IndexedJsPackage {
+                        name: member.name.clone(),
+                        dir: member.dir.clone(),
+                        manifest_path: member.manifest_path.clone(),
+                        local_deps: member.local_deps.clone(),
+                        local_dev_deps: member.local_dev_deps.clone(),
+                        tsconfigs: member.tsconfigs.clone(),
+                    });
+                }
+            }
+            Err(err) => {
+                payload
+                    .js_config_errors
+                    .push(format!("{}: {}", err.code, err.message));
+            }
+        }
+    }
+    payload.js_packages.sort();
+    payload.js_packages.dedup();
+
+    let mut ts_paths: BTreeSet<String> = BTreeSet::new();
+    for pkg in &payload.js_packages {
+        for path in &pkg.tsconfigs {
+            ts_paths.insert(path.clone());
+        }
+    }
+    let (tasks, projects) = read_xqua_tasks_and_projects(fs_host, ws_root);
+    for project in projects {
+        ts_paths.insert(project);
+    }
+    if ts_paths.is_empty() && fs_host.fs.metadata(&ws_root.join("tsconfig.json")).is_ok() {
+        ts_paths.insert("tsconfig.json".to_string());
+    }
+
+    for rel in ts_paths {
+        payload
+            .ts_projects
+            .push(load_ts_project(fs_host, ws_root, payload, &rel));
+    }
+    if payload.js_packages.is_empty() && !payload.ts_projects.is_empty() {
+        let mut dirs: BTreeSet<String> = BTreeSet::new();
+        for proj in &payload.ts_projects {
+            dirs.insert(proj.dir.clone());
+        }
+        for dir in dirs {
+            let name = if dir == "." {
+                "js".to_string()
+            } else {
+                dir.rsplit('/').next().unwrap_or("js").to_string()
+            };
+            let manifest_path = if dir == "." {
+                "package.json".to_string()
+            } else {
+                format!("{dir}/package.json")
+            };
+            payload.js_packages.push(IndexedJsPackage {
+                name,
+                dir,
+                manifest_path,
+                local_deps: Vec::new(),
+                local_dev_deps: Vec::new(),
+                tsconfigs: Vec::new(),
+            });
+        }
+        for proj in &mut payload.ts_projects {
+            if proj.package.is_empty()
+                && let Some(pkg) = deepest_js_package(&payload.js_packages, &proj.path)
+            {
+                proj.package = pkg.name.clone();
+            }
+        }
+        payload.js_packages.sort();
+    }
+    for pkg in &mut payload.js_packages {
+        if pkg.tsconfigs.is_empty() {
+            pkg.tsconfigs = payload
+                .ts_projects
+                .iter()
+                .filter(|proj| proj.package == pkg.name || path_inside_dir(&proj.path, &pkg.dir))
+                .map(|proj| proj.path.clone())
+                .collect();
+        }
+    }
+    payload.cross_lang_edges = tasks
+        .into_iter()
+        .map(|task| cross_lang_edge(payload, task))
+        .collect();
+    payload.cross_lang_edges.sort();
+    payload.ts_projects.sort_by(|a, b| a.path.cmp(&b.path));
+    refresh_js_project_status(payload);
+}
+
+fn load_ts_project(
+    fs_host: &Host<'_>,
+    ws_root: &Path,
+    payload: &BaseIndexPayload,
+    rel: &str,
+) -> IndexedTsProject {
+    let dir = {
+        let parent = parent_rel_posix(rel);
+        if parent.is_empty() {
+            ".".to_string()
+        } else {
+            parent.to_string()
+        }
+    };
+    let package = deepest_js_package(&payload.js_packages, rel)
+        .map(|pkg| pkg.name.clone())
+        .unwrap_or_default();
+    let abs = {
+        let mut path = ws_root.to_path_buf();
+        for seg in rel.split('/').filter(|s| !s.is_empty() && *s != ".") {
+            path.push(seg);
+        }
+        path
+    };
+    let parsed = fs_host
+        .fs
+        .read(&abs)
+        .ok()
+        .and_then(|bytes| TsConfig::parse(&bytes, rel).ok());
+    let Some(cfg) = parsed else {
+        let (owned_files, test_files) = files_under_dir(&payload.files, &dir, &[], &[], &[]);
+        return IndexedTsProject {
+            path: rel.to_string(),
+            dir,
+            package,
+            extends: Vec::new(),
+            references: Vec::new(),
+            base_url: None,
+            paths: BTreeMap::new(),
+            owned_files,
+            test_files,
+            conservative_wide: true,
+            wide_reasons: vec!["tsconfig_invalid".to_string()],
+        };
+    };
+    let references = cfg
+        .references
+        .iter()
+        .filter_map(|raw| resolve_ts_reference(&dir, raw))
+        .collect();
+    let (owned_files, test_files) =
+        files_under_dir(&payload.files, &dir, &cfg.files, &cfg.include, &cfg.exclude);
+    IndexedTsProject {
+        path: rel.to_string(),
+        dir,
+        package,
+        extends: cfg.extends,
+        references,
+        base_url: cfg.base_url,
+        paths: cfg.paths,
+        owned_files,
+        test_files,
+        conservative_wide: false,
+        wide_reasons: Vec::new(),
+    }
+}
+
+fn resolve_ts_reference(dir: &str, raw: &str) -> Option<String> {
+    let joined = join_rel_posix(dir, raw)?;
+    if joined.ends_with(".json") {
+        Some(joined)
+    } else if joined.is_empty() {
+        Some("tsconfig.json".to_string())
+    } else {
+        Some(format!("{joined}/tsconfig.json"))
+    }
+}
+
+fn files_under_dir(
+    files: &BTreeMap<String, FileIndex>,
+    dir: &str,
+    explicit_files: &[String],
+    include: &[String],
+    exclude: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let mut owned = Vec::new();
+    for path in files.keys() {
+        if !is_js_ts_path(path) || !path_inside_dir(path, dir) {
+            continue;
+        }
+        let rel_to_proj = if dir == "." || dir.is_empty() {
+            path.to_string()
+        } else {
+            path.strip_prefix(&format!("{dir}/"))
+                .unwrap_or(path)
+                .to_string()
+        };
+        if exclude.iter().any(|pat| glob_path_match(pat, &rel_to_proj)) {
+            continue;
+        }
+        let included = if !explicit_files.is_empty() {
+            explicit_files
+                .iter()
+                .any(|file| join_rel_posix(dir, file).is_some_and(|joined| joined == *path))
+        } else if !include.is_empty() {
+            include.iter().any(|pat| glob_path_match(pat, &rel_to_proj))
+        } else {
+            true
+        };
+        if included {
+            owned.push(path.clone());
+        }
+    }
+    owned.sort();
+    let test_files = owned
+        .iter()
+        .filter(|path| is_js_test_file(path))
+        .cloned()
+        .collect();
+    (owned, test_files)
+}
+
+fn glob_path_match(pattern: &str, path: &str) -> bool {
+    let pat = pattern.trim().trim_start_matches("./");
+    if pat.contains('*') || pat.contains('?') {
+        xqua_eco_js::manifest::glob_match(pat, path)
+    } else {
+        path == pat
+    }
+}
+
+struct RawTask {
+    name: String,
+    inputs: Vec<String>,
+    outputs: Vec<String>,
+}
+
+fn read_xqua_tasks_and_projects(fs_host: &Host<'_>, ws_root: &Path) -> (Vec<RawTask>, Vec<String>) {
+    let Ok(bytes) = fs_host.fs.read(&ws_root.join("xqua.toml")) else {
+        return (Vec::new(), Vec::new());
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return (Vec::new(), Vec::new());
+    };
+    parse_xqua_tasks_and_projects(text)
+}
+
+fn parse_xqua_tasks_and_projects(text: &str) -> (Vec<RawTask>, Vec<String>) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        None,
+        Js,
+        Task,
+    }
+    let mut section = Section::None;
+    let mut tasks = Vec::new();
+    let mut current: Option<RawTask> = None;
+    let mut projects = Vec::new();
+    let mut pending_key: Option<String> = None;
+    let mut pending_buf = String::new();
+
+    let flush_task = |current: &mut Option<RawTask>, tasks: &mut Vec<RawTask>| {
+        if let Some(task) = current.take()
+            && !task.name.is_empty()
+        {
+            tasks.push(task);
+        }
+    };
+    let flush_pending = |pending_key: &mut Option<String>,
+                         pending_buf: &mut String,
+                         section: Section,
+                         current: &mut Option<RawTask>,
+                         projects: &mut Vec<String>| {
+        let Some(key) = pending_key.take() else {
+            pending_buf.clear();
+            return;
+        };
+        let values = quoted_strings(pending_buf);
+        pending_buf.clear();
+        match (section, key.as_str()) {
+            (Section::Task, "inputs") => {
+                if let Some(task) = current.as_mut() {
+                    task.inputs = values;
+                }
+            }
+            (Section::Task, "outputs") => {
+                if let Some(task) = current.as_mut() {
+                    task.outputs = values;
+                }
+            }
+            (Section::Js, "projects") => {
+                projects.extend(values);
+            }
+            _ => {}
+        }
+    };
+
+    for raw_line in text.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && pending_key.is_none() {
+            flush_task(&mut current, &mut tasks);
+            if line == "[[tasks]]" {
+                section = Section::Task;
+                current = Some(RawTask {
+                    name: String::new(),
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                });
+            } else if line == "[js]" {
+                section = Section::Js;
+            } else {
+                section = Section::None;
+            }
+            continue;
+        }
+        if pending_key.is_some() {
+            pending_buf.push('\n');
+            pending_buf.push_str(line);
+            if line.contains(']') {
+                flush_pending(
+                    &mut pending_key,
+                    &mut pending_buf,
+                    section,
+                    &mut current,
+                    &mut projects,
+                );
+            }
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        if section == Section::Task && key == "name" {
+            if let Some(task) = current.as_mut() {
+                task.name = value.trim_matches('"').to_string();
+            }
+            continue;
+        }
+        if matches!(
+            (section, key),
+            (Section::Task, "inputs" | "outputs") | (Section::Js, "projects")
+        ) {
+            if value.contains('[') && !value.contains(']') {
+                pending_key = Some(key.to_string());
+                pending_buf = value.to_string();
+            } else if section == Section::Task && key == "inputs" {
+                if let Some(task) = current.as_mut() {
+                    task.inputs = quoted_strings(value);
+                }
+            } else if section == Section::Task && key == "outputs" {
+                if let Some(task) = current.as_mut() {
+                    task.outputs = quoted_strings(value);
+                }
+            } else if section == Section::Js && key == "projects" {
+                projects.extend(quoted_strings(value));
+            }
+        }
+    }
+    flush_pending(
+        &mut pending_key,
+        &mut pending_buf,
+        section,
+        &mut current,
+        &mut projects,
+    );
+    flush_task(&mut current, &mut tasks);
+    (tasks, projects)
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_str = false;
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            in_str = !in_str;
+        } else if bytes[i] == b'#' && !in_str {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+fn quoted_strings(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('"') {
+        rest = &rest[start + 1..];
+        if let Some(end) = rest.find('"') {
+            out.push(rest[..end].to_string());
+            rest = &rest[end + 1..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn cross_lang_edge(payload: &BaseIndexPayload, task: RawTask) -> CrossLangEdge {
+    let mut targets = BTreeSet::new();
+    for output in &task.outputs {
+        for pkg in &payload.packages {
+            if pattern_hits_package(output, &pkg.dir, &pkg_owned_files(pkg)) {
+                targets.insert(pkg.name.clone());
+            }
+        }
+        for pkg in &payload.js_packages {
+            let owned = js_pkg_files(payload, pkg);
+            if pattern_hits_package(output, &pkg.dir, &owned) {
+                targets.insert(pkg.name.clone());
+            }
+        }
+    }
+    CrossLangEdge {
+        task_name: task.name,
+        producer_files: task.inputs,
+        consumer_outputs: task.outputs,
+        target_packages: targets.into_iter().collect(),
+    }
+}
+
+fn pkg_owned_files(pkg: &IndexedPackage) -> Vec<String> {
+    let mut files = Vec::new();
+    for target in &pkg.targets {
+        files.extend(target.owned_files.iter().cloned());
+    }
+    files.sort();
+    files.dedup();
+    files
+}
+
+fn js_pkg_files(payload: &BaseIndexPayload, pkg: &IndexedJsPackage) -> Vec<String> {
+    payload
+        .files
+        .keys()
+        .filter(|path| is_js_ts_path(path) && path_inside_dir(path, &pkg.dir))
+        .cloned()
+        .collect()
+}
+
+fn pattern_hits_package(pattern: &str, dir: &str, files: &[String]) -> bool {
+    if files.iter().any(|file| path_matches_pattern(pattern, file)) {
+        return true;
+    }
+    let prefix = static_prefix(pattern);
+    if prefix.is_empty() {
+        return false;
+    }
+    path_inside_dir(&prefix, dir) || path_inside_dir(dir, &prefix)
+}
+
+fn static_prefix(pattern: &str) -> String {
+    let mut parts = Vec::new();
+    for seg in pattern.trim_start_matches("./").split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg.contains('*') || seg.contains('?') {
+            break;
+        }
+        parts.push(seg);
+    }
+    parts.join("/")
+}
+
+fn path_matches_pattern(pattern: &str, path: &str) -> bool {
+    let pat = pattern.trim().trim_start_matches("./");
+    if pat.contains('*') || pat.contains('?') {
+        xqua_eco_js::manifest::glob_match(pat, path)
+    } else {
+        path == pat || path.starts_with(&format!("{pat}/")) || pat.starts_with(&format!("{path}/"))
+    }
+}
+
+/// Recompute TS project conservative flags after an in-memory file overlay.
+pub fn refresh_js_project_status(payload: &mut BaseIndexPayload) {
+    let index = JsImpactIndex::build(payload);
+    for proj in &mut payload.ts_projects {
+        let mut reasons = BTreeSet::new();
+        for file in &proj.owned_files {
+            if let Some(idx) = payload.files.get(file) {
+                match idx.parse_status {
+                    ParseStatus::Ok => {}
+                    ParseStatus::SyntaxError => {
+                        reasons.insert("parse_error".to_string());
+                    }
+                    ParseStatus::NonUtf8 => {
+                        reasons.insert("non_utf8".to_string());
+                    }
+                    ParseStatus::TooLarge => {
+                        reasons.insert("file_too_large".to_string());
+                    }
+                    ParseStatus::Symlink => {
+                        reasons.insert("symlink".to_string());
+                    }
+                }
+                if idx.has_dynamic_import {
+                    reasons.insert("dynamic_import".to_string());
+                }
+            }
+            if index.unresolved_files.contains(file) {
+                reasons.insert("unresolved_import".to_string());
+            }
+        }
+        proj.conservative_wide = !reasons.is_empty();
+        proj.wide_reasons = reasons.into_iter().collect();
+    }
+}
+
+fn bump_widen(
+    scope: WideningScope,
+    reason: &str,
+    widened: &mut WideningScope,
+    reasons: &mut BTreeSet<String>,
+) {
+    if scope > *widened {
+        *widened = scope;
+    }
+    reasons.insert(reason.to_string());
+}
+
+struct JsDiffEffect {
+    handled: bool,
+    cfg_test_only: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn consider_js_diff(
+    current: &BaseIndexPayload,
+    diff_base: Option<&BaseIndexPayload>,
+    entry: &DiffEntry,
+    is_files_mode: bool,
+    current_index: &JsImpactIndex,
+    base_index: Option<&JsImpactIndex>,
+    rev: &RevDepGraph<'_>,
+    widened: &mut WideningScope,
+    reasons: &mut BTreeSet<String>,
+    affected_targets: &mut BTreeSet<AffectedTarget>,
+    affected_check_targets: &mut BTreeSet<AffectedCheckTarget>,
+    changed_symbols: &mut BTreeSet<ChangedSymbol>,
+    js_test_pkgs: &mut BTreeSet<String>,
+    js_check_pkgs: &mut BTreeSet<String>,
+) -> JsDiffEffect {
+    let path = entry.path.as_str();
+    let manifest = is_js_manifest_path(path);
+    let source = is_js_ts_path(path);
+    if !manifest && !source {
+        return JsDiffEffect {
+            handled: false,
+            cfg_test_only: false,
+        };
+    }
+    let has_js = !current.js_packages.is_empty()
+        || !current.ts_projects.is_empty()
+        || !current.cross_lang_edges.is_empty()
+        || diff_base.is_some_and(|base| {
+            !base.js_packages.is_empty()
+                || !base.ts_projects.is_empty()
+                || !base.cross_lang_edges.is_empty()
+        });
+    if !has_js {
+        return JsDiffEffect {
+            handled: false,
+            cfg_test_only: false,
+        };
+    }
+
+    if source && !is_files_mode {
+        let cur_f = current.files.get(path);
+        let base_f = diff_base.and_then(|base| base.files.get(path));
+        let pkg_name = deepest_js_package(&current.js_packages, path)
+            .or_else(|| diff_base.and_then(|base| deepest_js_package(&base.js_packages, path)))
+            .map(|pkg| pkg.name.as_str())
+            .unwrap_or("");
+        diff_file_symbols(pkg_name, path, base_f, &[], cur_f, &[], changed_symbols);
+    }
+
+    let cur_f = current.files.get(path);
+    let base_f = diff_base.and_then(|base| base.files.get(path));
+
+    let comment_or_test_only = source
+        && !is_files_mode
+        && entry.status == DiffStatus::Modified
+        && matches!(
+            (base_f, cur_f),
+            (Some(base), Some(cur))
+                if base.parse_status == ParseStatus::Ok
+                    && cur.parse_status == ParseStatus::Ok
+                    && base.non_test_hash.is_some()
+                    && base.non_test_hash == cur.non_test_hash
+        );
+    if comment_or_test_only {
+        return JsDiffEffect {
+            handled: true,
+            cfg_test_only: true,
+        };
+    }
+
+    if manifest {
+        let reason = if path.ends_with("package-lock.json") {
+            "lockfile_changed"
+        } else if path.ends_with("tsconfig.json") || is_tsconfig_name(path) {
+            "tsconfig_changed"
+        } else {
+            "js_manifest"
+        };
+        bump_widen(WideningScope::Package, reason, widened, reasons);
+        propagate_from_path(
+            current,
+            diff_base,
+            current_index,
+            base_index,
+            rev,
+            path,
+            JsPropagate::Full,
+            affected_targets,
+            affected_check_targets,
+            js_test_pkgs,
+            js_check_pkgs,
+        );
+        return JsDiffEffect {
+            handled: true,
+            cfg_test_only: false,
+        };
+    }
+
+    let bad_reason = js_bad_status_reason(cur_f, base_f)
+        .or_else(|| {
+            if cur_f.is_some_and(|f| f.has_dynamic_import)
+                || base_f.is_some_and(|f| f.has_dynamic_import)
+            {
+                Some("dynamic_import")
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            if current_index.unresolved_files.contains(path)
+                || base_index.is_some_and(|idx| idx.unresolved_files.contains(path))
+            {
+                Some("unresolved_import")
+            } else {
+                None
+            }
+        });
+    if let Some(reason) = bad_reason {
+        bump_widen(WideningScope::Package, reason, widened, reasons);
+        propagate_from_path(
+            current,
+            diff_base,
+            current_index,
+            base_index,
+            rev,
+            path,
+            JsPropagate::Full,
+            affected_targets,
+            affected_check_targets,
+            js_test_pkgs,
+            js_check_pkgs,
+        );
+        return JsDiffEffect {
+            handled: true,
+            cfg_test_only: false,
+        };
+    }
+
+    if is_js_test_file(path) {
+        propagate_from_path(
+            current,
+            diff_base,
+            current_index,
+            base_index,
+            rev,
+            path,
+            JsPropagate::TestLocal,
+            affected_targets,
+            affected_check_targets,
+            js_test_pkgs,
+            js_check_pkgs,
+        );
+        return JsDiffEffect {
+            handled: true,
+            cfg_test_only: true,
+        };
+    }
+
+    let project_wide = projects_owning_file(current, path)
+        .into_iter()
+        .any(|proj| proj.conservative_wide)
+        || diff_base.is_some_and(|base| {
+            projects_owning_file(base, path)
+                .into_iter()
+                .any(|proj| proj.conservative_wide)
+        });
+    if project_wide {
+        bump_widen(
+            WideningScope::Package,
+            "unresolved_import",
+            widened,
+            reasons,
+        );
+    }
+    propagate_from_path(
+        current,
+        diff_base,
+        current_index,
+        base_index,
+        rev,
+        path,
+        JsPropagate::Full,
+        affected_targets,
+        affected_check_targets,
+        js_test_pkgs,
+        js_check_pkgs,
+    );
+    JsDiffEffect {
+        handled: true,
+        cfg_test_only: false,
+    }
+}
+
+fn js_bad_status_reason(cur: Option<&FileIndex>, base: Option<&FileIndex>) -> Option<&'static str> {
+    let status = cur
+        .map(|f| f.parse_status)
+        .filter(|st| *st != ParseStatus::Ok)
+        .or_else(|| {
+            base.map(|f| f.parse_status)
+                .filter(|st| *st != ParseStatus::Ok)
+        });
+    match status {
+        Some(ParseStatus::SyntaxError) => Some("parse_error"),
+        Some(ParseStatus::NonUtf8) => Some("non_utf8"),
+        Some(ParseStatus::TooLarge) => Some("file_too_large"),
+        Some(ParseStatus::Symlink) => Some("symlink"),
+        _ => None,
+    }
+}
+
+fn is_js_manifest_path(path: &str) -> bool {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    base == "package.json" || base == "package-lock.json" || is_tsconfig_name(path)
+}
+
+fn is_tsconfig_name(path: &str) -> bool {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    base == "tsconfig.json" || (base.starts_with("tsconfig.") && base.ends_with(".json"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn propagate_from_path(
+    current: &BaseIndexPayload,
+    diff_base: Option<&BaseIndexPayload>,
+    current_index: &JsImpactIndex,
+    base_index: Option<&JsImpactIndex>,
+    rev: &RevDepGraph<'_>,
+    path: &str,
+    mode: JsPropagate,
+    affected_targets: &mut BTreeSet<AffectedTarget>,
+    affected_check_targets: &mut BTreeSet<AffectedCheckTarget>,
+    js_test_pkgs: &mut BTreeSet<String>,
+    js_check_pkgs: &mut BTreeSet<String>,
+) {
+    let seeds = seeds_for_path(current, diff_base, current_index, base_index, path, mode);
+    propagate_nodes(
+        current,
+        rev,
+        seeds,
+        mode,
+        affected_targets,
+        affected_check_targets,
+        js_test_pkgs,
+        js_check_pkgs,
+    );
+}
+
+fn seeds_for_path(
+    current: &BaseIndexPayload,
+    diff_base: Option<&BaseIndexPayload>,
+    current_index: &JsImpactIndex,
+    base_index: Option<&JsImpactIndex>,
+    path: &str,
+    mode: JsPropagate,
+) -> Vec<IntelGraphNode> {
+    let mut seeds = Vec::new();
+    if is_js_ts_path(path) || is_js_manifest_path(path) {
+        if let Some(pkg) = deepest_js_package(&current.js_packages, path) {
+            seeds.push(IntelGraphNode::JsPkg(pkg.name.clone()));
+        } else if let Some(base) = diff_base
+            && let Some(pkg) = deepest_js_package(&base.js_packages, path)
+        {
+            seeds.push(IntelGraphNode::JsPkg(pkg.name.clone()));
+        }
+        for proj in current
+            .ts_projects
+            .iter()
+            .chain(diff_base.iter().flat_map(|base| base.ts_projects.iter()))
+        {
+            if proj.owned_files.iter().any(|owned| owned == path) || proj.path == path {
+                seeds.push(IntelGraphNode::TsProject(proj.path.clone()));
+            }
+        }
+    }
+    if mode == JsPropagate::Full {
+        for edge in current.cross_lang_edges.iter().chain(
+            diff_base
+                .iter()
+                .flat_map(|base| base.cross_lang_edges.iter()),
+        ) {
+            if edge
+                .producer_files
+                .iter()
+                .any(|pat| path_matches_pattern(pat, path))
+                || edge
+                    .consumer_outputs
+                    .iter()
+                    .any(|pat| path_matches_pattern(pat, path))
+            {
+                seeds.push(IntelGraphNode::Task(edge.task_name.clone()));
+            }
+        }
+        for importer in current_index
+            .importers
+            .get(path)
+            .into_iter()
+            .flatten()
+            .chain(
+                base_index
+                    .and_then(|idx| idx.importers.get(path))
+                    .into_iter()
+                    .flatten(),
+            )
+        {
+            if let Some(pkg) = deepest_js_package(&current.js_packages, importer) {
+                seeds.push(IntelGraphNode::JsPkg(pkg.name.clone()));
+            }
+            for proj in &current.ts_projects {
+                if proj.owned_files.iter().any(|owned| owned == importer) {
+                    seeds.push(IntelGraphNode::TsProject(proj.path.clone()));
+                }
+            }
+            for edge in &current.cross_lang_edges {
+                if edge
+                    .producer_files
+                    .iter()
+                    .any(|pat| path_matches_pattern(pat, importer))
+                {
+                    seeds.push(IntelGraphNode::Task(edge.task_name.clone()));
+                }
+            }
+        }
+    }
+    seeds.sort();
+    seeds.dedup();
+    seeds
+}
+
+#[allow(clippy::too_many_arguments)]
+fn propagate_nodes(
+    current: &BaseIndexPayload,
+    rev: &RevDepGraph<'_>,
+    seeds: Vec<IntelGraphNode>,
+    mode: JsPropagate,
+    affected_targets: &mut BTreeSet<AffectedTarget>,
+    affected_check_targets: &mut BTreeSet<AffectedCheckTarget>,
+    js_test_pkgs: &mut BTreeSet<String>,
+    js_check_pkgs: &mut BTreeSet<String>,
+) {
+    let mut visited: BTreeSet<IntelGraphNode> = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    for seed in seeds {
+        if visited.insert(seed.clone()) {
+            queue.push_back(seed);
+        }
+    }
+    while let Some(node) = queue.pop_front() {
+        record_node(
+            current,
+            rev,
+            &node,
+            mode,
+            affected_targets,
+            affected_check_targets,
+            js_test_pkgs,
+            js_check_pkgs,
+        );
+        if mode != JsPropagate::Full {
+            continue;
+        }
+        for next in expand_node(current, &node) {
+            if visited.insert(next.clone()) {
+                queue.push_back(next);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_node(
+    current: &BaseIndexPayload,
+    rev: &RevDepGraph<'_>,
+    node: &IntelGraphNode,
+    mode: JsPropagate,
+    affected_targets: &mut BTreeSet<AffectedTarget>,
+    affected_check_targets: &mut BTreeSet<AffectedCheckTarget>,
+    js_test_pkgs: &mut BTreeSet<String>,
+    js_check_pkgs: &mut BTreeSet<String>,
+) {
+    match node {
+        IntelGraphNode::JsPkg(name) => {
+            js_test_pkgs.insert(name.clone());
+            js_check_pkgs.insert(name.clone());
+        }
+        IntelGraphNode::TsProject(path) => {
+            if let Some(proj) = current.ts_projects.iter().find(|proj| proj.path == *path)
+                && !proj.package.is_empty()
+            {
+                js_check_pkgs.insert(proj.package.clone());
+                if mode == JsPropagate::Full {
+                    js_test_pkgs.insert(proj.package.clone());
+                }
+            }
+        }
+        IntelGraphNode::RustPkg(name) => {
+            rev.propagate_pkg_name(name, affected_targets);
+            rev.propagate_check_pkg_name(name, affected_check_targets);
+        }
+        IntelGraphNode::Task(_) => {}
+    }
+}
+
+fn expand_node(current: &BaseIndexPayload, node: &IntelGraphNode) -> Vec<IntelGraphNode> {
+    let mut out = Vec::new();
+    match node {
+        IntelGraphNode::JsPkg(name) => {
+            for pkg in &current.js_packages {
+                if pkg.local_deps.iter().any(|dep| dep == name)
+                    || pkg.local_dev_deps.iter().any(|dep| dep == name)
+                {
+                    out.push(IntelGraphNode::JsPkg(pkg.name.clone()));
+                }
+            }
+            for proj in &current.ts_projects {
+                if proj.package == *name {
+                    out.push(IntelGraphNode::TsProject(proj.path.clone()));
+                }
+            }
+        }
+        IntelGraphNode::TsProject(path) => {
+            for proj in &current.ts_projects {
+                if proj.references.iter().any(|refer| refer == path) {
+                    out.push(IntelGraphNode::TsProject(proj.path.clone()));
+                }
+            }
+            if let Some(proj) = current.ts_projects.iter().find(|proj| proj.path == *path)
+                && !proj.package.is_empty()
+            {
+                out.push(IntelGraphNode::JsPkg(proj.package.clone()));
+            }
+        }
+        IntelGraphNode::RustPkg(_) => {}
+        IntelGraphNode::Task(name) => {
+            if let Some(edge) = current
+                .cross_lang_edges
+                .iter()
+                .find(|edge| edge.task_name == *name)
+            {
+                for target in &edge.target_packages {
+                    if current.packages.iter().any(|pkg| pkg.name == *target) {
+                        out.push(IntelGraphNode::RustPkg(target.clone()));
+                    }
+                    if current.js_packages.iter().any(|pkg| pkg.name == *target) {
+                        out.push(IntelGraphNode::JsPkg(target.clone()));
+                    }
+                }
+                for other in &current.cross_lang_edges {
+                    if other.task_name != edge.task_name && outputs_feed_task(edge, other) {
+                        out.push(IntelGraphNode::Task(other.task_name.clone()));
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn outputs_feed_task(edge: &CrossLangEdge, other: &CrossLangEdge) -> bool {
+    edge.consumer_outputs.iter().any(|output| {
+        other.producer_files.iter().any(|input| {
+            path_matches_pattern(input, output)
+                || path_matches_pattern(output, input)
+                || prefixes_overlap(output, input)
+        })
+    })
+}
+
+fn prefixes_overlap(a: &str, b: &str) -> bool {
+    let pa = static_prefix(a);
+    let pb = static_prefix(b);
+    if pa.is_empty() || pb.is_empty() {
+        return false;
+    }
+    pa == pb || path_inside_dir(&pa, &pb) || path_inside_dir(&pb, &pa)
+}
+
 /// Evaluate exact impact and conservative widening over `diff_entries`.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_impact(
@@ -1189,10 +2454,14 @@ pub fn evaluate_impact(
     initial_widening: Option<(WideningScope, &'static str)>,
 ) -> ImpactReport {
     let rev_cur = RevDepGraph::build(current);
+    let current_js = JsImpactIndex::build(current);
+    let base_js = diff_base.map(JsImpactIndex::build);
     let mut widened = WideningScope::None;
     let mut fallback_reasons: BTreeSet<String> = BTreeSet::new();
     let mut affected_targets: BTreeSet<AffectedTarget> = BTreeSet::new();
     let mut affected_check_targets: BTreeSet<AffectedCheckTarget> = BTreeSet::new();
+    let mut js_test_pkgs: BTreeSet<String> = BTreeSet::new();
+    let mut js_check_pkgs: BTreeSet<String> = BTreeSet::new();
     let mut changed_files: Vec<ChangedFile> = Vec::new();
     let mut changed_symbols: BTreeSet<ChangedSymbol> = BTreeSet::new();
 
@@ -1324,6 +2593,31 @@ pub fn evaluate_impact(
         let st = entry.status;
         let mut cfg_test_only = false;
 
+        let js_effect = consider_js_diff(
+            current,
+            diff_base,
+            entry,
+            is_files_mode,
+            &current_js,
+            base_js.as_ref(),
+            &rev_cur,
+            &mut widened,
+            &mut fallback_reasons,
+            &mut affected_targets,
+            &mut affected_check_targets,
+            &mut changed_symbols,
+            &mut js_test_pkgs,
+            &mut js_check_pkgs,
+        );
+        if js_effect.handled {
+            changed_files.push(ChangedFile {
+                path: p.to_string(),
+                status: diff_status_str(st).to_string(),
+                cfg_test_only: js_effect.cfg_test_only,
+            });
+            continue;
+        }
+
         // Symbol diff for .rs files (skipped in --files mode per R13).
         if !is_files_mode && p.ends_with(".rs") {
             let cur_f = current.files.get(p);
@@ -1415,6 +2709,27 @@ pub fn evaluate_impact(
             );
             rev_cur.add_all_workspace_targets(&mut affected_targets);
             rev_cur.add_all_workspace_check_targets(&mut affected_check_targets);
+            if p == "xqua.toml" || p.ends_with("/xqua.toml") {
+                for pkg in &current.js_packages {
+                    js_test_pkgs.insert(pkg.name.clone());
+                    js_check_pkgs.insert(pkg.name.clone());
+                }
+                let task_seeds: Vec<IntelGraphNode> = current
+                    .cross_lang_edges
+                    .iter()
+                    .map(|edge| IntelGraphNode::Task(edge.task_name.clone()))
+                    .collect();
+                propagate_nodes(
+                    current,
+                    &rev_cur,
+                    task_seeds,
+                    JsPropagate::Full,
+                    &mut affected_targets,
+                    &mut affected_check_targets,
+                    &mut js_test_pkgs,
+                    &mut js_check_pkgs,
+                );
+            }
             changed_files.push(ChangedFile {
                 path: p.to_string(),
                 status: diff_status_str(st).to_string(),
@@ -1659,6 +2974,21 @@ pub fn evaluate_impact(
                     rev_cur.add_all_workspace_check_targets(&mut affected_check_targets);
                 }
             }
+            if p.ends_with(".rs") {
+                propagate_from_path(
+                    current,
+                    diff_base,
+                    &current_js,
+                    base_js.as_ref(),
+                    &rev_cur,
+                    p,
+                    JsPropagate::Full,
+                    &mut affected_targets,
+                    &mut affected_check_targets,
+                    &mut js_test_pkgs,
+                    &mut js_check_pkgs,
+                );
+            }
             changed_files.push(ChangedFile {
                 path: p.to_string(),
                 status: diff_status_str(st).to_string(),
@@ -1797,6 +3127,22 @@ pub fn evaluate_impact(
             }
         }
 
+        if !cfg_test_only && p.ends_with(".rs") {
+            propagate_from_path(
+                current,
+                diff_base,
+                &current_js,
+                base_js.as_ref(),
+                &rev_cur,
+                p,
+                JsPropagate::Full,
+                &mut affected_targets,
+                &mut affected_check_targets,
+                &mut js_test_pkgs,
+                &mut js_check_pkgs,
+            );
+        }
+
         changed_files.push(ChangedFile {
             path: p.to_string(),
             status: diff_status_str(st).to_string(),
@@ -1804,12 +3150,14 @@ pub fn evaluate_impact(
         });
     }
 
-    let affected_packages: BTreeSet<String> =
+    let mut affected_packages: BTreeSet<String> =
         affected_targets.iter().map(|t| t.package.clone()).collect();
-    let affected_check_packages: BTreeSet<String> = affected_check_targets
+    affected_packages.extend(js_test_pkgs);
+    let mut affected_check_packages: BTreeSet<String> = affected_check_targets
         .iter()
         .map(|t| t.package.clone())
         .collect();
+    affected_check_packages.extend(js_check_pkgs);
 
     // R13 invariant check: widened != None <-> !fallback_reasons.is_empty().
     debug_assert_eq!(widened != WideningScope::None, !fallback_reasons.is_empty());
@@ -2046,6 +3394,7 @@ mod tests {
             packages: vec![pkg_a, pkg_b, pkg_c],
             external_deps: Vec::new(),
             files,
+            ..BaseIndexPayload::default()
         };
         let mut base_payload = payload.clone();
         base_payload.files.insert(
@@ -2159,6 +3508,7 @@ mod tests {
             packages: vec![pkg_a, pkg_b],
             external_deps: Vec::new(),
             files,
+            ..BaseIndexPayload::default()
         };
         let mut base = cur.clone();
         base.files.insert(
@@ -2307,6 +3657,7 @@ mod tests {
             packages: vec![pkg_pm, pkg_bs],
             external_deps: Vec::new(),
             files,
+            ..BaseIndexPayload::default()
         };
         let mut base = cur.clone();
         base.files.insert(
@@ -2360,5 +3711,377 @@ mod tests {
                 .iter()
                 .any(|t| t.package == "bs" && t.kind == CheckTargetKind::Lib)
         );
+    }
+
+    fn js_pkg(name: &str, dir: &str, deps: &[&str]) -> IndexedJsPackage {
+        IndexedJsPackage {
+            name: name.to_string(),
+            dir: dir.to_string(),
+            manifest_path: if dir == "." {
+                "package.json".to_string()
+            } else {
+                format!("{dir}/package.json")
+            },
+            local_deps: deps.iter().map(|d| (*d).to_string()).collect(),
+            local_dev_deps: Vec::new(),
+            tsconfigs: vec![if dir == "." {
+                "tsconfig.json".to_string()
+            } else {
+                format!("{dir}/tsconfig.json")
+            }],
+        }
+    }
+
+    fn js_project(
+        path: &str,
+        dir: &str,
+        package: &str,
+        owned: &[&str],
+        tests: &[&str],
+    ) -> IndexedTsProject {
+        IndexedTsProject {
+            path: path.to_string(),
+            dir: dir.to_string(),
+            package: package.to_string(),
+            extends: Vec::new(),
+            references: Vec::new(),
+            base_url: None,
+            paths: BTreeMap::new(),
+            owned_files: owned.iter().map(|p| (*p).to_string()).collect(),
+            test_files: tests.iter().map(|p| (*p).to_string()).collect(),
+            conservative_wide: false,
+            wide_reasons: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_js_imports_nodenext_syntax_error_and_cyclic_tasks() {
+        use crate::parse_js::parse_js_file_bytes;
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            "util/src/index.ts".into(),
+            parse_js_file_bytes(
+                "util/src/index.ts",
+                b"export const value = 1;\n",
+                1024 * 1024,
+            ),
+        );
+        files.insert(
+            "app/src/helper.ts".into(),
+            parse_js_file_bytes(
+                "app/src/helper.ts",
+                b"export const local = 2;\n",
+                1024 * 1024,
+            ),
+        );
+        files.insert(
+            "app/src/main.ts".into(),
+            parse_js_file_bytes(
+                "app/src/main.ts",
+                b"import { value } from \"@acme/util\";\nimport { local } from \"./helper.js\";\nexport const main = local + value;\n",
+                1024 * 1024,
+            ),
+        );
+        files.insert(
+            "app/src/alias.ts".into(),
+            parse_js_file_bytes(
+                "app/src/alias.ts",
+                b"import { widget } from \"@intacht/flow/widget\";\nexport const used = widget;\n",
+                1024 * 1024,
+            ),
+        );
+        files.insert(
+            "app/types/widget.ts".into(),
+            parse_js_file_bytes(
+                "app/types/widget.ts",
+                b"export const widget = \"w\";\n",
+                1024 * 1024,
+            ),
+        );
+        files.insert(
+            "app/src/helper.test.ts".into(),
+            parse_js_file_bytes(
+                "app/src/helper.test.ts",
+                b"import { local } from \"./helper.js\";\ntest(\"adds\", () => { if (local !== 2) throw new Error(\"x\"); });\n",
+                1024 * 1024,
+            ),
+        );
+        files.insert(
+            "app/src/bad.ts".into(),
+            parse_js_file_bytes("app/src/bad.ts", b"export function broken( {", 1024 * 1024),
+        );
+        files.insert(
+            "other/src/index.ts".into(),
+            parse_js_file_bytes(
+                "other/src/index.ts",
+                b"export const other = 3;\n",
+                1024 * 1024,
+            ),
+        );
+        files.insert(
+            "web/src/index.ts".into(),
+            parse_js_file_bytes(
+                "web/src/index.ts",
+                b"import { main } from \"@acme/app\";\nexport const page = main;\n",
+                1024 * 1024,
+            ),
+        );
+        files.insert(
+            "crates/core/src/lib.rs".into(),
+            parse_rust_bytes(
+                "crates/core/src/lib.rs",
+                b"pub fn core() -> i32 { 1 }\n",
+                1024 * 1024,
+            ),
+        );
+
+        let mut alias_proj = js_project(
+            "app/tsconfig.json",
+            "app",
+            "@acme/app",
+            &[
+                "app/src/main.ts",
+                "app/src/helper.ts",
+                "app/src/alias.ts",
+                "app/src/helper.test.ts",
+                "app/src/bad.ts",
+                "app/types/widget.ts",
+            ],
+            &["app/src/helper.test.ts"],
+        );
+        alias_proj
+            .paths
+            .insert("@intacht/flow/*".into(), vec!["./types/*".into()]);
+
+        let payload = BaseIndexPayload {
+            packages: vec![make_pkg(
+                "core",
+                "crates/core",
+                false,
+                vec![make_target(
+                    TargetKind::Lib,
+                    "core",
+                    "crates/core/src/lib.rs",
+                    true,
+                    vec!["crates/core/src/lib.rs"],
+                )],
+                vec![],
+                vec![],
+            )],
+            external_deps: Vec::new(),
+            files: files.clone(),
+            js_packages: vec![
+                js_pkg("@acme/util", "util", &[]),
+                js_pkg("@acme/app", "app", &["@acme/util"]),
+                js_pkg("@acme/web", "web", &["@acme/app"]),
+                js_pkg("@acme/other", "other", &[]),
+            ],
+            ts_projects: vec![alias_proj],
+            cross_lang_edges: vec![
+                CrossLangEdge {
+                    task_name: "gen-ts".into(),
+                    producer_files: vec!["crates/core/src/lib.rs".into()],
+                    consumer_outputs: vec!["app/src/generated.ts".into()],
+                    target_packages: vec!["@acme/app".into()],
+                },
+                CrossLangEdge {
+                    task_name: "gen-rs".into(),
+                    producer_files: vec!["app/src/generated.ts".into()],
+                    consumer_outputs: vec!["crates/core/src/lib.rs".into()],
+                    target_packages: vec!["core".into()],
+                },
+            ],
+            ..BaseIndexPayload::default()
+        };
+
+        assert_eq!(
+            resolve_js_specifier(&payload, "app/src/main.ts", "./helper.js").as_deref(),
+            Some("app/src/helper.ts")
+        );
+        assert_eq!(
+            resolve_js_specifier(&payload, "app/src/main.ts", "@acme/util").as_deref(),
+            Some("util/src/index.ts")
+        );
+        assert_eq!(
+            resolve_js_specifier(&payload, "app/src/alias.ts", "@intacht/flow/widget").as_deref(),
+            Some("app/types/widget.ts")
+        );
+
+        let mut helper_base = payload.clone();
+        helper_base.files.insert(
+            "app/src/helper.ts".into(),
+            parse_js_file_bytes(
+                "app/src/helper.ts",
+                b"export const local = 1;\n",
+                1024 * 1024,
+            ),
+        );
+        let helper_edit = evaluate_impact(
+            "/ws".into(),
+            Some("base".into()),
+            BaseSource::Head,
+            &payload,
+            Some(&helper_base),
+            &[DiffEntry {
+                path: "app/src/helper.ts".into(),
+                status: DiffStatus::Modified,
+            }],
+            &BTreeSet::new(),
+            false,
+            None,
+        );
+        assert!(
+            helper_edit
+                .affected_packages
+                .iter()
+                .any(|p| p == "@acme/app")
+        );
+        assert!(
+            helper_edit
+                .affected_packages
+                .iter()
+                .any(|p| p == "@acme/web")
+        );
+        assert!(
+            !helper_edit
+                .affected_packages
+                .iter()
+                .any(|p| p == "@acme/other")
+        );
+        assert_eq!(helper_edit.widened, WideningScope::None);
+
+        let mut comment_cur = payload.clone();
+        let mut commented = payload.files["app/src/helper.test.ts"].clone();
+        commented.content_hash = "comment-only".into();
+        comment_cur
+            .files
+            .insert("app/src/helper.test.ts".into(), commented);
+        let comment_edit = evaluate_impact(
+            "/ws".into(),
+            Some("base".into()),
+            BaseSource::Head,
+            &comment_cur,
+            Some(&payload),
+            &[DiffEntry {
+                path: "app/src/helper.test.ts".into(),
+                status: DiffStatus::Modified,
+            }],
+            &BTreeSet::new(),
+            false,
+            None,
+        );
+        assert!(comment_edit.affected_packages.is_empty());
+        assert!(comment_edit.affected_check_packages.is_empty());
+        assert!(comment_edit.changed_files[0].cfg_test_only);
+
+        let mut test_cur = payload.clone();
+        test_cur.files.insert(
+            "app/src/helper.test.ts".into(),
+            parse_js_file_bytes(
+                "app/src/helper.test.ts",
+                b"import { local } from \"./helper.js\";\ntest(\"adds\", () => { if (local !== 9) throw new Error(\"x\"); });\n",
+                1024 * 1024,
+            ),
+        );
+        let test_edit = evaluate_impact(
+            "/ws".into(),
+            Some("base".into()),
+            BaseSource::Head,
+            &test_cur,
+            Some(&payload),
+            &[DiffEntry {
+                path: "app/src/helper.test.ts".into(),
+                status: DiffStatus::Modified,
+            }],
+            &BTreeSet::new(),
+            false,
+            None,
+        );
+        assert_eq!(test_edit.affected_packages, vec!["@acme/app".to_string()]);
+        assert!(
+            test_edit
+                .affected_check_packages
+                .iter()
+                .any(|p| p == "@acme/app")
+        );
+        assert!(!test_edit.affected_packages.iter().any(|p| p == "@acme/web"));
+        assert!(
+            !test_edit
+                .affected_check_packages
+                .iter()
+                .any(|p| p == "@acme/web")
+        );
+
+        let syntax = evaluate_impact(
+            "/ws".into(),
+            Some("base".into()),
+            BaseSource::Head,
+            &payload,
+            Some(&payload),
+            &[DiffEntry {
+                path: "app/src/bad.ts".into(),
+                status: DiffStatus::Modified,
+            }],
+            &BTreeSet::new(),
+            false,
+            None,
+        );
+        assert_eq!(syntax.widened, WideningScope::Package);
+        assert!(syntax.fallback_reasons.iter().any(|r| r == "parse_error"));
+        assert!(syntax.affected_packages.iter().any(|p| p == "@acme/app"));
+        assert!(syntax.affected_packages.iter().any(|p| p == "@acme/web"));
+        assert!(!syntax.affected_packages.iter().any(|p| p == "@acme/other"));
+
+        let mut core_base = payload.clone();
+        core_base.files.insert(
+            "crates/core/src/lib.rs".into(),
+            parse_rust_bytes(
+                "crates/core/src/lib.rs",
+                b"pub fn core() -> i32 { 2 }\n",
+                1024 * 1024,
+            ),
+        );
+        let cyclic = evaluate_impact(
+            "/ws".into(),
+            Some("base".into()),
+            BaseSource::Head,
+            &payload,
+            Some(&core_base),
+            &[DiffEntry {
+                path: "crates/core/src/lib.rs".into(),
+                status: DiffStatus::Modified,
+            }],
+            &BTreeSet::new(),
+            false,
+            None,
+        );
+        assert!(cyclic.affected_packages.iter().any(|p| p == "core"));
+        assert!(cyclic.affected_packages.iter().any(|p| p == "@acme/app"));
+
+        let symbols = project_symbols(
+            &payload,
+            &BTreeSet::new(),
+            None,
+            &SymbolQuery {
+                query: Some("local".into()),
+                limit: 10,
+                ..SymbolQuery::default()
+            },
+        );
+        assert!(
+            symbols
+                .symbols
+                .iter()
+                .any(|sym| sym.package == "@acme/app" && sym.file == "app/src/helper.ts")
+        );
+
+        let (tasks, projects) = parse_xqua_tasks_and_projects(
+            "[js]\nprojects = [\"examples/starter/tsconfig.json\"]\n\n[[tasks]]\nname = \"gen-ts\"\ninputs = [\"crates/core/src/lib.rs\"]\noutputs = [\"app/src/generated.ts\"]\n\n[[tasks]]\nname = \"gen-rs\"\ninputs = [\n  \"app/src/main.ts\",\n]\noutputs = [\"crates/core/src/generated.rs\"]\n",
+        );
+        assert_eq!(projects, vec!["examples/starter/tsconfig.json".to_string()]);
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].name, "gen-ts");
+        assert_eq!(tasks[1].inputs, vec!["app/src/main.ts".to_string()]);
     }
 }

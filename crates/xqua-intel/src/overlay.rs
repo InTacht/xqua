@@ -14,6 +14,9 @@ use crate::{
     graph,
     model::{BaseIndexPayload, FileIndex, IndexedExternalDep, normalize_fs_path, to_workspace_rel},
     parse::{parse_rust_bytes, symlink_file_index, too_large_file_index},
+    parse_js::{
+        is_js_ts_path, parse_js_file_bytes, symlink_js_file_index, too_large_js_file_index,
+    },
     store::{self, BaseLoad},
     tree_fs::GitTreeFs,
 };
@@ -29,14 +32,24 @@ pub struct WorkspaceGit {
     pub head: Option<(String, String)>,
 }
 
-/// Discover Cargo workspace root and read-only git metadata.
+/// Discover Cargo/JS/Polyglot workspace root and read-only git metadata.
 pub fn resolve_workspace_git(
     home: &Home,
     host: &Host<'_>,
     start_dir: &Path,
 ) -> Result<WorkspaceGit> {
-    let (ws_root_raw, _) = xqua_eco_rust::manifest::discover_root(host, Some(start_dir))
-        .map_err(|e| Error::operational("intel.not_workspace", e.message))?;
+    let detected = xqua_eco_js::discover_workspace(host, start_dir, None, None).map_err(|e| {
+        if e.code == "eco.not_workspace" {
+            Error::operational("intel.not_workspace", e.message)
+        } else {
+            e
+        }
+    })?;
+    let ws_root_raw = if detected.kind == xqua_eco_js::EcosystemKind::Rust {
+        xqua_eco_rust::manifest::discover_root(host, Some(start_dir))?.0
+    } else {
+        detected.root
+    };
     let ws_root = normalize_fs_path(&host.fs.canonicalize(&ws_root_raw).unwrap_or(ws_root_raw));
     let git = Git::new(home, host);
     let repo_root = git
@@ -81,32 +94,36 @@ pub fn build_commit_payload(
         .ls_tree(repo_root, commit_oid)
         .map_err(|e| Error::operational("intel.git_failed", e.message))?;
 
-    // Identify workspace .rs files and check file cap before reading blobs.
-    let mut ws_rs_entries: Vec<(&HeadFile, String)> = Vec::new();
+    // Identify workspace source files (.rs, .ts, .tsx, .mts, .cts, .js, .jsx, .mjs, .cjs)
+    // and manifest/config files, explicitly skipping node_modules/.
+    let mut ws_source_entries: Vec<(&HeadFile, String)> = Vec::new();
     let mut blob_targets: Vec<(String, String)> = Vec::new();
     for entry in &entries {
-        if entry.mode == "160000" {
+        if entry.mode == "160000" || is_in_node_modules(&entry.path) {
             continue;
         }
         let ws_rel = repo_path_to_workspace_rel(&entry.path, workspace_rel);
         let is_cargo_toml = entry.path == "Cargo.toml" || entry.path.ends_with("/Cargo.toml");
-        let is_ws_rs = ws_rel.as_deref().is_some_and(|p| p.ends_with(".rs"));
+        let is_cfg = is_repo_or_ws_config(&entry.path, ws_rel.as_deref());
+        let is_ws_src = ws_rel
+            .as_deref()
+            .is_some_and(|p| p.ends_with(".rs") || is_js_ts_path(p));
 
-        if is_ws_rs {
-            ws_rs_entries.push((entry, ws_rel.expect("checked")));
+        if is_ws_src {
+            ws_source_entries.push((entry, ws_rel.expect("checked")));
         }
-        if entry.mode != "120000" && (is_cargo_toml || is_ws_rs) {
+        if entry.mode != "120000" && (is_cargo_toml || is_cfg || is_ws_src) {
             blob_targets.push((entry.path.clone(), entry.oid.clone()));
         }
     }
 
-    if ws_rs_entries.len() > config.intel_max_files as usize {
+    if ws_source_entries.len() > config.intel_max_files as usize {
         if fail_on_file_cap {
             return Err(Error::operational(
                 "intel.workspace_too_large",
                 format!(
-                    "workspace has {} .rs files, exceeding intel.max_files ({})",
-                    ws_rs_entries.len(),
+                    "workspace has {} source files, exceeding intel.max_files ({})",
+                    ws_source_entries.len(),
                     config.intel_max_files
                 ),
             ));
@@ -131,14 +148,23 @@ pub fn build_commit_payload(
     }
 
     let mut files: BTreeMap<String, FileIndex> = BTreeMap::new();
-    for (entry, ws_rel) in ws_rs_entries {
+    for (entry, ws_rel) in ws_source_entries {
         if entry.mode == "120000" {
-            // R7: git symlink blob is never parsed as Rust.
-            files.insert(ws_rel, symlink_file_index(entry.oid.as_bytes()));
+            // R7: git symlink blob is never parsed as source.
+            let fidx = if ws_rel.ends_with(".rs") {
+                symlink_file_index(entry.oid.as_bytes())
+            } else {
+                symlink_js_file_index(&ws_rel, entry.oid.as_bytes())
+            };
+            files.insert(ws_rel, fidx);
             continue;
         }
         if let Some(bytes) = blobs_by_repo_path.get(&entry.path) {
-            let parsed = parse_rust_bytes(&ws_rel, bytes, config.intel_max_file_bytes);
+            let parsed = if ws_rel.ends_with(".rs") {
+                parse_rust_bytes(&ws_rel, bytes, config.intel_max_file_bytes)
+            } else {
+                parse_js_file_bytes(&ws_rel, bytes, config.intel_max_file_bytes)
+            };
             files.insert(ws_rel, parsed);
         }
     }
@@ -230,7 +256,7 @@ pub fn load_effective_workspace(
     else {
         // No git repo or unborn HEAD: scan live worktree in memory.
         let (files, symlinks, cap_exceeded) =
-            scan_worktree_rs_files(host, &ws_git.ws_root, config, fail_on_file_cap)?;
+            scan_worktree_source_files(host, &ws_git.ws_root, config, fail_on_file_cap)?;
         if cap_exceeded {
             let empty_payload =
                 graph::build_payload_from_fs(host, &ws_git.ws_root, BTreeMap::new())?;
@@ -301,6 +327,9 @@ pub fn load_effective_workspace(
 
     for entry in &head_diff {
         let clean_repo = entry.path.replace('\\', "/");
+        if is_in_node_modules(&clean_repo) {
+            continue;
+        }
         if clean_repo == "Cargo.toml" || clean_repo.ends_with("/Cargo.toml") {
             need_manifest_reload = true;
             continue;
@@ -308,11 +337,15 @@ pub fn load_effective_workspace(
         let Some(ws_rel) = repo_path_to_workspace_rel(&entry.path, &ws_git.workspace_rel) else {
             continue;
         };
+        if is_js_or_workspace_manifest_path(&ws_rel) {
+            need_manifest_reload = true;
+            continue;
+        }
         let abs = join_ws_path(&ws_git.ws_root, &ws_rel);
         if entry.status != DiffStatus::Deleted && is_worktree_symlink(host, &abs) {
             worktree_symlinks.insert(ws_rel.clone());
         }
-        if !ws_rel.ends_with(".rs") {
+        if !ws_rel.ends_with(".rs") && !is_js_ts_path(&ws_rel) {
             continue;
         }
         match entry.status {
@@ -321,13 +354,13 @@ pub fn load_effective_workspace(
                 need_manifest_reload = true;
             }
             DiffStatus::Added | DiffStatus::Untracked | DiffStatus::TypeChanged => {
-                let parsed = read_and_parse_worktree_rs(host, &abs, &ws_rel, config);
+                let parsed = read_and_parse_worktree_source(host, &abs, &ws_rel, config);
                 files.insert(ws_rel.clone(), parsed);
                 overlay_replaced.insert(ws_rel);
                 need_manifest_reload = true;
             }
             DiffStatus::Modified => {
-                let parsed = read_and_parse_worktree_rs(host, &abs, &ws_rel, config);
+                let parsed = read_and_parse_worktree_source(host, &abs, &ws_rel, config);
                 files.insert(ws_rel.clone(), parsed);
                 overlay_replaced.insert(ws_rel);
                 need_module_rewalk = true;
@@ -340,7 +373,7 @@ pub fn load_effective_workspace(
             return Err(Error::operational(
                 "intel.workspace_too_large",
                 format!(
-                    "workspace has {} .rs files, exceeding intel.max_files ({})",
+                    "workspace has {} source files, exceeding intel.max_files ({})",
                     files.len(),
                     config.intel_max_files
                 ),
@@ -367,6 +400,7 @@ pub fn load_effective_workspace(
         p.files = files;
         if need_module_rewalk {
             graph::refresh_target_ownership(&mut p.packages, &p.files);
+            graph::refresh_js_project_status(&mut p);
         }
         p
     };
@@ -400,6 +434,9 @@ pub fn relativize_diff_entries(
 ) -> Vec<DiffEntry> {
     let mut out = Vec::new();
     for entry in entries {
+        if is_in_node_modules(&entry.path) {
+            continue;
+        }
         if let Some(ws_rel) = repo_path_to_workspace_rel(&entry.path, workspace_rel) {
             if entry.status != DiffStatus::Deleted {
                 let abs = join_ws_path(ws_root, &ws_rel);
@@ -533,28 +570,73 @@ pub fn is_worktree_symlink(host: &Host<'_>, abs: &Path) -> bool {
     normalize_fs_path(&canon_file) != normalize_fs_path(&canon_parent.join(name))
 }
 
-fn read_and_parse_worktree_rs(
+fn is_in_node_modules(path: &str) -> bool {
+    let clean = path.replace('\\', "/");
+    clean == "node_modules"
+        || clean.starts_with("node_modules/")
+        || clean.contains("/node_modules/")
+}
+
+fn is_js_or_workspace_manifest_path(path: &str) -> bool {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    base == "package.json"
+        || base == "package-lock.json"
+        || base == "tsconfig.json"
+        || (base.starts_with("tsconfig.") && base.ends_with(".json"))
+        || base == "xqua.toml"
+}
+
+fn is_repo_or_ws_config(repo_path: &str, ws_rel: Option<&str>) -> bool {
+    if is_js_or_workspace_manifest_path(repo_path) {
+        return true;
+    }
+    ws_rel.is_some_and(is_js_or_workspace_manifest_path)
+}
+
+fn read_and_parse_worktree_source(
     host: &Host<'_>,
     abs: &Path,
     ws_rel: &str,
     config: &Config,
 ) -> FileIndex {
+    let is_rs = ws_rel.ends_with(".rs");
     if is_worktree_symlink(host, abs) {
-        return symlink_file_index(ws_rel.as_bytes());
+        return if is_rs {
+            symlink_file_index(ws_rel.as_bytes())
+        } else {
+            symlink_js_file_index(ws_rel, ws_rel.as_bytes())
+        };
     }
     if let Ok(meta) = host.fs.metadata(abs)
         && meta.len > config.intel_max_file_bytes
     {
-        return too_large_file_index(&meta.len.to_le_bytes());
+        return if is_rs {
+            too_large_file_index(&meta.len.to_le_bytes())
+        } else {
+            too_large_js_file_index(ws_rel, &meta.len.to_le_bytes())
+        };
     }
     match host.fs.read(abs) {
-        Ok(bytes) => parse_rust_bytes(ws_rel, &bytes, config.intel_max_file_bytes),
-        Err(_) => parse_rust_bytes(ws_rel, &[], config.intel_max_file_bytes),
+        Ok(bytes) => {
+            if is_rs {
+                parse_rust_bytes(ws_rel, &bytes, config.intel_max_file_bytes)
+            } else {
+                parse_js_file_bytes(ws_rel, &bytes, config.intel_max_file_bytes)
+            }
+        }
+        Err(_) => {
+            if is_rs {
+                parse_rust_bytes(ws_rel, &[], config.intel_max_file_bytes)
+            } else {
+                parse_js_file_bytes(ws_rel, &[], config.intel_max_file_bytes)
+            }
+        }
     }
 }
 
-/// Scan all `.rs` files in a live worktree (used when no git repository or unborn `HEAD`).
-fn scan_worktree_rs_files(
+/// Scan all `.rs` and JS/TS files in a live worktree (used when no git repository or unborn `HEAD`),
+/// explicitly skipping `.git`, `target`, and `node_modules`.
+fn scan_worktree_source_files(
     host: &Host<'_>,
     ws_root: &Path,
     config: &Config,
@@ -569,7 +651,7 @@ fn scan_worktree_rs_files(
             continue;
         };
         for entry in entries {
-            if entry.name == ".git" || entry.name == "target" {
+            if entry.name == ".git" || entry.name == "target" || entry.name == "node_modules" {
                 continue;
             }
             let path = dir.join(&entry.name);
@@ -581,9 +663,10 @@ fn scan_worktree_rs_files(
             let Some(ws_rel) = to_workspace_rel(ws_root, &path) else {
                 continue;
             };
+            let is_src = ws_rel.ends_with(".rs") || is_js_ts_path(&ws_rel);
             if is_link {
                 symlinks.insert(ws_rel.clone());
-                if ws_rel.ends_with(".rs") {
+                if is_src {
                     if files.len() >= config.intel_max_files as usize {
                         if fail_on_file_cap {
                             return Err(Error::operational(
@@ -596,11 +679,16 @@ fn scan_worktree_rs_files(
                         }
                         return Ok((files, symlinks, true));
                     }
-                    files.insert(ws_rel.clone(), symlink_file_index(ws_rel.as_bytes()));
+                    let fidx = if ws_rel.ends_with(".rs") {
+                        symlink_file_index(ws_rel.as_bytes())
+                    } else {
+                        symlink_js_file_index(&ws_rel, ws_rel.as_bytes())
+                    };
+                    files.insert(ws_rel, fidx);
                 }
                 continue;
             }
-            if ws_rel.ends_with(".rs") {
+            if is_src {
                 if files.len() >= config.intel_max_files as usize {
                     if fail_on_file_cap {
                         return Err(Error::operational(
@@ -613,7 +701,7 @@ fn scan_worktree_rs_files(
                     }
                     return Ok((files, symlinks, true));
                 }
-                let parsed = read_and_parse_worktree_rs(host, &path, &ws_rel, config);
+                let parsed = read_and_parse_worktree_source(host, &path, &ws_rel, config);
                 files.insert(ws_rel, parsed);
             }
         }

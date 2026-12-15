@@ -93,9 +93,9 @@ pub struct FetchProgress<'a> {
     pub finished: bool,
 }
 
-type FetchProgressCb<'a> = &'a (dyn Fn(FetchProgress<'_>) + Send + Sync);
+pub(crate) type FetchProgressCb<'a> = &'a (dyn Fn(FetchProgress<'_>) + Send + Sync);
 
-fn elapsed_ms(host: &Host<'_>, start_ns: u64) -> u64 {
+pub(crate) fn elapsed_ms(host: &Host<'_>, start_ns: u64) -> u64 {
     host.clock.mono_ns().saturating_sub(start_ns) / 1_000_000
 }
 
@@ -516,7 +516,10 @@ impl Drop for StagingGuard<'_> {
     }
 }
 
-fn acquire_publish_gate(host: &Host<'_>, home: &Home) -> Result<Box<dyn xqua_os::LockHandle>> {
+pub(crate) fn acquire_publish_gate(
+    host: &Host<'_>,
+    home: &Home,
+) -> Result<Box<dyn xqua_os::LockHandle>> {
     let home = home.renew_lock_deadline(host.clock.mono_ns());
     let roots = lock_with(
         host.fs,
@@ -537,7 +540,7 @@ fn acquire_publish_gate(host: &Host<'_>, home: &Home) -> Result<Box<dyn xqua_os:
     Ok(publish)
 }
 
-fn insert_root_tree(
+pub(crate) fn insert_root_tree(
     host: &Host<'_>,
     home: &Home,
     root_path: &Path,
@@ -954,7 +957,7 @@ fn record_hit(
     Ok(Some(tree.as_str().to_string()))
 }
 
-fn read_root(host: &Host<'_>, path: &Path) -> Result<BTreeSet<String>> {
+pub(crate) fn read_root(host: &Host<'_>, path: &Path) -> Result<BTreeSet<String>> {
     let bytes = match host.fs.read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
@@ -973,7 +976,12 @@ fn read_root(host: &Host<'_>, path: &Path) -> Result<BTreeSet<String>> {
         .unwrap_or_default())
 }
 
-fn write_root(host: &Host<'_>, home: &Home, path: &Path, keys: &BTreeSet<String>) -> Result<()> {
+pub(crate) fn write_root(
+    host: &Host<'_>,
+    home: &Home,
+    path: &Path,
+    keys: &BTreeSet<String>,
+) -> Result<()> {
     let body =
         canonical_json(&json!({"kind": "retained", "keys": keys.iter().collect::<Vec<_>>() }))?;
     atomic_write(host.fs, &home.cas_tmp(), path, &body, FileMode::Private)
@@ -1019,7 +1027,7 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn get_resource(
+pub(crate) fn get_resource(
     home: &Home,
     host: &Host<'_>,
     net: &NetworkConfig,

@@ -13,6 +13,7 @@ mod graph;
 mod model;
 mod overlay;
 mod parse;
+mod parse_js;
 mod store;
 mod test_prune;
 mod tree_fs;
@@ -20,13 +21,15 @@ mod tree_fs;
 use std::{collections::BTreeSet, path::Path};
 
 pub use context::build_context;
+pub use graph::resolve_js_specifier;
 pub use model::{
     AffectedCheckTarget, AffectedTarget, AffectedTargetKind, BaseIndexFile, BaseIndexPayload,
     BaseSource, ChangedFile, ChangedSymbol, CheckTargetKind, ContextItem, ContextReport,
-    ContextRepresentation, ContextRequest, ContextRole, DEFAULT_CONTEXT_BUDGET_BYTES,
-    DEFAULT_CONTEXT_HOPS, DEFAULT_SYMBOLS_LIMIT, DOMAIN_INTEL_BASE, DOMAIN_INTEL_FILE,
-    DOMAIN_INTEL_NONTEST, DOMAIN_INTEL_PAYLOAD, FileIndex, FileSymbol, INDEX_SCHEMA, ImpactReport,
-    ImpactRequest, IndexReport, IndexedExternalDep, IndexedPackage, IndexedTarget,
+    ContextRepresentation, ContextRequest, ContextRole, CrossLangEdge,
+    DEFAULT_CONTEXT_BUDGET_BYTES, DEFAULT_CONTEXT_HOPS, DEFAULT_SYMBOLS_LIMIT, DOMAIN_INTEL_BASE,
+    DOMAIN_INTEL_FILE, DOMAIN_INTEL_NONTEST, DOMAIN_INTEL_PAYLOAD, FileIndex, FileSymbol,
+    INDEX_SCHEMA, ImpactReport, ImpactRequest, IndexReport, IndexedExternalDep, IndexedJsPackage,
+    IndexedPackage, IndexedTarget, IndexedTsProject, IntelGraphNode, Language,
     MAX_CONTEXT_BUDGET_BYTES, MAX_CONTEXT_HOPS, MAX_INDEX_FILE_BYTES, MAX_MOD_DEPTH,
     MAX_SYMBOL_REFS, MAX_SYMBOLS_LIMIT, MAX_TYPE_SIG_LINES, MIN_CONTEXT_BUDGET_BYTES, ModDecl,
     PARSER_VERSION, ParseErrorEntry, ParseStatus, ParsedTestFn, SymbolEntry, SymbolKind,
@@ -58,7 +61,8 @@ pub enum IndexFreshness {
     },
     /// Directory is not inside a git repository with a resolved `HEAD`.
     NotGit,
-    /// Directory is not inside a Rust Cargo workspace.
+    /// Directory is not inside a Rust, JavaScript, or polyglot workspace.
+    /// Serialized as `"not_rust"` for backward compatibility.
     NotRust,
 }
 
@@ -147,7 +151,7 @@ pub fn index_workspace(
             parser: PARSER_VERSION.to_string(),
             cached: loaded.cached,
             rebuilt_from_corrupt: loaded.rebuilt_from_corrupt,
-            packages: loaded.file.payload.packages.len(),
+            packages: loaded.file.payload.packages.len() + loaded.file.payload.js_packages.len(),
             files: loaded.file.payload.files.len(),
             overlay_files: 0,
             symbols,
@@ -174,7 +178,7 @@ pub fn index_workspace(
         parser: PARSER_VERSION.to_string(),
         cached: eff.cached,
         rebuilt_from_corrupt: eff.rebuilt_from_corrupt,
-        packages: eff.payload.packages.len(),
+        packages: eff.payload.packages.len() + eff.payload.js_packages.len(),
         files: eff.payload.files.len(),
         overlay_files: eff.overlay_replaced.len(),
         symbols,

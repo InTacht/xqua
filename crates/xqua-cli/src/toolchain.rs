@@ -40,7 +40,28 @@ pub enum ToolchainCmd {
         /// Refuse unless the installed toolchain matches the pin.
         #[arg(long)]
         locked: bool,
-        /// Directory or Cargo.toml to discover the workspace from.
+        /// Adopt local JS/TS tools (`node`, `bun`, `deno`, linters, formatters).
+        #[arg(long)]
+        js: bool,
+        /// Adopt `tsgo` from `--path` or fetch `@typescript/typescript-*` when `--fetch` is set.
+        #[arg(long)]
+        tsgo: bool,
+        /// JS tool name to adopt (`node`, `tsgo`, `oxfmt`, ...).
+        #[arg(long, value_name = "NAME")]
+        tool: Option<String>,
+        /// Version recorded on the `[[toolchain.js]]` pin.
+        #[arg(long, value_name = "VER")]
+        version: Option<String>,
+        /// Explicit binary to hash and adopt.
+        #[arg(long, value_name = "BIN")]
+        path: Option<PathBuf>,
+        /// Download `tsgo` from the npm registry before writing `xqua.lock`.
+        #[arg(long)]
+        fetch: bool,
+        /// npm registry URL for `--tsgo --fetch` (loopback or an allowed host).
+        #[arg(long, value_name = "URL")]
+        registry: Option<String>,
+        /// Directory or manifest to discover the workspace from.
         #[arg(long, value_name = "P")]
         manifest_path: Option<PathBuf>,
         /// Print the JSON envelope.
@@ -55,7 +76,16 @@ pub enum ToolchainCmd {
         /// Lake project directory (requires `--lean`).
         #[arg(long, value_name = "DIR")]
         lake_dir: Option<PathBuf>,
-        /// Directory or Cargo.toml to discover the workspace from.
+        /// Show adopted JS/TS pins.
+        #[arg(long)]
+        js: bool,
+        /// Show the `tsgo` pin.
+        #[arg(long)]
+        tsgo: bool,
+        /// Show one JS tool pin.
+        #[arg(long, value_name = "NAME")]
+        tool: Option<String>,
+        /// Directory or manifest to discover the workspace from.
         #[arg(long, value_name = "P")]
         manifest_path: Option<PathBuf>,
         /// Print the JSON envelope.
@@ -105,9 +135,37 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ToolchainArgs) -> Result<Output>
             channel,
             lake_dir,
             locked,
+            js,
+            tsgo,
+            tool,
+            version,
+            path,
+            fetch,
+            registry,
             manifest_path,
             ..
         } => {
+            if *js || *tsgo || tool.is_some() || path.is_some() || *fetch || registry.is_some() {
+                if *lean || lake_dir.is_some() || channel.is_some() {
+                    return Err(Error::usage(
+                        "toolchain.invalid_arg",
+                        "--js/--tsgo cannot be combined with --lean, --lake-dir, or --channel",
+                    ));
+                }
+                return resolve_js_cmd(
+                    home,
+                    host,
+                    *js,
+                    *tsgo,
+                    tool.as_deref(),
+                    version.as_deref(),
+                    path.as_deref(),
+                    *fetch,
+                    *locked,
+                    registry.as_deref(),
+                    manifest_path.as_deref(),
+                );
+            }
             if *lean {
                 return resolve_lean_cmd(
                     home,
@@ -135,9 +193,21 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ToolchainArgs) -> Result<Output>
         ToolchainCmd::Show {
             lean,
             lake_dir,
+            js,
+            tsgo,
+            tool,
             manifest_path,
             ..
         } => {
+            if *js || *tsgo || tool.is_some() {
+                if *lean || lake_dir.is_some() {
+                    return Err(Error::usage(
+                        "toolchain.invalid_arg",
+                        "--js/--tsgo cannot be combined with --lean",
+                    ));
+                }
+                return show_js_cmd(host, *tsgo, tool.as_deref(), manifest_path.as_deref());
+            }
             if *lean {
                 return show_lean_cmd(host, lake_dir.as_deref(), manifest_path.as_deref());
             }
@@ -628,4 +698,342 @@ fn show_output(resolved: &ResolvedToolchain) -> Output {
             .join(", ")
     );
     Output::new(data, human)
+}
+
+fn js_workspace_root(host: &Host<'_>, manifest_path: Option<&Path>) -> Result<PathBuf> {
+    let cwd = std::env::current_dir().map_err(|e| Error::from_io("toolchain.cwd", e))?;
+    let (start, explicit) = match manifest_path {
+        Some(path) => {
+            let meta = host.fs.metadata(path).ok();
+            if meta.is_some_and(|m| !m.is_dir) {
+                let parent = path.parent().unwrap_or(&cwd).to_path_buf();
+                (parent, Some(path.to_path_buf()))
+            } else {
+                (path.to_path_buf(), None)
+            }
+        }
+        None => (cwd, None),
+    };
+    let detected = xqua_eco_js::discover_workspace(host, &start, None, explicit.as_deref())?;
+    Ok(detected.root)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_js_cmd(
+    home: &Home,
+    host: &Host<'_>,
+    js: bool,
+    tsgo: bool,
+    tool: Option<&str>,
+    version: Option<&str>,
+    path: Option<&Path>,
+    fetch: bool,
+    locked: bool,
+    registry: Option<&str>,
+    manifest_path: Option<&Path>,
+) -> Result<Output> {
+    if fetch && !tsgo {
+        return Err(Error::usage(
+            "toolchain.invalid_arg",
+            "--fetch requires --tsgo",
+        ));
+    }
+    if path.is_some() && tool.is_none() && !tsgo {
+        return Err(Error::usage(
+            "toolchain.invalid_arg",
+            "--path requires --tool or --tsgo",
+        ));
+    }
+    let root = js_workspace_root(host, manifest_path)?;
+    let lock_path = root.join("xqua.lock");
+    if tsgo && fetch {
+        let spec = xqua_fetch::fetch_tsgo_from_npm(
+            host,
+            home,
+            &root,
+            xqua_eco_rust::HOST_TRIPLE,
+            version,
+            registry,
+            false,
+            false,
+            false,
+        )?;
+        write_js_pin(home, host, &lock_path, &spec, locked)?;
+        return Ok(js_spec_output(&spec, true));
+    }
+    let names = js_tool_names(js, tsgo, tool)?;
+    if path.is_some() && names.len() != 1 {
+        return Err(Error::usage(
+            "toolchain.invalid_arg",
+            "--path adopts exactly one --tool",
+        ));
+    }
+    home.ensure_js_dirs(host)?;
+    let probe = xqua_eco_js::RealJsProbe;
+    let mut specs = Vec::new();
+    for name in &names {
+        let kind = xqua_eco_js::JsToolKind::parse(name).ok_or_else(|| {
+            Error::usage("toolchain.invalid_arg", format!("unknown js tool {name}"))
+        })?;
+        let bin = if let Some(path) = path {
+            path.to_path_buf()
+        } else {
+            match xqua_eco_js::JsToolchainProbe::which(&probe, kind.bin_name())? {
+                Some(found) => found,
+                None if names.len() > 1 => continue,
+                None => {
+                    return Err(Error::operational(
+                        "toolchain.not_installed",
+                        format!("{name} was not found on PATH"),
+                    ));
+                }
+            }
+        };
+        let ver = match version {
+            Some(ver) => ver.to_string(),
+            None => xqua_eco_js::JsToolchainProbe::tool_version(&probe, kind, &bin)?,
+        };
+        let staged = stage_js_tool(home, host, name, &ver, &bin)?;
+        specs.push(staged);
+    }
+    if specs.is_empty() {
+        return Err(Error::operational(
+            "toolchain.not_installed",
+            "no JS tools were found on PATH",
+        ));
+    }
+    for spec in &specs {
+        write_js_pin(home, host, &lock_path, spec, locked)?;
+    }
+    let data = json!({
+        "tools": specs.iter().map(js_spec_value).collect::<Vec<_>>(),
+        "fetched": false,
+    });
+    let human = specs
+        .iter()
+        .map(|spec| format!("{} {} {}", spec.tool, spec.version, spec.binary_hash))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(Output::new(data, human))
+}
+
+fn js_tool_names(js: bool, tsgo: bool, tool: Option<&str>) -> Result<Vec<String>> {
+    if let Some(name) = tool {
+        if tsgo && name != "tsgo" {
+            return Err(Error::usage(
+                "toolchain.invalid_arg",
+                "--tsgo conflicts with --tool",
+            ));
+        }
+        return Ok(vec![name.to_string()]);
+    }
+    if tsgo {
+        return Ok(vec!["tsgo".to_string()]);
+    }
+    if js {
+        return Ok(vec![
+            "node".to_string(),
+            "bun".to_string(),
+            "deno".to_string(),
+            "oxlint".to_string(),
+            "oxfmt".to_string(),
+            "biome".to_string(),
+            "eslint".to_string(),
+            "prettier".to_string(),
+        ]);
+    }
+    Err(Error::usage(
+        "toolchain.invalid_arg",
+        "pass --js, --tsgo, or --tool",
+    ))
+}
+
+fn staged_js_tool_file_name(tool: &str, bin: &Path) -> String {
+    #[cfg(windows)]
+    {
+        let ext = bin
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase());
+        match ext.as_deref() {
+            Some("cmd") => format!("{tool}.cmd"),
+            Some("bat") => format!("{tool}.bat"),
+            _ => format!("{tool}.exe"),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = bin;
+        tool.to_string()
+    }
+}
+
+fn stage_js_tool(
+    home: &Home,
+    host: &Host<'_>,
+    tool: &str,
+    version: &str,
+    bin: &Path,
+) -> Result<xqua_eco_js::JsToolchainSpec> {
+    let bytes = host
+        .fs
+        .read(bin)
+        .map_err(|e| Error::from_io("toolchain.probe", e))?;
+    let spec_hash_placeholder = xqua_eco_js::JsToolchainSpec {
+        tool: tool.to_string(),
+        host: xqua_eco_rust::HOST_TRIPLE.to_string(),
+        version: version.to_string(),
+        source: "path".to_string(),
+        binary_hash: "0".repeat(64),
+        npm_package: None,
+        integrity: None,
+        registry: None,
+    };
+    let hash = xqua_eco_js::hash_tool_binary(host, bin)?;
+    let spec = xqua_eco_js::JsToolchainSpec {
+        binary_hash: hash,
+        ..spec_hash_placeholder
+    };
+    let dest_dir = xqua_eco_js::js_toolchain_dir(home.root(), &spec).join("bin");
+    host.fs
+        .create_dir_all(&dest_dir)
+        .map_err(|e| Error::from_io("toolchain.install", e))?;
+    let dest = dest_dir.join(staged_js_tool_file_name(tool, bin));
+    xqua_os::atomic_write(
+        host.fs,
+        &home.cas_tmp(),
+        &dest,
+        &bytes,
+        xqua_os::FileMode::Private,
+    )?;
+    host.fs
+        .set_file_mode(&dest, 0o755)
+        .map_err(|e| Error::from_io("toolchain.install", e))?;
+    let installed = xqua_eco_js::hash_tool_binary(host, &dest)?;
+    Ok(xqua_eco_js::JsToolchainSpec {
+        binary_hash: installed,
+        ..spec
+    })
+}
+
+fn write_js_pin(
+    home: &Home,
+    host: &Host<'_>,
+    lock_path: &Path,
+    spec: &xqua_eco_js::JsToolchainSpec,
+    locked: bool,
+) -> Result<()> {
+    let pin = xqua_eco_rust::xqua_lock::JsToolchainPin {
+        tool: spec.tool.clone(),
+        host: spec.host.clone(),
+        version: spec.version.clone(),
+        source: spec.source.clone(),
+        binary_hash: spec.binary_hash.clone(),
+        npm_package: spec.npm_package.clone(),
+        integrity: spec.integrity.clone(),
+        registry: spec.registry.clone(),
+    };
+    let deadline = home.lock_deadline_ns();
+    let _guard = lock_with(
+        host.fs,
+        &home.path("state/xqua-lock.lock"),
+        LockMode::Exclusive,
+        deadline,
+        host.clock,
+    )?;
+    let existing = XquaLock::load(host, lock_path)?;
+    if locked {
+        match existing
+            .as_ref()
+            .and_then(|lock| lock.js_pin_for(&pin.tool, &pin.host))
+        {
+            Some(current) if current.binary_hash != pin.binary_hash => {
+                return Err(Error::operational(
+                    "toolchain.mismatch",
+                    format!(
+                        "{} pin hash {} does not match {}",
+                        pin.tool, current.binary_hash, pin.binary_hash
+                    ),
+                ));
+            }
+            None => {
+                return Err(Error::operational(
+                    "toolchain.not_installed",
+                    format!("xqua.lock has no {} pin for {}", pin.tool, pin.host),
+                ));
+            }
+            Some(_) => return Ok(()),
+        }
+    }
+    let mut lock = existing.unwrap_or_else(XquaLock::empty);
+    lock.upsert_js(pin);
+    lock.write_atomic(host, &home.cas_tmp(), lock_path)?;
+    Ok(())
+}
+
+fn js_spec_value(spec: &xqua_eco_js::JsToolchainSpec) -> serde_json::Value {
+    json!({
+        "tool": spec.tool,
+        "host": spec.host,
+        "version": spec.version,
+        "source": spec.source,
+        "binary_hash": spec.binary_hash,
+        "npm_package": spec.npm_package,
+        "integrity": spec.integrity,
+        "registry": spec.registry,
+    })
+}
+
+fn js_spec_output(spec: &xqua_eco_js::JsToolchainSpec, fetched: bool) -> Output {
+    let data = json!({
+        "tools": [js_spec_value(spec)],
+        "fetched": fetched,
+    });
+    let human = format!(
+        "{} {} {} fetched={fetched}",
+        spec.tool, spec.version, spec.binary_hash
+    );
+    Output::new(data, human)
+}
+
+fn show_js_cmd(
+    host: &Host<'_>,
+    tsgo: bool,
+    tool: Option<&str>,
+    manifest_path: Option<&Path>,
+) -> Result<Output> {
+    let root = js_workspace_root(host, manifest_path)?;
+    let lock = XquaLock::load(host, &root.join("xqua.lock"))?.unwrap_or_else(XquaLock::empty);
+    let pins: Vec<_> = lock
+        .js_toolchains
+        .iter()
+        .filter(|pin| {
+            if tsgo && tool.is_none() {
+                return pin.tool == "tsgo";
+            }
+            if let Some(name) = tool {
+                return pin.tool == name;
+            }
+            true
+        })
+        .map(|pin| {
+            json!({
+                "tool": pin.tool,
+                "host": pin.host,
+                "version": pin.version,
+                "source": pin.source,
+                "binary_hash": pin.binary_hash,
+            })
+        })
+        .collect();
+    if pins.is_empty() {
+        return Err(Error::operational(
+            "toolchain.not_installed",
+            "no matching [[toolchain.js]] pin in xqua.lock",
+        ));
+    }
+    Ok(Output::new(
+        json!({"tools": pins}),
+        format!("{} js toolchain pin(s)", pins.len()),
+    ))
 }

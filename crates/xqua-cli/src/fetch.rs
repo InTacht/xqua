@@ -61,9 +61,57 @@ fn subject(_manifest_path: &std::path::Path) -> Subject {
 
 /// Run `xqua fetch`.
 pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
+    let cwd = std::env::current_dir().map_err(|e| Error::from_io("fetch.cwd", e))?;
+    let start = args
+        .manifest_path
+        .as_ref()
+        .and_then(|p| p.parent())
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or(cwd);
+    let explicit = args
+        .manifest_path
+        .as_deref()
+        .filter(|p| host.fs.metadata(p).is_ok_and(|m| !m.is_dir));
+    let detected = xqua_eco_js::discover_workspace(host, &start, None, explicit).ok();
+    let want_rust = detected
+        .as_ref()
+        .map(|d| d.cargo_lock.is_some())
+        .unwrap_or(true);
+    let want_npm = detected.as_ref().is_some_and(|d| {
+        d.js_lock.is_some()
+            || d.kind == xqua_eco_js::EcosystemKind::Js
+            || d.kind == xqua_eco_js::EcosystemKind::Polyglot
+    });
+    let rust_registry = args
+        .registry
+        .as_ref()
+        .filter(|url| url.contains("crates.io") || url.contains("index.crates"));
+    let npm_registry = args.registry.clone().filter(|_| rust_registry.is_none());
     let options = FetchOptions {
         manifest_path: args.manifest_path.clone(),
-        registry: args.registry.clone(),
+        registry: if want_rust {
+            rust_registry.cloned().or_else(|| {
+                if args.registry.is_some() && want_npm {
+                    None
+                } else {
+                    args.registry.clone()
+                }
+            })
+        } else {
+            None
+        },
+        offline: args.offline,
+        refresh: args.refresh,
+        jobs: args.jobs,
+        no_retain: args.no_retain,
+    };
+    let npm_options = FetchOptions {
+        manifest_path: args.manifest_path.clone(),
+        registry: if want_npm {
+            npm_registry.or(args.registry.clone())
+        } else {
+            None
+        },
         offline: args.offline,
         refresh: args.refresh,
         jobs: args.jobs,
@@ -85,7 +133,27 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
     };
     let progress_cb: Option<&(dyn Fn(FetchProgress<'_>) + Send + Sync)> =
         reporter.is_some().then_some(&on_progress);
-    let (result, changed) = fetch::run_tracked_with_progress(host, home, &options, progress_cb);
+    let (result, changed) = if want_rust {
+        fetch::run_tracked_with_progress(host, home, &options, progress_cb)
+    } else {
+        (
+            Ok(xqua_fetch::FetchReport {
+                packages: 0,
+                downloaded: 0,
+                records: 0,
+                trees: 0,
+                blobs: 0,
+                bytes: 0,
+                changed: false,
+                yanked: Vec::new(),
+                root: String::new(),
+                manifest_path: PathBuf::new(),
+                lock_path: PathBuf::new(),
+                jobs: args.jobs.unwrap_or(1),
+            }),
+            false,
+        )
+    };
     let report = match result {
         Ok(report) => report,
         Err(error) => {
@@ -143,6 +211,43 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
             )
             .map_err(event_after_change)?;
     }
+    let npm = if want_npm {
+        Some(xqua_fetch::fetch_npm_and_js_tools(
+            host,
+            home,
+            &npm_options,
+            None,
+        )?)
+    } else {
+        None
+    };
+    if npm.as_ref().is_some_and(|report| report.changed) {
+        let lock = npm
+            .as_ref()
+            .and_then(|report| report.lock_path.as_ref())
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        events
+            .append(
+                "fetch.requested",
+                actor(),
+                subject(&npm_options.manifest_path.clone().unwrap_or_default()),
+                json!({"lock": lock, "ecosystem": "js"}),
+            )
+            .map_err(event_after_change)?;
+        events
+            .append(
+                "fetch.completed",
+                actor(),
+                subject(&npm_options.manifest_path.clone().unwrap_or_default()),
+                json!({
+                    "downloaded": npm.as_ref().map(|r| r.downloaded).unwrap_or(0),
+                    "records": npm.as_ref().map(|r| r.records).unwrap_or(0),
+                    "ecosystem": "js",
+                }),
+            )
+            .map_err(event_after_change)?;
+    }
     let data = json!({
         "packages": report.packages,
         "downloaded": report.downloaded,
@@ -156,6 +261,11 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
         "manifest_path": report.manifest_path.display().to_string(),
         "lock_path": report.lock_path.display().to_string(),
         "jobs": report.jobs,
+        "npm_packages": npm.as_ref().map(|r| r.packages).unwrap_or(0),
+        "npm_downloaded": npm.as_ref().map(|r| r.downloaded).unwrap_or(0),
+        "npm_records": npm.as_ref().map(|r| r.records).unwrap_or(0),
+        "npm_root": npm.as_ref().and_then(|r| r.root.clone()),
+        "npm_toolchains": npm.as_ref().map(|r| r.toolchains_materialized).unwrap_or(0),
     });
     let human = if args.quiet && !args.json {
         String::new()

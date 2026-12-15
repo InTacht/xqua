@@ -43,6 +43,27 @@ pub struct LeanToolchainPin {
     pub source: String,
 }
 
+/// One `[[toolchain.js]]` pin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JsToolchainPin {
+    /// Tool name (`node`, `bun`, `deno`, `tsgo`, `oxlint`, `oxfmt`, `biome`, `eslint`, `prettier`).
+    pub tool: String,
+    /// The host triple the pin applies to.
+    pub host: String,
+    /// Tool version (for example `7.0.2` or `22.11.0`).
+    pub version: String,
+    /// `path` or `npm`.
+    pub source: String,
+    /// 64-hex `BLAKE3(DOMAIN_TOOL, binary bytes)`.
+    pub binary_hash: String,
+    /// npm package name when `source == "npm"`, for example `@typescript/typescript-linux-x64`.
+    pub npm_package: Option<String>,
+    /// SRI integrity string when `source == "npm"`, for example `sha512-...`.
+    pub integrity: Option<String>,
+    /// npm registry URL when `source == "npm"`, for example `https://registry.npmjs.org/`.
+    pub registry: Option<String>,
+}
+
 /// A parsed `xqua.lock`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XquaLock {
@@ -52,6 +73,8 @@ pub struct XquaLock {
     pub toolchains: Vec<ToolchainPin>,
     /// Lean pins sorted by host.
     pub lean_toolchains: Vec<LeanToolchainPin>,
+    /// JS/TS pins sorted by `(tool, host)`.
+    pub js_toolchains: Vec<JsToolchainPin>,
 }
 
 const PIN_KEYS: [&str; 6] = [
@@ -72,6 +95,17 @@ const LEAN_PIN_KEYS: [&str; 6] = [
     "source",
 ];
 
+const JS_PIN_KEYS: [&str; 8] = [
+    "tool",
+    "host",
+    "version",
+    "source",
+    "binary_hash",
+    "npm_package",
+    "integrity",
+    "registry",
+];
+
 impl XquaLock {
     /// A lock with no pins.
     pub fn empty() -> Self {
@@ -79,6 +113,7 @@ impl XquaLock {
             version: XQUA_LOCK_VERSION,
             toolchains: Vec::new(),
             lean_toolchains: Vec::new(),
+            js_toolchains: Vec::new(),
         }
     }
 
@@ -135,14 +170,16 @@ impl XquaLock {
         }
         let mut toolchains = Vec::new();
         let mut lean_toolchains = Vec::new();
+        let mut js_toolchains = Vec::new();
         let mut hosts = std::collections::BTreeSet::new();
         let mut lean_hosts = std::collections::BTreeSet::new();
+        let mut js_keys = std::collections::BTreeSet::new();
         if let Some(toolchain) = doc.get("toolchain") {
             let table = toolchain.as_table().ok_or_else(|| {
                 Error::operational("xqua_lock.invalid", "[toolchain] must be a table")
             })?;
             for (key, _) in table.iter() {
-                if key != "rust" && key != "lean" {
+                if key != "rust" && key != "lean" && key != "js" {
                     return Err(Error::operational(
                         "xqua_lock.unknown_key",
                         format!("unknown toolchain key {key:?}"),
@@ -179,13 +216,33 @@ impl XquaLock {
                     lean_toolchains.push(pin);
                 }
             }
+            if let Some(item) = table.get("js") {
+                let entries = item.as_array_of_tables().ok_or_else(|| {
+                    Error::operational(
+                        "xqua_lock.invalid",
+                        "[[toolchain.js]] must be an array of tables",
+                    )
+                })?;
+                for entry in entries.iter() {
+                    let pin = parse_js_pin(entry)?;
+                    if !js_keys.insert((pin.tool.clone(), pin.host.clone())) {
+                        return Err(Error::operational(
+                            "xqua_lock.invalid",
+                            format!("two js pins for tool {} and host {}", pin.tool, pin.host),
+                        ));
+                    }
+                    js_toolchains.push(pin);
+                }
+            }
         }
         toolchains.sort_by(|a, b| a.host.cmp(&b.host));
         lean_toolchains.sort_by(|a, b| a.host.cmp(&b.host));
+        js_toolchains.sort_by(|a, b| a.tool.cmp(&b.tool).then_with(|| a.host.cmp(&b.host)));
         Ok(XquaLock {
             version: version as u32,
             toolchains,
             lean_toolchains,
+            js_toolchains,
         })
     }
 
@@ -212,6 +269,22 @@ impl XquaLock {
             .retain(|existing| existing.host != pin.host);
         self.lean_toolchains.push(pin);
         self.lean_toolchains.sort_by(|a, b| a.host.cmp(&b.host));
+    }
+
+    /// The JS pin for one `(tool, host)`.
+    pub fn js_pin_for(&self, tool: &str, host: &str) -> Option<&JsToolchainPin> {
+        self.js_toolchains
+            .iter()
+            .find(|pin| pin.tool == tool && pin.host == host)
+    }
+
+    /// Insert or replace the JS pin for its `(tool, host)`, then sort.
+    pub fn upsert_js(&mut self, pin: JsToolchainPin) {
+        self.js_toolchains
+            .retain(|existing| !(existing.tool == pin.tool && existing.host == pin.host));
+        self.js_toolchains.push(pin);
+        self.js_toolchains
+            .sort_by(|a, b| a.tool.cmp(&b.tool).then_with(|| a.host.cmp(&b.host)));
     }
 
     /// Render the canonical file.
@@ -245,6 +318,29 @@ impl XquaLock {
             out.push_str(&format!("lean_hash = {}\n", toml_string(&pin.lean_hash)));
             out.push_str(&format!("lake_hash = {}\n", toml_string(&pin.lake_hash)));
             out.push_str(&format!("source = {}\n", toml_string(&pin.source)));
+        }
+        let mut js_pins: Vec<&JsToolchainPin> = self.js_toolchains.iter().collect();
+        js_pins.sort_by(|a, b| a.tool.cmp(&b.tool).then_with(|| a.host.cmp(&b.host)));
+        for pin in js_pins {
+            out.push('\n');
+            out.push_str("[[toolchain.js]]\n");
+            out.push_str(&format!("tool = {}\n", toml_string(&pin.tool)));
+            out.push_str(&format!("host = {}\n", toml_string(&pin.host)));
+            out.push_str(&format!("version = {}\n", toml_string(&pin.version)));
+            out.push_str(&format!("source = {}\n", toml_string(&pin.source)));
+            out.push_str(&format!(
+                "binary_hash = {}\n",
+                toml_string(&pin.binary_hash)
+            ));
+            if let Some(pkg) = &pin.npm_package {
+                out.push_str(&format!("npm_package = {}\n", toml_string(pkg)));
+            }
+            if let Some(integrity) = &pin.integrity {
+                out.push_str(&format!("integrity = {}\n", toml_string(integrity)));
+            }
+            if let Some(registry) = &pin.registry {
+                out.push_str(&format!("registry = {}\n", toml_string(registry)));
+            }
         }
         out
     }
@@ -362,6 +458,73 @@ fn parse_lean_pin(table: &Table) -> Result<LeanToolchainPin> {
     })
 }
 
+fn parse_js_pin(table: &Table) -> Result<JsToolchainPin> {
+    for (key, _) in table.iter() {
+        if !JS_PIN_KEYS.contains(&key) {
+            return Err(Error::operational(
+                "xqua_lock.unknown_key",
+                format!("unknown toolchain.js key {key:?}"),
+            ));
+        }
+    }
+    let field = |name: &str| -> Result<String> {
+        let value = table
+            .get(name)
+            .and_then(Item::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                Error::operational(
+                    "xqua_lock.invalid",
+                    format!("toolchain.js is missing string {name}"),
+                )
+            })?;
+        if value.is_empty() {
+            return Err(Error::operational(
+                "xqua_lock.invalid",
+                format!("toolchain.js {name} must not be empty"),
+            ));
+        }
+        Ok(value)
+    };
+    let opt_field = |name: &str| -> Result<Option<String>> {
+        match table.get(name) {
+            None => Ok(None),
+            Some(item) => {
+                let value = item.as_str().ok_or_else(|| {
+                    Error::operational(
+                        "xqua_lock.invalid",
+                        format!("toolchain.js {name} must be a string"),
+                    )
+                })?;
+                if value.is_empty() {
+                    return Err(Error::operational(
+                        "xqua_lock.invalid",
+                        format!("toolchain.js {name} must not be empty"),
+                    ));
+                }
+                Ok(Some(value.to_string()))
+            }
+        }
+    };
+    let source = field("source")?;
+    if source != "path" && source != "npm" {
+        return Err(Error::operational(
+            "xqua_lock.invalid",
+            format!("js toolchain source must be path or npm, found {source:?}"),
+        ));
+    }
+    Ok(JsToolchainPin {
+        tool: field("tool")?,
+        host: field("host")?,
+        version: field("version")?,
+        source,
+        binary_hash: field("binary_hash")?,
+        npm_package: opt_field("npm_package")?,
+        integrity: opt_field("integrity")?,
+        registry: opt_field("registry")?,
+    })
+}
+
 fn toml_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
@@ -384,7 +547,7 @@ fn toml_string(value: &str) -> String {
 mod tests {
     use std::path::Path;
 
-    use super::{LeanToolchainPin, ToolchainPin, XquaLock};
+    use super::{JsToolchainPin, LeanToolchainPin, ToolchainPin, XquaLock};
 
     fn rust_pin(host: &str) -> ToolchainPin {
         ToolchainPin {
@@ -485,6 +648,93 @@ mod tests {
             )
             .expect_err("non-array lean")
             .code,
+            "xqua_lock.invalid"
+        );
+    }
+
+    fn js_pin(tool: &str, host: &str) -> JsToolchainPin {
+        JsToolchainPin {
+            tool: tool.to_string(),
+            host: host.to_string(),
+            version: "7.0.2".to_string(),
+            source: "npm".to_string(),
+            binary_hash: "c".repeat(64),
+            npm_package: Some("@typescript/typescript-linux-x64".to_string()),
+            integrity: Some("sha512-AAAA".to_string()),
+            registry: Some("https://registry.npmjs.org/".to_string()),
+        }
+    }
+
+    #[test]
+    fn test_xqua_lock_js_roundtrip_and_sorting() {
+        let mut lock = XquaLock::empty();
+        lock.upsert(rust_pin("x86_64-unknown-linux-gnu"));
+        lock.upsert_js(js_pin("tsgo", "x86_64-unknown-linux-gnu"));
+        lock.upsert_js(JsToolchainPin {
+            tool: "node".to_string(),
+            host: "x86_64-unknown-linux-gnu".to_string(),
+            version: "22.11.0".to_string(),
+            source: "path".to_string(),
+            binary_hash: "d".repeat(64),
+            npm_package: None,
+            integrity: None,
+            registry: None,
+        });
+        lock.upsert_js(js_pin("tsgo", "aarch64-unknown-linux-gnu"));
+        let rendered = lock.render();
+        let node_pos = rendered.find("tool = \"node\"").expect("node");
+        let tsgo_arm = rendered
+            .find("host = \"aarch64-unknown-linux-gnu\"")
+            .expect("arm");
+        let tsgo_x86 = rendered
+            .rfind("host = \"x86_64-unknown-linux-gnu\"")
+            .expect("x86");
+        assert!(node_pos < tsgo_arm && tsgo_arm < tsgo_x86);
+
+        let reparsed =
+            XquaLock::parse(rendered.as_bytes(), Path::new("xqua.lock")).expect("reparse");
+        assert_eq!(reparsed, lock);
+        assert_eq!(
+            reparsed
+                .js_pin_for("tsgo", "x86_64-unknown-linux-gnu")
+                .expect("tsgo pin")
+                .version,
+            "7.0.2"
+        );
+    }
+
+    #[test]
+    fn test_xqua_lock_js_rejections() {
+        let dup = format!(
+            "version = 1\n[[toolchain.js]]\ntool = \"tsgo\"\nhost = \"h\"\nversion = \"7.0.2\"\nsource = \"path\"\nbinary_hash = \"{0}\"\n[[toolchain.js]]\ntool = \"tsgo\"\nhost = \"h\"\nversion = \"7.0.2\"\nsource = \"path\"\nbinary_hash = \"{0}\"\n",
+            "a".repeat(64)
+        );
+        assert_eq!(
+            XquaLock::parse(dup.as_bytes(), Path::new("xqua.lock"))
+                .expect_err("dup")
+                .code,
+            "xqua_lock.invalid"
+        );
+
+        let unknown = format!(
+            "version = 1\n[[toolchain.js]]\ntool = \"tsgo\"\nhost = \"h\"\nversion = \"7.0.2\"\nsource = \"path\"\nbinary_hash = \"{0}\"\nextra = 1\n",
+            "a".repeat(64)
+        );
+        assert_eq!(
+            XquaLock::parse(unknown.as_bytes(), Path::new("xqua.lock"))
+                .expect_err("unknown")
+                .code,
+            "xqua_lock.unknown_key"
+        );
+
+        let bad_source = format!(
+            "version = 1\n[[toolchain.js]]\ntool = \"tsgo\"\nhost = \"h\"\nversion = \"7.0.2\"\nsource = \"rustup\"\nbinary_hash = \"{0}\"\n",
+            "a".repeat(64)
+        );
+        assert_eq!(
+            XquaLock::parse(bad_source.as_bytes(), Path::new("xqua.lock"))
+                .expect_err("bad source")
+                .code,
             "xqua_lock.invalid"
         );
     }

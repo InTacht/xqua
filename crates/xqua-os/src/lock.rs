@@ -63,6 +63,11 @@ impl Drop for RankFloor {
     }
 }
 
+fn is_named_lock_in(path: &Path, name: &str, dir: &str) -> bool {
+    name.strip_suffix(".lock").is_some_and(|s| !s.is_empty())
+        && path.parent().is_some_and(|parent| parent.ends_with(dir))
+}
+
 /// The rank of a lock path, or `None` for a path outside
 /// the table (for example a test's own scratch lock or `run/doctor.lock`).
 fn lock_rank(path: &Path) -> Option<u8> {
@@ -114,6 +119,14 @@ fn lock_rank(path: &Path) -> Option<u8> {
     {
         return Some(21);
     }
+    // rank 21: build/js/nm/locks/<key>.lock
+    if is_named_lock_in(path, name, "build/js/nm/locks") {
+        return Some(21);
+    }
+    // rank 23: build/js/store/locks/<key>.lock
+    if is_named_lock_in(path, name, "build/js/store/locks") {
+        return Some(23);
+    }
     if path.ends_with("state/registry.lock") {
         return Some(25);
     }
@@ -122,6 +135,10 @@ fn lock_rank(path: &Path) -> Option<u8> {
         .parent()
         .is_some_and(|parent| parent.ends_with("build/engine/locks"))
     {
+        return Some(26);
+    }
+    // rank 26: build/js/locks/<key>.lock
+    if is_named_lock_in(path, name, "build/js/locks") {
         return Some(26);
     }
     // rank 27: build/cargo/locks/<buildkey>.lock
@@ -1002,5 +1019,141 @@ mod tests {
         assert_eq!(err.code, "lock.order");
         assert_eq!(err.exit, crate::EXIT_INVARIANT);
         drop(g40);
+    }
+
+    #[test]
+    fn test_lock_rank_mapping_and_order_js() {
+        assert_eq!(
+            lock_rank(Path::new("/x/build/js/nm/locks/0123456789abcdef.lock")),
+            Some(21)
+        );
+        assert_eq!(
+            lock_rank(Path::new("/x/build/js/store/locks/0123456789abcdef.lock")),
+            Some(23)
+        );
+        assert_eq!(
+            lock_rank(Path::new("/x/build/js/locks/0123456789abcdef.lock")),
+            Some(26)
+        );
+
+        // Neighbours, missing/empty stems, and wrong extensions must not map.
+        for unranked in [
+            "/x/build/js/nm/locks/.lock",
+            "/x/build/js/nm/locks/abc.json",
+            "/x/build/js/nm/locks",
+            "/x/build/js/nm/abc.lock",
+            "/x/build/js/store/locks/.lock",
+            "/x/build/js/store/locks/abc.json",
+            "/x/build/js/store/abc.lock",
+            "/x/build/js/locks/.lock",
+            "/x/build/js/locks/abc.json",
+            "/x/build/js/locks",
+            "/x/build/js/dirs/abc.lock",
+            "/x/build/js/owners/abc.lock",
+            "/x/build/js/tmp/abc.lock",
+        ] {
+            assert_eq!(lock_rank(Path::new(unranked)), None, "{unranked}");
+        }
+
+        // Existing registry and lockfile ranks remain unchanged.
+        assert_eq!(
+            lock_rank(Path::new(
+                "/x/registry/locks/crate/npm-0123456789abcdef.lock"
+            )),
+            Some(15)
+        );
+        assert_eq!(lock_rank(Path::new("/x/state/xqua-lock.lock")), Some(22));
+        assert_eq!(
+            lock_rank(Path::new("/x/registry/locks/index/registry.npmjs.org.lock")),
+            Some(24)
+        );
+        assert_eq!(
+            lock_rank(Path::new("/x/registry/locks/root/fetch-npm-0123.lock")),
+            Some(40)
+        );
+
+        let dir = xqua_test_support::scratch("js-lock-order");
+        let nm = dir.join("build/js/nm/locks/nm01.lock");
+        let xqua_lock = dir.join("state/xqua-lock.lock");
+        let store = dir.join("build/js/store/locks/pkg01.lock");
+        let index = dir.join("registry/locks/index/registry.npmjs.org.lock");
+        let js_build = dir.join("build/js/locks/ws01.lock");
+        let action = dir.join("build/actions/act01/lock");
+        let fs = crate::RealFs;
+        let clock = crate::RealClock;
+
+        // Ascending 21 -> 23 -> 26 -> 28 succeeds.
+        let g21 = super::lock_with(&fs, &nm, crate::seam::LockMode::Exclusive, None, &clock)
+            .expect("rank 21");
+        let g23 = super::try_lock_with(&fs, &store, crate::seam::LockMode::Exclusive)
+            .expect("rank 23 after 21")
+            .expect("uncontended");
+        let g26 = super::try_lock_with(&fs, &js_build, crate::seam::LockMode::Exclusive)
+            .expect("rank 26 after 23")
+            .expect("uncontended");
+        let g28 = super::try_lock_with(&fs, &action, crate::seam::LockMode::Exclusive)
+            .expect("rank 28 after 26")
+            .expect("uncontended");
+        drop(g28);
+        drop(g26);
+        drop(g23);
+        drop(g21);
+
+        // Ascending across neighbors 21 -> 22 -> 23 -> 24 -> 26 succeeds.
+        let g21 = super::lock_with(&fs, &nm, crate::seam::LockMode::Exclusive, None, &clock)
+            .expect("rank 21");
+        let g22 = super::try_lock_with(&fs, &xqua_lock, crate::seam::LockMode::Exclusive)
+            .expect("rank 22 after 21")
+            .expect("uncontended");
+        let g23 = super::try_lock_with(&fs, &store, crate::seam::LockMode::Exclusive)
+            .expect("rank 23 after 22")
+            .expect("uncontended");
+        let g24 = super::try_lock_with(&fs, &index, crate::seam::LockMode::Exclusive)
+            .expect("rank 24 after 23")
+            .expect("uncontended");
+        let g26 = super::try_lock_with(&fs, &js_build, crate::seam::LockMode::Exclusive)
+            .expect("rank 26 after 24")
+            .expect("uncontended");
+        drop(g26);
+        drop(g24);
+        drop(g23);
+        drop(g22);
+        drop(g21);
+
+        // Descending 23 -> 21 fails with lock.order (exit 4).
+        let g23 = super::lock_with(&fs, &store, crate::seam::LockMode::Exclusive, None, &clock)
+            .expect("rank 23");
+        let err = super::try_lock_with(&fs, &nm, crate::seam::LockMode::Exclusive)
+            .err()
+            .expect("rank 21 after 23 must fail");
+        assert_eq!(err.code, "lock.order");
+        assert_eq!(err.exit, crate::EXIT_INVARIANT);
+        drop(g23);
+
+        // Descending 26 -> 23 fails with lock.order (exit 4).
+        let g26 = super::lock_with(
+            &fs,
+            &js_build,
+            crate::seam::LockMode::Exclusive,
+            None,
+            &clock,
+        )
+        .expect("rank 26");
+        let err = super::try_lock_with(&fs, &store, crate::seam::LockMode::Exclusive)
+            .err()
+            .expect("rank 23 after 26 must fail");
+        assert_eq!(err.code, "lock.order");
+        assert_eq!(err.exit, crate::EXIT_INVARIANT);
+        drop(g26);
+
+        // Descending 24 -> 23 fails with lock.order (exit 4).
+        let g24 = super::lock_with(&fs, &index, crate::seam::LockMode::Exclusive, None, &clock)
+            .expect("rank 24");
+        let err = super::try_lock_with(&fs, &store, crate::seam::LockMode::Exclusive)
+            .err()
+            .expect("rank 23 after 24 must fail");
+        assert_eq!(err.code, "lock.order");
+        assert_eq!(err.exit, crate::EXIT_INVARIANT);
+        drop(g24);
     }
 }

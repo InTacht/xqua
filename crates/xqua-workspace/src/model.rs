@@ -34,6 +34,8 @@ pub struct Workspace {
     pub test: WorkspaceTestSpec,
     /// Workspace-wide gate test-cache policy declared under `[gates].test_cache`.
     pub gates_test_cache: GateTestCachePolicy,
+    /// JS/TS ecosystem configuration declared under `[js]`.
+    pub js: JsWorkspaceConfig,
 }
 
 /// Test-result cache policy for gate execution (`[gates].test_cache` and `[[gates.checks]].test_cache`).
@@ -162,6 +164,26 @@ pub struct BuildConfig {
         serialize_with = "serialize_opt_read_patch_mode"
     )]
     pub read_patch: Option<ReadPatchMode>,
+}
+
+/// Workspace-wide `[js]` configuration declared in `xqua.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct JsWorkspaceConfig {
+    /// Optional package manager override (currently `"npm"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package_manager: Option<String>,
+    /// Explicit repo-relative `tsconfig.json` project paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
+    /// Optional JS/TS test runner override (`"auto"`, `"node"`, `"bun"`, `"deno"`, or `"vitest"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_runner: Option<String>,
+    /// Optional JS/TS linter override (`"auto"`, `"oxlint"`, `"biome"`, or `"eslint"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linter: Option<String>,
+    /// Optional JS/TS formatter override (`"auto"`, `"oxfmt"`, `"biome"`, or `"prettier"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formatter: Option<String>,
 }
 
 /// Workspace-wide `[remote]` configuration declared in `xqua.toml`.

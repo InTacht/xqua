@@ -111,7 +111,12 @@ impl Fs for RealFs {
         fs::read_link(p)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn read_link(&self, p: &Path) -> io::Result<PathBuf> {
+        fs::read_link(p)
+    }
+
+    #[cfg(all(not(unix), not(windows)))]
     fn read_link(&self, _p: &Path) -> io::Result<PathBuf> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -124,12 +129,21 @@ impl Fs for RealFs {
         std::os::unix::fs::symlink(target, link)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn create_symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+
+    #[cfg(all(not(unix), not(windows)))]
     fn create_symlink(&self, _target: &Path, _link: &Path) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "symlinks unsupported on this platform",
         ))
+    }
+
+    fn create_dir_link(&self, src: &Path, dst: &Path) -> io::Result<crate::DirLink> {
+        crate::dir_link(src, dst)
     }
 
     fn create_dir_all(&self, p: &Path) -> io::Result<()> {
@@ -707,6 +721,36 @@ pub fn simplify_windows_verbatim(path: std::path::PathBuf) -> std::path::PathBuf
         }
     }
     std::path::PathBuf::from(candidate)
+}
+
+#[cfg(test)]
+mod dir_link_tests {
+    use super::*;
+
+    #[test]
+    fn test_real_fs_create_dir_link() {
+        let dir = xqua_test_support::scratch("real-dir-link");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        fs::create_dir_all(&src).expect("mkdir src");
+        fs::write(src.join("hello.txt"), b"ok").expect("write");
+
+        let real = RealFs;
+        let kind = real.create_dir_link(&src, &dst).expect("create_dir_link");
+        if cfg!(windows) {
+            assert_eq!(kind, crate::DirLink::Junction);
+        } else {
+            assert_eq!(kind, crate::DirLink::Symlink);
+        }
+        assert_eq!(
+            fs::read(dst.join("hello.txt")).expect("read through link"),
+            b"ok"
+        );
+        let err = real
+            .create_dir_link(&src, &dst)
+            .expect_err("duplicate link must fail");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    }
 }
 
 #[cfg(all(test, windows))]

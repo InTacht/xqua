@@ -1,8 +1,10 @@
 //! Language-agnostic compiler diagnostic compression and test failure diff parsing.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use xqua_os::{Error, Result};
 
 /// Maximum diagnostic items retained in a compressed [`DiagnosticsReport`].
 pub const MAX_DIAGNOSTIC_ITEMS: usize = 64;
@@ -574,6 +576,865 @@ fn parse_failure_block(suite: &str, test: String, lines: &[&str]) -> TestFailure
     }
 }
 
+/// Supported JS/TS linters emitting JSON diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum JsLintTool {
+    Oxlint,
+    Biome,
+    Eslint,
+}
+
+/// Supported JS/TS test runners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum JsTestRunner {
+    Node,
+    Bun,
+    Deno,
+    Vitest,
+}
+
+fn normalize_js_diag_path(ws_root: &Path, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let posix = trimmed.replace('\\', "/");
+    let ws_posix = ws_root.to_string_lossy().replace('\\', "/");
+    let ws_trimmed = ws_posix.trim_end_matches('/');
+
+    let cleaned = lexical_clean_posix(&posix);
+    if !ws_trimmed.is_empty()
+        && let Some(rest) = strip_prefix_dir(&cleaned, ws_trimmed)
+    {
+        return if rest.is_empty() {
+            ".".to_string()
+        } else {
+            rest.to_string()
+        };
+    }
+    if let Ok(canon_ws) = std::fs::canonicalize(ws_root) {
+        let canon_posix = canon_ws.to_string_lossy().replace('\\', "/");
+        let canon_trimmed = canon_posix.trim_end_matches('/');
+        if let Some(rest) = strip_prefix_dir(&cleaned, canon_trimmed) {
+            return if rest.is_empty() {
+                ".".to_string()
+            } else {
+                rest.to_string()
+            };
+        }
+    }
+    cleaned
+}
+
+fn strip_prefix_dir<'a>(path: &'a str, base: &str) -> Option<&'a str> {
+    if path == base {
+        return Some("");
+    }
+    if base == "/" {
+        return path.strip_prefix('/');
+    }
+    path.strip_prefix(base)?.strip_prefix('/')
+}
+
+fn lexical_clean_posix(posix: &str) -> String {
+    let is_abs = posix.starts_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in posix.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if is_abs || stack.last().is_some_and(|last| *last != "..") {
+                    let _ = stack.pop();
+                } else {
+                    stack.push("..");
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    if is_abs {
+        format!("/{}", stack.join("/"))
+    } else if stack.is_empty() {
+        ".".to_string()
+    } else {
+        stack.join("/")
+    }
+}
+
+/// Parse `tsc` / `tsgo` `--pretty false` diagnostics into [`DiagnosticSummary`] items
+/// ready for [`compress_diagnostics`].
+pub fn parse_tsc_diagnostics(output: &str, workspace_root: &Path) -> Vec<DiagnosticSummary> {
+    let clean = strip_ansi_escapes(output);
+    let mut out: Vec<DiagnosticSummary> = Vec::new();
+
+    for raw_line in clean.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        if (line.starts_with(' ') || line.starts_with('\t'))
+            && let Some(prev) = out.last_mut()
+        {
+            prev.primary_message.push('\n');
+            prev.primary_message.push_str(line.trim());
+            continue;
+        }
+
+        if let Some(diag) = parse_tsc_header_line(line, workspace_root) {
+            out.push(diag);
+        }
+    }
+    out
+}
+
+fn parse_tsc_header_line(line: &str, workspace_root: &Path) -> Option<DiagnosticSummary> {
+    if let Some((loc_part, msg_part)) = line.split_once("): ")
+        && let Some((file_part, coords_part)) = loc_part.rsplit_once('(')
+        && let Some((line_str, col_str)) = coords_part.split_once(',')
+        && let (Ok(line_num), Ok(col_num)) = (
+            line_str.trim().parse::<u32>(),
+            col_str.trim().parse::<u32>(),
+        )
+    {
+        let (level, code, msg) = parse_tsc_severity_code_msg(msg_part.trim())?;
+        let file = normalize_js_diag_path(workspace_root, file_part);
+        return Some(DiagnosticSummary {
+            level,
+            code,
+            primary_span: Some(DiagnosticSpan {
+                file,
+                line_start: line_num,
+                col_start: col_num,
+                line_end: line_num,
+                col_end: col_num,
+                label: None,
+            }),
+            primary_message: msg,
+            fix_applicability: None,
+            suggested_replacement: None,
+            secondary_count: 0,
+            duplicate_count: 1,
+            unit: None,
+            test_diff: None,
+        });
+    }
+
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("error TS") || trimmed.starts_with("warning TS") {
+        let (level, code, msg) = parse_tsc_severity_code_msg(trimmed)?;
+        return Some(DiagnosticSummary {
+            level,
+            code,
+            primary_span: None,
+            primary_message: msg,
+            fix_applicability: None,
+            suggested_replacement: None,
+            secondary_count: 0,
+            duplicate_count: 1,
+            unit: None,
+            test_diff: None,
+        });
+    }
+    None
+}
+
+fn tsc_level_rest(text: &str) -> Option<(DiagnosticLevel, &str)> {
+    if let Some(rest) = text.strip_prefix("error") {
+        return Some((DiagnosticLevel::Error, rest.trim_start()));
+    }
+    if let Some(rest) = text.strip_prefix("warning") {
+        return Some((DiagnosticLevel::Warning, rest.trim_start()));
+    }
+    None
+}
+
+fn parse_tsc_severity_code_msg(text: &str) -> Option<(DiagnosticLevel, Option<String>, String)> {
+    let (level, rest) = tsc_level_rest(text)?;
+    if let Some((code_part, msg_part)) = rest.split_once(':') {
+        let code_trim = code_part.trim();
+        let code = if code_trim.is_empty() {
+            None
+        } else {
+            Some(code_trim.to_string())
+        };
+        Some((level, code, msg_part.trim().to_string()))
+    } else {
+        Some((level, None, rest.to_string()))
+    }
+}
+
+/// Parse JSON output from `oxlint`, `biome`, or `eslint` into [`DiagnosticSummary`] items.
+pub fn parse_js_lint_json(
+    tool: JsLintTool,
+    stdout: &str,
+    workspace_root: &Path,
+) -> Result<Vec<DiagnosticSummary>> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let val: Value = serde_json::from_str(trimmed).map_err(|e| {
+        Error::operational("js.diag_parse", format!("invalid lint JSON output: {e}"))
+    })?;
+
+    match tool {
+        JsLintTool::Oxlint => Ok(parse_oxlint_value(&val, workspace_root)),
+        JsLintTool::Biome => Ok(parse_biome_value(&val, workspace_root)),
+        JsLintTool::Eslint => Ok(parse_eslint_value(&val, workspace_root)),
+    }
+}
+
+fn parse_oxlint_value(val: &Value, workspace_root: &Path) -> Vec<DiagnosticSummary> {
+    let arr = if let Some(items) = val.get("diagnostics").and_then(Value::as_array) {
+        items
+    } else if let Some(items) = val.as_array() {
+        items
+    } else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let message = obj
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if message.is_empty() {
+            continue;
+        }
+        let level = match obj.get("severity").and_then(Value::as_str) {
+            Some("warning" | "advice" | "info") => DiagnosticLevel::Warning,
+            _ => DiagnosticLevel::Error,
+        };
+        let code = obj
+            .get("code")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let raw_file = obj.get("filename").and_then(Value::as_str).unwrap_or("");
+        let first_label = obj
+            .get("labels")
+            .and_then(Value::as_array)
+            .and_then(|l| l.first())
+            .and_then(Value::as_object);
+        let span_obj = first_label
+            .and_then(|l| l.get("span"))
+            .and_then(Value::as_object)
+            .or_else(|| obj.get("span").and_then(Value::as_object));
+        let line_start = span_obj
+            .and_then(|s| s.get("line"))
+            .and_then(Value::as_u64)
+            .map_or(1, |v| v as u32);
+        let col_start = span_obj
+            .and_then(|s| s.get("column"))
+            .and_then(Value::as_u64)
+            .map_or(1, |v| v as u32);
+        let primary_span = if raw_file.is_empty() {
+            None
+        } else {
+            Some(DiagnosticSpan {
+                file: normalize_js_diag_path(workspace_root, raw_file),
+                line_start,
+                col_start,
+                line_end: line_start,
+                col_end: col_start,
+                label: first_label
+                    .and_then(|l| l.get("message"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            })
+        };
+        out.push(DiagnosticSummary {
+            level,
+            code,
+            primary_span,
+            primary_message: message,
+            fix_applicability: None,
+            suggested_replacement: None,
+            secondary_count: 0,
+            duplicate_count: 1,
+            unit: None,
+            test_diff: None,
+        });
+    }
+    out
+}
+
+fn parse_biome_value(val: &Value, workspace_root: &Path) -> Vec<DiagnosticSummary> {
+    let arr = if let Some(items) = val.get("diagnostics").and_then(Value::as_array) {
+        items
+    } else if let Some(items) = val.as_array() {
+        items
+    } else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let level = match obj.get("severity").and_then(Value::as_str) {
+            Some("error" | "fatal") => DiagnosticLevel::Error,
+            _ => DiagnosticLevel::Warning,
+        };
+        let code = obj
+            .get("category")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let message = extract_biome_message(obj);
+        if message.is_empty() {
+            continue;
+        }
+        let loc = obj.get("location").and_then(Value::as_object);
+        let raw_file = loc
+            .and_then(|l| {
+                l.get("path")
+                    .and_then(|p| p.get("file").and_then(Value::as_str).or_else(|| p.as_str()))
+            })
+            .unwrap_or("");
+        let (line_start, col_start, line_end, col_end) = loc
+            .and_then(|l| {
+                let span = l.get("span").and_then(Value::as_array)?;
+                let start = span.first().and_then(Value::as_u64)? as usize;
+                let end = span.get(1).and_then(Value::as_u64).unwrap_or(start as u64) as usize;
+                let src = l.get("sourceCode").and_then(Value::as_str).unwrap_or("");
+                let (ls, cs) = byte_offset_to_line_col(src, start);
+                let (le, ce) = byte_offset_to_line_col(src, end);
+                Some((ls, cs, le, ce))
+            })
+            .unwrap_or((1, 1, 1, 1));
+        let primary_span = if raw_file.is_empty() {
+            None
+        } else {
+            Some(DiagnosticSpan {
+                file: normalize_js_diag_path(workspace_root, raw_file),
+                line_start,
+                col_start,
+                line_end,
+                col_end,
+                label: None,
+            })
+        };
+        out.push(DiagnosticSummary {
+            level,
+            code,
+            primary_span,
+            primary_message: message,
+            fix_applicability: None,
+            suggested_replacement: None,
+            secondary_count: 0,
+            duplicate_count: 1,
+            unit: None,
+            test_diff: None,
+        });
+    }
+    out
+}
+
+fn extract_biome_message(obj: &serde_json::Map<String, Value>) -> String {
+    if let Some(desc) = obj.get("description").and_then(Value::as_str)
+        && !desc.is_empty()
+    {
+        return desc.to_string();
+    }
+    match obj.get("message") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(nodes)) => {
+            let mut buf = String::new();
+            for node in nodes {
+                if let Some(c) = node.get("content").and_then(Value::as_str) {
+                    buf.push_str(c);
+                }
+            }
+            buf
+        }
+        _ => String::new(),
+    }
+}
+
+fn byte_offset_to_line_col(src: &str, offset: usize) -> (u32, u32) {
+    if src.is_empty() {
+        return (1, 1);
+    }
+    let clamped = offset.min(src.len());
+    let mut line = 1u32;
+    let mut col = 1u32;
+    for &b in &src.as_bytes()[..clamped] {
+        if b == b'\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+fn parse_eslint_value(val: &Value, workspace_root: &Path) -> Vec<DiagnosticSummary> {
+    let Some(files) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for file_entry in files {
+        let Some(file_obj) = file_entry.as_object() else {
+            continue;
+        };
+        let raw_file = file_obj
+            .get("filePath")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let norm_file = normalize_js_diag_path(workspace_root, raw_file);
+        let Some(messages) = file_obj.get("messages").and_then(Value::as_array) else {
+            continue;
+        };
+        for msg_val in messages {
+            let Some(msg_obj) = msg_val.as_object() else {
+                continue;
+            };
+            let sev = msg_obj.get("severity").and_then(Value::as_u64).unwrap_or(0);
+            if sev == 0 {
+                continue;
+            }
+            let level = if sev >= 2 {
+                DiagnosticLevel::Error
+            } else {
+                DiagnosticLevel::Warning
+            };
+            let message = msg_obj
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if message.is_empty() {
+                continue;
+            }
+            let code = msg_obj
+                .get("ruleId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let line_start = msg_obj
+                .get("line")
+                .and_then(Value::as_u64)
+                .map_or(1, |v| v as u32);
+            let col_start = msg_obj
+                .get("column")
+                .and_then(Value::as_u64)
+                .map_or(1, |v| v as u32);
+            let line_end = msg_obj
+                .get("endLine")
+                .and_then(Value::as_u64)
+                .map_or(line_start, |v| v as u32);
+            let col_end = msg_obj
+                .get("endColumn")
+                .and_then(Value::as_u64)
+                .map_or(col_start, |v| v as u32);
+            let primary_span = if norm_file.is_empty() {
+                None
+            } else {
+                Some(DiagnosticSpan {
+                    file: norm_file.clone(),
+                    line_start,
+                    col_start,
+                    line_end,
+                    col_end,
+                    label: None,
+                })
+            };
+            out.push(DiagnosticSummary {
+                level,
+                code,
+                primary_span,
+                primary_message: message,
+                fix_applicability: None,
+                suggested_replacement: None,
+                secondary_count: 0,
+                duplicate_count: 1,
+                unit: None,
+                test_diff: None,
+            });
+        }
+    }
+    out
+}
+
+/// Extract structured [`TestFailureDiff`] entries from `node --test`, `vitest`,
+/// `bun test`, or `deno test` output.
+pub fn parse_js_test_failures(
+    runner: JsTestRunner,
+    stdout: &str,
+    stderr: &str,
+) -> Vec<TestFailureDiff> {
+    let out_clean = strip_ansi_escapes(stdout);
+    let err_clean = strip_ansi_escapes(stderr);
+    match runner {
+        JsTestRunner::Node => parse_node_tap_failures(&out_clean, &err_clean),
+        JsTestRunner::Vitest => parse_vitest_json_failures(&out_clean, &err_clean),
+        JsTestRunner::Bun => parse_bun_test_failures(&out_clean, &err_clean),
+        JsTestRunner::Deno => parse_deno_test_failures(&out_clean, &err_clean),
+    }
+}
+
+fn parse_node_tap_failures(stdout: &str, stderr: &str) -> Vec<TestFailureDiff> {
+    let source = if stdout.contains("not ok ") {
+        stdout
+    } else if stderr.contains("not ok ") {
+        stderr
+    } else {
+        return Vec::new();
+    };
+    let mut diffs = Vec::new();
+    let lines: Vec<&str> = source.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim_start();
+        if let Some(rest) = trimmed.strip_prefix("not ok ") {
+            let test_name = parse_tap_test_name(rest);
+            let mut location: Option<String> = None;
+            let mut actual: Option<String> = None;
+            let mut expected: Option<String> = None;
+            let mut error_lines: Vec<String> = Vec::new();
+            let mut failure_type: Option<String> = None;
+
+            let mut j = i + 1;
+            while j < lines.len() && lines[j].trim().is_empty() {
+                j += 1;
+            }
+            if j < lines.len() && lines[j].trim() == "---" {
+                j += 1;
+                let mut in_error_block = false;
+                let mut error_indent = 0usize;
+                while j < lines.len() {
+                    let raw = lines[j].trim_end_matches('\r');
+                    let t = raw.trim();
+                    if t == "..." {
+                        j += 1;
+                        break;
+                    }
+                    if in_error_block {
+                        let indent = raw.len() - raw.trim_start().len();
+                        if !t.is_empty() && indent < error_indent {
+                            in_error_block = false;
+                        } else {
+                            if !t.is_empty() {
+                                error_lines.push(t.to_string());
+                            }
+                            j += 1;
+                            continue;
+                        }
+                    }
+                    if let Some(val) = t.strip_prefix("location:") {
+                        location = Some(unquote_yaml_scalar(val));
+                    } else if let Some(val) = t.strip_prefix("actual:") {
+                        let v = unquote_yaml_scalar(val);
+                        if !v.is_empty() {
+                            actual = Some(truncate_utf8_bytes(&v, MAX_DIFF_SIDE_BYTES));
+                        }
+                    } else if let Some(val) = t.strip_prefix("expected:") {
+                        let v = unquote_yaml_scalar(val);
+                        if !v.is_empty() {
+                            expected = Some(truncate_utf8_bytes(&v, MAX_DIFF_SIDE_BYTES));
+                        }
+                    } else if let Some(val) = t.strip_prefix("failureType:") {
+                        failure_type = Some(unquote_yaml_scalar(val));
+                    } else if let Some(val) = t.strip_prefix("error:") {
+                        let v = val.trim();
+                        if v == "|-" || v == "|" || v == ">-" || v == ">" {
+                            in_error_block = true;
+                            error_indent = (raw.len() - raw.trim_start().len()) + 2;
+                        } else if !v.is_empty() {
+                            error_lines.push(unquote_yaml_scalar(v));
+                        }
+                    }
+                    j += 1;
+                }
+            }
+            let message = if !error_lines.is_empty() {
+                truncate_utf8_bytes(&error_lines.join("\n"), MAX_PRIMARY_MESSAGE_BYTES)
+            } else if let Some(ft) = failure_type {
+                truncate_utf8_bytes(&ft, MAX_PRIMARY_MESSAGE_BYTES)
+            } else {
+                "test failed".to_string()
+            };
+            diffs.push(TestFailureDiff {
+                suite: "node".to_string(),
+                test: test_name,
+                panic_location: location,
+                message,
+                left: actual,
+                right: expected,
+            });
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    diffs
+}
+
+fn parse_tap_test_name(after_not_ok: &str) -> String {
+    let mut s = after_not_ok.trim();
+    if let Some((num, rest)) = s.split_once(char::is_whitespace)
+        && num.bytes().all(|b| b.is_ascii_digit())
+    {
+        s = rest.trim_start();
+    }
+    if let Some(rest) = s.strip_prefix("- ") {
+        s = rest.trim_start();
+    }
+    if let Some((head, _)) = s.split_once(" # ") {
+        s = head.trim_end();
+    }
+    if s.is_empty() {
+        "unknown".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn unquote_yaml_scalar(val: &str) -> String {
+    let t = val.trim();
+    if t.len() >= 2
+        && ((t.starts_with('\'') && t.ends_with('\'')) || (t.starts_with('"') && t.ends_with('"')))
+    {
+        t[1..t.len() - 1].to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn parse_vitest_json_failures(stdout: &str, stderr: &str) -> Vec<TestFailureDiff> {
+    let raw = if let Some(val) = parse_json_payload(stdout) {
+        Some(val)
+    } else {
+        parse_json_payload(stderr)
+    };
+    let Some(val) = raw else {
+        return Vec::new();
+    };
+    let Some(suites) = val.get("testResults").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut diffs = Vec::new();
+    for suite in suites {
+        let suite_name = suite
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("vitest")
+            .to_string();
+        let Some(assertions) = suite.get("assertionResults").and_then(Value::as_array) else {
+            continue;
+        };
+        for assertion in assertions {
+            let status = assertion
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if status != "failed" {
+                continue;
+            }
+            let test_name = assertion
+                .get("fullName")
+                .or_else(|| assertion.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let loc = assertion
+                .get("location")
+                .and_then(Value::as_object)
+                .and_then(|l| {
+                    let line = l.get("line").and_then(Value::as_u64)?;
+                    let col = l.get("column").and_then(Value::as_u64).unwrap_or(1);
+                    Some(format!("{suite_name}:{line}:{col}"))
+                });
+            let msgs: Vec<String> = assertion
+                .get("failureMessages")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let joined = msgs.join("\n");
+            let (left, right) = extract_expected_received(&joined);
+            let message = if joined.trim().is_empty() {
+                "test failed".to_string()
+            } else {
+                truncate_utf8_bytes(joined.trim(), MAX_PRIMARY_MESSAGE_BYTES)
+            };
+            diffs.push(TestFailureDiff {
+                suite: suite_name.clone(),
+                test: test_name,
+                panic_location: loc,
+                message,
+                left,
+                right,
+            });
+        }
+    }
+    diffs
+}
+
+fn parse_json_payload(text: &str) -> Option<Value> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        return Some(val);
+    }
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    (end > start)
+        .then(|| serde_json::from_str::<Value>(&trimmed[start..=end]).ok())
+        .flatten()
+}
+
+fn parse_bun_test_failures(stdout: &str, stderr: &str) -> Vec<TestFailureDiff> {
+    let combined = if stderr.contains("(fail) ") {
+        stderr
+    } else if stdout.contains("(fail) ") {
+        stdout
+    } else {
+        return Vec::new();
+    };
+    let mut diffs = Vec::new();
+    let lines: Vec<&str> = combined.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if let Some(rest) = trimmed.strip_prefix("(fail) ") {
+            let test_name = rest
+                .rsplit_once(" [")
+                .map_or(rest, |(head, _)| head)
+                .trim()
+                .to_string();
+            let mut msg_lines = Vec::new();
+            let mut expected = None;
+            let mut received = None;
+            let mut location = None;
+            let mut j = i + 1;
+            while j < lines.len() {
+                let t = lines[j].trim();
+                if t.starts_with("(fail) ") || t.starts_with("(pass) ") || t.starts_with("Ran ") {
+                    break;
+                }
+                if let Some(val) = t.strip_prefix("Expected:") {
+                    expected = Some(truncate_utf8_bytes(val.trim(), MAX_DIFF_SIDE_BYTES));
+                } else if let Some(val) = t.strip_prefix("Received:") {
+                    received = Some(truncate_utf8_bytes(val.trim(), MAX_DIFF_SIDE_BYTES));
+                } else if let Some(val) = t.strip_prefix("at ")
+                    && location.is_none()
+                    && val.contains(':')
+                {
+                    location = Some(val.trim().to_string());
+                } else if !t.is_empty() {
+                    msg_lines.push(t.to_string());
+                }
+                j += 1;
+            }
+            let message = if msg_lines.is_empty() {
+                "test failed".to_string()
+            } else {
+                truncate_utf8_bytes(&msg_lines.join("\n"), MAX_PRIMARY_MESSAGE_BYTES)
+            };
+            diffs.push(TestFailureDiff {
+                suite: "bun".to_string(),
+                test: test_name,
+                panic_location: location,
+                message,
+                left: received,
+                right: expected,
+            });
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    diffs
+}
+
+fn parse_deno_test_failures(stdout: &str, stderr: &str) -> Vec<TestFailureDiff> {
+    let combined = if stdout.contains(" => ") {
+        stdout
+    } else if stderr.contains(" => ") {
+        stderr
+    } else {
+        return Vec::new();
+    };
+    let mut diffs = Vec::new();
+    let lines: Vec<&str> = combined.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if let Some((name, loc)) = trimmed.split_once(" => ")
+            && !name.is_empty()
+            && loc.contains(':')
+            && !trimmed.starts_with("at ")
+        {
+            let mut msg_lines = Vec::new();
+            let mut j = i + 1;
+            while j < lines.len() {
+                let t = lines[j].trim();
+                if t == "FAILURES" || (t.contains(" => ") && !t.starts_with("at ")) {
+                    break;
+                }
+                if !t.is_empty() {
+                    msg_lines.push(t.to_string());
+                }
+                j += 1;
+            }
+            let joined = msg_lines.join("\n");
+            let (left, right) = extract_expected_received(&joined);
+            let message = if joined.is_empty() {
+                "test failed".to_string()
+            } else {
+                truncate_utf8_bytes(&joined, MAX_PRIMARY_MESSAGE_BYTES)
+            };
+            diffs.push(TestFailureDiff {
+                suite: "deno".to_string(),
+                test: name.trim().to_string(),
+                panic_location: Some(loc.trim().to_string()),
+                message,
+                left,
+                right,
+            });
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    diffs
+}
+
+fn extract_expected_received(text: &str) -> (Option<String>, Option<String>) {
+    let mut received = None;
+    let mut expected = None;
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(val) = t.strip_prefix("Expected:") {
+            expected = Some(truncate_utf8_bytes(val.trim(), MAX_DIFF_SIDE_BYTES));
+        } else if let Some(val) = t.strip_prefix("Received:") {
+            received = Some(truncate_utf8_bytes(val.trim(), MAX_DIFF_SIDE_BYTES));
+        } else if let Some(val) = t.strip_prefix("- Expected")
+            && !val.trim().is_empty()
+        {
+            expected = Some(truncate_utf8_bytes(val.trim(), MAX_DIFF_SIDE_BYTES));
+        } else if let Some(val) = t.strip_prefix("+ Received")
+            && !val.trim().is_empty()
+        {
+            received = Some(truncate_utf8_bytes(val.trim(), MAX_DIFF_SIDE_BYTES));
+        }
+    }
+    (received, expected)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -975,5 +1836,176 @@ note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
         assert_eq!(capped[0].message.len(), MAX_PRIMARY_MESSAGE_BYTES);
         assert_eq!(capped[0].left.as_ref().unwrap().len(), MAX_DIFF_SIDE_BYTES);
         assert_eq!(capped[0].right.as_ref().unwrap().len(), MAX_DIFF_SIDE_BYTES);
+    }
+
+    #[test]
+    fn parse_tsc_diagnostics_handles_multiline_and_compression() {
+        let ws = Path::new("/repo/ws");
+        let output = "\
+\x1b[31m/repo/ws/src/app.ts(12,5): error TS2322: Type 'string' is not assignable to type 'number'.\x1b[0m
+  Type 'string' is not assignable to type 'number'.
+src/util.ts(3,1): warning TS6133: 'unused' is declared but its value is never read.
+error TS5023: Unknown compiler option '--bogus'.
+";
+        let diags = parse_tsc_diagnostics(output, ws);
+        assert_eq!(diags.len(), 3);
+        assert_eq!(diags[0].level, DiagnosticLevel::Error);
+        assert_eq!(diags[0].code.as_deref(), Some("TS2322"));
+        assert_eq!(
+            diags[0]
+                .primary_span
+                .as_ref()
+                .map(|s| (s.file.as_str(), s.line_start, s.col_start)),
+            Some(("src/app.ts", 12, 5))
+        );
+        assert!(diags[0].primary_message.contains('\n'));
+        assert_eq!(diags[1].level, DiagnosticLevel::Warning);
+        assert_eq!(diags[1].code.as_deref(), Some("TS6133"));
+        assert_eq!(diags[2].primary_span, None);
+        assert_eq!(diags[2].code.as_deref(), Some("TS5023"));
+
+        let report = compress_diagnostics(diags);
+        assert_eq!(report.errors, 2);
+        assert_eq!(report.warnings, 1);
+    }
+
+    #[test]
+    fn parse_js_lint_json_supports_oxlint_biome_eslint() {
+        let ws = Path::new("/ws");
+
+        let oxlint = r#"{
+  "diagnostics": [
+    {
+      "message": "unused variable `x`",
+      "code": "eslint(no-unused-vars)",
+      "severity": "warning",
+      "filename": "/ws/src/a.ts",
+      "labels": [{"span": {"line": 4, "column": 7}, "message": "declared here"}]
+    }
+  ]
+}"#;
+        let ox = parse_js_lint_json(JsLintTool::Oxlint, oxlint, ws).expect("oxlint");
+        assert_eq!(ox.len(), 1);
+        assert_eq!(ox[0].level, DiagnosticLevel::Warning);
+        assert_eq!(ox[0].code.as_deref(), Some("eslint(no-unused-vars)"));
+        assert_eq!(ox[0].primary_span.as_ref().unwrap().file, "src/a.ts");
+        assert_eq!(ox[0].primary_span.as_ref().unwrap().line_start, 4);
+
+        let biome = r#"{
+  "diagnostics": [
+    {
+      "category": "lint/suspicious/noDebugger",
+      "severity": "error",
+      "description": "Unexpected debugger statement",
+      "location": {
+        "path": {"file": "/ws/src/b.ts"},
+        "span": [13, 21],
+        "sourceCode": "const a = 1;\ndebugger;\n"
+      }
+    }
+  ]
+}"#;
+        let bio = parse_js_lint_json(JsLintTool::Biome, biome, ws).expect("biome");
+        assert_eq!(bio.len(), 1);
+        assert_eq!(bio[0].level, DiagnosticLevel::Error);
+        assert_eq!(bio[0].primary_span.as_ref().unwrap().line_start, 2);
+        assert_eq!(bio[0].primary_span.as_ref().unwrap().col_start, 1);
+
+        let eslint = r#"[
+  {
+    "filePath": "/ws/src/c.ts",
+    "messages": [
+      {"ruleId": "semi", "severity": 2, "message": "Missing semicolon", "line": 7, "column": 15, "endLine": 7, "endColumn": 16}
+    ]
+  }
+]"#;
+        let es = parse_js_lint_json(JsLintTool::Eslint, eslint, ws).expect("eslint");
+        assert_eq!(es.len(), 1);
+        assert_eq!(es[0].level, DiagnosticLevel::Error);
+        assert_eq!(es[0].code.as_deref(), Some("semi"));
+        assert_eq!(es[0].primary_span.as_ref().unwrap().file, "src/c.ts");
+
+        assert!(
+            parse_js_lint_json(JsLintTool::Oxlint, "   ", ws)
+                .expect("empty")
+                .is_empty()
+        );
+        assert_eq!(
+            parse_js_lint_json(JsLintTool::Eslint, "{not json", ws)
+                .expect_err("bad json")
+                .code,
+            "js.diag_parse"
+        );
+    }
+
+    #[test]
+    fn parse_js_test_failures_supports_node_vitest_bun_deno() {
+        let node_tap = "\
+TAP version 13
+not ok 1 - adds numbers
+  ---
+  duration_ms: 1.1
+  location: '/ws/test/add.test.mjs:4:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly equal:
+    4 !== 5
+  actual: 4
+  expected: 5
+  ...
+";
+        let node_diffs = parse_js_test_failures(JsTestRunner::Node, node_tap, "");
+        assert_eq!(node_diffs.len(), 1);
+        assert_eq!(node_diffs[0].test, "adds numbers");
+        assert_eq!(
+            node_diffs[0].panic_location.as_deref(),
+            Some("/ws/test/add.test.mjs:4:3")
+        );
+        assert_eq!(node_diffs[0].left.as_deref(), Some("4"));
+        assert_eq!(node_diffs[0].right.as_deref(), Some("5"));
+
+        let vitest_json = r#"{"testResults":[{"name":"test/v.test.ts","assertionResults":[{"fullName":"math adds","status":"failed","location":{"line":9,"column":5},"failureMessages":["AssertionError\nExpected: 5\nReceived: 4"]}]}]}"#;
+        let vitest_diffs = parse_js_test_failures(JsTestRunner::Vitest, vitest_json, "");
+        assert_eq!(vitest_diffs.len(), 1);
+        assert_eq!(vitest_diffs[0].test, "math adds");
+        assert_eq!(
+            vitest_diffs[0].panic_location.as_deref(),
+            Some("test/v.test.ts:9:5")
+        );
+        assert_eq!(vitest_diffs[0].left.as_deref(), Some("4"));
+        assert_eq!(vitest_diffs[0].right.as_deref(), Some("5"));
+
+        let bun_out = "\
+(fail) math > sub [0.20ms]
+error: expect(received).toBe(expected)
+Expected: 10
+Received: 7
+      at /ws/test/b.test.ts:5:3
+";
+        let bun_diffs = parse_js_test_failures(JsTestRunner::Bun, bun_out, "");
+        assert_eq!(bun_diffs.len(), 1);
+        assert_eq!(bun_diffs[0].test, "math > sub");
+        assert_eq!(bun_diffs[0].left.as_deref(), Some("7"));
+        assert_eq!(bun_diffs[0].right.as_deref(), Some("10"));
+        assert_eq!(
+            bun_diffs[0].panic_location.as_deref(),
+            Some("/ws/test/b.test.ts:5:3")
+        );
+
+        let deno_out = "\
+adds => ./math_test.ts:3:6
+error: AssertionError: Values are not equal.
+Expected: 2
+Received: 1
+";
+        let deno_diffs = parse_js_test_failures(JsTestRunner::Deno, deno_out, "");
+        assert_eq!(deno_diffs.len(), 1);
+        assert_eq!(deno_diffs[0].test, "adds");
+        assert_eq!(
+            deno_diffs[0].panic_location.as_deref(),
+            Some("./math_test.ts:3:6")
+        );
+        assert_eq!(deno_diffs[0].left.as_deref(), Some("1"));
+        assert_eq!(deno_diffs[0].right.as_deref(), Some("2"));
     }
 }

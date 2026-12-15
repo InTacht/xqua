@@ -18,8 +18,9 @@ use syn::{
 use xqua_cas::hash::{hash_bytes, hex_encode, hex_trunc};
 
 use crate::model::{
-    DOMAIN_INTEL_FILE, DOMAIN_INTEL_NONTEST, FileIndex, FileSymbol, InlineModStep, MAX_SYMBOL_REFS,
-    ModDecl, ParseStatus, ParsedTestFn, SymbolKind, Visibility, join_rel_posix, parent_rel_posix,
+    DOMAIN_INTEL_FILE, DOMAIN_INTEL_NONTEST, FileIndex, FileSymbol, InlineModStep, Language,
+    MAX_SYMBOL_REFS, ModDecl, ParseStatus, ParsedTestFn, SymbolKind, Visibility, join_rel_posix,
+    parent_rel_posix,
 };
 
 const SAFE_TEST_ATTR_ALLOWLIST: &[&str] = &[
@@ -47,6 +48,9 @@ fn empty_file_index(content_hash: String, parse_status: ParseStatus) -> FileInde
         has_doc_blocks: false,
         has_dynamic_doctests: false,
         doc_test_candidates: Vec::new(),
+        language: Language::Rust,
+        js_imports: Vec::new(),
+        has_dynamic_import: false,
     }
 }
 
@@ -120,6 +124,9 @@ pub fn parse_rust_bytes(rel_path: &str, bytes: &[u8], max_file_bytes: u64) -> Fi
         has_doc_blocks: visitor.has_doc_blocks,
         has_dynamic_doctests: visitor.has_dynamic_doctests,
         doc_test_candidates: visitor.doc_test_candidates.into_iter().collect(),
+        language: Language::Rust,
+        js_imports: Vec::new(),
+        has_dynamic_import: false,
     }
 }
 

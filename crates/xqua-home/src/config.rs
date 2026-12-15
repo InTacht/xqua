@@ -80,6 +80,39 @@ pub const MAX_PROVE_FUZZ_TIMEOUT_MS: u64 = 3_600_000;
 /// Default `[prove].fuzz_timeout_ms` value.
 pub const DEFAULT_PROVE_FUZZ_TIMEOUT_MS: u64 = 5_000;
 
+/// Default `[registry.npm].default_url` value.
+pub const DEFAULT_NPM_REGISTRY_URL: &str = "https://registry.npmjs.org/";
+/// Default `[registry.npm].metadata_ttl_secs` value.
+pub const DEFAULT_NPM_METADATA_TTL_SECS: u64 = 300;
+
+/// Home-wide `[registry.npm]` configuration in `config.toml`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NpmRegistryConfig {
+    /// Default npm registry base URL.
+    pub default_url: String,
+    /// Allowed npm registry and tarball hostnames.
+    pub allowed_hosts: Vec<String>,
+    /// Packument metadata cache TTL in seconds.
+    pub metadata_ttl_secs: u64,
+}
+
+impl Default for NpmRegistryConfig {
+    fn default() -> Self {
+        Self {
+            default_url: DEFAULT_NPM_REGISTRY_URL.to_string(),
+            allowed_hosts: vec!["registry.npmjs.org".to_string()],
+            metadata_ttl_secs: DEFAULT_NPM_METADATA_TTL_SECS,
+        }
+    }
+}
+
+/// Home-wide `[js]` configuration in `config.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JsConfig {
+    /// Optional package manager override (`"npm"`).
+    pub package_manager: Option<String>,
+}
+
 /// Home-wide `[prove]` configuration in `config.toml`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProveConfig {
@@ -448,6 +481,10 @@ pub struct Config {
     pub test: TestConfig,
     /// Home-wide verification, fuzzing, DST, and formal policy under `[prove]`.
     pub prove: ProveConfig,
+    /// Home-wide npm registry policy under `[registry.npm]`.
+    pub registry_npm: NpmRegistryConfig,
+    /// Home-wide JS/TS defaults under `[js]`.
+    pub js: JsConfig,
 }
 
 impl Default for Config {
@@ -503,6 +540,8 @@ impl Default for Config {
             remote_s3_path_style: false,
             test: TestConfig::default(),
             prove: ProveConfig::default(),
+            registry_npm: NpmRegistryConfig::default(),
+            js: JsConfig::default(),
         }
     }
 }
@@ -547,6 +586,7 @@ impl Config {
                     | "remote"
                     | "test"
                     | "prove"
+                    | "js"
             ) {
                 warnings.push(format!("unknown config key [{key}]"));
             }
@@ -561,6 +601,7 @@ impl Config {
         let remote = table(&doc, "remote", &mut warnings)?;
         let test = table(&doc, "test", &mut warnings)?;
         let prove = table(&doc, "prove", &mut warnings)?;
+        let js = table(&doc, "js", &mut warnings)?;
 
         let mut config = defaults.clone();
         if let Some(jobs) = jobs {
@@ -667,10 +708,15 @@ impl Config {
                     "retries",
                     "max_crate_bytes",
                     "max_index_bytes",
+                    "npm",
                 ],
                 "registry",
                 &mut warnings,
             );
+            if let Some(npm) = subtable(registry, "npm", "registry", &mut warnings)? {
+                config.registry_npm =
+                    parse_npm_registry_config(npm, &defaults.registry_npm, &mut warnings)?;
+            }
         }
         if let Some(build) = build {
             config.build_dir_budget_bytes = u64_field(
@@ -887,6 +933,9 @@ impl Config {
         if let Some(prove) = prove {
             config.prove = parse_prove_config(prove, &defaults.prove, &mut warnings)?;
         }
+        if let Some(js) = js {
+            config.js = parse_js_config(js, &mut warnings)?;
+        }
         Ok((config, warnings))
     }
 
@@ -896,13 +945,16 @@ impl Config {
             toml_edit::Value::from(self.remote_url.as_deref().unwrap_or("")).to_string();
         let remote_token_env =
             toml_edit::Value::from(self.remote_token_env.as_deref().unwrap_or("")).to_string();
-        let mut allowlist_arr = toml_edit::Array::new();
-        for key in &self.test.env_allowlist {
-            allowlist_arr.push(key.as_str());
-        }
-        let env_allowlist = toml_edit::Value::Array(allowlist_arr).to_string();
+        let npm_default_url =
+            toml_edit::Value::from(self.registry_npm.default_url.as_str()).to_string();
+        let npm_allowed_hosts = string_array(&self.registry_npm.allowed_hosts);
+        let env_allowlist = string_array(&self.test.env_allowlist);
         let flake_retries_line = match self.test.flake_retries {
             Some(n) => format!("flake_retries = {n}\n"),
+            None => String::new(),
+        };
+        let js_package_manager_line = match self.js.package_manager.as_deref() {
+            Some(pm) => format!("package_manager = {}\n", toml_edit::Value::from(pm)),
             None => String::new(),
         };
         format!(
@@ -912,6 +964,7 @@ impl Config {
              [registry]\noffline = {}\nindex_ttl_secs = {}\nconfig_ttl_secs = {}\n\
              connect_timeout_secs = {}\nread_timeout_secs = {}\nrequest_timeout_secs = {}\n\
              retries = {}\nmax_crate_bytes = {}\nmax_index_bytes = {}\n\n\
+             [registry.npm]\ndefault_url = {}\nallowed_hosts = {}\nmetadata_ttl_secs = {}\n\n\
              [build]\ndir_budget_bytes = {}\nengine_dir_budget_bytes = {}\n\
              joint_dir_budget_bytes = {}\nvendor_budget_bytes = {}\n\
              target_budget_bytes = {}\nlow_disk_bytes = {}\n\
@@ -933,7 +986,8 @@ impl Config {
              quarantine_threshold = {}\nquarantine_ttl_secs = {}\n\
              quarantine_mode = \"{}\"\n\n\
              [prove]\nsandbox = \"{}\"\nread_patch = \"{}\"\n\
-             fuzz_max_runs = {}\nfuzz_timeout_ms = {}\n",
+             fuzz_max_runs = {}\nfuzz_timeout_ms = {}\n\n\
+             [js]\n{}\n",
             self.jobs_cpu,
             self.mem_bytes,
             self.mem_per_job,
@@ -951,6 +1005,9 @@ impl Config {
             self.registry_retries,
             self.registry_max_crate_bytes,
             self.registry_max_index_bytes,
+            npm_default_url,
+            npm_allowed_hosts,
+            self.registry_npm.metadata_ttl_secs,
             self.build_dir_budget_bytes,
             self.build_engine_dir_budget_bytes,
             self.build_joint_dir_budget_bytes,
@@ -995,8 +1052,84 @@ impl Config {
             self.prove.read_patch.as_str(),
             self.prove.fuzz_max_runs,
             self.prove.fuzz_timeout_ms,
+            js_package_manager_line,
         )
     }
+}
+
+fn string_array(items: &[String]) -> String {
+    let mut array = toml_edit::Array::new();
+    for item in items {
+        array.push(item.as_str());
+    }
+    toml_edit::Value::Array(array).to_string()
+}
+
+fn parse_npm_registry_config(
+    table: &Table,
+    defaults: &NpmRegistryConfig,
+    warnings: &mut Vec<String>,
+) -> Result<NpmRegistryConfig> {
+    let default_url = match table.get("default_url") {
+        None => defaults.default_url.clone(),
+        Some(item) => {
+            let text = item.as_str().ok_or_else(|| {
+                Error::operational("config.type", "default_url must be a non-empty string")
+            })?;
+            if text.trim().is_empty() {
+                return Err(Error::operational(
+                    "config.type",
+                    "default_url must be a non-empty string",
+                ));
+            }
+            text.to_string()
+        }
+    };
+    let allowed_hosts = match table.get("allowed_hosts") {
+        None => defaults.allowed_hosts.clone(),
+        Some(item) => {
+            let array = item.as_array().ok_or_else(|| {
+                Error::operational("config.type", "allowed_hosts must be an array of strings")
+            })?;
+            let mut out = Vec::with_capacity(array.len());
+            for value in array.iter() {
+                let host = value.as_str().ok_or_else(|| {
+                    Error::operational("config.type", "allowed_hosts must contain only strings")
+                })?;
+                if host.trim().is_empty() {
+                    return Err(Error::operational(
+                        "config.type",
+                        "allowed_hosts entries must not be empty",
+                    ));
+                }
+                out.push(host.to_string());
+            }
+            out
+        }
+    };
+    let metadata_ttl_secs = u64_field(
+        table,
+        "metadata_ttl_secs",
+        defaults.metadata_ttl_secs,
+        warnings,
+    )?;
+    unknown_keys(
+        table,
+        &["default_url", "allowed_hosts", "metadata_ttl_secs"],
+        "registry.npm",
+        warnings,
+    );
+    Ok(NpmRegistryConfig {
+        default_url,
+        allowed_hosts,
+        metadata_ttl_secs,
+    })
+}
+
+fn parse_js_config(table: &Table, warnings: &mut Vec<String>) -> Result<JsConfig> {
+    let package_manager = optional_non_empty_str_field(table, "package_manager")?;
+    unknown_keys(table, &["package_manager"], "js", warnings);
+    Ok(JsConfig { package_manager })
 }
 
 fn parse_test_config(
@@ -1228,6 +1361,27 @@ fn test_env_allowlist_field(table: &Table, key: &str) -> Result<Vec<String>> {
         out.push(s.to_string());
     }
     Ok(out)
+}
+
+fn subtable<'a>(
+    parent: &'a Table,
+    name: &str,
+    prefix: &str,
+    warnings: &mut Vec<String>,
+) -> Result<Option<&'a Table>> {
+    match parent.get(name) {
+        None => Ok(None),
+        Some(item) => match item.as_table() {
+            Some(table) => Ok(Some(table)),
+            None => {
+                warnings.push(format!("[{prefix}.{name}] is not a table"));
+                Err(Error::operational(
+                    "config.type",
+                    format!("[{prefix}.{name}] must be a table"),
+                ))
+            }
+        },
+    }
 }
 
 fn table<'a>(
@@ -1928,6 +2082,96 @@ mod tests {
             b"[prove]\nfuzz_timeout_ms = 1.5\n".as_slice(),
         ] {
             let err = Config::parse(bad).expect_err("invalid [prove] field refused");
+            assert_eq!(err.code, "config.type");
+            assert_eq!(err.exit, 2);
+        }
+    }
+
+    #[test]
+    fn test_home_config_npm_and_js_defaults_roundtrip_and_validation() {
+        let defaults = Config::default();
+        assert_eq!(
+            defaults.registry_npm.default_url,
+            "https://registry.npmjs.org/"
+        );
+        assert_eq!(
+            defaults.registry_npm.allowed_hosts,
+            vec!["registry.npmjs.org".to_string()]
+        );
+        assert_eq!(defaults.registry_npm.metadata_ttl_secs, 300);
+        assert_eq!(defaults.js.package_manager, None);
+
+        let (rendered, warnings) = Config::parse(defaults.render().as_bytes()).expect("render");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(rendered, defaults);
+
+        // Legacy v2 config without [registry.npm] or [js] adopts cleanly with zero warnings.
+        let (legacy, warnings) =
+            Config::parse(b"[jobs]\ncpu = 2\n[registry]\noffline = false\n").expect("legacy");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(legacy.registry_npm, NpmRegistryConfig::default());
+        assert_eq!(legacy.js, JsConfig::default());
+
+        // Custom [registry.npm] and [js] parse and round-trip cleanly.
+        let (configured, warnings) = Config::parse(
+            b"[registry.npm]\n\
+              default_url = \"http://127.0.0.1:4873/\"\n\
+              allowed_hosts = [\"registry.npmjs.org\", \"npm.internal.local\"]\n\
+              metadata_ttl_secs = 60\n\
+              [js]\n\
+              package_manager = \"npm\"\n",
+        )
+        .expect("configured npm/js");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            configured.registry_npm.default_url,
+            "http://127.0.0.1:4873/"
+        );
+        assert_eq!(
+            configured.registry_npm.allowed_hosts,
+            vec![
+                "registry.npmjs.org".to_string(),
+                "npm.internal.local".to_string()
+            ]
+        );
+        assert_eq!(configured.registry_npm.metadata_ttl_secs, 60);
+        assert_eq!(configured.js.package_manager.as_deref(), Some("npm"));
+
+        let (rt, rt_warnings) = Config::parse(configured.render().as_bytes()).expect("roundtrip");
+        assert!(rt_warnings.is_empty(), "{rt_warnings:?}");
+        assert_eq!(rt, configured);
+
+        // Unknown keys warn rather than fail.
+        let (_, warnings) =
+            Config::parse(b"[registry.npm]\nfuture_npm = 1\n[js]\nfuture_js = true\n")
+                .expect("unknown warns");
+        assert_eq!(
+            warnings,
+            vec![
+                "unknown config key [registry.npm] future_npm".to_string(),
+                "unknown config key [js] future_js".to_string(),
+            ]
+        );
+
+        // Empty [js].package_manager normalizes to None.
+        let (empty_pm, warnings) =
+            Config::parse(b"[js]\npackage_manager = \"\"\n").expect("empty pm");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(empty_pm.js.package_manager, None);
+
+        // Invalid types and empty values fail with config.type (exit 2).
+        for bad in [
+            b"[registry]\nnpm = \"bad\"\n".as_slice(),
+            b"[registry.npm]\ndefault_url = \"\"\n".as_slice(),
+            b"[registry.npm]\ndefault_url = 1\n".as_slice(),
+            b"[registry.npm]\nallowed_hosts = \"registry.npmjs.org\"\n".as_slice(),
+            b"[registry.npm]\nallowed_hosts = [123]\n".as_slice(),
+            b"[registry.npm]\nallowed_hosts = [\"\"]\n".as_slice(),
+            b"[registry.npm]\nmetadata_ttl_secs = -1\n".as_slice(),
+            b"[registry.npm]\nmetadata_ttl_secs = \"300\"\n".as_slice(),
+            b"[js]\npackage_manager = 42\n".as_slice(),
+        ] {
+            let err = Config::parse(bad).expect_err("invalid [registry.npm]/[js] field refused");
             assert_eq!(err.code, "config.type");
             assert_eq!(err.exit, 2);
         }

@@ -9,12 +9,12 @@
 //! never a candidate.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use xqua_bridge::{Keep, Note, remove_tree, trash_now, tree_bytes};
 use xqua_cas::Cas;
@@ -270,20 +270,32 @@ pub struct CleanOptions {
 }
 
 /// Per-area accounting from [`clean`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CleanAreaReport {
     pub removed: usize,
     pub bytes: u64,
     pub skipped_busy: usize,
 }
 
-/// Combined clean report for engine, shared store, bridge cargo, and vendor.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+/// Combined clean report for engine, shared store, bridge cargo, vendor, and JS caches.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CleanReport {
     pub engine: CleanAreaReport,
     pub shared: CleanAreaReport,
     pub cargo: CleanAreaReport,
     pub vendor: CleanAreaReport,
+    /// `<home>/build/js/dirs` entries reclaimed for this scope.
+    #[serde(default)]
+    pub js_dirs: CleanAreaReport,
+    /// `<home>/build/js/nm` trees reclaimed for this scope.
+    #[serde(default)]
+    pub js_nm: CleanAreaReport,
+    /// `<home>/build/js/store` packages reclaimed by `xqua clean --all`.
+    #[serde(default)]
+    pub js_store: CleanAreaReport,
+    /// `<home>/build/js/trash` entries reclaimed by `xqua clean --all`.
+    #[serde(default)]
+    pub js_trash: CleanAreaReport,
 }
 
 fn dir_mtime_ms(path: &Path) -> u64 {
@@ -522,7 +534,221 @@ pub fn clean(
         skipped_busy: bridge.vendor.skipped_busy,
     };
 
+    clean_js(host, home, options, &mut report)?;
+
     Ok(report)
+}
+
+struct Reclaim {
+    removed: bool,
+    busy: bool,
+    bytes: u64,
+}
+
+fn js_keep_n(options: &CleanOptions) -> usize {
+    match options.scope {
+        CleanScope::All => options.keep_latest.unwrap_or(0),
+        CleanScope::Workspace { .. } => 0,
+    }
+}
+
+fn js_in_scope(host: &Host<'_>, options: &CleanOptions, owner: &crate::js::JsOwnerRecord) -> bool {
+    match &options.scope {
+        CleanScope::All => true,
+        CleanScope::Workspace { checkout_id, root } => {
+            (!owner.checkout_id.is_empty() && owner.checkout_id == *checkout_id)
+                || roots_match(host, &owner.root, root)
+        }
+    }
+}
+
+fn hex_dir_names(path: &Path) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !xqua_cas::hash::is_hex64(&name) {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        out.push((name, dir_mtime_ms(&entry.path())));
+    }
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+fn reclaim_locked(
+    host: &Host<'_>,
+    lock: Option<&Path>,
+    target: &Path,
+    dry_run: bool,
+) -> Result<Reclaim> {
+    let exists = std::fs::symlink_metadata(target).is_ok();
+    let bytes = if exists { tree_bytes(target) } else { 0 };
+    if let Some(lock) = lock {
+        let Some(guard) = xqua_os::try_lock_with(host.fs, lock, LockMode::Exclusive)? else {
+            return Ok(Reclaim {
+                removed: false,
+                busy: true,
+                bytes: 0,
+            });
+        };
+        if exists && !dry_run {
+            host.barrier()?;
+            remove_js_path(host, target)?;
+        }
+        drop(guard);
+    } else if exists && !dry_run {
+        host.barrier()?;
+        remove_js_path(host, target)?;
+    }
+    Ok(Reclaim {
+        removed: exists,
+        busy: false,
+        bytes: if exists { bytes } else { 0 },
+    })
+}
+
+fn remove_js_path(host: &Host<'_>, path: &Path) -> Result<()> {
+    crate::js::remove_path_nofollow(host, path, "js.clean")
+}
+
+fn account(area: &mut CleanAreaReport, outcome: Reclaim) {
+    if outcome.busy {
+        area.skipped_busy += 1;
+    } else if outcome.removed {
+        area.removed += 1;
+        area.bytes = area.bytes.saturating_add(outcome.bytes);
+    }
+}
+
+/// Reclaim `build/js/dirs` and `build/js/nm` for one workspace, and also
+/// `build/js/store` plus `build/js/trash` for `--all`. Busy rank 21, 23, and
+/// 26 locks are skipped.
+fn clean_js(
+    host: &Host<'_>,
+    home: &Home,
+    options: &CleanOptions,
+    report: &mut CleanReport,
+) -> Result<()> {
+    let owners = crate::js::load_js_owners(home);
+    let keep_n = js_keep_n(options);
+    let mut dir_cands: Vec<(String, u64)> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for owner in &owners {
+        if !xqua_cas::hash::is_hex64(&owner.buildkey) || !js_in_scope(host, options, owner) {
+            continue;
+        }
+        seen.insert(owner.buildkey.clone());
+        dir_cands.push((owner.buildkey.clone(), owner.last_used_ms));
+    }
+    if matches!(options.scope, CleanScope::All) {
+        for (name, mtime) in hex_dir_names(&home.path("build/js/dirs")) {
+            if seen.insert(name.clone()) {
+                dir_cands.push((name, mtime));
+            }
+        }
+    }
+    dir_cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let owners_by_key: BTreeMap<&str, &crate::js::JsOwnerRecord> = owners
+        .iter()
+        .map(|owner| (owner.buildkey.as_str(), owner))
+        .collect();
+    let mut survive_nm: BTreeSet<String> = owners
+        .iter()
+        .filter(|owner| !js_in_scope(host, options, owner))
+        .map(|owner| owner.nm_key.clone())
+        .collect();
+
+    for (idx, (key, _)) in dir_cands.iter().enumerate() {
+        let owner = owners_by_key.get(key.as_str()).copied();
+        if idx < keep_n {
+            if let Some(owner) = owner {
+                survive_nm.insert(owner.nm_key.clone());
+            }
+            continue;
+        }
+        let outcome = reclaim_locked(
+            host,
+            Some(&crate::js::js_build_lock_path(home, key)),
+            &home.path("build/js/dirs").join(key),
+            options.dry_run,
+        )?;
+        if outcome.busy {
+            if let Some(owner) = owner {
+                survive_nm.insert(owner.nm_key.clone());
+            }
+        } else if !options.dry_run {
+            let _ = std::fs::remove_file(crate::js::js_owner_path(home, key));
+        }
+        account(&mut report.js_dirs, outcome);
+    }
+
+    let mut nm_cands = hex_dir_names(&js_nm_dirs(home));
+    if matches!(options.scope, CleanScope::Workspace { .. }) {
+        nm_cands.retain(|(key, _)| !survive_nm.contains(key));
+    }
+    for (idx, (key, _)) in nm_cands.iter().enumerate() {
+        if idx < keep_n || survive_nm.contains(key) {
+            continue;
+        }
+        let outcome = reclaim_locked(
+            host,
+            Some(&crate::js::js_nm_lock_path(home, key)),
+            &js_nm_dirs(home).join(key),
+            options.dry_run,
+        )?;
+        account(&mut report.js_nm, outcome);
+    }
+
+    if matches!(options.scope, CleanScope::All) {
+        let mut survive_pkg = BTreeSet::new();
+        for owner in &owners {
+            if survive_nm.contains(&owner.nm_key) {
+                survive_pkg.extend(owner.pkg_keys.iter().cloned());
+            }
+        }
+        let store_root = home.path("build/js/store");
+        for (idx, (key, _)) in hex_dir_names(&store_root).iter().enumerate() {
+            if idx < keep_n || survive_pkg.contains(key) {
+                continue;
+            }
+            let outcome = reclaim_locked(
+                host,
+                Some(&crate::js::js_store_lock_path(home, key)),
+                &store_root.join(key),
+                options.dry_run,
+            )?;
+            if outcome.removed && !outcome.busy && !options.dry_run {
+                let _ = std::fs::remove_file(store_root.join(format!("{key}.stamp")));
+            }
+            account(&mut report.js_store, outcome);
+        }
+        let mut trash: Vec<(PathBuf, u64)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(home.path("build/js/trash")) {
+            for entry in entries.flatten() {
+                trash.push((entry.path(), dir_mtime_ms(&entry.path())));
+            }
+        }
+        trash.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (idx, (path, _)) in trash.iter().enumerate() {
+            if idx < keep_n {
+                continue;
+            }
+            let outcome = reclaim_locked(host, None, path, options.dry_run)?;
+            account(&mut report.js_trash, outcome);
+        }
+    }
+    Ok(())
+}
+
+fn js_nm_dirs(home: &Home) -> PathBuf {
+    home.path("build/js/nm")
 }
 
 #[cfg(test)]
@@ -581,5 +807,117 @@ mod tests {
             .collect();
         assert_eq!(evicted, ["a".repeat(16), "b".repeat(16)]);
         assert!(home.path("build/engine/dirs").join(&keep).exists());
+    }
+
+    #[test]
+    fn test_js_clean_keeps_other_workspaces_and_skips_busy_locks() {
+        let dir = xqua_test_support::scratch("engine-gc-js");
+        let host = Host::real();
+        let env = MapEnv::new().with_var("XQUA_HOME", dir.to_str().expect("utf8"));
+        let home = Home::resolve(&env, &host).expect("home");
+        home.ensure(&host).expect("ensure");
+        let ws = xqua_test_support::scratch("engine-gc-js-ws");
+        let other = xqua_test_support::scratch("engine-gc-js-other");
+        let build_a = "a".repeat(64);
+        let build_b = "b".repeat(64);
+        let nm_a = "c".repeat(64);
+        let nm_b = "d".repeat(64);
+        let pkg = "e".repeat(64);
+        for (key, nm, root) in [(&build_a, &nm_a, &ws), (&build_b, &nm_b, &other)] {
+            let build_dir = home.path("build/js/dirs").join(key);
+            std::fs::create_dir_all(build_dir.join("ws")).unwrap();
+            std::fs::write(build_dir.join("ws").join("marker"), b"x").unwrap();
+            std::fs::create_dir_all(home.path("build/js/nm").join(nm).join("node_modules"))
+                .unwrap();
+            let owner = crate::js::JsOwnerRecord {
+                v: 1,
+                buildkey: (*key).clone(),
+                checkout_id: if key == &build_a {
+                    "mine".to_string()
+                } else {
+                    "theirs".to_string()
+                },
+                last_used_ms: if key == &build_a { 2 } else { 1 },
+                nm_key: (*nm).clone(),
+                pkg_keys: vec![pkg.clone()],
+                root: root.to_string_lossy().into_owned(),
+            };
+            let bytes = serde_json::to_vec(&owner).unwrap();
+            std::fs::write(crate::js::js_owner_path(&home, key), bytes).unwrap();
+        }
+        std::fs::create_dir_all(home.path("build/js/store").join(&pkg)).unwrap();
+        std::fs::write(home.path("build/js/store").join(&pkg).join("file"), b"pkg").unwrap();
+        std::fs::create_dir_all(home.path("build/js/trash").join("old")).unwrap();
+
+        let cas = Cas::new(&home, &host);
+        let report = clean(
+            &host,
+            &home,
+            &cas,
+            &CleanOptions {
+                scope: CleanScope::Workspace {
+                    checkout_id: "mine".to_string(),
+                    root: ws.clone(),
+                },
+                keep_latest: None,
+                dry_run: false,
+            },
+        )
+        .expect("workspace clean");
+        assert_eq!(report.js_dirs.removed, 1);
+        assert_eq!(report.js_nm.removed, 1);
+        assert_eq!(report.js_store.removed, 0);
+        assert!(!home.path("build/js/dirs").join(&build_a).exists());
+        assert!(home.path("build/js/dirs").join(&build_b).exists());
+        assert!(!home.path("build/js/nm").join(&nm_a).exists());
+        assert!(home.path("build/js/nm").join(&nm_b).exists());
+        assert!(home.path("build/js/store").join(&pkg).exists());
+
+        let lock_path = crate::js::js_build_lock_path(&home, &build_b);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let host = Host::real();
+            let guard =
+                xqua_os::lock_with(host.fs, &lock_path, LockMode::Exclusive, None, host.clock)
+                    .unwrap();
+            ready_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(guard);
+        });
+        ready_rx.recv().unwrap();
+        let busy = clean(
+            &host,
+            &home,
+            &cas,
+            &CleanOptions {
+                scope: CleanScope::All,
+                keep_latest: Some(0),
+                dry_run: false,
+            },
+        )
+        .expect("all clean");
+        assert!(busy.js_dirs.skipped_busy >= 1);
+        assert!(busy.js_trash.removed >= 1);
+        assert!(home.path("build/js/dirs").join(&build_b).exists());
+        assert!(home.path("build/js/store").join(&pkg).exists());
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        let final_report = clean(
+            &host,
+            &home,
+            &cas,
+            &CleanOptions {
+                scope: CleanScope::All,
+                keep_latest: Some(0),
+                dry_run: false,
+            },
+        )
+        .expect("all clean after unlock");
+        assert!(final_report.js_dirs.removed >= 1);
+        assert!(final_report.js_store.removed >= 1);
+        assert!(!home.path("build/js/dirs").join(&build_b).exists());
+        assert!(!home.path("build/js/store").join(&pkg).exists());
+        assert!(!home.path("build/js/trash").join("old").exists());
     }
 }

@@ -142,6 +142,14 @@ pub struct DetectedStack {
     pub rust_toolchain: bool,
     pub github_workflows: bool,
     pub git_repo: bool,
+    #[serde(default)]
+    pub js_package: bool,
+    #[serde(default)]
+    pub js_lock: bool,
+    #[serde(default)]
+    pub js_tsconfig: bool,
+    #[serde(default)]
+    pub tsgo_locked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -464,6 +472,15 @@ fn detect_stack(host: &Host<'_>, root: &Path) -> DetectedStack {
     let github_workflows =
         matches!(host.fs.metadata(&root.join(".github/workflows")), Ok(m) if m.is_dir);
     let git_repo = host.fs.metadata(&root.join(".git")).is_ok();
+    let js_package = host.fs.metadata(&root.join("package.json")).is_ok();
+    let js_lock = host.fs.metadata(&root.join("package-lock.json")).is_ok();
+    let js_tsconfig = host.fs.metadata(&root.join("tsconfig.json")).is_ok();
+    let tsgo_locked = host
+        .fs
+        .read(&root.join("xqua.lock"))
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .is_some_and(|text| text.contains("tool = \"tsgo\""));
     DetectedStack {
         rust_cargo,
         rust_workspace,
@@ -471,6 +488,10 @@ fn detect_stack(host: &Host<'_>, root: &Path) -> DetectedStack {
         rust_toolchain,
         github_workflows,
         git_repo,
+        js_package,
+        js_lock,
+        js_tsconfig,
+        tsgo_locked,
     }
 }
 
@@ -1036,7 +1057,7 @@ fn warm_intel_index(
     if no_index {
         return json!({"status": "skipped", "reason": "no_index"});
     }
-    if !stack.rust_cargo {
+    if !stack.rust_cargo && !stack.js_package && !stack.js_tsconfig && !stack.js_lock {
         return json!({"status": "skipped", "reason": "not_rust"});
     }
     match index_workspace(home, host, root, None, false) {
@@ -1076,6 +1097,10 @@ mod tests {
                 rust_toolchain: rust,
                 github_workflows: rust,
                 git_repo: rust,
+                js_package: false,
+                js_lock: false,
+                js_tsconfig: false,
+                tsgo_locked: false,
             };
             let section = render_guidance_section(&stack);
             assert!(

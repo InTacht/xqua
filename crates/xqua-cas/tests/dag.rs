@@ -74,6 +74,7 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
             "xqua-build",
             "xqua-cas",
             "xqua-daemon",
+            "xqua-eco-js",
             "xqua-eco-rust",
             "xqua-engine",
             "xqua-fetch",
@@ -118,6 +119,7 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
             "serde_json",
             "syn",
             "xqua-cas",
+            "xqua-eco-js",
             "xqua-eco-rust",
             "xqua-git",
             "xqua-home",
@@ -131,6 +133,7 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
             "xqua-bridge",
             "xqua-build",
             "xqua-cas",
+            "xqua-eco-js",
             "xqua-eco-rust",
             "xqua-fetch",
             "xqua-home",
@@ -146,6 +149,7 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
         "xqua-bridge" => &[
             "xqua-build",
             "xqua-cas",
+            "xqua-eco-js",
             "xqua-eco-rust",
             "xqua-fetch",
             "xqua-home",
@@ -155,6 +159,17 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
             "serde_json",
             "sha2",
             "hex",
+        ],
+        // JS/TS ecosystem manifests, package-lock.json, tsconfig.json, and syntax outline.
+        "xqua-eco-js" => &[
+            "hex",
+            "serde",
+            "serde_json",
+            "semver",
+            "sha2",
+            "toml_edit",
+            "xqua-cas",
+            "xqua-os",
         ],
         // Rust ecosystem manifests, lockfiles, and the registry client.
         "xqua-eco-rust" => &[
@@ -173,6 +188,7 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
             "hex",
             "serde",
             "serde_json",
+            "xqua-eco-js",
             "xqua-eco-rust",
             "xqua-cas",
             "xqua-home",
@@ -555,6 +571,24 @@ fn test_dag_allowlist_rejects_new_edges() {
             )
             .is_err(),
             "xqua-eco-rust -> {forbidden} is refused"
+        );
+    }
+    // xqua-eco-js stays network-free, simulation-free, and decoupled from session/workspace.
+    for forbidden in [
+        "ureq",
+        "xqua-fetch",
+        "xqua-remote",
+        "xqua-os-sim",
+        "xqua-session",
+        "xqua-workspace",
+    ] {
+        assert!(
+            check_crate(
+                "xqua-eco-js",
+                &format!("[dependencies]\n{forbidden} = {{ workspace = true }}\n")
+            )
+            .is_err(),
+            "xqua-eco-js -> {forbidden} is refused"
         );
     }
 }

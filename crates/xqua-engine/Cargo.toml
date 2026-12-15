@@ -17,6 +17,7 @@ test-hooks = []
 xqua-bridge = { workspace = true }
 xqua-build = { workspace = true }
 xqua-cas = { workspace = true }
+xqua-eco-js = { workspace = true }
 xqua-eco-rust = { workspace = true }
 xqua-fetch = { workspace = true }
 xqua-home = { workspace = true }

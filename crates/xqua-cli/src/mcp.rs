@@ -254,7 +254,8 @@ impl CliMcpHandler {
                 &call_cwd,
                 explicit_cwd.is_some(),
             )?;
-            Ok(ToolOutcome::Ok { data: output.data })
+            let data = filter_intel_language(output.data, opt_str(args, "language").as_deref());
+            Ok(ToolOutcome::Ok { data })
         })())
     }
 
@@ -578,6 +579,23 @@ impl CliMcpHandler {
                     argv.push(mp_str.to_string());
                 }
             }
+            let eco = opt_str(args, "eco").or_else(|| {
+                opt_str(args, "language").and_then(|language| match language.as_str() {
+                    "rust" => Some("rust".to_string()),
+                    "js" | "ts" => Some("js".to_string()),
+                    _ => None,
+                })
+            });
+            let eco_filter = match eco.as_deref() {
+                Some("rust") => xqua_eco_js::EcosystemFilter::Rust,
+                Some("js") => xqua_eco_js::EcosystemFilter::Js,
+                Some("all") => xqua_eco_js::EcosystemFilter::All,
+                _ => xqua_eco_js::EcosystemFilter::Auto,
+            };
+            if let Some(eco) = &eco {
+                argv.push("--eco".to_string());
+                argv.push(eco.clone());
+            }
             argv.extend(extra_args);
             let cli = BridgeCli {
                 argv,
@@ -591,6 +609,8 @@ impl CliMcpHandler {
                 no_remote: false,
                 remote_require: false,
                 cwd: Some(call_cwd),
+                eco: eco_filter,
+                sandbox: None,
             };
             let (raw_data, exit) = build::run_bridge(&home, host, &cli)?;
             let home = home.renew_lock_deadline(host.clock.mono_ns());
@@ -625,6 +645,7 @@ impl CliMcpHandler {
                 check,
                 all,
                 sandbox: None,
+                eco: None,
                 json: true,
                 rustfmt_args: Vec::new(),
             };
@@ -1649,6 +1670,29 @@ fn read_cas_excerpt(cas: &Cas<'_>, blob_hex: &str, max_bytes: usize) -> Option<(
     let text = String::from_utf8_lossy(&bytes);
     let (prefix, omitted) = truncate_utf8(&text, max_bytes);
     Some((prefix.to_string(), omitted))
+}
+
+fn filter_intel_language(mut data: Value, language: Option<&str>) -> Value {
+    let Some(language) = language else {
+        return data;
+    };
+    let Some(map) = data.as_object_mut() else {
+        return data;
+    };
+    for key in [
+        "symbols",
+        "items",
+        "affected_targets",
+        "affected_check_targets",
+    ] {
+        if let Some(Value::Array(items)) = map.get_mut(key) {
+            items.retain(|item| match item.get("language").and_then(Value::as_str) {
+                Some(found) => found == language,
+                None => true,
+            });
+        }
+    }
+    data
 }
 
 fn opt_str(args: &BTreeMap<String, Value>, key: &str) -> Option<String> {
