@@ -296,6 +296,18 @@ pub struct CleanReport {
     /// `<home>/build/js/trash` entries reclaimed by `xqua clean --all`.
     #[serde(default)]
     pub js_trash: CleanAreaReport,
+    /// `<home>/build/py/dirs` entries reclaimed for this scope.
+    #[serde(default)]
+    pub py_dirs: CleanAreaReport,
+    /// `<home>/build/py/envs` trees reclaimed for this scope.
+    #[serde(default)]
+    pub py_envs: CleanAreaReport,
+    /// `<home>/build/py/store` and unreferenced `store/pypi` trees.
+    #[serde(default)]
+    pub py_store: CleanAreaReport,
+    /// `<home>/build/py/trash` entries reclaimed by `xqua clean --all`.
+    #[serde(default)]
+    pub py_trash: CleanAreaReport,
 }
 
 fn dir_mtime_ms(path: &Path) -> u64 {
@@ -535,6 +547,7 @@ pub fn clean(
     };
 
     clean_js(host, home, options, &mut report)?;
+    clean_py(host, home, options, &mut report)?;
 
     Ok(report)
 }
@@ -751,6 +764,250 @@ fn js_nm_dirs(home: &Home) -> PathBuf {
     home.path("build/js/nm")
 }
 
+/// Reclaim `build/py/dirs` and `build/py/envs`. `build/py/store` and
+/// `store/pypi` are reclaimed only by `--all`, and only when no rank-21
+/// `build/py/envs/locks` lock is busy. Busy rank 21 and 26 locks are skipped.
+fn clean_py(
+    host: &Host<'_>,
+    home: &Home,
+    options: &CleanOptions,
+    report: &mut CleanReport,
+) -> Result<()> {
+    let owners = crate::python::load_py_owners(home);
+    let keep_n = js_keep_n(options);
+    let mut dir_cands: Vec<(String, u64)> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for owner in &owners {
+        if !xqua_cas::hash::is_hex64(&owner.buildkey) || !py_in_scope(host, options, owner) {
+            continue;
+        }
+        seen.insert(owner.buildkey.clone());
+        dir_cands.push((owner.buildkey.clone(), owner.last_used_ms));
+    }
+    if matches!(options.scope, CleanScope::All) {
+        for (name, mtime) in hex_dir_names(&home.path("build/py/dirs")) {
+            if seen.insert(name.clone()) {
+                dir_cands.push((name, mtime));
+            }
+        }
+    }
+    dir_cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let owners_by_key: BTreeMap<&str, &crate::python::PyOwnerRecord> = owners
+        .iter()
+        .map(|owner| (owner.buildkey.as_str(), owner))
+        .collect();
+    let mut survive_env: BTreeSet<String> = owners
+        .iter()
+        .filter(|owner| !py_in_scope(host, options, owner))
+        .map(|owner| owner.env_key.clone())
+        .collect();
+    for (idx, (key, _)) in dir_cands.iter().enumerate() {
+        let owner = owners_by_key.get(key.as_str()).copied();
+        if idx < keep_n {
+            if let Some(owner) = owner {
+                survive_env.insert(owner.env_key.clone());
+            }
+            continue;
+        }
+        let outcome = reclaim_locked(
+            host,
+            Some(&crate::python::py_build_lock_path(home, key)),
+            &home.path("build/py/dirs").join(key),
+            options.dry_run,
+        )?;
+        if outcome.busy {
+            if let Some(owner) = owner {
+                survive_env.insert(owner.env_key.clone());
+            }
+        } else if !options.dry_run {
+            let _ = std::fs::remove_file(crate::python::py_owner_path(home, key));
+        }
+        account(&mut report.py_dirs, outcome);
+    }
+
+    let mut env_cands = hex_dir_names(&home.path("build/py/envs"));
+    if matches!(options.scope, CleanScope::Workspace { .. }) {
+        env_cands.retain(|(key, _)| !survive_env.contains(key));
+    }
+    for (idx, (key, _)) in env_cands.iter().enumerate() {
+        if idx < keep_n || survive_env.contains(key) {
+            continue;
+        }
+        let outcome = reclaim_locked(
+            host,
+            Some(&crate::python::py_env_lock_path(home, key)),
+            &home.path("build/py/envs").join(key),
+            options.dry_run,
+        )?;
+        account(&mut report.py_envs, outcome);
+    }
+
+    if matches!(options.scope, CleanScope::All) && !py_env_locks_busy(host, home)? {
+        let mut survive_pkg = BTreeSet::new();
+        for owner in &owners {
+            if survive_env.contains(&owner.env_key) {
+                survive_pkg.extend(owner.pkg_keys.iter().cloned());
+            }
+        }
+        // Rank 15 (`registry/locks/crate/pypi-*.lock`) is below rank 21.
+        // `py_env_locks_busy` has already dropped every env lock.
+        reclaim_pypi_store(host, home, &survive_pkg, keep_n, options.dry_run, report)?;
+        // Re-probe one env lock at a time and retain none of them. A second
+        // exclusive rank-21 lock aborts with `lock.order`, and rank 23 must
+        // not nest under a still-held rank-21 guard from this sweep.
+        if hold_py_env_locks(host, home)? {
+            let store_root = home.path("build/py/store");
+            for (idx, (key, _)) in hex_dir_names(&store_root).iter().enumerate() {
+                if idx < keep_n || survive_pkg.contains(key) {
+                    continue;
+                }
+                let outcome = reclaim_locked(
+                    host,
+                    Some(&crate::python::py_store_lock_path(home, key)),
+                    &store_root.join(key),
+                    options.dry_run,
+                )?;
+                account(&mut report.py_store, outcome);
+            }
+        } else {
+            report.py_store.skipped_busy += 1;
+        }
+    } else if matches!(options.scope, CleanScope::All) {
+        report.py_store.skipped_busy += 1;
+    }
+    if matches!(options.scope, CleanScope::All) {
+        let mut trash: Vec<(PathBuf, u64)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(home.path("build/py/trash")) {
+            for entry in entries.flatten() {
+                trash.push((entry.path(), dir_mtime_ms(&entry.path())));
+            }
+        }
+        trash.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (idx, (path, _)) in trash.iter().enumerate() {
+            if idx < keep_n {
+                continue;
+            }
+            let outcome = reclaim_locked(host, None, path, options.dry_run)?;
+            account(&mut report.py_trash, outcome);
+        }
+    }
+    Ok(())
+}
+
+fn py_in_scope(
+    host: &Host<'_>,
+    options: &CleanOptions,
+    owner: &crate::python::PyOwnerRecord,
+) -> bool {
+    match &options.scope {
+        CleanScope::All => true,
+        CleanScope::Workspace { checkout_id, root } => {
+            (!owner.checkout_id.is_empty() && owner.checkout_id == *checkout_id)
+                || roots_match(host, &owner.root, root)
+        }
+    }
+}
+
+fn py_env_lock_paths(home: &Home) -> Vec<PathBuf> {
+    let dir = home.path("build/py/envs/locks");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".lock") && name != ".lock" {
+                Some(entry.path())
+            } else {
+                None
+            }
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// True when any rank-21 `build/py/envs/locks/*.lock` is busy.
+///
+/// Each free lock is dropped before the next acquire. Two exclusive rank-21
+/// handles on this thread abort with `lock.order`.
+fn py_env_locks_busy(host: &Host<'_>, home: &Home) -> Result<bool> {
+    Ok(!hold_py_env_locks(host, home)?)
+}
+
+/// Try every env lock one at a time. Returns true when each one was free.
+///
+/// The guard is dropped before the next path is acquired, so this never
+/// holds two rank-21 locks, and it never returns a live guard. Callers that
+/// take rank 15 (`reclaim_pypi_store`) or rank 23 (`build/py/store/locks`)
+/// must run only after this returns.
+fn hold_py_env_locks(host: &Host<'_>, home: &Home) -> Result<bool> {
+    for path in py_env_lock_paths(home) {
+        match xqua_os::try_lock_with(host.fs, &path, LockMode::Exclusive)? {
+            Some(guard) => drop(guard),
+            None => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+fn reclaim_pypi_store(
+    host: &Host<'_>,
+    home: &Home,
+    survive_pkg: &BTreeSet<String>,
+    keep_n: usize,
+    dry_run: bool,
+    report: &mut CleanReport,
+) -> Result<()> {
+    let root = home.path("store/pypi");
+    let Ok(names) = std::fs::read_dir(&root) else {
+        return Ok(());
+    };
+    let mut pkgs = Vec::new();
+    for name in names.flatten() {
+        let Ok(versions) = std::fs::read_dir(name.path()) else {
+            continue;
+        };
+        for version in versions.flatten() {
+            let Ok(keys) = std::fs::read_dir(version.path()) else {
+                continue;
+            };
+            for key in keys.flatten() {
+                let pkg = key.file_name().to_string_lossy().into_owned();
+                if xqua_cas::hash::is_hex64(&pkg) {
+                    pkgs.push((pkg, key.path(), dir_mtime_ms(&key.path())));
+                }
+            }
+        }
+    }
+    pkgs.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    for (idx, (pkg, path, _)) in pkgs.iter().enumerate() {
+        if idx < keep_n || survive_pkg.contains(pkg) {
+            continue;
+        }
+        let record = xqua_fetch::pypi_record_path(home, pkg);
+        let lock = record_lock(home, &record);
+        let outcome = reclaim_locked(host, lock.as_deref(), path, dry_run)?;
+        if outcome.removed && !outcome.busy && !dry_run {
+            let _ = std::fs::remove_file(&record);
+        }
+        account(&mut report.py_store, outcome);
+    }
+    Ok(())
+}
+
+fn record_lock(home: &Home, record: &Path) -> Option<PathBuf> {
+    let bytes = std::fs::read(record).ok()?;
+    let record: xqua_fetch::PypiPackageRecord = serde_json::from_slice(&bytes).ok()?;
+    Some(xqua_fetch::pypi_pkg_lock(
+        home,
+        &record.name,
+        &record.version,
+        &record.filename,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use xqua_home::MapEnv;
@@ -919,5 +1176,56 @@ mod tests {
         assert!(!home.path("build/js/dirs").join(&build_b).exists());
         assert!(!home.path("build/js/store").join(&pkg).exists());
         assert!(!home.path("build/js/trash").join("old").exists());
+    }
+
+    #[test]
+    fn test_py_clean_two_env_locks_does_not_abort_lock_order() {
+        let dir = xqua_test_support::scratch("engine-gc-py-locks");
+        let host = Host::real();
+        let env = MapEnv::new().with_var("XQUA_HOME", dir.to_str().expect("utf8"));
+        let home = Home::resolve(&env, &host).expect("home");
+        home.ensure(&host).expect("ensure");
+        let locks = home.path("build/py/envs/locks");
+        std::fs::write(locks.join("env-a.lock"), b"").expect("lock a");
+        std::fs::write(locks.join("env-b.lock"), b"").expect("lock b");
+        std::fs::write(locks.join("env-c.lock"), b"").expect("lock c");
+        let pkg = "ab".repeat(32);
+        let store = home
+            .path("store/pypi")
+            .join("leftpad")
+            .join("1.0.0")
+            .join(&pkg);
+        std::fs::create_dir_all(&store).expect("pypi store");
+        std::fs::write(store.join("file"), b"wheel").expect("wheel");
+        let record = xqua_fetch::PypiPackageRecord {
+            v: 1,
+            pkg_key: pkg.clone(),
+            name: "leftpad".to_string(),
+            version: "1.0.0".to_string(),
+            filename: "leftpad-1.0.0-py3-none-any.whl".to_string(),
+            integrity: format!("sha256:{}", "cd".repeat(32)),
+            store_rel: format!("store/pypi/leftpad/1.0.0/{pkg}"),
+        };
+        let record_path = xqua_fetch::pypi_record_path(&home, &pkg);
+        std::fs::create_dir_all(record_path.parent().expect("records")).expect("records");
+        std::fs::write(record_path, serde_json::to_vec(&record).expect("record")).expect("write");
+        let py_store = home.path("build/py/store").join(&pkg);
+        std::fs::create_dir_all(&py_store).expect("py store");
+        std::fs::write(py_store.join("file"), b"pkg").expect("pkg");
+        let cas = Cas::new(&home, &host);
+        let report = clean(
+            &host,
+            &home,
+            &cas,
+            &CleanOptions {
+                scope: CleanScope::All,
+                keep_latest: Some(0),
+                dry_run: false,
+            },
+        )
+        .expect("clean_py with two rank-21 locks");
+        assert!(report.py_store.removed >= 1);
+        assert!(!store.exists());
+        assert!(!py_store.exists());
     }
 }

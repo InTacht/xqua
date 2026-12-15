@@ -21,6 +21,7 @@
 | `xqua-daemon` | Library + `xquad` binary | `#![forbid(unsafe_code)]` | Cross-platform auto-started idle-reaped scheduler daemon (`xquad`) with single-user IPC, per-session fairness, and live output streaming. |
 | `xqua-eco-rust` | Library | `#![forbid(unsafe_code)]` | Cargo workspace discovery, manifest scope, byte-identical `Cargo.lock` v3/v4 I/O, strict `xqua.lock`, and toolchain adoption/probe cache. |
 | `xqua-eco-js` | Library | `#![forbid(unsafe_code)]` | `package.json` / `package-lock.json` v2/v3 / `tsconfig.json` discovery, `[[toolchain.js]]` pins, and deterministic JS/TS syntax outlines. |
+| `xqua-eco-python` | Library | `#![forbid(unsafe_code)]` | `pyproject.toml` / `uv.lock` / `pylock.toml` discovery, `[[toolchain.python]]` pins, and a deterministic Python lexer. |
 | `xqua-fetch` | Library | `#![forbid(unsafe_code)]` | Sole crate permitted network access: sparse crates.io index client, verified tarball download, safe extraction into CAS trees, package records, and fetch roots. |
 | `xqua-bridge` | Library | Safe Rust | `--via cargo` compatibility bridge: plan/refusal checks, read-only vendor directory, per-checkout cargo build directory, GC, and receipts. |
 | `xqua-engine` | Library | `#![forbid(unsafe_code)]` | Native content-keyed build, test, and fix engine (`xqua build`, `check`, `test`, `clippy`, `fix`): unit graph, keys, capacity grants, jobserver FIFO, stat caches, shared output store, doctests, diagnostic parsing, transactional auto-fixes, and binary uplift. |
@@ -261,4 +262,4 @@ Additional rules:
 
 ## Planned Ecosystems (Not Yet Shipped)
 
-Rust (`xqua-eco-rust`, `xqua-fetch`, `xqua-bridge`, `xqua-engine`) is the sole shipped language ecosystem today. The underlying OS seam, BLAKE3 CAS, run journal, bare git mirrors, gated sessions, action scheduler, MCP protocol (`xqua-mcp`), and loop pack store (`xqua-loops`) are language-agnostic, and **TypeScript/JavaScript, Python, and Go** ecosystem crates plus multi-language `xqua-intel` frontends are planned atop the same core (none are shipped yet).
+Rust, TypeScript/JavaScript, and Python ship on the same OS seam, BLAKE3 CAS, run journal, bare git mirrors, gated sessions, action scheduler, MCP protocol (`xqua-mcp`), and loop pack store (`xqua-loops`). Go remains planned.

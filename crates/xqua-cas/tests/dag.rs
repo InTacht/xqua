@@ -75,6 +75,7 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
             "xqua-cas",
             "xqua-daemon",
             "xqua-eco-js",
+            "xqua-eco-python",
             "xqua-eco-rust",
             "xqua-engine",
             "xqua-fetch",
@@ -120,6 +121,7 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
             "syn",
             "xqua-cas",
             "xqua-eco-js",
+            "xqua-eco-python",
             "xqua-eco-rust",
             "xqua-git",
             "xqua-home",
@@ -134,6 +136,7 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
             "xqua-build",
             "xqua-cas",
             "xqua-eco-js",
+            "xqua-eco-python",
             "xqua-eco-rust",
             "xqua-fetch",
             "xqua-home",
@@ -171,6 +174,18 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
             "xqua-cas",
             "xqua-os",
         ],
+        // Python ecosystem manifests, uv.lock, pylock.toml, and syntax outline.
+        // Leaf: no ureq, fetch, remote, sim, session, workspace, or eco-js.
+        "xqua-eco-python" => &[
+            "hex",
+            "serde",
+            "serde_json",
+            "semver",
+            "sha2",
+            "toml_edit",
+            "xqua-cas",
+            "xqua-os",
+        ],
         // Rust ecosystem manifests, lockfiles, and the registry client.
         "xqua-eco-rust" => &[
             "toml_edit",
@@ -189,6 +204,7 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
             "serde",
             "serde_json",
             "xqua-eco-js",
+            "xqua-eco-python",
             "xqua-eco-rust",
             "xqua-cas",
             "xqua-home",
@@ -591,4 +607,31 @@ fn test_dag_allowlist_rejects_new_edges() {
             "xqua-eco-js -> {forbidden} is refused"
         );
     }
+    // xqua-eco-python is a leaf: network, fetch, session, workspace, and eco-js stay out.
+    for forbidden in [
+        "ureq",
+        "xqua-fetch",
+        "xqua-remote",
+        "xqua-os-sim",
+        "xqua-session",
+        "xqua-workspace",
+        "xqua-eco-js",
+    ] {
+        assert!(
+            check_crate(
+                "xqua-eco-python",
+                &format!("[dependencies]\n{forbidden} = {{ workspace = true }}\n")
+            )
+            .is_err(),
+            "xqua-eco-python -> {forbidden} is refused"
+        );
+    }
+    assert!(
+        check_crate(
+            "xqua-eco-python",
+            "[dependencies]\nhex = { workspace = true }\nserde = { workspace = true }\nserde_json = { workspace = true }\nsemver = { workspace = true }\nsha2 = { workspace = true }\ntoml_edit = { workspace = true }\nxqua-cas = { workspace = true }\nxqua-os = { workspace = true }\n"
+        )
+        .is_ok(),
+        "the allowed xqua-eco-python edges pass"
+    );
 }

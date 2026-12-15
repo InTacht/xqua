@@ -26,6 +26,7 @@ pub mod metadata;
 mod plan;
 mod profile;
 mod progress;
+pub mod python;
 mod quarantine;
 mod receipt;
 pub mod remote;
@@ -61,6 +62,11 @@ pub use plan::{
 };
 pub use progress::{
     ProgressLevel, ProgressMode, ProgressReporter, SyncProgressReporter, resolve_progress_level,
+};
+pub use python::{
+    PyMode, PyOwnerRecord, PyPrepared, PyReadPatch, PyReplayStamp, PyRun, PyRunOptions,
+    PyUnitReport, build_py, check_py, fetch_py, fmt_py, lint_py, prepare_py, py_source_digest,
+    py_stamp_replayable, run_py, run_py_script, test_py, verify_stored_read_patch,
 };
 pub use quarantine::{
     FlakeHistoryEvent, FlakeLedger, MAX_FAILING_NAMES, MAX_FLAKE_HISTORY_PER_SUITE,

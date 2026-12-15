@@ -102,7 +102,7 @@ pub struct BridgeCli {
     pub remote_require: bool,
     /// Explicit caller working directory override (used by `xqua mcp`).
     pub cwd: Option<PathBuf>,
-    /// `--eco <rust|js|all>`. `Auto` when omitted.
+    /// `--eco <rust|js|python|all>`. `Auto` when omitted.
     pub eco: EcosystemFilter,
     /// `--sandbox <auto|require|off>` override.
     pub sandbox: Option<SandboxMode>,
@@ -125,6 +125,20 @@ pub fn is_quiet_argv(argv: &[String]) -> bool {
 /// clap sees it. `None` hands the argv to clap (any other command, `--help`,
 /// or a non-UTF-8 argument).
 pub fn split_argv(raw: &[OsString]) -> Option<BridgeCli> {
+    split_argv_inner(raw, false)
+}
+
+/// `xqua run --eco python` is a Python engine command, not the scheduler action runner.
+pub fn split_python_run(raw: &[OsString]) -> Option<BridgeCli> {
+    let cli = split_argv_inner(raw, true)?;
+    if cli.argv.get(1).map(String::as_str) == Some("run") && cli.eco == EcosystemFilter::Python {
+        Some(cli)
+    } else {
+        None
+    }
+}
+
+fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
     let raw: Vec<String> = raw
         .iter()
         .map(|arg| arg.to_str().map(str::to_string))
@@ -147,7 +161,13 @@ pub fn split_argv(raw: &[OsString]) -> Option<BridgeCli> {
     };
     while index < raw.len() && take_timeout(&raw, &mut index, &mut lock_timeout)? {}
     let sub = raw.get(index)?;
-    xqua_bridge::Sub::parse(sub)?;
+    if sub == "run" {
+        if !allow_run {
+            return None;
+        }
+    } else {
+        xqua_bridge::Sub::parse(sub)?;
+    }
     let mut argv = vec!["xqua".to_string(), sub.clone()];
     let mut input = None;
     let mut json = false;
@@ -282,7 +302,7 @@ pub fn split_argv(raw: &[OsString]) -> Option<BridgeCli> {
                         None if parse_error.is_none() => {
                             parse_error = Some((
                                 "eco.unsupported_flag",
-                                "eco must be rust, js, or all".to_string(),
+                                "eco must be rust, js, python, or all".to_string(),
                             ));
                         }
                         None => {}
@@ -293,7 +313,7 @@ pub fn split_argv(raw: &[OsString]) -> Option<BridgeCli> {
                     if parse_error.is_none() {
                         parse_error = Some((
                             "eco.unsupported_flag",
-                            "--eco requires rust, js, or all".to_string(),
+                            "--eco requires rust, js, python, or all".to_string(),
                         ));
                     }
                     index += 1;
@@ -305,7 +325,7 @@ pub fn split_argv(raw: &[OsString]) -> Option<BridgeCli> {
                 None if parse_error.is_none() => {
                     parse_error = Some((
                         "eco.unsupported_flag",
-                        "eco must be rust, js, or all".to_string(),
+                        "eco must be rust, js, python, or all".to_string(),
                     ));
                 }
                 None => {}
@@ -375,6 +395,7 @@ fn parse_eco_filter(value: &str) -> Option<EcosystemFilter> {
     match value {
         "rust" => Some(EcosystemFilter::Rust),
         "js" => Some(EcosystemFilter::Js),
+        "python" => Some(EcosystemFilter::Python),
         "all" => Some(EcosystemFilter::All),
         _ => None,
     }
@@ -811,6 +832,7 @@ pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Valu
     match classify_eco(home, host, cli)? {
         EcoClass::Rust => {}
         EcoClass::Js => return run_js_bridge(home, host, cli),
+        EcoClass::Python => return run_py_bridge(home, host, cli),
         EcoClass::Polyglot => return run_polyglot_bridge(home, host, cli),
     }
     run_rust_bridge(home, host, cli, true)
@@ -897,6 +919,7 @@ fn run_rust_bridge(
 enum EcoClass {
     Rust,
     Js,
+    Python,
     Polyglot,
 }
 
@@ -917,27 +940,43 @@ fn classify_eco(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<EcoClas
         Err(err) => return Err(err),
     };
     if sub == "rustc" {
-        if cli.eco == EcosystemFilter::Js || detected.kind == EcosystemKind::Js {
+        if cli.eco == EcosystemFilter::Js
+            || cli.eco == EcosystemFilter::Python
+            || detected.kind == EcosystemKind::Js
+            || detected.kind == EcosystemKind::Python
+        {
             return Err(Error::usage(
                 "eco.unsupported_flag",
-                "xqua rustc is not supported on a JavaScript/TypeScript target",
+                "xqua rustc is not supported on a JavaScript/TypeScript or Python target",
             ));
         }
         return Ok(EcoClass::Rust);
     }
     let via_cargo = argv_has_via_cargo(&cli.argv);
-    if via_cargo && (cli.eco == EcosystemFilter::Js || detected.kind == EcosystemKind::Js) {
+    if via_cargo
+        && (cli.eco == EcosystemFilter::Js
+            || cli.eco == EcosystemFilter::Python
+            || detected.kind == EcosystemKind::Js
+            || detected.kind == EcosystemKind::Python)
+    {
         return Err(Error::usage(
             "eco.unsupported_flag",
-            "--via cargo is not supported on a JavaScript/TypeScript target",
+            "--via cargo is not supported on a JavaScript/TypeScript or Python target",
         ));
     }
+    xqua_eco_js::detect::check_py_lock_supported(&detected)?;
     match cli.eco {
         EcosystemFilter::Rust => {
             if detected.kind == EcosystemKind::Js {
                 return Err(Error::operational(
                     "eco.not_workspace",
                     "workspace is JavaScript/TypeScript only",
+                ));
+            }
+            if detected.kind == EcosystemKind::Python {
+                return Err(Error::operational(
+                    "eco.not_workspace",
+                    "workspace is Python only",
                 ));
             }
             Ok(EcoClass::Rust)
@@ -954,11 +993,23 @@ fn classify_eco(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<EcoClas
             }
             Ok(EcoClass::Js)
         }
+        EcosystemFilter::Python => {
+            if !workspace_has_python(&detected) {
+                return Err(Error::operational(
+                    "eco.not_workspace",
+                    "workspace has no pyproject.toml, uv.lock, or pylock.toml",
+                ));
+            }
+            Ok(EcoClass::Python)
+        }
         EcosystemFilter::Auto | EcosystemFilter::All => match detected.kind {
             EcosystemKind::Rust => Ok(EcoClass::Rust),
             EcosystemKind::Js => Ok(EcoClass::Js),
+            EcosystemKind::Python => Ok(EcoClass::Python),
             EcosystemKind::Polyglot => {
-                if manifest_selects_js(manifest.as_deref()) {
+                if manifest_selects_py(manifest.as_deref()) {
+                    Ok(EcoClass::Python)
+                } else if manifest_selects_js(manifest.as_deref()) {
                     Ok(EcoClass::Js)
                 } else if manifest_selects_rust(manifest.as_deref()) || via_cargo {
                     Ok(EcoClass::Rust)
@@ -968,6 +1019,13 @@ fn classify_eco(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<EcoClas
             }
         },
     }
+}
+
+fn workspace_has_python(detected: &xqua_eco_js::DetectedWorkspace) -> bool {
+    detected.py_manifest.is_some()
+        || detected.py_lock.is_some()
+        || !detected.py_projects.is_empty()
+        || !detected.unsupported_py_locks.is_empty()
 }
 
 fn manifest_selects_js(path: Option<&Path>) -> bool {
@@ -980,6 +1038,13 @@ fn manifest_selects_js(path: Option<&Path>) -> bool {
 
 fn manifest_selects_rust(path: Option<&Path>) -> bool {
     path.and_then(|p| p.file_name()).and_then(|s| s.to_str()) == Some("Cargo.toml")
+}
+
+fn manifest_selects_py(path: Option<&Path>) -> bool {
+    let Some(name) = path.and_then(|p| p.file_name()).and_then(|s| s.to_str()) else {
+        return false;
+    };
+    matches!(name, "pyproject.toml" | "uv.lock" | "pylock.toml")
 }
 
 fn argv_has_via_cargo(argv: &[String]) -> bool {
@@ -1171,24 +1236,100 @@ fn js_mode_from_sub(sub: &str) -> Result<xqua_engine::js::JsMode> {
 }
 
 fn run_polyglot_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Value, i32)> {
-    let (rust_data, rust_exit) = run_rust_bridge(home, host, cli, false)?;
-    let (js_data, js_exit) = run_js_bridge_inner(home, host, cli, false)?;
-    let exit = if rust_exit != 0 { rust_exit } else { js_exit };
     let cwd = effective_cwd(cli)?;
+    let manifest = argv_flag_path(&cli.argv, "--manifest-path");
     let context = resolve_context(home, host, cli.input.as_deref(), &cwd)?;
+    let ceiling = context.session.as_ref().map(|_| context.worktree.clone());
+    let detected = discover_workspace(host, &cwd, ceiling.as_deref(), manifest.as_deref())?;
+    let has_rust = detected.cargo_manifest.is_some();
+    let has_js = detected.js_manifest.is_some()
+        || detected.js_lock.is_some()
+        || !detected.tsconfigs.is_empty();
+    let has_py = workspace_has_python(&detected);
+    let mut exit = 0i32;
+    let mut rust_data = Value::Null;
+    let mut rust_exit = 0i32;
+    let mut js_data = Value::Null;
+    let mut js_exit = 0i32;
+    let mut py_data = Value::Null;
+    let mut py_exit = 0i32;
+    let mut diagnostics = Vec::new();
+    let mut tests = Vec::new();
+    let mut artifacts = Vec::new();
+    if has_rust {
+        let (data, code) = run_rust_bridge(home, host, cli, false)?;
+        rust_exit = code;
+        if exit == 0 {
+            exit = code;
+        }
+        diagnostics.push(data.get("diagnostics").cloned().unwrap_or(Value::Null));
+        tests.push(data.get("tests").cloned().unwrap_or(Value::Null));
+        artifacts.push(data.get("artifacts").cloned().unwrap_or(Value::Null));
+        rust_data = data;
+    }
+    if has_js {
+        let (data, code) = run_js_bridge_inner(home, host, cli, false)?;
+        js_exit = code;
+        if exit == 0 {
+            exit = code;
+        }
+        diagnostics.push(data.get("diagnostics").cloned().unwrap_or(Value::Null));
+        tests.push(data.get("tests").cloned().unwrap_or(Value::Null));
+        artifacts.push(data.get("artifacts").cloned().unwrap_or(Value::Null));
+        js_data = data;
+    }
+    if has_py {
+        let (data, code) = run_py_bridge_inner(home, host, cli, false)?;
+        py_exit = code;
+        if exit == 0 {
+            exit = code;
+        }
+        diagnostics.push(data.get("diagnostics").cloned().unwrap_or(Value::Null));
+        tests.push(data.get("tests").cloned().unwrap_or(Value::Null));
+        artifacts.push(data.get("artifacts").cloned().unwrap_or(Value::Null));
+        py_data = data;
+    }
     let started = host.clock.wall_ms();
-    let diagnostics = json!([
-        rust_data.get("diagnostics").cloned().unwrap_or(Value::Null),
-        js_data.get("diagnostics").cloned().unwrap_or(Value::Null),
-    ]);
-    let tests = json!([
-        rust_data.get("tests").cloned().unwrap_or(Value::Null),
-        js_data.get("tests").cloned().unwrap_or(Value::Null),
-    ]);
-    let artifacts = json!([
-        rust_data.get("artifacts").cloned().unwrap_or(Value::Null),
-        js_data.get("artifacts").cloned().unwrap_or(Value::Null),
-    ]);
+    let diagnostics = Value::Array(diagnostics);
+    let tests = Value::Array(tests);
+    let artifacts = Value::Array(artifacts);
+    let mut phase = serde_json::Map::new();
+    phase.insert("ecosystem".to_string(), json!("polyglot"));
+    phase.insert("diagnostics".to_string(), diagnostics.clone());
+    phase.insert("tests".to_string(), tests.clone());
+    phase.insert("artifacts".to_string(), artifacts.clone());
+    if has_rust {
+        phase.insert(
+            "rust".to_string(),
+            json!({
+                "exit": rust_exit,
+                "evidence": rust_data.get("evidence").cloned().unwrap_or(Value::Null),
+                "state": rust_data.get("state").cloned().unwrap_or(Value::Null),
+            }),
+        );
+    }
+    if has_js {
+        phase.insert(
+            "js".to_string(),
+            json!({
+                "exit": js_exit,
+                "buildkey": js_data.get("buildkey").cloned().unwrap_or(Value::Null),
+                "nm_key": js_data.get("nm_key").cloned().unwrap_or(Value::Null),
+                "network": false,
+            }),
+        );
+    }
+    if has_py {
+        phase.insert(
+            "python".to_string(),
+            json!({
+                "exit": py_exit,
+                "buildkey": py_data.get("buildkey").cloned().unwrap_or(Value::Null),
+                "env_key": py_data.get("env_key").cloned().unwrap_or(Value::Null),
+                "network": false,
+            }),
+        );
+    }
     let body = xqua_record::EvidenceBody {
         v: 1,
         kind: "action".to_string(),
@@ -1204,37 +1345,27 @@ fn run_polyglot_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<
         exit,
         started_at: started,
         ended_at: host.clock.wall_ms(),
-        body: json!({
-            "ecosystem": "polyglot",
-            "diagnostics": diagnostics,
-            "tests": tests,
-            "artifacts": artifacts,
-            "rust": {
-                "exit": rust_exit,
-                "evidence": rust_data.get("evidence").cloned().unwrap_or(Value::Null),
-                "state": rust_data.get("state").cloned().unwrap_or(Value::Null),
-            },
-            "js": {
-                "exit": js_exit,
-                "buildkey": js_data.get("buildkey").cloned().unwrap_or(Value::Null),
-                "nm_key": js_data.get("nm_key").cloned().unwrap_or(Value::Null),
-                "network": false,
-            },
-        }),
+        body: Value::Object(phase),
         proof: None,
     };
     let evidence = xqua_record::EvidenceLog::new(home, host).append(body)?.id;
-    let data = json!({
-        "ecosystem": "polyglot",
-        "exit": exit,
-        "evidence": evidence,
-        "diagnostics": diagnostics,
-        "tests": tests,
-        "artifacts": artifacts,
-        "rust": rust_data,
-        "js": js_data,
-    });
-    Ok((data, exit))
+    let mut data = serde_json::Map::new();
+    data.insert("ecosystem".to_string(), json!("polyglot"));
+    data.insert("exit".to_string(), json!(exit));
+    data.insert("evidence".to_string(), json!(evidence));
+    data.insert("diagnostics".to_string(), diagnostics);
+    data.insert("tests".to_string(), tests);
+    data.insert("artifacts".to_string(), artifacts);
+    if has_rust {
+        data.insert("rust".to_string(), rust_data);
+    }
+    if has_js {
+        data.insert("js".to_string(), js_data);
+    }
+    if has_py {
+        data.insert("python".to_string(), py_data);
+    }
+    Ok((Value::Object(data), exit))
 }
 
 fn run_js_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Value, i32)> {
@@ -1496,6 +1627,299 @@ fn run_js_bridge_inner(
         "nondet_probes": nondet_probes,
         "read_patch_status": read_patch_status,
         "sandbox": sandbox.as_str(),
+    });
+    Ok((data, unit_exit))
+}
+
+fn py_mode_from_sub(sub: &str) -> Result<xqua_engine::PyMode> {
+    match sub {
+        "check" => Ok(xqua_engine::PyMode::Check),
+        "lint" | "clippy" => Ok(xqua_engine::PyMode::Lint),
+        "fmt" => Ok(xqua_engine::PyMode::Fmt),
+        "test" => Ok(xqua_engine::PyMode::Test),
+        "build" => Ok(xqua_engine::PyMode::Build),
+        "run" => Ok(xqua_engine::PyMode::Run),
+        "rustc" => Err(Error::usage(
+            "eco.unsupported_flag",
+            "xqua rustc is not supported on a Python target",
+        )),
+        other => Err(Error::usage(
+            "eco.unsupported_flag",
+            format!("`{other}` is not a Python build command"),
+        )),
+    }
+}
+
+fn trailing_argv(argv: &[String]) -> Vec<String> {
+    argv.iter()
+        .position(|token| token == "--")
+        .map(|index| argv[index + 1..].to_vec())
+        .unwrap_or_default()
+}
+
+/// Replay gate for `build/py/dirs/<buildkey>/cli-replay.json`.
+///
+/// The digest is `xqua/py-source/v1`. A `verified` stamp is replayed only when
+/// [`xqua_engine::verify_stored_read_patch`] still reports fresh.
+fn py_stamp_replayable(
+    stamp: &xqua_engine::PyReplayStamp,
+    cas: &Cas<'_>,
+    worktree: &Path,
+    source_digest: &str,
+    expected: &xqua_engine::PyReplayStamp,
+) -> bool {
+    if source_digest.is_empty() {
+        return false;
+    }
+    xqua_engine::py_stamp_replayable(stamp, cas, worktree, source_digest, expected)
+}
+
+fn run_py_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Value, i32)> {
+    run_py_bridge_inner(home, host, cli, true)
+}
+
+fn run_py_bridge_inner(
+    home: &Home,
+    host: &Host<'_>,
+    cli: &BridgeCli,
+    seal: bool,
+) -> Result<(Value, i32)> {
+    if argv_has_via_cargo(&cli.argv) {
+        return Err(Error::usage(
+            "eco.unsupported_flag",
+            "--via cargo is not supported on a Python target",
+        ));
+    }
+    let sub = cli.argv.get(1).map(String::as_str).unwrap_or("");
+    let mode = py_mode_from_sub(sub)?;
+    let cwd = effective_cwd(cli)?;
+    let manifest = argv_flag_path(&cli.argv, "--manifest-path");
+    let context = resolve_context(home, host, cli.input.as_deref(), &cwd)?;
+    let detected = discover_workspace(
+        host,
+        &cwd,
+        context.session.as_ref().map(|_| context.worktree.as_path()),
+        manifest.as_deref(),
+    )?;
+    xqua_eco_js::detect::check_py_lock_supported(&detected)?;
+    if cli.affected {
+        let request = xqua_intel::ImpactRequest {
+            base_ref: cli.base.clone(),
+            session_base_commit: session_base_commit(&context),
+            ..xqua_intel::ImpactRequest::default()
+        };
+        if let Ok(impact) = xqua_intel::compute_impact(home, host, &cwd, &request) {
+            let widened = impact.widened == xqua_intel::WideningScope::Workspace;
+            let selected = match mode {
+                xqua_engine::PyMode::Test => !impact.affected_targets.is_empty(),
+                xqua_engine::PyMode::Check | xqua_engine::PyMode::Lint => {
+                    !impact.affected_check_packages.is_empty()
+                        || !impact.affected_check_targets.is_empty()
+                }
+                xqua_engine::PyMode::Build
+                | xqua_engine::PyMode::Fmt
+                | xqua_engine::PyMode::Run => true,
+            };
+            if !widened && !selected {
+                let data = json!({
+                    "ecosystem": "python",
+                    "engine": "python",
+                    "exit": 0,
+                    "replayed": false,
+                    "skipped": "affected",
+                    "widened": impact.widened.as_str(),
+                    "diagnostics": [],
+                    "tests": [],
+                    "artifacts": [],
+                    "network": false,
+                });
+                return Ok((data, 0));
+            }
+        }
+    }
+    let config = home.config(host)?;
+    let sandbox = cli.sandbox.unwrap_or(config.build_sandbox);
+    let read_patch = cli.read_patch.unwrap_or(config.build_read_patch);
+    let mut options = xqua_engine::PyRunOptions::new(mode, &cwd);
+    options.manifest_path = manifest.clone().or(detected.py_manifest.clone());
+    options.sandbox = sandbox;
+    options.read_patch = read_patch;
+    options.extra_args = trailing_argv(&cli.argv);
+    options.check = mode == xqua_engine::PyMode::Fmt
+        && cli
+            .argv
+            .iter()
+            .take_while(|token| *token != "--")
+            .any(|token| token == "--check");
+    options.offline = true;
+    if let Ok(exe) = std::env::current_exe() {
+        options.supervisor = Some(exe);
+    }
+    let cas = xqua_cas::Cas::new(home, host);
+    let prepared = xqua_engine::prepare_py(host, home, &cas, &options)?;
+    let buildkey = prepared.buildkey().to_string();
+    let env_key = prepared.env_key().to_string();
+    let network = prepared.sandbox_policy().network;
+    let tool_binary_hash = prepared.tool_binary_hash().to_string();
+    let python_binary_hash = prepared.python_binary_hash().to_string();
+    let argv = prepared.argv().to_vec();
+    let manifest_rel = prepared.manifest_rel().to_string();
+    let worktree_label = prepared.worktree_label();
+    let worktree = PathBuf::from(&worktree_label);
+    let source_digest = xqua_engine::py_source_digest(host, Path::new(&worktree_label))
+        .or_else(|_| xqua_engine::py_source_digest(host, &cwd))
+        .unwrap_or_default();
+    let expected = xqua_engine::PyReplayStamp {
+        exit: 0,
+        tool_binary_hash: tool_binary_hash.clone(),
+        python_binary_hash: python_binary_hash.clone(),
+        env_key: env_key.clone(),
+        mode: mode.as_str().to_string(),
+        sandbox_mode: sandbox.as_str().to_string(),
+        read_patch_mode: read_patch.as_str().to_string(),
+        argv: argv.clone(),
+        manifest_rel: manifest_rel.clone(),
+        worktree: worktree_label.clone(),
+        source_digest: source_digest.clone(),
+        read_patch_status: String::new(),
+        read_patch_blob: String::new(),
+    };
+    let stamp_path = home
+        .path("build/py/dirs")
+        .join(&buildkey)
+        .join("cli-replay.json");
+    let stored = host
+        .fs
+        .read(&stamp_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<xqua_engine::PyReplayStamp>(&bytes).ok());
+    let replay_stamp = stored
+        .filter(|stamp| py_stamp_replayable(stamp, &cas, &worktree, &source_digest, &expected));
+    let (unit_exit, diagnostics, tests, read_patch_status, from_replay) =
+        if let Some(stamp) = replay_stamp {
+            (
+                0,
+                json!([]),
+                json!([]),
+                stamp.read_patch_status.clone(),
+                true,
+            )
+        } else {
+            let unit = prepared.execute(host)?;
+            let diagnostics = json!(unit.diagnostics);
+            let tests = if mode == xqua_engine::PyMode::Test {
+                json!(xqua_build::parse_pytest_failures(
+                    xqua_build::PyTestRunner::Pytest,
+                    &unit.stdout,
+                    &unit.stderr,
+                ))
+            } else {
+                json!([])
+            };
+            let read_patch_blob =
+                if unit.read_patch_status == "verified" && !unit.read_patch_canon.is_empty() {
+                    cas.put_blob(unit.read_patch_canon.as_bytes())
+                        .map(|key| key.as_str().to_string())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+            let stamp_ok = unit.exit_code == 0
+                && !source_digest.is_empty()
+                && (unit.read_patch_status != "verified" || !read_patch_blob.is_empty());
+            let payload = xqua_engine::PyReplayStamp {
+                exit: unit.exit_code,
+                tool_binary_hash: tool_binary_hash.clone(),
+                python_binary_hash: python_binary_hash.clone(),
+                env_key: env_key.clone(),
+                mode: mode.as_str().to_string(),
+                sandbox_mode: sandbox.as_str().to_string(),
+                read_patch_mode: read_patch.as_str().to_string(),
+                argv: argv.clone(),
+                manifest_rel: manifest_rel.clone(),
+                worktree: worktree_label.clone(),
+                source_digest: source_digest.clone(),
+                read_patch_status: unit.read_patch_status.clone(),
+                read_patch_blob,
+            };
+            if stamp_ok && let Ok(bytes) = serde_json::to_vec(&payload) {
+                if let Some(parent) = stamp_path.parent() {
+                    let _ = host.fs.create_dir_all(parent);
+                }
+                let _ = xqua_os::atomic_write(
+                    host.fs,
+                    &home.cas_tmp(),
+                    &stamp_path,
+                    &bytes,
+                    xqua_os::FileMode::Private,
+                );
+            }
+            (
+                unit.exit_code,
+                diagnostics,
+                tests,
+                unit.read_patch_status,
+                false,
+            )
+        };
+    drop(prepared);
+    let started = host.clock.wall_ms();
+    let evidence = if seal {
+        let body = xqua_record::EvidenceBody {
+            v: 1,
+            kind: "action".to_string(),
+            actor: actor_for(&context),
+            subject: subject_for(&context),
+            command: xqua_record::CommandSpec {
+                tool: "xqua".to_string(),
+                argv: cli.argv.clone(),
+                cwd: ".".to_string(),
+            },
+            inputs: json!({"env_key": env_key}),
+            outputs: json!([]),
+            exit: unit_exit,
+            started_at: started,
+            ended_at: host.clock.wall_ms(),
+            body: json!({
+                "ecosystem": "python",
+                "diagnostics": diagnostics,
+                "tests": tests,
+                "artifacts": [],
+                "python": {
+                    "exit": unit_exit,
+                    "buildkey": buildkey,
+                    "env_key": env_key,
+                    "network": network,
+                    "source_digest": source_digest,
+                },
+            }),
+            proof: None,
+        };
+        xqua_record::EvidenceLog::new(home, host).append(body)?.id
+    } else {
+        String::new()
+    };
+    let data = json!({
+        "ecosystem": "python",
+        "engine": "python",
+        "exit": unit_exit,
+        "evidence": evidence,
+        "replayed": from_replay,
+        "buildkey": buildkey,
+        "env_key": env_key,
+        "network": network,
+        "diagnostics": diagnostics,
+        "tests": tests,
+        "artifacts": [],
+        "read_patch_status": read_patch_status,
+        "sandbox": sandbox.as_str(),
+        "tool_binary_hash": tool_binary_hash,
+        "python_binary_hash": python_binary_hash,
+        "argv": argv,
+        "manifest_rel": manifest_rel,
+        "worktree": worktree_label,
+        "source_digest": source_digest,
+        "mode": mode.as_str(),
     });
     Ok((data, unit_exit))
 }

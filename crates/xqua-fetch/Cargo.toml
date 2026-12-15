@@ -14,6 +14,7 @@ xqua-os = { workspace = true }
 xqua-home = { workspace = true }
 xqua-cas = { workspace = true }
 xqua-eco-js = { workspace = true }
+xqua-eco-python = { workspace = true }
 xqua-eco-rust = { workspace = true }
 ureq = { workspace = true }
 flate2 = { workspace = true }

@@ -17,6 +17,7 @@ use crate::{
     parse_js::{
         is_js_ts_path, parse_js_file_bytes, symlink_js_file_index, too_large_js_file_index,
     },
+    py_index::{is_py_path, parse_py_file_bytes, symlink_py_file_index, too_large_py_file_index},
     store::{self, BaseLoad},
     tree_fs::GitTreeFs,
 };
@@ -74,7 +75,7 @@ pub fn resolve_workspace_git(
 
 /// Result of building a commit's [`BaseIndexPayload`] purely from `GitTreeFs` (R2).
 pub enum CommitPayloadOutcome {
-    Built(BaseIndexPayload),
+    Built(Box<BaseIndexPayload>),
     FileCapExceeded,
 }
 
@@ -107,7 +108,7 @@ pub fn build_commit_payload(
         let is_cfg = is_repo_or_ws_config(&entry.path, ws_rel.as_deref());
         let is_ws_src = ws_rel
             .as_deref()
-            .is_some_and(|p| p.ends_with(".rs") || is_js_ts_path(p));
+            .is_some_and(|p| p.ends_with(".rs") || is_js_ts_path(p) || is_py_path(p));
 
         if is_ws_src {
             ws_source_entries.push((entry, ws_rel.expect("checked")));
@@ -153,6 +154,8 @@ pub fn build_commit_payload(
             // R7: git symlink blob is never parsed as source.
             let fidx = if ws_rel.ends_with(".rs") {
                 symlink_file_index(entry.oid.as_bytes())
+            } else if is_py_path(&ws_rel) {
+                symlink_py_file_index(&ws_rel, entry.oid.as_bytes()).file
             } else {
                 symlink_js_file_index(&ws_rel, entry.oid.as_bytes())
             };
@@ -162,6 +165,8 @@ pub fn build_commit_payload(
         if let Some(bytes) = blobs_by_repo_path.get(&entry.path) {
             let parsed = if ws_rel.ends_with(".rs") {
                 parse_rust_bytes(&ws_rel, bytes, config.intel_max_file_bytes)
+            } else if is_py_path(&ws_rel) {
+                parse_py_file_bytes(&ws_rel, bytes, config.intel_max_file_bytes).file
             } else {
                 parse_js_file_bytes(&ws_rel, bytes, config.intel_max_file_bytes)
             };
@@ -173,7 +178,7 @@ pub fn build_commit_payload(
     let tree_fs = GitTreeFs::from_tree(repo_root, &entries, blobs_by_repo_path);
     let tree_host = Host::new(&tree_fs, host.clock, host.fp);
     let payload = graph::build_payload_from_fs(&tree_host, ws_root, files)?;
-    Ok(CommitPayloadOutcome::Built(payload))
+    Ok(CommitPayloadOutcome::Built(Box::new(payload)))
 }
 
 /// Load or build a commit's cached [`BaseIndexFile`] via `store` + `GitTreeFs`.
@@ -210,7 +215,7 @@ pub fn load_commit_index(
             config,
             fail_on_file_cap,
         )? {
-            CommitPayloadOutcome::Built(payload) => Ok(payload),
+            CommitPayloadOutcome::Built(payload) => Ok(*payload),
             CommitPayloadOutcome::FileCapExceeded => {
                 cap_exceeded = true;
                 Err(Error::operational(
@@ -337,7 +342,7 @@ pub fn load_effective_workspace(
         let Some(ws_rel) = repo_path_to_workspace_rel(&entry.path, &ws_git.workspace_rel) else {
             continue;
         };
-        if is_js_or_workspace_manifest_path(&ws_rel) {
+        if is_js_or_workspace_manifest_path(&ws_rel) || is_py_config_path(&ws_rel) {
             need_manifest_reload = true;
             continue;
         }
@@ -345,8 +350,11 @@ pub fn load_effective_workspace(
         if entry.status != DiffStatus::Deleted && is_worktree_symlink(host, &abs) {
             worktree_symlinks.insert(ws_rel.clone());
         }
-        if !ws_rel.ends_with(".rs") && !is_js_ts_path(&ws_rel) {
+        if !ws_rel.ends_with(".rs") && !is_js_ts_path(&ws_rel) && !is_py_path(&ws_rel) {
             continue;
+        }
+        if is_py_path(&ws_rel) {
+            need_manifest_reload = true;
         }
         match entry.status {
             DiffStatus::Deleted => {
@@ -577,6 +585,23 @@ fn is_in_node_modules(path: &str) -> bool {
         || clean.contains("/node_modules/")
 }
 
+fn is_py_config_path(path: &str) -> bool {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    matches!(
+        base,
+        "pyproject.toml"
+            | "uv.lock"
+            | "pylock.toml"
+            | "setup.cfg"
+            | "tox.ini"
+            | "pytest.ini"
+            | "ruff.toml"
+            | ".ruff.toml"
+            | "pyrightconfig.json"
+            | "mypy.ini"
+    )
+}
+
 fn is_js_or_workspace_manifest_path(path: &str) -> bool {
     let base = path.rsplit('/').next().unwrap_or(path);
     base == "package.json"
@@ -600,9 +625,12 @@ fn read_and_parse_worktree_source(
     config: &Config,
 ) -> FileIndex {
     let is_rs = ws_rel.ends_with(".rs");
+    let is_py = is_py_path(ws_rel);
     if is_worktree_symlink(host, abs) {
         return if is_rs {
             symlink_file_index(ws_rel.as_bytes())
+        } else if is_py {
+            symlink_py_file_index(ws_rel, ws_rel.as_bytes()).file
         } else {
             symlink_js_file_index(ws_rel, ws_rel.as_bytes())
         };
@@ -612,6 +640,8 @@ fn read_and_parse_worktree_source(
     {
         return if is_rs {
             too_large_file_index(&meta.len.to_le_bytes())
+        } else if is_py {
+            too_large_py_file_index(ws_rel, &meta.len.to_le_bytes()).file
         } else {
             too_large_js_file_index(ws_rel, &meta.len.to_le_bytes())
         };
@@ -620,6 +650,8 @@ fn read_and_parse_worktree_source(
         Ok(bytes) => {
             if is_rs {
                 parse_rust_bytes(ws_rel, &bytes, config.intel_max_file_bytes)
+            } else if is_py {
+                parse_py_file_bytes(ws_rel, &bytes, config.intel_max_file_bytes).file
             } else {
                 parse_js_file_bytes(ws_rel, &bytes, config.intel_max_file_bytes)
             }
@@ -627,6 +659,8 @@ fn read_and_parse_worktree_source(
         Err(_) => {
             if is_rs {
                 parse_rust_bytes(ws_rel, &[], config.intel_max_file_bytes)
+            } else if is_py {
+                parse_py_file_bytes(ws_rel, &[], config.intel_max_file_bytes).file
             } else {
                 parse_js_file_bytes(ws_rel, &[], config.intel_max_file_bytes)
             }
@@ -651,7 +685,19 @@ fn scan_worktree_source_files(
             continue;
         };
         for entry in entries {
-            if entry.name == ".git" || entry.name == "target" || entry.name == "node_modules" {
+            if matches!(
+                entry.name.as_str(),
+                ".git"
+                    | "target"
+                    | "node_modules"
+                    | ".venv"
+                    | "venv"
+                    | "__pycache__"
+                    | ".pytest_cache"
+                    | ".mypy_cache"
+                    | ".ruff_cache"
+            ) || (dir == ws_root && matches!(entry.name.as_str(), "dist" | "build"))
+            {
                 continue;
             }
             let path = dir.join(&entry.name);
@@ -663,7 +709,7 @@ fn scan_worktree_source_files(
             let Some(ws_rel) = to_workspace_rel(ws_root, &path) else {
                 continue;
             };
-            let is_src = ws_rel.ends_with(".rs") || is_js_ts_path(&ws_rel);
+            let is_src = ws_rel.ends_with(".rs") || is_js_ts_path(&ws_rel) || is_py_path(&ws_rel);
             if is_link {
                 symlinks.insert(ws_rel.clone());
                 if is_src {
@@ -681,6 +727,8 @@ fn scan_worktree_source_files(
                     }
                     let fidx = if ws_rel.ends_with(".rs") {
                         symlink_file_index(ws_rel.as_bytes())
+                    } else if is_py_path(&ws_rel) {
+                        symlink_py_file_index(&ws_rel, ws_rel.as_bytes()).file
                     } else {
                         symlink_js_file_index(&ws_rel, ws_rel.as_bytes())
                     };

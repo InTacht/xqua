@@ -29,6 +29,7 @@ xqua-build = { workspace = true }
 xqua-cas = { workspace = true }
 xqua-daemon = { workspace = true }
 xqua-eco-js = { workspace = true }
+xqua-eco-python = { workspace = true }
 xqua-eco-rust = { workspace = true }
 xqua-engine = { workspace = true }
 xqua-fetch = { workspace = true }

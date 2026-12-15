@@ -385,8 +385,8 @@ const INTEL_PROPS: &[PropSpec] = &[
     },
 ];
 
-const ECO_ENUM: &[&str] = &["rust", "js", "all"];
-const LANGUAGE_ENUM: &[&str] = &["rust", "js", "ts"];
+const ECO_ENUM: &[&str] = &["rust", "js", "python", "all"];
+const LANGUAGE_ENUM: &[&str] = &["rust", "js", "ts", "py"];
 
 const BUILD_PROPS: &[PropSpec] = &[
     PropSpec {
@@ -560,6 +560,11 @@ const FMT_PROPS: &[PropSpec] = &[
     PropSpec {
         name: "detail",
         kind: PropKind::StrEnum(DETAIL_ENUM),
+        required: false,
+    },
+    PropSpec {
+        name: "eco",
+        kind: PropKind::StrEnum(ECO_ENUM),
         required: false,
     },
 ];
@@ -1112,7 +1117,15 @@ const FMT_OPS: &[OpDoc] = &[OpDoc {
     op: "fmt",
     summary: "Check or apply Rust formatting via cargo fmt with Landlock isolation.",
     required_args: &[],
-    optional_args: &["check", "all", "session", "cwd", "toolchain", "detail"],
+    optional_args: &[
+        "check",
+        "all",
+        "session",
+        "cwd",
+        "toolchain",
+        "eco",
+        "detail",
+    ],
     defaults: &[("check", "true"), ("all", "false"), ("detail", "compact")],
     notes: "Read-only by default (check=true); workspace root must stay inside active session worktree.",
     error_codes: &[
@@ -1120,7 +1133,7 @@ const FMT_OPS: &[OpDoc] = &[OpDoc {
         "fmt.bad_toolchain",
         "toolchain.component_missing",
     ],
-    cli: "xqua fmt [--in <SESSION>] [--check] [--all] [--toolchain <SPEC>] --json",
+    cli: "xqua fmt [--in <SESSION>] [--eco <rust|js|python|all>] [--check] [--all] [--toolchain <SPEC>] --json",
 }];
 
 const SESSION_OPS: &[OpDoc] = &[
@@ -2276,9 +2289,9 @@ mod tests {
 
     const GOLDEN_TOOLS_LIST_BYTES: &str = concat!(
         r#"{"tools":[{"description":"Load full parameter docs, error codes, and CLI equivalents for any xqua tool or op.","inputSchema":{"additionalProperties":false,"properties":{"detail":{"enum":["compact","full"],"type":"string"},"op":{"type":"string"},"tool":{"enum":["xqua_discover","xqua_intel","xqua_build","xqua_fmt","xqua_session","xqua_gate","xqua_workspace"],"type":"string"}},"required":[],"type":"object"},"name":"xqua_discover"},"#,
-        r#"{"description":"Offline Rust symbol index, symbol search, and affected-target impact analysis.","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"budget_bytes":{"maximum":65536,"minimum":1024,"type":"integer"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"eco":{"enum":["rust","js","all"],"type":"string"},"file":{"type":"string"},"files":{"items":{"type":"string"},"type":"array"},"hops":{"maximum":2,"minimum":0,"type":"integer"},"include_tests":{"type":"boolean"},"kinds":{"items":{"type":"string"},"type":"array"},"language":{"enum":["rust","js","ts"],"type":"string"},"limit":{"maximum":500,"minimum":1,"type":"integer"},"op":{"enum":["index","symbols","impact","context"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"public_only":{"type":"boolean"},"query":{"type":"string"},"rebuild":{"type":"boolean"},"rev":{"type":"string"},"session":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_intel"},"#,
-        r#"{"description":"Run native or --via cargo check, build, lint, clippy, test, fix, prove, or prove_promote (with optional affected=true).","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"clippy":{"type":"boolean"},"crash_id":{"type":"string"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"dry_run":{"type":"boolean"},"eco":{"enum":["rust","js","all"],"type":"string"},"exclude":{"items":{"type":"string"},"type":"array"},"extra_args":{"items":{"type":"string"},"type":"array"},"language":{"enum":["rust","js","ts"],"type":"string"},"lint":{"type":"boolean"},"manifest_path":{"type":"string"},"no_run":{"type":"boolean"},"no_test_cache":{"type":"boolean"},"op":{"enum":["check","build","lint","clippy","test","fix","prove","prove_promote"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"prove_lane":{"enum":["all","fuzz","sim","formal"],"type":"string"},"read_patch":{"enum":["auto","require","off"],"type":"string"},"release":{"type":"boolean"},"require":{"type":"boolean"},"rerun_flaky":{"type":"boolean"},"seed":{"type":"string"},"session":{"type":"string"},"target":{"type":"string"},"via":{"enum":["native","cargo"],"type":"string"},"why_rerun":{"type":"boolean"},"workspace":{"type":"boolean"}},"required":["op"],"type":"object"},"name":"xqua_build"},"#,
-        r#"{"description":"Check or apply Rust formatting via cargo fmt (check=true read-only by default).","inputSchema":{"additionalProperties":false,"properties":{"all":{"type":"boolean"},"check":{"type":"boolean"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"session":{"type":"string"},"toolchain":{"type":"string"}},"required":[],"type":"object"},"name":"xqua_fmt"},"#,
+        r#"{"description":"Offline Rust symbol index, symbol search, and affected-target impact analysis.","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"budget_bytes":{"maximum":65536,"minimum":1024,"type":"integer"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"eco":{"enum":["rust","js","python","all"],"type":"string"},"file":{"type":"string"},"files":{"items":{"type":"string"},"type":"array"},"hops":{"maximum":2,"minimum":0,"type":"integer"},"include_tests":{"type":"boolean"},"kinds":{"items":{"type":"string"},"type":"array"},"language":{"enum":["rust","js","ts","py"],"type":"string"},"limit":{"maximum":500,"minimum":1,"type":"integer"},"op":{"enum":["index","symbols","impact","context"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"public_only":{"type":"boolean"},"query":{"type":"string"},"rebuild":{"type":"boolean"},"rev":{"type":"string"},"session":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_intel"},"#,
+        r#"{"description":"Run native or --via cargo check, build, lint, clippy, test, fix, prove, or prove_promote (with optional affected=true).","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"clippy":{"type":"boolean"},"crash_id":{"type":"string"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"dry_run":{"type":"boolean"},"eco":{"enum":["rust","js","python","all"],"type":"string"},"exclude":{"items":{"type":"string"},"type":"array"},"extra_args":{"items":{"type":"string"},"type":"array"},"language":{"enum":["rust","js","ts","py"],"type":"string"},"lint":{"type":"boolean"},"manifest_path":{"type":"string"},"no_run":{"type":"boolean"},"no_test_cache":{"type":"boolean"},"op":{"enum":["check","build","lint","clippy","test","fix","prove","prove_promote"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"prove_lane":{"enum":["all","fuzz","sim","formal"],"type":"string"},"read_patch":{"enum":["auto","require","off"],"type":"string"},"release":{"type":"boolean"},"require":{"type":"boolean"},"rerun_flaky":{"type":"boolean"},"seed":{"type":"string"},"session":{"type":"string"},"target":{"type":"string"},"via":{"enum":["native","cargo"],"type":"string"},"why_rerun":{"type":"boolean"},"workspace":{"type":"boolean"}},"required":["op"],"type":"object"},"name":"xqua_build"},"#,
+        r#"{"description":"Check or apply Rust formatting via cargo fmt (check=true read-only by default).","inputSchema":{"additionalProperties":false,"properties":{"all":{"type":"boolean"},"check":{"type":"boolean"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"eco":{"enum":["rust","js","python","all"],"type":"string"},"session":{"type":"string"},"toolchain":{"type":"string"}},"required":[],"type":"object"},"name":"xqua_fmt"},"#,
         r#"{"description":"Manage xqua sessions: ls, status, new, open, snapshot, snapshots, restore, fork, stats, gate, land, reconcile, abandon, recover.","inputSchema":{"additionalProperties":false,"properties":{"base":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"fetch":{"type":"boolean"},"id":{"type":"string"},"kind":{"enum":["work","review"],"type":"string"},"label":{"type":"string"},"op":{"enum":["ls","status","new","open","snapshot","snapshots","restore","fork","stats","gate","land","reconcile","abandon","recover"],"type":"string"},"open":{"type":"boolean"},"repos":{"items":{"type":"string"},"type":"array"},"slug":{"type":"string"},"snapshot_id":{"type":"string"},"workspace":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_session"},"#,
         r#"{"description":"Run workspace-declared gates and inspect, verify, or approve sealed evidence.","inputSchema":{"additionalProperties":false,"properties":{"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"evidence_id":{"type":"string"},"from":{"type":"string"},"gate":{"type":"string"},"kind":{"type":"string"},"no_cache":{"type":"boolean"},"op":{"enum":["run","evidence_ls","evidence_show","evidence_verify","evidence_approve"],"type":"string"},"reviewer_session":{"type":"string"},"session":{"type":"string"},"sign_key":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_gate"},"#,
         r#"{"description":"Inspect registered workspaces, status, doctor health checks, and list or run typed tasks.","inputSchema":{"additionalProperties":false,"properties":{"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"dry_run":{"type":"boolean"},"jobs":{"maximum":256,"minimum":1,"type":"integer"},"no_cache":{"type":"boolean"},"op":{"enum":["ls","status","doctor","task_ls","task_run"],"type":"string"},"params":{"type":"object"},"read_patch":{"enum":["auto","require","off"],"type":"string"},"session":{"type":"string"},"task":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_workspace"}]}"#,

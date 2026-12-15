@@ -10,7 +10,9 @@ use xqua_git::DiffStatus;
 use xqua_os::{Error, Result};
 
 /// On-disk base index schema version.
-pub const INDEX_SCHEMA: u32 = 3;
+///
+/// Epoch 4 adds Python modules. Readers treat any other schema as a cache miss.
+pub const INDEX_SCHEMA: u32 = 4;
 /// Parser version tag included in base index keys.
 pub const PARSER_VERSION: &str = "syn-3.0.10-js-v3";
 /// Maximum serialized base index size accepted on read (64 MiB).
@@ -66,6 +68,25 @@ pub enum Language {
     Rust,
     Ts,
     Js,
+    /// Serialized as `"py"` on the MCP and CLI wire.
+    #[serde(rename = "py")]
+    Python,
+}
+
+impl Language {
+    /// Parse `xqua intel symbols --lang` (`rust`, `js`, `ts`, or `py`).
+    pub fn parse(text: &str) -> Result<Self> {
+        match text {
+            "rust" => Ok(Language::Rust),
+            "js" => Ok(Language::Js),
+            "ts" => Ok(Language::Ts),
+            "py" => Ok(Language::Python),
+            other => Err(Error::usage(
+                "intel.bad_lang",
+                format!("unknown language {other:?}; expected rust, js, ts, or py"),
+            )),
+        }
+    }
 }
 
 /// Cross-language producer-consumer task edge extracted from `xqua.toml` `[[tasks]]`.
@@ -87,6 +108,22 @@ pub enum IntelGraphNode {
     JsPkg(String),
     TsProject(String),
     Task(String),
+    PyPkg(String),
+}
+
+/// One workspace Python package discovered from `pyproject.toml` or source layout.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedPyPackage {
+    pub name: String,
+    pub import_name: String,
+    pub dir: String,
+    pub manifest_path: String,
+    pub src_root: String,
+    pub local_deps: Vec<String>,
+    pub owned_files: Vec<String>,
+    pub test_files: Vec<String>,
+    pub conservative_wide: bool,
+    pub wide_reasons: Vec<String>,
 }
 
 /// One workspace JS/TS package discovered from `package.json`.
@@ -130,6 +167,10 @@ pub struct BaseIndexPayload {
     pub cross_lang_edges: Vec<CrossLangEdge>,
     #[serde(default)]
     pub js_config_errors: Vec<String>,
+    #[serde(default)]
+    pub py_packages: Vec<IndexedPyPackage>,
+    #[serde(default)]
+    pub py_config_errors: Vec<String>,
 }
 
 /// One workspace member package in the index.
@@ -273,7 +314,7 @@ pub struct FileIndex {
     /// (or `"<rel_file> - (line <N>)"` for file/crate-level docs).
     #[serde(default)]
     pub doc_test_candidates: Vec<String>,
-    /// Source language of this file (`rust`, `ts`, or `js`).
+    /// Source language of this file (`rust`, `ts`, `js`, or `py`).
     #[serde(default)]
     pub language: Language,
     /// Normalized import/re-export specifiers extracted from JS/TS source.
@@ -435,6 +476,7 @@ pub struct SymbolQuery {
     pub packages: Vec<String>,
     pub kinds: Vec<SymbolKind>,
     pub file: Option<String>,
+    pub language: Option<Language>,
     pub public_only: bool,
     pub limit: usize,
 }
@@ -905,10 +947,12 @@ mod tests {
         assert!(parsed.payload.js_packages.is_empty());
         assert!(parsed.payload.ts_projects.is_empty());
         assert!(parsed.payload.cross_lang_edges.is_empty());
+        assert!(parsed.payload.py_packages.is_empty());
+        assert!(parsed.payload.py_config_errors.is_empty());
         let sym = &file.symbols[0];
         assert_eq!(sym.sig_end_line, 0);
         assert!(sym.refs.is_empty());
         assert_eq!(PARSER_VERSION, "syn-3.0.10-js-v3");
-        assert_eq!(INDEX_SCHEMA, 3);
+        assert_eq!(INDEX_SCHEMA, 4);
     }
 }

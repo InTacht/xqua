@@ -80,8 +80,17 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
     let want_npm = detected.as_ref().is_some_and(|d| {
         d.js_lock.is_some()
             || d.kind == xqua_eco_js::EcosystemKind::Js
-            || d.kind == xqua_eco_js::EcosystemKind::Polyglot
+            || (d.kind == xqua_eco_js::EcosystemKind::Polyglot && d.js_lock.is_some())
     });
+    let want_py = detected.as_ref().is_some_and(|d| {
+        d.py_lock.is_some()
+            || d.kind == xqua_eco_js::EcosystemKind::Python
+            || (d.kind == xqua_eco_js::EcosystemKind::Polyglot
+                && (d.py_lock.is_some() || d.py_manifest.is_some()))
+    });
+    if let Some(found) = detected.as_ref() {
+        xqua_eco_js::detect::check_py_lock_supported(found)?;
+    }
     let rust_registry = args
         .registry
         .as_ref()
@@ -248,6 +257,28 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
             )
             .map_err(event_after_change)?;
     }
+    let pypi = if want_py {
+        let root = detected
+            .as_ref()
+            .map(|d| d.root.clone())
+            .unwrap_or(start.clone());
+        let report = xqua_engine::fetch_py(host, home, &root, args.offline)?;
+        events
+            .append(
+                "fetch.completed",
+                actor(),
+                subject(&root),
+                json!({
+                    "downloaded": report.downloaded,
+                    "cached": report.cached,
+                    "ecosystem": "python",
+                }),
+            )
+            .map_err(event_after_change)?;
+        Some(report)
+    } else {
+        None
+    };
     let data = json!({
         "packages": report.packages,
         "downloaded": report.downloaded,
@@ -266,6 +297,9 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
         "npm_records": npm.as_ref().map(|r| r.records).unwrap_or(0),
         "npm_root": npm.as_ref().and_then(|r| r.root.clone()),
         "npm_toolchains": npm.as_ref().map(|r| r.toolchains_materialized).unwrap_or(0),
+        "pypi_wheels": pypi.as_ref().map(|r| r.wheels.len()).unwrap_or(0),
+        "pypi_downloaded": pypi.as_ref().map(|r| r.downloaded).unwrap_or(0),
+        "pypi_cached": pypi.as_ref().map(|r| r.cached).unwrap_or(0),
     });
     let human = if args.quiet && !args.json {
         String::new()

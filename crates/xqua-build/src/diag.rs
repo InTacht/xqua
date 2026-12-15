@@ -593,6 +593,27 @@ pub enum JsTestRunner {
     Vitest,
 }
 
+/// Python linters that emit JSON diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PyLintTool {
+    Ruff,
+}
+
+/// Python typecheckers. `ty` and `mypy` share a text parser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PyTypecheckTool {
+    Pyright,
+    Ty,
+    Mypy,
+}
+
+/// Python test runners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PyTestRunner {
+    Pytest,
+    Unittest,
+}
+
 fn normalize_js_diag_path(ws_root: &Path, raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1413,6 +1434,722 @@ fn parse_deno_test_failures(stdout: &str, stderr: &str) -> Vec<TestFailureDiff> 
     diffs
 }
 
+/// Parse `ruff --output-format json` into summaries for [`compress_diagnostics`].
+///
+/// A `safe` fix is reported as `machine_applicable`.
+pub fn parse_ruff_json(stdout: &str, workspace_root: &Path) -> Result<Vec<DiagnosticSummary>> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let val: Value = serde_json::from_str(trimmed).map_err(|err| {
+        Error::operational("py.diag_parse", format!("invalid ruff JSON output: {err}"))
+    })?;
+    let items = if let Some(list) = val.as_array() {
+        list
+    } else if let Some(list) = val.get("diagnostics").and_then(Value::as_array) {
+        list
+    } else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let message = obj
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if message.is_empty() {
+            continue;
+        }
+        let level = match obj.get("severity").and_then(Value::as_str) {
+            Some("warning" | "info" | "information" | "hint") => DiagnosticLevel::Warning,
+            _ => DiagnosticLevel::Error,
+        };
+        let code = obj
+            .get("code")
+            .and_then(Value::as_str)
+            .filter(|code| !code.is_empty())
+            .map(str::to_string);
+        let raw_file = obj
+            .get("filename")
+            .or_else(|| obj.get("file"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let (line_start, col_start) = json_row_col(obj, "location").unwrap_or((1, 1));
+        let (line_end, col_end) =
+            json_row_col(obj, "end_location").unwrap_or((line_start, col_start));
+        let primary_span = if raw_file.is_empty() {
+            None
+        } else {
+            Some(DiagnosticSpan {
+                file: normalize_js_diag_path(workspace_root, raw_file),
+                line_start,
+                col_start,
+                line_end,
+                col_end,
+                label: None,
+            })
+        };
+        let (fix_applicability, suggested_replacement) = ruff_fix(obj);
+        out.push(DiagnosticSummary {
+            level,
+            code,
+            primary_span,
+            primary_message: message,
+            fix_applicability,
+            suggested_replacement,
+            secondary_count: 0,
+            duplicate_count: 1,
+            unit: None,
+            test_diff: None,
+        });
+    }
+    Ok(out)
+}
+
+fn json_row_col(obj: &serde_json::Map<String, Value>, key: &str) -> Option<(u32, u32)> {
+    let loc = obj.get(key)?.as_object()?;
+    let row = loc.get("row")?.as_u64()?;
+    let col = loc.get("column")?.as_u64()?;
+    Some((u32_from_u64(row), u32_from_u64(col)))
+}
+
+fn u32_from_u64(value: u64) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+fn ruff_fix(obj: &serde_json::Map<String, Value>) -> (Option<String>, Option<String>) {
+    let Some(fix) = obj.get("fix").and_then(Value::as_object) else {
+        return (None, None);
+    };
+    let applicability = match fix.get("applicability").and_then(Value::as_str) {
+        Some("safe" | "machine_applicable") => Some("machine_applicable".to_string()),
+        Some(other) if !other.is_empty() => Some(other.to_string()),
+        _ => None,
+    };
+    let replacement = fix.get("edits").and_then(Value::as_array).map(|edits| {
+        let mut buf = String::new();
+        for edit in edits {
+            if let Some(content) = edit.get("content").and_then(Value::as_str) {
+                buf.push_str(content);
+            }
+        }
+        buf
+    });
+    (applicability, replacement)
+}
+
+/// Parse `pyright --outputjson`. Ranges are converted from 0-based to 1-based.
+pub fn parse_pyright_json(stdout: &str, workspace_root: &Path) -> Result<Vec<DiagnosticSummary>> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let val: Value = serde_json::from_str(trimmed).map_err(|err| {
+        Error::operational(
+            "py.diag_parse",
+            format!("invalid pyright JSON output: {err}"),
+        )
+    })?;
+    let Some(items) = val.get("generalDiagnostics").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let message = obj
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if message.is_empty() {
+            continue;
+        }
+        let level = match obj.get("severity").and_then(Value::as_str) {
+            Some("warning" | "information" | "info" | "hint") => DiagnosticLevel::Warning,
+            _ => DiagnosticLevel::Error,
+        };
+        let code = obj
+            .get("rule")
+            .and_then(Value::as_str)
+            .filter(|rule| !rule.is_empty())
+            .map(str::to_string);
+        let raw_file = obj.get("file").and_then(Value::as_str).unwrap_or("");
+        let range = obj.get("range").and_then(Value::as_object);
+        let (line_start, col_start) = pyright_point(range, "start");
+        let (line_end, col_end) = pyright_point(range, "end");
+        let primary_span = if raw_file.is_empty() {
+            None
+        } else {
+            Some(DiagnosticSpan {
+                file: normalize_js_diag_path(workspace_root, raw_file),
+                line_start,
+                col_start,
+                line_end,
+                col_end,
+                label: None,
+            })
+        };
+        out.push(DiagnosticSummary {
+            level,
+            code,
+            primary_span,
+            primary_message: message,
+            fix_applicability: None,
+            suggested_replacement: None,
+            secondary_count: 0,
+            duplicate_count: 1,
+            unit: None,
+            test_diff: None,
+        });
+    }
+    Ok(out)
+}
+
+fn pyright_point(range: Option<&serde_json::Map<String, Value>>, key: &str) -> (u32, u32) {
+    let Some(point) = range
+        .and_then(|span| span.get(key))
+        .and_then(Value::as_object)
+    else {
+        return (1, 1);
+    };
+    let line = point.get("line").and_then(Value::as_u64).unwrap_or(0);
+    let character = point.get("character").and_then(Value::as_u64).unwrap_or(0);
+    (
+        u32_from_u64(line.saturating_add(1)),
+        u32_from_u64(character.saturating_add(1)),
+    )
+}
+
+/// Parse `mypy` text and `ty` text (concise `path:line:col:` or `error[code]:` plus `-->`).
+pub fn parse_mypy_or_ty_text(output: &str, workspace_root: &Path) -> Vec<DiagnosticSummary> {
+    let clean = strip_ansi_escapes(output);
+    let mut out = Vec::new();
+    let mut pending: Option<(DiagnosticLevel, Option<String>, String)> = None;
+    for raw in clean.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(held) = pending.take() {
+            if let Some((file, line_no, col)) = parse_ty_arrow(line) {
+                out.push(py_text_diag(
+                    held.0,
+                    held.1,
+                    held.2,
+                    Some((file, line_no, col)),
+                    workspace_root,
+                ));
+                continue;
+            }
+            out.push(py_text_diag(held.0, held.1, held.2, None, workspace_root));
+        }
+        let trimmed = line.trim();
+        if trimmed.starts_with("= note:") || trimmed.starts_with("= help:") {
+            if let Some(last) = out.last_mut() {
+                last.secondary_count = last.secondary_count.saturating_add(1);
+            }
+            continue;
+        }
+        if let Some(header) = parse_ty_header(trimmed) {
+            pending = Some(header);
+            continue;
+        }
+        if let Some((file, line_no, col, level, code, message)) = parse_ty_concise(trimmed) {
+            out.push(py_text_diag(
+                level,
+                code,
+                message,
+                Some((file, line_no, col)),
+                workspace_root,
+            ));
+            continue;
+        }
+        match parse_mypy_line(trimmed, workspace_root) {
+            Some(MypyHit::Note) => {
+                if let Some(last) = out.last_mut() {
+                    last.secondary_count = last.secondary_count.saturating_add(1);
+                }
+            }
+            Some(MypyHit::Diag(diag)) => out.push(*diag),
+            None => {}
+        }
+    }
+    if let Some(held) = pending {
+        out.push(py_text_diag(held.0, held.1, held.2, None, workspace_root));
+    }
+    out
+}
+
+enum MypyHit {
+    Note,
+    Diag(Box<DiagnosticSummary>),
+}
+
+fn parse_ty_header(line: &str) -> Option<(DiagnosticLevel, Option<String>, String)> {
+    let (level, rest) = if let Some(rest) = line.strip_prefix("error") {
+        (DiagnosticLevel::Error, rest)
+    } else {
+        let rest = line.strip_prefix("warning")?;
+        (DiagnosticLevel::Warning, rest)
+    };
+    let rest = rest.trim_start();
+    if let Some(rest) = rest.strip_prefix('[') {
+        let (code, after) = rest.split_once(']')?;
+        if code.is_empty() {
+            return None;
+        }
+        let message = after
+            .trim_start()
+            .strip_prefix(':')
+            .unwrap_or(after)
+            .trim()
+            .to_string();
+        if message.is_empty() {
+            return None;
+        }
+        return Some((level, Some(code.to_string()), message));
+    }
+    let message = rest.strip_prefix(':')?.trim().to_string();
+    if message.is_empty() {
+        None
+    } else {
+        Some((level, None, message))
+    }
+}
+
+fn parse_ty_arrow(line: &str) -> Option<(String, u32, u32)> {
+    let rest = line.trim().strip_prefix("-->")?.trim();
+    split_path_line_col(rest)
+}
+
+fn parse_ty_concise(
+    line: &str,
+) -> Option<(String, u32, u32, DiagnosticLevel, Option<String>, String)> {
+    let (loc, rest) = if let Some(idx) = line.rfind(": error[") {
+        (&line[..idx], &line[idx + 2..])
+    } else {
+        let idx = line.rfind(": warning[")?;
+        (&line[..idx], &line[idx + 2..])
+    };
+    let (file, line_no, col) = split_path_line_col(loc)?;
+    let (level, code, message) = parse_ty_header(rest)?;
+    Some((file, line_no, col, level, code, message))
+}
+
+fn parse_mypy_line(line: &str, workspace_root: &Path) -> Option<MypyHit> {
+    let (loc, rest) = split_mypy_severity(line)?;
+    let (kind, message) = mypy_level_message(rest)?;
+    let level = match kind {
+        MypyKind::Note => return Some(MypyHit::Note),
+        MypyKind::Error => DiagnosticLevel::Error,
+        MypyKind::Warning => DiagnosticLevel::Warning,
+    };
+    let (file, line_no, col) = split_path_line_col(loc)?;
+    let (message, code) = peel_bracket_code(&message);
+    Some(MypyHit::Diag(Box::new(py_text_diag(
+        level,
+        code,
+        message,
+        Some((file, line_no, col)),
+        workspace_root,
+    ))))
+}
+
+enum MypyKind {
+    Error,
+    Warning,
+    Note,
+}
+
+fn split_mypy_severity(line: &str) -> Option<(&str, &str)> {
+    for token in [": error: ", ": warning: ", ": note: "] {
+        if let Some(idx) = line.rfind(token) {
+            return Some((&line[..idx], &line[idx + 2..]));
+        }
+    }
+    None
+}
+
+fn mypy_level_message(rest: &str) -> Option<(MypyKind, String)> {
+    let (kind, message) = if let Some(message) = rest.strip_prefix("error:") {
+        (MypyKind::Error, message.trim())
+    } else if let Some(message) = rest.strip_prefix("warning:") {
+        (MypyKind::Warning, message.trim())
+    } else if rest.strip_prefix("note:").is_some() {
+        return Some((MypyKind::Note, String::new()));
+    } else {
+        return None;
+    };
+    if message.is_empty() {
+        return None;
+    }
+    Some((kind, message.to_string()))
+}
+
+fn peel_bracket_code(message: &str) -> (String, Option<String>) {
+    let Some(start) = message.rfind(" [") else {
+        return (message.to_string(), None);
+    };
+    let Some(code) = message[start + 2..].strip_suffix(']') else {
+        return (message.to_string(), None);
+    };
+    if code.is_empty()
+        || !code
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        return (message.to_string(), None);
+    }
+    (
+        message[..start].trim_end().to_string(),
+        Some(code.to_string()),
+    )
+}
+
+fn split_path_line_col(loc: &str) -> Option<(String, u32, u32)> {
+    let (head, last) = loc.rsplit_once(':')?;
+    if let Some((path, line_text)) = head.rsplit_once(':')
+        && let Ok(col) = last.parse::<u32>()
+        && let Ok(line_no) = line_text.parse::<u32>()
+        && !path.is_empty()
+    {
+        return Some((path.to_string(), line_no, col.max(1)));
+    }
+    let line_no = last.parse::<u32>().ok()?;
+    if head.is_empty() {
+        None
+    } else {
+        Some((head.to_string(), line_no, 1))
+    }
+}
+
+fn py_text_diag(
+    level: DiagnosticLevel,
+    code: Option<String>,
+    message: String,
+    loc: Option<(String, u32, u32)>,
+    workspace_root: &Path,
+) -> DiagnosticSummary {
+    let primary_span = loc.map(|(file, line_no, col)| DiagnosticSpan {
+        file: normalize_js_diag_path(workspace_root, &file),
+        line_start: line_no,
+        col_start: col,
+        line_end: line_no,
+        col_end: col,
+        label: None,
+    });
+    DiagnosticSummary {
+        level,
+        code,
+        primary_span,
+        primary_message: message,
+        fix_applicability: None,
+        suggested_replacement: None,
+        secondary_count: 0,
+        duplicate_count: 1,
+        unit: None,
+        test_diff: None,
+    }
+}
+
+/// Extract [`TestFailureDiff`] entries from `pytest` or `unittest` output.
+pub fn parse_pytest_failures(
+    runner: PyTestRunner,
+    stdout: &str,
+    stderr: &str,
+) -> Vec<TestFailureDiff> {
+    let out_clean = strip_ansi_escapes(stdout);
+    let err_clean = strip_ansi_escapes(stderr);
+    let text = if err_clean.trim().is_empty() {
+        out_clean
+    } else if out_clean.trim().is_empty() {
+        err_clean
+    } else {
+        format!("{out_clean}\n{err_clean}")
+    };
+    match runner {
+        PyTestRunner::Pytest => parse_pytest_text(&text),
+        PyTestRunner::Unittest => parse_unittest_text(&text),
+    }
+}
+
+fn parse_pytest_text(text: &str) -> Vec<TestFailureDiff> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
+    let mut diffs = Vec::new();
+    let mut in_summary = false;
+    for line in &lines {
+        let trimmed = line.trim();
+        if trimmed.contains("short test summary info") {
+            in_summary = true;
+            continue;
+        }
+        if in_summary && trimmed.starts_with('=') {
+            break;
+        }
+        if in_summary && let Some(diff) = pytest_status_line(trimmed) {
+            diffs.push(diff);
+        }
+    }
+    let mut index = 0usize;
+    while index < lines.len() {
+        let Some(name) = pytest_case_name(lines[index]) else {
+            index += 1;
+            continue;
+        };
+        let mut body = Vec::new();
+        index += 1;
+        while index < lines.len() {
+            let trimmed = lines[index].trim();
+            if pytest_case_name(lines[index]).is_some()
+                || trimmed.contains("short test summary info")
+                || (trimmed.starts_with("===") && trimmed.ends_with("==="))
+            {
+                break;
+            }
+            body.push(lines[index]);
+            index += 1;
+        }
+        enrich_pytest_section(&mut diffs, &name, &body);
+    }
+    diffs
+}
+
+fn pytest_status_line(line: &str) -> Option<TestFailureDiff> {
+    let rest = line
+        .strip_prefix("FAILED ")
+        .or_else(|| line.strip_prefix("ERROR "))?;
+    let (node, message) = rest
+        .split_once(" - ")
+        .map(|(node, message)| (node.trim(), message.trim()))
+        .unwrap_or((rest.trim(), ""));
+    let (suite, test) = node.split_once("::")?;
+    if suite.is_empty() || test.is_empty() {
+        return None;
+    }
+    Some(TestFailureDiff {
+        suite: suite.to_string(),
+        test: test.to_string(),
+        panic_location: None,
+        message: message.to_string(),
+        left: None,
+        right: None,
+    })
+}
+
+fn pytest_case_name(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.len() < 8 || !trimmed.starts_with("___") || !trimmed.ends_with("___") {
+        return None;
+    }
+    let name = trimmed.trim_matches('_').trim();
+    if name.is_empty() || name.contains(' ') {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+fn enrich_pytest_section(diffs: &mut Vec<TestFailureDiff>, name: &str, body: &[&str]) {
+    let (message, left, right, location) = pytest_section_parts(body);
+    let matches = diffs.iter_mut().find(|diff| {
+        diff.test == name
+            || diff.test.ends_with(&format!("::{name}"))
+            || diff.test.rsplit("::").next() == Some(name)
+    });
+    if let Some(diff) = matches {
+        if diff.message.is_empty() {
+            diff.message = message;
+        }
+        if diff.left.is_none() {
+            diff.left = left;
+        }
+        if diff.right.is_none() {
+            diff.right = right;
+        }
+        if diff.panic_location.is_none() {
+            diff.panic_location = location;
+        }
+        return;
+    }
+    diffs.push(TestFailureDiff {
+        suite: "pytest".to_string(),
+        test: name.to_string(),
+        panic_location: location,
+        message,
+        left,
+        right,
+    });
+}
+
+fn pytest_section_parts(body: &[&str]) -> (String, Option<String>, Option<String>, Option<String>) {
+    let mut message = String::new();
+    let mut left = None;
+    let mut right = None;
+    let mut location = None;
+    for line in body {
+        let trimmed = line.trim();
+        if let Some(loc) = py_failure_location(trimmed) {
+            location = Some(loc);
+        }
+        let Some(text) = strip_pytest_e(trimmed) else {
+            continue;
+        };
+        if let Some(value) = text.strip_prefix("- ") {
+            left = Some(truncate_utf8_bytes(value.trim(), MAX_DIFF_SIDE_BYTES));
+        } else if let Some(value) = text.strip_prefix("+ ") {
+            right = Some(truncate_utf8_bytes(value.trim(), MAX_DIFF_SIDE_BYTES));
+        } else if message.is_empty() && !text.is_empty() {
+            message = text;
+        }
+    }
+    (message, left, right, location)
+}
+
+fn strip_pytest_e(line: &str) -> Option<String> {
+    let rest = line.strip_prefix('E')?;
+    if rest.is_empty() {
+        return Some(String::new());
+    }
+    if rest.starts_with(' ') || rest.starts_with('\t') {
+        return Some(rest.trim().to_string());
+    }
+    None
+}
+
+fn py_failure_location(line: &str) -> Option<String> {
+    let (path_line, tail) = line.rsplit_once(':')?;
+    if tail.trim().is_empty() || tail.trim().chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    let (path, line_no) = path_line.rsplit_once(':')?;
+    if path.is_empty() || line_no.parse::<u32>().is_err() {
+        return None;
+    }
+    if !path.contains('/') && !path.contains('\\') && !path.ends_with(".py") {
+        return None;
+    }
+    Some(format!("{path}:{line_no}"))
+}
+
+fn parse_unittest_text(text: &str) -> Vec<TestFailureDiff> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
+    let mut diffs = Vec::new();
+    let mut index = 0usize;
+    while index < lines.len() {
+        let Some((name, suite, is_error)) = unittest_header(lines[index].trim()) else {
+            index += 1;
+            continue;
+        };
+        let mut body = Vec::new();
+        index += 1;
+        while index < lines.len() {
+            let trimmed = lines[index].trim();
+            if unittest_header(trimmed).is_some()
+                || (trimmed.starts_with("====") && trimmed.ends_with("===="))
+            {
+                break;
+            }
+            body.push(lines[index]);
+            index += 1;
+        }
+        diffs.push(unittest_diff(&name, &suite, is_error, &body));
+    }
+    diffs
+}
+
+fn unittest_header(line: &str) -> Option<(String, String, bool)> {
+    let (is_error, rest) = if let Some(rest) = line.strip_prefix("FAIL: ") {
+        (false, rest)
+    } else {
+        let rest = line.strip_prefix("ERROR: ")?;
+        (true, rest)
+    };
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some((name, qual)) = rest.split_once(" (") {
+        let qual = qual.trim_end_matches(')').trim();
+        if name.trim().is_empty() {
+            return None;
+        }
+        return Some((
+            name.trim().to_string(),
+            if qual.is_empty() {
+                "unittest".to_string()
+            } else {
+                qual.to_string()
+            },
+            is_error,
+        ));
+    }
+    Some((rest.to_string(), "unittest".to_string(), is_error))
+}
+
+fn unittest_diff(name: &str, suite: &str, is_error: bool, body: &[&str]) -> TestFailureDiff {
+    let mut location = None;
+    let mut message = String::new();
+    let mut left = None;
+    let mut right = None;
+    for line in body {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("File \"")
+            && let Some((path, after)) = rest.split_once("\", line ")
+        {
+            let line_no = after
+                .split(|ch: char| !ch.is_ascii_digit())
+                .next()
+                .unwrap_or("");
+            if !path.is_empty() && !line_no.is_empty() {
+                location = Some(format!("{path}:{line_no}"));
+            }
+        }
+        if let Some(value) = trimmed.strip_prefix("- ") {
+            left = Some(truncate_utf8_bytes(value.trim(), MAX_DIFF_SIDE_BYTES));
+            continue;
+        }
+        if let Some(value) = trimmed.strip_prefix("+ ") {
+            right = Some(truncate_utf8_bytes(value.trim(), MAX_DIFF_SIDE_BYTES));
+            continue;
+        }
+        if trimmed.contains("Error")
+            || trimmed.contains("Exception")
+            || trimmed.starts_with("assert")
+        {
+            message = trimmed.to_string();
+        }
+    }
+    if message.is_empty() {
+        message = if is_error {
+            "ERROR".to_string()
+        } else {
+            "FAIL".to_string()
+        };
+    }
+    TestFailureDiff {
+        suite: suite.to_string(),
+        test: name.to_string(),
+        panic_location: location,
+        message,
+        left,
+        right,
+    }
+}
+
 fn extract_expected_received(text: &str) -> (Option<String>, Option<String>) {
     let mut received = None;
     let mut expected = None;
@@ -2007,5 +2744,136 @@ Received: 1
         );
         assert_eq!(deno_diffs[0].left.as_deref(), Some("1"));
         assert_eq!(deno_diffs[0].right.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn python_diagnostics_feed_compress_and_failure_diffs() {
+        let ws = Path::new("/ws");
+        let ruff = r#"[
+  {
+    "code": "F401",
+    "message": "`os` imported but unused",
+    "filename": "/ws/src/app.py",
+    "location": {"row": 1, "column": 8},
+    "end_location": {"row": 1, "column": 10},
+    "fix": {
+      "applicability": "safe",
+      "edits": [{"content": "", "location": {"row": 1, "column": 1}, "end_location": {"row": 1, "column": 10}}]
+    }
+  }
+]"#;
+        let ruff_diags = parse_ruff_json(ruff, ws).expect("ruff");
+        assert_eq!(ruff_diags.len(), 1);
+        assert_eq!(ruff_diags[0].code.as_deref(), Some("F401"));
+        assert_eq!(
+            ruff_diags[0].fix_applicability.as_deref(),
+            Some("machine_applicable")
+        );
+        assert_eq!(
+            ruff_diags[0].primary_span.as_ref().unwrap().file,
+            "src/app.py"
+        );
+        assert_eq!(ruff_diags[0].primary_span.as_ref().unwrap().col_start, 8);
+        let report = compress_diagnostics(ruff_diags);
+        assert_eq!(report.errors, 1);
+        assert_eq!(report.machine_applicable_fixes, 1);
+
+        let pyright = r#"{
+  "generalDiagnostics": [
+    {
+      "file": "/ws/src/app.py",
+      "severity": "error",
+      "message": "Type mismatch",
+      "rule": "reportGeneralTypeIssues",
+      "range": {"start": {"line": 9, "character": 4}, "end": {"line": 9, "character": 8}}
+    }
+  ]
+}"#;
+        let py = parse_pyright_json(pyright, ws).expect("pyright");
+        assert_eq!(py[0].primary_span.as_ref().unwrap().line_start, 10);
+        assert_eq!(py[0].primary_span.as_ref().unwrap().col_start, 5);
+        assert_eq!(py[0].code.as_deref(), Some("reportGeneralTypeIssues"));
+        assert_eq!(
+            parse_pyright_json("{", ws).expect_err("bad").code,
+            "py.diag_parse"
+        );
+
+        let mypy = "src/app.py:10:5: error: Incompatible types  [assignment]\n\
+src/app.py:10:5: note: See https://mypy.example/assignment\n";
+        let mypy_diags = parse_mypy_or_ty_text(mypy, ws);
+        assert_eq!(mypy_diags.len(), 1);
+        assert_eq!(mypy_diags[0].code.as_deref(), Some("assignment"));
+        assert_eq!(mypy_diags[0].secondary_count, 1);
+        assert_eq!(mypy_diags[0].primary_span.as_ref().unwrap().line_start, 10);
+
+        let ty = "error[invalid-assignment]: Type mismatch\n --> src/app.py:4:1\n";
+        let ty_diags = parse_mypy_or_ty_text(ty, ws);
+        assert_eq!(ty_diags.len(), 1);
+        assert_eq!(ty_diags[0].code.as_deref(), Some("invalid-assignment"));
+        assert_eq!(
+            ty_diags[0].primary_span.as_ref().unwrap().file,
+            "src/app.py"
+        );
+        let concise = "src/app.py:4:1: error[invalid-assignment] Type mismatch\n";
+        let concise_diags = parse_mypy_or_ty_text(concise, ws);
+        assert_eq!(concise_diags[0].primary_span.as_ref().unwrap().col_start, 1);
+
+        let pytest_out = "\
+=================================== FAILURES ===================================
+_________________________________ test_add _____________________________________
+
+    def test_add():
+>       assert left == right
+E       AssertionError: assert 'a' == 'b'
+E         - a
+E         + b
+
+tests/test_a.py:10: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_a.py::test_add - assert 'a' == 'b'
+";
+        let pytest_diffs = parse_pytest_failures(PyTestRunner::Pytest, pytest_out, "");
+        assert_eq!(pytest_diffs.len(), 1);
+        assert_eq!(pytest_diffs[0].suite, "tests/test_a.py");
+        assert_eq!(pytest_diffs[0].test, "test_add");
+        assert_eq!(pytest_diffs[0].left.as_deref(), Some("a"));
+        assert_eq!(pytest_diffs[0].right.as_deref(), Some("b"));
+        assert_eq!(
+            pytest_diffs[0].panic_location.as_deref(),
+            Some("tests/test_a.py:10")
+        );
+        let mut wrapped = diag(
+            DiagnosticLevel::Error,
+            Some("pytest"),
+            Some("tests/test_a.py"),
+            10,
+            "assert 'a' == 'b'",
+            None,
+        );
+        wrapped.test_diff = Some(pytest_diffs[0].clone());
+        let compressed = compress_diagnostics(vec![wrapped]);
+        assert_eq!(
+            compressed.items[0].test_diff.as_ref().unwrap().test,
+            "test_add"
+        );
+
+        let unittest_out = "\
+FAIL: test_add (pkg.mod.TestCase.test_add)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File \"pkg/mod.py\", line 12, in test_add
+    self.assertEqual('a', 'b')
+AssertionError: 'a' != 'b'
+- a
++ b
+";
+        let unit = parse_pytest_failures(PyTestRunner::Unittest, "", unittest_out);
+        assert_eq!(unit.len(), 1);
+        assert_eq!(unit[0].test, "test_add");
+        assert_eq!(unit[0].suite, "pkg.mod.TestCase.test_add");
+        assert_eq!(unit[0].panic_location.as_deref(), Some("pkg/mod.py:12"));
+        assert_eq!(unit[0].left.as_deref(), Some("a"));
+        assert_eq!(unit[0].right.as_deref(), Some("b"));
+        assert!(unit[0].message.contains("AssertionError"));
     }
 }

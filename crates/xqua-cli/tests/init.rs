@@ -415,7 +415,7 @@ fn test_init_coexists_with_loops_and_handles_generic_non_rust_dir() {
     assert!(ws_loops.join(".agents/rules/xqua.md").is_file());
     assert!(!ws_loops.join(".agents/skills/xqua/SKILL.md").exists());
 
-    // Generic non-Rust project skips intel cleanly.
+    // A directory with no Rust, JS, or Python markers skips intel.
     let ws_generic = dir.join("ws-generic");
     fs::create_dir_all(&ws_generic).unwrap();
     let out_gen = run_xqua(&home, &ws_generic, &["init", "--json"]);
@@ -423,7 +423,7 @@ fn test_init_coexists_with_loops_and_handles_generic_non_rust_dir() {
     let doc_gen = json_out(&out_gen);
     assert_eq!(doc_gen["data"]["stack"]["rust_cargo"], false);
     assert_eq!(doc_gen["data"]["intel"]["status"], "skipped");
-    assert_eq!(doc_gen["data"]["intel"]["reason"], "not_rust");
+    assert_eq!(doc_gen["data"]["intel"]["reason"], "not_indexed");
     assert!(ws_generic.join("xqua.toml").is_file());
     assert!(ws_generic.join(".mcp.json").is_file());
 }

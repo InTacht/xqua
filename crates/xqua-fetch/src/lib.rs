@@ -12,8 +12,10 @@ pub mod fetch;
 pub mod index;
 pub mod index_client;
 pub mod npm;
+pub mod pypi;
 pub mod registry_url;
 pub mod transport;
+pub mod zip;
 
 pub use extract::extract_npm_tarball;
 pub use fetch::{
@@ -28,6 +30,10 @@ pub use npm::{
     NpmPackageRecord, fetch_npm_and_js_tools, fetch_npm_and_js_tools_with_transport,
     fetch_tsgo_from_npm, fetch_tsgo_from_npm_with_transport, locked_npm_trees,
     npm_package_record_key, npm_record_path, read_npm_record,
+};
+pub use pypi::{
+    PypiFetchOptions, PypiFetchReport, PypiFetchedWheel, PypiPackageRecord, PypiWheelRequest,
+    fetch_pypi, fetch_pypi_with_transport, pypi_pkg_lock, pypi_record_path, pypi_store_dir,
 };
 pub use registry_url::{RegistryUrl, is_allowed_npm_host};
 pub use transport::{HttpResponse, Transport, UreqTransport};

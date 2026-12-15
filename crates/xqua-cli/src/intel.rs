@@ -58,6 +58,9 @@ pub enum IntelCmd {
         /// Restrict to a normalized POSIX file path or prefix.
         #[arg(long)]
         file: Option<String>,
+        /// Restrict to a source language: `rust`, `js`, `ts`, or `py`.
+        #[arg(long = "lang", value_name = "LANG")]
+        lang: Option<String>,
         /// Restrict to public symbols.
         #[arg(long = "public")]
         public_only: bool,
@@ -236,6 +239,7 @@ pub fn run_in(
             packages,
             kinds,
             file,
+            lang,
             public_only,
             limit,
             ..
@@ -244,6 +248,10 @@ pub fn run_in(
             for k in kinds {
                 parsed_kinds.push(SymbolKind::parse(k)?);
             }
+            let language = match lang.as_deref() {
+                Some(text) => Some(xqua_intel::Language::parse(text)?),
+                None => None,
+            };
             let (start_dir, _) =
                 resolve_intel_target(home, host, input.as_deref(), cwd, explicit_cwd)?;
             let report = query_symbols(
@@ -255,6 +263,7 @@ pub fn run_in(
                     packages: packages.clone(),
                     kinds: parsed_kinds,
                     file: file.clone(),
+                    language,
                     public_only: *public_only,
                     limit: *limit,
                 },

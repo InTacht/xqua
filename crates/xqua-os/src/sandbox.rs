@@ -250,7 +250,7 @@ pub fn system_optional_ro(network: bool) -> Vec<PathBuf> {
     }
 }
 
-fn js_toolchain_root_from_components(
+fn eco_toolchain_root_from_components(
     components: &[std::path::Component<'_>],
 ) -> Option<Option<PathBuf>> {
     let mut acc = PathBuf::new();
@@ -258,7 +258,8 @@ fn js_toolchain_root_from_components(
         acc.push(component);
         if component.as_os_str() == "toolchains" {
             let next = components.get(index + 1)?;
-            if next.as_os_str() != "js" {
+            let eco = next.as_os_str();
+            if eco != "js" && eco != "python" {
                 return None;
             }
             acc.push(next);
@@ -287,14 +288,16 @@ fn js_toolchain_root_from_components(
 /// A rustup proxy that lives in `~/.cargo/bin` is not a toolchain. Granting
 /// that directory would open the cargo home. The real toolchain is the
 /// `toolchains/<name>` directory once `rustc` has been resolved. Adopted JS
-/// toolchains resolve one level deeper to `toolchains/js/<tool>/<entry>`.
+/// and Python toolchains resolve one level deeper to
+/// `toolchains/<js|python>/<tool>/<entry>`. A path that stops at
+/// `toolchains/python` or `toolchains/python/<tool>` yields `Some(None)`.
 pub fn toolchain_root(tool: &Path) -> Option<PathBuf> {
     let canon = std::fs::canonicalize(tool).ok()?;
     #[cfg(windows)]
     let canon = crate::simplify_windows_verbatim(canon);
     let components: Vec<_> = canon.components().collect();
-    if let Some(js_root) = js_toolchain_root_from_components(&components) {
-        return js_root;
+    if let Some(eco_root) = eco_toolchain_root_from_components(&components) {
+        return eco_root;
     }
     let mut acc = PathBuf::new();
     for (index, component) in components.iter().enumerate() {
@@ -331,8 +334,8 @@ pub fn toolchain_root(tool: &Path) -> Option<PathBuf> {
 /// `$HOME` are never returned.
 pub fn toolchain_link_root(tool: &Path) -> Option<PathBuf> {
     let components: Vec<_> = tool.components().collect();
-    if let Some(js_root) = js_toolchain_root_from_components(&components) {
-        return js_root;
+    if let Some(eco_root) = eco_toolchain_root_from_components(&components) {
+        return eco_root;
     }
     let parent = tool.parent()?;
     if parent.file_name().and_then(|name| name.to_str()) != Some("bin") {
@@ -355,6 +358,16 @@ pub fn js_store_root(home_root: &Path) -> PathBuf {
 #[allow(dead_code)] // Re-exported from xqua-os crate root at shard join.
 pub fn js_nm_root(home_root: &Path) -> PathBuf {
     home_root.join("build/js/nm")
+}
+
+/// Root of unpacked read-only PyPI wheels (`<home>/build/py/store`).
+pub fn py_store_root(home_root: &Path) -> PathBuf {
+    home_root.join("build/py/store")
+}
+
+/// Root of materialized virtual Python environments (`<home>/build/py/envs`).
+pub fn py_envs_root(home_root: &Path) -> PathBuf {
+    home_root.join("build/py/envs")
 }
 
 fn is_broad_root(path: &Path) -> bool {
@@ -462,5 +475,30 @@ mod tests {
 
         assert_eq!(js_store_root(&dir), dir.join("build/js/store"));
         assert_eq!(js_nm_root(&dir), dir.join("build/js/nm"));
+
+        let py_bin =
+            dir.join("toolchains/python/ruff/0.8.4-x86_64-unknown-linux-gnu-0123456789abcdef/ruff");
+        std::fs::create_dir_all(py_bin.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&py_bin, b"").expect("touch");
+        assert_eq!(
+            toolchain_root(&py_bin),
+            Some(
+                dir.join("toolchains/python/ruff/0.8.4-x86_64-unknown-linux-gnu-0123456789abcdef")
+            )
+        );
+        assert_eq!(
+            toolchain_link_root(&py_bin),
+            Some(
+                dir.join("toolchains/python/ruff/0.8.4-x86_64-unknown-linux-gnu-0123456789abcdef")
+            )
+        );
+        assert_eq!(toolchain_root(&dir.join("toolchains/python")), None);
+        assert_eq!(toolchain_root(&dir.join("toolchains/python/ruff")), None);
+        assert_eq!(
+            toolchain_link_root(&dir.join("toolchains/python/ruff")),
+            None
+        );
+        assert_eq!(py_store_root(&dir), dir.join("build/py/store"));
+        assert_eq!(py_envs_root(&dir), dir.join("build/py/envs"));
     }
 }

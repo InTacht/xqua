@@ -41,6 +41,10 @@
 
 Virtual `node_modules` live under `<home>/build/js/nm/<nm_key>`. The worktree is not given a `node_modules` directory. `xqua clean` reports `js_dirs`, `js_nm`, `js_store`, and `js_trash`.
 
+## Python (`xqua-eco-python`)
+
+`xqua check|lint|fmt|test|build|run` accept `--eco python`. A `pyproject.toml` workspace with `uv.lock` or `pylock.toml` runs `xqua_engine::python` inside a sandbox with `network = false`. Wheels are fetched into `store/pypi` and hardlinked into `<home>/build/py/envs/<env_key>/site-packages`. The worktree is not given a `.venv`. `poetry.lock`, `Pipfile.lock`, and `pdm.lock` without a supported lock return `pypi.lockfile_unsupported`. `xqua lock --generate` and `--update` on a Python-only workspace return `lock.py_generate_unsupported`. A successful command writes `build/py/dirs/<buildkey>/cli-replay.json` and replays it only when the tool hashes, argv, `py_source_digest`, and a verified ReadPatch still match. `xqua clean` reports `py_dirs`, `py_envs`, `py_store`, and `py_trash`. Polyglot trees run Rust, then JavaScript, then Python, and seal one evidence body.
+
 ## The `--via cargo` Bridge (`xqua-bridge`)
 
 For unsupported target kinds, flags, or projects requiring stock Cargo, `xqua build|check|test|clippy --via cargo [CARGO_ARG...]` runs `cargo` as a single foreground action:

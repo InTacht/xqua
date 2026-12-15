@@ -255,6 +255,9 @@ fn subject() -> Subject {
 pub fn run(home: &Home, host: &Host<'_>, args: &LockArgs) -> Result<LockResult> {
     let config = home.config(host)?;
     let mode = args.clone().into_mode(config.build_sandbox)?;
+    if let Some(py) = py_lock_prelude(home, host, args, &mode)? {
+        return Ok(py);
+    }
     if let Some(js) = js_lock_prelude(home, host, args, &mode)? {
         return Ok(js);
     }
@@ -270,6 +273,62 @@ pub fn run(home: &Home, host: &Host<'_>, args: &LockArgs) -> Result<LockResult> 
             ResolveEngine::Cargo => run_update_via_cargo(home, host, &config, args, &opts),
         },
     }
+}
+
+fn py_lock_prelude(
+    _home: &Home,
+    host: &Host<'_>,
+    args: &LockArgs,
+    mode: &LockMode,
+) -> Result<Option<LockResult>> {
+    let cwd = std::env::current_dir().map_err(|e| Error::from_io("lock.cwd", e))?;
+    let start = args
+        .manifest_path
+        .as_ref()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or(cwd);
+    let explicit = args
+        .manifest_path
+        .as_deref()
+        .filter(|p| host.fs.metadata(p).is_ok_and(|meta| !meta.is_dir));
+    let Ok(detected) = xqua_eco_js::discover_workspace(host, &start, None, explicit) else {
+        return Ok(None);
+    };
+    xqua_eco_js::detect::check_py_lock_supported(&detected)?;
+    let python_only = detected.kind == xqua_eco_js::EcosystemKind::Python
+        && detected.cargo_manifest.is_none()
+        && detected.js_manifest.is_none();
+    if python_only && matches!(mode, LockMode::Resolve(_)) {
+        return Err(Error::usage(
+            "lock.py_generate_unsupported",
+            "xqua lock --generate and --update do not resolve uv.lock or pylock.toml",
+        ));
+    }
+    let Some(lock_path) = detected.py_lock.clone() else {
+        return Ok(None);
+    };
+    if !matches!(mode, LockMode::Check | LockMode::Canonicalize) {
+        return Ok(None);
+    }
+    let parsed = xqua_eco_python::PyLockfile::load(host, &lock_path)?;
+    parsed.check_canonical()?;
+    if let Some(manifest) = &detected.py_manifest {
+        let workspace = xqua_eco_python::PyWorkspace::load(host, manifest)?;
+        parsed.validate_workspace(&workspace)?;
+    }
+    if !python_only {
+        return Ok(None);
+    }
+    let data = json!({
+        "path": lock_path.display().to_string(),
+        "packages": parsed.entries.len(),
+        "identical": true,
+        "ecosystem": "python",
+    });
+    Ok(Some(LockResult::Output(Output::new(
+        data,
+        format!("{} packages={}", lock_path.display(), parsed.entries.len()),
+    ))))
 }
 
 fn js_lock_prelude(

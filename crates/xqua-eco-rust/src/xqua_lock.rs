@@ -64,6 +64,29 @@ pub struct JsToolchainPin {
     pub registry: Option<String>,
 }
 
+/// One `[[toolchain.python]]` pin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PythonToolchainPin {
+    /// Tool name (`python`, `pytest`, `ruff`, `pyright`, `ty`, `mypy`, `uv`).
+    pub tool: String,
+    /// The host triple the pin applies to.
+    pub host: String,
+    /// Tool version (for example `3.12.8`).
+    pub version: String,
+    /// `path` or `pypi`.
+    pub source: String,
+    /// 64-hex `BLAKE3(DOMAIN_TOOL, binary bytes)`.
+    pub binary_hash: String,
+    /// Python ABI tag when known (for example `cpython-312`).
+    pub abi_tag: Option<String>,
+    /// PyPI distribution name when `source == "pypi"`.
+    pub pypi_package: Option<String>,
+    /// `sha256:` or `sha256-` integrity when `source == "pypi"`.
+    pub integrity: Option<String>,
+    /// Simple repository URL when `source == "pypi"`.
+    pub registry: Option<String>,
+}
+
 /// A parsed `xqua.lock`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XquaLock {
@@ -75,6 +98,8 @@ pub struct XquaLock {
     pub lean_toolchains: Vec<LeanToolchainPin>,
     /// JS/TS pins sorted by `(tool, host)`.
     pub js_toolchains: Vec<JsToolchainPin>,
+    /// Python pins sorted by `(tool, host)`.
+    pub python_toolchains: Vec<PythonToolchainPin>,
 }
 
 const PIN_KEYS: [&str; 6] = [
@@ -106,6 +131,18 @@ const JS_PIN_KEYS: [&str; 8] = [
     "registry",
 ];
 
+const PY_PIN_KEYS: [&str; 9] = [
+    "tool",
+    "host",
+    "version",
+    "source",
+    "binary_hash",
+    "abi_tag",
+    "pypi_package",
+    "integrity",
+    "registry",
+];
+
 impl XquaLock {
     /// A lock with no pins.
     pub fn empty() -> Self {
@@ -114,6 +151,7 @@ impl XquaLock {
             toolchains: Vec::new(),
             lean_toolchains: Vec::new(),
             js_toolchains: Vec::new(),
+            python_toolchains: Vec::new(),
         }
     }
 
@@ -171,15 +209,17 @@ impl XquaLock {
         let mut toolchains = Vec::new();
         let mut lean_toolchains = Vec::new();
         let mut js_toolchains = Vec::new();
+        let mut python_toolchains = Vec::new();
         let mut hosts = std::collections::BTreeSet::new();
         let mut lean_hosts = std::collections::BTreeSet::new();
         let mut js_keys = std::collections::BTreeSet::new();
+        let mut py_keys = std::collections::BTreeSet::new();
         if let Some(toolchain) = doc.get("toolchain") {
             let table = toolchain.as_table().ok_or_else(|| {
                 Error::operational("xqua_lock.invalid", "[toolchain] must be a table")
             })?;
             for (key, _) in table.iter() {
-                if key != "rust" && key != "lean" && key != "js" {
+                if key != "rust" && key != "lean" && key != "js" && key != "python" {
                     return Err(Error::operational(
                         "xqua_lock.unknown_key",
                         format!("unknown toolchain key {key:?}"),
@@ -234,15 +274,38 @@ impl XquaLock {
                     js_toolchains.push(pin);
                 }
             }
+            if let Some(item) = table.get("python") {
+                let entries = item.as_array_of_tables().ok_or_else(|| {
+                    Error::operational(
+                        "xqua_lock.invalid",
+                        "[[toolchain.python]] must be an array of tables",
+                    )
+                })?;
+                for entry in entries.iter() {
+                    let pin = parse_python_pin(entry)?;
+                    if !py_keys.insert((pin.tool.clone(), pin.host.clone())) {
+                        return Err(Error::operational(
+                            "xqua_lock.invalid",
+                            format!(
+                                "two python pins for tool {} and host {}",
+                                pin.tool, pin.host
+                            ),
+                        ));
+                    }
+                    python_toolchains.push(pin);
+                }
+            }
         }
         toolchains.sort_by(|a, b| a.host.cmp(&b.host));
         lean_toolchains.sort_by(|a, b| a.host.cmp(&b.host));
         js_toolchains.sort_by(|a, b| a.tool.cmp(&b.tool).then_with(|| a.host.cmp(&b.host)));
+        python_toolchains.sort_by(|a, b| a.tool.cmp(&b.tool).then_with(|| a.host.cmp(&b.host)));
         Ok(XquaLock {
             version: version as u32,
             toolchains,
             lean_toolchains,
             js_toolchains,
+            python_toolchains,
         })
     }
 
@@ -284,6 +347,22 @@ impl XquaLock {
             .retain(|existing| !(existing.tool == pin.tool && existing.host == pin.host));
         self.js_toolchains.push(pin);
         self.js_toolchains
+            .sort_by(|a, b| a.tool.cmp(&b.tool).then_with(|| a.host.cmp(&b.host)));
+    }
+
+    /// The Python pin for one `(tool, host)`.
+    pub fn python_pin_for(&self, tool: &str, host: &str) -> Option<&PythonToolchainPin> {
+        self.python_toolchains
+            .iter()
+            .find(|pin| pin.tool == tool && pin.host == host)
+    }
+
+    /// Insert or replace the Python pin for its `(tool, host)`, then sort.
+    pub fn upsert_python(&mut self, pin: PythonToolchainPin) {
+        self.python_toolchains
+            .retain(|existing| !(existing.tool == pin.tool && existing.host == pin.host));
+        self.python_toolchains.push(pin);
+        self.python_toolchains
             .sort_by(|a, b| a.tool.cmp(&b.tool).then_with(|| a.host.cmp(&b.host)));
     }
 
@@ -334,6 +413,32 @@ impl XquaLock {
             ));
             if let Some(pkg) = &pin.npm_package {
                 out.push_str(&format!("npm_package = {}\n", toml_string(pkg)));
+            }
+            if let Some(integrity) = &pin.integrity {
+                out.push_str(&format!("integrity = {}\n", toml_string(integrity)));
+            }
+            if let Some(registry) = &pin.registry {
+                out.push_str(&format!("registry = {}\n", toml_string(registry)));
+            }
+        }
+        let mut py_pins: Vec<&PythonToolchainPin> = self.python_toolchains.iter().collect();
+        py_pins.sort_by(|a, b| a.tool.cmp(&b.tool).then_with(|| a.host.cmp(&b.host)));
+        for pin in py_pins {
+            out.push('\n');
+            out.push_str("[[toolchain.python]]\n");
+            out.push_str(&format!("tool = {}\n", toml_string(&pin.tool)));
+            out.push_str(&format!("host = {}\n", toml_string(&pin.host)));
+            out.push_str(&format!("version = {}\n", toml_string(&pin.version)));
+            out.push_str(&format!("source = {}\n", toml_string(&pin.source)));
+            out.push_str(&format!(
+                "binary_hash = {}\n",
+                toml_string(&pin.binary_hash)
+            ));
+            if let Some(abi) = &pin.abi_tag {
+                out.push_str(&format!("abi_tag = {}\n", toml_string(abi)));
+            }
+            if let Some(pkg) = &pin.pypi_package {
+                out.push_str(&format!("pypi_package = {}\n", toml_string(pkg)));
             }
             if let Some(integrity) = &pin.integrity {
                 out.push_str(&format!("integrity = {}\n", toml_string(integrity)));
@@ -525,6 +630,122 @@ fn parse_js_pin(table: &Table) -> Result<JsToolchainPin> {
     })
 }
 
+fn is_hex64(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn python_integrity_ok(text: &str) -> bool {
+    if let Some(hex) = text.strip_prefix("sha256:") {
+        return is_hex64(hex);
+    }
+    if let Some(b64) = text.strip_prefix("sha256-") {
+        return b64.len() >= 43
+            && b64.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+            });
+    }
+    false
+}
+
+fn parse_python_pin(table: &Table) -> Result<PythonToolchainPin> {
+    for (key, _) in table.iter() {
+        if !PY_PIN_KEYS.contains(&key) {
+            return Err(Error::operational(
+                "xqua_lock.unknown_key",
+                format!("unknown toolchain.python key {key:?}"),
+            ));
+        }
+    }
+    let field = |name: &str| -> Result<String> {
+        let value = table
+            .get(name)
+            .and_then(Item::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                Error::operational(
+                    "xqua_lock.invalid",
+                    format!("toolchain.python is missing string {name}"),
+                )
+            })?;
+        if value.is_empty() {
+            return Err(Error::operational(
+                "xqua_lock.invalid",
+                format!("toolchain.python {name} must not be empty"),
+            ));
+        }
+        Ok(value)
+    };
+    let opt_field = |name: &str| -> Result<Option<String>> {
+        match table.get(name) {
+            None => Ok(None),
+            Some(item) => {
+                let value = item.as_str().ok_or_else(|| {
+                    Error::operational(
+                        "xqua_lock.invalid",
+                        format!("toolchain.python {name} must be a string"),
+                    )
+                })?;
+                if value.is_empty() {
+                    return Err(Error::operational(
+                        "xqua_lock.invalid",
+                        format!("toolchain.python {name} must not be empty"),
+                    ));
+                }
+                Ok(Some(value.to_string()))
+            }
+        }
+    };
+    let source = field("source")?;
+    if source != "path" && source != "pypi" {
+        return Err(Error::operational(
+            "xqua_lock.invalid",
+            format!("python toolchain source must be path or pypi, found {source:?}"),
+        ));
+    }
+    let binary_hash = field("binary_hash")?;
+    if !is_hex64(&binary_hash) {
+        return Err(Error::operational(
+            "xqua_lock.invalid",
+            "toolchain.python binary_hash must be 64 hex characters",
+        ));
+    }
+    let pypi_package = opt_field("pypi_package")?;
+    let integrity = opt_field("integrity")?;
+    let registry = opt_field("registry")?;
+    if source == "path" {
+        if pypi_package.is_some() || integrity.is_some() {
+            return Err(Error::operational(
+                "xqua_lock.invalid",
+                "path python toolchain forbids pypi_package and integrity",
+            ));
+        }
+    } else {
+        if pypi_package.is_none() || integrity.is_none() {
+            return Err(Error::operational(
+                "xqua_lock.invalid",
+                "pypi python toolchain requires pypi_package and integrity",
+            ));
+        }
+        if !python_integrity_ok(integrity.as_deref().unwrap_or("")) {
+            return Err(Error::operational(
+                "xqua_lock.invalid",
+                "pypi python toolchain integrity must be sha256:<64hex> or sha256-<base64>",
+            ));
+        }
+    }
+    Ok(PythonToolchainPin {
+        tool: field("tool")?,
+        host: field("host")?,
+        version: field("version")?,
+        source,
+        binary_hash,
+        abi_tag: opt_field("abi_tag")?,
+        pypi_package,
+        integrity,
+        registry,
+    })
+}
+
 fn toml_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
@@ -547,7 +768,7 @@ fn toml_string(value: &str) -> String {
 mod tests {
     use std::path::Path;
 
-    use super::{JsToolchainPin, LeanToolchainPin, ToolchainPin, XquaLock};
+    use super::{JsToolchainPin, LeanToolchainPin, PythonToolchainPin, ToolchainPin, XquaLock};
 
     fn rust_pin(host: &str) -> ToolchainPin {
         ToolchainPin {
@@ -734,6 +955,68 @@ mod tests {
         assert_eq!(
             XquaLock::parse(bad_source.as_bytes(), Path::new("xqua.lock"))
                 .expect_err("bad source")
+                .code,
+            "xqua_lock.invalid"
+        );
+    }
+
+    #[test]
+    fn test_xqua_lock_python_roundtrip_sorted_and_empty_identical() {
+        let rust_only = "version = 1\n\n[[toolchain.rust]]\nhost = \"x86_64-unknown-linux-gnu\"\nchannel = \"stable\"\nrelease = \"1.97.1\"\ncommit_hash = \"8bab26f4\"\ncargo_version = \"1.97.1 (c980f4866 2026-06-30)\"\nsource = \"rustup\"\n";
+        let parsed = XquaLock::parse(rust_only.as_bytes(), Path::new("xqua.lock")).expect("parse");
+        assert!(parsed.python_toolchains.is_empty());
+        assert_eq!(parsed.render(), rust_only);
+        assert_eq!(super::XQUA_LOCK_VERSION, 1);
+
+        let mut lock = XquaLock::empty();
+        lock.upsert_python(PythonToolchainPin {
+            tool: "ruff".to_string(),
+            host: "x86_64-unknown-linux-gnu".to_string(),
+            version: "0.8.4".to_string(),
+            source: "pypi".to_string(),
+            binary_hash: "a".repeat(64),
+            abi_tag: None,
+            pypi_package: Some("ruff".to_string()),
+            integrity: Some(format!("sha256:{}", "b".repeat(64))),
+            registry: Some("https://pypi.org/simple/".to_string()),
+        });
+        lock.upsert_python(PythonToolchainPin {
+            tool: "python".to_string(),
+            host: "aarch64-unknown-linux-gnu".to_string(),
+            version: "3.12.8".to_string(),
+            source: "path".to_string(),
+            binary_hash: "c".repeat(64),
+            abi_tag: Some("cpython-312".to_string()),
+            pypi_package: None,
+            integrity: None,
+            registry: None,
+        });
+        lock.upsert_python(PythonToolchainPin {
+            tool: "python".to_string(),
+            host: "x86_64-unknown-linux-gnu".to_string(),
+            version: "3.12.8".to_string(),
+            source: "path".to_string(),
+            binary_hash: "d".repeat(64),
+            abi_tag: Some("cpython-312".to_string()),
+            pypi_package: None,
+            integrity: None,
+            registry: None,
+        });
+        let rendered = lock.render();
+        assert!(
+            rendered.find("tool = \"python\"").unwrap() < rendered.find("tool = \"ruff\"").unwrap()
+        );
+        let reparsed =
+            XquaLock::parse(rendered.as_bytes(), Path::new("xqua.lock")).expect("reparse");
+        assert_eq!(reparsed, lock);
+
+        let forbidden = format!(
+            "version = 1\n[[toolchain.python]]\ntool = \"python\"\nhost = \"h\"\nversion = \"3.12.8\"\nsource = \"path\"\nbinary_hash = \"{0}\"\npypi_package = \"python\"\n",
+            "e".repeat(64)
+        );
+        assert_eq!(
+            XquaLock::parse(forbidden.as_bytes(), Path::new("xqua.lock"))
+                .expect_err("path forbids pypi")
                 .code,
             "xqua_lock.invalid"
         );

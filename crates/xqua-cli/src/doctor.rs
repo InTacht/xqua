@@ -235,6 +235,7 @@ pub fn run_in(
     };
     checks.push(check("daemon", true, daemon_detail));
     checks.push(js_home_check(&home, host));
+    checks.push(py_home_check(&home, host));
 
     let (remote_ok, remote_detail) = crate::remote::doctor_check(&home, host, &config, cwd);
     checks.push(check("remote", remote_ok, remote_detail));
@@ -382,6 +383,17 @@ fn js_home_check(home: &Home, host: &Host<'_>) -> Check {
         check("js_home", true, "present")
     } else {
         check("js_home", true, "unused")
+    }
+}
+
+fn py_home_check(home: &Home, host: &Host<'_>) -> Check {
+    let toolchain = home.path("toolchains/python");
+    let store = home.path("build/py/store");
+    let present = host.fs.metadata(&toolchain).is_ok() || host.fs.metadata(&store).is_ok();
+    if present {
+        check("py_home", true, "present")
+    } else {
+        check("py_home", true, "unused")
     }
 }
 

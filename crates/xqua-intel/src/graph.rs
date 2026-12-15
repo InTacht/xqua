@@ -18,12 +18,13 @@ use crate::{
     model::{
         AffectedCheckTarget, AffectedTarget, AffectedTargetKind, BaseIndexPayload, BaseSource,
         ChangedFile, ChangedSymbol, CheckTargetKind, CrossLangEdge, FileIndex, FileSymbol,
-        ImpactReport, IndexedExternalDep, IndexedJsPackage, IndexedPackage, IndexedTarget,
-        IndexedTsProject, IntelGraphNode, MAX_MOD_DEPTH, ModDecl, ParseStatus, SymbolEntry,
-        SymbolQuery, SymbolsReport, TargetKind, WideningScope, diff_status_str, join_rel_posix,
-        normalize_fs_path, parent_rel_posix, to_workspace_rel,
+        ImpactReport, IndexedExternalDep, IndexedJsPackage, IndexedPackage, IndexedPyPackage,
+        IndexedTarget, IndexedTsProject, IntelGraphNode, Language, MAX_MOD_DEPTH, ModDecl,
+        ParseStatus, SymbolEntry, SymbolQuery, SymbolsReport, TargetKind, WideningScope,
+        diff_status_str, join_rel_posix, normalize_fs_path, parent_rel_posix, to_workspace_rel,
     },
     parse_js::is_js_ts_path,
+    py_index::{self, deepest_py_package, is_py_path, resolve_stored_py_import},
 };
 
 /// Construct a [`BaseIndexPayload`] by loading manifests and discovering targets
@@ -48,6 +49,7 @@ pub fn build_payload_from_fs(
         ..BaseIndexPayload::default()
     };
     attach_js_index(fs_host, &ws_root_norm, &mut payload);
+    attach_py_index(fs_host, &ws_root_norm, &mut payload);
     Ok(payload)
 }
 
@@ -532,6 +534,9 @@ pub fn project_symbols(
         if file_idx.parse_status != ParseStatus::Ok {
             continue;
         }
+        if query.language.is_some_and(|lang| file_idx.language != lang) {
+            continue;
+        }
         if let Some(ff) = &file_filter
             && file_path != ff
             && !file_path.starts_with(&format!("{ff}/"))
@@ -548,14 +553,18 @@ pub fn project_symbols(
             None => {
                 // Unowned file: JS/TS symbols bind to the deepest JS package,
                 // otherwise the deepest enclosing Cargo package.
-                let pkg_name = if file_idx.language != crate::model::Language::Rust {
-                    deepest_js_package(&payload.js_packages, file_path)
-                        .map(|p| p.name.as_str())
-                        .unwrap_or("")
-                } else {
-                    deepest_enclosing_package(&payload.packages, file_path)
-                        .map(|p| p.name.as_str())
-                        .unwrap_or("")
+                let pkg_name = match file_idx.language {
+                    Language::Python => deepest_py_package(&payload.py_packages, file_path)
+                        .map(|pkg| pkg.name.as_str())
+                        .unwrap_or(""),
+                    Language::Rust => deepest_enclosing_package(&payload.packages, file_path)
+                        .map(|pkg| pkg.name.as_str())
+                        .unwrap_or(""),
+                    Language::Js | Language::Ts => {
+                        deepest_js_package(&payload.js_packages, file_path)
+                            .map(|pkg| pkg.name.as_str())
+                            .unwrap_or("")
+                    }
                 };
                 vec![(pkg_name, Vec::new())]
             }
@@ -1222,7 +1231,9 @@ impl JsImpactIndex {
         let mut importers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut unresolved_files = BTreeSet::new();
         for (path, file) in &payload.files {
-            if file.language == crate::model::Language::Rust || file.parse_status != ParseStatus::Ok
+            if file.language == Language::Rust
+                || file.language == Language::Python
+                || file.parse_status != ParseStatus::Ok
             {
                 continue;
             }
@@ -1428,6 +1439,76 @@ fn first_existing(payload: &BaseIndexPayload, candidates: &[String]) -> Option<S
         .iter()
         .find(|path| payload.files.contains_key(path.as_str()))
         .cloned()
+}
+
+fn attach_py_index(fs_host: &Host<'_>, ws_root: &Path, payload: &mut BaseIndexPayload) {
+    let py_files: BTreeSet<String> = payload
+        .files
+        .keys()
+        .filter(|path| is_py_path(path))
+        .cloned()
+        .collect();
+    let manifest = ws_root.join("pyproject.toml");
+    if fs_host.fs.metadata(&manifest).is_err() && py_files.is_empty() {
+        return;
+    }
+    let packages = match crate::index::discover_py_packages(fs_host, ws_root, &py_files) {
+        Ok(packages) => packages,
+        Err(err) => {
+            payload
+                .py_config_errors
+                .push(format!("{}: {}", err.code, err.message));
+            py_index::infer_py_packages(&py_files)
+        }
+    };
+    payload.py_packages = assign_py_ownership(packages, &py_files);
+    payload.py_packages.sort_by(|a, b| {
+        a.dir
+            .cmp(&b.dir)
+            .then(a.name.cmp(&b.name))
+            .then(a.import_name.cmp(&b.import_name))
+    });
+    payload
+        .py_packages
+        .dedup_by(|a, b| a.dir == b.dir && a.name == b.name);
+}
+
+fn assign_py_ownership(
+    mut packages: Vec<IndexedPyPackage>,
+    py_files: &BTreeSet<String>,
+) -> Vec<IndexedPyPackage> {
+    let mut owned = vec![BTreeSet::new(); packages.len()];
+    for path in py_files {
+        let mut hits: Vec<usize> = packages
+            .iter()
+            .enumerate()
+            .filter(|(_, pkg)| py_path_inside(path, &pkg.dir))
+            .map(|(idx, _)| idx)
+            .collect();
+        if hits.is_empty() {
+            continue;
+        }
+        hits.sort_by(|&a, &b| packages[b].dir.len().cmp(&packages[a].dir.len()));
+        let deepest = packages[hits[0]].dir.len();
+        hits.retain(|&idx| packages[idx].dir.len() == deepest);
+        for idx in hits {
+            owned[idx].insert(path.clone());
+        }
+    }
+    for (pkg, files) in packages.iter_mut().zip(owned) {
+        pkg.owned_files = files.into_iter().collect();
+        pkg.test_files = pkg
+            .owned_files
+            .iter()
+            .filter(|path| xqua_eco_python::is_py_test_file(Path::new(path)))
+            .cloned()
+            .collect();
+    }
+    packages
+}
+
+fn py_path_inside(path: &str, dir: &str) -> bool {
+    dir.is_empty() || dir == "." || path == dir || path.starts_with(&format!("{dir}/"))
 }
 
 fn attach_js_index(fs_host: &Host<'_>, ws_root: &Path, payload: &mut BaseIndexPayload) {
@@ -1955,6 +2036,230 @@ fn bump_widen(
     reasons.insert(reason.to_string());
 }
 
+struct PyImpactIndex {
+    importers: BTreeMap<String, BTreeSet<String>>,
+    unresolved_files: BTreeSet<String>,
+}
+
+impl PyImpactIndex {
+    fn build(payload: &BaseIndexPayload) -> Self {
+        let paths: BTreeSet<String> = payload
+            .files
+            .keys()
+            .filter(|path| is_py_path(path))
+            .cloned()
+            .collect();
+        let mut importers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut unresolved_files = BTreeSet::new();
+        for (path, file) in &payload.files {
+            if file.language != Language::Python || file.parse_status != ParseStatus::Ok {
+                continue;
+            }
+            let mut missed = false;
+            for spec in &file.js_imports {
+                let hits = resolve_stored_py_import(&payload.py_packages, &paths, path, spec);
+                if hits.is_empty() && py_import_is_workspace(&payload.py_packages, spec) {
+                    missed = true;
+                }
+                for hit in hits {
+                    if &hit != path {
+                        importers.entry(hit).or_default().insert(path.clone());
+                    }
+                }
+            }
+            if missed {
+                unresolved_files.insert(path.clone());
+            }
+        }
+        Self {
+            importers,
+            unresolved_files,
+        }
+    }
+}
+
+fn py_import_is_workspace(packages: &[IndexedPyPackage], spec: &str) -> bool {
+    let module = if let Some(rest) = spec.strip_prefix("pyname:") {
+        rest.split(':').nth(1).unwrap_or("")
+    } else if let Some(rest) = spec.strip_prefix("pyrel:") {
+        rest.split(':').nth(1).unwrap_or("")
+    } else {
+        spec
+    };
+    let top = module.split('.').next().unwrap_or("");
+    !top.is_empty()
+        && packages.iter().any(|pkg| {
+            pkg.import_name == top || pkg.name == top || pkg.name.replace('-', "_") == top
+        })
+}
+
+fn is_py_config_path(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    matches!(
+        name,
+        "pyproject.toml"
+            | "uv.lock"
+            | "pylock.toml"
+            | "setup.cfg"
+            | "tox.ini"
+            | "pytest.ini"
+            | "ruff.toml"
+            | ".ruff.toml"
+            | "pyrightconfig.json"
+            | "mypy.ini"
+            | "conftest.py"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn consider_py_diff(
+    current: &BaseIndexPayload,
+    diff_base: Option<&BaseIndexPayload>,
+    entry: &DiffEntry,
+    is_files_mode: bool,
+    current_index: &PyImpactIndex,
+    base_index: Option<&PyImpactIndex>,
+    rev: &RevDepGraph<'_>,
+    widened: &mut WideningScope,
+    reasons: &mut BTreeSet<String>,
+    affected_targets: &mut BTreeSet<AffectedTarget>,
+    affected_check_targets: &mut BTreeSet<AffectedCheckTarget>,
+    changed_symbols: &mut BTreeSet<ChangedSymbol>,
+    py_test_pkgs: &mut BTreeSet<String>,
+    py_check_pkgs: &mut BTreeSet<String>,
+) -> JsDiffEffect {
+    let path = entry.path.as_str();
+    let source = is_py_path(path);
+    let config = is_py_config_path(path);
+    if !source && !config {
+        return JsDiffEffect {
+            handled: false,
+            cfg_test_only: false,
+        };
+    }
+    let has_py = !current.py_packages.is_empty()
+        || diff_base.is_some_and(|base| !base.py_packages.is_empty())
+        || source
+        || config;
+    if !has_py {
+        return JsDiffEffect {
+            handled: false,
+            cfg_test_only: false,
+        };
+    }
+    if source && !is_files_mode {
+        let cur_f = current.files.get(path);
+        let base_f = diff_base.and_then(|base| base.files.get(path));
+        let pkg_name = deepest_py_package(&current.py_packages, path)
+            .or_else(|| diff_base.and_then(|base| deepest_py_package(&base.py_packages, path)))
+            .map(|pkg| pkg.name.as_str())
+            .unwrap_or("");
+        diff_file_symbols(pkg_name, path, base_f, &[], cur_f, &[], changed_symbols);
+    }
+    let cur_f = current.files.get(path);
+    let base_f = diff_base.and_then(|base| base.files.get(path));
+    let comment_only = source
+        && !is_files_mode
+        && entry.status == DiffStatus::Modified
+        && matches!(
+            (base_f, cur_f),
+            (Some(base), Some(cur))
+                if base.parse_status == ParseStatus::Ok
+                    && cur.parse_status == ParseStatus::Ok
+                    && base.non_test_hash.is_some()
+                    && base.non_test_hash == cur.non_test_hash
+        );
+    if comment_only {
+        return JsDiffEffect {
+            handled: true,
+            cfg_test_only: true,
+        };
+    }
+
+    let root_config = config && parent_rel_posix(path).is_empty() && !path.ends_with("conftest.py");
+    let dynamic = cur_f.is_some_and(|file| file.has_dynamic_import)
+        || base_f.is_some_and(|file| file.has_dynamic_import);
+    if root_config || dynamic {
+        let reason = if dynamic {
+            "dynamic_import"
+        } else {
+            "py_config"
+        };
+        bump_widen(WideningScope::Workspace, reason, widened, reasons);
+        rev.add_all_workspace_targets(affected_targets);
+        rev.add_all_workspace_check_targets(affected_check_targets);
+        for pkg in &current.py_packages {
+            py_test_pkgs.insert(pkg.name.clone());
+            py_check_pkgs.insert(pkg.name.clone());
+        }
+        return JsDiffEffect {
+            handled: true,
+            cfg_test_only: false,
+        };
+    }
+    if config || current_index.unresolved_files.contains(path) {
+        bump_widen(WideningScope::Package, "py_config", widened, reasons);
+    }
+    let mode = if source && xqua_eco_python::is_py_test_file(Path::new(path)) && !config {
+        JsPropagate::TestLocal
+    } else {
+        JsPropagate::Full
+    };
+    let mut seeds = Vec::new();
+    if let Some(pkg) = deepest_py_package(&current.py_packages, path)
+        .or_else(|| diff_base.and_then(|base| deepest_py_package(&base.py_packages, path)))
+    {
+        seeds.push(IntelGraphNode::PyPkg(pkg.name.clone()));
+    }
+    if mode == JsPropagate::Full {
+        for importer in current_index
+            .importers
+            .get(path)
+            .into_iter()
+            .flatten()
+            .chain(
+                base_index
+                    .and_then(|idx| idx.importers.get(path))
+                    .into_iter()
+                    .flatten(),
+            )
+        {
+            if let Some(pkg) = deepest_py_package(&current.py_packages, importer) {
+                seeds.push(IntelGraphNode::PyPkg(pkg.name.clone()));
+            }
+        }
+        for edge in &current.cross_lang_edges {
+            if edge
+                .producer_files
+                .iter()
+                .any(|pat| path_matches_pattern(pat, path))
+                || edge
+                    .consumer_outputs
+                    .iter()
+                    .any(|pat| path_matches_pattern(pat, path))
+            {
+                seeds.push(IntelGraphNode::Task(edge.task_name.clone()));
+            }
+        }
+    }
+    seeds.sort();
+    seeds.dedup();
+    propagate_nodes(
+        current,
+        rev,
+        seeds,
+        mode,
+        affected_targets,
+        affected_check_targets,
+        py_test_pkgs,
+        py_check_pkgs,
+    );
+    JsDiffEffect {
+        handled: true,
+        cfg_test_only: mode == JsPropagate::TestLocal,
+    }
+}
+
 struct JsDiffEffect {
     handled: bool,
     cfg_test_only: bool,
@@ -2360,6 +2665,10 @@ fn record_node(
             rev.propagate_pkg_name(name, affected_targets);
             rev.propagate_check_pkg_name(name, affected_check_targets);
         }
+        IntelGraphNode::PyPkg(name) => {
+            js_test_pkgs.insert(name.clone());
+            js_check_pkgs.insert(name.clone());
+        }
         IntelGraphNode::Task(_) => {}
     }
 }
@@ -2394,6 +2703,20 @@ fn expand_node(current: &BaseIndexPayload, node: &IntelGraphNode) -> Vec<IntelGr
             }
         }
         IntelGraphNode::RustPkg(_) => {}
+        IntelGraphNode::PyPkg(name) => {
+            for pkg in &current.py_packages {
+                if pkg.local_deps.iter().any(|dep| dep == name) {
+                    out.push(IntelGraphNode::PyPkg(pkg.name.clone()));
+                }
+            }
+            for pkg in &current.js_packages {
+                if pkg.local_deps.iter().any(|dep| dep == name)
+                    || pkg.local_dev_deps.iter().any(|dep| dep == name)
+                {
+                    out.push(IntelGraphNode::JsPkg(pkg.name.clone()));
+                }
+            }
+        }
         IntelGraphNode::Task(name) => {
             if let Some(edge) = current
                 .cross_lang_edges
@@ -2406,6 +2729,9 @@ fn expand_node(current: &BaseIndexPayload, node: &IntelGraphNode) -> Vec<IntelGr
                     }
                     if current.js_packages.iter().any(|pkg| pkg.name == *target) {
                         out.push(IntelGraphNode::JsPkg(target.clone()));
+                    }
+                    if current.py_packages.iter().any(|pkg| pkg.name == *target) {
+                        out.push(IntelGraphNode::PyPkg(target.clone()));
                     }
                 }
                 for other in &current.cross_lang_edges {
@@ -2456,6 +2782,8 @@ pub fn evaluate_impact(
     let rev_cur = RevDepGraph::build(current);
     let current_js = JsImpactIndex::build(current);
     let base_js = diff_base.map(JsImpactIndex::build);
+    let current_py = PyImpactIndex::build(current);
+    let base_py = diff_base.map(PyImpactIndex::build);
     let mut widened = WideningScope::None;
     let mut fallback_reasons: BTreeSet<String> = BTreeSet::new();
     let mut affected_targets: BTreeSet<AffectedTarget> = BTreeSet::new();
@@ -2618,6 +2946,31 @@ pub fn evaluate_impact(
             continue;
         }
 
+        let py_effect = consider_py_diff(
+            current,
+            diff_base,
+            entry,
+            is_files_mode,
+            &current_py,
+            base_py.as_ref(),
+            &rev_cur,
+            &mut widened,
+            &mut fallback_reasons,
+            &mut affected_targets,
+            &mut affected_check_targets,
+            &mut changed_symbols,
+            &mut js_test_pkgs,
+            &mut js_check_pkgs,
+        );
+        if py_effect.handled {
+            changed_files.push(ChangedFile {
+                path: p.to_string(),
+                status: diff_status_str(st).to_string(),
+                cfg_test_only: py_effect.cfg_test_only,
+            });
+            continue;
+        }
+
         // Symbol diff for .rs files (skipped in --files mode per R13).
         if !is_files_mode && p.ends_with(".rs") {
             let cur_f = current.files.get(p);
@@ -2711,6 +3064,10 @@ pub fn evaluate_impact(
             rev_cur.add_all_workspace_check_targets(&mut affected_check_targets);
             if p == "xqua.toml" || p.ends_with("/xqua.toml") {
                 for pkg in &current.js_packages {
+                    js_test_pkgs.insert(pkg.name.clone());
+                    js_check_pkgs.insert(pkg.name.clone());
+                }
+                for pkg in &current.py_packages {
                     js_test_pkgs.insert(pkg.name.clone());
                     js_check_pkgs.insert(pkg.name.clone());
                 }
@@ -3152,6 +3509,12 @@ pub fn evaluate_impact(
 
     let mut affected_packages: BTreeSet<String> =
         affected_targets.iter().map(|t| t.package.clone()).collect();
+    if widened == WideningScope::Workspace {
+        for pkg in &current.py_packages {
+            js_test_pkgs.insert(pkg.name.clone());
+            js_check_pkgs.insert(pkg.name.clone());
+        }
+    }
     affected_packages.extend(js_test_pkgs);
     let mut affected_check_packages: BTreeSet<String> = affected_check_targets
         .iter()
@@ -3247,7 +3610,67 @@ fn diff_file_symbols(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parse::parse_rust_bytes;
+    use crate::{parse::parse_rust_bytes, py_index::parse_py_file_bytes};
+
+    #[test]
+    fn python_import_affects_importer_package() {
+        let lib = parse_py_file_bytes("pkg_a/a.py", b"def hello():\n    return 1\n", 1024 * 1024);
+        let before = parse_py_file_bytes(
+            "pkg_b/b.py",
+            b"from pkg_a.a import hello\n\ndef use():\n    return hello()\n",
+            1024 * 1024,
+        );
+        let after_lib =
+            parse_py_file_bytes("pkg_a/a.py", b"def hello():\n    return 2\n", 1024 * 1024);
+        let pkg = |name: &str, dir: &str, file: &str| IndexedPyPackage {
+            name: name.to_string(),
+            import_name: name.to_string(),
+            dir: dir.to_string(),
+            manifest_path: format!("{dir}/pyproject.toml"),
+            src_root: String::new(),
+            local_deps: if name == "pkg_b" {
+                vec!["pkg_a".to_string()]
+            } else {
+                Vec::new()
+            },
+            owned_files: vec![format!("{dir}/{file}")],
+            test_files: Vec::new(),
+            conservative_wide: false,
+            wide_reasons: Vec::new(),
+        };
+        let mut base_files = BTreeMap::new();
+        base_files.insert("pkg_a/a.py".to_string(), lib.file.clone());
+        base_files.insert("pkg_b/b.py".to_string(), before.file);
+        let mut current_files = base_files.clone();
+        current_files.insert("pkg_a/a.py".to_string(), after_lib.file);
+        let packages = vec![pkg("pkg_a", "pkg_a", "a.py"), pkg("pkg_b", "pkg_b", "b.py")];
+        let base = BaseIndexPayload {
+            files: base_files,
+            py_packages: packages.clone(),
+            ..BaseIndexPayload::default()
+        };
+        let current = BaseIndexPayload {
+            files: current_files,
+            py_packages: packages,
+            ..BaseIndexPayload::default()
+        };
+        let report = evaluate_impact(
+            "/ws".to_string(),
+            None,
+            BaseSource::Head,
+            &current,
+            Some(&base),
+            &[DiffEntry {
+                path: "pkg_a/a.py".to_string(),
+                status: DiffStatus::Modified,
+            }],
+            &BTreeSet::new(),
+            false,
+            None,
+        );
+        assert!(report.affected_packages.iter().any(|name| name == "pkg_a"));
+        assert!(report.affected_packages.iter().any(|name| name == "pkg_b"));
+    }
 
     fn make_pkg(
         name: &str,

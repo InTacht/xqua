@@ -254,6 +254,10 @@ pub fn run(home: &Home, host: &Host<'_>, args: &CleanArgs) -> Result<Output> {
         + report.js_nm.removed
         + report.js_store.removed
         + report.js_trash.removed
+        + report.py_dirs.removed
+        + report.py_envs.removed
+        + report.py_store.removed
+        + report.py_trash.removed
         + actions_area.removed
         + scratch_area.removed
         + trash_area.removed
@@ -268,6 +272,10 @@ pub fn run(home: &Home, host: &Host<'_>, args: &CleanArgs) -> Result<Output> {
         .saturating_add(report.js_nm.bytes)
         .saturating_add(report.js_store.bytes)
         .saturating_add(report.js_trash.bytes)
+        .saturating_add(report.py_dirs.bytes)
+        .saturating_add(report.py_envs.bytes)
+        .saturating_add(report.py_store.bytes)
+        .saturating_add(report.py_trash.bytes)
         .saturating_add(actions_area.bytes)
         .saturating_add(scratch_area.bytes)
         .saturating_add(trash_area.bytes)
@@ -280,6 +288,10 @@ pub fn run(home: &Home, host: &Host<'_>, args: &CleanArgs) -> Result<Output> {
         + report.js_nm.skipped_busy
         + report.js_store.skipped_busy
         + report.js_trash.skipped_busy
+        + report.py_dirs.skipped_busy
+        + report.py_envs.skipped_busy
+        + report.py_store.skipped_busy
+        + report.py_trash.skipped_busy
         + actions_area.skipped_busy
         + scratch_area.skipped_busy
         + trash_area.skipped_busy
@@ -324,6 +336,10 @@ pub fn run(home: &Home, host: &Host<'_>, args: &CleanArgs) -> Result<Output> {
             "js_nm": report.js_nm,
             "js_store": report.js_store,
             "js_trash": report.js_trash,
+            "py_dirs": report.py_dirs,
+            "py_envs": report.py_envs,
+            "py_store": report.py_store,
+            "py_trash": report.py_trash,
             "actions": actions_area,
             "scratch": scratch_area,
             "trash": trash_area,
@@ -339,11 +355,15 @@ pub fn run(home: &Home, host: &Host<'_>, args: &CleanArgs) -> Result<Output> {
         human.push_str(&format!(" keep_latest={n}"));
     }
     human.push_str(&format!(
-        " js_dirs={} js_nm={} js_store={} js_trash={}",
+        " js_dirs={} js_nm={} js_store={} js_trash={} py_dirs={} py_envs={} py_store={} py_trash={}",
         report.js_dirs.removed,
         report.js_nm.removed,
         report.js_store.removed,
-        report.js_trash.removed
+        report.js_trash.removed,
+        report.py_dirs.removed,
+        report.py_envs.removed,
+        report.py_store.removed,
+        report.py_trash.removed
     ));
 
     Ok(Output::new(data, human))

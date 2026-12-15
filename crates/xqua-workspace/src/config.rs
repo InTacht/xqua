@@ -25,8 +25,8 @@ use crate::{
     model::{
         BuildConfig, GateSpec, GateTestCachePolicy, JsWorkspaceConfig, Member, ProveFormalSpec,
         ProveFuzzEngine, ProveFuzzSpec, ProveSimKind, ProveSimSpec, ProveSpec, ProveTargetKind,
-        RemoteWorkspaceConfig, RustFormalBackend, SigningPolicy, TaskParamSpec, TaskParamType,
-        TaskSpec, TrustedKey, WorkspaceTestSpec,
+        PythonWorkspaceConfig, RemoteWorkspaceConfig, RustFormalBackend, SigningPolicy,
+        TaskParamSpec, TaskParamType, TaskSpec, TrustedKey, WorkspaceTestSpec,
     },
     scope::{ScopePolicy, validate_glob},
 };
@@ -43,6 +43,7 @@ const DEFINED_TABLES: &[&str] = &[
     "test",
     "prove",
     "js",
+    "python",
 ];
 /// Tables xqua accepts and preserves but does not interpret.
 pub const RESERVED_TABLES: &[&str] = &["toolchains", "packages", "loops", "intel", "sim"];
@@ -107,6 +108,8 @@ pub struct WorkspaceConfig {
     pub prove: ProveSpec,
     /// `[js]`, default when the table is absent.
     pub js: JsWorkspaceConfig,
+    /// `[python]`, default when the table is absent.
+    pub python: PythonWorkspaceConfig,
 }
 
 impl WorkspaceConfig {
@@ -264,6 +267,7 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
     let test = parse_test(doc.get("test"))?;
     let prove = parse_prove(doc.get("prove"))?;
     let js = parse_js(doc.get("js"))?;
+    let python = parse_python(doc.get("python"))?;
 
     Ok(WorkspaceConfig {
         name,
@@ -279,6 +283,7 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
         gates_test_cache,
         prove,
         js,
+        python,
     })
 }
 
@@ -759,6 +764,68 @@ fn parse_js(item: Option<&Item>) -> Result<JsWorkspaceConfig> {
     Ok(JsWorkspaceConfig {
         package_manager,
         projects,
+        test_runner,
+        linter,
+        formatter,
+    })
+}
+
+fn parse_python(item: Option<&Item>) -> Result<PythonWorkspaceConfig> {
+    let Some(item) = item else {
+        return Ok(PythonWorkspaceConfig::default());
+    };
+    let table = item
+        .as_table_like()
+        .ok_or_else(|| invalid_schema("[python] must be a table"))?;
+    check_keys(
+        table,
+        &[
+            "package_manager",
+            "projects",
+            "typechecker",
+            "test_runner",
+            "linter",
+            "formatter",
+        ],
+        "python",
+    )?;
+    let package_manager = optional_enum_str(
+        table.get("package_manager"),
+        "[python].package_manager",
+        &["uv", "pip"],
+    )?;
+    let projects = optional_strings(table.get("projects"), "[python].projects")?;
+    for project in &projects {
+        if !is_rel_path_safe(project)
+            || project.ends_with('/')
+            || project.contains('*')
+            || project.contains('?')
+        {
+            return Err(invalid_schema(format!(
+                "[python].projects entry {project:?} must be a safe repo-relative path"
+            )));
+        }
+    }
+    let typechecker = optional_enum_str(
+        table.get("typechecker"),
+        "[python].typechecker",
+        &["auto", "pyright", "ty", "mypy", "off"],
+    )?;
+    let test_runner = optional_enum_str(
+        table.get("test_runner"),
+        "[python].test_runner",
+        &["auto", "pytest", "unittest"],
+    )?;
+    let linter = optional_enum_str(table.get("linter"), "[python].linter", &["auto", "ruff"])?;
+    let formatter = optional_enum_str(
+        table.get("formatter"),
+        "[python].formatter",
+        &["auto", "ruff"],
+    )?;
+    Ok(PythonWorkspaceConfig {
+        package_manager,
+        projects,
+        typechecker,
         test_runner,
         linter,
         formatter,
@@ -2292,8 +2359,8 @@ mod tests {
     };
     use crate::{
         model::{
-            BuildConfig, JsWorkspaceConfig, RemoteWorkspaceConfig, TaskParamSpec, TaskParamType,
-            Workspace,
+            BuildConfig, JsWorkspaceConfig, PythonWorkspaceConfig, RemoteWorkspaceConfig,
+            TaskParamSpec, TaskParamType, Workspace,
         },
         scope::ScopePolicy,
     };
@@ -2431,6 +2498,7 @@ mod tests {
             test: cfg.test,
             gates_test_cache: cfg.gates_test_cache,
             js: cfg.js,
+            python: cfg.python,
         };
         assert_eq!(ws.task("build").map(|t| t.name.as_str()), Some("build"));
         assert_eq!(ws.task("missing"), None);
@@ -3388,6 +3456,7 @@ mod tests {
             test: parsed.test.clone(),
             gates_test_cache: parsed.gates_test_cache,
             js: parsed.js.clone(),
+            python: parsed.python.clone(),
         };
         assert_eq!(
             ws.effective_test_cache("unit"),
@@ -3477,6 +3546,72 @@ mod tests {
             "[js]\nprojects = [\"examples/*/tsconfig.json\"]\n",
         ] {
             let err = parse(&with_tasks(bad)).expect_err("invalid [js] schema");
+            assert_eq!(err.code, "workspace.invalid_schema", "case: {bad}");
+            assert_eq!(err.exit, 2);
+        }
+    }
+
+    #[test]
+    fn python_workspace_config_defaults_and_validation() {
+        let omitted = parse(&with_scope("")).expect("omitted [python]");
+        assert_eq!(omitted.python, PythonWorkspaceConfig::default());
+
+        let empty = parse(&with_tasks("[python]\n")).expect("empty [python]");
+        assert_eq!(empty.python, PythonWorkspaceConfig::default());
+
+        let valid = parse(&with_tasks(
+            "[python]\n\
+             package_manager = \"uv\"\n\
+             projects = [\"services/api\", \"libs/core/pyproject.toml\"]\n\
+             typechecker = \"pyright\"\n\
+             test_runner = \"pytest\"\n\
+             linter = \"ruff\"\n\
+             formatter = \"ruff\"\n",
+        ))
+        .expect("valid [python]");
+        assert_eq!(valid.python.package_manager.as_deref(), Some("uv"));
+        assert_eq!(
+            valid.python.projects,
+            vec![
+                "services/api".to_string(),
+                "libs/core/pyproject.toml".to_string()
+            ]
+        );
+        assert_eq!(valid.python.typechecker.as_deref(), Some("pyright"));
+        assert_eq!(valid.python.test_runner.as_deref(), Some("pytest"));
+        assert_eq!(valid.python.linter.as_deref(), Some("ruff"));
+        assert_eq!(valid.python.formatter.as_deref(), Some("ruff"));
+
+        let pip = parse(&with_tasks(
+            "[python]\n\
+             package_manager = \"pip\"\n\
+             typechecker = \"off\"\n\
+             test_runner = \"unittest\"\n\
+             linter = \"auto\"\n\
+             formatter = \"auto\"\n",
+        ))
+        .expect("pip [python]");
+        assert_eq!(pip.python.package_manager.as_deref(), Some("pip"));
+        assert_eq!(pip.python.typechecker.as_deref(), Some("off"));
+        assert_eq!(pip.python.test_runner.as_deref(), Some("unittest"));
+        assert!(pip.python.projects.is_empty());
+
+        let unknown_key = parse(&with_tasks("[python]\nunknown = true\n"))
+            .expect_err("unknown [python] key rejected");
+        assert_eq!(unknown_key.code, "workspace.unknown_key");
+
+        for bad in [
+            "[python]\npackage_manager = \"poetry\"\n",
+            "[python]\ntypechecker = \"basedpyright\"\n",
+            "[python]\ntest_runner = \"nose\"\n",
+            "[python]\nlinter = \"flake8\"\n",
+            "[python]\nformatter = \"black\"\n",
+            "[python]\nprojects = [\"../escape/pyproject.toml\"]\n",
+            "[python]\nprojects = [\"/abs/pyproject.toml\"]\n",
+            "[python]\nprojects = [\"services/*/pyproject.toml\"]\n",
+            "[python]\nprojects = [\"services/?/pyproject.toml\"]\n",
+        ] {
+            let err = parse(&with_tasks(bad)).expect_err("invalid [python] schema");
             assert_eq!(err.code, "workspace.invalid_schema", "case: {bad}");
             assert_eq!(err.exit, 2);
         }
