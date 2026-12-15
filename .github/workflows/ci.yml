@@ -279,16 +279,12 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         shell: bash
         run: xqua build -p xqua-cli
-      - name: Test the simulation crates
-        if: needs.changes.outputs.rust == 'true'
-        shell: bash
-        run: xqua test -p xqua-rs -p xqua-sim -p xqua-sim-packs
-      - name: Test portable engine crates
+      - name: Test simulation and portable engine crates
         if: needs.changes.outputs.rust == 'true'
         shell: bash
         run: |
           xqua test -p xqua-cas --test concurrency
-          xqua test -p xqua-os -p xqua-home -p xqua-daemon -p xqua-eco-rust -p xqua-build -p xqua-bridge -p xqua-engine -p xqua-remote -p xqua-prove
+          xqua test -p xqua-rs -p xqua-sim -p xqua-sim-packs -p xqua-os -p xqua-home -p xqua-daemon -p xqua-eco-rust -p xqua-build -p xqua-bridge -p xqua-engine -p xqua-remote -p xqua-prove
       - name: Test portable native engine CLI
         if: needs.changes.outputs.rust == 'true'
         shell: bash
