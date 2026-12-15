@@ -67,6 +67,43 @@ pub const DEFAULT_QUARANTINE_THRESHOLD: u32 = 2;
 /// Default `[test].quarantine_ttl_secs` value (7 days).
 pub const DEFAULT_QUARANTINE_TTL_SECS: u64 = 604_800;
 
+/// Minimum allowed `[prove].fuzz_max_runs` value.
+pub const MIN_PROVE_FUZZ_MAX_RUNS: u64 = 1;
+/// Maximum allowed `[prove].fuzz_max_runs` value.
+pub const MAX_PROVE_FUZZ_MAX_RUNS: u64 = 10_000_000;
+/// Default `[prove].fuzz_max_runs` value.
+pub const DEFAULT_PROVE_FUZZ_MAX_RUNS: u64 = 10_000;
+/// Minimum allowed `[prove].fuzz_timeout_ms` value.
+pub const MIN_PROVE_FUZZ_TIMEOUT_MS: u64 = 100;
+/// Maximum allowed `[prove].fuzz_timeout_ms` value.
+pub const MAX_PROVE_FUZZ_TIMEOUT_MS: u64 = 3_600_000;
+/// Default `[prove].fuzz_timeout_ms` value.
+pub const DEFAULT_PROVE_FUZZ_TIMEOUT_MS: u64 = 5_000;
+
+/// Home-wide `[prove]` configuration in `config.toml`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProveConfig {
+    /// Sandbox posture for `xqua prove` (`auto`, `require`, or `off`).
+    pub sandbox: SandboxMode,
+    /// Read-patch input verification mode for `xqua prove` (`auto`, `require`, or `off`).
+    pub read_patch: ReadPatchMode,
+    /// Default maximum runs for fuzz targets (`1..=10_000_000`, default `10_000`).
+    pub fuzz_max_runs: u64,
+    /// Default per-run timeout in milliseconds (`100..=3_600_000`, default `5_000`).
+    pub fuzz_timeout_ms: u64,
+}
+
+impl Default for ProveConfig {
+    fn default() -> Self {
+        Self {
+            sandbox: SandboxMode::Auto,
+            read_patch: ReadPatchMode::Auto,
+            fuzz_max_runs: DEFAULT_PROVE_FUZZ_MAX_RUNS,
+            fuzz_timeout_ms: DEFAULT_PROVE_FUZZ_TIMEOUT_MS,
+        }
+    }
+}
+
 /// Test result caching mode (`[test].cache`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TestCacheMode {
@@ -409,6 +446,8 @@ pub struct Config {
     pub remote_s3_path_style: bool,
     /// Home-wide test execution, caching, and flake policy under `[test]`.
     pub test: TestConfig,
+    /// Home-wide verification, fuzzing, DST, and formal policy under `[prove]`.
+    pub prove: ProveConfig,
 }
 
 impl Default for Config {
@@ -463,6 +502,7 @@ impl Default for Config {
             remote_max_concurrency: 8,
             remote_s3_path_style: false,
             test: TestConfig::default(),
+            prove: ProveConfig::default(),
         }
     }
 }
@@ -498,7 +538,15 @@ impl Config {
         for (key, _) in doc.iter() {
             if !matches!(
                 key,
-                "jobs" | "gc" | "daemon" | "registry" | "build" | "intel" | "remote" | "test"
+                "jobs"
+                    | "gc"
+                    | "daemon"
+                    | "registry"
+                    | "build"
+                    | "intel"
+                    | "remote"
+                    | "test"
+                    | "prove"
             ) {
                 warnings.push(format!("unknown config key [{key}]"));
             }
@@ -512,6 +560,7 @@ impl Config {
         let intel = table(&doc, "intel", &mut warnings)?;
         let remote = table(&doc, "remote", &mut warnings)?;
         let test = table(&doc, "test", &mut warnings)?;
+        let prove = table(&doc, "prove", &mut warnings)?;
 
         let mut config = defaults.clone();
         if let Some(jobs) = jobs {
@@ -835,6 +884,9 @@ impl Config {
         if let Some(test) = test {
             config.test = parse_test_config(test, &defaults.test, &mut warnings)?;
         }
+        if let Some(prove) = prove {
+            config.prove = parse_prove_config(prove, &defaults.prove, &mut warnings)?;
+        }
         Ok((config, warnings))
     }
 
@@ -879,7 +931,9 @@ impl Config {
              env_allowlist = {}\nnetwork = {}\nstrict_ro_workspace = {}\n\
              filter_prune = {}\nflake_detect = \"{}\"\n{}\
              quarantine_threshold = {}\nquarantine_ttl_secs = {}\n\
-             quarantine_mode = \"{}\"\n",
+             quarantine_mode = \"{}\"\n\n\
+             [prove]\nsandbox = \"{}\"\nread_patch = \"{}\"\n\
+             fuzz_max_runs = {}\nfuzz_timeout_ms = {}\n",
             self.jobs_cpu,
             self.mem_bytes,
             self.mem_per_job,
@@ -937,6 +991,10 @@ impl Config {
             self.test.quarantine_threshold,
             self.test.quarantine_ttl_secs,
             self.test.quarantine_mode.as_str(),
+            self.prove.sandbox.as_str(),
+            self.prove.read_patch.as_str(),
+            self.prove.fuzz_max_runs,
+            self.prove.fuzz_timeout_ms,
         )
     }
 }
@@ -1070,6 +1128,62 @@ fn parse_test_config(
         quarantine_threshold,
         quarantine_ttl_secs,
         quarantine_mode,
+    })
+}
+
+fn parse_prove_config(
+    table: &Table,
+    defaults: &ProveConfig,
+    warnings: &mut Vec<String>,
+) -> Result<ProveConfig> {
+    let sandbox = mode_field(table, "sandbox", defaults.sandbox, SandboxMode::parse)?;
+    let read_patch = mode_field(
+        table,
+        "read_patch",
+        defaults.read_patch,
+        ReadPatchMode::parse,
+    )?;
+    let fuzz_max_runs = match table.get("fuzz_max_runs") {
+        None => defaults.fuzz_max_runs,
+        Some(item) => item
+            .as_integer()
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|&v| (MIN_PROVE_FUZZ_MAX_RUNS..=MAX_PROVE_FUZZ_MAX_RUNS).contains(&v))
+            .ok_or_else(|| {
+                Error::operational(
+                    "config.type",
+                    format!(
+                        "fuzz_max_runs must be an integer between {MIN_PROVE_FUZZ_MAX_RUNS} and {MAX_PROVE_FUZZ_MAX_RUNS}"
+                    ),
+                )
+            })?,
+    };
+    let fuzz_timeout_ms = match table.get("fuzz_timeout_ms") {
+        None => defaults.fuzz_timeout_ms,
+        Some(item) => item
+            .as_integer()
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|&v| (MIN_PROVE_FUZZ_TIMEOUT_MS..=MAX_PROVE_FUZZ_TIMEOUT_MS).contains(&v))
+            .ok_or_else(|| {
+                Error::operational(
+                    "config.type",
+                    format!(
+                        "fuzz_timeout_ms must be an integer between {MIN_PROVE_FUZZ_TIMEOUT_MS} and {MAX_PROVE_FUZZ_TIMEOUT_MS}"
+                    ),
+                )
+            })?,
+    };
+    unknown_keys(
+        table,
+        &["sandbox", "read_patch", "fuzz_max_runs", "fuzz_timeout_ms"],
+        "prove",
+        warnings,
+    );
+    Ok(ProveConfig {
+        sandbox,
+        read_patch,
+        fuzz_max_runs,
+        fuzz_timeout_ms,
     })
 }
 
@@ -1739,6 +1853,81 @@ mod tests {
             b"[test]\nquarantine_mode = \"ignore\"\n".as_slice(),
         ] {
             let err = Config::parse(bad).expect_err("invalid [test] field refused");
+            assert_eq!(err.code, "config.type");
+            assert_eq!(err.exit, 2);
+        }
+    }
+
+    #[test]
+    fn test_home_config_prove_defaults_roundtrip_and_validation() {
+        let defaults = Config::default();
+        assert_eq!(defaults.prove.sandbox, SandboxMode::Auto);
+        assert_eq!(defaults.prove.read_patch, ReadPatchMode::Auto);
+        assert_eq!(defaults.prove.fuzz_max_runs, 10_000);
+        assert_eq!(defaults.prove.fuzz_timeout_ms, 5_000);
+
+        let (rendered, warnings) = Config::parse(defaults.render().as_bytes()).expect("render");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(rendered, defaults);
+
+        // Legacy v2 config without [prove] parses cleanly with zero warnings.
+        let (legacy, warnings) =
+            Config::parse(b"[jobs]\ncpu = 4\n[build]\nread_patch = \"auto\"\n").expect("legacy");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(legacy.prove, ProveConfig::default());
+
+        // Boundary and explicit values parse and round-trip cleanly.
+        let (configured, warnings) = Config::parse(
+            b"[prove]\n\
+              sandbox = \"require\"\n\
+              read_patch = \"off\"\n\
+              fuzz_max_runs = 1\n\
+              fuzz_timeout_ms = 3600000\n",
+        )
+        .expect("configured prove");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(configured.prove.sandbox, SandboxMode::Require);
+        assert_eq!(configured.prove.read_patch, ReadPatchMode::Off);
+        assert_eq!(configured.prove.fuzz_max_runs, 1);
+        assert_eq!(configured.prove.fuzz_timeout_ms, 3_600_000);
+
+        let (rt, rt_warnings) = Config::parse(configured.render().as_bytes()).expect("roundtrip");
+        assert!(rt_warnings.is_empty(), "{rt_warnings:?}");
+        assert_eq!(rt, configured);
+
+        let (max_cfg, warnings) = Config::parse(
+            b"[prove]\nsandbox = \"off\"\nread_patch = \"require\"\nfuzz_max_runs = 10000000\nfuzz_timeout_ms = 100\n",
+        )
+        .expect("max/min bounds");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(max_cfg.prove.sandbox, SandboxMode::Off);
+        assert_eq!(max_cfg.prove.read_patch, ReadPatchMode::Require);
+        assert_eq!(max_cfg.prove.fuzz_max_runs, 10_000_000);
+        assert_eq!(max_cfg.prove.fuzz_timeout_ms, 100);
+
+        // Unknown key in [prove] warns rather than fails.
+        let (_, warnings) = Config::parse(b"[prove]\nfuture_opt = 1\n").expect("unknown warns");
+        assert_eq!(
+            warnings,
+            vec!["unknown config key [prove] future_opt".to_string()]
+        );
+
+        // Invalid types, variants, and out-of-range integers fail with config.type (exit 2).
+        for bad in [
+            b"[prove]\nsandbox = \"trace\"\n".as_slice(),
+            b"[prove]\nsandbox = 1\n".as_slice(),
+            b"[prove]\nread_patch = \"strict\"\n".as_slice(),
+            b"[prove]\nread_patch = false\n".as_slice(),
+            b"[prove]\nfuzz_max_runs = 0\n".as_slice(),
+            b"[prove]\nfuzz_max_runs = -1\n".as_slice(),
+            b"[prove]\nfuzz_max_runs = 10000001\n".as_slice(),
+            b"[prove]\nfuzz_max_runs = \"100\"\n".as_slice(),
+            b"[prove]\nfuzz_timeout_ms = 99\n".as_slice(),
+            b"[prove]\nfuzz_timeout_ms = -5\n".as_slice(),
+            b"[prove]\nfuzz_timeout_ms = 3600001\n".as_slice(),
+            b"[prove]\nfuzz_timeout_ms = 1.5\n".as_slice(),
+        ] {
+            let err = Config::parse(bad).expect_err("invalid [prove] field refused");
             assert_eq!(err.code, "config.type");
             assert_eq!(err.exit, 2);
         }

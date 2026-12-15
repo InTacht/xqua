@@ -2,16 +2,17 @@
 //! recorded, never copied or modified; nothing is downloaded.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::Command,
 };
 
+use xqua_cas::hash::{DOMAIN_TOOL, hash, hash_stream, hex_encode};
 use xqua_os::{Error, Host, Result};
 
 use crate::{
     HOST_TRIPLE, ids,
-    xqua_lock::{ToolchainPin, XquaLock},
+    xqua_lock::{LeanToolchainPin, ToolchainPin, XquaLock},
 };
 
 /// The fields xqua reads from `rustc -vV`.
@@ -853,4 +854,564 @@ pub fn check_locked(
         ));
     }
     Ok(())
+}
+
+/// Where a Lean toolchain comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeanToolchainSource {
+    /// An elan-managed toolchain.
+    Elan,
+    /// `lean` and `lake` resolved from `PATH`.
+    Path,
+}
+
+impl LeanToolchainSource {
+    /// Canonical lockfile spelling (`"elan"` or `"path"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Elan => "elan",
+            Self::Path => "path",
+        }
+    }
+}
+
+/// The Lean probe seam. Production runs `xqua_os::spawn_probe`; tests use a fake.
+pub trait LeanProbe {
+    /// Resolve `lean` and `lake` binaries and their source (`elan` or `path`).
+    fn which_lean_and_lake(
+        &self,
+        ws_root: &Path,
+        channel: Option<&str>,
+    ) -> Result<(PathBuf, PathBuf, LeanToolchainSource)>;
+    /// Read the Lean version from `lean --version`.
+    fn lean_version(&self, lean: &Path) -> Result<String>;
+    /// Read the Lake version from `lake --version`.
+    fn lake_version(&self, lake: &Path) -> Result<String>;
+}
+
+/// A fully resolved Lean 4 toolchain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedLeanToolchain {
+    /// Host triple.
+    pub host: String,
+    /// Channel (`leanprover/lean4:v4.14.0`, etc.) or `"path"`.
+    pub channel: String,
+    /// Parsed Lean version (e.g. `"4.14.0"`).
+    pub version: String,
+    /// Path to the `lean` binary.
+    pub lean: PathBuf,
+    /// Path to the `lake` binary.
+    pub lake: PathBuf,
+    /// 64-hex `BLAKE3(DOMAIN_TOOL, lean binary bytes)`.
+    pub lean_hash: String,
+    /// 64-hex `BLAKE3(DOMAIN_TOOL, lake binary bytes)`.
+    pub lake_hash: String,
+    /// 64-hex BLAKE3 digest of `<toolchain>/lib/lean` (or absent sentinel).
+    pub lib_digest: String,
+    /// Raw trimmed `lake --version` output.
+    pub lake_version: String,
+    /// Where the toolchain came from.
+    pub source: LeanToolchainSource,
+}
+
+impl ResolvedLeanToolchain {
+    /// The Lean pin stored in `xqua.lock`.
+    pub fn pin(&self) -> LeanToolchainPin {
+        LeanToolchainPin {
+            host: self.host.clone(),
+            channel: self.channel.clone(),
+            version: self.version.clone(),
+            lean_hash: self.lean_hash.clone(),
+            lake_hash: self.lake_hash.clone(),
+            source: self.source.as_str().to_string(),
+        }
+    }
+
+    /// The `<toolchain>` prefix directory (`<toolchain>/bin/lean` -> `<toolchain>`).
+    pub fn toolchain_root(&self) -> Option<&Path> {
+        self.lean.parent().and_then(Path::parent)
+    }
+}
+
+/// Read `<root>/lean-toolchain` when present.
+pub fn read_lean_toolchain_file(host: &Host<'_>, root: &Path) -> Result<Option<String>> {
+    let path = root.join("lean-toolchain");
+    let bytes = match host.fs.read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::from_io("toolchain.read", e)),
+    };
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| Error::operational("toolchain.invalid", "lean-toolchain is not UTF-8"))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(Error::operational(
+            "toolchain.no_channel",
+            "lean-toolchain is empty",
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Compute a deterministic 64-hex BLAKE3 digest over `<toolchain>/lib/lean`.
+/// Returns an explicit domain-separated `"absent"` digest when `<toolchain>/lib/lean`
+/// does not exist.
+pub fn lean_lib_digest(host: &Host<'_>, lean_bin: &Path) -> Result<String> {
+    let Some(lib_dir) = lean_bin
+        .parent()
+        .and_then(Path::parent)
+        .map(|root| root.join("lib").join("lean"))
+    else {
+        return Ok(hex_encode(&hash("xqua/lean-lib/v1", &[b"absent"])));
+    };
+    match host.fs.metadata(&lib_dir) {
+        Ok(meta) if meta.is_dir => {}
+        Ok(_) => return Ok(hex_encode(&hash("xqua/lean-lib/v1", &[b"absent"]))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(hex_encode(&hash("xqua/lean-lib/v1", &[b"absent"])));
+        }
+        Err(e) => return Err(Error::from_io("toolchain.lean_lib_read", e)),
+    }
+    let mut files: BTreeMap<String, [u8; 32]> = BTreeMap::new();
+    collect_lean_lib_files(host, &lib_dir, &lib_dir, &mut files)?;
+    let count_bytes = (files.len() as u64).to_le_bytes();
+    let mut parts: Vec<&[u8]> = Vec::with_capacity(2 + files.len() * 2);
+    parts.push(b"present");
+    parts.push(&count_bytes);
+    for (rel, digest) in &files {
+        parts.push(rel.as_bytes());
+        parts.push(digest.as_slice());
+    }
+    Ok(hex_encode(&hash("xqua/lean-lib/v1", &parts)))
+}
+
+fn collect_lean_lib_files(
+    host: &Host<'_>,
+    root: &Path,
+    dir: &Path,
+    files: &mut BTreeMap<String, [u8; 32]>,
+) -> Result<()> {
+    let mut entries = host
+        .fs
+        .read_dir(dir)
+        .map_err(|e| Error::from_io("toolchain.lean_lib_read", e))?;
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    for entry in entries {
+        if entry.name == "." || entry.name == ".." {
+            continue;
+        }
+        let child = dir.join(&entry.name);
+        if entry.is_dir {
+            if host.fs.is_symlink(&child).unwrap_or(false) {
+                continue;
+            }
+            collect_lean_lib_files(host, root, &child, files)?;
+        } else {
+            let rel = child
+                .strip_prefix(root)
+                .unwrap_or(&child)
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            let mut reader = host
+                .fs
+                .open_read(&child)
+                .map_err(|e| Error::from_io("toolchain.lean_lib_read", e))?;
+            let digest = hash_stream(DOMAIN_TOOL, &mut reader)
+                .map_err(|e| Error::from_io("toolchain.lean_lib_read", e))?;
+            files.insert(rel, digest);
+        }
+    }
+    Ok(())
+}
+
+fn hash_tool_binary(host: &Host<'_>, path: &Path) -> Result<String> {
+    let mut reader = host
+        .fs
+        .open_read(path)
+        .map_err(|e| Error::from_io("toolchain.probe", e))?;
+    let digest =
+        hash_stream(DOMAIN_TOOL, &mut reader).map_err(|e| Error::from_io("toolchain.probe", e))?;
+    Ok(hex_encode(&digest))
+}
+
+/// Resolve a Lean 4 toolchain from an explicit `channel` (if any) or
+/// `<ws_root>/lean-toolchain`.
+pub fn resolve_lean(
+    host: &Host<'_>,
+    probe: &dyn LeanProbe,
+    ws_root: &Path,
+    channel: Option<&str>,
+    host_triple: &str,
+) -> Result<ResolvedLeanToolchain> {
+    let file_channel = if channel.is_none() {
+        read_lean_toolchain_file(host, ws_root)?
+    } else {
+        None
+    };
+    let requested_channel = channel.map(str::to_string).or(file_channel);
+    let (lean, lake, source) = probe.which_lean_and_lake(ws_root, requested_channel.as_deref())?;
+    let version = probe.lean_version(&lean)?;
+    let lake_version = probe.lake_version(&lake)?;
+    let lean_hash = hash_tool_binary(host, &lean)?;
+    let lake_hash = hash_tool_binary(host, &lake)?;
+    let lib_digest = lean_lib_digest(host, &lean)?;
+    let resolved_channel = match source {
+        LeanToolchainSource::Path => "path".to_string(),
+        LeanToolchainSource::Elan => {
+            requested_channel.unwrap_or_else(|| format!("lean4:v{version}"))
+        }
+    };
+    Ok(ResolvedLeanToolchain {
+        host: host_triple.to_string(),
+        channel: resolved_channel,
+        version,
+        lean,
+        lake,
+        lean_hash,
+        lake_hash,
+        lib_digest,
+        lake_version,
+        source,
+    })
+}
+
+/// Check a resolved Lean 4 toolchain against a `[[toolchain.lean]]` pin in `xqua.lock`.
+pub fn check_lean_locked(resolved: &ResolvedLeanToolchain, lock: Option<&XquaLock>) -> Result<()> {
+    let lock = lock.ok_or_else(|| {
+        Error::operational(
+            "prove.lean_unpinned",
+            format!(
+                "xqua.lock has no [[toolchain.lean]] pin for host {}",
+                resolved.host
+            ),
+        )
+    })?;
+    let pin = lock.lean_pin_for(&resolved.host).ok_or_else(|| {
+        Error::operational(
+            "prove.lean_unpinned",
+            format!(
+                "xqua.lock has no [[toolchain.lean]] pin for host {}",
+                resolved.host
+            ),
+        )
+    })?;
+    if pin.channel != resolved.channel
+        || pin.version != resolved.version
+        || pin.lean_hash != resolved.lean_hash
+        || pin.lake_hash != resolved.lake_hash
+    {
+        return Err(Error::invariant(
+            "prove.lean_toolchain_mismatch",
+            format!(
+                "installed Lean toolchain {} ({}) does not match [[toolchain.lean]] pin {} ({})",
+                resolved.channel, resolved.version, pin.channel, pin.version
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_lean_version(stdout: &str) -> Result<String> {
+    let line = stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .ok_or_else(|| {
+            Error::operational("toolchain.probe", "lean --version returned empty output")
+        })?;
+    if let Some(rest) = line.strip_prefix("Lean (version ") {
+        let ver = rest.split([',', ')']).next().map(str::trim).unwrap_or("");
+        if !ver.is_empty() {
+            return Ok(ver.to_string());
+        }
+    }
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.len() >= 2 && tokens[0].eq_ignore_ascii_case("lean") {
+        let ver = tokens[1].trim_start_matches('v');
+        if !ver.is_empty() {
+            return Ok(ver.to_string());
+        }
+    }
+    if let Some(first) = tokens.first() {
+        let ver = first.trim_start_matches('v');
+        if !ver.is_empty() {
+            return Ok(ver.to_string());
+        }
+    }
+    Err(Error::operational(
+        "toolchain.probe",
+        format!("unrecognized lean --version output: {line:?}"),
+    ))
+}
+
+impl RealProbe {
+    fn elan_which(
+        elan: &Path,
+        ws_root: &Path,
+        channel: Option<&str>,
+        tool: &str,
+    ) -> Result<PathBuf> {
+        let mut cmd = Command::new(elan);
+        cmd.args(["which", tool]).env("ELAN_OFFLINE", "1");
+        if ws_root.is_dir() {
+            cmd.current_dir(ws_root);
+        }
+        match channel {
+            Some(ch) => {
+                cmd.env("ELAN_TOOLCHAIN", ch);
+            }
+            None => {
+                cmd.env_remove("ELAN_TOOLCHAIN");
+            }
+        }
+        let output = xqua_os::spawn_probe(&mut cmd)
+            .map_err(|e| Error::operational("prove.lean_missing", e.to_string()))?;
+        if !output.status.success() {
+            return Err(Error::operational(
+                "prove.lean_missing",
+                format!(
+                    "{} which {tool} exited {}: {}",
+                    elan.display(),
+                    output.status.code().unwrap_or(-1),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            ));
+        }
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if text.is_empty() {
+            return Err(Error::operational(
+                "prove.lean_missing",
+                format!("elan which {tool} returned nothing"),
+            ));
+        }
+        let path = PathBuf::from(text);
+        if !path.is_file() {
+            return Err(Error::operational(
+                "prove.lean_missing",
+                format!("elan resolved missing {tool} binary at {}", path.display()),
+            ));
+        }
+        Ok(path)
+    }
+}
+
+impl LeanProbe for RealProbe {
+    fn which_lean_and_lake(
+        &self,
+        ws_root: &Path,
+        channel: Option<&str>,
+    ) -> Result<(PathBuf, PathBuf, LeanToolchainSource)> {
+        if channel == Some("path") {
+            let lean = which_on_path("lean").ok_or_else(|| {
+                Error::operational("prove.lean_missing", "lean was not found on PATH")
+            })?;
+            let lake = which_on_path("lake").ok_or_else(|| {
+                Error::operational("prove.lean_missing", "lake was not found on PATH")
+            })?;
+            return Ok((lean, lake, LeanToolchainSource::Path));
+        }
+        if let Some(elan) = which_on_path("elan") {
+            let lean = Self::elan_which(&elan, ws_root, channel, "lean")?;
+            let lake = Self::elan_which(&elan, ws_root, channel, "lake")?;
+            return Ok((lean, lake, LeanToolchainSource::Elan));
+        }
+        if let (Some(lean), Some(lake)) = (which_on_path("lean"), which_on_path("lake")) {
+            return Ok((lean, lake, LeanToolchainSource::Path));
+        }
+        Err(Error::operational(
+            "prove.lean_missing",
+            "neither elan nor lean/lake were found on PATH",
+        ))
+    }
+
+    fn lean_version(&self, lean: &Path) -> Result<String> {
+        let output = Self::command(lean, &["--version"])?;
+        parse_lean_version(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    fn lake_version(&self, lake: &Path) -> Result<String> {
+        let output = Self::command(lake, &["--version"])?;
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if text.is_empty() {
+            return Err(Error::operational(
+                "toolchain.probe",
+                "lake --version returned empty output",
+            ));
+        }
+        Ok(text)
+    }
+}
+
+#[cfg(test)]
+mod lean_tests {
+    use std::path::{Path, PathBuf};
+
+    use xqua_os::{Host, Result};
+
+    use super::{
+        LeanProbe, LeanToolchainSource, check_lean_locked, lean_lib_digest, parse_lean_version,
+        resolve_lean,
+    };
+    use crate::xqua_lock::XquaLock;
+
+    struct FakeLeanProbe {
+        lean: PathBuf,
+        lake: PathBuf,
+        source: LeanToolchainSource,
+        version: String,
+    }
+
+    impl LeanProbe for FakeLeanProbe {
+        fn which_lean_and_lake(
+            &self,
+            _ws_root: &Path,
+            _channel: Option<&str>,
+        ) -> Result<(PathBuf, PathBuf, LeanToolchainSource)> {
+            Ok((self.lean.clone(), self.lake.clone(), self.source))
+        }
+
+        fn lean_version(&self, _lean: &Path) -> Result<String> {
+            Ok(self.version.clone())
+        }
+
+        fn lake_version(&self, _lake: &Path) -> Result<String> {
+            Ok(format!(
+                "Lake version 5.0.0 (Lean version {})",
+                self.version
+            ))
+        }
+    }
+
+    #[test]
+    fn test_parse_lean_version_formats() {
+        assert_eq!(
+            parse_lean_version(
+                "Lean (version 4.14.0, x86_64-unknown-linux-gnu, commit abc, Release)\n"
+            )
+            .expect("standard"),
+            "4.14.0"
+        );
+        assert_eq!(
+            parse_lean_version("lean v4.14.0-rc1\n").expect("short"),
+            "4.14.0-rc1"
+        );
+        assert_eq!(parse_lean_version("4.14.0\n").expect("bare"), "4.14.0");
+        assert!(parse_lean_version("").is_err());
+    }
+
+    #[test]
+    fn test_resolve_lean_lib_digest_and_check_locked() {
+        let dir = xqua_test_support::scratch("lean-toolchain-resolve");
+        let tc_root = dir.join("tc");
+        std::fs::create_dir_all(tc_root.join("bin")).expect("bin");
+        std::fs::create_dir_all(tc_root.join("lib/lean/Init")).expect("lib");
+        let lean = tc_root.join("bin/lean");
+        let lake = tc_root.join("bin/lake");
+        std::fs::write(&lean, b"lean-bin-v1").expect("lean");
+        std::fs::write(&lake, b"lake-bin-v1").expect("lake");
+        std::fs::write(tc_root.join("lib/lean/Init/Core.olean"), b"olean-v1").expect("olean");
+
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        std::fs::write(ws.join("lean-toolchain"), "leanprover/lean4:v4.14.0\n").expect("tc file");
+
+        let host = Host::real();
+        let probe = FakeLeanProbe {
+            lean: lean.clone(),
+            lake: lake.clone(),
+            source: LeanToolchainSource::Elan,
+            version: "4.14.0".to_string(),
+        };
+        let resolved =
+            resolve_lean(&host, &probe, &ws, None, "x86_64-unknown-linux-gnu").expect("resolve");
+        assert_eq!(resolved.channel, "leanprover/lean4:v4.14.0");
+        assert_eq!(resolved.version, "4.14.0");
+        assert_eq!(resolved.lean_hash.len(), 64);
+        assert_eq!(resolved.lake_hash.len(), 64);
+        assert_eq!(resolved.lib_digest.len(), 64);
+
+        // Changing <toolchain>/lib/lean contents changes lib_digest.
+        let before_lib = resolved.lib_digest.clone();
+        std::fs::write(tc_root.join("lib/lean/Init/Core.olean"), b"olean-v2").expect("olean2");
+        let after_lib = lean_lib_digest(&host, &lean).expect("digest2");
+        assert_ne!(before_lib, after_lib);
+
+        // Missing lib/lean returns stable absent digest.
+        let no_lib_lean = dir.join("other/bin/lean");
+        std::fs::create_dir_all(no_lib_lean.parent().expect("p")).expect("mkdir");
+        std::fs::write(&no_lib_lean, b"lean").expect("lean");
+        let d1 = lean_lib_digest(&host, &no_lib_lean).expect("absent1");
+        let d2 = lean_lib_digest(&host, &no_lib_lean).expect("absent2");
+        assert_eq!(d1, d2);
+        assert_ne!(d1, after_lib);
+
+        // check_lean_locked: missing lock / missing host -> prove.lean_unpinned (exit 2).
+        let err = check_lean_locked(&resolved, None).expect_err("none lock");
+        assert_eq!(err.code, "prove.lean_unpinned");
+        assert_eq!(err.exit, 2);
+
+        let mut lock = XquaLock::empty();
+        let err = check_lean_locked(&resolved, Some(&lock)).expect_err("empty lock");
+        assert_eq!(err.code, "prove.lean_unpinned");
+        assert_eq!(err.exit, 2);
+
+        // Matching pin passes.
+        lock.upsert_lean(resolved.pin());
+        check_lean_locked(&resolved, Some(&lock)).expect("matching pin");
+
+        // Tampered binary hash -> prove.lean_toolchain_mismatch (exit 4).
+        let mut tampered = resolved.clone();
+        tampered.lean_hash = "0".repeat(64);
+        let err = check_lean_locked(&tampered, Some(&lock)).expect_err("hash mismatch");
+        assert_eq!(err.code, "prove.lean_toolchain_mismatch");
+        assert_eq!(err.exit, 4);
+
+        // Version mismatch -> prove.lean_toolchain_mismatch (exit 4).
+        let mut ver_mismatch = resolved.clone();
+        ver_mismatch.version = "4.15.0".to_string();
+        let err = check_lean_locked(&ver_mismatch, Some(&lock)).expect_err("version mismatch");
+        assert_eq!(err.code, "prove.lean_toolchain_mismatch");
+        assert_eq!(err.exit, 4);
+
+        // Channel mismatch -> prove.lean_toolchain_mismatch (exit 4).
+        let mut chan_mismatch = resolved;
+        chan_mismatch.channel = "path".to_string();
+        let err = check_lean_locked(&chan_mismatch, Some(&lock)).expect_err("channel mismatch");
+        assert_eq!(err.code, "prove.lean_toolchain_mismatch");
+        assert_eq!(err.exit, 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_real_lean_probe_via_spawn_probe() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::RealProbe;
+
+        let dir = xqua_test_support::scratch("real-lean-probe");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).expect("bin");
+        let lean = bin.join("lean");
+        let lake = bin.join("lake");
+        std::fs::write(
+            &lean,
+            "#!/bin/sh\necho 'Lean (version 4.14.0, x86_64-unknown-linux-gnu, commit deadbeef, Release)'\n",
+        )
+        .expect("write lean");
+        std::fs::write(
+            &lake,
+            "#!/bin/sh\necho 'Lake version 5.0.0-src (Lean version 4.14.0)'\n",
+        )
+        .expect("write lake");
+        std::fs::set_permissions(&lean, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::fs::set_permissions(&lake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        assert_eq!(RealProbe.lean_version(&lean).expect("lean ver"), "4.14.0");
+        assert_eq!(
+            RealProbe.lake_version(&lake).expect("lake ver"),
+            "Lake version 5.0.0-src (Lean version 4.14.0)"
+        );
+    }
 }

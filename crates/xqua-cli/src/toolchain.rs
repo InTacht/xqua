@@ -1,12 +1,12 @@
 //! `xqua toolchain resolve|show`: adopt an installed toolchain, pin it in
 //! `xqua.lock`, and report it. Nothing is downloaded or installed.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 use serde_json::json;
 use xqua_eco_rust::{
-    toolchain::{self, RealProbe, ResolvedToolchain},
+    toolchain::{self, LeanToolchainSource, RealProbe, ResolvedLeanToolchain, ResolvedToolchain},
     xqua_lock::XquaLock,
 };
 use xqua_home::Home;
@@ -28,9 +28,15 @@ pub struct ToolchainArgs {
 pub enum ToolchainCmd {
     /// Adopt the toolchain and write `xqua.lock`.
     Resolve {
+        /// Adopt the Lean 4 toolchain (`[[toolchain.lean]]`) instead of Rust.
+        #[arg(long)]
+        lean: bool,
         /// Explicit channel, overriding the toolchain file.
         #[arg(long, value_name = "C")]
         channel: Option<String>,
+        /// Lake project directory (requires `--lean`).
+        #[arg(long, value_name = "DIR")]
+        lake_dir: Option<PathBuf>,
         /// Refuse unless the installed toolchain matches the pin.
         #[arg(long)]
         locked: bool,
@@ -43,6 +49,12 @@ pub enum ToolchainCmd {
     },
     /// Print the resolved identity, `rustc -vV`, and installed targets.
     Show {
+        /// Show the Lean 4 toolchain instead of Rust.
+        #[arg(long)]
+        lean: bool,
+        /// Lake project directory (requires `--lean`).
+        #[arg(long, value_name = "DIR")]
+        lake_dir: Option<PathBuf>,
         /// Directory or Cargo.toml to discover the workspace from.
         #[arg(long, value_name = "P")]
         manifest_path: Option<PathBuf>,
@@ -89,18 +101,52 @@ fn subject() -> Subject {
 pub fn run(home: &Home, host: &Host<'_>, args: &ToolchainArgs) -> Result<Output> {
     match &args.cmd {
         ToolchainCmd::Resolve {
+            lean,
             channel,
+            lake_dir,
             locked,
             manifest_path,
             ..
-        } => resolve(
-            home,
-            host,
-            channel.as_deref(),
-            *locked,
-            manifest_path.as_deref(),
-        ),
-        ToolchainCmd::Show { manifest_path, .. } => {
+        } => {
+            if *lean {
+                return resolve_lean_cmd(
+                    home,
+                    host,
+                    channel.as_deref(),
+                    lake_dir.as_deref(),
+                    *locked,
+                    manifest_path.as_deref(),
+                );
+            }
+            if lake_dir.is_some() {
+                return Err(Error::usage(
+                    "toolchain.invalid_arg",
+                    "--lake-dir requires --lean",
+                ));
+            }
+            resolve(
+                home,
+                host,
+                channel.as_deref(),
+                *locked,
+                manifest_path.as_deref(),
+            )
+        }
+        ToolchainCmd::Show {
+            lean,
+            lake_dir,
+            manifest_path,
+            ..
+        } => {
+            if *lean {
+                return show_lean_cmd(host, lake_dir.as_deref(), manifest_path.as_deref());
+            }
+            if lake_dir.is_some() {
+                return Err(Error::usage(
+                    "toolchain.invalid_arg",
+                    "--lake-dir requires --lean",
+                ));
+            }
             let (root, _) = xqua_eco_rust::manifest::discover_root(host, manifest_path.as_deref())?;
             let probe = RealProbe;
             let lock = XquaLock::load(host, &root.join("xqua.lock"))?;
@@ -265,6 +311,289 @@ fn identity_output(resolved: &ResolvedToolchain, changed: bool) -> Output {
         resolved.identity.host,
         resolved.identity.commit_hash,
         resolved.identity.cargo_version.as_deref().unwrap_or("none")
+    );
+    Output::new(data, human)
+}
+
+fn fs_is_file(host: &Host<'_>, path: &Path) -> bool {
+    host.fs.metadata(path).is_ok_and(|m| !m.is_dir)
+}
+
+fn fs_exists(host: &Host<'_>, path: &Path) -> bool {
+    host.fs.metadata(path).is_ok()
+}
+
+fn discover_lean_ws_root(host: &Host<'_>, manifest_path: Option<&Path>) -> Result<PathBuf> {
+    if let Ok((root, _)) = xqua_eco_rust::manifest::discover_root(host, manifest_path) {
+        return Ok(root);
+    }
+    let cwd = std::env::current_dir().map_err(|e| Error::from_io("toolchain.cwd", e))?;
+    let start = match manifest_path {
+        Some(path) => {
+            let abs = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                cwd.join(path)
+            };
+            if fs_is_file(host, &abs) {
+                abs.parent().map(Path::to_path_buf).unwrap_or(abs)
+            } else {
+                abs
+            }
+        }
+        None => cwd,
+    };
+    let start = host.fs.canonicalize(&start).unwrap_or(start);
+    for dir in start.ancestors() {
+        if fs_is_file(host, &dir.join("xqua.toml")) || fs_is_file(host, &dir.join("xqua.lock")) {
+            return Ok(dir.to_path_buf());
+        }
+    }
+    for dir in start.ancestors() {
+        if fs_is_file(host, &dir.join("lean-toolchain"))
+            || fs_is_file(host, &dir.join("lakefile.toml"))
+            || fs_is_file(host, &dir.join("lakefile.lean"))
+        {
+            return Ok(dir.to_path_buf());
+        }
+    }
+    Ok(start)
+}
+
+fn load_formal_lean_settings(
+    host: &Host<'_>,
+    ws_root: &Path,
+) -> Result<(Option<String>, Option<String>)> {
+    let xqua_toml = ws_root.join("xqua.toml");
+    let bytes = match host.fs.read(&xqua_toml) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((None, None)),
+        Err(e) => return Err(Error::from_io("workspace.read", e)),
+    };
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| Error::operational("workspace.invalid_schema", "xqua.toml is not UTF-8"))?;
+    let cfg = xqua_workspace::parse_toml(text)?;
+    Ok((cfg.prove.formal.lake_dir, cfg.prove.formal.lean_toolchain))
+}
+
+fn effective_lean_context(
+    host: &Host<'_>,
+    ws_root: &Path,
+    lake_dir_arg: Option<&Path>,
+    channel_arg: Option<&str>,
+    lock: Option<&XquaLock>,
+) -> Result<(PathBuf, Option<String>)> {
+    let (cfg_lake_dir, cfg_channel) = load_formal_lean_settings(host, ws_root)?;
+    let lake_root = match lake_dir_arg {
+        Some(dir) if dir.is_absolute() => dir.to_path_buf(),
+        Some(dir) => ws_root.join(dir),
+        None => match cfg_lake_dir {
+            Some(ref dir) if !dir.is_empty() && dir != "." => ws_root.join(dir),
+            _ => ws_root.to_path_buf(),
+        },
+    };
+    let channel = if let Some(ch) = channel_arg {
+        Some(ch.to_string())
+    } else if let Some(ch) = toolchain::read_lean_toolchain_file(host, &lake_root)? {
+        Some(ch)
+    } else if lake_root != ws_root {
+        if let Some(ch) = toolchain::read_lean_toolchain_file(host, ws_root)? {
+            Some(ch)
+        } else {
+            cfg_channel.or_else(|| {
+                lock.and_then(|l| l.lean_pin_for(xqua_eco_rust::HOST_TRIPLE))
+                    .map(|p| p.channel.clone())
+            })
+        }
+    } else {
+        cfg_channel.or_else(|| {
+            lock.and_then(|l| l.lean_pin_for(xqua_eco_rust::HOST_TRIPLE))
+                .map(|p| p.channel.clone())
+        })
+    };
+    let probe_root = if fs_exists(host, &lake_root) {
+        lake_root
+    } else {
+        ws_root.to_path_buf()
+    };
+    Ok((probe_root, channel))
+}
+
+fn resolve_lean_cmd(
+    home: &Home,
+    host: &Host<'_>,
+    channel: Option<&str>,
+    lake_dir: Option<&Path>,
+    locked: bool,
+    manifest_path: Option<&Path>,
+) -> Result<Output> {
+    let root = discover_lean_ws_root(host, manifest_path)?;
+    let probe = RealProbe;
+    let lock_path = root.join("xqua.lock");
+    let events = EventLog::new(home, host);
+    let initial_lock = XquaLock::load(host, &lock_path)?;
+    let (probe_root, effective_channel) =
+        effective_lean_context(host, &root, lake_dir, channel, initial_lock.as_ref())?;
+    let mut requested_sent = false;
+    for attempt in 0..2 {
+        let resolved = toolchain::resolve_lean(
+            host,
+            &probe,
+            &probe_root,
+            effective_channel.as_deref(),
+            xqua_eco_rust::HOST_TRIPLE,
+        )?;
+        if locked {
+            let lock = XquaLock::load(host, &lock_path)?;
+            toolchain::check_lean_locked(&resolved, lock.as_ref())?;
+            return Ok(lean_identity_output(&resolved, false));
+        }
+        let pin = resolved.pin();
+        let deadline = home.lock_deadline_ns();
+        let _lock = lock_with(
+            host.fs,
+            &home.path("state/xqua-lock.lock"),
+            LockMode::Exclusive,
+            deadline,
+            host.clock,
+        )?;
+        let existing = XquaLock::load(host, &lock_path)?;
+        let will_change = existing
+            .as_ref()
+            .and_then(|lock| lock.lean_pin_for(&pin.host))
+            .is_none_or(|current| current != &pin);
+        if will_change && !requested_sent {
+            events
+                .append(
+                    "toolchain.requested",
+                    actor(),
+                    subject(),
+                    json!({"host": pin.host, "kind": "lean"}),
+                )
+                .map_err(|e| {
+                    Error::operational(
+                        "event.append_failed",
+                        format!("change aborted, requested event failed: {}", e.message),
+                    )
+                })?;
+            requested_sent = true;
+        }
+        let mut lock = existing.unwrap_or_else(XquaLock::empty);
+        lock.upsert_lean(pin.clone());
+        let changed = lock.write_atomic(host, &home.cas_tmp(), &lock_path)?;
+        drop(_lock);
+        if changed {
+            events
+                .append(
+                    "toolchain.completed",
+                    actor(),
+                    subject(),
+                    json!({"host": pin.host, "kind": "lean", "version": pin.version}),
+                )
+                .map_err(event_after_change)?;
+        }
+        let after = toolchain::resolve_lean(
+            host,
+            &probe,
+            &probe_root,
+            effective_channel.as_deref(),
+            xqua_eco_rust::HOST_TRIPLE,
+        )?;
+        if after.version != resolved.version
+            || after.lean_hash != resolved.lean_hash
+            || after.lake_hash != resolved.lake_hash
+        {
+            if attempt == 0 {
+                continue;
+            }
+            return Err(Error::operational(
+                "toolchain.path_changed",
+                "the Lean toolchain changed while it was being adopted",
+            ));
+        }
+        return Ok(lean_identity_output(&resolved, changed));
+    }
+    Err(Error::operational(
+        "toolchain.path_changed",
+        "the Lean toolchain kept changing during adoption",
+    ))
+}
+
+fn show_lean_cmd(
+    host: &Host<'_>,
+    lake_dir: Option<&Path>,
+    manifest_path: Option<&Path>,
+) -> Result<Output> {
+    let root = discover_lean_ws_root(host, manifest_path)?;
+    let probe = RealProbe;
+    let lock = XquaLock::load(host, &root.join("xqua.lock"))?;
+    let (probe_root, effective_channel) =
+        effective_lean_context(host, &root, lake_dir, None, lock.as_ref())?;
+    let resolved = toolchain::resolve_lean(
+        host,
+        &probe,
+        &probe_root,
+        effective_channel.as_deref(),
+        xqua_eco_rust::HOST_TRIPLE,
+    )?;
+    Ok(lean_show_output(&resolved, lock.as_ref()))
+}
+
+fn lean_source_str(source: LeanToolchainSource) -> &'static str {
+    match source {
+        LeanToolchainSource::Elan => "elan",
+        LeanToolchainSource::Path => "path",
+    }
+}
+
+fn lean_identity_output(resolved: &ResolvedLeanToolchain, changed: bool) -> Output {
+    let data = json!({
+        "kind": "lean",
+        "host": resolved.host,
+        "channel": resolved.channel,
+        "version": resolved.version,
+        "lean": resolved.lean.display().to_string(),
+        "lake": resolved.lake.display().to_string(),
+        "lean_hash": resolved.lean_hash,
+        "lake_hash": resolved.lake_hash,
+        "lib_digest": resolved.lib_digest,
+        "lake_version": resolved.lake_version,
+        "source": lean_source_str(resolved.source),
+        "changed": changed,
+    });
+    let human = format!(
+        "lean {} ({}) channel: {} lake: {}",
+        resolved.version, resolved.host, resolved.channel, resolved.lake_version
+    );
+    Output::new(data, human)
+}
+
+fn lean_show_output(resolved: &ResolvedLeanToolchain, lock: Option<&XquaLock>) -> Output {
+    let pinned = lock
+        .and_then(|l| l.lean_pin_for(&resolved.host))
+        .is_some_and(|p| p == &resolved.pin());
+    let data = json!({
+        "kind": "lean",
+        "host": resolved.host,
+        "channel": resolved.channel,
+        "version": resolved.version,
+        "lean": resolved.lean.display().to_string(),
+        "lake": resolved.lake.display().to_string(),
+        "lean_hash": resolved.lean_hash,
+        "lake_hash": resolved.lake_hash,
+        "lib_digest": resolved.lib_digest,
+        "lake_version": resolved.lake_version,
+        "source": lean_source_str(resolved.source),
+        "pinned": pinned,
+    });
+    let human = format!(
+        "lean {} ({})\nlean {}\nlake {} ({})\npinned: {}",
+        resolved.version,
+        resolved.host,
+        resolved.lean.display(),
+        resolved.lake.display(),
+        resolved.lake_version,
+        pinned
     );
     Output::new(data, human)
 }

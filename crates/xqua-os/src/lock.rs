@@ -99,6 +99,14 @@ fn lock_rank(path: &Path) -> Option<u8> {
     {
         return Some(15);
     }
+    // rank 18: prove/locks/<ws_key>.lock
+    if name.strip_suffix(".lock").is_some_and(|s| !s.is_empty())
+        && path
+            .parent()
+            .is_some_and(|parent| parent.ends_with("prove/locks"))
+    {
+        return Some(18);
+    }
     // rank 21: build/vendor/locks/<vendor_id>.lock
     if path
         .parent()
@@ -844,5 +852,89 @@ mod tests {
         assert_eq!(err.code, "lock.order");
         assert_eq!(err.exit, crate::EXIT_INVARIANT);
         drop(g40);
+    }
+
+    #[test]
+    fn test_lock_rank_mapping_and_order_prove() {
+        assert_eq!(
+            lock_rank(Path::new("/x/prove/locks/0123456789abcdef.lock")),
+            Some(18)
+        );
+        assert_eq!(
+            lock_rank(Path::new("/x/prove/locks/0123456789abcdef.json")),
+            None
+        );
+        assert_eq!(lock_rank(Path::new("/x/prove/locks/.lock")), None);
+        assert_eq!(lock_rank(Path::new("/x/other/locks/abc.lock")), None);
+        assert_eq!(lock_rank(Path::new("/x/prove/locks")), None);
+
+        let dir = xqua_test_support::scratch("prove-lock-order");
+        let krate = dir.join("registry/locks/crate/serde-1.0.0.lock");
+        let prove = dir.join("prove/locks/ws01.lock");
+        let turnstile = dir.join("build/shared/turnstile.lock");
+        let roots = dir.join("state/roots.lock");
+        let cas_obj = dir.join("cas/locks/ab/abcdef");
+        let fs = crate::RealFs;
+        let clock = crate::RealClock;
+
+        // Ascending 15 -> 18 -> 19 -> 20 succeeds.
+        let g15 = super::lock_with(&fs, &krate, crate::seam::LockMode::Exclusive, None, &clock)
+            .expect("rank 15");
+        let g18 = super::try_lock_with(&fs, &prove, crate::seam::LockMode::Exclusive)
+            .expect("rank 18 after 15")
+            .expect("uncontended");
+        let g19 = super::try_lock_with(&fs, &turnstile, crate::seam::LockMode::Shared)
+            .expect("rank 19 after 18")
+            .expect("uncontended");
+        let g20 = super::try_lock_with(&fs, &roots, crate::seam::LockMode::Exclusive)
+            .expect("rank 20 after 19")
+            .expect("uncontended");
+        drop(g20);
+        drop(g19);
+        drop(g18);
+        drop(g15);
+
+        // Corpus/formal commit chain: 18 -> 50 (drop 50) -> 20 (drop 20) -> drop 18.
+        let g18 = super::lock_with(&fs, &prove, crate::seam::LockMode::Exclusive, None, &clock)
+            .expect("rank 18");
+        let g50 = super::try_lock_with(&fs, &cas_obj, crate::seam::LockMode::Exclusive)
+            .expect("rank 50 after 18")
+            .expect("uncontended");
+        drop(g50);
+        let g20 = super::try_lock_with(&fs, &roots, crate::seam::LockMode::Exclusive)
+            .expect("rank 20 after 18")
+            .expect("uncontended");
+        drop(g20);
+        drop(g18);
+
+        // Descending 18 -> 15 fails with lock.order (exit 4).
+        let g18 = super::lock_with(&fs, &prove, crate::seam::LockMode::Exclusive, None, &clock)
+            .expect("rank 18");
+        let err = super::try_lock_with(&fs, &krate, crate::seam::LockMode::Exclusive)
+            .err()
+            .expect("rank 15 after 18 must fail");
+        assert_eq!(err.code, "lock.order");
+        assert_eq!(err.exit, crate::EXIT_INVARIANT);
+        drop(g18);
+
+        // Descending 19 -> 18 fails with lock.order (exit 4).
+        let g19 = super::lock_with(&fs, &turnstile, crate::seam::LockMode::Shared, None, &clock)
+            .expect("rank 19");
+        let err = super::try_lock_with(&fs, &prove, crate::seam::LockMode::Exclusive)
+            .err()
+            .expect("rank 18 after 19 must fail");
+        assert_eq!(err.code, "lock.order");
+        assert_eq!(err.exit, crate::EXIT_INVARIANT);
+        drop(g19);
+
+        // Descending 20 -> 18 fails with lock.order (exit 4).
+        let g20 = super::lock_with(&fs, &roots, crate::seam::LockMode::Exclusive, None, &clock)
+            .expect("rank 20");
+        let err = super::try_lock_with(&fs, &prove, crate::seam::LockMode::Exclusive)
+            .err()
+            .expect("rank 18 after 20 must fail");
+        assert_eq!(err.code, "lock.order");
+        assert_eq!(err.exit, crate::EXIT_INVARIANT);
+        drop(g20);
     }
 }

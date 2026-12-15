@@ -29,6 +29,7 @@ mod loops;
 mod mcp;
 mod metadata;
 mod output;
+mod prove;
 mod releases;
 mod remote;
 mod repo;
@@ -135,6 +136,8 @@ enum Cmd {
     Remote(remote::RemoteArgs),
     /// Run the self-hostable HTTP/1.1 or `--stdio` remote CAS server.
     Server(server::ServerArgs),
+    /// Unified fuzz, DST simulation, and Lean 4 / Rust formal verification (`xqua prove`).
+    Prove(prove::ProveArgs),
     /// Deterministic campaign runner (`xqua sim --suite qa|integration|security|all`).
     ///
     /// Compiled in by the default `sim` feature. Flags override `xqua.config.json`
@@ -668,6 +671,34 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Cmd::Prove(args) => {
+            let json = args.json;
+            let host = Host::real();
+            let result =
+                open_home(&host, timeout_ns).and_then(|home| prove::run(&home, &host, &args));
+            match result {
+                Ok(out) => {
+                    if json {
+                        output::print_data("prove", out.exit == 0, out.data);
+                    } else if !out.human.is_empty() {
+                        if out.exit == 0 {
+                            println!("{}", out.human);
+                        } else {
+                            eprintln!("{}", out.human);
+                        }
+                    }
+                    if out.exit == 0 {
+                        Ok(())
+                    } else {
+                        std::process::exit(out.exit);
+                    }
+                }
+                Err(error) => {
+                    output::finish("prove", json, Err(error));
+                    Ok(())
+                }
+            }
+        }
         #[cfg(feature = "sim")]
         Cmd::Sim(args) => {
             let raw_argv: Vec<String> = raw
@@ -910,7 +941,7 @@ fn open_home(host: &Host<'_>, timeout_ns: u64) -> xqua_os::Result<Home> {
 
 #[cfg(feature = "sim")]
 fn sim_proof_summary(outcome: &xqua_sim::SimOutcome) -> xqua_record::VerificationSummary {
-    let executed = outcome
+    let executed: Vec<String> = outcome
         .suites
         .iter()
         .map(|suite| format!("sim:{}:check_determinism", suite.suite))
@@ -940,12 +971,26 @@ fn sim_proof_summary(outcome: &xqua_sim::SimOutcome) -> xqua_record::Verificatio
             );
         }
     }
+    let proven = if outcome.exit == 0 {
+        executed.clone()
+    } else {
+        Vec::new()
+    };
+    let assumed = assumptions.clone();
+    let witness_digest = xqua_cas::canonical_json(&witnesses).ok().map(|bytes| {
+        xqua_cas::hash::hex_encode(&xqua_cas::hash::hash_bytes("xqua/sim-witness/v1", &bytes))
+    });
+    let toolchain = Some(format!("xqua-sim:{}", outcome.backend));
     xqua_record::VerificationSummary {
         executed,
         replayed_verified: Vec::new(),
         assumptions,
         unverified,
         witnesses,
+        proven,
+        assumed,
+        witness_digest,
+        toolchain,
     }
 }
 

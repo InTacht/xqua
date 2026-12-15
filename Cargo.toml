@@ -22,6 +22,7 @@ members = [
     "crates/xqua-intel",
     "crates/xqua-loops",
     "crates/xqua-mcp",
+    "crates/xqua-prove",
     "crates/xqua-remote",
     "crates/xqua-test-support",
 ]
@@ -56,6 +57,7 @@ xqua-engine = { path = "crates/xqua-engine" }
 xqua-intel = { path = "crates/xqua-intel" }
 xqua-loops = { path = "crates/xqua-loops" }
 xqua-mcp = { path = "crates/xqua-mcp" }
+xqua-prove = { path = "crates/xqua-prove", version = "0.5.1" }
 xqua-remote = { path = "crates/xqua-remote" }
 xqua-test-support = { path = "crates/xqua-test-support" }
 # Exact dependency pins.

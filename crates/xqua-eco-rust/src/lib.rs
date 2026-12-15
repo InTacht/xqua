@@ -23,9 +23,11 @@ pub mod xqua_lock;
 pub use lock::{CargoLock, GitRef, LockPackage, LockSource, LockVersion, PackageId, PatchUnused};
 pub use manifest::{Dependency, Manifest, Member, Workspace};
 pub use toolchain::{
-    CargoVersion, RustcVersion, ToolchainIdentity, ToolchainInput, ToolchainProbe,
+    CargoVersion, LeanProbe, LeanToolchainSource, RealProbe, ResolvedLeanToolchain, RustcVersion,
+    ToolchainIdentity, ToolchainInput, ToolchainProbe, check_lean_locked, lean_lib_digest,
+    read_lean_toolchain_file, resolve_lean,
 };
-pub use xqua_lock::{ToolchainPin, XquaLock};
+pub use xqua_lock::{LeanToolchainPin, ToolchainPin, XquaLock};
 
 /// The host triple this binary was built for, fixed at build time.
 pub const HOST_TRIPLE: &str = env!("XQUA_HOST_TRIPLE");

@@ -554,3 +554,175 @@ fn test_scope_backward_compat_no_scope_table() {
         assert_ne!(head, before);
     }
 }
+
+#[test]
+fn test_prove_gate_seal_and_refusals() {
+    let gates_toml = "\n[gates]\nrequired = [\"prove_qa\"]\n\
+        [[gates.checks]]\nname = \"prove_qa\"\nargv = [\"xqua\", \"prove\", \"sim\", \"--builtin\", \"--suite\", \"qa\"]\n\
+        [[gates.checks]]\nname = \"aff_check\"\nargv = [\"xqua\", \"prove\", \"--affected\"]\n\
+        [[gates.checks]]\nname = \"base_check\"\nargv = [\"xqua\", \"prove\", \"sim\", \"--base\", \"main\"]\n\
+        [[gates.checks]]\nname = \"unpinned_check\"\nargv = [\"xqua\", \"prove\", \"formal\", \"--allow-unpinned\"]\n\
+        [[gates.checks]]\nname = \"runs_check\"\nargv = [\"xqua\", \"prove\", \"fuzz\", \"--runs\", \"10\"]\n\
+        [[gates.checks]]\nname = \"promote_check\"\nargv = [\"xqua\", \"prove\", \"promote\", \"deadbeef\"]\n";
+    let root = scratch("prove-gate");
+    let home = root.join("home");
+    let repo = root.join("repo");
+    let workspace = root.join("ws");
+    fs::create_dir_all(&home).expect("home");
+    fs::write(home.join("config.toml"), "[daemon]\nenabled = false\n").expect("config");
+    fs::create_dir_all(&repo).expect("repo");
+    fs::create_dir_all(&workspace).expect("workspace");
+    git(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("README.md"), "hi\n").expect("readme");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    ok_json(
+        &home,
+        &workspace,
+        &[
+            "workspace",
+            "init",
+            workspace.to_str().expect("utf8"),
+            "--name",
+            "w",
+            "--json",
+        ],
+    );
+    ok_json(
+        &home,
+        &workspace,
+        &[
+            "workspace",
+            "add",
+            repo.to_str().expect("utf8"),
+            "--pin",
+            "main",
+            "--json",
+        ],
+    );
+    let written = fs::read_to_string(workspace.join("xqua.toml")).expect("toml");
+    let repo_id = written
+        .split("repo = \"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("repo_id")
+        .to_string();
+    fs::write(
+        workspace.join("xqua.toml"),
+        format!(
+            "[workspace]\nschema = 1\nname = \"w\"\n\
+             members = [{{ repo = \"{repo_id}\", pin = \"main\" }}]\n\n\
+             [sessions]\nlanding = \"gated\"\n{gates_toml}"
+        ),
+    )
+    .expect("write xqua.toml");
+    let world = World {
+        home,
+        workspace,
+        repo_id,
+    };
+    let (id, worktree) = new_work(&world, "pg");
+    fs::write(worktree.join("README.md"), "verified\n").expect("edit");
+    let head = commit_all(&worktree, "change");
+
+    // 1. `gate.affected_forbidden`
+    for (gate_name, argv) in [
+        ("aff_check", vec!["xqua", "prove", "--affected"]),
+        ("base_check", vec!["xqua", "prove", "sim", "--base", "main"]),
+    ] {
+        let mut args = vec!["run", "--in", &id, "--gate", gate_name, "--json", "--"];
+        args.extend(argv);
+        let out = xqua(&world.home, &worktree, &args);
+        assert_eq!(out.status.code(), Some(1), "{gate_name}: {out:?}");
+        assert_eq!(envelope(&out)["error"]["code"], "gate.affected_forbidden");
+    }
+
+    // 2. `gate.override_forbidden`
+    for (gate_name, argv) in [
+        (
+            "unpinned_check",
+            vec!["xqua", "prove", "formal", "--allow-unpinned"],
+        ),
+        ("runs_check", vec!["xqua", "prove", "fuzz", "--runs", "10"]),
+        (
+            "promote_check",
+            vec!["xqua", "prove", "promote", "deadbeef"],
+        ),
+    ] {
+        let mut args = vec!["run", "--in", &id, "--gate", gate_name, "--json", "--"];
+        args.extend(argv);
+        let out = xqua(&world.home, &worktree, &args);
+        assert_eq!(out.status.code(), Some(1), "{gate_name}: {out:?}");
+        assert_eq!(envelope(&out)["error"]["code"], "gate.override_forbidden");
+    }
+
+    // 3. Valid `prove_qa` gate seals Anneal-style `EvidenceBody.proof` and lands cleanly.
+    let gate_run = ok_json(
+        &world.home,
+        &worktree,
+        &[
+            "run",
+            "--in",
+            &id,
+            "--gate",
+            "prove_qa",
+            "--json",
+            "--",
+            "xqua",
+            "prove",
+            "sim",
+            "--builtin",
+            "--suite",
+            "qa",
+        ],
+    );
+    assert_eq!(gate_run["data"]["exit"], 0);
+
+    let listed = ok_json(
+        &world.home,
+        &worktree,
+        &[
+            "evidence",
+            "ls",
+            "--session",
+            &id,
+            "--kind",
+            "gate",
+            "--json",
+        ],
+    );
+    let gate_id = listed["data"]["records"]
+        .as_array()
+        .expect("records")
+        .last()
+        .and_then(|row| row["id"].as_str())
+        .expect("gate_id")
+        .to_string();
+    let shown = ok_json(
+        &world.home,
+        &worktree,
+        &["evidence", "show", &gate_id, "--json"],
+    );
+    let proof = &shown["data"]["body"]["proof"];
+    assert!(
+        proof["proven"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "sim:builtin:qa:dst_checked")
+    );
+    assert!(
+        proof["witness_digest"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64)
+    );
+    ok_json(&world.home, &worktree, &["evidence", "verify", "--json"]);
+
+    approve_from_review(&world, &id, &worktree, "rev1");
+    let gated = ok_json(&world.home, &worktree, &["session", "gate", &id, "--json"]);
+    assert_eq!(gated["data"]["state"], "gated");
+    let landed = ok_json(&world.home, &worktree, &["session", "land", &id, "--json"]);
+    assert_eq!(landed["data"]["state"], "landed");
+    assert_eq!(bare_main(&world), head);
+}

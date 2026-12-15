@@ -5,7 +5,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use serde_json::{Value, json};
@@ -1040,13 +1040,13 @@ fn test_mcp_sigterm_wakes_idle_server() {
         .expect("send SIGTERM");
     assert!(status.success(), "kill -TERM failed");
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let exit_status = loop {
         if let Some(st) = client.child.try_wait().expect("try_wait") {
             break st;
         }
         assert!(
-            Instant::now() < deadline,
+            std::time::Instant::now() < deadline,
             "xqua mcp did not wake from idle read on SIGTERM (SA_RESTART regression?)"
         );
         std::thread::sleep(Duration::from_millis(25));
@@ -2215,6 +2215,184 @@ fn test_mcp_build_why_rerun_and_refusals() {
             .get("why_rerun")
             .is_none()
     );
+
+    let (code, _, _) = client.close_and_wait();
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn test_mcp_build_prove_and_prove_promote_compact_budget() {
+    let dir = xqua_test_support::scratch("mcp-prove");
+    let home = fresh_home(&dir);
+    let ws = dir.join("repo");
+    write(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"app\"]\n",
+    );
+    write(&ws.join(".gitignore"), "/target\n/xqua.lock\n");
+    write(
+        &ws.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&ws.join("app/src/lib.rs"), "pub fn ok() -> u8 { 1 }\n");
+    write(
+        &ws.join("app/src/main.rs"),
+        r#"fn main() {
+    if std::env::var("XQUA_PROVE_BATCH").ok().as_deref() == Some("1") {
+        let in_path = std::env::var("XQUA_PROVE_BATCH_IN").unwrap();
+        let out_path = std::env::var("XQUA_PROVE_BATCH_OUT").unwrap();
+        let bytes = std::fs::read(&in_path).unwrap();
+        assert!(bytes.len() >= 12 && &bytes[0..4] == b"XQB1");
+        let count = u64::from_le_bytes(bytes[4..12].try_into().unwrap());
+        if count > 1 {
+            let crash_hex = "425547216578747261";
+            let lines = format!(
+                "{{\"iter\":0,\"status\":\"ok\",\"cov_digest\":\"1111111111111111\"}}\n\
+                 {{\"iter\":1,\"status\":\"crash\",\"cov_digest\":\"2222222222222222\",\"input_hex\":\"{crash_hex}\",\"panic_msg\":\"BUG prefix\",\"panic_loc\":\"app/src/main.rs:9\"}}\n"
+            );
+            std::fs::write(&out_path, lines).unwrap();
+            return;
+        }
+        let len = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
+        let payload = &bytes[24..24 + len];
+        if payload.starts_with(b"BUG!") {
+            std::fs::write(
+                &out_path,
+                "{\"iter\":0,\"status\":\"crash\",\"panic_msg\":\"BUG prefix\",\"panic_loc\":\"app/src/main.rs:9\"}\n",
+            )
+            .unwrap();
+        } else {
+            std::fs::write(&out_path, "{\"iter\":0,\"status\":\"ok\"}\n").unwrap();
+        }
+        return;
+    }
+}
+"#,
+    );
+    write(
+        &ws.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    );
+    let toolchain_toml = if let Ok(out) =
+        Command::new("rustc").args(["--print", "sysroot"]).output()
+        && out.status.success()
+    {
+        let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let escaped = serde_json::to_string(&sysroot).unwrap();
+        format!("[toolchain]\npath = {escaped}\n")
+    } else {
+        "[toolchain]\nchannel = \"1.97.1-x86_64-unknown-linux-gnu\"\n".to_string()
+    };
+    write(&ws.join("rust-toolchain.toml"), &toolchain_toml);
+    write(
+        &ws.join("xqua.toml"),
+        "[workspace]\nschema = 1\nname = \"mcp-prove\"\nmembers = []\n\n\
+         [[prove.fuzz]]\nname = \"fuzz_boom\"\npackage = \"app\"\ntarget_kind = \"bin\"\ntarget = \"app\"\nengine = \"native\"\nmax_runs = 4\npromote_dir = \"app/tests\"\n\n\
+         [[prove.sim]]\nname = \"builtin_qa\"\nkind = \"builtin\"\nsuite = \"qa\"\nseeds = 1\nticks = 4\nnodes = 2\n",
+    );
+    ok(
+        &xqua(&home, &ws, &["toolchain", "resolve", "--json"]),
+        "toolchain resolve",
+    );
+    git(&ws, &["init", "-q", "-b", "main"]);
+    commit_all(&ws, "init");
+    std::thread::sleep(Duration::from_millis(1100));
+
+    let mut client = McpClient::spawn(&home, &dir, &["--cwd", ws.to_str().unwrap()]);
+    client.initialize();
+
+    // tools/list stays <= 8,192 bytes across exact 7 tools and exposes prove/prove_promote.
+    let listed = client.request("tools/list", None);
+    let tools_json = serde_json::to_vec(&listed["result"]).unwrap();
+    assert!(
+        tools_json.len() <= 8_192,
+        "tools/list exceeded 8192 bytes: {}",
+        tools_json.len()
+    );
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 7);
+    let build_tool = tools.iter().find(|t| t["name"] == "xqua_build").unwrap();
+    let ops = build_tool["inputSchema"]["properties"]["op"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(ops.contains(&json!("prove")));
+    assert!(ops.contains(&json!("prove_promote")));
+    for prop in ["prove_lane", "target", "seed", "require", "crash_id"] {
+        assert!(
+            build_tool["inputSchema"]["properties"][prop].is_object(),
+            "missing xqua_build prop {prop}"
+        );
+    }
+
+    // Argument validation rejections (-32602).
+    for bad in [
+        json!({"op": "prove", "prove_lane": "bogus"}),
+        json!({"op": "prove", "crash_id": "abc"}),
+        json!({"op": "prove_promote"}),
+        json!({"op": "prove_promote", "crash_id": "abc", "prove_lane": "fuzz"}),
+        json!({"op": "check", "prove_lane": "fuzz"}),
+    ] {
+        let resp = client.call_tool("xqua_build", bad.clone());
+        assert_eq!(
+            resp["error"]["code"], -32602,
+            "expected -32602 for {bad}: {resp}"
+        );
+    }
+
+    // `op = "prove"` sim lane passes within 32 KiB compact budget.
+    let sim_resp = client.call_tool(
+        "xqua_build",
+        json!({"op": "prove", "prove_lane": "sim", "detail": "compact"}),
+    );
+    assert_eq!(sim_resp["result"]["isError"], false, "sim: {sim_resp}");
+    let sim_sc = &sim_resp["result"]["structuredContent"];
+    assert!(serde_json::to_vec(sim_sc).unwrap().len() <= 32_768);
+    assert_eq!(sim_sc["data"]["sim"][0]["passed"], true);
+    assert!(
+        sim_sc["data"]["proof"]["proven"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "sim:builtin_qa:dst_checked")
+    );
+
+    // `op = "prove"` fuzz lane returns NonZeroExit 101 with compact crash preview <= 32 KiB.
+    let fuzz_resp = client.call_tool(
+        "xqua_build",
+        json!({"op": "prove", "prove_lane": "fuzz", "detail": "compact"}),
+    );
+    assert_eq!(fuzz_resp["result"]["isError"], true, "fuzz: {fuzz_resp}");
+    let fuzz_sc = &fuzz_resp["result"]["structuredContent"];
+    let fuzz_bytes = serde_json::to_vec(fuzz_sc).unwrap().len();
+    assert!(
+        fuzz_bytes <= 32_768,
+        "prove compact exceeded 32768: {fuzz_bytes}"
+    );
+    assert_eq!(fuzz_sc["exit"], 101);
+    assert_eq!(fuzz_sc["data"]["failure_code"], "prove.fuzz_crash");
+    let crash = &fuzz_sc["data"]["fuzz"][0]["crashes"][0];
+    assert_eq!(crash["minimized_size"], 4);
+    assert_eq!(crash["minimized_preview_hex"], "42554721");
+    let crash_id = crash["crash_id"].as_str().unwrap().to_string();
+
+    // `op = "prove_promote"` writes regression test within 32 KiB compact budget.
+    let prom_resp = client.call_tool(
+        "xqua_build",
+        json!({"op": "prove_promote", "crash_id": crash_id, "detail": "compact"}),
+    );
+    assert_eq!(
+        prom_resp["result"]["isError"], false,
+        "promote: {prom_resp}"
+    );
+    let prom_sc = &prom_resp["result"]["structuredContent"];
+    assert!(serde_json::to_vec(prom_sc).unwrap().len() <= 32_768);
+    let test_rel = prom_sc["data"]["test_path"].as_str().unwrap().to_string();
+    assert!(ws.join(&test_rel).is_file());
+
+    // Execute promoted regression test via `xqua_build(op="test")`.
+    std::thread::sleep(Duration::from_millis(1100));
+    let test_resp = client.call_tool("xqua_build", json!({"op": "test"}));
+    assert_eq!(test_resp["result"]["isError"], false, "test: {test_resp}");
 
     let (code, _, _) = client.close_and_wait();
     assert_eq!(code, 0);

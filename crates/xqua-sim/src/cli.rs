@@ -4,7 +4,7 @@
 //! `sim` defaults when present. Exit codes: 0 pass, 1 campaign or determinism
 //! failure, 2 preflight or encode failure.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 use clap::{Args, ValueEnum};
 use xqua_rs::{ExecutionBackend, SimSeed};
@@ -154,6 +154,17 @@ pub struct SimSuiteSummary {
     pub rng_trace_digests: BTreeMap<String, String>,
 }
 
+/// Request parameters for executing built-in `xqua-sim` suites from an explicit directory.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BuiltinSimRequest {
+    pub suite: Option<String>,
+    pub seed: Option<String>,
+    pub seeds: Option<usize>,
+    pub ticks: Option<u64>,
+    pub nodes: Option<usize>,
+    pub check_determinism: Option<bool>,
+}
+
 /// Outcome and suite summaries returned by [`execute_with_report`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SimOutcome {
@@ -189,6 +200,55 @@ pub fn execute_with_report(args: SimArgs) -> SimOutcome {
         }
     };
     run(&resolve(&args, &defaults))
+}
+
+fn parse_suite_arg(raw: Option<&str>) -> Result<Option<SuiteArg>, String> {
+    match raw {
+        None => Ok(None),
+        Some("qa") => Ok(Some(SuiteArg::Qa)),
+        Some("integration") => Ok(Some(SuiteArg::Integration)),
+        Some("security") => Ok(Some(SuiteArg::Security)),
+        Some("all") => Ok(Some(SuiteArg::All)),
+        Some(other) => Err(format!(
+            "invalid sim suite `{other}`; expected qa, integration, security, or all"
+        )),
+    }
+}
+
+/// Execute built-in `xqua-sim` suites using `xqua.config.json` resolved from `dir`.
+pub fn execute_builtin_in_dir(dir: &Path, req: BuiltinSimRequest) -> Result<SimOutcome, String> {
+    let suite = parse_suite_arg(req.suite.as_deref())?;
+    let defaults = crate::config::load_from(dir).map_err(|err| err.to_string())?;
+    let args = SimArgs {
+        suite,
+        seed: req.seed,
+        seeds: req.seeds,
+        ticks: req.ticks,
+        tick_ns: None,
+        time_limit_ns: None,
+        nodes: req.nodes,
+        backend: None,
+        json: false,
+        check_determinism: req.check_determinism == Some(true),
+        no_check_determinism: req.check_determinism == Some(false),
+    };
+    let resolved = resolve(&args, &defaults);
+    let root_seed = resolve_seed(&resolved).map_err(|err| err.to_string())?;
+    let root_seed_hex = xqua_rs::hex_seed(root_seed);
+    let template = campaign_template(&resolved, root_seed);
+    let (passed, _encoded, suites) =
+        run_suites(&template, resolved.suite, resolved.check_determinism)
+            .map_err(|err| err.to_string())?;
+    Ok(SimOutcome {
+        exit: if passed { 0 } else { 1 },
+        check_determinism: resolved.check_determinism,
+        backend: template.backend.to_string(),
+        seeds: resolved.seeds,
+        ticks: resolved.ticks,
+        nodes: resolved.nodes,
+        root_seed_hex,
+        suites,
+    })
 }
 
 fn preflight_error_outcome(args: &SimArgs, exit: i32) -> SimOutcome {
@@ -232,6 +292,20 @@ fn resolve(args: &SimArgs, defaults: &SimDefaults) -> Resolved {
     }
 }
 
+fn campaign_template(args: &Resolved, root_seed: SimSeed) -> CampaignConfig {
+    CampaignConfig {
+        suite: SuiteKind::Qa,
+        backend: ExecutionBackend::from(args.backend),
+        root_seed,
+        seed_count: args.seeds,
+        ticks_per_seed: args.ticks,
+        tick_ns: args.tick_ns,
+        nodes: args.nodes,
+        max_skew_ms: DEFAULT_MAX_SKEW_MS,
+        time_limit_ns: args.time_limit_ns,
+    }
+}
+
 fn run(args: &Resolved) -> SimOutcome {
     let backend = ExecutionBackend::from(args.backend);
     let backend_str = backend.to_string();
@@ -252,34 +326,23 @@ fn run(args: &Resolved) -> SimOutcome {
         }
     };
     let root_seed_hex = xqua_rs::hex_seed(root_seed);
-    let template = CampaignConfig {
-        suite: SuiteKind::Qa,
-        backend,
-        root_seed,
-        seed_count: args.seeds,
-        ticks_per_seed: args.ticks,
-        tick_ns: args.tick_ns,
-        nodes: args.nodes,
-        max_skew_ms: DEFAULT_MAX_SKEW_MS,
-        time_limit_ns: args.time_limit_ns,
-    };
-    let (exit, suites) = match args.suite {
-        SuiteArg::All => run_all(&template, args.json, args.check_determinism),
-        SuiteArg::Qa => run_one(
-            with_suite(&template, SuiteKind::Qa),
-            args.json,
-            args.check_determinism,
-        ),
-        SuiteArg::Integration => run_one(
-            with_suite(&template, SuiteKind::Integration),
-            args.json,
-            args.check_determinism,
-        ),
-        SuiteArg::Security => run_one(
-            with_suite(&template, SuiteKind::Security),
-            args.json,
-            args.check_determinism,
-        ),
+    let template = campaign_template(args, root_seed);
+    let (exit, suites) = match run_suites(&template, args.suite, args.check_determinism) {
+        Ok((passed, encoded_json, suites)) => {
+            let exit = emit_json_str(args.json, &encoded_json, passed);
+            (exit, suites)
+        }
+        Err(err @ SimError::NondeterminismDetected { .. }) => {
+            eprintln!("{err}");
+            if !args.json {
+                println!("failed");
+            }
+            (1, Vec::new())
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            (2, Vec::new())
+        }
     };
     SimOutcome {
         exit,
@@ -346,64 +409,43 @@ fn summarize_report(report: &CampaignReport) -> SimSuiteSummary {
     }
 }
 
-fn run_one(
-    config: CampaignConfig,
-    json: bool,
-    check_determinism: bool,
-) -> (i32, Vec<SimSuiteSummary>) {
-    match dispatch(&config, check_determinism) {
-        Ok(report) => {
-            let summary = summarize_report(&report);
-            let exit = emit_json_str(json, &report.to_json_string(), report.passed);
-            (exit, vec![summary])
-        }
-        Err(SimError::CampaignFailed(report)) => {
-            let summary = summarize_report(&report);
-            let exit = emit_json_str(json, &report.to_json_string(), false);
-            (exit, vec![summary])
-        }
-        Err(err @ SimError::NondeterminismDetected { .. }) => {
-            eprintln!("{err}");
-            if !json {
-                println!("failed");
-            }
-            (1, Vec::new())
-        }
-        Err(err) => {
-            eprintln!("{err}");
-            (2, Vec::new())
-        }
-    }
-}
-
-fn run_all(
+fn run_suites(
     template: &CampaignConfig,
-    json: bool,
+    suite: SuiteArg,
     check_determinism: bool,
-) -> (i32, Vec<SimSuiteSummary>) {
+) -> Result<(bool, String, Vec<SimSuiteSummary>), SimError> {
+    let single_kind = match suite {
+        SuiteArg::All => None,
+        SuiteArg::Qa => Some(SuiteKind::Qa),
+        SuiteArg::Integration => Some(SuiteKind::Integration),
+        SuiteArg::Security => Some(SuiteKind::Security),
+    };
+    if let Some(kind) = single_kind {
+        return match dispatch(&with_suite(template, kind), check_determinism) {
+            Ok(report) => {
+                let summary = summarize_report(&report);
+                Ok((report.passed, report.to_json_string(), vec![summary]))
+            }
+            Err(SimError::CampaignFailed(report)) => {
+                let summary = summarize_report(&report);
+                Ok((false, report.to_json_string(), vec![summary]))
+            }
+            Err(err) => Err(err),
+        };
+    }
+
     let mut suites = Vec::with_capacity(SuiteKind::ALL.len());
     for kind in SuiteKind::ALL {
         match dispatch(&with_suite(template, kind), check_determinism) {
             Ok(report) => suites.push(report),
             Err(SimError::CampaignFailed(report)) => suites.push(report),
-            Err(err @ SimError::NondeterminismDetected { .. }) => {
-                eprintln!("{err}");
-                if !json {
-                    println!("failed");
-                }
-                return (1, Vec::new());
-            }
-            Err(err) => {
-                eprintln!("{err}");
-                return (2, Vec::new());
-            }
+            Err(err) => return Err(err),
         }
     }
     let summaries = suites.iter().map(summarize_report).collect();
     let report = MultiSuiteReport::from_reports(suites);
     let passed = report.passed;
-    let exit = emit_json_str(json, &report.to_json_string(), passed);
-    (exit, summaries)
+    Ok((passed, report.to_json_string(), summaries))
 }
 
 fn emit_json_str(json: bool, encoded_json: &str, passed: bool) -> i32 {
@@ -642,5 +684,83 @@ mod tests {
             ])),
             0
         );
+    }
+
+    #[test]
+    fn execute_builtin_in_dir_loads_config_and_overrides_cleanly() {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "xqua-sim-builtin-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(
+            dir.join(crate::config::FILE_NAME),
+            r#"{"sim":{"suite":"security","seeds":2,"ticks":3,"nodes":2,"seed":"0x15","check_determinism":true}}"#,
+        )
+        .expect("write config");
+
+        let from_cfg = execute_builtin_in_dir(&dir, BuiltinSimRequest::default())
+            .expect("config defaults run");
+        assert_eq!(from_cfg.exit, 0);
+        assert!(from_cfg.check_determinism);
+        assert_eq!(from_cfg.seeds, 2);
+        assert_eq!(from_cfg.ticks, 3);
+        assert_eq!(from_cfg.root_seed_hex, "0x0000000000000015");
+        assert_eq!(from_cfg.suites.len(), 1);
+        assert_eq!(from_cfg.suites[0].suite, "security");
+
+        let overridden = execute_builtin_in_dir(
+            &dir,
+            BuiltinSimRequest {
+                suite: Some("qa".to_string()),
+                seed: Some("0x2a".to_string()),
+                seeds: Some(1),
+                ticks: Some(4),
+                nodes: Some(2),
+                check_determinism: Some(false),
+            },
+        )
+        .expect("overridden run");
+        assert_eq!(overridden.exit, 0);
+        assert!(!overridden.check_determinism);
+        assert_eq!(overridden.seeds, 1);
+        assert_eq!(overridden.ticks, 4);
+        assert_eq!(overridden.root_seed_hex, "0x000000000000002a");
+        assert_eq!(overridden.suites[0].suite, "qa");
+
+        assert!(
+            execute_builtin_in_dir(
+                &dir,
+                BuiltinSimRequest {
+                    suite: Some("bogus".to_string()),
+                    ..BuiltinSimRequest::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            execute_builtin_in_dir(
+                &dir,
+                BuiltinSimRequest {
+                    seed: Some("not-a-seed".to_string()),
+                    ..BuiltinSimRequest::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            execute_builtin_in_dir(
+                &dir,
+                BuiltinSimRequest {
+                    nodes: Some(0),
+                    ..BuiltinSimRequest::default()
+                }
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

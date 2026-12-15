@@ -13,10 +13,13 @@ mod config;
 pub mod env;
 
 pub use config::{
-    Config, DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, DEFAULT_QUARANTINE_THRESHOLD,
-    DEFAULT_QUARANTINE_TTL_SECS, FlakeDetectMode, MAX_FLAKE_RETRIES, MAX_QUARANTINE_THRESHOLD,
-    MAX_QUARANTINE_TTL_SECS, MIN_QUARANTINE_THRESHOLD, QuarantineMode, RemoteMode, TestCacheMode,
-    TestConfig, TestEnvIsolation, TestSandboxMode, invalid_test_env_allowlist_reason,
+    Config, DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, DEFAULT_PROVE_FUZZ_MAX_RUNS,
+    DEFAULT_PROVE_FUZZ_TIMEOUT_MS, DEFAULT_QUARANTINE_THRESHOLD, DEFAULT_QUARANTINE_TTL_SECS,
+    FlakeDetectMode, MAX_FLAKE_RETRIES, MAX_PROVE_FUZZ_MAX_RUNS, MAX_PROVE_FUZZ_TIMEOUT_MS,
+    MAX_QUARANTINE_THRESHOLD, MAX_QUARANTINE_TTL_SECS, MIN_PROVE_FUZZ_MAX_RUNS,
+    MIN_PROVE_FUZZ_TIMEOUT_MS, MIN_QUARANTINE_THRESHOLD, ProveConfig, QuarantineMode, RemoteMode,
+    TestCacheMode, TestConfig, TestEnvIsolation, TestSandboxMode,
+    invalid_test_env_allowlist_reason,
 };
 pub use env::{Env, MapEnv, RealEnv};
 
@@ -81,6 +84,9 @@ pub const HOME_DIRS: &[&str] = &[
     "loops/packs",
     "loops/staging",
     "loops/locks",
+    "prove/corpus",
+    "prove/formal",
+    "prove/locks",
     "run",
 ];
 
@@ -454,4 +460,70 @@ fn canonicalize_lenient(fs: &dyn Fs, path: &Path) -> PathBuf {
         out.push(name);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use xqua_os::{FileMode, Fs, Host};
+    use xqua_os_sim::{SimClock, SimFaults, SimFs};
+
+    use super::{HOME_DIRS, HOME_VERSION, Home, MapEnv, ProveConfig};
+
+    #[test]
+    fn test_home_prove_dirs_and_v2_adoption() {
+        assert_eq!(HOME_VERSION, 2);
+        for dir in ["prove/corpus", "prove/formal", "prove/locks"] {
+            assert!(HOME_DIRS.contains(&dir), "{dir} missing from HOME_DIRS");
+        }
+
+        let fs = SimFs::new();
+        let clock = SimClock::new();
+        let fp = SimFaults::new();
+        let host = Host {
+            fs: &fs,
+            clock: &clock,
+            fp: &fp,
+        };
+        let home_root = if cfg!(windows) {
+            r"C:\xqua-home-prove"
+        } else {
+            "/xqua-home-prove"
+        };
+        let env = MapEnv::new().with_var("XQUA_HOME", home_root);
+        let home = Home::resolve(&env, &host).expect("resolve");
+
+        // Pre-existing v2 home without prove/ dirs or [prove] in config.toml adopts cleanly.
+        fs.create_dir_all(home.root()).expect("mkdir");
+        fs.write_new(&home.path("version"), b"2\n", FileMode::Private)
+            .expect("version");
+        fs.write_new(
+            &home.path("config.toml"),
+            b"[jobs]\ncpu = 2\n",
+            FileMode::Private,
+        )
+        .expect("config");
+        home.ensure(&host).expect("v2 fast path");
+        assert!(!fs.exists(&home.path("prove")));
+        let cfg = home.config(&host).expect("load v2 config");
+        assert_eq!(cfg.prove, ProveConfig::default());
+
+        // Fresh home ensures all prove/ directories and default [prove] config.
+        let fresh_root = if cfg!(windows) {
+            r"C:\xqua-home-fresh"
+        } else {
+            "/xqua-home-fresh"
+        };
+        let env2 = MapEnv::new().with_var("XQUA_HOME", fresh_root);
+        let fresh = Home::resolve(&env2, &host).expect("resolve fresh");
+        fresh.ensure(&host).expect("ensure fresh");
+        for dir in ["prove/corpus", "prove/formal", "prove/locks"] {
+            assert!(
+                fs.metadata(&fresh.path(dir)).is_ok_and(|m| m.is_dir),
+                "{dir} must exist"
+            );
+        }
+        let fresh_cfg = fresh.config(&host).expect("fresh config");
+        assert_eq!(fresh_cfg.prove, ProveConfig::default());
+        assert_eq!(fresh.version(&host).expect("version"), 2);
+    }
 }

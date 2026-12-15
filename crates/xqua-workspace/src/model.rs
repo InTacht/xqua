@@ -181,6 +181,261 @@ pub struct RemoteWorkspaceConfig {
     pub token_env: Option<String>,
 }
 
+/// Fuzzing engine for a `[[prove.fuzz]]` target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProveFuzzEngine {
+    /// Pure-Rust stable coverage/mutation/property runner.
+    #[default]
+    Native,
+    /// Optional libFuzzer-ABI binary runner.
+    Libfuzzer,
+}
+
+impl ProveFuzzEngine {
+    /// Canonical lowercase spelling (`"native"` or `"libfuzzer"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Libfuzzer => "libfuzzer",
+        }
+    }
+
+    /// Parse `"native"` or `"libfuzzer"`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "native" => Some(Self::Native),
+            "libfuzzer" => Some(Self::Libfuzzer),
+            _ => None,
+        }
+    }
+}
+
+/// Simulation kind for a `[[prove.sim]]` target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProveSimKind {
+    /// User crate test/bin target driven with `XQUA_SIM_*` env.
+    #[default]
+    Workspace,
+    /// Built-in `xqua-sim` suite (`qa`, `integration`, `security`, or `all`).
+    Builtin,
+}
+
+impl ProveSimKind {
+    /// Canonical lowercase spelling (`"workspace"` or `"builtin"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::Builtin => "builtin",
+        }
+    }
+
+    /// Parse `"workspace"` or `"builtin"`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "workspace" => Some(Self::Workspace),
+            "builtin" => Some(Self::Builtin),
+            _ => None,
+        }
+    }
+}
+
+/// Cargo target kind for `[[prove.fuzz]]` or workspace `[[prove.sim]]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProveTargetKind {
+    /// Integration/unit test target.
+    #[default]
+    Test,
+    /// Binary target.
+    Bin,
+    /// Library target (requires `entry` selector when fuzzing).
+    Lib,
+}
+
+impl ProveTargetKind {
+    /// Canonical lowercase spelling (`"test"`, `"bin"`, or `"lib"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Test => "test",
+            Self::Bin => "bin",
+            Self::Lib => "lib",
+        }
+    }
+
+    /// Parse `"test"`, `"bin"`, or `"lib"`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "test" => Some(Self::Test),
+            "bin" => Some(Self::Bin),
+            "lib" => Some(Self::Lib),
+            _ => None,
+        }
+    }
+}
+
+/// Optional Rust formal verification backend under `[prove.formal]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RustFormalBackend {
+    /// No Rust formal backend configured.
+    #[default]
+    None,
+    /// Kani model checker.
+    Kani,
+    /// Anneal formal verifier.
+    Anneal,
+    /// SMT solver backend.
+    Smt,
+}
+
+impl RustFormalBackend {
+    /// Canonical lowercase spelling (`"none"`, `"kani"`, `"anneal"`, or `"smt"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Kani => "kani",
+            Self::Anneal => "anneal",
+            Self::Smt => "smt",
+        }
+    }
+
+    /// Parse `"none"`, `"kani"`, `"anneal"`, or `"smt"`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "none" => Some(Self::None),
+            "kani" => Some(Self::Kani),
+            "anneal" => Some(Self::Anneal),
+            "smt" => Some(Self::Smt),
+            _ => None,
+        }
+    }
+}
+
+/// One `[[prove.fuzz]]` target specification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProveFuzzSpec {
+    /// Unique target name matching `^[A-Za-z0-9_-]{1,64}$`.
+    pub name: String,
+    /// Workspace package containing the fuzz target.
+    pub package: String,
+    /// Target kind (`test`, `bin`, or `lib`).
+    pub target_kind: ProveTargetKind,
+    /// Target name within `package`.
+    pub target: String,
+    /// Optional test/entry selector (required when `target_kind == Lib`).
+    pub entry: Option<String>,
+    /// Fuzzing engine (`native` or `libfuzzer`).
+    pub engine: ProveFuzzEngine,
+    /// Maximum iterations (`1..=10_000_000`, default `10_000`).
+    pub max_runs: u64,
+    /// Maximum input length in bytes (`1..=16_777_216`, default `65_536`).
+    pub max_input_bytes: usize,
+    /// Per-target wall-clock timeout in milliseconds (`100..=3_600_000`, default `5_000`).
+    pub timeout_ms: u64,
+    /// Optional 64-bit seed (`u64` decimal or `0x`-prefixed hex).
+    pub seed: Option<String>,
+    /// Safe repo-relative POSIX promotion directory (default `"tests/regressions"`).
+    pub promote_dir: String,
+    /// Validated repo-relative input globs for `--affected`.
+    pub inputs: Vec<String>,
+}
+
+/// One `[[prove.sim]]` target specification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProveSimSpec {
+    /// Unique target name matching `^[A-Za-z0-9_-]{1,64}$`.
+    pub name: String,
+    /// Simulation kind (`workspace` or `builtin`).
+    pub kind: ProveSimKind,
+    /// Workspace package (required iff `kind == Workspace`).
+    pub package: Option<String>,
+    /// Cargo target kind (`test` or `bin` when `kind == Workspace`).
+    pub target_kind: ProveTargetKind,
+    /// Target name (required iff `kind == Workspace`).
+    pub target: Option<String>,
+    /// Built-in suite name (`qa`, `integration`, `security`, or `all` when `kind == Builtin`).
+    pub suite: Option<String>,
+    /// Number of seeds per campaign (`1..=100_000`, default `4`).
+    pub seeds: usize,
+    /// Simulation ticks per seed (`1..=1_000_000`, default `16`).
+    pub ticks: u64,
+    /// Simulated nodes (`1..=64`, default `2`).
+    pub nodes: usize,
+    /// Optional 64-bit root seed (`u64` decimal or `0x`-prefixed hex).
+    pub seed: Option<String>,
+    /// Whether to double-run each seed for determinism checking (default `true`).
+    pub check_determinism: bool,
+}
+
+/// Default standard Lean 4 axioms permitted when `allowed_axioms` is omitted.
+pub const DEFAULT_PROVE_ALLOWED_AXIOMS: &[&str] = &["propext", "Classical.choice", "Quot.sound"];
+
+/// `[prove.formal]` configuration declared in `xqua.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProveFormalSpec {
+    /// Optional Lean toolchain channel override (e.g. `"leanprover/lean4:v4.14.0"`).
+    pub lean_toolchain: Option<String>,
+    /// Optional safe repo-relative directory containing `lakefile.*`.
+    pub lake_dir: Option<String>,
+    /// Lean Lake targets to build and audit.
+    pub lean_targets: Vec<String>,
+    /// Reject any `sorry` / `sorryAx` usage (default `true`).
+    pub forbid_sorry: bool,
+    /// Axioms allowed in audited Lean declarations.
+    pub allowed_axioms: Vec<String>,
+    /// Optional Rust formal verification backend (default `None`).
+    pub rust_backend: RustFormalBackend,
+    /// Workspace Rust packages scoped for `rust_backend`.
+    pub rust_packages: Vec<String>,
+    /// Fail closed if configured formal tools are unavailable (default `false`).
+    pub require_verified: bool,
+}
+
+impl Default for ProveFormalSpec {
+    fn default() -> Self {
+        Self {
+            lean_toolchain: None,
+            lake_dir: None,
+            lean_targets: Vec::new(),
+            forbid_sorry: true,
+            allowed_axioms: DEFAULT_PROVE_ALLOWED_AXIOMS
+                .iter()
+                .map(|axiom| (*axiom).to_string())
+                .collect(),
+            rust_backend: RustFormalBackend::None,
+            rust_packages: Vec::new(),
+            require_verified: false,
+        }
+    }
+}
+
+/// Workspace-wide `[prove]` configuration declared in `xqua.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ProveSpec {
+    /// Optional OS sandbox override for prove executions.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_sandbox_mode"
+    )]
+    pub sandbox: Option<SandboxMode>,
+    /// Optional ReadPatch tracing override for prove executions.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_read_patch_mode"
+    )]
+    pub read_patch: Option<ReadPatchMode>,
+    /// Fail closed if any verification lane emits unverified items.
+    pub fail_on_unverified: bool,
+    /// Declared `[[prove.fuzz]]` targets.
+    pub fuzz: Vec<ProveFuzzSpec>,
+    /// Declared `[[prove.sim]]` targets.
+    pub sim: Vec<ProveSimSpec>,
+    /// Declared `[prove.formal]` configuration.
+    pub formal: ProveFormalSpec,
+}
+
 /// One trusted Ed25519 public key declared under `[[gates.signing.trusted_keys]]`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct TrustedKey {
@@ -348,6 +603,16 @@ fn serialize_sandbox_mode<S: Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(mode.as_str())
+}
+
+fn serialize_opt_sandbox_mode<S: Serializer>(
+    mode: &Option<SandboxMode>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match mode {
+        Some(mode) => serializer.serialize_str(mode.as_str()),
+        None => serializer.serialize_none(),
+    }
 }
 
 fn serialize_opt_read_patch_mode<S: Serializer>(

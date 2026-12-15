@@ -1,0 +1,24 @@
+[package]
+name = "xqua-prove"
+version = "0.5.1"
+edition = "2024"
+rust-version = "1.97"
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+description = "Fuzzing, deterministic simulation, and pinned formal verification for xqua."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+xqua-build = { workspace = true }
+xqua-cas = { workspace = true }
+xqua-eco-rust = { workspace = true }
+xqua-home = { workspace = true }
+xqua-os = { workspace = true }
+xqua-workspace = { workspace = true }
+
+[dev-dependencies]
+xqua-test-support = { workspace = true }

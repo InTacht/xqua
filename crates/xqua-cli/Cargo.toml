@@ -37,6 +37,7 @@ xqua-intel = { workspace = true }
 xqua-loops = { workspace = true }
 xqua-mcp = { workspace = true }
 xqua-os = { workspace = true }
+xqua-prove = { workspace = true }
 xqua-record = { workspace = true }
 xqua-remote = { workspace = true }
 xqua-session = { workspace = true }

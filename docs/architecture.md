@@ -1,6 +1,6 @@
 # Architecture
 
-`xqua` is organized as a 23-crate Rust workspace (edition 2024, MSRV 1.97) backing a single-binary CLI (`xqua`) that also serves as an auto-started, idle-reaped local scheduler daemon (`xqua --xqua-internal-daemon` / `xquad`). Every production subsystem separates pure domain logic from operating-system side effects behind a single injected seam (`xqua_os::Host`), uses one framed BLAKE3 content-ID scheme, and enforces a strict global file-lock rank order at runtime.
+`xqua` is organized as a 24-crate Rust workspace (edition 2024, MSRV 1.97) backing a single-binary CLI (`xqua`) that also serves as an auto-started, idle-reaped local scheduler daemon (`xqua --xqua-internal-daemon` / `xquad`). Every production subsystem separates pure domain logic from operating-system side effects behind a single injected seam (`xqua_os::Host`), uses one framed BLAKE3 content-ID scheme, and enforces a strict global file-lock rank order at runtime.
 
 ## Workspace Layout and Dependency DAG
 
@@ -26,6 +26,7 @@
 | `xqua-intel` | Library | `#![forbid(unsafe_code)]` | Offline per-commit Rust symbol index (`<home>/intel/commits/`), pure `GitTreeFs` commit indexing, in-memory worktree overlay, byte-budgeted context cones (`xqua intel context`), and conservative affected-target impact analysis (`xqua intel`, `xqua check|clippy|test --affected`). |
 | `xqua-loops` | Library | `#![forbid(unsafe_code)]` | Content-addressed loop pack store (`<home>/loops/`), canonical SHA-256 hashing (`xqua/loop-pack/v1`), byte-budget enforcement, and deterministic workspace agent projections (`xqua loops`, `xqua agents sync`). |
 | `xqua-mcp` | Library | `#![forbid(unsafe_code)]` | Pure deterministic stdio MCP protocol, JSON-RPC 2.0 lifecycle, static 7-tool catalog, `xqua_discover` progressive loader, and byte-budget truncation with zero workspace dependencies (`xqua mcp`). |
+| `xqua-prove` | Library | `#![forbid(unsafe_code)]` | Unified verification lanes (`xqua prove`): stable-Rust fuzzing, `ddmin` crash shrinking, CAS corpus store (`prove/corpus/`), `[scope].protected`-checked crash-to-test promotion, workspace & built-in DST orchestration, pinned Lean 4 `.olean`/certificate caching + whole-workspace axiom auditing, optional Rust formal backends (`kani`, `anneal`, `smt`), and Anneal-style proof summaries. |
 | `xqua-remote` | Library | `#![forbid(unsafe_code)]` | Four-transport zero-trust `RemoteCas` (`file://`, `https://`, `s3://` with pure-Rust SigV4, `ssh://` over `--stdio`), `XQR1` record framing, `SharedUnitEnvelope`, and pure-Rust HTTP/1.1 & `--stdio` `xqua server` over lock-free `ObjectStore` with `StorageIndex` LRU eviction. |
 | `xqua-cli` | `xqua` binary | Safe Rust | Top-level CLI dispatch (including `xqua task`, `xqua fix`, `xqua intel`, `xqua remote`, `xqua server`), JSON envelope (`v: 1`), supervisor entrypoint, and self-update (`xqua upgrade`). |
 | `xqua-test-support` | Test-only library | Safe Rust | Isolated target-directory homes, lock fixtures, and `std`-only HTTP/1.1 fixture registry. Zero production dependencies. |
@@ -40,6 +41,7 @@ xqua-cli
  ├── xqua-intel ── xqua-eco-rust, xqua-git, xqua-home, (xqua-cas hash only)
  ├── xqua-loops ── xqua-home, xqua-os, (xqua-cas canonical_json/is_hex64 only)
  ├── xqua-mcp (zero workspace deps)
+ ├── xqua-prove ── xqua-build, xqua-cas, xqua-eco-rust, xqua-home, xqua-os, xqua-workspace
  ├── xqua-remote ── xqua-cas, xqua-os
  ├── xqua-engine ── xqua-bridge ── xqua-fetch ── xqua-eco-rust ── (xqua-cas hash only)
  └── xqua-record ── xqua-cas ── xqua-home ── xqua-os (libc / windows-sys)
@@ -58,6 +60,7 @@ Key DAG invariants:
 - `xqua-remote` never depends on `xqua-home`, `xqua-workspace`, or `xqua-os-sim`.
 - `xqua-bridge` and `xqua-engine` never depend on `xqua-session` or `xqua-record`; `xqua-cli` resolves session context and seals evidence/events around builds.
 - `xqua-engine` never depends on `toml_edit`; all TOML config scanning stays in `xqua-bridge` and `xqua-eco-rust`.
+- `xqua-prove` never depends on `xqua-os-sim`, `xqua-remote`, `ureq`, `xqua-session`, `xqua-engine`, `xqua-intel`, `xqua-record`, or `xqua-sim`; `xqua-cli` mediates `--affected` impact selection, target compilation, built-in `xqua-sim` dispatch, and `EvidenceLog` sealing.
 
 ## The Single OS Seam (`xqua-os`)
 
@@ -176,6 +179,13 @@ Canonical JSON (`canonical_json`) encodes UTF-8 with lexicographically sorted ke
 | `xqua/test-result/v1` | 64 | Content-addressed test suite/doctest `TestSuiteKey` (`TestResultRecord`) |
 | `xqua/test-env/v1` | 64 | Normalized test environment digest (`env_digest`) |
 | `xqua/test-quarantine/v1` | 64 | Per-workspace flake ledger identifier (`state/test-quarantine/<ws_key>.json`) |
+| `xqua/lean-lib/v1` | 64 | Pinned Lean toolchain `<toolchain>/lib/lean` digest |
+| `xqua/prove-corpus/v1` | 64 | Per-workspace `prove/{corpus,formal,locks}` workspace key (`ws_key`) |
+| `xqua/prove-formal/v1` | 64 | Content-addressed Lean `FormalActionKey` (`FormalCertificateRecord`) |
+| `xqua/prove-cov/v1` | 16 | Zero-instrumentation behavioral coverage digest for native fuzzing |
+| `xqua/prove-crash/v1` | 16 | Minimized fuzz crash artifact identifier (`crash_id`) |
+| `xqua/prove-sim-trace/v1` | 16 | Fallback DST stdout/stderr trace digest when `XQUA_SIM_TRACE_OUT` is absent |
+| `xqua/prove-failure-sig/v1` | 16 | Normalized panic/assertion failure signature for `ddmin` crash shrinking |
 
 `session_id` is 16 OS-random bytes encoded as 32 lowercase hex characters.
 
@@ -189,6 +199,7 @@ Contended blocking waits (`lock_with`) block in the kernel (on a duplicate file 
 | --- | --- | --- |
 | `10` | `<home>/.migrate.lock` | Home initialization and v1-to-v2 migration |
 | `15` | `registry/locks/crate/<name>-<version>.lock` | Single crate download, checksum verify, extraction, and staging cleanup |
+| `18` | `prove/locks/<ws_key>.lock` | Per-workspace `xqua prove` corpus, crash index, formal index, and CAS GC root commits |
 | `19` | `build/shared/turnstile.lock` | Shared output store turnstile (queues new runs during forced shared GC) |
 | `20` | `state/roots.lock` | GC root registration/release (`Exclusive`), GC turnstile (`Exclusive`), and fetch publish entry gate (`Shared`) |
 | `21` | `build/vendor/locks/<vendor_id>.lock` | Vendor directory verification, materialization, and eviction |
@@ -222,6 +233,7 @@ Additional rules:
   - Package fetch: `(15, 24)` released, then `(15, 20s -> 29s -> drop 20s)` -> `(15, 29s, 50, 60)` -> `(15, 29s, 40x)`
   - Home migration: `(10, 80, 90)`
   - Native engine run: `(19s)` -> `(20)` released -> `(21s, 23s)` -> release `19` -> `(26x)` -> per unit `(28, 35)` then `(28, 50, 60)` -> optional test coordinator `(37)` -> release `26, 23, 21` -> seal `(80, 90)`
+  - `xqua prove` corpus/formal root commit: `(18x, 50, 60)` -> `(18x, 20x)` -> release `18x` -> seal `(80, 90)`
   - Journal commit (`Journal::commit`) and readers: take no ranked lock.
 - **Unranked try-only locks**:
   - Shared-store unit claim locks (`build/shared/claims/<pre>.lock`): unranked, `try_lock` only, inherited by the unit's supervisor process group.

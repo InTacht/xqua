@@ -1750,8 +1750,21 @@ fn test_evidence_proof_backcompat_and_signature_errors() {
         assumptions: vec!["sandbox:landlock".to_string()],
         unverified: Vec::new(),
         witnesses,
+        ..VerificationSummary::default()
     });
     let with_proof_bytes = canonical_json(&with_proof).expect("canon proof");
+    let with_proof_str = std::str::from_utf8(&with_proof_bytes).expect("utf8");
+    for omitted in [
+        "\"proven\"",
+        "\"assumed\"",
+        "\"witness_digest\"",
+        "\"toolchain\"",
+    ] {
+        assert!(
+            !with_proof_str.contains(omitted),
+            "empty Anneal field {omitted} must be omitted: {with_proof_str}"
+        );
+    }
     let decoded_proof: EvidenceBody = serde_json::from_slice(&with_proof_bytes).expect("decode");
     assert_eq!(decoded_proof.proof, with_proof.proof);
 
@@ -2088,4 +2101,220 @@ fn test_verify_rejects_malformed_signature_in_chain() {
         (err.code.as_str(), err.exit),
         ("record.signature_malformed", 4)
     );
+}
+
+#[test]
+fn test_verification_summary_anneal_roundtrip_and_consistency() {
+    let valid_hex = "ab".repeat(32);
+    let cert_hex = "cd".repeat(32);
+
+    // Populated Anneal fields round-trip cleanly.
+    let mut populated = body("action", "s1");
+    let mut witnesses = std::collections::BTreeMap::new();
+    witnesses.insert("formal_cert_record".to_string(), cert_hex.clone());
+    populated.proof = Some(VerificationSummary {
+        executed: vec!["prove:formal:lean".to_string()],
+        replayed_verified: vec!["prove:formal:replayed_verified".to_string()],
+        assumptions: vec![
+            "sandbox:landlock-v4".to_string(),
+            "network:false".to_string(),
+            "readpatch:auto".to_string(),
+            "readpatch_backend:seccomp-trace-v1".to_string(),
+        ],
+        unverified: Vec::new(),
+        witnesses: witnesses.clone(),
+        proven: vec!["formal:Main.ok".to_string(), "dst:smoke".to_string()],
+        assumed: vec!["lean_axioms:propext".to_string()],
+        witness_digest: Some(valid_hex.clone()),
+        toolchain: Some("lean:4.14.0+rust:1.97.1".to_string()),
+    });
+    let encoded = canonical_json(&populated).expect("canon anneal");
+    let encoded_str = std::str::from_utf8(&encoded).expect("utf8");
+    for key in [
+        "\"proven\"",
+        "\"assumed\"",
+        "\"witness_digest\"",
+        "\"toolchain\"",
+    ] {
+        assert!(encoded_str.contains(key), "missing {key}: {encoded_str}");
+    }
+    let decoded: EvidenceBody = serde_json::from_slice(&encoded).expect("decode anneal");
+    assert_eq!(decoded.proof, populated.proof);
+
+    // Valid action + gate records with formal proven + formal replay pass verify().
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let log = EvidenceLog::new(&f.home, &host);
+    let action_ev = log.append(populated).expect("append valid action");
+    let mut gate = body("gate", "s1");
+    gate.body = json!({"action_evidence": action_ev.id});
+    gate.proof = Some(VerificationSummary {
+        replayed_verified: vec!["prove:formal:replayed_verified".to_string()],
+        assumptions: vec![
+            "sandbox:landlock-v4".to_string(),
+            "network:false".to_string(),
+            "readpatch:require".to_string(),
+            "readpatch_backend:seccomp-trace-v1".to_string(),
+        ],
+        witnesses: witnesses.clone(),
+        proven: vec!["formal:Main.ok".to_string()],
+        witness_digest: Some(valid_hex.clone()),
+        toolchain: Some("lean:4.14.0".to_string()),
+        ..VerificationSummary::default()
+    });
+    log.append(gate).expect("append valid gate");
+    let report = log.verify().expect("valid anneal chain");
+    assert_eq!(report.proof_checked, 2);
+    assert_eq!(report.replayed_verified_records, 2);
+
+    // Non-formal proven under sandbox:off with valid witness_digest is allowed.
+    let f_dst = fixture();
+    let host_dst = Host {
+        fs: &f_dst.fs,
+        clock: &f_dst.clock,
+        fp: &f_dst.faults,
+    };
+    let log_dst = EvidenceLog::new(&f_dst.home, &host_dst);
+    let mut dst_ev = body("action", "s1");
+    dst_ev.proof = Some(VerificationSummary {
+        proven: vec!["dst:smoke".to_string()],
+        assumptions: vec!["sandbox:off".to_string()],
+        witness_digest: Some(valid_hex.clone()),
+        ..VerificationSummary::default()
+    });
+    log_dst.append(dst_ev).expect("append dst");
+    log_dst.verify().expect("non-formal proven allowed");
+
+    let assert_inconsistent =
+        |kind: &str, rec_body: serde_json::Value, summary: VerificationSummary| {
+            let f = fixture();
+            let host = Host {
+                fs: &f.fs,
+                clock: &f.clock,
+                fp: &f.faults,
+            };
+            let log = EvidenceLog::new(&f.home, &host);
+            let mut ev = body(kind, "s1");
+            ev.body = rec_body;
+            ev.proof = Some(summary);
+            log.append(ev).expect("append");
+            let err = log.verify().expect_err("must reject inconsistent proof");
+            assert_eq!(
+                (err.code.as_str(), err.exit),
+                ("evidence.proof_inconsistent", 4)
+            );
+        };
+
+    // Missing or invalid witness_digest on non-empty proven fails.
+    for bad_digest in [None, Some("short".to_string()), Some("zz".repeat(32))] {
+        assert_inconsistent(
+            "action",
+            json!({}),
+            VerificationSummary {
+                proven: vec!["fuzz:parser".to_string()],
+                witness_digest: bad_digest,
+                ..VerificationSummary::default()
+            },
+        );
+    }
+
+    // Uncached or cached formal: proven fails under disallowed assumptions.
+    for bad_assumption in [
+        "lean:sorry_allowed",
+        "lean:unpinned",
+        "network:true",
+        "sandbox:off",
+        "sandbox:unsupported",
+        "sandbox:windows-restricted-v1",
+        "sandbox:windows-restricted-v2",
+        "sandbox:landlock-v1",
+        "sandbox:landlock-v2",
+        "sandbox:landlock-v3",
+    ] {
+        assert_inconsistent(
+            "action",
+            json!({}),
+            VerificationSummary {
+                proven: vec!["formal:Main.thm".to_string()],
+                assumptions: vec![bad_assumption.to_string()],
+                witness_digest: Some(valid_hex.clone()),
+                ..VerificationSummary::default()
+            },
+        );
+    }
+
+    // prove:formal:replayed_verified fails under disallowed assumptions.
+    for bad_assumption in [
+        "readpatch:off",
+        "readpatch_backend:off",
+        "readpatch_backend:unsupported",
+        "sandbox:off",
+        "sandbox:windows-restricted-v1",
+        "sandbox:windows-restricted-v2",
+        "sandbox:unsupported",
+        "sandbox:landlock-v1",
+        "sandbox:landlock-v2",
+        "sandbox:landlock-v3",
+        "network:true",
+        "lean:sorry_allowed",
+    ] {
+        assert_inconsistent(
+            "action",
+            json!({}),
+            VerificationSummary {
+                replayed_verified: vec!["prove:formal:replayed_verified".to_string()],
+                assumptions: vec![bad_assumption.to_string()],
+                witnesses: witnesses.clone(),
+                ..VerificationSummary::default()
+            },
+        );
+    }
+
+    // prove:formal:replayed_verified requires valid 64-hex formal_cert_record witness.
+    for bad_witness in [None, Some("not-hex64".to_string())] {
+        let mut w = std::collections::BTreeMap::new();
+        if let Some(val) = bad_witness {
+            w.insert("formal_cert_record".to_string(), val);
+        }
+        assert_inconsistent(
+            "action",
+            json!({}),
+            VerificationSummary {
+                replayed_verified: vec!["prove:formal:replayed_verified".to_string()],
+                assumptions: vec!["sandbox:landlock-v4".to_string()],
+                witnesses: w,
+                ..VerificationSummary::default()
+            },
+        );
+    }
+
+    // Gate prove:formal:replayed_verified requires valid action_evidence and no unverified posture.
+    for (g_body, unverified) in [
+        (
+            json!({"action_evidence": valid_hex.clone()}),
+            vec!["readpatch:unverified".to_string()],
+        ),
+        (
+            json!({"action_evidence": valid_hex}),
+            vec!["sandbox:unenforced".to_string()],
+        ),
+        (json!({}), Vec::new()),
+        (json!({"action_evidence": "bad"}), Vec::new()),
+    ] {
+        assert_inconsistent(
+            "gate",
+            g_body,
+            VerificationSummary {
+                replayed_verified: vec!["prove:formal:replayed_verified".to_string()],
+                assumptions: vec!["sandbox:landlock-v4".to_string()],
+                unverified,
+                witnesses: witnesses.clone(),
+                ..VerificationSummary::default()
+            },
+        );
+    }
 }

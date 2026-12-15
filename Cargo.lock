@@ -1011,6 +1011,7 @@ dependencies = [
  "xqua-loops",
  "xqua-mcp",
  "xqua-os",
+ "xqua-prove",
  "xqua-record",
  "xqua-remote",
  "xqua-session",
@@ -1159,6 +1160,21 @@ version = "0.5.1"
 dependencies = [
  "xqua-os",
  "xqua-rs",
+]
+
+[[package]]
+name = "xqua-prove"
+version = "0.5.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "xqua-build",
+ "xqua-cas",
+ "xqua-eco-rust",
+ "xqua-home",
+ "xqua-os",
+ "xqua-test-support",
+ "xqua-workspace",
 ]
 
 [[package]]
