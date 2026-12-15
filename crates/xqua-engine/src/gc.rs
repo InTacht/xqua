@@ -614,25 +614,7 @@ fn reclaim_locked(
 }
 
 fn remove_js_path(host: &Host<'_>, path: &Path) -> Result<()> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(Error::from_io("js.clean", e)),
-    };
-    if meta.file_type().is_symlink() {
-        host.fs
-            .remove_file(path)
-            .map_err(|e| Error::from_io("js.clean", e))?;
-    } else if meta.is_dir() {
-        host.fs
-            .remove_dir_all(path)
-            .map_err(|e| Error::from_io("js.clean", e))?;
-    } else {
-        host.fs
-            .remove_file(path)
-            .map_err(|e| Error::from_io("js.clean", e))?;
-    }
-    Ok(())
+    crate::js::remove_path_nofollow(host, path, "js.clean")
 }
 
 fn account(area: &mut CleanAreaReport, outcome: Reclaim) {

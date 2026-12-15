@@ -889,10 +889,8 @@ fn materialize_store_pkg(
         return Ok(());
     }
     host.barrier()?;
-    if host.fs.metadata(&dest).is_ok() {
-        host.fs
-            .remove_dir_all(&dest)
-            .map_err(|e| Error::from_io("js.materialize", e))?;
+    if std::fs::symlink_metadata(&dest).is_ok() {
+        remove_path_nofollow(host, &dest, "js.materialize")?;
     }
     host.fs
         .create_dir_all(&dest)
@@ -973,10 +971,8 @@ fn place_cas_file(
             .create_dir_all(parent)
             .map_err(|e| Error::from_io("js.materialize", e))?;
     }
-    if host.fs.metadata(dest).is_ok() {
-        host.fs
-            .remove_file(dest)
-            .map_err(|e| Error::from_io("js.materialize", e))?;
+    if std::fs::symlink_metadata(dest).is_ok() {
+        remove_path_nofollow(host, dest, "js.materialize")?;
     }
     let src = cas_blob_path(home, blob_key);
     if blob_key.len() >= 4 && host.fs.metadata(&src).is_ok() {
@@ -1143,32 +1139,90 @@ fn replace_file_link(host: &Host<'_>, src: &Path, dst: &Path) -> Result<()> {
 }
 
 fn clear_link_dest(host: &Host<'_>, dst: &Path) -> Result<()> {
-    if host.fs.is_symlink(dst).unwrap_or(false) {
-        host.fs
-            .remove_file(dst)
-            .map_err(|e| Error::from_io("js.materialize", e))?;
+    remove_path_nofollow(host, dst, "js.materialize")
+}
+
+/// Remove `path` without walking a directory symlink or NTFS junction.
+///
+/// `remove_file` on a Windows directory link returns `ERROR_ACCESS_DENIED`
+/// (os error 5). `std::fs::remove_dir` unlinks that reparse point and leaves
+/// the target directory in place. `remove_dir_all` is only used for a real
+/// directory that is not a link.
+pub(crate) fn remove_path_nofollow(host: &Host<'_>, path: &Path, code: &'static str) -> Result<()> {
+    if std::fs::symlink_metadata(path).is_err() {
         return Ok(());
     }
-    match host.fs.metadata(dst) {
-        Ok(meta) if meta.is_dir => {
-            host.fs
-                .remove_dir_all(dst)
-                .map_err(|e| Error::from_io("js.materialize", e))?;
-        }
-        Ok(_) => {
-            host.fs
-                .remove_file(dst)
-                .map_err(|e| Error::from_io("js.materialize", e))?;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(Error::from_io("js.materialize", e)),
+    if host.fs.is_symlink(path).unwrap_or(false) || is_dir_link(path) {
+        return unlink_link(host, path, code);
     }
-    Ok(())
+    match host.fs.metadata(path) {
+        Ok(meta) if meta.is_dir => {
+            if is_dir_link(path) {
+                return unlink_link(host, path, code);
+            }
+            host.fs
+                .remove_dir_all(path)
+                .map_err(|e| Error::from_io(code, e))
+        }
+        Ok(_) => host
+            .fs
+            .remove_file(path)
+            .map_err(|e| Error::from_io(code, e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::from_io(code, e)),
+    }
+}
+
+fn unlink_link(host: &Host<'_>, path: &Path, code: &'static str) -> Result<()> {
+    if is_dir_link(path) {
+        return std::fs::remove_dir(path).map_err(|e| Error::from_io(code, e));
+    }
+    match host.fs.remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if cfg!(windows) && dir_link_remove_denied(&e) => {
+            std::fs::remove_dir(path).map_err(|e| Error::from_io(code, e))
+        }
+        Err(e) => Err(Error::from_io(code, e)),
+    }
+}
+
+/// True for a directory symlink or NTFS junction. False for a real directory
+/// and for a file symlink. Unix directory symlinks are unlinked with
+/// `remove_file`, so this stays false there.
+fn is_dir_link(path: &Path) -> bool {
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+    #[cfg(windows)]
+    {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        let reparse = meta.file_type().is_symlink()
+            || xqua_os::file_stat(path)
+                .ok()
+                .flatten()
+                .is_some_and(|stat| stat.is_symlink);
+        if !reparse {
+            return false;
+        }
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0
+    }
+}
+
+fn dir_link_remove_denied(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || err.kind() == std::io::ErrorKind::IsADirectory
+        || err.raw_os_error() == Some(5)
 }
 
 fn write_shim(host: &Host<'_>, path: &Path, rel_target: &str) -> Result<()> {
-    if host.fs.is_symlink(path).unwrap_or(false) || host.fs.metadata(path).is_ok() {
-        let _ = host.fs.remove_file(path);
+    if std::fs::symlink_metadata(path).is_ok() {
+        remove_path_nofollow(host, path, "js.materialize")?;
     }
     #[cfg(unix)]
     let bytes = format!(
@@ -1186,8 +1240,8 @@ fn write_shim(host: &Host<'_>, path: &Path, rel_target: &str) -> Result<()> {
     {
         let cmd = path.with_extension("cmd");
         let ps1 = path.with_extension("ps1");
-        let _ = host.fs.remove_file(&cmd);
-        let _ = host.fs.remove_file(&ps1);
+        remove_path_nofollow(host, &cmd, "js.materialize")?;
+        remove_path_nofollow(host, &ps1, "js.materialize")?;
         host.fs
             .write_new(&cmd, windows_cmd(rel_target).as_bytes(), FileMode::Private)
             .map_err(|e| Error::from_io("js.materialize", e))?;
