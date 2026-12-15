@@ -179,11 +179,11 @@ jobs:
           xqua check -p xqua-rs --features dual_runtime --all-targets
       - name: Test
         if: needs.changes.outputs.rust == 'true'
-        run: xqua test --workspace
+        run: xqua test --workspace --read-patch off
       - name: Test-hooks suites
         if: needs.changes.outputs.rust == 'true'
         run: |
-          xqua test -p xqua-cli --features test-hooks --test scheduler --test journal_wal --test capacity_bench
+          xqua test -p xqua-cli --features test-hooks --read-patch off --test scheduler --test journal_wal --test capacity_bench
           xqua test -p xqua-daemon --features test-hooks
       - name: Simulation smoke
         if: needs.changes.outputs.rust == 'true'
@@ -279,20 +279,16 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         shell: bash
         run: xqua build -p xqua-cli
-      - name: Test the simulation crates
-        if: needs.changes.outputs.rust == 'true'
-        shell: bash
-        run: xqua test -p xqua-rs -p xqua-sim -p xqua-sim-packs
-      - name: Test portable engine crates
+      - name: Test simulation and portable engine crates
         if: needs.changes.outputs.rust == 'true'
         shell: bash
         run: |
           xqua test -p xqua-cas --test concurrency
-          xqua test -p xqua-os -p xqua-home -p xqua-daemon -p xqua-eco-rust -p xqua-build -p xqua-bridge -p xqua-engine -p xqua-remote -p xqua-prove
+          xqua test -p xqua-rs -p xqua-sim -p xqua-sim-packs -p xqua-os -p xqua-home -p xqua-daemon -p xqua-eco-rust -p xqua-build -p xqua-bridge -p xqua-engine -p xqua-remote -p xqua-prove
       - name: Test portable native engine CLI
         if: needs.changes.outputs.rust == 'true'
         shell: bash
-        run: xqua test -p xqua-cli --test init --test engine_portable --test exec --test sandbox --test readpatch --test daemon_autostart --test remote_cas --test remote_exec --test test_cache --test prove
+        run: xqua test -p xqua-cli --read-patch off --test init --test engine_portable --test exec --test sandbox --test readpatch --test daemon_autostart --test remote_cas --test remote_exec --test test_cache --test prove
       - name: Simulation smoke
         if: needs.changes.outputs.rust == 'true'
         shell: bash
