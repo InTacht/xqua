@@ -219,7 +219,6 @@ jobs:
             --test native_test \
             --test perf_budget \
             --test progress \
-            --test prove \
             --test python_ecosystem \
             --test sandbox \
             --test scheduler \
@@ -236,6 +235,7 @@ jobs:
           xqua test -p xqua-cli --read-patch off \
             --test external_path_deps \
             --test js_tsgo_flow \
+            --test prove \
             --test readpatch \
             --test remote_cas \
             --test remote_exec \
