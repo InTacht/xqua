@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-16
+
+### Added
+
+- `xqua-eco-js`, `xqua-fetch`, `xqua-engine`, and `xqua-cli`: zero-dependency `pnpm-lock.yaml` parser for lockfileVersion `6.0`, `6.1`, and `9.0` (PR #116). External tarballs require strong SRI (`sha512` or `sha256`). `sha1` and a missing digest are refused (`npm.integrity_weak`). `package-lock.json` still wins when both lockfiles exist. `xqua lock` on `pnpm-lock.yaml` is check-only and does not rewrite the file. `yarn.lock` and `bun.lock` without `package-lock.json` or `pnpm-lock.yaml` still return `js.lockfile_unsupported`.
+
+### Changed
+
+- `xqua-fetch::pypi` and `xqua-fetch::go`: parallel CAS publish follows `20s -> 29s -> drop 20s -> 50/60 -> 40x`, and retains fetched trees at `state/roots/fetch-pypi-<root_id>` and `state/roots/fetch-go-<root_id>`. `--no-retain` skips those roots (PR #116).
+- `xqua-cli`: `xqua upgrade --version <VER>` installs that semver-validated GitHub Release exactly, including an explicit downgrade without `--major`. `SHA256SUMS` verification is unchanged. `--version` combined with `--major` returns `upgrade.conflict`. A non-semver value returns `upgrade.invalid_version` (PR #116).
+- `README.md` and `website/public/index.html`: refresh the current version to `v0.6.1` and document `pnpm-lock.yaml` beside `package-lock.json`.
+
+### Fixed
+
+- `xqua-daemon`: `test_daemon_attach_race_stress` no longer flakes on a loaded macOS runner (PR #116). The listener backlog is 128 and accept is one connection at a time, so a 200-wide burst could finish the old 150ms action before refused clients attached. The action stays in flight long enough for those clients to retry onto the same execution. `runs == 1` is unchanged.
+
+### Compatibility, Impact, Mitigation/Migration & Rollback
+
+`HOME_VERSION` remains `2` and `XQUA_LOCK_VERSION` remains `1`. An existing `~/.xqua` from `v0.6.0` or any prior release is adopted with zero conflicts. CAS objects and ranked locks are not rewritten. **Impact**: Rust, Python, and Go commands stay the same. JS workspaces may now use `pnpm-lock.yaml` v6.0, v6.1, or v9.0. `xqua upgrade` without `--version` still follows the caret rule. **Mitigation / Migration**: no `config.toml` or `xqua.toml` edit is required. **Rollback**: `xqua upgrade --version 0.6.0` (the archive is still checked against `SHA256SUMS`). That replacement does not touch `~/.xqua` CAS objects or locks.
+
 ## [0.6.0] - 2026-12-16
 
 ### Added
