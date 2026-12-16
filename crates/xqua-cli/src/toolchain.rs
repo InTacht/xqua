@@ -43,6 +43,9 @@ pub enum ToolchainCmd {
         /// Adopt local JS/TS tools (`node`, `bun`, `deno`, linters, formatters).
         #[arg(long)]
         js: bool,
+        /// Adopt local Python tools (`python`, `ruff`, `pytest`, `pyright`, `ty`, `mypy`, `uv`).
+        #[arg(long)]
+        python: bool,
         /// Adopt `tsgo` from `--path` or fetch `@typescript/typescript-*` when `--fetch` is set.
         #[arg(long)]
         tsgo: bool,
@@ -79,6 +82,9 @@ pub enum ToolchainCmd {
         /// Show adopted JS/TS pins.
         #[arg(long)]
         js: bool,
+        /// Show adopted Python pins.
+        #[arg(long)]
+        python: bool,
         /// Show the `tsgo` pin.
         #[arg(long)]
         tsgo: bool,
@@ -136,6 +142,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ToolchainArgs) -> Result<Output>
             lake_dir,
             locked,
             js,
+            python,
             tsgo,
             tool,
             version,
@@ -145,6 +152,29 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ToolchainArgs) -> Result<Output>
             manifest_path,
             ..
         } => {
+            if *python {
+                if *js || *tsgo || *lean || lake_dir.is_some() || channel.is_some() {
+                    return Err(Error::usage(
+                        "toolchain.invalid_arg",
+                        "--python cannot be combined with --js, --tsgo, --lean, --lake-dir, or --channel",
+                    ));
+                }
+                if *fetch {
+                    return Err(Error::usage(
+                        "toolchain.invalid_arg",
+                        "python toolchain --fetch is not available; adopt with --path",
+                    ));
+                }
+                return resolve_py_cmd(
+                    home,
+                    host,
+                    tool.as_deref(),
+                    version.as_deref(),
+                    path.as_deref(),
+                    *locked,
+                    manifest_path.as_deref(),
+                );
+            }
             if *js || *tsgo || tool.is_some() || path.is_some() || *fetch || registry.is_some() {
                 if *lean || lake_dir.is_some() || channel.is_some() {
                     return Err(Error::usage(
@@ -194,11 +224,21 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ToolchainArgs) -> Result<Output>
             lean,
             lake_dir,
             js,
+            python,
             tsgo,
             tool,
             manifest_path,
             ..
         } => {
+            if *python {
+                if *js || *tsgo || *lean || lake_dir.is_some() {
+                    return Err(Error::usage(
+                        "toolchain.invalid_arg",
+                        "--python cannot be combined with --js, --tsgo, or --lean",
+                    ));
+                }
+                return show_py_cmd(host, tool.as_deref(), manifest_path.as_deref());
+            }
             if *js || *tsgo || tool.is_some() {
                 if *lean || lake_dir.is_some() {
                     return Err(Error::usage(
@@ -1035,5 +1075,223 @@ fn show_js_cmd(
     Ok(Output::new(
         json!({"tools": pins}),
         format!("{} js toolchain pin(s)", pins.len()),
+    ))
+}
+
+fn py_workspace_root(host: &Host<'_>, manifest_path: Option<&Path>) -> Result<PathBuf> {
+    let cwd = std::env::current_dir().map_err(|e| Error::from_io("toolchain.cwd", e))?;
+    let start = manifest_path
+        .map(|path| {
+            if host.fs.metadata(path).is_ok_and(|meta| meta.is_dir) {
+                path.to_path_buf()
+            } else {
+                path.parent().unwrap_or(path).to_path_buf()
+            }
+        })
+        .unwrap_or(cwd);
+    let explicit =
+        manifest_path.filter(|path| host.fs.metadata(path).is_ok_and(|meta| !meta.is_dir));
+    let detected = xqua_eco_js::discover_workspace(host, &start, None, explicit)?;
+    Ok(detected.root)
+}
+
+fn resolve_py_cmd(
+    home: &Home,
+    host: &Host<'_>,
+    tool: Option<&str>,
+    version: Option<&str>,
+    path: Option<&Path>,
+    locked: bool,
+    manifest_path: Option<&Path>,
+) -> Result<Output> {
+    let name = tool.ok_or_else(|| {
+        Error::usage(
+            "toolchain.invalid_arg",
+            "--python requires --tool <python|pytest|ruff|pyright|ty|mypy|uv>",
+        )
+    })?;
+    let kind = xqua_eco_python::PyToolKind::parse(name).ok_or_else(|| {
+        Error::usage(
+            "toolchain.invalid_arg",
+            format!("unknown python tool {name}"),
+        )
+    })?;
+    let bin = path
+        .ok_or_else(|| Error::usage("toolchain.invalid_arg", "--python requires --path <BIN>"))?;
+    let root = py_workspace_root(host, manifest_path)?;
+    let ver = match version {
+        Some(value) => value.to_string(),
+        None => {
+            let probe = xqua_eco_python::RealPyProbe;
+            xqua_eco_python::PyToolchainProbe::tool_version(&probe, kind, bin)?
+        }
+    };
+    home.ensure_py_dirs(host)?;
+    let binary_hash = xqua_eco_python::hash_tool_binary(host, bin)?;
+    let spec = xqua_eco_python::PyToolchainSpec {
+        tool: kind.as_str().to_string(),
+        host: xqua_eco_rust::HOST_TRIPLE.to_string(),
+        version: ver,
+        source: "path".to_string(),
+        binary_hash,
+        abi_tag: (kind == xqua_eco_python::PyToolKind::Python).then(|| probed_python_abi_tag(bin)),
+        pypi_package: None,
+        integrity: None,
+        registry: None,
+    };
+    spec.validate()?;
+    let dest_dir = xqua_eco_python::py_toolchain_dir(home.root(), &spec);
+    host.fs
+        .create_dir_all(&dest_dir)
+        .map_err(|e| Error::from_io("toolchain.install", e))?;
+    let dest = dest_dir.join(staged_py_file_name(kind.as_str(), bin));
+    let bytes = host
+        .fs
+        .read(bin)
+        .map_err(|e| Error::from_io("toolchain.install", e))?;
+    xqua_os::atomic_write(
+        host.fs,
+        &home.cas_tmp(),
+        &dest,
+        &bytes,
+        xqua_os::FileMode::Private,
+    )?;
+    host.fs
+        .set_file_mode(&dest, 0o755)
+        .map_err(|e| Error::from_io("toolchain.install", e))?;
+    let installed = xqua_eco_python::hash_tool_binary(host, &dest)?;
+    let spec = xqua_eco_python::PyToolchainSpec {
+        binary_hash: installed,
+        ..spec
+    };
+    if spec.binary_hash.len() < 16 {
+        return Err(Error::operational(
+            "toolchain.probe",
+            "python tool hash is shorter than 16 hex characters",
+        ));
+    }
+    let lock_path = root.join("xqua.lock");
+    write_py_pin(home, host, &lock_path, &spec, locked)?;
+    Ok(Output::new(
+        json!({
+            "tool": spec.tool,
+            "host": spec.host,
+            "version": spec.version,
+            "source": spec.source,
+            "binary_hash": spec.binary_hash,
+            "abi_tag": spec.abi_tag,
+        }),
+        format!("adopted {} {}", spec.tool, spec.version),
+    ))
+}
+
+fn probed_python_abi_tag(bin: &Path) -> String {
+    xqua_eco_python::PyToolchainProbe::python_probe(&xqua_eco_python::RealPyProbe, bin)
+        .ok()
+        .map(|info| info.cache_tag)
+        .filter(|tag| !tag.is_empty())
+        .unwrap_or_else(|| "cpython-312".to_string())
+}
+
+fn staged_py_file_name(tool: &str, bin: &Path) -> String {
+    #[cfg(windows)]
+    {
+        let ext = bin.extension().and_then(|s| s.to_str()).unwrap_or("cmd");
+        format!("{tool}.{ext}")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = bin;
+        tool.to_string()
+    }
+}
+
+fn write_py_pin(
+    home: &Home,
+    host: &Host<'_>,
+    lock_path: &Path,
+    spec: &xqua_eco_python::PyToolchainSpec,
+    locked: bool,
+) -> Result<()> {
+    let pin = xqua_eco_rust::xqua_lock::PythonToolchainPin {
+        tool: spec.tool.clone(),
+        host: spec.host.clone(),
+        version: spec.version.clone(),
+        source: spec.source.clone(),
+        binary_hash: spec.binary_hash.clone(),
+        abi_tag: spec.abi_tag.clone(),
+        pypi_package: spec.pypi_package.clone(),
+        integrity: spec.integrity.clone(),
+        registry: spec.registry.clone(),
+    };
+    let deadline = home.lock_deadline_ns();
+    let _guard = lock_with(
+        host.fs,
+        &home.path("state/xqua-lock.lock"),
+        LockMode::Exclusive,
+        deadline,
+        host.clock,
+    )?;
+    let existing = XquaLock::load(host, lock_path)?;
+    if locked {
+        match existing
+            .as_ref()
+            .and_then(|lock| lock.python_pin_for(&pin.tool, &pin.host))
+        {
+            Some(current) if current.binary_hash != pin.binary_hash => {
+                return Err(Error::operational(
+                    "toolchain.mismatch",
+                    format!(
+                        "{} pin hash {} does not match {}",
+                        pin.tool, current.binary_hash, pin.binary_hash
+                    ),
+                ));
+            }
+            None => {
+                return Err(Error::operational(
+                    "toolchain.not_installed",
+                    format!("xqua.lock has no {} pin for {}", pin.tool, pin.host),
+                ));
+            }
+            Some(_) => return Ok(()),
+        }
+    }
+    let mut lock = existing.unwrap_or_else(XquaLock::empty);
+    lock.upsert_python(pin);
+    lock.write_atomic(host, &home.cas_tmp(), lock_path)?;
+    Ok(())
+}
+
+fn show_py_cmd(
+    host: &Host<'_>,
+    tool: Option<&str>,
+    manifest_path: Option<&Path>,
+) -> Result<Output> {
+    let root = py_workspace_root(host, manifest_path)?;
+    let lock = XquaLock::load(host, &root.join("xqua.lock"))?.unwrap_or_else(XquaLock::empty);
+    let pins: Vec<_> = lock
+        .python_toolchains
+        .iter()
+        .filter(|pin| tool.is_none_or(|name| pin.tool == name))
+        .map(|pin| {
+            json!({
+                "tool": pin.tool,
+                "host": pin.host,
+                "version": pin.version,
+                "source": pin.source,
+                "binary_hash": pin.binary_hash,
+                "abi_tag": pin.abi_tag,
+            })
+        })
+        .collect();
+    if pins.is_empty() {
+        return Err(Error::operational(
+            "toolchain.not_installed",
+            "no matching [[toolchain.python]] pin in xqua.lock",
+        ));
+    }
+    Ok(Output::new(
+        json!({"tools": pins}),
+        format!("{} python toolchain pin(s)", pins.len()),
     ))
 }

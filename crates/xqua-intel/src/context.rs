@@ -522,14 +522,22 @@ fn project_context_symbols(
         let projections: Vec<(&str, Vec<String>)> = match file_projections.get(file_path.as_str()) {
             Some(set) => set.iter().cloned().collect(),
             None => {
-                let pkg_name = if file_idx.language != crate::model::Language::Rust {
-                    graph::deepest_js_package(&payload.js_packages, file_path)
-                        .map(|p| p.name.as_str())
-                        .unwrap_or("")
-                } else {
-                    graph::deepest_enclosing_package(&payload.packages, file_path)
-                        .map(|p| p.name.as_str())
-                        .unwrap_or("")
+                let pkg_name = match file_idx.language {
+                    crate::model::Language::Python => {
+                        crate::py_index::deepest_py_package(&payload.py_packages, file_path)
+                            .map(|pkg| pkg.name.as_str())
+                            .unwrap_or("")
+                    }
+                    crate::model::Language::Rust => {
+                        graph::deepest_enclosing_package(&payload.packages, file_path)
+                            .map(|pkg| pkg.name.as_str())
+                            .unwrap_or("")
+                    }
+                    crate::model::Language::Js | crate::model::Language::Ts => {
+                        graph::deepest_js_package(&payload.js_packages, file_path)
+                            .map(|pkg| pkg.name.as_str())
+                            .unwrap_or("")
+                    }
                 };
                 vec![(pkg_name, Vec::new())]
             }

@@ -7,13 +7,16 @@
 //! - Worktree edits live strictly in an in-memory overlay and never mutate the
 //!   repository or cached base indexes.
 //! - Conservative widening guarantees zero false negatives for `xqua test --affected`.
+//! - Python modules (`.py`, `.pyi`) are indexed at schema epoch [`PY_INDEX_SCHEMA`].
 
 mod context;
 mod graph;
+mod index;
 mod model;
 mod overlay;
 mod parse;
 mod parse_js;
+mod py_index;
 mod store;
 mod test_prune;
 mod tree_fs;
@@ -22,6 +25,13 @@ use std::{collections::BTreeSet, path::Path};
 
 pub use context::build_context;
 pub use graph::resolve_js_specifier;
+pub use index::{
+    PY_INDEX_SCHEMA, PyIndexedFile, PyOutline, PyWorkspaceIndex, build_py_workspace_index,
+    deepest_py_package, discover_py_packages, import_graph, index_python_sources,
+    infer_py_packages, is_py_path, package_for_path, parse_py_file_bytes, py_outline,
+    reindex_py_source, resolve_py_import, resolve_stored_py_import, search_py_symbols,
+    symlink_py_file_index, too_large_py_file_index, widen_py_change,
+};
 pub use model::{
     AffectedCheckTarget, AffectedTarget, AffectedTargetKind, BaseIndexFile, BaseIndexPayload,
     BaseSource, ChangedFile, ChangedSymbol, CheckTargetKind, ContextItem, ContextReport,
@@ -29,7 +39,7 @@ pub use model::{
     DEFAULT_CONTEXT_BUDGET_BYTES, DEFAULT_CONTEXT_HOPS, DEFAULT_SYMBOLS_LIMIT, DOMAIN_INTEL_BASE,
     DOMAIN_INTEL_FILE, DOMAIN_INTEL_NONTEST, DOMAIN_INTEL_PAYLOAD, FileIndex, FileSymbol,
     INDEX_SCHEMA, ImpactReport, ImpactRequest, IndexReport, IndexedExternalDep, IndexedJsPackage,
-    IndexedPackage, IndexedTarget, IndexedTsProject, IntelGraphNode, Language,
+    IndexedPackage, IndexedPyPackage, IndexedTarget, IndexedTsProject, IntelGraphNode, Language,
     MAX_CONTEXT_BUDGET_BYTES, MAX_CONTEXT_HOPS, MAX_INDEX_FILE_BYTES, MAX_MOD_DEPTH,
     MAX_SYMBOL_REFS, MAX_SYMBOLS_LIMIT, MAX_TYPE_SIG_LINES, MIN_CONTEXT_BUDGET_BYTES, ModDecl,
     PARSER_VERSION, ParseErrorEntry, ParseStatus, ParsedTestFn, SymbolEntry, SymbolKind,
@@ -151,7 +161,9 @@ pub fn index_workspace(
             parser: PARSER_VERSION.to_string(),
             cached: loaded.cached,
             rebuilt_from_corrupt: loaded.rebuilt_from_corrupt,
-            packages: loaded.file.payload.packages.len() + loaded.file.payload.js_packages.len(),
+            packages: loaded.file.payload.packages.len()
+                + loaded.file.payload.js_packages.len()
+                + loaded.file.payload.py_packages.len(),
             files: loaded.file.payload.files.len(),
             overlay_files: 0,
             symbols,
@@ -178,7 +190,9 @@ pub fn index_workspace(
         parser: PARSER_VERSION.to_string(),
         cached: eff.cached,
         rebuilt_from_corrupt: eff.rebuilt_from_corrupt,
-        packages: eff.payload.packages.len() + eff.payload.js_packages.len(),
+        packages: eff.payload.packages.len()
+            + eff.payload.js_packages.len()
+            + eff.payload.py_packages.len(),
         files: eff.payload.files.len(),
         overlay_files: eff.overlay_replaced.len(),
         symbols,

@@ -1,0 +1,23 @@
+[package]
+name = "xqua-eco-python"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+description = "Python workspace discovery, pyproject.toml, uv.lock, pylock.toml, toolchain adoption, and syntax outline."
+
+[dependencies]
+xqua-os = { workspace = true }
+xqua-cas = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+semver = { workspace = true }
+sha2 = { workspace = true }
+toml_edit = { workspace = true }
+
+[dev-dependencies]
+xqua-test-support = { workspace = true }

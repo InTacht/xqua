@@ -173,6 +173,9 @@ fn main() -> anyhow::Result<()> {
     if let Some(bridge) = build::split_argv(&raw) {
         run_bridge_cli(&bridge);
     }
+    if let Some(bridge) = build::split_python_run(&raw) {
+        run_bridge_cli(&bridge);
+    }
     // Clap treats every parse failure as exit 2; xqua reserves 2 for operational
     // failures, so usage errors exit 1 while help and version exit 0.
     let cli = match Cli::try_parse() {
@@ -447,11 +450,14 @@ fn main() -> anyhow::Result<()> {
                     if let Ok(cwd) = std::env::current_dir()
                         && let Ok(detected) =
                             xqua_eco_js::discover_workspace(&host, &cwd, None, None)
-                        && detected.kind == xqua_eco_js::EcosystemKind::Js
+                        && matches!(
+                            detected.kind,
+                            xqua_eco_js::EcosystemKind::Js | xqua_eco_js::EcosystemKind::Python
+                        )
                     {
                         return Err(xqua_os::Error::usage(
                             "fix.eco_unsupported",
-                            "xqua fix does not rewrite JavaScript or TypeScript workspaces",
+                            "xqua fix does not rewrite JavaScript, TypeScript, or Python workspaces",
                         ));
                     }
                     fix::run(&home, &host, &args)

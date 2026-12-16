@@ -36,6 +36,8 @@ pub struct Workspace {
     pub gates_test_cache: GateTestCachePolicy,
     /// JS/TS ecosystem configuration declared under `[js]`.
     pub js: JsWorkspaceConfig,
+    /// Python ecosystem configuration declared under `[python]`.
+    pub python: PythonWorkspaceConfig,
 }
 
 /// Test-result cache policy for gate execution (`[gates].test_cache` and `[[gates.checks]].test_cache`).
@@ -182,6 +184,29 @@ pub struct JsWorkspaceConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub linter: Option<String>,
     /// Optional JS/TS formatter override (`"auto"`, `"oxfmt"`, `"biome"`, or `"prettier"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formatter: Option<String>,
+}
+
+/// Workspace-wide `[python]` configuration declared in `xqua.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct PythonWorkspaceConfig {
+    /// Optional package manager override (`"uv"` or `"pip"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package_manager: Option<String>,
+    /// Explicit repo-relative project directories or `pyproject.toml` paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
+    /// Optional typechecker override (`"auto"`, `"pyright"`, `"ty"`, `"mypy"`, or `"off"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub typechecker: Option<String>,
+    /// Optional test runner override (`"auto"`, `"pytest"`, or `"unittest"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_runner: Option<String>,
+    /// Optional linter override (`"auto"` or `"ruff"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linter: Option<String>,
+    /// Optional formatter override (`"auto"` or `"ruff"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub formatter: Option<String>,
 }

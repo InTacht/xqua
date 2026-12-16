@@ -11,7 +11,19 @@ use xqua_os::{Error, Host, Result};
 
 use crate::ids::lexical_join_norm;
 
-const IGNORED_SCAN_DIRS: &[&str] = &["node_modules", ".git", "target", ".flow", "dist"];
+const IGNORED_SCAN_DIRS: &[&str] = &[
+    "node_modules",
+    ".git",
+    "target",
+    ".flow",
+    "dist",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+];
 const UNSUPPORTED_JS_LOCKS: &[&str] = &[
     "pnpm-lock.yaml",
     "yarn.lock",
@@ -19,6 +31,8 @@ const UNSUPPORTED_JS_LOCKS: &[&str] = &[
     "bun.lockb",
     "deno.lock",
 ];
+const UNSUPPORTED_PY_LOCKS: &[&str] =
+    &["poetry.lock", "Pipfile.lock", "pdm.lock", "environment.yml"];
 
 /// Detected workspace ecosystem kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -26,6 +40,7 @@ const UNSUPPORTED_JS_LOCKS: &[&str] = &[
 pub enum EcosystemKind {
     Rust,
     Js,
+    Python,
     Polyglot,
 }
 
@@ -36,6 +51,7 @@ pub enum EcosystemFilter {
     Auto,
     Rust,
     Js,
+    Python,
     All,
 }
 
@@ -50,6 +66,10 @@ pub struct DetectedWorkspace {
     pub js_lock: Option<PathBuf>,
     pub unsupported_js_locks: Vec<PathBuf>,
     pub tsconfigs: Vec<PathBuf>,
+    pub py_manifest: Option<PathBuf>,
+    pub py_lock: Option<PathBuf>,
+    pub unsupported_py_locks: Vec<PathBuf>,
+    pub py_projects: Vec<PathBuf>,
 }
 
 /// Fail closed with `js.lockfile_unsupported` when an unsupported JS lockfile is
@@ -65,6 +85,26 @@ pub fn check_js_lock_supported(detected: &DetectedWorkspace) -> Result<()> {
             "js.lockfile_unsupported",
             format!(
                 "unsupported JS lockfile(s) without package-lock.json: {}",
+                names.join(", ")
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Fail closed with `pypi.lockfile_unsupported` when an unsupported Python lockfile
+/// is present without `uv.lock` or `pylock.toml`.
+pub fn check_py_lock_supported(detected: &DetectedWorkspace) -> Result<()> {
+    if detected.py_lock.is_none() && !detected.unsupported_py_locks.is_empty() {
+        let names: Vec<String> = detected
+            .unsupported_py_locks
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_string))
+            .collect();
+        return Err(Error::operational(
+            "pypi.lockfile_unsupported",
+            format!(
+                "unsupported Python lockfile(s) without uv.lock or pylock.toml: {}",
                 names.join(", ")
             ),
         ));
@@ -112,6 +152,9 @@ pub fn discover_workspace(
     let mut nearest_package_json: Option<PathBuf> = None;
     let mut nearest_tsconfig: Option<PathBuf> = None;
     let mut xqua_js_root: Option<PathBuf> = None;
+    let mut py_ws_root: Option<PathBuf> = None;
+    let mut nearest_py: Option<PathBuf> = None;
+    let mut xqua_py_root: Option<PathBuf> = None;
 
     for dir in &ancestors {
         let cargo_toml = dir.join("Cargo.toml");
@@ -146,6 +189,29 @@ pub fn discover_workspace(
         if is_file(host, &xqua_toml) && xqua_toml_has_js(host, &xqua_toml) {
             xqua_js_root = Some(dir.clone());
         }
+        if is_file(host, &xqua_toml) && xqua_toml_has_python(host, &xqua_toml) {
+            xqua_py_root = Some(dir.clone());
+        }
+
+        let pyproject = dir.join("pyproject.toml");
+        let uv_lock = dir.join("uv.lock");
+        let pylock = dir.join("pylock.toml");
+        if is_file(host, &pyproject) {
+            if nearest_py.is_none() {
+                nearest_py = Some(dir.clone());
+            }
+            if is_file(host, &uv_lock)
+                || is_file(host, &pylock)
+                || pyproject_has_uv_workspace(host, &pyproject)
+            {
+                py_ws_root = Some(dir.clone());
+            }
+        } else if is_file(host, &uv_lock)
+            || is_file(host, &pylock)
+            || has_any_unsupported_py_lock(host, dir)
+        {
+            py_ws_root = Some(dir.clone());
+        }
     }
 
     let cargo_root = cargo_ws_root.or(nearest_cargo);
@@ -154,36 +220,47 @@ pub fn discover_workspace(
         .or(js_ws_root)
         .or(nearest_package_json)
         .or(nearest_tsconfig);
+    let py_root = xqua_py_root.clone().or(py_ws_root).or(nearest_py);
 
-    match (cargo_root, js_root) {
-        (Some(cr), Some(jr)) => {
-            let root = pick_common_workspace_root(&cr, &jr, xqua_js_root.as_deref());
-            build_detected(
-                host,
-                EcosystemKind::Polyglot,
-                root,
-                Some(cr.join("Cargo.toml")),
-                canon_ceiling.as_deref(),
-            )
-        }
-        (Some(cr), None) => build_detected(
-            host,
-            EcosystemKind::Rust,
-            cr.clone(),
-            Some(cr.join("Cargo.toml")),
-            canon_ceiling.as_deref(),
-        ),
-        (None, Some(jr)) => {
-            build_detected(host, EcosystemKind::Js, jr, None, canon_ceiling.as_deref())
-        }
-        (None, None) => Err(Error::operational(
+    let mut roots = Vec::new();
+    if let Some(cr) = &cargo_root {
+        roots.push(cr.clone());
+    }
+    if let Some(jr) = &js_root {
+        roots.push(jr.clone());
+    }
+    if let Some(pr) = &py_root {
+        roots.push(pr.clone());
+    }
+    if roots.is_empty() {
+        return Err(Error::operational(
             "eco.not_workspace",
             format!(
-                "no Cargo.toml, package.json, or tsconfig.json found from {}",
+                "no Cargo.toml, package.json, tsconfig.json, pyproject.toml, pylock.toml, or uv.lock found from {}",
                 canon_start.display()
             ),
-        )),
+        ));
     }
+    let kind = match (cargo_root.is_some(), js_root.is_some(), py_root.is_some()) {
+        (true, false, false) => EcosystemKind::Rust,
+        (false, true, false) => EcosystemKind::Js,
+        (false, false, true) => EcosystemKind::Python,
+        _ => EcosystemKind::Polyglot,
+    };
+    let root = if let (Some(cr), Some(jr), None) = (&cargo_root, &js_root, &py_root) {
+        pick_common_workspace_root(cr, jr, xqua_js_root.as_deref())
+    } else {
+        pick_multi_root(&roots)
+    };
+    let cargo_manifest = cargo_root.map(|cr| cr.join("Cargo.toml"));
+    build_detected(
+        host,
+        kind,
+        root,
+        cargo_manifest,
+        canon_ceiling.as_deref(),
+        true,
+    )
 }
 
 fn discover_from_explicit(
@@ -242,11 +319,19 @@ fn discover_from_explicit(
             js_lock: None,
             unsupported_js_locks: Vec::new(),
             tsconfigs: Vec::new(),
+            py_manifest: None,
+            py_lock: None,
+            unsupported_py_locks: Vec::new(),
+            py_projects: Vec::new(),
         });
     }
 
     if file_name == "package.json" {
-        return build_detected(host, EcosystemKind::Js, parent, None, ceiling);
+        return build_detected(host, EcosystemKind::Js, parent, None, ceiling, false);
+    }
+
+    if file_name == "pyproject.toml" || file_name == "pylock.toml" || file_name == "uv.lock" {
+        return build_detected(host, EcosystemKind::Python, parent, None, ceiling, false);
     }
 
     if file_name == "tsconfig.json"
@@ -266,13 +351,17 @@ fn discover_from_explicit(
             js_lock,
             unsupported_js_locks,
             tsconfigs: vec![canon_manifest],
+            py_manifest: None,
+            py_lock: None,
+            unsupported_py_locks: Vec::new(),
+            py_projects: Vec::new(),
         });
     }
 
     Err(Error::operational(
         "eco.not_workspace",
         format!(
-            "unsupported manifest {} (expected Cargo.toml, package.json, or tsconfig.json)",
+            "unsupported manifest {} (expected Cargo.toml, package.json, tsconfig.json, pyproject.toml, pylock.toml, or uv.lock)",
             canon_manifest.display()
         ),
     ))
@@ -280,10 +369,11 @@ fn discover_from_explicit(
 
 fn build_detected(
     host: &Host<'_>,
-    kind: EcosystemKind,
+    mut kind: EcosystemKind,
     root: PathBuf,
     cargo_manifest: Option<PathBuf>,
     ceiling: Option<&Path>,
+    upgrade_py: bool,
 ) -> Result<DetectedWorkspace> {
     let cargo_lock = if cargo_manifest.is_some() {
         let lock = root.join("Cargo.lock");
@@ -292,23 +382,27 @@ fn build_detected(
         None
     };
 
-    if kind == EcosystemKind::Rust {
-        return Ok(DetectedWorkspace {
-            kind,
-            root,
-            cargo_manifest,
-            cargo_lock,
-            js_manifest: None,
-            js_lock: None,
-            unsupported_js_locks: Vec::new(),
-            tsconfigs: Vec::new(),
-        });
-    }
+    let scan_js = matches!(kind, EcosystemKind::Js | EcosystemKind::Polyglot);
+    let (js_manifest, js_lock, unsupported_js_locks, tsconfigs) = if scan_js {
+        (
+            Some(root.join("package.json")).filter(|p| is_file(host, p)),
+            Some(root.join("package-lock.json")).filter(|p| is_file(host, p)),
+            collect_unsupported_locks(host, &root),
+            discover_tsconfigs(host, &root, ceiling)?,
+        )
+    } else {
+        (None, None, Vec::new(), Vec::new())
+    };
 
-    let js_manifest = Some(root.join("package.json")).filter(|p| is_file(host, p));
-    let js_lock = Some(root.join("package-lock.json")).filter(|p| is_file(host, p));
-    let unsupported_js_locks = collect_unsupported_locks(host, &root);
-    let tsconfigs = discover_tsconfigs(host, &root, ceiling)?;
+    let scan_py = upgrade_py || matches!(kind, EcosystemKind::Python | EcosystemKind::Polyglot);
+    let py = if scan_py {
+        discover_py(host, &root, ceiling)?
+    } else {
+        PyFound::default()
+    };
+    if upgrade_py && matches!(kind, EcosystemKind::Rust | EcosystemKind::Js) && py.present() {
+        kind = EcosystemKind::Polyglot;
+    }
 
     Ok(DetectedWorkspace {
         kind,
@@ -319,7 +413,25 @@ fn build_detected(
         js_lock,
         unsupported_js_locks,
         tsconfigs,
+        py_manifest: py.manifest,
+        py_lock: py.lock,
+        unsupported_py_locks: py.unsupported,
+        py_projects: py.projects,
     })
+}
+
+#[derive(Default)]
+struct PyFound {
+    manifest: Option<PathBuf>,
+    lock: Option<PathBuf>,
+    unsupported: Vec<PathBuf>,
+    projects: Vec<PathBuf>,
+}
+
+impl PyFound {
+    fn present(&self) -> bool {
+        self.manifest.is_some() || self.lock.is_some() || !self.projects.is_empty()
+    }
 }
 
 fn collect_ancestors(host: &Host<'_>, start: &Path, ceiling: Option<&Path>) -> Vec<PathBuf> {
@@ -540,6 +652,171 @@ fn xqua_toml_js_projects(host: &Host<'_>, path: &Path) -> Vec<String> {
         .collect()
 }
 
+fn pick_multi_root(paths: &[PathBuf]) -> PathBuf {
+    for path in paths {
+        if paths.iter().all(|other| other.starts_with(path)) {
+            return path.clone();
+        }
+    }
+    paths[0].clone()
+}
+
+fn xqua_toml_has_python(host: &Host<'_>, path: &Path) -> bool {
+    let Ok(bytes) = host.fs.read(path) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let Ok(doc) = text.parse::<DocumentMut>() else {
+        return false;
+    };
+    doc.get("python").and_then(Item::as_table).is_some()
+}
+
+fn xqua_toml_py_projects(host: &Host<'_>, path: &Path) -> Vec<String> {
+    let Ok(bytes) = host.fs.read(path) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Vec::new();
+    };
+    let Ok(doc) = text.parse::<DocumentMut>() else {
+        return Vec::new();
+    };
+    let Some(arr) = doc
+        .get("python")
+        .and_then(Item::as_table)
+        .and_then(|t| t.get("projects"))
+        .and_then(Item::as_array)
+    else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect()
+}
+
+fn pyproject_has_uv_workspace(host: &Host<'_>, path: &Path) -> bool {
+    let Ok(bytes) = host.fs.read(path) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let Ok(doc) = text.parse::<DocumentMut>() else {
+        return false;
+    };
+    doc.get("tool")
+        .and_then(Item::as_table)
+        .and_then(|tool| tool.get("uv"))
+        .and_then(Item::as_table)
+        .and_then(|uv| uv.get("workspace"))
+        .and_then(Item::as_table)
+        .is_some()
+}
+
+fn has_any_unsupported_py_lock(host: &Host<'_>, dir: &Path) -> bool {
+    UNSUPPORTED_PY_LOCKS
+        .iter()
+        .any(|name| is_file(host, &dir.join(name)))
+}
+
+fn discover_py(host: &Host<'_>, root: &Path, ceiling: Option<&Path>) -> Result<PyFound> {
+    let mut projects = BTreeSet::new();
+    let xqua_toml = root.join("xqua.toml");
+    if is_file(host, &xqua_toml) {
+        for rel in xqua_toml_py_projects(host, &xqua_toml) {
+            let joined = lexical_join_norm(root, Path::new(&rel)).ok_or_else(|| {
+                Error::operational(
+                    "conformance.external_path_dependency",
+                    format!("xqua.toml [python].projects entry {rel:?} escapes root"),
+                )
+            })?;
+            let cand = if joined
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "pyproject.toml")
+            {
+                joined
+            } else {
+                joined.join("pyproject.toml")
+            };
+            let canon = host.fs.canonicalize(&cand).unwrap_or(cand);
+            if let Some(ceil) = ceiling
+                && !canon.starts_with(ceil)
+            {
+                return Err(Error::operational(
+                    "conformance.external_path_dependency",
+                    format!(
+                        "xqua.toml [python].projects path {} escapes ceiling {}",
+                        canon.display(),
+                        ceil.display()
+                    ),
+                ));
+            }
+            if is_file(host, &canon) {
+                projects.insert(canon);
+            }
+        }
+    }
+
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 32 {
+            continue;
+        }
+        let Ok(mut entries) = host.fs.read_dir(&dir) else {
+            continue;
+        };
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        for entry in entries {
+            let child = dir.join(&entry.name);
+            if entry.is_dir {
+                if IGNORED_SCAN_DIRS.contains(&entry.name.as_str()) {
+                    continue;
+                }
+                if host.fs.is_symlink(&child).unwrap_or(false) {
+                    continue;
+                }
+                stack.push((child, depth + 1));
+            } else if entry.name == "pyproject.toml" {
+                projects.insert(child);
+            }
+        }
+    }
+
+    let root_py = root.join("pyproject.toml");
+    let manifest = if is_file(host, &root_py) {
+        Some(root_py)
+    } else {
+        projects.iter().next().cloned()
+    };
+    let lock_dir = manifest.as_ref().and_then(|p| p.parent()).unwrap_or(root);
+    let uv_lock = lock_dir.join("uv.lock");
+    let pylock = lock_dir.join("pylock.toml");
+    let root_uv = root.join("uv.lock");
+    let root_pylock = root.join("pylock.toml");
+    let lock = [root_uv, root_pylock, uv_lock, pylock]
+        .into_iter()
+        .find(|p| is_file(host, p));
+    let mut unsupported = Vec::new();
+    for dir in [root, lock_dir] {
+        for name in UNSUPPORTED_PY_LOCKS {
+            let path = dir.join(name);
+            if is_file(host, &path) && !unsupported.contains(&path) {
+                unsupported.push(path);
+            }
+        }
+    }
+    Ok(PyFound {
+        manifest,
+        lock,
+        unsupported,
+        projects: projects.into_iter().collect(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,5 +881,40 @@ mod tests {
         let host = Host::real();
         let err = discover_workspace(&host, &inner, Some(&inner), None).expect_err("ceiling");
         assert_eq!(err.code, "eco.not_workspace");
+    }
+
+    #[test]
+    fn test_discover_python_and_unsupported_lock() {
+        let dir = xqua_test_support::scratch("eco-js-detect-py");
+        let repo = dir.join("py");
+        std::fs::create_dir_all(repo.join(".venv/lib")).expect("venv");
+        std::fs::write(
+            repo.join(".venv/lib/pyproject.toml"),
+            "[project]\nname='nope'\n",
+        )
+        .expect("venv py");
+        std::fs::write(
+            repo.join("pyproject.toml"),
+            "[project]\nname = \"api\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("pyproject");
+        std::fs::write(repo.join("uv.lock"), "version = 1\n").expect("uv");
+        let host = Host::real();
+        let detected = discover_workspace(&host, &repo, Some(&repo), None).expect("py");
+        assert_eq!(detected.kind, EcosystemKind::Python);
+        assert_eq!(detected.py_manifest, Some(repo.join("pyproject.toml")));
+        assert_eq!(detected.py_lock, Some(repo.join("uv.lock")));
+        assert_eq!(detected.py_projects, vec![repo.join("pyproject.toml")]);
+        assert!(check_py_lock_supported(&detected).is_ok());
+
+        let poetry = dir.join("poetry");
+        std::fs::create_dir_all(&poetry).expect("poetry");
+        std::fs::write(poetry.join("pyproject.toml"), "[project]\nname='p'\n").expect("p");
+        std::fs::write(poetry.join("poetry.lock"), "# poetry\n").expect("lock");
+        let found = discover_workspace(&host, &poetry, Some(&poetry), None).expect("poetry");
+        assert_eq!(
+            check_py_lock_supported(&found).expect_err("poetry").code,
+            "pypi.lockfile_unsupported"
+        );
     }
 }

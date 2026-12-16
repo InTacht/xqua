@@ -113,6 +113,44 @@ pub struct JsConfig {
     pub package_manager: Option<String>,
 }
 
+/// Default `[registry.pypi].default_url` value.
+pub const DEFAULT_PYPI_SIMPLE_URL: &str = "https://pypi.org/simple/";
+
+/// Home-wide `[registry.pypi]` configuration in `config.toml`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PypiRegistryConfig {
+    /// Default PyPI Simple Repository API URL.
+    pub default_url: String,
+    /// Allowed PyPI and file hostnames.
+    pub allowed_hosts: Vec<String>,
+}
+
+impl Default for PypiRegistryConfig {
+    fn default() -> Self {
+        Self {
+            default_url: DEFAULT_PYPI_SIMPLE_URL.to_string(),
+            allowed_hosts: vec!["pypi.org".to_string(), "files.pythonhosted.org".to_string()],
+        }
+    }
+}
+
+/// Home-wide `[python]` configuration in `config.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PythonConfig {
+    /// Optional package manager override (`"uv"` or `"pip"`).
+    pub package_manager: Option<String>,
+    /// Optional repo-relative project directories or `pyproject.toml` paths.
+    pub projects: Vec<String>,
+    /// Optional typechecker (`"auto"`, `"pyright"`, `"ty"`, `"mypy"`, or `"off"`).
+    pub typechecker: Option<String>,
+    /// Optional test runner (`"auto"`, `"pytest"`, or `"unittest"`).
+    pub test_runner: Option<String>,
+    /// Optional linter (`"auto"` or `"ruff"`).
+    pub linter: Option<String>,
+    /// Optional formatter (`"auto"` or `"ruff"`).
+    pub formatter: Option<String>,
+}
+
 /// Home-wide `[prove]` configuration in `config.toml`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProveConfig {
@@ -485,6 +523,10 @@ pub struct Config {
     pub registry_npm: NpmRegistryConfig,
     /// Home-wide JS/TS defaults under `[js]`.
     pub js: JsConfig,
+    /// Home-wide PyPI registry policy under `[registry.pypi]`.
+    pub registry_pypi: PypiRegistryConfig,
+    /// Home-wide Python defaults under `[python]`.
+    pub python: PythonConfig,
 }
 
 impl Default for Config {
@@ -542,6 +584,8 @@ impl Default for Config {
             prove: ProveConfig::default(),
             registry_npm: NpmRegistryConfig::default(),
             js: JsConfig::default(),
+            registry_pypi: PypiRegistryConfig::default(),
+            python: PythonConfig::default(),
         }
     }
 }
@@ -587,6 +631,7 @@ impl Config {
                     | "test"
                     | "prove"
                     | "js"
+                    | "python"
             ) {
                 warnings.push(format!("unknown config key [{key}]"));
             }
@@ -602,6 +647,7 @@ impl Config {
         let test = table(&doc, "test", &mut warnings)?;
         let prove = table(&doc, "prove", &mut warnings)?;
         let js = table(&doc, "js", &mut warnings)?;
+        let python = table(&doc, "python", &mut warnings)?;
 
         let mut config = defaults.clone();
         if let Some(jobs) = jobs {
@@ -709,6 +755,7 @@ impl Config {
                     "max_crate_bytes",
                     "max_index_bytes",
                     "npm",
+                    "pypi",
                 ],
                 "registry",
                 &mut warnings,
@@ -716,6 +763,10 @@ impl Config {
             if let Some(npm) = subtable(registry, "npm", "registry", &mut warnings)? {
                 config.registry_npm =
                     parse_npm_registry_config(npm, &defaults.registry_npm, &mut warnings)?;
+            }
+            if let Some(pypi) = subtable(registry, "pypi", "registry", &mut warnings)? {
+                config.registry_pypi =
+                    parse_pypi_registry_config(pypi, &defaults.registry_pypi, &mut warnings)?;
             }
         }
         if let Some(build) = build {
@@ -936,6 +987,9 @@ impl Config {
         if let Some(js) = js {
             config.js = parse_js_config(js, &mut warnings)?;
         }
+        if let Some(python) = python {
+            config.python = parse_python_config(python, &mut warnings)?;
+        }
         Ok((config, warnings))
     }
 
@@ -957,6 +1011,10 @@ impl Config {
             Some(pm) => format!("package_manager = {}\n", toml_edit::Value::from(pm)),
             None => String::new(),
         };
+        let pypi_default_url =
+            toml_edit::Value::from(self.registry_pypi.default_url.as_str()).to_string();
+        let pypi_allowed_hosts = string_array(&self.registry_pypi.allowed_hosts);
+        let python_lines = render_python_config(&self.python);
         format!(
             "[jobs]\ncpu = {}\nmem_bytes = {}\nmem_per_job = {}\noutput_bytes = {}\n\n\
              [gc]\nbudget_bytes = {}\ngrace_secs = {}\n\n\
@@ -965,6 +1023,7 @@ impl Config {
              connect_timeout_secs = {}\nread_timeout_secs = {}\nrequest_timeout_secs = {}\n\
              retries = {}\nmax_crate_bytes = {}\nmax_index_bytes = {}\n\n\
              [registry.npm]\ndefault_url = {}\nallowed_hosts = {}\nmetadata_ttl_secs = {}\n\n\
+             [registry.pypi]\ndefault_url = {}\nallowed_hosts = {}\n\n\
              [build]\ndir_budget_bytes = {}\nengine_dir_budget_bytes = {}\n\
              joint_dir_budget_bytes = {}\nvendor_budget_bytes = {}\n\
              target_budget_bytes = {}\nlow_disk_bytes = {}\n\
@@ -987,7 +1046,8 @@ impl Config {
              quarantine_mode = \"{}\"\n\n\
              [prove]\nsandbox = \"{}\"\nread_patch = \"{}\"\n\
              fuzz_max_runs = {}\nfuzz_timeout_ms = {}\n\n\
-             [js]\n{}\n",
+             [js]\n{}\
+             [python]\n{}\n",
             self.jobs_cpu,
             self.mem_bytes,
             self.mem_per_job,
@@ -1008,6 +1068,8 @@ impl Config {
             npm_default_url,
             npm_allowed_hosts,
             self.registry_npm.metadata_ttl_secs,
+            pypi_default_url,
+            pypi_allowed_hosts,
             self.build_dir_budget_bytes,
             self.build_engine_dir_budget_bytes,
             self.build_joint_dir_budget_bytes,
@@ -1053,6 +1115,7 @@ impl Config {
             self.prove.fuzz_max_runs,
             self.prove.fuzz_timeout_ms,
             js_package_manager_line,
+            python_lines,
         )
     }
 }
@@ -1130,6 +1193,165 @@ fn parse_js_config(table: &Table, warnings: &mut Vec<String>) -> Result<JsConfig
     let package_manager = optional_non_empty_str_field(table, "package_manager")?;
     unknown_keys(table, &["package_manager"], "js", warnings);
     Ok(JsConfig { package_manager })
+}
+
+fn parse_pypi_registry_config(
+    table: &Table,
+    defaults: &PypiRegistryConfig,
+    warnings: &mut Vec<String>,
+) -> Result<PypiRegistryConfig> {
+    let default_url = match table.get("default_url") {
+        None => defaults.default_url.clone(),
+        Some(item) => {
+            let text = item.as_str().ok_or_else(|| {
+                Error::operational("config.type", "default_url must be a non-empty string")
+            })?;
+            if text.trim().is_empty() {
+                return Err(Error::operational(
+                    "config.type",
+                    "default_url must be a non-empty string",
+                ));
+            }
+            text.to_string()
+        }
+    };
+    let allowed_hosts = match table.get("allowed_hosts") {
+        None => defaults.allowed_hosts.clone(),
+        Some(item) => {
+            let array = item.as_array().ok_or_else(|| {
+                Error::operational("config.type", "allowed_hosts must be an array of strings")
+            })?;
+            let mut out = Vec::with_capacity(array.len());
+            for value in array.iter() {
+                let host = value.as_str().ok_or_else(|| {
+                    Error::operational("config.type", "allowed_hosts must contain only strings")
+                })?;
+                if host.trim().is_empty() {
+                    return Err(Error::operational(
+                        "config.type",
+                        "allowed_hosts entries must not be empty",
+                    ));
+                }
+                out.push(host.to_string());
+            }
+            out
+        }
+    };
+    unknown_keys(
+        table,
+        &["default_url", "allowed_hosts"],
+        "registry.pypi",
+        warnings,
+    );
+    Ok(PypiRegistryConfig {
+        default_url,
+        allowed_hosts,
+    })
+}
+
+fn parse_python_config(table: &Table, warnings: &mut Vec<String>) -> Result<PythonConfig> {
+    let package_manager = optional_enum(table, "package_manager", &["uv", "pip"])?;
+    let projects = match table.get("projects") {
+        None => Vec::new(),
+        Some(item) => {
+            let array = item.as_array().ok_or_else(|| {
+                Error::operational("config.type", "projects must be an array of strings")
+            })?;
+            let mut out = Vec::with_capacity(array.len());
+            for value in array.iter() {
+                let project = value.as_str().ok_or_else(|| {
+                    Error::operational("config.type", "projects must contain only strings")
+                })?;
+                if !is_safe_repo_rel(project) {
+                    return Err(Error::operational(
+                        "config.type",
+                        format!("projects entry {project:?} must be a safe repo-relative path"),
+                    ));
+                }
+                out.push(project.to_string());
+            }
+            out
+        }
+    };
+    let typechecker = optional_enum(
+        table,
+        "typechecker",
+        &["auto", "pyright", "ty", "mypy", "off"],
+    )?;
+    let test_runner = optional_enum(table, "test_runner", &["auto", "pytest", "unittest"])?;
+    let linter = optional_enum(table, "linter", &["auto", "ruff"])?;
+    let formatter = optional_enum(table, "formatter", &["auto", "ruff"])?;
+    unknown_keys(
+        table,
+        &[
+            "package_manager",
+            "projects",
+            "typechecker",
+            "test_runner",
+            "linter",
+            "formatter",
+        ],
+        "python",
+        warnings,
+    );
+    Ok(PythonConfig {
+        package_manager,
+        projects,
+        typechecker,
+        test_runner,
+        linter,
+        formatter,
+    })
+}
+
+fn optional_enum(table: &Table, key: &str, allowed: &[&str]) -> Result<Option<String>> {
+    let Some(value) = optional_non_empty_str_field(table, key)? else {
+        return Ok(None);
+    };
+    if !allowed.contains(&value.as_str()) {
+        return Err(Error::operational(
+            "config.type",
+            format!("{key} must be one of {}", allowed.join(", ")),
+        ));
+    }
+    Ok(Some(value))
+}
+
+fn is_safe_repo_rel(path: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') || path.starts_with('\\') {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' {
+        return false;
+    }
+    !path
+        .split(['/', '\\'])
+        .any(|part| part.is_empty() || part == "..")
+}
+
+fn render_python_config(python: &PythonConfig) -> String {
+    let mut out = String::new();
+    if let Some(pm) = python.package_manager.as_deref() {
+        out.push_str(&format!(
+            "package_manager = {}\n",
+            toml_edit::Value::from(pm)
+        ));
+    }
+    if !python.projects.is_empty() {
+        out.push_str(&format!("projects = {}\n", string_array(&python.projects)));
+    }
+    for (key, value) in [
+        ("typechecker", python.typechecker.as_deref()),
+        ("test_runner", python.test_runner.as_deref()),
+        ("linter", python.linter.as_deref()),
+        ("formatter", python.formatter.as_deref()),
+    ] {
+        if let Some(value) = value {
+            out.push_str(&format!("{key} = {}\n", toml_edit::Value::from(value)));
+        }
+    }
+    out
 }
 
 fn parse_test_config(
@@ -2100,6 +2322,12 @@ mod tests {
         );
         assert_eq!(defaults.registry_npm.metadata_ttl_secs, 300);
         assert_eq!(defaults.js.package_manager, None);
+        assert_eq!(defaults.registry_pypi.default_url, DEFAULT_PYPI_SIMPLE_URL);
+        assert_eq!(
+            defaults.registry_pypi.allowed_hosts,
+            vec!["pypi.org".to_string(), "files.pythonhosted.org".to_string()]
+        );
+        assert_eq!(defaults.python, PythonConfig::default());
 
         let (rendered, warnings) = Config::parse(defaults.render().as_bytes()).expect("render");
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -2111,6 +2339,8 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(legacy.registry_npm, NpmRegistryConfig::default());
         assert_eq!(legacy.js, JsConfig::default());
+        assert_eq!(legacy.registry_pypi, PypiRegistryConfig::default());
+        assert_eq!(legacy.python, PythonConfig::default());
 
         // Custom [registry.npm] and [js] parse and round-trip cleanly.
         let (configured, warnings) = Config::parse(

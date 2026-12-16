@@ -180,6 +180,7 @@ Building with `--no-default-features` omits the `sim` subcommand (`xqua check -p
 | `crates/xqua-daemon` | Auto-started, idle-reaped `xquad` daemon (`Unix` socket + `Windows` named pipe) with single-user IPC, per-session fairness, and live output streaming. |
 | `crates/xqua-eco-rust` | Workspace discovery, manifest scope, `Cargo.lock` v3/v4 byte-identical I/O, `xqua.lock`, toolchain adoption. |
 | `crates/xqua-eco-js` | `package.json`, `package-lock.json` v2/v3, `tsconfig.json`, and `[[toolchain.js]]` pins. |
+| `crates/xqua-eco-python` | `pyproject.toml`, `uv.lock`, PEP 751 `pylock.toml`, and `[[toolchain.python]]` pins. |
 | `crates/xqua-fetch` | Sparse registry index client, verified crate downloads, safe tar extraction, package records. |
 | `crates/xqua-bridge` | `--via cargo` compatibility bridge: plan refusals, read-only vendor dir, per-checkout build dirs. |
 | `crates/xqua-engine` | Native `build`/`check`/`test`/`lint`/`clippy` engine: unit graph, content keys, capacity/FIFO jobserver, stat caches, shared store. |
@@ -192,7 +193,7 @@ Building with `--no-default-features` omits the `sim` subcommand (`xqua check -p
 
 ## Planned Ecosystems (Not Yet Shipped)
 
-`xqua` ships for **Rust** and **TypeScript/JavaScript** (`package-lock.json` v2/v3, offline `tsgo`, `--eco rust|js|all`), plus pinned Lean 4 project verification under `xqua prove formal`. `pnpm-lock.yaml`, `yarn.lock`, and `bun.lock` fail closed (`js.lockfile_unsupported`). Python and Go ecosystems remain planned.
+`xqua` ships for **Rust**, **TypeScript/JavaScript** (`package-lock.json` v2/v3, offline `tsgo`), and **Python** (`uv.lock` or `pylock.toml`, `--eco rust|js|python|all`), plus pinned Lean 4 project verification under `xqua prove formal`. `pnpm-lock.yaml`, `yarn.lock`, and `bun.lock` fail closed (`js.lockfile_unsupported`). `poetry.lock`, `Pipfile.lock`, and `pdm.lock` fail closed (`pypi.lockfile_unsupported`) unless `uv.lock` or `pylock.toml` is present. Go remains planned.
 
 ## Documentation
 

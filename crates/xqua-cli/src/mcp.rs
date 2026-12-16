@@ -193,6 +193,7 @@ impl CliMcpHandler {
                 packages: opt_str_vec(args, "packages"),
                 kinds: opt_str_vec(args, "kinds"),
                 file: opt_str(args, "file"),
+                lang: opt_str(args, "language"),
                 public_only: opt_bool(args, "public_only").unwrap_or(false),
                 limit: opt_usize(args, "limit").unwrap_or(DEFAULT_INTEL_SYMBOLS_LIMIT),
                 json: true,
@@ -583,12 +584,14 @@ impl CliMcpHandler {
                 opt_str(args, "language").and_then(|language| match language.as_str() {
                     "rust" => Some("rust".to_string()),
                     "js" | "ts" => Some("js".to_string()),
+                    "py" | "python" => Some("python".to_string()),
                     _ => None,
                 })
             });
             let eco_filter = match eco.as_deref() {
                 Some("rust") => xqua_eco_js::EcosystemFilter::Rust,
                 Some("js") => xqua_eco_js::EcosystemFilter::Js,
+                Some("python") => xqua_eco_js::EcosystemFilter::Python,
                 Some("all") => xqua_eco_js::EcosystemFilter::All,
                 _ => xqua_eco_js::EcosystemFilter::Auto,
             };
@@ -645,7 +648,7 @@ impl CliMcpHandler {
                 check,
                 all,
                 sandbox: None,
-                eco: None,
+                eco: opt_str(args, "eco"),
                 json: true,
                 rustfmt_args: Vec::new(),
             };

@@ -150,6 +150,10 @@ pub struct DetectedStack {
     pub js_tsconfig: bool,
     #[serde(default)]
     pub tsgo_locked: bool,
+    #[serde(default)]
+    pub py_project: bool,
+    #[serde(default)]
+    pub py_lock: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -481,6 +485,9 @@ fn detect_stack(host: &Host<'_>, root: &Path) -> DetectedStack {
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .is_some_and(|text| text.contains("tool = \"tsgo\""));
+    let py_project = host.fs.metadata(&root.join("pyproject.toml")).is_ok();
+    let py_lock = host.fs.metadata(&root.join("uv.lock")).is_ok()
+        || host.fs.metadata(&root.join("pylock.toml")).is_ok();
     DetectedStack {
         rust_cargo,
         rust_workspace,
@@ -492,6 +499,8 @@ fn detect_stack(host: &Host<'_>, root: &Path) -> DetectedStack {
         js_lock,
         js_tsconfig,
         tsgo_locked,
+        py_project,
+        py_lock,
     }
 }
 
@@ -1057,8 +1066,14 @@ fn warm_intel_index(
     if no_index {
         return json!({"status": "skipped", "reason": "no_index"});
     }
-    if !stack.rust_cargo && !stack.js_package && !stack.js_tsconfig && !stack.js_lock {
-        return json!({"status": "skipped", "reason": "not_rust"});
+    if !stack.rust_cargo
+        && !stack.js_package
+        && !stack.js_tsconfig
+        && !stack.js_lock
+        && !stack.py_project
+        && !stack.py_lock
+    {
+        return json!({"status": "skipped", "reason": "not_indexed"});
     }
     match index_workspace(home, host, root, None, false) {
         Ok(rep) => {
@@ -1101,6 +1116,8 @@ mod tests {
                 js_lock: false,
                 js_tsconfig: false,
                 tsgo_locked: false,
+                py_project: false,
+                py_lock: false,
             };
             let section = render_guidance_section(&stack);
             assert!(
