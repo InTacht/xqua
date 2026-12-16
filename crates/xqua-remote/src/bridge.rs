@@ -2793,11 +2793,13 @@ mod tests {
     };
     use xqua_os::Host;
 
+    #[cfg(unix)]
+    use super::is_executable_regular_file;
     use super::{
         AuthMode, AuthenticatedSession, BRIDGE_PROTOCOL, BridgeExecSpec, BridgeResponse,
         BridgeServerPaths, BridgeStore, ExecStreamFrame, RedactedSecret, Result, bridge_err,
-        compute_ws_key, constant_time_secrets_eq, exec_with, find_case_collision,
-        is_executable_regular_file, is_hex64, map_store, materialize_with, run_connection,
+        compute_ws_key, constant_time_secrets_eq, exec_with, find_case_collision, is_hex64,
+        map_store, materialize_with, run_connection,
     };
 
     struct MemCas {
@@ -3131,6 +3133,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn native_tool(name: &str) -> PathBuf {
         let mut candidates = Vec::new();
         if let Some(path) = std::env::var_os("PATH") {
@@ -3156,6 +3159,48 @@ mod tests {
         panic!("native tool {name} was not found");
     }
 
+    fn test_echo_argv(msg: &str) -> Vec<String> {
+        #[cfg(unix)]
+        {
+            vec![
+                native_tool("echo").to_string_lossy().into_owned(),
+                msg.to_string(),
+            ]
+        }
+        #[cfg(windows)]
+        {
+            let comspec = std::env::var("COMSPEC")
+                .unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
+            vec![comspec, "/C".to_string(), format!("echo {msg}")]
+        }
+    }
+
+    fn test_sleep_argv() -> Vec<String> {
+        #[cfg(unix)]
+        {
+            vec![
+                native_tool("sleep").to_string_lossy().into_owned(),
+                "30".to_string(),
+            ]
+        }
+        #[cfg(windows)]
+        {
+            let sys_root =
+                std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+            let ping = PathBuf::from(sys_root)
+                .join("System32")
+                .join("ping.exe")
+                .to_string_lossy()
+                .into_owned();
+            vec![
+                ping,
+                "-n".to_string(),
+                "30".to_string(),
+                "127.0.0.1".to_string(),
+            ]
+        }
+    }
+
     #[test]
     fn test_bridge_live_exec_streaming_and_disconnect_kill() {
         let host = Host::real();
@@ -3176,13 +3221,9 @@ mod tests {
         )
         .expect("empty workspace");
         let slots = Arc::new(AtomicUsize::new(0));
-        let echo = native_tool("echo");
         let spec = BridgeExecSpec {
             ws_key: ws_key.clone(),
-            argv: vec![
-                echo.to_string_lossy().into_owned(),
-                "hello-bridge".to_string(),
-            ],
+            argv: test_echo_argv("hello-bridge"),
             rel_cwd: ".".to_string(),
             env: BTreeMap::new(),
             outputs: Vec::new(),
@@ -3208,10 +3249,9 @@ mod tests {
         assert_eq!(outcome.exit_code, 0);
         assert!(String::from_utf8_lossy(&stdout).contains("hello-bridge"));
 
-        let sleep_bin = native_tool("sleep");
         let spec = BridgeExecSpec {
             ws_key,
-            argv: vec![sleep_bin.to_string_lossy().into_owned(), "30".to_string()],
+            argv: test_sleep_argv(),
             rel_cwd: ".".to_string(),
             env: BTreeMap::new(),
             outputs: Vec::new(),
