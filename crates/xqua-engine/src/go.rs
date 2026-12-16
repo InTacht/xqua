@@ -1136,6 +1136,11 @@ fn materialize_modcache(
         host.fs
             .create_dir_all(&home.path("build/go/trash"))
             .map_err(|err| Error::from_io("go.materialize", err))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(modcache_dir, std::fs::Permissions::from_mode(0o755));
+        }
         host.fs
             .rename(modcache_dir, &trash)
             .map_err(|err| Error::from_io("go.materialize", err))?;
@@ -1158,10 +1163,10 @@ fn materialize_modcache(
         FileMode::Private,
     )
     .map_err(|err| Error::from_io("go.materialize", err))?;
-    chmod_readonly(&tmp)?;
     host.fs
         .rename(&tmp, modcache_dir)
         .map_err(|err| Error::from_io("go.materialize", err))?;
+    chmod_readonly(modcache_dir)?;
     Ok(())
 }
 
@@ -2307,8 +2312,19 @@ mod tests {
         )
         .unwrap();
         std::fs::write(ws.join("main.go"), b"package main\nfunc main() {}\n").unwrap();
-        let script = "#!/bin/sh\nif [ \"$1\" = \"env\" ]; then\nprintf 'go1.22.5\\nlinux\\namd64\\n'\nexit 0\nfi\nif [ \"$1\" = \"version\" ]; then\nprintf 'go version go1.22.5 linux/amd64\\n'\nexit 0\nfi\nexit 0\n";
-        let script_path = ws.join("tool.sh");
+        #[cfg(windows)]
+        let (script, script_name, bin_name) = (
+            "@echo off\r\nif \"%1\"==\"env\" (\r\necho go1.22.5\r\necho windows\r\necho amd64\r\nexit /b 0\r\n)\r\nif \"%1\"==\"version\" (\r\necho go version go1.22.5 windows/amd64\r\nexit /b 0\r\n)\r\nexit /b 0\r\n",
+            "tool.cmd",
+            "go.cmd",
+        );
+        #[cfg(not(windows))]
+        let (script, script_name, bin_name) = (
+            "#!/bin/sh\nif [ \"$1\" = \"env\" ]; then\nprintf 'go1.22.5\\nlinux\\namd64\\n'\nexit 0\nfi\nif [ \"$1\" = \"version\" ]; then\nprintf 'go version go1.22.5 linux/amd64\\n'\nexit 0\nfi\nexit 0\n",
+            "tool.sh",
+            "go",
+        );
+        let script_path = ws.join(script_name);
         std::fs::write(&script_path, script).unwrap();
         #[cfg(unix)]
         {
@@ -2328,7 +2344,7 @@ mod tests {
         };
         let dir = xqua_eco_go::go_toolchain_dir(home.root(), &spec);
         std::fs::create_dir_all(&dir).unwrap();
-        let dest = dir.join("go");
+        let dest = dir.join(bin_name);
         std::fs::copy(&script_path, &dest).unwrap();
         #[cfg(unix)]
         {
