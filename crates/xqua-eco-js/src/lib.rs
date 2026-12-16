@@ -11,12 +11,14 @@ pub mod detect;
 pub mod ids;
 pub mod lock;
 pub mod manifest;
+pub mod pnpm_lock;
 pub mod syntax;
 pub mod toolchain;
 pub mod tsconfig;
 
 pub use detect::{
-    DetectedWorkspace, EcosystemFilter, EcosystemKind, check_js_lock_supported, discover_workspace,
+    DetectedWorkspace, EcosystemFilter, EcosystemKind, JsLockKind, check_js_lock_supported,
+    discover_workspace,
 };
 pub use ids::{
     DOMAIN_JS_BUILDKEY, DOMAIN_JS_NM_TREE, DOMAIN_JS_TOOLCHAIN, DOMAIN_NPM_LOCK_NAME,
@@ -24,8 +26,8 @@ pub use ids::{
     npm_package_key,
 };
 pub use lock::{
-    MAX_PACKAGE_LOCK_BYTES, NpmIntegrity, NpmIntegrityAlgo, NpmLockPackage, PackageLock,
-    parse_sri_integrity,
+    JsLockedPackage, JsLockfile, MAX_PACKAGE_LOCK_BYTES, NpmIntegrity, NpmIntegrityAlgo,
+    NpmLockPackage, PackageLock, parse_sri_integrity,
 };
 pub use manifest::{JsMember, JsWorkspace, MAX_PACKAGE_JSON_BYTES, PackageJson};
 pub use syntax::{

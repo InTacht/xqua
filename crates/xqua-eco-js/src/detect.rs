@@ -25,13 +25,9 @@ const IGNORED_SCAN_DIRS: &[&str] = &[
     ".ruff_cache",
     "vendor",
 ];
-const UNSUPPORTED_JS_LOCKS: &[&str] = &[
-    "pnpm-lock.yaml",
-    "yarn.lock",
-    "bun.lock",
-    "bun.lockb",
-    "deno.lock",
-];
+/// JS lockfiles that are recognized but not installed.
+/// `pnpm-lock.yaml` is supported. `package-lock.json` wins when both exist.
+const UNSUPPORTED_JS_LOCKS: &[&str] = &["yarn.lock", "bun.lock", "bun.lockb", "deno.lock"];
 const UNSUPPORTED_PY_LOCKS: &[&str] =
     &["poetry.lock", "Pipfile.lock", "pdm.lock", "environment.yml"];
 const UNSUPPORTED_GO_LOCKS: &[&str] = &["Gopkg.lock", "glide.lock"];
@@ -45,6 +41,19 @@ pub enum EcosystemKind {
     Python,
     Go,
     Polyglot,
+}
+
+/// Supported JavaScript lockfile selected for a workspace.
+///
+/// [`JsLockKind::NpmLock`] is preferred when `package-lock.json` and
+/// `pnpm-lock.yaml` are both present.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JsLockKind {
+    /// `package-lock.json` lockfileVersion 2 or 3.
+    NpmLock,
+    /// `pnpm-lock.yaml` lockfileVersion `'6.0'`, `'6.1'`, or `'9.0'`.
+    PnpmLock,
 }
 
 /// CLI / MCP ecosystem selector.
@@ -82,8 +91,23 @@ pub struct DetectedWorkspace {
     pub go_modules: Vec<PathBuf>,
 }
 
+impl DetectedWorkspace {
+    /// Which supported JS lockfile [`DetectedWorkspace::js_lock`] points at.
+    ///
+    /// `None` when the workspace has no supported JS lockfile. `package-lock.json`
+    /// is chosen over `pnpm-lock.yaml`.
+    pub fn js_lock_kind(&self) -> Option<JsLockKind> {
+        let name = self.js_lock.as_ref()?.file_name()?.to_str()?;
+        match name {
+            "package-lock.json" => Some(JsLockKind::NpmLock),
+            "pnpm-lock.yaml" => Some(JsLockKind::PnpmLock),
+            _ => None,
+        }
+    }
+}
+
 /// Fail closed with `js.lockfile_unsupported` when an unsupported JS lockfile is
-/// present without `package-lock.json`.
+/// present without `package-lock.json` or `pnpm-lock.yaml`.
 pub fn check_js_lock_supported(detected: &DetectedWorkspace) -> Result<()> {
     if detected.js_lock.is_none() && !detected.unsupported_js_locks.is_empty() {
         let names: Vec<String> = detected
@@ -94,7 +118,7 @@ pub fn check_js_lock_supported(detected: &DetectedWorkspace) -> Result<()> {
         return Err(Error::operational(
             "js.lockfile_unsupported",
             format!(
-                "unsupported JS lockfile(s) without package-lock.json: {}",
+                "unsupported JS lockfile(s) without package-lock.json or pnpm-lock.yaml: {}",
                 names.join(", ")
             ),
         ));
@@ -204,15 +228,15 @@ pub fn discover_workspace(
         }
 
         let pkg_json = dir.join("package.json");
-        let pkg_lock = dir.join("package-lock.json");
+        let js_lock_here = supported_js_lock(host, dir);
         if is_file(host, &pkg_json) {
             if nearest_package_json.is_none() {
                 nearest_package_json = Some(dir.clone());
             }
-            if is_file(host, &pkg_lock) || package_has_workspaces(host, &pkg_json) {
+            if js_lock_here.is_some() || package_has_workspaces(host, &pkg_json) {
                 js_ws_root = Some(dir.clone());
             }
-        } else if is_file(host, &pkg_lock) || has_any_unsupported_js_lock(host, dir) {
+        } else if js_lock_here.is_some() || has_any_unsupported_js_lock(host, dir) {
             js_ws_root = Some(dir.clone());
         }
 
@@ -418,7 +442,7 @@ fn discover_from_explicit(
         let js_root =
             find_enclosing_js_root(host, &parent, ceiling).unwrap_or_else(|| parent.clone());
         let js_manifest = Some(js_root.join("package.json")).filter(|p| is_file(host, p));
-        let js_lock = Some(js_root.join("package-lock.json")).filter(|p| is_file(host, p));
+        let js_lock = supported_js_lock(host, &js_root);
         let unsupported_js_locks = collect_unsupported_locks(host, &js_root);
         return Ok(DetectedWorkspace {
             kind: EcosystemKind::Js,
@@ -470,7 +494,7 @@ fn build_detected(
     let (js_manifest, js_lock, unsupported_js_locks, tsconfigs) = if scan_js {
         (
             Some(root.join("package.json")).filter(|p| is_file(host, p)),
-            Some(root.join("package-lock.json")).filter(|p| is_file(host, p)),
+            supported_js_lock(host, &root),
             collect_unsupported_locks(host, &root),
             discover_tsconfigs(host, &root, ceiling)?,
         )
@@ -620,12 +644,12 @@ fn find_enclosing_js_root(
     let mut first_pkg = None;
     for dir in collect_ancestors(host, start, ceiling) {
         let pkg = dir.join("package.json");
-        let lock = dir.join("package-lock.json");
+        let lock = supported_js_lock(host, &dir);
         if is_file(host, &pkg) {
             if first_pkg.is_none() {
                 first_pkg = Some(dir.clone());
             }
-            if is_file(host, &lock) || package_has_workspaces(host, &pkg) {
+            if lock.is_some() || package_has_workspaces(host, &pkg) {
                 return Some(dir);
             }
         }
@@ -698,6 +722,19 @@ fn discover_tsconfigs(
     }
 
     Ok(found.into_iter().collect())
+}
+
+/// `package-lock.json` first, then `pnpm-lock.yaml`.
+fn supported_js_lock(host: &Host<'_>, dir: &Path) -> Option<PathBuf> {
+    let npm = dir.join("package-lock.json");
+    if is_file(host, &npm) {
+        return Some(npm);
+    }
+    let pnpm = dir.join("pnpm-lock.yaml");
+    if is_file(host, &pnpm) {
+        return Some(pnpm);
+    }
+    None
 }
 
 fn collect_unsupported_locks(host: &Host<'_>, dir: &Path) -> Vec<PathBuf> {
@@ -1075,18 +1112,45 @@ mod tests {
         .expect("explicit");
         assert_eq!(explicit.kind, EcosystemKind::Js);
 
-        // Unsupported lockfile without package-lock.json fails closed.
+        // Unsupported lockfile without a supported JS lock fails closed.
+        let yarn_dir = dir.join("yarn-ws");
+        std::fs::create_dir_all(&yarn_dir).expect("yarn");
+        std::fs::write(yarn_dir.join("package.json"), "{}").expect("pkg");
+        std::fs::write(yarn_dir.join("yarn.lock"), "# yarn\n").expect("yarn lock");
+        let yarn =
+            discover_workspace(&host, &yarn_dir, Some(&yarn_dir), None).expect("detect yarn");
+        assert_eq!(
+            check_js_lock_supported(&yarn)
+                .expect_err("unsupported")
+                .code,
+            "js.lockfile_unsupported"
+        );
+    }
+
+    #[test]
+    fn test_discover_pnpm_lock_and_prefer_package_lock() {
+        let dir = xqua_test_support::scratch("eco-js-detect-pnpm");
         let pnpm_dir = dir.join("pnpm-ws");
         std::fs::create_dir_all(&pnpm_dir).expect("pnpm");
         std::fs::write(pnpm_dir.join("package.json"), "{}").expect("pkg");
         std::fs::write(pnpm_dir.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").expect("pnpm");
+        let host = Host::real();
         let pnpm =
             discover_workspace(&host, &pnpm_dir, Some(&pnpm_dir), None).expect("detect pnpm");
-        assert_eq!(
-            check_js_lock_supported(&pnpm)
-                .expect_err("unsupported")
-                .code,
-            "js.lockfile_unsupported"
+        assert_eq!(pnpm.js_lock_kind(), Some(JsLockKind::PnpmLock));
+        assert_eq!(pnpm.js_lock, Some(pnpm_dir.join("pnpm-lock.yaml")));
+        assert!(pnpm.unsupported_js_locks.is_empty());
+        assert!(check_js_lock_supported(&pnpm).is_ok());
+
+        std::fs::write(pnpm_dir.join("package-lock.json"), "{}\n").expect("npm");
+        let both =
+            discover_workspace(&host, &pnpm_dir, Some(&pnpm_dir), None).expect("detect both");
+        assert_eq!(both.js_lock_kind(), Some(JsLockKind::NpmLock));
+        assert_eq!(both.js_lock, Some(pnpm_dir.join("package-lock.json")));
+        assert!(
+            both.unsupported_js_locks
+                .iter()
+                .all(|p| p.file_name().and_then(|s| s.to_str()) != Some("pnpm-lock.yaml"))
         );
     }
 

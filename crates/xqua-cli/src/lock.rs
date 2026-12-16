@@ -425,14 +425,20 @@ fn js_lock_prelude(
         .read(&lock_path)
         .map_err(|e| Error::from_io("lock.read", e))?;
     let sorted = xqua_eco_js::PackageLock::check_canonical(&bytes)?;
-    if check && !sorted {
-        return Err(Error::operational(
-            "js.lock_invalid",
+    let pnpm = lock_path.file_name().and_then(|name| name.to_str()) == Some("pnpm-lock.yaml");
+    if !sorted && (pnpm || check) {
+        let message = if pnpm {
+            format!(
+                "{} is not in canonical form; xqua lock does not rewrite pnpm-lock.yaml",
+                lock_path.display()
+            )
+        } else {
             format!(
                 "{} is not in canonical form; run `xqua lock`",
                 lock_path.display()
-            ),
-        ));
+            )
+        };
+        return Err(Error::operational("js.lock_invalid", message));
     }
     if !check && !sorted {
         let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {

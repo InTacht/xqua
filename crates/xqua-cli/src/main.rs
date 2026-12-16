@@ -61,11 +61,22 @@ struct Cli {
 enum Cmd {
     /// Update this CLI to the newest compatible release (SemVer caret rule:
     /// same major from 1.0, same 0.y below it, never a 0.0.z or a prerelease).
+    ///
+    /// `--version <VER>` installs that release exactly, including an older
+    /// one. `VER` is `0.5.2` or `v0.5.2`. Anything that is not semver exits 2
+    /// `upgrade.invalid_version`.
     Upgrade {
         /// Install the newest release even across a breaking boundary (a new
-        /// major, or a new 0.y).
+        /// major, or a new 0.y). Conflicts with `--version`.
         #[arg(long)]
         major: bool,
+        /// Install this release exactly (`0.5.2` or `v0.5.2`), including a
+        /// downgrade. The value is parsed as semver before any URL is built.
+        #[arg(long, value_name = "VER")]
+        version: Option<String>,
+        /// Emit the JSON envelope.
+        #[arg(long)]
+        json: bool,
     },
     /// Print this CLI's version.
     Version,
@@ -188,11 +199,12 @@ fn main() -> anyhow::Result<()> {
     };
     let timeout_ns = cli.lock_timeout.saturating_mul(1_000_000_000);
     match cli.cmd {
-        Cmd::Upgrade { major } => {
-            if let Err(error) = upgrade::run(major) {
-                eprintln!("xqua: {}: {}", error.code, error.message);
-                std::process::exit(error.exit);
-            }
+        Cmd::Upgrade {
+            major,
+            version,
+            json,
+        } => {
+            output::finish("upgrade", json, upgrade::run(major, version.as_deref()));
             Ok(())
         }
         Cmd::Version => {

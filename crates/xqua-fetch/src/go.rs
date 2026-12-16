@@ -15,9 +15,15 @@
 //! transport error. HTTP 400/401/403/404/410 and `go.sum_mismatch` fail on
 //! the first response.
 //!
-//! ceiling: CAS publish ranks 20/29/50/60/40 are not taken here, revisit: when Go fetch roots are retained.
+//! After the module is in `store/go`, that tree is published into the CAS.
+//! Rank 15 stays held: it is below the publish ranks, so
+//! the order is `15 -> 24 (drop) -> 20s -> 29s -> drop 20s -> 50/60 -> 40x`.
+//! `options.retain` (the default) writes that tree digest to
+//! `state/roots/fetch-go-<root_id>`. `--no-retain` sets `retain` false, or
+//! [`go_retain_scope`] on the calling thread, and skips the root.
 
 use std::{
+    cell::Cell,
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -30,13 +36,15 @@ use xqua_cas::canonical_json;
 use xqua_eco_go::{
     CanonicalGoModulePath, GO_ZIP_BOMB_RATIO, GoSumHash, MAX_GO_MOD_BYTES, MAX_GO_UNPACKED_BYTES,
     MAX_GO_ZIP_BYTES, MAX_GO_ZIP_ENTRIES, compute_go_dirhash_h1, compute_go_mod_h1,
-    escape_module_path, go_lock_file_stem, go_package_key,
+    escape_module_path, go_lock_file_stem, go_lock_root_id, go_package_key,
 };
 use xqua_home::Home;
 use xqua_os::{Clock, Error, FileMode, Fs, Host, LockMode, Result, atomic_write, lock_with};
 
 use crate::{
     cache::sanitize_host,
+    extract::{self, StagedCrate, StagedFile},
+    fetch::{acquire_publish_gate, insert_root_tree},
     registry_url::{RegistryUrl, is_loopback},
     transport::{self, NetworkConfig, Transport, UreqTransport},
     zip::{self, ZIP_RATIO_MIN_UNPACKED, ZipLimits},
@@ -75,12 +83,56 @@ pub struct GoModuleRequest {
 }
 
 /// Fetch policy for [`fetch_go`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GoFetchOptions {
     /// Fail with `registry.offline_miss` when the module is not already stored.
     pub offline: bool,
     /// Override `[registry.go].default_url`.
     pub proxy_url: Option<String>,
+    /// Write `state/roots/fetch-go-<root_id>` after the CAS publish.
+    /// `--no-retain` sets this false. The default is true.
+    pub retain: bool,
+}
+
+impl Default for GoFetchOptions {
+    fn default() -> Self {
+        Self {
+            offline: false,
+            proxy_url: None,
+            retain: true,
+        }
+    }
+}
+
+thread_local! {
+    static GO_RETAIN: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Calling-thread override for [`GoFetchOptions::retain`].
+///
+/// `xqua fetch --no-retain` uses this because `xqua_engine::fetch_go` builds
+/// options with [`GoFetchOptions::default`] (`retain: true`). The override
+/// ends when the guard drops.
+#[must_use = "the retain override ends when this guard drops"]
+pub struct GoRetainScope {
+    prev: Option<bool>,
+}
+
+impl Drop for GoRetainScope {
+    fn drop(&mut self) {
+        GO_RETAIN.with(|slot| slot.set(self.prev));
+    }
+}
+
+/// Force module-fetch retention for this thread until the guard drops.
+pub fn go_retain_scope(retain: bool) -> GoRetainScope {
+    let prev = GO_RETAIN.with(|slot| slot.get());
+    GO_RETAIN.with(|slot| slot.set(Some(retain)));
+    GoRetainScope { prev }
+}
+
+fn effective_retain(options: &GoFetchOptions) -> bool {
+    GO_RETAIN.with(|slot| slot.get().unwrap_or(options.retain))
 }
 
 /// One committed or cache-hit module.
@@ -212,6 +264,8 @@ struct FetchEnv<'a, 'h> {
     allowed_hosts: &'a [String],
     proxy_base: &'a str,
     transport: &'a Arc<dyn Transport>,
+    retain: bool,
+    root_id: &'a str,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -233,6 +287,13 @@ fn execute(
         .sort_by(|left, right| (&left.module, &left.version).cmp(&(&right.module, &right.version)));
     let proxy_owned = options.proxy_url.clone();
     let proxy_base = proxy_owned.as_deref().unwrap_or(default_proxy);
+    let retain = effective_retain(options);
+    let root_id = if retain {
+        let keys: Vec<&str> = plans.iter().map(|item| item.pkg_key.as_str()).collect();
+        go_lock_root_id(&keys)
+    } else {
+        String::new()
+    };
     let env = FetchEnv {
         host,
         home,
@@ -240,6 +301,8 @@ fn execute(
         allowed_hosts,
         proxy_base,
         transport: &transport,
+        retain,
+        root_id: &root_id,
     };
     let mut report = GoFetchReport::default();
     for item in &plans {
@@ -281,6 +344,9 @@ fn fetch_one(env: &FetchEnv<'_, '_>, item: &PlanItem) -> Result<GoFetchedModule>
         env.host.clock,
     )?;
     if let Some(record) = load_hit(env.host, &home, item)? {
+        if env.retain {
+            publish_fetched_tree(env, &go_store_dir(&home, &item.pkg_key))?;
+        }
         return Ok(fetched(record, &home, true));
     }
     if env.net.offline {
@@ -347,6 +413,7 @@ fn fetch_one(env: &FetchEnv<'_, '_>, item: &PlanItem) -> Result<GoFetchedModule>
     let store = go_store_dir(&home, &item.pkg_key);
     commit_store(env.host, &commit, &store)?;
     guard.commit = PathBuf::new();
+    publish_fetched_tree(env, &store)?;
     let record = GoPackageRecord {
         v: 1,
         pkg_key: item.pkg_key.clone(),
@@ -367,6 +434,76 @@ fn fetch_one(env: &FetchEnv<'_, '_>, item: &PlanItem) -> Result<GoFetchedModule>
     .map_err(|err| Error::from_io("go.record_write", err))?;
     drop(guard);
     Ok(fetched(record, &home, false))
+}
+
+/// Publish `dir` into the CAS. Rank 15 is already held and rank 24 is not.
+/// When `env.retain` is set the sequence is `20s -> 29s -> drop 20s -> 50/60 -> 40x`.
+fn publish_fetched_tree(env: &FetchEnv<'_, '_>, dir: &Path) -> Result<()> {
+    let staged = staged_tree(env.host, dir)?;
+    let renewed = env.home.renew_lock_deadline(env.host.clock.mono_ns());
+    let gate = if env.retain {
+        Some(acquire_publish_gate(env.host, &renewed)?)
+    } else {
+        None
+    };
+    let home = renewed.renew_lock_deadline(env.host.clock.mono_ns());
+    let (tree, _blobs, _bytes) = extract::publish(env.host, &home, &staged)?;
+    if env.retain {
+        let name = format!("fetch-go-{}", env.root_id);
+        let root_path = home.path("state/roots").join(&name);
+        let root_lock = home
+            .path("registry/locks/root")
+            .join(format!("{name}.lock"));
+        insert_root_tree(env.host, &home, &root_path, &root_lock, tree.as_str())?;
+    }
+    drop(gate);
+    Ok(())
+}
+
+fn staged_tree(host: &Host<'_>, dir: &Path) -> Result<StagedCrate> {
+    let mut files = Vec::new();
+    walk_files(host, dir, "", &mut files)?;
+    Ok(StagedCrate {
+        dir: dir.to_path_buf(),
+        files,
+    })
+}
+
+fn walk_files(
+    host: &Host<'_>,
+    dir: &Path,
+    prefix: &str,
+    files: &mut Vec<StagedFile>,
+) -> Result<()> {
+    let entries = host
+        .fs
+        .read_dir(dir)
+        .map_err(|err| Error::from_io("go.store_read", err))?;
+    for entry in entries {
+        if entry.name == "." || entry.name == ".." {
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            entry.name.clone()
+        } else {
+            format!("{prefix}/{}", entry.name)
+        };
+        let path = dir.join(&entry.name);
+        if entry.is_dir {
+            walk_files(host, &path, &rel, files)?;
+        } else {
+            let meta = host
+                .fs
+                .metadata(&path)
+                .map_err(|err| Error::from_io("go.store_read", err))?;
+            files.push(StagedFile {
+                path: rel,
+                size: meta.len,
+                exec: false,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn fetched(record: GoPackageRecord, home: &Home, cached: bool) -> GoFetchedModule {
@@ -891,6 +1028,7 @@ mod tests {
         GoFetchOptions {
             offline,
             proxy_url: Some(PROXY.to_string()),
+            ..GoFetchOptions::default()
         }
     }
 
@@ -1345,6 +1483,7 @@ mod tests {
             &GoFetchOptions {
                 offline: false,
                 proxy_url: Some("https://evil.example".to_string()),
+                ..GoFetchOptions::default()
             },
             Arc::new(Boom),
         )
@@ -1357,10 +1496,101 @@ mod tests {
             &GoFetchOptions {
                 offline: false,
                 proxy_url: Some("http://evil.example".to_string()),
+                ..GoFetchOptions::default()
             },
             Arc::new(Boom),
         )
         .expect_err("http");
         assert_eq!(http.code, "go.host_disallowed");
+    }
+
+    #[test]
+    fn retain_root_lists_cas_tree_and_no_retain_omits_it() {
+        let req = request("example.com/foo", "v1.2.3", KNOWN_ZIP_H1, KNOWN_MOD_H1);
+        let transport = || -> std::sync::Arc<dyn crate::Transport> {
+            std::sync::Arc::new(routes("example.com/foo", "v1.2.3", KNOWN_MOD, &known_zip()))
+        };
+
+        let (home, host) = test_home("go-fetch-retain");
+        let report = fetch_go_with_transport(
+            &host,
+            &home,
+            std::slice::from_ref(&req),
+            &options(false),
+            transport(),
+        )
+        .expect("retain");
+        let root_id = xqua_eco_go::go_lock_root_id(&[report.modules[0].record.pkg_key.as_str()]);
+        let root = home.path("state/roots").join(format!("fetch-go-{root_id}"));
+        assert!(root.is_file(), "{}", root.display());
+        assert_cas_trees(&host, &home, &root);
+
+        let (home, host) = test_home("go-fetch-no-retain");
+        let opts = GoFetchOptions {
+            retain: false,
+            ..options(false)
+        };
+        fetch_go_with_transport(&host, &home, std::slice::from_ref(&req), &opts, transport())
+            .expect("no retain");
+        assert!(roots_with_prefix(&home, "fetch-go-").is_empty());
+        assert!(cas_tree_files(&home) > 0);
+
+        let (home, host) = test_home("go-fetch-scope");
+        let _scope = go_retain_scope(false);
+        fetch_go_with_transport(&host, &home, &[req], &options(false), transport()).expect("scope");
+        assert!(roots_with_prefix(&home, "fetch-go-").is_empty());
+        assert!(cas_tree_files(&home) > 0);
+    }
+
+    fn assert_cas_trees(host: &Host<'_>, home: &Home, root: &std::path::Path) {
+        let cas = xqua_cas::Cas::new(home, host);
+        let bytes = host.fs.read(root).expect("root bytes");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("root json");
+        let keys = value
+            .get("keys")
+            .and_then(serde_json::Value::as_array)
+            .expect("keys");
+        assert!(!keys.is_empty());
+        for key in keys {
+            let text = key.as_str().expect("key");
+            assert!(cas.key_exists(text).expect("exists"), "{text}");
+            let parsed = xqua_cas::TreeHash::parse(text.to_string()).expect("tree");
+            cas.get_tree(&parsed).expect("tree bytes");
+        }
+    }
+
+    fn roots_with_prefix(home: &Home, prefix: &str) -> Vec<std::path::PathBuf> {
+        let dir = home.path("state/roots");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(prefix))
+            })
+            .collect()
+    }
+
+    fn cas_tree_files(home: &Home) -> usize {
+        fn walk(dir: &std::path::Path, count: &mut usize) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, count);
+                } else {
+                    *count += 1;
+                }
+            }
+        }
+        let mut count = 0;
+        walk(&home.path("cas/trees"), &mut count);
+        count
     }
 }

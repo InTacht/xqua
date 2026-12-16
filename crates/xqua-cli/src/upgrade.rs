@@ -1,41 +1,269 @@
-//! `xqua upgrade`: replace this CLI with the latest published build.
+//! `xqua upgrade`: replace this CLI with a published build.
+//!
+//! With no `--version`, the newest compatible release is chosen (caret rule).
+//! `--version <VER>` installs that tag exactly, including an older release.
 
 use std::{fs, io::Read, path::Path};
 
 use anyhow::{Context, bail};
 use flate2::read::GzDecoder;
 use semver::Version;
+use serde_json::json;
 
-use crate::releases::{self, Client};
+use crate::{
+    output::Output,
+    releases::{self, Client},
+};
+
+/// A `--version` value that is not semver. Exit 2 `upgrade.invalid_version`.
+#[derive(Debug)]
+struct InvalidVersion {
+    raw: String,
+}
+
+impl std::fmt::Display for InvalidVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "invalid version '{}'; expected semver such as 0.5.2 or v0.5.2",
+            self.raw
+        )
+    }
+}
+
+impl std::error::Error for InvalidVersion {}
+
+/// `--version` and `--major` were both set. Exit 2 `upgrade.conflict`.
+#[derive(Debug)]
+struct VersionConflict;
+
+impl std::fmt::Display for VersionConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "`--version` pins one release, including a downgrade, so it cannot be combined with `--major`"
+        )
+    }
+}
+
+impl std::error::Error for VersionConflict {}
 
 /// Run `xqua upgrade`. A failure is operational (exit 2) and carries a code:
-/// `upgrade.no_release` when nothing is published yet, else `upgrade.failed`.
-pub fn run(allow_major: bool) -> xqua_os::Result<()> {
-    upgrade(allow_major).map_err(|error| {
-        let code = match error.downcast_ref::<releases::NoRelease>() {
-            Some(_) => "upgrade.no_release",
-            None => "upgrade.failed",
+/// `upgrade.no_release` when nothing is published yet, `upgrade.invalid_version`
+/// when `--version` is not semver, `upgrade.conflict` when `--version` is
+/// combined with `--major`, else `upgrade.failed`.
+pub fn run(allow_major: bool, pinned: Option<&str>) -> xqua_os::Result<Output> {
+    upgrade(allow_major, pinned).map_err(|error| {
+        let code = if error.downcast_ref::<releases::NoRelease>().is_some() {
+            "upgrade.no_release"
+        } else if error.downcast_ref::<InvalidVersion>().is_some() {
+            "upgrade.invalid_version"
+        } else if error.downcast_ref::<VersionConflict>().is_some() {
+            "upgrade.conflict"
+        } else {
+            "upgrade.failed"
         };
         xqua_os::Error::operational(code, format!("{error:#}"))
     })
 }
 
-fn upgrade(allow_major: bool) -> anyhow::Result<()> {
-    let client = Client::new();
+fn upgrade(allow_major: bool, pinned_raw: Option<&str>) -> anyhow::Result<Output> {
     let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
+    if let Some(raw) = pinned_raw {
+        let target = parse_pinned(raw)?;
+        let pinned = plan_pinned(&current, &target, allow_major)?;
+        if let Some(install) = &pinned.install {
+            let client = Client::new();
+            confirm_release_tag(&client, install)?;
+            upgrade_cli(&client, install)?;
+        }
+        return Ok(pinned_output(&current, &target, pinned.action));
+    }
+    let client = Client::new();
     let latest = client.latest_version()?;
     let plan = plan(&current, &latest, allow_major, &client)?;
-    if let Some(newer) = &plan.newer {
-        println!(
-            "xqua {newer} is available but not compatible with {current}; install it with `xqua upgrade --major`."
-        );
+    if let Some(target) = &plan.install {
+        upgrade_cli(&client, target)?;
     }
-    match plan.install {
-        Some(target) => upgrade_cli(&client, &target)?,
-        None if current > latest => println!(
-            "this CLI is {current}, which is newer than the latest release ({latest}). Not downgrading the CLI."
-        ),
-        None => println!("CLI is already {current}"),
+    Ok(caret_output(&current, &latest, &plan))
+}
+
+/// Parse `0.5.2` or `v0.5.2` into a semver [`Version`].
+///
+/// The returned version, not the raw string, is the only token placed in a
+/// release URL. `../foo`, `latest`, and an empty string fail here.
+fn parse_pinned(raw: &str) -> anyhow::Result<Version> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(InvalidVersion {
+            raw: raw.to_string(),
+        }
+        .into());
+    }
+    let normalized = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(trimmed);
+    if !pinned_token_is_safe(normalized) {
+        return Err(InvalidVersion {
+            raw: raw.to_string(),
+        }
+        .into());
+    }
+    Version::parse(normalized).map_err(|_| {
+        InvalidVersion {
+            raw: raw.to_string(),
+        }
+        .into()
+    })
+}
+
+/// Semver tokens are ASCII alphanumerics plus `.`, `-`, and `+`. Anything else
+/// (slashes, dots that form `..`, spaces) is rejected before a URL is built.
+fn pinned_token_is_safe(token: &str) -> bool {
+    !token.is_empty()
+        && !token.contains("..")
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+'))
+}
+
+/// What an explicit `--version` does relative to this CLI.
+#[derive(Debug)]
+struct PinnedPlan {
+    install: Option<Version>,
+    action: &'static str,
+}
+
+/// An explicit pin installs that release even when it is older or crosses a
+/// caret boundary. `--major` is not required and is rejected when combined
+/// with the pin. The same version installs nothing.
+fn plan_pinned(
+    current: &Version,
+    target: &Version,
+    allow_major: bool,
+) -> anyhow::Result<PinnedPlan> {
+    if allow_major {
+        return Err(VersionConflict.into());
+    }
+    let action = if target == current {
+        "already"
+    } else if target > current {
+        "upgraded"
+    } else {
+        "downgraded"
+    };
+    Ok(PinnedPlan {
+        install: (target != current).then(|| target.clone()),
+        action,
+    })
+}
+
+fn pinned_output(current: &Version, target: &Version, action: &str) -> Output {
+    let human = match action {
+        "already" => format!("already at {target}"),
+        "downgraded" => format!("downgraded {current} to {target}"),
+        _ => format!("upgraded {current} to {target}"),
+    };
+    Output::new(
+        json!({
+            "action": action,
+            "from": current.to_string(),
+            "to": target.to_string(),
+        }),
+        human,
+    )
+}
+
+fn caret_output(current: &Version, latest: &Version, plan: &Plan) -> Output {
+    let mut lines = Vec::new();
+    if let Some(newer) = &plan.newer {
+        lines.push(format!(
+            "xqua {newer} is available but not compatible with {current}; install it with `xqua upgrade --major`."
+        ));
+    }
+    let (action, to) = match &plan.install {
+        Some(target) => {
+            lines.push(format!("CLI updated to {target}"));
+            ("upgraded", target.to_string())
+        }
+        None if current > latest => {
+            lines.push(format!(
+                "this CLI is {current}, which is newer than the latest release ({latest}). Not downgrading the CLI."
+            ));
+            ("ahead", current.to_string())
+        }
+        None => {
+            lines.push(format!("CLI is already {current}"));
+            ("already", current.to_string())
+        }
+    };
+    Output::new(
+        json!({
+            "action": action,
+            "from": current.to_string(),
+            "to": to,
+            "newer": plan.newer.as_ref().map(|version| version.to_string()),
+        }),
+        lines.join("\n"),
+    )
+}
+
+/// Fetch the release tag `v<VER>` before downloading it.
+///
+/// The public GitHub channel reads the REST release-by-tag document at
+/// `repos/InTacht/xqua/releases/tags/v<VER>`. A fixture channel serves that
+/// same suffix under its own base, `<base>/tags/v<VER>`. The path segment is
+/// the parsed semver only.
+fn confirm_release_tag(client: &Client, version: &Version) -> anyhow::Result<()> {
+    let token = version_path_token(version)?;
+    let url = release_tag_url(client, &token)?;
+    let body = client
+        .get(&url)
+        .with_context(|| format!("reading release tag {url}"))?;
+    tag_body_matches(&url, &body, &token)
+}
+
+fn version_path_token(version: &Version) -> anyhow::Result<String> {
+    let token = version.to_string();
+    if !pinned_token_is_safe(&token) {
+        bail!("refusing to place '{token}' in a release URL");
+    }
+    Ok(token)
+}
+
+fn release_tag_url(client: &Client, token: &str) -> anyhow::Result<String> {
+    let asset = client.asset_url(
+        &Version::parse(token).context("release token is not semver")?,
+        releases::SUMS_FILE,
+    );
+    let suffix = format!("/download/v{token}/{}", releases::SUMS_FILE);
+    let base = asset
+        .strip_suffix(&suffix)
+        .with_context(|| format!("release asset url has an unexpected shape: {asset}"))?;
+    if base == releases::RELEASES_URL.trim_end_matches('/') {
+        Ok(format!(
+            "https://api.github.com/repos/InTacht/xqua/releases/tags/v{token}"
+        ))
+    } else {
+        Ok(format!("{base}/tags/v{token}"))
+    }
+}
+
+fn tag_body_matches(url: &str, body: &[u8], token: &str) -> anyhow::Result<()> {
+    if !url.contains("api.github.com/repos/InTacht/xqua/releases/tags/") {
+        return Ok(());
+    }
+    let value: serde_json::Value = serde_json::from_slice(body)
+        .with_context(|| format!("{url} was not a release document"))?;
+    let tag = value
+        .get("tag_name")
+        .and_then(|item| item.as_str())
+        .unwrap_or("");
+    let expect = format!("v{token}");
+    if tag != expect {
+        bail!("{url} names {tag}, not {expect}");
     }
     Ok(())
 }
@@ -449,5 +677,125 @@ mod tests {
         drop(locked_old);
         drop(_running_exe);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_versions_normalize_and_reject_junk() {
+        assert_eq!(parse_pinned("0.5.2").unwrap(), v("0.5.2"));
+        assert_eq!(parse_pinned("v0.5.2").unwrap(), v("0.5.2"));
+        assert_eq!(parse_pinned("V0.5.2").unwrap(), v("0.5.2"));
+        for raw in [
+            "../foo",
+            "latest",
+            "",
+            "   ",
+            "v",
+            "v../foo",
+            "0.5.2/../../etc",
+        ] {
+            let err = parse_pinned(raw).expect_err(raw);
+            assert!(
+                err.downcast_ref::<InvalidVersion>().is_some(),
+                "{raw} should be upgrade.invalid_version, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_pins_are_exit_2_before_any_network() {
+        for raw in ["../foo", "latest", ""] {
+            let err = run(false, Some(raw)).expect_err(raw);
+            assert_eq!(err.code, "upgrade.invalid_version");
+            assert_eq!(err.exit, 2);
+        }
+    }
+
+    #[test]
+    fn an_explicit_pin_may_downgrade_without_major() {
+        let plan = plan_pinned(&v("0.6.0"), &v("0.5.2"), false).unwrap();
+        assert_eq!(plan.install, Some(v("0.5.2")));
+        assert_eq!(plan.action, "downgraded");
+        assert_eq!(
+            pinned_output(&v("0.6.0"), &v("0.5.2"), plan.action).human,
+            "downgraded 0.6.0 to 0.5.2"
+        );
+        let across = plan_pinned(&v("0.5.2"), &v("0.6.0"), false).unwrap();
+        assert_eq!(across.install, Some(v("0.6.0")));
+        assert_eq!(across.action, "upgraded");
+        assert_eq!(
+            pinned_output(&v("0.5.2"), &v("0.6.0"), across.action).human,
+            "upgraded 0.5.2 to 0.6.0"
+        );
+    }
+
+    #[test]
+    fn a_pin_of_the_same_version_does_not_install() {
+        let plan = plan_pinned(&v("0.5.2"), &v("0.5.2"), false).unwrap();
+        assert_eq!(plan.install, None);
+        assert_eq!(plan.action, "already");
+        let output = pinned_output(&v("0.5.2"), &v("0.5.2"), plan.action);
+        assert_eq!(output.human, "already at 0.5.2");
+        assert_eq!(output.data["action"], "already");
+        assert_eq!(output.data["to"], "0.5.2");
+    }
+
+    #[test]
+    fn a_pin_conflicts_with_major() {
+        let err = plan_pinned(&v("0.6.0"), &v("0.5.2"), true).unwrap_err();
+        assert!(err.downcast_ref::<VersionConflict>().is_some());
+        let err = run(true, Some("0.5.2")).unwrap_err();
+        assert_eq!(err.code, "upgrade.conflict");
+        assert_eq!(err.exit, 2);
+    }
+
+    #[test]
+    fn already_at_the_running_version_skips_the_network() {
+        let current = env!("CARGO_PKG_VERSION");
+        let output = run(false, Some(current)).expect("already");
+        assert_eq!(output.human, format!("already at {current}"));
+        assert_eq!(output.data["action"], "already");
+        assert_eq!(output.data["from"], current);
+        assert_eq!(output.data["to"], current);
+        let prefixed = format!("v{current}");
+        let output = run(false, Some(&prefixed)).expect("v prefix");
+        assert_eq!(output.human, format!("already at {current}"));
+    }
+
+    #[test]
+    fn a_release_tag_url_uses_only_the_parsed_version() {
+        let official = Client::with_base(releases::RELEASES_URL);
+        assert_eq!(
+            release_tag_url(&official, "0.5.2").unwrap(),
+            "https://api.github.com/repos/InTacht/xqua/releases/tags/v0.5.2"
+        );
+        let fixture_client = Client::with_base("http://127.0.0.1:9/releases");
+        assert_eq!(
+            release_tag_url(&fixture_client, "0.5.2").unwrap(),
+            "http://127.0.0.1:9/releases/tags/v0.5.2"
+        );
+        let err = release_tag_url(&fixture_client, "../foo").unwrap_err();
+        assert!(err.to_string().contains("semver") || format!("{err:#}").contains("../foo"));
+    }
+
+    #[test]
+    fn a_pinned_release_is_fetched_from_its_tag() {
+        let fixture = Fixture::start([("/releases/tags/v0.4.0".to_string(), Reply::ok("present"))]);
+        confirm_release_tag(&fixture.client(), &v("0.4.0")).unwrap();
+        let missing = Fixture::start([("/releases/latest".to_string(), Reply::ok("unused"))]);
+        let err = confirm_release_tag(&missing.client(), &v("0.4.0")).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("/releases/tags/v0.4.0"),
+            "missing tag should name the tag url, got {text}"
+        );
+    }
+
+    #[test]
+    fn the_github_tag_document_must_name_the_same_version() {
+        let url = "https://api.github.com/repos/InTacht/xqua/releases/tags/v0.5.2";
+        tag_body_matches(url, br#"{"tag_name":"v0.5.2"}"#, "0.5.2").unwrap();
+        let err = tag_body_matches(url, br#"{"tag_name":"v0.5.1"}"#, "0.5.2").unwrap_err();
+        assert!(err.to_string().contains("v0.5.1"));
+        tag_body_matches("http://127.0.0.1/releases/tags/v0.5.2", b"present", "0.5.2").unwrap();
     }
 }
