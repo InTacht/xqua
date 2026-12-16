@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-16
+
+### Fixed
+
+- `xqua-eco-python` and `xqua-fetch`: Python wheel selection keeps underscored tags such as `x86_64` (platform parsers split on at most two underscores) and accepts PEP 425 `abi3` wheels (`cp3X-abi3` when `X` is at most the host minor). An offline package that has only an sdist maps to `registry.offline_miss` (PR #118, `7e339dd`).
+- `xqua-eco-go` and `xqua-intel`: `go.sum` treats `//` as a comment only in the module and version fields, so a valid Base64 `h1:` digest that contains `//` still verifies. The Go intel parser accepts `type Name func(...)`, grouped type specs, and function literals instead of aborting the file with `syntax_error`. Parser id is `syn-3.0.10-js-v3-go-v2` (PR #118, `7e339dd`).
+- `xqua-eco-js` and `xqua-cli`: a nested JS subproject such as `website/package-lock.json` stays recorded for `--eco js` and for a cwd inside `website/` without flipping a Rust root to polyglot. A Go module with a sidecar `bun.lock` is still checked as Go. A lone `bun.lock` returns `js.lockfile_unsupported`. `--eco auto` is a supported CLI value (PR #118, `7e339dd`).
+- `xqua-eco-js` and root `xqua.toml`: `tsconfig.json` accepts comments and trailing commas, and `[[tasks]] website-build` builds the site (PR #118, `7e339dd`).
+
+### Changed
+
+- `README.md` and `website/public/index.html`: refresh the current version to `v0.6.2`.
+
+### Release Compatibility & Home Adoption
+
+Fully backward-compatible with existing `~/.xqua` homes. `INDEX_SCHEMA` remains `5`. Zero breaking changes. The parser id bump to `syn-3.0.10-js-v3-go-v2` rebuilds Go intel rows automatically. **Impact**: none. **Mitigation / Migration**: none required. **Rollback**: `xqua upgrade --version 0.6.1`.
+
 ## [0.6.1] - 2026-12-16
 
 ### Added
