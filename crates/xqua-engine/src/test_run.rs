@@ -1200,6 +1200,52 @@ fn execute_suite_traced(
     })
 }
 
+fn os_sandbox_rank(mode: SandboxMode) -> u8 {
+    match mode {
+        SandboxMode::Off => 0,
+        SandboxMode::Auto => 1,
+        SandboxMode::Require => 2,
+    }
+}
+
+fn map_test_sandbox(mode: SandboxMode) -> TestSandboxMode {
+    match mode {
+        SandboxMode::Off => TestSandboxMode::Off,
+        SandboxMode::Auto => TestSandboxMode::Auto,
+        SandboxMode::Require => TestSandboxMode::Require,
+    }
+}
+
+/// Resolve the sandbox that actually runs test binaries.
+///
+/// Non-gate `xqua test` honors an explicit CLI `--sandbox` override and
+/// otherwise keeps `[test].sandbox`. A gate keeps the sandbox passed in with
+/// the gate spec. A CLI override that is weaker than that spec is
+/// `gate.override_forbidden`. A stronger CLI override is ignored.
+pub(crate) fn resolve_test_execution_sandbox(
+    is_gate: bool,
+    sandbox_mode: SandboxMode,
+    sandbox_network: bool,
+    test_cfg: &xqua_home::TestConfig,
+    cli_override: Option<SandboxMode>,
+) -> Result<(TestSandboxMode, bool)> {
+    if is_gate {
+        if let Some(cli) = cli_override
+            && os_sandbox_rank(cli) < os_sandbox_rank(sandbox_mode)
+        {
+            return Err(Error::usage(
+                "gate.override_forbidden",
+                "a gate run never accepts a --sandbox weaker than the gate sandbox",
+            ));
+        }
+        return Ok((map_test_sandbox(sandbox_mode), sandbox_network));
+    }
+    if let Some(cli) = cli_override {
+        return Ok((map_test_sandbox(cli), test_cfg.network));
+    }
+    Ok((test_cfg.sandbox, test_cfg.network))
+}
+
 /// Run compiled test binaries (parallel by default) and doctests sequentially
 /// in Cargo order, with hermetic CAS/remote caching, impurity sensing, and
 /// flake quarantine.
@@ -1238,16 +1284,13 @@ pub(crate) fn run(
 
     let is_gate = plan.ctx.purpose == Purpose::Gate;
     let test_cfg = &plan.test_policy.config;
-    let (test_sandbox_mode, test_network) = if is_gate {
-        let sb = match sandbox_mode {
-            SandboxMode::Off => TestSandboxMode::Off,
-            SandboxMode::Auto => TestSandboxMode::Auto,
-            SandboxMode::Require => TestSandboxMode::Require,
-        };
-        (sb, sandbox_network)
-    } else {
-        (test_cfg.sandbox, test_cfg.network)
-    };
+    let (test_sandbox_mode, test_network) = resolve_test_execution_sandbox(
+        is_gate,
+        sandbox_mode,
+        sandbox_network,
+        test_cfg,
+        plan.args.sandbox_override(),
+    )?;
     let effective_rp_mode = if test_sandbox_mode == TestSandboxMode::Off {
         ReadPatchMode::Off
     } else if test_cfg.cache == TestCacheMode::Require
@@ -2888,6 +2931,65 @@ fn run_parallel_suites(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_gate_cli_sandbox_off_is_honored_and_gate_refuses_weakening() {
+        let cfg = xqua_home::TestConfig {
+            sandbox: TestSandboxMode::Require,
+            network: false,
+            ..xqua_home::TestConfig::default()
+        };
+        let (mode, network) = resolve_test_execution_sandbox(
+            false,
+            SandboxMode::Auto,
+            true,
+            &cfg,
+            Some(SandboxMode::Off),
+        )
+        .expect("dev off");
+        assert_eq!(mode, TestSandboxMode::Off);
+        assert!(!network);
+
+        let (mode, _) = resolve_test_execution_sandbox(
+            false,
+            SandboxMode::Auto,
+            true,
+            &cfg,
+            Some(SandboxMode::Require),
+        )
+        .expect("dev require");
+        assert_eq!(mode, TestSandboxMode::Require);
+
+        let (mode, _) = resolve_test_execution_sandbox(false, SandboxMode::Auto, true, &cfg, None)
+            .expect("dev config");
+        assert_eq!(mode, TestSandboxMode::Require);
+
+        let err = resolve_test_execution_sandbox(
+            true,
+            SandboxMode::Require,
+            false,
+            &cfg,
+            Some(SandboxMode::Off),
+        )
+        .expect_err("gate weaken");
+        assert_eq!(err.code, "gate.override_forbidden");
+
+        let (mode, network) =
+            resolve_test_execution_sandbox(true, SandboxMode::Require, false, &cfg, None)
+                .expect("gate spec");
+        assert_eq!(mode, TestSandboxMode::Require);
+        assert!(!network);
+
+        let (mode, _) = resolve_test_execution_sandbox(
+            true,
+            SandboxMode::Auto,
+            true,
+            &cfg,
+            Some(SandboxMode::Require),
+        )
+        .expect("gate ignores stronger override");
+        assert_eq!(mode, TestSandboxMode::Auto);
+    }
 
     #[test]
     fn test_parse_test_output() {

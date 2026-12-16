@@ -848,6 +848,9 @@ fn run_rust_bridge(
         if let Some(mode) = cli.read_patch {
             engine.set_read_patch(mode);
         }
+        if let Some(mode) = cli.sandbox {
+            engine.set_sandbox_override(mode);
+        }
         if engine.quarantine_list() || engine.quarantine_clear().is_some() {
             return run_quarantine_cmd(home, host, cli, &engine);
         }

@@ -1301,7 +1301,7 @@ fn virtual_path(name: &str, version: &str) -> String {
     format!("node_modules/.pnpm/{id}@{version}/node_modules/{name}")
 }
 
-fn default_tarball(name: &str, version: &str) -> String {
+pub(crate) fn default_tarball(name: &str, version: &str) -> String {
     let bare = name.rsplit('/').next().unwrap_or(name);
     format!("https://registry.npmjs.org/{name}/-/{bare}-{version}.tgz")
 }

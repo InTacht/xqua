@@ -719,3 +719,108 @@ snapshots:
         "fixture itself must stay YAML"
     );
 }
+
+#[test]
+fn bun_lock_v1_workspace_check_and_fetch() {
+    let dir = unique("js-bun");
+    let home = init_home(&dir);
+    let ws = dir.join("ws");
+    write(
+        &ws.join("package.json"),
+        r#"{"name":"demo","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#,
+    );
+    write(
+        &ws.join("packages/ui/package.json"),
+        r#"{"name":"@demo/ui","version":"0.1.0"}"#,
+    );
+    let tgz = make_tgz(&[
+        (
+            "package/package.json",
+            0o644,
+            br#"{"name":"left-pad","version":"1.0.0"}"#,
+        ),
+        ("package/index.js", 0o644, b"console.log(1)\n"),
+    ]);
+    let integrity = sri_sha512(&tgz);
+    let server = xqua_test_support::registry::RegistryServer::start(vec![]).expect("server");
+    let base = server.url();
+    for route in [
+        "/tarballs/scope-pkg-1.2.3.tgz",
+        "/tarballs/left-pad-1.0.0.tgz",
+    ] {
+        server.set_entry(xqua_test_support::registry::RegistryEntry::new(
+            route,
+            tgz.clone(),
+        ));
+    }
+    let scope_url = format!("{base}tarballs/scope-pkg-1.2.3.tgz");
+    let left_url = format!("{base}tarballs/left-pad-1.0.0.tgz");
+    let lock_text = format!(
+        r#"{{
+  "lockfileVersion": 1,
+  "workspaces": {{
+    "": {{
+      "name": "demo",
+      "version": "1.0.0",
+    }},
+    "packages/ui": {{
+      "name": "@demo/ui",
+      "version": "0.1.0",
+    }},
+  }},
+  "packages": {{
+    "@demo/ui": ["@demo/ui@workspace:packages/ui"],
+    "@scope/pkg": ["@scope/pkg@1.2.3", "{scope_url}", {{ "bin": {{ "scope-pkg": "bin/scope.js" }} }}, "{integrity}"],
+    "left-pad": ["left-pad@1.0.0", "{left_url}", {{ "bin": "./index.js" }}, "{integrity}"],
+  }},
+}}
+"#
+    );
+    write(&ws.join("bun.lock"), &lock_text);
+
+    let checked = xqua(&home, &ws, &["lock", "--check", "--json"]);
+    assert!(
+        checked.status.success(),
+        "bun lock check failed: {}\n{}",
+        String::from_utf8_lossy(&checked.stdout),
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let body = json_out(&checked);
+    assert_eq!(body["data"]["lockfile_version"], 1);
+    assert_eq!(body["data"]["ecosystem"], "js");
+    assert!(
+        body["data"]["path"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("bun.lock")
+    );
+
+    let fetched = xqua(&home, &ws, &["fetch", "--registry", &base, "--json"]);
+    assert!(
+        fetched.status.success(),
+        "bun fetch failed: {}\n{}",
+        String::from_utf8_lossy(&fetched.stdout),
+        String::from_utf8_lossy(&fetched.stderr)
+    );
+    assert!(
+        json_out(&fetched)["data"]["npm_downloaded"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+    assert!(!ws.join("node_modules").exists());
+
+    let before = fs::read(ws.join("bun.lock")).expect("bun bytes");
+    let rewritten = xqua(&home, &ws, &["lock"]);
+    assert!(
+        rewritten.status.success(),
+        "bun lock rewrite refused: {}\n{}",
+        String::from_utf8_lossy(&rewritten.stdout),
+        String::from_utf8_lossy(&rewritten.stderr)
+    );
+    assert_eq!(
+        fs::read(ws.join("bun.lock")).expect("bun bytes after"),
+        before,
+        "xqua lock rewrote bun.lock"
+    );
+}

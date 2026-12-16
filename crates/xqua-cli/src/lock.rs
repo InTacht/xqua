@@ -439,11 +439,18 @@ fn js_lock_prelude(
         .read(&lock_path)
         .map_err(|e| Error::from_io("lock.read", e))?;
     let sorted = xqua_eco_js::PackageLock::check_canonical(&bytes)?;
-    let pnpm = lock_path.file_name().and_then(|name| name.to_str()) == Some("pnpm-lock.yaml");
-    if !sorted && (pnpm || check) {
+    let lock_name = lock_path.file_name().and_then(|name| name.to_str());
+    let pnpm = lock_name == Some("pnpm-lock.yaml");
+    let bun = lock_name == Some("bun.lock");
+    if !sorted && (pnpm || bun || check) {
         let message = if pnpm {
             format!(
                 "{} is not in canonical form; xqua lock does not rewrite pnpm-lock.yaml",
+                lock_path.display()
+            )
+        } else if bun {
+            format!(
+                "{} is not in canonical form; xqua lock does not rewrite bun.lock",
                 lock_path.display()
             )
         } else {
@@ -454,7 +461,7 @@ fn js_lock_prelude(
         };
         return Err(Error::operational("js.lock_invalid", message));
     }
-    if !check && !sorted {
+    if !check && !sorted && !pnpm && !bun {
         let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
             Error::operational("js.lock_invalid", format!("package-lock.json: {e}"))
         })?;
