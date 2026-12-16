@@ -189,6 +189,7 @@ Canonical JSON (`canonical_json`) encodes UTF-8 with lexicographically sorted ke
 | `xqua/prove-crash/v1` | 16 | Minimized fuzz crash artifact identifier (`crash_id`) |
 | `xqua/prove-sim-trace/v1` | 16 | Fallback DST stdout/stderr trace digest when `XQUA_SIM_TRACE_OUT` is absent |
 | `xqua/prove-failure-sig/v1` | 16 | Normalized panic/assertion failure signature for `ddmin` crash shrinking |
+| `xqua/bridge-ws/v1` | 64 | Bridge workspace key (`bridge-workspaces/<ws_key>`, GC root `bridge-ws-<ws_key>`) |
 
 `session_id` is 16 OS-random bytes encoded as 32 lowercase hex characters.
 
@@ -202,6 +203,7 @@ Contended blocking waits (`lock_with`) block in the kernel (on a duplicate file 
 | --- | --- | --- |
 | `10` | `<home>/.migrate.lock` | Home initialization and v1-to-v2 migration |
 | `15` | `registry/locks/crate/<name>-<version>.lock` | Single crate download, checksum verify, extraction, and staging cleanup |
+| `17` | `bridge-workspaces/locks/<ws_key>.lock` | Per-workspace bridge materialize and exec (`xqua remote bridge`). `xqua clean --all` try-locks one workspace at a time and drops the guard before the next |
 | `18` | `prove/locks/<ws_key>.lock` | Per-workspace `xqua prove` corpus, crash index, formal index, and CAS GC root commits |
 | `19` | `build/shared/turnstile.lock` | Shared output store turnstile (queues new runs during forced shared GC) |
 | `20` | `state/roots.lock` | GC root registration/release (`Exclusive`), GC turnstile (`Exclusive`), and fetch publish entry gate (`Shared`) |
@@ -237,10 +239,12 @@ Additional rules:
   - Home migration: `(10, 80, 90)`
   - Native engine run: `(19s)` -> `(20)` released -> `(21s, 23s)` -> release `19` -> `(26x)` -> per unit `(28, 35)` then `(28, 50, 60)` -> optional test coordinator `(37)` -> release `26, 23, 21` -> seal `(80, 90)`
   - `xqua prove` corpus/formal root commit: `(18x, 50, 60)` -> `(18x, 20x)` -> release `18x` -> seal `(80, 90)`
+  - Bridge workspace materialize and exec: `(17x -> 50 -> 60)` for CAS blob and tree writes, then `(17x -> 20x)` for `Cas::retain_trees` under GC root `bridge-ws-<ws_key>`. Spawned target processes start with an empty rank stack and do not inherit the rank-17 fd. `xqua clean --all` drops each rank-17 guard before `cas.release` and before the next workspace.
   - Journal commit (`Journal::commit`) and readers: take no ranked lock.
 - **Unranked try-only locks**:
   - Shared-store unit claim locks (`build/shared/claims/<pre>.lock`): unranked, `try_lock` only, inherited by the unit's supervisor process group.
   - Daemon locks (`run/xquad.instance.lock` and `run/xquad.lock`): unranked, `try_lock` only, always taken in `(instance, liveness)` order by `xquad`. Probes take only `run/xquad.lock` shared with a single `try_lock`.
+  - Bridge daemon locks (`run/bridge.instance.lock` and `run/bridge.lock`): unranked, `try_lock` only, taken in `(instance, liveness)` order by `xqua server --bridge`. A second daemon exits while the instance lock is held. Bootstrap reads `<home>/run/bridge.state.json` (`0600`) when that lock is already live.
 
 ## Scheduler Daemon (`xquad`)
 
@@ -260,6 +264,7 @@ Additional rules:
 - **RBAC, bind safety & LRU eviction**: Non-loopback `xqua server --listen` binds without `--write-token-env` and without `--read-only` refuse startup (`server.insecure_bind`). Bearer tokens are compared via constant-time BLAKE3 + `ring::constant_time::verify_slices_are_equal`, separating read-only pull tokens from read-write push tokens. Storage uses a lock-free sharded `ObjectStore` (`v1/{blobs,trees,records,shared,tmp}`) with `StorageIndex` referencer-first LRU eviction (`shared -> records -> trees -> blobs`) that skips objects pinned by `inflight_reads`.
 - **Lazy startup & 2-fsync warm no-op preservation**: Remote clients connect lazily on cache miss or push; warm local no-op builds issue zero network requests and preserve the 2-fsync budget.
 - **Opt-in remote execution (`exec-v1`, `xqua server --exec` / `xqua remote exec`)**: Executes offloaded commands over HTTP/HTTPS (`file://`, `s3://`, `ssh://`, and `--stdio` fail closed) inside isolated `v1/exec-tmp/<pid>-<nonce>` workspaces using `xqua_os::ProcessTree` with `network = false`, Landlock (`--exec-sandbox require` default, requiring ABI >= 4), and `seccomp-trace-v1` `ReadPatch`, separating `read_token < write_token < exec_token` (`--exec` on non-loopback or alongside read/write tokens requires `--exec-token-env`), capping workspace/stream/concurrency/timeout budgets, and BLAKE3-verifying stdout, stderr, and declared `--out` files before local writes (`ceiling: exec-v1 responses are transport-authenticated and CAS-hash-verified but not producer-signed, revisit: Wave 3c/Wave 4 attested remote records`).
+- **Local WSL bridge (`bridge-v1`, `xqua server --bridge` / `xqua remote bridge`)**: Single-user `AF_VSOCK` (Linux) or `AF_HYPERV` (Windows) daemon bound to the target `Home`, its native `Cas`, and `<home>/bridge-workspaces/<ws_key>/`. Framing matches `--stdio`: one UTF-8 JSON header line (`<= 65_536` bytes, no floats) plus `payload_len` raw bytes. `hello` checks a 256-bit nonce with `xqua/token-cmp/v1` before any CAS or filesystem op. The client hashes the source tree locally (`xqua/blob/v1`, `xqua/tree/v1`, workspace id `xqua/bridge-ws/v1`), sends only missing blobs, and `materialize` updates `<ws_key>/work/` with copy/reflink writes (never hardlinks into `cas/blobs`). `exec` streams stdout and stderr live. `xqua server --bridge-stdio` is the same protocol over a pipe when vsock is unavailable. Manual `--bridge` prints `{"v":1,"port":P,"pid":N,"transport":"vsock"}` and never prints the nonce. `--bridge --bootstrap` prints the unified readiness line including `daemon_version` and `nonce`, then exits. Workspace key: `hex(hash("xqua/bridge-ws/v1", [host_os, distro_or_empty, canonical_source_root]))`. GC root: `state/roots/bridge-ws-<ws_key>`.
 
 ## Shipped Ecosystems
 

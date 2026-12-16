@@ -2,8 +2,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{self, Write},
+    io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
+    process::{ChildStdin, ChildStdout},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -12,13 +13,17 @@ use std::{
 };
 
 use clap::{Args, Subcommand};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use xqua_build::{
     ProcessOutcome, RemoteActionStore, RemoteObjKind, RemoteObjRef, ResultRecord, store_result,
 };
 use xqua_cas::{
     BlobKey, Cas, TreeHash, canonical_json,
-    hash::{DOMAIN_BLOB, DOMAIN_TREE, hash_bytes, hex_encode, is_hex64},
+    hash::{
+        DOMAIN_BLOB, DOMAIN_BRIDGE_WS, DOMAIN_TREE, hash, hash_bytes, hex_encode, hex_trunc,
+        is_hex64,
+    },
     validate_tree_entry_path, validate_tree_manifest,
 };
 use xqua_engine::{
@@ -27,7 +32,7 @@ use xqua_engine::{
 };
 use xqua_git::Git;
 use xqua_home::{Config, Home, RemoteMode};
-use xqua_os::{Error, Host, Result, atomic_write_mode};
+use xqua_os::{Error, FileMode, Host, Result, atomic_write, atomic_write_mode};
 use xqua_remote::{
     ClientConfig, DEFAULT_EXEC_TIMEOUT_SECS, ExecReadPatchMode, ExecRequest, ExecSandboxMode,
     MAX_BATCH_KEYS, MAX_EXEC_ARGV, MAX_EXEC_ARGV_BYTES, MAX_EXEC_ENV_BYTES, MAX_EXEC_ENV_VARS,
@@ -45,6 +50,85 @@ pub struct RemoteArgs {
     /// Subcommand.
     #[command(subcommand)]
     pub cmd: RemoteCmd,
+}
+
+/// `xqua remote bridge` arguments.
+#[derive(Args, Debug)]
+pub struct BridgeArgs {
+    /// Target OS (`auto`, `wsl`, or `windows`).
+    #[arg(long, default_value = "auto", value_name = "TARGET")]
+    pub target: String,
+    /// WSL distribution name. Refused with `--target windows`.
+    #[arg(long, value_name = "NAME")]
+    pub distro: Option<String>,
+    /// Transport (`auto`, `vsock`, or `stdio`).
+    #[arg(long, default_value = "auto", value_name = "TRANSPORT")]
+    pub transport: String,
+    /// Relative output path to pull back after the command exits.
+    #[arg(long = "out", value_name = "PATH")]
+    pub out: Vec<String>,
+    /// Environment variable forwarded to the target command (`KEY=VAL`).
+    #[arg(long = "env", value_name = "KEY=VAL")]
+    pub env: Vec<String>,
+    /// Target command timeout in seconds (`1..=3600`, default 600).
+    #[arg(long, value_name = "SECS")]
+    pub timeout: Option<u64>,
+    /// Rank-17 workspace lock wait in seconds (default 120).
+    #[arg(long = "lock-timeout", value_name = "SECS")]
+    pub lock_timeout: Option<u64>,
+    /// Delete untracked target files that collide with the snapshot.
+    #[arg(long)]
+    pub clean: bool,
+    /// Print bridge daemon status and do not run a command.
+    #[arg(long)]
+    pub status: bool,
+    /// Stop the bridge daemon and reclaim unlocked bridge workspaces.
+    #[arg(long)]
+    pub stop: bool,
+    /// Print the JSON envelope instead of streaming raw stdout and stderr.
+    #[arg(long)]
+    pub json: bool,
+    /// Command and arguments to run on the target after `--`.
+    #[arg(last = true, allow_hyphen_values = true, value_name = "CMD")]
+    pub cmd: Vec<String>,
+}
+
+/// Shared flags for `xqua remote wsl` and `xqua remote win`.
+#[derive(Args, Debug)]
+pub struct BridgeShortcutArgs {
+    /// WSL distribution name. Refused by `xqua remote win`.
+    #[arg(long, value_name = "NAME")]
+    pub distro: Option<String>,
+    /// Transport (`auto`, `vsock`, or `stdio`).
+    #[arg(long, default_value = "auto", value_name = "TRANSPORT")]
+    pub transport: String,
+    /// Relative output path to pull back after the command exits.
+    #[arg(long = "out", value_name = "PATH")]
+    pub out: Vec<String>,
+    /// Environment variable forwarded to the target command (`KEY=VAL`).
+    #[arg(long = "env", value_name = "KEY=VAL")]
+    pub env: Vec<String>,
+    /// Target command timeout in seconds (`1..=3600`, default 600).
+    #[arg(long, value_name = "SECS")]
+    pub timeout: Option<u64>,
+    /// Rank-17 workspace lock wait in seconds (default 120).
+    #[arg(long = "lock-timeout", value_name = "SECS")]
+    pub lock_timeout: Option<u64>,
+    /// Delete untracked target files that collide with the snapshot.
+    #[arg(long)]
+    pub clean: bool,
+    /// Print bridge daemon status and do not run a command.
+    #[arg(long)]
+    pub status: bool,
+    /// Stop the bridge daemon and reclaim unlocked bridge workspaces.
+    #[arg(long)]
+    pub stop: bool,
+    /// Print the JSON envelope instead of streaming raw stdout and stderr.
+    #[arg(long)]
+    pub json: bool,
+    /// Command and arguments to run on the target after `--`.
+    #[arg(last = true, allow_hyphen_values = true, value_name = "CMD")]
+    pub cmd: Vec<String>,
 }
 
 /// `xqua remote` subcommands.
@@ -129,6 +213,12 @@ pub enum RemoteCmd {
         )]
         cmd: Vec<String>,
     },
+    /// Sync the current workspace into local WSL or Windows and run a command.
+    Bridge(BridgeArgs),
+    /// Run a command in local WSL (`--target wsl`).
+    Wsl(BridgeShortcutArgs),
+    /// Run a command on the Windows host (`--target windows`).
+    Win(BridgeShortcutArgs),
 }
 
 /// Outcome of `xqua remote`.
@@ -150,6 +240,9 @@ impl RemoteArgs {
             RemoteCmd::Push { .. } => "remote.push",
             RemoteCmd::Pull { .. } => "remote.pull",
             RemoteCmd::Exec { .. } => "remote.exec",
+            RemoteCmd::Bridge(_) => "remote.bridge",
+            RemoteCmd::Wsl(_) => "remote.wsl",
+            RemoteCmd::Win(_) => "remote.win",
         }
     }
 
@@ -161,6 +254,8 @@ impl RemoteArgs {
             | RemoteCmd::Push { json, .. }
             | RemoteCmd::Pull { json, .. }
             | RemoteCmd::Exec { json, .. } => *json,
+            RemoteCmd::Bridge(args) => args.json,
+            RemoteCmd::Wsl(args) | RemoteCmd::Win(args) => args.json,
         }
     }
 }
@@ -810,6 +905,19 @@ pub fn run(home: &Home, host: &Host<'_>, args: &RemoteArgs) -> Result<RemoteResu
             cmd,
         } => run_exec(
             home, host, &cwd, &resolved, out, *timeout, sandbox, read_patch, env, *json, cmd,
+        ),
+        RemoteCmd::Bridge(args) => run_bridge(home, host, &cwd, BridgeRequest::from_bridge(args)),
+        RemoteCmd::Wsl(args) => run_bridge(
+            home,
+            host,
+            &cwd,
+            BridgeRequest::from_shortcut(BridgePin::Wsl, args),
+        ),
+        RemoteCmd::Win(args) => run_bridge(
+            home,
+            host,
+            &cwd,
+            BridgeRequest::from_shortcut(BridgePin::Windows, args),
         ),
     }
 }
@@ -2389,6 +2497,1436 @@ fn parse_tree_file_blobs(tree_bytes: &[u8], file_only: bool) -> Result<Vec<BlobK
         }
     }
     Ok(blobs)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BridgePin {
+    Wsl,
+    Windows,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TargetChoice {
+    Auto,
+    Wsl,
+    Windows,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BridgeTransport {
+    Auto,
+    Vsock,
+    Stdio,
+}
+
+struct BridgeRequest {
+    bad_target: Option<String>,
+    choice: TargetChoice,
+    distro: Option<String>,
+    transport: String,
+    out: Vec<String>,
+    env: Vec<String>,
+    timeout: Option<u64>,
+    lock_timeout: Option<u64>,
+    clean: bool,
+    status: bool,
+    stop: bool,
+    json: bool,
+    cmd: Vec<String>,
+}
+
+impl BridgeRequest {
+    fn from_bridge(args: &BridgeArgs) -> Self {
+        let bad_target = match args.target.as_str() {
+            "auto" | "wsl" | "windows" => None,
+            _ => Some(args.target.clone()),
+        };
+        let choice = match args.target.as_str() {
+            "wsl" => TargetChoice::Wsl,
+            "windows" => TargetChoice::Windows,
+            _ => TargetChoice::Auto,
+        };
+        Self {
+            bad_target,
+            choice,
+            distro: args.distro.clone(),
+            transport: args.transport.clone(),
+            out: args.out.clone(),
+            env: args.env.clone(),
+            timeout: args.timeout,
+            lock_timeout: args.lock_timeout,
+            clean: args.clean,
+            status: args.status,
+            stop: args.stop,
+            json: args.json,
+            cmd: args.cmd.clone(),
+        }
+    }
+
+    fn from_shortcut(pin: BridgePin, args: &BridgeShortcutArgs) -> Self {
+        Self {
+            bad_target: None,
+            choice: match pin {
+                BridgePin::Wsl => TargetChoice::Wsl,
+                BridgePin::Windows => TargetChoice::Windows,
+            },
+            distro: args.distro.clone(),
+            transport: args.transport.clone(),
+            out: args.out.clone(),
+            env: args.env.clone(),
+            timeout: args.timeout,
+            lock_timeout: args.lock_timeout,
+            clean: args.clean,
+            status: args.status,
+            stop: args.stop,
+            json: args.json,
+            cmd: args.cmd.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum BridgeDest {
+    Wsl { distro: Option<String> },
+    Windows,
+}
+
+impl BridgeDest {
+    fn label(&self) -> &'static str {
+        match self {
+            BridgeDest::Wsl { .. } => "wsl",
+            BridgeDest::Windows => "windows",
+        }
+    }
+
+    fn distro(&self) -> Option<&str> {
+        match self {
+            BridgeDest::Wsl { distro } => distro.as_deref(),
+            BridgeDest::Windows => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BridgeCache {
+    v: u32,
+    target: String,
+    #[serde(default)]
+    distro: Option<String>,
+    vm_id: String,
+    port: u32,
+    pid: u32,
+    daemon_version: String,
+    nonce: String,
+}
+
+fn run_bridge(
+    home: &Home,
+    host: &Host<'_>,
+    cwd: &Path,
+    request: BridgeRequest,
+) -> Result<RemoteResult> {
+    if let Some(target) = &request.bad_target {
+        return Err(Error::usage(
+            "bridge.bad_args",
+            format!("invalid --target {target:?}; expected auto, wsl, or windows"),
+        ));
+    }
+    let transport = parse_bridge_transport(&request.transport)?;
+    if request.status && request.stop {
+        return Err(Error::usage(
+            "bridge.bad_args",
+            "--status cannot be combined with --stop",
+        ));
+    }
+    if (request.status || request.stop) && !request.cmd.is_empty() {
+        return Err(Error::usage(
+            "bridge.bad_args",
+            "--status and --stop cannot be combined with a command",
+        ));
+    }
+    if !request.status && !request.stop && (request.cmd.is_empty() || request.cmd[0].is_empty()) {
+        return Err(Error::usage(
+            "bridge.bad_args",
+            "command is required unless --status or --stop is set",
+        ));
+    }
+    if let Some(timeout) = request.timeout
+        && !(1..=3600).contains(&timeout)
+    {
+        return Err(Error::usage(
+            "bridge.bad_args",
+            format!("--timeout {timeout} must be between 1 and 3600"),
+        ));
+    }
+    let dest = resolve_bridge_dest(request.choice, request.distro.clone())?;
+    if request.status {
+        return bridge_status(home, host, &dest, transport);
+    }
+    if request.stop {
+        return bridge_stop(home, host, &dest, transport);
+    }
+    validate_bridge_command(&request)?;
+    let canonical = host
+        .fs
+        .canonicalize(cwd)
+        .map_err(|err| Error::from_io("bridge.snapshot", err))?;
+    let origin = canonical
+        .to_str()
+        .ok_or_else(|| Error::usage("bridge.bad_args", "workspace path is not valid UTF-8"))?;
+    let ws_key = bridge_ws_key(&dest, origin);
+    let mut opened = open_bridge_session(home, host, &dest, transport)?;
+    let lock_timeout = request.lock_timeout.unwrap_or(120);
+    let snapshot = bridge_snapshot(
+        home,
+        host,
+        cwd,
+        &mut opened.client,
+        &ws_key,
+        origin,
+        request.clean,
+        lock_timeout,
+    )?;
+    let spec = xqua_remote::bridge::BridgeExecSpec {
+        ws_key: ws_key.clone(),
+        argv: request.cmd.clone(),
+        env: bridge_env_map(&request.env)?,
+        rel_cwd: ".".to_string(),
+        timeout_secs: request
+            .timeout
+            .unwrap_or(xqua_remote::bridge::DEFAULT_BRIDGE_EXEC_TIMEOUT_SECS),
+        lock_timeout_secs: lock_timeout,
+        outputs: request.out.clone(),
+    };
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let capture = request.json;
+    let result = opened.client.exec_streaming(
+        &spec,
+        &mut |bytes| {
+            if capture {
+                stdout_buf.extend_from_slice(bytes);
+            } else {
+                let mut out = io::stdout().lock();
+                let _ = out.write_all(bytes);
+                let _ = out.flush();
+            }
+            Ok(())
+        },
+        &mut |bytes| {
+            if capture {
+                stderr_buf.extend_from_slice(bytes);
+            } else {
+                let mut err = io::stderr().lock();
+                let _ = err.write_all(bytes);
+                let _ = err.flush();
+            }
+            Ok(())
+        },
+    )?;
+    let outputs_written =
+        pull_bridge_outputs(home, host, cwd, &mut opened.client, &result.outputs)?;
+    let data = json!({
+        "target": dest.label(),
+        "distro": dest.distro(),
+        "transport": opened.transport,
+        "rebootstrap": opened.rebootstrap,
+        "ws_key": ws_key,
+        "tree_hash": snapshot.tree_hash,
+        "exit_code": result.exit_code,
+        "outputs_written": outputs_written,
+        "blobs_uploaded": snapshot.blobs_uploaded,
+        "blobs_skipped": snapshot.blobs_skipped,
+        "bytes_up": snapshot.bytes_up,
+        "stdout": String::from_utf8_lossy(&stdout_buf),
+        "stderr": String::from_utf8_lossy(&stderr_buf),
+    });
+    let human = format!(
+        "bridge target={} exit={} outputs={} blobs_up={} blobs_skipped={}",
+        dest.label(),
+        result.exit_code,
+        outputs_written,
+        snapshot.blobs_uploaded,
+        snapshot.blobs_skipped
+    );
+    Ok(RemoteResult::Exit {
+        data,
+        human,
+        exit: result.exit_code,
+    })
+}
+
+fn parse_bridge_transport(text: &str) -> Result<BridgeTransport> {
+    match text {
+        "auto" => Ok(BridgeTransport::Auto),
+        "vsock" => Ok(BridgeTransport::Vsock),
+        "stdio" => Ok(BridgeTransport::Stdio),
+        _ => Err(Error::usage(
+            "bridge.bad_args",
+            format!("invalid --transport {text:?}; expected auto, vsock, or stdio"),
+        )),
+    }
+}
+
+fn resolve_bridge_dest(choice: TargetChoice, distro: Option<String>) -> Result<BridgeDest> {
+    match choice {
+        TargetChoice::Auto if cfg!(windows) => Ok(BridgeDest::Wsl { distro }),
+        TargetChoice::Auto if cfg!(target_os = "linux") && wsl_interop_present() => {
+            if distro.is_some() {
+                return Err(Error::usage(
+                    "bridge.bad_args",
+                    "--distro cannot be combined with --target windows",
+                ));
+            }
+            Ok(BridgeDest::Windows)
+        }
+        TargetChoice::Wsl if cfg!(windows) || bridge_loopback().is_some() => {
+            Ok(BridgeDest::Wsl { distro })
+        }
+        TargetChoice::Windows if distro.is_some() => Err(Error::usage(
+            "bridge.bad_args",
+            "--distro cannot be combined with --target windows",
+        )),
+        TargetChoice::Windows if cfg!(target_os = "linux") && wsl_interop_present() => {
+            Ok(BridgeDest::Windows)
+        }
+        TargetChoice::Wsl => Err(Error::operational(
+            "bridge.unsupported_host",
+            "--target wsl requires a Windows host",
+        )),
+        TargetChoice::Windows | TargetChoice::Auto => Err(Error::operational(
+            "bridge.unsupported_host",
+            "bridge requires Windows targeting WSL2, or WSL2 targeting Windows",
+        )),
+    }
+}
+
+fn wsl_interop_present() -> bool {
+    if std::env::var_os("WSL_DISTRO_NAME").is_some() || std::env::var_os("WSL_INTEROP").is_some() {
+        return true;
+    }
+    let dir = Path::new("/proc/sys/fs/binfmt_misc");
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("WSLInterop")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn validate_bridge_command(request: &BridgeRequest) -> Result<()> {
+    if request.cmd.len() > MAX_EXEC_ARGV || request.cmd.iter().any(|arg| arg.is_empty()) {
+        return Err(Error::operational(
+            "bridge.limit_exceeded",
+            format!("command must have 1..={MAX_EXEC_ARGV} non-empty arguments"),
+        ));
+    }
+    let mut argv_bytes = 0usize;
+    for arg in &request.cmd {
+        if arg.contains('\0') {
+            return Err(Error::usage(
+                "bridge.bad_args",
+                "command argument contains NUL byte",
+            ));
+        }
+        argv_bytes = argv_bytes.saturating_add(arg.len());
+        if argv_bytes > MAX_EXEC_ARGV_BYTES {
+            return Err(Error::operational(
+                "bridge.limit_exceeded",
+                "command arguments exceed 64 KiB cap",
+            ));
+        }
+    }
+    if request.out.len() > MAX_EXEC_OUTPUTS {
+        return Err(Error::operational(
+            "bridge.limit_exceeded",
+            format!("--out exceeds {MAX_EXEC_OUTPUTS} paths"),
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for out in &request.out {
+        validate_tree_entry_path(out).map_err(|why| {
+            Error::invariant(
+                "bridge.path_escape",
+                format!("invalid --out {out:?}: {why}"),
+            )
+        })?;
+        if !seen.insert(out.clone()) {
+            return Err(Error::usage(
+                "bridge.bad_args",
+                format!("duplicate --out {out:?}"),
+            ));
+        }
+    }
+    if request.env.len() > MAX_EXEC_ENV_VARS {
+        return Err(Error::operational(
+            "bridge.limit_exceeded",
+            format!("--env exceeds {MAX_EXEC_ENV_VARS} variables"),
+        ));
+    }
+    Ok(())
+}
+
+fn bridge_env_map(pairs: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut env = BTreeMap::new();
+    let mut env_bytes = 0usize;
+    for pair in pairs {
+        let Some((key, val)) = pair.split_once('=') else {
+            return Err(Error::usage(
+                "bridge.bad_args",
+                format!("invalid --env {pair:?}; expected KEY=VAL"),
+            ));
+        };
+        validate_exec_env_pair(key, val)
+            .map_err(|err| Error::usage("bridge.bad_args", err.message))?;
+        env_bytes = env_bytes
+            .saturating_add(key.len())
+            .saturating_add(val.len());
+        if env_bytes > MAX_EXEC_ENV_BYTES {
+            return Err(Error::operational(
+                "bridge.limit_exceeded",
+                "--env exceeds 64 KiB byte cap",
+            ));
+        }
+        env.insert(key.to_string(), val.to_string());
+    }
+    Ok(env)
+}
+
+fn bridge_ws_key(dest: &BridgeDest, origin: &str) -> String {
+    let (os_name, distro) = match dest {
+        BridgeDest::Wsl { distro } => ("linux", distro.as_deref().unwrap_or("")),
+        BridgeDest::Windows => ("windows", ""),
+    };
+    hex_encode(&hash(
+        DOMAIN_BRIDGE_WS,
+        &[os_name.as_bytes(), distro.as_bytes(), origin.as_bytes()],
+    ))
+}
+
+fn bridge_cache_path(home: &Home, dest: &BridgeDest) -> PathBuf {
+    let name = match dest {
+        BridgeDest::Windows => "bridge-windows.json".to_string(),
+        BridgeDest::Wsl { distro: None } => "bridge-wsl-default.json".to_string(),
+        BridgeDest::Wsl { distro: Some(name) } => {
+            let digest = hex_trunc(&hash(DOMAIN_BRIDGE_WS, &[name.as_bytes()]), 8);
+            format!("bridge-wsl-{digest}.json")
+        }
+    };
+    home.path("state").join(name)
+}
+
+fn load_bridge_cache(host: &Host<'_>, path: &Path) -> Option<BridgeCache> {
+    let bytes = host.fs.read(path).ok()?;
+    let cache: BridgeCache = serde_json::from_slice(&bytes).ok()?;
+    if cache.v != 1 || cache.port == 0 || cache.nonce.len() != 64 {
+        None
+    } else {
+        Some(cache)
+    }
+}
+
+fn write_bridge_cache(
+    host: &Host<'_>,
+    home: &Home,
+    path: &Path,
+    cache: &BridgeCache,
+) -> Result<()> {
+    let mut bytes = serde_json::to_vec(cache).expect("encode bridge cache");
+    bytes.push(b'\n');
+    atomic_write(host.fs, &home.cas_tmp(), path, &bytes, FileMode::Private)
+        .map_err(|err| Error::from_io("bridge.state_write", err))
+}
+
+fn bridge_status(
+    home: &Home,
+    host: &Host<'_>,
+    dest: &BridgeDest,
+    transport: BridgeTransport,
+) -> Result<RemoteResult> {
+    if transport == BridgeTransport::Stdio {
+        let data = json!({
+            "running": false,
+            "target": dest.label(),
+            "transport": "stdio",
+        });
+        return Ok(RemoteResult::Output(Output::new(
+            data,
+            format!(
+                "bridge target={} running=false transport=stdio",
+                dest.label()
+            ),
+        )));
+    }
+    let path = bridge_cache_path(home, dest);
+    let running = load_bridge_cache(host, &path).and_then(|cache| {
+        let mut client = dial_bridge(dest, &cache).ok()?;
+        let status = client.session_status().ok()?;
+        Some((cache, status))
+    });
+    let data = match running {
+        Some((cache, status)) => json!({
+            "running": true,
+            "target": dest.label(),
+            "transport": "vsock",
+            "port": cache.port,
+            "pid": cache.pid,
+            "daemon_version": status.server_version,
+            "active_conns": status.active_conns,
+            "active_execs": status.active_execs,
+            "idle_timeout_secs": xqua_remote::bridge::DEFAULT_BRIDGE_IDLE_TIMEOUT_SECS,
+        }),
+        None => json!({
+            "running": false,
+            "target": dest.label(),
+            "transport": "vsock",
+        }),
+    };
+    let human = format!(
+        "bridge target={} running={} transport={}",
+        dest.label(),
+        data.get("running")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        data.get("transport")
+            .and_then(|v| v.as_str())
+            .unwrap_or("vsock")
+    );
+    Ok(RemoteResult::Output(Output::new(data, human)))
+}
+
+fn bridge_stop(
+    home: &Home,
+    host: &Host<'_>,
+    dest: &BridgeDest,
+    transport: BridgeTransport,
+) -> Result<RemoteResult> {
+    let path = bridge_cache_path(home, dest);
+    if transport != BridgeTransport::Stdio
+        && let Some(cache) = load_bridge_cache(host, &path)
+        && let Ok(mut client) = dial_bridge(dest, &cache)
+    {
+        client.shutdown(false, true)?;
+    }
+    if host.fs.metadata(&path).is_ok() {
+        host.fs
+            .remove_file(&path)
+            .map_err(|err| Error::from_io("bridge.state_write", err))?;
+    }
+    Ok(RemoteResult::Output(Output::new(
+        json!({
+            "running": false,
+            "target": dest.label(),
+            "stopped": true,
+        }),
+        format!("bridge target={} stopped", dest.label()),
+    )))
+}
+
+struct StdioBridge {
+    client: xqua_remote::bridge::BridgeClient<BufReader<ChildStdout>, ChildStdin>,
+    child: xqua_os::PipedChild,
+}
+
+impl Drop for StdioBridge {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+enum LiveBridge {
+    Vsock(xqua_remote::bridge::BridgeClient<BufReader<xqua_os::VsockStream>, xqua_os::VsockStream>),
+    Stdio(StdioBridge),
+}
+
+impl LiveBridge {
+    fn exec_streaming(
+        &mut self,
+        spec: &xqua_remote::bridge::BridgeExecSpec,
+        on_stdout: &mut dyn FnMut(&[u8]) -> Result<()>,
+        on_stderr: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<xqua_remote::bridge::BridgeExecOutcome> {
+        match self {
+            Self::Vsock(client) => client.exec_streaming(spec, on_stdout, on_stderr),
+            Self::Stdio(stdio) => stdio.client.exec_streaming(spec, on_stdout, on_stderr),
+        }
+    }
+
+    fn session_status(&mut self) -> Result<xqua_remote::bridge::BridgeResponse> {
+        match self {
+            Self::Vsock(client) => client.session_status(),
+            Self::Stdio(stdio) => stdio.client.session_status(),
+        }
+    }
+
+    fn shutdown(
+        &mut self,
+        if_idle: bool,
+        reclaim_workspaces: bool,
+    ) -> Result<xqua_remote::bridge::BridgeResponse> {
+        match self {
+            Self::Vsock(client) => client.shutdown(if_idle, reclaim_workspaces),
+            Self::Stdio(stdio) => stdio.client.shutdown(if_idle, reclaim_workspaces),
+        }
+    }
+
+    fn has_blobs(&mut self, keys: &[String]) -> Result<Vec<String>> {
+        match self {
+            Self::Vsock(client) => client.has_blobs(keys),
+            Self::Stdio(stdio) => stdio.client.has_blobs(keys),
+        }
+    }
+
+    fn put_blob(&mut self, key: &str, bytes: &[u8]) -> Result<()> {
+        match self {
+            Self::Vsock(client) => client.put_blob(key, bytes),
+            Self::Stdio(stdio) => stdio.client.put_blob(key, bytes),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn materialize(
+        &mut self,
+        ws_key: &str,
+        tree_hash: &str,
+        origin: &str,
+        manifest: &[u8],
+        lock_timeout_secs: u64,
+        clean: bool,
+    ) -> Result<()> {
+        match self {
+            Self::Vsock(client) => materialize_request(
+                client,
+                ws_key,
+                tree_hash,
+                origin,
+                manifest,
+                lock_timeout_secs,
+                clean,
+            ),
+            Self::Stdio(stdio) => materialize_request(
+                &mut stdio.client,
+                ws_key,
+                tree_hash,
+                origin,
+                manifest,
+                lock_timeout_secs,
+                clean,
+            ),
+        }
+    }
+
+    fn get_blob(&mut self, key: &str) -> Result<Option<Vec<u8>>> {
+        match self {
+            Self::Vsock(client) => client.get_blob(key),
+            Self::Stdio(stdio) => stdio.client.get_blob(key),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn materialize_request<R: BufRead, W: Write>(
+    client: &mut xqua_remote::bridge::BridgeClient<R, W>,
+    ws_key: &str,
+    tree_hash: &str,
+    origin: &str,
+    manifest: &[u8],
+    lock_timeout_secs: u64,
+    clean: bool,
+) -> Result<()> {
+    client.materialize(
+        ws_key,
+        tree_hash,
+        origin,
+        manifest,
+        lock_timeout_secs,
+        clean,
+    )
+}
+
+struct OpenedBridge {
+    client: LiveBridge,
+    transport: &'static str,
+    rebootstrap: bool,
+}
+
+fn open_bridge_session(
+    home: &Home,
+    host: &Host<'_>,
+    dest: &BridgeDest,
+    transport: BridgeTransport,
+) -> Result<OpenedBridge> {
+    if transport == BridgeTransport::Stdio {
+        return Ok(OpenedBridge {
+            client: spawn_stdio_client(dest)?,
+            transport: "stdio",
+            rebootstrap: false,
+        });
+    }
+    let vm_id = match query_vm_id(dest) {
+        Ok(vm_id) => vm_id,
+        Err(err)
+            if transport == BridgeTransport::Auto && err.code == "bridge.vm_id_unavailable" =>
+        {
+            return Ok(OpenedBridge {
+                client: spawn_stdio_client(dest)?,
+                transport: "stdio",
+                rebootstrap: false,
+            });
+        }
+        Err(err) => return Err(err),
+    };
+    let path = bridge_cache_path(home, dest);
+    let cached = load_bridge_cache(host, &path);
+    let version = env!("CARGO_PKG_VERSION");
+    let fresh = cached.as_ref().is_some_and(|cache| {
+        cache.vm_id == vm_id && cache.daemon_version == version && cache.target == dest.label()
+    });
+    if fresh && let Some(cache) = cached.as_ref() {
+        match dial_bridge(dest, cache) {
+            Ok(client) => {
+                return Ok(OpenedBridge {
+                    client,
+                    transport: "vsock",
+                    rebootstrap: false,
+                });
+            }
+            Err(err) if bridge_should_fallback(&err) && transport == BridgeTransport::Auto => {
+                return Ok(OpenedBridge {
+                    client: spawn_stdio_client(dest)?,
+                    transport: "stdio",
+                    rebootstrap: false,
+                });
+            }
+            Err(err) if bridge_should_fallback(&err) => return Err(err),
+            Err(err) if err.code != "bridge.auth_failed" && err.code != "bridge.timeout" => {
+                return Err(err);
+            }
+            Err(_) => {}
+        }
+    } else if let Some(cache) = cached.as_ref() {
+        best_effort_idle_shutdown(dest, cache);
+    }
+    let ready = match bootstrap_bridge(dest) {
+        Ok(ready) => ready,
+        Err(err) if bridge_should_fallback(&err) && transport == BridgeTransport::Auto => {
+            return Ok(OpenedBridge {
+                client: spawn_stdio_client(dest)?,
+                transport: "stdio",
+                rebootstrap: true,
+            });
+        }
+        Err(err) => return Err(err),
+    };
+    if ready.daemon_version != version {
+        return Err(Error::operational(
+            "bridge.bootstrap_failed",
+            format!(
+                "fresh daemon version {} does not match {version}",
+                ready.daemon_version
+            ),
+        ));
+    }
+    let cache = BridgeCache {
+        v: 1,
+        target: dest.label().to_string(),
+        distro: dest.distro().map(str::to_string),
+        vm_id,
+        port: ready.port,
+        pid: ready.pid,
+        daemon_version: ready.daemon_version,
+        nonce: ready.nonce,
+    };
+    write_bridge_cache(host, home, &path, &cache)?;
+    match dial_bridge(dest, &cache) {
+        Ok(client) => Ok(OpenedBridge {
+            client,
+            transport: "vsock",
+            rebootstrap: true,
+        }),
+        Err(err) if bridge_should_fallback(&err) && transport == BridgeTransport::Auto => {
+            Ok(OpenedBridge {
+                client: spawn_stdio_client(dest)?,
+                transport: "stdio",
+                rebootstrap: true,
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn bridge_should_fallback(err: &Error) -> bool {
+    matches!(
+        err.code.as_str(),
+        "bridge.vsock_unavailable" | "bridge.vm_id_unavailable"
+    )
+}
+
+/// Fixed VM id for `XQUA_BRIDGE_LOOPBACK`. Clients compare it to the cache.
+const LOOPBACK_VM_ID: &str = "00000000-0000-4000-8000-000000000002";
+
+/// `1` uses a local AF_VSOCK peer. `stdio` reports `bridge.vsock_unavailable`
+/// so `--transport auto` falls back to `xqua server --bridge-stdio`.
+fn bridge_loopback() -> Option<&'static str> {
+    match std::env::var("XQUA_BRIDGE_LOOPBACK").ok().as_deref() {
+        Some("1") => Some("vsock"),
+        Some("stdio") => Some("stdio"),
+        _ => None,
+    }
+}
+
+fn query_vm_id(dest: &BridgeDest) -> Result<String> {
+    if bridge_loopback().is_some() && matches!(dest, BridgeDest::Wsl { .. }) {
+        return Ok(LOOPBACK_VM_ID.to_string());
+    }
+    match dest {
+        BridgeDest::Windows => Ok(xqua_os::VMADDR_CID_HOST.to_string()),
+        BridgeDest::Wsl { distro } => {
+            let mut args = wsl_exec_prefix(distro.as_deref());
+            args.push("wslinfo".into());
+            args.push("--vm-id".into());
+            let output = probe_output(Path::new("wsl.exe"), &args).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    Error::operational("bridge.unsupported_host", "wsl.exe was not found on PATH")
+                } else {
+                    Error::operational(
+                        "bridge.vm_id_unavailable",
+                        format!("wslinfo --vm-id failed: {err}"),
+                    )
+                }
+            })?;
+            if !output.status.success() {
+                return Err(Error::operational(
+                    "bridge.vm_id_unavailable",
+                    format!("wslinfo --vm-id exited {}", output.status),
+                ));
+            }
+            let text = String::from_utf8_lossy(&output.stdout);
+            normalize_vm_guid(&text).ok_or_else(|| {
+                Error::operational(
+                    "bridge.vm_id_unavailable",
+                    format!("unparseable wslinfo vm id {text:?}"),
+                )
+            })
+        }
+    }
+}
+
+fn normalize_vm_guid(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line
+            .trim()
+            .trim_matches(|ch| ch == '{' || ch == '}' || ch == '"');
+        if let Some(id) = xqua_os::HvVmId::parse_guid(trimmed) {
+            return Some(id.to_guid_string());
+        }
+    }
+    None
+}
+
+fn wsl_exec_prefix(distro: Option<&str>) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(name) = distro {
+        args.push("-d".into());
+        args.push(name.to_string());
+    }
+    args.push("--exec".into());
+    args
+}
+
+struct BridgeReadiness {
+    port: u32,
+    pid: u32,
+    daemon_version: String,
+    nonce: String,
+}
+
+fn bootstrap_bridge(dest: &BridgeDest) -> Result<BridgeReadiness> {
+    let (program, args) = bootstrap_command(dest)?;
+    let output = probe_output(&program, &args).map_err(|err| {
+        Error::operational(
+            "bridge.bootstrap_failed",
+            format!("failed to spawn {}: {err}", program.display()),
+        )
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let combined = format!("{stderr}{stdout}");
+        if combined.contains("bridge.vsock_unavailable") {
+            return Err(Error::operational(
+                "bridge.vsock_unavailable",
+                combined.trim().to_string(),
+            ));
+        }
+        return Err(Error::operational(
+            "bridge.bootstrap_failed",
+            format!("bootstrap exited {} {}", output.status, stderr.trim()),
+        ));
+    }
+    parse_bridge_readiness(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn bootstrap_command(dest: &BridgeDest) -> Result<(PathBuf, Vec<String>)> {
+    if bridge_loopback() == Some("stdio") {
+        return Err(Error::operational(
+            "bridge.vsock_unavailable",
+            "loopback stdio seam skips the vsock daemon",
+        ));
+    }
+    if bridge_loopback().is_some() {
+        let program = std::env::current_exe().map_err(|err| {
+            Error::operational(
+                "bridge.bootstrap_failed",
+                format!("current exe unavailable: {err}"),
+            )
+        })?;
+        return Ok((
+            program,
+            vec!["server".into(), "--bridge".into(), "--bootstrap".into()],
+        ));
+    }
+    match dest {
+        BridgeDest::Wsl { distro } => {
+            let mut args = wsl_exec_prefix(distro.as_deref());
+            args.extend([
+                "xqua".into(),
+                "server".into(),
+                "--bridge".into(),
+                "--bootstrap".into(),
+            ]);
+            Ok((PathBuf::from("wsl.exe"), args))
+        }
+        BridgeDest::Windows => {
+            let program = resolve_windows_xqua()?;
+            Ok((
+                program,
+                vec!["server".into(), "--bridge".into(), "--bootstrap".into()],
+            ))
+        }
+    }
+}
+
+fn parse_bridge_readiness(text: &str) -> Result<BridgeReadiness> {
+    for line in text.lines() {
+        let line = line.trim();
+        if !line.starts_with('{') {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let port = value.get("port").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let pid = value.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let daemon_version = value
+            .get("daemon_version")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let nonce = value
+            .get("nonce")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if port == 0 || nonce.len() != 64 || daemon_version.is_empty() {
+            continue;
+        }
+        return Ok(BridgeReadiness {
+            port,
+            pid,
+            daemon_version,
+            nonce,
+        });
+    }
+    Err(Error::operational(
+        "bridge.bootstrap_failed",
+        "bootstrap readiness line was missing",
+    ))
+}
+
+fn dial_bridge(dest: &BridgeDest, cache: &BridgeCache) -> Result<LiveBridge> {
+    let addr = bridge_connect_addr(dest, &cache.vm_id, cache.port)?;
+    let mut stream = xqua_os::VsockStream::connect_timeout(&addr, Duration::from_secs(2))
+        .map_err(map_vsock_connect)?;
+    stream
+        .set_io_timeout(Some(Duration::from_secs(30)))
+        .map_err(map_vsock_connect)?;
+    let writer = stream.try_clone().map_err(map_vsock_connect)?;
+    let nonce = RedactedSecret::new(cache.nonce.clone())
+        .ok_or_else(|| Error::operational("bridge.auth_failed", "cached bridge nonce is empty"))?;
+    let mut client = xqua_remote::bridge::BridgeClient::new(BufReader::new(stream), writer);
+    let hello = client.hello("vsock", Some(&nonce))?;
+    if hello.server_version != env!("CARGO_PKG_VERSION") {
+        return Err(Error::operational(
+            "bridge.bootstrap_failed",
+            format!(
+                "daemon version {} does not match {}",
+                hello.server_version,
+                env!("CARGO_PKG_VERSION")
+            ),
+        ));
+    }
+    Ok(LiveBridge::Vsock(client))
+}
+
+fn bridge_connect_addr(dest: &BridgeDest, vm_id: &str, port: u32) -> Result<xqua_os::VsockAddr> {
+    if bridge_loopback() == Some("stdio") {
+        return Err(Error::operational(
+            "bridge.vsock_unavailable",
+            "loopback stdio seam skips AF_VSOCK",
+        ));
+    }
+    if bridge_loopback().is_some() {
+        return Ok(xqua_os::VsockAddr::Linux {
+            cid: xqua_os::VMADDR_CID_LOCAL,
+            port,
+        });
+    }
+    match dest {
+        BridgeDest::Windows => Ok(xqua_os::VsockAddr::Linux {
+            cid: xqua_os::VMADDR_CID_HOST,
+            port,
+        }),
+        BridgeDest::Wsl { .. } => {
+            let vm_id = xqua_os::HvVmId::parse_guid(vm_id).ok_or_else(|| {
+                Error::operational(
+                    "bridge.vm_id_unavailable",
+                    format!("cached vm id {vm_id:?} is not a GUID"),
+                )
+            })?;
+            Ok(xqua_os::VsockAddr::HyperV {
+                vm_id: Some(vm_id),
+                port,
+            })
+        }
+    }
+}
+
+fn map_vsock_connect(err: std::io::Error) -> Error {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+    ) || matches!(
+        err.raw_os_error(),
+        Some(97) | Some(1) | Some(10047) | Some(10013)
+    ) {
+        Error::operational("bridge.vsock_unavailable", err.to_string())
+    } else {
+        Error::operational("bridge.timeout", err.to_string())
+    }
+}
+
+fn best_effort_idle_shutdown(dest: &BridgeDest, cache: &BridgeCache) {
+    if let Ok(mut client) = dial_bridge(dest, cache) {
+        let _ = client.shutdown(true, false);
+    }
+}
+
+fn spawn_stdio_client(dest: &BridgeDest) -> Result<LiveBridge> {
+    let (program, args) = stdio_command(dest)?;
+    let env: &[(String, String)] = &[];
+    let mut child = xqua_os::spawn_piped_bridge(&program, &args, env).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            Error::operational(
+                "bridge.unsupported_host",
+                format!("{} was not found", program.display()),
+            )
+        } else {
+            Error::operational(
+                "bridge.bootstrap_failed",
+                format!("failed to spawn {}: {err}", program.display()),
+            )
+        }
+    })?;
+    let stdout = child.take_stdout().ok_or_else(|| {
+        Error::operational(
+            "bridge.bootstrap_failed",
+            "bridge stdio child has no stdout",
+        )
+    })?;
+    let stdin = child.take_stdin().ok_or_else(|| {
+        Error::operational("bridge.bootstrap_failed", "bridge stdio child has no stdin")
+    })?;
+    let mut client = xqua_remote::bridge::BridgeClient::new(BufReader::new(stdout), stdin);
+    let hello = match client.hello("stdio", None) {
+        Ok(hello) => hello,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+    };
+    if hello.server_version != env!("CARGO_PKG_VERSION") {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(Error::operational(
+            "bridge.bootstrap_failed",
+            format!(
+                "stdio bridge version {} does not match {}",
+                hello.server_version,
+                env!("CARGO_PKG_VERSION")
+            ),
+        ));
+    }
+    Ok(LiveBridge::Stdio(StdioBridge { client, child }))
+}
+
+fn stdio_command(dest: &BridgeDest) -> Result<(PathBuf, Vec<String>)> {
+    if bridge_loopback().is_some() {
+        let program = std::env::current_exe().map_err(|err| {
+            Error::operational(
+                "bridge.bootstrap_failed",
+                format!("current exe unavailable: {err}"),
+            )
+        })?;
+        return Ok((program, vec!["server".into(), "--bridge-stdio".into()]));
+    }
+    match dest {
+        BridgeDest::Wsl { distro } => {
+            let mut args = wsl_exec_prefix(distro.as_deref());
+            args.extend(["xqua".into(), "server".into(), "--bridge-stdio".into()]);
+            Ok((PathBuf::from("wsl.exe"), args))
+        }
+        BridgeDest::Windows => {
+            let program = resolve_windows_xqua()?;
+            Ok((program, vec!["server".into(), "--bridge-stdio".into()]))
+        }
+    }
+}
+
+fn resolve_windows_xqua() -> Result<PathBuf> {
+    if cfg!(windows) {
+        return std::env::current_exe()
+            .map_err(|err| Error::from_io("bridge.bootstrap_failed", err));
+    }
+    if let Some(path) = program_on_path("xqua.exe") {
+        return Ok(path);
+    }
+    if let Some(profile) = windows_env_var("USERPROFILE") {
+        let cargo = PathBuf::from(&profile)
+            .join(".cargo")
+            .join("bin")
+            .join("xqua.exe");
+        if cargo.is_file() {
+            return Ok(cargo);
+        }
+    }
+    if let Some(local) = windows_env_var("LOCALAPPDATA") {
+        let installed = PathBuf::from(&local)
+            .join("xqua")
+            .join("bin")
+            .join("xqua.exe");
+        if installed.is_file() {
+            return Ok(installed);
+        }
+    }
+    Err(Error::operational(
+        "bridge.unsupported_host",
+        "xqua.exe was not found on the Windows host",
+    ))
+}
+
+fn program_on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).find_map(|dir| {
+        let candidate = dir.join(name);
+        candidate.is_file().then_some(candidate)
+    })
+}
+
+fn windows_env_var(name: &str) -> Option<String> {
+    if let Ok(value) = std::env::var(name)
+        && !value.trim().is_empty()
+    {
+        return Some(value);
+    }
+    if cfg!(windows) {
+        return None;
+    }
+    let args = vec!["/c".into(), format!("echo %{name}%")];
+    let output = probe_output(Path::new("cmd.exe"), &args).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if text.is_empty() || text.contains('%') {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn probe_output(program: &Path, args: &[String]) -> std::io::Result<std::process::Output> {
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    xqua_os::spawn_probe(&mut command)
+}
+
+struct BridgeSnapshot {
+    tree_hash: String,
+    blobs_uploaded: usize,
+    blobs_skipped: usize,
+    bytes_up: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bridge_snapshot(
+    home: &Home,
+    host: &Host<'_>,
+    cwd: &Path,
+    client: &mut LiveBridge,
+    ws_key: &str,
+    origin: &str,
+    clean: bool,
+    lock_timeout_secs: u64,
+) -> Result<BridgeSnapshot> {
+    let files = bridge_file_list(home, host, cwd)?;
+    if files.len() > xqua_remote::bridge::MAX_BRIDGE_WORKSPACE_FILES {
+        return Err(Error::operational(
+            "bridge.limit_exceeded",
+            format!(
+                "workspace exceeds {} files",
+                xqua_remote::bridge::MAX_BRIDGE_WORKSPACE_FILES
+            ),
+        ));
+    }
+    let mut entries = Vec::with_capacity(files.len());
+    let mut blobs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut total = 0u64;
+    for rel in files {
+        let full = workspace_file(cwd, &rel)?;
+        refuse_symlink(host, &full)?;
+        let bytes = host
+            .fs
+            .read(&full)
+            .map_err(|err| Error::from_io("bridge.snapshot", err))?;
+        if bytes.len() as u64 > xqua_remote::bridge::MAX_BRIDGE_BLOB_BYTES {
+            return Err(Error::operational(
+                "bridge.limit_exceeded",
+                format!("file {rel:?} exceeds the bridge blob cap"),
+            ));
+        }
+        total = total.checked_add(bytes.len() as u64).ok_or_else(|| {
+            Error::operational("bridge.limit_exceeded", "workspace byte count overflowed")
+        })?;
+        if total > xqua_remote::bridge::MAX_BRIDGE_WORKSPACE_BYTES {
+            return Err(Error::operational(
+                "bridge.limit_exceeded",
+                "workspace exceeds 2 GiB",
+            ));
+        }
+        let blob_hex = hex_encode(&hash_bytes(DOMAIN_BLOB, &bytes));
+        let exec = host
+            .fs
+            .file_mode(&full)
+            .ok()
+            .flatten()
+            .is_some_and(|mode| mode & 0o111 != 0);
+        entries.push(json!({
+            "path": rel,
+            "kind": "file",
+            "size": bytes.len() as u64,
+            "blob": blob_hex,
+            "exec": exec,
+        }));
+        blobs.entry(blob_hex).or_insert(bytes);
+    }
+    entries.sort_by(|left, right| {
+        left.get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .as_bytes()
+            .cmp(
+                right
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .as_bytes(),
+            )
+    });
+    let manifest = canonical_json(&json!({"v": 1, "entries": entries}))?;
+    let tree_hash = hex_encode(&hash_bytes(DOMAIN_TREE, &manifest));
+    let keys: Vec<String> = blobs.keys().cloned().collect();
+    let mut missing = BTreeSet::new();
+    for chunk in keys.chunks(xqua_remote::bridge::MAX_BRIDGE_BATCH_BLOBS) {
+        for key in client.has_blobs(chunk)? {
+            missing.insert(key);
+        }
+    }
+    let mut blobs_uploaded = 0usize;
+    let mut blobs_skipped = 0usize;
+    let mut bytes_up = 0u64;
+    for (key, bytes) in &blobs {
+        if missing.contains(key) {
+            client.put_blob(key, bytes)?;
+            blobs_uploaded += 1;
+            bytes_up = bytes_up.saturating_add(bytes.len() as u64);
+        } else {
+            blobs_skipped += 1;
+        }
+    }
+    client.materialize(
+        ws_key,
+        &tree_hash,
+        origin,
+        &manifest,
+        lock_timeout_secs,
+        clean,
+    )?;
+    Ok(BridgeSnapshot {
+        tree_hash,
+        blobs_uploaded,
+        blobs_skipped,
+        bytes_up,
+    })
+}
+
+fn bridge_file_list(home: &Home, host: &Host<'_>, cwd: &Path) -> Result<Vec<String>> {
+    let candidates = match Git::new(home, host).list_files(cwd) {
+        Ok(paths) => paths,
+        Err(_) => walk_bridge_files(host, cwd)?,
+    };
+    let mut files = BTreeSet::new();
+    for rel in candidates {
+        validate_tree_entry_path(&rel).map_err(|why| {
+            Error::invariant(
+                "bridge.path_escape",
+                format!("invalid workspace path {rel:?}: {why}"),
+            )
+        })?;
+        let full = workspace_file(cwd, &rel)?;
+        refuse_symlink(host, &full)?;
+        if host
+            .fs
+            .is_regular_file(&full)
+            .map_err(|err| Error::from_io("bridge.snapshot", err))?
+        {
+            files.insert(rel);
+        }
+    }
+    Ok(files.into_iter().collect())
+}
+
+fn walk_bridge_files(host: &Host<'_>, root: &Path) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        refuse_symlink(host, &dir)?;
+        let entries = host
+            .fs
+            .read_dir(&dir)
+            .map_err(|err| Error::from_io("bridge.snapshot", err))?;
+        for entry in entries {
+            if entry.name == ".git" || entry.name == "target" {
+                continue;
+            }
+            let full = dir.join(&entry.name);
+            refuse_symlink(host, &full)?;
+            let rel = if prefix.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{prefix}/{}", entry.name)
+            };
+            validate_tree_entry_path(&rel).map_err(|why| {
+                Error::invariant(
+                    "bridge.path_escape",
+                    format!("invalid workspace path {rel:?}: {why}"),
+                )
+            })?;
+            if entry.is_dir {
+                stack.push((full, rel));
+            } else if host
+                .fs
+                .is_regular_file(&full)
+                .map_err(|err| Error::from_io("bridge.snapshot", err))?
+            {
+                out.push(rel);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn workspace_file(cwd: &Path, rel: &str) -> Result<PathBuf> {
+    let mut full = cwd.to_path_buf();
+    for segment in rel.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(Error::invariant(
+                "bridge.path_escape",
+                format!("invalid workspace path {rel:?}"),
+            ));
+        }
+        full.push(segment);
+    }
+    Ok(full)
+}
+
+fn refuse_symlink(host: &Host<'_>, path: &Path) -> Result<()> {
+    if host
+        .fs
+        .is_symlink(path)
+        .map_err(|err| Error::from_io("bridge.snapshot", err))?
+    {
+        Err(Error::invariant(
+            "bridge.symlink_refused",
+            format!("{} is a symlink", path.display()),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn pull_bridge_outputs(
+    home: &Home,
+    host: &Host<'_>,
+    cwd: &Path,
+    client: &mut LiveBridge,
+    outputs: &[xqua_remote::bridge::BridgeOutputEntry],
+) -> Result<usize> {
+    let mut written = 0usize;
+    for output in outputs {
+        validate_tree_entry_path(&output.path).map_err(|why| {
+            Error::invariant(
+                "bridge.path_escape",
+                format!("invalid output {:?}: {why}", output.path),
+            )
+        })?;
+        if !is_hex64(&output.blob) {
+            return Err(Error::invariant(
+                "bridge.hash_mismatch",
+                format!("output {:?} has a bad blob key", output.path),
+            ));
+        }
+        let bytes = client.get_blob(&output.blob)?.ok_or_else(|| {
+            Error::invariant(
+                "bridge.hash_mismatch",
+                format!("output {:?} is missing from the target CAS", output.path),
+            )
+        })?;
+        let actual = hex_encode(&hash_bytes(DOMAIN_BLOB, &bytes));
+        if actual != output.blob {
+            return Err(Error::invariant(
+                "bridge.hash_mismatch",
+                format!("output {:?} blob hash mismatch", output.path),
+            ));
+        }
+        let dst = workspace_file(cwd, &output.path)?;
+        refuse_symlink(host, cwd)?;
+        if let Some(parent) = dst.parent() {
+            refuse_symlink(host, parent)?;
+        }
+        atomic_write_mode(host.fs, &home.cas_tmp(), &dst, &bytes, 0o644)
+            .map_err(|err| Error::from_io("bridge.output_write", err))?;
+        written += 1;
+    }
+    Ok(written)
 }
 
 #[cfg(test)]

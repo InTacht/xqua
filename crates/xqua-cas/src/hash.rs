@@ -29,6 +29,8 @@ pub const DOMAIN_CHECKOUT: &str = "xqua/checkout/v1";
 pub const DOMAIN_TOOL: &str = "xqua/tool/v1";
 /// Domain for public key ids.
 pub const DOMAIN_PUBKEY: &str = "xqua/pubkey/v1";
+/// Domain for bridge workspace keys (`host_os`, distro, canonical source root).
+pub const DOMAIN_BRIDGE_WS: &str = "xqua/bridge-ws/v1";
 
 fn prefix(hasher: &mut blake3::Hasher, domain: &str) {
     hasher.update(domain.as_bytes());

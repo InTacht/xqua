@@ -28,6 +28,7 @@ mod sharing;
 mod short;
 mod sys;
 mod trash;
+mod vsock;
 mod wal;
 
 pub use atomic::{atomic_write, atomic_write_mode, replace_unsynced};
@@ -76,6 +77,11 @@ pub use sys::{
     termination_requested,
 };
 pub use trash::trash;
+pub use vsock::{
+    HvVmId, PipedChild, VMADDR_CID_ANY, VMADDR_CID_HOST, VMADDR_CID_LOCAL, VMADDR_PORT_ANY,
+    VsockAddr, VsockEndpoint, VsockListener, VsockStream, close_standard_io_for_daemon,
+    spawn_piped_bridge,
+};
 pub use wal::{Commit, Deferred, WalFs, WriteAhead, barrier};
 
 /// Sixteen random bytes from the OS.

@@ -2,6 +2,7 @@
 //! Four-transport zero-trust Remote CAS client (`file://`, `https://`, `s3://`, `ssh://`)
 //! and pure-Rust self-hostable `xqua server` (HTTP/1.1 + `--stdio`).
 
+pub mod bridge;
 pub mod exec;
 pub mod file;
 pub mod frame;
