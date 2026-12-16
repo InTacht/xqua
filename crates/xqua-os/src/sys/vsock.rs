@@ -574,13 +574,12 @@ mod imp {
             },
             Networking::WinSock::{
                 AF_HYPERV, FIONBIO, INVALID_SOCKET, MSG_PEEK, POLLERR, POLLHUP, POLLIN, POLLNVAL,
-                POLLOUT, SO_ERROR, SO_RCVTIMEO, SO_SNDTIMEO, SOCK_STREAM, SOCKET, SOCKET_ERROR,
-                SOL_SOCKET, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSADATA,
-                WSADuplicateSocketW, WSAEACCES, WSAEADDRINUSE, WSAEAFNOSUPPORT, WSAEALREADY,
-                WSAEINPROGRESS, WSAEINTR, WSAEPFNOSUPPORT, WSAEPROTONOSUPPORT, WSAESOCKTNOSUPPORT,
-                WSAEWOULDBLOCK, WSAGetLastError, WSAPOLLFD, WSAPROTOCOL_INFOW, WSAPoll, WSASocketW,
-                WSAStartup, accept, bind, closesocket, connect, getsockopt, ioctlsocket, listen,
-                recv, send, setsockopt,
+                POLLOUT, SO_ERROR, SOCK_STREAM, SOCKET, SOCKET_ERROR, SOL_SOCKET,
+                WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSADATA, WSADuplicateSocketW,
+                WSAEACCES, WSAEADDRINUSE, WSAEAFNOSUPPORT, WSAEALREADY, WSAEINPROGRESS, WSAEINTR,
+                WSAEPFNOSUPPORT, WSAEPROTONOSUPPORT, WSAESOCKTNOSUPPORT, WSAEWOULDBLOCK,
+                WSAGetLastError, WSAPOLLFD, WSAPROTOCOL_INFOW, WSAPoll, WSASocketW, WSAStartup,
+                accept, bind, closesocket, connect, getsockopt, ioctlsocket, listen, recv, send,
             },
             Storage::FileSystem::{
                 CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -787,24 +786,9 @@ mod imp {
         }
 
         pub fn set_io_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
-            let ms = timeout_ms(timeout);
-            for opt in [SO_RCVTIMEO, SO_SNDTIMEO] {
-                // SAFETY: `sock` is an open socket we own. `ms` is a writable
-                // `u32` of milliseconds (`0` means infinite on Windows).
-                // `setsockopt` reads exactly 4 bytes and does not retain the pointer.
-                let rc = unsafe {
-                    setsockopt(
-                        self.sock.0,
-                        SOL_SOCKET,
-                        opt,
-                        (&ms as *const u32).cast(),
-                        i32::try_from(size_of::<u32>()).unwrap_or(4),
-                    )
-                };
-                if rc == SOCKET_ERROR {
-                    return Err(wsa_err());
-                }
-            }
+            // Hyper-V sockets (`hvsocket.sys`) abort the connection (`WSAECONNABORTED`)
+            // when `SO_RCVTIMEO`/`SO_SNDTIMEO` fires; enforce I/O deadlines via `WSAPoll`
+            // in `read` and `write` instead so the stream stays reusable after a timeout.
             self.io_timeout = timeout;
             Ok(())
         }
@@ -890,6 +874,15 @@ mod imp {
             }
             let len = io_len(buf.len());
             loop {
+                if let Some(timeout) = self.io_timeout {
+                    let revents = poll_sock(self.sock.0, POLLIN, timeout)?;
+                    if revents == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "vsock read timed out",
+                        ));
+                    }
+                }
                 // SAFETY: `sock` is an open socket we own. `buf` is writable for
                 // at least `len` bytes (`len` is capped at `i32::MAX`). `recv`
                 // writes at most `len` bytes and does not retain the pointer.
@@ -911,6 +904,15 @@ mod imp {
             }
             let len = io_len(buf.len());
             loop {
+                if let Some(timeout) = self.io_timeout {
+                    let revents = poll_sock(self.sock.0, POLLOUT, timeout)?;
+                    if revents == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "vsock write timed out",
+                        ));
+                    }
+                }
                 // SAFETY: `sock` is an open socket we own. `buf` is readable for
                 // at least `len` bytes. `send` reads at most `len` bytes and does
                 // not retain the pointer.
@@ -1221,14 +1223,6 @@ mod imp {
             }
             return Ok(pfd.revents);
         }
-    }
-
-    fn timeout_ms(timeout: Option<Duration>) -> u32 {
-        let Some(timeout) = timeout else {
-            return 0;
-        };
-        let ms = timeout.as_millis().max(1);
-        u32::try_from(ms).unwrap_or(u32::MAX)
     }
 
     fn io_len(len: usize) -> i32 {
