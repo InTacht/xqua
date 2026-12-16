@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-16
+
+### Added
+
+- `xqua-remote`, `xqua-os`, and `xqua-cli`: bidirectional `Windows <-> WSL2` CAS and command bridge (`xqua remote bridge`, `xqua remote wsl`, `xqua remote win`, `xqua server --bridge`, `xqua server --bridge-stdio`). The daemon listens on `AF_VSOCK` / `AF_HYPERV`, checks a 256-bit nonce in constant time, and takes rank-17 workspace locks. Sync is copy-only and incremental. Streams use 64 KiB chunks with 5 s heartbeats. `--out` pulls declared files back by BLAKE3. `xqua clean` reclaims unlocked bridge workspaces (PR #123, `fb8f348`, Closes #105).
+
+### Changed
+
+- `xqua-engine`: parallel `xqua test` schedules long integration suites first and shares a dynamic `JobBudget`. Each suite claims a slice of the pool as `RUST_TEST_THREADS` instead of pinning every suite to `jobs/workers`. That thread count stays out of `TestSuiteKey` (PR #125, `8621fbc`).
+- CI: Linux keeps default read-patch so compiled test units publish into CAS and `TestResultRecord` can replay unchanged suites. Nested ptrace suites run with `--read-patch off`. Portable macOS CI and the release matrix move from `macos-15` to `macos-26`. Windows CI excludes the xqua home from Defender (PR #125, `8621fbc`).
+- `README.md` and `website/public/index.html`: refresh the current version to `v0.7.0`.
+- Dependencies: `serde` and `serde_json` plus regenerated `THIRD_PARTY_NOTICES.md` (PR #99, `306aca6`), `wrangler` (PR #98, `1d97bba`), and `actions/cache` from 5.1.0 to 6.1.0 (PR #97, `b1765bd`).
+
+### Fixed
+
+- `xqua-engine` and `xqua-os`: parallel MSVC links no longer share one crate PDB (`LNK1104`). Each unit gets its own `/PDB`, stale artifacts are removed, and link retries back off. `engine.uplift` backs off when a concurrent CAS blob replace returns Windows `os error 5`, and a lost replace restores the destination read-only bit (PR #122, `f0bebf1`, Closes #104).
+
+### Release Compatibility & Home Adoption
+
+Fully backward-compatible with existing `~/.xqua` homes. `HOME_VERSION` remains `2`. This release adopts an existing `~/.xqua` from prior `v0.6.x` releases without conflict. Zero breaking changes. **Impact**: none. **Mitigation / Migration**: none required. **Rollback**: `xqua upgrade --version 0.6.3`.
+
 ## [0.6.3] - 2026-12-16
 
 ### Added
