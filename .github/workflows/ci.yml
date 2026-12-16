@@ -179,7 +179,67 @@ jobs:
           xqua check -p xqua-rs --features dual_runtime --all-targets
       - name: Test
         if: needs.changes.outputs.rust == 'true'
-        run: xqua test --workspace --read-patch off
+        run: |
+          set -euo pipefail
+          # Default read-patch publishes compiled test units into cas/ and lets
+          # TestResultRecord replay unchanged suites on later CI runs.
+          # xqua-os probes call PTRACE_TRACEME. Under an outer tracer the probe
+          # exits 11 and the live impurity test would return before asserting.
+          xqua test --workspace --exclude xqua-cli --exclude xqua-os
+          xqua test -p xqua-os --read-patch off
+          xqua test -p xqua-cli --bins
+          # Integration suites that spawn xqua with read-patch auto or off.
+          # `--test engine` passed 41/41 on Linux with default read-patch.
+          xqua test -p xqua-cli \
+            --test bridge_wsl \
+            --test cargo_bridge \
+            --test cargoless_toolchain \
+            --test capacity_bench \
+            --test clean \
+            --test cli \
+            --test daemon_autostart \
+            --test diag_and_fix \
+            --test engine \
+            --test engine_cross_flags \
+            --test engine_portable \
+            --test ergonomics \
+            --test exec \
+            --test fetch_lock \
+            --test fmt \
+            --test go_ecosystem \
+            --test init \
+            --test intel \
+            --test journal_wal \
+            --test js_ecosystem \
+            --test lock_update \
+            --test loops \
+            --test mcp \
+            --test metadata \
+            --test native_clippy \
+            --test native_test \
+            --test perf_budget \
+            --test progress \
+            --test python_ecosystem \
+            --test sandbox \
+            --test scheduler \
+            --test scope_gate \
+            --test session_snapshots \
+            --test shared_cache \
+            --test shim \
+            --test signing_proof \
+            --test target_dir \
+            --test task
+          # Nested PTRACE_TRACEME, `--read-patch require`, or replay that needs
+          # a live inner tracer. readpatch.rs panics with
+          # "seccomp probe failed pre-attach (code=11)" when this step is traced.
+          xqua test -p xqua-cli --read-patch off \
+            --test external_path_deps \
+            --test js_tsgo_flow \
+            --test prove \
+            --test readpatch \
+            --test remote_cas \
+            --test remote_exec \
+            --test test_cache
       - name: Test-hooks suites
         if: needs.changes.outputs.rust == 'true'
         run: |
@@ -212,7 +272,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm, macos-15, windows-2022]
+        os: [ubuntu-24.04-arm, macos-26, windows-2022]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out
@@ -248,6 +308,15 @@ jobs:
           rustup toolchain install "$RUST_STABLE" --profile minimal --component rustfmt
           rustup default "$RUST_STABLE"
           rustup toolchain install "$RUST_ENGINE" --profile minimal --component clippy --component rustfmt
+      - name: Exclude xqua home from Windows Defender
+        if: needs.changes.outputs.rust == 'true' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath "$env:RUNNER_WORKSPACE\.xqua-ci" -ErrorAction Stop
+          } catch {
+            Write-Host "Defender exclusion skipped: $($_.Exception.Message)"
+          }
       - name: Restore xqua home cache
         if: needs.changes.outputs.rust == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

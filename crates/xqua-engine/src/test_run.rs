@@ -7,7 +7,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -291,6 +291,7 @@ struct SuiteSpec {
     suspected: bool,
     cache_eligible: bool,
     no_cache_reason: Option<(&'static str, String)>,
+    integration: bool,
 }
 
 struct DoctestSpec {
@@ -417,11 +418,10 @@ fn effective_workers(jobs: u32, sequential: bool, suite_count: usize) -> u32 {
 
 fn apply_test_threads_env(
     env: &mut BTreeMap<String, String>,
-    jobs: u32,
-    workers: u32,
+    claimed_threads: u32,
     test_args: &[String],
 ) {
-    if workers <= 1 {
+    if claimed_threads == 0 {
         return;
     }
     if test_args
@@ -433,8 +433,139 @@ fn apply_test_threads_env(
     if xqua_os::env_get(env, "RUST_TEST_THREADS").is_some() {
         return;
     }
-    let per_suite = (jobs / workers).max(1);
-    xqua_os::env_upsert(env, "RUST_TEST_THREADS", per_suite.to_string());
+    xqua_os::env_upsert(env, "RUST_TEST_THREADS", claimed_threads.to_string());
+}
+
+/// Tokens a suite should ask for. `remaining_in_queue == 0` means this suite
+/// is the last one still to start, so it may take every idle token.
+fn desired_suite_threads(integration: bool, jobs: u32, remaining_in_queue: usize) -> u32 {
+    let jobs = jobs.max(1);
+    if remaining_in_queue == 0 {
+        return jobs;
+    }
+    if integration && jobs >= 2 {
+        (jobs / 2).max(1)
+    } else {
+        1
+    }
+}
+
+struct BudgetInner {
+    available: u32,
+    in_use: u32,
+}
+
+/// Shared pool of `jobs` libtest thread tokens. A claim never waits while at
+/// least one token is free, and the guard returns every token on drop.
+struct JobBudget {
+    jobs: u32,
+    inner: Mutex<BudgetInner>,
+    cv: Condvar,
+}
+
+struct JobGrant<'a> {
+    budget: &'a JobBudget,
+    claimed: u32,
+}
+
+impl JobBudget {
+    fn new(jobs: u32) -> Self {
+        let jobs = jobs.max(1);
+        Self {
+            jobs,
+            inner: Mutex::new(BudgetInner {
+                available: jobs,
+                in_use: 0,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BudgetInner> {
+        self.inner.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    #[cfg(test)]
+    fn available(&self) -> u32 {
+        self.lock().available
+    }
+
+    #[cfg(test)]
+    fn in_use(&self) -> u32 {
+        self.lock().in_use
+    }
+
+    fn claim(&self, desired: u32) -> JobGrant<'_> {
+        let desired = desired.max(1).min(self.jobs);
+        let mut inner = self.lock();
+        while inner.available == 0 {
+            inner = self.cv.wait(inner).unwrap_or_else(|err| err.into_inner());
+        }
+        let take = desired.min(inner.available);
+        inner.available -= take;
+        inner.in_use += take;
+        assert!(
+            inner.in_use <= self.jobs,
+            "job budget oversubscribed: in_use {} jobs {}",
+            inner.in_use,
+            self.jobs
+        );
+        drop(inner);
+        JobGrant {
+            budget: self,
+            claimed: take,
+        }
+    }
+}
+
+impl JobGrant<'_> {
+    fn claimed(&self) -> u32 {
+        self.claimed
+    }
+}
+
+impl Drop for JobGrant<'_> {
+    fn drop(&mut self) {
+        if self.claimed == 0 {
+            return;
+        }
+        let mut inner = self.budget.lock();
+        inner.available += self.claimed;
+        inner.in_use = inner.in_use.saturating_sub(self.claimed);
+        self.claimed = 0;
+        self.budget.cv.notify_all();
+    }
+}
+
+/// Longest-processing-time class: integration binaries before lib and bin unit tests.
+fn lpt_class(target: Target) -> u8 {
+    match target {
+        Target::Test(_) => 0,
+        Target::Lib | Target::Bin(_) | Target::LibTest | Target::BinTest(_) => 1,
+        Target::BuildScript | Target::Run => 2,
+    }
+}
+
+#[derive(Clone)]
+struct LptRecord {
+    id: usize,
+    class: u8,
+    bytes: u64,
+    name: String,
+}
+
+fn sort_lpt_records(mut rows: Vec<LptRecord>, sequential: bool) -> Vec<LptRecord> {
+    if sequential || rows.len() <= 1 {
+        return rows;
+    }
+    rows.sort_by(|a, b| {
+        a.class
+            .cmp(&b.class)
+            .then(b.bytes.cmp(&a.bytes))
+            .then(a.name.cmp(&b.name))
+            .then(a.id.cmp(&b.id))
+    });
+    rows
 }
 
 fn flush_suite_output(
@@ -561,7 +692,33 @@ fn parse_test_output(stdout: &[u8]) -> ParsedOutput {
     parsed
 }
 
-fn ordered_test_units(graph: &UnitGraph) -> Vec<usize> {
+fn test_unit_tie_name(graph: &UnitGraph, unit: usize) -> String {
+    let key = &graph.units[unit].key;
+    let manifest = &graph.packages[key.pkg].manifest;
+    let target_name = match key.target {
+        Target::Lib | Target::LibTest => "lib".to_string(),
+        Target::Bin(i) | Target::BinTest(i) => manifest.bins[i].name.clone(),
+        Target::Test(i) => manifest.tests[i].name.clone(),
+        Target::BuildScript => "build-script".to_string(),
+        Target::Run => "run".to_string(),
+    };
+    format!("{target_name}\0{}", manifest.name)
+}
+
+fn compiled_test_bytes(graph: &UnitGraph, layout: &Layout, unit: usize) -> u64 {
+    rustc_args::artifacts(graph, layout, unit)
+        .link
+        .as_ref()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .map(|meta| meta.len())
+        .unwrap_or(0)
+}
+
+fn ordered_test_units(
+    graph: &UnitGraph,
+    sequential: bool,
+    binary_bytes: impl Fn(usize) -> u64,
+) -> Vec<usize> {
     let mut out = Vec::new();
     for &pkg in &graph.selected {
         if let Some(unit) = (0..graph.units.len()).find(|&u| {
@@ -590,7 +747,19 @@ fn ordered_test_units(graph: &UnitGraph) -> Vec<usize> {
             }
         }
     }
-    out
+    let rows = out
+        .into_iter()
+        .map(|unit| LptRecord {
+            id: unit,
+            class: lpt_class(graph.units[unit].key.target),
+            bytes: binary_bytes(unit),
+            name: test_unit_tie_name(graph, unit),
+        })
+        .collect();
+    sort_lpt_records(rows, sequential)
+        .into_iter()
+        .map(|row| row.id)
+        .collect()
 }
 
 fn suite_id_for_unit(graph: &UnitGraph, unit: usize) -> String {
@@ -1319,7 +1488,9 @@ pub(crate) fn run(
         test_cfg.strict_ro_workspace,
     );
 
-    let test_units = ordered_test_units(graph);
+    let test_units = ordered_test_units(graph, plan.args.sequential, |unit| {
+        compiled_test_bytes(graph, layout, unit)
+    });
     let mut summary = TestSummary {
         suites_pruned: graph.pruned_suite_ids.len(),
         ..TestSummary::default()
@@ -1445,7 +1616,7 @@ pub(crate) fn run(
                 .map(PathBuf::from)
                 .collect();
         let placeholder_scratch = home.path("build/scratch");
-        let mut base_env = rustc_args::resolve_test_env(
+        let base_env = rustc_args::resolve_test_env(
             plan,
             layout,
             u.key.pkg,
@@ -1458,7 +1629,6 @@ pub(crate) fn run(
             is_it,
             Some(&placeholder_scratch),
         );
-        apply_test_threads_env(&mut base_env.exec, plan.jobs, workers, &plan.args.test_args);
         let target_label = target_label_for_unit(graph, unit);
         let suite_key = test_cache::compute_bin_test_key(
             &BinTestKeyInputs {
@@ -1486,7 +1656,7 @@ pub(crate) fn run(
             stat,
         )?;
         let scratch_dir = home.path("build/scratch").join(&suite_key.key).join("tmp");
-        let mut final_env = rustc_args::resolve_test_env(
+        let final_env = rustc_args::resolve_test_env(
             plan,
             layout,
             u.key.pkg,
@@ -1498,12 +1668,6 @@ pub(crate) fn run(
             &u.key.features,
             is_it,
             Some(&scratch_dir),
-        );
-        apply_test_threads_env(
-            &mut final_env.exec,
-            plan.jobs,
-            workers,
-            &plan.args.test_args,
         );
 
         let allowed_external_ro = build_allowed_external_ro(
@@ -1560,6 +1724,7 @@ pub(crate) fn run(
             suspected,
             cache_eligible,
             no_cache_reason,
+            integration: is_it,
         });
     }
 
@@ -2695,6 +2860,8 @@ fn run_parallel_suites(
     let (ev_tx, ev_rx) = mpsc::channel::<RunnerEvent>();
     let next_idx = AtomicUsize::new(0);
     let stop_dispatch = AtomicBool::new(false);
+    let jobs = plan.jobs.max(1);
+    let budget = JobBudget::new(jobs);
     let mut fatal_err: Option<Error> = None;
     let mut any_cancelled = false;
     let mut any_failed = false;
@@ -2736,6 +2903,12 @@ fn run_parallel_suites(
                         #[cfg(feature = "test-hooks")]
                         maybe_test_worker_panic(idx);
                         let spec = &suites[idx];
+                        let remaining = suites.len() - idx - 1;
+                        let grant = budget.claim(desired_suite_threads(
+                            spec.integration,
+                            jobs,
+                            remaining,
+                        ));
                         let lookup = if spec.cache_eligible {
                             test_cache::lookup_cached_suite(
                                 cas,
@@ -2778,23 +2951,34 @@ fn run_parallel_suites(
                             Ok(CacheLookup::Miss {
                                 stale_reason,
                                 remote_warning,
-                            }) => execute_suite_traced(
-                                host,
-                                plan,
-                                sched,
-                                cancel,
-                                tmp,
-                                needs_tmp,
-                                tmp_ready,
-                                &spec.exe,
-                                &spec.argv,
-                                &spec.workdir,
-                                &spec.env.exec,
-                                &spec.scratch_dir,
-                                spec.sandbox_policy.clone(),
-                                effective_rp_mode,
-                                Box::new(NullSink),
-                            )
+                            }) => {
+                                // Claimed threads are execution-only. TestSuiteKey is
+                                // computed before this assignment, so a different token
+                                // count does not bust TestResultRecord.
+                                let mut exec_env = spec.env.exec.clone();
+                                apply_test_threads_env(
+                                    &mut exec_env,
+                                    grant.claimed(),
+                                    &plan.args.test_args,
+                                );
+                                execute_suite_traced(
+                                    host,
+                                    plan,
+                                    sched,
+                                    cancel,
+                                    tmp,
+                                    needs_tmp,
+                                    tmp_ready,
+                                    &spec.exe,
+                                    &spec.argv,
+                                    &spec.workdir,
+                                    &exec_env,
+                                    &spec.scratch_dir,
+                                    spec.sandbox_policy.clone(),
+                                    effective_rp_mode,
+                                    Box::new(NullSink),
+                                )
+                            }
                             .map(|mut cap| {
                                 cap.stale_reason = stale_reason;
                                 cap.remote_warning = remote_warning;
@@ -3041,34 +3225,128 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
     #[test]
     fn test_apply_test_threads_env() {
         let mut env = BTreeMap::new();
-        apply_test_threads_env(&mut env, 8, 1, &[]);
+        apply_test_threads_env(&mut env, 0, &[]);
         assert_eq!(xqua_os::env_get(&env, "RUST_TEST_THREADS"), None);
 
         let mut env = BTreeMap::new();
-        apply_test_threads_env(&mut env, 8, 2, &[]);
+        apply_test_threads_env(&mut env, 4, &[]);
         assert_eq!(xqua_os::env_get(&env, "RUST_TEST_THREADS"), Some("4"));
 
         let mut env = BTreeMap::new();
-        apply_test_threads_env(&mut env, 3, 2, &[]);
-        assert_eq!(xqua_os::env_get(&env, "RUST_TEST_THREADS"), Some("1"));
-
-        let mut env = BTreeMap::new();
-        apply_test_threads_env(&mut env, 8, 2, &["--test-threads=3".to_string()]);
+        apply_test_threads_env(&mut env, 4, &["--test-threads=3".to_string()]);
         assert_eq!(xqua_os::env_get(&env, "RUST_TEST_THREADS"), None);
 
         let mut env = BTreeMap::new();
         apply_test_threads_env(
             &mut env,
-            8,
-            2,
+            4,
             &["--test-threads".to_string(), "3".to_string()],
         );
         assert_eq!(xqua_os::env_get(&env, "RUST_TEST_THREADS"), None);
 
         let mut env = BTreeMap::new();
         xqua_os::env_upsert(&mut env, "RUST_TEST_THREADS", "6".to_string());
-        apply_test_threads_env(&mut env, 8, 2, &[]);
+        apply_test_threads_env(&mut env, 4, &[]);
         assert_eq!(xqua_os::env_get(&env, "RUST_TEST_THREADS"), Some("6"));
+    }
+
+    fn lpt_row(id: usize, target: Target, bytes: u64, name: &str) -> LptRecord {
+        LptRecord {
+            id,
+            class: lpt_class(target),
+            bytes,
+            name: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn test_lpt_orders_integration_before_lib_and_bin() {
+        let rows = vec![
+            lpt_row(0, Target::Lib, 100, "lib"),
+            lpt_row(1, Target::Bin(0), 90, "cli"),
+            lpt_row(2, Target::LibTest, 80, "lib"),
+            lpt_row(3, Target::BinTest(0), 70, "app"),
+            lpt_row(4, Target::Test(0), 10, "zeta"),
+            lpt_row(5, Target::Test(1), 40, "engine"),
+            lpt_row(6, Target::Test(2), 40, "alpha"),
+        ];
+        let sequential = sort_lpt_records(rows.clone(), true);
+        assert_eq!(
+            sequential.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4, 5, 6]
+        );
+        let parallel = sort_lpt_records(rows, false);
+        assert_eq!(
+            parallel.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![6, 5, 4, 0, 1, 2, 3]
+        );
+        let last_integration = parallel
+            .iter()
+            .rposition(|row| row.class == lpt_class(Target::Test(0)))
+            .expect("integration");
+        let first_unit = parallel
+            .iter()
+            .position(|row| {
+                row.class == lpt_class(Target::Lib) || row.class == lpt_class(Target::Bin(0))
+            })
+            .expect("unit");
+        assert!(last_integration < first_unit);
+    }
+
+    #[test]
+    fn test_job_budget_never_oversubscribes() {
+        let budget = JobBudget::new(4);
+        assert_eq!(desired_suite_threads(true, 4, 3), 2);
+        assert_eq!(desired_suite_threads(false, 4, 3), 1);
+        assert_eq!(desired_suite_threads(false, 4, 0), 4);
+        assert_eq!(desired_suite_threads(true, 1, 3), 1);
+
+        let integration = budget.claim(desired_suite_threads(true, 4, 3));
+        assert!(integration.claimed() > 1);
+        assert!(budget.in_use() <= budget.jobs);
+
+        let unit = budget.claim(desired_suite_threads(false, 4, 2));
+        assert_eq!(unit.claimed(), 1);
+        let eager = budget.claim(4);
+        assert_eq!(
+            eager.claimed(),
+            1,
+            "must take the free token without waiting"
+        );
+        assert_eq!(budget.available(), 0);
+        assert_eq!(budget.in_use(), 4);
+        drop(eager);
+        drop(unit);
+        drop(integration);
+        assert_eq!(budget.available(), 4);
+        assert_eq!(budget.in_use(), 0);
+
+        let drained = budget.claim(desired_suite_threads(true, 4, 0));
+        assert_eq!(drained.claimed(), 4);
+        drop(drained);
+        assert_eq!(budget.in_use(), 0);
+
+        let busy = budget.claim(1);
+        let tail = budget.claim(desired_suite_threads(false, 4, 0));
+        assert_eq!(tail.claimed(), 3);
+        assert!(budget.in_use() <= 4);
+        drop(busy);
+        drop(tail);
+        assert_eq!(budget.available(), 4);
+
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let grant = budget.claim(3);
+                    assert!(grant.claimed() >= 1);
+                    assert!(grant.claimed() <= 4);
+                    assert!(budget.in_use() <= 4);
+                    std::thread::yield_now();
+                });
+            }
+        });
+        assert_eq!(budget.available(), 4);
+        assert_eq!(budget.in_use(), 0);
     }
 
     #[test]
