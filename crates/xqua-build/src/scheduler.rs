@@ -305,6 +305,35 @@ impl Outcome {
     }
 }
 
+/// Sleeps between MSVC `LNK1104` relinks. Four attempts, 1.12s total.
+const LNK1104_BACKOFF_MS: [u64; 4] = [40, 120, 320, 640];
+
+fn tool_base(name: &str) -> String {
+    name.rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase()
+}
+
+fn is_msvc_link_driver(base: &str) -> bool {
+    matches!(
+        base,
+        "rustc" | "rustc.exe" | "clippy-driver" | "clippy-driver.exe"
+    )
+}
+
+fn tool_drives_msvc_link(tool_path: &Path, argv0: &str) -> bool {
+    let tool = tool_path.to_string_lossy();
+    is_msvc_link_driver(&tool_base(&tool)) || is_msvc_link_driver(&tool_base(argv0))
+}
+
+fn is_transient_msvc_lnk1104(tool_path: &Path, argv0: &str, failed: bool, stderr: &[u8]) -> bool {
+    if !cfg!(windows) || !failed || !tool_drives_msvc_link(tool_path, argv0) {
+        return false;
+    }
+    String::from_utf8_lossy(stderr).contains("LNK1104")
+}
+
 /// The scheduler bound to one home.
 pub struct Scheduler<'a> {
     home: &'a Home,
@@ -1156,6 +1185,37 @@ impl<'a> Scheduler<'a> {
         cancel: Option<CancelToken>,
         sink: Box<dyn Sink>,
     ) -> Result<Collected> {
+        let sink = Arc::new(Mutex::new(sink));
+        let mut attempt = 0usize;
+        loop {
+            let collected = self.spawn_once(&params, cancel.clone(), &sink)?;
+            let failed = matches!(
+                collected.outcome.outcome,
+                ProcessOutcome::Exited { exit } if exit != 0
+            );
+            let argv0 = params.argv.first().map(String::as_str).unwrap_or("");
+            if attempt >= LNK1104_BACKOFF_MS.len()
+                || !is_transient_msvc_lnk1104(
+                    params.tool_path,
+                    argv0,
+                    failed,
+                    &collected.outcome.stderr,
+                )
+                || cancel.as_ref().is_some_and(CancelToken::is_cancelled)
+            {
+                return Ok(collected);
+            }
+            thread::sleep(Duration::from_millis(LNK1104_BACKOFF_MS[attempt]));
+            attempt += 1;
+        }
+    }
+
+    fn spawn_once(
+        &self,
+        params: &SpawnParams<'_>,
+        cancel: Option<CancelToken>,
+        sink: &Arc<Mutex<Box<dyn Sink>>>,
+    ) -> Result<Collected> {
         let started_ns = self.host.clock.mono_ns();
         let foreground = params.stdio == EphemeralStdio::InheritForeground;
         let needs_macos_sb_supervisor = cfg!(target_os = "macos")
@@ -1228,7 +1288,7 @@ impl<'a> Scheduler<'a> {
         let sandbox_status = tree.sandbox_status().clone();
         let pid = tree.id();
 
-        let sink = Arc::new(Mutex::new(sink));
+        let sink = Arc::clone(sink);
         let limit = self.budget.output_bytes;
         let stdout_handle = tree
             .take_stdout()
@@ -1806,6 +1866,40 @@ fn try_remote_push(
 mod tests {
     use super::*;
     use crate::action::ToolId;
+
+    #[test]
+    fn test_transient_msvc_lnk1104_matches_rustc_only() {
+        let rustc = Path::new("/toolchain/bin/rustc");
+        let stderr = b"error: linking with `link.exe` failed: exit code: 1104\nLINK : fatal error LNK1104: cannot open file 'deps/pkg.pdb'\n";
+        assert!(tool_drives_msvc_link(rustc, "rustc"));
+        assert!(tool_drives_msvc_link(
+            Path::new(r"C:\rust\clippy-driver.exe"),
+            "clippy-driver.exe"
+        ));
+        assert!(!tool_drives_msvc_link(
+            Path::new("/deps/app.exe"),
+            "app.exe"
+        ));
+        assert!(String::from_utf8_lossy(stderr).contains("LNK1104"));
+        if cfg!(windows) {
+            assert!(is_transient_msvc_lnk1104(rustc, "rustc", true, stderr));
+            assert!(!is_transient_msvc_lnk1104(rustc, "rustc", false, stderr));
+            assert!(!is_transient_msvc_lnk1104(
+                Path::new("/deps/app.exe"),
+                "app.exe",
+                true,
+                stderr
+            ));
+        } else {
+            assert!(!is_transient_msvc_lnk1104(rustc, "rustc", true, stderr));
+        }
+        let total: u64 = LNK1104_BACKOFF_MS.iter().copied().sum();
+        assert!(
+            total <= 2_000,
+            "LNK1104 retry must stay bounded, got {total}ms"
+        );
+        assert!(LNK1104_BACKOFF_MS.len() >= 3);
+    }
 
     fn record(outcome: ProcessOutcome, started_at: u64) -> ResultRecord {
         ResultRecord {

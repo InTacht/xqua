@@ -358,6 +358,50 @@ pub(crate) fn links(graph: &UnitGraph, unit: usize) -> bool {
     u.key.target != Target::Run && u.key.mode == UnitMode::Build && !graph.is_pure_rlib(unit)
 }
 
+/// True when this unit invokes `link.exe` (or `lld-link`) rather than `lib.exe`
+/// / `llvm-ar`. A `/PDB` flag on a staticlib archive is rejected.
+fn invokes_msvc_link_exe(graph: &UnitGraph, unit: usize) -> bool {
+    let u = &graph.units[unit];
+    if u.key.mode != UnitMode::Build || u.key.target == Target::Run {
+        return false;
+    }
+    match u.key.target {
+        Target::Bin(_)
+        | Target::BinTest(_)
+        | Target::Test(_)
+        | Target::LibTest
+        | Target::BuildScript => true,
+        Target::Lib => {
+            graph.pkg(unit).is_proc_macro()
+                || graph.has_cdylib(unit)
+                || graph
+                    .effective_crate_types(unit)
+                    .iter()
+                    .any(|ty| ty == "dylib")
+        }
+        Target::Run => false,
+    }
+}
+
+/// `-C link-arg=/PDB:<out>/<crate>-<extra>.pdb` for an MSVC link, or `None`.
+fn msvc_pdb_link_arg(graph: &UnitGraph, layout: &Layout, unit: usize) -> Option<String> {
+    let naming = layout.naming_for(graph.units[unit].key.kind);
+    if naming.os != "windows" || naming.env != "msvc" || !invokes_msvc_link_exe(graph, unit) {
+        return None;
+    }
+    let u = &graph.units[unit];
+    let stem = format!("{}-{}", graph.crate_name(unit), u.extra);
+    let pdb = artifacts(graph, layout, unit)
+        .out_dir
+        .join(format!("{stem}.pdb"));
+    let text = pdb.to_string_lossy();
+    if text.contains(' ') {
+        Some(format!("link-arg=/PDB:\"{text}\""))
+    } else {
+        Some(format!("link-arg=/PDB:{text}"))
+    }
+}
+
 /// cargo's `build_map`: per unit, the `RunScript` units whose link
 /// directives reach it (`to_link`) and those whose dynamic search paths
 /// reach its `LD_LIBRARY_PATH` (`plugins`).
@@ -700,6 +744,16 @@ pub(crate) fn compile(
     push(&["-C", &format!("metadata={}", u.metadata)]);
     push(&["-C", &format!("extra-filename=-{}", u.extra)]);
     push(&["--out-dir", &art.out_dir.to_string_lossy()]);
+    // `--out-dir` stays the shared deps dir so artifact discovery, `--extern`,
+    // and uplift keep one path. `-C extra-filename` already uniquifies `/OUT`.
+    // rustc 1.97's MSVC linker passes `/DEBUG` without `/PDB`, so `link.exe`
+    // opens the crate-named PDB from the objects (`deps/<crate>.pdb`) and
+    // parallel units of one package collide (LNK1104). A per-unit `/PDB`
+    // matches the hashed stem and wins over that default. User `link-arg`s
+    // and rustflags are appended later, so an explicit `/PDB` still overrides.
+    if let Some(pdb_arg) = msvc_pdb_link_arg(graph, layout, unit) {
+        push(&["-C", &pdb_arg]);
+    }
     if u.key.kind == CompileKind::Target {
         push(&["--target", &plan.target]);
     }
@@ -2436,6 +2490,31 @@ mod tests {
                 .unwrap()
                 .to_string_lossy(),
             expected_script_bin
+        );
+        let msvc_inv = compile(&plan, &win_layout, &map, bs, &runs, &outs);
+        let pdb_arg = msvc_inv
+            .argv
+            .iter()
+            .find(|arg| arg.starts_with("link-arg=/PDB:"))
+            .expect("MSVC build script passes a unique /PDB");
+        assert!(
+            pdb_arg.ends_with(".pdb"),
+            "pdb arg must name the hashed stem: {pdb_arg}"
+        );
+        assert!(
+            pdb_arg.contains(&format!("-{}", plan.graph.units[bs].extra)),
+            "pdb path must include the unit extra so parallel links do not share it: {pdb_arg}"
+        );
+        let mut gnu_layout = layout.clone();
+        gnu_layout.host_naming = TargetNaming {
+            arch: "x86_64".into(),
+            os: "windows".into(),
+            env: "gnu".into(),
+        };
+        let gnu_inv = compile(&plan, &gnu_layout, &map, bs, &runs, &outs);
+        assert!(
+            gnu_inv.argv.iter().all(|arg| !arg.contains("/PDB:")),
+            "windows-gnu must not receive an MSVC /PDB flag"
         );
     }
 

@@ -6306,6 +6306,60 @@ fn unlink_stale_file(path: &Path) {
     }
 }
 
+/// Sidecars `link.exe` may lock beside `path`, including the unhashed
+/// `<crate>.pdb` / `.ilk` / `.exp` / `.lib` names that parallel units of one
+/// package otherwise share. `path` itself is not included.
+///
+/// `extra` is 8 hex (`graph::metadata`). Only that suffix is stripped, so a
+/// hashed `deps/<crate>-<extra>.exe` yields `deps/<crate>.pdb` and does not
+/// eat a shorter hyphen in the crate name.
+#[cfg(any(windows, test))]
+fn msvc_stale_sidecar_paths(path: &Path) -> Vec<PathBuf> {
+    let Some(parent) = path.parent() else {
+        return Vec::new();
+    };
+    let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let is_pe = ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("dll");
+    let is_dll = ext.eq_ignore_ascii_case("dll");
+    let is_lib = ext.eq_ignore_ascii_case("lib");
+    if !is_pe && !is_lib {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if is_pe {
+        out.push(path.with_extension("pdb"));
+        out.push(path.with_extension("ilk"));
+        out.push(path.with_extension("exp"));
+        if is_dll {
+            out.push(path.with_extension("lib"));
+        }
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            && stem.contains('-')
+        {
+            out.push(parent.join(format!("{}.pdb", stem.replace('-', "_"))));
+        }
+    }
+    let stem = file_name
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(file_name);
+    if let Some((base, suffix)) = stem.rsplit_once('-')
+        && suffix.len() == 8
+        && suffix.chars().all(|c| c.is_ascii_hexdigit())
+        && !base.is_empty()
+    {
+        for side_ext in ["pdb", "ilk", "exp", "lib"] {
+            out.push(parent.join(format!("{base}.{side_ext}")));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 #[cfg(windows)]
 fn unlink_stale_link_outputs(art: &rustc_args::Artifacts) {
     for path in [&art.link, &art.cdylib, &art.staticlib]
@@ -6313,19 +6367,8 @@ fn unlink_stale_link_outputs(art: &rustc_args::Artifacts) {
         .flatten()
     {
         unlink_stale_file(path);
-        let is_pe = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("dll"));
-        if !is_pe {
-            continue;
-        }
-        unlink_stale_file(&path.with_extension("pdb"));
-        if let (Some(parent), Some(stem)) =
-            (path.parent(), path.file_stem().and_then(|s| s.to_str()))
-            && stem.contains('-')
-        {
-            unlink_stale_file(&parent.join(format!("{}.pdb", stem.replace('-', "_"))));
+        for sidecar in msvc_stale_sidecar_paths(path) {
+            unlink_stale_file(&sidecar);
         }
     }
 }
@@ -6979,6 +7022,42 @@ mod tests {
     }
 
     #[test]
+    fn test_msvc_stale_sidecar_paths_include_hashed_and_unhashed() {
+        let exe = std::path::Path::new("/deps/pkg-0123abcd.exe");
+        let paths = msvc_stale_sidecar_paths(exe);
+        for expect in [
+            "/deps/pkg-0123abcd.pdb",
+            "/deps/pkg-0123abcd.ilk",
+            "/deps/pkg-0123abcd.exp",
+            "/deps/pkg_0123abcd.pdb",
+            "/deps/pkg.pdb",
+            "/deps/pkg.ilk",
+            "/deps/pkg.exp",
+            "/deps/pkg.lib",
+        ] {
+            assert!(
+                paths.iter().any(|p| p == std::path::Path::new(expect)),
+                "missing {expect} in {paths:?}"
+            );
+        }
+        assert!(paths.iter().all(|p| p != exe));
+        let dll = msvc_stale_sidecar_paths(std::path::Path::new("/deps/pkg-0123abcd.dll"));
+        assert!(
+            dll.iter()
+                .any(|p| p == std::path::Path::new("/deps/pkg-0123abcd.lib"))
+        );
+        let rlib = msvc_stale_sidecar_paths(std::path::Path::new("/deps/libpkg-0123abcd.rlib"));
+        assert!(rlib.is_empty(), "rlibs are not link.exe outputs: {rlib:?}");
+        let short = msvc_stale_sidecar_paths(std::path::Path::new("/deps/pkg-abcd.exe"));
+        assert!(
+            short
+                .iter()
+                .all(|p| p != std::path::Path::new("/deps/pkg.pdb")),
+            "a suffix shorter than 8 hex is not the unit extra"
+        );
+    }
+
+    #[test]
     fn test_collect_link_args_and_resolve_explicit_linker() {
         let argv: Vec<String> = [
             "rustc",
@@ -7035,18 +7114,32 @@ mod tests {
         let exe = dir.join("demo-bin-1234.exe");
         let exe_pdb_dash = dir.join("demo-bin-1234.pdb");
         let exe_pdb_under = dir.join("demo_bin_1234.pdb");
+        let exe_ilk = dir.join("demo-bin-1234.ilk");
+        let exe_exp = dir.join("demo-bin-1234.exp");
         let dll = dir.join("demo_cdylib.dll");
         let dll_pdb = dir.join("demo_cdylib.pdb");
         let staticlib = dir.join("demo_static.lib");
+        let hashed = dir.join("pkg-0123abcd.exe");
+        let unhashed_pdb = dir.join("pkg.pdb");
+        let unhashed_ilk = dir.join("pkg.ilk");
+        let unhashed_exp = dir.join("pkg.exp");
+        let unhashed_lib = dir.join("pkg.lib");
         let keep = dir.join("keep.txt");
 
         for p in [
             &exe,
             &exe_pdb_dash,
             &exe_pdb_under,
+            &exe_ilk,
+            &exe_exp,
             &dll,
             &dll_pdb,
             &staticlib,
+            &hashed,
+            &unhashed_pdb,
+            &unhashed_ilk,
+            &unhashed_exp,
+            &unhashed_lib,
             &keep,
         ] {
             std::fs::write(p, b"old").unwrap();
@@ -7064,14 +7157,30 @@ mod tests {
             dep_info: dir.join("demo.d"),
         };
         unlink_stale_link_outputs(&art);
+        let hashed_art = rustc_args::Artifacts {
+            out_dir: dir.clone(),
+            rmeta: None,
+            link: Some(hashed.clone()),
+            cdylib: None,
+            staticlib: None,
+            dep_info: dir.join("pkg.d"),
+        };
+        unlink_stale_link_outputs(&hashed_art);
 
         for p in [
             &exe,
             &exe_pdb_dash,
             &exe_pdb_under,
+            &exe_ilk,
+            &exe_exp,
             &dll,
             &dll_pdb,
             &staticlib,
+            &hashed,
+            &unhashed_pdb,
+            &unhashed_ilk,
+            &unhashed_exp,
+            &unhashed_lib,
         ] {
             assert!(!p.exists(), "expected {} to be unlinked", p.display());
         }

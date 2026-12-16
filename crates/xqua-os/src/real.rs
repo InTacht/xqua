@@ -533,11 +533,20 @@ fn try_rename_aside_replace(from: &Path, to: &Path) -> Option<io::Result<()>> {
         }
     }
     let bak = bak?;
-    if fs::rename(to, &bak).is_err() {
+    // A sharing violation here is retryable. Returning `None` made the caller
+    // treat the destination as "not a regular file" and stop trying to move
+    // it aside, so a Defender lock on `to` failed the replace immediately.
+    if let Err(err) = fs::rename(to, &bak) {
+        if is_win_access_or_sharing(&err) {
+            return Some(Err(err));
+        }
         return None;
     }
     match fs::rename(from, to) {
         Ok(()) => {
+            // DeleteFile refuses a read-only backup. Clear only `bak`:
+            // `to` is the published file and must keep the bit it arrived with.
+            clear_readonly_file(&bak);
             let _ = fs::remove_file(&bak);
             Some(Ok(()))
         }
@@ -548,99 +557,152 @@ fn try_rename_aside_replace(from: &Path, to: &Path) -> Option<io::Result<()>> {
     }
 }
 
+/// Sleeps between Windows replace attempts. Sum is 1.57s, inside the
+/// 1.5s to 2s budget for a Defender lock on a freshly written PE.
+#[cfg(windows)]
+const WINDOWS_REPLACE_BACKOFF_MS: [u64; 6] = [20, 50, 100, 200, 400, 800];
+
+#[cfg(windows)]
+fn is_win_access_or_sharing(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32))
+}
+
+#[cfg(windows)]
+fn is_readonly_file(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => !meta.file_type().is_symlink() && meta.permissions().readonly(),
+        Err(_) => false,
+    }
+}
+
+#[cfg(windows)]
+fn clear_readonly_file(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.permissions().readonly() {
+        return false;
+    }
+    let mut perms = meta.permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    fs::set_permissions(path, perms).is_ok()
+}
+
+#[cfg(windows)]
+fn restore_readonly_file(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        let mut perms = meta.permissions();
+        perms.set_readonly(true);
+        let _ = fs::set_permissions(path, perms);
+    }
+}
+
 /// Rename `from` onto `to`, replacing an existing destination.
 ///
-/// On Windows, renaming over a read-only file or an already-executed PE binary
-/// fails with `PermissionDenied` (`ERROR_ACCESS_DENIED`); this clears the
-/// destination's read-only attribute and falls back to moving an existing
-/// destination file aside (rolling back on error) alongside sharing retries.
+/// On Windows, replacing a read-only file in place fails with
+/// `PermissionDenied` (`ERROR_ACCESS_DENIED`). `MoveFileW` can still rename a
+/// read-only file to a free name, so an existing destination is moved aside
+/// and only the backup is made writable, to delete it. A read-only source
+/// (CAS objects are marked read-only before publish) never clears `to`: a
+/// failed race must leave an already-published blob read-only. If that source
+/// has to be cleared so `MoveFileW` will move it, the published path is marked
+/// read-only again before `Ok`. Writable sources clear `to` only when an
+/// in-place replace still needs it, and a returned `Err` restores that bit
+/// when it was set. Sharing violations
+/// (`ERROR_ACCESS_DENIED` 5 and `ERROR_SHARING_VIOLATION` 32) retry across
+/// `WINDOWS_REPLACE_BACKOFF_MS`.
 pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
-        fn is_win_access_or_sharing(err: &io::Error) -> bool {
-            err.kind() == io::ErrorKind::PermissionDenied
-                || matches!(err.raw_os_error(), Some(5 | 32))
-        }
-
+        // CAS marks the temp read-only before publish. Try the move before
+        // clearing that bit: MoveFileW can rename a read-only file, and
+        // clearing it would publish a mutable blob.
+        let from_readonly = is_readonly_file(from);
         match fs::rename(from, to) {
-            Ok(()) => Ok(()),
-            Err(first) if !is_win_access_or_sharing(&first) => Err(first),
-            Err(first) => {
-                let mut cleared_readonly = false;
-                if let Ok(meta) = fs::symlink_metadata(to)
-                    && !meta.file_type().is_symlink()
-                    && meta.permissions().readonly()
-                {
-                    let mut perms = meta.permissions();
-                    #[allow(clippy::permissions_set_readonly_false)]
-                    perms.set_readonly(false);
-                    if fs::set_permissions(to, perms).is_ok() {
-                        cleared_readonly = true;
-                    }
-                }
-                let mut last_err = if cleared_readonly {
-                    match fs::rename(from, to) {
-                        Ok(()) => return Ok(()),
-                        Err(err) if !is_win_access_or_sharing(&err) => {
-                            if let Ok(meta) = fs::symlink_metadata(to) {
-                                let mut perms = meta.permissions();
-                                perms.set_readonly(true);
-                                let _ = fs::set_permissions(to, perms);
-                            }
-                            return Err(err);
-                        }
-                        Err(err) => err,
-                    }
-                } else {
-                    first
-                };
-                if let Some(aside_res) = try_rename_aside_replace(from, to) {
-                    match aside_res {
-                        Ok(()) => return Ok(()),
-                        Err(err) if !is_win_access_or_sharing(&err) => {
-                            if cleared_readonly && let Ok(meta) = fs::symlink_metadata(to) {
-                                let mut perms = meta.permissions();
-                                perms.set_readonly(true);
-                                let _ = fs::set_permissions(to, perms);
-                            }
-                            return Err(err);
-                        }
-                        Err(err) => last_err = err,
-                    }
-                }
-                const BACKOFF_MS: [u64; 4] = [5, 15, 40, 80];
-                for ms in BACKOFF_MS {
-                    match fs::rename(from, to) {
-                        Ok(()) => return Ok(()),
-                        Err(err) if is_win_access_or_sharing(&err) => {
-                            if let Some(aside_res) = try_rename_aside_replace(from, to) {
-                                match aside_res {
-                                    Ok(()) => return Ok(()),
-                                    Err(aside_err) if !is_win_access_or_sharing(&aside_err) => {
-                                        last_err = aside_err;
-                                        break;
-                                    }
-                                    Err(aside_err) => last_err = aside_err,
-                                }
-                            } else {
-                                last_err = err;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(ms));
-                        }
-                        Err(err) => {
-                            last_err = err;
-                            break;
-                        }
-                    }
-                }
-                if cleared_readonly && let Ok(meta) = fs::symlink_metadata(to) {
-                    let mut perms = meta.permissions();
-                    perms.set_readonly(true);
-                    let _ = fs::set_permissions(to, perms);
-                }
-                Err(last_err)
-            }
+            Ok(()) => return Ok(()),
+            Err(err) if !is_win_access_or_sharing(&err) => return Err(err),
+            Err(_) => {}
         }
+        let was_readonly = is_readonly_file(to);
+        let mut cleared_to = false;
+        let mut cleared_from = false;
+        let mut delays = WINDOWS_REPLACE_BACKOFF_MS.iter().copied();
+        let last_err = loop {
+            let mut err = match fs::rename(from, to) {
+                Ok(()) => {
+                    if cleared_from {
+                        restore_readonly_file(to);
+                    }
+                    return Ok(());
+                }
+                Err(err) if !is_win_access_or_sharing(&err) => {
+                    if cleared_to && was_readonly {
+                        restore_readonly_file(to);
+                    }
+                    if cleared_from {
+                        restore_readonly_file(from);
+                    }
+                    return Err(err);
+                }
+                Err(err) => err,
+            };
+            if let Some(aside_res) = try_rename_aside_replace(from, to) {
+                match aside_res {
+                    Ok(()) => {
+                        if cleared_from {
+                            restore_readonly_file(to);
+                        }
+                        return Ok(());
+                    }
+                    Err(aside_err) if !is_win_access_or_sharing(&aside_err) => {
+                        if cleared_to && was_readonly {
+                            restore_readonly_file(to);
+                        }
+                        if cleared_from {
+                            restore_readonly_file(from);
+                        }
+                        return Err(aside_err);
+                    }
+                    Err(aside_err) => err = aside_err,
+                }
+            }
+            // In-place replace of a writable source cannot land on a read-only
+            // destination. A read-only source must not strip `to`: a lost race
+            // has to leave the already-published blob immutable.
+            if !from_readonly && was_readonly && !cleared_to {
+                cleared_to = clear_readonly_file(to);
+                if cleared_to {
+                    match fs::rename(from, to) {
+                        Ok(()) => return Ok(()),
+                        Err(retry) if !is_win_access_or_sharing(&retry) => {
+                            restore_readonly_file(to);
+                            return Err(retry);
+                        }
+                        Err(retry) => err = retry,
+                    }
+                }
+            } else if from_readonly && !cleared_from {
+                // Some Windows denies MoveFile on a read-only source (os error
+                // 5). Clear only `from`, then put the bit back on `to` after
+                // a successful publish. Never clear the existing blob.
+                cleared_from = clear_readonly_file(from);
+                if cleared_from {
+                    continue;
+                }
+            }
+            match delays.next() {
+                Some(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                None => break err,
+            }
+        };
+        if cleared_to && was_readonly {
+            restore_readonly_file(to);
+        }
+        if cleared_from {
+            restore_readonly_file(from);
+        }
+        return Err(last_err);
     }
     #[cfg(not(windows))]
     {
@@ -760,6 +822,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_windows_replace_backoff_budget() {
+        let total: u64 = WINDOWS_REPLACE_BACKOFF_MS.iter().copied().sum();
+        assert!(
+            (1_500..=2_000).contains(&total),
+            "replace backoff must cover a short Defender lock, got {total}ms"
+        );
+        assert!(WINDOWS_REPLACE_BACKOFF_MS.len() >= 4);
+    }
+
+    #[test]
     fn test_replace_file_over_executed_pe_binary() {
         let dir = xqua_test_support::scratch("replace-executed-pe");
         let target = dir.join("target.exe");
@@ -789,5 +861,40 @@ mod tests {
                 name.to_string_lossy()
             );
         }
+    }
+
+    #[test]
+    fn test_replace_file_readonly_source_keeps_existing_blob_readonly() {
+        let dir = xqua_test_support::scratch("replace-ro-cas-race");
+        let target = dir.join("blob");
+        fs::write(&target, b"published").expect("write blob");
+        let mut perms = fs::metadata(&target).expect("meta").permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&target, perms).expect("readonly blob");
+
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let dir = dir.clone();
+            let target = target.clone();
+            handles.push(std::thread::spawn(move || {
+                let src = dir.join(format!("src-{idx}"));
+                fs::write(&src, b"published").expect("write src");
+                let mut perms = fs::metadata(&src).expect("src meta").permissions();
+                perms.set_readonly(true);
+                fs::set_permissions(&src, perms).expect("readonly src");
+                let _ = replace_file(&src, &target);
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("racer joined");
+        }
+        assert_eq!(fs::read(&target).expect("read blob"), b"published");
+        assert!(
+            fs::metadata(&target)
+                .expect("blob meta")
+                .permissions()
+                .readonly(),
+            "a lost replace must not clear an already-published read-only blob"
+        );
     }
 }

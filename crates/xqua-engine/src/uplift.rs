@@ -111,8 +111,26 @@ fn copy_bytes(
             }
             xqua_os::sync_handle(&output)?;
         }
-        std::fs::set_permissions(&tmp, std::fs::metadata(src)?.permissions())?;
+        // Copy the source mode, but never leave `tmp` read-only before
+        // `replace_file`. On Windows a read-only temp fails the rename with
+        // os error 5 (Access is denied). Tighten the destination afterward
+        // only when the built artifact itself was read-only.
+        let src_meta = std::fs::metadata(src)?;
+        #[cfg(windows)]
+        let perms = {
+            let mut perms = src_meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            perms
+        };
+        #[cfg(not(windows))]
+        let perms = src_meta.permissions();
+        std::fs::set_permissions(&tmp, perms)?;
         xqua_os::replace_file(&tmp, dst)?;
+        #[cfg(windows)]
+        if src_meta.permissions().readonly() {
+            let _ = std::fs::set_permissions(dst, src_meta.permissions());
+        }
         Ok(())
     })();
     if let Err(err) = write_res {
@@ -301,6 +319,23 @@ mod tests {
         assert_eq!(std::fs::read(&dst).unwrap(), b"binary one");
         assert!(copy_into(&src, &dst).unwrap());
         assert_eq!(std::fs::read(&dst).unwrap(), b"binary two");
+
+        // A read-only built artifact must still replace an existing delivery.
+        // Windows rejects renaming a read-only temp (os error 5) if the source
+        // mode is applied before `replace_file`.
+        let ro_src = dir.join("built-ro.exe");
+        std::fs::write(&ro_src, b"readonly-payload").unwrap();
+        let mut ro_perms = std::fs::metadata(&ro_src).unwrap().permissions();
+        ro_perms.set_readonly(true);
+        std::fs::set_permissions(&ro_src, ro_perms).unwrap();
+        let ro_dst = dir.join("out/ro-bin");
+        std::fs::write(&ro_dst, b"previous").unwrap();
+        assert!(copy_into(&ro_src, &ro_dst).unwrap());
+        assert_eq!(std::fs::read(&ro_dst).unwrap(), b"readonly-payload");
+        assert!(
+            ro_src.exists(),
+            "uplift copies; it does not move the source"
+        );
 
         #[cfg(unix)]
         {
