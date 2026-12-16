@@ -14,6 +14,7 @@ use crate::ids::lexical_join_norm;
 const IGNORED_SCAN_DIRS: &[&str] = &[
     "node_modules",
     ".git",
+    ".xqua",
     "target",
     ".flow",
     "dist",
@@ -66,6 +67,21 @@ pub enum EcosystemFilter {
     Python,
     Go,
     All,
+}
+
+impl EcosystemFilter {
+    /// Parse `--eco` values advertised by `--help`, including `auto`.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "rust" => Some(Self::Rust),
+            "js" => Some(Self::Js),
+            "python" => Some(Self::Python),
+            "go" => Some(Self::Go),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
 }
 
 /// Discovered workspace roots, manifests, lockfiles, and `tsconfig.json` projects.
@@ -290,20 +306,51 @@ pub fn discover_workspace(
         }
     }
 
-    let cargo_root = cargo_ws_root.or(nearest_cargo);
+    let mut cargo_root = cargo_ws_root.or(nearest_cargo);
     let js_root = xqua_js_root
         .clone()
         .or(js_ws_root)
         .or(nearest_package_json)
         .or(nearest_tsconfig);
-    let py_root = xqua_py_root.clone().or(py_ws_root).or(nearest_py);
-    let go_root = xqua_go_root.clone().or(go_ws_root).or(nearest_go);
+    let mut py_root = xqua_py_root.clone().or(py_ws_root).or(nearest_py);
+    let mut go_root = xqua_go_root.clone().or(go_ws_root).or(nearest_go);
+    // A plain nested package.json (no lock, no tsconfig, no `[js]` table)
+    // is still recorded later by `discover_js`, but it does not change the
+    // workspace kind. Auto build/fmt would otherwise run the JS engine and
+    // fail closed because there is no lock to materialize.
+    let js_counts = js_root.as_ref().is_some_and(|jr| {
+        xqua_js_root.as_ref() == Some(jr)
+            || supported_js_lock(host, jr).is_some()
+            || is_file(host, &jr.join("tsconfig.json"))
+            || has_any_unsupported_js_lock(host, jr)
+            || (cargo_root.is_none() && py_root.is_none() && go_root.is_none())
+    });
+    // A JS tree nested under Rust, Python, or Go is its own workspace when
+    // the caller is inside it (`xqua/website`). The parent ecosystem stays
+    // out of auto detection so `lock --check` reads `package-lock.json`.
+    let nested_js = js_root.as_ref().is_some_and(|jr| {
+        let under = |parent: &Option<PathBuf>| {
+            parent
+                .as_ref()
+                .is_some_and(|pr| jr.starts_with(pr) && jr != pr)
+        };
+        under(&cargo_root) || under(&py_root) || under(&go_root)
+    });
+    if nested_js
+        && js_root
+            .as_ref()
+            .is_some_and(|jr| canon_start.starts_with(jr))
+    {
+        cargo_root = None;
+        py_root = None;
+        go_root = None;
+    }
 
     let mut roots = Vec::new();
     if let Some(cr) = &cargo_root {
         roots.push(cr.clone());
     }
-    if let Some(jr) = &js_root {
+    if js_counts && let Some(jr) = &js_root {
         roots.push(jr.clone());
     }
     if let Some(pr) = &py_root {
@@ -323,7 +370,7 @@ pub fn discover_workspace(
     }
     let present = [
         cargo_root.is_some(),
-        js_root.is_some(),
+        js_counts,
         py_root.is_some(),
         go_root.is_some(),
     ];
@@ -338,7 +385,8 @@ pub fn discover_workspace(
     } else {
         EcosystemKind::Polyglot
     };
-    let root = if let (Some(cr), Some(jr), None, None) = (&cargo_root, &js_root, &py_root, &go_root)
+    let root = if js_counts
+        && let (Some(cr), Some(jr), None, None) = (&cargo_root, &js_root, &py_root, &go_root)
     {
         pick_common_workspace_root(cr, jr, xqua_js_root.as_deref())
     } else {
@@ -352,6 +400,7 @@ pub fn discover_workspace(
         cargo_manifest,
         canon_ceiling.as_deref(),
         true,
+        js_root.as_deref(),
     )
 }
 
@@ -425,15 +474,23 @@ fn discover_from_explicit(
     }
 
     if file_name == "package.json" {
-        return build_detected(host, EcosystemKind::Js, parent, None, ceiling, false);
+        return build_detected(host, EcosystemKind::Js, parent, None, ceiling, false, None);
     }
 
     if file_name == "pyproject.toml" || file_name == "pylock.toml" || file_name == "uv.lock" {
-        return build_detected(host, EcosystemKind::Python, parent, None, ceiling, false);
+        return build_detected(
+            host,
+            EcosystemKind::Python,
+            parent,
+            None,
+            ceiling,
+            false,
+            None,
+        );
     }
 
     if file_name == "go.mod" || file_name == "go.work" || file_name == "go.sum" {
-        return build_detected(host, EcosystemKind::Go, parent, None, ceiling, false);
+        return build_detected(host, EcosystemKind::Go, parent, None, ceiling, false, None);
     }
 
     if file_name == "tsconfig.json"
@@ -482,6 +539,7 @@ fn build_detected(
     cargo_manifest: Option<PathBuf>,
     ceiling: Option<&Path>,
     upgrade_py: bool,
+    preferred_js: Option<&Path>,
 ) -> Result<DetectedWorkspace> {
     let cargo_lock = if cargo_manifest.is_some() {
         let lock = root.join("Cargo.lock");
@@ -490,17 +548,41 @@ fn build_detected(
         None
     };
 
-    let scan_js = matches!(kind, EcosystemKind::Js | EcosystemKind::Polyglot);
-    let (js_manifest, js_lock, unsupported_js_locks, tsconfigs) = if scan_js {
-        (
-            Some(root.join("package.json")).filter(|p| is_file(host, p)),
-            supported_js_lock(host, &root),
-            collect_unsupported_locks(host, &root),
-            discover_tsconfigs(host, &root, ceiling)?,
-        )
+    let entered_js = matches!(kind, EcosystemKind::Js | EcosystemKind::Polyglot);
+    let scan_js = upgrade_py || entered_js;
+    let js = if scan_js {
+        discover_js(host, &root, ceiling, preferred_js)?
     } else {
-        (None, None, Vec::new(), Vec::new())
+        JsFound::default()
     };
+    // An unlocked nested package.json is recorded, but it must not flip a
+    // Rust/Python/Go workspace to Polyglot: auto build, test, and fmt would
+    // then run the JS engine and fail closed on the missing lock. A supported
+    // lock or an unsupported lockfile at this workspace root does flip it, so
+    // root `bun.lock` / `yarn.lock` fail as `js.lockfile_unsupported` instead
+    // of a Cargo manifest error. A lock that lives only in a nested tree
+    // (`website/package-lock.json`) stays recorded for `--eco js` and does
+    // not change auto kind, so Rust CI `lock --check`, `check`, and
+    // `fetch --offline` stay on Cargo.
+    let js_at_this_root = js
+        .lock
+        .as_ref()
+        .is_some_and(|path| path.parent() == Some(root.as_path()))
+        || js
+            .unsupported
+            .iter()
+            .any(|path| path.parent() == Some(root.as_path()));
+    if upgrade_py && !entered_js && js_at_this_root {
+        kind = EcosystemKind::Polyglot;
+    }
+    let tsconfigs = if entered_js || js.present() {
+        discover_tsconfigs(host, &root, ceiling)?
+    } else {
+        Vec::new()
+    };
+    let js_manifest = js.manifest;
+    let js_lock = js.lock;
+    let unsupported_js_locks = js.unsupported;
 
     let scan_py = upgrade_py || matches!(kind, EcosystemKind::Python | EcosystemKind::Polyglot);
     let py = if scan_py {
@@ -824,6 +906,142 @@ fn pick_multi_root(paths: &[PathBuf]) -> PathBuf {
         }
     }
     paths[0].clone()
+}
+
+#[derive(Default)]
+struct JsFound {
+    manifest: Option<PathBuf>,
+    lock: Option<PathBuf>,
+    unsupported: Vec<PathBuf>,
+}
+
+impl JsFound {
+    fn present(&self) -> bool {
+        self.manifest.is_some() || self.lock.is_some() || !self.unsupported.is_empty()
+    }
+}
+
+/// Nested `package.json` scan. Plain JS (no `tsconfig.json`) is a JS project.
+/// `[js].projects` entries resolve to `package.json` even when they name a
+/// directory or a tsconfig path. `.git`, `.xqua`, `node_modules`, and `target`
+/// are not descended into.
+fn discover_js(
+    host: &Host<'_>,
+    root: &Path,
+    ceiling: Option<&Path>,
+    preferred: Option<&Path>,
+) -> Result<JsFound> {
+    let mut projects = BTreeSet::new();
+    let mut unsupported_set = BTreeSet::new();
+    let xqua_toml = root.join("xqua.toml");
+    if is_file(host, &xqua_toml) {
+        for rel in xqua_toml_js_projects(host, &xqua_toml) {
+            let joined = lexical_join_norm(root, Path::new(&rel)).ok_or_else(|| {
+                Error::operational(
+                    "conformance.external_path_dependency",
+                    format!("xqua.toml [js].projects entry {rel:?} escapes root"),
+                )
+            })?;
+            let cand = js_project_manifest_candidate(&joined);
+            let canon = host.fs.canonicalize(&cand).unwrap_or(cand);
+            if let Some(ceil) = ceiling
+                && !canon.starts_with(ceil)
+            {
+                return Err(Error::operational(
+                    "conformance.external_path_dependency",
+                    format!(
+                        "xqua.toml [js].projects path {} escapes ceiling {}",
+                        canon.display(),
+                        ceil.display()
+                    ),
+                ));
+            }
+            if is_file(host, &canon) {
+                projects.insert(canon);
+            }
+        }
+    }
+
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 32 {
+            continue;
+        }
+        let Ok(mut entries) = host.fs.read_dir(&dir) else {
+            continue;
+        };
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        for entry in entries {
+            let child = dir.join(&entry.name);
+            if entry.is_dir {
+                if IGNORED_SCAN_DIRS.contains(&entry.name.as_str()) {
+                    continue;
+                }
+                if host.fs.is_symlink(&child).unwrap_or(false) {
+                    continue;
+                }
+                stack.push((child, depth + 1));
+            } else if entry.name == "package.json" {
+                projects.insert(child);
+            } else if UNSUPPORTED_JS_LOCKS.contains(&entry.name.as_str()) {
+                unsupported_set.insert(child);
+            }
+        }
+    }
+
+    let manifest = select_js_manifest(host, root, preferred, &projects);
+    let lock_dir = manifest.as_ref().and_then(|p| p.parent()).unwrap_or(root);
+    let lock = supported_js_lock(host, root).or_else(|| supported_js_lock(host, lock_dir));
+    for dir in [root, lock_dir] {
+        for name in UNSUPPORTED_JS_LOCKS {
+            let path = dir.join(name);
+            if is_file(host, &path) {
+                unsupported_set.insert(path);
+            }
+        }
+    }
+    Ok(JsFound {
+        manifest,
+        lock,
+        unsupported: unsupported_set.into_iter().collect(),
+    })
+}
+
+fn js_project_manifest_candidate(joined: &Path) -> PathBuf {
+    match joined.file_name().and_then(|name| name.to_str()) {
+        Some("package.json") => joined.to_path_buf(),
+        Some(name) if name.ends_with(".json") => joined
+            .parent()
+            .map(|parent| parent.join("package.json"))
+            .unwrap_or_else(|| joined.to_path_buf()),
+        _ => joined.join("package.json"),
+    }
+}
+
+fn select_js_manifest(
+    host: &Host<'_>,
+    root: &Path,
+    preferred: Option<&Path>,
+    projects: &BTreeSet<PathBuf>,
+) -> Option<PathBuf> {
+    let root_pkg = root.join("package.json");
+    if is_file(host, &root_pkg) {
+        return Some(root_pkg);
+    }
+    if let Some(pref) = preferred {
+        let pref_pkg = pref.join("package.json");
+        if pref.starts_with(root) && is_file(host, &pref_pkg) {
+            return Some(pref_pkg);
+        }
+    }
+    projects
+        .iter()
+        .find(|path| {
+            path.parent()
+                .is_some_and(|dir| supported_js_lock(host, dir).is_some())
+        })
+        .cloned()
+        .or_else(|| projects.iter().next().cloned())
 }
 
 fn xqua_toml_has_python(host: &Host<'_>, path: &Path) -> bool {
@@ -1226,5 +1444,72 @@ mod tests {
             check_go_lock_supported(&found).expect_err("dep").code,
             "go.lockfile_unsupported"
         );
+    }
+
+    #[test]
+    fn test_discover_nested_js_root_from_cargo_and_website() {
+        let dir = xqua_test_support::scratch("eco-js-detect-nested-website");
+        let repo = dir.join("repo");
+        let site = repo.join("website");
+        std::fs::create_dir_all(repo.join(".git")).expect("git");
+        std::fs::create_dir_all(site.join("node_modules/ignored")).expect("nm");
+        std::fs::create_dir_all(repo.join(".xqua/cache")).expect("xqua home");
+        std::fs::write(repo.join("Cargo.toml"), "[workspace]\nmembers = []\n").expect("cargo");
+        std::fs::write(site.join("package.json"), "{\"name\":\"site\"}\n").expect("pkg");
+        std::fs::write(site.join("package-lock.json"), "{}\n").expect("lock");
+        std::fs::write(site.join("node_modules/ignored/package.json"), "{}").expect("nm pkg");
+        std::fs::write(repo.join(".xqua/cache/package.json"), "{}").expect("cache pkg");
+
+        let host = Host::real();
+        let pkg = site.join("package.json");
+        let lock = site.join("package-lock.json");
+        let from_repo = discover_workspace(&host, &repo, Some(&repo), None).expect("detect");
+        assert_eq!(from_repo.kind, EcosystemKind::Rust);
+        assert_eq!(from_repo.cargo_manifest, Some(repo.join("Cargo.toml")));
+        assert_eq!(from_repo.js_manifest, Some(pkg.clone()));
+        assert_eq!(from_repo.js_lock, Some(lock.clone()));
+        assert_eq!(from_repo.js_lock_kind(), Some(JsLockKind::NpmLock));
+        assert!(check_js_lock_supported(&from_repo).is_ok());
+
+        let from_site = discover_workspace(&host, &site, Some(&repo), None).expect("detect site");
+        assert_eq!(from_site.kind, EcosystemKind::Js);
+        assert!(from_site.cargo_manifest.is_none());
+        assert_eq!(from_site.root, site);
+        assert_eq!(from_site.js_manifest, Some(pkg));
+        assert_eq!(from_site.js_lock, Some(lock));
+        assert_eq!(from_site.js_lock_kind(), Some(JsLockKind::NpmLock));
+        assert!(check_js_lock_supported(&from_site).is_ok());
+    }
+
+    #[test]
+    fn test_ecosystem_filter_parse_accepts_auto() {
+        assert_eq!(EcosystemFilter::parse("auto"), Some(EcosystemFilter::Auto));
+        assert_eq!(EcosystemFilter::parse("rust"), Some(EcosystemFilter::Rust));
+        assert_eq!(EcosystemFilter::parse("js"), Some(EcosystemFilter::Js));
+        assert_eq!(
+            EcosystemFilter::parse("python"),
+            Some(EcosystemFilter::Python)
+        );
+        assert_eq!(EcosystemFilter::parse("go"), Some(EcosystemFilter::Go));
+        assert_eq!(EcosystemFilter::parse("all"), Some(EcosystemFilter::All));
+        assert_eq!(EcosystemFilter::parse("typescript"), None);
+    }
+
+    #[test]
+    fn test_discover_js_projects_without_tsconfig() {
+        let dir = xqua_test_support::scratch("eco-js-detect-plain-js");
+        let repo = dir.join("repo");
+        let site = repo.join("website");
+        std::fs::create_dir_all(&site).expect("site");
+        std::fs::write(repo.join("xqua.toml"), "[js]\nprojects = [\"website\"]\n").expect("xqua");
+        std::fs::write(site.join("package.json"), "{\"name\":\"site\"}\n").expect("pkg");
+
+        let host = Host::real();
+        let detected = discover_workspace(&host, &repo, Some(&repo), None).expect("detect");
+        assert_eq!(detected.kind, EcosystemKind::Js);
+        assert_eq!(detected.js_manifest, Some(site.join("package.json")));
+        assert!(detected.js_lock.is_none());
+        assert!(detected.tsconfigs.is_empty());
+        assert!(detected.cargo_manifest.is_none());
     }
 }

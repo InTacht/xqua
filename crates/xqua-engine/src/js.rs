@@ -463,10 +463,15 @@ pub fn prepare_js(
         .read(lock_path)
         .map_err(|e| Error::from_io("js.lock_invalid", e))?;
     let package_lock = PackageLock::parse(&lock_bytes, lock_path)?;
+    let js_dir = detected
+        .js_manifest
+        .as_ref()
+        .and_then(|path| path.parent())
+        .unwrap_or(detected.root.as_path());
     let worktree = host
         .fs
-        .canonicalize(&detected.root)
-        .unwrap_or_else(|_| detected.root.clone());
+        .canonicalize(js_dir)
+        .unwrap_or_else(|_| js_dir.to_path_buf());
     let workspace = JsWorkspace::load_with_ceiling(host, &worktree, options.ceiling.as_deref())?;
     package_lock.validate_workspace(&workspace)?;
 

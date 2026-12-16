@@ -77,27 +77,35 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
         .as_ref()
         .map(|d| d.cargo_lock.is_some())
         .unwrap_or(true);
-    let want_npm = detected.as_ref().is_some_and(|d| {
-        d.js_lock.is_some()
-            || d.kind == xqua_eco_js::EcosystemKind::Js
-            || (d.kind == xqua_eco_js::EcosystemKind::Polyglot && d.js_lock.is_some())
+    // Polyglot auto mode fetches JS, Python, and Go only when that ecosystem
+    // has a lockfile. An unlocked nested package.json, pyproject.toml, or
+    // go.mod must not abort fetch of the ecosystems that are locked. A
+    // JS-only, Python-only, or Go-only workspace still fetches without a lock
+    // so the missing lock fails in that ecosystem.
+    let want_npm = detected.as_ref().is_some_and(|d| match d.kind {
+        xqua_eco_js::EcosystemKind::Rust
+        | xqua_eco_js::EcosystemKind::Python
+        | xqua_eco_js::EcosystemKind::Go => false,
+        xqua_eco_js::EcosystemKind::Js => true,
+        xqua_eco_js::EcosystemKind::Polyglot => d.js_lock.is_some(),
     });
-    let want_py = detected.as_ref().is_some_and(|d| {
-        d.py_lock.is_some()
-            || d.kind == xqua_eco_js::EcosystemKind::Python
-            || (d.kind == xqua_eco_js::EcosystemKind::Polyglot
-                && (d.py_lock.is_some() || d.py_manifest.is_some()))
-    });
+    let want_py = detected
+        .as_ref()
+        .is_some_and(|d| d.py_lock.is_some() || d.kind == xqua_eco_js::EcosystemKind::Python);
     let want_go = detected.as_ref().is_some_and(|d| {
-        d.go_mod.is_some()
-            || d.go_work.is_some()
-            || d.kind == xqua_eco_js::EcosystemKind::Go
-            || (d.kind == xqua_eco_js::EcosystemKind::Polyglot
-                && (d.go_mod.is_some() || d.go_work.is_some()))
+        if d.kind == xqua_eco_js::EcosystemKind::Polyglot {
+            d.go_sum.is_some() || d.go_work_sum.is_some()
+        } else {
+            d.go_mod.is_some() || d.go_work.is_some() || d.kind == xqua_eco_js::EcosystemKind::Go
+        }
     });
     if let Some(found) = detected.as_ref() {
-        xqua_eco_js::detect::check_py_lock_supported(found)?;
-        xqua_eco_js::detect::check_go_lock_supported(found)?;
+        if want_py {
+            xqua_eco_js::detect::check_py_lock_supported(found)?;
+        }
+        if want_go {
+            xqua_eco_js::detect::check_go_lock_supported(found)?;
+        }
     }
     let rust_registry = args
         .registry

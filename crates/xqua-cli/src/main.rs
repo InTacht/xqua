@@ -108,19 +108,19 @@ enum Cmd {
     Events(events::EventsArgs),
     /// Control the optional scheduler daemon.
     Daemon(daemon::DaemonArgs),
-    /// Validate the lock and fetch every locked registry crate.
+    /// Validate locks and fetch locked Rust, JS, Python, and Go packages.
     Fetch(fetch::FetchArgs),
-    /// Serialize, check, or update Cargo.lock.
+    /// Serialize, check, or update Cargo.lock, and check JS, Python, and Go lockfiles.
     Lock(lock::LockArgs),
     /// Adopt an installed Rust toolchain and pin it in xqua.lock.
     Toolchain(toolchain::ToolchainArgs),
-    /// Build on the native engine, or run `cargo build` as one action (`--via cargo`).
+    /// Build Rust, JS, Python, or Go (`--eco <auto|rust|js|python|go|all>`), or `cargo build` (`--via cargo`).
     Build(build::BridgeCliArgs),
-    /// Check on the native engine, or run `cargo check` as one action (`--via cargo`).
+    /// Check Rust, JS, Python, or Go (`--eco <auto|rust|js|python|go|all>`), or `cargo check` (`--via cargo`).
     Check(build::BridgeCliArgs),
-    /// Run tests on the native engine or `cargo test` (`--via cargo`).
+    /// Test Rust, JS, Python, or Go (`--eco <auto|rust|js|python|go|all>`), or `cargo test` (`--via cargo`).
     Test(build::BridgeCliArgs),
-    /// Lint on the native engine via `clippy-driver`, or run `cargo clippy` (`--via cargo`).
+    /// Lint Rust, JS, Python, or Go (`--eco <auto|rust|js|python|go|all>`), or `cargo clippy` (`--via cargo`).
     Lint(build::BridgeCliArgs),
     /// Backward-compatible alias for `lint`.
     Clippy(build::BridgeCliArgs),
@@ -128,13 +128,13 @@ enum Cmd {
     Rustc(build::BridgeCliArgs),
     /// Apply safe machine-applicable compiler or clippy fixes transactionally.
     Fix(fix::FixArgs),
-    /// Format Rust sources via `cargo fmt` with toolchain and Landlock isolation.
+    /// Format Rust, JS, Python, or Go sources (`--eco <auto|rust|js|python|go|all>`) with toolchain and sandbox isolation.
     Fmt(fmt::FmtArgs),
     /// Build one workspace binary on the native engine and execute it.
     Exec(exec::ExecArgs),
     /// Build and run the workspace `xtask` binary (`xqua exec -p xtask --bin xtask`).
     Xtask(exec::XtaskArgs),
-    /// Deterministic offline Rust code intelligence and impact analysis.
+    /// Deterministic offline Rust, JS, Python, and Go code intelligence and impact analysis.
     Intel(intel::IntelArgs),
     /// Run the synchronous stdio MCP server (JSON-RPC 2.0 over stdin/stdout).
     Mcp(mcp::McpArgs),

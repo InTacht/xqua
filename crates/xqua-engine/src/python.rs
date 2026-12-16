@@ -693,7 +693,15 @@ pub fn fetch_py(
 ) -> Result<xqua_fetch::PypiFetchReport> {
     let lock_path = python_lock_path(workspace_root)?;
     let lock = xqua_eco_python::PyLockfile::load(host, &lock_path)?;
-    let selected = select_locked_wheels(&lock, &fallback_marker(None))?;
+    let selected = select_locked_wheels(&lock, &fallback_marker(None)).map_err(|err| {
+        // Offline cannot build an sdist. Report a cache miss so callers retry
+        // after `xqua fetch` once a wheel exists, instead of a build refusal.
+        if offline && err.code == "pypi.sdist_build_unsupported" {
+            Error::operational("registry.offline_miss", err.message)
+        } else {
+            err
+        }
+    })?;
     let mut requests = Vec::with_capacity(selected.len());
     for wheel in &selected {
         requests.push(PypiWheelRequest {

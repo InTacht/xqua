@@ -102,7 +102,7 @@ pub struct BridgeCli {
     pub remote_require: bool,
     /// Explicit caller working directory override (used by `xqua mcp`).
     pub cwd: Option<PathBuf>,
-    /// `--eco <rust|js|python|go|all>`. `Auto` when omitted.
+    /// `--eco <auto|rust|js|python|go|all>`. `Auto` when omitted.
     pub eco: EcosystemFilter,
     /// `--sandbox <auto|require|off>` override.
     pub sandbox: Option<SandboxMode>,
@@ -305,7 +305,7 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
                         None if parse_error.is_none() => {
                             parse_error = Some((
                                 "eco.unsupported_flag",
-                                "eco must be rust, js, python, go, or all".to_string(),
+                                "eco must be auto, rust, js, python, go, or all".to_string(),
                             ));
                         }
                         None => {}
@@ -316,7 +316,7 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
                     if parse_error.is_none() {
                         parse_error = Some((
                             "eco.unsupported_flag",
-                            "--eco requires rust, js, python, go, or all".to_string(),
+                            "--eco requires auto, rust, js, python, go, or all".to_string(),
                         ));
                     }
                     index += 1;
@@ -328,7 +328,7 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
                 None if parse_error.is_none() => {
                     parse_error = Some((
                         "eco.unsupported_flag",
-                        "eco must be rust, js, python, go, or all".to_string(),
+                        "eco must be auto, rust, js, python, go, or all".to_string(),
                     ));
                 }
                 None => {}
@@ -395,14 +395,7 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
 }
 
 fn parse_eco_filter(value: &str) -> Option<EcosystemFilter> {
-    match value {
-        "rust" => Some(EcosystemFilter::Rust),
-        "js" => Some(EcosystemFilter::Js),
-        "python" => Some(EcosystemFilter::Python),
-        "go" => Some(EcosystemFilter::Go),
-        "all" => Some(EcosystemFilter::All),
-        _ => None,
-    }
+    EcosystemFilter::parse(value)
 }
 
 fn effective_cwd(cli: &BridgeCli) -> Result<PathBuf> {
