@@ -309,7 +309,7 @@ xqua test --workspace --affected
 xqua session fork &lt;session_id&gt; --slug alt-impl
 xqua task run build --param target=prod
 xqua mcp --in &lt;session_id&gt;</code></pre>
-        <div class="code-note"><span>v0.6.3 Agentic &amp; Polyglot Stack</span><span>#![forbid(unsafe_code)] MCP facade</span></div>
+        <div class="code-note"><span>v0.7.0 Agentic &amp; Polyglot Stack</span><span>#![forbid(unsafe_code)] MCP facade</span></div>
       </div>
     </div>
   </div>
@@ -514,10 +514,10 @@ xqua clean --keep-latest 2          <span class="c"># trim old engine build gene
   <div class="sec-head">
     <div>
       <span class="idx mono" data-r><i>06</i>What is next</span>
-      <h2 data-split>Polyglot execution ships in v0.6.3.</h2>
+      <h2 data-split>Polyglot execution ships in v0.7.0.</h2>
     </div>
     <div class="side">
-      <p class="lead" data-r style="--d:150ms"><code>v0.6.3</code> ships TypeScript/JavaScript, Python, and Go beside the Rust engine, across 27 workspace crates. <code>xqua sim</code> and <code>xqua prove</code> stay shipped. Cargo-independent resolution (<code>F.18</code>) shipped in <code>v0.6.0</code>.</p>
+      <p class="lead" data-r style="--d:150ms"><code>v0.7.0</code> ships TypeScript/JavaScript, Python, and Go beside the Rust engine, across 27 workspace crates. <code>xqua sim</code> and <code>xqua prove</code> stay shipped. Cargo-independent resolution (<code>F.18</code>) shipped in <code>v0.6.0</code>.</p>
     </div>
   </div>
   <div class="sec-body">
@@ -529,13 +529,13 @@ xqua clean --keep-latest 2          <span class="c"># trim old engine build gene
         <span class="chip">shipped · v0.6.0</span>
       </article>
       <article data-r style="--d:100ms">
-        <span class="mono">wave 4 · shipped (v0.6.3)</span>
+        <span class="mono">wave 4 · shipped (v0.7.0)</span>
         <h3>TypeScript/JS &amp; Python support.</h3>
         <p>Hermetic npm CAS fetch and virtual <code>node_modules</code> from <code>package-lock.json</code> v2/v3 or <code>pnpm-lock.yaml</code> v6.0/v6.1/v9.0 (<code>sha512</code>/<code>sha256</code> SRI, <code>oxlint</code>, <code>biome</code>, <code>eslint</code>, <code>tsc</code>/<code>tsgo</code>, <code>vitest</code>/<code>jest</code>/<code>node --test</code>, <code>INDEX_SCHEMA = 3</code>) plus Python wheels, <code>uv.lock</code>/<code>pylock.toml</code>, PEP 508 markers, and <code>ruff</code>/<code>pyright</code>/<code>ty</code>/<code>mypy</code>/<code>pytest</code> (<code>INDEX_SCHEMA = 4</code>).</p>
         <span class="chip">shipped · F.19 and F.20</span>
       </article>
       <article data-r style="--d:200ms">
-        <span class="mono">wave 4 · shipped (v0.6.3)</span>
+        <span class="mono">wave 4 · shipped (v0.7.0)</span>
         <h3>Go modules &amp; polyglot <code>xqua-intel</code>.</h3>
         <p>Offline <code>GOMODCACHE</code>, exact <code>dirhash.Hash1</code>, <code>!upper</code> path escaping, <code>gofmt</code>/<code>go vet</code>/<code>go test -json</code>, and <code>INDEX_SCHEMA = 5</code> symbol graphs across Rust, JS/TS, Python, and Go, including non-test <code>//go:embed</code> reverse imports.</p>
         <span class="chip c">shipped · F.21</span>

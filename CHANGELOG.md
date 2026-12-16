@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-16
+
+### Added
+
+- **Bidirectional Windows <-> WSL2 CAS & Vsock Bridge (`PR #123`, `Fixes #105`)**: `xqua remote bridge|wsl|win` and `xqua server --bridge|--bridge-stdio` over native Linux `AF_VSOCK` / Windows `AF_HYPERV` (with automatic `--bridge-stdio` fallback), 256-bit constant-time handshake nonce, incremental copy-only `atomic_write_mode` workspace materialization (zero 9P `/mnt/c` `stat` storms), live 64 KiB stdout/stderr streaming with 5 s heartbeats and immediate `ProcessTree::kill()` on disconnect, `--out` BLAKE3 artifact pull, lock rank `17` (`bridge-workspaces/locks/<ws_key>.lock`), and `xqua clean` reclaim.
+
+### Fixed
+
+- **Windows parallel MSVC `LNK1104` and `engine.uplift` `os error 5` fixes (`PR #122`, `Fixes #104`)**: per-unit `/PDB:<out>/<crate>-<extra>.pdb`, stale `.pdb`/`.ilk`/`.exp`/`.lib` cleanup, 1.12 s transient `LNK1104` retry, non-readonly `uplift` temp staging, and 1.57 s Windows `replace_file` + move-aside backoff preserving `readonly` on concurrent immutable CAS blobs.
+
+### Changed
+
+- **Dependencies & CI**: `serde` `1.0.230` / `serde_json` `1.0.157` (`PR #99`), `wrangler` `4.173.1` (`PR #98`), `actions/cache` `6.1.0` (`PR #97`).
+- `README.md` and `website/public/index.html`: refresh the current version to `v0.7.0`.
+
+### Release Compatibility & Home Adoption
+
+Fully backward-compatible with existing `~/.xqua` homes (`HOME_VERSION = 2`, `XQUA_LOCK_VERSION = 1`, `INDEX_SCHEMA = 5`). `bridge-workspaces/` directories are created lazily on first bridge use. Zero breaking changes. **Impact**: none. **Mitigation / Migration**: none required. **Rollback**: `xqua upgrade --version 0.6.3`.
+
 ## [0.6.3] - 2026-12-16
 
 ### Added
