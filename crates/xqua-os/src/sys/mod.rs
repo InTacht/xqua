@@ -40,3 +40,5 @@ pub use unix::*;
 mod windows;
 #[cfg(windows)]
 pub use windows::*;
+
+pub(crate) mod vsock;

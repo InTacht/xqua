@@ -320,6 +320,9 @@ pub struct CleanReport {
     /// `<home>/build/go/trash` entries reclaimed by `xqua clean --all`.
     #[serde(default)]
     pub go_trash: CleanAreaReport,
+    /// `<home>/bridge-workspaces/<ws_key>` trees reclaimed by `xqua clean --all`.
+    #[serde(default)]
+    pub bridge_workspaces: CleanAreaReport,
 }
 
 fn dir_mtime_ms(path: &Path) -> u64 {
@@ -561,8 +564,81 @@ pub fn clean(
     clean_js(host, home, options, &mut report)?;
     clean_py(host, home, options, &mut report)?;
     clean_go(host, home, options, &mut report)?;
+    clean_bridge_workspaces(host, home, cas, options, &mut report)?;
 
     Ok(report)
+}
+
+/// Reclaim `<home>/bridge-workspaces/<ws_key>` for `xqua clean --all`.
+///
+/// Each rank-17 `bridge-workspaces/locks/<ws_key>.lock` is try-locked alone
+/// and dropped before the next workspace is probed. A busy lock increments
+/// `skipped_busy` and leaves that workspace and its `bridge-ws-<ws_key>` GC
+/// root in place. After the directory is removed and the guard is dropped,
+/// `cas.release` drops the root.
+fn clean_bridge_workspaces(
+    host: &Host<'_>,
+    home: &Home,
+    cas: &Cas<'_>,
+    options: &CleanOptions,
+    report: &mut CleanReport,
+) -> Result<()> {
+    if !matches!(options.scope, CleanScope::All) {
+        return Ok(());
+    }
+    let root = home.path("bridge-workspaces");
+    let mut names = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "locks" || !xqua_cas::hash::is_hex64(&name) {
+                continue;
+            }
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                names.push(name);
+            }
+        }
+    }
+    names.sort();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let locks = home.path("bridge-workspaces/locks");
+    host.fs
+        .create_dir_all(&locks)
+        .map_err(|e| Error::from_io("clean.bridge_lock", e))?;
+    for ws_key in names {
+        let dir = root.join(&ws_key);
+        let bytes = tree_bytes(&dir);
+        let lock = locks.join(format!("{ws_key}.lock"));
+        let Some(guard) = xqua_os::try_lock_with(host.fs, &lock, LockMode::Exclusive)? else {
+            report.bridge_workspaces.skipped_busy += 1;
+            continue;
+        };
+        if options.dry_run {
+            drop(guard);
+            report.bridge_workspaces.removed += 1;
+            report.bridge_workspaces.bytes = report.bridge_workspaces.bytes.saturating_add(bytes);
+            continue;
+        }
+        let trashed = trash_now(host, home, &dir, &format!("bridge-ws-{ws_key}"))?;
+        drop(guard);
+        let had_dir = trashed.is_some();
+        if let Some(trashed) = trashed {
+            remove_tree(&trashed);
+        }
+        let root_id = xqua_cas::RootId::parse(format!("bridge-ws-{ws_key}"))?;
+        match cas.release(&root_id) {
+            Ok(()) => {}
+            Err(err) if err.code == "cas.no_root" => {}
+            Err(err) => return Err(err),
+        }
+        if had_dir {
+            report.bridge_workspaces.removed += 1;
+            report.bridge_workspaces.bytes = report.bridge_workspaces.bytes.saturating_add(bytes);
+        }
+    }
+    Ok(())
 }
 
 struct Reclaim {

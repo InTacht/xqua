@@ -122,6 +122,8 @@ pub const HOME_DIRS: &[&str] = &[
     "prove/corpus",
     "prove/formal",
     "prove/locks",
+    "bridge-workspaces",
+    "bridge-workspaces/locks",
     "run",
 ];
 
@@ -156,6 +158,10 @@ pub const PY_HOME_DIRS: &[&str] = &[
     "build/py/trash",
     "registry/pypi",
 ];
+
+/// Bridge workspace directories ensured lazily on first `xqua server --bridge`
+/// use for pre-existing v2 homes (also included in [`HOME_DIRS`] for fresh homes).
+pub const BRIDGE_HOME_DIRS: &[&str] = &["bridge-workspaces", "bridge-workspaces/locks"];
 
 /// Go home directories ensured lazily on first Go use for pre-existing v2
 /// homes (also included in [`HOME_DIRS`] for fresh homes).
@@ -388,7 +394,7 @@ impl Home {
         lock_deadline_ns: Option<u64>,
         upgrade: Option<&dyn Upgrade>,
     ) -> Result<()> {
-        // A ready home (version matches and config exists) skips the 44
+        // A ready home (version matches and config exists) skips the
         // directory creates and the rank-10 migration lock. A newer layout
         // still refuses before any write. Anything else takes the full path.
         match self.version(host) {
@@ -472,6 +478,25 @@ impl Home {
             return Ok(());
         }
         for dir in GO_HOME_DIRS {
+            let path = self.root.join(dir);
+            host.fs
+                .create_dir_all(&path)
+                .map_err(|e| Error::from_io("home.create_dir", e))?;
+        }
+        Ok(())
+    }
+
+    /// Lazily create bridge workspace directories for a pre-existing v2 home
+    /// without migrating `version` or overwriting `config.toml`.
+    pub fn ensure_bridge_dirs(&self, host: &Host<'_>) -> Result<()> {
+        if BRIDGE_HOME_DIRS.iter().all(|dir| {
+            host.fs
+                .metadata(&self.root.join(dir))
+                .is_ok_and(|m| m.is_dir)
+        }) {
+            return Ok(());
+        }
+        for dir in BRIDGE_HOME_DIRS {
             let path = self.root.join(dir);
             host.fs
                 .create_dir_all(&path)
@@ -668,9 +693,9 @@ mod tests {
     use xqua_os_sim::{SimClock, SimFaults, SimFs};
 
     use super::{
-        GO_HOME_DIRS, GoConfig, GoRegistryConfig, HOME_DIRS, HOME_VERSION, Home, JS_HOME_DIRS,
-        JsConfig, MapEnv, NpmRegistryConfig, PY_HOME_DIRS, ProveConfig, PypiRegistryConfig,
-        PythonConfig,
+        BRIDGE_HOME_DIRS, GO_HOME_DIRS, GoConfig, GoRegistryConfig, HOME_DIRS, HOME_VERSION, Home,
+        JS_HOME_DIRS, JsConfig, MapEnv, NpmRegistryConfig, PY_HOME_DIRS, ProveConfig,
+        PypiRegistryConfig, PythonConfig,
     };
 
     #[test]
@@ -916,5 +941,50 @@ mod tests {
         assert_eq!(home.version(&host).expect("version"), 2);
         home.ensure_go_dirs(&host)
             .expect("ensure_go_dirs idempotent");
+    }
+
+    #[test]
+    fn test_home_bridge_dirs_stay_v2() {
+        assert_eq!(HOME_VERSION, 2);
+        for dir in BRIDGE_HOME_DIRS {
+            assert!(HOME_DIRS.contains(dir), "{dir} missing from HOME_DIRS");
+        }
+
+        let fs = SimFs::new();
+        let clock = SimClock::new();
+        let fp = SimFaults::new();
+        let host = Host {
+            fs: &fs,
+            clock: &clock,
+            fp: &fp,
+        };
+        let home_root = if cfg!(windows) {
+            r"C:\xqua-home-bridge-v2"
+        } else {
+            "/xqua-home-bridge-v2"
+        };
+        let env = MapEnv::new().with_var("XQUA_HOME", home_root);
+        let home = Home::resolve(&env, &host).expect("resolve");
+        fs.create_dir_all(home.root()).expect("mkdir");
+        fs.write_new(&home.path("version"), b"2\n", FileMode::Private)
+            .expect("version");
+        fs.write_new(
+            &home.path("config.toml"),
+            b"[jobs]\ncpu = 2\n",
+            FileMode::Private,
+        )
+        .expect("config");
+        home.ensure(&host).expect("v2 fast path");
+        assert!(!fs.exists(&home.path("bridge-workspaces")));
+        home.ensure_bridge_dirs(&host).expect("ensure_bridge_dirs");
+        for dir in BRIDGE_HOME_DIRS {
+            assert!(
+                fs.metadata(&home.path(dir)).is_ok_and(|m| m.is_dir),
+                "{dir} must exist after ensure_bridge_dirs"
+            );
+        }
+        assert_eq!(home.version(&host).expect("version"), 2);
+        home.ensure_bridge_dirs(&host)
+            .expect("ensure_bridge_dirs idempotent");
     }
 }

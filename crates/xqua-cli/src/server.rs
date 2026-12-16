@@ -1,15 +1,19 @@
-//! `xqua server`: self-hostable HTTP/1.1 and `--stdio` remote CAS server.
+//! `xqua server`: self-hostable HTTP/1.1 and `--stdio` remote CAS server,
+//! plus the single-user `bridge-v1` daemon (`--bridge` / `--bridge-stdio`).
 
 use std::{
     io::Write,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use clap::Args;
+use serde::Deserialize;
 use serde_json::json;
+use xqua_cas::Cas;
 use xqua_home::{Home, RealEnv};
-use xqua_os::{Error, Host, Result, termination_requested};
+use xqua_os::{Error, FileMode, Host, LockMode, Result, atomic_write, termination_requested};
 use xqua_remote::{
     DEFAULT_EXEC_MAX_CONCURRENT, DEFAULT_EXEC_MAX_WORKSPACE_BYTES, DEFAULT_EXEC_TIMEOUT_SECS,
     DEFAULT_MAX_BLOB_BYTES, DEFAULT_SERVER_MAX_BYTES, DEFAULT_SERVER_MAX_CONNECTIONS,
@@ -74,6 +78,18 @@ pub struct ServerArgs {
     /// Emit readiness JSON on stdout once listening in HTTP mode.
     #[arg(long)]
     pub json: bool,
+    /// Serve the persistent single-user `bridge-v1` daemon over AF_VSOCK / AF_HYPERV.
+    #[arg(long)]
+    pub bridge: bool,
+    /// Serve `bridge-v1` over stdin/stdout (fallback when vsock is unavailable).
+    #[arg(long = "bridge-stdio")]
+    pub bridge_stdio: bool,
+    /// Internal launcher: print the unified bridge readiness line and exit.
+    #[arg(long, hide = true)]
+    pub bootstrap: bool,
+    /// Idle exit for `xqua server --bridge` (default 1800 seconds).
+    #[arg(long = "idle-timeout-secs", value_name = "SECS")]
+    pub idle_timeout_secs: Option<u64>,
 }
 
 fn read_token_env_var(name: &str) -> Result<RedactedSecret> {
@@ -93,6 +109,10 @@ pub fn run(host: &Host<'_>, args: &ServerArgs, timeout_ns: u64) -> Result<()> {
         || args.exec_max_concurrent.is_some()
         || args.exec_timeout_secs.is_some()
         || args.exec_max_workspace_bytes.is_some();
+
+    if args.bridge || args.bridge_stdio || args.bootstrap || args.idle_timeout_secs.is_some() {
+        return run_bridge_mode(host, args, timeout_ns, any_exec_subflag);
+    }
 
     if args.stdio {
         if args.listen.is_some() || args.ui || args.exec || any_exec_subflag {
@@ -253,4 +273,373 @@ pub fn run(host: &Host<'_>, args: &ServerArgs, timeout_ns: u64) -> Result<()> {
     }
     handle.shutdown();
     Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct BridgeStateFile {
+    v: u32,
+    port: u32,
+    pid: u32,
+    daemon_version: String,
+    nonce: String,
+}
+
+fn run_bridge_mode(
+    host: &Host<'_>,
+    args: &ServerArgs,
+    timeout_ns: u64,
+    any_exec_subflag: bool,
+) -> Result<()> {
+    if args.bridge && args.bridge_stdio {
+        return Err(Error::usage(
+            "server.conflicting_flags",
+            "--bridge cannot be combined with --bridge-stdio",
+        ));
+    }
+    if args.bootstrap && !args.bridge {
+        return Err(Error::usage(
+            "server.conflicting_flags",
+            "--bootstrap requires --bridge",
+        ));
+    }
+    if args.bridge_stdio && (args.bootstrap || args.idle_timeout_secs.is_some()) {
+        return Err(Error::usage(
+            "server.conflicting_flags",
+            "--bridge-stdio cannot be combined with --bootstrap or --idle-timeout-secs",
+        ));
+    }
+    if args.idle_timeout_secs.is_some() && !args.bridge {
+        return Err(Error::usage(
+            "server.conflicting_flags",
+            "--idle-timeout-secs requires --bridge",
+        ));
+    }
+    if args.listen.is_some() || args.stdio || args.ui || args.exec || any_exec_subflag {
+        return Err(Error::usage(
+            "server.conflicting_flags",
+            "--bridge cannot be combined with --listen, --stdio, --ui, or --exec*",
+        ));
+    }
+    if args.bridge_stdio {
+        return run_bridge_stdio(host, timeout_ns);
+    }
+    if args.bootstrap {
+        return run_bridge_bootstrap(host, args, timeout_ns);
+    }
+    run_bridge_daemon(host, args, timeout_ns)
+}
+
+fn open_bridge_home(host: &Host<'_>, timeout_ns: u64) -> Result<Home> {
+    let deadline = Some(host.clock.mono_ns().saturating_add(timeout_ns));
+    let home = Home::resolve(&RealEnv, host)?
+        .with_lock_deadline(deadline)
+        .with_lock_timeout(Some(timeout_ns));
+    home.ensure_with(host, deadline, Some(&xqua_record::JournalUpgrade))?;
+    home.ensure_bridge_dirs(host)?;
+    Ok(home)
+}
+
+fn bridge_paths(home: &Home, idle_timeout_secs: u64) -> xqua_remote::bridge::BridgeServerPaths {
+    xqua_remote::bridge::BridgeServerPaths {
+        workspaces_dir: home.path("bridge-workspaces"),
+        workspace_locks_dir: home.path("bridge-workspaces/locks"),
+        cas_tmp: home.cas_tmp(),
+        xqua_home: home.root().to_path_buf(),
+        idle_timeout_secs,
+    }
+}
+
+fn fresh_nonce() -> Result<RedactedSecret> {
+    let left = xqua_os::random_16().map_err(|err| Error::from_io("bridge.nonce", err))?;
+    let right = xqua_os::random_16().map_err(|err| Error::from_io("bridge.nonce", err))?;
+    let mut bytes = [0u8; 32];
+    bytes[..16].copy_from_slice(&left);
+    bytes[16..].copy_from_slice(&right);
+    let hex = xqua_cas::hash::hex_encode(&bytes);
+    RedactedSecret::new(hex).ok_or_else(|| Error::invariant("bridge.nonce", "nonce was empty"))
+}
+
+fn bridge_listen_addr() -> xqua_os::VsockAddr {
+    #[cfg(windows)]
+    {
+        xqua_os::VsockAddr::HyperV {
+            vm_id: xqua_os::HvVmId::children(),
+            port: 0,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        xqua_os::VsockAddr::Linux {
+            cid: xqua_os::VMADDR_CID_ANY,
+            port: 0,
+        }
+    }
+}
+
+fn vsock_os_unavailable(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+    ) || matches!(
+        err.raw_os_error(),
+        Some(97) | Some(1) | Some(10047) | Some(10013)
+    )
+}
+
+fn bind_bridge_listener() -> Result<xqua_os::VsockListener> {
+    xqua_os::VsockListener::bind(&bridge_listen_addr()).map_err(|err| {
+        if vsock_os_unavailable(&err) {
+            Error::operational("bridge.vsock_unavailable", err.to_string())
+        } else {
+            Error::from_io("bridge.bind", err)
+        }
+    })
+}
+
+fn instance_lock_held(host: &Host<'_>, home: &Home) -> Result<bool> {
+    let path = home.run_dir().join("bridge.instance.lock");
+    match xqua_os::try_lock_with(host.fs, &path, LockMode::Exclusive)? {
+        Some(guard) => {
+            drop(guard);
+            Ok(false)
+        }
+        None => Ok(true),
+    }
+}
+
+fn write_bridge_state(
+    host: &Host<'_>,
+    home: &Home,
+    port: u32,
+    nonce: &RedactedSecret,
+) -> Result<()> {
+    let body = json!({
+        "v": 1,
+        "port": port,
+        "pid": std::process::id(),
+        "daemon_version": env!("CARGO_PKG_VERSION"),
+        "nonce": nonce.expose(),
+    });
+    let mut bytes = serde_json::to_vec(&body).expect("encode bridge state");
+    bytes.push(b'\n');
+    atomic_write(
+        host.fs,
+        &home.cas_tmp(),
+        &home.run_dir().join("bridge.state.json"),
+        &bytes,
+        FileMode::Private,
+    )
+    .map_err(|err| Error::from_io("bridge.state_write", err))
+}
+
+/// Read `bridge.state.json` only when the instance lock is held and the
+/// bytes stay unchanged across a short gap, so a daemon that is still
+/// replacing a stale file is not reported early.
+fn stable_bridge_state(
+    host: &Host<'_>,
+    home: &Home,
+    path: &Path,
+) -> Result<Option<BridgeStateFile>> {
+    if !instance_lock_held(host, home)? || host.fs.metadata(path).is_err() {
+        return Ok(None);
+    }
+    let first = host.fs.read(path).map_err(|err| {
+        Error::operational(
+            "bridge.bootstrap_failed",
+            format!("reading {}: {err}", path.display()),
+        )
+    })?;
+    std::thread::sleep(Duration::from_millis(20));
+    if !instance_lock_held(host, home)? {
+        return Ok(None);
+    }
+    let second = match host.fs.read(path) {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok(None),
+    };
+    if first != second {
+        return Ok(None);
+    }
+    parse_bridge_state(&second).map(Some)
+}
+
+fn parse_bridge_state(bytes: &[u8]) -> Result<BridgeStateFile> {
+    let state: BridgeStateFile = serde_json::from_slice(bytes).map_err(|err| {
+        Error::operational(
+            "bridge.bootstrap_failed",
+            format!("bridge.state.json is not readable: {err}"),
+        )
+    })?;
+    if state.v != 1 || state.port == 0 || !is_nonce_hex(&state.nonce) {
+        return Err(Error::operational(
+            "bridge.bootstrap_failed",
+            "bridge.state.json is missing port or nonce",
+        ));
+    }
+    Ok(state)
+}
+
+fn is_nonce_hex(nonce: &str) -> bool {
+    nonce.len() == 64 && nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn print_bridge_readiness(state: &BridgeStateFile) -> Result<()> {
+    let line = json!({
+        "v": 1,
+        "port": state.port,
+        "pid": state.pid,
+        "daemon_version": state.daemon_version,
+        "nonce": state.nonce,
+    });
+    println!(
+        "{}",
+        serde_json::to_string(&line).expect("encode bridge readiness")
+    );
+    std::io::stdout()
+        .flush()
+        .map_err(|err| Error::from_io("bridge.readiness", err))
+}
+
+fn probe_current_exe(program: &Path) -> Result<()> {
+    let mut command = std::process::Command::new(program);
+    command.arg("--version");
+    match xqua_os::spawn_probe(&mut command) {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => Err(Error::operational(
+            "bridge.bootstrap_failed",
+            format!("xqua --version exited {}", out.status),
+        )),
+        Err(err) => Err(Error::operational(
+            "bridge.bootstrap_failed",
+            format!("failed to probe xqua binary: {err}"),
+        )),
+    }
+}
+
+fn spawn_bridge_daemon(idle_secs: u64) -> Result<xqua_os::DetachedChild> {
+    let program = std::env::current_exe().map_err(|err| {
+        Error::operational(
+            "bridge.bootstrap_failed",
+            format!("current exe unavailable: {err}"),
+        )
+    })?;
+    probe_current_exe(&program)?;
+    let idle = idle_secs.to_string();
+    let mut command = std::process::Command::new(&program);
+    command.args(["server", "--bridge", "--idle-timeout-secs", idle.as_str()]);
+    xqua_os::spawn_detached(&mut command).map_err(|err| {
+        Error::operational(
+            "bridge.bootstrap_failed",
+            format!("failed to spawn bridge daemon: {err}"),
+        )
+    })
+}
+
+fn run_bridge_bootstrap(host: &Host<'_>, args: &ServerArgs, timeout_ns: u64) -> Result<()> {
+    let home = open_bridge_home(host, timeout_ns)?;
+    let idle = args
+        .idle_timeout_secs
+        .unwrap_or(xqua_remote::bridge::DEFAULT_BRIDGE_IDLE_TIMEOUT_SECS);
+    let mut spawned = if instance_lock_held(host, &home)? {
+        None
+    } else {
+        Some(spawn_bridge_daemon(idle)?)
+    };
+    let state_path = home.run_dir().join("bridge.state.json");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(state) = stable_bridge_state(host, &home, &state_path)? {
+            if let Some(child) = spawned.as_ref() {
+                if state.pid != child.id() {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                if state.daemon_version != env!("CARGO_PKG_VERSION") {
+                    return Err(Error::operational(
+                        "bridge.bootstrap_failed",
+                        format!(
+                            "fresh daemon version {} does not match {}",
+                            state.daemon_version,
+                            env!("CARGO_PKG_VERSION")
+                        ),
+                    ));
+                }
+            }
+            return print_bridge_readiness(&state);
+        }
+        if let Some(child) = spawned.as_mut()
+            && let Ok(Some(status)) = child.try_wait()
+        {
+            return Err(Error::operational(
+                "bridge.bootstrap_failed",
+                format!("bridge daemon exited early ({status})"),
+            ));
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Err(Error::operational(
+        "bridge.bootstrap_failed",
+        "bridge daemon did not become ready within 10 s",
+    ))
+}
+
+fn run_bridge_daemon(host: &Host<'_>, args: &ServerArgs, timeout_ns: u64) -> Result<()> {
+    let home = open_bridge_home(host, timeout_ns)?;
+    let instance_path = home.run_dir().join("bridge.instance.lock");
+    let live_path = home.run_dir().join("bridge.lock");
+    let Some(instance) = xqua_os::try_lock_with(host.fs, &instance_path, LockMode::Exclusive)?
+    else {
+        return Err(Error::operational(
+            "bridge.already_running",
+            "bridge daemon is already running",
+        ));
+    };
+    let Some(live) = xqua_os::try_lock_with(host.fs, &live_path, LockMode::Exclusive)? else {
+        return Err(Error::operational(
+            "bridge.already_running",
+            "bridge liveness lock is busy",
+        ));
+    };
+    let listener = bind_bridge_listener()?;
+    let port = listener.local_port();
+    let nonce = fresh_nonce()?;
+    write_bridge_state(host, &home, port, &nonce)?;
+    let line = json!({
+        "v": 1,
+        "port": port,
+        "pid": std::process::id(),
+        "transport": "vsock",
+    });
+    println!(
+        "{}",
+        serde_json::to_string(&line).expect("encode bridge listen")
+    );
+    std::io::stdout()
+        .flush()
+        .map_err(|err| Error::from_io("bridge.readiness", err))?;
+    xqua_os::close_standard_io_for_daemon()
+        .map_err(|err| Error::from_io("bridge.daemon_stdio", err))?;
+    let cas = Cas::new(&home, host);
+    let idle = args
+        .idle_timeout_secs
+        .unwrap_or(xqua_remote::bridge::DEFAULT_BRIDGE_IDLE_TIMEOUT_SECS);
+    xqua_remote::bridge::serve_vsock(&cas, host, &bridge_paths(&home, idle), listener, nonce)?;
+    drop(live);
+    drop(instance);
+    Ok(())
+}
+
+fn run_bridge_stdio(host: &Host<'_>, timeout_ns: u64) -> Result<()> {
+    let home = open_bridge_home(host, timeout_ns)?;
+    let cas = Cas::new(&home, host);
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let paths = bridge_paths(&home, xqua_remote::bridge::DEFAULT_BRIDGE_IDLE_TIMEOUT_SECS);
+    xqua_remote::bridge::serve_bridge_stdio(&cas, host, &paths, stdin.lock(), stdout.lock())
 }

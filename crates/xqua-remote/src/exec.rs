@@ -779,7 +779,7 @@ fn materialize_workspace(
     Ok(())
 }
 
-fn is_ancestor_or_descendant(a: &Path, b: &Path) -> bool {
+pub(crate) fn is_ancestor_or_descendant(a: &Path, b: &Path) -> bool {
     a == b || a.starts_with(b) || b.starts_with(a)
 }
 
@@ -813,7 +813,7 @@ fn sanitize_server_path(canon_data_dir: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-fn is_executable_regular_file(path: &Path) -> bool {
+pub(crate) fn is_executable_regular_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
@@ -828,7 +828,7 @@ fn is_executable_regular_file(path: &Path) -> bool {
     }
 }
 
-fn resolve_cwd_dir(ws_dir: &Path, canon_ws: &Path, req_cwd: &str) -> Result<PathBuf> {
+pub(crate) fn resolve_cwd_dir(ws_dir: &Path, canon_ws: &Path, req_cwd: &str) -> Result<PathBuf> {
     if req_cwd == "." {
         return Ok(canon_ws.to_path_buf());
     }
@@ -1120,7 +1120,7 @@ fn spawn_stream_reader<R: Read + Send + 'static>(
     })
 }
 
-fn map_spawn_error(err: io::Error) -> Error {
+pub(crate) fn map_spawn_error(err: io::Error) -> Error {
     let msg = err.to_string();
     if err.kind() == io::ErrorKind::Unsupported || msg.contains("sandbox.unsupported") {
         Error::operational(
