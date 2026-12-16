@@ -78,10 +78,10 @@ The 27 crates under `crates/` are original `xqua` code licensed under [Apache-2.
 | `rustls-webpki` | `0.103.15` | ISC | `LICENSE` |
 | `rustversion` | `1.0.23` | MIT OR Apache-2.0 | `LICENSE-APACHE`, `LICENSE-MIT` |
 | `semver` | `1.0.28` | MIT OR Apache-2.0 | `LICENSE-APACHE`, `LICENSE-MIT` |
-| `serde` | `1.0.229` | MIT OR Apache-2.0 | `LICENSE-APACHE`, `LICENSE-MIT` |
-| `serde_core` | `1.0.229` | MIT OR Apache-2.0 | `LICENSE-APACHE`, `LICENSE-MIT` |
-| `serde_derive` | `1.0.229` | MIT OR Apache-2.0 | `LICENSE-APACHE`, `LICENSE-MIT` |
-| `serde_json` | `1.0.154` | MIT OR Apache-2.0 | `LICENSE-APACHE`, `LICENSE-MIT` |
+| `serde` | `1.0.230` | MIT OR Apache-2.0 | `LICENSE-APACHE`, `LICENSE-MIT` |
+| `serde_core` | `1.0.230` | MIT OR Apache-2.0 | `LICENSE-APACHE`, `LICENSE-MIT` |
+| `serde_derive` | `1.0.230` | MIT OR Apache-2.0 | `LICENSE-APACHE`, `LICENSE-MIT` |
+| `serde_json` | `1.0.157` | MIT OR Apache-2.0 | `LICENSE-APACHE`, `LICENSE-MIT` |
 | `sha2` | `0.11.3` | MIT OR Apache-2.0 | `LICENSE-APACHE`, `LICENSE-MIT` |
 | `shlex` | `2.0.1` | MIT OR Apache-2.0 | `LICENSE-APACHE`, `LICENSE-MIT` |
 | `simd-adler32` | `0.3.10` | MIT | `LICENSE.md` |
@@ -365,7 +365,7 @@ limitations under the License.
 
 ### Text 3
 
-Published by: `adler2 2.0.1` (`LICENSE-MIT`), `anyhow 1.0.105` (`LICENSE-MIT`), `displaydoc 0.2.7` (`LICENSE-MIT`), `itoa 1.0.18` (`LICENSE-MIT`), `once_cell 1.21.4` (`LICENSE-MIT`), `proc-macro2 1.0.107` (`LICENSE-MIT`), `quote 1.0.47` (`LICENSE-MIT`), `rustversion 1.0.23` (`LICENSE-MIT`), `semver 1.0.28` (`LICENSE-MIT`), `serde 1.0.229` (`LICENSE-MIT`), `serde_core 1.0.229` (`LICENSE-MIT`), `serde_derive 1.0.229` (`LICENSE-MIT`), `serde_json 1.0.154` (`LICENSE-MIT`), `syn 3.0.10` (`LICENSE-MIT`), `unicode-ident 1.0.27` (`LICENSE-MIT`), `wasi 0.11.1+wasi-snapshot-preview1` (`LICENSE-MIT`), `zmij 1.0.23` (`LICENSE-MIT`)
+Published by: `adler2 2.0.1` (`LICENSE-MIT`), `anyhow 1.0.105` (`LICENSE-MIT`), `displaydoc 0.2.7` (`LICENSE-MIT`), `itoa 1.0.18` (`LICENSE-MIT`), `once_cell 1.21.4` (`LICENSE-MIT`), `proc-macro2 1.0.107` (`LICENSE-MIT`), `quote 1.0.47` (`LICENSE-MIT`), `rustversion 1.0.23` (`LICENSE-MIT`), `semver 1.0.28` (`LICENSE-MIT`), `serde 1.0.230` (`LICENSE-MIT`), `serde_core 1.0.230` (`LICENSE-MIT`), `serde_derive 1.0.230` (`LICENSE-MIT`), `serde_json 1.0.157` (`LICENSE-MIT`), `syn 3.0.10` (`LICENSE-MIT`), `unicode-ident 1.0.27` (`LICENSE-MIT`), `wasi 0.11.1+wasi-snapshot-preview1` (`LICENSE-MIT`), `zmij 1.0.23` (`LICENSE-MIT`)
 
 ~~~~
 Permission is hereby granted, free of charge, to any
@@ -629,7 +629,7 @@ SOFTWARE.
 
 ### Text 6
 
-Published by: `anyhow 1.0.105` (`LICENSE-APACHE`), `constant_time_eq 0.6.2` (`LICENSE-APACHE`), `itoa 1.0.18` (`LICENSE-APACHE`), `libc 0.2.191` (`LICENSE-APACHE`), `proc-macro2 1.0.107` (`LICENSE-APACHE`), `quote 1.0.47` (`LICENSE-APACHE`), `rustversion 1.0.23` (`LICENSE-APACHE`), `semver 1.0.28` (`LICENSE-APACHE`), `serde 1.0.229` (`LICENSE-APACHE`), `serde_core 1.0.229` (`LICENSE-APACHE`), `serde_derive 1.0.229` (`LICENSE-APACHE`), `serde_json 1.0.154` (`LICENSE-APACHE`), `syn 3.0.10` (`LICENSE-APACHE`), `unicode-ident 1.0.27` (`LICENSE-APACHE`), `utf8parse 0.2.2` (`LICENSE-APACHE`)
+Published by: `anyhow 1.0.105` (`LICENSE-APACHE`), `constant_time_eq 0.6.2` (`LICENSE-APACHE`), `itoa 1.0.18` (`LICENSE-APACHE`), `libc 0.2.191` (`LICENSE-APACHE`), `proc-macro2 1.0.107` (`LICENSE-APACHE`), `quote 1.0.47` (`LICENSE-APACHE`), `rustversion 1.0.23` (`LICENSE-APACHE`), `semver 1.0.28` (`LICENSE-APACHE`), `serde 1.0.230` (`LICENSE-APACHE`), `serde_core 1.0.230` (`LICENSE-APACHE`), `serde_derive 1.0.230` (`LICENSE-APACHE`), `serde_json 1.0.157` (`LICENSE-APACHE`), `syn 3.0.10` (`LICENSE-APACHE`), `unicode-ident 1.0.27` (`LICENSE-APACHE`), `utf8parse 0.2.2` (`LICENSE-APACHE`)
 
 ~~~~
                               Apache License
