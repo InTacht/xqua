@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-16
+
+### Added
+
+- `xqua-eco-js`: native pure-safe-Rust (`#![forbid(unsafe_code)]`) text `bun.lock` (`lockfileVersion: 1`) JSONC parser (`crates/xqua-eco-js/src/bun_lock.rs`) with mandatory strong SRI (`sha512`/`sha256`, `sha1` refused), strict path/name validation, `JsLockKind::BunLock`, and a check-only `xqua lock` guard that never rewrites `bun.lock` as JSON (PR #120, `60f778a`).
+
+### Changed
+
+- `xqua-engine`: non-gate `xqua test` runs honor CLI `--sandbox` overrides (`crates/xqua-engine/src/test_run.rs`). Gate-mode enforcement stays intact (PR #120, `60f778a`).
+- `website/public/index.html`: the roadmap marks `F.18` (Cargo-independent Rust resolver, shipped in `v0.6.0` / PR #111) as shipped (PR #120, `60f778a`).
+- `README.md` and `website/public/index.html`: refresh the current version to `v0.6.3`.
+
+### Release Compatibility & Home Adoption
+
+Fully backward-compatible with existing `~/.xqua` homes. `HOME_VERSION` remains `2`, `XQUA_LOCK_VERSION` remains `1`, and `INDEX_SCHEMA` remains `5`. Zero breaking changes. **Impact**: none. **Mitigation / Migration**: none required. **Rollback**: `xqua upgrade --version 0.6.2`.
+
 ## [0.6.2] - 2026-12-16
 
 ### Fixed
