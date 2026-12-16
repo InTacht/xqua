@@ -766,7 +766,8 @@ mod imp {
                 if !connect_in_progress(&err) {
                     return Err(unavailable(err));
                 }
-                let revents = poll_sock(sock.0, POLLOUT | POLLERR, timeout)?;
+                // WSAPoll rejects output-only POLLERR/POLLHUP/POLLNVAL in `events` with WSAEINVAL.
+                let revents = poll_sock(sock.0, POLLOUT, timeout)?;
                 if revents == 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -846,7 +847,8 @@ mod imp {
         }
 
         pub fn peer_closed(&self) -> io::Result<bool> {
-            let revents = poll_sock(self.sock.0, POLLIN | POLLHUP | POLLERR, Duration::ZERO)?;
+            // WSAPoll reports POLLHUP/POLLERR/POLLNVAL in `revents` automatically and rejects them in `events`.
+            let revents = poll_sock(self.sock.0, POLLIN, Duration::ZERO)?;
             if revents == 0 {
                 return Ok(false);
             }
