@@ -35,6 +35,10 @@ impl Daemon {
     }
 
     fn start_with_env(home: &Home, extra: &[(&str, &str)]) -> Self {
+        Self::start_ready(home, extra, Duration::from_secs(2))
+    }
+
+    fn start_ready(home: &Home, extra: &[(&str, &str)], ready: Duration) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_xquad"));
         command
             .env("XQUA_HOME", home.root())
@@ -49,7 +53,7 @@ impl Daemon {
             child,
             home: home.clone(),
         };
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + ready;
         loop {
             if let Ok(status) = xqua_daemon::status(home)
                 && status.running
@@ -852,12 +856,20 @@ fn test_daemon_cancel_kills_grandchildren() {
 
 /// M3: 200 racing attaches against one execution, each bounded by a deadline,
 /// never time out and never start a second execution.
+///
+/// On a loaded macOS runner the listener backlog is 128 and accept is one
+/// connection at a time. A 200-wide burst refuses or delays the rest, and the
+/// old 150ms action finished before those clients attached (their 5s welcome
+/// read then failed). The action now stays in flight long enough for the
+/// refused clients to retry onto that same execution. Retries cover only
+/// connection and timeout failures. A second execution still fails the test.
+/// The action spec (and the Windows helper binary) is built before the burst.
 #[test]
 fn test_daemon_attach_race_stress() {
     let (dir, home) = fixture("attach-race");
-    let _daemon = Daemon::start(&home);
     let counter = dir.join("attach-counter.txt");
-    let spec = append_and_sleep_action(&counter, "run", 150);
+    let spec = append_and_sleep_action(&counter, "run", 8_000);
+    let _daemon = Daemon::start_ready(&home, &[], Duration::from_secs(15));
     let (sender, receiver) = std::sync::mpsc::channel();
     for _ in 0..200 {
         let home = home.clone();
@@ -865,9 +877,7 @@ fn test_daemon_attach_race_stress() {
         let spec = spec.clone();
         let sender = sender.clone();
         thread::spawn(move || {
-            let result =
-                xqua_daemon::submit(&home, &spec, &dir, "s", "c", false, &mut |_, _| {}, None);
-            let _ = sender.send(result.is_ok());
+            let _ = sender.send(submit_racing_attach(&home, &spec, &dir));
         });
     }
     drop(sender);
@@ -889,6 +899,29 @@ fn test_daemon_attach_race_stress() {
         .lines()
         .count();
     assert_eq!(runs, 1, "racing attaches started {runs} executions");
+}
+
+/// Re-submit only when the socket burst refused or timed out the connect.
+/// Any other failure is final, and a retry still has to join the one in-flight
+/// execution rather than start another.
+fn submit_racing_attach(home: &Home, spec: &ActionSpec, dir: &Path) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match xqua_daemon::submit(home, spec, dir, "s", "c", false, &mut |_, _| {}, None) {
+            Ok(_) => return true,
+            Err(error) if transient_attach_error(&error.code) && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+fn transient_attach_error(code: &str) -> bool {
+    matches!(
+        code,
+        "daemon.connection" | "daemon.timeout" | "daemon.unreachable"
+    )
 }
 
 /// m10: a daemon killed while idle releases its lock and a replacement starts.

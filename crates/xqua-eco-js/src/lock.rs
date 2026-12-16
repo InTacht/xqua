@@ -1,5 +1,9 @@
-//! `package-lock.json` (lockfileVersion 2 and 3) parser, canonicalizer,
+//! `package-lock.json` (lockfileVersion 2 and 3) and `pnpm-lock.yaml`
+//! (lockfileVersion `'6.0'`, `'6.1'`, and `'9.0'`) parser, canonicalizer,
 //! workspace validator, and pure-safe-Rust W3C SRI integrity verifier.
+//!
+//! Both formats load into [`PackageLock`]. Discovery prefers `package-lock.json`
+//! when `pnpm-lock.yaml` is also present.
 
 use std::{collections::BTreeMap, fmt, path::Path};
 
@@ -69,7 +73,7 @@ impl NpmLockPackage {
     }
 }
 
-/// Parsed `package-lock.json` v2/v3 model.
+/// Parsed npm or pnpm lock, in the `package-lock.json` package map shape.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageLock {
     pub name: String,
@@ -77,6 +81,12 @@ pub struct PackageLock {
     pub lockfile_version: u32,
     pub packages: BTreeMap<String, NpmLockPackage>,
 }
+
+/// Shared install record for `package-lock.json` and `pnpm-lock.yaml`.
+pub type JsLockfile = PackageLock;
+
+/// One locked package inside a [`JsLockfile`].
+pub type JsLockedPackage = NpmLockPackage;
 
 impl PackageLock {
     /// Load and parse `package-lock.json` via `host.fs`.
@@ -119,6 +129,9 @@ impl PackageLock {
                 format!("{} is not valid UTF-8", path.display()),
             )
         })?;
+        if crate::pnpm_lock::is_pnpm_lock_input(path, text) {
+            return crate::pnpm_lock::parse_pnpm_text(text, path);
+        }
         let val: Value = serde_json::from_str(text).map_err(|e| {
             Error::operational("js.lock_invalid", format!("{}: {e}", path.display()))
         })?;
@@ -293,12 +306,18 @@ impl PackageLock {
         })
     }
 
-    /// Validate UTF-8, no BOM, `lockfileVersion` 2 or 3, sorted `"packages"` keys,
-    /// mandatory integrity on non-link non-bundled external packages, and valid `resolved` URLs.
+    /// Validate UTF-8, no BOM, supported lockfile versions, canonical key order,
+    /// mandatory integrity on external packages, and `resolved` URLs.
     ///
-    /// Returns `Ok(true)` when valid and `"packages"` keys are sorted, `Ok(false)` when valid
-    /// except `"packages"` keys are unsorted, and `Err(_)` on parse/integrity/URL errors.
+    /// For `package-lock.json`, `"packages"` keys must be sorted. For `pnpm-lock.yaml`,
+    /// `importers`, `packages`, `snapshots`, and dependency maps must be sorted.
+    ///
+    /// Returns `Ok(true)` when valid and canonical, `Ok(false)` when valid but unsorted,
+    /// and `Err(_)` on parse, integrity, or URL errors.
     pub fn check_canonical(bytes: &[u8]) -> Result<bool> {
+        if crate::pnpm_lock::looks_like_pnpm_lock(bytes) {
+            return crate::pnpm_lock::check_pnpm_canonical(bytes);
+        }
         let _parsed = Self::parse(bytes, Path::new("package-lock.json"))?;
         let text = std::str::from_utf8(bytes)
             .map_err(|e| Error::operational("js.lock_invalid", e.to_string()))?;
@@ -511,7 +530,7 @@ pub fn parse_sri_integrity(raw: &str) -> Result<NpmIntegrity> {
     }
 }
 
-fn validate_resolved_url(url: &str) -> Result<()> {
+pub(crate) fn validate_resolved_url(url: &str) -> Result<()> {
     let (is_http, rest) = if let Some(rest) = url.strip_prefix("https://") {
         (false, rest)
     } else if let Some(rest) = url.strip_prefix("http://") {

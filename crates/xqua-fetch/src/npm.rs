@@ -1987,7 +1987,7 @@ mod tests {
             r#"{"name":"app","version":"1.0.0"}"#,
         )
         .expect("pkg");
-        fs::write(ws.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").expect("pnpm");
+        fs::write(ws.join("yarn.lock"), "# yarn lockfile v1\n").expect("yarn");
 
         let err = fetch_npm_and_js_tools(
             &host,
@@ -1998,11 +1998,11 @@ mod tests {
             },
             None,
         )
-        .expect_err("pnpm unsupported");
+        .expect_err("yarn unsupported");
         assert_eq!(err.code, "js.lockfile_unsupported");
 
         // Disallowed host rejected via --registry.
-        fs::remove_file(ws.join("pnpm-lock.yaml")).expect("rm pnpm");
+        fs::remove_file(ws.join("yarn.lock")).expect("rm yarn");
         let err = fetch_npm_and_js_tools(
             &host,
             &home,

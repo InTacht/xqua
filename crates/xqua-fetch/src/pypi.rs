@@ -13,9 +13,15 @@
 //! a transient transport error. HTTP 400/401/403/404 and
 //! `pypi.checksum_mismatch` fail on the first response.
 //!
-//! ceiling: CAS publish ranks 20/29/50/60/40 are not taken here, revisit: Wave 2 fetch-root retention.
+//! After the wheel is in `store/pypi`, the unpacked tree is published into
+//! the CAS. Rank 15 stays held: it is below the publish ranks, so
+//! the order is `15 -> 24 (drop) -> 20s -> 29s -> drop 20s -> 50/60 -> 40x`.
+//! `options.retain` (the default) writes that tree digest to
+//! `state/roots/fetch-pypi-<root_id>`. `--no-retain` sets `retain` false, or
+//! [`pypi_retain_scope`] on the calling thread, and skips the root.
 
 use std::{
+    cell::Cell,
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -27,13 +33,16 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use xqua_cas::canonical_json;
 use xqua_eco_python::{
-    CanonicalPyName, PypiIntegrity, parse_pypi_integrity, pypi_lock_file_stem, pypi_package_key,
+    CanonicalPyName, PypiIntegrity, parse_pypi_integrity, py_lock_root_id, pypi_lock_file_stem,
+    pypi_package_key,
 };
 use xqua_home::Home;
 use xqua_os::{Clock, Error, FileMode, Fs, Host, LockMode, Result, atomic_write, lock_with};
 
 use crate::{
     cache::{CacheStore, sanitize_host},
+    extract::{self, StagedCrate, StagedFile},
+    fetch::{acquire_publish_gate, insert_root_tree},
     registry_url::{RegistryUrl, is_loopback},
     transport::{self, NetworkConfig, Transport, UreqTransport},
     zip::{self, ZipLimits},
@@ -58,7 +67,7 @@ pub struct PypiWheelRequest {
 }
 
 /// Fetch policy for [`fetch_pypi`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PypiFetchOptions {
     /// Fail with `registry.offline_miss` when the wheel is not already stored.
     pub offline: bool,
@@ -66,6 +75,51 @@ pub struct PypiFetchOptions {
     pub refresh: bool,
     /// Override `[registry.pypi].default_url`.
     pub simple_url: Option<String>,
+    /// Write `state/roots/fetch-pypi-<root_id>` after the CAS publish.
+    /// `--no-retain` sets this false. The default is true.
+    pub retain: bool,
+}
+
+impl Default for PypiFetchOptions {
+    fn default() -> Self {
+        Self {
+            offline: false,
+            refresh: false,
+            simple_url: None,
+            retain: true,
+        }
+    }
+}
+
+thread_local! {
+    static PYPI_RETAIN: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Calling-thread override for [`PypiFetchOptions::retain`].
+///
+/// `xqua fetch --no-retain` uses this because `xqua_engine::fetch_py` builds
+/// options with [`PypiFetchOptions::default`] (`retain: true`). The override
+/// ends when the guard drops.
+#[must_use = "the retain override ends when this guard drops"]
+pub struct PypiRetainScope {
+    prev: Option<bool>,
+}
+
+impl Drop for PypiRetainScope {
+    fn drop(&mut self) {
+        PYPI_RETAIN.with(|slot| slot.set(self.prev));
+    }
+}
+
+/// Force wheel-fetch retention for this thread until the guard drops.
+pub fn pypi_retain_scope(retain: bool) -> PypiRetainScope {
+    let prev = PYPI_RETAIN.with(|slot| slot.get());
+    PYPI_RETAIN.with(|slot| slot.set(Some(retain)));
+    PypiRetainScope { prev }
+}
+
+fn effective_retain(options: &PypiFetchOptions) -> bool {
+    PYPI_RETAIN.with(|slot| slot.get().unwrap_or(options.retain))
 }
 
 /// JSON record at `registry/pypi/records/<pkg_key>.json`.
@@ -199,6 +253,8 @@ struct FetchEnv<'a, 'h> {
     allowed_hosts: &'a [String],
     transport: &'a Arc<dyn Transport>,
     options: &'a PypiFetchOptions,
+    retain: bool,
+    root_id: &'a str,
 }
 
 fn execute(
@@ -221,6 +277,13 @@ fn execute(
             &right.filename,
         ))
     });
+    let retain = effective_retain(options);
+    let root_id = if retain {
+        let keys: Vec<&str> = plans.iter().map(|item| item.pkg_key.as_str()).collect();
+        py_lock_root_id("pypi", &keys)
+    } else {
+        String::new()
+    };
     let env = FetchEnv {
         host,
         home,
@@ -228,6 +291,8 @@ fn execute(
         allowed_hosts,
         transport: &transport,
         options,
+        retain,
+        root_id: &root_id,
     };
     let mut report = PypiFetchReport::default();
     for item in &plans {
@@ -298,6 +363,10 @@ fn fetch_one(env: &FetchEnv<'_, '_>, item: &PlanItem) -> Result<PypiFetchedWheel
         env.host.clock,
     )?;
     if let Some(record) = load_hit(env.host, &home, item)? {
+        if env.retain {
+            let store = pypi_store_dir(&home, &item.canonical, &item.version, &item.pkg_key);
+            publish_fetched_tree(env, &store)?;
+        }
         return Ok(fetched(record, &home, true));
     }
     if env.net.offline {
@@ -329,6 +398,7 @@ fn fetch_one(env: &FetchEnv<'_, '_>, item: &PlanItem) -> Result<PypiFetchedWheel
     let store = pypi_store_dir(&home, &item.canonical, &item.version, &item.pkg_key);
     commit_store(env.host, &staging, &store)?;
     guard.staging = PathBuf::new();
+    publish_fetched_tree(env, &store)?;
     let record = PypiPackageRecord {
         v: 1,
         pkg_key: item.pkg_key.clone(),
@@ -352,6 +422,77 @@ fn fetch_one(env: &FetchEnv<'_, '_>, item: &PlanItem) -> Result<PypiFetchedWheel
     .map_err(|err| Error::from_io("pypi.record_write", err))?;
     drop(guard);
     Ok(fetched(record, &home, false))
+}
+
+/// Publish `dir` into the CAS. Rank 15 is already held and rank 24 is not.
+/// When `env.retain` is set the sequence is `20s -> 29s -> drop 20s -> 50/60 -> 40x`.
+fn publish_fetched_tree(env: &FetchEnv<'_, '_>, dir: &Path) -> Result<()> {
+    let staged = staged_tree(env.host, dir, "pypi.store_read")?;
+    let renewed = env.home.renew_lock_deadline(env.host.clock.mono_ns());
+    let gate = if env.retain {
+        Some(acquire_publish_gate(env.host, &renewed)?)
+    } else {
+        None
+    };
+    let home = renewed.renew_lock_deadline(env.host.clock.mono_ns());
+    let (tree, _blobs, _bytes) = extract::publish(env.host, &home, &staged)?;
+    if env.retain {
+        let name = format!("fetch-pypi-{}", env.root_id);
+        let root_path = home.path("state/roots").join(&name);
+        let root_lock = home
+            .path("registry/locks/root")
+            .join(format!("{name}.lock"));
+        insert_root_tree(env.host, &home, &root_path, &root_lock, tree.as_str())?;
+    }
+    drop(gate);
+    Ok(())
+}
+
+fn staged_tree(host: &Host<'_>, dir: &Path, code: &str) -> Result<StagedCrate> {
+    let mut files = Vec::new();
+    walk_files(host, dir, "", &mut files, code)?;
+    Ok(StagedCrate {
+        dir: dir.to_path_buf(),
+        files,
+    })
+}
+
+fn walk_files(
+    host: &Host<'_>,
+    dir: &Path,
+    prefix: &str,
+    files: &mut Vec<StagedFile>,
+    code: &str,
+) -> Result<()> {
+    let entries = host
+        .fs
+        .read_dir(dir)
+        .map_err(|err| Error::from_io(code, err))?;
+    for entry in entries {
+        if entry.name == "." || entry.name == ".." {
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            entry.name.clone()
+        } else {
+            format!("{prefix}/{}", entry.name)
+        };
+        let path = dir.join(&entry.name);
+        if entry.is_dir {
+            walk_files(host, &path, &rel, files, code)?;
+        } else {
+            let meta = host
+                .fs
+                .metadata(&path)
+                .map_err(|err| Error::from_io(code, err))?;
+            files.push(StagedFile {
+                path: rel,
+                size: meta.len,
+                exec: false,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn fetched(record: PypiPackageRecord, home: &Home, cached: bool) -> PypiFetchedWheel {
@@ -1113,6 +1254,102 @@ mod tests {
         )
         .expect_err("host");
         assert_eq!(err.code, "pypi.host_disallowed");
+    }
+
+    #[test]
+    fn retain_root_lists_cas_tree_and_no_retain_omits_it() {
+        let wheel = sample_wheel(false);
+        let pinned = integrity_of(&wheel);
+        let server = RegistryServer::start(vec![RegistryEntry::new(
+            "/packages/demo-1.0.0-py3-none-any.whl",
+            wheel,
+        )])
+        .expect("srv");
+        let url = format!("{}packages/demo-1.0.0-py3-none-any.whl", server.url());
+        let req = request(Some(url), pinned);
+
+        let (home, host) = test_home("pypi-fetch-retain");
+        let report = fetch_pypi(
+            &host,
+            &home,
+            std::slice::from_ref(&req),
+            &PypiFetchOptions::default(),
+        )
+        .expect("retain");
+        let root_id =
+            xqua_eco_python::py_lock_root_id("pypi", &[report.wheels[0].record.pkg_key.as_str()]);
+        let root = home
+            .path("state/roots")
+            .join(format!("fetch-pypi-{root_id}"));
+        assert!(root.is_file(), "{}", root.display());
+        assert_cas_trees(&host, &home, &root);
+
+        let (home, host) = test_home("pypi-fetch-no-retain");
+        let opts = PypiFetchOptions {
+            retain: false,
+            ..PypiFetchOptions::default()
+        };
+        fetch_pypi(&host, &home, std::slice::from_ref(&req), &opts).expect("no retain");
+        assert!(roots_with_prefix(&home, "fetch-pypi-").is_empty());
+        assert!(cas_tree_files(&home) > 0);
+
+        let (home, host) = test_home("pypi-fetch-scope");
+        let _scope = pypi_retain_scope(false);
+        fetch_pypi(&host, &home, &[req], &PypiFetchOptions::default()).expect("scope");
+        assert!(roots_with_prefix(&home, "fetch-pypi-").is_empty());
+        assert!(cas_tree_files(&home) > 0);
+    }
+
+    fn assert_cas_trees(host: &Host<'_>, home: &Home, root: &std::path::Path) {
+        let cas = xqua_cas::Cas::new(home, host);
+        let bytes = host.fs.read(root).expect("root bytes");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("root json");
+        let keys = value
+            .get("keys")
+            .and_then(serde_json::Value::as_array)
+            .expect("keys");
+        assert!(!keys.is_empty());
+        for key in keys {
+            let text = key.as_str().expect("key");
+            assert!(cas.key_exists(text).expect("exists"), "{text}");
+            let parsed = xqua_cas::TreeHash::parse(text.to_string()).expect("tree");
+            cas.get_tree(&parsed).expect("tree bytes");
+        }
+    }
+
+    fn roots_with_prefix(home: &Home, prefix: &str) -> Vec<std::path::PathBuf> {
+        let dir = home.path("state/roots");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(prefix))
+            })
+            .collect()
+    }
+
+    fn cas_tree_files(home: &Home) -> usize {
+        fn walk(dir: &std::path::Path, count: &mut usize) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, count);
+                } else {
+                    *count += 1;
+                }
+            }
+        }
+        let mut count = 0;
+        walk(&home.path("cas/trees"), &mut count);
+        count
     }
 
     fn sample_wheel(bad_record: bool) -> Vec<u8> {

@@ -28,6 +28,7 @@ impl ProgressArg {
 }
 
 /// What a command prints.
+#[derive(Debug)]
 pub struct Output {
     /// Payload for `--json`.
     pub data: Value,

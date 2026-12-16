@@ -270,6 +270,9 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
             .as_ref()
             .map(|d| d.root.clone())
             .unwrap_or(start.clone());
+        // Engine builds `PypiFetchOptions` with `retain: true`. This scope is
+        // how `--no-retain` skips `state/roots/fetch-pypi-*`.
+        let _retain = xqua_fetch::pypi::pypi_retain_scope(!args.no_retain);
         let report = xqua_engine::fetch_py(host, home, &root, args.offline)?;
         events
             .append(
@@ -292,6 +295,9 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
             .as_ref()
             .map(|d| d.root.clone())
             .unwrap_or(start.clone());
+        // Engine builds `GoFetchOptions` with `retain: true`. This scope is
+        // how `--no-retain` skips `state/roots/fetch-go-*`.
+        let _retain = xqua_fetch::go::go_retain_scope(!args.no_retain);
         let report = xqua_engine::fetch_go(host, home, &root, args.offline)?;
         events
             .append(

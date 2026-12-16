@@ -568,3 +568,154 @@ fn intel_prunes_unaffected_packages_and_widens_on_syntax_error() {
         "cross-language task output should reach the TS consumer: {cross_data}"
     );
 }
+
+#[test]
+fn pnpm_lock_v9_workspace_check_and_fetch() {
+    let dir = unique("js-pnpm");
+    let home = init_home(&dir);
+    let ws = dir.join("ws");
+    write(
+        &ws.join("package.json"),
+        r#"{"name":"demo","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#,
+    );
+    write(
+        &ws.join("packages/ui/package.json"),
+        r#"{"name":"@demo/ui","version":"0.1.0"}"#,
+    );
+    let tgz = make_tgz(&[
+        (
+            "package/package.json",
+            0o644,
+            br#"{"name":"left-pad","version":"1.0.0"}"#,
+        ),
+        ("package/index.js", 0o644, b"console.log(1)\n"),
+    ]);
+    let integrity = sri_sha512(&tgz);
+    let server = xqua_test_support::registry::RegistryServer::start(vec![]).expect("server");
+    let base = server.url();
+    for route in [
+        "/tarballs/scope-pkg-1.2.3.tgz",
+        "/tarballs/left-pad-1.0.0.tgz",
+        "/tarballs/react-18.2.0.tgz",
+    ] {
+        server.set_entry(xqua_test_support::registry::RegistryEntry::new(
+            route,
+            tgz.clone(),
+        ));
+    }
+    let scope_url = format!("{base}tarballs/scope-pkg-1.2.3.tgz");
+    let left_url = format!("{base}tarballs/left-pad-1.0.0.tgz");
+    let react_url = format!("{base}tarballs/react-18.2.0.tgz");
+    write(
+        &ws.join("pnpm-lock.yaml"),
+        &format!(
+            r#"lockfileVersion: '9.0'
+
+importers:
+  .:
+    dependencies:
+      '@demo/ui':
+        specifier: workspace:*
+        version: link:packages/ui
+      left-pad:
+        specifier: 1.0.0
+        version: 1.0.0
+
+  packages/ui:
+    dependencies:
+      '@scope/pkg':
+        specifier: 1.2.3
+        version: 1.2.3(react@18.2.0)
+
+packages:
+  '@scope/pkg@1.2.3':
+    resolution: {{integrity: {integrity}, tarball: {scope_url}}}
+    peerDependencies:
+      react: ^18.2.0
+
+  left-pad@1.0.0:
+    resolution: {{integrity: {integrity}, tarball: {left_url}}}
+
+  react@18.2.0:
+    resolution: {{integrity: {integrity}, tarball: {react_url}}}
+
+snapshots:
+  '@scope/pkg@1.2.3(react@18.2.0)':
+    dependencies:
+      react: 18.2.0
+
+  left-pad@1.0.0: {{}}
+
+  react@18.2.0: {{}}
+"#
+        ),
+    );
+
+    let checked = xqua(&home, &ws, &["lock", "--check", "--json"]);
+    assert!(
+        checked.status.success(),
+        "pnpm lock check failed: {}\n{}",
+        String::from_utf8_lossy(&checked.stdout),
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let body = json_out(&checked);
+    assert_eq!(body["data"]["lockfile_version"], 9);
+    assert_eq!(body["data"]["ecosystem"], "js");
+    assert!(
+        body["data"]["path"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("pnpm-lock.yaml")
+    );
+
+    let fetched = xqua(&home, &ws, &["fetch", "--registry", &base, "--json"]);
+    assert!(
+        fetched.status.success(),
+        "pnpm fetch failed: {}\n{}",
+        String::from_utf8_lossy(&fetched.stdout),
+        String::from_utf8_lossy(&fetched.stderr)
+    );
+    assert!(
+        json_out(&fetched)["data"]["npm_downloaded"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+    assert!(!ws.join("node_modules").exists());
+
+    let before = fs::read(ws.join("pnpm-lock.yaml")).expect("pnpm bytes");
+    let rewritten = xqua(&home, &ws, &["lock"]);
+    assert!(
+        rewritten.status.success(),
+        "canonical pnpm lock rewrite refused: {}\n{}",
+        String::from_utf8_lossy(&rewritten.stdout),
+        String::from_utf8_lossy(&rewritten.stderr)
+    );
+    assert_eq!(
+        fs::read(ws.join("pnpm-lock.yaml")).expect("pnpm bytes after"),
+        before,
+        "xqua lock rewrote a canonical pnpm-lock.yaml"
+    );
+
+    let integrity = sri_sha512(b"pnpm-preserve");
+    let unsorted = format!(
+        "lockfileVersion: '9.0'\npackages:\n  react@1.0.0:\n    resolution: {{integrity: {integrity}}}\n  left-pad@1.0.0:\n    resolution: {{integrity: {integrity}}}\n"
+    );
+    write(&ws.join("pnpm-lock.yaml"), &unsorted);
+    let refused = xqua(&home, &ws, &["lock"]);
+    assert!(!refused.status.success(), "unsorted pnpm lock was accepted");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("does not rewrite pnpm-lock.yaml"),
+        "expected a clean refuse, got {stderr}"
+    );
+    assert_eq!(
+        fs::read(ws.join("pnpm-lock.yaml")).expect("unsorted bytes"),
+        unsorted.as_bytes(),
+        "xqua lock overwrote pnpm-lock.yaml"
+    );
+    assert!(
+        !unsorted.trim_start().starts_with('{'),
+        "fixture itself must stay YAML"
+    );
+}

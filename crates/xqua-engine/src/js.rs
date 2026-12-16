@@ -455,7 +455,7 @@ pub fn prepare_js(
     let lock_path = detected.js_lock.as_deref().ok_or_else(|| {
         Error::operational(
             "js.lock_invalid",
-            "package-lock.json is required to materialize node_modules",
+            "package-lock.json or pnpm-lock.yaml is required to materialize node_modules",
         )
     })?;
     let lock_bytes = host
@@ -863,7 +863,7 @@ fn materialize_store_pkg(
         .ok_or_else(|| {
             Error::operational(
                 "registry.offline_miss",
-                format!("store package {pkg_key} is not in package-lock.json"),
+                format!("store package {pkg_key} is not in the JS lockfile"),
             )
         })?;
     let integrity = pkg.integrity.as_ref().map(|i| i.raw.as_str()).unwrap_or("");
