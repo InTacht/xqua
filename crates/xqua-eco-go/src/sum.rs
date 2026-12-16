@@ -132,7 +132,7 @@ pub fn parse_go_sum(bytes: &[u8], require_canonical: bool) -> Result<GoSumFile> 
         if line.is_empty() {
             continue;
         }
-        if line.starts_with(' ') || line.starts_with('\t') || line.contains("//") {
+        if line.starts_with(' ') || line.starts_with('\t') {
             return Err(sum_invalid("go.sum line is not canonical"));
         }
         let mut parts = line.split(' ');
@@ -141,6 +141,11 @@ pub fn parse_go_sum(bytes: &[u8], require_canonical: bool) -> Result<GoSumFile> 
         let hash = parts.next().unwrap_or("");
         if module.is_empty() || ver_field.is_empty() || hash.is_empty() || parts.next().is_some() {
             return Err(sum_invalid(format!("malformed go.sum line {line:?}")));
+        }
+        // `//` is an empty path segment in the module or version. Base64 `h1:`
+        // digests legally contain `//`, so the hash field is not checked.
+        if module.contains("//") || ver_field.contains("//") {
+            return Err(sum_invalid("go.sum line is not canonical"));
         }
         if module.contains('!') || !module.is_ascii() {
             return Err(sum_invalid(format!("invalid go.sum module {module:?}")));
@@ -369,6 +374,31 @@ mod tests {
             .expect_err("weak")
             .code,
             "go.sum_weak"
+        );
+    }
+
+    #[test]
+    fn go_sum_accepts_base64_slash_slash_in_h1() {
+        let line = "github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.13/go.mod h1:ITg9em2KbJx1s0y4aqRX5OYWG6HBZ5TVR//OdpEZ2CQ=\n";
+        let file = parse_go_sum(line.as_bytes(), true).expect("aws sdk v2 sum");
+        assert!(file.is_canonical());
+        assert_eq!(file.entries.len(), 1);
+        assert!(file.entries[0].is_go_mod);
+        assert_eq!(file.entries[0].version, "v1.13.13");
+        assert_eq!(
+            file.entries[0].module,
+            "github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding"
+        );
+        assert_eq!(
+            file.entries[0].hash.as_str(),
+            "h1:ITg9em2KbJx1s0y4aqRX5OYWG6HBZ5TVR//OdpEZ2CQ="
+        );
+        let empty_segment = "github.com/aws//aws-sdk-go-v2 v1.13.13 h1:ERERERERERERERERERERERERERERERERERERERERERE=\n";
+        assert_eq!(
+            parse_go_sum(empty_segment.as_bytes(), true)
+                .expect_err("empty segment")
+                .code,
+            "go.sum_invalid"
         );
     }
 }

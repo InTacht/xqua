@@ -90,17 +90,15 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FmtArgs) -> Result<(Value, i32)>
 pub fn run_in(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Result<(Value, i32)> {
     let eco = match args.eco.as_deref() {
         None => xqua_eco_js::EcosystemFilter::Auto,
-        Some("rust") => xqua_eco_js::EcosystemFilter::Rust,
-        Some("js") => xqua_eco_js::EcosystemFilter::Js,
-        Some("python") => xqua_eco_js::EcosystemFilter::Python,
-        Some("go") => xqua_eco_js::EcosystemFilter::Go,
-        Some("all") => xqua_eco_js::EcosystemFilter::All,
-        Some(_) => {
-            return Err(Error::usage(
-                "eco.unsupported_flag",
-                "eco must be rust, js, python, go, or all",
-            ));
-        }
+        Some(value) => match xqua_eco_js::EcosystemFilter::parse(value) {
+            Some(parsed) => parsed,
+            None => {
+                return Err(Error::usage(
+                    "eco.unsupported_flag",
+                    "eco must be auto, rust, js, python, go, or all",
+                ));
+            }
+        },
     };
     let detected = xqua_eco_js::discover_workspace(host, cwd, None, None).ok();
     let kind = detected.as_ref().map(|d| d.kind);

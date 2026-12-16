@@ -315,7 +315,12 @@ fn go_lock_prelude(
         return Ok(None);
     }
     let parsed = xqua_eco_go::load_go_sum(host, &lock_path, true)?;
-    if !go_only {
+    // A Go module with a sidecar `bun.lock` is still checked as Go. Falling
+    // through would fail `js.lockfile_unsupported` before `go.sum` is reported.
+    let sidecar_js = detected.cargo_lock.is_none()
+        && detected.js_lock.is_none()
+        && !detected.unsupported_js_locks.is_empty();
+    if !go_only && !sidecar_js {
         return Ok(None);
     }
     let data = json!({
@@ -405,6 +410,15 @@ fn js_lock_prelude(
     let Ok(detected) = xqua_eco_js::discover_workspace(host, &start, None, explicit) else {
         return Ok(None);
     };
+    // Nested JS recorded on a Rust, Python, or Go workspace is not part of
+    // auto `xqua lock`. `--eco js` and a cwd inside that tree use kind Js.
+    if !matches!(
+        detected.kind,
+        xqua_eco_js::EcosystemKind::Js | xqua_eco_js::EcosystemKind::Polyglot
+    ) {
+        return Ok(None);
+    }
+    xqua_eco_js::detect::check_js_lock_supported(&detected)?;
     let js_only =
         detected.kind == xqua_eco_js::EcosystemKind::Js && detected.cargo_manifest.is_none();
     if js_only && matches!(mode, LockMode::Resolve(_)) {
@@ -457,7 +471,12 @@ fn js_lock_prelude(
     }
     let parsed = xqua_eco_js::PackageLock::load(host, &lock_path)?;
     if detected.js_manifest.is_some() {
-        let ws = xqua_eco_js::JsWorkspace::load(host, &detected.root)?;
+        let ws_root = detected
+            .js_manifest
+            .as_ref()
+            .and_then(|path| path.parent())
+            .unwrap_or(detected.root.as_path());
+        let ws = xqua_eco_js::JsWorkspace::load(host, ws_root)?;
         parsed.validate_workspace(&ws)?;
     }
     if detected.cargo_lock.is_some() && !js_only {

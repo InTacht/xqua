@@ -138,6 +138,16 @@ sandbox = "off"
 network = false
 
 [[tasks]]
+name = "website-build"
+description = "Build the xqua.dev static site into website/dist"
+argv = ["./website/build.sh"]
+inputs = ["website/public/**", "website/theme.css", "website/build.sh", "Cargo.toml"]
+outputs = ["website/dist"]
+cache = true
+sandbox = "auto"
+network = false
+
+[[tasks]]
 name = "verify"
 description = "Full maintainer verification pipeline across Rust, scripts, notices, docs, and sim"
 depends_on = ["fmt-check", "clippy", "check-all", "script-tests", "docs-emdash-check", "notices-check", "sim"]

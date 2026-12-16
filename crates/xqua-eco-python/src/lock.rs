@@ -1006,7 +1006,8 @@ pub fn select_wheel_for_target(entry: &PyLockEntry, env: &PyMarkerEnv) -> Result
 
 fn wheel_score(filename: &str, env: &PyMarkerEnv) -> Option<u32> {
     let (python, abi, platform) = split_wheel(filename)?;
-    let py_score = tag_score(python, |tag| python_tag_score(tag, env))?;
+    let abi3 = abi.split('.').any(|tag| tag.contains("abi3"));
+    let py_score = tag_score(python, |tag| python_tag_score(tag, env, abi3))?;
     let abi_score = tag_score(abi, |tag| abi_tag_score(tag, env))?;
     let plat_score = tag_score(platform, |tag| platform_tag_score(tag, env))?;
     Some(py_score + abi_score + plat_score)
@@ -1026,7 +1027,7 @@ fn split_wheel(filename: &str) -> Option<(&str, &str, &str)> {
     Some((python, abi, platform))
 }
 
-fn python_tag_score(tag: &str, env: &PyMarkerEnv) -> Option<u32> {
+fn python_tag_score(tag: &str, env: &PyMarkerEnv, abi3: bool) -> Option<u32> {
     let (major, minor) = major_minor(&env.python_version)?;
     let cpython = env.implementation_name == "cpython";
     if tag == "py3" && major == 3 {
@@ -1048,6 +1049,17 @@ fn python_tag_score(tag: &str, env: &PyMarkerEnv) -> Option<u32> {
         && rest == format!("{major}{minor}")
     {
         return Some(300);
+    }
+    // PEP 425 abi3: an older cp3X tag is usable when X <= the host minor.
+    // Exact cp{major}{minor} (300) stays above this (200), which stays above py3 (100).
+    if abi3
+        && cpython
+        && major == 3
+        && let Some(rest) = tag.strip_prefix("cp3")
+        && let Ok(wheel_minor) = rest.parse::<u32>()
+        && wheel_minor <= minor
+    {
+        return Some(200);
     }
     None
 }
@@ -1082,11 +1094,11 @@ fn platform_tag_score(tag: &str, env: &PyMarkerEnv) -> Option<u32> {
     if env.sys_platform == "darwin"
         && let Some(rest) = tag.strip_prefix("macosx_")
     {
-        let mut bits = rest.split('_');
+        let mut bits = rest.splitn(3, '_');
         let major: u32 = bits.next()?.parse().ok()?;
         let minor: u32 = bits.next()?.parse().ok()?;
         let arch = bits.next()?;
-        if bits.next().is_some() || !macos_arch(arch, &env.platform_machine) {
+        if !macos_arch(arch, &env.platform_machine) {
             return None;
         }
         let (host_major, host_minor) = major_minor_u32(&env.macos_version).unwrap_or((0, 0));
@@ -1122,7 +1134,7 @@ fn platform_tag_score(tag: &str, env: &PyMarkerEnv) -> Option<u32> {
 }
 
 fn manylinux_score(rest: &str, env: &PyMarkerEnv) -> Option<u32> {
-    let mut bits = rest.split('_');
+    let mut bits = rest.splitn(3, '_');
     let family: u32 = bits.next()?.parse().ok()?;
     let minor: u32 = bits.next()?.parse().ok()?;
     let arch = bits.next()?;
@@ -1136,7 +1148,7 @@ fn manylinux_score(rest: &str, env: &PyMarkerEnv) -> Option<u32> {
 }
 
 fn musllinux_score(rest: &str, env: &PyMarkerEnv) -> Option<u32> {
-    let mut bits = rest.split('_');
+    let mut bits = rest.splitn(3, '_');
     let major: u32 = bits.next()?.parse().ok()?;
     let minor: u32 = bits.next()?.parse().ok()?;
     let arch = bits.next()?;
@@ -1251,5 +1263,45 @@ mod tests {
                 .is_none()
         );
         assert!(marker_env_json(&env).unwrap().contains("linux"));
+    }
+
+    #[test]
+    fn wheel_tags_keep_underscored_arch_and_abi3() {
+        let env = linux_env();
+        let numpy = wheel_score(
+            "numpy-2.5.2-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+            &env,
+        )
+        .expect("numpy");
+        let cuda = wheel_score(
+            "cuda_bindings-13.3.1-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+            &env,
+        )
+        .expect("cuda");
+        let bcrypt = wheel_score(
+            "bcrypt-4.3.0-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+            &env,
+        )
+        .expect("bcrypt abi3");
+        let py3 = wheel_score("requests-2.32.3-py3-none-any.whl", &env).expect("py3");
+        assert!(numpy > bcrypt);
+        assert!(cuda > bcrypt);
+        assert!(bcrypt > py3);
+        assert!(wheel_score("x-1.0.0-cp38-cp38-manylinux_2_17_x86_64.whl", &env).is_none());
+        assert!(wheel_score("x-1.0.0-cp313-abi3-manylinux_2_17_x86_64.whl", &env).is_none());
+
+        let mac = PyMarkerEnv {
+            sys_platform: "darwin".into(),
+            os_name: "posix".into(),
+            platform_machine: "x86_64".into(),
+            python_version: "3.12".into(),
+            python_full_version: "3.12.8".into(),
+            implementation_name: "cpython".into(),
+            libc_name: String::new(),
+            libc_version: String::new(),
+            macos_version: "14.0".into(),
+        };
+        assert!(wheel_score("pkg-1.0.0-cp312-cp312-macosx_10_13_x86_64.whl", &mac).is_some());
+        assert!(wheel_score("pkg-1.0.0-cp312-cp312-macosx_11_0_universal2.whl", &mac).is_some());
     }
 }

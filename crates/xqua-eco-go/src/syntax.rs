@@ -240,12 +240,14 @@ fn outline(toks: &[Tok], test_file: bool) -> Result<GoFileOutline, ()> {
             }
             "func" => {
                 let (sym, next) = parse_func(toks, i + 1, test_file)?;
-                symbols.push(sym);
+                if let Some(sym) = sym {
+                    symbols.push(sym);
+                }
                 i = next;
             }
             "type" => {
-                let (sym, next) = parse_type(toks, i + 1)?;
-                symbols.push(sym);
+                let (syms, next) = parse_type(toks, i + 1)?;
+                symbols.extend(syms);
                 i = next;
             }
             "const" => {
@@ -361,33 +363,210 @@ fn one_import(toks: &[Tok], i: usize) -> Result<(GoImport, usize), ()> {
     ))
 }
 
-fn parse_func(toks: &[Tok], mut i: usize, test_file: bool) -> Result<(GoSymbol, usize), ()> {
+fn parse_func(
+    toks: &[Tok],
+    mut i: usize,
+    test_file: bool,
+) -> Result<(Option<GoSymbol>, usize), ()> {
     while i < toks.len() && matches!(toks[i].kind, TokKind::Semi | TokKind::Comment) {
         i += 1;
     }
-    let mut receiver = None;
+    // `func (` is a method only when a name follows the receiver. A bare
+    // `func (...)` is a type or a literal and must not fail the file.
     if i < toks.len() && toks[i].kind == TokKind::LParen {
-        let (recv, next) = receiver_type(toks, i)?;
-        receiver = Some(recv);
-        i = next;
+        if is_method_decl(toks, i) {
+            let (recv, next) = receiver_type(toks, i)?;
+            i = next;
+            let Some((name, next)) = next_ident(toks, i) else {
+                return Ok((None, i));
+            };
+            return Ok((
+                Some(GoSymbol {
+                    name,
+                    kind: GoSymbolKind::Method,
+                    receiver: Some(recv),
+                    line: toks.get(next - 1).map(|t| t.line).unwrap_or(1),
+                }),
+                next,
+            ));
+        }
+        let next = skip_signature(toks, i)?;
+        return Ok((None, next));
     }
-    let (name, next) = next_ident(toks, i).ok_or(())?;
-    let kind = if receiver.is_some() {
-        GoSymbolKind::Method
-    } else if test_file {
+    let Some((name, next)) = next_ident(toks, i) else {
+        return Ok((None, i));
+    };
+    let kind = if test_file {
         test_kind(&name).unwrap_or(GoSymbolKind::Func)
     } else {
         GoSymbolKind::Func
     };
     Ok((
-        GoSymbol {
+        Some(GoSymbol {
             name,
             kind,
-            receiver,
+            receiver: None,
             line: toks.get(next - 1).map(|t| t.line).unwrap_or(1),
-        },
+        }),
         next,
     ))
+}
+
+fn is_method_decl(toks: &[Tok], paren_at: usize) -> bool {
+    if paren_has_comma(toks, paren_at) {
+        return false;
+    }
+    let Ok(after) = skip_balanced_paren(toks, paren_at) else {
+        return false;
+    };
+    let Some((name, name_end)) = next_ident(toks, after) else {
+        return false;
+    };
+    if is_go_keyword(&name) {
+        return false;
+    }
+    let mut k = name_end;
+    while k < toks.len() && toks[k].kind == TokKind::Comment {
+        k += 1;
+    }
+    k < toks.len() && toks[k].kind == TokKind::LParen
+}
+
+fn is_go_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "break"
+            | "case"
+            | "chan"
+            | "const"
+            | "continue"
+            | "default"
+            | "defer"
+            | "else"
+            | "fallthrough"
+            | "for"
+            | "func"
+            | "go"
+            | "goto"
+            | "if"
+            | "import"
+            | "interface"
+            | "map"
+            | "package"
+            | "range"
+            | "return"
+            | "select"
+            | "struct"
+            | "switch"
+            | "type"
+            | "var"
+    )
+}
+
+fn paren_has_comma(toks: &[Tok], start: usize) -> bool {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < toks.len() {
+        match toks[i].kind {
+            TokKind::LParen => depth += 1,
+            TokKind::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return false;
+                }
+            }
+            TokKind::Comma if depth == 1 => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn skip_balanced_paren(toks: &[Tok], start: usize) -> Result<usize, ()> {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < toks.len() {
+        match toks[i].kind {
+            TokKind::LParen => depth += 1,
+            TokKind::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Err(())
+}
+
+fn skip_balanced_brace(toks: &[Tok], start: usize) -> Result<usize, ()> {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < toks.len() {
+        match toks[i].kind {
+            TokKind::LBrace => {
+                depth += 1;
+                if depth > MAX_GO_BRACE_DEPTH {
+                    return Err(());
+                }
+            }
+            TokKind::RBrace => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Err(())
+}
+
+/// Consume a function signature, leaving a trailing `{` body for the brace tracker.
+fn skip_signature(toks: &[Tok], mut i: usize) -> Result<usize, ()> {
+    if i >= toks.len() || toks[i].kind != TokKind::LParen {
+        return Ok(i);
+    }
+    i = skip_balanced_paren(toks, i)?;
+    if i >= toks.len()
+        || toks[i].kind == TokKind::LBrace
+        || toks[i].kind == TokKind::Semi
+        || toks[i].kind == TokKind::RParen
+    {
+        return Ok(i);
+    }
+    if toks[i].kind == TokKind::LParen {
+        return skip_balanced_paren(toks, i);
+    }
+    skip_result_type(toks, i)
+}
+
+fn skip_result_type(toks: &[Tok], mut i: usize) -> Result<usize, ()> {
+    if i >= toks.len() {
+        return Ok(i);
+    }
+    if toks[i].kind == TokKind::Ident && toks[i].text == "func" {
+        let next = i + 1;
+        if next < toks.len() && toks[next].kind == TokKind::LParen {
+            return skip_signature(toks, next);
+        }
+        return Ok(next);
+    }
+    if toks[i].kind == TokKind::Ident && (toks[i].text == "struct" || toks[i].text == "interface") {
+        let next = i + 1;
+        if next < toks.len() && toks[next].kind == TokKind::LBrace {
+            return skip_balanced_brace(toks, next);
+        }
+        return Ok(next);
+    }
+    while i < toks.len() && (toks[i].kind == TokKind::Ident || toks[i].kind == TokKind::Comment) {
+        i += 1;
+    }
+    Ok(i)
 }
 
 fn receiver_type(toks: &[Tok], start: usize) -> Result<(String, usize), ()> {
@@ -412,13 +591,93 @@ fn receiver_type(toks: &[Tok], start: usize) -> Result<(String, usize), ()> {
     Err(())
 }
 
-fn parse_type(toks: &[Tok], i: usize) -> Result<(GoSymbol, usize), ()> {
-    let (name, mut j) = next_ident(toks, i).ok_or(())?;
+fn parse_type(toks: &[Tok], mut i: usize) -> Result<(Vec<GoSymbol>, usize), ()> {
+    while i < toks.len() && matches!(toks[i].kind, TokKind::Semi | TokKind::Comment) {
+        i += 1;
+    }
+    if i >= toks.len() {
+        return Err(());
+    }
+    if toks[i].kind == TokKind::LParen {
+        return parse_type_group(toks, i);
+    }
+    let (name, j) = next_ident(toks, i).ok_or(())?;
     let line = toks.get(j - 1).map(|t| t.line).unwrap_or(1);
-    while j < toks.len() && matches!(toks[j].kind, TokKind::Semi | TokKind::Comment) {
+    let kind = type_kind_after_name(toks, j);
+    let next = skip_type_expr(toks, j)?;
+    Ok((
+        vec![GoSymbol {
+            name,
+            kind,
+            receiver: None,
+            line,
+        }],
+        next,
+    ))
+}
+
+fn parse_type_group(toks: &[Tok], mut i: usize) -> Result<(Vec<GoSymbol>, usize), ()> {
+    i += 1;
+    let mut paren = 1usize;
+    let mut brace = 0usize;
+    let mut expect_name = true;
+    let mut out = Vec::new();
+    while i < toks.len() {
+        match toks[i].kind {
+            TokKind::LParen => {
+                paren += 1;
+                i += 1;
+            }
+            TokKind::RParen => {
+                if brace == 0 {
+                    paren -= 1;
+                    i += 1;
+                    if paren == 0 {
+                        return Ok((out, i));
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            TokKind::LBrace => {
+                brace += 1;
+                if brace > MAX_GO_BRACE_DEPTH {
+                    return Err(());
+                }
+                i += 1;
+            }
+            TokKind::RBrace => {
+                brace = brace.saturating_sub(1);
+                i += 1;
+            }
+            TokKind::Semi if paren == 1 && brace == 0 => {
+                expect_name = true;
+                i += 1;
+            }
+            TokKind::Ident if paren == 1 && brace == 0 && expect_name => {
+                let name = toks[i].text.clone();
+                let line = toks[i].line;
+                let kind = type_kind_after_name(toks, i + 1);
+                out.push(GoSymbol {
+                    name,
+                    kind,
+                    receiver: None,
+                    line,
+                });
+                expect_name = false;
+                i = skip_type_expr(toks, i + 1)?;
+            }
+            _ => i += 1,
+        }
+    }
+    Err(())
+}
+
+fn type_kind_after_name(toks: &[Tok], mut j: usize) -> GoSymbolKind {
+    while j < toks.len() && toks[j].kind == TokKind::Comment {
         j += 1;
     }
-    let kind = if j < toks.len() && toks[j].kind == TokKind::Ident {
+    if j < toks.len() && toks[j].kind == TokKind::Ident {
         match toks[j].text.as_str() {
             "struct" => GoSymbolKind::Struct,
             "interface" => GoSymbolKind::Interface,
@@ -426,16 +685,40 @@ fn parse_type(toks: &[Tok], i: usize) -> Result<(GoSymbol, usize), ()> {
         }
     } else {
         GoSymbolKind::Alias
-    };
-    Ok((
-        GoSymbol {
-            name,
-            kind,
-            receiver: None,
-            line,
-        },
-        j,
-    ))
+    }
+}
+
+/// Skip a type expression. Stops before a depth-0 semicolon, `)`, or `}`.
+fn skip_type_expr(toks: &[Tok], mut i: usize) -> Result<usize, ()> {
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    while i < toks.len() {
+        match toks[i].kind {
+            TokKind::Semi if paren == 0 && brace == 0 => return Ok(i),
+            TokKind::LParen => paren += 1,
+            TokKind::RParen => {
+                if paren == 0 {
+                    return Ok(i);
+                }
+                paren -= 1;
+            }
+            TokKind::LBrace => {
+                brace += 1;
+                if brace > MAX_GO_BRACE_DEPTH {
+                    return Err(());
+                }
+            }
+            TokKind::RBrace => {
+                if brace == 0 {
+                    return Ok(i);
+                }
+                brace -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(i)
 }
 
 fn parse_names(
@@ -791,5 +1074,47 @@ func TestServer(t *testing.T) {}
         assert_eq!(tests.symbols[1].kind, GoSymbolKind::Func);
         assert!(is_go_test_file(Path::new("x_test.go")));
         assert!(!is_go_test_file(Path::new("test.go")));
+    }
+
+    #[test]
+    fn outline_func_types_and_literals() {
+        let mapper = "package p\n\ntype Mapper func(err error) (*Error, bool)\n";
+        let outline = parse_go_bytes(mapper.as_bytes(), Path::new("mapper.go"));
+        assert_eq!(outline.status, GoParseStatus::Ok);
+        assert_eq!(outline.symbols.len(), 1);
+        assert_eq!(outline.symbols[0].name, "Mapper");
+        assert_eq!(outline.symbols[0].kind, GoSymbolKind::Alias);
+
+        let handler = "package p\n\ntype Handler func(int, string)\n\nfunc Real() {}\n";
+        let outline = parse_go_bytes(handler.as_bytes(), Path::new("handler.go"));
+        assert_eq!(outline.status, GoParseStatus::Ok);
+        assert_eq!(outline.symbols.len(), 2);
+        assert_eq!(outline.symbols[0].name, "Handler");
+        assert_eq!(outline.symbols[0].kind, GoSymbolKind::Alias);
+        assert_eq!(outline.symbols[1].name, "Real");
+        assert_eq!(outline.symbols[1].kind, GoSymbolKind::Func);
+
+        let group = "package p\n\ntype (\n\tA func() error\n\tB func(x int) (string, error)\n)\n";
+        let outline = parse_go_bytes(group.as_bytes(), Path::new("group.go"));
+        assert_eq!(outline.status, GoParseStatus::Ok);
+        assert_eq!(outline.symbols.len(), 2);
+        assert_eq!(outline.symbols[0].name, "A");
+        assert_eq!(outline.symbols[0].kind, GoSymbolKind::Alias);
+        assert_eq!(outline.symbols[1].name, "B");
+        assert_eq!(outline.symbols[1].kind, GoSymbolKind::Alias);
+
+        let mixed = "package p\n\ntype (\n\tA func() error\n\tB struct { X int }\n)\n";
+        let outline = parse_go_bytes(mixed.as_bytes(), Path::new("mixed.go"));
+        assert_eq!(outline.status, GoParseStatus::Ok);
+        assert_eq!(outline.symbols[0].name, "A");
+        assert_eq!(outline.symbols[1].name, "B");
+        assert_eq!(outline.symbols[1].kind, GoSymbolKind::Struct);
+
+        let literal = "package p\n\nvar f = func(x int) int { return x }\n";
+        let outline = parse_go_bytes(literal.as_bytes(), Path::new("lit.go"));
+        assert_eq!(outline.status, GoParseStatus::Ok);
+        assert_eq!(outline.symbols.len(), 1);
+        assert_eq!(outline.symbols[0].name, "f");
+        assert_eq!(outline.symbols[0].kind, GoSymbolKind::Var);
     }
 }

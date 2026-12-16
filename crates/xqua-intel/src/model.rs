@@ -14,7 +14,7 @@ use xqua_os::{Error, Result};
 /// Epoch 5 adds Go packages. Readers treat any other schema as a cache miss.
 pub const INDEX_SCHEMA: u32 = 5;
 /// Parser version tag included in base index keys.
-pub const PARSER_VERSION: &str = "syn-3.0.10-js-v3";
+pub const PARSER_VERSION: &str = "syn-3.0.10-js-v3-go-v2";
 /// Maximum serialized base index size accepted on read (64 MiB).
 pub const MAX_INDEX_FILE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum `mod` recursion depth before conservative widening.
@@ -1010,7 +1010,7 @@ mod tests {
         let sym = &file.symbols[0];
         assert_eq!(sym.sig_end_line, 0);
         assert!(sym.refs.is_empty());
-        assert_eq!(PARSER_VERSION, "syn-3.0.10-js-v3");
+        assert_eq!(PARSER_VERSION, "syn-3.0.10-js-v3-go-v2");
         assert_eq!(INDEX_SCHEMA, 5);
         assert_eq!(Language::parse("go").unwrap(), Language::Go);
     }

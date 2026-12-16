@@ -348,9 +348,13 @@ fn resolve_extends_path(
         return Ok(Some(candidate));
     }
 
-    // Bare specifier (e.g. "@tsconfig/node20/tsconfig.json"): check local node_modules if present.
+    // Bare specifier (e.g. "@tsconfig/node22" or "@tsconfig/node22/tsconfig.json").
+    // A package-root extend is a directory; fall back to its tsconfig.json.
     let nm_cand = ws_root.join("node_modules").join(spec);
-    if host.fs.metadata(&nm_cand).is_ok() {
+    if let Ok(meta) = host.fs.metadata(&nm_cand) {
+        if meta.is_dir {
+            return Ok(Some(nm_cand.join("tsconfig.json")));
+        }
         return Ok(Some(nm_cand));
     }
     let nm_json = ws_root.join("node_modules").join(format!("{spec}.json"));
@@ -636,5 +640,29 @@ mod tests {
         let err =
             TsConfig::load(&host, &ws, &ws.join("app/escape.json"), Some(&ws)).expect_err("escape");
         assert_eq!(err.code, "conformance.external_path_dependency");
+    }
+
+    #[test]
+    fn test_tsconfig_extends_node_modules_package_root() {
+        let dir = xqua_test_support::scratch("eco-js-tsconfig-extends-pkg");
+        let ws = dir.join("ws");
+        let pkg = ws.join("node_modules/@tsconfig/node22");
+        std::fs::create_dir_all(&pkg).expect("pkg");
+        std::fs::write(
+            pkg.join("tsconfig.json"),
+            r#"{"compilerOptions":{"noEmit":true}}"#,
+        )
+        .expect("base");
+        std::fs::write(
+            ws.join("tsconfig.json"),
+            r#"{"extends":"@tsconfig/node22","include":["src"]}"#,
+        )
+        .expect("app");
+
+        let host = Host::real();
+        let resolved =
+            TsConfig::load(&host, &ws, &ws.join("tsconfig.json"), Some(&ws)).expect("load");
+        assert!(resolved.no_emit);
+        assert_eq!(resolved.include, vec!["src"]);
     }
 }

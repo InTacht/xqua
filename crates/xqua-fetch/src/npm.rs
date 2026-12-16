@@ -521,7 +521,12 @@ fn execute_npm_fetch(
         Some(lock_path) => {
             let lock = PackageLock::load(host, lock_path)?;
             if detected.js_manifest.is_some() {
-                let ws = JsWorkspace::load(host, &detected.root)?;
+                let ws_root = detected
+                    .js_manifest
+                    .as_ref()
+                    .and_then(|path| path.parent())
+                    .unwrap_or(detected.root.as_path());
+                let ws = JsWorkspace::load(host, ws_root)?;
                 lock.validate_workspace(&ws)?;
             }
             Some(lock)
