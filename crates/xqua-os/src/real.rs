@@ -533,7 +533,13 @@ fn try_rename_aside_replace(from: &Path, to: &Path) -> Option<io::Result<()>> {
         }
     }
     let bak = bak?;
-    if fs::rename(to, &bak).is_err() {
+    // A sharing violation here is retryable. Returning `None` made the caller
+    // treat the destination as "not a regular file" and stop trying to move
+    // it aside, so a Defender lock on `to` failed the replace immediately.
+    if let Err(err) = fs::rename(to, &bak) {
+        if is_win_access_or_sharing(&err) {
+            return Some(Err(err));
+        }
         return None;
     }
     match fs::rename(from, to) {
@@ -548,99 +554,91 @@ fn try_rename_aside_replace(from: &Path, to: &Path) -> Option<io::Result<()>> {
     }
 }
 
+/// Sleeps between Windows replace attempts. Sum is 1.57s, inside the
+/// 1.5s to 2s budget for a Defender lock on a freshly written PE.
+#[cfg(windows)]
+const WINDOWS_REPLACE_BACKOFF_MS: [u64; 6] = [20, 50, 100, 200, 400, 800];
+
+#[cfg(windows)]
+fn is_win_access_or_sharing(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32))
+}
+
+#[cfg(windows)]
+fn clear_readonly_file(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.permissions().readonly() {
+        return false;
+    }
+    let mut perms = meta.permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    fs::set_permissions(path, perms).is_ok()
+}
+
+#[cfg(windows)]
+fn restore_readonly_file(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        let mut perms = meta.permissions();
+        perms.set_readonly(true);
+        let _ = fs::set_permissions(path, perms);
+    }
+}
+
 /// Rename `from` onto `to`, replacing an existing destination.
 ///
 /// On Windows, renaming over a read-only file or an already-executed PE binary
 /// fails with `PermissionDenied` (`ERROR_ACCESS_DENIED`); this clears the
-/// destination's read-only attribute and falls back to moving an existing
-/// destination file aside (rolling back on error) alongside sharing retries.
+/// read-only bit on both the source and the destination, moves an existing
+/// destination file aside (rolling back on error), and retries sharing
+/// violations (`ERROR_ACCESS_DENIED` 5 and `ERROR_SHARING_VIOLATION` 32)
+/// across `WINDOWS_REPLACE_BACKOFF_MS`.
 pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
-        fn is_win_access_or_sharing(err: &io::Error) -> bool {
-            err.kind() == io::ErrorKind::PermissionDenied
-                || matches!(err.raw_os_error(), Some(5 | 32))
-        }
-
+        clear_readonly_file(from);
         match fs::rename(from, to) {
-            Ok(()) => Ok(()),
-            Err(first) if !is_win_access_or_sharing(&first) => Err(first),
-            Err(first) => {
-                let mut cleared_readonly = false;
-                if let Ok(meta) = fs::symlink_metadata(to)
-                    && !meta.file_type().is_symlink()
-                    && meta.permissions().readonly()
-                {
-                    let mut perms = meta.permissions();
-                    #[allow(clippy::permissions_set_readonly_false)]
-                    perms.set_readonly(false);
-                    if fs::set_permissions(to, perms).is_ok() {
-                        cleared_readonly = true;
+            Ok(()) => return Ok(()),
+            Err(first) if !is_win_access_or_sharing(&first) => return Err(first),
+            Err(_) => {}
+        }
+        let cleared_readonly = clear_readonly_file(to);
+        let mut last_err = io::Error::from_raw_os_error(5);
+        let mut delays = WINDOWS_REPLACE_BACKOFF_MS.iter().copied();
+        loop {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err) if !is_win_access_or_sharing(&err) => {
+                    if cleared_readonly {
+                        restore_readonly_file(to);
                     }
+                    return Err(err);
                 }
-                let mut last_err = if cleared_readonly {
-                    match fs::rename(from, to) {
-                        Ok(()) => return Ok(()),
-                        Err(err) if !is_win_access_or_sharing(&err) => {
-                            if let Ok(meta) = fs::symlink_metadata(to) {
-                                let mut perms = meta.permissions();
-                                perms.set_readonly(true);
-                                let _ = fs::set_permissions(to, perms);
-                            }
-                            return Err(err);
+                Err(err) => last_err = err,
+            }
+            if let Some(aside_res) = try_rename_aside_replace(from, to) {
+                match aside_res {
+                    Ok(()) => return Ok(()),
+                    Err(err) if !is_win_access_or_sharing(&err) => {
+                        if cleared_readonly {
+                            restore_readonly_file(to);
                         }
-                        Err(err) => err,
+                        return Err(err);
                     }
-                } else {
-                    first
-                };
-                if let Some(aside_res) = try_rename_aside_replace(from, to) {
-                    match aside_res {
-                        Ok(()) => return Ok(()),
-                        Err(err) if !is_win_access_or_sharing(&err) => {
-                            if cleared_readonly && let Ok(meta) = fs::symlink_metadata(to) {
-                                let mut perms = meta.permissions();
-                                perms.set_readonly(true);
-                                let _ = fs::set_permissions(to, perms);
-                            }
-                            return Err(err);
-                        }
-                        Err(err) => last_err = err,
-                    }
+                    Err(err) => last_err = err,
                 }
-                const BACKOFF_MS: [u64; 4] = [5, 15, 40, 80];
-                for ms in BACKOFF_MS {
-                    match fs::rename(from, to) {
-                        Ok(()) => return Ok(()),
-                        Err(err) if is_win_access_or_sharing(&err) => {
-                            if let Some(aside_res) = try_rename_aside_replace(from, to) {
-                                match aside_res {
-                                    Ok(()) => return Ok(()),
-                                    Err(aside_err) if !is_win_access_or_sharing(&aside_err) => {
-                                        last_err = aside_err;
-                                        break;
-                                    }
-                                    Err(aside_err) => last_err = aside_err,
-                                }
-                            } else {
-                                last_err = err;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(ms));
-                        }
-                        Err(err) => {
-                            last_err = err;
-                            break;
-                        }
-                    }
-                }
-                if cleared_readonly && let Ok(meta) = fs::symlink_metadata(to) {
-                    let mut perms = meta.permissions();
-                    perms.set_readonly(true);
-                    let _ = fs::set_permissions(to, perms);
-                }
-                Err(last_err)
+            }
+            match delays.next() {
+                Some(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                None => break,
             }
         }
+        if cleared_readonly {
+            restore_readonly_file(to);
+        }
+        return Err(last_err);
     }
     #[cfg(not(windows))]
     {
@@ -758,6 +756,16 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+
+    #[test]
+    fn test_windows_replace_backoff_budget() {
+        let total: u64 = WINDOWS_REPLACE_BACKOFF_MS.iter().copied().sum();
+        assert!(
+            (1_500..=2_000).contains(&total),
+            "replace backoff must cover a short Defender lock, got {total}ms"
+        );
+        assert!(WINDOWS_REPLACE_BACKOFF_MS.len() >= 4);
+    }
 
     #[test]
     fn test_replace_file_over_executed_pe_binary() {

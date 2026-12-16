@@ -1035,6 +1035,22 @@ fn test_replace_file_and_sync_file_path() {
 }
 
 #[test]
+fn test_replace_file_readonly_source() {
+    let dir = scratch("replace-readonly-src");
+    let src = dir.join("src.exe");
+    let dst = dir.join("dst.exe");
+    fs::write(&dst, b"old-delivery").expect("write dst");
+    fs::write(&src, b"built-readonly").expect("write src");
+    let mut perms = fs::metadata(&src).expect("meta").permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&src, perms).expect("readonly src");
+
+    xqua_os::replace_file(&src, &dst).expect("replace readonly source");
+    assert_eq!(fs::read(&dst).expect("read dst"), b"built-readonly");
+    assert!(!src.exists(), "source temp must be moved");
+}
+
+#[test]
 fn test_simplify_windows_verbatim() {
     assert_eq!(
         xqua_os::simplify_windows_verbatim(PathBuf::from(r"\\?\C:\Users\me\proj")),
