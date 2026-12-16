@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>xqua · The developer toolchain for the AI era</title>
-<meta name="description" content="xqua is InTacht's developer toolchain for the AI era: gated parallel sessions, offline AST code intelligence, a token-budgeted MCP server, loop packs, and a content-keyed Rust build and test engine backed by a BLAKE3 CAS and tamper-evident journal.">
+<meta name="description" content="xqua is InTacht's developer toolchain for the AI era: gated parallel sessions, offline AST code intelligence, a token-budgeted MCP server, loop packs, and a content-keyed Rust, TypeScript/JavaScript, Python, and Go build and test engine backed by a BLAKE3 CAS and tamper-evident journal.">
 <meta name="theme-color" content="#09090B">
 <link rel="canonical" href="https://xqua.dev/">
 <meta property="og:site_name" content="xqua">
 <meta property="og:title" content="xqua · The developer toolchain for the AI era">
-<meta property="og:description" content="Parallel sessions, offline AST intelligence, a token-budgeted MCP server, a content-keyed Rust build/test/clippy engine, a BLAKE3 store, and deterministic simulation in one CLI. Open source, Apache-2.0.">
+<meta property="og:description" content="Parallel sessions, offline AST intelligence, a token-budgeted MCP server, a content-keyed Rust, TypeScript/JavaScript, Python, and Go build and test engine, a BLAKE3 store, and deterministic simulation in one CLI. Open source, Apache-2.0.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://xqua.dev/">
 <meta name="twitter:card" content="summary">
@@ -72,7 +72,7 @@
         <span class="line">toolchain for</span>
         <span class="line">the <span class="acc">AI era.</span></span>
       </h1>
-      <p class="lead" data-r style="--d:220ms">xqua is a content-addressed workspace, session, agent intelligence, and Rust build and test toolchain, backed by deterministic simulation and a tamper-evident journal. One CLI, with all of its state in one home directory.</p>
+      <p class="lead" data-r style="--d:220ms">xqua is a content-addressed workspace, session, agent intelligence, and Rust, TypeScript/JavaScript, Python, and Go build and test toolchain, backed by deterministic simulation and a tamper-evident journal. One CLI, with all of its state in one home directory.</p>
       <div class="btns" data-r style="--d:320ms">
         <a class="btn btn-solid" href="#install">Install xqua
           <svg aria-hidden="true" width="8" height="11" viewBox="0 0 9 12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 1l5 5-5 5"/></svg>
@@ -81,7 +81,7 @@
       </div>
       <div class="meta" data-r style="--d:420ms">
         <span>one CLI + MCP</span>
-        <span>Rust build, clippy &amp; test</span>
+        <span>Rust, JS, Python &amp; Go</span>
         <span>BLAKE3 content IDs</span>
         <span>Apache-2.0</span>
       </div>
@@ -109,7 +109,7 @@
     <div class="stat">
       <span class="mono">Version</span>
       <div class="v acc">__XQUA_VERSION__</div>
-      <span class="mono">23 crates behind one CLI, plus an optional daemon and remote server.</span>
+      <span class="mono">27 crates behind one CLI, plus an optional daemon and remote server.</span>
     </div>
     <div class="stat">
       <span class="mono">Platforms</span>
@@ -309,7 +309,7 @@ xqua test --workspace --affected
 xqua session fork &lt;session_id&gt; --slug alt-impl
 xqua task run build --param target=prod
 xqua mcp --in &lt;session_id&gt;</code></pre>
-        <div class="code-note"><span>v0.5.2 Agentic &amp; Proof Stack</span><span>#![forbid(unsafe_code)] MCP facade</span></div>
+        <div class="code-note"><span>v0.6.0 Agentic &amp; Polyglot Stack</span><span>#![forbid(unsafe_code)] MCP facade</span></div>
       </div>
     </div>
   </div>
@@ -514,35 +514,35 @@ xqua clean --keep-latest 2          <span class="c"># trim old engine build gene
   <div class="sec-head">
     <div>
       <span class="idx mono" data-r><i>06</i>What is next</span>
-      <h2 data-split>Rust today. Polyglot by design.</h2>
+      <h2 data-split>Polyglot execution ships in v0.6.0.</h2>
     </div>
     <div class="side">
-      <p class="lead" data-r style="--d:150ms"><code>xqua sim</code> and <code>xqua prove</code> already ship deterministic simulation, CAS fuzzing, and pinned Lean 4 / Rust formal proofs in <code>v0.5.2</code>. Everything in this section is on the planned Wave 4 roadmap and is not yet shipped.</p>
+      <p class="lead" data-r style="--d:150ms"><code>v0.6.0</code> ships TypeScript/JavaScript, Python, and Go beside the Rust engine, across 27 workspace crates. <code>xqua sim</code> and <code>xqua prove</code> stay shipped. Cargo-independent resolution (<code>F.18</code>) in this section is still planned.</p>
     </div>
   </div>
   <div class="sec-body">
     <div class="cards3">
       <article data-r>
-        <span class="mono">wave 4 · planned (v0.6)</span>
+        <span class="mono">wave 4 · planned</span>
         <h3>Cargo-independent Rust resolver (<code>F.18</code>).</h3>
         <p>Resolve registry and workspace dependencies directly in Rust from the sparse index without invoking external <code>cargo</code> resolution, plus transparent cargo shims.</p>
         <span class="chip a">planned · not shipped</span>
       </article>
       <article data-r style="--d:100ms">
-        <span class="mono">wave 4 · planned (v0.6+)</span>
+        <span class="mono">wave 4 · shipped (v0.6.0)</span>
         <h3>TypeScript/JS &amp; Python support.</h3>
-        <p>Carry the same CAS, gated sessions, <code>[[tasks]]</code>, <code>&#123;test, sim, prove&#125;</code>, <code>xqua lint</code>, and <code>xqua-intel</code> core natively to <code>package.json</code>/Node/Bun and <code>pyproject.toml</code>/hermetic virtualenvs.</p>
-        <span class="chip">planned · not shipped</span>
+        <p>Hermetic npm CAS fetch and virtual <code>node_modules</code> (<code>oxlint</code>, <code>biome</code>, <code>eslint</code>, <code>tsc</code>/<code>tsgo</code>, <code>vitest</code>/<code>jest</code>/<code>node --test</code>, <code>INDEX_SCHEMA = 3</code>) plus Python wheels, <code>uv.lock</code>/<code>pylock.toml</code>, PEP 508 markers, and <code>ruff</code>/<code>pyright</code>/<code>ty</code>/<code>mypy</code>/<code>pytest</code> (<code>INDEX_SCHEMA = 4</code>).</p>
+        <span class="chip">shipped · F.19 and F.20</span>
       </article>
       <article data-r style="--d:200ms">
-        <span class="mono">wave 4 · planned (v0.6+)</span>
+        <span class="mono">wave 4 · shipped (v0.6.0)</span>
         <h3>Go modules &amp; polyglot <code>xqua-intel</code>.</h3>
-        <p>Extend native hermetic execution to <code>go.mod</code>/<code>go.sum</code> and unify cross-language symbol graphs and conservative <code>--affected</code> test cones across polyglot monorepos.</p>
-        <span class="chip c">planned · not shipped</span>
+        <p>Offline <code>GOMODCACHE</code>, exact <code>dirhash.Hash1</code>, <code>!upper</code> path escaping, <code>gofmt</code>/<code>go vet</code>/<code>go test -json</code>, and <code>INDEX_SCHEMA = 5</code> symbol graphs across Rust, JS/TS, Python, and Go, including non-test <code>//go:embed</code> reverse imports.</p>
+        <span class="chip c">shipped · F.21</span>
       </article>
     </div>
   </div>
-  <div class="rule-note mono"><span>Planned means planned</span><span>See CHANGELOG.md for what has shipped</span></div>
+  <div class="rule-note mono"><span>F.18 stays planned</span><span>See CHANGELOG.md for what has shipped</span></div>
 </section>
 
 <!-- ============ 07 INSTALL ============ -->
