@@ -569,13 +569,13 @@ mod imp {
     use windows_sys::{
         Win32::{
             Foundation::{
-                CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
-                SetHandleInformation,
+                CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT,
+                INVALID_HANDLE_VALUE, SetHandleInformation,
             },
             Networking::WinSock::{
                 AF_HYPERV, FIONBIO, INVALID_SOCKET, MSG_PEEK, POLLERR, POLLHUP, POLLIN, POLLNVAL,
-                POLLOUT, SO_ERROR, SO_RCVTIMEO, SO_SNDTIMEO, SOCK_STREAM, SOCKADDR, SOCKET,
-                SOCKET_ERROR, SOL_SOCKET, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSADATA,
+                POLLOUT, SO_ERROR, SO_RCVTIMEO, SO_SNDTIMEO, SOCK_STREAM, SOCKET, SOCKET_ERROR,
+                SOL_SOCKET, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSADATA,
                 WSADuplicateSocketW, WSAEACCES, WSAEADDRINUSE, WSAEAFNOSUPPORT, WSAEALREADY,
                 WSAEINPROGRESS, WSAEINTR, WSAEPFNOSUPPORT, WSAEPROTONOSUPPORT, WSAESOCKTNOSUPPORT,
                 WSAEWOULDBLOCK, WSAGetLastError, WSAPOLLFD, WSAPROTOCOL_INFOW, WSAPoll, WSASocketW,
@@ -584,7 +584,7 @@ mod imp {
             },
             Storage::FileSystem::{
                 CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
-                GENERIC_READ, GENERIC_WRITE, OPEN_EXISTING,
+                OPEN_EXISTING,
             },
             System::{
                 Console::{STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle},
