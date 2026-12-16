@@ -8,7 +8,7 @@ use std::{
 };
 
 use xqua_bridge::Purpose;
-use xqua_os::{Error, ReadPatchMode, Result};
+use xqua_os::{Error, ReadPatchMode, Result, SandboxMode};
 
 use crate::{Mode, progress::ProgressMode};
 
@@ -151,6 +151,8 @@ pub struct EngineArgs {
     pub gate_test_cache: Option<GateTestCacheMode>,
     /// Whether `[[gates.checks]].allow_quarantined` permits quarantined suites in Gate.
     pub gate_allow_quarantined: bool,
+    /// Explicit non-gate CLI `--sandbox` override. Gates leave this unset.
+    pub(crate) sandbox_override: Option<SandboxMode>,
     /// Targets pruned by `-- <filter>` AST analysis (`xqua-intel`).
     pub pruned_targets: BTreeSet<AffectedTarget>,
     /// Package names whose doctests were pruned by `-- <filter>` AST analysis.
@@ -250,6 +252,7 @@ impl EngineArgs {
             pinned_quarantine: BTreeSet::new(),
             gate_test_cache: None,
             gate_allow_quarantined: false,
+            sandbox_override: None,
             pruned_targets: BTreeSet::new(),
             pruned_doctests: BTreeSet::new(),
         })
@@ -380,6 +383,7 @@ impl EngineArgs {
             pinned_quarantine: BTreeSet::new(),
             gate_test_cache: None,
             gate_allow_quarantined: false,
+            sandbox_override: None,
             pruned_targets: BTreeSet::new(),
             pruned_doctests: BTreeSet::new(),
         })
@@ -429,6 +433,16 @@ impl EngineArgs {
     /// Set `--read-patch` override.
     pub fn set_read_patch(&mut self, mode: ReadPatchMode) {
         self.read_patch = Some(mode);
+    }
+
+    /// Record an explicit CLI `--sandbox` override for non-gate `xqua test`.
+    pub fn set_sandbox_override(&mut self, mode: SandboxMode) {
+        self.sandbox_override = Some(mode);
+    }
+
+    /// Explicit CLI `--sandbox` override, when the caller set one.
+    pub fn sandbox_override(&self) -> Option<SandboxMode> {
+        self.sandbox_override
     }
 
     /// Optional `--manifest-path`.
@@ -768,6 +782,7 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         pinned_quarantine: BTreeSet::new(),
         gate_test_cache: None,
         gate_allow_quarantined: false,
+        sandbox_override: None,
         pruned_targets: BTreeSet::new(),
         pruned_doctests: BTreeSet::new(),
     };

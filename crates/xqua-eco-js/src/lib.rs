@@ -7,6 +7,7 @@
 //! used only for domain-separated BLAKE3 hashing. Zero network clients or
 //! simulation dependencies are permitted here.
 
+pub mod bun_lock;
 pub mod detect;
 pub mod ids;
 pub mod lock;

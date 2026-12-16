@@ -27,8 +27,10 @@ const IGNORED_SCAN_DIRS: &[&str] = &[
     "vendor",
 ];
 /// JS lockfiles that are recognized but not installed.
-/// `pnpm-lock.yaml` is supported. `package-lock.json` wins when both exist.
-const UNSUPPORTED_JS_LOCKS: &[&str] = &["yarn.lock", "bun.lock", "bun.lockb", "deno.lock"];
+/// `package-lock.json`, `pnpm-lock.yaml`, and text `bun.lock` are supported.
+/// `package-lock.json` wins, then `pnpm-lock.yaml`, then `bun.lock`.
+/// Binary `bun.lockb` stays unsupported.
+const UNSUPPORTED_JS_LOCKS: &[&str] = &["yarn.lock", "bun.lockb", "deno.lock"];
 const UNSUPPORTED_PY_LOCKS: &[&str] =
     &["poetry.lock", "Pipfile.lock", "pdm.lock", "environment.yml"];
 const UNSUPPORTED_GO_LOCKS: &[&str] = &["Gopkg.lock", "glide.lock"];
@@ -46,8 +48,8 @@ pub enum EcosystemKind {
 
 /// Supported JavaScript lockfile selected for a workspace.
 ///
-/// [`JsLockKind::NpmLock`] is preferred when `package-lock.json` and
-/// `pnpm-lock.yaml` are both present.
+/// [`JsLockKind::NpmLock`] is preferred when `package-lock.json` is present.
+/// Otherwise [`JsLockKind::PnpmLock`] wins over [`JsLockKind::BunLock`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JsLockKind {
@@ -55,6 +57,8 @@ pub enum JsLockKind {
     NpmLock,
     /// `pnpm-lock.yaml` lockfileVersion `'6.0'`, `'6.1'`, or `'9.0'`.
     PnpmLock,
+    /// Text `bun.lock` lockfileVersion 1. Binary `bun.lockb` is unsupported.
+    BunLock,
 }
 
 /// CLI / MCP ecosystem selector.
@@ -111,19 +115,20 @@ impl DetectedWorkspace {
     /// Which supported JS lockfile [`DetectedWorkspace::js_lock`] points at.
     ///
     /// `None` when the workspace has no supported JS lockfile. `package-lock.json`
-    /// is chosen over `pnpm-lock.yaml`.
+    /// is chosen over `pnpm-lock.yaml`, which is chosen over `bun.lock`.
     pub fn js_lock_kind(&self) -> Option<JsLockKind> {
         let name = self.js_lock.as_ref()?.file_name()?.to_str()?;
         match name {
             "package-lock.json" => Some(JsLockKind::NpmLock),
             "pnpm-lock.yaml" => Some(JsLockKind::PnpmLock),
+            "bun.lock" => Some(JsLockKind::BunLock),
             _ => None,
         }
     }
 }
 
 /// Fail closed with `js.lockfile_unsupported` when an unsupported JS lockfile is
-/// present without `package-lock.json` or `pnpm-lock.yaml`.
+/// present without `package-lock.json`, `pnpm-lock.yaml`, or `bun.lock`.
 pub fn check_js_lock_supported(detected: &DetectedWorkspace) -> Result<()> {
     if detected.js_lock.is_none() && !detected.unsupported_js_locks.is_empty() {
         let names: Vec<String> = detected
@@ -134,7 +139,7 @@ pub fn check_js_lock_supported(detected: &DetectedWorkspace) -> Result<()> {
         return Err(Error::operational(
             "js.lockfile_unsupported",
             format!(
-                "unsupported JS lockfile(s) without package-lock.json or pnpm-lock.yaml: {}",
+                "unsupported JS lockfile(s) without package-lock.json, pnpm-lock.yaml, or bun.lock: {}",
                 names.join(", ")
             ),
         ));
@@ -559,7 +564,7 @@ fn build_detected(
     // Rust/Python/Go workspace to Polyglot: auto build, test, and fmt would
     // then run the JS engine and fail closed on the missing lock. A supported
     // lock or an unsupported lockfile at this workspace root does flip it, so
-    // root `bun.lock` / `yarn.lock` fail as `js.lockfile_unsupported` instead
+    // root `bun.lockb` / `yarn.lock` fail as `js.lockfile_unsupported` instead
     // of a Cargo manifest error. A lock that lives only in a nested tree
     // (`website/package-lock.json`) stays recorded for `--eco js` and does
     // not change auto kind, so Rust CI `lock --check`, `check`, and
@@ -806,7 +811,7 @@ fn discover_tsconfigs(
     Ok(found.into_iter().collect())
 }
 
-/// `package-lock.json` first, then `pnpm-lock.yaml`.
+/// `package-lock.json` first, then `pnpm-lock.yaml`, then text `bun.lock`.
 fn supported_js_lock(host: &Host<'_>, dir: &Path) -> Option<PathBuf> {
     let npm = dir.join("package-lock.json");
     if is_file(host, &npm) {
@@ -815,6 +820,10 @@ fn supported_js_lock(host: &Host<'_>, dir: &Path) -> Option<PathBuf> {
     let pnpm = dir.join("pnpm-lock.yaml");
     if is_file(host, &pnpm) {
         return Some(pnpm);
+    }
+    let bun = dir.join("bun.lock");
+    if is_file(host, &bun) {
+        return Some(bun);
     }
     None
 }
@@ -1369,6 +1378,45 @@ mod tests {
             both.unsupported_js_locks
                 .iter()
                 .all(|p| p.file_name().and_then(|s| s.to_str()) != Some("pnpm-lock.yaml"))
+        );
+    }
+
+    #[test]
+    fn test_discover_bun_lock_and_reject_binary_lockb() {
+        let dir = xqua_test_support::scratch("eco-js-detect-bun");
+        let bun_dir = dir.join("bun-ws");
+        std::fs::create_dir_all(&bun_dir).expect("bun");
+        std::fs::write(bun_dir.join("package.json"), "{}").expect("pkg");
+        std::fs::write(bun_dir.join("bun.lock"), "{\n  \"lockfileVersion\": 1\n}\n").expect("bun");
+        let host = Host::real();
+        let bun = discover_workspace(&host, &bun_dir, Some(&bun_dir), None).expect("detect bun");
+        assert_eq!(bun.js_lock_kind(), Some(JsLockKind::BunLock));
+        assert_eq!(bun.js_lock, Some(bun_dir.join("bun.lock")));
+        assert!(bun.unsupported_js_locks.is_empty());
+        assert!(check_js_lock_supported(&bun).is_ok());
+
+        std::fs::write(bun_dir.join("bun.lockb"), b"\0bun").expect("lockb");
+        let with_binary =
+            discover_workspace(&host, &bun_dir, Some(&bun_dir), None).expect("detect lockb");
+        assert_eq!(with_binary.js_lock_kind(), Some(JsLockKind::BunLock));
+        assert!(
+            with_binary
+                .unsupported_js_locks
+                .iter()
+                .any(|p| p.file_name().and_then(|s| s.to_str()) == Some("bun.lockb"))
+        );
+
+        let only = dir.join("lockb-only");
+        std::fs::create_dir_all(&only).expect("only");
+        std::fs::write(only.join("package.json"), "{}").expect("pkg");
+        std::fs::write(only.join("bun.lockb"), b"\0bun").expect("lockb");
+        let binary = discover_workspace(&host, &only, Some(&only), None).expect("detect binary");
+        assert_eq!(binary.js_lock_kind(), None);
+        assert_eq!(
+            check_js_lock_supported(&binary)
+                .expect_err("unsupported")
+                .code,
+            "js.lockfile_unsupported"
         );
     }
 

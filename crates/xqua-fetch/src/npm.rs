@@ -1,6 +1,8 @@
 //! Hermetic npm registry CAS fetch and JS/TS toolchain materialization.
 //!
-//! Fetches pinned tarballs from `package-lock.json` and `[[toolchain.js]]`
+//! Fetches pinned tarballs from `package-lock.json`, `pnpm-lock.yaml`, text
+//! `bun.lock` (empty registry strings already resolved to
+//! `https://registry.npmjs.org/<name>/-/<tarball>.tgz`), and `[[toolchain.js]]`
 //! (`source = "npm"`) entries in `xqua.lock`, verifies strong W3C SRI digests
 //! (`sha512` or `sha256`), extracts safely without ever executing lifecycle
 //! scripts, publishes blobs and trees into [`Cas`], writes package records
@@ -882,7 +884,10 @@ fn discover_for_fetch(
             };
             if host.fs.metadata(&abs).is_ok_and(|m| m.is_dir) {
                 discover_workspace(host, &abs, None, None)
-            } else if abs.file_name().and_then(|s| s.to_str()) == Some("package-lock.json") {
+            } else if matches!(
+                abs.file_name().and_then(|s| s.to_str()),
+                Some("package-lock.json" | "pnpm-lock.yaml" | "bun.lock")
+            ) {
                 let parent = abs.parent().unwrap_or(&cwd);
                 discover_workspace(host, parent, None, None)
             } else {

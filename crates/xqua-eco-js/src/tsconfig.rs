@@ -47,7 +47,7 @@ impl TsConfig {
                 format!("{rel_path} is not valid UTF-8"),
             )
         })?;
-        let cleaned = strip_jsonc(text, rel_path)?;
+        let cleaned = strip_jsonc(text, rel_path, "js.manifest_invalid")?;
         let val: Value = serde_json::from_str(&cleaned)
             .map_err(|e| Error::operational("js.manifest_invalid", format!("{rel_path}: {e}")))?;
         let obj = val.as_object().ok_or_else(|| {
@@ -475,7 +475,7 @@ fn str_array(val: Option<&Value>, field: &str, rel_path: &str) -> Result<Vec<Str
 
 /// Strip JSONC `//` line comments, `/* */` block comments, and trailing commas
 /// before `}` or `]` while preserving string contents verbatim.
-fn strip_jsonc(input: &str, rel_path: &str) -> Result<String> {
+pub(crate) fn strip_jsonc(input: &str, rel_path: &str, code: &str) -> Result<String> {
     let bytes = input.as_bytes();
     let mut no_comments = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -518,7 +518,7 @@ fn strip_jsonc(input: &str, rel_path: &str) -> Result<String> {
                 }
                 if !closed {
                     return Err(Error::operational(
-                        "js.manifest_invalid",
+                        code,
                         format!("{rel_path}: unterminated block comment"),
                     ));
                 }
@@ -569,8 +569,7 @@ fn strip_jsonc(input: &str, rel_path: &str) -> Result<String> {
         }
     }
 
-    String::from_utf8(out)
-        .map_err(|e| Error::operational("js.manifest_invalid", format!("{rel_path}: {e}")))
+    String::from_utf8(out).map_err(|e| Error::operational(code, format!("{rel_path}: {e}")))
 }
 
 #[cfg(test)]

@@ -517,16 +517,16 @@ xqua clean --keep-latest 2          <span class="c"># trim old engine build gene
       <h2 data-split>Polyglot execution ships in v0.6.2.</h2>
     </div>
     <div class="side">
-      <p class="lead" data-r style="--d:150ms"><code>v0.6.2</code> ships TypeScript/JavaScript, Python, and Go beside the Rust engine, across 27 workspace crates. <code>xqua sim</code> and <code>xqua prove</code> stay shipped. Cargo-independent resolution (<code>F.18</code>) in this section is still planned.</p>
+      <p class="lead" data-r style="--d:150ms"><code>v0.6.2</code> ships TypeScript/JavaScript, Python, and Go beside the Rust engine, across 27 workspace crates. <code>xqua sim</code> and <code>xqua prove</code> stay shipped. Cargo-independent resolution (<code>F.18</code>) shipped in <code>v0.6.0</code>.</p>
     </div>
   </div>
   <div class="sec-body">
     <div class="cards3">
       <article data-r>
-        <span class="mono">wave 4 · planned</span>
+        <span class="mono">wave 4 · shipped (v0.6.0)</span>
         <h3>Cargo-independent Rust resolver (<code>F.18</code>).</h3>
-        <p>Resolve registry and workspace dependencies directly in Rust from the sparse index without invoking external <code>cargo</code> resolution, plus transparent cargo shims.</p>
-        <span class="chip a">planned · not shipped</span>
+        <p>Resolve crates.io and loopback registry dependencies from the sparse index in Rust, without invoking external <code>cargo</code> resolution. <code>[patch]</code>, <code>[replace]</code>, git dependencies, and alternate registries stay on <code>--via cargo</code>.</p>
+        <span class="chip">shipped · v0.6.0</span>
       </article>
       <article data-r style="--d:100ms">
         <span class="mono">wave 4 · shipped (v0.6.2)</span>
@@ -542,7 +542,7 @@ xqua clean --keep-latest 2          <span class="c"># trim old engine build gene
       </article>
     </div>
   </div>
-  <div class="rule-note mono"><span>F.18 stays planned</span><span>See CHANGELOG.md for what has shipped</span></div>
+  <div class="rule-note mono"><span>F.18 shipped in v0.6.0</span><span>See CHANGELOG.md for what has shipped</span></div>
 </section>
 
 <!-- ============ 07 INSTALL ============ -->

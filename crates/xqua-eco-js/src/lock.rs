@@ -1,9 +1,10 @@
-//! `package-lock.json` (lockfileVersion 2 and 3) and `pnpm-lock.yaml`
-//! (lockfileVersion `'6.0'`, `'6.1'`, and `'9.0'`) parser, canonicalizer,
-//! workspace validator, and pure-safe-Rust W3C SRI integrity verifier.
+//! `package-lock.json` (lockfileVersion 2 and 3), `pnpm-lock.yaml`
+//! (lockfileVersion `'6.0'`, `'6.1'`, and `'9.0'`), and text `bun.lock`
+//! (lockfileVersion 1) parser, canonicalizer, workspace validator, and
+//! pure-safe-Rust W3C SRI integrity verifier.
 //!
-//! Both formats load into [`PackageLock`]. Discovery prefers `package-lock.json`
-//! when `pnpm-lock.yaml` is also present.
+//! All three formats load into [`PackageLock`]. Discovery prefers
+//! `package-lock.json`, then `pnpm-lock.yaml`, then `bun.lock`.
 
 use std::{collections::BTreeMap, fmt, path::Path};
 
@@ -131,6 +132,9 @@ impl PackageLock {
         })?;
         if crate::pnpm_lock::is_pnpm_lock_input(path, text) {
             return crate::pnpm_lock::parse_pnpm_text(text, path);
+        }
+        if crate::bun_lock::is_bun_lock_input(path, text) {
+            return crate::bun_lock::parse_bun_text(text, path);
         }
         let val: Value = serde_json::from_str(text).map_err(|e| {
             Error::operational("js.lock_invalid", format!("{}: {e}", path.display()))
@@ -317,6 +321,9 @@ impl PackageLock {
     pub fn check_canonical(bytes: &[u8]) -> Result<bool> {
         if crate::pnpm_lock::looks_like_pnpm_lock(bytes) {
             return crate::pnpm_lock::check_pnpm_canonical(bytes);
+        }
+        if crate::bun_lock::looks_like_bun_lock(bytes) {
+            return crate::bun_lock::check_bun_canonical(bytes);
         }
         let _parsed = Self::parse(bytes, Path::new("package-lock.json"))?;
         let text = std::str::from_utf8(bytes)
@@ -593,7 +600,10 @@ fn derive_pkg_name(install_path: &str, root_name: &str) -> String {
     install_path.to_string()
 }
 
-fn parse_lock_bin(val: Option<&Value>, pkg_name: &str) -> Result<BTreeMap<String, String>> {
+pub(crate) fn parse_lock_bin(
+    val: Option<&Value>,
+    pkg_name: &str,
+) -> Result<BTreeMap<String, String>> {
     let Some(val) = val else {
         return Ok(BTreeMap::new());
     };
