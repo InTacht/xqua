@@ -127,12 +127,20 @@ fn lock_rank(path: &Path) -> Option<u8> {
     if is_named_lock_in(path, name, "build/py/envs/locks") {
         return Some(21);
     }
+    // rank 21: build/go/modcache/locks/<modcache_key>.lock
+    if is_named_lock_in(path, name, "build/go/modcache/locks") {
+        return Some(21);
+    }
     // rank 23: build/js/store/locks/<key>.lock
     if is_named_lock_in(path, name, "build/js/store/locks") {
         return Some(23);
     }
     // rank 23: build/py/store/locks/<pkg_key>.lock
     if is_named_lock_in(path, name, "build/py/store/locks") {
+        return Some(23);
+    }
+    // rank 23: build/go/store/locks/<pkg_key>.lock
+    if is_named_lock_in(path, name, "build/go/store/locks") {
         return Some(23);
     }
     if path.ends_with("state/registry.lock") {
@@ -151,6 +159,10 @@ fn lock_rank(path: &Path) -> Option<u8> {
     }
     // rank 26: build/py/locks/<buildkey>.lock
     if is_named_lock_in(path, name, "build/py/locks") {
+        return Some(26);
+    }
+    // rank 26: build/go/locks/<buildkey>.lock
+    if is_named_lock_in(path, name, "build/go/locks") {
         return Some(26);
     }
     // rank 27: build/cargo/locks/<buildkey>.lock
@@ -1229,5 +1241,33 @@ mod tests {
         assert_eq!(err.code, "lock.order");
         assert_eq!(err.exit, crate::EXIT_INVARIANT);
         drop(g26);
+    }
+
+    #[test]
+    fn test_lock_rank_mapping_go() {
+        assert_eq!(
+            lock_rank(Path::new(
+                "/x/build/go/modcache/locks/0123456789abcdef.lock"
+            )),
+            Some(21)
+        );
+        assert_eq!(
+            lock_rank(Path::new("/x/build/go/store/locks/0123456789abcdef.lock")),
+            Some(23)
+        );
+        assert_eq!(
+            lock_rank(Path::new("/x/build/go/locks/0123456789abcdef.lock")),
+            Some(26)
+        );
+        for unranked in [
+            "/x/build/go/modcache/locks/.lock",
+            "/x/build/go/store/locks/.lock",
+            "/x/build/go/locks/.lock",
+            "/x/build/go/dirs/abc.lock",
+            "/x/build/go/modcache/abc.lock",
+            "/x/build/go/store/abc.lock",
+        ] {
+            assert_eq!(lock_rank(Path::new(unranked)), None, "{unranked}");
+        }
     }
 }

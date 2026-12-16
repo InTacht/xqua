@@ -18,6 +18,7 @@ pub mod fix;
 mod flags;
 mod gc;
 mod generations;
+pub mod go;
 mod graph;
 pub mod js;
 mod keys;
@@ -50,6 +51,11 @@ pub use exec::{
 };
 pub use fix::{FixOptions, FixReport, MAX_FIX_ITERATIONS, run_fix};
 pub use gc::{CleanAreaReport, CleanOptions, CleanReport, CleanScope, clean, preflight_gc};
+pub use go::{
+    GoMode, GoOwnerRecord, GoPrepared, GoReadPatch, GoReplayStamp, GoRun, GoRunOptions,
+    GoUnitReport, build_go, check_go, fetch_go, fmt_go, go_source_digest, go_stamp_replayable,
+    lint_go, prepare_go, run_go, run_go_main, test_go,
+};
 pub use graph::UnitGraph;
 pub use js::{
     JsMode, JsOwnerRecord, JsPrepared, JsReadPatch, JsRun, JsRunOptions, JsUnitReport, js_nm_key,

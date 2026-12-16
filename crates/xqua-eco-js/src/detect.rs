@@ -23,6 +23,7 @@ const IGNORED_SCAN_DIRS: &[&str] = &[
     ".pytest_cache",
     ".mypy_cache",
     ".ruff_cache",
+    "vendor",
 ];
 const UNSUPPORTED_JS_LOCKS: &[&str] = &[
     "pnpm-lock.yaml",
@@ -33,6 +34,7 @@ const UNSUPPORTED_JS_LOCKS: &[&str] = &[
 ];
 const UNSUPPORTED_PY_LOCKS: &[&str] =
     &["poetry.lock", "Pipfile.lock", "pdm.lock", "environment.yml"];
+const UNSUPPORTED_GO_LOCKS: &[&str] = &["Gopkg.lock", "glide.lock"];
 
 /// Detected workspace ecosystem kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -41,6 +43,7 @@ pub enum EcosystemKind {
     Rust,
     Js,
     Python,
+    Go,
     Polyglot,
 }
 
@@ -52,6 +55,7 @@ pub enum EcosystemFilter {
     Rust,
     Js,
     Python,
+    Go,
     All,
 }
 
@@ -70,6 +74,12 @@ pub struct DetectedWorkspace {
     pub py_lock: Option<PathBuf>,
     pub unsupported_py_locks: Vec<PathBuf>,
     pub py_projects: Vec<PathBuf>,
+    pub go_mod: Option<PathBuf>,
+    pub go_sum: Option<PathBuf>,
+    pub go_work: Option<PathBuf>,
+    pub go_work_sum: Option<PathBuf>,
+    pub unsupported_go_locks: Vec<PathBuf>,
+    pub go_modules: Vec<PathBuf>,
 }
 
 /// Fail closed with `js.lockfile_unsupported` when an unsupported JS lockfile is
@@ -105,6 +115,29 @@ pub fn check_py_lock_supported(detected: &DetectedWorkspace) -> Result<()> {
             "pypi.lockfile_unsupported",
             format!(
                 "unsupported Python lockfile(s) without uv.lock or pylock.toml: {}",
+                names.join(", ")
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Fail closed with `go.lockfile_unsupported` when a legacy Go lock is present
+/// without `go.mod` or `go.work`.
+pub fn check_go_lock_supported(detected: &DetectedWorkspace) -> Result<()> {
+    if detected.go_mod.is_none()
+        && detected.go_work.is_none()
+        && !detected.unsupported_go_locks.is_empty()
+    {
+        let names: Vec<String> = detected
+            .unsupported_go_locks
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        return Err(Error::operational(
+            "go.lockfile_unsupported",
+            format!(
+                "unsupported Go lockfile(s) without go.mod: {}",
                 names.join(", ")
             ),
         ));
@@ -155,6 +188,9 @@ pub fn discover_workspace(
     let mut py_ws_root: Option<PathBuf> = None;
     let mut nearest_py: Option<PathBuf> = None;
     let mut xqua_py_root: Option<PathBuf> = None;
+    let mut go_ws_root: Option<PathBuf> = None;
+    let mut nearest_go: Option<PathBuf> = None;
+    let mut xqua_go_root: Option<PathBuf> = None;
 
     for dir in &ancestors {
         let cargo_toml = dir.join("Cargo.toml");
@@ -192,6 +228,9 @@ pub fn discover_workspace(
         if is_file(host, &xqua_toml) && xqua_toml_has_python(host, &xqua_toml) {
             xqua_py_root = Some(dir.clone());
         }
+        if is_file(host, &xqua_toml) && xqua_toml_has_go(host, &xqua_toml) {
+            xqua_go_root = Some(dir.clone());
+        }
 
         let pyproject = dir.join("pyproject.toml");
         let uv_lock = dir.join("uv.lock");
@@ -212,6 +251,19 @@ pub fn discover_workspace(
         {
             py_ws_root = Some(dir.clone());
         }
+
+        let go_mod = dir.join("go.mod");
+        let go_work = dir.join("go.work");
+        if is_file(host, &go_work) {
+            go_ws_root = Some(dir.clone());
+        }
+        if is_file(host, &go_mod) {
+            if nearest_go.is_none() {
+                nearest_go = Some(dir.clone());
+            }
+        } else if has_any_unsupported_go_lock(host, dir) && nearest_go.is_none() {
+            nearest_go = Some(dir.clone());
+        }
     }
 
     let cargo_root = cargo_ws_root.or(nearest_cargo);
@@ -221,6 +273,7 @@ pub fn discover_workspace(
         .or(nearest_package_json)
         .or(nearest_tsconfig);
     let py_root = xqua_py_root.clone().or(py_ws_root).or(nearest_py);
+    let go_root = xqua_go_root.clone().or(go_ws_root).or(nearest_go);
 
     let mut roots = Vec::new();
     if let Some(cr) = &cargo_root {
@@ -232,22 +285,37 @@ pub fn discover_workspace(
     if let Some(pr) = &py_root {
         roots.push(pr.clone());
     }
+    if let Some(gr) = &go_root {
+        roots.push(gr.clone());
+    }
     if roots.is_empty() {
         return Err(Error::operational(
             "eco.not_workspace",
             format!(
-                "no Cargo.toml, package.json, tsconfig.json, pyproject.toml, pylock.toml, or uv.lock found from {}",
+                "no Cargo.toml, package.json, tsconfig.json, pyproject.toml, pylock.toml, uv.lock, go.mod, or go.work found from {}",
                 canon_start.display()
             ),
         ));
     }
-    let kind = match (cargo_root.is_some(), js_root.is_some(), py_root.is_some()) {
-        (true, false, false) => EcosystemKind::Rust,
-        (false, true, false) => EcosystemKind::Js,
-        (false, false, true) => EcosystemKind::Python,
-        _ => EcosystemKind::Polyglot,
+    let present = [
+        cargo_root.is_some(),
+        js_root.is_some(),
+        py_root.is_some(),
+        go_root.is_some(),
+    ];
+    let kind = if present.iter().filter(|flag| **flag).count() == 1 {
+        match present {
+            [true, false, false, false] => EcosystemKind::Rust,
+            [false, true, false, false] => EcosystemKind::Js,
+            [false, false, true, false] => EcosystemKind::Python,
+            [false, false, false, true] => EcosystemKind::Go,
+            _ => EcosystemKind::Polyglot,
+        }
+    } else {
+        EcosystemKind::Polyglot
     };
-    let root = if let (Some(cr), Some(jr), None) = (&cargo_root, &js_root, &py_root) {
+    let root = if let (Some(cr), Some(jr), None, None) = (&cargo_root, &js_root, &py_root, &go_root)
+    {
         pick_common_workspace_root(cr, jr, xqua_js_root.as_deref())
     } else {
         pick_multi_root(&roots)
@@ -323,6 +391,12 @@ fn discover_from_explicit(
             py_lock: None,
             unsupported_py_locks: Vec::new(),
             py_projects: Vec::new(),
+            go_mod: None,
+            go_sum: None,
+            go_work: None,
+            go_work_sum: None,
+            unsupported_go_locks: Vec::new(),
+            go_modules: Vec::new(),
         });
     }
 
@@ -332,6 +406,10 @@ fn discover_from_explicit(
 
     if file_name == "pyproject.toml" || file_name == "pylock.toml" || file_name == "uv.lock" {
         return build_detected(host, EcosystemKind::Python, parent, None, ceiling, false);
+    }
+
+    if file_name == "go.mod" || file_name == "go.work" || file_name == "go.sum" {
+        return build_detected(host, EcosystemKind::Go, parent, None, ceiling, false);
     }
 
     if file_name == "tsconfig.json"
@@ -355,13 +433,19 @@ fn discover_from_explicit(
             py_lock: None,
             unsupported_py_locks: Vec::new(),
             py_projects: Vec::new(),
+            go_mod: None,
+            go_sum: None,
+            go_work: None,
+            go_work_sum: None,
+            unsupported_go_locks: Vec::new(),
+            go_modules: Vec::new(),
         });
     }
 
     Err(Error::operational(
         "eco.not_workspace",
         format!(
-            "unsupported manifest {} (expected Cargo.toml, package.json, tsconfig.json, pyproject.toml, pylock.toml, or uv.lock)",
+            "unsupported manifest {} (expected Cargo.toml, package.json, tsconfig.json, pyproject.toml, pylock.toml, uv.lock, go.mod, or go.work)",
             canon_manifest.display()
         ),
     ))
@@ -400,7 +484,29 @@ fn build_detected(
     } else {
         PyFound::default()
     };
-    if upgrade_py && matches!(kind, EcosystemKind::Rust | EcosystemKind::Js) && py.present() {
+    let scan_go = upgrade_py || matches!(kind, EcosystemKind::Go | EcosystemKind::Polyglot);
+    let go = if scan_go {
+        discover_go(host, &root, ceiling)?
+    } else {
+        GoFound::default()
+    };
+    if upgrade_py
+        && matches!(
+            kind,
+            EcosystemKind::Rust | EcosystemKind::Js | EcosystemKind::Go
+        )
+        && py.present()
+    {
+        kind = EcosystemKind::Polyglot;
+    }
+    if upgrade_py
+        && !matches!(kind, EcosystemKind::Go)
+        && go.present()
+        && !matches!(kind, EcosystemKind::Polyglot)
+    {
+        kind = EcosystemKind::Polyglot;
+    }
+    if upgrade_py && matches!(kind, EcosystemKind::Go) && py.present() {
         kind = EcosystemKind::Polyglot;
     }
 
@@ -417,7 +523,29 @@ fn build_detected(
         py_lock: py.lock,
         unsupported_py_locks: py.unsupported,
         py_projects: py.projects,
+        go_mod: go.manifest,
+        go_sum: go.sum,
+        go_work: go.work,
+        go_work_sum: go.work_sum,
+        unsupported_go_locks: go.unsupported,
+        go_modules: go.modules,
     })
+}
+
+#[derive(Default)]
+struct GoFound {
+    manifest: Option<PathBuf>,
+    sum: Option<PathBuf>,
+    work: Option<PathBuf>,
+    work_sum: Option<PathBuf>,
+    unsupported: Vec<PathBuf>,
+    modules: Vec<PathBuf>,
+}
+
+impl GoFound {
+    fn present(&self) -> bool {
+        self.manifest.is_some() || self.work.is_some() || !self.modules.is_empty()
+    }
 }
 
 #[derive(Default)]
@@ -817,6 +945,98 @@ fn discover_py(host: &Host<'_>, root: &Path, ceiling: Option<&Path>) -> Result<P
     })
 }
 
+fn xqua_toml_has_go(host: &Host<'_>, path: &Path) -> bool {
+    let Ok(bytes) = host.fs.read(path) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let Ok(doc) = text.parse::<DocumentMut>() else {
+        return false;
+    };
+    doc.get("go").and_then(Item::as_table).is_some()
+}
+
+fn has_any_unsupported_go_lock(host: &Host<'_>, dir: &Path) -> bool {
+    UNSUPPORTED_GO_LOCKS
+        .iter()
+        .any(|name| is_file(host, &dir.join(name)))
+        || is_file(host, &dir.join("vendor/vendor.json"))
+}
+
+fn discover_go(host: &Host<'_>, root: &Path, ceiling: Option<&Path>) -> Result<GoFound> {
+    let mut modules = BTreeSet::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 32 {
+            continue;
+        }
+        let Ok(mut entries) = host.fs.read_dir(&dir) else {
+            continue;
+        };
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        for entry in entries {
+            let child = dir.join(&entry.name);
+            if entry.is_dir {
+                if IGNORED_SCAN_DIRS.contains(&entry.name.as_str()) {
+                    continue;
+                }
+                if host.fs.is_symlink(&child).unwrap_or(false) {
+                    continue;
+                }
+                stack.push((child, depth + 1));
+            } else if entry.name == "go.mod" {
+                let canon = host.fs.canonicalize(&child).unwrap_or(child);
+                if let Some(ceil) = ceiling
+                    && !canon.starts_with(ceil)
+                {
+                    return Err(Error::operational(
+                        "conformance.external_path_dependency",
+                        format!(
+                            "go.mod {} escapes ceiling {}",
+                            canon.display(),
+                            ceil.display()
+                        ),
+                    ));
+                }
+                modules.insert(canon);
+            }
+        }
+    }
+    let root_mod = root.join("go.mod");
+    let manifest = if is_file(host, &root_mod) {
+        Some(root_mod)
+    } else {
+        modules.iter().next().cloned()
+    };
+    let work = Some(root.join("go.work")).filter(|p| is_file(host, p));
+    let sum_dir = manifest.as_ref().and_then(|p| p.parent()).unwrap_or(root);
+    let sum = [root.join("go.sum"), sum_dir.join("go.sum")]
+        .into_iter()
+        .find(|p| is_file(host, p));
+    let work_sum = Some(root.join("go.work.sum")).filter(|p| is_file(host, p));
+    let mut unsupported = Vec::new();
+    for name in UNSUPPORTED_GO_LOCKS {
+        let path = root.join(name);
+        if is_file(host, &path) {
+            unsupported.push(path);
+        }
+    }
+    let vendor_json = root.join("vendor/vendor.json");
+    if is_file(host, &vendor_json) {
+        unsupported.push(vendor_json);
+    }
+    Ok(GoFound {
+        manifest,
+        sum,
+        work,
+        work_sum,
+        unsupported,
+        modules: modules.into_iter().collect(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -915,6 +1135,32 @@ mod tests {
         assert_eq!(
             check_py_lock_supported(&found).expect_err("poetry").code,
             "pypi.lockfile_unsupported"
+        );
+    }
+
+    #[test]
+    fn test_discover_go_and_unsupported_lock() {
+        let dir = xqua_test_support::scratch("eco-js-detect-go");
+        let repo = dir.join("go");
+        std::fs::create_dir_all(repo.join("vendor")).expect("vendor");
+        std::fs::write(repo.join("go.mod"), "module example.com/foo\n\ngo 1.22\n").expect("mod");
+        std::fs::write(repo.join("go.sum"), "example.com/bar v1.2.3 h1:abc\n").expect("sum");
+        std::fs::write(repo.join("vendor/vendor.json"), "{}\n").expect("vendor json");
+        let host = Host::real();
+        let detected = discover_workspace(&host, &repo, Some(&repo), None).expect("go");
+        assert_eq!(detected.kind, EcosystemKind::Go);
+        assert_eq!(detected.go_mod, Some(repo.join("go.mod")));
+        assert_eq!(detected.go_sum, Some(repo.join("go.sum")));
+        assert!(check_go_lock_supported(&detected).is_ok());
+
+        let legacy = dir.join("dep");
+        std::fs::create_dir_all(&legacy).expect("dep");
+        std::fs::write(legacy.join("Gopkg.lock"), "# dep\n").expect("lock");
+        let found = discover_workspace(&host, &legacy, Some(&legacy), None).expect("dep");
+        assert_eq!(found.kind, EcosystemKind::Go);
+        assert_eq!(
+            check_go_lock_supported(&found).expect_err("dep").code,
+            "go.lockfile_unsupported"
         );
     }
 }

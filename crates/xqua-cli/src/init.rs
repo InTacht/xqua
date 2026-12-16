@@ -154,6 +154,12 @@ pub struct DetectedStack {
     pub py_project: bool,
     #[serde(default)]
     pub py_lock: bool,
+    #[serde(default)]
+    pub go_mod: bool,
+    #[serde(default)]
+    pub go_work: bool,
+    #[serde(default)]
+    pub go_sum: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -488,6 +494,10 @@ fn detect_stack(host: &Host<'_>, root: &Path) -> DetectedStack {
     let py_project = host.fs.metadata(&root.join("pyproject.toml")).is_ok();
     let py_lock = host.fs.metadata(&root.join("uv.lock")).is_ok()
         || host.fs.metadata(&root.join("pylock.toml")).is_ok();
+    let go_mod = host.fs.metadata(&root.join("go.mod")).is_ok();
+    let go_work = host.fs.metadata(&root.join("go.work")).is_ok();
+    let go_sum = host.fs.metadata(&root.join("go.sum")).is_ok()
+        || host.fs.metadata(&root.join("go.work.sum")).is_ok();
     DetectedStack {
         rust_cargo,
         rust_workspace,
@@ -501,6 +511,9 @@ fn detect_stack(host: &Host<'_>, root: &Path) -> DetectedStack {
         tsgo_locked,
         py_project,
         py_lock,
+        go_mod,
+        go_work,
+        go_sum,
     }
 }
 
@@ -1072,6 +1085,9 @@ fn warm_intel_index(
         && !stack.js_lock
         && !stack.py_project
         && !stack.py_lock
+        && !stack.go_mod
+        && !stack.go_work
+        && !stack.go_sum
     {
         return json!({"status": "skipped", "reason": "not_indexed"});
     }
@@ -1118,6 +1134,9 @@ mod tests {
                 tsgo_locked: false,
                 py_project: false,
                 py_lock: false,
+                go_mod: false,
+                go_work: false,
+                go_sum: false,
             };
             let section = render_guidance_section(&stack);
             assert!(

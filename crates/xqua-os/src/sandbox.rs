@@ -5,6 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::{Error, Result};
+
 /// How strictly a spawn applies the OS sandbox.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SandboxMode {
@@ -259,7 +261,7 @@ fn eco_toolchain_root_from_components(
         if component.as_os_str() == "toolchains" {
             let next = components.get(index + 1)?;
             let eco = next.as_os_str();
-            if eco != "js" && eco != "python" {
+            if eco != "js" && eco != "python" && eco != "go" {
                 return None;
             }
             acc.push(next);
@@ -287,10 +289,10 @@ fn eco_toolchain_root_from_components(
 ///
 /// A rustup proxy that lives in `~/.cargo/bin` is not a toolchain. Granting
 /// that directory would open the cargo home. The real toolchain is the
-/// `toolchains/<name>` directory once `rustc` has been resolved. Adopted JS
-/// and Python toolchains resolve one level deeper to
-/// `toolchains/<js|python>/<tool>/<entry>`. A path that stops at
-/// `toolchains/python` or `toolchains/python/<tool>` yields `Some(None)`.
+/// `toolchains/<name>` directory once `rustc` has been resolved. Adopted JS,
+/// Python, and Go toolchains resolve one level deeper to
+/// `toolchains/<js|python|go>/<tool>/<entry>`. A path that stops at
+/// `toolchains/go` or `toolchains/go/<tool>` yields `Some(None)`.
 pub fn toolchain_root(tool: &Path) -> Option<PathBuf> {
     let canon = std::fs::canonicalize(tool).ok()?;
     #[cfg(windows)]
@@ -368,6 +370,42 @@ pub fn py_store_root(home_root: &Path) -> PathBuf {
 /// Root of materialized virtual Python environments (`<home>/build/py/envs`).
 pub fn py_envs_root(home_root: &Path) -> PathBuf {
     home_root.join("build/py/envs")
+}
+
+/// Root of unpacked read-only Go modules (`<home>/build/go/store`).
+pub fn go_store_root(home_root: &Path) -> PathBuf {
+    home_root.join("build/go/store")
+}
+
+/// Root of read-only Go module caches (`<home>/build/go/modcache`).
+pub fn go_modcache_root(home_root: &Path) -> PathBuf {
+    home_root.join("build/go/modcache")
+}
+
+/// True for a broad `toolchains/go`, `toolchains/go/<tool>`, `build/go/store`,
+/// `build/go/modcache`, or `build/go/modcache/<key>` mount.
+pub fn is_wide_go_mount(path: &Path) -> bool {
+    if path.ends_with("toolchains/go")
+        || path.ends_with("build/go/store")
+        || path.ends_with("build/go/modcache")
+    {
+        return true;
+    }
+    path.parent().is_some_and(|parent| {
+        parent.ends_with("toolchains/go") || parent.ends_with("build/go/modcache")
+    })
+}
+
+/// Fail closed with `go.sandbox_wide_mount` when `path` is a broad Go mount.
+pub fn reject_wide_go_mount(path: &Path) -> Result<()> {
+    if is_wide_go_mount(path) {
+        Err(Error::operational(
+            "go.sandbox_wide_mount",
+            "sandbox refused a broad Go toolchain, store, or module cache mount",
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 fn is_broad_root(path: &Path) -> bool {
@@ -500,5 +538,29 @@ mod tests {
         );
         assert_eq!(py_store_root(&dir), dir.join("build/py/store"));
         assert_eq!(py_envs_root(&dir), dir.join("build/py/envs"));
+
+        let go_bin =
+            dir.join("toolchains/go/go/1.22.5-x86_64-unknown-linux-gnu-0123456789abcdef/bin/go");
+        std::fs::create_dir_all(go_bin.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&go_bin, b"").expect("touch");
+        assert_eq!(
+            toolchain_root(&go_bin),
+            Some(dir.join("toolchains/go/go/1.22.5-x86_64-unknown-linux-gnu-0123456789abcdef"))
+        );
+        assert_eq!(toolchain_root(&dir.join("toolchains/go")), None);
+        assert_eq!(toolchain_root(&dir.join("toolchains/go/go")), None);
+        assert!(is_wide_go_mount(&dir.join("toolchains/go")));
+        assert!(is_wide_go_mount(&dir.join("build/go/store")));
+        assert!(is_wide_go_mount(&dir.join("build/go/modcache")));
+        assert!(is_wide_go_mount(&dir.join("build/go/modcache/abc")));
+        assert!(!is_wide_go_mount(&dir.join("build/go/store/pkg")));
+        assert_eq!(
+            reject_wide_go_mount(&dir.join("build/go/modcache"))
+                .expect_err("wide")
+                .code,
+            "go.sandbox_wide_mount"
+        );
+        assert_eq!(go_store_root(&dir), dir.join("build/go/store"));
+        assert_eq!(go_modcache_root(&dir), dir.join("build/go/modcache"));
     }
 }

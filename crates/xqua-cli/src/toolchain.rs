@@ -46,6 +46,9 @@ pub enum ToolchainCmd {
         /// Adopt local Python tools (`python`, `ruff`, `pytest`, `pyright`, `ty`, `mypy`, `uv`).
         #[arg(long)]
         python: bool,
+        /// Adopt local Go tools (`go`, `gofmt`, `golangci-lint`, `staticcheck`).
+        #[arg(long)]
+        go: bool,
         /// Adopt `tsgo` from `--path` or fetch `@typescript/typescript-*` when `--fetch` is set.
         #[arg(long)]
         tsgo: bool,
@@ -85,6 +88,9 @@ pub enum ToolchainCmd {
         /// Show adopted Python pins.
         #[arg(long)]
         python: bool,
+        /// Show adopted Go pins.
+        #[arg(long)]
+        go: bool,
         /// Show the `tsgo` pin.
         #[arg(long)]
         tsgo: bool,
@@ -143,6 +149,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ToolchainArgs) -> Result<Output>
             locked,
             js,
             python,
+            go,
             tsgo,
             tool,
             version,
@@ -152,6 +159,29 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ToolchainArgs) -> Result<Output>
             manifest_path,
             ..
         } => {
+            if *go {
+                if *js || *tsgo || *python || *lean || lake_dir.is_some() || channel.is_some() {
+                    return Err(Error::usage(
+                        "toolchain.invalid_arg",
+                        "--go cannot be combined with --js, --tsgo, --python, --lean, --lake-dir, or --channel",
+                    ));
+                }
+                if *fetch {
+                    return Err(Error::usage(
+                        "toolchain.invalid_arg",
+                        "go toolchain --fetch is not available; adopt with --path",
+                    ));
+                }
+                return resolve_go_cmd(
+                    home,
+                    host,
+                    tool.as_deref(),
+                    version.as_deref(),
+                    path.as_deref(),
+                    *locked,
+                    manifest_path.as_deref(),
+                );
+            }
             if *python {
                 if *js || *tsgo || *lean || lake_dir.is_some() || channel.is_some() {
                     return Err(Error::usage(
@@ -225,11 +255,21 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ToolchainArgs) -> Result<Output>
             lake_dir,
             js,
             python,
+            go,
             tsgo,
             tool,
             manifest_path,
             ..
         } => {
+            if *go {
+                if *js || *tsgo || *python || *lean || lake_dir.is_some() {
+                    return Err(Error::usage(
+                        "toolchain.invalid_arg",
+                        "--go cannot be combined with --js, --tsgo, --python, or --lean",
+                    ));
+                }
+                return show_go_cmd(host, tool.as_deref(), manifest_path.as_deref());
+            }
             if *python {
                 if *js || *tsgo || *lean || lake_dir.is_some() {
                     return Err(Error::usage(
@@ -1293,5 +1333,171 @@ fn show_py_cmd(
     Ok(Output::new(
         json!({"tools": pins}),
         format!("{} python toolchain pin(s)", pins.len()),
+    ))
+}
+
+fn resolve_go_cmd(
+    home: &Home,
+    host: &Host<'_>,
+    tool: Option<&str>,
+    version: Option<&str>,
+    path: Option<&Path>,
+    locked: bool,
+    manifest_path: Option<&Path>,
+) -> Result<Output> {
+    let name = tool.ok_or_else(|| {
+        Error::usage(
+            "toolchain.invalid_arg",
+            "--go requires --tool <go|gofmt|golangci-lint|staticcheck>",
+        )
+    })?;
+    let kind = xqua_eco_go::GoToolKind::parse(name)
+        .ok_or_else(|| Error::usage("toolchain.invalid_arg", format!("unknown go tool {name}")))?;
+    let bin =
+        path.ok_or_else(|| Error::usage("toolchain.invalid_arg", "--go requires --path <BIN>"))?;
+    let root = py_workspace_root(host, manifest_path)?;
+    let ver = match version {
+        Some(value) => value.to_string(),
+        None => {
+            let probe = xqua_eco_go::RealGoProbe;
+            xqua_eco_go::GoToolchainProbe::tool_version(&probe, kind, bin)?
+        }
+    };
+    home.ensure_go_dirs(host)?;
+    let binary_hash = xqua_eco_go::hash_tool_binary(host, bin)?;
+    let spec = xqua_eco_go::GoToolchainSpec {
+        tool: kind.as_str().to_string(),
+        host: xqua_eco_rust::HOST_TRIPLE.to_string(),
+        version: ver,
+        source: "path".to_string(),
+        binary_hash,
+    };
+    spec.validate()?;
+    let dest_dir = xqua_eco_go::go_toolchain_dir(home.root(), &spec);
+    host.fs
+        .create_dir_all(&dest_dir)
+        .map_err(|e| Error::from_io("toolchain.install", e))?;
+    let dest = dest_dir.join(staged_py_file_name(kind.as_str(), bin));
+    let bytes = host
+        .fs
+        .read(bin)
+        .map_err(|e| Error::from_io("toolchain.install", e))?;
+    xqua_os::atomic_write(
+        host.fs,
+        &home.cas_tmp(),
+        &dest,
+        &bytes,
+        xqua_os::FileMode::Private,
+    )?;
+    host.fs
+        .set_file_mode(&dest, 0o755)
+        .map_err(|e| Error::from_io("toolchain.install", e))?;
+    let installed = xqua_eco_go::hash_tool_binary(host, &dest)?;
+    let spec = xqua_eco_go::GoToolchainSpec {
+        binary_hash: installed,
+        ..spec
+    };
+    if spec.binary_hash.len() < 16 {
+        return Err(Error::operational(
+            "toolchain.probe",
+            "go tool hash is shorter than 16 hex characters",
+        ));
+    }
+    let lock_path = root.join("xqua.lock");
+    write_go_pin(home, host, &lock_path, &spec, locked)?;
+    Ok(Output::new(
+        json!({
+            "tool": spec.tool,
+            "host": spec.host,
+            "version": spec.version,
+            "source": spec.source,
+            "binary_hash": spec.binary_hash,
+        }),
+        format!("adopted {} {}", spec.tool, spec.version),
+    ))
+}
+
+fn write_go_pin(
+    home: &Home,
+    host: &Host<'_>,
+    lock_path: &Path,
+    spec: &xqua_eco_go::GoToolchainSpec,
+    locked: bool,
+) -> Result<()> {
+    let pin = xqua_eco_rust::xqua_lock::GoToolchainPin {
+        tool: spec.tool.clone(),
+        host: spec.host.clone(),
+        version: spec.version.clone(),
+        source: spec.source.clone(),
+        binary_hash: spec.binary_hash.clone(),
+    };
+    let deadline = home.lock_deadline_ns();
+    let _guard = lock_with(
+        host.fs,
+        &home.path("state/xqua-lock.lock"),
+        LockMode::Exclusive,
+        deadline,
+        host.clock,
+    )?;
+    let existing = XquaLock::load(host, lock_path)?;
+    if locked {
+        match existing
+            .as_ref()
+            .and_then(|lock| lock.go_pin_for(&pin.tool, &pin.host))
+        {
+            Some(current) if current.binary_hash != pin.binary_hash => {
+                return Err(Error::operational(
+                    "toolchain.mismatch",
+                    format!(
+                        "{} pin hash {} does not match {}",
+                        pin.tool, current.binary_hash, pin.binary_hash
+                    ),
+                ));
+            }
+            None => {
+                return Err(Error::operational(
+                    "toolchain.not_installed",
+                    format!("xqua.lock has no {} pin for {}", pin.tool, pin.host),
+                ));
+            }
+            Some(_) => return Ok(()),
+        }
+    }
+    let mut lock = existing.unwrap_or_else(XquaLock::empty);
+    lock.upsert_go(pin);
+    lock.write_atomic(host, &home.cas_tmp(), lock_path)?;
+    Ok(())
+}
+
+fn show_go_cmd(
+    host: &Host<'_>,
+    tool: Option<&str>,
+    manifest_path: Option<&Path>,
+) -> Result<Output> {
+    let root = py_workspace_root(host, manifest_path)?;
+    let lock = XquaLock::load(host, &root.join("xqua.lock"))?.unwrap_or_else(XquaLock::empty);
+    let pins: Vec<_> = lock
+        .go_toolchains
+        .iter()
+        .filter(|pin| tool.is_none_or(|name| pin.tool == name))
+        .map(|pin| {
+            json!({
+                "tool": pin.tool,
+                "host": pin.host,
+                "version": pin.version,
+                "source": pin.source,
+                "binary_hash": pin.binary_hash,
+            })
+        })
+        .collect();
+    if pins.is_empty() {
+        return Err(Error::operational(
+            "toolchain.not_installed",
+            "no matching [[toolchain.go]] pin in xqua.lock",
+        ));
+    }
+    Ok(Output::new(
+        json!({"tools": pins}),
+        format!("{} go toolchain pin(s)", pins.len()),
     ))
 }

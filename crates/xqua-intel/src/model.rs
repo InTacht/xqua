@@ -11,8 +11,8 @@ use xqua_os::{Error, Result};
 
 /// On-disk base index schema version.
 ///
-/// Epoch 4 adds Python modules. Readers treat any other schema as a cache miss.
-pub const INDEX_SCHEMA: u32 = 4;
+/// Epoch 5 adds Go packages. Readers treat any other schema as a cache miss.
+pub const INDEX_SCHEMA: u32 = 5;
 /// Parser version tag included in base index keys.
 pub const PARSER_VERSION: &str = "syn-3.0.10-js-v3";
 /// Maximum serialized base index size accepted on read (64 MiB).
@@ -71,19 +71,23 @@ pub enum Language {
     /// Serialized as `"py"` on the MCP and CLI wire.
     #[serde(rename = "py")]
     Python,
+    /// Serialized as `"go"` on the MCP and CLI wire.
+    #[serde(rename = "go")]
+    Go,
 }
 
 impl Language {
-    /// Parse `xqua intel symbols --lang` (`rust`, `js`, `ts`, or `py`).
+    /// Parse `xqua intel symbols --lang` (`rust`, `js`, `ts`, `py`, or `go`).
     pub fn parse(text: &str) -> Result<Self> {
         match text {
             "rust" => Ok(Language::Rust),
             "js" => Ok(Language::Js),
             "ts" => Ok(Language::Ts),
             "py" => Ok(Language::Python),
+            "go" => Ok(Language::Go),
             other => Err(Error::usage(
                 "intel.bad_lang",
-                format!("unknown language {other:?}; expected rust, js, ts, or py"),
+                format!("unknown language {other:?}; expected rust, js, ts, py, or go"),
             )),
         }
     }
@@ -109,6 +113,48 @@ pub enum IntelGraphNode {
     TsProject(String),
     Task(String),
     PyPkg(String),
+    GoPkg(String),
+}
+
+/// One `replace` directive retained for Go import resolution.
+///
+/// `local_dir` is workspace-relative. A remote replace keeps `local` false.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedGoReplace {
+    pub old_path: String,
+    pub local_dir: String,
+    pub local: bool,
+}
+
+/// One workspace Go module discovered from `go.mod` or `go.work`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedGoModule {
+    pub path: String,
+    pub dir: String,
+    pub manifest_path: String,
+    pub replaces: Vec<IndexedGoReplace>,
+}
+
+/// One Go package (a directory of `.go` files) inside a workspace module.
+///
+/// `name` and `import_path` are the same import path. That string is the
+/// [`IntelGraphNode::GoPkg`] key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedGoPackage {
+    pub name: String,
+    pub import_path: String,
+    pub module_path: String,
+    pub dir: String,
+    pub manifest_path: String,
+    pub local_deps: Vec<String>,
+    pub owned_files: Vec<String>,
+    pub test_files: Vec<String>,
+    /// `//go:embed` patterns from non-test files, relative to [`Self::dir`].
+    pub embed_patterns: Vec<String>,
+    /// `//go:embed` patterns from `_test.go` files. They do not propagate.
+    pub test_embed_patterns: Vec<String>,
+    pub conservative_wide: bool,
+    pub wide_reasons: Vec<String>,
 }
 
 /// One workspace Python package discovered from `pyproject.toml` or source layout.
@@ -171,6 +217,14 @@ pub struct BaseIndexPayload {
     pub py_packages: Vec<IndexedPyPackage>,
     #[serde(default)]
     pub py_config_errors: Vec<String>,
+    #[serde(default)]
+    pub go_modules: Vec<IndexedGoModule>,
+    #[serde(default)]
+    pub go_work_replaces: Vec<IndexedGoReplace>,
+    #[serde(default)]
+    pub go_packages: Vec<IndexedGoPackage>,
+    #[serde(default)]
+    pub go_config_errors: Vec<String>,
 }
 
 /// One workspace member package in the index.
@@ -314,7 +368,7 @@ pub struct FileIndex {
     /// (or `"<rel_file> - (line <N>)"` for file/crate-level docs).
     #[serde(default)]
     pub doc_test_candidates: Vec<String>,
-    /// Source language of this file (`rust`, `ts`, `js`, or `py`).
+    /// Source language of this file (`rust`, `ts`, `js`, `py`, or `go`).
     #[serde(default)]
     pub language: Language,
     /// Normalized import/re-export specifiers extracted from JS/TS source.
@@ -949,10 +1003,15 @@ mod tests {
         assert!(parsed.payload.cross_lang_edges.is_empty());
         assert!(parsed.payload.py_packages.is_empty());
         assert!(parsed.payload.py_config_errors.is_empty());
+        assert!(parsed.payload.go_modules.is_empty());
+        assert!(parsed.payload.go_work_replaces.is_empty());
+        assert!(parsed.payload.go_packages.is_empty());
+        assert!(parsed.payload.go_config_errors.is_empty());
         let sym = &file.symbols[0];
         assert_eq!(sym.sig_end_line, 0);
         assert!(sym.refs.is_empty());
         assert_eq!(PARSER_VERSION, "syn-3.0.10-js-v3");
-        assert_eq!(INDEX_SCHEMA, 4);
+        assert_eq!(INDEX_SCHEMA, 5);
+        assert_eq!(Language::parse("go").unwrap(), Language::Go);
     }
 }

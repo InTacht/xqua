@@ -9,6 +9,7 @@
 pub mod cache;
 pub mod extract;
 pub mod fetch;
+pub mod go;
 pub mod index;
 pub mod index_client;
 pub mod npm;
@@ -21,6 +22,11 @@ pub use extract::extract_npm_tarball;
 pub use fetch::{
     FetchOptions, FetchProgress, FetchReport, LockedTree, locked_registry_trees, run, run_tracked,
     run_tracked_with_progress,
+};
+pub use go::{
+    GoFetchOptions, GoFetchReport, GoFetchedModule, GoModuleRequest, GoPackageRecord, fetch_go,
+    fetch_go_with_transport, go_download_cache_rel, go_module_dir_rel, go_pkg_lock, go_record_path,
+    go_store_dir,
 };
 pub use index_client::{
     IndexResolveOptions, SparseIndexClient, resolve_lock, resolve_lock_with_transport,

@@ -13,14 +13,14 @@ mod config;
 pub mod env;
 
 pub use config::{
-    Config, DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, DEFAULT_NPM_METADATA_TTL_SECS,
+    Config, DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, DEFAULT_GO_PROXY_URL, DEFAULT_NPM_METADATA_TTL_SECS,
     DEFAULT_NPM_REGISTRY_URL, DEFAULT_PROVE_FUZZ_MAX_RUNS, DEFAULT_PROVE_FUZZ_TIMEOUT_MS,
     DEFAULT_PYPI_SIMPLE_URL, DEFAULT_QUARANTINE_THRESHOLD, DEFAULT_QUARANTINE_TTL_SECS,
-    FlakeDetectMode, JsConfig, MAX_FLAKE_RETRIES, MAX_PROVE_FUZZ_MAX_RUNS,
-    MAX_PROVE_FUZZ_TIMEOUT_MS, MAX_QUARANTINE_THRESHOLD, MAX_QUARANTINE_TTL_SECS,
-    MIN_PROVE_FUZZ_MAX_RUNS, MIN_PROVE_FUZZ_TIMEOUT_MS, MIN_QUARANTINE_THRESHOLD,
-    NpmRegistryConfig, ProveConfig, PypiRegistryConfig, PythonConfig, QuarantineMode, RemoteMode,
-    TestCacheMode, TestConfig, TestEnvIsolation, TestSandboxMode,
+    FlakeDetectMode, GoConfig, GoRegistryConfig, JsConfig, MAX_FLAKE_RETRIES,
+    MAX_PROVE_FUZZ_MAX_RUNS, MAX_PROVE_FUZZ_TIMEOUT_MS, MAX_QUARANTINE_THRESHOLD,
+    MAX_QUARANTINE_TTL_SECS, MIN_PROVE_FUZZ_MAX_RUNS, MIN_PROVE_FUZZ_TIMEOUT_MS,
+    MIN_QUARANTINE_THRESHOLD, NpmRegistryConfig, ProveConfig, PypiRegistryConfig, PythonConfig,
+    QuarantineMode, RemoteMode, TestCacheMode, TestConfig, TestEnvIsolation, TestSandboxMode,
     invalid_test_env_allowlist_reason,
 };
 pub use env::{Env, MapEnv, RealEnv};
@@ -76,10 +76,12 @@ pub const HOME_DIRS: &[&str] = &[
     "registry/locks/root",
     "registry/npm",
     "registry/pypi",
+    "registry/go",
     "pkgs",
     "toolchains",
     "toolchains/js",
     "toolchains/python",
+    "toolchains/go",
     "build/js/store",
     "build/js/store/locks",
     "build/js/nm",
@@ -98,6 +100,15 @@ pub const HOME_DIRS: &[&str] = &[
     "build/py/owners",
     "build/py/tmp",
     "build/py/trash",
+    "build/go/store",
+    "build/go/store/locks",
+    "build/go/modcache",
+    "build/go/modcache/locks",
+    "build/go/dirs",
+    "build/go/locks",
+    "build/go/owners",
+    "build/go/tmp",
+    "build/go/trash",
     "state/roots",
     "state/trash",
     "state/quarantine",
@@ -144,6 +155,22 @@ pub const PY_HOME_DIRS: &[&str] = &[
     "build/py/tmp",
     "build/py/trash",
     "registry/pypi",
+];
+
+/// Go home directories ensured lazily on first Go use for pre-existing v2
+/// homes (also included in [`HOME_DIRS`] for fresh homes).
+pub const GO_HOME_DIRS: &[&str] = &[
+    "toolchains/go",
+    "build/go/store",
+    "build/go/store/locks",
+    "build/go/modcache",
+    "build/go/modcache/locks",
+    "build/go/dirs",
+    "build/go/locks",
+    "build/go/owners",
+    "build/go/tmp",
+    "build/go/trash",
+    "registry/go",
 ];
 
 /// The result of one forward migration.
@@ -309,6 +336,36 @@ impl Home {
         self.root.join("registry/pypi")
     }
 
+    /// `<home>/toolchains/go`.
+    pub fn go_toolchains(&self) -> PathBuf {
+        self.root.join("toolchains/go")
+    }
+
+    /// `<home>/build/go/store`.
+    pub fn go_store(&self) -> PathBuf {
+        self.root.join("build/go/store")
+    }
+
+    /// `<home>/build/go/modcache`.
+    pub fn go_modcache(&self) -> PathBuf {
+        self.root.join("build/go/modcache")
+    }
+
+    /// `<home>/build/go/dirs`.
+    pub fn go_build_dirs(&self) -> PathBuf {
+        self.root.join("build/go/dirs")
+    }
+
+    /// `<home>/build/go/locks`.
+    pub fn go_build_locks(&self) -> PathBuf {
+        self.root.join("build/go/locks")
+    }
+
+    /// `<home>/registry/go`.
+    pub fn registry_go(&self) -> PathBuf {
+        self.root.join("registry/go")
+    }
+
     /// `<home>/run`, the other allowed temporary directory.
     pub fn run_dir(&self) -> PathBuf {
         self.root.join("run")
@@ -396,6 +453,25 @@ impl Home {
             return Ok(());
         }
         for dir in PY_HOME_DIRS {
+            let path = self.root.join(dir);
+            host.fs
+                .create_dir_all(&path)
+                .map_err(|e| Error::from_io("home.create_dir", e))?;
+        }
+        Ok(())
+    }
+
+    /// Lazily create Go directories for a pre-existing v2 home without
+    /// migrating `version` or overwriting `config.toml`.
+    pub fn ensure_go_dirs(&self, host: &Host<'_>) -> Result<()> {
+        if GO_HOME_DIRS.iter().all(|dir| {
+            host.fs
+                .metadata(&self.root.join(dir))
+                .is_ok_and(|m| m.is_dir)
+        }) {
+            return Ok(());
+        }
+        for dir in GO_HOME_DIRS {
             let path = self.root.join(dir);
             host.fs
                 .create_dir_all(&path)
@@ -592,8 +668,9 @@ mod tests {
     use xqua_os_sim::{SimClock, SimFaults, SimFs};
 
     use super::{
-        HOME_DIRS, HOME_VERSION, Home, JS_HOME_DIRS, JsConfig, MapEnv, NpmRegistryConfig,
-        PY_HOME_DIRS, ProveConfig, PypiRegistryConfig, PythonConfig,
+        GO_HOME_DIRS, GoConfig, GoRegistryConfig, HOME_DIRS, HOME_VERSION, Home, JS_HOME_DIRS,
+        JsConfig, MapEnv, NpmRegistryConfig, PY_HOME_DIRS, ProveConfig, PypiRegistryConfig,
+        PythonConfig,
     };
 
     #[test]
@@ -783,5 +860,61 @@ mod tests {
         assert_eq!(home.version(&host).expect("version"), 2);
         home.ensure_py_dirs(&host)
             .expect("ensure_py_dirs idempotent");
+    }
+
+    #[test]
+    fn test_home_go_dirs_and_v2_adoption() {
+        assert_eq!(HOME_VERSION, 2);
+        for dir in GO_HOME_DIRS {
+            assert!(HOME_DIRS.contains(dir), "{dir} missing from HOME_DIRS");
+        }
+
+        let fs = SimFs::new();
+        let clock = SimClock::new();
+        let fp = SimFaults::new();
+        let host = Host {
+            fs: &fs,
+            clock: &clock,
+            fp: &fp,
+        };
+        let home_root = if cfg!(windows) {
+            r"C:\xqua-home-go-v2"
+        } else {
+            "/xqua-home-go-v2"
+        };
+        let env = MapEnv::new().with_var("XQUA_HOME", home_root);
+        let home = Home::resolve(&env, &host).expect("resolve");
+
+        fs.create_dir_all(home.root()).expect("mkdir");
+        fs.write_new(&home.path("version"), b"2\n", FileMode::Private)
+            .expect("version");
+        fs.write_new(
+            &home.path("config.toml"),
+            b"[jobs]\ncpu = 2\n",
+            FileMode::Private,
+        )
+        .expect("config");
+        home.ensure(&host).expect("v2 fast path");
+        assert!(!fs.exists(&home.path("toolchains/go")));
+        assert!(!fs.exists(&home.path("build/go")));
+        assert!(!fs.exists(&home.path("registry/go")));
+        let cfg = home.config(&host).expect("load v2 config");
+        assert_eq!(cfg.registry_go, GoRegistryConfig::default());
+        assert_eq!(cfg.go, GoConfig::default());
+
+        home.ensure_go_dirs(&host).expect("ensure_go_dirs");
+        for dir in GO_HOME_DIRS {
+            assert!(
+                fs.metadata(&home.path(dir)).is_ok_and(|m| m.is_dir),
+                "{dir} must exist after ensure_go_dirs"
+            );
+        }
+        assert_eq!(home.go_store(), home.path("build/go/store"));
+        assert_eq!(home.go_modcache(), home.path("build/go/modcache"));
+        assert_eq!(home.go_toolchains(), home.path("toolchains/go"));
+        assert_eq!(home.registry_go(), home.path("registry/go"));
+        assert_eq!(home.version(&host).expect("version"), 2);
+        home.ensure_go_dirs(&host)
+            .expect("ensure_go_dirs idempotent");
     }
 }

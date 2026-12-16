@@ -22,6 +22,7 @@
 | `xqua-eco-rust` | Library | `#![forbid(unsafe_code)]` | Cargo workspace discovery, manifest scope, byte-identical `Cargo.lock` v3/v4 I/O, strict `xqua.lock`, and toolchain adoption/probe cache. |
 | `xqua-eco-js` | Library | `#![forbid(unsafe_code)]` | `package.json` / `package-lock.json` v2/v3 / `tsconfig.json` discovery, `[[toolchain.js]]` pins, and deterministic JS/TS syntax outlines. |
 | `xqua-eco-python` | Library | `#![forbid(unsafe_code)]` | `pyproject.toml` / `uv.lock` / `pylock.toml` discovery, `[[toolchain.python]]` pins, and a deterministic Python lexer. |
+| `xqua-eco-go` | Library | `#![forbid(unsafe_code)]` | `go.mod` / `go.work` / `go.sum` discovery, `h1:` dirhash, `[[toolchain.go]]` pins, and a deterministic Go lexer. |
 | `xqua-fetch` | Library | `#![forbid(unsafe_code)]` | Sole crate permitted network access: sparse crates.io index client, verified tarball download, safe extraction into CAS trees, package records, and fetch roots. |
 | `xqua-bridge` | Library | Safe Rust | `--via cargo` compatibility bridge: plan/refusal checks, read-only vendor directory, per-checkout cargo build directory, GC, and receipts. |
 | `xqua-engine` | Library | `#![forbid(unsafe_code)]` | Native content-keyed build, test, and fix engine (`xqua build`, `check`, `test`, `clippy`, `fix`): unit graph, keys, capacity grants, jobserver FIFO, stat caches, shared output store, doctests, diagnostic parsing, transactional auto-fixes, and binary uplift. |
@@ -260,6 +261,6 @@ Additional rules:
 - **Lazy startup & 2-fsync warm no-op preservation**: Remote clients connect lazily on cache miss or push; warm local no-op builds issue zero network requests and preserve the 2-fsync budget.
 - **Opt-in remote execution (`exec-v1`, `xqua server --exec` / `xqua remote exec`)**: Executes offloaded commands over HTTP/HTTPS (`file://`, `s3://`, `ssh://`, and `--stdio` fail closed) inside isolated `v1/exec-tmp/<pid>-<nonce>` workspaces using `xqua_os::ProcessTree` with `network = false`, Landlock (`--exec-sandbox require` default, requiring ABI >= 4), and `seccomp-trace-v1` `ReadPatch`, separating `read_token < write_token < exec_token` (`--exec` on non-loopback or alongside read/write tokens requires `--exec-token-env`), capping workspace/stream/concurrency/timeout budgets, and BLAKE3-verifying stdout, stderr, and declared `--out` files before local writes (`ceiling: exec-v1 responses are transport-authenticated and CAS-hash-verified but not producer-signed, revisit: Wave 3c/Wave 4 attested remote records`).
 
-## Planned Ecosystems (Not Yet Shipped)
+## Shipped Ecosystems
 
-Rust, TypeScript/JavaScript, and Python ship on the same OS seam, BLAKE3 CAS, run journal, bare git mirrors, gated sessions, action scheduler, MCP protocol (`xqua-mcp`), and loop pack store (`xqua-loops`). Go remains planned.
+Rust, TypeScript/JavaScript, Python, and Go ship on the same OS seam, BLAKE3 CAS, run journal, bare git mirrors, gated sessions, action scheduler, MCP protocol (`xqua-mcp`), and loop pack store (`xqua-loops`).

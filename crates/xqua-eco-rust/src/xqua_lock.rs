@@ -87,6 +87,21 @@ pub struct PythonToolchainPin {
     pub registry: Option<String>,
 }
 
+/// One `[[toolchain.go]]` pin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoToolchainPin {
+    /// Tool name (`go`, `gofmt`, `golangci-lint`, `staticcheck`).
+    pub tool: String,
+    /// The host triple the pin applies to.
+    pub host: String,
+    /// Tool version (for example `1.22.5`).
+    pub version: String,
+    /// `path` for an adopted binary.
+    pub source: String,
+    /// 64-hex `BLAKE3(DOMAIN_TOOL, binary bytes)`.
+    pub binary_hash: String,
+}
+
 /// A parsed `xqua.lock`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XquaLock {
@@ -100,6 +115,8 @@ pub struct XquaLock {
     pub js_toolchains: Vec<JsToolchainPin>,
     /// Python pins sorted by `(tool, host)`.
     pub python_toolchains: Vec<PythonToolchainPin>,
+    /// Go pins sorted by `(tool, host)`. Empty stays absent from [`Self::render`].
+    pub go_toolchains: Vec<GoToolchainPin>,
 }
 
 const PIN_KEYS: [&str; 6] = [
@@ -143,6 +160,8 @@ const PY_PIN_KEYS: [&str; 9] = [
     "registry",
 ];
 
+const GO_PIN_KEYS: [&str; 5] = ["tool", "host", "version", "source", "binary_hash"];
+
 impl XquaLock {
     /// A lock with no pins.
     pub fn empty() -> Self {
@@ -152,6 +171,7 @@ impl XquaLock {
             lean_toolchains: Vec::new(),
             js_toolchains: Vec::new(),
             python_toolchains: Vec::new(),
+            go_toolchains: Vec::new(),
         }
     }
 
@@ -210,16 +230,18 @@ impl XquaLock {
         let mut lean_toolchains = Vec::new();
         let mut js_toolchains = Vec::new();
         let mut python_toolchains = Vec::new();
+        let mut go_toolchains = Vec::new();
         let mut hosts = std::collections::BTreeSet::new();
         let mut lean_hosts = std::collections::BTreeSet::new();
         let mut js_keys = std::collections::BTreeSet::new();
         let mut py_keys = std::collections::BTreeSet::new();
+        let mut go_keys = std::collections::BTreeSet::new();
         if let Some(toolchain) = doc.get("toolchain") {
             let table = toolchain.as_table().ok_or_else(|| {
                 Error::operational("xqua_lock.invalid", "[toolchain] must be a table")
             })?;
             for (key, _) in table.iter() {
-                if key != "rust" && key != "lean" && key != "js" && key != "python" {
+                if key != "rust" && key != "lean" && key != "js" && key != "python" && key != "go" {
                     return Err(Error::operational(
                         "xqua_lock.unknown_key",
                         format!("unknown toolchain key {key:?}"),
@@ -295,17 +317,37 @@ impl XquaLock {
                     python_toolchains.push(pin);
                 }
             }
+            if let Some(item) = table.get("go") {
+                let entries = item.as_array_of_tables().ok_or_else(|| {
+                    Error::operational(
+                        "xqua_lock.invalid",
+                        "[[toolchain.go]] must be an array of tables",
+                    )
+                })?;
+                for entry in entries.iter() {
+                    let pin = parse_go_pin(entry)?;
+                    if !go_keys.insert((pin.tool.clone(), pin.host.clone())) {
+                        return Err(Error::operational(
+                            "xqua_lock.invalid",
+                            format!("two go pins for tool {} and host {}", pin.tool, pin.host),
+                        ));
+                    }
+                    go_toolchains.push(pin);
+                }
+            }
         }
         toolchains.sort_by(|a, b| a.host.cmp(&b.host));
         lean_toolchains.sort_by(|a, b| a.host.cmp(&b.host));
         js_toolchains.sort_by(|a, b| a.tool.cmp(&b.tool).then_with(|| a.host.cmp(&b.host)));
         python_toolchains.sort_by(|a, b| a.tool.cmp(&b.tool).then_with(|| a.host.cmp(&b.host)));
+        go_toolchains.sort_by(|a, b| a.tool.cmp(&b.tool).then_with(|| a.host.cmp(&b.host)));
         Ok(XquaLock {
             version: version as u32,
             toolchains,
             lean_toolchains,
             js_toolchains,
             python_toolchains,
+            go_toolchains,
         })
     }
 
@@ -363,6 +405,22 @@ impl XquaLock {
             .retain(|existing| !(existing.tool == pin.tool && existing.host == pin.host));
         self.python_toolchains.push(pin);
         self.python_toolchains
+            .sort_by(|a, b| a.tool.cmp(&b.tool).then_with(|| a.host.cmp(&b.host)));
+    }
+
+    /// The Go pin for one `(tool, host)`.
+    pub fn go_pin_for(&self, tool: &str, host: &str) -> Option<&GoToolchainPin> {
+        self.go_toolchains
+            .iter()
+            .find(|pin| pin.tool == tool && pin.host == host)
+    }
+
+    /// Insert or replace the Go pin for its `(tool, host)`, then sort.
+    pub fn upsert_go(&mut self, pin: GoToolchainPin) {
+        self.go_toolchains
+            .retain(|existing| !(existing.tool == pin.tool && existing.host == pin.host));
+        self.go_toolchains.push(pin);
+        self.go_toolchains
             .sort_by(|a, b| a.tool.cmp(&b.tool).then_with(|| a.host.cmp(&b.host)));
     }
 
@@ -446,6 +504,20 @@ impl XquaLock {
             if let Some(registry) = &pin.registry {
                 out.push_str(&format!("registry = {}\n", toml_string(registry)));
             }
+        }
+        let mut go_pins: Vec<&GoToolchainPin> = self.go_toolchains.iter().collect();
+        go_pins.sort_by(|a, b| a.tool.cmp(&b.tool).then_with(|| a.host.cmp(&b.host)));
+        for pin in go_pins {
+            out.push('\n');
+            out.push_str("[[toolchain.go]]\n");
+            out.push_str(&format!("tool = {}\n", toml_string(&pin.tool)));
+            out.push_str(&format!("host = {}\n", toml_string(&pin.host)));
+            out.push_str(&format!("version = {}\n", toml_string(&pin.version)));
+            out.push_str(&format!("source = {}\n", toml_string(&pin.source)));
+            out.push_str(&format!(
+                "binary_hash = {}\n",
+                toml_string(&pin.binary_hash)
+            ));
         }
         out
     }
@@ -746,6 +818,67 @@ fn parse_python_pin(table: &Table) -> Result<PythonToolchainPin> {
     })
 }
 
+fn parse_go_pin(table: &Table) -> Result<GoToolchainPin> {
+    for (key, _) in table.iter() {
+        if !GO_PIN_KEYS.contains(&key) {
+            return Err(Error::operational(
+                "xqua_lock.unknown_key",
+                format!("unknown toolchain.go key {key:?}"),
+            ));
+        }
+    }
+    let field = |name: &str| -> Result<String> {
+        let value = table
+            .get(name)
+            .and_then(Item::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                Error::operational(
+                    "xqua_lock.invalid",
+                    format!("toolchain.go is missing string {name}"),
+                )
+            })?;
+        if value.is_empty() {
+            return Err(Error::operational(
+                "xqua_lock.invalid",
+                format!("toolchain.go {name} must not be empty"),
+            ));
+        }
+        Ok(value)
+    };
+    let tool = field("tool")?;
+    if !matches!(
+        tool.as_str(),
+        "go" | "gofmt" | "golangci-lint" | "staticcheck"
+    ) {
+        return Err(Error::operational(
+            "xqua_lock.invalid",
+            format!("unknown go tool {tool:?}"),
+        ));
+    }
+    let source = field("source")?;
+    if source != "path" {
+        return Err(Error::operational(
+            "xqua_lock.invalid",
+            format!("go toolchain source must be path, found {source:?}"),
+        ));
+    }
+    let binary_hash = field("binary_hash")?;
+    if !is_hex64(&binary_hash) {
+        return Err(Error::operational(
+            "xqua_lock.invalid",
+            "toolchain.go binary_hash must be 64 hex characters",
+        ));
+    }
+    Ok(GoToolchainPin {
+        tool,
+        host: field("host")?,
+        version: field("version")?,
+        source,
+        binary_hash,
+    })
+}
+
 fn toml_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
@@ -768,7 +901,10 @@ fn toml_string(value: &str) -> String {
 mod tests {
     use std::path::Path;
 
-    use super::{JsToolchainPin, LeanToolchainPin, PythonToolchainPin, ToolchainPin, XquaLock};
+    use super::{
+        GoToolchainPin, JsToolchainPin, LeanToolchainPin, PythonToolchainPin, ToolchainPin,
+        XquaLock,
+    };
 
     fn rust_pin(host: &str) -> ToolchainPin {
         ToolchainPin {
@@ -1019,6 +1155,57 @@ mod tests {
                 .expect_err("path forbids pypi")
                 .code,
             "xqua_lock.invalid"
+        );
+    }
+
+    #[test]
+    fn test_xqua_lock_go_roundtrip_after_python_and_empty_identical() {
+        let rust_only = "version = 1\n\n[[toolchain.rust]]\nhost = \"x86_64-unknown-linux-gnu\"\nchannel = \"stable\"\nrelease = \"1.97.1\"\ncommit_hash = \"8bab26f4\"\ncargo_version = \"1.97.1 (c980f4866 2026-06-30)\"\nsource = \"rustup\"\n";
+        let parsed = XquaLock::parse(rust_only.as_bytes(), Path::new("xqua.lock")).expect("parse");
+        assert!(parsed.go_toolchains.is_empty());
+        assert_eq!(parsed.render(), rust_only);
+        assert_eq!(super::XQUA_LOCK_VERSION, 1);
+
+        let mut lock = XquaLock::empty();
+        lock.upsert_python(PythonToolchainPin {
+            tool: "ruff".to_string(),
+            host: "h".to_string(),
+            version: "0.8.4".to_string(),
+            source: "path".to_string(),
+            binary_hash: "a".repeat(64),
+            abi_tag: None,
+            pypi_package: None,
+            integrity: None,
+            registry: None,
+        });
+        lock.upsert_go(GoToolchainPin {
+            tool: "staticcheck".to_string(),
+            host: "h".to_string(),
+            version: "0.5.0".to_string(),
+            source: "path".to_string(),
+            binary_hash: "b".repeat(64),
+        });
+        lock.upsert_go(GoToolchainPin {
+            tool: "go".to_string(),
+            host: "h".to_string(),
+            version: "1.22.5".to_string(),
+            source: "path".to_string(),
+            binary_hash: "c".repeat(64),
+        });
+        let rendered = lock.render();
+        let py = rendered.find("[[toolchain.python]]").expect("python");
+        let go = rendered.find("[[toolchain.go]]").expect("go");
+        assert!(py < go);
+        assert!(
+            rendered.find("tool = \"go\"").unwrap()
+                < rendered.find("tool = \"staticcheck\"").unwrap()
+        );
+        let reparsed =
+            XquaLock::parse(rendered.as_bytes(), Path::new("xqua.lock")).expect("reparse");
+        assert_eq!(reparsed, lock);
+        assert_eq!(
+            reparsed.go_pin_for("go", "h").expect("go pin").version,
+            "1.22.5"
         );
     }
 }

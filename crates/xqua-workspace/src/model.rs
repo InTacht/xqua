@@ -38,6 +38,8 @@ pub struct Workspace {
     pub js: JsWorkspaceConfig,
     /// Python ecosystem configuration declared under `[python]`.
     pub python: PythonWorkspaceConfig,
+    /// Go ecosystem configuration declared under `[go]`.
+    pub go: GoWorkspaceConfig,
 }
 
 /// Test-result cache policy for gate execution (`[gates].test_cache` and `[[gates.checks]].test_cache`).
@@ -207,6 +209,29 @@ pub struct PythonWorkspaceConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub linter: Option<String>,
     /// Optional formatter override (`"auto"` or `"ruff"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formatter: Option<String>,
+}
+
+/// Workspace-wide `[go]` configuration declared in `xqua.toml`.
+///
+/// `cgo` and `race` stay unset when omitted. The engine treats a missing `cgo`
+/// as `CGO_ENABLED=0`. `race = true` is rejected unless `cgo = true`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct GoWorkspaceConfig {
+    /// Explicit repo-relative module directories or `go.mod` paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
+    /// Enable cgo (`CGO_ENABLED=1`) when `Some(true)`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cgo: Option<bool>,
+    /// Enable the race detector. Requires `cgo = true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub race: Option<bool>,
+    /// Optional linter (`"auto"`, `"golangci-lint"`, `"staticcheck"`, `"vet"`, or `"off"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linter: Option<String>,
+    /// Optional formatter (`"auto"` or `"gofmt"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub formatter: Option<String>,
 }

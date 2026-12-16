@@ -42,7 +42,7 @@ pub struct FmtArgs {
     /// Sandbox mode: auto, require, or off.
     #[arg(long, value_name = "MODE")]
     pub sandbox: Option<String>,
-    /// Ecosystem selector: rust, js, python, or all.
+    /// Ecosystem selector: rust, js, python, go, or all.
     #[arg(long, value_name = "ECO")]
     pub eco: Option<String>,
     /// Print the JSON envelope.
@@ -93,11 +93,12 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Resul
         Some("rust") => xqua_eco_js::EcosystemFilter::Rust,
         Some("js") => xqua_eco_js::EcosystemFilter::Js,
         Some("python") => xqua_eco_js::EcosystemFilter::Python,
+        Some("go") => xqua_eco_js::EcosystemFilter::Go,
         Some("all") => xqua_eco_js::EcosystemFilter::All,
         Some(_) => {
             return Err(Error::usage(
                 "eco.unsupported_flag",
-                "eco must be rust, js, python, or all",
+                "eco must be rust, js, python, go, or all",
             ));
         }
     };
@@ -109,12 +110,23 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Resul
     let has_py = detected.as_ref().is_some_and(|d| {
         d.py_manifest.is_some() || d.py_lock.is_some() || !d.unsupported_py_locks.is_empty()
     });
+    let has_go = detected.as_ref().is_some_and(|d| {
+        d.go_mod.is_some()
+            || d.go_work.is_some()
+            || d.go_sum.is_some()
+            || !d.unsupported_go_locks.is_empty()
+    });
     let has_rust = detected
         .as_ref()
         .is_some_and(|d| d.cargo_manifest.is_some());
     let run_js = match (eco, kind) {
         (xqua_eco_js::EcosystemFilter::Js, _) => true,
-        (xqua_eco_js::EcosystemFilter::Rust | xqua_eco_js::EcosystemFilter::Python, _) => false,
+        (
+            xqua_eco_js::EcosystemFilter::Rust
+            | xqua_eco_js::EcosystemFilter::Python
+            | xqua_eco_js::EcosystemFilter::Go,
+            _,
+        ) => false,
         (_, Some(xqua_eco_js::EcosystemKind::Js)) => true,
         (
             xqua_eco_js::EcosystemFilter::All | xqua_eco_js::EcosystemFilter::Auto,
@@ -124,7 +136,12 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Resul
     };
     let run_py = match (eco, kind) {
         (xqua_eco_js::EcosystemFilter::Python, _) => true,
-        (xqua_eco_js::EcosystemFilter::Rust | xqua_eco_js::EcosystemFilter::Js, _) => false,
+        (
+            xqua_eco_js::EcosystemFilter::Rust
+            | xqua_eco_js::EcosystemFilter::Js
+            | xqua_eco_js::EcosystemFilter::Go,
+            _,
+        ) => false,
         (_, Some(xqua_eco_js::EcosystemKind::Python)) => true,
         (
             xqua_eco_js::EcosystemFilter::All | xqua_eco_js::EcosystemFilter::Auto,
@@ -132,9 +149,36 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Resul
         ) => has_py,
         _ => false,
     };
+    let run_go = match (eco, kind) {
+        (xqua_eco_js::EcosystemFilter::Go, _) => true,
+        (
+            xqua_eco_js::EcosystemFilter::Rust
+            | xqua_eco_js::EcosystemFilter::Js
+            | xqua_eco_js::EcosystemFilter::Python,
+            _,
+        ) => false,
+        (_, Some(xqua_eco_js::EcosystemKind::Go)) => true,
+        (
+            xqua_eco_js::EcosystemFilter::All | xqua_eco_js::EcosystemFilter::Auto,
+            Some(xqua_eco_js::EcosystemKind::Polyglot),
+        ) => has_go,
+        _ => false,
+    };
     let run_rust = match (eco, kind) {
-        (xqua_eco_js::EcosystemFilter::Js | xqua_eco_js::EcosystemFilter::Python, _) => false,
-        (_, Some(xqua_eco_js::EcosystemKind::Js | xqua_eco_js::EcosystemKind::Python)) => false,
+        (
+            xqua_eco_js::EcosystemFilter::Js
+            | xqua_eco_js::EcosystemFilter::Python
+            | xqua_eco_js::EcosystemFilter::Go,
+            _,
+        ) => false,
+        (
+            _,
+            Some(
+                xqua_eco_js::EcosystemKind::Js
+                | xqua_eco_js::EcosystemKind::Python
+                | xqua_eco_js::EcosystemKind::Go,
+            ),
+        ) => false,
         (
             xqua_eco_js::EcosystemFilter::All | xqua_eco_js::EcosystemFilter::Auto,
             Some(xqua_eco_js::EcosystemKind::Polyglot),
@@ -150,6 +194,9 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Resul
     }
     if run_py {
         phases.push(run_py_fmt(home, host, args, cwd)?);
+    }
+    if run_go {
+        phases.push(run_go_fmt(home, host, args, cwd)?);
     }
     if phases.is_empty() {
         return run_rust_fmt(home, host, args, cwd);
@@ -174,7 +221,39 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Resul
     if run_py {
         merged.insert("python".to_string(), phases.remove(0).0);
     }
+    if run_go {
+        merged.insert("go".to_string(), phases.remove(0).0);
+    }
     Ok((Value::Object(merged), exit))
+}
+
+fn run_go_fmt(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Result<(Value, i32)> {
+    let sandbox = match args.sandbox.as_deref() {
+        Some(text) => Some(SandboxMode::parse(text).ok_or_else(|| {
+            Error::usage("fmt.bad_sandbox", "sandbox must be auto, require, or off")
+        })?),
+        None => None,
+    };
+    let mut argv = vec!["xqua".to_string(), "fmt".to_string()];
+    if args.check {
+        argv.push("--check".to_string());
+    }
+    let cli = crate::build::BridgeCli {
+        argv,
+        input: args.in_session.clone(),
+        json: args.json,
+        lock_timeout: None,
+        affected: false,
+        base: None,
+        parse_error: None,
+        read_patch: None,
+        no_remote: false,
+        remote_require: false,
+        cwd: Some(cwd.to_path_buf()),
+        eco: xqua_eco_js::EcosystemFilter::Go,
+        sandbox,
+    };
+    crate::build::run_bridge(home, host, &cli)
 }
 
 fn run_py_fmt(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Result<(Value, i32)> {

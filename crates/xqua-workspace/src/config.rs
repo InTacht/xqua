@@ -23,10 +23,10 @@ use xqua_os::{Error, ReadPatchMode, Result, SandboxMode};
 
 use crate::{
     model::{
-        BuildConfig, GateSpec, GateTestCachePolicy, JsWorkspaceConfig, Member, ProveFormalSpec,
-        ProveFuzzEngine, ProveFuzzSpec, ProveSimKind, ProveSimSpec, ProveSpec, ProveTargetKind,
-        PythonWorkspaceConfig, RemoteWorkspaceConfig, RustFormalBackend, SigningPolicy,
-        TaskParamSpec, TaskParamType, TaskSpec, TrustedKey, WorkspaceTestSpec,
+        BuildConfig, GateSpec, GateTestCachePolicy, GoWorkspaceConfig, JsWorkspaceConfig, Member,
+        ProveFormalSpec, ProveFuzzEngine, ProveFuzzSpec, ProveSimKind, ProveSimSpec, ProveSpec,
+        ProveTargetKind, PythonWorkspaceConfig, RemoteWorkspaceConfig, RustFormalBackend,
+        SigningPolicy, TaskParamSpec, TaskParamType, TaskSpec, TrustedKey, WorkspaceTestSpec,
     },
     scope::{ScopePolicy, validate_glob},
 };
@@ -44,6 +44,7 @@ const DEFINED_TABLES: &[&str] = &[
     "prove",
     "js",
     "python",
+    "go",
 ];
 /// Tables xqua accepts and preserves but does not interpret.
 pub const RESERVED_TABLES: &[&str] = &["toolchains", "packages", "loops", "intel", "sim"];
@@ -110,6 +111,8 @@ pub struct WorkspaceConfig {
     pub js: JsWorkspaceConfig,
     /// `[python]`, default when the table is absent.
     pub python: PythonWorkspaceConfig,
+    /// `[go]`, default when the table is absent.
+    pub go: GoWorkspaceConfig,
 }
 
 impl WorkspaceConfig {
@@ -268,6 +271,7 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
     let prove = parse_prove(doc.get("prove"))?;
     let js = parse_js(doc.get("js"))?;
     let python = parse_python(doc.get("python"))?;
+    let go = parse_go(doc.get("go"))?;
 
     Ok(WorkspaceConfig {
         name,
@@ -284,6 +288,7 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
         prove,
         js,
         python,
+        go,
     })
 }
 
@@ -830,6 +835,60 @@ fn parse_python(item: Option<&Item>) -> Result<PythonWorkspaceConfig> {
         linter,
         formatter,
     })
+}
+
+fn parse_go(item: Option<&Item>) -> Result<GoWorkspaceConfig> {
+    let Some(item) = item else {
+        return Ok(GoWorkspaceConfig::default());
+    };
+    let table = item
+        .as_table_like()
+        .ok_or_else(|| invalid_schema("[go] must be a table"))?;
+    check_keys(
+        table,
+        &["projects", "cgo", "race", "linter", "formatter"],
+        "go",
+    )?;
+    let projects = optional_strings(table.get("projects"), "[go].projects")?;
+    for project in &projects {
+        if !is_rel_path_safe(project)
+            || project.ends_with('/')
+            || project.contains('*')
+            || project.contains('?')
+        {
+            return Err(invalid_schema(format!(
+                "[go].projects entry {project:?} must be a safe repo-relative path"
+            )));
+        }
+    }
+    let cgo = optional_flag(table.get("cgo"), "[go].cgo")?;
+    let race = optional_flag(table.get("race"), "[go].race")?;
+    if race == Some(true) && cgo != Some(true) {
+        return Err(invalid_schema("[go].race = true requires [go].cgo = true"));
+    }
+    let linter = optional_enum_str(
+        table.get("linter"),
+        "[go].linter",
+        &["auto", "golangci-lint", "staticcheck", "vet", "off"],
+    )?;
+    let formatter =
+        optional_enum_str(table.get("formatter"), "[go].formatter", &["auto", "gofmt"])?;
+    Ok(GoWorkspaceConfig {
+        projects,
+        cgo,
+        race,
+        linter,
+        formatter,
+    })
+}
+
+fn optional_flag(item: Option<&Item>, what: &str) -> Result<Option<bool>> {
+    let Some(item) = item else {
+        return Ok(None);
+    };
+    item.as_bool()
+        .map(Some)
+        .ok_or_else(|| invalid_schema(format!("{what} must be a boolean")))
 }
 
 fn optional_enum_str(item: Option<&Item>, what: &str, allowed: &[&str]) -> Result<Option<String>> {
@@ -2359,8 +2418,8 @@ mod tests {
     };
     use crate::{
         model::{
-            BuildConfig, JsWorkspaceConfig, PythonWorkspaceConfig, RemoteWorkspaceConfig,
-            TaskParamSpec, TaskParamType, Workspace,
+            BuildConfig, GoWorkspaceConfig, JsWorkspaceConfig, PythonWorkspaceConfig,
+            RemoteWorkspaceConfig, TaskParamSpec, TaskParamType, Workspace,
         },
         scope::ScopePolicy,
     };
@@ -2499,6 +2558,7 @@ mod tests {
             gates_test_cache: cfg.gates_test_cache,
             js: cfg.js,
             python: cfg.python,
+            go: cfg.go,
         };
         assert_eq!(ws.task("build").map(|t| t.name.as_str()), Some("build"));
         assert_eq!(ws.task("missing"), None);
@@ -3457,6 +3517,7 @@ mod tests {
             gates_test_cache: parsed.gates_test_cache,
             js: parsed.js.clone(),
             python: parsed.python.clone(),
+            go: parsed.go.clone(),
         };
         assert_eq!(
             ws.effective_test_cache("unit"),
@@ -3612,6 +3673,75 @@ mod tests {
             "[python]\nprojects = [\"services/?/pyproject.toml\"]\n",
         ] {
             let err = parse(&with_tasks(bad)).expect_err("invalid [python] schema");
+            assert_eq!(err.code, "workspace.invalid_schema", "case: {bad}");
+            assert_eq!(err.exit, 2);
+        }
+    }
+
+    #[test]
+    fn go_workspace_config_defaults_and_validation() {
+        let omitted = parse(&with_scope("")).expect("omitted [go]");
+        assert_eq!(omitted.go, GoWorkspaceConfig::default());
+
+        let empty = parse(&with_tasks("[go]\n")).expect("empty [go]");
+        assert_eq!(empty.go, GoWorkspaceConfig::default());
+
+        let valid = parse(&with_tasks(
+            "[go]\n\
+             projects = [\"services/api\", \"libs/core/go.mod\"]\n\
+             cgo = true\n\
+             race = true\n\
+             linter = \"golangci-lint\"\n\
+             formatter = \"gofmt\"\n",
+        ))
+        .expect("valid [go]");
+        assert_eq!(
+            valid.go.projects,
+            vec!["services/api".to_string(), "libs/core/go.mod".to_string()]
+        );
+        assert_eq!(valid.go.cgo, Some(true));
+        assert_eq!(valid.go.race, Some(true));
+        assert_eq!(valid.go.linter.as_deref(), Some("golangci-lint"));
+        assert_eq!(valid.go.formatter.as_deref(), Some("gofmt"));
+
+        let staticcheck = parse(&with_tasks(
+            "[go]\n\
+             cgo = false\n\
+             race = false\n\
+             linter = \"staticcheck\"\n\
+             formatter = \"auto\"\n",
+        ))
+        .expect("staticcheck [go]");
+        assert_eq!(staticcheck.go.cgo, Some(false));
+        assert_eq!(staticcheck.go.race, Some(false));
+        assert_eq!(staticcheck.go.linter.as_deref(), Some("staticcheck"));
+        assert!(staticcheck.go.projects.is_empty());
+
+        let unknown_key =
+            parse(&with_tasks("[go]\nunknown = true\n")).expect_err("unknown [go] key rejected");
+        assert_eq!(unknown_key.code, "workspace.unknown_key");
+
+        let race_without_cgo =
+            parse(&with_tasks("[go]\nrace = true\n")).expect_err("race requires cgo");
+        assert_eq!(race_without_cgo.code, "workspace.invalid_schema");
+        assert!(
+            race_without_cgo
+                .message
+                .contains("[go].race = true requires [go].cgo = true")
+        );
+
+        for bad in [
+            "[go]\ncgo = \"yes\"\n",
+            "[go]\nrace = \"yes\"\n",
+            "[go]\ncgo = false\nrace = true\n",
+            "[go]\nlinter = \"revive\"\n",
+            "[go]\nformatter = \"goimports\"\n",
+            "[go]\nprojects = [\"../escape/go.mod\"]\n",
+            "[go]\nprojects = [\"/abs/go.mod\"]\n",
+            "[go]\nprojects = [\"services/*/go.mod\"]\n",
+            "[go]\nprojects = [\"services/?/go.mod\"]\n",
+        ] {
+            let err = parse(&with_tasks(bad)).expect_err("invalid [go] schema");
             assert_eq!(err.code, "workspace.invalid_schema", "case: {bad}");
             assert_eq!(err.exit, 2);
         }

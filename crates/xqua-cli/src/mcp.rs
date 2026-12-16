@@ -585,6 +585,7 @@ impl CliMcpHandler {
                     "rust" => Some("rust".to_string()),
                     "js" | "ts" => Some("js".to_string()),
                     "py" | "python" => Some("python".to_string()),
+                    "go" => Some("go".to_string()),
                     _ => None,
                 })
             });
@@ -592,6 +593,7 @@ impl CliMcpHandler {
                 Some("rust") => xqua_eco_js::EcosystemFilter::Rust,
                 Some("js") => xqua_eco_js::EcosystemFilter::Js,
                 Some("python") => xqua_eco_js::EcosystemFilter::Python,
+                Some("go") => xqua_eco_js::EcosystemFilter::Go,
                 Some("all") => xqua_eco_js::EcosystemFilter::All,
                 _ => xqua_eco_js::EcosystemFilter::Auto,
             };

@@ -88,8 +88,16 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
             || (d.kind == xqua_eco_js::EcosystemKind::Polyglot
                 && (d.py_lock.is_some() || d.py_manifest.is_some()))
     });
+    let want_go = detected.as_ref().is_some_and(|d| {
+        d.go_mod.is_some()
+            || d.go_work.is_some()
+            || d.kind == xqua_eco_js::EcosystemKind::Go
+            || (d.kind == xqua_eco_js::EcosystemKind::Polyglot
+                && (d.go_mod.is_some() || d.go_work.is_some()))
+    });
     if let Some(found) = detected.as_ref() {
         xqua_eco_js::detect::check_py_lock_supported(found)?;
+        xqua_eco_js::detect::check_go_lock_supported(found)?;
     }
     let rust_registry = args
         .registry
@@ -279,6 +287,28 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
     } else {
         None
     };
+    let go = if want_go {
+        let root = detected
+            .as_ref()
+            .map(|d| d.root.clone())
+            .unwrap_or(start.clone());
+        let report = xqua_engine::fetch_go(host, home, &root, args.offline)?;
+        events
+            .append(
+                "fetch.completed",
+                actor(),
+                subject(&root),
+                json!({
+                    "downloaded": report.downloaded,
+                    "cached": report.cached,
+                    "ecosystem": "go",
+                }),
+            )
+            .map_err(event_after_change)?;
+        Some(report)
+    } else {
+        None
+    };
     let data = json!({
         "packages": report.packages,
         "downloaded": report.downloaded,
@@ -300,6 +330,9 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FetchArgs) -> Result<Output> {
         "pypi_wheels": pypi.as_ref().map(|r| r.wheels.len()).unwrap_or(0),
         "pypi_downloaded": pypi.as_ref().map(|r| r.downloaded).unwrap_or(0),
         "pypi_cached": pypi.as_ref().map(|r| r.cached).unwrap_or(0),
+        "go_modules": go.as_ref().map(|r| r.modules.len()).unwrap_or(0),
+        "go_downloaded": go.as_ref().map(|r| r.downloaded).unwrap_or(0),
+        "go_cached": go.as_ref().map(|r| r.cached).unwrap_or(0),
     });
     let human = if args.quiet && !args.json {
         String::new()
