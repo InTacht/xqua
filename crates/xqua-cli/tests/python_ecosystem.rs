@@ -789,10 +789,7 @@ fn fmt_check_passes_check_and_does_not_mutate() {
         .iter()
         .filter_map(|v| v.as_str())
         .collect::<Vec<_>>();
-    assert!(
-        argv.contains(&"--check"),
-        "argv missing --check: {argv:?}"
-    );
+    assert!(argv.contains(&"--check"), "argv missing --check: {argv:?}");
     let recorded = fs::read_to_string(&log).unwrap_or_default();
     assert!(
         recorded.split_whitespace().any(|arg| arg == "--check"),
