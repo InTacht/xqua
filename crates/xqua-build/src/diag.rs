@@ -2172,6 +2172,802 @@ fn extract_expected_received(text: &str) -> (Option<String>, Option<String>) {
     (received, expected)
 }
 
+/// Parse `go build -json` / `go vet -json` events and classic `file:line:col:` lines.
+///
+/// Invalid `{` / `[` lines fail closed with `go.diag_parse`. Package headers (`# pkg`)
+/// are ignored. A trailing ` (CODE)` becomes [`DiagnosticSummary::code`].
+pub fn parse_go_compiler_and_vet_output(
+    output: &str,
+    workspace_root: &Path,
+) -> Result<Vec<DiagnosticSummary>> {
+    parse_go_mixed(output, workspace_root, "go build/vet")
+}
+
+/// Parse `staticcheck -f json` (JSONL or one document) and `file:line:col:` text.
+pub fn parse_staticcheck_json(
+    stdout: &str,
+    workspace_root: &Path,
+) -> Result<Vec<DiagnosticSummary>> {
+    parse_go_mixed(stdout, workspace_root, "staticcheck")
+}
+
+/// Parse `golangci-lint run --out-format json` (`Issues` or a bare array).
+///
+/// A present fix is kept on `suggested_replacement`. `applicability = "safe"`
+/// is reported as `machine_applicable`.
+pub fn parse_golangci_lint_json(
+    stdout: &str,
+    workspace_root: &Path,
+) -> Result<Vec<DiagnosticSummary>> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let value: Value =
+        serde_json::from_str(trimmed).map_err(|err| go_diag_error("golangci-lint", err))?;
+    let items = golangci_items(&value)?;
+    Ok(items
+        .iter()
+        .filter_map(|item| {
+            item.as_object()
+                .and_then(|obj| summary_from_go_object(obj, workspace_root))
+        })
+        .collect())
+}
+
+/// Parse `go test -json` events into [`TestFailureDiff`] rows for failed tests.
+///
+/// `stdout` and `stderr` are both read. Package-level failures (no `Test`) use
+/// the test name `(package)`. `build-*` events are ignored here; feed those to
+/// [`parse_go_compiler_and_vet_output`].
+pub fn parse_go_test_json(stdout: &str, stderr: &str) -> Result<Vec<TestFailureDiff>> {
+    let mut events = go_json_events(&strip_ansi_escapes(stdout), "go test")?;
+    if !stderr.trim().is_empty() {
+        events.extend(go_json_events(&strip_ansi_escapes(stderr), "go test")?);
+    }
+    let mut buckets = Vec::new();
+    for event in &events {
+        apply_go_test_event(&mut buckets, event);
+    }
+    Ok(buckets
+        .iter()
+        .filter(|bucket| bucket.failed)
+        .map(|bucket| go_test_failure(&bucket.package, &bucket.test, &bucket.lines))
+        .collect())
+}
+
+fn go_diag_error(tool: &str, detail: impl std::fmt::Display) -> Error {
+    Error::operational(
+        "go.diag_parse",
+        format!("invalid {tool} JSON output: {detail}"),
+    )
+}
+
+fn parse_go_mixed(
+    output: &str,
+    workspace_root: &Path,
+    tool: &str,
+) -> Result<Vec<DiagnosticSummary>> {
+    let clean = strip_ansi_escapes(output);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return Ok(diagnostics_from_go_value(&value, workspace_root));
+    }
+    let mut out = Vec::new();
+    for raw in clean.lines() {
+        let line = raw.trim_end_matches('\r');
+        let trimmed_line = line.trim();
+        if trimmed_line.is_empty() {
+            continue;
+        }
+        if trimmed_line.starts_with('{') || trimmed_line.starts_with('[') {
+            let value: Value =
+                serde_json::from_str(trimmed_line).map_err(|err| go_diag_error(tool, err))?;
+            out.extend(diagnostics_from_go_value(&value, workspace_root));
+            continue;
+        }
+        if push_go_text_line(&mut out, line, workspace_root, None) {
+            continue;
+        }
+        if (line.starts_with(' ') || line.starts_with('\t'))
+            && let Some(prev) = out.last_mut()
+        {
+            prev.primary_message.push('\n');
+            prev.primary_message.push_str(trimmed_line);
+        }
+    }
+    Ok(out)
+}
+
+fn diagnostics_from_go_value(value: &Value, workspace_root: &Path) -> Vec<DiagnosticSummary> {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .flat_map(|item| diagnostics_from_go_value(item, workspace_root))
+            .collect(),
+        Value::Object(obj) => {
+            if obj.get("Action").and_then(Value::as_str) == Some("build-output") {
+                let unit = obj.get("ImportPath").and_then(Value::as_str);
+                let output = obj.get("Output").and_then(Value::as_str).unwrap_or("");
+                return parse_go_text_blob(output, workspace_root, unit);
+            }
+            if obj.get("Action").and_then(Value::as_str) == Some("build-fail") {
+                return Vec::new();
+            }
+            if let Some(list) = obj
+                .get("diagnostics")
+                .or_else(|| obj.get("Diagnostics"))
+                .and_then(Value::as_array)
+            {
+                return list
+                    .iter()
+                    .flat_map(|item| diagnostics_from_go_value(item, workspace_root))
+                    .collect();
+            }
+            if let Some(list) = obj
+                .get("Issues")
+                .or_else(|| obj.get("issues"))
+                .and_then(Value::as_array)
+            {
+                return list
+                    .iter()
+                    .flat_map(|item| diagnostics_from_go_value(item, workspace_root))
+                    .collect();
+            }
+            summary_from_go_object(obj, workspace_root)
+                .into_iter()
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn parse_go_text_blob(
+    text: &str,
+    workspace_root: &Path,
+    unit: Option<&str>,
+) -> Vec<DiagnosticSummary> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let _ = push_go_text_line(&mut out, line.trim_end_matches('\r'), workspace_root, unit);
+    }
+    out
+}
+
+fn push_go_text_line(
+    out: &mut Vec<DiagnosticSummary>,
+    line: &str,
+    workspace_root: &Path,
+    unit: Option<&str>,
+) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return true;
+    }
+    let Some(mut diag) = parse_go_text_diagnostic(trimmed, workspace_root) else {
+        return false;
+    };
+    if diag.unit.is_none()
+        && let Some(unit) = unit.filter(|unit| !unit.is_empty())
+    {
+        diag.unit = Some(unit.to_string());
+    }
+    out.push(diag);
+    true
+}
+
+fn parse_go_text_diagnostic(line: &str, workspace_root: &Path) -> Option<DiagnosticSummary> {
+    let (loc, message) = line.split_once(": ")?;
+    let (file, line_no, col) = split_path_line_col(loc)?;
+    if !is_go_diag_file(&file) {
+        return None;
+    }
+    let (level, body) = go_text_level(message)?;
+    let (peeled, code) = peel_go_paren_code(body);
+    if peeled.is_empty() {
+        return None;
+    }
+    let line_no = line_no.max(1);
+    let col = col.max(1);
+    Some(DiagnosticSummary {
+        level,
+        code,
+        primary_span: Some(DiagnosticSpan {
+            file: normalize_js_diag_path(workspace_root, &file),
+            line_start: line_no,
+            col_start: col,
+            line_end: line_no,
+            col_end: col,
+            label: None,
+        }),
+        primary_message: peeled,
+        fix_applicability: None,
+        suggested_replacement: None,
+        secondary_count: 0,
+        duplicate_count: 1,
+        unit: None,
+        test_diff: None,
+    })
+}
+
+fn go_text_level(message: &str) -> Option<(DiagnosticLevel, &str)> {
+    let trimmed = message.trim();
+    if let Some(rest) = trimmed.strip_prefix("warning:") {
+        let body = rest.trim();
+        if body.is_empty() {
+            None
+        } else {
+            Some((DiagnosticLevel::Warning, body))
+        }
+    } else if trimmed.is_empty() {
+        None
+    } else {
+        Some((DiagnosticLevel::Error, trimmed))
+    }
+}
+
+fn is_go_diag_file(file: &str) -> bool {
+    matches!(
+        Path::new(file).extension().and_then(|ext| ext.to_str()),
+        Some("go" | "s" | "S")
+    )
+}
+
+fn peel_go_paren_code(message: &str) -> (String, Option<String>) {
+    let Some(start) = message.rfind(" (") else {
+        return (message.to_string(), None);
+    };
+    let Some(code) = message[start + 2..].strip_suffix(')') else {
+        return (message.to_string(), None);
+    };
+    if code.is_empty()
+        || !code
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return (message.to_string(), None);
+    }
+    (
+        message[..start].trim_end().to_string(),
+        Some(code.to_string()),
+    )
+}
+
+fn summary_from_go_object(
+    obj: &serde_json::Map<String, Value>,
+    workspace_root: &Path,
+) -> Option<DiagnosticSummary> {
+    if let Some(action) = obj.get("Action").and_then(Value::as_str)
+        && (action.starts_with("build-")
+            || matches!(
+                action,
+                "output" | "fail" | "pass" | "skip" | "run" | "start" | "bench" | "pause" | "cont"
+            ))
+    {
+        return None;
+    }
+    let raw_message = json_str(obj, &["message", "Message", "Text", "text"])?;
+    let (text_level, body) = go_text_level(raw_message)?;
+    let (peeled_message, peeled_code) = peel_go_paren_code(body);
+    if peeled_message.is_empty() {
+        return None;
+    }
+    let level = match json_str(obj, &["severity", "Severity"]).unwrap_or("") {
+        "warning" | "info" | "information" | "hint" | "ignored" => DiagnosticLevel::Warning,
+        "" => text_level,
+        _ => DiagnosticLevel::Error,
+    };
+    let code = json_str(obj, &["code", "Code"])
+        .map(str::to_string)
+        .or(peeled_code)
+        .or_else(|| {
+            json_str(obj, &["analyzer", "Analyzer", "FromLinter", "fromLinter"]).map(str::to_string)
+        });
+    let (fix_applicability, suggested_replacement) = go_fix(obj);
+    Some(DiagnosticSummary {
+        level,
+        code,
+        primary_span: go_primary_span(obj, workspace_root),
+        primary_message: peeled_message,
+        fix_applicability,
+        suggested_replacement,
+        secondary_count: 0,
+        duplicate_count: 1,
+        unit: go_unit(obj),
+        test_diff: None,
+    })
+}
+
+fn json_str<'a>(obj: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        if let Some(text) = obj.get(*key).and_then(Value::as_str)
+            && !text.is_empty()
+        {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn json_u32(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<u32> {
+    for key in keys {
+        if let Some(value) = obj.get(*key).and_then(Value::as_u64) {
+            return Some(u32_from_u64(value));
+        }
+    }
+    None
+}
+
+fn go_unit(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    if let Some(text) = json_str(obj, &["ImportPath", "package", "Package"]) {
+        return Some(text.to_string());
+    }
+    let pkg = obj.get("pkg").or_else(|| obj.get("Pkg"))?;
+    if let Some(text) = pkg.as_str() {
+        return if text.is_empty() {
+            None
+        } else {
+            Some(text.to_string())
+        };
+    }
+    pkg.as_object()
+        .and_then(|pkg| json_str(pkg, &["path", "Path", "id", "ID"]))
+        .map(str::to_string)
+}
+
+fn go_primary_span(
+    obj: &serde_json::Map<String, Value>,
+    workspace_root: &Path,
+) -> Option<DiagnosticSpan> {
+    if let Some(start) = obj
+        .get("location")
+        .or_else(|| obj.get("Location"))
+        .and_then(Value::as_object)
+    {
+        let end = obj
+            .get("end")
+            .or_else(|| obj.get("End"))
+            .and_then(Value::as_object);
+        return span_from_point(start, end, workspace_root);
+    }
+    if let Some(pos) = obj
+        .get("Pos")
+        .or_else(|| obj.get("pos"))
+        .and_then(Value::as_object)
+        && (json_str(pos, &["Filename", "filename", "file", "File"]).is_some()
+            || json_u32(pos, &["Line", "line"]).is_some())
+    {
+        return span_from_point(pos, None, workspace_root);
+    }
+    if let Some(posn) = json_str(obj, &["posn", "Posn"]) {
+        return span_from_posn(posn, workspace_root);
+    }
+    if let Some(pos) = obj.get("pos").and_then(Value::as_str) {
+        return span_from_posn(pos, workspace_root);
+    }
+    None
+}
+
+fn span_from_point(
+    start: &serde_json::Map<String, Value>,
+    end: Option<&serde_json::Map<String, Value>>,
+    workspace_root: &Path,
+) -> Option<DiagnosticSpan> {
+    let file = json_str(start, &["file", "File", "filename", "Filename"])?;
+    let line_start = json_u32(start, &["line", "Line"]).unwrap_or(1).max(1);
+    let col_start = json_u32(start, &["column", "Column", "col"])
+        .unwrap_or(1)
+        .max(1);
+    let line_end = end
+        .and_then(|end| json_u32(end, &["line", "Line"]))
+        .unwrap_or(line_start)
+        .max(1);
+    let col_end = end
+        .and_then(|end| json_u32(end, &["column", "Column", "col"]))
+        .unwrap_or(col_start)
+        .max(1);
+    Some(DiagnosticSpan {
+        file: normalize_js_diag_path(workspace_root, file),
+        line_start,
+        col_start,
+        line_end,
+        col_end,
+        label: None,
+    })
+}
+
+fn span_from_posn(posn: &str, workspace_root: &Path) -> Option<DiagnosticSpan> {
+    let (file, line_no, col) = split_path_line_col(posn.trim())?;
+    if file.is_empty() {
+        return None;
+    }
+    let line_no = line_no.max(1);
+    let col = col.max(1);
+    Some(DiagnosticSpan {
+        file: normalize_js_diag_path(workspace_root, &file),
+        line_start: line_no,
+        col_start: col,
+        line_end: line_no,
+        col_end: col,
+        label: None,
+    })
+}
+
+fn go_fix(obj: &serde_json::Map<String, Value>) -> (Option<String>, Option<String>) {
+    let Some(replacement) = go_replacement(obj) else {
+        return (None, None);
+    };
+    let applicability = match json_str(obj, &["applicability", "Applicability"]) {
+        Some("safe" | "machine_applicable") => Some("machine_applicable".to_string()),
+        Some(other) => Some(other.to_string()),
+        None => None,
+    };
+    (applicability, Some(replacement))
+}
+
+fn go_replacement(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    let mut buf = String::new();
+    let mut found = false;
+    for key in [
+        "SuggestedFixes",
+        "suggested_fixes",
+        "suggestedFixes",
+        "Replacement",
+        "replacement",
+    ] {
+        if let Some(value) = obj.get(key) {
+            append_fix_text(&mut buf, &mut found, value);
+        }
+    }
+    found.then_some(buf)
+}
+
+fn append_fix_text(buf: &mut String, found: &mut bool, value: &Value) {
+    match value {
+        Value::String(text) => {
+            *found = true;
+            buf.push_str(text);
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                if let Some(line) = item.as_str() {
+                    if index > 0 && !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    *found = true;
+                    buf.push_str(line);
+                } else {
+                    append_fix_text(buf, found, item);
+                }
+            }
+        }
+        Value::Object(map) => {
+            if let Some(text) = json_str(map, &["NewText", "new", "newText", "replacement"]) {
+                *found = true;
+                buf.push_str(text);
+                return;
+            }
+            for key in [
+                "TextEdits",
+                "textEdits",
+                "edits",
+                "Edits",
+                "NewLines",
+                "newLines",
+            ] {
+                if let Some(child) = map.get(key) {
+                    append_fix_text(buf, found, child);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn golangci_items(value: &Value) -> Result<Vec<&Value>> {
+    if let Some(list) = value.as_array() {
+        return Ok(list.iter().collect());
+    }
+    let Some(obj) = value.as_object() else {
+        return Ok(Vec::new());
+    };
+    for key in ["Issues", "issues", "Diagnostics", "diagnostics"] {
+        if let Some(item) = obj.get(key) {
+            let Some(list) = item.as_array() else {
+                return Err(go_diag_error(
+                    "golangci-lint",
+                    format!("{key} is not an array"),
+                ));
+            };
+            return Ok(list.iter().collect());
+        }
+    }
+    Ok(Vec::new())
+}
+
+fn go_json_events(text: &str, tool: &str) -> Result<Vec<Value>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return Ok(match value {
+            Value::Array(items) => items,
+            other => vec![other],
+        });
+    }
+    let mut events = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r').trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !line.starts_with('{') && !line.starts_with('[') {
+            return Err(go_diag_error(
+                tool,
+                format!("expected a JSON object, got {line:?}"),
+            ));
+        }
+        events.push(serde_json::from_str(line).map_err(|err| go_diag_error(tool, err))?);
+    }
+    Ok(events)
+}
+
+struct GoTestBucket {
+    package: String,
+    test: String,
+    lines: Vec<String>,
+    failed: bool,
+}
+
+fn apply_go_test_event(buckets: &mut Vec<GoTestBucket>, event: &Value) {
+    let Some(obj) = event.as_object() else {
+        return;
+    };
+    let Some(action) = obj.get("Action").and_then(Value::as_str) else {
+        return;
+    };
+    if action.starts_with("build-")
+        || matches!(action, "start" | "run" | "pause" | "cont" | "bench")
+    {
+        return;
+    }
+    let package = obj.get("Package").and_then(Value::as_str).unwrap_or("");
+    let test = obj.get("Test").and_then(Value::as_str).unwrap_or("");
+    match action {
+        "pass" | "skip" => {
+            buckets.retain(|bucket| bucket.package != package || bucket.test != test);
+        }
+        "output" => {
+            let idx = ensure_go_test_bucket(buckets, package, test);
+            if let Some(line) = obj.get("Output").and_then(Value::as_str) {
+                buckets[idx].lines.push(line.to_string());
+            }
+        }
+        "fail" => {
+            let idx = ensure_go_test_bucket(buckets, package, test);
+            buckets[idx].failed = true;
+        }
+        _ => {}
+    }
+}
+
+fn ensure_go_test_bucket(buckets: &mut Vec<GoTestBucket>, package: &str, test: &str) -> usize {
+    if let Some(idx) = buckets
+        .iter()
+        .position(|bucket| bucket.package == package && bucket.test == test)
+    {
+        return idx;
+    }
+    buckets.push(GoTestBucket {
+        package: package.to_string(),
+        test: test.to_string(),
+        lines: Vec::new(),
+        failed: false,
+    });
+    buckets.len() - 1
+}
+
+fn go_test_failure(package: &str, test: &str, lines: &[String]) -> TestFailureDiff {
+    let raw = lines.join("");
+    let kept: Vec<&str> = raw.lines().filter(|line| go_test_keep_line(line)).collect();
+    let joined = kept.join("\n");
+    let trimmed = joined.trim();
+    let message = if trimmed.is_empty() {
+        "test failed".to_string()
+    } else {
+        truncate_utf8_bytes(trimmed, MAX_PRIMARY_MESSAGE_BYTES)
+    };
+    let (left, right) = go_failure_sides(&raw);
+    TestFailureDiff {
+        suite: if package.is_empty() {
+            "go".to_string()
+        } else {
+            package.to_string()
+        },
+        test: if test.is_empty() {
+            "(package)".to_string()
+        } else {
+            test.to_string()
+        },
+        panic_location: first_go_location(&raw),
+        message,
+        left,
+        right,
+    }
+}
+
+fn go_test_keep_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    !(trimmed.starts_with("=== ")
+        || trimmed.starts_with("--- ")
+        || trimmed.starts_with("PASS")
+        || trimmed == "FAIL"
+        || trimmed.starts_with("FAIL\t")
+        || trimmed.starts_with("FAIL ")
+        || trimmed.starts_with("ok\t")
+        || trimmed.starts_with("ok ")
+        || trimmed.starts_with("?\t")
+        || trimmed.starts_with("? "))
+}
+
+fn go_failure_sides(text: &str) -> (Option<String>, Option<String>) {
+    for line in text.lines() {
+        if let Some((left, right)) = go_inline_sides(line) {
+            return (Some(left), Some(right));
+        }
+    }
+    let mut got = None;
+    let mut want = None;
+    for line in text.lines() {
+        if let Some(value) = strip_word_label(line, "got")
+            .or_else(|| strip_word_label(line, "actual"))
+            .or_else(|| strip_word_label(line, "received"))
+        {
+            got = Some(truncate_utf8_bytes(value, MAX_DIFF_SIDE_BYTES));
+        } else if let Some(value) =
+            strip_word_label(line, "want").or_else(|| strip_word_label(line, "expected"))
+        {
+            want = Some(truncate_utf8_bytes(value, MAX_DIFF_SIDE_BYTES));
+        }
+    }
+    if got.is_some() || want.is_some() {
+        return (got, want);
+    }
+    let (received, expected) = extract_expected_received(text);
+    if received.is_some() || expected.is_some() {
+        return (received, expected);
+    }
+    let mut left = None;
+    let mut right = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(value) = trimmed.strip_prefix("- ") {
+            left = Some(truncate_utf8_bytes(value.trim(), MAX_DIFF_SIDE_BYTES));
+        } else if let Some(value) = trimmed.strip_prefix("+ ") {
+            right = Some(truncate_utf8_bytes(value.trim(), MAX_DIFF_SIDE_BYTES));
+        }
+    }
+    (left, right)
+}
+
+fn go_inline_sides(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim();
+    let body = trimmed
+        .rsplit_once(": ")
+        .map_or(trimmed, |(_, message)| message);
+    if let Some(pair) = inline_got_want(body) {
+        return Some(pair);
+    }
+    inline_got_want(trimmed)
+}
+
+fn inline_got_want(trimmed: &str) -> Option<(String, String)> {
+    if let Some(rest) = strip_ci_prefix(trimmed, "got ")
+        && let Some((left, right)) =
+            split_ci_mid(rest, ", want ").or_else(|| split_ci_mid(rest, " want "))
+    {
+        return side_pair(left, right);
+    }
+    if let Some(rest) = strip_ci_prefix(trimmed, "want ")
+        && let Some((right, left)) =
+            split_ci_mid(rest, ", got ").or_else(|| split_ci_mid(rest, " got "))
+    {
+        return side_pair(left, right);
+    }
+    if let Some(rest) = strip_ci_prefix(trimmed, "expected ")
+        && let Some((right, left)) =
+            split_ci_mid(rest, ", got ").or_else(|| split_ci_mid(rest, " got "))
+    {
+        return side_pair(left, right);
+    }
+    None
+}
+
+fn side_pair(left: &str, right: &str) -> Option<(String, String)> {
+    Some((side_text(left)?, side_text(right)?))
+}
+
+fn side_text(text: &str) -> Option<String> {
+    let trimmed = text
+        .trim()
+        .trim_matches(|ch: char| ch == ',' || ch == '"' || ch == '\'');
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(truncate_utf8_bytes(trimmed, MAX_DIFF_SIDE_BYTES))
+    }
+}
+
+fn strip_ci_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    if text.len() >= prefix.len() && text[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&text[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn split_ci_mid<'a>(text: &'a str, mid: &str) -> Option<(&'a str, &'a str)> {
+    let lower = text.to_ascii_lowercase();
+    let mid_lower = mid.to_ascii_lowercase();
+    let idx = lower.find(&mid_lower)?;
+    Some((&text[..idx], &text[idx + mid.len()..]))
+}
+
+fn strip_word_label<'a>(line: &'a str, word: &str) -> Option<&'a str> {
+    let trimmed = line.trim();
+    if trimmed.len() < word.len() || !trimmed[..word.len()].eq_ignore_ascii_case(word) {
+        return None;
+    }
+    let rest = trimmed[word.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim();
+    if rest.is_empty() { None } else { Some(rest) }
+}
+
+fn first_go_location(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(idx) = trimmed.find(".go:") else {
+            continue;
+        };
+        let start = match trimmed[..idx].rfind(|ch: char| ch.is_whitespace() || ch == '(') {
+            Some(pos) => {
+                let Some(ch) = trimmed[pos..].chars().next() else {
+                    continue;
+                };
+                pos + ch.len_utf8()
+            }
+            None => 0,
+        };
+        let rest = &trimmed[idx + 4..];
+        let mut line_no: u32 = 0;
+        let mut saw = false;
+        for ch in rest.chars() {
+            let Some(digit) = ch.to_digit(10) else {
+                break;
+            };
+            saw = true;
+            line_no = line_no.saturating_mul(10).saturating_add(digit);
+        }
+        if !saw {
+            continue;
+        }
+        let file = &trimmed[start..idx + 3];
+        if file.is_empty() || !is_go_diag_file(file) {
+            continue;
+        }
+        return Some(format!("{file}:{line_no}"));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2875,5 +3671,147 @@ AssertionError: 'a' != 'b'
         assert_eq!(unit[0].left.as_deref(), Some("a"));
         assert_eq!(unit[0].right.as_deref(), Some("b"));
         assert!(unit[0].message.contains("AssertionError"));
+    }
+
+    #[test]
+    fn go_diagnostics_feed_compress_and_failure_diffs() {
+        let ws = Path::new("/ws");
+        let compiler = "\
+# example.com/pkg
+\u{1b}[1m/ws/bar.go:2:1: warning: unused var (SA4006)\u{1b}[0m
+{\"ImportPath\":\"example.com/pkg\",\"Action\":\"build-output\",\"Output\":\"/ws/foo.go:3:5: undefined: Bar\\n\"}
+{\"ImportPath\":\"example.com/pkg\",\"Action\":\"build-fail\"}
+{\"posn\":\"vet.go:4:2\",\"message\":\"fmt.Printf format %s reads arg #1, but call has 0 args\",\"analyzer\":\"printf\"}
+";
+        let diags = parse_go_compiler_and_vet_output(compiler, ws).expect("go build/vet");
+        assert_eq!(diags.len(), 3);
+        assert_eq!(diags[0].level, DiagnosticLevel::Warning);
+        assert_eq!(diags[0].code.as_deref(), Some("SA4006"));
+        assert_eq!(diags[0].primary_span.as_ref().unwrap().file, "bar.go");
+        assert_eq!(diags[0].primary_message, "unused var");
+        assert_eq!(diags[1].level, DiagnosticLevel::Error);
+        assert_eq!(diags[1].unit.as_deref(), Some("example.com/pkg"));
+        assert_eq!(diags[1].primary_span.as_ref().unwrap().file, "foo.go");
+        assert_eq!(diags[1].primary_span.as_ref().unwrap().line_start, 3);
+        assert_eq!(diags[1].primary_span.as_ref().unwrap().col_start, 5);
+        assert_eq!(diags[1].primary_message, "undefined: Bar");
+        assert_eq!(diags[2].code.as_deref(), Some("printf"));
+        assert_eq!(diags[2].primary_span.as_ref().unwrap().file, "vet.go");
+        assert_eq!(diags[2].primary_span.as_ref().unwrap().col_start, 2);
+        assert_eq!(
+            parse_go_compiler_and_vet_output("{", ws)
+                .expect_err("bad build json")
+                .code,
+            "go.diag_parse"
+        );
+
+        let staticcheck = "{\"code\":\"SA4010\",\"severity\":\"warning\",\"location\":{\"file\":\"/ws/a.go\",\"line\":8,\"column\":2},\"end\":{\"file\":\"/ws/a.go\",\"line\":8,\"column\":14},\"message\":\"this result of append is never used\"}\n";
+        let static_diags = parse_staticcheck_json(staticcheck, ws).expect("staticcheck json");
+        assert_eq!(static_diags.len(), 1);
+        assert_eq!(static_diags[0].level, DiagnosticLevel::Warning);
+        assert_eq!(static_diags[0].code.as_deref(), Some("SA4010"));
+        assert_eq!(static_diags[0].primary_span.as_ref().unwrap().file, "a.go");
+        assert_eq!(static_diags[0].primary_span.as_ref().unwrap().col_end, 14);
+        let static_text = parse_staticcheck_json(
+            "src/a.go:8:2: this result of append is never used (SA4010)\n",
+            ws,
+        )
+        .expect("staticcheck text");
+        assert_eq!(static_text[0].code.as_deref(), Some("SA4010"));
+        assert_eq!(
+            static_text[0].primary_span.as_ref().unwrap().file,
+            "src/a.go"
+        );
+        assert_eq!(
+            parse_staticcheck_json("{", ws)
+                .expect_err("bad staticcheck")
+                .code,
+            "go.diag_parse"
+        );
+
+        let golangci = r#"{
+  "Issues": [
+    {
+      "FromLinter": "staticcheck",
+      "Text": "should use strings.Contains",
+      "Severity": "warning",
+      "Pos": {"Filename": "/ws/a.go", "Line": 4, "Column": 6},
+      "applicability": "safe",
+      "SuggestedFixes": [{"TextEdits": [{"NewText": "strings.Contains(s, sub)"}]}]
+    }
+  ]
+}"#;
+        let lint = parse_golangci_lint_json(golangci, ws).expect("golangci-lint");
+        assert_eq!(lint.len(), 1);
+        assert_eq!(lint[0].level, DiagnosticLevel::Warning);
+        assert_eq!(lint[0].code.as_deref(), Some("staticcheck"));
+        assert_eq!(lint[0].primary_span.as_ref().unwrap().line_start, 4);
+        assert_eq!(lint[0].primary_span.as_ref().unwrap().col_start, 6);
+        assert_eq!(
+            lint[0].fix_applicability.as_deref(),
+            Some("machine_applicable")
+        );
+        assert_eq!(
+            lint[0].suggested_replacement.as_deref(),
+            Some("strings.Contains(s, sub)")
+        );
+        let report = compress_diagnostics(lint);
+        assert_eq!(report.warnings, 1);
+        assert_eq!(report.machine_applicable_fixes, 1);
+        assert_eq!(
+            parse_golangci_lint_json("{", ws)
+                .expect_err("bad golangci")
+                .code,
+            "go.diag_parse"
+        );
+        assert_eq!(
+            parse_golangci_lint_json(r#"{"Issues":{}}"#, ws)
+                .expect_err("issues type")
+                .code,
+            "go.diag_parse"
+        );
+
+        let gotest = "\
+{\"Action\":\"run\",\"Package\":\"example.com/pkg\",\"Test\":\"TestOk\"}
+{\"Action\":\"output\",\"Package\":\"example.com/pkg\",\"Test\":\"TestOk\",\"Output\":\"--- PASS: TestOk (0.00s)\\n\"}
+{\"Action\":\"pass\",\"Package\":\"example.com/pkg\",\"Test\":\"TestOk\"}
+{\"Action\":\"run\",\"Package\":\"example.com/pkg\",\"Test\":\"TestAdd\"}
+{\"Action\":\"output\",\"Package\":\"example.com/pkg\",\"Test\":\"TestAdd\",\"Output\":\"=== RUN   TestAdd\\n\"}
+{\"Action\":\"output\",\"Package\":\"example.com/pkg\",\"Test\":\"TestAdd\",\"Output\":\"--- FAIL: TestAdd (0.00s)\\n\"}
+{\"Action\":\"output\",\"Package\":\"example.com/pkg\",\"Test\":\"TestAdd\",\"Output\":\"    add_test.go:12: got 1, want 2\\n\"}
+{\"Action\":\"fail\",\"Package\":\"example.com/pkg\",\"Test\":\"TestAdd\"}
+{\"Action\":\"build-output\",\"ImportPath\":\"example.com/pkg\",\"Output\":\"/ws/foo.go:1:1: ignored by test parser\\n\"}
+";
+        let diffs = parse_go_test_json(gotest, "").expect("go test");
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].suite, "example.com/pkg");
+        assert_eq!(diffs[0].test, "TestAdd");
+        assert_eq!(diffs[0].left.as_deref(), Some("1"));
+        assert_eq!(diffs[0].right.as_deref(), Some("2"));
+        assert_eq!(diffs[0].panic_location.as_deref(), Some("add_test.go:12"));
+        assert!(diffs[0].message.contains("got 1, want 2"));
+        assert!(!diffs[0].message.contains("=== RUN"));
+
+        let pkg_fail = "\
+{\"Action\":\"output\",\"Package\":\"example.com/pkg\",\"Output\":\"foo.go:1:1: undefined: Bar\\n\"}
+{\"Action\":\"fail\",\"Package\":\"example.com/pkg\"}
+";
+        let pkg = parse_go_test_json(pkg_fail, "").expect("package fail");
+        assert_eq!(pkg.len(), 1);
+        assert_eq!(pkg[0].test, "(package)");
+        assert_eq!(pkg[0].panic_location.as_deref(), Some("foo.go:1"));
+        assert!(pkg[0].message.contains("undefined: Bar"));
+
+        let from_err = parse_go_test_json(
+            "",
+            r#"{"Action":"fail","Package":"example.com/pkg","Test":"TestFromErr"}"#,
+        )
+        .expect("stderr");
+        assert_eq!(from_err[0].test, "TestFromErr");
+        assert_eq!(from_err[0].message, "test failed");
+        assert_eq!(
+            parse_go_test_json("{", "").expect_err("bad test json").code,
+            "go.diag_parse"
+        );
     }
 }

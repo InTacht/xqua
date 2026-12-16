@@ -11,6 +11,10 @@ use xqua_home::{Config, Home};
 use xqua_os::{Error, Host, Result};
 
 use crate::{
+    go_index::{
+        is_go_config_path, is_go_path, parse_go_file_bytes, symlink_go_file_index,
+        too_large_go_file_index,
+    },
     graph,
     model::{BaseIndexPayload, FileIndex, IndexedExternalDep, normalize_fs_path, to_workspace_rel},
     parse::{parse_rust_bytes, symlink_file_index, too_large_file_index},
@@ -95,20 +99,20 @@ pub fn build_commit_payload(
         .ls_tree(repo_root, commit_oid)
         .map_err(|e| Error::operational("intel.git_failed", e.message))?;
 
-    // Identify workspace source files (.rs, .ts, .tsx, .mts, .cts, .js, .jsx, .mjs, .cjs)
-    // and manifest/config files, explicitly skipping node_modules/.
+    // Identify workspace source files (.rs, JS/TS, .py/.pyi, .go)
+    // and manifest/config files, explicitly skipping node_modules/ and vendor/.
     let mut ws_source_entries: Vec<(&HeadFile, String)> = Vec::new();
     let mut blob_targets: Vec<(String, String)> = Vec::new();
     for entry in &entries {
-        if entry.mode == "160000" || is_in_node_modules(&entry.path) {
+        if entry.mode == "160000" || is_in_node_modules(&entry.path) || is_in_vendor(&entry.path) {
             continue;
         }
         let ws_rel = repo_path_to_workspace_rel(&entry.path, workspace_rel);
         let is_cargo_toml = entry.path == "Cargo.toml" || entry.path.ends_with("/Cargo.toml");
         let is_cfg = is_repo_or_ws_config(&entry.path, ws_rel.as_deref());
-        let is_ws_src = ws_rel
-            .as_deref()
-            .is_some_and(|p| p.ends_with(".rs") || is_js_ts_path(p) || is_py_path(p));
+        let is_ws_src = ws_rel.as_deref().is_some_and(|p| {
+            p.ends_with(".rs") || is_js_ts_path(p) || is_py_path(p) || is_go_path(p)
+        });
 
         if is_ws_src {
             ws_source_entries.push((entry, ws_rel.expect("checked")));
@@ -156,6 +160,8 @@ pub fn build_commit_payload(
                 symlink_file_index(entry.oid.as_bytes())
             } else if is_py_path(&ws_rel) {
                 symlink_py_file_index(&ws_rel, entry.oid.as_bytes()).file
+            } else if is_go_path(&ws_rel) {
+                symlink_go_file_index(&ws_rel, entry.oid.as_bytes()).file
             } else {
                 symlink_js_file_index(&ws_rel, entry.oid.as_bytes())
             };
@@ -167,6 +173,8 @@ pub fn build_commit_payload(
                 parse_rust_bytes(&ws_rel, bytes, config.intel_max_file_bytes)
             } else if is_py_path(&ws_rel) {
                 parse_py_file_bytes(&ws_rel, bytes, config.intel_max_file_bytes).file
+            } else if is_go_path(&ws_rel) {
+                parse_go_file_bytes(&ws_rel, bytes, config.intel_max_file_bytes).file
             } else {
                 parse_js_file_bytes(&ws_rel, bytes, config.intel_max_file_bytes)
             };
@@ -332,7 +340,7 @@ pub fn load_effective_workspace(
 
     for entry in &head_diff {
         let clean_repo = entry.path.replace('\\', "/");
-        if is_in_node_modules(&clean_repo) {
+        if is_in_node_modules(&clean_repo) || is_in_vendor(&clean_repo) {
             continue;
         }
         if clean_repo == "Cargo.toml" || clean_repo.ends_with("/Cargo.toml") {
@@ -342,7 +350,10 @@ pub fn load_effective_workspace(
         let Some(ws_rel) = repo_path_to_workspace_rel(&entry.path, &ws_git.workspace_rel) else {
             continue;
         };
-        if is_js_or_workspace_manifest_path(&ws_rel) || is_py_config_path(&ws_rel) {
+        if is_js_or_workspace_manifest_path(&ws_rel)
+            || is_py_config_path(&ws_rel)
+            || is_go_config_path(&ws_rel)
+        {
             need_manifest_reload = true;
             continue;
         }
@@ -350,10 +361,14 @@ pub fn load_effective_workspace(
         if entry.status != DiffStatus::Deleted && is_worktree_symlink(host, &abs) {
             worktree_symlinks.insert(ws_rel.clone());
         }
-        if !ws_rel.ends_with(".rs") && !is_js_ts_path(&ws_rel) && !is_py_path(&ws_rel) {
+        if !ws_rel.ends_with(".rs")
+            && !is_js_ts_path(&ws_rel)
+            && !is_py_path(&ws_rel)
+            && !is_go_path(&ws_rel)
+        {
             continue;
         }
-        if is_py_path(&ws_rel) {
+        if is_py_path(&ws_rel) || is_go_path(&ws_rel) {
             need_manifest_reload = true;
         }
         match entry.status {
@@ -442,7 +457,7 @@ pub fn relativize_diff_entries(
 ) -> Vec<DiffEntry> {
     let mut out = Vec::new();
     for entry in entries {
-        if is_in_node_modules(&entry.path) {
+        if is_in_node_modules(&entry.path) || is_in_vendor(&entry.path) {
             continue;
         }
         if let Some(ws_rel) = repo_path_to_workspace_rel(&entry.path, workspace_rel) {
@@ -585,6 +600,11 @@ fn is_in_node_modules(path: &str) -> bool {
         || clean.contains("/node_modules/")
 }
 
+fn is_in_vendor(path: &str) -> bool {
+    let clean = path.replace('\\', "/");
+    clean == "vendor" || clean.starts_with("vendor/") || clean.contains("/vendor/")
+}
+
 fn is_py_config_path(path: &str) -> bool {
     let base = path.rsplit('/').next().unwrap_or(path);
     matches!(
@@ -612,10 +632,10 @@ fn is_js_or_workspace_manifest_path(path: &str) -> bool {
 }
 
 fn is_repo_or_ws_config(repo_path: &str, ws_rel: Option<&str>) -> bool {
-    if is_js_or_workspace_manifest_path(repo_path) {
+    if is_js_or_workspace_manifest_path(repo_path) || is_go_config_path(repo_path) {
         return true;
     }
-    ws_rel.is_some_and(is_js_or_workspace_manifest_path)
+    ws_rel.is_some_and(|path| is_js_or_workspace_manifest_path(path) || is_go_config_path(path))
 }
 
 fn read_and_parse_worktree_source(
@@ -626,11 +646,14 @@ fn read_and_parse_worktree_source(
 ) -> FileIndex {
     let is_rs = ws_rel.ends_with(".rs");
     let is_py = is_py_path(ws_rel);
+    let is_go = is_go_path(ws_rel);
     if is_worktree_symlink(host, abs) {
         return if is_rs {
             symlink_file_index(ws_rel.as_bytes())
         } else if is_py {
             symlink_py_file_index(ws_rel, ws_rel.as_bytes()).file
+        } else if is_go {
+            symlink_go_file_index(ws_rel, ws_rel.as_bytes()).file
         } else {
             symlink_js_file_index(ws_rel, ws_rel.as_bytes())
         };
@@ -642,6 +665,8 @@ fn read_and_parse_worktree_source(
             too_large_file_index(&meta.len.to_le_bytes())
         } else if is_py {
             too_large_py_file_index(ws_rel, &meta.len.to_le_bytes()).file
+        } else if is_go {
+            too_large_go_file_index(ws_rel, &meta.len.to_le_bytes()).file
         } else {
             too_large_js_file_index(ws_rel, &meta.len.to_le_bytes())
         };
@@ -652,6 +677,8 @@ fn read_and_parse_worktree_source(
                 parse_rust_bytes(ws_rel, &bytes, config.intel_max_file_bytes)
             } else if is_py {
                 parse_py_file_bytes(ws_rel, &bytes, config.intel_max_file_bytes).file
+            } else if is_go {
+                parse_go_file_bytes(ws_rel, &bytes, config.intel_max_file_bytes).file
             } else {
                 parse_js_file_bytes(ws_rel, &bytes, config.intel_max_file_bytes)
             }
@@ -661,6 +688,8 @@ fn read_and_parse_worktree_source(
                 parse_rust_bytes(ws_rel, &[], config.intel_max_file_bytes)
             } else if is_py {
                 parse_py_file_bytes(ws_rel, &[], config.intel_max_file_bytes).file
+            } else if is_go {
+                parse_go_file_bytes(ws_rel, &[], config.intel_max_file_bytes).file
             } else {
                 parse_js_file_bytes(ws_rel, &[], config.intel_max_file_bytes)
             }
@@ -696,6 +725,7 @@ fn scan_worktree_source_files(
                     | ".pytest_cache"
                     | ".mypy_cache"
                     | ".ruff_cache"
+                    | "vendor"
             ) || (dir == ws_root && matches!(entry.name.as_str(), "dist" | "build"))
             {
                 continue;
@@ -709,7 +739,10 @@ fn scan_worktree_source_files(
             let Some(ws_rel) = to_workspace_rel(ws_root, &path) else {
                 continue;
             };
-            let is_src = ws_rel.ends_with(".rs") || is_js_ts_path(&ws_rel) || is_py_path(&ws_rel);
+            let is_src = ws_rel.ends_with(".rs")
+                || is_js_ts_path(&ws_rel)
+                || is_py_path(&ws_rel)
+                || is_go_path(&ws_rel);
             if is_link {
                 symlinks.insert(ws_rel.clone());
                 if is_src {
@@ -729,6 +762,8 @@ fn scan_worktree_source_files(
                         symlink_file_index(ws_rel.as_bytes())
                     } else if is_py_path(&ws_rel) {
                         symlink_py_file_index(&ws_rel, ws_rel.as_bytes()).file
+                    } else if is_go_path(&ws_rel) {
+                        symlink_go_file_index(&ws_rel, ws_rel.as_bytes()).file
                     } else {
                         symlink_js_file_index(&ws_rel, ws_rel.as_bytes())
                     };

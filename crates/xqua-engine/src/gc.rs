@@ -308,6 +308,18 @@ pub struct CleanReport {
     /// `<home>/build/py/trash` entries reclaimed by `xqua clean --all`.
     #[serde(default)]
     pub py_trash: CleanAreaReport,
+    /// `<home>/build/go/dirs` entries reclaimed for this scope.
+    #[serde(default)]
+    pub go_dirs: CleanAreaReport,
+    /// `<home>/build/go/modcache` trees reclaimed for this scope.
+    #[serde(default)]
+    pub go_modcache: CleanAreaReport,
+    /// `<home>/build/go/store` and unreferenced `store/go` trees.
+    #[serde(default)]
+    pub go_store: CleanAreaReport,
+    /// `<home>/build/go/trash` entries reclaimed by `xqua clean --all`.
+    #[serde(default)]
+    pub go_trash: CleanAreaReport,
 }
 
 fn dir_mtime_ms(path: &Path) -> u64 {
@@ -548,6 +560,7 @@ pub fn clean(
 
     clean_js(host, home, options, &mut report)?;
     clean_py(host, home, options, &mut report)?;
+    clean_go(host, home, options, &mut report)?;
 
     Ok(report)
 }
@@ -997,6 +1010,301 @@ fn reclaim_pypi_store(
     Ok(())
 }
 
+/// Reclaim `build/go/dirs` and `build/go/modcache`. `build/go/store` and
+/// `store/go` are reclaimed only by `--all`, and only when no rank-21
+/// `build/go/modcache/locks` lock is busy. Busy rank 21 and 26 locks are skipped.
+///
+/// Rank-21 locks are acquired one at a time and dropped before the next.
+/// Rank 15 (`reclaim_go_store`) runs only after every rank-21 guard is gone.
+fn clean_go(
+    host: &Host<'_>,
+    home: &Home,
+    options: &CleanOptions,
+    report: &mut CleanReport,
+) -> Result<()> {
+    let owners = crate::go::load_go_owners(home);
+    let keep_n = js_keep_n(options);
+    let mut dir_cands: Vec<(String, u64)> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for owner in &owners {
+        if !xqua_cas::hash::is_hex64(&owner.buildkey) || !go_in_scope(host, options, owner) {
+            continue;
+        }
+        seen.insert(owner.buildkey.clone());
+        dir_cands.push((owner.buildkey.clone(), owner.last_used_ms));
+    }
+    if matches!(options.scope, CleanScope::All) {
+        for (name, mtime) in hex_dir_names(&home.path("build/go/dirs")) {
+            if seen.insert(name.clone()) {
+                dir_cands.push((name, mtime));
+            }
+        }
+    }
+    dir_cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let owners_by_key: BTreeMap<&str, &crate::go::GoOwnerRecord> = owners
+        .iter()
+        .map(|owner| (owner.buildkey.as_str(), owner))
+        .collect();
+    let mut survive_cache: BTreeSet<String> = owners
+        .iter()
+        .filter(|owner| !go_in_scope(host, options, owner))
+        .map(|owner| owner.modcache_key.clone())
+        .collect();
+    for (idx, (key, _)) in dir_cands.iter().enumerate() {
+        let owner = owners_by_key.get(key.as_str()).copied();
+        if idx < keep_n {
+            if let Some(owner) = owner {
+                survive_cache.insert(owner.modcache_key.clone());
+            }
+            continue;
+        }
+        let outcome = reclaim_go(
+            host,
+            Some(&crate::go::go_build_lock_path(home, key)),
+            &home.path("build/go/dirs").join(key),
+            options.dry_run,
+        )?;
+        if outcome.busy {
+            if let Some(owner) = owner {
+                survive_cache.insert(owner.modcache_key.clone());
+            }
+        } else if !options.dry_run {
+            let _ = std::fs::remove_file(crate::go::go_owner_path(home, key));
+        }
+        account(&mut report.go_dirs, outcome);
+    }
+
+    let mut cache_cands = hex_dir_names(&home.path("build/go/modcache"));
+    if matches!(options.scope, CleanScope::Workspace { .. }) {
+        cache_cands.retain(|(key, _)| !survive_cache.contains(key));
+    }
+    for (idx, (key, _)) in cache_cands.iter().enumerate() {
+        if idx < keep_n || survive_cache.contains(key) {
+            continue;
+        }
+        let outcome = reclaim_go(
+            host,
+            Some(&crate::go::go_modcache_lock_path(home, key)),
+            &home.path("build/go/modcache").join(key),
+            options.dry_run,
+        )?;
+        account(&mut report.go_modcache, outcome);
+    }
+
+    if matches!(options.scope, CleanScope::All) && !go_modcache_locks_busy(host, home)? {
+        let mut survive_pkg = BTreeSet::new();
+        for owner in &owners {
+            if survive_cache.contains(&owner.modcache_key) {
+                survive_pkg.extend(owner.pkg_keys.iter().cloned());
+            }
+        }
+        // Rank 15 (`registry/locks/crate/go-*.lock`) is below rank 21.
+        // `go_modcache_locks_busy` has already dropped every modcache lock.
+        reclaim_go_store(host, home, &survive_pkg, keep_n, options.dry_run, report)?;
+        // Re-probe one modcache lock at a time and retain none of them.
+        // A second exclusive rank-21 lock aborts with `lock.order`, and rank
+        // 23 must not nest under a still-held rank-21 guard from this sweep.
+        if hold_go_modcache_locks(host, home)? {
+            let store_root = home.path("build/go/store");
+            for (idx, (key, _)) in hex_dir_names(&store_root).iter().enumerate() {
+                if idx < keep_n || survive_pkg.contains(key) {
+                    continue;
+                }
+                let outcome = reclaim_go(
+                    host,
+                    Some(&crate::go::go_store_lock_path(home, key)),
+                    &store_root.join(key),
+                    options.dry_run,
+                )?;
+                account(&mut report.go_store, outcome);
+            }
+        } else {
+            report.go_store.skipped_busy += 1;
+        }
+    } else if matches!(options.scope, CleanScope::All) {
+        report.go_store.skipped_busy += 1;
+    }
+    if matches!(options.scope, CleanScope::All) {
+        let mut trash: Vec<(PathBuf, u64)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(home.path("build/go/trash")) {
+            for entry in entries.flatten() {
+                trash.push((entry.path(), dir_mtime_ms(&entry.path())));
+            }
+        }
+        trash.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (idx, (path, _)) in trash.iter().enumerate() {
+            if idx < keep_n {
+                continue;
+            }
+            let outcome = reclaim_go(host, None, path, options.dry_run)?;
+            account(&mut report.go_trash, outcome);
+        }
+    }
+    Ok(())
+}
+
+fn go_in_scope(host: &Host<'_>, options: &CleanOptions, owner: &crate::go::GoOwnerRecord) -> bool {
+    match &options.scope {
+        CleanScope::All => true,
+        CleanScope::Workspace { checkout_id, root } => {
+            (!owner.checkout_id.is_empty() && owner.checkout_id == *checkout_id)
+                || roots_match(host, &owner.root, root)
+        }
+    }
+}
+
+fn go_modcache_lock_paths(home: &Home) -> Vec<PathBuf> {
+    let dir = home.path("build/go/modcache/locks");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".lock") && name != ".lock" {
+                Some(entry.path())
+            } else {
+                None
+            }
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// True when any rank-21 `build/go/modcache/locks/*.lock` is busy.
+///
+/// Each free lock is dropped before the next acquire. Two exclusive rank-21
+/// handles on this thread abort with `lock.order`.
+fn go_modcache_locks_busy(host: &Host<'_>, home: &Home) -> Result<bool> {
+    Ok(!hold_go_modcache_locks(host, home)?)
+}
+
+/// Try every Go modcache lock one at a time. Returns true when each one was free.
+///
+/// The guard is dropped before the next path is acquired, so this never
+/// holds two rank-21 locks, and it never returns a live guard. Callers that
+/// take rank 15 (`reclaim_go_store`) or rank 23 (`build/go/store/locks`)
+/// must run only after this returns.
+fn hold_go_modcache_locks(host: &Host<'_>, home: &Home) -> Result<bool> {
+    for path in go_modcache_lock_paths(home) {
+        match xqua_os::try_lock_with(host.fs, &path, LockMode::Exclusive)? {
+            Some(guard) => drop(guard),
+            None => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+fn reclaim_go_store(
+    host: &Host<'_>,
+    home: &Home,
+    survive_pkg: &BTreeSet<String>,
+    keep_n: usize,
+    dry_run: bool,
+    report: &mut CleanReport,
+) -> Result<()> {
+    let root = home.path("store/go");
+    let mut pkgs = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let pkg = entry.file_name().to_string_lossy().into_owned();
+            if xqua_cas::hash::is_hex64(&pkg) && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                pkgs.push((pkg, entry.path(), dir_mtime_ms(&entry.path())));
+            }
+        }
+    }
+    pkgs.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    for (idx, (pkg, path, _)) in pkgs.iter().enumerate() {
+        if idx < keep_n || survive_pkg.contains(pkg) {
+            continue;
+        }
+        let record_path = xqua_fetch::go_record_path(home, pkg);
+        let lock = go_record_lock(home, &record_path);
+        let outcome = reclaim_go(host, lock.as_deref(), path, dry_run)?;
+        if outcome.removed && !outcome.busy && !dry_run {
+            let _ = std::fs::remove_file(&record_path);
+        }
+        account(&mut report.go_store, outcome);
+    }
+    Ok(())
+}
+
+fn go_record_lock(home: &Home, record: &Path) -> Option<PathBuf> {
+    let bytes = std::fs::read(record).ok()?;
+    let record: xqua_fetch::GoPackageRecord = serde_json::from_slice(&bytes).ok()?;
+    Some(xqua_fetch::go_pkg_lock(
+        home,
+        &record.module,
+        &record.version,
+    ))
+}
+
+fn reclaim_go(
+    host: &Host<'_>,
+    lock: Option<&Path>,
+    target: &Path,
+    dry_run: bool,
+) -> Result<Reclaim> {
+    let exists = std::fs::symlink_metadata(target).is_ok();
+    let bytes = if exists { tree_bytes(target) } else { 0 };
+    if let Some(lock) = lock {
+        let Some(guard) = xqua_os::try_lock_with(host.fs, lock, LockMode::Exclusive)? else {
+            return Ok(Reclaim {
+                removed: false,
+                busy: true,
+                bytes: 0,
+            });
+        };
+        if exists && !dry_run {
+            host.barrier()?;
+            remove_go_path(host, target)?;
+        }
+        drop(guard);
+    } else if exists && !dry_run {
+        host.barrier()?;
+        remove_go_path(host, target)?;
+    }
+    Ok(Reclaim {
+        removed: exists,
+        busy: false,
+        bytes: if exists { bytes } else { 0 },
+    })
+}
+
+/// Restore owner write permission on read-only `0o555` / `0o444` Go trees, then delete.
+fn remove_go_path(host: &Host<'_>, path: &Path) -> Result<()> {
+    chmod_go_writable(path);
+    crate::go::remove_path_nofollow(host, path, "go.clean")
+}
+
+fn chmod_go_writable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        let mode = meta.permissions().mode() | 0o200;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+        if meta.is_dir()
+            && let Ok(entries) = std::fs::read_dir(path)
+        {
+            for entry in entries.flatten() {
+                chmod_go_writable(&entry.path());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
 fn record_lock(home: &Home, record: &Path) -> Option<PathBuf> {
     let bytes = std::fs::read(record).ok()?;
     let record: xqua_fetch::PypiPackageRecord = serde_json::from_slice(&bytes).ok()?;
@@ -1227,5 +1535,53 @@ mod tests {
         assert!(report.py_store.removed >= 1);
         assert!(!store.exists());
         assert!(!py_store.exists());
+    }
+
+    #[test]
+    fn test_go_clean_two_modcache_locks_does_not_abort_lock_order() {
+        let dir = xqua_test_support::scratch("engine-gc-go-locks");
+        let host = Host::real();
+        let env = MapEnv::new().with_var("XQUA_HOME", dir.to_str().expect("utf8"));
+        let home = Home::resolve(&env, &host).expect("home");
+        home.ensure(&host).expect("ensure");
+        home.ensure_go_dirs(&host).expect("go dirs");
+        let locks = home.path("build/go/modcache/locks");
+        std::fs::write(locks.join("mod-a.lock"), b"").expect("lock a");
+        std::fs::write(locks.join("mod-b.lock"), b"").expect("lock b");
+        std::fs::write(locks.join("mod-c.lock"), b"").expect("lock c");
+        let pkg = "cd".repeat(32);
+        let store = home.path("store/go").join(&pkg);
+        std::fs::create_dir_all(&store).expect("go store");
+        std::fs::write(store.join("file"), b"mod").expect("mod");
+        let record = xqua_fetch::GoPackageRecord {
+            v: 1,
+            pkg_key: pkg.clone(),
+            module: "example.com/left".to_string(),
+            version: "v1.2.3".to_string(),
+            zip_hash: "h1:TjoAHzMBTq3LSRC/uB7o3W0tGGhoUfIEUG8Dx1s1hkY=".to_string(),
+            mod_hash: "h1:tJ2YS1a8pyA3nrypRdbsq6Ias2I/0YUVbjNBUoLstcw=".to_string(),
+            store_rel: format!("store/go/{pkg}"),
+        };
+        let record_path = xqua_fetch::go_record_path(&home, &pkg);
+        std::fs::create_dir_all(record_path.parent().expect("records")).expect("records");
+        std::fs::write(record_path, serde_json::to_vec(&record).expect("record")).expect("write");
+        let build_store = home.path("build/go/store").join(&pkg);
+        std::fs::create_dir_all(&build_store).expect("build store");
+        std::fs::write(build_store.join("file"), b"pkg").expect("pkg");
+        let cas = Cas::new(&home, &host);
+        let report = clean(
+            &host,
+            &home,
+            &cas,
+            &CleanOptions {
+                scope: CleanScope::All,
+                keep_latest: Some(0),
+                dry_run: false,
+            },
+        )
+        .expect("clean_go with two rank-21 locks");
+        assert!(report.go_store.removed >= 1);
+        assert!(!store.exists());
+        assert!(!build_store.exists());
     }
 }

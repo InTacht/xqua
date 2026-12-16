@@ -116,6 +116,9 @@ pub struct JsConfig {
 /// Default `[registry.pypi].default_url` value.
 pub const DEFAULT_PYPI_SIMPLE_URL: &str = "https://pypi.org/simple/";
 
+/// Default `[registry.go].default_url` value.
+pub const DEFAULT_GO_PROXY_URL: &str = "https://proxy.golang.org";
+
 /// Home-wide `[registry.pypi]` configuration in `config.toml`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PypiRegistryConfig {
@@ -149,6 +152,35 @@ pub struct PythonConfig {
     pub linter: Option<String>,
     /// Optional formatter (`"auto"` or `"ruff"`).
     pub formatter: Option<String>,
+}
+
+/// Home-wide `[registry.go]` configuration in `config.toml`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoRegistryConfig {
+    /// Default Go module proxy base URL.
+    pub default_url: String,
+    /// Allowed module proxy hostnames.
+    pub allowed_hosts: Vec<String>,
+}
+
+impl Default for GoRegistryConfig {
+    fn default() -> Self {
+        Self {
+            default_url: DEFAULT_GO_PROXY_URL.to_string(),
+            allowed_hosts: vec!["proxy.golang.org".to_string()],
+        }
+    }
+}
+
+/// Home-wide `[go]` configuration in `config.toml`.
+///
+/// `cgo` defaults to false (`CGO_ENABLED=0`). `race = true` requires `cgo = true`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GoConfig {
+    /// Enable cgo for Go child actions.
+    pub cgo: bool,
+    /// Enable the race detector. Requires [`Self::cgo`].
+    pub race: bool,
 }
 
 /// Home-wide `[prove]` configuration in `config.toml`.
@@ -527,6 +559,10 @@ pub struct Config {
     pub registry_pypi: PypiRegistryConfig,
     /// Home-wide Python defaults under `[python]`.
     pub python: PythonConfig,
+    /// Home-wide Go module proxy policy under `[registry.go]`.
+    pub registry_go: GoRegistryConfig,
+    /// Home-wide Go defaults under `[go]`.
+    pub go: GoConfig,
 }
 
 impl Default for Config {
@@ -586,6 +622,8 @@ impl Default for Config {
             js: JsConfig::default(),
             registry_pypi: PypiRegistryConfig::default(),
             python: PythonConfig::default(),
+            registry_go: GoRegistryConfig::default(),
+            go: GoConfig::default(),
         }
     }
 }
@@ -632,6 +670,7 @@ impl Config {
                     | "prove"
                     | "js"
                     | "python"
+                    | "go"
             ) {
                 warnings.push(format!("unknown config key [{key}]"));
             }
@@ -648,6 +687,7 @@ impl Config {
         let prove = table(&doc, "prove", &mut warnings)?;
         let js = table(&doc, "js", &mut warnings)?;
         let python = table(&doc, "python", &mut warnings)?;
+        let go = table(&doc, "go", &mut warnings)?;
 
         let mut config = defaults.clone();
         if let Some(jobs) = jobs {
@@ -756,6 +796,7 @@ impl Config {
                     "max_index_bytes",
                     "npm",
                     "pypi",
+                    "go",
                 ],
                 "registry",
                 &mut warnings,
@@ -767,6 +808,10 @@ impl Config {
             if let Some(pypi) = subtable(registry, "pypi", "registry", &mut warnings)? {
                 config.registry_pypi =
                     parse_pypi_registry_config(pypi, &defaults.registry_pypi, &mut warnings)?;
+            }
+            if let Some(go_reg) = subtable(registry, "go", "registry", &mut warnings)? {
+                config.registry_go =
+                    parse_go_registry_config(go_reg, &defaults.registry_go, &mut warnings)?;
             }
         }
         if let Some(build) = build {
@@ -990,6 +1035,9 @@ impl Config {
         if let Some(python) = python {
             config.python = parse_python_config(python, &mut warnings)?;
         }
+        if let Some(go) = go {
+            config.go = parse_go_config(go, &mut warnings)?;
+        }
         Ok((config, warnings))
     }
 
@@ -1015,6 +1063,10 @@ impl Config {
             toml_edit::Value::from(self.registry_pypi.default_url.as_str()).to_string();
         let pypi_allowed_hosts = string_array(&self.registry_pypi.allowed_hosts);
         let python_lines = render_python_config(&self.python);
+        let go_default_url =
+            toml_edit::Value::from(self.registry_go.default_url.as_str()).to_string();
+        let go_allowed_hosts = string_array(&self.registry_go.allowed_hosts);
+        let go_lines = render_go_config(&self.go);
         format!(
             "[jobs]\ncpu = {}\nmem_bytes = {}\nmem_per_job = {}\noutput_bytes = {}\n\n\
              [gc]\nbudget_bytes = {}\ngrace_secs = {}\n\n\
@@ -1024,6 +1076,7 @@ impl Config {
              retries = {}\nmax_crate_bytes = {}\nmax_index_bytes = {}\n\n\
              [registry.npm]\ndefault_url = {}\nallowed_hosts = {}\nmetadata_ttl_secs = {}\n\n\
              [registry.pypi]\ndefault_url = {}\nallowed_hosts = {}\n\n\
+             [registry.go]\ndefault_url = {}\nallowed_hosts = {}\n\n\
              [build]\ndir_budget_bytes = {}\nengine_dir_budget_bytes = {}\n\
              joint_dir_budget_bytes = {}\nvendor_budget_bytes = {}\n\
              target_budget_bytes = {}\nlow_disk_bytes = {}\n\
@@ -1047,7 +1100,8 @@ impl Config {
              [prove]\nsandbox = \"{}\"\nread_patch = \"{}\"\n\
              fuzz_max_runs = {}\nfuzz_timeout_ms = {}\n\n\
              [js]\n{}\
-             [python]\n{}\n",
+             [python]\n{}\n\
+             [go]\n{}\n",
             self.jobs_cpu,
             self.mem_bytes,
             self.mem_per_job,
@@ -1070,6 +1124,8 @@ impl Config {
             self.registry_npm.metadata_ttl_secs,
             pypi_default_url,
             pypi_allowed_hosts,
+            go_default_url,
+            go_allowed_hosts,
             self.build_dir_budget_bytes,
             self.build_engine_dir_budget_bytes,
             self.build_joint_dir_budget_bytes,
@@ -1116,6 +1172,7 @@ impl Config {
             self.prove.fuzz_timeout_ms,
             js_package_manager_line,
             python_lines,
+            go_lines,
         )
     }
 }
@@ -1350,6 +1407,53 @@ fn render_python_config(python: &PythonConfig) -> String {
         if let Some(value) = value {
             out.push_str(&format!("{key} = {}\n", toml_edit::Value::from(value)));
         }
+    }
+    out
+}
+
+fn parse_go_registry_config(
+    table: &Table,
+    defaults: &GoRegistryConfig,
+    warnings: &mut Vec<String>,
+) -> Result<GoRegistryConfig> {
+    let start = warnings.len();
+    let parsed = parse_pypi_registry_config(
+        table,
+        &PypiRegistryConfig {
+            default_url: defaults.default_url.clone(),
+            allowed_hosts: defaults.allowed_hosts.clone(),
+        },
+        warnings,
+    )?;
+    for warning in &mut warnings[start..] {
+        *warning = warning.replace("[registry.pypi]", "[registry.go]");
+    }
+    Ok(GoRegistryConfig {
+        default_url: parsed.default_url,
+        allowed_hosts: parsed.allowed_hosts,
+    })
+}
+
+fn parse_go_config(table: &Table, warnings: &mut Vec<String>) -> Result<GoConfig> {
+    let cgo = bool_field(table, "cgo", false, warnings)?;
+    let race = bool_field(table, "race", false, warnings)?;
+    if race && !cgo {
+        return Err(Error::operational(
+            "config.type",
+            "[go].race = true requires [go].cgo = true",
+        ));
+    }
+    unknown_keys(table, &["cgo", "race"], "go", warnings);
+    Ok(GoConfig { cgo, race })
+}
+
+fn render_go_config(go: &GoConfig) -> String {
+    let mut out = String::new();
+    if go.cgo {
+        out.push_str("cgo = true\n");
+    }
+    if go.race {
+        out.push_str("race = true\n");
     }
     out
 }
@@ -2405,5 +2509,33 @@ mod tests {
             assert_eq!(err.code, "config.type");
             assert_eq!(err.exit, 2);
         }
+    }
+
+    #[test]
+    fn test_home_config_go_defaults_and_race_requires_cgo() {
+        let defaults = Config::default();
+        assert_eq!(defaults.registry_go.default_url, DEFAULT_GO_PROXY_URL);
+        assert_eq!(
+            defaults.registry_go.allowed_hosts,
+            vec!["proxy.golang.org".to_string()]
+        );
+        assert_eq!(defaults.go, GoConfig::default());
+        let (rendered, warnings) = Config::parse(defaults.render().as_bytes()).expect("render");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(rendered.go, defaults.go);
+        assert_eq!(rendered.registry_go, defaults.registry_go);
+
+        let (legacy, warnings) = Config::parse(b"[jobs]\ncpu = 2\n").expect("legacy");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(legacy.go, GoConfig::default());
+        assert_eq!(legacy.registry_go, GoRegistryConfig::default());
+
+        let err = Config::parse(b"[go]\nrace = true\n").expect_err("race without cgo");
+        assert_eq!(err.code, "config.type");
+        assert_eq!(err.exit, 2);
+
+        let (ok, warnings) = Config::parse(b"[go]\ncgo = true\nrace = true\n").expect("cgo race");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(ok.go.cgo && ok.go.race);
     }
 }

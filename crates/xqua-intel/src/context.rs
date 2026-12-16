@@ -538,6 +538,11 @@ fn project_context_symbols(
                             .map(|pkg| pkg.name.as_str())
                             .unwrap_or("")
                     }
+                    crate::model::Language::Go => {
+                        crate::go_index::deepest_go_package(&payload.go_packages, file_path)
+                            .map(|pkg| pkg.name.as_str())
+                            .unwrap_or("")
+                    }
                 };
                 vec![(pkg_name, Vec::new())]
             }

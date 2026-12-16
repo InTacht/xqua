@@ -58,7 +58,7 @@ pub enum IntelCmd {
         /// Restrict to a normalized POSIX file path or prefix.
         #[arg(long)]
         file: Option<String>,
-        /// Restrict to a source language: `rust`, `js`, `ts`, or `py`.
+        /// Restrict to a source language: `rust`, `js`, `ts`, `py`, or `go`.
         #[arg(long = "lang", value_name = "LANG")]
         lang: Option<String>,
         /// Restrict to public symbols.

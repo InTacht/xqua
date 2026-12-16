@@ -8,8 +8,10 @@
 //!   repository or cached base indexes.
 //! - Conservative widening guarantees zero false negatives for `xqua test --affected`.
 //! - Python modules (`.py`, `.pyi`) are indexed at schema epoch [`PY_INDEX_SCHEMA`].
+//! - Go packages (`.go`) are indexed at schema epoch [`GO_INDEX_SCHEMA`].
 
 mod context;
+mod go_index;
 mod graph;
 mod index;
 mod model;
@@ -26,11 +28,18 @@ use std::{collections::BTreeSet, path::Path};
 pub use context::build_context;
 pub use graph::resolve_js_specifier;
 pub use index::{
-    PY_INDEX_SCHEMA, PyIndexedFile, PyOutline, PyWorkspaceIndex, build_py_workspace_index,
-    deepest_py_package, discover_py_packages, import_graph, index_python_sources,
-    infer_py_packages, is_py_path, package_for_path, parse_py_file_bytes, py_outline,
-    reindex_py_source, resolve_py_import, resolve_stored_py_import, search_py_symbols,
-    symlink_py_file_index, too_large_py_file_index, widen_py_change,
+    GO_INDEX_SCHEMA, GoImportTarget, GoIndexedFile, GoLayout, GoOutline, GoWorkspaceIndex,
+    PY_INDEX_SCHEMA, PyIndexedFile, PyOutline, PyWorkspaceIndex, assign_go_packages,
+    build_go_workspace_index, build_py_workspace_index, deepest_go_package, deepest_py_package,
+    discover_go_layout, discover_py_packages, embed_matches, embedding_package_names,
+    go_import_graph, go_outline, import_graph, index_go_sources, index_module,
+    index_python_sources, index_work_replaces, infer_py_packages, is_go_config_path,
+    is_go_native_companion, is_go_path, is_py_path, is_testdata_path, package_for_path,
+    packages_affected_by, parse_go_file_bytes, parse_py_file_bytes, py_outline, reindex_py_source,
+    resolve_go_import, resolve_py_import, resolve_stored_go_import, resolve_stored_py_import,
+    search_go_symbols, search_py_symbols, symlink_go_file_index, symlink_py_file_index,
+    test_embedding_package_names, too_large_go_file_index, too_large_py_file_index,
+    widen_go_change, widen_py_change,
 };
 pub use model::{
     AffectedCheckTarget, AffectedTarget, AffectedTargetKind, BaseIndexFile, BaseIndexPayload,
@@ -38,13 +47,14 @@ pub use model::{
     ContextRepresentation, ContextRequest, ContextRole, CrossLangEdge,
     DEFAULT_CONTEXT_BUDGET_BYTES, DEFAULT_CONTEXT_HOPS, DEFAULT_SYMBOLS_LIMIT, DOMAIN_INTEL_BASE,
     DOMAIN_INTEL_FILE, DOMAIN_INTEL_NONTEST, DOMAIN_INTEL_PAYLOAD, FileIndex, FileSymbol,
-    INDEX_SCHEMA, ImpactReport, ImpactRequest, IndexReport, IndexedExternalDep, IndexedJsPackage,
-    IndexedPackage, IndexedPyPackage, IndexedTarget, IndexedTsProject, IntelGraphNode, Language,
-    MAX_CONTEXT_BUDGET_BYTES, MAX_CONTEXT_HOPS, MAX_INDEX_FILE_BYTES, MAX_MOD_DEPTH,
-    MAX_SYMBOL_REFS, MAX_SYMBOLS_LIMIT, MAX_TYPE_SIG_LINES, MIN_CONTEXT_BUDGET_BYTES, ModDecl,
-    PARSER_VERSION, ParseErrorEntry, ParseStatus, ParsedTestFn, SymbolEntry, SymbolKind,
-    SymbolQuery, SymbolsReport, TargetKind, Visibility, WideningScope, normalize_fs_path,
-    normalize_posix_rel, to_workspace_rel, validate_rel_input,
+    INDEX_SCHEMA, ImpactReport, ImpactRequest, IndexReport, IndexedExternalDep, IndexedGoModule,
+    IndexedGoPackage, IndexedGoReplace, IndexedJsPackage, IndexedPackage, IndexedPyPackage,
+    IndexedTarget, IndexedTsProject, IntelGraphNode, Language, MAX_CONTEXT_BUDGET_BYTES,
+    MAX_CONTEXT_HOPS, MAX_INDEX_FILE_BYTES, MAX_MOD_DEPTH, MAX_SYMBOL_REFS, MAX_SYMBOLS_LIMIT,
+    MAX_TYPE_SIG_LINES, MIN_CONTEXT_BUDGET_BYTES, ModDecl, PARSER_VERSION, ParseErrorEntry,
+    ParseStatus, ParsedTestFn, SymbolEntry, SymbolKind, SymbolQuery, SymbolsReport, TargetKind,
+    Visibility, WideningScope, normalize_fs_path, normalize_posix_rel, to_workspace_rel,
+    validate_rel_input,
 };
 pub use store::base_index_key;
 pub use test_prune::{
@@ -163,7 +173,8 @@ pub fn index_workspace(
             rebuilt_from_corrupt: loaded.rebuilt_from_corrupt,
             packages: loaded.file.payload.packages.len()
                 + loaded.file.payload.js_packages.len()
-                + loaded.file.payload.py_packages.len(),
+                + loaded.file.payload.py_packages.len()
+                + loaded.file.payload.go_packages.len(),
             files: loaded.file.payload.files.len(),
             overlay_files: 0,
             symbols,
@@ -192,7 +203,8 @@ pub fn index_workspace(
         rebuilt_from_corrupt: eff.rebuilt_from_corrupt,
         packages: eff.payload.packages.len()
             + eff.payload.js_packages.len()
-            + eff.payload.py_packages.len(),
+            + eff.payload.py_packages.len()
+            + eff.payload.go_packages.len(),
         files: eff.payload.files.len(),
         overlay_files: eff.overlay_replaced.len(),
         symbols,

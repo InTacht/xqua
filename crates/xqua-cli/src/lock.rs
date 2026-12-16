@@ -255,6 +255,9 @@ fn subject() -> Subject {
 pub fn run(home: &Home, host: &Host<'_>, args: &LockArgs) -> Result<LockResult> {
     let config = home.config(host)?;
     let mode = args.clone().into_mode(config.build_sandbox)?;
+    if let Some(go) = go_lock_prelude(home, host, args, &mode)? {
+        return Ok(go);
+    }
     if let Some(py) = py_lock_prelude(home, host, args, &mode)? {
         return Ok(py);
     }
@@ -273,6 +276,58 @@ pub fn run(home: &Home, host: &Host<'_>, args: &LockArgs) -> Result<LockResult> 
             ResolveEngine::Cargo => run_update_via_cargo(home, host, &config, args, &opts),
         },
     }
+}
+
+fn go_lock_prelude(
+    _home: &Home,
+    host: &Host<'_>,
+    args: &LockArgs,
+    mode: &LockMode,
+) -> Result<Option<LockResult>> {
+    let cwd = std::env::current_dir().map_err(|e| Error::from_io("lock.cwd", e))?;
+    let start = args
+        .manifest_path
+        .as_ref()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or(cwd);
+    let explicit = args
+        .manifest_path
+        .as_deref()
+        .filter(|p| host.fs.metadata(p).is_ok_and(|meta| !meta.is_dir));
+    let Ok(detected) = xqua_eco_js::discover_workspace(host, &start, None, explicit) else {
+        return Ok(None);
+    };
+    xqua_eco_js::detect::check_go_lock_supported(&detected)?;
+    let go_only = detected.kind == xqua_eco_js::EcosystemKind::Go
+        && detected.cargo_manifest.is_none()
+        && detected.js_manifest.is_none()
+        && detected.py_manifest.is_none();
+    if go_only && matches!(mode, LockMode::Resolve(_)) {
+        return Err(Error::usage(
+            "lock.go_generate_unsupported",
+            "xqua lock --generate and --update do not resolve go.mod or go.sum",
+        ));
+    }
+    let Some(lock_path) = detected.go_sum.clone().or(detected.go_work_sum.clone()) else {
+        return Ok(None);
+    };
+    if !matches!(mode, LockMode::Check | LockMode::Canonicalize) {
+        return Ok(None);
+    }
+    let parsed = xqua_eco_go::load_go_sum(host, &lock_path, true)?;
+    if !go_only {
+        return Ok(None);
+    }
+    let data = json!({
+        "path": lock_path.display().to_string(),
+        "packages": parsed.entries.len(),
+        "identical": true,
+        "ecosystem": "go",
+    });
+    Ok(Some(LockResult::Output(Output::new(
+        data,
+        format!("{} packages={}", lock_path.display(), parsed.entries.len()),
+    ))))
 }
 
 fn py_lock_prelude(

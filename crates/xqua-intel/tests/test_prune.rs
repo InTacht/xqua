@@ -1,4 +1,4 @@
-//! Integration tests for `xqua_intel::prune_test_targets_for_filter` and `INDEX_SCHEMA = 4`.
+//! Integration tests for `xqua_intel::prune_test_targets_for_filter` and `INDEX_SCHEMA = 5`.
 
 use std::process::Command;
 
@@ -60,10 +60,10 @@ fn test_prune_workspace_integration_index_schema_3() {
     git(&["add", "-A"]);
     git(&["commit", "-q", "-m", "init"]);
 
-    // First index writes INDEX_SCHEMA = 4 base index.
+    // First index writes INDEX_SCHEMA = 5 base index.
     let rep = index_workspace(&home, &host, &ws, None, false).expect("index");
     assert_eq!(rep.schema, INDEX_SCHEMA);
-    assert_eq!(INDEX_SCHEMA, 4);
+    assert_eq!(INDEX_SCHEMA, 5);
     let key = rep.index_key.expect("index key");
     let tree_oid = rep.base_tree.expect("tree oid");
     assert_eq!(key, base_index_key(&tree_oid, "."));
@@ -71,7 +71,7 @@ fn test_prune_workspace_integration_index_schema_3() {
     // Downgrade cached index file to `"schema": 1` to prove v1 auto-invalidation.
     let commit_path = home.path("intel/commits").join(format!("{key}.json"));
     let raw = std::fs::read_to_string(&commit_path).unwrap();
-    let v1_raw = raw.replacen("\"schema\":4", "\"schema\":1", 1);
+    let v1_raw = raw.replacen("\"schema\":5", "\"schema\":1", 1);
     assert_ne!(raw, v1_raw);
     std::fs::write(&commit_path, v1_raw).unwrap();
 
@@ -115,9 +115,9 @@ fn test_prune_workspace_integration_index_schema_3() {
     );
     assert!(plan.kept_doctests.is_empty());
 
-    // Verify base index on disk was rebuilt with schema = 3.
+    // Verify base index on disk was rebuilt with schema = 5.
     let rebuilt = std::fs::read_to_string(&commit_path).unwrap();
-    assert!(rebuilt.contains("\"schema\":4"));
+    assert!(rebuilt.contains("\"schema\":5"));
 
     // Worktree overlay edit adding `beta_it_new` inside `tests/it_a.rs` is picked up immediately.
     std::fs::write(

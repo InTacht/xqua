@@ -15,6 +15,11 @@ use xqua_git::{DiffEntry, DiffStatus};
 use xqua_os::{Host, Result};
 
 use crate::{
+    go_index::{
+        self, GoImportTarget, deepest_go_package, embedding_package_names, is_go_config_path,
+        is_go_native_companion, is_go_path, is_testdata_path, resolve_stored_go_import,
+        test_embedding_package_names,
+    },
     model::{
         AffectedCheckTarget, AffectedTarget, AffectedTargetKind, BaseIndexPayload, BaseSource,
         ChangedFile, ChangedSymbol, CheckTargetKind, CrossLangEdge, FileIndex, FileSymbol,
@@ -50,6 +55,7 @@ pub fn build_payload_from_fs(
     };
     attach_js_index(fs_host, &ws_root_norm, &mut payload);
     attach_py_index(fs_host, &ws_root_norm, &mut payload);
+    attach_go_index(fs_host, &ws_root_norm, &mut payload);
     Ok(payload)
 }
 
@@ -565,6 +571,9 @@ pub fn project_symbols(
                             .map(|pkg| pkg.name.as_str())
                             .unwrap_or("")
                     }
+                    Language::Go => deepest_go_package(&payload.go_packages, file_path)
+                        .map(|pkg| pkg.name.as_str())
+                        .unwrap_or(""),
                 };
                 vec![(pkg_name, Vec::new())]
             }
@@ -1233,6 +1242,7 @@ impl JsImpactIndex {
         for (path, file) in &payload.files {
             if file.language == Language::Rust
                 || file.language == Language::Python
+                || file.language == Language::Go
                 || file.parse_status != ParseStatus::Ok
             {
                 continue;
@@ -1505,6 +1515,29 @@ fn assign_py_ownership(
             .collect();
     }
     packages
+}
+
+fn attach_go_index(fs_host: &Host<'_>, ws_root: &Path, payload: &mut BaseIndexPayload) {
+    let go_files: BTreeSet<String> = payload
+        .files
+        .keys()
+        .filter(|path| is_go_path(path))
+        .cloned()
+        .collect();
+    let has_mod = fs_host.fs.metadata(&ws_root.join("go.mod")).is_ok();
+    let has_work = fs_host.fs.metadata(&ws_root.join("go.work")).is_ok();
+    if !has_mod && !has_work && go_files.is_empty() {
+        return;
+    }
+    let layout = crate::index::discover_go_layout(fs_host, ws_root, &go_files);
+    payload.go_config_errors.extend(layout.errors);
+    payload.go_modules = layout.modules;
+    payload.go_work_replaces = layout.work_replaces;
+    payload.go_packages = go_index::assign_go_packages(
+        &payload.go_modules,
+        &payload.go_work_replaces,
+        &payload.files,
+    );
 }
 
 fn py_path_inside(path: &str, dir: &str) -> bool {
@@ -2260,6 +2293,287 @@ fn consider_py_diff(
     }
 }
 
+struct GoImpactIndex {
+    importers: BTreeMap<String, BTreeSet<String>>,
+    unresolved_files: BTreeSet<String>,
+}
+
+impl GoImpactIndex {
+    fn build(payload: &BaseIndexPayload) -> Self {
+        let mut importers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut unresolved_files = BTreeSet::new();
+        for (path, file) in &payload.files {
+            if file.language != Language::Go || file.parse_status != ParseStatus::Ok {
+                continue;
+            }
+            let own =
+                deepest_go_package(&payload.go_packages, path).map(|pkg| pkg.import_path.clone());
+            let mut missed = false;
+            for spec in &file.js_imports {
+                match resolve_stored_go_import(
+                    &payload.go_modules,
+                    &payload.go_work_replaces,
+                    &payload.go_packages,
+                    spec,
+                ) {
+                    GoImportTarget::Resolved(import_path) => {
+                        if own.as_deref() != Some(import_path.as_str()) {
+                            importers
+                                .entry(import_path)
+                                .or_default()
+                                .insert(path.clone());
+                        }
+                    }
+                    GoImportTarget::Missing => missed = true,
+                    GoImportTarget::External => {}
+                }
+            }
+            if missed {
+                unresolved_files.insert(path.clone());
+            }
+        }
+        Self {
+            importers,
+            unresolved_files,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn consider_go_diff(
+    current: &BaseIndexPayload,
+    diff_base: Option<&BaseIndexPayload>,
+    entry: &DiffEntry,
+    is_files_mode: bool,
+    current_index: &GoImpactIndex,
+    base_index: Option<&GoImpactIndex>,
+    rev: &RevDepGraph<'_>,
+    widened: &mut WideningScope,
+    reasons: &mut BTreeSet<String>,
+    affected_targets: &mut BTreeSet<AffectedTarget>,
+    affected_check_targets: &mut BTreeSet<AffectedCheckTarget>,
+    changed_symbols: &mut BTreeSet<ChangedSymbol>,
+    go_test_pkgs: &mut BTreeSet<String>,
+    go_check_pkgs: &mut BTreeSet<String>,
+) -> JsDiffEffect {
+    let path = entry.path.as_str();
+    if path == "xqua.lock" {
+        return JsDiffEffect {
+            handled: false,
+            cfg_test_only: false,
+        };
+    }
+    let source = is_go_path(path);
+    let config = is_go_config_path(path);
+    let has_go = !current.go_packages.is_empty()
+        || !current.go_modules.is_empty()
+        || diff_base
+            .is_some_and(|base| !base.go_packages.is_empty() || !base.go_modules.is_empty());
+    let native = is_go_native_companion(path) && has_go;
+    let testdata = is_testdata_path(path) && has_go;
+    let prod_embed = embedding_package_names(&current.go_packages, path);
+    let base_embed = diff_base
+        .map(|base| embedding_package_names(&base.go_packages, path))
+        .unwrap_or_default();
+    let test_embed = test_embedding_package_names(&current.go_packages, path);
+    let base_test_embed = diff_base
+        .map(|base| test_embedding_package_names(&base.go_packages, path))
+        .unwrap_or_default();
+    if !source
+        && !config
+        && !native
+        && !testdata
+        && prod_embed.is_empty()
+        && base_embed.is_empty()
+        && test_embed.is_empty()
+        && base_test_embed.is_empty()
+    {
+        return JsDiffEffect {
+            handled: false,
+            cfg_test_only: false,
+        };
+    }
+    if source && !is_files_mode {
+        let cur_f = current.files.get(path);
+        let base_f = diff_base.and_then(|base| base.files.get(path));
+        let pkg_name = deepest_go_package(&current.go_packages, path)
+            .or_else(|| diff_base.and_then(|base| deepest_go_package(&base.go_packages, path)))
+            .map(|pkg| pkg.name.as_str())
+            .unwrap_or("");
+        diff_file_symbols(pkg_name, path, base_f, &[], cur_f, &[], changed_symbols);
+    }
+    let cur_f = current.files.get(path);
+    let base_f = diff_base.and_then(|base| base.files.get(path));
+    let comment_only = source
+        && !is_files_mode
+        && entry.status == DiffStatus::Modified
+        && matches!(
+            (base_f, cur_f),
+            (Some(base), Some(cur))
+                if base.parse_status == ParseStatus::Ok
+                    && cur.parse_status == ParseStatus::Ok
+                    && base.non_test_hash.is_some()
+                    && base.non_test_hash == cur.non_test_hash
+        );
+    if comment_only {
+        return JsDiffEffect {
+            handled: true,
+            cfg_test_only: true,
+        };
+    }
+    if config || native {
+        bump_widen(WideningScope::Workspace, "go_config", widened, reasons);
+        rev.add_all_workspace_targets(affected_targets);
+        rev.add_all_workspace_check_targets(affected_check_targets);
+        for pkg in &current.go_packages {
+            go_test_pkgs.insert(pkg.name.clone());
+            go_check_pkgs.insert(pkg.name.clone());
+        }
+        return JsDiffEffect {
+            handled: true,
+            cfg_test_only: false,
+        };
+    }
+
+    let mut seeds = Vec::new();
+    let mut mode = JsPropagate::Full;
+    if source && xqua_eco_go::is_go_test_file(Path::new(path)) {
+        mode = JsPropagate::TestLocal;
+    }
+    if (testdata || !test_embed.is_empty() || !base_test_embed.is_empty())
+        && prod_embed.is_empty()
+        && base_embed.is_empty()
+        && !source
+    {
+        bump_widen(WideningScope::Package, "go_testdata", widened, reasons);
+        mode = JsPropagate::TestLocal;
+    }
+    if source
+        && (current_index.unresolved_files.contains(path)
+            || base_index.is_some_and(|idx| idx.unresolved_files.contains(path)))
+    {
+        bump_widen(
+            WideningScope::Package,
+            "unresolved_import",
+            widened,
+            reasons,
+        );
+    }
+    if let Some(pkg) = deepest_go_package(&current.go_packages, path)
+        .or_else(|| diff_base.and_then(|base| deepest_go_package(&base.go_packages, path)))
+    {
+        seeds.push(IntelGraphNode::GoPkg(pkg.name.clone()));
+    }
+    for name in test_embed.iter().chain(base_test_embed.iter()) {
+        seeds.push(IntelGraphNode::GoPkg(name.clone()));
+    }
+    let prod_embed_empty = prod_embed.is_empty();
+    let base_embed_empty = base_embed.is_empty();
+    if mode == JsPropagate::Full {
+        let mut embed_names = prod_embed;
+        embed_names.extend(base_embed);
+        embed_names.sort();
+        embed_names.dedup();
+        for name in &embed_names {
+            seeds.push(IntelGraphNode::GoPkg(name.clone()));
+            push_go_importers(current, current_index, base_index, name, &mut seeds);
+        }
+        if source
+            && let Some(pkg) = deepest_go_package(&current.go_packages, path)
+                .or_else(|| diff_base.and_then(|base| deepest_go_package(&base.go_packages, path)))
+        {
+            push_go_importers(current, current_index, base_index, &pkg.name, &mut seeds);
+        }
+        for edge in &current.cross_lang_edges {
+            if edge
+                .producer_files
+                .iter()
+                .any(|pat| path_matches_pattern(pat, path))
+                || edge
+                    .consumer_outputs
+                    .iter()
+                    .any(|pat| path_matches_pattern(pat, path))
+            {
+                seeds.push(IntelGraphNode::Task(edge.task_name.clone()));
+            }
+        }
+    } else if testdata
+        && seeds.is_empty()
+        && let Some(pkg) = nearest_go_package(&current.go_packages, path)
+            .or_else(|| diff_base.and_then(|base| nearest_go_package(&base.go_packages, path)))
+    {
+        seeds.push(IntelGraphNode::GoPkg(pkg.name.clone()));
+    }
+    if seeds.is_empty() && !source && prod_embed_empty && base_embed_empty {
+        return JsDiffEffect {
+            handled: false,
+            cfg_test_only: false,
+        };
+    }
+    seeds.sort();
+    seeds.dedup();
+    propagate_nodes(
+        current,
+        rev,
+        seeds,
+        mode,
+        affected_targets,
+        affected_check_targets,
+        go_test_pkgs,
+        go_check_pkgs,
+    );
+    JsDiffEffect {
+        handled: true,
+        cfg_test_only: mode == JsPropagate::TestLocal,
+    }
+}
+
+fn push_go_importers(
+    current: &BaseIndexPayload,
+    current_index: &GoImpactIndex,
+    base_index: Option<&GoImpactIndex>,
+    import_path: &str,
+    seeds: &mut Vec<IntelGraphNode>,
+) {
+    for importer in current_index
+        .importers
+        .get(import_path)
+        .into_iter()
+        .flatten()
+        .chain(
+            base_index
+                .and_then(|idx| idx.importers.get(import_path))
+                .into_iter()
+                .flatten(),
+        )
+    {
+        if let Some(pkg) = deepest_go_package(&current.go_packages, importer) {
+            seeds.push(IntelGraphNode::GoPkg(pkg.name.clone()));
+        }
+    }
+}
+
+fn nearest_go_package<'a>(
+    packages: &'a [crate::model::IndexedGoPackage],
+    path: &str,
+) -> Option<&'a crate::model::IndexedGoPackage> {
+    let mut dir = crate::go_index::package_dir(path);
+    loop {
+        if let Some(pkg) = packages.iter().find(|pkg| pkg.dir == dir) {
+            return Some(pkg);
+        }
+        if dir == "." {
+            return None;
+        }
+        let parent = parent_rel_posix(&dir);
+        dir = if parent.is_empty() {
+            ".".to_string()
+        } else {
+            parent.to_string()
+        };
+    }
+}
+
 struct JsDiffEffect {
     handled: bool,
     cfg_test_only: bool,
@@ -2669,6 +2983,10 @@ fn record_node(
             js_test_pkgs.insert(name.clone());
             js_check_pkgs.insert(name.clone());
         }
+        IntelGraphNode::GoPkg(name) => {
+            js_test_pkgs.insert(name.clone());
+            js_check_pkgs.insert(name.clone());
+        }
         IntelGraphNode::Task(_) => {}
     }
 }
@@ -2705,15 +3023,30 @@ fn expand_node(current: &BaseIndexPayload, node: &IntelGraphNode) -> Vec<IntelGr
         IntelGraphNode::RustPkg(_) => {}
         IntelGraphNode::PyPkg(name) => {
             for pkg in &current.py_packages {
-                if pkg.local_deps.iter().any(|dep| dep == name) {
+                if pkg.local_deps.contains(name) {
                     out.push(IntelGraphNode::PyPkg(pkg.name.clone()));
                 }
             }
             for pkg in &current.js_packages {
-                if pkg.local_deps.iter().any(|dep| dep == name)
-                    || pkg.local_dev_deps.iter().any(|dep| dep == name)
-                {
+                if pkg.local_deps.contains(name) || pkg.local_dev_deps.contains(name) {
                     out.push(IntelGraphNode::JsPkg(pkg.name.clone()));
+                }
+            }
+        }
+        IntelGraphNode::GoPkg(name) => {
+            for pkg in &current.go_packages {
+                if pkg.local_deps.contains(name) {
+                    out.push(IntelGraphNode::GoPkg(pkg.name.clone()));
+                }
+            }
+            for pkg in &current.js_packages {
+                if pkg.local_deps.contains(name) || pkg.local_dev_deps.contains(name) {
+                    out.push(IntelGraphNode::JsPkg(pkg.name.clone()));
+                }
+            }
+            for pkg in &current.py_packages {
+                if pkg.local_deps.contains(name) {
+                    out.push(IntelGraphNode::PyPkg(pkg.name.clone()));
                 }
             }
         }
@@ -2732,6 +3065,14 @@ fn expand_node(current: &BaseIndexPayload, node: &IntelGraphNode) -> Vec<IntelGr
                     }
                     if current.py_packages.iter().any(|pkg| pkg.name == *target) {
                         out.push(IntelGraphNode::PyPkg(target.clone()));
+                    }
+                    for pkg in &current.go_packages {
+                        if pkg.name == *target
+                            || pkg.import_path == *target
+                            || pkg.module_path == *target
+                        {
+                            out.push(IntelGraphNode::GoPkg(pkg.name.clone()));
+                        }
                     }
                 }
                 for other in &current.cross_lang_edges {
@@ -2784,6 +3125,8 @@ pub fn evaluate_impact(
     let base_js = diff_base.map(JsImpactIndex::build);
     let current_py = PyImpactIndex::build(current);
     let base_py = diff_base.map(PyImpactIndex::build);
+    let current_go = GoImpactIndex::build(current);
+    let base_go = diff_base.map(GoImpactIndex::build);
     let mut widened = WideningScope::None;
     let mut fallback_reasons: BTreeSet<String> = BTreeSet::new();
     let mut affected_targets: BTreeSet<AffectedTarget> = BTreeSet::new();
@@ -2971,6 +3314,31 @@ pub fn evaluate_impact(
             continue;
         }
 
+        let go_effect = consider_go_diff(
+            current,
+            diff_base,
+            entry,
+            is_files_mode,
+            &current_go,
+            base_go.as_ref(),
+            &rev_cur,
+            &mut widened,
+            &mut fallback_reasons,
+            &mut affected_targets,
+            &mut affected_check_targets,
+            &mut changed_symbols,
+            &mut js_test_pkgs,
+            &mut js_check_pkgs,
+        );
+        if go_effect.handled {
+            changed_files.push(ChangedFile {
+                path: p.to_string(),
+                status: diff_status_str(st).to_string(),
+                cfg_test_only: go_effect.cfg_test_only,
+            });
+            continue;
+        }
+
         // Symbol diff for .rs files (skipped in --files mode per R13).
         if !is_files_mode && p.ends_with(".rs") {
             let cur_f = current.files.get(p);
@@ -3068,6 +3436,10 @@ pub fn evaluate_impact(
                     js_check_pkgs.insert(pkg.name.clone());
                 }
                 for pkg in &current.py_packages {
+                    js_test_pkgs.insert(pkg.name.clone());
+                    js_check_pkgs.insert(pkg.name.clone());
+                }
+                for pkg in &current.go_packages {
                     js_test_pkgs.insert(pkg.name.clone());
                     js_check_pkgs.insert(pkg.name.clone());
                 }
@@ -3514,6 +3886,10 @@ pub fn evaluate_impact(
             js_test_pkgs.insert(pkg.name.clone());
             js_check_pkgs.insert(pkg.name.clone());
         }
+        for pkg in &current.go_packages {
+            js_test_pkgs.insert(pkg.name.clone());
+            js_check_pkgs.insert(pkg.name.clone());
+        }
     }
     affected_packages.extend(js_test_pkgs);
     let mut affected_check_packages: BTreeSet<String> = affected_check_targets
@@ -3670,6 +4046,104 @@ mod tests {
         );
         assert!(report.affected_packages.iter().any(|name| name == "pkg_a"));
         assert!(report.affected_packages.iter().any(|name| name == "pkg_b"));
+    }
+
+    #[test]
+    fn go_embed_reaches_importers_and_test_stays_local() {
+        use xqua_eco_go::parse_go_mod;
+
+        use crate::go_index::{build_go_workspace_index, index_module, parse_go_file_bytes};
+
+        let module = index_module(
+            ".",
+            "go.mod",
+            &parse_go_mod(b"module example.com/app\ngo 1.22.0\n").unwrap(),
+        );
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            "a/a.go".to_string(),
+            b"package a\n\n//go:embed data.txt\nvar Data string\n".to_vec(),
+        );
+        sources.insert(
+            "a/a_test.go".to_string(),
+            b"package a\n\nfunc TestA(t *testing.T) {}\n".to_vec(),
+        );
+        sources.insert(
+            "b/b.go".to_string(),
+            b"package b\n\nimport \"example.com/app/a\"\n\nfunc Use() {}\n".to_vec(),
+        );
+        let index = build_go_workspace_index(vec![module], Vec::new(), &sources, 1024 * 1024);
+        let mut base_files = BTreeMap::new();
+        for (path, indexed) in &index.files {
+            base_files.insert(path.clone(), indexed.file.clone());
+        }
+        let mut current_files = base_files.clone();
+        current_files.insert(
+            "a/a_test.go".to_string(),
+            parse_go_file_bytes(
+                "a/a_test.go",
+                b"package a\n\nfunc TestA(t *testing.T) { t.Log(1) }\n",
+                1024 * 1024,
+            )
+            .file,
+        );
+        let payload = |files| BaseIndexPayload {
+            files,
+            go_modules: index.modules.clone(),
+            go_work_replaces: index.work_replaces.clone(),
+            go_packages: index.packages.clone(),
+            ..BaseIndexPayload::default()
+        };
+        let base = payload(base_files);
+        let current = payload(current_files);
+        let test_report = evaluate_impact(
+            "/ws".to_string(),
+            None,
+            BaseSource::Head,
+            &current,
+            Some(&base),
+            &[DiffEntry {
+                path: "a/a_test.go".to_string(),
+                status: DiffStatus::Modified,
+            }],
+            &BTreeSet::new(),
+            false,
+            None,
+        );
+        assert!(
+            test_report
+                .affected_packages
+                .contains(&"example.com/app/a".to_string())
+        );
+        assert!(
+            !test_report
+                .affected_packages
+                .contains(&"example.com/app/b".to_string())
+        );
+        let embed_report = evaluate_impact(
+            "/ws".to_string(),
+            None,
+            BaseSource::Head,
+            &base,
+            Some(&base),
+            &[DiffEntry {
+                path: "a/data.txt".to_string(),
+                status: DiffStatus::Modified,
+            }],
+            &BTreeSet::new(),
+            false,
+            None,
+        );
+        assert!(
+            embed_report
+                .affected_packages
+                .contains(&"example.com/app/a".to_string())
+        );
+        assert!(
+            embed_report
+                .affected_packages
+                .contains(&"example.com/app/b".to_string())
+        );
     }
 
     fn make_pkg(

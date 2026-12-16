@@ -102,7 +102,7 @@ pub struct BridgeCli {
     pub remote_require: bool,
     /// Explicit caller working directory override (used by `xqua mcp`).
     pub cwd: Option<PathBuf>,
-    /// `--eco <rust|js|python|all>`. `Auto` when omitted.
+    /// `--eco <rust|js|python|go|all>`. `Auto` when omitted.
     pub eco: EcosystemFilter,
     /// `--sandbox <auto|require|off>` override.
     pub sandbox: Option<SandboxMode>,
@@ -128,10 +128,13 @@ pub fn split_argv(raw: &[OsString]) -> Option<BridgeCli> {
     split_argv_inner(raw, false)
 }
 
-/// `xqua run --eco python` is a Python engine command, not the scheduler action runner.
+/// `xqua run --eco python` and `xqua run --eco go` are engine commands, not the
+/// scheduler action runner.
 pub fn split_python_run(raw: &[OsString]) -> Option<BridgeCli> {
     let cli = split_argv_inner(raw, true)?;
-    if cli.argv.get(1).map(String::as_str) == Some("run") && cli.eco == EcosystemFilter::Python {
+    if cli.argv.get(1).map(String::as_str) == Some("run")
+        && matches!(cli.eco, EcosystemFilter::Python | EcosystemFilter::Go)
+    {
         Some(cli)
     } else {
         None
@@ -302,7 +305,7 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
                         None if parse_error.is_none() => {
                             parse_error = Some((
                                 "eco.unsupported_flag",
-                                "eco must be rust, js, python, or all".to_string(),
+                                "eco must be rust, js, python, go, or all".to_string(),
                             ));
                         }
                         None => {}
@@ -313,7 +316,7 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
                     if parse_error.is_none() {
                         parse_error = Some((
                             "eco.unsupported_flag",
-                            "--eco requires rust, js, python, or all".to_string(),
+                            "--eco requires rust, js, python, go, or all".to_string(),
                         ));
                     }
                     index += 1;
@@ -325,7 +328,7 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
                 None if parse_error.is_none() => {
                     parse_error = Some((
                         "eco.unsupported_flag",
-                        "eco must be rust, js, python, or all".to_string(),
+                        "eco must be rust, js, python, go, or all".to_string(),
                     ));
                 }
                 None => {}
@@ -396,6 +399,7 @@ fn parse_eco_filter(value: &str) -> Option<EcosystemFilter> {
         "rust" => Some(EcosystemFilter::Rust),
         "js" => Some(EcosystemFilter::Js),
         "python" => Some(EcosystemFilter::Python),
+        "go" => Some(EcosystemFilter::Go),
         "all" => Some(EcosystemFilter::All),
         _ => None,
     }
@@ -833,6 +837,7 @@ pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Valu
         EcoClass::Rust => {}
         EcoClass::Js => return run_js_bridge(home, host, cli),
         EcoClass::Python => return run_py_bridge(home, host, cli),
+        EcoClass::Go => return run_go_bridge(home, host, cli),
         EcoClass::Polyglot => return run_polyglot_bridge(home, host, cli),
     }
     run_rust_bridge(home, host, cli, true)
@@ -920,6 +925,7 @@ enum EcoClass {
     Rust,
     Js,
     Python,
+    Go,
     Polyglot,
 }
 
@@ -942,12 +948,14 @@ fn classify_eco(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<EcoClas
     if sub == "rustc" {
         if cli.eco == EcosystemFilter::Js
             || cli.eco == EcosystemFilter::Python
+            || cli.eco == EcosystemFilter::Go
             || detected.kind == EcosystemKind::Js
             || detected.kind == EcosystemKind::Python
+            || detected.kind == EcosystemKind::Go
         {
             return Err(Error::usage(
                 "eco.unsupported_flag",
-                "xqua rustc is not supported on a JavaScript/TypeScript or Python target",
+                "xqua rustc is not supported on a JavaScript/TypeScript, Python, or Go target",
             ));
         }
         return Ok(EcoClass::Rust);
@@ -956,15 +964,18 @@ fn classify_eco(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<EcoClas
     if via_cargo
         && (cli.eco == EcosystemFilter::Js
             || cli.eco == EcosystemFilter::Python
+            || cli.eco == EcosystemFilter::Go
             || detected.kind == EcosystemKind::Js
-            || detected.kind == EcosystemKind::Python)
+            || detected.kind == EcosystemKind::Python
+            || detected.kind == EcosystemKind::Go)
     {
         return Err(Error::usage(
             "eco.unsupported_flag",
-            "--via cargo is not supported on a JavaScript/TypeScript or Python target",
+            "--via cargo is not supported on a JavaScript/TypeScript, Python, or Go target",
         ));
     }
     xqua_eco_js::detect::check_py_lock_supported(&detected)?;
+    xqua_eco_js::detect::check_go_lock_supported(&detected)?;
     match cli.eco {
         EcosystemFilter::Rust => {
             if detected.kind == EcosystemKind::Js {
@@ -977,6 +988,12 @@ fn classify_eco(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<EcoClas
                 return Err(Error::operational(
                     "eco.not_workspace",
                     "workspace is Python only",
+                ));
+            }
+            if detected.kind == EcosystemKind::Go {
+                return Err(Error::operational(
+                    "eco.not_workspace",
+                    "workspace is Go only",
                 ));
             }
             Ok(EcoClass::Rust)
@@ -1002,12 +1019,24 @@ fn classify_eco(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<EcoClas
             }
             Ok(EcoClass::Python)
         }
+        EcosystemFilter::Go => {
+            if !workspace_has_go(&detected) {
+                return Err(Error::operational(
+                    "eco.not_workspace",
+                    "workspace has no go.mod or go.work",
+                ));
+            }
+            Ok(EcoClass::Go)
+        }
         EcosystemFilter::Auto | EcosystemFilter::All => match detected.kind {
             EcosystemKind::Rust => Ok(EcoClass::Rust),
             EcosystemKind::Js => Ok(EcoClass::Js),
             EcosystemKind::Python => Ok(EcoClass::Python),
+            EcosystemKind::Go => Ok(EcoClass::Go),
             EcosystemKind::Polyglot => {
-                if manifest_selects_py(manifest.as_deref()) {
+                if manifest_selects_go(manifest.as_deref()) {
+                    Ok(EcoClass::Go)
+                } else if manifest_selects_py(manifest.as_deref()) {
                     Ok(EcoClass::Python)
                 } else if manifest_selects_js(manifest.as_deref()) {
                     Ok(EcoClass::Js)
@@ -1019,6 +1048,15 @@ fn classify_eco(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<EcoClas
             }
         },
     }
+}
+
+fn workspace_has_go(detected: &xqua_eco_js::DetectedWorkspace) -> bool {
+    detected.go_mod.is_some()
+        || detected.go_work.is_some()
+        || detected.go_sum.is_some()
+        || detected.go_work_sum.is_some()
+        || !detected.go_modules.is_empty()
+        || !detected.unsupported_go_locks.is_empty()
 }
 
 fn workspace_has_python(detected: &xqua_eco_js::DetectedWorkspace) -> bool {
@@ -1038,6 +1076,13 @@ fn manifest_selects_js(path: Option<&Path>) -> bool {
 
 fn manifest_selects_rust(path: Option<&Path>) -> bool {
     path.and_then(|p| p.file_name()).and_then(|s| s.to_str()) == Some("Cargo.toml")
+}
+
+fn manifest_selects_go(path: Option<&Path>) -> bool {
+    let Some(name) = path.and_then(|p| p.file_name()).and_then(|s| s.to_str()) else {
+        return false;
+    };
+    matches!(name, "go.mod" | "go.work" | "go.sum" | "go.work.sum")
 }
 
 fn manifest_selects_py(path: Option<&Path>) -> bool {
@@ -1246,6 +1291,7 @@ fn run_polyglot_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<
         || detected.js_lock.is_some()
         || !detected.tsconfigs.is_empty();
     let has_py = workspace_has_python(&detected);
+    let has_go = workspace_has_go(&detected);
     let mut exit = 0i32;
     let mut rust_data = Value::Null;
     let mut rust_exit = 0i32;
@@ -1253,6 +1299,8 @@ fn run_polyglot_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<
     let mut js_exit = 0i32;
     let mut py_data = Value::Null;
     let mut py_exit = 0i32;
+    let mut go_data = Value::Null;
+    let mut go_exit = 0i32;
     let mut diagnostics = Vec::new();
     let mut tests = Vec::new();
     let mut artifacts = Vec::new();
@@ -1288,6 +1336,17 @@ fn run_polyglot_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<
         tests.push(data.get("tests").cloned().unwrap_or(Value::Null));
         artifacts.push(data.get("artifacts").cloned().unwrap_or(Value::Null));
         py_data = data;
+    }
+    if has_go {
+        let (data, code) = run_go_bridge_inner(home, host, cli, false)?;
+        go_exit = code;
+        if exit == 0 {
+            exit = code;
+        }
+        diagnostics.push(data.get("diagnostics").cloned().unwrap_or(Value::Null));
+        tests.push(data.get("tests").cloned().unwrap_or(Value::Null));
+        artifacts.push(data.get("artifacts").cloned().unwrap_or(Value::Null));
+        go_data = data;
     }
     let started = host.clock.wall_ms();
     let diagnostics = Value::Array(diagnostics);
@@ -1330,6 +1389,17 @@ fn run_polyglot_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<
             }),
         );
     }
+    if has_go {
+        phase.insert(
+            "go".to_string(),
+            json!({
+                "exit": go_exit,
+                "buildkey": go_data.get("buildkey").cloned().unwrap_or(Value::Null),
+                "modcache_key": go_data.get("modcache_key").cloned().unwrap_or(Value::Null),
+                "network": false,
+            }),
+        );
+    }
     let body = xqua_record::EvidenceBody {
         v: 1,
         kind: "action".to_string(),
@@ -1364,6 +1434,9 @@ fn run_polyglot_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<
     }
     if has_py {
         data.insert("python".to_string(), py_data);
+    }
+    if has_go {
+        data.insert("go".to_string(), go_data);
     }
     Ok((Value::Object(data), exit))
 }
@@ -1915,6 +1988,309 @@ fn run_py_bridge_inner(
         "sandbox": sandbox.as_str(),
         "tool_binary_hash": tool_binary_hash,
         "python_binary_hash": python_binary_hash,
+        "argv": argv,
+        "manifest_rel": manifest_rel,
+        "worktree": worktree_label,
+        "source_digest": source_digest,
+        "mode": mode.as_str(),
+    });
+    Ok((data, unit_exit))
+}
+
+fn go_mode_from_sub(sub: &str) -> Result<xqua_engine::GoMode> {
+    match sub {
+        "check" => Ok(xqua_engine::GoMode::Check),
+        "lint" | "clippy" => Ok(xqua_engine::GoMode::Lint),
+        "fmt" => Ok(xqua_engine::GoMode::Fmt),
+        "test" => Ok(xqua_engine::GoMode::Test),
+        "build" => Ok(xqua_engine::GoMode::Build),
+        "run" => Ok(xqua_engine::GoMode::Run),
+        "rustc" => Err(Error::usage(
+            "eco.unsupported_flag",
+            "xqua rustc is not supported on a Go target",
+        )),
+        other => Err(Error::usage(
+            "eco.unsupported_flag",
+            format!("`{other}` is not a Go build command"),
+        )),
+    }
+}
+
+/// Replay gate for `build/go/dirs/<buildkey>/cli-replay.json`.
+///
+/// The digest is `xqua/go-source/v1`. A `verified` stamp is replayed only when
+/// [`xqua_engine::verify_stored_read_patch`] still reports fresh. Test stamps
+/// that were not verified are never replayed.
+fn go_stamp_replayable(
+    stamp: &xqua_engine::GoReplayStamp,
+    cas: &Cas<'_>,
+    worktree: &Path,
+    source_digest: &str,
+    expected: &xqua_engine::GoReplayStamp,
+) -> bool {
+    if source_digest.is_empty() {
+        return false;
+    }
+    xqua_engine::go_stamp_replayable(stamp, cas, worktree, source_digest, expected)
+}
+
+fn run_go_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Value, i32)> {
+    run_go_bridge_inner(home, host, cli, true)
+}
+
+fn run_go_bridge_inner(
+    home: &Home,
+    host: &Host<'_>,
+    cli: &BridgeCli,
+    seal: bool,
+) -> Result<(Value, i32)> {
+    if argv_has_via_cargo(&cli.argv) {
+        return Err(Error::usage(
+            "eco.unsupported_flag",
+            "--via cargo is not supported on a Go target",
+        ));
+    }
+    let sub = cli.argv.get(1).map(String::as_str).unwrap_or("");
+    let mode = go_mode_from_sub(sub)?;
+    let cwd = effective_cwd(cli)?;
+    let manifest = argv_flag_path(&cli.argv, "--manifest-path");
+    let context = resolve_context(home, host, cli.input.as_deref(), &cwd)?;
+    let detected = discover_workspace(
+        host,
+        &cwd,
+        context.session.as_ref().map(|_| context.worktree.as_path()),
+        manifest.as_deref(),
+    )?;
+    xqua_eco_js::detect::check_go_lock_supported(&detected)?;
+    if cli.affected {
+        let request = xqua_intel::ImpactRequest {
+            base_ref: cli.base.clone(),
+            session_base_commit: session_base_commit(&context),
+            ..xqua_intel::ImpactRequest::default()
+        };
+        if let Ok(impact) = xqua_intel::compute_impact(home, host, &cwd, &request) {
+            let widened = impact.widened == xqua_intel::WideningScope::Workspace;
+            let selected = match mode {
+                xqua_engine::GoMode::Test => !impact.affected_targets.is_empty(),
+                xqua_engine::GoMode::Check | xqua_engine::GoMode::Lint => {
+                    !impact.affected_check_packages.is_empty()
+                        || !impact.affected_check_targets.is_empty()
+                }
+                xqua_engine::GoMode::Build
+                | xqua_engine::GoMode::Fmt
+                | xqua_engine::GoMode::Run => true,
+            };
+            if !widened && !selected {
+                let data = json!({
+                    "ecosystem": "go",
+                    "engine": "go",
+                    "exit": 0,
+                    "replayed": false,
+                    "skipped": "affected",
+                    "widened": impact.widened.as_str(),
+                    "diagnostics": [],
+                    "tests": [],
+                    "artifacts": [],
+                    "network": false,
+                });
+                return Ok((data, 0));
+            }
+        }
+    }
+    let config = home.config(host)?;
+    let sandbox = cli.sandbox.unwrap_or(config.build_sandbox);
+    let read_patch = cli.read_patch.unwrap_or(config.build_read_patch);
+    let mut options = xqua_engine::GoRunOptions::new(mode, &cwd);
+    options.manifest_path = manifest.clone().or(detected.go_mod.clone());
+    options.sandbox = sandbox;
+    options.read_patch = read_patch;
+    options.extra_args = trailing_argv(&cli.argv);
+    options.check = mode == xqua_engine::GoMode::Fmt
+        && cli
+            .argv
+            .iter()
+            .take_while(|token| *token != "--")
+            .any(|token| token == "--check");
+    options.offline = true;
+    if let Ok(exe) = std::env::current_exe() {
+        options.supervisor = Some(exe);
+    }
+    let cas = xqua_cas::Cas::new(home, host);
+    let prepared = xqua_engine::prepare_go(host, home, &cas, &options)?;
+    let buildkey = prepared.buildkey().to_string();
+    let modcache_key = prepared.modcache_key().to_string();
+    let network = prepared.sandbox_policy().network;
+    let tool_binary_hash = prepared.tool_binary_hash().to_string();
+    let go_binary_hash = prepared.go_binary_hash().to_string();
+    let cgo_enabled = prepared.cgo_enabled().to_string();
+    let goos = prepared.goos().to_string();
+    let goarch = prepared.goarch().to_string();
+    let argv = prepared.argv().to_vec();
+    let manifest_rel = prepared.manifest_rel().to_string();
+    let worktree_label = prepared.worktree_label();
+    let worktree = PathBuf::from(&worktree_label);
+    let source_digest = xqua_engine::go_source_digest(host, Path::new(&worktree_label), mode)
+        .or_else(|_| xqua_engine::go_source_digest(host, &cwd, mode))
+        .unwrap_or_default();
+    let expected = xqua_engine::GoReplayStamp {
+        exit: 0,
+        tool_binary_hash: tool_binary_hash.clone(),
+        go_binary_hash: go_binary_hash.clone(),
+        modcache_key: modcache_key.clone(),
+        mode: mode.as_str().to_string(),
+        cgo_enabled: cgo_enabled.clone(),
+        goos: goos.clone(),
+        goarch: goarch.clone(),
+        sandbox_mode: sandbox.as_str().to_string(),
+        read_patch_mode: read_patch.as_str().to_string(),
+        argv: argv.clone(),
+        manifest_rel: manifest_rel.clone(),
+        worktree: worktree_label.clone(),
+        source_digest: source_digest.clone(),
+        read_patch_status: String::new(),
+        read_patch_blob: String::new(),
+    };
+    let stamp_path = home
+        .path("build/go/dirs")
+        .join(&buildkey)
+        .join("cli-replay.json");
+    let stored = host
+        .fs
+        .read(&stamp_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<xqua_engine::GoReplayStamp>(&bytes).ok());
+    let replay_stamp = stored
+        .filter(|stamp| go_stamp_replayable(stamp, &cas, &worktree, &source_digest, &expected));
+    let (unit_exit, diagnostics, tests, read_patch_status, from_replay) =
+        if let Some(stamp) = replay_stamp {
+            (
+                0,
+                json!([]),
+                json!([]),
+                stamp.read_patch_status.clone(),
+                true,
+            )
+        } else {
+            let unit = prepared.execute(host)?;
+            let diagnostics = json!(unit.diagnostics);
+            let tests = if mode == xqua_engine::GoMode::Test {
+                json!(
+                    unit.diagnostics
+                        .items
+                        .iter()
+                        .filter_map(|item| item.test_diff.clone())
+                        .collect::<Vec<_>>()
+                )
+            } else {
+                json!([])
+            };
+            let read_patch_blob =
+                if unit.read_patch_status == "verified" && !unit.read_patch_canon.is_empty() {
+                    cas.put_blob(unit.read_patch_canon.as_bytes())
+                        .map(|key| key.as_str().to_string())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+            let stamp_ok = unit.exit_code == 0
+                && !source_digest.is_empty()
+                && (mode != xqua_engine::GoMode::Test
+                    || unit.read_patch_status == "verified" && !read_patch_blob.is_empty())
+                && (unit.read_patch_status != "verified" || !read_patch_blob.is_empty());
+            let payload = xqua_engine::GoReplayStamp {
+                exit: unit.exit_code,
+                tool_binary_hash: tool_binary_hash.clone(),
+                go_binary_hash: go_binary_hash.clone(),
+                modcache_key: modcache_key.clone(),
+                mode: mode.as_str().to_string(),
+                cgo_enabled: cgo_enabled.clone(),
+                goos: goos.clone(),
+                goarch: goarch.clone(),
+                sandbox_mode: sandbox.as_str().to_string(),
+                read_patch_mode: read_patch.as_str().to_string(),
+                argv: argv.clone(),
+                manifest_rel: manifest_rel.clone(),
+                worktree: worktree_label.clone(),
+                source_digest: source_digest.clone(),
+                read_patch_status: unit.read_patch_status.clone(),
+                read_patch_blob,
+            };
+            if stamp_ok && let Ok(bytes) = serde_json::to_vec(&payload) {
+                if let Some(parent) = stamp_path.parent() {
+                    let _ = host.fs.create_dir_all(parent);
+                }
+                let _ = xqua_os::atomic_write(
+                    host.fs,
+                    &home.cas_tmp(),
+                    &stamp_path,
+                    &bytes,
+                    xqua_os::FileMode::Private,
+                );
+            }
+            (
+                unit.exit_code,
+                diagnostics,
+                tests,
+                unit.read_patch_status,
+                false,
+            )
+        };
+    drop(prepared);
+    let started = host.clock.wall_ms();
+    let evidence = if seal {
+        let body = xqua_record::EvidenceBody {
+            v: 1,
+            kind: "action".to_string(),
+            actor: actor_for(&context),
+            subject: subject_for(&context),
+            command: xqua_record::CommandSpec {
+                tool: "xqua".to_string(),
+                argv: cli.argv.clone(),
+                cwd: ".".to_string(),
+            },
+            inputs: json!({"modcache_key": modcache_key}),
+            outputs: json!([]),
+            exit: unit_exit,
+            started_at: started,
+            ended_at: host.clock.wall_ms(),
+            body: json!({
+                "ecosystem": "go",
+                "diagnostics": diagnostics,
+                "tests": tests,
+                "artifacts": [],
+                "go": {
+                    "exit": unit_exit,
+                    "buildkey": buildkey,
+                    "modcache_key": modcache_key,
+                    "network": network,
+                    "source_digest": source_digest,
+                },
+            }),
+            proof: None,
+        };
+        xqua_record::EvidenceLog::new(home, host).append(body)?.id
+    } else {
+        String::new()
+    };
+    let data = json!({
+        "ecosystem": "go",
+        "engine": "go",
+        "exit": unit_exit,
+        "evidence": evidence,
+        "replayed": from_replay,
+        "buildkey": buildkey,
+        "modcache_key": modcache_key,
+        "network": network,
+        "diagnostics": diagnostics,
+        "tests": tests,
+        "artifacts": [],
+        "read_patch_status": read_patch_status,
+        "sandbox": sandbox.as_str(),
+        "tool_binary_hash": tool_binary_hash,
+        "go_binary_hash": go_binary_hash,
+        "cgo_enabled": cgo_enabled,
+        "goos": goos,
+        "goarch": goarch,
         "argv": argv,
         "manifest_rel": manifest_rel,
         "worktree": worktree_label,
