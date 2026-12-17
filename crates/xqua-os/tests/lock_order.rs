@@ -314,6 +314,117 @@ fn test_lease_lock_rank_75_orders_after_session_70() {
 }
 
 #[test]
+fn test_queue_drive_lock_unranked() {
+    let dir = scratch("queue-drive");
+    let host = Host::real();
+    let deadline = Some(host.clock.mono_ns() + 5_000_000_000);
+    let session = dir.join("sessions/0123456789abcdef0123456789abcdef");
+    let drive_path = session.join("queue.lock");
+    let events = dir.join("events/log.lock");
+
+    // Taken after rank 90 without lock.order, and never tracked.
+    let g90 = lock_with(host.fs, &events, LockMode::Exclusive, deadline, host.clock).expect("90x");
+    let drive = try_lock_with(host.fs, &drive_path, LockMode::Exclusive)
+        .expect("unranked after 90")
+        .expect("drive lock is free");
+    assert_eq!(xqua_os::held_ranks(), [90]);
+    drop(g90);
+
+    // Held while the session's rank-70 lock is taken and released.
+    let g70 = lock_with(
+        host.fs,
+        &session.join(".lock"),
+        LockMode::Exclusive,
+        deadline,
+        host.clock,
+    )
+    .expect("70x under the drive lock");
+    assert_eq!(xqua_os::held_ranks(), [70]);
+    drop(g70);
+
+    // Try-only: a second holder is told busy, never blocked.
+    assert!(
+        try_lock_with(host.fs, &drive_path, LockMode::Exclusive)
+            .expect("second try")
+            .is_none()
+    );
+    drop(drive);
+    assert!(xqua_os::held_ranks().is_empty());
+}
+
+#[test]
+fn test_held_ranks_tracks_ranked_only() {
+    let dir = scratch("held-ranks");
+    let host = Host::real();
+    let deadline = Some(host.clock.mono_ns() + 5_000_000_000);
+    assert!(xqua_os::held_ranks().is_empty());
+
+    let g70 = lock_with(
+        host.fs,
+        &dir.join("sessions/0123456789abcdef0123456789abcdef/.lock"),
+        LockMode::Exclusive,
+        deadline,
+        host.clock,
+    )
+    .expect("70x");
+    let scratch_lock = try_lock_with(host.fs, &dir.join("scratch.lock"), LockMode::Exclusive)
+        .expect("unranked")
+        .expect("free");
+    let g75 = lock_with(
+        host.fs,
+        &dir.join("state/leases/0123456789abcdef0123456789abcdef.lock"),
+        LockMode::Exclusive,
+        deadline,
+        host.clock,
+    )
+    .expect("75x");
+    let g80 = lock_file(
+        &dir.join("evidence/log.lock"),
+        LockMode::Shared,
+        None,
+        host.clock,
+    )
+    .expect("80s");
+    assert_eq!(xqua_os::held_ranks(), [70, 75, 80]);
+
+    // A refused acquisition leaves the tracker unchanged.
+    assert!(
+        lock_with(
+            host.fs,
+            &dir.join("state/roots.lock"),
+            LockMode::Shared,
+            deadline,
+            host.clock
+        )
+        .is_err()
+    );
+    assert_eq!(xqua_os::held_ranks(), [70, 75, 80]);
+
+    drop(g75);
+    assert_eq!(xqua_os::held_ranks(), [70, 80]);
+    drop(scratch_lock);
+    assert_eq!(xqua_os::held_ranks(), [70, 80]);
+    drop(g80);
+    drop(g70);
+    assert!(xqua_os::held_ranks().is_empty());
+
+    // Per-thread: another thread sees none of this thread's ranks.
+    let _g70 = lock_with(
+        host.fs,
+        &dir.join("sessions/fedcba9876543210fedcba9876543210/.lock"),
+        LockMode::Exclusive,
+        deadline,
+        host.clock,
+    )
+    .expect("70x again");
+    let other = std::thread::spawn(xqua_os::held_ranks)
+        .join()
+        .expect("thread");
+    assert!(other.is_empty());
+    assert_eq!(xqua_os::held_ranks(), [70]);
+}
+
+#[test]
 fn test_lock_with_no_starvation_under_tight_loop_contention() {
     use std::{
         sync::{

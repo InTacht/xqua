@@ -20,7 +20,7 @@ pub use config::{
 pub use model::{
     BuildConfig, CheckoutKind, CheckoutRecord, DEFAULT_PROVE_ALLOWED_AXIOMS, GateSpec,
     GateTestCachePolicy, Member, MemberStatus, ProveFormalSpec, ProveFuzzEngine, ProveFuzzSpec,
-    ProveSimKind, ProveSimSpec, ProveSpec, ProveTargetKind, RemoteWorkspaceConfig,
+    ProveSimKind, ProveSimSpec, ProveSpec, ProveTargetKind, QueueApprovals, RemoteWorkspaceConfig,
     RustFormalBackend, SigningPolicy, TaskParamSpec, TaskParamType, TaskSpec, TrustedKey,
     Workspace, WorkspaceStatus, WorkspaceTestSpec,
 };

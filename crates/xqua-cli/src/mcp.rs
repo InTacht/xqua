@@ -26,7 +26,7 @@ use xqua_mcp::{
 };
 use xqua_os::{Error, Host, ReadPatchMode, Result};
 use xqua_session::{
-    SessionFiles, SessionId, SessionKind, SessionNamespace, SessionRecord, Sessions,
+    HelpLand, SessionFiles, SessionId, SessionKind, SessionNamespace, SessionRecord, Sessions,
 };
 use xqua_workspace::Workspaces;
 
@@ -38,8 +38,8 @@ use crate::{
     fmt::{self, FmtArgs},
     intel::{self, IntelArgs, IntelCmd},
     prove,
-    run::{self, RunArgs, path_contains},
-    session::{self, LeaseCmd, SessionArgs, SessionCmd},
+    run::{self, path_contains},
+    session::{self, LeaseCmd, QueueCmd, SessionArgs, SessionCmd},
     task::{self, TaskRunRequest},
     workspace::{self, WorkspaceArgs, WorkspaceCmd},
 };
@@ -279,14 +279,29 @@ impl CliMcpHandler {
         Ok(call_cwd)
     }
 
-    /// Apply the pin to a session op: scope `ls`/`new`/`lease_ls`
+    /// Which ready lane heads a `queue_step` may land: any unpinned, the
+    /// pinned namespace's, or none under a session pin.
+    fn help_land(&self) -> HelpLand {
+        match &self.pin {
+            None => HelpLand::Any,
+            Some(McpPin {
+                session: Some(_), ..
+            }) => HelpLand::Off,
+            Some(pin) => HelpLand::Namespace(pin.namespace.clone()),
+        }
+    }
+
+    /// Apply the pin to a session op: scope `ls`/`new`/`lease_ls`/`queue_ls`
     /// namespaces, deny `new`/`fork` under a session pin, and admit the id.
     fn confine(&self, home: &Home, host: &Host<'_>, cmd: &mut SessionCmd) -> Result<()> {
         let Some(pin) = &self.pin else {
             return Ok(());
         };
         let id = match cmd {
-            SessionCmd::Ls { namespace, .. } => return pin.scope(namespace),
+            SessionCmd::Ls { namespace, .. }
+            | SessionCmd::Queue {
+                cmd: QueueCmd::Ls { namespace, .. },
+            } => return pin.scope(namespace),
             SessionCmd::New { namespace, .. } => {
                 pin.deny_new_session()?;
                 return pin.scope(namespace);
@@ -319,6 +334,10 @@ impl CliMcpHandler {
             | SessionCmd::Recover { id, .. }
             | SessionCmd::Lease {
                 cmd: LeaseCmd::Claim { id, .. } | LeaseCmd::Release { id, .. },
+            }
+            | SessionCmd::Queue {
+                cmd:
+                    QueueCmd::Enter { id, .. } | QueueCmd::Step { id, .. } | QueueCmd::Leave { id, .. },
             } => id,
         };
         self.admit(home, host, Some(id.as_str()), &self.base_cwd)
@@ -929,6 +948,32 @@ impl CliMcpHandler {
                     json: true,
                 },
             },
+            "queue_enter" => SessionCmd::Queue {
+                cmd: QueueCmd::Enter {
+                    id: req_str(args, "id", "queue_enter")?,
+                    json: true,
+                },
+            },
+            "queue_step" => SessionCmd::Queue {
+                cmd: QueueCmd::Step {
+                    id: req_str(args, "id", "queue_step")?,
+                    wait: "0s".to_string(),
+                    json: true,
+                },
+            },
+            "queue_leave" => SessionCmd::Queue {
+                cmd: QueueCmd::Leave {
+                    id: req_str(args, "id", "queue_leave")?,
+                    json: true,
+                },
+            },
+            "queue_ls" => SessionCmd::Queue {
+                cmd: QueueCmd::Ls {
+                    repo: lease_repo(args)?,
+                    namespace: opt_str(args, "namespace"),
+                    json: true,
+                },
+            },
             other => {
                 return Err(ToolCallError::InvalidParams(format!(
                     "unknown xqua_session op `{other}`"
@@ -938,7 +983,16 @@ impl CliMcpHandler {
         Ok((|| {
             let home = self.open_home(host)?;
             self.confine(&home, host, &mut cmd)?;
-            let output = session::run(&home, host, &SessionArgs { cmd })?;
+            let step_id = match &cmd {
+                SessionCmd::Queue {
+                    cmd: QueueCmd::Step { id, .. },
+                } => Some(SessionId::parse(id.clone())?),
+                _ => None,
+            };
+            let output = match step_id {
+                Some(id) => session::queue_step(&home, host, &id, None, &self.help_land(), false)?,
+                None => session::run(&home, host, &SessionArgs { cmd })?,
+            };
             Ok(ToolOutcome::Ok { data: output.data })
         })())
     }
@@ -995,22 +1049,7 @@ impl CliMcpHandler {
                         )
                     })?;
 
-                    let run_args = RunArgs {
-                        input: Some(session_id.as_str().to_string()),
-                        cwd: None,
-                        gate: Some(gate),
-                        envs: Vec::new(),
-                        inputs: Vec::new(),
-                        outs: Vec::new(),
-                        no_cache,
-                        sandbox: None,
-                        read_patch: None,
-                        network: false,
-                        no_remote: false,
-                        remote_require: false,
-                        json: true,
-                        command: gate_spec.argv.clone(),
-                    };
+                    let run_args = run::gate_run_args(session_id.as_str(), gate_spec, no_cache);
                     let res = run::run_in_with_daemon(&home, host, &run_args, &call_cwd, false)?;
                     let exit = res.exit_code();
                     let mut data = run::result_value(&res);
@@ -2001,7 +2040,7 @@ fn lease_repo(
     let mut repos = opt_str_vec(args, "repos");
     if repos.len() > 1 {
         return Err(ToolCallError::InvalidParams(
-            "lease ops take at most one `repos` entry".to_string(),
+            "lease and queue ops take at most one `repos` entry".to_string(),
         ));
     }
     Ok(repos.pop())

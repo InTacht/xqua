@@ -11,12 +11,12 @@ use xqua_git::{CheckoutId, Git, GitStore, MAX_RECONCILE_SCAN, RepoId, RepoMeta};
 use xqua_home::Home;
 use xqua_os::{Error, Host, LockMode, Result, lock_with};
 use xqua_record::{
-    Actor, CommandSpec, EventLog, EvidenceBody, EvidenceLog, GateExpectation, RepoSubject, Subject,
-    TrustedPublicKey, VerifiedApprovals,
+    Actor, CarriedGate, CommandSpec, EventLog, EvidenceBody, EvidenceLog, GateExpectation,
+    RepoSubject, Subject, TrustedPublicKey, VerifiedApprovals,
 };
 use xqua_workspace::{
-    CheckoutKind, CheckoutRecord, Member, ScopePolicy, TrustedKey, Workspace, Workspaces,
-    classify_paths,
+    CheckoutKind, CheckoutRecord, Member, QueueApprovals, ScopePolicy, TrustedKey, Workspace,
+    Workspaces, classify_paths,
 };
 
 use crate::{
@@ -276,8 +276,8 @@ impl<'a> Sessions<'a> {
             let mut current = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
             self.refresh_heads(&mut current)?;
             let changed = self.verify_scope(&mut current, &workspace)?;
-            self.verify_leases(&current, &changed)?;
-            self.verify_gates(&current, &workspace, 1)?;
+            self.verify_leases(&current, &changed, false)?;
+            self.verify_gates(&current, &workspace, 1, true)?;
             {
                 let _lock = self.files.lock(&id)?;
                 let mut stored = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
@@ -299,6 +299,11 @@ impl<'a> Sessions<'a> {
     /// time. A commit or tree change after gating returns the session to
     /// `active` with `land.stale_gate` and moves no ref.
     pub fn land(&self, id: &str) -> Result<SessionRecord> {
+        self.land_inner(id, false)
+    }
+
+    /// `via_queue` skips the enqueued guard and refuses a missing registry.
+    pub(crate) fn land_inner(&self, id: &str, via_queue: bool) -> Result<SessionRecord> {
         let id = SessionId::parse(id.to_string())?;
         let record = self.load_sid(&id)?;
         if record.state != SessionState::Gated {
@@ -313,13 +318,13 @@ impl<'a> Sessions<'a> {
         }
         let mut checked = record.clone();
         let (min_approvals, changed) = self.approval_floor(&mut checked, &workspace)?;
-        if let Err(error) = self.verify_gates(&checked, &workspace, min_approvals) {
+        if let Err(error) = self.verify_gates(&checked, &workspace, min_approvals, true) {
             if is_change(&error) {
                 self.detect_change(&id, &record, &error)?;
             }
             return Err(error);
         }
-        self.verify_leases(&checked, &changed)?;
+        self.verify_leases(&checked, &changed, !via_queue)?;
         self.begin("session.land", &record)?;
         let result: Result<()> = (|| {
             self.prologue(&id, SessionState::Landed)?;
@@ -327,8 +332,14 @@ impl<'a> Sessions<'a> {
             let mut current = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
             self.check_gated_heads(&current)?;
             let (min_approvals, changed) = self.approval_floor(&mut current, &workspace)?;
-            self.verify_gates(&current, &workspace, min_approvals)?;
-            self.verify_leases(&current, &changed)?;
+            self.verify_gates(&current, &workspace, min_approvals, true)?;
+            if !via_queue && self.enqueued_anywhere(&current) {
+                let _lock = self.files.lock(&id)?;
+                self.files.remove_pending(&id)?;
+                return Err(crate::lease::enqueued_error(&id));
+            }
+            self.intend_landing(&current, &changed, via_queue)?;
+            self.step("session.land.intent.1")?;
             self.land_repos(&id, current, &workspace)?;
             self.step("session.land.2")?;
             self.epilogue(&id, SessionState::Landed, "session.land")?;
@@ -397,7 +408,7 @@ impl<'a> Sessions<'a> {
         }
         let mut checked = record.clone();
         let (min_approvals, _) = self.approval_floor(&mut checked, &workspace)?;
-        if let Err(error) = self.verify_gates(&checked, &workspace, min_approvals) {
+        if let Err(error) = self.verify_gates(&checked, &workspace, min_approvals, true) {
             if is_change(&error) {
                 self.detect_change(&id, &record, &error)?;
             }
@@ -425,7 +436,7 @@ impl<'a> Sessions<'a> {
             let mut current = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
             self.check_gated_heads_unlanded(&current)?;
             let (min_approvals, _) = self.approval_floor(&mut current, &workspace)?;
-            self.verify_gates(&current, &workspace, min_approvals)?;
+            self.verify_gates(&current, &workspace, min_approvals, true)?;
             let (_updated, reconciled) = self.reconcile_repos(&id, current, &workspace)?;
             self.step("session.reconcile.2")?;
             self.epilogue(&id, SessionState::Landed, "session.reconcile")?;
@@ -482,8 +493,24 @@ impl<'a> Sessions<'a> {
         let result: Result<()> = (|| {
             self.prologue(&id, SessionState::Abandoned)?;
             self.step("session.abandon.1")?;
+            let drive = if self.enqueued_anywhere(&record) {
+                match self.queue_drive(id.as_str())? {
+                    Some(drive) => Some(drive),
+                    None => {
+                        let _lock = self.files.lock(&id)?;
+                        self.files.remove_pending(&id)?;
+                        return Err(Error::operational(
+                            "queue.busy",
+                            format!("session {id} queue drive is held"),
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
             self.seal("abandon", &record, 0, json!({}))?;
             self.cleanup(&record)?;
+            drop(drive);
             self.step("session.abandon.2")?;
             self.epilogue(&id, SessionState::Abandoned, "session.abandon")?;
             Ok(())
@@ -800,6 +827,18 @@ impl<'a> Sessions<'a> {
                     ),
                 ));
             }
+            self.files.write_pending(
+                &id,
+                &Pending {
+                    target: SessionState::Active,
+                    effects: effects_for(SessionState::Active),
+                    started_at: self.now(),
+                },
+            )?;
+            if self.enqueued_anywhere(&stored) {
+                self.files.remove_pending(&id)?;
+                return Err(crate::lease::enqueued_error(&id));
+            }
             for (repo_snap, entries) in &plan {
                 let repo_rec = stored
                     .repos
@@ -839,6 +878,7 @@ impl<'a> Sessions<'a> {
             self.step("session.restore.2")?;
             stored.updated_at = self.now();
             self.files.write(&stored)?;
+            self.files.remove_pending(&id)?;
             Ok(stored)
         })();
 
@@ -860,6 +900,7 @@ impl<'a> Sessions<'a> {
                 Ok(updated)
             }
             Err(error) => {
+                let _ = self.files.remove_pending(&id);
                 if !is_crash(&error) {
                     let _ = self.events().append(
                         "session.restore.failed",
@@ -1032,8 +1073,8 @@ impl<'a> Sessions<'a> {
                     let verified =
                         self.verify_scope(&mut current, &workspace)
                             .and_then(|changed| {
-                                self.verify_gates(&current, &workspace, 1)?;
-                                self.verify_leases(&current, &changed)
+                                self.verify_gates(&current, &workspace, 1, true)?;
+                                self.verify_leases(&current, &changed, false)
                             });
                     let next = match verified {
                         Ok(()) => SessionState::Gated,
@@ -1066,9 +1107,10 @@ impl<'a> Sessions<'a> {
                         }
                         let (min_approvals, changed) =
                             self.approval_floor(&mut current, &workspace)?;
-                        self.verify_gates(&current, &workspace, min_approvals)?;
+                        self.verify_gates(&current, &workspace, min_approvals, true)?;
                         if !is_reconcile {
-                            self.verify_leases(&current, &changed)?;
+                            self.intend_landing(&current, &changed, false)?;
+                            self.step("session.land.intent.1")?;
                         }
                     }
                     if is_reconcile {
@@ -1223,19 +1265,33 @@ impl<'a> Sessions<'a> {
         }
         self.step("session.new.1")?;
         let workspace = request.workspace.clone().unwrap_or_default();
-        let (required_gates, protected_globs, high_risk_globs, signing_required, trusted_keys) =
-            if request.kind == SessionKind::Work {
-                let loaded = self.workspaces().load(&workspace)?;
-                (
-                    loaded.required,
-                    loaded.scope.protected.clone(),
-                    loaded.scope.high_risk.clone(),
-                    loaded.signing.required,
-                    loaded.signing.trusted_keys.clone(),
-                )
-            } else {
-                (Vec::new(), Vec::new(), Vec::new(), false, Vec::new())
-            };
+        let (
+            required_gates,
+            protected_globs,
+            high_risk_globs,
+            signing_required,
+            trusted_keys,
+            queue_approvals,
+        ) = if request.kind == SessionKind::Work {
+            let loaded = self.workspaces().load(&workspace)?;
+            (
+                loaded.required,
+                loaded.scope.protected.clone(),
+                loaded.scope.high_risk.clone(),
+                loaded.signing.required,
+                loaded.signing.trusted_keys.clone(),
+                loaded.queue_approvals,
+            )
+        } else {
+            (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                false,
+                Vec::new(),
+                QueueApprovals::Fresh,
+            )
+        };
         let mut record = SessionRecord {
             schema: 1,
             id: id.as_str().to_string(),
@@ -1255,6 +1311,7 @@ impl<'a> Sessions<'a> {
             reviewed: Vec::new(),
             forked_from: None,
             namespace: request.namespace.clone(),
+            queue_approvals,
         };
         {
             let _lock = self.files.lock(id)?;
@@ -1540,6 +1597,7 @@ impl<'a> Sessions<'a> {
                 worktree: entry.path.clone(),
                 tree,
                 high_risk_paths: Vec::new(),
+                approval_origin: None,
             });
         }
         Ok(repos)
@@ -1668,11 +1726,12 @@ impl<'a> Sessions<'a> {
         Ok((floor, changed))
     }
 
-    fn verify_gates(
+    pub(crate) fn verify_gates(
         &self,
         record: &SessionRecord,
         workspace: &Workspace,
         min_approvals: usize,
+        allow_carry: bool,
     ) -> Result<VerifiedApprovals> {
         // The frozen required set governs landing, not the live xqua.toml: an
         // edit that empties or adds gates after gating is refused.
@@ -1695,6 +1754,22 @@ impl<'a> Sessions<'a> {
                 "the workspace gate signing policy changed after the session was created",
             ));
         }
+        if record.queue_approvals != workspace.queue_approvals {
+            return Err(Error::usage(
+                "land.queue_policy_changed",
+                "the workspace queue approval policy changed after the session was created",
+            ));
+        }
+        let carried = if allow_carry && record.queue_approvals == QueueApprovals::CarryDisjoint {
+            let git = self.git();
+            let mut out = Vec::with_capacity(record.repos.len());
+            for repo in &record.repos {
+                out.push(self.carry_origin(&git, record, repo)?);
+            }
+            out
+        } else {
+            record.repos.iter().map(|_| None).collect()
+        };
         let mut subjects: Vec<Subject> = Vec::new();
         for repo in &record.repos {
             subjects.push(Subject {
@@ -1712,12 +1787,17 @@ impl<'a> Sessions<'a> {
                 .gate(gate_name)
                 .ok_or_else(|| gates_changed(gate_name))?;
             for (index, repo) in record.repos.iter().enumerate() {
+                let carried_gate = carried[index].as_ref().map(|(subject, tree)| CarriedGate {
+                    subject,
+                    commit_tree: tree.as_str(),
+                });
                 expectations.push(GateExpectation {
                     gate_name: gate_name.as_str(),
                     argv_digest: spec.argv_digest.as_str(),
                     commit_tree: repo.tree.as_str(),
                     session: record.id.as_str(),
                     subject: &subjects[index],
+                    carried: carried_gate,
                 });
             }
         }
@@ -1774,6 +1854,54 @@ impl<'a> Sessions<'a> {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Four diffs plus an ancestry check. `None` disables carry for this repo.
+    fn carry_origin(
+        &self,
+        git: &Git<'_>,
+        record: &SessionRecord,
+        repo: &RepoRecord,
+    ) -> Result<Option<(Subject, String)>> {
+        let Some(origin) = &repo.approval_origin else {
+            return Ok(None);
+        };
+        crate::queue::assert_no_ranked_lock();
+        let repo_id = RepoId::parse(repo.repo_id.clone())?;
+        let meta = git.open_meta(&repo_id)?;
+        if !git.is_ancestor(&meta, &origin.base_commit, &repo.base_commit)? {
+            return Ok(None);
+        }
+        let session_paths = git.diff_paths(&meta, &origin.base_commit, &origin.commit)?;
+        let upstream = git.diff_paths(&meta, &origin.base_commit, &repo.base_commit)?;
+        let carried = git.diff_paths(&meta, &origin.commit, &repo.commit)?;
+        let replayed = git.diff_paths(&meta, &repo.base_commit, &repo.commit)?;
+        let session_fold: BTreeSet<String> = session_paths
+            .iter()
+            .map(|path| path.to_ascii_lowercase())
+            .collect();
+        let upstream_fold: BTreeSet<String> = upstream
+            .iter()
+            .map(|path| path.to_ascii_lowercase())
+            .collect();
+        let same = |paths: &[String]| -> BTreeSet<String> { paths.iter().cloned().collect() };
+        if !session_fold.is_disjoint(&upstream_fold)
+            || same(&carried) != same(&upstream)
+            || same(&replayed) != same(&session_paths)
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            Subject {
+                session: record.id.clone(),
+                repos: vec![RepoSubject {
+                    repo_id: repo.repo_id.clone(),
+                    commit: origin.commit.clone(),
+                    tree: origin.tree.clone(),
+                }],
+            },
+            origin.tree.clone(),
+        )))
     }
 
     /// Compare each un-landed worktree HEAD with the commit and tree frozen at
@@ -2074,6 +2202,15 @@ impl<'a> Sessions<'a> {
                     return Err(stale_gate(&repo.worktree));
                 }
             }
+            if repo.approval_origin.is_some() && !git.is_ancestor(&meta, &repo.base_commit, &tip)? {
+                return Err(Error::operational(
+                    "land.base_not_landed",
+                    format!(
+                        "session base {} is not an ancestor of {pin} tip {tip}",
+                        repo.base_commit
+                    ),
+                ));
+            }
             if tip != commit {
                 if !git.is_ancestor(&meta, &tip, &commit)? {
                     return Err(Error::invariant(
@@ -2110,7 +2247,7 @@ impl<'a> Sessions<'a> {
     /// Remove every registration and root for a terminal session. Errors are
     /// collected into a `cleanup_pending` marker instead of being swallowed, so
     /// a later `recover` retries and a terminal state is never reported clean.
-    fn cleanup(&self, record: &SessionRecord) -> Result<()> {
+    pub(crate) fn cleanup(&self, record: &SessionRecord) -> Result<()> {
         let id = SessionId::parse(record.id.clone())?;
         let mut failed: Option<Error> = None;
         match self.cas().lock_roots() {
@@ -2149,7 +2286,7 @@ impl<'a> Sessions<'a> {
             .map(|repo| repo.repo_id.as_str())
             .collect();
         for repo_id in lease_repos {
-            if let Err(error) = self.release_session_leases(&id, repo_id) {
+            if let Err(error) = self.release_session_entries(&id, repo_id) {
                 failed.get_or_insert(error);
             }
         }
@@ -2297,7 +2434,7 @@ impl<'a> Sessions<'a> {
         Ok(())
     }
 
-    fn prologue(&self, id: &SessionId, target: SessionState) -> Result<()> {
+    pub(crate) fn prologue(&self, id: &SessionId, target: SessionState) -> Result<()> {
         self.prologue_with(id, target, effects_for(target))
     }
 
@@ -2320,7 +2457,7 @@ impl<'a> Sessions<'a> {
         )
     }
 
-    fn epilogue(&self, id: &SessionId, target: SessionState, op: &str) -> Result<()> {
+    pub(crate) fn epilogue(&self, id: &SessionId, target: SessionState, op: &str) -> Result<()> {
         let _lock = self.files.lock(id)?;
         let mut record = self.files.read(id)?.ok_or_else(|| not_found(id))?;
         record.state = target;
@@ -2422,11 +2559,11 @@ impl<'a> Sessions<'a> {
         }
     }
 
-    fn git(&self) -> Git<'a> {
+    pub(crate) fn git(&self) -> Git<'a> {
         Git::new(self.home, self.host)
     }
 
-    fn workspaces(&self) -> Workspaces<'a> {
+    pub(crate) fn workspaces(&self) -> Workspaces<'a> {
         Workspaces::new(self.home, self.host)
     }
 
@@ -2583,6 +2720,7 @@ impl<'a> Sessions<'a> {
                 snapshot_id: request.from_snapshot.clone(),
             }),
             namespace: parent.namespace.clone(),
+            queue_approvals: parent.queue_approvals,
         };
         {
             let _lock = self.files.lock(new_id)?;
@@ -2592,6 +2730,17 @@ impl<'a> Sessions<'a> {
         self.step("session.fork.3")?;
 
         record.repos = self.materialize(&alloc)?;
+        for repo in &mut record.repos {
+            if let Some(parent_repo) = parent
+                .repos
+                .iter()
+                .find(|item| item.repo_id == repo.repo_id)
+            {
+                repo.approval_origin = parent_repo.approval_origin.clone();
+                repo.base_commit = parent_repo.base_commit.clone();
+                repo.base_ref = parent_repo.base_ref.clone();
+            }
+        }
 
         let root = RootId::parse(format!("session-{}", new_id.as_str()))?;
         cas.retain(&root, &[])?;

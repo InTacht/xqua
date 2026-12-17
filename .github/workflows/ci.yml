@@ -224,6 +224,7 @@ jobs:
             --test scheduler \
             --test scope_gate \
             --test session_leases \
+            --test session_queue \
             --test session_snapshots \
             --test shared_cache \
             --test shim \

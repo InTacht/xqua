@@ -19,10 +19,10 @@ use xqua_os::{
 };
 use xqua_os_sim::{SimClock, SimFaults, SimFs};
 use xqua_record::{
-    Actor, Approval, ApprovalSignature, CommandSpec, EventLog, Evidence, EvidenceBody, EvidenceLog,
-    Gate, GateExpectation, JOURNAL_POISON, JournalUpgrade, KeyId, KeyStore, Receipts, RepoSubject,
-    Subject, TrustedPublicKey, VerificationSummary, VerifiedApprovals, legacy_after_base,
-    verify_approval_signature,
+    Actor, Approval, ApprovalSignature, CarriedGate, CommandSpec, EventLog, Evidence, EvidenceBody,
+    EvidenceLog, Gate, GateExpectation, JOURNAL_POISON, JournalUpgrade, KeyId, KeyStore, Receipts,
+    RepoSubject, Subject, TrustedPublicKey, VerificationSummary, VerifiedApprovals,
+    legacy_after_base, verify_approval_signature,
 };
 
 struct Fixture {
@@ -1225,6 +1225,7 @@ fn test_evidence_duplicate_id_legal() {
         commit_tree: "t1",
         session: "s1",
         subject: &sub,
+        carried: None,
     }];
     let verified = log
         .verify_gate_bindings(&expected)
@@ -1554,6 +1555,7 @@ fn test_verify_gate_bindings_min_counts_distinct_sessions() {
         commit_tree: "t",
         session: "s1",
         subject: &sub,
+        carried: None,
     }];
 
     let mut self_approval = body("approval", "s1");
@@ -1902,6 +1904,7 @@ fn test_verify_gate_bindings_with_signing_and_bipartite() {
         commit_tree: "t",
         session: "s1",
         subject: &sub,
+        carried: None,
     }];
 
     // Unsigned approval passes verify() and non-signing gate bindings, fails signing-required.
@@ -2052,6 +2055,7 @@ fn test_verify_gate_bindings_bipartite_bottleneck() {
         commit_tree: "t",
         session: "s1",
         subject: &sub,
+        carried: None,
     }];
 
     // rev1 -> {k1}, rev2 -> {k1}, rev3 -> {k2, k3}:
@@ -2317,4 +2321,290 @@ fn test_verification_summary_anneal_roundtrip_and_consistency() {
             },
         );
     }
+}
+
+fn carry_subject(commit: &str, tree: &str) -> Subject {
+    Subject {
+        session: "s1".to_string(),
+        repos: vec![RepoSubject {
+            repo_id: "r".to_string(),
+            commit: commit.to_string(),
+            tree: tree.to_string(),
+        }],
+    }
+}
+
+fn append_carry_gate(
+    log: &EvidenceLog,
+    sub: &Subject,
+    tree: &str,
+    digest: &str,
+    exit: i32,
+) -> String {
+    let mut gate = body("gate", "s1");
+    gate.subject = sub.clone();
+    gate.exit = exit;
+    gate.body = json!({
+        "gate_name": "check",
+        "argv_digest": digest,
+        "commit_tree": tree,
+        "input_tree": tree,
+        "exit": exit,
+    });
+    log.append(gate).expect("gate").id
+}
+
+fn append_carry_approval(
+    log: &EvidenceLog,
+    approver: &str,
+    sub: &Subject,
+    gate_id: &str,
+    signature: Option<ApprovalSignature>,
+) {
+    let mut approval = body("approval", approver);
+    approval.subject = sub.clone();
+    approval.body = match signature {
+        Some(sig) => json!({"gate": gate_id, "signature": sig}),
+        None => json!({"gate": gate_id}),
+    };
+    log.append(approval).expect("approval");
+}
+
+/// The rebased subject (`c1`, `t1`) with an optional carried origin.
+fn carry_expectation<'a>(
+    digest: &'a str,
+    current: &'a Subject,
+    origin: Option<(&'a Subject, &'a str)>,
+) -> GateExpectation<'a> {
+    GateExpectation {
+        gate_name: "check",
+        argv_digest: digest,
+        commit_tree: "t1",
+        session: "s1",
+        subject: current,
+        carried: origin.map(|(subject, commit_tree)| CarriedGate {
+            subject,
+            commit_tree,
+        }),
+    }
+}
+
+#[test]
+fn carried_approval_requires_current_gate_record() {
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let log = EvidenceLog::new(&f.home, &host);
+    let digest = "ab".repeat(32);
+    let origin = carry_subject("c0", "t0");
+    let current = carry_subject("c1", "t1");
+    let origin_gate = append_carry_gate(&log, &origin, "t0", &digest, 0);
+    append_carry_approval(&log, "rev1", &origin, &origin_gate, None);
+
+    // Origin approvals never stand in for the current subject's own gate record.
+    let carried = [carry_expectation(&digest, &current, Some((&origin, "t0")))];
+    let err = log
+        .verify_gate_bindings(&carried)
+        .expect_err("no current gate");
+    assert_eq!((err.code.as_str(), err.exit), ("record.gate_missing", 4));
+
+    append_carry_gate(&log, &current, "t1", &digest, 0);
+    assert_eq!(
+        log.verify_gate_bindings(&carried).expect("carried").count(),
+        1
+    );
+
+    // Without carry, or with the wrong origin tree, the origin approval is ignored.
+    for expectation in [
+        carry_expectation(&digest, &current, None),
+        carry_expectation(&digest, &current, Some((&origin, "tx"))),
+    ] {
+        let err = log
+            .verify_gate_bindings(&[expectation])
+            .expect_err("origin approval must not count");
+        assert_eq!(
+            (err.code.as_str(), err.exit),
+            ("record.approval_missing", 4)
+        );
+    }
+
+    // An origin gate under a different argv digest never carries.
+    let other = carry_subject("c9", "t9");
+    let other_digest = "cd".repeat(32);
+    let other_gate = append_carry_gate(&log, &other, "t9", &other_digest, 0);
+    append_carry_approval(&log, "rev9", &other, &other_gate, None);
+    let err = log
+        .verify_gate_bindings(&[carry_expectation(&digest, &current, Some((&other, "t9")))])
+        .expect_err("digest mismatch");
+    assert_eq!(
+        (err.code.as_str(), err.exit),
+        ("record.approval_missing", 4)
+    );
+}
+
+#[test]
+fn carried_approvals_union_distinct_excludes_self() {
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let log = EvidenceLog::new(&f.home, &host);
+    let digest = "ab".repeat(32);
+    let origin = carry_subject("c0", "t0");
+    let current = carry_subject("c1", "t1");
+    let origin_gate = append_carry_gate(&log, &origin, "t0", &digest, 0);
+    let current_gate = append_carry_gate(&log, &current, "t1", &digest, 0);
+    for approver in ["rev1", "s1"] {
+        append_carry_approval(&log, approver, &origin, &origin_gate, None);
+    }
+    for approver in ["rev1", "rev2", "s1"] {
+        append_carry_approval(&log, approver, &current, &current_gate, None);
+    }
+    let carried = [carry_expectation(&digest, &current, Some((&origin, "t0")))];
+
+    // rev1 counts once across both sides; s1 counts on neither.
+    assert_eq!(
+        log.verify_gate_bindings_min(&carried, 2)
+            .expect("rev1 and rev2")
+            .count(),
+        1
+    );
+    let err = log
+        .verify_gate_bindings_min(&carried, 3)
+        .expect_err("only two distinct approvers");
+    assert_eq!(
+        (err.code.as_str(), err.exit),
+        ("record.approvals_insufficient", 4)
+    );
+
+    // A third approver on the origin side alone completes the union.
+    append_carry_approval(&log, "rev3", &origin, &origin_gate, None);
+    assert_eq!(
+        log.verify_gate_bindings_min(&carried, 3)
+            .expect("union of three")
+            .count(),
+        1
+    );
+    let err = log
+        .verify_gate_bindings_min(&[carry_expectation(&digest, &current, None)], 3)
+        .expect_err("current side alone has two");
+    assert_eq!(
+        (err.code.as_str(), err.exit),
+        ("record.approvals_insufficient", 4)
+    );
+}
+
+#[test]
+fn carried_signed_approval_verifies_against_origin_subject() {
+    let digest = "ab".repeat(32);
+    let origin = carry_subject("c0", "t0");
+    let current = carry_subject("c1", "t1");
+
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let log = EvidenceLog::new(&f.home, &host);
+    let store = KeyStore::new(&f.home, &host);
+    let key = store.keygen().expect("key");
+    let trusted = [TrustedPublicKey {
+        id: key.id.clone(),
+        public: key.public.clone(),
+    }];
+    let origin_gate = append_carry_gate(&log, &origin, "t0", &digest, 0);
+    append_carry_gate(&log, &current, "t1", &digest, 0);
+    let sig = store
+        .sign_approval(&key.id, &origin_gate, "rev1", &origin)
+        .expect("sign origin");
+    append_carry_approval(&log, "rev1", &origin, &origin_gate, Some(sig));
+    let carried = [carry_expectation(&digest, &current, Some((&origin, "t0")))];
+    assert_eq!(
+        log.verify_gate_bindings_with_signing(&carried, 1, Some(&trusted))
+            .expect("signed over the origin subject")
+            .count(),
+        1
+    );
+    assert_eq!(log.verify().expect("chain").signatures_verified, 1);
+
+    // A signature over the rebased subject, filed as an origin approval, is invalid.
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let log = EvidenceLog::new(&f.home, &host);
+    let store = KeyStore::new(&f.home, &host);
+    let key = store.keygen().expect("key");
+    let trusted = [TrustedPublicKey {
+        id: key.id.clone(),
+        public: key.public.clone(),
+    }];
+    let origin_gate = append_carry_gate(&log, &origin, "t0", &digest, 0);
+    append_carry_gate(&log, &current, "t1", &digest, 0);
+    let forged = store
+        .sign_approval(&key.id, &origin_gate, "rev1", &current)
+        .expect("sign current");
+    append_carry_approval(&log, "rev1", &origin, &origin_gate, Some(forged));
+    for keys in [None, Some(&trusted[..])] {
+        let err = log
+            .verify_gate_bindings_with_signing(&carried, 1, keys)
+            .expect_err("signature over the wrong subject");
+        assert_eq!(
+            (err.code.as_str(), err.exit),
+            ("record.signature_invalid", 4)
+        );
+    }
+}
+
+#[test]
+fn carried_gate_lookup_scans_every_passing_origin_record() {
+    let f = fixture();
+    let host = Host {
+        fs: &f.fs,
+        clock: &f.clock,
+        fp: &f.faults,
+    };
+    let log = EvidenceLog::new(&f.home, &host);
+    let digest = "ab".repeat(32);
+    let origin = carry_subject("c0", "t0");
+    let current = carry_subject("c1", "t1");
+    let failed = append_carry_gate(&log, &origin, "t0", &digest, 1);
+    let first = append_carry_gate(&log, &origin, "t0", &digest, 0);
+    let second = append_carry_gate(&log, &origin, "t0", &digest, 0);
+    assert_ne!(first, second);
+    append_carry_gate(&log, &current, "t1", &digest, 0);
+    append_carry_approval(&log, "rev2", &origin, &failed, None);
+    append_carry_approval(&log, "rev1", &origin, &second, None);
+    let carried = [carry_expectation(&digest, &current, Some((&origin, "t0")))];
+
+    // The approval binds the second passing origin gate, not the first.
+    assert_eq!(
+        log.verify_gate_bindings(&carried)
+            .expect("second origin gate")
+            .count(),
+        1
+    );
+    // An approval of a failed origin gate never counts.
+    let err = log
+        .verify_gate_bindings_min(&carried, 2)
+        .expect_err("failed gate approval");
+    assert_eq!(
+        (err.code.as_str(), err.exit),
+        ("record.approvals_insufficient", 4)
+    );
+    append_carry_approval(&log, "rev3", &origin, &first, None);
+    assert_eq!(
+        log.verify_gate_bindings_min(&carried, 2)
+            .expect("both passing origin gates")
+            .count(),
+        1
+    );
 }

@@ -10,6 +10,7 @@
 mod gate;
 mod lease;
 mod model;
+mod queue;
 mod record;
 mod session;
 mod snapshot;
@@ -22,13 +23,18 @@ pub use lease::{
     MAX_LEASES_PER_SESSION_REPO, MAX_PATHS_PER_CLAIM,
 };
 pub use model::{
-    Alloc, AllocEntry, BuildStats, DEFAULT_NAMESPACE, Effect, EventStats, EvidenceId,
-    EvidenceStats, ForkOrigin, ForkRequest, Pending, ReconcileMode, RepoReconcile, RepoRecord,
-    RepoSnapshot, SessionId, SessionKind, SessionNamespace, SessionRecord, SessionSnapshot,
-    SessionState, SessionStats, SessionStatsSummary, SnapshotId, SnapshotStats, TestStats,
-    effects_for, validate_slug,
+    Alloc, AllocEntry, ApprovalOrigin, BuildStats, DEFAULT_NAMESPACE, Effect, EventStats,
+    EvidenceId, EvidenceStats, ForkOrigin, ForkRequest, Pending, ReconcileMode, RepoReconcile,
+    RepoRecord, RepoSnapshot, SessionId, SessionKind, SessionNamespace, SessionRecord,
+    SessionSnapshot, SessionState, SessionStats, SessionStatsSummary, SnapshotId, SnapshotStats,
+    TestStats, effects_for, validate_slug,
+};
+pub use queue::{
+    GateFailure, HelpLand, MAX_EJECT_REASON_BYTES, MAX_INTENT_BYTES, MAX_QUEUE_PER_REPO,
+    MAX_SPECULATIVE_DEPTH, QueueDrive, QueueEntry, QueueFilter, QueuePhase, QueueStep, QueueView,
 };
 pub use record::SessionFiles;
 pub use session::{NewSession, Recovery, RepoStatus, SessionStatus, SessionSummary, Sessions};
 /// The crate's stable failure codes are constructed with [`xqua_os::Error`].
 pub use xqua_os::{Error, Result};
+pub use xqua_workspace::QueueApprovals;

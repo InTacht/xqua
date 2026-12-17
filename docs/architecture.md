@@ -228,7 +228,7 @@ Contended blocking waits (`lock_with`) block in the kernel (on a duplicate file 
 | `50` | `cas/locks/<k[0..2]>/<k>` | CAS blob or tree publish/verify lock |
 | `60` | `cas/packs/<pack_id>.lock` | CAS record pack append/truncate/quarantine |
 | `70` | `sessions/<id>/.lock` | Single session record and `pending.json` transitions |
-| `75` | `state/leases/<repo_id>.lock` | Per-repo session path-lease registry (`state/leases/<repo_id>.json`) claim, release, reap, and cleanup release-all. At most one rank-75 lock is held at a time |
+| `75` | `state/leases/<repo_id>.lock` | Per-repo session registry (`state/leases/<repo_id>.json`): path-lease claim, release, reap, and cleanup release-all, merge-queue lane writes, and landing intents. At most one rank-75 lock is held at a time |
 | `80` | `evidence/log.lock` | Evidence chain coordination and migration/repair |
 | `90` | `events/log.lock` | Journal segment append, tail truncation, and migration/repair |
 
@@ -243,9 +243,11 @@ Additional rules:
   - `xqua prove` corpus/formal root commit: `(18x, 50, 60)` -> `(18x, 20x)` -> release `18x` -> seal `(80, 90)`
   - Bridge workspace materialize and exec: `(17x -> 50 -> 60)` for CAS blob and tree writes, then `(17x -> 20x)` for `Cas::retain_trees` under GC root `bridge-ws-<ws_key>`. Spawned target processes start with an empty rank stack and do not inherit the rank-17 fd. `xqua clean --all` drops each rank-17 guard before `cas.release` and before the next workspace.
   - Session lease claim and release: `(70x, 75x)` for one repo, release both, then `(90)` for the `session.lease.*` event. `cleanup` release-all takes `(75x)` alone per repo in ascending `repo_id`, only when the registry exists and holds an entry of that session. Gate, land, and recover read the registry lock-free, so rank `75` is never held across `xqua-git`.
+  - Session merge queue: `queue enter` takes `(70x, 80s)` for the origin evidence read, then `(70x, 75x)`, releases both, then `(90)`. Each `queue step` registry write is a short `(75x)` section. A land writes its intent under `(75x)` per repo in ascending `repo_id` after its `prologue`, then drops `75` before `update_ref`. No ranked lock is held across `xqua-git`, a gate run, or an event append; `queue.rs` debug-asserts `xqua_os::held_ranks()` is empty before each.
   - Journal commit (`Journal::commit`) and readers: take no ranked lock.
 - **Unranked try-only locks**:
   - Shared-store unit claim locks (`build/shared/claims/<pre>.lock`): unranked, `try_lock` only, inherited by the unit's supervisor process group.
+  - Queue drive lock (`sessions/<id>/queue.lock`): unranked, `try_lock` only. It is the only lock held across a queue rebase or gate run, and a busy drive is `queue.busy`.
   - Daemon locks (`run/xquad.instance.lock` and `run/xquad.lock`): unranked, `try_lock` only, always taken in `(instance, liveness)` order by `xquad`. Probes take only `run/xquad.lock` shared with a single `try_lock`.
   - Bridge daemon locks (`run/bridge.instance.lock` and `run/bridge.lock`): unranked, `try_lock` only, taken in `(instance, liveness)` order by `xqua server --bridge`. A second daemon exits while the instance lock is held. Bootstrap reads `<home>/run/bridge.state.json` (`0600`) when that lock is already live.
 

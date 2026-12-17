@@ -129,6 +129,31 @@ pub fn run(home: &Home, host: &Host<'_>, args: &RunArgs) -> Result<RunResult> {
     run_in_with_daemon(home, host, args, &cwd, true)
 }
 
+/// The `xqua run --in <session> --gate <name> --json` arguments for a declared
+/// gate. JSON mode routes child stdout to stderr.
+pub(crate) fn gate_run_args(
+    session: &str,
+    gate: &xqua_workspace::GateSpec,
+    no_cache: bool,
+) -> RunArgs {
+    RunArgs {
+        input: Some(session.to_string()),
+        cwd: None,
+        gate: Some(gate.name.clone()),
+        envs: Vec::new(),
+        inputs: Vec::new(),
+        outs: Vec::new(),
+        no_cache,
+        sandbox: None,
+        read_patch: None,
+        network: false,
+        no_remote: false,
+        remote_require: false,
+        json: true,
+        command: gate.argv.clone(),
+    }
+}
+
 /// Run `xqua run` with an explicit caller working directory and daemon auto-start policy.
 pub fn run_in_with_daemon(
     home: &Home,

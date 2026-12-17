@@ -14,13 +14,16 @@ use xqua_os::{
     Error, FileMode, Host, LockHandle, LockMode, Result, atomic_write, lock_with, try_lock_with,
 };
 use xqua_record::RepoSubject;
-use xqua_workspace::{TrustedKey, validate_glob};
+use xqua_workspace::{QueueApprovals, TrustedKey, validate_glob};
 
 use crate::model::{
-    Alloc, AllocEntry, Effect, ForkOrigin, Pending, RepoRecord, RepoSnapshot, SessionId,
-    SessionKind, SessionNamespace, SessionRecord, SessionSnapshot, SessionState, SnapshotId,
-    validate_snapshot_label,
+    Alloc, AllocEntry, ApprovalOrigin, Effect, ForkOrigin, Pending, RepoRecord, RepoSnapshot,
+    SessionId, SessionKind, SessionNamespace, SessionRecord, SessionSnapshot, SessionState,
+    SnapshotId, validate_snapshot_label,
 };
+
+const QUEUE_FRESH: &str = "fresh";
+const QUEUE_CARRY_DISJOINT: &str = "carry-disjoint";
 
 /// File operations for one home's sessions.
 pub struct SessionFiles<'a> {
@@ -494,6 +497,9 @@ fn render_record(record: &SessionRecord) -> String {
     if record.signing_required {
         doc["signing_required"] = value(true);
     }
+    if record.queue_approvals == QueueApprovals::CarryDisjoint {
+        doc["queue_approvals"] = value(QUEUE_CARRY_DISJOINT);
+    }
     doc["landed_repos"] = Item::Value(Value::Array(string_array(&record.landed_repos)));
     if let Some(forked) = &record.forked_from {
         let mut table = Table::new();
@@ -533,6 +539,11 @@ fn render_record(record: &SessionRecord) -> String {
         table["worktree"] = value(&repo.worktree);
         table["tree"] = value(&repo.tree);
         table["high_risk_paths"] = Item::Value(Value::Array(string_array(&repo.high_risk_paths)));
+        if let Some(origin) = &repo.approval_origin {
+            table["origin_base"] = value(&origin.base_commit);
+            table["origin_commit"] = value(&origin.commit);
+            table["origin_tree"] = value(&origin.tree);
+        }
         repos.push(table);
     }
     doc["repos"] = Item::ArrayOfTables(repos);
@@ -621,6 +632,19 @@ fn parse_record(bytes: &[u8]) -> Result<SessionRecord> {
                 .map_err(|error| Error::invariant("session.record_corrupt", error.message))?
         }
     };
+    let queue_approvals = match doc.get("queue_approvals") {
+        None => QueueApprovals::Fresh,
+        Some(item) => match item.as_str() {
+            Some(QUEUE_FRESH) => QueueApprovals::Fresh,
+            Some(QUEUE_CARRY_DISJOINT) => QueueApprovals::CarryDisjoint,
+            _ => {
+                return Err(Error::invariant(
+                    "session.record_corrupt",
+                    "queue_approvals must be \"fresh\" or \"carry-disjoint\"",
+                ));
+            }
+        },
+    };
     let id = doc_string(&doc, "id")?;
     SessionId::parse(id.clone())?;
     Ok(SessionRecord {
@@ -642,6 +666,7 @@ fn parse_record(bytes: &[u8]) -> Result<SessionRecord> {
         reviewed,
         forked_from,
         namespace,
+        queue_approvals,
     })
 }
 
@@ -827,7 +852,33 @@ fn repo_from_table(table: &Table) -> Result<RepoRecord> {
             Some(item) => strings(item, "high_risk_paths")?,
             None => Vec::new(),
         },
+        approval_origin: parse_origin(table)?,
     })
+}
+
+fn parse_origin(table: &Table) -> Result<Option<ApprovalOrigin>> {
+    let keys = ["origin_base", "origin_commit", "origin_tree"];
+    let present = keys.iter().filter(|key| table.contains_key(key)).count();
+    if present == 0 {
+        return Ok(None);
+    }
+    if present != keys.len() {
+        return Err(Error::invariant(
+            "session.record_corrupt",
+            "origin_base, origin_commit, and origin_tree are all present or all absent",
+        ));
+    }
+    let oid = |name: &str| -> Result<String> {
+        let text = table_string(table, name)?;
+        validate_oid(&text)
+            .map_err(|error| Error::invariant("session.record_corrupt", error.message))?;
+        Ok(text)
+    };
+    Ok(Some(ApprovalOrigin {
+        base_commit: oid("origin_base")?,
+        commit: oid("origin_commit")?,
+        tree: oid("origin_tree")?,
+    }))
 }
 
 fn parse_pending(bytes: &[u8]) -> Result<Pending> {
@@ -1124,9 +1175,67 @@ fn table_string(table: &Table, name: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use xqua_cas::hash::{hex_encode, pubkey_id};
+    use xqua_workspace::QueueApprovals;
 
     use super::{parse_alloc, parse_record, render_record};
-    use crate::model::{ForkOrigin, SessionKind, SessionNamespace, SessionRecord, SessionState};
+    use crate::model::{
+        ApprovalOrigin, ForkOrigin, SessionKind, SessionNamespace, SessionRecord, SessionState,
+    };
+
+    #[test]
+    fn record_queue_approvals_and_origin_roundtrip_partial_origin_corrupt() {
+        let legacy = parse_record(base_toml("").as_bytes()).expect("legacy record");
+        assert_eq!(legacy.queue_approvals, QueueApprovals::Fresh);
+        let rendered = render_record(&legacy);
+        assert!(!rendered.contains("queue_approvals") && !rendered.contains("origin_"));
+
+        let explicit = parse_record(base_toml("queue_approvals = \"fresh\"\n").as_bytes())
+            .expect("explicit fresh");
+        assert_eq!(explicit, legacy);
+
+        let (commit, tree, base) = ("1".repeat(40), "2".repeat(40), "3".repeat(40));
+        let repo = |extra: &str| {
+            format!(
+                "[[repos]]\nrepo_id = \"{}\"\ncheckout_id = \"{}\"\nbase_ref = \"main\"\n\
+                 base_commit = \"{base}\"\ncommit = \"{commit}\"\nbranch = \"b\"\n\
+                 worktree = \"/w\"\ntree = \"{tree}\"\n{extra}",
+                "c".repeat(32),
+                "d".repeat(32)
+            )
+        };
+        let mut carried = parse_record(
+            base_toml(&format!(
+                "queue_approvals = \"carry-disjoint\"\n{}",
+                repo("")
+            ))
+            .as_bytes(),
+        )
+        .expect("carry record");
+        assert_eq!(carried.queue_approvals, QueueApprovals::CarryDisjoint);
+        assert!(carried.repos[0].approval_origin.is_none());
+        carried.repos[0].approval_origin = Some(ApprovalOrigin {
+            base_commit: base.clone(),
+            commit: commit.clone(),
+            tree: tree.clone(),
+        });
+        let rendered = render_record(&carried);
+        assert!(rendered.contains("queue_approvals = \"carry-disjoint\""));
+        assert!(rendered.contains("origin_tree"));
+        assert_eq!(parse_record(rendered.as_bytes()).expect("reparse"), carried);
+
+        for bad in [
+            "queue_approvals = \"carry\"\n".to_string(),
+            "queue_approvals = 1\n".to_string(),
+            repo(&format!("origin_base = \"{base}\"\n")),
+            repo(&format!(
+                "origin_base = \"{base}\"\norigin_commit = \"{commit}\"\norigin_tree = \"nope\"\n"
+            )),
+        ] {
+            let err = parse_record(base_toml(&bad).as_bytes()).expect_err("corrupt");
+            assert_eq!(err.code, "session.record_corrupt", "{bad}");
+            assert_eq!(err.exit, 4);
+        }
+    }
 
     #[test]
     fn record_namespace_default_omitted_and_corrupt_fails_closed() {
@@ -1208,6 +1317,7 @@ mod tests {
             reviewed: Vec::new(),
             forked_from: None,
             namespace: SessionNamespace::default_ns(),
+            queue_approvals: QueueApprovals::Fresh,
         };
         let rendered = render_record(&record);
         assert!(rendered.contains("signing_required = true"));

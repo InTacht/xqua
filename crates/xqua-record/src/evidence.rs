@@ -397,6 +397,19 @@ pub struct GateExpectation<'a> {
     pub session: &'a str,
     /// Exact subject approved.
     pub subject: &'a Subject,
+    /// An earlier subject whose approvals also count, when the caller has
+    /// proved the current subject carries its reviewed content unchanged.
+    pub carried: Option<CarriedGate<'a>>,
+}
+
+/// The origin side of a carried approval: a passing gate record by the same
+/// session for the same gate name and argv digest, at this subject and tree.
+#[derive(Clone, Copy, Debug)]
+pub struct CarriedGate<'a> {
+    /// The subject the origin gate and its approvals were recorded over.
+    pub subject: &'a Subject,
+    /// The origin repository's HEAD tree.
+    pub commit_tree: &'a str,
 }
 
 /// Verify report for the evidence chain.
@@ -1303,13 +1316,31 @@ impl<'a> EvidenceLog<'a> {
                     ),
                 ));
             };
+            let origin = expectation.carried.map(|carried| GateExpectation {
+                subject: carried.subject,
+                commit_tree: carried.commit_tree,
+                carried: None,
+                ..*expectation
+            });
+            let origin_gates: Vec<&Evidence> = match &origin {
+                Some(origin) => records
+                    .iter()
+                    .filter(|record| gate_matches(record, origin))
+                    .collect(),
+                None => Vec::new(),
+            };
+            let counts = |record: &&Evidence| {
+                approval_matches(record, gate, expectation)
+                    || origin.as_ref().is_some_and(|origin| {
+                        origin_gates
+                            .iter()
+                            .any(|origin_gate| approval_matches(record, origin_gate, origin))
+                    })
+            };
             match trusted_keys {
                 None => {
                     let mut approvers = BTreeSet::new();
-                    for record in records
-                        .iter()
-                        .filter(|record| approval_matches(record, gate, expectation))
-                    {
+                    for record in records.iter().filter(counts) {
                         if let Some((gate_id, sig)) = parse_record_signature(record)? {
                             verify_approval_signature(
                                 &gate_id,
@@ -1345,10 +1376,7 @@ impl<'a> EvidenceLog<'a> {
                     let mut distinct_sessions = BTreeSet::new();
                     let mut distinct_key_ids = BTreeSet::new();
 
-                    for record in records
-                        .iter()
-                        .filter(|record| approval_matches(record, gate, expectation))
-                    {
+                    for record in records.iter().filter(counts) {
                         total_matches += 1;
                         let Some((gate_id, sig)) = parse_record_signature(record)? else {
                             saw_unsigned = true;

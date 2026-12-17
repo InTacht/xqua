@@ -1,0 +1,806 @@
+//! `xqua session queue enter|step|leave|ls`: gate runs inside `step`, FIFO
+//! landing, `--wait`, and post-rebase freshness of warm intel and test
+//! records (I7).
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+use serde_json::{Value, json};
+
+const BIN: &str = env!("CARGO_BIN_EXE_xqua");
+
+fn git(cwd: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Tester")
+        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+        .env("GIT_COMMITTER_NAME", "Tester")
+        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap_or_else(|error| panic!("run git in {}: {error}", cwd.display()));
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn xqua(home: &Path, cwd: &Path, args: &[&str]) -> Output {
+    Command::new(BIN)
+        .current_dir(cwd)
+        .env("XQUA_HOME", home)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("CI")
+        .env_remove("XQUA_NO_DAEMON")
+        .env_remove("XQUA_IN_ACTION")
+        .env_remove("XQUA_ACTION_KEY")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env_remove("RUSTC")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_JOBS")
+        .args(args)
+        .output()
+        .expect("run xqua")
+}
+
+fn envelope(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "stdout was not JSON ({error}): {} / stderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+fn ok_json(home: &Path, cwd: &Path, args: &[&str]) -> Value {
+    let output = xqua(home, cwd, args);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "xqua {args:?} failed: {} / {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    envelope(&output)["data"].clone()
+}
+
+fn err_json(home: &Path, cwd: &Path, args: &[&str], exit: i32, code: &str) -> Value {
+    let output = xqua(home, cwd, args);
+    let value = envelope(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(exit),
+        "xqua {args:?}: {value} / {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(value["error"]["code"], code, "xqua {args:?}: {value}");
+    value
+}
+
+struct World {
+    home: PathBuf,
+    workspace: PathBuf,
+    repo_id: String,
+    gate_argv: Vec<String>,
+}
+
+/// One repo seeded with `files`, a workspace `w` whose single required gate
+/// `check` runs `gate_argv`, plus `extra_toml` appended to `xqua.toml`.
+fn init_world(
+    tag: &str,
+    files: &[(&str, &str)],
+    gate_argv: &[&str],
+    extra_toml: &str,
+    daemon: bool,
+) -> World {
+    let root = xqua_test_support::scratch(tag);
+    let home = root.join("home");
+    let repo = root.join("repo");
+    let workspace = root.join("ws");
+    fs::create_dir_all(&home).expect("home");
+    if !daemon {
+        fs::write(home.join("config.toml"), "[daemon]\nenabled = false\n").expect("config");
+    }
+    fs::create_dir_all(&repo).expect("repo");
+    fs::create_dir_all(&workspace).expect("workspace");
+    for (path, body) in files {
+        let full = repo.join(path);
+        fs::create_dir_all(full.parent().expect("parent")).expect("parent");
+        fs::write(&full, body).expect("file");
+    }
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-m", "init"]);
+    ok_json(
+        &home,
+        &workspace,
+        &[
+            "workspace",
+            "init",
+            workspace.to_str().expect("utf8"),
+            "--name",
+            "w",
+            "--json",
+        ],
+    );
+    ok_json(
+        &home,
+        &workspace,
+        &[
+            "workspace",
+            "add",
+            repo.to_str().expect("utf8"),
+            "--pin",
+            "main",
+            "--json",
+        ],
+    );
+    let repo_id = fs::read_to_string(workspace.join("xqua.toml"))
+        .expect("toml")
+        .split("repo = \"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("member repo id")
+        .to_string();
+    let argv = serde_json::to_string(gate_argv).expect("argv");
+    fs::write(
+        workspace.join("xqua.toml"),
+        format!(
+            "[workspace]\nschema = 1\nname = \"w\"\n\
+             members = [{{ repo = \"{repo_id}\", pin = \"main\" }}]\n\n\
+             [sessions]\nlanding = \"gated\"\n\n\
+             [gates]\nrequired = [\"check\"]\n\
+             [[gates.checks]]\nname = \"check\"\nargv = {argv}\n{extra_toml}"
+        ),
+    )
+    .expect("rewrite toml");
+    World {
+        home,
+        workspace,
+        repo_id,
+        gate_argv: gate_argv.iter().map(|arg| arg.to_string()).collect(),
+    }
+}
+
+/// An opened work session: `(id, worktree)`.
+fn new_work(world: &World, slug: &str, namespace: &str) -> (String, PathBuf) {
+    let created = ok_json(
+        &world.home,
+        &world.workspace,
+        &[
+            "session",
+            "new",
+            "--workspace",
+            "w",
+            "--slug",
+            slug,
+            "--namespace",
+            namespace,
+            "--json",
+        ],
+    );
+    let id = created["id"].as_str().expect("id").to_string();
+    let worktree = PathBuf::from(created["repos"][0]["worktree"].as_str().expect("worktree"));
+    ok_json(&world.home, &worktree, &["session", "open", &id, "--json"]);
+    (id, worktree)
+}
+
+fn edit_commit(worktree: &Path, edits: &[(&str, &str)]) -> String {
+    for (path, body) in edits {
+        let full = worktree.join(path);
+        fs::create_dir_all(full.parent().expect("parent")).expect("parent");
+        fs::write(full, body).expect("edit");
+        git(worktree, &["add", "--", path]);
+    }
+    git(worktree, &["commit", "-m", "edit"]);
+    git(worktree, &["rev-parse", "HEAD"])
+}
+
+fn run_gate(world: &World, id: &str, worktree: &Path) {
+    let mut args = vec!["run", "--in", id, "--gate", "check", "--json", "--"];
+    args.extend(world.gate_argv.iter().map(String::as_str));
+    ok_json(&world.home, worktree, &args);
+}
+
+/// Approve the latest gate record of `work_id` from a fresh review session.
+fn approve_latest(world: &World, work_id: &str, worktree: &Path, slug: &str) {
+    let head = git(worktree, &["rev-parse", "HEAD"]);
+    let review = ok_json(
+        &world.home,
+        &world.workspace,
+        &[
+            "session",
+            "new",
+            "--kind",
+            "review",
+            "--workspace",
+            "w",
+            "--slug",
+            slug,
+            "--base",
+            &format!("commit:{head}"),
+            "--json",
+        ],
+    );
+    let listed = ok_json(
+        &world.home,
+        &world.workspace,
+        &[
+            "evidence",
+            "ls",
+            "--session",
+            work_id,
+            "--kind",
+            "gate",
+            "--json",
+        ],
+    );
+    let gate_id = listed["records"]
+        .as_array()
+        .and_then(|records| records.last())
+        .and_then(|row| row["id"].as_str())
+        .expect("gate id")
+        .to_string();
+    ok_json(
+        &world.home,
+        &world.workspace,
+        &[
+            "evidence",
+            "approve",
+            &gate_id,
+            "--session",
+            review["id"].as_str().expect("review id"),
+            "--json",
+        ],
+    );
+}
+
+/// A Gated session whose single commit applies `edits`: `(id, worktree, head)`.
+fn gated_work(
+    world: &World,
+    slug: &str,
+    namespace: &str,
+    edits: &[(&str, &str)],
+) -> (String, PathBuf, String) {
+    let (id, worktree) = new_work(world, slug, namespace);
+    let head = edit_commit(&worktree, edits);
+    run_gate(world, &id, &worktree);
+    approve_latest(world, &id, &worktree, &format!("{slug}-rev"));
+    let gated = ok_json(&world.home, &worktree, &["session", "gate", &id, "--json"]);
+    assert_eq!(gated["state"], "gated", "{gated}");
+    (id, worktree, head)
+}
+
+fn bare_main(world: &World) -> String {
+    let bare = world
+        .home
+        .join("git")
+        .join(format!("{}.git", world.repo_id));
+    git(&bare, &["rev-parse", "refs/heads/main"])
+}
+
+fn queue(world: &World, args: &[&str]) -> Value {
+    let mut full = vec!["session", "queue"];
+    full.extend_from_slice(args);
+    full.push("--json");
+    ok_json(&world.home, &world.workspace, &full)
+}
+
+fn queue_entries(world: &World, extra: &[&str]) -> Vec<Value> {
+    let mut args = vec!["ls"];
+    args.extend_from_slice(extra);
+    queue(world, &args)["queue"]
+        .as_array()
+        .expect("queue")
+        .clone()
+}
+
+fn state_of(world: &World, id: &str) -> Value {
+    ok_json(
+        &world.home,
+        &world.workspace,
+        &["session", "status", id, "--json"],
+    )
+}
+
+const TEXT_FILES: &[(&str, &str)] = &[("a.txt", "0\n"), ("b.txt", "0\n"), ("c.txt", "0\n")];
+
+#[test]
+fn cli_session_queue_enter_step_ls_leave_json() {
+    let world = init_world("queue-cli", TEXT_FILES, &["true"], "", false);
+    let (home, ws) = (&world.home, &world.workspace);
+    let (id, _worktree, head) = gated_work(&world, "s", "swarm", &[("a.txt", "A\n")]);
+    let before = state_of(&world, &id);
+    assert_eq!(before["queue"], Value::Null, "{before}");
+    assert!(
+        !home.join("state/leases").exists(),
+        "status of a never-queued session creates no queue state"
+    );
+
+    let entered = queue(&world, &["enter", &id]);
+    assert_eq!(entered["session"], id.as_str());
+    assert_eq!(entered["namespace"], "swarm");
+    assert_eq!(entered["repo_id"], world.repo_id.as_str());
+    assert_eq!(entered["pin"], "main");
+    assert_eq!(entered["position"], 0);
+    assert_eq!(entered["phase"], "waiting");
+    let seq = entered["seq"].as_u64().expect("seq");
+    let again = queue(&world, &["enter", &id]);
+    assert_eq!(again["seq"], seq, "a live entry re-enters idempotently");
+
+    let listed = queue_entries(&world, &[]);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["session"], id.as_str());
+    assert_eq!(listed[0]["slug"], "s");
+    assert_eq!(listed[0]["stale"], false);
+    assert_eq!(queue_entries(&world, &["--namespace", "swarm"]).len(), 1);
+    assert_eq!(queue_entries(&world, &["--namespace", "default"]).len(), 0);
+    assert_eq!(queue_entries(&world, &["--repo", &world.repo_id]).len(), 1);
+    err_json(
+        home,
+        ws,
+        &["session", "queue", "ls", "--namespace", "Bad_NS", "--json"],
+        1,
+        "session.bad_namespace",
+    );
+    let status = state_of(&world, &id);
+    assert_eq!(status["queue"]["phase"], "waiting", "{status}");
+    assert_eq!(status["queue"]["seq"], seq);
+
+    err_json(
+        home,
+        ws,
+        &["session", "land", &id, "--json"],
+        2,
+        "queue.enqueued",
+    );
+    assert_ne!(bare_main(&world), head, "plain land moved no ref");
+
+    let left = queue(&world, &["leave", &id]);
+    assert_eq!(left["session"], id.as_str());
+    assert!(queue_entries(&world, &[]).is_empty());
+    assert_eq!(state_of(&world, &id)["queue"], Value::Null);
+    err_json(
+        home,
+        ws,
+        &["session", "queue", "step", &id, "--json"],
+        1,
+        "queue.not_enqueued",
+    );
+
+    let (active, _) = new_work(&world, "active", "default");
+    err_json(
+        home,
+        ws,
+        &["session", "queue", "enter", &active, "--json"],
+        1,
+        "queue.bad_state",
+    );
+    err_json(
+        home,
+        ws,
+        &["session", "queue", "enter", "nothex", "--json"],
+        1,
+        "session.bad_id",
+    );
+
+    queue(&world, &["enter", &id]);
+    let landed = queue(&world, &["step", &id]);
+    assert_eq!(landed["step"], "landed", "{landed}");
+    assert_eq!(
+        landed["landed_commit"],
+        head.as_str(),
+        "a head at the tip lands without a rebase; cleanup removes the worktree"
+    );
+    assert_eq!(landed["session"], id.as_str());
+    assert_eq!(landed["repo_id"], world.repo_id.as_str());
+    assert_eq!(landed["pin"], "main");
+    assert_eq!(landed["carry"], false);
+    assert_eq!(bare_main(&world), head);
+    assert_eq!(state_of(&world, &id)["record"]["state"], "landed");
+    assert!(queue_entries(&world, &[]).is_empty());
+}
+
+#[test]
+fn cli_queue_step_runs_required_gates_and_lands() {
+    let world = init_world(
+        "queue-gates",
+        TEXT_FILES,
+        &["sh", "-c", "! { grep -q A a.txt && grep -q C c.txt; }"],
+        "",
+        false,
+    );
+    let (home, ws) = (&world.home, &world.workspace);
+    let (a, _, a_head) = gated_work(&world, "a", "default", &[("a.txt", "A\n")]);
+    let (b, b_wt, b_head) = gated_work(&world, "b", "default", &[("b.txt", "B\n")]);
+    let (c, _, _) = gated_work(&world, "c", "default", &[("c.txt", "C\n")]);
+    for (id, position) in [(&a, 0), (&b, 1), (&c, 2)] {
+        assert_eq!(queue(&world, &["enter", id])["position"], position);
+    }
+
+    let waiting = queue(&world, &["step", &b]);
+    assert_eq!(waiting["step"], "waiting", "{waiting}");
+    assert_eq!(waiting["ahead"], a.as_str());
+    assert_eq!(waiting["position"], 1);
+
+    let landed = queue(&world, &["step", &a]);
+    assert_eq!(landed["step"], "landed", "{landed}");
+    assert_eq!(landed["landed_commit"], a_head.as_str());
+    assert_eq!(bare_main(&world), a_head);
+
+    let parked = queue(&world, &["step", &b]);
+    let rebased = git(&b_wt, &["rev-parse", "HEAD"]);
+    assert_ne!(rebased, b_head, "the queue rebased b onto a");
+    assert_eq!(git(&b_wt, &["rev-parse", "HEAD^"]), a_head);
+    assert_eq!(
+        parked["step"], "awaiting_approval",
+        "fresh policy parks the rebased subject: {parked}"
+    );
+    assert_eq!(parked["phase"], "approval");
+    assert_eq!(parked["head"], rebased.as_str());
+    assert_eq!(parked["spec_base"], a_head.as_str());
+    assert_eq!(parked["position"], 0);
+    assert_eq!(parked["carry"], false);
+    assert_eq!(state_of(&world, &b)["record"]["state"], "active");
+    let gates = ok_json(
+        home,
+        ws,
+        &[
+            "evidence",
+            "ls",
+            "--session",
+            &b,
+            "--kind",
+            "gate",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        gates["records"].as_array().expect("records").len(),
+        2,
+        "step ran the required gate on the rebased head: {gates}"
+    );
+
+    let failed = err_json(
+        home,
+        ws,
+        &["session", "queue", "step", &c, "--json"],
+        2,
+        "queue.gate_failed",
+    );
+    assert_eq!(
+        failed["error"]["detail"]["gate"],
+        json!(["check"]),
+        "{failed}"
+    );
+    let tombstone = queue_entries(&world, &[])
+        .into_iter()
+        .find(|entry| entry["session"] == c.as_str())
+        .expect("c tombstone");
+    assert_eq!(tombstone["phase"], "ejected");
+    assert_eq!(tombstone["reason"], "queue.gate_failed");
+    assert_eq!(state_of(&world, &c)["record"]["state"], "active");
+
+    approve_latest(&world, &b, &b_wt, "b-rev2");
+    let landed = queue(&world, &["step", &b]);
+    assert_eq!(landed["step"], "landed", "{landed}");
+    assert_eq!(landed["landed_commit"], rebased.as_str());
+    assert_eq!(bare_main(&world), rebased);
+
+    queue(&world, &["leave", &c]);
+    assert!(queue_entries(&world, &[]).is_empty());
+}
+
+#[test]
+fn cli_queue_step_wait_timeout_exit_2() {
+    let world = init_world("queue-wait", TEXT_FILES, &["true"], "", false);
+    let (home, ws) = (&world.home, &world.workspace);
+    let (a, _, _) = gated_work(&world, "a", "default", &[("a.txt", "A\n")]);
+    let (b, _, _) = gated_work(&world, "b", "default", &[("b.txt", "B\n")]);
+    queue(&world, &["enter", &a]);
+    queue(&world, &["enter", &b]);
+
+    for bad in ["3601s", "61m", "abc", "s", "1h"] {
+        err_json(
+            home,
+            ws,
+            &["session", "queue", "step", &b, "--wait", bad, "--json"],
+            1,
+            "queue.bad_wait",
+        );
+    }
+    let started = std::time::Instant::now();
+    err_json(
+        home,
+        ws,
+        &["session", "queue", "step", &b, "--wait", "1s", "--json"],
+        2,
+        "queue.wait_timeout",
+    );
+    assert!(started.elapsed() >= std::time::Duration::from_secs(1));
+    let entry = queue_entries(&world, &[])
+        .into_iter()
+        .find(|entry| entry["session"] == b.as_str())
+        .expect("b entry");
+    assert_eq!(
+        entry["phase"], "waiting",
+        "timeout leaves the entry unchanged"
+    );
+    assert_eq!(entry["position"], 1);
+
+    let landed = queue(&world, &["step", &a, "--wait", "30s"]);
+    assert_eq!(landed["step"], "landed", "{landed}");
+}
+
+fn rust_files(toolchain: Option<String>) -> Vec<(&'static str, String)> {
+    let mut files = vec![
+        (
+            "Cargo.toml",
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/a\", \"crates/b\"]\n".to_string(),
+        ),
+        (".gitignore", "/target\n/xqua.lock\n".to_string()),
+        (
+            "crates/a/Cargo.toml",
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".to_string(),
+        ),
+        (
+            "crates/a/src/lib.rs",
+            "pub fn alpha() -> u32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn alpha_ok() { assert_eq!(super::alpha(), 1); }\n}\n"
+                .to_string(),
+        ),
+        (
+            "crates/b/Cargo.toml",
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na = { path = \"../a\" }\n"
+                .to_string(),
+        ),
+        (
+            "crates/b/src/lib.rs",
+            "pub fn beta() -> u32 { a::alpha() + 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn beta_ok() { assert!(super::beta() > 1); }\n}\n"
+                .to_string(),
+        ),
+        (
+            "Cargo.lock",
+            "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"b\"\nversion = \"0.1.0\"\ndependencies = [\n \"a\",\n]\n"
+                .to_string(),
+        ),
+    ];
+    if let Some(toolchain) = toolchain {
+        files.push(("rust-toolchain.toml", toolchain));
+    }
+    files
+}
+
+fn symbol_names(data: &Value) -> Vec<String> {
+    data["symbols"]
+        .as_array()
+        .expect("symbols")
+        .iter()
+        .map(|sym| sym["qualified_name"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+struct DaemonGuard<'a>(&'a World);
+
+impl Drop for DaemonGuard<'_> {
+    fn drop(&mut self) {
+        let _ = xqua(
+            &self.0.home,
+            &self.0.workspace,
+            &["daemon", "stop", "--json"],
+        );
+    }
+}
+
+#[test]
+fn queue_rebase_then_intel_symbols_see_upstream_file() {
+    let files = rust_files(None);
+    let borrowed: Vec<(&str, &str)> = files.iter().map(|(p, b)| (*p, b.as_str())).collect();
+    let world = init_world("queue-intel", &borrowed, &["true"], "", true);
+    let _guard = DaemonGuard(&world);
+    let (a, _, a_head) = gated_work(
+        &world,
+        "a",
+        "default",
+        &[
+            (
+                "crates/a/src/lib.rs",
+                "pub mod up;\n\npub fn alpha() -> u32 { 1 }\n",
+            ),
+            (
+                "crates/a/src/up.rs",
+                "pub fn upstream_only_fn() -> u32 { 7 }\n",
+            ),
+        ],
+    );
+    let (b, b_wt, _) = gated_work(
+        &world,
+        "b",
+        "default",
+        &[(
+            "crates/b/src/lib.rs",
+            "pub fn beta() -> u32 { a::alpha() + 2 }\n",
+        )],
+    );
+    let before = ok_json(
+        &world.home,
+        &b_wt,
+        &["intel", "symbols", "upstream_only_fn", "--json"],
+    );
+    assert!(
+        !symbol_names(&before)
+            .iter()
+            .any(|name| name.contains("upstream_only_fn")),
+        "{before}"
+    );
+    let daemon = ok_json(&world.home, &b_wt, &["daemon", "status", "--json"]);
+    assert_eq!(
+        daemon["running"], true,
+        "warm intel serves the query: {daemon}"
+    );
+
+    queue(&world, &["enter", &a]);
+    queue(&world, &["enter", &b]);
+    assert_eq!(queue(&world, &["step", &a])["step"], "landed");
+    let parked = queue(&world, &["step", &b]);
+    assert_eq!(parked["step"], "awaiting_approval", "{parked}");
+    assert_eq!(git(&b_wt, &["rev-parse", "HEAD^"]), a_head);
+
+    let after = ok_json(
+        &world.home,
+        &b_wt,
+        &["intel", "symbols", "upstream_only_fn", "--json"],
+    );
+    assert!(
+        symbol_names(&after)
+            .iter()
+            .any(|name| name.contains("upstream_only_fn")),
+        "warm intel re-validates HEAD after the queue rebase: {after}"
+    );
+}
+
+/// The host sysroot to adopt as `[toolchain] path`.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn host_sysroot() -> String {
+    let out = Command::new("rustc")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env_remove("RUSTC")
+        .args(["--print", "sysroot"])
+        .output()
+        .expect("rustc --print sysroot");
+    assert!(out.status.success(), "rustc --print sysroot failed");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn queue_regate_reexecutes_suite_with_changed_inputs_replays_only_verified() {
+    let sysroot = serde_json::to_string(&host_sysroot()).expect("sysroot");
+    let files = rust_files(Some(format!("[toolchain]\npath = {sysroot}\n")));
+    let borrowed: Vec<(&str, &str)> = files.iter().map(|(p, b)| (*p, b.as_str())).collect();
+    let world = init_world(
+        "queue-tests",
+        &borrowed,
+        &["xqua", "test", "--workspace"],
+        "test_cache = \"verified_only\"\n\n[test]\nsandbox = \"auto\"\nenv_isolation = \"strict\"\n",
+        false,
+    );
+    let (a, a_wt) = new_work(&world, "a", "default");
+    ok_json(&world.home, &a_wt, &["toolchain", "resolve", "--json"]);
+    let a_head = edit_commit(
+        &a_wt,
+        &[(
+            "crates/a/src/lib.rs",
+            "pub fn alpha() -> u32 { 2 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn alpha_ok() { assert_eq!(super::alpha(), 2); }\n}\n",
+        )],
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    run_gate(&world, &a, &a_wt);
+    approve_latest(&world, &a, &a_wt, "a-rev");
+    ok_json(&world.home, &a_wt, &["session", "gate", &a, "--json"]);
+
+    let (b, b_wt) = new_work(&world, "b", "default");
+    ok_json(&world.home, &b_wt, &["toolchain", "resolve", "--json"]);
+    edit_commit(
+        &b_wt,
+        &[(
+            "crates/b/src/lib.rs",
+            "pub fn beta() -> u32 { a::alpha() + 10 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn beta_ok() { assert!(super::beta() > 10); }\n}\n",
+        )],
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    run_gate(&world, &b, &b_wt);
+    approve_latest(&world, &b, &b_wt, "b-rev");
+    ok_json(&world.home, &b_wt, &["session", "gate", &b, "--json"]);
+    let stats_before = ok_json(&world.home, &b_wt, &["session", "stats", &b, "--json"]);
+
+    queue(&world, &["enter", &a]);
+    queue(&world, &["enter", &b]);
+    assert_eq!(queue(&world, &["step", &a])["step"], "landed");
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    let parked = queue(&world, &["step", &b]);
+    assert_eq!(parked["step"], "awaiting_approval", "{parked}");
+    let rebased = git(&b_wt, &["rev-parse", "HEAD"]);
+    assert_eq!(git(&b_wt, &["rev-parse", "HEAD^"]), a_head);
+
+    let stats_after = ok_json(&world.home, &b_wt, &["session", "stats", &b, "--json"]);
+    let executed = |stats: &Value| {
+        stats["tests"]["suites_executed"]
+            .as_u64()
+            .expect("executed")
+    };
+    assert!(
+        executed(&stats_after) > executed(&stats_before),
+        "b's suite has new inputs (a changed upstream) and must re-execute: {stats_before} -> {stats_after}"
+    );
+
+    let listed = ok_json(
+        &world.home,
+        &world.workspace,
+        &[
+            "evidence",
+            "ls",
+            "--session",
+            &b,
+            "--kind",
+            "gate",
+            "--json",
+        ],
+    );
+    let gate_id = listed["records"]
+        .as_array()
+        .and_then(|records| records.last())
+        .and_then(|row| row["id"].as_str())
+        .expect("rebased gate id")
+        .to_string();
+    let record = ok_json(
+        &world.home,
+        &world.workspace,
+        &["evidence", "show", &gate_id, "--json"],
+    );
+    assert!(
+        record.to_string().contains(&rebased),
+        "the newest gate record binds the rebased subject: {record}"
+    );
+    let proof = &record["body"]["proof"];
+    assert!(
+        proof["executed"]
+            .as_array()
+            .expect("executed")
+            .iter()
+            .any(|entry| entry
+                .as_str()
+                .is_some_and(|s| s.starts_with("tests:suites="))),
+        "{proof}"
+    );
+    let verify = ok_json(
+        &world.home,
+        &world.workspace,
+        &["evidence", "verify", "--json"],
+    );
+    assert_eq!(
+        verify["proof_checked"].as_u64().map(|n| n > 0),
+        Some(true),
+        "{verify}"
+    );
+}

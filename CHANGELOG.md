@@ -13,6 +13,14 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - `xqua-engine` and `xqua-cli`: `xqua fix --machine-applicable --eco auto|rust|js|python|go|all` and `--sandbox auto|require|off` apply safe Oxlint/Biome, Ruff, and `gofmt` edits. One invocation is one transaction: a rollback or error in any phase restores files from every earlier phase.
 - `xqua-session`, `xqua-os`, `xqua-cli`, and `xqua-mcp`: session path leases for parallel `OwnedPaths` agents. `xqua session lease claim|release|ls` (and MCP `xqua_session` `op = "lease_claim" | "lease_release" | "lease_ls"`) record repo-relative `a/b.rs`, `a/b/**`, or `**` claims in `state/leases/<repo_id>.json` under new lock rank `75`, taken after the session's rank `70`. Overlapping claims fail with `lease.conflict` and write nothing. `session gate`, `land`, and `recover` reject diffs touching another session's leases, or paths outside a leased session's own leases, with `session.lease_violation`. Leases end on release, land, reconcile, abandon, or recover, with no TTL.
 - `xqua-session`, `xqua-cli`, and `xqua-mcp`: session namespaces. `xqua session new --namespace <ns>` labels a session, `xqua session ls --namespace <ns>` filters, `fork` inherits the label, and `xqua mcp --namespace <ns> | --session <id>` confines every tool except `xqua_discover` to that namespace or session (`session.namespace_denied`). Namespaces never relax lease conflicts.
+- `xqua-session`, `xqua-git`, `xqua-record`, `xqua-workspace`, `xqua-cli`, and `xqua-mcp`: a session merge queue. `xqua session queue enter|step|leave|ls` (and MCP `xqua_session` `op = "queue_enter" | "queue_step" | "queue_leave" | "queue_ls"`) put a gated single-repo work session in a FIFO lane per `(repo_id, pin)`. `queue step` rebases path-disjoint entries onto the landing tip or their predecessor's rebased head (depth `<= 4`), proves the rebased tree carries exactly the session's reviewed changes, re-runs required gates, and lands the lane head only when the tip equals its gated base. Overlapping paths, conflicts, unverified rebases, and gate failures eject the entry (`queue.overlap`, `queue.rebase_conflict`, `queue.rebase_unverified`, `queue.gate_failed`). Rebases run with hooks, signing, rerere, and autostash off, committing as `xqua-queue`.
+- `xqua-workspace` and `xqua-record`: `[sessions].queue_approvals = "fresh" | "carry-disjoint"` (default `"fresh"`), frozen per session. Under `"carry-disjoint"`, approvals of a session's pre-rebase subject also count for its queue-rebased subject when the rebase is proven path-disjoint and the rebased subject has its own passing gate record.
+- `xqua-session`: landing intents. Every non-reconcile land on a repository with a lease registry records the paths it is landing under rank `75` before moving the ref, closing the race between the land's lease check and `update_ref`.
+- `xqua-os`: `xqua_os::held_ranks()` reports the ranked locks the calling thread holds, for debug assertions.
+
+### Changed
+
+- `xqua-session`: a session the merge queue has rebased lands only when its `base_commit` is an ancestor of the landing tip (`land.base_not_landed`). A lease claim that overlaps an in-flight land now fails with `lease.landing_in_flight` instead of succeeding.
 
 ### Breaking Changes
 
@@ -27,7 +35,13 @@ Session leases and namespaces are additive. `HOME_VERSION` stays `2` and `sessio
 - Pre-`0.8.0` binaries ignore leases and do not enforce them.
 - A `v0.7.0` rewrite of `session.toml` drops `namespace`, and the session reverts to `default`.
 - Leases held by sessions that `v0.7.0` lands or abandons are reaped automatically by `0.8.0` on the next claim in that repository.
-- `rm -rf ~/.xqua/state/leases` is safe while no `xqua` process runs. It drops every lease and resets each registry `epoch` to `0`.
+- `rm -rf ~/.xqua/state/leases` is safe while no `xqua` process runs. It drops every lease, queue entry, and landing intent, and resets each registry `epoch` to `0`.
+
+The session merge queue adds no breaking change. Homes and sessions that never enter a queue are unchanged: a missing `[sessions].queue_approvals` means `"fresh"`, a registry without queue entries or intents keeps its exact `schema = 1` bytes, and a plain land writes an intent only when `state/leases/<repo_id>.json` already exists. Queue state adds `schema = 2` registries, `sessions/<id>/queue.lock`, and the optional `session.toml` keys `queue_approvals`, `origin_base`, `origin_commit`, and `origin_tree`. **Rollback** to `v0.7.0` or an earlier `0.8.0` pre-release:
+
+- Remove `[sessions].queue_approvals` from `xqua.toml` first; older releases reject the unknown key.
+- `v0.7.0` ignores the registry, `queue.lock`, and the `origin_*` and `queue_approvals` keys, so queue-rebased `active` sessions need fresh approvals (fails closed).
+- A pre-queue `0.8.0` build fails closed with `lease.registry_corrupt` on a `schema = 2` registry. Leave every queue (`xqua session queue leave`) and let in-flight lands finish before downgrading, or remove `state/leases/` while no `xqua` process runs.
 
 ## [0.7.0] - 2026-12-16
 

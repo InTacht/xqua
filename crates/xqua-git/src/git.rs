@@ -97,6 +97,23 @@ pub struct PorcelainEntry {
     pub is_nested_dir: bool,
 }
 
+/// The result of [`Git::rebase_onto`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RebaseOutcome {
+    /// Every commit replayed onto the new base.
+    Rebased,
+    /// A commit did not apply; the rebase was aborted and the branch is unchanged.
+    Conflict,
+}
+
+/// Committer identity and non-interactive editors for queue rebases.
+const REBASE_ENV: [(&str, &str); 4] = [
+    ("GIT_COMMITTER_NAME", "xqua-queue"),
+    ("GIT_COMMITTER_EMAIL", "queue@xqua.invalid"),
+    ("GIT_EDITOR", "true"),
+    ("GIT_SEQUENCE_EDITOR", "true"),
+];
+
 /// What one `add_source` did beyond the metadata update.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AddReport {
@@ -1238,6 +1255,113 @@ impl<'a> Git<'a> {
         Ok(())
     }
 
+    /// Replay `upstream..branch` onto `onto` in `worktree` with hooks,
+    /// signing, rerere, autostash, and ref updates off, committing as
+    /// `xqua-queue`. A failed replay is aborted and reported as `Conflict`.
+    pub fn rebase_onto(
+        &self,
+        worktree: &Path,
+        branch: &str,
+        upstream: &str,
+        onto: &str,
+    ) -> Result<RebaseOutcome> {
+        let branch = GitRef::parse(branch.to_string())?;
+        validate_oid(upstream)?;
+        validate_oid(onto)?;
+        let mut args = self.rebase_args(worktree)?;
+        args.extend([
+            "--no-autosquash".to_string(),
+            "--no-rerere-autoupdate".to_string(),
+            "--onto".to_string(),
+            onto.to_string(),
+            upstream.to_string(),
+            branch.to_string(),
+        ]);
+        let output = self.run_env(&args, None, &REBASE_ENV)?;
+        if output.status.success() {
+            return Ok(RebaseOutcome::Rebased);
+        }
+        if self.rebase_in_progress(worktree)? {
+            self.rebase_abort(worktree)?;
+            return Ok(RebaseOutcome::Conflict);
+        }
+        Err(self.command_error(&args, &output))
+    }
+
+    /// True when `worktree` has an interrupted rebase (`rebase-merge` or
+    /// `rebase-apply` exists under its git dir).
+    pub fn rebase_in_progress(&self, worktree: &Path) -> Result<bool> {
+        let output = self.run_ok(
+            &[
+                "-C".to_string(),
+                safe_path_arg(worktree)?,
+                "rev-parse".to_string(),
+                "--git-path".to_string(),
+                "rebase-merge".to_string(),
+                "--git-path".to_string(),
+                "rebase-apply".to_string(),
+            ],
+            None,
+        )?;
+        for line in output.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let path = Path::new(line);
+            let path = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                worktree.join(path)
+            };
+            match self.host.fs.metadata(&path) {
+                Ok(_) => return Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(Error::from_io("repo.rebase_probe", error)),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Abort an interrupted rebase in `worktree`, restoring its branch.
+    pub fn rebase_abort(&self, worktree: &Path) -> Result<()> {
+        let mut args = self.rebase_args(worktree)?;
+        args.push("--abort".to_string());
+        let output = self.run_env(&args, None, &REBASE_ENV)?;
+        if !output.status.success() {
+            return Err(self.command_error(&args, &output));
+        }
+        Ok(())
+    }
+
+    /// `-C <worktree>` and the fixed `-c` set through `rebase`. Hooks point at
+    /// `<home>/git/.no-hooks`, which must not exist.
+    fn rebase_args(&self, worktree: &Path) -> Result<Vec<String>> {
+        let no_hooks = self.git_root().join(".no-hooks");
+        match self.host.fs.metadata(&no_hooks) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => {
+                return Err(Error::invariant(
+                    "repo.hooks_path_exists",
+                    format!(
+                        "{} must not exist: it disables hooks for queue rebases",
+                        no_hooks.display()
+                    ),
+                ));
+            }
+        }
+        let mut args = vec!["-C".to_string(), safe_path_arg(worktree)?];
+        for config in [
+            format!("core.hooksPath={}", safe_path_arg(&no_hooks)?),
+            "commit.gpgSign=false".to_string(),
+            "rerere.enabled=false".to_string(),
+            "rebase.autoStash=false".to_string(),
+            "rebase.updateRefs=false".to_string(),
+            "core.fsmonitor=false".to_string(),
+        ] {
+            args.push("-c".to_string());
+            args.push(config);
+        }
+        args.push("rebase".to_string());
+        Ok(args)
+    }
+
     fn apply_identity(&self, meta: &mut RepoMeta, resolved: &ResolvedSource) -> Result<()> {
         if meta.repo_id.is_empty() {
             meta.repo_id = resolved.repo_id.clone();
@@ -1788,8 +1912,12 @@ impl<'a> Git<'a> {
     }
 
     fn run(&self, args: &[String], cwd: Option<&Path>) -> Result<Output> {
+        self.run_env(args, cwd, &[])
+    }
+
+    fn run_env(&self, args: &[String], cwd: Option<&Path>, env: &[(&str, &str)]) -> Result<Output> {
         let mut command = self.base_command();
-        command.args(args);
+        command.args(args).envs(env.iter().copied());
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
@@ -2768,5 +2896,245 @@ mod diff_paths_tests {
         assert!(!wt.join("untracked.txt").exists());
         assert!(wt.join("target/keep.bin").exists());
         assert!(git_store.is_clean(&wt).expect("clean"));
+    }
+}
+
+#[cfg(test)]
+mod rebase_tests {
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        process::Command,
+    };
+
+    use xqua_home::{Home, MapEnv};
+    use xqua_os::Host;
+
+    use super::RebaseOutcome;
+    use crate::{Git, GitStore, RepoId, RepoMeta};
+
+    fn git_output(args: &[&str], cwd: &Path) -> std::process::Output {
+        Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .env("GIT_EDITOR", "true")
+            .env("LC_ALL", "C")
+            .output()
+            .expect("run git")
+    }
+
+    fn git(args: &[&str], cwd: &Path) -> String {
+        let output = git_output(args, cwd);
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    struct Fixture {
+        dir: PathBuf,
+        home: Home,
+        meta: RepoMeta,
+        base: String,
+    }
+
+    /// A registered repo whose `main` holds `a.txt` and `b.txt`.
+    fn fixture(tag: &str, host: &Host) -> Fixture {
+        let dir = xqua_test_support::scratch(tag);
+        let home_dir = dir.join("home");
+        fs::create_dir_all(&home_dir).expect("home");
+        let env = MapEnv::new().with_var("XQUA_HOME", home_dir.to_string_lossy().into_owned());
+        let home = Home::resolve(&env, host).expect("home");
+        home.ensure(host).expect("ensure");
+        let repo = dir.join("repo");
+        fs::create_dir_all(&repo).expect("repo");
+        git(&["init", "-b", "main"], &repo);
+        fs::write(repo.join("a.txt"), "a1\n").expect("a");
+        fs::write(repo.join("b.txt"), "b1\n").expect("b");
+        git(&["add", "-A"], &repo);
+        git(&["commit", "-m", "base"], &repo);
+        let base = git(&["rev-parse", "HEAD"], &repo);
+        let mut meta = RepoMeta::draft();
+        Git::new(&home, host)
+            .add_source(&mut meta, repo.to_str().expect("utf8"), false)
+            .expect("add source");
+        Fixture {
+            dir,
+            home,
+            meta,
+            base,
+        }
+    }
+
+    /// A worktree on `branch` from `base` with one commit writing `file`.
+    fn commit_on(
+        store: &Git,
+        f: &Fixture,
+        name: &str,
+        branch: &str,
+        file: &str,
+        body: &str,
+    ) -> (PathBuf, String) {
+        let wt = f.dir.join(name);
+        store
+            .worktree_add(&f.meta, &wt, branch, &f.base)
+            .expect("worktree");
+        fs::write(wt.join(file), body).expect("write");
+        git(&["add", "-A"], &wt);
+        git(&["commit", "-m", name], &wt);
+        let head = git(&["rev-parse", "HEAD"], &wt);
+        (wt, head)
+    }
+
+    #[test]
+    fn rebase_onto_disjoint_rebased_conflict_aborts_head_restored() {
+        let host = Host::real();
+        let f = fixture("rebase-onto", &host);
+        let store = Git::new(&f.home, &host);
+        let (_, upstream) = commit_on(&store, &f, "up", "up", "b.txt", "b2\n");
+
+        let (wt, from) = commit_on(&store, &f, "s1", "session/s1/main", "a.txt", "a2\n");
+        assert!(!store.rebase_in_progress(&wt).expect("probe"));
+        let outcome = store
+            .rebase_onto(&wt, "session/s1/main", &f.base, &upstream)
+            .expect("rebase");
+        assert_eq!(outcome, RebaseOutcome::Rebased);
+        let head = git(&["rev-parse", "HEAD"], &wt);
+        assert_ne!(head, from);
+        assert_eq!(git(&["rev-parse", "HEAD^"], &wt), upstream);
+        assert_eq!(
+            git(&["symbolic-ref", "HEAD"], &wt),
+            "refs/heads/session/s1/main"
+        );
+        assert_eq!(fs::read_to_string(wt.join("a.txt")).expect("a"), "a2\n");
+        assert_eq!(fs::read_to_string(wt.join("b.txt")).expect("b"), "b2\n");
+        assert!(store.is_clean(&wt).expect("clean"));
+        assert_eq!(
+            store.diff_paths(&f.meta, &upstream, &head).expect("diff"),
+            ["a.txt"]
+        );
+
+        // Both sides touch a.txt: the replay fails, is aborted, and HEAD is restored.
+        let (_, other) = commit_on(&store, &f, "up2", "up2", "a.txt", "theirs\n");
+        let (wt2, from2) = commit_on(&store, &f, "s2", "session/s2/main", "a.txt", "ours\n");
+        let outcome = store
+            .rebase_onto(&wt2, "session/s2/main", &f.base, &other)
+            .expect("conflict is an outcome");
+        assert_eq!(outcome, RebaseOutcome::Conflict);
+        assert_eq!(git(&["rev-parse", "HEAD"], &wt2), from2);
+        assert_eq!(
+            git(&["symbolic-ref", "HEAD"], &wt2),
+            "refs/heads/session/s2/main"
+        );
+        assert!(!store.rebase_in_progress(&wt2).expect("probe"));
+        assert!(store.is_clean(&wt2).expect("clean"));
+        assert_eq!(fs::read_to_string(wt2.join("a.txt")).expect("a"), "ours\n");
+
+        // Bad arguments never reach git.
+        let bad = store
+            .rebase_onto(&wt2, "session/s2/main", "--exec=x", &other)
+            .expect_err("bad upstream");
+        assert_eq!(bad.code, "git.bad_oid");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rebase_hooks_never_run_and_committer_is_xqua_queue() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let host = Host::real();
+        let f = fixture("rebase-hooks", &host);
+        let store = Git::new(&f.home, &host);
+        let marker = f.dir.join("hook-ran");
+        let hook = format!("#!/bin/sh\necho \"$0\" >> '{}'\n", marker.display());
+        let bare = store.bare_path(&RepoId::parse(f.meta.repo_id.clone()).expect("id"));
+        let custom = f.dir.join("custom-hooks");
+        for hooks in [bare.join("hooks"), custom.clone()] {
+            fs::create_dir_all(&hooks).expect("hooks dir");
+            for name in [
+                "pre-rebase",
+                "post-rewrite",
+                "post-checkout",
+                "post-commit",
+                "pre-commit",
+                "prepare-commit-msg",
+                "commit-msg",
+                "reference-transaction",
+            ] {
+                let path = hooks.join(name);
+                fs::write(&path, &hook).expect("hook");
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+            }
+        }
+        let (_, upstream) = commit_on(&store, &f, "up", "up", "b.txt", "b2\n");
+        let (wt, from) = commit_on(&store, &f, "s1", "session/s1/main", "a.txt", "a2\n");
+        let _ = fs::remove_file(&marker);
+        git(
+            &["config", "core.hooksPath", custom.to_str().expect("utf8")],
+            &wt,
+        );
+
+        // `.no-hooks` present: refused before git runs, HEAD unchanged.
+        let no_hooks = store.git_root().join(".no-hooks");
+        fs::create_dir_all(&no_hooks).expect("no-hooks");
+        let refused = store
+            .rebase_onto(&wt, "session/s1/main", &f.base, &upstream)
+            .expect_err("hooks path exists");
+        assert_eq!(refused.code, "repo.hooks_path_exists");
+        assert_eq!(refused.exit, xqua_os::EXIT_INVARIANT);
+        assert_eq!(git(&["rev-parse", "HEAD"], &wt), from);
+        fs::remove_dir(&no_hooks).expect("remove no-hooks");
+
+        let outcome = store
+            .rebase_onto(&wt, "session/s1/main", &f.base, &upstream)
+            .expect("rebase");
+        assert_eq!(outcome, RebaseOutcome::Rebased);
+        assert!(!marker.exists(), "a hook ran during the queue rebase");
+        assert_eq!(
+            git(&["log", "-1", "--format=%cn <%ce>|%an <%ae>"], &wt),
+            "xqua-queue <queue@xqua.invalid>|Tester <tester@example.com>"
+        );
+
+        // Control: the same hooks do fire for an ordinary commit.
+        git(&["commit", "--allow-empty", "-m", "control"], &wt);
+        assert!(marker.exists(), "control commit must run the hooks");
+    }
+
+    #[test]
+    fn rebase_in_progress_detect_and_abort() {
+        let host = Host::real();
+        let f = fixture("rebase-progress", &host);
+        let store = Git::new(&f.home, &host);
+        let (_, other) = commit_on(&store, &f, "up", "up", "a.txt", "theirs\n");
+        let (wt, from) = commit_on(&store, &f, "s1", "session/s1/main", "a.txt", "ours\n");
+        assert!(!store.rebase_in_progress(&wt).expect("probe"));
+
+        let output = git_output(
+            &["rebase", "--onto", &other, &f.base, "session/s1/main"],
+            &wt,
+        );
+        assert!(
+            !output.status.success(),
+            "the replay must stop on a conflict"
+        );
+        assert!(store.rebase_in_progress(&wt).expect("probe"));
+
+        store.rebase_abort(&wt).expect("abort");
+        assert!(!store.rebase_in_progress(&wt).expect("probe"));
+        assert_eq!(git(&["rev-parse", "HEAD"], &wt), from);
+        assert!(store.is_clean(&wt).expect("clean"));
+
+        // Nothing to abort is a git failure, not a silent success.
+        let none = store.rebase_abort(&wt).expect_err("no rebase");
+        assert_eq!(none.code, "repo.git_failed");
     }
 }

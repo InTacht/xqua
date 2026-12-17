@@ -3,9 +3,12 @@
 //! One registry per repository lives at `state/leases/<repo_id>.json`, guarded
 //! by the rank-75 `state/leases/<repo_id>.lock`. Every write is an atomic
 //! rename, so gate, land, recover, and `ls` read lock-free. The directory is
-//! created by the first claim only; release, cleanup, and checks never create
-//! it. There is no TTL: an entry leaves by explicit release, by its session's
-//! cleanup, or by a reap once its holder is terminal or missing.
+//! created by the first claim or queue enter only; release, cleanup, and checks
+//! never create it. There is no TTL: an entry leaves by explicit release, by its
+//! session's cleanup, or by a reap once its holder is terminal or missing.
+//!
+//! The same file carries the merge queue lanes and the landing intents (schema
+//! 2). A registry with neither renders as the Slice 3 schema 1 bytes.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -19,12 +22,18 @@ use xqua_os::{Error, FileMode, LockHandle, LockMode, Result, atomic_write, lock_
 
 use crate::{
     model::{SessionId, SessionKind, SessionNamespace, SessionRecord, SessionState, validate_slug},
+    queue::{
+        MAX_INTENT_BYTES, MAX_INTENT_PATH_BYTES, MAX_INTENT_PATHS, QueueEntry, QueuePhase,
+        check_queue, entry_from_json, entry_to_json,
+    },
     record::SessionFiles,
-    session::{Sessions, worktree_label},
+    session::{RepoDiffs, Sessions, worktree_label},
 };
 
-/// Registry file schema version.
+/// Registry file schema version without queue or landing state.
 pub const LEASE_SCHEMA: u32 = 1;
+/// Registry file schema version with queue or landing state.
+pub const LEASE_SCHEMA_QUEUE: u32 = 2;
 /// Maximum bytes in one lease path spelling.
 pub const MAX_LEASE_PATH_BYTES: usize = 1024;
 /// Maximum paths in one claim or release call.
@@ -264,10 +273,71 @@ pub struct LeaseView {
     pub stale: bool,
 }
 
+/// The paths an in-flight land is about to move.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IntentPaths {
+    /// Exactly these repo-relative diff paths.
+    Listed(Vec<String>),
+    /// Every path: the diff exceeded a cap or the land predates the registry.
+    All,
+}
+
+/// A land between its intent write and its cleanup. A claim overlapping a
+/// live intent fails with `lease.landing_in_flight`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LandingIntent {
+    /// The landing session.
+    pub session_id: SessionId,
+    /// Registry epoch that committed the intent.
+    pub seq: u64,
+    /// Paths the land changes.
+    pub paths: IntentPaths,
+}
+
+impl IntentPaths {
+    /// `Listed(changed)`, or `All` when any intent cap or path rule fails.
+    fn of(changed: &[String]) -> Self {
+        let total: usize = changed.iter().map(String::len).sum();
+        if changed.len() > MAX_INTENT_PATHS
+            || total > MAX_INTENT_BYTES
+            || changed.iter().any(|path| !intent_path_ok(path))
+        {
+            Self::All
+        } else {
+            Self::Listed(changed.to_vec())
+        }
+    }
+
+    fn overlaps(&self, requested: &LeasePath) -> bool {
+        match self {
+            Self::All => true,
+            Self::Listed(paths) => paths.iter().any(|path| requested.covers_path(path)),
+        }
+    }
+}
+
+fn intent_path_ok(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= MAX_INTENT_PATH_BYTES
+        && !path.contains('\0')
+        && !path.starts_with('/')
+}
+
 #[derive(Debug, Default)]
-struct Registry {
-    epoch: u64,
-    leases: Vec<LeaseEntry>,
+pub(crate) struct Registry {
+    pub(crate) epoch: u64,
+    pub(crate) leases: Vec<LeaseEntry>,
+    pub(crate) queue: Vec<QueueEntry>,
+    pub(crate) landing: Vec<LandingIntent>,
+}
+
+impl Registry {
+    /// True when `id` has a queue entry that is not an ejected tombstone.
+    pub(crate) fn enqueued(&self, id: &SessionId) -> bool {
+        self.queue.iter().any(|entry| {
+            entry.session_id == *id && !matches!(entry.phase, QueuePhase::Ejected { .. })
+        })
+    }
 }
 
 impl Sessions<'_> {
@@ -311,13 +381,22 @@ impl Sessions<'_> {
                 .create_dir_all(&self.leases_dir())
                 .map_err(|error| Error::from_io("lease.dir", error))?;
             let _registry = self.lock_registry(&repo_id)?;
-            let registry = self.read_registry(&repo_id)?.unwrap_or_default();
+            let creating = self.read_registry(&repo_id)?.is_none();
+            if creating {
+                self.step("session.lease.claim.1")?;
+            }
+            let mut registry = self.open_registry(&repo_id)?;
+            if registry.enqueued(&id) {
+                return Err(enqueued_error(&id));
+            }
             let mut liveness = BTreeMap::new();
             let (reaped, mut leases): (Vec<LeaseEntry>, Vec<LeaseEntry>) =
-                registry.leases.into_iter().partition(|entry| {
-                    entry.session_id != id
-                        && holder_stale(&self.files, &mut liveness, &entry.session_id)
-                });
+                std::mem::take(&mut registry.leases)
+                    .into_iter()
+                    .partition(|entry| {
+                        entry.session_id != id
+                            && holder_stale(&self.files, &mut liveness, &entry.session_id)
+                    });
 
             let mut conflict = Conflict::default();
             for path in &requested {
@@ -330,6 +409,27 @@ impl Sessions<'_> {
             }
             if !conflict.requested.is_empty() {
                 return Err(conflict.into_error());
+            }
+            let in_flight: Vec<String> = requested
+                .iter()
+                .filter(|path| {
+                    registry.landing.iter().any(|intent| {
+                        intent.session_id != id
+                            && intent.paths.overlaps(path)
+                            && intent_live(&self.files, &mut liveness, &intent.session_id)
+                    })
+                })
+                .map(LeasePath::spelling)
+                .collect();
+            if !in_flight.is_empty() {
+                return Err(Error::operational(
+                    "lease.landing_in_flight",
+                    format!(
+                        "{} requested path(s) overlap a land in flight; retry after it settles",
+                        in_flight.len()
+                    ),
+                )
+                .with_detail_list("requested", in_flight));
             }
 
             requested.sort_by_key(|path| (matches!(path, LeasePath::Exact(_)), path.depth()));
@@ -372,7 +472,9 @@ impl Sessions<'_> {
 
             let mut epoch = registry.epoch;
             if !claimed.is_empty() || !reaped.is_empty() {
-                self.step("session.lease.claim.1")?;
+                if !creating {
+                    self.step("session.lease.claim.1")?;
+                }
                 epoch = next_epoch(&repo_id, epoch)?;
                 let claimed_at = self.now();
                 for path in &claimed {
@@ -385,7 +487,9 @@ impl Sessions<'_> {
                         claimed_at: claimed_at.clone(),
                     });
                 }
-                self.write_registry(&repo_id, Registry { epoch, leases })?;
+                registry.epoch = epoch;
+                registry.leases = leases;
+                self.write_registry(&repo_id, &mut registry)?;
                 self.step("session.lease.claim.2")?;
             }
             let outcome = LeaseClaimOutcome {
@@ -451,6 +555,14 @@ impl Sessions<'_> {
                     .into_iter()
                     .collect(),
             };
+            for repo_id in &repo_ids {
+                if self
+                    .read_registry(repo_id)?
+                    .is_some_and(|registry| registry.enqueued(&id))
+                {
+                    return Err(enqueued_error(&id));
+                }
+            }
             let mut changed_repos = Vec::new();
             let mut released = BTreeSet::new();
             for repo_id in repo_ids {
@@ -477,7 +589,7 @@ impl Sessions<'_> {
                 });
                 if registry.leases.len() != before {
                     registry.epoch = next_epoch(&repo_id, registry.epoch)?;
-                    self.write_registry(&repo_id, registry)?;
+                    self.write_registry(&repo_id, &mut registry)?;
                     changed_repos.push(repo_id);
                 }
             }
@@ -541,70 +653,94 @@ impl Sessions<'_> {
     /// Lock-free gate/land/recover check of the session diff against the
     /// registry. A changed path under a live foreign lease is `foreign`; when
     /// the session holds leases in a repo, a changed path outside them is
-    /// `uncovered`. A corrupt registry fails closed.
+    /// `uncovered`. With `refuse_enqueued`, the same read also refuses a
+    /// session with a live queue entry (`queue.enqueued`). A corrupt registry
+    /// fails closed.
     pub(crate) fn verify_leases(
         &self,
         record: &SessionRecord,
         changed_by_repo: &[(String, Vec<String>)],
+        refuse_enqueued: bool,
     ) -> Result<()> {
-        let multi = changed_by_repo.len() > 1;
-        let mut liveness = BTreeMap::new();
-        let mut foreign = Vec::new();
-        let mut uncovered = Vec::new();
+        let id = SessionId::parse(record.id.clone())?;
+        let mut check = LeaseCheck::new(changed_by_repo.len() > 1);
         for (repo_id, changed) in changed_by_repo {
             let Some(registry) = self.read_registry(repo_id)? else {
                 continue;
             };
-            let (own, others): (Vec<&LeaseEntry>, Vec<&LeaseEntry>) = registry
-                .leases
-                .iter()
-                .partition(|entry| entry.session_id.as_str() == record.id);
-            for path in changed {
-                let label = if multi {
-                    format!("{repo_id}:{path}")
-                } else {
-                    path.clone()
-                };
-                if others.iter().any(|entry| {
-                    entry.path.covers_path(path)
-                        && !holder_stale(&self.files, &mut liveness, &entry.session_id)
-                }) {
-                    foreign.push(label);
-                } else if !own.is_empty() && !own.iter().any(|entry| entry.path.covers_path(path)) {
-                    uncovered.push(label);
-                }
+            if refuse_enqueued && registry.enqueued(&id) {
+                return Err(enqueued_error(&id));
             }
+            check.scan(&self.files, &registry, &id, repo_id, changed);
         }
-        if foreign.is_empty() && uncovered.is_empty() {
-            return Ok(());
-        }
-        foreign.sort();
-        foreign.dedup();
-        uncovered.sort();
-        uncovered.dedup();
-        let mut error = Error::operational(
-            "session.lease_violation",
-            format!(
-                "the session diff touches {} path(s) leased by another session and {} path(s) \
-                 outside its own leases",
-                foreign.len(),
-                uncovered.len()
-            ),
-        );
-        if !foreign.is_empty() {
-            error = error.with_detail_list("foreign", foreign);
-        }
-        if !uncovered.is_empty() {
-            error = error.with_detail_list("uncovered", uncovered);
-        }
-        Err(error)
+        check.into_result()
     }
 
-    /// Cleanup release-all for one repo. A missing registry or one without an
-    /// entry for `id` is skipped without taking a lock or creating any file.
-    pub(crate) fn release_session_leases(&self, id: &SessionId, repo_id: &str) -> Result<()> {
-        let holds =
-            |registry: &Registry| registry.leases.iter().any(|entry| entry.session_id == *id);
+    /// Landing intents (Theorem T1). Per repo in ascending order, under rank
+    /// 75: re-run the lease check and record the paths this land moves. A
+    /// missing registry is skipped for a plain land (I4) and refused for a
+    /// queue land (`queue.not_enqueued`). A plain land also re-checks the
+    /// enqueued guard here, after its prologue.
+    pub(crate) fn intend_landing(
+        &self,
+        record: &SessionRecord,
+        changed_by_repo: &RepoDiffs,
+        via_queue: bool,
+    ) -> Result<()> {
+        let id = SessionId::parse(record.id.clone())?;
+        let mut repos: Vec<&(String, Vec<String>)> = changed_by_repo.iter().collect();
+        repos.sort_by(|a, b| a.0.cmp(&b.0));
+        let multi = repos.len() > 1;
+        for (repo_id, changed) in repos {
+            if record.landed_repos.contains(repo_id) {
+                continue;
+            }
+            let missing = || {
+                if via_queue {
+                    Err(not_enqueued(&id))
+                } else {
+                    Ok(())
+                }
+            };
+            if self.read_registry(repo_id)?.is_none() {
+                missing()?;
+                continue;
+            }
+            let _registry = self.lock_registry(repo_id)?;
+            let Some(mut registry) = self.read_registry(repo_id)? else {
+                missing()?;
+                continue;
+            };
+            if !via_queue && registry.enqueued(&id) {
+                return Err(enqueued_error(&id));
+            }
+            let mut check = LeaseCheck::new(multi);
+            check.scan(&self.files, &registry, &id, repo_id, changed);
+            check.into_result()?;
+            registry.landing.retain(|intent| intent.session_id != id);
+            registry.epoch = next_epoch(repo_id, registry.epoch)?;
+            registry.landing.push(LandingIntent {
+                session_id: id.clone(),
+                seq: registry.epoch,
+                paths: IntentPaths::of(changed),
+            });
+            self.write_registry(repo_id, &mut registry)?;
+        }
+        Ok(())
+    }
+
+    /// Cleanup for one repo: drop the session's leases, queue entry, and
+    /// landing intent. A missing registry or one without any of them is
+    /// skipped without taking a lock or creating any file.
+    pub(crate) fn release_session_entries(&self, id: &SessionId, repo_id: &str) -> Result<()> {
+        let holds = |registry: &Registry| {
+            registry.leases.iter().any(|entry| entry.session_id == *id)
+                || registry.queue.iter().any(|entry| entry.session_id == *id)
+                || registry
+                    .landing
+                    .iter()
+                    .any(|intent| intent.session_id == *id)
+        };
         match self.read_registry(repo_id)? {
             Some(registry) if holds(&registry) => {}
             _ => return Ok(()),
@@ -617,11 +753,68 @@ impl Sessions<'_> {
             return Ok(());
         }
         registry.leases.retain(|entry| entry.session_id != *id);
+        registry.queue.retain(|entry| entry.session_id != *id);
+        registry.landing.retain(|intent| intent.session_id != *id);
         registry.epoch = next_epoch(repo_id, registry.epoch)?;
-        self.write_registry(repo_id, registry)
+        self.write_registry(repo_id, &mut registry)
     }
 
-    fn leases_dir(&self) -> PathBuf {
+    /// True when a registry for any repo of `record` holds a live queue entry
+    /// for it. A read error counts as enqueued (fail closed).
+    pub(crate) fn enqueued_anywhere(&self, record: &SessionRecord) -> bool {
+        let Ok(id) = SessionId::parse(record.id.clone()) else {
+            return true;
+        };
+        record
+            .repos
+            .iter()
+            .any(|repo| match self.read_registry(&repo.repo_id) {
+                Ok(registry) => registry.is_some_and(|registry| registry.enqueued(&id)),
+                Err(_) => true,
+            })
+    }
+
+    /// The registry under the caller's rank-75 lock. A missing file runs the
+    /// creation protocol (T1 case 2): write an empty registry first, then scan
+    /// every session lock-free and give each land already in flight on this
+    /// repo a synthetic `All` intent.
+    pub(crate) fn open_registry(&self, repo_id: &str) -> Result<Registry> {
+        if let Some(registry) = self.read_registry(repo_id)? {
+            return Ok(registry);
+        }
+        let mut registry = Registry::default();
+        self.write_registry(repo_id, &mut registry)?;
+        for sid in self.files.dirs()? {
+            let in_flight = match self.files.read_pending(&sid) {
+                Ok(None) => false,
+                Ok(Some(pending)) => {
+                    pending.target == SessionState::Landed
+                        && match self.files.read(&sid) {
+                            Ok(Some(record)) => {
+                                record.repos.iter().any(|repo| repo.repo_id == repo_id)
+                            }
+                            Ok(None) => false,
+                            Err(_) => true,
+                        }
+                }
+                Err(_) => true,
+            };
+            if in_flight {
+                registry.landing.push(LandingIntent {
+                    session_id: sid,
+                    seq: 1,
+                    paths: IntentPaths::All,
+                });
+            }
+        }
+        if !registry.landing.is_empty() {
+            registry.epoch = next_epoch(repo_id, registry.epoch)?;
+            self.write_registry(repo_id, &mut registry)?;
+        }
+        Ok(registry)
+    }
+
+    pub(crate) fn leases_dir(&self) -> PathBuf {
         self.home.path("state/leases")
     }
 
@@ -630,7 +823,7 @@ impl Sessions<'_> {
     }
 
     /// Acquire the rank-75 registry lock for one repo.
-    fn lock_registry(&self, repo_id: &str) -> Result<Box<dyn LockHandle>> {
+    pub(crate) fn lock_registry(&self, repo_id: &str) -> Result<Box<dyn LockHandle>> {
         lock_with(
             self.host.fs,
             &self.leases_dir().join(format!("{repo_id}.lock")),
@@ -640,7 +833,7 @@ impl Sessions<'_> {
         )
     }
 
-    fn registry_ids(&self) -> Result<Vec<String>> {
+    pub(crate) fn registry_ids(&self) -> Result<Vec<String>> {
         let entries = match self.host.fs.read_dir(&self.leases_dir()) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -661,7 +854,7 @@ impl Sessions<'_> {
         Ok(ids)
     }
 
-    fn read_registry(&self, repo_id: &str) -> Result<Option<Registry>> {
+    pub(crate) fn read_registry(&self, repo_id: &str) -> Result<Option<Registry>> {
         match self.host.fs.read(&self.registry_path(repo_id)) {
             Ok(bytes) => parse_registry(&bytes, repo_id).map(Some),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -669,7 +862,17 @@ impl Sessions<'_> {
         }
     }
 
-    fn write_registry(&self, repo_id: &str, registry: Registry) -> Result<()> {
+    /// Write under the caller's rank-75 lock. Every write first reaps queue
+    /// entries whose holder is stale and landing intents that are no longer
+    /// live.
+    pub(crate) fn write_registry(&self, repo_id: &str, registry: &mut Registry) -> Result<()> {
+        let mut liveness = BTreeMap::new();
+        registry
+            .queue
+            .retain(|entry| !holder_stale(&self.files, &mut liveness, &entry.session_id));
+        registry
+            .landing
+            .retain(|intent| intent_live(&self.files, &mut liveness, &intent.session_id));
         let body = render_registry(repo_id, registry)?;
         atomic_write(
             self.host.fs,
@@ -692,6 +895,94 @@ impl Sessions<'_> {
                 )
             })
     }
+}
+
+/// Foreign and uncovered diff paths accumulated across repos.
+struct LeaseCheck {
+    multi: bool,
+    liveness: BTreeMap<SessionId, bool>,
+    foreign: Vec<String>,
+    uncovered: Vec<String>,
+}
+
+impl LeaseCheck {
+    fn new(multi: bool) -> Self {
+        Self {
+            multi,
+            liveness: BTreeMap::new(),
+            foreign: Vec::new(),
+            uncovered: Vec::new(),
+        }
+    }
+
+    fn scan(
+        &mut self,
+        files: &SessionFiles<'_>,
+        registry: &Registry,
+        id: &SessionId,
+        repo_id: &str,
+        changed: &[String],
+    ) {
+        let (own, others): (Vec<&LeaseEntry>, Vec<&LeaseEntry>) = registry
+            .leases
+            .iter()
+            .partition(|entry| entry.session_id == *id);
+        for path in changed {
+            let label = if self.multi {
+                format!("{repo_id}:{path}")
+            } else {
+                path.clone()
+            };
+            if others.iter().any(|entry| {
+                entry.path.covers_path(path)
+                    && !holder_stale(files, &mut self.liveness, &entry.session_id)
+            }) {
+                self.foreign.push(label);
+            } else if !own.is_empty() && !own.iter().any(|entry| entry.path.covers_path(path)) {
+                self.uncovered.push(label);
+            }
+        }
+    }
+
+    fn into_result(mut self) -> Result<()> {
+        if self.foreign.is_empty() && self.uncovered.is_empty() {
+            return Ok(());
+        }
+        self.foreign.sort();
+        self.foreign.dedup();
+        self.uncovered.sort();
+        self.uncovered.dedup();
+        let mut error = Error::operational(
+            "session.lease_violation",
+            format!(
+                "the session diff touches {} path(s) leased by another session and {} path(s) \
+                 outside its own leases",
+                self.foreign.len(),
+                self.uncovered.len()
+            ),
+        );
+        if !self.foreign.is_empty() {
+            error = error.with_detail_list("foreign", self.foreign);
+        }
+        if !self.uncovered.is_empty() {
+            error = error.with_detail_list("uncovered", self.uncovered);
+        }
+        Err(error)
+    }
+}
+
+pub(crate) fn enqueued_error(id: &SessionId) -> Error {
+    Error::operational(
+        "queue.enqueued",
+        format!("session {id} is in a merge queue; run session queue leave first"),
+    )
+}
+
+pub(crate) fn not_enqueued(id: &SessionId) -> Error {
+    Error::usage(
+        "queue.not_enqueued",
+        format!("session {id} has no merge queue entry"),
+    )
 }
 
 #[derive(Default)]
@@ -777,7 +1068,7 @@ fn resolve_repo(record: &SessionRecord, selector: Option<&str>) -> Result<String
 
 /// The reap and gate liveness predicate: a holder whose record is missing or
 /// terminal is stale. Any read or parse failure keeps the holder live.
-fn holder_stale(
+pub(crate) fn holder_stale(
     files: &SessionFiles<'_>,
     cache: &mut BTreeMap<SessionId, bool>,
     id: &SessionId,
@@ -791,7 +1082,22 @@ fn holder_stale(
         })
 }
 
-fn next_epoch(repo_id: &str, epoch: u64) -> Result<u64> {
+/// An intent is live while its holder is not stale and its pending target is
+/// `Landed`. Any read failure keeps it live.
+fn intent_live(
+    files: &SessionFiles<'_>,
+    cache: &mut BTreeMap<SessionId, bool>,
+    id: &SessionId,
+) -> bool {
+    !holder_stale(files, cache, id)
+        && match files.read_pending(id) {
+            Ok(Some(pending)) => pending.target == SessionState::Landed,
+            Ok(None) => false,
+            Err(_) => true,
+        }
+}
+
+pub(crate) fn next_epoch(repo_id: &str, epoch: u64) -> Result<u64> {
     epoch
         .checked_add(1)
         .ok_or_else(|| corrupt(repo_id, "epoch overflow".to_string()))
@@ -808,9 +1114,14 @@ fn parse_registry(bytes: &[u8], repo_id: &str) -> Result<Registry> {
     let bad = |why: &str| corrupt(repo_id, why.to_string());
     let value: Value =
         serde_json::from_slice(bytes).map_err(|error| corrupt(repo_id, error.to_string()))?;
-    if value.get("schema").and_then(Value::as_u64) != Some(u64::from(LEASE_SCHEMA)) {
+    let schema = value.get("schema").and_then(Value::as_u64);
+    let queued = if schema == Some(u64::from(LEASE_SCHEMA)) {
+        false
+    } else if schema == Some(u64::from(LEASE_SCHEMA_QUEUE)) {
+        true
+    } else {
         return Err(bad("unknown or missing schema"));
-    }
+    };
     if value.get("repo_id").and_then(Value::as_str) != Some(repo_id) {
         return Err(bad("repo_id does not match the file name"));
     }
@@ -856,13 +1167,137 @@ fn parse_registry(bytes: &[u8], repo_id: &str) -> Result<Registry> {
             claimed_at: claimed_at.to_string(),
         });
     }
-    check_registry(repo_id, &leases)?;
-    Ok(Registry { epoch, leases })
+    let mut registry = Registry {
+        epoch,
+        leases,
+        ..Registry::default()
+    };
+    if queued {
+        let array = |name: &str| {
+            value
+                .get(name)
+                .and_then(Value::as_array)
+                .ok_or_else(|| corrupt(repo_id, format!("schema 2 {name} must be an array")))
+        };
+        for item in array("queue")? {
+            registry
+                .queue
+                .push(entry_from_json(item).map_err(|why| corrupt(repo_id, why))?);
+        }
+        for item in array("landing")? {
+            registry
+                .landing
+                .push(intent_from_json(item).map_err(|why| corrupt(repo_id, why))?);
+        }
+        if registry.queue.is_empty() && registry.landing.is_empty() {
+            return Err(bad(
+                "schema 2 with an empty queue and landing is not normal form",
+            ));
+        }
+    } else if value.get("queue").is_some() || value.get("landing").is_some() {
+        return Err(bad("schema 1 carries no queue or landing"));
+    }
+    check_registry(repo_id, &registry)?;
+    Ok(registry)
+}
+
+fn intent_from_json(item: &Value) -> std::result::Result<LandingIntent, String> {
+    let object = item
+        .as_object()
+        .ok_or_else(|| "a landing intent must be an object".to_string())?;
+    let all = object.get("all");
+    let keys: BTreeSet<&str> = object.keys().map(String::as_str).collect();
+    let expected: BTreeSet<&str> = if all.is_some() {
+        ["session_id", "seq", "all"].into()
+    } else {
+        ["session_id", "seq", "paths"].into()
+    };
+    if keys != expected {
+        return Err("a landing intent has missing or extra fields".to_string());
+    }
+    let session_id = object
+        .get("session_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "intent session_id must be a string".to_string())
+        .and_then(|text| SessionId::parse(text).map_err(|error| error.message))?;
+    let seq = object
+        .get("seq")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "intent seq must be an unsigned integer".to_string())?;
+    let paths = match all {
+        Some(Value::Bool(true)) => IntentPaths::All,
+        Some(_) => return Err("intent all must be true".to_string()),
+        None => {
+            let listed = object
+                .get("paths")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "intent paths must be an array".to_string())?
+                .iter()
+                .map(|path| {
+                    path.as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| "intent paths must be strings".to_string())
+                })
+                .collect::<std::result::Result<Vec<String>, String>>()?;
+            IntentPaths::Listed(listed)
+        }
+    };
+    Ok(LandingIntent {
+        session_id,
+        seq,
+        paths,
+    })
+}
+
+fn intent_to_json(intent: &LandingIntent) -> Value {
+    match &intent.paths {
+        IntentPaths::All => json!({
+            "session_id": intent.session_id.as_str(),
+            "seq": intent.seq,
+            "all": true,
+        }),
+        IntentPaths::Listed(paths) => json!({
+            "session_id": intent.session_id.as_str(),
+            "seq": intent.seq,
+            "paths": paths,
+        }),
+    }
+}
+
+/// Every registry rule, run on parse and before every write.
+fn check_registry(repo_id: &str, registry: &Registry) -> Result<()> {
+    check_leases(repo_id, &registry.leases)?;
+    check_queue(&registry.queue, registry.epoch).map_err(|why| corrupt(repo_id, why))?;
+    let mut sessions = BTreeSet::new();
+    for intent in &registry.landing {
+        if !sessions.insert(&intent.session_id) {
+            return Err(corrupt(
+                repo_id,
+                format!("session {} has two landing intents", intent.session_id),
+            ));
+        }
+        if intent.seq > registry.epoch {
+            return Err(corrupt(repo_id, "intent seq exceeds epoch".to_string()));
+        }
+        if let IntentPaths::Listed(paths) = &intent.paths {
+            let total: usize = paths.iter().map(String::len).sum();
+            if paths.len() > MAX_INTENT_PATHS
+                || total > MAX_INTENT_BYTES
+                || !paths.iter().all(|path| intent_path_ok(path))
+            {
+                return Err(corrupt(
+                    repo_id,
+                    format!("intent of {} breaks a path rule or cap", intent.session_id),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// I2 (no overlap across distinct sessions), per-session normal form (no own
 /// entry covers another), and the per-session cap.
-fn check_registry(repo_id: &str, leases: &[LeaseEntry]) -> Result<()> {
+fn check_leases(repo_id: &str, leases: &[LeaseEntry]) -> Result<()> {
     let folded: Vec<Folded> = leases.iter().map(|entry| entry.path.folded()).collect();
     let mut per_session: BTreeMap<&SessionId, usize> = BTreeMap::new();
     for (i, entry) in leases.iter().enumerate() {
@@ -902,11 +1337,17 @@ fn check_registry(repo_id: &str, leases: &[LeaseEntry]) -> Result<()> {
     Ok(())
 }
 
-fn render_registry(repo_id: &str, mut registry: Registry) -> Result<Vec<u8>> {
-    check_registry(repo_id, &registry.leases)?;
+fn render_registry(repo_id: &str, registry: &mut Registry) -> Result<Vec<u8>> {
+    check_registry(repo_id, registry)?;
     registry.leases.sort_by(|a, b| {
         (a.path.fold_key(), &a.session_id).cmp(&(b.path.fold_key(), &b.session_id))
     });
+    registry
+        .queue
+        .sort_by(|a, b| (&a.pin, a.seq).cmp(&(&b.pin, b.seq)));
+    registry
+        .landing
+        .sort_by(|a, b| a.session_id.cmp(&b.session_id));
     let leases: Vec<Value> = registry
         .leases
         .iter()
@@ -921,18 +1362,36 @@ fn render_registry(repo_id: &str, mut registry: Registry) -> Result<Vec<u8>> {
             })
         })
         .collect();
+    if registry.queue.is_empty() && registry.landing.is_empty() {
+        return canonical_json(&json!({
+            "schema": LEASE_SCHEMA,
+            "repo_id": repo_id,
+            "epoch": registry.epoch,
+            "leases": leases,
+        }));
+    }
+    let queue: Vec<Value> = registry.queue.iter().map(entry_to_json).collect();
+    let landing: Vec<Value> = registry.landing.iter().map(intent_to_json).collect();
     canonical_json(&json!({
-        "schema": LEASE_SCHEMA,
+        "schema": LEASE_SCHEMA_QUEUE,
         "repo_id": repo_id,
         "epoch": registry.epoch,
         "leases": leases,
+        "queue": queue,
+        "landing": landing,
     }))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{LeaseEntry, LeasePath, Registry, parse_registry, render_registry};
-    use crate::model::{SessionId, SessionNamespace};
+    use super::{
+        IntentPaths, LandingIntent, LeaseEntry, LeasePath, Registry, parse_registry,
+        render_registry,
+    };
+    use crate::{
+        model::{SessionId, SessionNamespace},
+        queue::{MAX_EJECT_REASON_BYTES, QueueEntry, QueuePhase},
+    };
 
     fn path(spelling: &str) -> LeasePath {
         LeasePath::parse(spelling).expect(spelling)
@@ -1024,20 +1483,21 @@ mod tests {
             seq: 1,
             claimed_at: "7".into(),
         };
-        let registry = Registry {
+        let mut registry = Registry {
             epoch: 3,
             leases: vec![
                 entry("src/**", &b),
                 entry("docs/a.md", &a),
                 entry("Cargo.toml", &a),
             ],
+            ..Registry::default()
         };
-        let bytes = render_registry(&repo, registry).expect("render");
-        let parsed = parse_registry(&bytes, &repo).expect("parse");
+        let bytes = render_registry(&repo, &mut registry).expect("render");
+        let mut parsed = parse_registry(&bytes, &repo).expect("parse");
         assert_eq!(parsed.epoch, 3);
         let order: Vec<String> = parsed.leases.iter().map(|e| e.path.spelling()).collect();
         assert_eq!(order, ["Cargo.toml", "docs/a.md", "src/**"]);
-        let again = render_registry(&repo, parsed).expect("render");
+        let again = render_registry(&repo, &mut parsed).expect("render");
         assert_eq!(again, bytes, "canonical bytes are stable");
 
         let rendered = String::from_utf8(bytes).expect("utf8");
@@ -1058,13 +1518,130 @@ mod tests {
         let error = parse_registry(rendered.as_bytes(), &"d".repeat(32)).expect_err("repo_id");
         assert_eq!(error.code, "lease.registry_corrupt");
 
-        let overlapping = Registry {
+        let mut overlapping = Registry {
             epoch: 1,
             leases: vec![entry("src/**", &a), entry("src/lib.rs", &b)],
+            ..Registry::default()
         };
-        let error = render_registry(&repo, overlapping).expect_err("I2 before write");
+        let error = render_registry(&repo, &mut overlapping).expect_err("I2 before write");
         assert_eq!(error.code, "lease.registry_corrupt");
         let error = super::next_epoch(&repo, u64::MAX).expect_err("overflow");
         assert_eq!(error.code, "lease.registry_corrupt");
+    }
+
+    #[test]
+    fn registry_schema2_queue_and_intents_roundtrip_and_every_rule_fails_closed() {
+        let repo = "c".repeat(32);
+        let a = SessionId::parse("a".repeat(32)).expect("id");
+        let b = SessionId::parse("b".repeat(32)).expect("id");
+        let oid = |c: char| c.to_string().repeat(40);
+        let entry = |session: &SessionId, pin: &str, seq: u64, phase: QueuePhase| QueueEntry {
+            session_id: session.clone(),
+            slug: "s".into(),
+            namespace: SessionNamespace::default_ns(),
+            pin: pin.into(),
+            seq,
+            phase,
+        };
+        let mut registry = Registry {
+            epoch: 9,
+            queue: vec![
+                entry(
+                    &b,
+                    "main",
+                    7,
+                    QueuePhase::Ready {
+                        base: oid('1'),
+                        head: oid('2'),
+                    },
+                ),
+                entry(
+                    &a,
+                    "main",
+                    3,
+                    QueuePhase::Ejected {
+                        reason: "queue.overlap".into(),
+                    },
+                ),
+            ],
+            landing: vec![
+                LandingIntent {
+                    session_id: b.clone(),
+                    seq: 9,
+                    paths: IntentPaths::Listed(vec!["src/a.rs".into()]),
+                },
+                LandingIntent {
+                    session_id: a.clone(),
+                    seq: 8,
+                    paths: IntentPaths::All,
+                },
+            ],
+            ..Registry::default()
+        };
+        let bytes = render_registry(&repo, &mut registry).expect("render");
+        let text = String::from_utf8(bytes.clone()).expect("utf8");
+        assert!(text.contains("\"schema\":2"));
+        let mut parsed = parse_registry(&bytes, &repo).expect("parse");
+        assert_eq!(parsed.queue[0].seq, 3, "queue sorted by (pin, seq)");
+        assert_eq!(parsed.landing[0].session_id, a, "landing sorted by session");
+        assert_eq!(parsed.landing[0].paths, IntentPaths::All);
+        assert_eq!(render_registry(&repo, &mut parsed).expect("again"), bytes);
+
+        let long_reason = format!("queue.{}", "x".repeat(MAX_EJECT_REASON_BYTES));
+        let cases = [
+            text.replacen("\"schema\":2", "\"schema\":1", 1),
+            text.replacen("\"seq\":7", "\"seq\":3", 1),
+            text.replacen("\"seq\":7", "\"seq\":10", 1),
+            text.replacen(&"b".repeat(32), &"a".repeat(32), 1),
+            text.replacen("queue.overlap", "Queue.overlap", 1),
+            text.replacen("queue.overlap", "overlap", 1),
+            text.replacen("queue.overlap", &long_reason, 1),
+            text.replacen("\"phase\":\"ready\"", "\"phase\":\"landing\"", 1),
+            text.replacen("\"phase\":\"ready\"", "\"phase\":\"waiting\"", 1),
+            text.replacen(&oid('2'), "zz", 1),
+            text.replacen("\"pin\":\"main\"", "\"pin\":\"bad..pin\"", 1),
+            text.replacen("\"all\":true", "\"all\":false", 1),
+            text.replacen("\"src/a.rs\"", "\"/abs\"", 1),
+            text.replacen("\"src/a.rs\"", "\"\"", 1),
+        ];
+        for case in &cases {
+            let error = parse_registry(case.as_bytes(), &repo).expect_err(case);
+            assert_eq!(error.code, "lease.registry_corrupt", "{case}");
+        }
+        let empty2 = format!(
+            "{{\"schema\":2,\"repo_id\":\"{repo}\",\"epoch\":0,\"leases\":[],\"queue\":[],\"landing\":[]}}"
+        );
+        let error = parse_registry(empty2.as_bytes(), &repo).expect_err("normal form");
+        assert_eq!(error.code, "lease.registry_corrupt");
+
+        let mut bad_reason = Registry {
+            epoch: 1,
+            queue: vec![entry(
+                &a,
+                "main",
+                1,
+                QueuePhase::Ejected {
+                    reason: "Not A Code".into(),
+                },
+            )],
+            ..Registry::default()
+        };
+        let error = render_registry(&repo, &mut bad_reason).expect_err("renderer predicate");
+        assert_eq!(error.code, "lease.registry_corrupt");
+
+        let many: Vec<String> = (0..=super::MAX_INTENT_PATHS)
+            .map(|i| format!("f{i}"))
+            .collect();
+        assert_eq!(IntentPaths::of(&many), IntentPaths::All);
+        let fat = vec!["p".repeat(4000); super::MAX_INTENT_BYTES / 4000 + 1];
+        assert_eq!(
+            IntentPaths::of(&fat),
+            IntentPaths::All,
+            "QA9 total byte cap"
+        );
+        let fine = vec!["a.rs".to_string()];
+        assert_eq!(IntentPaths::of(&fine), IntentPaths::Listed(fine.clone()));
+        assert!(IntentPaths::All.overlaps(&path("x.rs")));
+        assert!(IntentPaths::Listed(fine).overlaps(&path("**")));
     }
 }

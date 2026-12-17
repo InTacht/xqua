@@ -25,8 +25,9 @@ use crate::{
     model::{
         BuildConfig, GateSpec, GateTestCachePolicy, GoWorkspaceConfig, JsWorkspaceConfig, Member,
         ProveFormalSpec, ProveFuzzEngine, ProveFuzzSpec, ProveSimKind, ProveSimSpec, ProveSpec,
-        ProveTargetKind, PythonWorkspaceConfig, RemoteWorkspaceConfig, RustFormalBackend,
-        SigningPolicy, TaskParamSpec, TaskParamType, TaskSpec, TrustedKey, WorkspaceTestSpec,
+        ProveTargetKind, PythonWorkspaceConfig, QueueApprovals, RemoteWorkspaceConfig,
+        RustFormalBackend, SigningPolicy, TaskParamSpec, TaskParamType, TaskSpec, TrustedKey,
+        WorkspaceTestSpec,
     },
     scope::{ScopePolicy, validate_glob},
 };
@@ -113,6 +114,8 @@ pub struct WorkspaceConfig {
     pub python: PythonWorkspaceConfig,
     /// `[go]`, default when the table is absent.
     pub go: GoWorkspaceConfig,
+    /// `[sessions].queue_approvals`, `Fresh` when absent.
+    pub queue_approvals: QueueApprovals,
 }
 
 impl WorkspaceConfig {
@@ -174,11 +177,18 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
         .to_string();
     let members = parse_members(workspace.get("members"))?;
 
+    let mut queue_approvals = QueueApprovals::Fresh;
     if let Some(sessions) = doc.get("sessions") {
         let sessions = sessions.as_table().ok_or_else(|| {
             Error::operational("workspace.invalid_schema", "[sessions] must be a table")
         })?;
-        check_keys(sessions, &["landing"], "sessions")?;
+        check_keys(sessions, &["landing", "queue_approvals"], "sessions")?;
+        queue_approvals = optional_enum(
+            sessions.get("queue_approvals"),
+            QueueApprovals::parse,
+            "[sessions].queue_approvals must be \"fresh\" or \"carry-disjoint\"",
+        )?
+        .unwrap_or_default();
         if let Some(landing) = sessions.get("landing") {
             let landing = landing.as_str().ok_or_else(|| {
                 Error::operational(
@@ -289,6 +299,7 @@ pub fn parse_document(doc: &DocumentMut) -> Result<WorkspaceConfig> {
         js,
         python,
         go,
+        queue_approvals,
     })
 }
 
@@ -2419,7 +2430,7 @@ mod tests {
     use crate::{
         model::{
             BuildConfig, GoWorkspaceConfig, JsWorkspaceConfig, PythonWorkspaceConfig,
-            RemoteWorkspaceConfig, TaskParamSpec, TaskParamType, Workspace,
+            QueueApprovals, RemoteWorkspaceConfig, TaskParamSpec, TaskParamType, Workspace,
         },
         scope::ScopePolicy,
     };
@@ -2434,6 +2445,42 @@ mod tests {
 
     fn with_tasks(tasks: &str) -> String {
         format!("[workspace]\nschema = 1\nname = \"g\"\nmembers = []\n\n{tasks}")
+    }
+
+    #[test]
+    fn sessions_queue_approvals_default_fresh_rejects_unknown() {
+        assert_eq!(
+            parse(&with_tasks("")).expect("absent").queue_approvals,
+            QueueApprovals::Fresh
+        );
+        assert_eq!(
+            parse(&with_tasks("[sessions]\nlanding = \"gated\"\n"))
+                .expect("landing only")
+                .queue_approvals,
+            QueueApprovals::Fresh
+        );
+        for (text, expected) in [
+            ("fresh", QueueApprovals::Fresh),
+            ("carry-disjoint", QueueApprovals::CarryDisjoint),
+        ] {
+            let cfg = parse(&with_tasks(&format!(
+                "[sessions]\nqueue_approvals = \"{text}\"\n"
+            )))
+            .expect("known policy");
+            assert_eq!(cfg.queue_approvals, expected);
+            assert_eq!(expected.as_str(), text);
+        }
+        for bad in [
+            "queue_approvals = \"carry\"",
+            "queue_approvals = \"carry_disjoint\"",
+            "queue_approvals = \"Fresh\"",
+            "queue_approvals = true",
+        ] {
+            let error = parse(&with_tasks(&format!("[sessions]\n{bad}\n"))).expect_err(bad);
+            assert_eq!(error.code, "workspace.invalid_schema", "{bad}");
+        }
+        let error = parse(&with_tasks("[sessions]\nqueue = \"fresh\"\n")).expect_err("unknown key");
+        assert_eq!(error.code, "workspace.unknown_key");
     }
 
     #[test]
@@ -2559,6 +2606,7 @@ mod tests {
             js: cfg.js,
             python: cfg.python,
             go: cfg.go,
+            queue_approvals: cfg.queue_approvals,
         };
         assert_eq!(ws.task("build").map(|t| t.name.as_str()), Some("build"));
         assert_eq!(ws.task("missing"), None);
@@ -3518,6 +3566,7 @@ mod tests {
             js: parsed.js.clone(),
             python: parsed.python.clone(),
             go: parsed.go.clone(),
+            queue_approvals: parsed.queue_approvals,
         };
         assert_eq!(
             ws.effective_test_cache("unit"),
