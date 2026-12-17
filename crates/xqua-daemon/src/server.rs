@@ -225,6 +225,10 @@ impl Shared {
     }
 
     fn is_idle_expired(&self) -> bool {
+        self.is_idle_expired_at(now_mono_ns())
+    }
+
+    fn is_idle_expired_at(&self, now_ns: u64) -> bool {
         if self.idle_timeout_secs == 0 {
             return false;
         }
@@ -240,7 +244,7 @@ impl Shared {
             return false;
         }
         let last = self.last_activity_mono_ns.load(Ordering::SeqCst);
-        let idle_ns = now_mono_ns().saturating_sub(last);
+        let idle_ns = now_ns.saturating_sub(last);
         let limit_ns = self.idle_timeout_secs.saturating_mul(1_000_000_000);
         idle_ns >= limit_ns
     }
@@ -1295,11 +1299,12 @@ mod tests {
         let mut shared = shared(home);
         Arc::get_mut(&mut shared).expect("unique").idle_timeout_secs = 1;
         shared.last_activity_mono_ns.store(0, Ordering::SeqCst);
-        assert!(shared.is_idle_expired());
+        let after_timeout_ns = 2_000_000_000;
+        assert!(shared.is_idle_expired_at(after_timeout_ns));
         shared.active_intel.store(1, Ordering::SeqCst);
-        assert!(!shared.is_idle_expired());
+        assert!(!shared.is_idle_expired_at(after_timeout_ns));
         shared.active_intel.store(0, Ordering::SeqCst);
-        assert!(shared.is_idle_expired());
+        assert!(shared.is_idle_expired_at(after_timeout_ns));
         assert!(!shared.intel.is_bg_running());
     }
 
