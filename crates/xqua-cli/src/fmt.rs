@@ -1,8 +1,8 @@
-//! `xqua fmt`: format Rust workspaces through `cargo fmt` with toolchain
-//! resolution, OS sandbox isolation, and zero action-cache replay.
+//! `xqua fmt`: format Rust workspaces by invoking the resolved toolchain
+//! `rustfmt` directly, with OS sandbox isolation and zero action-cache replay.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -342,19 +342,21 @@ fn run_rust_fmt(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Res
             ),
         )
     })?;
-    let cargo_fmt_name = format!("cargo-fmt{}", std::env::consts::EXE_SUFFIX);
     let rustfmt_name = format!("rustfmt{}", std::env::consts::EXE_SUFFIX);
-    let cargo_fmt_path = tc_bin.join(&cargo_fmt_name);
     let rustfmt_path = tc_bin.join(&rustfmt_name);
-    if !is_regular_file(host, &cargo_fmt_path) || !is_regular_file(host, &rustfmt_path) {
+    if !is_regular_file(host, &rustfmt_path) {
         return Err(Error::operational(
             "toolchain.component_missing",
             format!(
-                "rustfmt component is missing for toolchain {toolchain_label}: expected {cargo_fmt_name} and {rustfmt_name} in {}",
+                "rustfmt component is missing for toolchain {toolchain_label}: expected {rustfmt_name} in {}",
                 tc_bin.display()
             ),
         ));
     }
+    let canon_rustfmt = host
+        .fs
+        .canonicalize(&rustfmt_path)
+        .unwrap_or_else(|_| rustfmt_path.clone());
 
     let scratch = TempDirGuard::new(home, host)?;
     let cargo_home = scratch.path().join("cargo-home");
@@ -394,45 +396,58 @@ fn run_rust_fmt(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Res
     }
     env.insert("TMPDIR".to_string(), tmp_str);
 
-    let argv = build_fmt_argv(args.all, args.check, &args.rustfmt_args);
     let session_worktree = context.session.as_ref().map(|_| context.worktree.as_path());
     let ancestor_ro = ancestor_config_files(host, &workspace_root, session_worktree);
-    let sandbox = fmt_sandbox(
-        &workspace_root,
-        scratch.path(),
-        &cargo_path,
-        args.check,
-        sandbox_mode,
-        &ancestor_ro,
-    );
+    let inputs = rustfmt_inputs(host, &workspace_root, &workdir, args.all)?;
     let mut scheduler = Scheduler::new(home, host, Budget::from_config(&config));
     if let Ok(exe) = std::env::current_exe() {
         scheduler = scheduler.with_supervisor(exe);
     }
-    let outcome = scheduler.run_ephemeral(EphemeralRequest {
-        program: canon_cargo,
-        argv,
-        workdir,
-        env,
-        cancel: None,
-        sandbox: Some(sandbox),
-        stdio: EphemeralStdio::PipedNullStdin,
-        sink: if args.json {
-            Box::new(EnvelopeSink)
-        } else {
-            Box::new(CliSink)
-        },
-    })?;
+    let mut exit = 0;
+    let mut sandbox_label = "not_run".to_string();
+    let mut duration_ms = 0u64;
+    for (edition, files) in inputs {
+        for chunk in files.chunks(RUSTFMT_FILE_BATCH) {
+            let argv = build_rustfmt_argv(&edition, args.check, &args.rustfmt_args, chunk);
+            let sandbox = fmt_sandbox(
+                &workspace_root,
+                scratch.path(),
+                &canon_rustfmt,
+                args.check,
+                sandbox_mode,
+                &ancestor_ro,
+            );
+            let outcome = scheduler.run_ephemeral(EphemeralRequest {
+                program: canon_rustfmt.clone(),
+                argv,
+                workdir: workdir.clone(),
+                env: env.clone(),
+                cancel: None,
+                sandbox: Some(sandbox),
+                stdio: EphemeralStdio::PipedNullStdin,
+                sink: if args.json {
+                    Box::new(EnvelopeSink)
+                } else {
+                    Box::new(CliSink)
+                },
+            })?;
+            duration_ms = duration_ms.saturating_add(outcome.duration_ms);
+            sandbox_label = outcome.sandbox;
+            let code = outcome.outcome.exit_code();
+            if exit == 0 && code != 0 {
+                exit = code;
+            }
+        }
+    }
     drop(scratch);
 
-    let exit = outcome.outcome.exit_code();
     let data = json!({
         "exit": exit,
         "check": args.check,
         "all": args.all,
         "toolchain": toolchain_label,
-        "sandbox": outcome.sandbox,
-        "duration_ms": outcome.duration_ms,
+        "sandbox": sandbox_label,
+        "duration_ms": duration_ms,
     });
     Ok((data, exit))
 }
@@ -624,7 +639,7 @@ fn resolve_cargo(
                 Error::operational(
                     "toolchain.component_missing",
                     format!(
-                        "toolchain {} has no cargo binary; xqua fmt requires cargo",
+                        "toolchain {} has no cargo binary, so rustfmt cannot be resolved beside it",
                         resolved.channel
                     ),
                 )
@@ -677,19 +692,184 @@ pub(crate) fn prepend_path(env: &mut BTreeMap<String, String>, dir: &Path) {
     }
 }
 
-fn build_fmt_argv(all: bool, check: bool, rustfmt_args: &[String]) -> Vec<String> {
-    let mut argv = vec!["cargo".to_string(), "fmt".to_string()];
-    if all {
-        argv.push("--all".to_string());
-    }
-    let need_check = check && !rustfmt_args.iter().any(|arg| arg == "--check");
-    if need_check || !rustfmt_args.is_empty() {
-        argv.push("--".to_string());
-        if need_check {
-            argv.push("--check".to_string());
+/// Files per `rustfmt` process. Keeps argv under the Windows command limit
+/// when a workspace has hundreds of integration-test roots.
+const RUSTFMT_FILE_BATCH: usize = 64;
+
+/// ceiling: fmt --all formats workspace members plus auto-discovered examples
+/// and benches, not non-member path dependencies, revisit: if a workspace
+/// path-depends on a non-member package that cargo fmt --all would format.
+fn rustfmt_inputs(
+    host: &Host<'_>,
+    workspace_root: &Path,
+    cwd: &Path,
+    all: bool,
+) -> Result<BTreeMap<String, Vec<PathBuf>>> {
+    let workspace =
+        xqua_eco_rust::manifest::load_workspace(host, &workspace_root.join("Cargo.toml"))?;
+    // A `[package]` that also opens `[workspace]` without listing members is
+    // still the package `cargo fmt` formats. An explicit empty member list on
+    // a virtual manifest has no package table and formats nothing.
+    let manifests = if workspace.members.is_empty() {
+        if manifest_declares_package(host, &workspace.manifest_path)? {
+            vec![xqua_eco_rust::build_manifest::parse_build_manifest(
+                host,
+                &workspace.manifest_path,
+                Some(&workspace),
+            )?]
+        } else {
+            Vec::new()
         }
-        argv.extend(rustfmt_args.iter().cloned());
+    } else {
+        let mut manifests = Vec::new();
+        for member in select_fmt_members(host, &workspace, cwd, all) {
+            manifests.push(xqua_eco_rust::build_manifest::parse_build_manifest(
+                host,
+                &member.manifest_path,
+                Some(&workspace),
+            )?);
+        }
+        manifests
+    };
+    let mut grouped: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
+    for manifest in manifests {
+        for (edition, path) in manifest_fmt_roots(host, &manifest) {
+            grouped.entry(edition).or_default().insert(path);
+        }
     }
+    Ok(grouped
+        .into_iter()
+        .map(|(edition, files)| (edition, files.into_iter().collect()))
+        .collect())
+}
+
+fn manifest_declares_package(host: &Host<'_>, path: &Path) -> Result<bool> {
+    let bytes = host
+        .fs
+        .read(path)
+        .map_err(|err| Error::from_io("manifest.read", err))?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| {
+        Error::operational("manifest.utf8", format!("{} is not UTF-8", path.display()))
+    })?;
+    Ok(text.lines().any(|line| {
+        let line = line.trim();
+        line == "[package]" || line.starts_with("[package.")
+    }))
+}
+
+fn select_fmt_members<'a>(
+    host: &Host<'_>,
+    workspace: &'a xqua_eco_rust::manifest::Workspace,
+    cwd: &Path,
+    all: bool,
+) -> Vec<&'a xqua_eco_rust::manifest::Member> {
+    if all {
+        return workspace.members.iter().collect();
+    }
+    let cwd = host
+        .fs
+        .canonicalize(cwd)
+        .unwrap_or_else(|_| cwd.to_path_buf());
+    let mut best: Option<(usize, &xqua_eco_rust::manifest::Member)> = None;
+    for member in &workspace.members {
+        let dir = host
+            .fs
+            .canonicalize(&member.dir)
+            .unwrap_or_else(|_| member.dir.clone());
+        if crate::run::path_contains(host, &dir, &cwd) {
+            let len = dir.components().count();
+            if best.as_ref().is_none_or(|(best_len, _)| len > *best_len) {
+                best = Some((len, member));
+            }
+        }
+    }
+    match best {
+        Some((_, member)) => vec![member],
+        None => workspace.members.iter().collect(),
+    }
+}
+
+fn push_fmt_root(
+    host: &Host<'_>,
+    dir: &Path,
+    edition: &str,
+    rel: &Path,
+    roots: &mut Vec<(String, PathBuf)>,
+) {
+    let path = dir.join(rel);
+    if is_regular_file(host, &path) {
+        roots.push((edition.to_string(), path));
+    }
+}
+
+fn manifest_fmt_roots(
+    host: &Host<'_>,
+    manifest: &xqua_eco_rust::build_manifest::BuildManifest,
+) -> Vec<(String, PathBuf)> {
+    let mut roots = Vec::new();
+    if let Some(lib) = &manifest.lib {
+        push_fmt_root(host, &manifest.dir, &lib.edition, &lib.path, &mut roots);
+    }
+    for bin in &manifest.bins {
+        push_fmt_root(host, &manifest.dir, &bin.edition, &bin.path, &mut roots);
+    }
+    for test in &manifest.tests {
+        push_fmt_root(host, &manifest.dir, &test.edition, &test.path, &mut roots);
+    }
+    if let xqua_eco_rust::build_manifest::BuildScript::Path(rel) = &manifest.build {
+        push_fmt_root(host, &manifest.dir, &manifest.edition, rel, &mut roots);
+    }
+    for folder in ["examples", "benches"] {
+        push_discovered_roots(host, &manifest.dir, &manifest.edition, folder, &mut roots);
+    }
+    roots
+}
+
+fn push_discovered_roots(
+    host: &Host<'_>,
+    dir: &Path,
+    edition: &str,
+    folder: &str,
+    roots: &mut Vec<(String, PathBuf)>,
+) {
+    let root = dir.join(folder);
+    let Ok(entries) = host.fs.read_dir(&root) else {
+        return;
+    };
+    for entry in entries {
+        if entry.is_dir {
+            let main = root.join(&entry.name).join("main.rs");
+            if is_regular_file(host, &main) {
+                roots.push((edition.to_string(), main));
+            }
+        } else if entry.name.ends_with(".rs") {
+            roots.push((edition.to_string(), root.join(entry.name)));
+        }
+    }
+}
+
+fn rustfmt_args_set_edition(rustfmt_args: &[String]) -> bool {
+    rustfmt_args
+        .iter()
+        .any(|arg| arg == "--edition" || arg.starts_with("--edition="))
+}
+
+fn build_rustfmt_argv(
+    edition: &str,
+    check: bool,
+    rustfmt_args: &[String],
+    files: &[PathBuf],
+) -> Vec<String> {
+    let mut argv = vec!["rustfmt".to_string()];
+    if !rustfmt_args_set_edition(rustfmt_args) {
+        argv.push("--edition".to_string());
+        argv.push(edition.to_string());
+    }
+    if check && !rustfmt_args.iter().any(|arg| arg == "--check") {
+        argv.push("--check".to_string());
+    }
+    argv.extend(rustfmt_args.iter().cloned());
+    argv.extend(files.iter().map(|path| path.to_string_lossy().into_owned()));
     argv
 }
 
@@ -814,22 +994,105 @@ mod tests {
     }
 
     #[test]
-    fn test_build_fmt_argv() {
-        assert_eq!(build_fmt_argv(false, false, &[]), ["cargo", "fmt"]);
-        assert_eq!(build_fmt_argv(true, false, &[]), ["cargo", "fmt", "--all"]);
+    fn test_build_rustfmt_argv() {
+        let file = PathBuf::from("src/lib.rs");
         assert_eq!(
-            build_fmt_argv(true, true, &[]),
-            ["cargo", "fmt", "--all", "--", "--check"]
+            build_rustfmt_argv("2021", false, &[], std::slice::from_ref(&file)),
+            ["rustfmt", "--edition", "2021", "src/lib.rs"]
         );
         assert_eq!(
-            build_fmt_argv(false, true, &["--edition".into(), "2021".into()]),
-            ["cargo", "fmt", "--", "--check", "--edition", "2021"]
+            build_rustfmt_argv("2024", true, &[], std::slice::from_ref(&file)),
+            ["rustfmt", "--edition", "2024", "--check", "src/lib.rs"]
         );
-        // Do not duplicate `--check` when already forwarded after `--`.
+        // A caller `--edition` replaces the manifest edition. Do not pass it twice.
         assert_eq!(
-            build_fmt_argv(false, true, &["--check".into(), "--verbose".into()]),
-            ["cargo", "fmt", "--", "--check", "--verbose"]
+            build_rustfmt_argv(
+                "2021",
+                true,
+                &["--edition".into(), "2024".into()],
+                std::slice::from_ref(&file)
+            ),
+            ["rustfmt", "--check", "--edition", "2024", "src/lib.rs"]
         );
+        // Do not duplicate `--check` when the caller already forwarded it.
+        assert_eq!(
+            build_rustfmt_argv(
+                "2021",
+                true,
+                &["--check".into(), "--verbose".into()],
+                std::slice::from_ref(&file)
+            ),
+            [
+                "rustfmt",
+                "--edition",
+                "2021",
+                "--check",
+                "--verbose",
+                "src/lib.rs"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_rustfmt_inputs_all_reaches_sibling_member() {
+        let fs = xqua_os::RealFs;
+        let clock = xqua_os::RealClock;
+        let fp = xqua_os::NoFailpoints;
+        let host = Host::new(&fs, &clock, &fp);
+        let dir = xqua_test_support::scratch("fmt-inputs-all");
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(ws.join("crates/a/src")).unwrap();
+        std::fs::create_dir_all(ws.join("crates/b/src")).unwrap();
+        std::fs::create_dir_all(ws.join("crates/a/examples")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/a\", \"crates/b\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("crates/a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("crates/a/src/lib.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(ws.join("crates/a/examples/demo.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            ws.join("crates/b/Cargo.toml"),
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("crates/b/src/lib.rs"), "pub fn b() {}\n").unwrap();
+
+        let member_a = ws.join("crates/a");
+        let only_a = rustfmt_inputs(&host, &ws, &member_a, false).unwrap();
+        let a_files: Vec<_> = only_a.values().flatten().collect();
+        assert!(
+            a_files
+                .iter()
+                .any(|path| path.ends_with("crates/a/src/lib.rs"))
+        );
+        assert!(
+            a_files
+                .iter()
+                .any(|path| path.ends_with("crates/a/examples/demo.rs"))
+        );
+        assert!(
+            !a_files
+                .iter()
+                .any(|path| path.ends_with("crates/b/src/lib.rs"))
+        );
+        assert!(only_a.contains_key("2021"));
+
+        let all = rustfmt_inputs(&host, &ws, &member_a, true).unwrap();
+        let all_files: Vec<_> = all.values().flatten().collect();
+        assert!(
+            all_files
+                .iter()
+                .any(|path| path.ends_with("crates/b/src/lib.rs"))
+        );
+        assert!(all.contains_key("2024"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
