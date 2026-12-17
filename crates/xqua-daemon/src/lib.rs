@@ -14,7 +14,8 @@ pub mod server;
 
 pub use client::{
     DaemonAvailability, DaemonStatus, SubmitOptions, cancel_action, ensure, ensure_auto,
-    is_connection_error, is_running, status, stop, submit, submit_outcome, submit_with_read_patch,
+    is_connection_error, is_intel_fallback_error, is_running, query_intel, status, stop, submit,
+    submit_outcome, submit_with_read_patch,
 };
 pub use policy::{
     DaemonPolicy, auto_start_policy, auto_start_policy_with, is_ci, is_ci_with, should_auto_start,

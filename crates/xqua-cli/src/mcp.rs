@@ -248,12 +248,13 @@ impl CliMcpHandler {
                 explicit_cwd.as_deref(),
                 session.as_deref(),
             )?;
-            let output = intel::run_in(
+            let output = intel::run_in_with_daemon(
                 &home,
                 host,
                 &IntelArgs { cmd },
                 &call_cwd,
                 explicit_cwd.is_some(),
+                false,
             )?;
             let data = filter_intel_language(output.data, opt_str(args, "language").as_deref());
             Ok(ToolOutcome::Ok { data })
@@ -392,7 +393,8 @@ impl CliMcpHandler {
                     tests: false,
                     json: true,
                 };
-                let (data, exit) = fix::run_in(&home, host, &fix_args, &call_cwd)?;
+                let (data, exit) =
+                    fix::run_in_with_daemon(&home, host, &fix_args, &call_cwd, false)?;
                 if exit == 0 {
                     Ok(ToolOutcome::Ok { data })
                 } else {
@@ -454,7 +456,7 @@ impl CliMcpHandler {
                     explicit_cwd.as_deref(),
                     session.as_deref(),
                 )?;
-                let out = prove::run_argv(&home, host, &call_cwd, &argv, false)?;
+                let out = prove::run_argv_with_daemon(&home, host, &call_cwd, &argv, false, false)?;
                 let data = project_prove_data(out.data, detail);
                 if out.exit == 0 {
                     Ok(ToolOutcome::Ok { data })
@@ -498,7 +500,7 @@ impl CliMcpHandler {
                     explicit_cwd.as_deref(),
                     session.as_deref(),
                 )?;
-                let out = prove::run_argv(&home, host, &call_cwd, &argv, false)?;
+                let out = prove::run_argv_with_daemon(&home, host, &call_cwd, &argv, false, false)?;
                 if out.exit == 0 {
                     Ok(ToolOutcome::Ok { data: out.data })
                 } else {
@@ -616,6 +618,7 @@ impl CliMcpHandler {
                 cwd: Some(call_cwd),
                 eco: eco_filter,
                 sandbox: None,
+                allow_daemon_auto_start: false,
             };
             let (raw_data, exit) = build::run_bridge(&home, host, &cli)?;
             let home = home.renew_lock_deadline(host.clock.mono_ns());

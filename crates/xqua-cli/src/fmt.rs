@@ -250,6 +250,7 @@ fn run_go_fmt(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Resul
         cwd: Some(cwd.to_path_buf()),
         eco: xqua_eco_js::EcosystemFilter::Go,
         sandbox,
+        allow_daemon_auto_start: true,
     };
     crate::build::run_bridge(home, host, &cli)
 }
@@ -279,6 +280,7 @@ fn run_py_fmt(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Resul
         cwd: Some(cwd.to_path_buf()),
         eco: xqua_eco_js::EcosystemFilter::Python,
         sandbox,
+        allow_daemon_auto_start: true,
     };
     crate::build::run_bridge(home, host, &cli)
 }

@@ -131,12 +131,14 @@ pub fn run(home: &Home, host: &Host<'_>, args: &DaemonArgs) -> Result<Output> {
             } else {
                 config.daemon_idle_timeout_secs
             };
+            let intel = &status.intel;
             let data = json!({
                 "running": status.running,
                 "daemon_id": status.daemon_id,
                 "pid": status.pid,
                 "jobs": status.running_jobs,
                 "queued": status.queued,
+                "active_intel": status.active_intel,
                 "max_jobs": status.max_jobs,
                 "version": status.version,
                 "transport": transport,
@@ -144,10 +146,24 @@ pub fn run(home: &Home, host: &Host<'_>, args: &DaemonArgs) -> Result<Output> {
                 "idle_secs": status.idle_secs,
                 "auto_start": auto_start,
                 "ci_disabled": ci_disabled,
+                "intel": {
+                    "warm_repos": intel.warm_repos,
+                    "warm_commits": intel.warm_commits,
+                    "warm_bytes": intel.warm_bytes,
+                    "max_warm_repos": intel.max_warm_repos,
+                    "max_warm_commits": intel.max_warm_commits,
+                    "max_warm_bytes": intel.max_warm_bytes,
+                    "commit_hits": intel.commit_hits,
+                    "commit_misses": intel.commit_misses,
+                    "snapshot_hits": intel.snapshot_hits,
+                    "snapshot_rebuilds": intel.snapshot_rebuilds,
+                    "singleflight_waits": intel.singleflight_waits,
+                    "evictions": intel.evictions,
+                },
             });
             let human = if status.running {
                 format!(
-                    "running daemon_id={} pid={} version={} transport={} jobs={} queued={} max_jobs={} idle={}s/{}s auto_start={} ci_disabled={}",
+                    "running daemon_id={} pid={} version={} transport={} jobs={} queued={} max_jobs={} idle={}s/{}s auto_start={} ci_disabled={} warm_repos={} warm_commits={} warm_bytes={}",
                     status.daemon_id,
                     status.pid,
                     status.version,
@@ -159,6 +175,9 @@ pub fn run(home: &Home, host: &Host<'_>, args: &DaemonArgs) -> Result<Output> {
                     idle_timeout_secs,
                     auto_start,
                     ci_disabled,
+                    intel.warm_repos,
+                    intel.warm_commits,
+                    intel.warm_bytes,
                 )
             } else {
                 format!(

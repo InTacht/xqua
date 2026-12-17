@@ -44,6 +44,10 @@ pub struct DaemonStatus {
     pub idle_timeout_secs: u64,
     /// Seconds since the daemon was last active.
     pub idle_secs: u64,
+    /// In-flight warm intel RPCs.
+    pub active_intel: u32,
+    /// Warm intel cache counters. Default when the daemon omits `intel`.
+    pub intel: xqua_intel::WarmIntelStats,
 }
 
 /// Outcome of policy-aware daemon readiness negotiation in [`ensure_auto`].
@@ -89,6 +93,7 @@ struct WelcomeInfo {
     daemon_version: Option<String>,
     transport: String,
     idle_timeout_secs: u64,
+    has_intel_v1: bool,
 }
 
 enum VersionCheck {
@@ -179,6 +184,10 @@ fn connect(home: &Home) -> Result<(LocalIpcStream, WelcomeInfo)> {
         .get("idle_timeout_secs")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let has_intel_v1 = welcome
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .is_some_and(|caps| caps.iter().any(|item| item.as_str() == Some("intel_v1")));
     Ok((
         stream,
         WelcomeInfo {
@@ -186,6 +195,7 @@ fn connect(home: &Home) -> Result<(LocalIpcStream, WelcomeInfo)> {
             daemon_version,
             transport,
             idle_timeout_secs,
+            has_intel_v1,
         },
     ))
 }
@@ -201,7 +211,11 @@ pub(crate) fn ensure_with(
     mut spawn_fn: impl FnMut() -> Result<Option<DetachedChild>>,
 ) -> Result<()> {
     match connect(home) {
-        Ok(_) => return Ok(()),
+        Ok((mut stream, welcome)) => {
+            if adopt_running_daemon(home, &mut stream, &welcome)? {
+                return Ok(());
+            }
+        }
         Err(err)
             if matches!(
                 err.code.as_str(),
@@ -223,7 +237,11 @@ pub(crate) fn ensure_with(
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         match connect(home) {
-            Ok(_) => return Ok(()),
+            Ok((mut stream, welcome)) => {
+                if adopt_running_daemon(home, &mut stream, &welcome)? {
+                    return Ok(());
+                }
+            }
             Err(err)
                 if matches!(
                     err.code.as_str(),
@@ -285,17 +303,19 @@ pub(crate) fn ensure_auto_with(
                 return DaemonAvailability::NotRunning;
             }
             match connect(home) {
-                Ok((mut stream, welcome)) => match negotiate_version(home, &mut stream, &welcome) {
-                    VersionCheck::Matches => DaemonAvailability::Ready,
-                    VersionCheck::BusyMismatch { running_version } => {
-                        DaemonAvailability::BusyVersionMismatch {
-                            running_version,
-                            current_version: env!("CARGO_PKG_VERSION").to_string(),
+                Ok((mut stream, welcome)) => {
+                    match negotiate_version(home, &mut stream, &welcome, false) {
+                        VersionCheck::Matches => DaemonAvailability::Ready,
+                        VersionCheck::BusyMismatch { running_version } => {
+                            DaemonAvailability::BusyVersionMismatch {
+                                running_version,
+                                current_version: env!("CARGO_PKG_VERSION").to_string(),
+                            }
                         }
+                        VersionCheck::StoppedOld => DaemonAvailability::NotRunning,
+                        VersionCheck::Failed(msg) => DaemonAvailability::SpawnFallback(msg),
                     }
-                    VersionCheck::StoppedOld => DaemonAvailability::NotRunning,
-                    VersionCheck::Failed(msg) => DaemonAvailability::SpawnFallback(msg),
-                },
+                }
                 Err(err) => {
                     DaemonAvailability::SpawnFallback(format!("{}: {}", err.code, err.message))
                 }
@@ -303,17 +323,19 @@ pub(crate) fn ensure_auto_with(
         }
         DaemonPolicy::AutoStart => {
             match connect(home) {
-                Ok((mut stream, welcome)) => match negotiate_version(home, &mut stream, &welcome) {
-                    VersionCheck::Matches => return DaemonAvailability::Ready,
-                    VersionCheck::BusyMismatch { running_version } => {
-                        return DaemonAvailability::BusyVersionMismatch {
-                            running_version,
-                            current_version: env!("CARGO_PKG_VERSION").to_string(),
-                        };
+                Ok((mut stream, welcome)) => {
+                    match negotiate_version(home, &mut stream, &welcome, true) {
+                        VersionCheck::Matches => return DaemonAvailability::Ready,
+                        VersionCheck::BusyMismatch { running_version } => {
+                            return DaemonAvailability::BusyVersionMismatch {
+                                running_version,
+                                current_version: env!("CARGO_PKG_VERSION").to_string(),
+                            };
+                        }
+                        VersionCheck::StoppedOld => {}
+                        VersionCheck::Failed(msg) => return DaemonAvailability::SpawnFallback(msg),
                     }
-                    VersionCheck::StoppedOld => {}
-                    VersionCheck::Failed(msg) => return DaemonAvailability::SpawnFallback(msg),
-                },
+                }
                 Err(err) if is_fatal_auto_connect_error(&err) => {
                     return DaemonAvailability::SpawnFallback(format!(
                         "{}: {}",
@@ -343,7 +365,7 @@ pub(crate) fn ensure_auto_with(
             loop {
                 match connect(home) {
                     Ok((mut stream, welcome)) => {
-                        match negotiate_version(home, &mut stream, &welcome) {
+                        match negotiate_version(home, &mut stream, &welcome, true) {
                             VersionCheck::Matches => return DaemonAvailability::Ready,
                             VersionCheck::BusyMismatch { running_version } => {
                                 return DaemonAvailability::BusyVersionMismatch {
@@ -411,14 +433,41 @@ fn is_fatal_auto_connect_error(err: &Error) -> bool {
     )
 }
 
+fn adopt_running_daemon(
+    home: &Home,
+    stream: &mut LocalIpcStream,
+    welcome: &WelcomeInfo,
+) -> Result<bool> {
+    match negotiate_version(home, stream, welcome, true) {
+        VersionCheck::Matches => Ok(true),
+        VersionCheck::StoppedOld => Ok(false),
+        VersionCheck::BusyMismatch { running_version } => Err(Error::operational(
+            "daemon.version_mismatch",
+            format!("running daemon {running_version} is busy"),
+        )),
+        VersionCheck::Failed(message) => Err(Error::operational("daemon.connection", message)),
+    }
+}
+
 fn negotiate_version(
     home: &Home,
     stream: &mut LocalIpcStream,
     welcome: &WelcomeInfo,
+    adopt: bool,
 ) -> VersionCheck {
     let current = env!("CARGO_PKG_VERSION");
+    let compatible = welcome.has_intel_v1 && welcome.daemon_version.as_deref() == Some(current);
+    if compatible {
+        return VersionCheck::Matches;
+    }
+    if !adopt {
+        let running_version = welcome
+            .daemon_version
+            .clone()
+            .unwrap_or_else(|| "pre-0.5.0".to_string());
+        return VersionCheck::BusyMismatch { running_version };
+    }
     match welcome.daemon_version.as_deref() {
-        Some(v) if v == current => VersionCheck::Matches,
         Some(running_version) => {
             if write_frame(stream, &json!({"type": "shutdown", "if_idle": true})).is_err() {
                 if !is_running(home) {
@@ -570,6 +619,11 @@ pub fn status(home: &Home) -> Result<DaemonStatus> {
         .get("idle_timeout_secs")
         .and_then(Value::as_u64)
         .unwrap_or(welcome.idle_timeout_secs);
+    let intel = frame
+        .get("intel")
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default();
     Ok(DaemonStatus {
         running: true,
         daemon_id: welcome.daemon_id,
@@ -581,6 +635,11 @@ pub fn status(home: &Home) -> Result<DaemonStatus> {
         max_jobs: frame.get("max_jobs").and_then(Value::as_u64).unwrap_or(0) as u32,
         idle_timeout_secs,
         idle_secs: frame.get("idle_secs").and_then(Value::as_u64).unwrap_or(0),
+        active_intel: frame
+            .get("active_intel")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32,
+        intel,
     })
 }
 
@@ -883,6 +942,186 @@ pub fn is_connection_error(error: &Error) -> bool {
     error.code == "daemon.connection" || error.code == "daemon.unreachable"
 }
 
+/// True when an intel RPC failure should fall back to in-process `xqua-intel`.
+pub fn is_intel_fallback_error(error: &Error) -> bool {
+    matches!(
+        error.code.as_str(),
+        "daemon.connection"
+            | "daemon.unreachable"
+            | "daemon.frame_too_large"
+            | "daemon.unknown_frame"
+            | "daemon.intel_busy"
+            | "daemon.shutting_down"
+    )
+}
+
+/// Query a compatible warm daemon. `Ok(None)` means the caller should run
+/// in-process `xqua-intel`. Domain errors are returned verbatim.
+///
+/// A compatible daemon is used on the same stream that completed the
+/// handshake. `ConnectOnly` (`allow_auto_start == false`, CI, or
+/// `[daemon].enabled = false`) never sends `shutdown { if_idle: true }`.
+pub fn query_intel(
+    home: &Home,
+    config: &xqua_home::Config,
+    allow_auto_start: bool,
+    req: &xqua_intel::IntelRpcRequest,
+) -> Result<Option<xqua_intel::IntelRpcResponse>> {
+    query_intel_with(
+        home,
+        config,
+        allow_auto_start,
+        req,
+        |name| std::env::var(name).ok(),
+        || spawn_daemon(home).map(Some),
+    )
+}
+
+fn query_intel_with(
+    home: &Home,
+    config: &xqua_home::Config,
+    allow_auto_start: bool,
+    req: &xqua_intel::IntelRpcRequest,
+    get_env: impl Fn(&str) -> Option<String>,
+    spawn_fn: impl FnMut() -> Result<Option<DetachedChild>>,
+) -> Result<Option<xqua_intel::IntelRpcResponse>> {
+    let Some(mut stream) = open_intel_stream(home, config, allow_auto_start, get_env, spawn_fn)?
+    else {
+        return Ok(None);
+    };
+    if stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let frame = json!({"type": "intel_query", "request": req});
+    // `InvalidData` is the over-8-MiB request cap. `BrokenPipe` and every other
+    // write error are connection failures. All of them fall back in-process.
+    if write_frame(&mut stream, &frame).is_err() {
+        return Ok(None);
+    }
+    let reply = match read_frame(&mut stream) {
+        Ok(frame) => frame,
+        Err(
+            FrameError::TooLarge
+            | FrameError::Eof
+            | FrameError::Io(_)
+            | FrameError::Invalid
+            | FrameError::Cancelled,
+        ) => return Ok(None),
+    };
+    match reply.get("type").and_then(Value::as_str) {
+        Some("intel_result") => {
+            let Some(value) = reply.get("response").cloned() else {
+                return Ok(None);
+            };
+            match serde_json::from_value(value) {
+                Ok(response) => Ok(Some(response)),
+                Err(_) => Ok(None),
+            }
+        }
+        Some("error") => {
+            let err = frame_error(&reply);
+            if is_intel_fallback_error(&err) {
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+enum StreamAttempt {
+    Ready(LocalIpcStream),
+    GiveUp,
+    Replace,
+}
+
+fn open_intel_stream(
+    home: &Home,
+    config: &xqua_home::Config,
+    allow_auto_start: bool,
+    get_env: impl Fn(&str) -> Option<String>,
+    mut spawn_fn: impl FnMut() -> Result<Option<DetachedChild>>,
+) -> Result<Option<LocalIpcStream>> {
+    let policy = auto_start_policy_with(config, get_env);
+    if matches!(policy, DaemonPolicy::DisabledByEnv { .. }) {
+        return Ok(None);
+    }
+    let adopt = allow_auto_start && matches!(policy, DaemonPolicy::AutoStart);
+    match classify_stream(home, adopt) {
+        StreamAttempt::Ready(stream) => return Ok(Some(stream)),
+        StreamAttempt::GiveUp => return Ok(None),
+        StreamAttempt::Replace => {}
+    }
+    if !adopt {
+        return Ok(None);
+    }
+    let mut spawned = false;
+    let mut child: Option<DetachedChild> = None;
+    if !is_running(home) {
+        match spawn_fn() {
+            Ok(proc) => {
+                child = proc;
+                spawned = true;
+            }
+            Err(_) => return Ok(None),
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match classify_stream(home, true) {
+            StreamAttempt::Ready(stream) => return Ok(Some(stream)),
+            StreamAttempt::GiveUp => return Ok(None),
+            StreamAttempt::Replace => {}
+        }
+        if let Some(ref mut running) = child
+            && let Ok(Some(exit)) = running.try_wait()
+        {
+            if !exit.success() {
+                return Ok(None);
+            }
+            child = None;
+        }
+        if !spawned && !is_running(home) {
+            match spawn_fn() {
+                Ok(proc) => {
+                    child = proc;
+                    spawned = true;
+                }
+                Err(_) => return Ok(None),
+            }
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn classify_stream(home: &Home, adopt: bool) -> StreamAttempt {
+    if !adopt && !is_running(home) {
+        return StreamAttempt::GiveUp;
+    }
+    match connect(home) {
+        Ok((mut stream, welcome)) => match negotiate_version(home, &mut stream, &welcome, adopt) {
+            VersionCheck::Matches => StreamAttempt::Ready(stream),
+            VersionCheck::BusyMismatch { .. } | VersionCheck::Failed(_) => StreamAttempt::GiveUp,
+            VersionCheck::StoppedOld => StreamAttempt::Replace,
+        },
+        Err(err) if is_fatal_auto_connect_error(&err) => StreamAttempt::GiveUp,
+        Err(_) => {
+            if adopt {
+                StreamAttempt::Replace
+            } else {
+                StreamAttempt::GiveUp
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -1060,7 +1299,8 @@ mod tests {
                                 "transport": ep.transport_label(),
                                 "idle_timeout_secs": 900,
                                 "proto_min": 1,
-                                "proto_max": 1
+                                "proto_max": 1,
+                                "capabilities": ["intel_v1"]
                             }),
                         );
                     }
@@ -1187,7 +1427,8 @@ mod tests {
                             "daemon_id": "current",
                             "daemon_version": env!("CARGO_PKG_VERSION"),
                             "proto_min": 1,
-                            "proto_max": 1
+                            "proto_max": 1,
+                            "capabilities": ["intel_v1"]
                         }),
                         0,
                         0,
@@ -1246,7 +1487,8 @@ mod tests {
                             "daemon_id": "current4",
                             "daemon_version": env!("CARGO_PKG_VERSION"),
                             "proto_min": 1,
-                            "proto_max": 1
+                            "proto_max": 1,
+                            "capabilities": ["intel_v1"]
                         }),
                         0,
                         0,
@@ -1307,5 +1549,264 @@ mod tests {
             ),
             DaemonAvailability::SpawnFallback(_)
         ));
+    }
+
+    fn index_req() -> xqua_intel::IntelRpcRequest {
+        xqua_intel::IntelRpcRequest::Index {
+            start_dir: PathBuf::from("/ws"),
+            rev: None,
+            rebuild: false,
+        }
+    }
+
+    fn index_result_frame() -> Value {
+        json!({
+            "type": "intel_result",
+            "response": {
+                "op": "index",
+                "report": {
+                    "workspace_root": "/ws",
+                    "base_commit": null,
+                    "base_tree": null,
+                    "index_key": null,
+                    "schema": 5,
+                    "parser": "1",
+                    "cached": true,
+                    "rebuilt_from_corrupt": false,
+                    "packages": 0,
+                    "files": 0,
+                    "overlay_files": 0,
+                    "symbols": 0,
+                    "parse_errors": [],
+                    "fallback_reasons": []
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn test_is_intel_fallback_error_codes() {
+        for code in [
+            "daemon.connection",
+            "daemon.unreachable",
+            "daemon.frame_too_large",
+            "daemon.unknown_frame",
+            "daemon.intel_busy",
+            "daemon.shutting_down",
+        ] {
+            assert!(is_intel_fallback_error(&Error::operational(code, "x")));
+        }
+        assert!(!is_intel_fallback_error(&Error::usage(
+            "intel.bad_base_ref",
+            "bad"
+        )));
+    }
+
+    #[test]
+    fn test_ensure_auto_pre_wave5_same_version_without_capabilities() {
+        let cfg = xqua_home::Config {
+            daemon_enabled: true,
+            ..Default::default()
+        };
+        let welcome = json!({
+            "type": "welcome",
+            "v": 1,
+            "daemon_id": "pre-wave5",
+            "daemon_version": env!("CARGO_PKG_VERSION"),
+            "proto_min": 1,
+            "proto_max": 1
+        });
+
+        let (_d, home) = test_home("pre-wave5-busy");
+        let (saw_sd, stop, join) = spawn_mock_daemon(&home, welcome.clone(), 1, 0, false);
+        let avail = ensure_auto_with(&home, &cfg, |_| None, || panic!("must not spawn"));
+        stop.store(true, Ordering::SeqCst);
+        join.join().expect("join");
+        assert!(saw_sd.load(Ordering::SeqCst));
+        assert_eq!(
+            avail,
+            DaemonAvailability::BusyVersionMismatch {
+                running_version: env!("CARGO_PKG_VERSION").to_string(),
+                current_version: env!("CARGO_PKG_VERSION").to_string(),
+            }
+        );
+
+        let (_d, home) = test_home("pre-wave5-idle");
+        let (saw_sd, _stop, join) = spawn_mock_daemon(&home, welcome.clone(), 0, 0, true);
+        let stop_new = Arc::new(AtomicBool::new(false));
+        let mut replacement = None;
+        let home_new = home.clone();
+        let stop_new_c = Arc::clone(&stop_new);
+        let avail = ensure_auto_with(
+            &home,
+            &cfg,
+            |_| None,
+            || {
+                let home = home_new.clone();
+                let stop = Arc::clone(&stop_new_c);
+                replacement = Some(thread::spawn(move || {
+                    let mut upgraded = welcome_with_intel();
+                    upgraded["daemon_id"] = json!("upgraded");
+                    let (_sd, stop_daemon, join) = spawn_mock_daemon(&home, upgraded, 0, 0, true);
+                    while !stop.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    stop_daemon.store(true, Ordering::SeqCst);
+                    let _ = join.join();
+                }));
+                Ok(None)
+            },
+        );
+        join.join().expect("old");
+        stop_new.store(true, Ordering::SeqCst);
+        if let Some(handle) = replacement {
+            handle.join().expect("replacement");
+        }
+        assert!(saw_sd.load(Ordering::SeqCst));
+        assert_eq!(avail, DaemonAvailability::Ready);
+
+        let (_d, home) = test_home("pre-wave5-connect-only");
+        let (saw_sd, stop, join) = spawn_mock_daemon(&home, welcome, 0, 0, true);
+        let avail = ensure_auto_with(
+            &home,
+            &cfg,
+            |key| (key == "CI").then(|| "true".to_string()),
+            || panic!("must not spawn"),
+        );
+        let req = index_req();
+        let queried = query_intel_with(&home, &cfg, false, &req, |_| None, || panic!("no spawn"));
+        stop.store(true, Ordering::SeqCst);
+        join.join().expect("join");
+        assert!(!saw_sd.load(Ordering::SeqCst));
+        assert_eq!(
+            avail,
+            DaemonAvailability::BusyVersionMismatch {
+                running_version: env!("CARGO_PKG_VERSION").to_string(),
+                current_version: env!("CARGO_PKG_VERSION").to_string(),
+            }
+        );
+        assert!(queried.expect("query").is_none());
+    }
+
+    fn welcome_with_intel() -> Value {
+        json!({
+            "type": "welcome",
+            "v": 1,
+            "daemon_id": "warm",
+            "daemon_version": env!("CARGO_PKG_VERSION"),
+            "proto_min": 1,
+            "proto_max": 1,
+            "capabilities": ["intel_v1"]
+        })
+    }
+
+    #[test]
+    fn test_query_intel_one_handshake_and_fallback() {
+        let (_dir, home) = test_home("query-intel");
+        let ep = endpoint(&home).expect("ep");
+        #[cfg(unix)]
+        if let xqua_os::IpcEndpoint::UnixSocket(ref path) = ep {
+            let _ = std::fs::remove_file(path);
+        }
+        let mut listener = LocalIpcListener::bind(&ep).expect("bind");
+        let lock = xqua_os::try_lock(&lock_path(&home), LockMode::Exclusive)
+            .expect("lock")
+            .expect("free");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let hellos = Arc::new(AtomicUsize::new(0));
+        let hellos_c = Arc::clone(&hellos);
+        let mode = Arc::new(AtomicUsize::new(0));
+        let mode_c = Arc::clone(&mode);
+        let saw_shutdown = Arc::new(AtomicBool::new(false));
+        let saw_shutdown_c = Arc::clone(&saw_shutdown);
+        let join = thread::spawn(move || {
+            let _lock = lock;
+            let welcome = welcome_with_intel();
+            while !stop_c.load(Ordering::SeqCst) {
+                match listener.accept_timeout(Duration::from_millis(20)) {
+                    Ok(Some(mut stream)) => {
+                        hellos_c.fetch_add(1, Ordering::SeqCst);
+                        if read_frame(&mut stream).is_err() {
+                            continue;
+                        }
+                        if write_frame(&mut stream, &welcome).is_err() {
+                            continue;
+                        }
+                        while let Ok(req) = read_frame(&mut stream) {
+                            match req.get("type").and_then(Value::as_str) {
+                                Some("intel_query") => {
+                                    let frame = match mode_c.load(Ordering::SeqCst) {
+                                        1 => json!({
+                                            "type": "error",
+                                            "code": "intel.bad_base_ref",
+                                            "message": "bad",
+                                            "exit": 1
+                                        }),
+                                        2 => json!({
+                                            "type": "error",
+                                            "code": "daemon.intel_busy",
+                                            "message": "busy",
+                                            "exit": 2
+                                        }),
+                                        _ => index_result_frame(),
+                                    };
+                                    if write_frame(&mut stream, &frame).is_err() {
+                                        break;
+                                    }
+                                }
+                                Some("shutdown") => {
+                                    saw_shutdown_c.store(true, Ordering::SeqCst);
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let cfg = xqua_home::Config {
+            daemon_enabled: true,
+            ..Default::default()
+        };
+        let req = index_req();
+        let first = query_intel_with(&home, &cfg, true, &req, |_| None, || panic!("no spawn"))
+            .expect("first");
+        assert!(matches!(
+            first,
+            Some(xqua_intel::IntelRpcResponse::Index(report)) if report.cached
+        ));
+        assert_eq!(hellos.load(Ordering::SeqCst), 1);
+
+        mode.store(1, Ordering::SeqCst);
+        let domain = query_intel_with(&home, &cfg, true, &req, |_| None, || panic!("no spawn"))
+            .expect_err("domain");
+        assert_eq!(domain.code, "intel.bad_base_ref");
+        assert_eq!(domain.exit, 1);
+        assert_eq!(hellos.load(Ordering::SeqCst), 2);
+
+        mode.store(2, Ordering::SeqCst);
+        let busy = query_intel_with(&home, &cfg, true, &req, |_| None, || panic!("no spawn"))
+            .expect("busy");
+        assert!(busy.is_none());
+        assert_eq!(hellos.load(Ordering::SeqCst), 3);
+        assert!(!saw_shutdown.load(Ordering::SeqCst));
+
+        let huge = xqua_intel::IntelRpcRequest::Index {
+            start_dir: PathBuf::from("/ws"),
+            rev: Some("x".repeat(crate::proto::MAX_FRAME + 64)),
+            rebuild: false,
+        };
+        let oversized = query_intel_with(&home, &cfg, true, &huge, |_| None, || panic!("no spawn"))
+            .expect("oversized");
+        assert!(oversized.is_none());
+        assert_eq!(hellos.load(Ordering::SeqCst), 4);
+
+        stop.store(true, Ordering::SeqCst);
+        join.join().expect("mock");
     }
 }

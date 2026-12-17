@@ -280,9 +280,11 @@ pub enum Request {
     Status,
     /// Stop the daemon.
     Shutdown {
-        /// Stop only when idle (no running/queued jobs or other active connections).
+        /// Stop only when idle (no running or queued jobs, intel work, or other connections).
         if_idle: bool,
     },
+    /// Run one warm intel query.
+    Intel(xqua_intel::IntelRpcRequest),
 }
 
 fn parse_sandbox(value: &Value) -> Result<xqua_os::SandboxPolicy> {
@@ -426,6 +428,7 @@ pub fn parse_request(frame: &Frame) -> Result<Request> {
                 .and_then(Value::as_str)
                 .map(str::to_string),
         }),
+        "intel_query" => parse_intel_query(frame),
         "status" => Ok(Request::Status),
         "shutdown" => {
             let if_idle = match frame.get("if_idle") {
@@ -445,6 +448,16 @@ pub fn parse_request(frame: &Frame) -> Result<Request> {
             format!("unknown frame type {other:?}"),
         )),
     }
+}
+
+fn parse_intel_query(frame: &Frame) -> Result<Request> {
+    let value = frame
+        .get("request")
+        .cloned()
+        .ok_or_else(|| Error::usage("daemon.bad_request", "intel_query needs request"))?;
+    let request: xqua_intel::IntelRpcRequest = serde_json::from_value(value)
+        .map_err(|err| Error::usage("daemon.bad_request", err.to_string()))?;
+    Ok(Request::Intel(request))
 }
 
 #[cfg(test)]
@@ -543,6 +556,120 @@ mod tests {
         assert_eq!(
             parse_request(&json!({"type": "shutdown", "if_idle": "yes"}))
                 .expect_err("bad type")
+                .code,
+            "daemon.bad_request"
+        );
+    }
+
+    #[test]
+    fn test_parse_intel_query_round_trip() {
+        let index = json!({
+            "type": "intel_query",
+            "request": {
+                "op": "index",
+                "start_dir": "/ws",
+                "rev": null,
+                "rebuild": true
+            }
+        });
+        match parse_request(&index).expect("index") {
+            Request::Intel(xqua_intel::IntelRpcRequest::Index {
+                start_dir,
+                rev,
+                rebuild,
+            }) => {
+                assert_eq!(start_dir, PathBuf::from("/ws"));
+                assert_eq!(rev, None);
+                assert!(rebuild);
+            }
+            other => panic!("expected index, got {other:?}"),
+        }
+
+        let symbols = json!({
+            "type": "intel_query",
+            "request": {
+                "op": "symbols",
+                "start_dir": "/ws",
+                "query": {
+                    "query": "foo",
+                    "packages": ["a"],
+                    "kinds": [],
+                    "file": null,
+                    "language": null,
+                    "public_only": false,
+                    "limit": 10
+                }
+            }
+        });
+        assert!(matches!(
+            parse_request(&symbols).expect("symbols"),
+            Request::Intel(xqua_intel::IntelRpcRequest::Symbols { .. })
+        ));
+
+        let impact = json!({
+            "type": "intel_query",
+            "request": {
+                "op": "impact",
+                "start_dir": "/ws",
+                "request": {
+                    "base_ref": null,
+                    "session_base_commit": "abc",
+                    "files": null
+                }
+            }
+        });
+        assert!(matches!(
+            parse_request(&impact).expect("impact"),
+            Request::Intel(xqua_intel::IntelRpcRequest::Impact { .. })
+        ));
+
+        let context = json!({
+            "type": "intel_query",
+            "request": {
+                "op": "context",
+                "start_dir": "/ws",
+                "request": {
+                    "query": null,
+                    "packages": [],
+                    "file": null,
+                    "affected": false,
+                    "base_ref": null,
+                    "session_base_commit": null,
+                    "budget_bytes": 0,
+                    "hops": 1,
+                    "include_tests": false
+                }
+            }
+        });
+        assert!(matches!(
+            parse_request(&context).expect("context"),
+            Request::Intel(xqua_intel::IntelRpcRequest::Context { .. })
+        ));
+
+        let prune = json!({
+            "type": "intel_query",
+            "request": {
+                "op": "prune_test_targets",
+                "start_dir": "/ws",
+                "request": {
+                    "filters": ["foo"],
+                    "exact": false,
+                    "skips": [],
+                    "list_only": false,
+                    "unknown_flag": false,
+                    "include_doctests": true,
+                    "candidates": []
+                }
+            }
+        });
+        assert!(matches!(
+            parse_request(&prune).expect("prune"),
+            Request::Intel(xqua_intel::IntelRpcRequest::PruneTestTargets { .. })
+        ));
+
+        assert_eq!(
+            parse_request(&json!({"type": "intel_query"}))
+                .expect_err("missing request")
                 .code,
             "daemon.bad_request"
         );

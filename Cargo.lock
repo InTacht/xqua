@@ -1032,6 +1032,7 @@ dependencies = [
  "xqua-build",
  "xqua-cas",
  "xqua-home",
+ "xqua-intel",
  "xqua-os",
  "xqua-record",
  "xqua-test-support",

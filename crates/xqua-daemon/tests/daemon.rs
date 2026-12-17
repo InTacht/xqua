@@ -1275,6 +1275,14 @@ fn test_daemon_version_mismatch_busy_via_ensure_auto() {
         .expect("free");
     let stop = Arc::new(AtomicBool::new(false));
     let stop_c = Arc::clone(&stop);
+    let cfg = Config {
+        daemon_enabled: true,
+        ..Default::default()
+    };
+    let adopt = matches!(
+        xqua_daemon::auto_start_policy(&cfg),
+        xqua_daemon::DaemonPolicy::AutoStart
+    );
     let j = thread::spawn(move || {
         let _lock = lock;
         while !stop_c.load(Ordering::SeqCst) {
@@ -1291,29 +1299,33 @@ fn test_daemon_version_mismatch_busy_via_ensure_auto() {
                         "proto_max": 1
                     }),
                 );
-                let req = xqua_daemon::read_frame(&mut stream).expect("req");
-                assert_eq!(req["type"].as_str(), Some("shutdown"));
-                assert_eq!(req["if_idle"].as_bool(), Some(true));
-                let _ = xqua_daemon::write_frame(
-                    &mut stream,
-                    &json!({
-                        "type": "status",
-                        "daemon_id": "old-busy",
-                        "pid": 1,
-                        "running": 1,
-                        "queued": 0,
-                        "max_jobs": 4,
-                        "stopped": false
-                    }),
-                );
+                let req = xqua_daemon::read_frame(&mut stream);
+                if adopt {
+                    let req = req.expect("shutdown request");
+                    assert_eq!(req["type"].as_str(), Some("shutdown"));
+                    assert_eq!(req["if_idle"].as_bool(), Some(true));
+                    let _ = xqua_daemon::write_frame(
+                        &mut stream,
+                        &json!({
+                            "type": "status",
+                            "daemon_id": "old-busy",
+                            "pid": 1,
+                            "running": 1,
+                            "queued": 0,
+                            "max_jobs": 4,
+                            "stopped": false
+                        }),
+                    );
+                } else {
+                    assert!(
+                        req.is_err(),
+                        "ConnectOnly must not send shutdown, got {req:?}"
+                    );
+                }
             }
         }
     });
 
-    let cfg = Config {
-        daemon_enabled: true,
-        ..Default::default()
-    };
     let avail = xqua_daemon::ensure_auto(&home, &cfg);
     stop.store(true, Ordering::SeqCst);
     j.join().expect("join");

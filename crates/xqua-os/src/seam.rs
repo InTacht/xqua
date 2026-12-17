@@ -120,6 +120,50 @@ pub trait Fs: Send + Sync {
     }
     /// Metadata for a path.
     fn metadata(&self, p: &Path) -> io::Result<Meta>;
+    /// Symlink-safe nanosecond metadata. `Ok(None)` when `path` is missing.
+    ///
+    /// The default builds a stamp from [`Fs::metadata`] so external test seams
+    /// keep compiling. `is_symlink` errors are treated as "not a symlink" only
+    /// when the seam does not implement symlink checks (`Unsupported`).
+    fn file_stat(&self, path: &Path) -> io::Result<Option<crate::FileStat>> {
+        let meta = match self.metadata(path) {
+            Ok(meta) => meta,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let is_symlink = match self.is_symlink(path) {
+            Ok(value) => value,
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => false,
+            Err(error) => return Err(error),
+        };
+        let mtime_ns = meta
+            .modified_ms
+            .map(|ms| i128::from(ms).saturating_mul(1_000_000))
+            .unwrap_or(0);
+        Ok(Some(crate::FileStat {
+            dev: 0,
+            ino: 0,
+            size: meta.len,
+            mtime_ns,
+            ctime_ns: mtime_ns,
+            is_dir: meta.is_dir && !is_symlink,
+            is_symlink,
+            mode: if is_symlink {
+                0o777
+            } else if meta.is_dir {
+                0o755
+            } else {
+                0o644
+            },
+        }))
+    }
     /// True when `p` exists and is a symlink or Windows reparse point.
     /// Defaults fail-closed (`Unsupported`) so seams cannot silently bypass
     /// symlink checks.

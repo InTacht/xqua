@@ -231,6 +231,9 @@ impl Fs for WalFs<'_> {
     fn metadata(&self, p: &Path) -> io::Result<Meta> {
         self.raw.metadata(p)
     }
+    fn file_stat(&self, path: &Path) -> io::Result<Option<crate::FileStat>> {
+        self.raw.file_stat(path)
+    }
     fn is_symlink(&self, p: &Path) -> io::Result<bool> {
         self.raw.is_symlink(p)
     }
