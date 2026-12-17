@@ -23,8 +23,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use xqua_build::{
     ActionSpec, Budget, DiagnosticsReport, EphemeralRequest, EphemeralStdio, Mount, ProcessOutcome,
-    RelPath, Scheduler, Sink, Stream, ToolId, TracedEphemeralRequest, compress_diagnostics,
-    materialize_read_patch, parse_mypy_or_ty_text, parse_pyright_json, parse_ruff_json,
+    PyTestRunner, RelPath, Scheduler, Sink, Stream, ToolId, TracedEphemeralRequest,
+    compress_diagnostics, materialize_read_patch, parse_mypy_or_ty_text, parse_pyright_json,
+    parse_pytest_failures, parse_ruff_json, parse_ruff_json_with_fixes, span_from_failure_location,
 };
 use xqua_cas::{
     BlobKey, Cas,
@@ -43,6 +44,8 @@ use xqua_os::{
     Sharing, TraceRequest, atomic_write, dev_null, lock_with, py_envs_root, py_store_root,
     share_file, sync_dir_path, system_optional_ro, toolchain_root,
 };
+
+use crate::fix::{FixPassOutcome, merge_reports, resolve_raw_fix_candidates};
 
 const DOMAIN_PY_SOURCE: &str = "xqua/py-source/v1";
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -207,6 +210,7 @@ pub struct PyPrepared {
     python_binary_hash: String,
     manifest_rel: String,
     sandbox_mode: SandboxMode,
+    test_runner: PyTestRunner,
     home: Home,
 }
 
@@ -273,8 +277,7 @@ impl PyPrepared {
     pub fn execute(&self, host: &Host<'_>) -> Result<PyUnitReport> {
         host.barrier()?;
         if self.skip_spawn {
-            return Ok(unit_from(
-                self.mode,
+            return Ok(self.unit_from(
                 ProcessOutcome::Exited { exit: 0 },
                 Vec::new(),
                 Vec::new(),
@@ -352,37 +355,43 @@ impl PyPrepared {
                 canon,
             )
         };
-        Ok(unit_from(
-            self.mode, process, stdout, stderr, &status, canon,
-        ))
+        Ok(self.unit_from(process, stdout, stderr, &status, canon))
     }
-}
 
-fn unit_from(
-    mode: PyMode,
-    outcome: ProcessOutcome,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    status: &str,
-    canon: String,
-) -> PyUnitReport {
-    let stdout = String::from_utf8_lossy(&stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&stderr).into_owned();
-    let diagnostics = compress_diagnostics(parse_mode_diagnostics(mode, &stdout, &stderr));
-    PyUnitReport {
-        mode,
-        exit_code: outcome.exit_code(),
-        outcome,
-        diagnostics,
-        stdout,
-        stderr,
-        read_patch_status: status.to_string(),
-        read_patch_canon: canon,
+    fn unit_from(
+        &self,
+        outcome: ProcessOutcome,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        status: &str,
+        canon: String,
+    ) -> PyUnitReport {
+        let stdout = String::from_utf8_lossy(&stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&stderr).into_owned();
+        let diagnostics = compress_diagnostics(parse_mode_diagnostics(
+            self.mode,
+            self.test_runner,
+            &self.worktree,
+            &stdout,
+            &stderr,
+        ));
+        PyUnitReport {
+            mode: self.mode,
+            exit_code: outcome.exit_code(),
+            outcome,
+            diagnostics,
+            stdout,
+            stderr,
+            read_patch_status: status.to_string(),
+            read_patch_canon: canon,
+        }
     }
 }
 
 fn parse_mode_diagnostics(
     mode: PyMode,
+    test_runner: PyTestRunner,
+    worktree: &Path,
     stdout: &str,
     stderr: &str,
 ) -> Vec<xqua_build::DiagnosticSummary> {
@@ -392,7 +401,76 @@ fn parse_mode_diagnostics(
         PyMode::Check => parse_pyright_json(stdout, root).unwrap_or_else(|_| {
             parse_mypy_or_ty_text(if stderr.is_empty() { stdout } else { stderr }, root)
         }),
+        PyMode::Test => parse_pytest_failures(test_runner, stdout, stderr)
+            .into_iter()
+            .map(|diff| {
+                let span = diff
+                    .panic_location
+                    .as_deref()
+                    .and_then(|loc| span_from_failure_location(worktree, None, loc));
+                crate::diag::test_failure_diagnostic(diff, span)
+            })
+            .collect(),
         _ => Vec::new(),
+    }
+}
+
+/// One `xqua fix --eco python` pass: `ruff check` safe fix candidates plus the
+/// typecheck guard (explicit `[python].typechecker`, or `auto` when `pyright`,
+/// `ty`, or `mypy` is pinned) so a lint fix that breaks typing rolls back.
+///
+/// Every `PyPrepared` (ranks 21 and 26) drops before this returns. Ruff runs
+/// against the read-only worktree and never receives `--fix` or `--unsafe-fixes`.
+pub fn fix_pass_py(
+    host: &Host<'_>,
+    home: &Home,
+    cas: &Cas<'_>,
+    options: &PyRunOptions,
+) -> Result<FixPassOutcome> {
+    let mut lint = options.clone();
+    lint.mode = PyMode::Lint;
+    lint.check = false;
+    let prepared = prepare_py(host, home, cas, &lint)?;
+    let unit = prepared.execute(host)?;
+    let worktree = prepared.worktree.clone();
+    drop(prepared);
+    let parsed = parse_ruff_json_with_fixes(&unit.stdout, &worktree)?;
+    let candidates = resolve_raw_fix_candidates(host, &worktree, parsed.fix_candidates);
+    let mut diagnostics = compress_diagnostics(parsed.diagnostics);
+    let mut outcomes = vec![unit.outcome];
+    if !xqua_os::termination_requested()
+        && typecheck_guard(host, &worktree, options.typechecker.as_deref())?
+    {
+        let mut check = options.clone();
+        check.mode = PyMode::Check;
+        check.check = false;
+        let prepared = prepare_py(host, home, cas, &check)?;
+        let unit = prepared.execute(host)?;
+        drop(prepared);
+        diagnostics = merge_reports(diagnostics, unit.diagnostics);
+        outcomes.push(unit.outcome);
+    }
+    Ok(FixPassOutcome::from_tools(
+        &outcomes,
+        diagnostics,
+        candidates,
+    ))
+}
+
+fn typecheck_guard(host: &Host<'_>, worktree: &Path, typechecker: Option<&str>) -> Result<bool> {
+    match typechecker.unwrap_or("auto") {
+        "off" => Ok(false),
+        "auto" => Ok(
+            XquaLock::load(host, &worktree.join("xqua.lock"))?.is_some_and(|lock| {
+                lock.python_toolchains.iter().any(|pin| {
+                    pin.host == HOST_TRIPLE
+                        && [PyToolKind::Pyright, PyToolKind::Ty, PyToolKind::Mypy]
+                            .iter()
+                            .any(|kind| pin.tool == kind.as_str())
+                })
+            }),
+        ),
+        _ => Ok(true),
     }
 }
 
@@ -587,6 +665,11 @@ pub fn prepare_py(
         python_binary_hash: python_hash,
         manifest_rel,
         sandbox_mode: options.sandbox,
+        test_runner: if tool_kind == PyToolKind::Pytest {
+            PyTestRunner::Pytest
+        } else {
+            PyTestRunner::Unittest
+        },
         home: home.clone(),
     })
 }

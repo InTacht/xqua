@@ -26,7 +26,7 @@ mod warm;
 
 use std::{collections::BTreeSet, path::Path};
 
-pub use context::build_context;
+pub use context::{build_context, build_failure_context};
 pub use graph::resolve_js_specifier;
 pub use index::{
     GO_INDEX_SCHEMA, GoImportTarget, GoIndexedFile, GoLayout, GoOutline, GoWorkspaceIndex,
@@ -46,15 +46,19 @@ pub use model::{
     AffectedCheckTarget, AffectedTarget, AffectedTargetKind, BaseIndexFile, BaseIndexPayload,
     BaseSource, ChangedFile, ChangedSymbol, CheckTargetKind, ContextItem, ContextReport,
     ContextRepresentation, ContextRequest, ContextRole, CrossLangEdge,
-    DEFAULT_CONTEXT_BUDGET_BYTES, DEFAULT_CONTEXT_HOPS, DEFAULT_SYMBOLS_LIMIT, DOMAIN_INTEL_BASE,
-    DOMAIN_INTEL_FILE, DOMAIN_INTEL_NONTEST, DOMAIN_INTEL_PAYLOAD, FileIndex, FileSymbol,
-    INDEX_SCHEMA, ImpactReport, ImpactRequest, IndexReport, IndexedExternalDep, IndexedGoModule,
-    IndexedGoPackage, IndexedGoReplace, IndexedJsPackage, IndexedPackage, IndexedPyPackage,
-    IndexedTarget, IndexedTsProject, IntelGraphNode, Language, MAX_CONTEXT_BUDGET_BYTES,
-    MAX_CONTEXT_HOPS, MAX_INDEX_FILE_BYTES, MAX_MOD_DEPTH, MAX_SYMBOL_REFS, MAX_SYMBOLS_LIMIT,
-    MAX_TYPE_SIG_LINES, MIN_CONTEXT_BUDGET_BYTES, ModDecl, PARSER_VERSION, ParseErrorEntry,
-    ParseStatus, ParsedTestFn, SymbolEntry, SymbolKind, SymbolQuery, SymbolsReport, TargetKind,
-    Visibility, WideningScope, normalize_fs_path, normalize_posix_rel, to_workspace_rel,
+    DEFAULT_CONTEXT_BUDGET_BYTES, DEFAULT_CONTEXT_HOPS, DEFAULT_FAILURE_CONTEXT_BUDGET_BYTES,
+    DEFAULT_SYMBOLS_LIMIT, DOMAIN_INTEL_BASE, DOMAIN_INTEL_FILE, DOMAIN_INTEL_NONTEST,
+    DOMAIN_INTEL_PAYLOAD, FALLBACK_SNIPPET_RADIUS_LINES, FailureCalleeSlice, FailureContextReport,
+    FailureContextRequest, FailureFrameContext, FailureFrameKind, FailureSeed, FileIndex,
+    FileSymbol, INDEX_SCHEMA, ImpactReport, ImpactRequest, IndexReport, IndexedExternalDep,
+    IndexedGoModule, IndexedGoPackage, IndexedGoReplace, IndexedJsPackage, IndexedPackage,
+    IndexedPyPackage, IndexedTarget, IndexedTsProject, IntelGraphNode, Language,
+    MAX_CONTEXT_BUDGET_BYTES, MAX_CONTEXT_HOPS, MAX_FAILURE_CONTEXT_BUDGET_BYTES,
+    MAX_FAILURE_CONTEXT_ITEMS, MAX_INDEX_FILE_BYTES, MAX_MOD_DEPTH, MAX_SYMBOL_REFS,
+    MAX_SYMBOLS_LIMIT, MAX_TYPE_SIG_LINES, MIN_CONTEXT_BUDGET_BYTES,
+    MIN_FAILURE_CONTEXT_BUDGET_BYTES, ModDecl, PARSER_VERSION, ParseErrorEntry, ParseStatus,
+    ParsedTestFn, SymbolEntry, SymbolKind, SymbolQuery, SymbolsReport, TargetKind, Visibility,
+    WideningScope, clamp_failure_budget, normalize_fs_path, normalize_posix_rel, to_workspace_rel,
     validate_rel_input,
 };
 pub use store::base_index_key;

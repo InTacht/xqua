@@ -20,9 +20,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use xqua_build::{
-    ActionSpec, DiagnosticLevel, DiagnosticSummary, DiagnosticsReport, JsLintTool, JsTestRunner,
-    Mount, ProcessOutcome, RelPath, ToolId, compress_diagnostics, materialize_read_patch,
-    parse_js_lint_json, parse_js_test_failures, parse_tsc_diagnostics,
+    ActionSpec, DiagnosticSummary, DiagnosticsReport, JsLintTool, JsTestRunner, Mount,
+    ProcessOutcome, RelPath, ToolId, compress_diagnostics, materialize_read_patch,
+    parse_js_lint_json_with_fixes, parse_js_test_failures, parse_tsc_diagnostics_with_shadow,
+    span_from_failure_location,
 };
 use xqua_cas::{
     BlobKey, Cas, TreeHash,
@@ -42,8 +43,20 @@ use xqua_os::{
     toolchain_root,
 };
 
-use crate::test_run::capture_clock;
+use crate::{
+    diag::{FixCandidate, test_failure_diagnostic},
+    fix::{
+        FixPassOutcome, FixScope, invalid_placeholder, is_valid_rel_posix, merge_reports,
+        minimal_edit, protected_placeholder, resolve_raw_fix_candidates,
+    },
+    test_run::capture_clock,
+};
 
+/// Largest source file the lint fix-stage copies.
+const MAX_FIX_STAGE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Source bytes the lint fix-stage copies per pass.
+const MAX_FIX_STAGE_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+const JS_SOURCE_EXTS: [&str; 8] = ["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"];
 const FILE_RO: u32 = 0o444;
 const FILE_EXEC: u32 = 0o555;
 const DIR_MODE: u32 = 0o555;
@@ -266,7 +279,13 @@ impl JsPrepared {
                 mode: self.read_patch_mode,
                 sense_impurities: self.read_patch.sense_impurities,
             });
-        let (mut tree, trace_handle) = spawn_js_tool(self, trace.as_ref())?;
+        let (mut tree, trace_handle) = spawn_js_tool(
+            self,
+            &self.argv,
+            &self.shadow_ws,
+            &self.policy,
+            trace.as_ref(),
+        )?;
         let stdout_pipe = tree.take_stdout();
         let stderr_pipe = tree.take_stderr();
         let stdout_thread = stdout_pipe.map(read_pipe);
@@ -330,6 +349,7 @@ impl JsPrepared {
             self.lint_tool,
             self.test_runner,
             &self.worktree,
+            &self.shadow_ws,
             &stdout,
             &stderr,
         )?);
@@ -1467,37 +1487,39 @@ fn hermetic_env(scratch_dir: &Path) -> BTreeMap<String, String> {
 
 fn spawn_js_tool(
     prepared: &JsPrepared,
+    argv: &[String],
+    cwd: &Path,
+    policy: &SandboxPolicy,
     trace: Option<&TraceRequest>,
 ) -> Result<(xqua_os::ProcessTree, TraceHandle)> {
-    let invoked = prepared.argv.first().cloned().unwrap_or_default();
+    let invoked = argv.first().cloned().unwrap_or_default();
     if let Some(supervisor) = &prepared.supervisor {
         let spec = SupervisedCommand {
-            argv: &prepared.argv,
+            argv,
             tool_path: &prepared.tool_path,
-            cwd: &prepared.shadow_ws,
+            cwd,
             env: &prepared.env,
             supervisor,
             inherit: &[],
-            sandbox: Some(&prepared.policy),
+            sandbox: Some(policy),
             stdio: SupervisedStdio::PipedNullStdin,
             trace: trace.cloned(),
         };
         let (tree, _status, handle) = xqua_os::ProcessTree::spawn_supervised_traced(&spec)
-            .map_err(|e| map_spawn(&prepared.policy, e))?;
+            .map_err(|e| map_spawn(policy, e))?;
         Ok((tree, handle))
     } else {
         let spec = xqua_os::DirectCommand {
-            argv: &prepared.argv,
+            argv,
             tool_path: &prepared.tool_path,
             invoked: &invoked,
-            cwd: &prepared.shadow_ws,
+            cwd,
             env: &prepared.env,
             inherit: &[],
-            sandbox: Some(&prepared.policy),
+            sandbox: Some(policy),
             stdio: SupervisedStdio::PipedNullStdin,
         };
-        let tree = xqua_os::ProcessTree::spawn_direct(&spec)
-            .map_err(|e| map_spawn(&prepared.policy, e))?;
+        let tree = xqua_os::ProcessTree::spawn_direct(&spec).map_err(|e| map_spawn(policy, e))?;
         Ok((tree, TraceHandle::off()))
     }
 }
@@ -1511,11 +1533,14 @@ fn map_spawn(policy: &SandboxPolicy, err: std::io::Error) -> Error {
     }
 }
 
+/// Parse one tool run. The tool cwd is `shadow_ws`, so every parser strips
+/// it before `worktree`; no diagnostic or `panic_location` keeps a shadow path.
 fn parse_tool_diagnostics(
     mode: JsMode,
     lint_tool: Option<JsLintTool>,
     test_runner: Option<JsTestRunner>,
     worktree: &Path,
+    shadow_ws: &Path,
     stdout: &[u8],
     stderr: &[u8],
 ) -> Result<Vec<DiagnosticSummary>> {
@@ -1530,32 +1555,378 @@ fn parse_tool_diagnostics(
                 }
                 text.push_str(&err);
             }
-            Ok(parse_tsc_diagnostics(&text, worktree))
+            Ok(parse_tsc_diagnostics_with_shadow(
+                &text,
+                worktree,
+                Some(shadow_ws),
+            ))
         }
         JsMode::Lint => {
             let raw = if out.trim().is_empty() { err } else { out };
-            parse_js_lint_json(lint_tool.unwrap_or(JsLintTool::Oxlint), &raw, worktree)
+            parse_js_lint_json_with_fixes(
+                lint_tool.unwrap_or(JsLintTool::Oxlint),
+                &raw,
+                worktree,
+                Some(shadow_ws),
+            )
+            .map(|parsed| parsed.diagnostics)
         }
         JsMode::Test => {
+            let shadow = shadow_ws.to_string_lossy().replace('\\', "/");
             let diffs =
                 parse_js_test_failures(test_runner.unwrap_or(JsTestRunner::Node), &out, &err);
             Ok(diffs
                 .into_iter()
-                .map(|diff| DiagnosticSummary {
-                    level: DiagnosticLevel::Error,
-                    code: None,
-                    primary_span: None,
-                    primary_message: diff.message.clone(),
-                    fix_applicability: None,
-                    suggested_replacement: None,
-                    secondary_count: 0,
-                    duplicate_count: 1,
-                    unit: Some(diff.test.clone()),
-                    test_diff: Some(diff),
+                .map(|mut diff| {
+                    let span = diff
+                        .panic_location
+                        .as_deref()
+                        .and_then(|loc| span_from_failure_location(worktree, Some(shadow_ws), loc));
+                    diff.panic_location = match &span {
+                        Some(span) => Some(format!(
+                            "{}:{}:{}",
+                            span.file, span.line_start, span.col_start
+                        )),
+                        None => diff
+                            .panic_location
+                            .take()
+                            .filter(|loc| !loc.replace('\\', "/").contains(&shadow)),
+                    };
+                    test_failure_diagnostic(diff, span)
                 })
                 .collect())
         }
     }
+}
+
+/// `[js].linter = "auto"`: the first of `oxlint`, `biome`, `eslint` pinned in
+/// `xqua.lock` for this host, else `oxlint` (whose missing pin then fails closed).
+fn auto_lint_tool(host: &Host<'_>, worktree: &Path) -> JsLintTool {
+    let lock = XquaLock::load(host, &worktree.join("xqua.lock"))
+        .ok()
+        .flatten();
+    let pinned = |kind: JsToolKind| {
+        lock.as_ref().is_some_and(|lock| {
+            lock.js_toolchains
+                .iter()
+                .any(|pin| pin.tool == kind.as_str() && pin.host == HOST_TRIPLE)
+        })
+    };
+    [
+        (JsToolKind::Oxlint, JsLintTool::Oxlint),
+        (JsToolKind::Biome, JsLintTool::Biome),
+        (JsToolKind::Eslint, JsLintTool::Eslint),
+    ]
+    .into_iter()
+    .find(|(kind, _)| pinned(*kind))
+    .map_or(JsLintTool::Oxlint, |(_, tool)| tool)
+}
+
+/// One `xqua fix --eco js` pass: `tsgo --noEmit` when the workspace has a
+/// tsconfig (so a lint fix that breaks typing raises `errors` and rolls back),
+/// then the configured linter.
+///
+/// Candidates come from inline JSON edits. When `oxlint`/`biome` reports
+/// fixable diagnostics without inline edits, the tool's safe `--fix`/`--write`
+/// runs in a read-only-worktree fix-stage instead; `--sandbox off` (or a host
+/// that cannot enforce the sandbox) refuses that fallback. `eslint` yields no
+/// candidates. Every `JsPrepared` drops before this returns.
+pub fn fix_pass_js(
+    host: &Host<'_>,
+    home: &Home,
+    cas: &Cas<'_>,
+    options: &JsRunOptions,
+    scope: &FixScope<'_>,
+) -> Result<FixPassOutcome> {
+    let detected = discover_workspace(
+        host,
+        &options.workspace_root,
+        options.ceiling.as_deref(),
+        options.manifest_path.as_deref(),
+    )?;
+    let mut outcomes = Vec::new();
+    let mut diagnostics = DiagnosticsReport::default();
+    if !detected.tsconfigs.is_empty() {
+        let mut check = options.clone();
+        check.mode = JsMode::Check;
+        let prepared = prepare_js(host, home, cas, &check)?;
+        let unit = prepared.execute(host)?;
+        drop(prepared);
+        outcomes.push(unit.outcome);
+        diagnostics = unit.diagnostics;
+    }
+    if xqua_os::termination_requested() {
+        return Ok(FixPassOutcome::from_tools(
+            &outcomes,
+            diagnostics,
+            Vec::new(),
+        ));
+    }
+    let mut lint = options.clone();
+    lint.mode = JsMode::Lint;
+    let js_dir = detected
+        .js_manifest
+        .as_ref()
+        .and_then(|path| path.parent())
+        .unwrap_or(detected.root.as_path());
+    let tool = *lint
+        .lint_tool
+        .get_or_insert_with(|| auto_lint_tool(host, js_dir));
+    let prepared = prepare_js(host, home, cas, &lint)?;
+    let unit = prepared.execute(host)?;
+    outcomes.push(unit.outcome);
+    let raw = if unit.stdout.trim().is_empty() {
+        &unit.stderr
+    } else {
+        &unit.stdout
+    };
+    let parsed =
+        parse_js_lint_json_with_fixes(tool, raw, &prepared.worktree, Some(&prepared.shadow_ws))?;
+    let inline_files: BTreeSet<String> = parsed
+        .fix_candidates
+        .iter()
+        .flat_map(|candidate| candidate.edits.iter().map(|edit| edit.file.clone()))
+        .collect();
+    let mut candidates =
+        resolve_raw_fix_candidates(host, &prepared.worktree, parsed.fix_candidates);
+    if parsed.fixable_without_edits > 0
+        && tool != JsLintTool::Eslint
+        && options.sandbox != SandboxMode::Off
+        && !xqua_os::termination_requested()
+    {
+        let (staged, outcome) = run_fix_stage(
+            host,
+            &prepared,
+            tool,
+            scope,
+            &parsed.diagnostics,
+            &inline_files,
+        )?;
+        candidates.extend(staged);
+        outcomes.extend(outcome);
+    }
+    drop(prepared);
+    Ok(FixPassOutcome::from_tools(
+        &outcomes,
+        merge_reports(diagnostics, unit.diagnostics),
+        candidates,
+    ))
+}
+
+fn is_fix_stage_source(rel: &str) -> bool {
+    rel.rsplit_once('.')
+        .is_some_and(|(_, ext)| JS_SOURCE_EXTS.contains(&ext))
+}
+
+fn is_fix_stage_config(name: &str) -> bool {
+    name == "package.json"
+        || name.starts_with("biome.json")
+        || name.starts_with(".oxlintrc")
+        || (name.starts_with("tsconfig") && name.ends_with(".json"))
+}
+
+fn fix_stage_argv(tool: JsLintTool, tool_path: &Path) -> Vec<String> {
+    let bin = tool_path.to_string_lossy().into_owned();
+    let args: &[&str] = match tool {
+        JsLintTool::Biome => &[
+            "check",
+            "--write",
+            "--linter-enabled=true",
+            "--formatter-enabled=false",
+            ".",
+        ],
+        JsLintTool::Oxlint | JsLintTool::Eslint => &["--fix", "."],
+    };
+    std::iter::once(bin)
+        .chain(args.iter().map(|arg| (*arg).to_string()))
+        .collect()
+}
+
+/// Tool-write fallback inside `<scratch>/fix-stage`, removed on every exit.
+///
+/// Stages real copies of the diagnosed, non-protected sources that have no
+/// inline edits (`<= 4 MiB` each, `<= 32 MiB` total) plus the linter, package,
+/// and tsconfig files of every enclosing directory, and links `node_modules`
+/// only. The tool runs with `SandboxMode::Require` over the lint action's
+/// policy (worktree read-only, scratch read-write); staged bytes are diffed
+/// against the originals into candidates. Protected sources are never copied
+/// and count as `skipped_protected`.
+fn run_fix_stage(
+    host: &Host<'_>,
+    prepared: &JsPrepared,
+    tool: JsLintTool,
+    scope: &FixScope<'_>,
+    diagnostics: &[DiagnosticSummary],
+    inline_files: &BTreeSet<String>,
+) -> Result<(Vec<FixCandidate>, Option<ProcessOutcome>)> {
+    let stage = prepared.scratch_dir.join("fix-stage");
+    remove_path_nofollow(host, &stage, "js.fix_stage")?;
+    host.fs
+        .create_dir_all(&stage)
+        .map_err(|e| Error::from_io("js.fix_stage", e))?;
+    let result = stage_and_run(
+        host,
+        prepared,
+        tool,
+        scope,
+        diagnostics,
+        inline_files,
+        &stage,
+    );
+    let cleanup = remove_path_nofollow(host, &stage, "js.fix_stage");
+    let out = result?;
+    cleanup?;
+    Ok(out)
+}
+
+fn stage_and_run(
+    host: &Host<'_>,
+    prepared: &JsPrepared,
+    tool: JsLintTool,
+    scope: &FixScope<'_>,
+    diagnostics: &[DiagnosticSummary],
+    inline_files: &BTreeSet<String>,
+    stage: &Path,
+) -> Result<(Vec<FixCandidate>, Option<ProcessOutcome>)> {
+    let worktree = &prepared.worktree;
+    let targets: BTreeSet<&str> = diagnostics
+        .iter()
+        .filter_map(|diag| diag.primary_span.as_ref())
+        .map(|span| span.file.as_str())
+        .filter(|rel| {
+            is_fix_stage_source(rel) && is_valid_rel_posix(rel) && !inline_files.contains(*rel)
+        })
+        .collect();
+    let mut candidates = Vec::new();
+    let mut staged: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut dirs: BTreeSet<String> = BTreeSet::from([String::new()]);
+    let mut total = 0u64;
+    for rel in targets {
+        if scope.is_protected(rel) {
+            candidates.push(protected_placeholder(rel));
+            continue;
+        }
+        let src = worktree.join(rel);
+        if host.fs.is_symlink(&src).unwrap_or(true) {
+            continue;
+        }
+        let Ok(meta) = host.fs.metadata(&src) else {
+            continue;
+        };
+        if meta.is_dir
+            || meta.len > MAX_FIX_STAGE_FILE_BYTES
+            || total + meta.len > MAX_FIX_STAGE_TOTAL_BYTES
+        {
+            continue;
+        }
+        let bytes = host
+            .fs
+            .read(&src)
+            .map_err(|e| Error::from_io("js.fix_stage", e))?;
+        total += bytes.len() as u64;
+        write_stage_file(host, stage, rel, &bytes)?;
+        let mut dir = rel;
+        while let Some((parent, _)) = dir.rsplit_once('/') {
+            dirs.insert(parent.to_string());
+            dir = parent;
+        }
+        staged.push((rel, bytes));
+    }
+    if staged.is_empty() {
+        return Ok((candidates, None));
+    }
+    for dir in &dirs {
+        let src_dir = if dir.is_empty() {
+            worktree.clone()
+        } else {
+            worktree.join(dir)
+        };
+        let Ok(entries) = host.fs.read_dir(&src_dir) else {
+            continue;
+        };
+        for entry in entries {
+            let src = src_dir.join(&entry.name);
+            if entry.is_dir
+                || !is_fix_stage_config(&entry.name)
+                || host.fs.is_symlink(&src).unwrap_or(true)
+            {
+                continue;
+            }
+            let bytes = host
+                .fs
+                .read(&src)
+                .map_err(|e| Error::from_io("js.fix_stage", e))?;
+            let rel = if dir.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{dir}/{}", entry.name)
+            };
+            write_stage_file(host, stage, &rel, &bytes)?;
+        }
+    }
+    let nm_target = prepared.nm_dir.join("node_modules");
+    replace_dir_link(host, &nm_target, &stage.join("node_modules"))?;
+
+    let mut policy = prepared.policy.clone();
+    policy.mode = SandboxMode::Require;
+    let argv = fix_stage_argv(tool, &prepared.tool_path);
+    let mut tree = match spawn_js_tool(prepared, &argv, stage, &policy, None) {
+        Ok((tree, _)) => tree,
+        Err(err) if err.code == "sandbox.unsupported" => return Ok((candidates, None)),
+        Err(err) => return Err(err),
+    };
+    let stdout_thread = tree.take_stdout().map(read_pipe);
+    let stderr_thread = tree.take_stderr().map(read_pipe);
+    let status = tree
+        .wait()
+        .map_err(|e| Error::operational("run.wait", e.to_string()))?;
+    drop(tree);
+    join_pipe(stdout_thread);
+    join_pipe(stderr_thread);
+    let outcome = exit_outcome(&status);
+    if !matches!(outcome, ProcessOutcome::Exited { .. }) {
+        return Ok((Vec::new(), Some(outcome)));
+    }
+    let label = match tool {
+        JsLintTool::Biome => "biome",
+        JsLintTool::Oxlint | JsLintTool::Eslint => "oxlint",
+    };
+    for (rel, old_bytes) in staged {
+        let Ok(new_bytes) = host.fs.read(&stage.join(rel)) else {
+            continue;
+        };
+        if new_bytes == old_bytes {
+            continue;
+        }
+        let (Ok(old), Ok(new)) = (
+            std::str::from_utf8(&old_bytes),
+            String::from_utf8(new_bytes),
+        ) else {
+            candidates.push(invalid_placeholder(rel));
+            continue;
+        };
+        if let Some(edit) = minimal_edit(rel, old, &new) {
+            candidates.push(FixCandidate {
+                code: Some(format!("{label}-fix")),
+                message: format!("{label} safe fix {rel}"),
+                edits: vec![edit],
+                unsafe_reason: None,
+            });
+        }
+    }
+    Ok((candidates, None))
+}
+
+fn write_stage_file(host: &Host<'_>, stage: &Path, rel: &str, bytes: &[u8]) -> Result<()> {
+    let dst = stage.join(rel);
+    if let Some(parent) = dst.parent() {
+        host.fs
+            .create_dir_all(parent)
+            .map_err(|e| Error::from_io("js.fix_stage", e))?;
+    }
+    host.fs
+        .write_new(&dst, bytes, FileMode::Private)
+        .map_err(|e| Error::from_io("js.fix_stage", e))
 }
 
 fn read_pipe(mut reader: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
@@ -1717,6 +2088,81 @@ mod tests {
 
     const INTEGRITY: &str = "sha512-shRLH9ogWlVqs+a/Wcc4wHmw+XRYyLJpDRBtMP89YS/b96HiTLXDhnuv8z3vfiSBsBDWx6WdAtdcfZO/WLLLOQ==";
     const PKG_BYTES: &[u8] = b"console.log(1)\n";
+
+    #[test]
+    fn parsers_strip_shadow_ws_and_file_urls() {
+        let ws = Path::new("/repo/web");
+        let shadow = Path::new("/home/u/.xqua/build/js/dirs/abc/ws");
+        let tap = "TAP version 13\nnot ok 1 - adds\n  ---\n  \
+                   location: 'file:///home/u/.xqua/build/js/dirs/abc/ws/test/add.test.mjs:4:3'\n  \
+                   error: |-\n    boom\n  ...\n";
+        let diags = parse_tool_diagnostics(
+            JsMode::Test,
+            None,
+            Some(JsTestRunner::Node),
+            ws,
+            shadow,
+            tap.as_bytes(),
+            b"",
+        )
+        .unwrap();
+        let span = diags[0].primary_span.as_ref().expect("span");
+        assert_eq!(
+            (span.file.as_str(), span.line_start, span.col_start),
+            ("test/add.test.mjs", 4, 3)
+        );
+        let diff = diags[0].test_diff.as_ref().unwrap();
+        assert_eq!(
+            diff.panic_location.as_deref(),
+            Some("test/add.test.mjs:4:3")
+        );
+
+        let tsc = "/home/u/.xqua/build/js/dirs/abc/ws/src/a.ts(3,5): error TS2322: bad\n";
+        let diags =
+            parse_tool_diagnostics(JsMode::Check, None, None, ws, shadow, tsc.as_bytes(), b"")
+                .unwrap();
+        assert_eq!(diags[0].primary_span.as_ref().unwrap().file, "src/a.ts");
+    }
+
+    #[test]
+    fn fix_stage_selects_sources_configs_and_safe_argv() {
+        assert!(is_fix_stage_source("src/a.tsx"));
+        assert!(is_fix_stage_source("lib/b.mjs"));
+        assert!(!is_fix_stage_source("README.md"));
+        assert!(!is_fix_stage_source("Makefile"));
+        for name in [
+            "package.json",
+            "biome.json",
+            "biome.jsonc",
+            ".oxlintrc.json",
+            "tsconfig.json",
+            "tsconfig.build.json",
+        ] {
+            assert!(is_fix_stage_config(name), "{name}");
+        }
+        assert!(!is_fix_stage_config("tsconfig.ts"));
+        assert!(!is_fix_stage_config("package-lock.json"));
+        let tool = Path::new("/t/bin");
+        let biome = fix_stage_argv(JsLintTool::Biome, tool);
+        assert_eq!(
+            biome[1..],
+            [
+                "check",
+                "--write",
+                "--linter-enabled=true",
+                "--formatter-enabled=false",
+                "."
+            ]
+        );
+        let oxlint = fix_stage_argv(JsLintTool::Oxlint, tool);
+        assert_eq!(oxlint[1..], ["--fix", "."]);
+        assert!(
+            biome
+                .iter()
+                .chain(&oxlint)
+                .all(|arg| !arg.contains("unsafe") && !arg.contains("dangerously"))
+        );
+    }
 
     #[test]
     fn js_nm_key_is_order_independent() {

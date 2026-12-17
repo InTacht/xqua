@@ -46,20 +46,26 @@ pub use argv::{
     EngineArgs, GateTestCacheMode, ParsedTestFilter, parse_engine_argv,
     parse_engine_argv_for_purpose, parse_libtest_filter, reject_gate_test_overrides,
 };
+pub use diag::{FixCandidate, FixSkipReason, SpanEdit};
 pub use exec::{
     EngineRun, MAX_WHY_DETAILS, PreparedEngine, RerunReason, UnitReport, WhyRerunEntry, prepare,
 };
-pub use fix::{FixOptions, FixReport, MAX_FIX_ITERATIONS, run_fix};
+pub use fix::{
+    FixOptions, FixPassOutcome, FixReport, FixScope, MAX_FIX_ITERATIONS, MAX_SNAPSHOT_BYTES,
+    WorkspaceFixTransaction, resolve_char_coord_to_byte_offset, resolve_raw_fix_candidates,
+    run_fix, run_fix_with_transaction,
+};
 pub use gc::{CleanAreaReport, CleanOptions, CleanReport, CleanScope, clean, preflight_gc};
 pub use go::{
     GoMode, GoOwnerRecord, GoPrepared, GoReadPatch, GoReplayStamp, GoRun, GoRunOptions,
-    GoUnitReport, build_go, check_go, fetch_go, fmt_go, go_source_digest, go_stamp_replayable,
-    lint_go, prepare_go, run_go, run_go_main, test_go,
+    GoUnitReport, MAX_GOFMT_CANDIDATE_FILE_BYTES, build_go, check_go, fetch_go, fix_pass_go,
+    fmt_go, go_source_digest, go_stamp_replayable, lint_go, prepare_go, run_go, run_go_main,
+    test_go,
 };
 pub use graph::UnitGraph;
 pub use js::{
-    JsMode, JsOwnerRecord, JsPrepared, JsReadPatch, JsRun, JsRunOptions, JsUnitReport, js_nm_key,
-    prepare_js, run_js,
+    JsMode, JsOwnerRecord, JsPrepared, JsReadPatch, JsRun, JsRunOptions, JsUnitReport, fix_pass_js,
+    js_nm_key, prepare_js, run_js,
 };
 pub use metadata::{MetadataMode, MetadataOptions, run_metadata};
 pub use plan::{
@@ -71,8 +77,9 @@ pub use progress::{
 };
 pub use python::{
     PyMode, PyOwnerRecord, PyPrepared, PyReadPatch, PyReplayStamp, PyRun, PyRunOptions,
-    PyUnitReport, build_py, check_py, fetch_py, fmt_py, lint_py, prepare_py, py_source_digest,
-    py_stamp_replayable, run_py, run_py_script, test_py, verify_stored_read_patch,
+    PyUnitReport, build_py, check_py, fetch_py, fix_pass_py, fmt_py, lint_py, prepare_py,
+    py_source_digest, py_stamp_replayable, run_py, run_py_script, test_py,
+    verify_stored_read_patch,
 };
 pub use quarantine::{
     FlakeHistoryEvent, FlakeLedger, MAX_FAILING_NAMES, MAX_FLAKE_HISTORY_PER_SUITE,

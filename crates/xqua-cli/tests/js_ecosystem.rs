@@ -430,9 +430,26 @@ fn js_check_build_test_lint_fmt_clean_init_do_not_mutate_worktree() {
     let via = xqua(&home, &ws, &["check", "--via", "cargo", "--json"]);
     assert_eq!(via.status.code(), Some(1));
     assert_eq!(json_out(&via)["error"]["code"], "eco.unsupported_flag");
-    let fixed = xqua(&home, &ws, &["fix", "--json"]);
-    assert_eq!(fixed.status.code(), Some(1));
-    assert_eq!(json_out(&fixed)["error"]["code"], "fix.eco_unsupported");
+    let fixed = xqua(
+        &home,
+        &ws,
+        &[
+            "fix",
+            "--machine-applicable",
+            "--json",
+            "--sandbox",
+            sandbox,
+        ],
+    );
+    assert!(
+        fixed.status.success(),
+        "fix: {}\n{}",
+        String::from_utf8_lossy(&fixed.stdout),
+        String::from_utf8_lossy(&fixed.stderr)
+    );
+    let fixed = json_out(&fixed);
+    assert_eq!(fixed["data"]["ecosystem"], "js");
+    assert_eq!(fixed["data"]["files_modified"], serde_json::json!([]));
 
     let cleaned = xqua(&home, &ws, &["clean", "--all", "--json"]);
     assert!(

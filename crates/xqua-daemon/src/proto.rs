@@ -23,6 +23,25 @@ pub const MAX_FRAME: usize = 8 * 1024 * 1024;
 pub const PROTO_MIN: u32 = 1;
 /// Newest supported protocol.
 pub const PROTO_MAX: u32 = 1;
+/// Warm intel RPCs from Wave 5 Slice 1 (`index`, `symbols`, `impact`,
+/// `context`, `prune_test_targets`).
+pub const CAP_INTEL_V1: &str = "intel_v1";
+/// Adds the `failure_context` intel RPC.
+pub const CAP_INTEL_V2: &str = "intel_v2";
+/// Capability tokens advertised in `welcome.capabilities`.
+pub const WELCOME_CAPABILITIES: &[&str] = &[CAP_INTEL_V1, CAP_INTEL_V2];
+
+/// The `welcome.capabilities` token a daemon must advertise to serve `req`.
+pub fn required_capability_for(req: &xqua_intel::IntelRpcRequest) -> &'static str {
+    match req {
+        xqua_intel::IntelRpcRequest::FailureContext { .. } => CAP_INTEL_V2,
+        xqua_intel::IntelRpcRequest::Index { .. }
+        | xqua_intel::IntelRpcRequest::Symbols { .. }
+        | xqua_intel::IntelRpcRequest::Impact { .. }
+        | xqua_intel::IntelRpcRequest::Context { .. }
+        | xqua_intel::IntelRpcRequest::PruneTestTargets { .. } => CAP_INTEL_V1,
+    }
+}
 
 /// One frame, a JSON value.
 pub type Frame = Value;
@@ -665,6 +684,33 @@ mod tests {
         assert!(matches!(
             parse_request(&prune).expect("prune"),
             Request::Intel(xqua_intel::IntelRpcRequest::PruneTestTargets { .. })
+        ));
+
+        let failure = json!({
+            "type": "intel_query",
+            "request": {
+                "op": "failure_context",
+                "start_dir": "/ws",
+                "request": {
+                    "seeds": [{
+                        "suite": "demo",
+                        "test": "tests::adds",
+                        "file": "src/lib.rs",
+                        "line": 13,
+                        "message": "assertion failed"
+                    }],
+                    "budget_bytes": 8192
+                }
+            }
+        });
+        let Request::Intel(parsed) = parse_request(&failure).expect("failure_context") else {
+            panic!("expected intel request");
+        };
+        assert_eq!(required_capability_for(&parsed), CAP_INTEL_V2);
+        assert!(matches!(
+            parsed,
+            xqua_intel::IntelRpcRequest::FailureContext { ref request, .. }
+                if request.seeds[0].line == Some(13) && request.seeds[0].left.is_none()
         ));
 
         assert_eq!(

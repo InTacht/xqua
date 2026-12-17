@@ -238,6 +238,103 @@ pub fn root_err() -> i32 { missing_symbol_xyz }
 }
 
 #[test]
+fn test_failure_context_sealed_on_failing_test_only() {
+    let dir = xqua_test_support::scratch("diag-failure-context");
+    let home = fresh_home(&dir, "home");
+    let ws = make_two_crate_repo(&dir, "ws");
+
+    let pass = ok_data(&xqua(&home, &ws, &["test", "--json"]), "passing test");
+    assert!(pass.get("failure_context").is_none(), "{pass}");
+
+    for (args, code) in [
+        (
+            &["check", "--context-budget-bytes", "4096", "--json"][..],
+            "test.unsupported_context_flag",
+        ),
+        (
+            &["build", "--no-failure-context", "--json"][..],
+            "test.unsupported_context_flag",
+        ),
+        (
+            &["test", "--context-budget-bytes", "512", "--json"][..],
+            "test.bad_context_budget",
+        ),
+        (
+            &["test", "--context-budget-bytes=abc", "--json"][..],
+            "test.bad_context_budget",
+        ),
+    ] {
+        let out = xqua(&home, &ws, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert_eq!(json_out(&out)["error"]["code"], code, "{args:?}");
+    }
+
+    write(
+        &ws.join("a/src/lib.rs"),
+        "\
+pub fn alpha() -> i32 {
+    42
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn eq_fail() {
+        assert_eq!(super::alpha(), 99);
+    }
+}
+",
+    );
+    let fail = xqua(
+        &home,
+        &ws,
+        &[
+            "test",
+            "-p",
+            "a",
+            "--context-budget-bytes",
+            "4096",
+            "--json",
+        ],
+    );
+    assert_eq!(fail.status.code(), Some(101));
+    let data = json_out(&fail)["data"].clone();
+    let context = &data["failure_context"];
+    assert_eq!(context["status"], "ok", "{context}");
+    assert_eq!(context["budget_bytes"], 4096);
+    assert!(context["used_bytes"].as_u64().unwrap() <= 4096);
+    let frames = context["frames"].as_array().unwrap();
+    assert!(
+        frames.iter().any(|frame| frame["file"] == "a/src/lib.rs"
+            && frame["test"]
+                .as_str()
+                .is_some_and(|t| t.contains("eq_fail"))),
+        "{context}"
+    );
+
+    let id = data["evidence"]
+        .as_str()
+        .expect("failing test seals evidence");
+    let shown = ok_data(
+        &xqua(&home, &ws, &["evidence", "show", id, "--json"]),
+        "show",
+    );
+    assert_eq!(
+        shown["body"]["body"]["failure_context"], *context,
+        "{shown}"
+    );
+
+    let quiet = xqua(
+        &home,
+        &ws,
+        &["test", "-p", "a", "--no-failure-context", "--json"],
+    );
+    assert_eq!(quiet.status.code(), Some(101));
+    let quiet_data = json_out(&quiet)["data"].clone();
+    assert!(quiet_data.get("failure_context").is_none(), "{quiet_data}");
+}
+
+#[test]
 fn test_test_failure_diffs_parallel_sequential_and_doctest() {
     let dir = xqua_test_support::scratch("diag-test-diffs");
     let home = fresh_home(&dir, "home");
@@ -825,4 +922,198 @@ fn test_warm_slot_matches_and_shared_hit_preserve_warning_diagnostics() {
         shared["diagnostics"]["warnings"], 1,
         "SharedHit must preserve warning diagnostics: {shared}"
     );
+}
+
+const RUFF_FIXABLE: &str = r#"[{"code":"F401","message":"os imported but unused","filename":"app.py","location":{"row":1,"column":8},"end_location":{"row":1,"column":10},"fix":{"applicability":"safe","message":"Remove unused import","edits":[{"content":"","location":{"row":1,"column":1},"end_location":{"row":2,"column":1}}]}}]"#;
+
+fn exec_shim(path: &Path, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    write(path, body);
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    path.to_path_buf()
+}
+
+/// Python project at `py_root` whose pinned `ruff` offers one safe edit while
+/// `import os` is present and prints `after_fix` (a shell snippet) afterwards.
+fn python_project(home: &Path, ws: &Path, py_root: &Path, shims: &Path, after_fix: &str) {
+    write(
+        &py_root.join("pyproject.toml"),
+        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = []\n",
+    );
+    write(
+        &py_root.join("uv.lock"),
+        "version = 1\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\nsource = { editable = \".\" }\n",
+    );
+    let app = py_root.join("app.py");
+    write(&app, "import os\ndef answer():\n    return 1\n");
+    let python = exec_shim(
+        &shims.join("python.sh"),
+        "#!/bin/sh\ncase \"$1\" in --version|-V) echo tool 1.0.0 ;; esac\nexit 0\n",
+    );
+    let ruff = exec_shim(
+        &shims.join("ruff.sh"),
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in --version|-V) echo tool 1.0.0; exit 0 ;; esac\n\
+             if grep -q '^import os$' '{}'; then\n  printf '%s' '{RUFF_FIXABLE}'\n  exit 1\nfi\n{after_fix}\n",
+            app.display()
+        ),
+    );
+    for (tool, shim) in [("python", &python), ("ruff", &ruff)] {
+        ok_data(
+            &xqua(
+                home,
+                ws,
+                &[
+                    "toolchain",
+                    "resolve",
+                    "--python",
+                    "--tool",
+                    tool,
+                    "--path",
+                    shim.to_str().expect("utf8"),
+                    "--version",
+                    "1.0.0",
+                    "--json",
+                ],
+            ),
+            tool,
+        );
+    }
+}
+
+#[test]
+fn test_python_fix_applies_safe_ruff_edit_and_eco_flags() {
+    let dir = xqua_test_support::scratch("fix-eco-python");
+    let home = fresh_home(&dir, "home");
+    let rust_ws = make_two_crate_repo(&dir, "rust");
+    let missing = xqua(
+        &home,
+        &rust_ws,
+        &["fix", "--machine-applicable", "--eco", "python", "--json"],
+    );
+    assert_eq!(json_out(&missing)["error"]["code"], "eco.not_workspace");
+
+    let ws = dir.join("py");
+    std::fs::create_dir_all(&ws).expect("ws");
+    git(&ws, &["init", "-q", "-b", "main"]);
+    python_project(&home, &ws, &ws, &dir, "echo '[]'\nexit 0");
+    for (args, code) in [
+        (&["--eco", "cobol"][..], "eco.unsupported_flag"),
+        (&["--sandbox", "maybe"][..], "fmt.bad_sandbox"),
+        (
+            &["--eco", "python", "-p", "demo"][..],
+            "eco.unsupported_flag",
+        ),
+        (
+            &["--eco", "python", "--workspace"][..],
+            "eco.unsupported_flag",
+        ),
+    ] {
+        let mut argv = vec!["fix", "--machine-applicable", "--json"];
+        argv.extend_from_slice(args);
+        let out = xqua(&home, &ws, &argv);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert_eq!(json_out(&out)["error"]["code"], code, "{args:?}");
+    }
+
+    let fixed = ok_data(
+        &xqua(
+            &home,
+            &ws,
+            &["fix", "--machine-applicable", "--sandbox", "off", "--json"],
+        ),
+        "python fix",
+    );
+    assert_eq!(fixed["ecosystem"], "python", "{fixed}");
+    assert_eq!(fixed["rolled_back"], false);
+    assert_eq!(fixed["fixes_applied"], 1, "{fixed}");
+    assert_eq!(fixed["files_modified"], serde_json::json!(["app.py"]));
+    assert_eq!(
+        std::fs::read_to_string(ws.join("app.py")).unwrap(),
+        "def answer():\n    return 1\n"
+    );
+}
+
+#[test]
+fn test_polyglot_fix_cross_ecosystem_atomic_rollback() {
+    let dir = xqua_test_support::scratch("fix-eco-polyglot");
+    let home = fresh_home(&dir, "home");
+    let ws = make_two_crate_repo(&dir, "ws");
+    let rust_dirty = "pub fn alpha() -> i32 {\n    let first_unused = 1;\n    42\n}\n";
+    write(&ws.join("a/src/lib.rs"), rust_dirty);
+    python_project(
+        &home,
+        &ws,
+        &ws,
+        &dir,
+        "printf '%s' '[{\"code\":\"E1\",\"message\":\"one\",\"filename\":\"app.py\",\"location\":{\"row\":1,\"column\":1}},{\"code\":\"E2\",\"message\":\"two\",\"filename\":\"app.py\",\"location\":{\"row\":1,\"column\":1}}]'\nexit 1",
+    );
+
+    let out = xqua(
+        &home,
+        &ws,
+        &[
+            "fix",
+            "--machine-applicable",
+            "--eco",
+            "all",
+            "--sandbox",
+            "off",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let data = json_out(&out)["data"].clone();
+    assert_eq!(data["ecosystem"], "polyglot", "{data}");
+    assert_eq!(data["rolled_back"], true);
+    assert_eq!(data["error_code"], "fix.rolled_back");
+    assert_eq!(data["files_modified"], serde_json::json!([]));
+    assert_eq!(data["rust"]["ecosystem"], "rust");
+    assert!(
+        data["rust"]["fixes_applied"].as_u64().unwrap() >= 1,
+        "{data}"
+    );
+    assert_eq!(data["rust"]["files_modified"], serde_json::json!([]));
+    assert_eq!(data["python"]["rolled_back"], true);
+    assert_eq!(
+        std::fs::read_to_string(ws.join("a/src/lib.rs")).unwrap(),
+        rust_dirty,
+        "rust edit from the earlier phase must be rolled back"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("app.py")).unwrap(),
+        "import os\ndef answer():\n    return 1\n"
+    );
+
+    let affected_all = xqua(
+        &home,
+        &ws,
+        &[
+            "fix",
+            "--machine-applicable",
+            "--affected",
+            "--eco",
+            "all",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        json_out(&affected_all)["error"]["code"],
+        "eco.unsupported_flag"
+    );
+    let affected = ok_data(
+        &xqua(
+            &home,
+            &ws,
+            &[
+                "fix",
+                "--machine-applicable",
+                "--affected",
+                "--dry-run",
+                "--json",
+            ],
+        ),
+        "affected fix keeps the Rust-only selection",
+    );
+    assert_eq!(affected["ecosystem"], "rust", "{affected}");
 }

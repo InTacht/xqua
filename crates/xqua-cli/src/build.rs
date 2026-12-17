@@ -108,6 +108,23 @@ pub struct BridgeCli {
     pub sandbox: Option<SandboxMode>,
     /// When true, `--affected` may auto-start `xquad`. MCP passes false.
     pub allow_daemon_auto_start: bool,
+    /// `--no-failure-context` (`xqua test` only).
+    pub no_failure_context: bool,
+    /// `--context-budget-bytes <N>` (`xqua test` only, `1024..=32768`).
+    pub context_budget_bytes: Option<usize>,
+}
+
+impl BridgeCli {
+    /// The one-shot failure-context budget for a failing `xqua test`, or
+    /// `None` when the run is not a test or the caller disabled it.
+    fn failure_budget(&self) -> Option<usize> {
+        (self.argv.get(1).map(String::as_str) == Some("test") && !self.no_failure_context).then(
+            || {
+                self.context_budget_bytes
+                    .unwrap_or(xqua_intel::DEFAULT_FAILURE_CONTEXT_BUDGET_BYTES)
+            },
+        )
+    }
 }
 
 /// True when `-q` or `--quiet` appears in `argv` before `--`.
@@ -183,6 +200,8 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
     let mut remote_require = false;
     let mut eco = EcosystemFilter::Auto;
     let mut sandbox = None;
+    let mut no_failure_context = false;
+    let mut context_budget_bytes = None;
     let mut parse_error: Option<(&'static str, String)> = None;
     let mut seen_via = false;
     index += 1;
@@ -293,6 +312,42 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
                 None => {}
             }
             index += 1;
+        } else if token == "--no-failure-context" {
+            no_failure_context = true;
+            index += 1;
+        } else if token == "--context-budget-bytes" || token.starts_with("--context-budget-bytes=")
+        {
+            let value = match token.strip_prefix("--context-budget-bytes=") {
+                Some(value) => {
+                    index += 1;
+                    Some(value)
+                }
+                None => match raw.get(index + 1) {
+                    Some(next) if next != "--" => {
+                        index += 2;
+                        Some(next.as_str())
+                    }
+                    _ => {
+                        index += 1;
+                        None
+                    }
+                },
+            };
+            match value.and_then(|v| v.parse::<usize>().ok()).filter(|n| {
+                (xqua_intel::MIN_FAILURE_CONTEXT_BUDGET_BYTES
+                    ..=xqua_intel::MAX_FAILURE_CONTEXT_BUDGET_BYTES)
+                    .contains(n)
+            }) {
+                Some(n) => context_budget_bytes = Some(n),
+                None if parse_error.is_none() => {
+                    parse_error = Some((
+                        "test.bad_context_budget",
+                        "context-budget-bytes must be an integer between 1024 and 32768"
+                            .to_string(),
+                    ));
+                }
+                None => {}
+            }
         } else if token == "--no-remote" {
             no_remote = true;
             index += 1;
@@ -394,6 +449,8 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
         eco,
         sandbox,
         allow_daemon_auto_start: true,
+        no_failure_context,
+        context_budget_bytes,
     })
 }
 
@@ -817,6 +874,14 @@ pub fn run_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<(Valu
         ));
     }
     let sub = cli.argv.get(1).map(String::as_str).unwrap_or("");
+    if (cli.no_failure_context || cli.context_budget_bytes.is_some())
+        && (sub != "test" || argv_has_via_cargo(&cli.argv))
+    {
+        return Err(Error::usage(
+            "test.unsupported_context_flag",
+            "--no-failure-context and --context-budget-bytes are only supported on native `xqua test`",
+        ));
+    }
     if cli.affected && !matches!(sub, "check" | "lint" | "clippy" | "test") {
         return Err(Error::usage(
             "intel.unsupported_affected_subcommand",
@@ -1049,7 +1114,7 @@ fn classify_eco(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<EcoClas
     }
 }
 
-fn workspace_has_go(detected: &xqua_eco_js::DetectedWorkspace) -> bool {
+pub(crate) fn workspace_has_go(detected: &xqua_eco_js::DetectedWorkspace) -> bool {
     detected.go_mod.is_some()
         || detected.go_work.is_some()
         || detected.go_sum.is_some()
@@ -1058,14 +1123,14 @@ fn workspace_has_go(detected: &xqua_eco_js::DetectedWorkspace) -> bool {
         || !detected.unsupported_go_locks.is_empty()
 }
 
-fn workspace_has_python(detected: &xqua_eco_js::DetectedWorkspace) -> bool {
+pub(crate) fn workspace_has_python(detected: &xqua_eco_js::DetectedWorkspace) -> bool {
     detected.py_manifest.is_some()
         || detected.py_lock.is_some()
         || !detected.py_projects.is_empty()
         || !detected.unsupported_py_locks.is_empty()
 }
 
-fn manifest_selects_js(path: Option<&Path>) -> bool {
+pub(crate) fn manifest_selects_js(path: Option<&Path>) -> bool {
     let Some(path) = path else {
         return false;
     };
@@ -1073,18 +1138,18 @@ fn manifest_selects_js(path: Option<&Path>) -> bool {
     name == "package.json" || name == "tsconfig.json" || name.starts_with("tsconfig.")
 }
 
-fn manifest_selects_rust(path: Option<&Path>) -> bool {
+pub(crate) fn manifest_selects_rust(path: Option<&Path>) -> bool {
     path.and_then(|p| p.file_name()).and_then(|s| s.to_str()) == Some("Cargo.toml")
 }
 
-fn manifest_selects_go(path: Option<&Path>) -> bool {
+pub(crate) fn manifest_selects_go(path: Option<&Path>) -> bool {
     let Some(name) = path.and_then(|p| p.file_name()).and_then(|s| s.to_str()) else {
         return false;
     };
     matches!(name, "go.mod" | "go.work" | "go.sum" | "go.work.sum")
 }
 
-fn manifest_selects_py(path: Option<&Path>) -> bool {
+pub(crate) fn manifest_selects_py(path: Option<&Path>) -> bool {
     let Some(name) = path.and_then(|p| p.file_name()).and_then(|s| s.to_str()) else {
         return false;
     };
@@ -1347,6 +1412,49 @@ fn run_polyglot_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<
         artifacts.push(data.get("artifacts").cloned().unwrap_or(Value::Null));
         go_data = data;
     }
+    let failure_context = failure_context_for(
+        home,
+        host,
+        cli.failure_budget(),
+        exit,
+        cli.json,
+        &detected.root,
+        |ws_root| {
+            let canon = |dir: &Path| canon_simplified(host, dir);
+            let mut seeds = Vec::new();
+            if let Some(dir) = detected.cargo_manifest.as_deref().and_then(Path::parent)
+                && let Ok((rust_root, _)) = xqua_eco_rust::manifest::discover_root(host, Some(dir))
+            {
+                seeds.extend(value_failure_seeds(
+                    rust_data.get("diagnostics"),
+                    &canon(&rust_root),
+                    ws_root,
+                ));
+            }
+            if has_js {
+                let js_dir = detected
+                    .js_manifest
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .unwrap_or(detected.root.as_path());
+                seeds.extend(value_failure_seeds(
+                    js_data.get("diagnostics"),
+                    &canon(js_dir),
+                    ws_root,
+                ));
+            }
+            for data in [&py_data, &go_data] {
+                if let Some(worktree) = data.get("worktree").and_then(Value::as_str) {
+                    seeds.extend(value_failure_seeds(
+                        data.get("diagnostics"),
+                        Path::new(worktree),
+                        ws_root,
+                    ));
+                }
+            }
+            seeds
+        },
+    );
     let started = host.clock.wall_ms();
     let diagnostics = Value::Array(diagnostics);
     let tests = Value::Array(tests);
@@ -1399,6 +1507,9 @@ fn run_polyglot_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<
             }),
         );
     }
+    if let Some(report) = &failure_context {
+        phase.insert("failure_context".to_string(), json!(report));
+    }
     let body = xqua_record::EvidenceBody {
         v: 1,
         kind: "action".to_string(),
@@ -1425,6 +1536,9 @@ fn run_polyglot_bridge(home: &Home, host: &Host<'_>, cli: &BridgeCli) -> Result<
     data.insert("diagnostics".to_string(), diagnostics);
     data.insert("tests".to_string(), tests);
     data.insert("artifacts".to_string(), artifacts);
+    if let Some(report) = failure_context {
+        data.insert("failure_context".to_string(), json!(report));
+    }
     if has_rust {
         data.insert("rust".to_string(), rust_data);
     }
@@ -1521,8 +1635,11 @@ fn run_js_bridge_inner(
     {
         options.tsconfig = manifest;
     }
-    options.lint_tool = Some(xqua_build::JsLintTool::Oxlint);
-    options.test_runner = Some(xqua_build::JsTestRunner::Node);
+    let js_policy = resolve_workspace_for_policy(home, host, Some(&context), &cwd)?
+        .map(|ws| ws.js)
+        .unwrap_or_default();
+    options.lint_tool = js_lint_tool(js_policy.linter.as_deref());
+    options.test_runner = js_test_runner(js_policy.test_runner.as_deref());
     if let Ok(exe) = std::env::current_exe() {
         options.supervisor = Some(exe);
     }
@@ -1592,11 +1709,7 @@ fn run_js_bridge_inner(
         let unit = prepared.execute(host)?;
         let diagnostics = json!(unit.diagnostics);
         let tests = if mode == xqua_engine::js::JsMode::Test {
-            json!(xqua_build::parse_js_test_failures(
-                xqua_build::JsTestRunner::Node,
-                &unit.stdout,
-                &unit.stderr,
-            ))
+            unit_test_diffs(&unit.diagnostics)
         } else {
             json!([])
         };
@@ -1654,8 +1767,34 @@ fn run_js_bridge_inner(
         )
     };
     drop(prepared);
+    let failure_context = if seal {
+        failure_context_for(
+            home,
+            host,
+            cli.failure_budget(),
+            unit_exit,
+            cli.json,
+            &worktree,
+            |ws_root| value_failure_seeds(Some(&diagnostics), &worktree, ws_root),
+        )
+    } else {
+        None
+    };
     let started = host.clock.wall_ms();
     let evidence = if seal {
+        let mut body = json!({
+            "ecosystem": "js",
+            "diagnostics": diagnostics,
+            "tests": tests,
+            "artifacts": [],
+            "js": {
+                "exit": unit_exit,
+                "buildkey": buildkey,
+                "nm_key": nm_key,
+                "network": network,
+            },
+        });
+        insert_failure_context(&mut body, failure_context.as_ref());
         let body = xqua_record::EvidenceBody {
             v: 1,
             kind: "action".to_string(),
@@ -1671,25 +1810,14 @@ fn run_js_bridge_inner(
             exit: unit_exit,
             started_at: started,
             ended_at: host.clock.wall_ms(),
-            body: json!({
-                "ecosystem": "js",
-                "diagnostics": diagnostics,
-                "tests": tests,
-                "artifacts": [],
-                "js": {
-                    "exit": unit_exit,
-                    "buildkey": buildkey,
-                    "nm_key": nm_key,
-                    "network": network,
-                },
-            }),
+            body,
             proof: None,
         };
         xqua_record::EvidenceLog::new(home, host).append(body)?.id
     } else {
         String::new()
     };
-    let data = json!({
+    let mut data = json!({
         "ecosystem": "js",
         "engine": "js",
         "exit": unit_exit,
@@ -1706,7 +1834,16 @@ fn run_js_bridge_inner(
         "read_patch_status": read_patch_status,
         "sandbox": sandbox.as_str(),
     });
+    insert_failure_context(&mut data, failure_context.as_ref());
     Ok((data, unit_exit))
+}
+
+fn insert_failure_context(value: &mut Value, report: Option<&xqua_intel::FailureContextReport>) {
+    if let Some(report) = report
+        && let Some(map) = value.as_object_mut()
+    {
+        map.insert("failure_context".to_string(), json!(report));
+    }
 }
 
 fn py_mode_from_sub(sub: &str) -> Result<xqua_engine::PyMode> {
@@ -1892,11 +2029,7 @@ fn run_py_bridge_inner(
             let unit = prepared.execute(host)?;
             let diagnostics = json!(unit.diagnostics);
             let tests = if mode == xqua_engine::PyMode::Test {
-                json!(xqua_build::parse_pytest_failures(
-                    xqua_build::PyTestRunner::Pytest,
-                    &unit.stdout,
-                    &unit.stderr,
-                ))
+                unit_test_diffs(&unit.diagnostics)
             } else {
                 json!([])
             };
@@ -1947,8 +2080,35 @@ fn run_py_bridge_inner(
             )
         };
     drop(prepared);
+    let failure_context = if seal {
+        failure_context_for(
+            home,
+            host,
+            cli.failure_budget(),
+            unit_exit,
+            cli.json,
+            &worktree,
+            |ws_root| value_failure_seeds(Some(&diagnostics), &worktree, ws_root),
+        )
+    } else {
+        None
+    };
     let started = host.clock.wall_ms();
     let evidence = if seal {
+        let mut body = json!({
+            "ecosystem": "python",
+            "diagnostics": diagnostics,
+            "tests": tests,
+            "artifacts": [],
+            "python": {
+                "exit": unit_exit,
+                "buildkey": buildkey,
+                "env_key": env_key,
+                "network": network,
+                "source_digest": source_digest,
+            },
+        });
+        insert_failure_context(&mut body, failure_context.as_ref());
         let body = xqua_record::EvidenceBody {
             v: 1,
             kind: "action".to_string(),
@@ -1964,26 +2124,14 @@ fn run_py_bridge_inner(
             exit: unit_exit,
             started_at: started,
             ended_at: host.clock.wall_ms(),
-            body: json!({
-                "ecosystem": "python",
-                "diagnostics": diagnostics,
-                "tests": tests,
-                "artifacts": [],
-                "python": {
-                    "exit": unit_exit,
-                    "buildkey": buildkey,
-                    "env_key": env_key,
-                    "network": network,
-                    "source_digest": source_digest,
-                },
-            }),
+            body,
             proof: None,
         };
         xqua_record::EvidenceLog::new(home, host).append(body)?.id
     } else {
         String::new()
     };
-    let data = json!({
+    let mut data = json!({
         "ecosystem": "python",
         "engine": "python",
         "exit": unit_exit,
@@ -2005,6 +2153,7 @@ fn run_py_bridge_inner(
         "source_digest": source_digest,
         "mode": mode.as_str(),
     });
+    insert_failure_context(&mut data, failure_context.as_ref());
     Ok((data, unit_exit))
 }
 
@@ -2191,13 +2340,7 @@ fn run_go_bridge_inner(
             let unit = prepared.execute(host)?;
             let diagnostics = json!(unit.diagnostics);
             let tests = if mode == xqua_engine::GoMode::Test {
-                json!(
-                    unit.diagnostics
-                        .items
-                        .iter()
-                        .filter_map(|item| item.test_diff.clone())
-                        .collect::<Vec<_>>()
-                )
+                unit_test_diffs(&unit.diagnostics)
             } else {
                 json!([])
             };
@@ -2253,8 +2396,35 @@ fn run_go_bridge_inner(
             )
         };
     drop(prepared);
+    let failure_context = if seal {
+        failure_context_for(
+            home,
+            host,
+            cli.failure_budget(),
+            unit_exit,
+            cli.json,
+            &worktree,
+            |ws_root| value_failure_seeds(Some(&diagnostics), &worktree, ws_root),
+        )
+    } else {
+        None
+    };
     let started = host.clock.wall_ms();
     let evidence = if seal {
+        let mut body = json!({
+            "ecosystem": "go",
+            "diagnostics": diagnostics,
+            "tests": tests,
+            "artifacts": [],
+            "go": {
+                "exit": unit_exit,
+                "buildkey": buildkey,
+                "modcache_key": modcache_key,
+                "network": network,
+                "source_digest": source_digest,
+            },
+        });
+        insert_failure_context(&mut body, failure_context.as_ref());
         let body = xqua_record::EvidenceBody {
             v: 1,
             kind: "action".to_string(),
@@ -2270,26 +2440,14 @@ fn run_go_bridge_inner(
             exit: unit_exit,
             started_at: started,
             ended_at: host.clock.wall_ms(),
-            body: json!({
-                "ecosystem": "go",
-                "diagnostics": diagnostics,
-                "tests": tests,
-                "artifacts": [],
-                "go": {
-                    "exit": unit_exit,
-                    "buildkey": buildkey,
-                    "modcache_key": modcache_key,
-                    "network": network,
-                    "source_digest": source_digest,
-                },
-            }),
+            body,
             proof: None,
         };
         xqua_record::EvidenceLog::new(home, host).append(body)?.id
     } else {
         String::new()
     };
-    let data = json!({
+    let mut data = json!({
         "ecosystem": "go",
         "engine": "go",
         "exit": unit_exit,
@@ -2314,6 +2472,7 @@ fn run_go_bridge_inner(
         "source_digest": source_digest,
         "mode": mode.as_str(),
     });
+    insert_failure_context(&mut data, failure_context.as_ref());
     Ok((data, unit_exit))
 }
 
@@ -2350,6 +2509,118 @@ pub struct EngineDone {
     pub network: bool,
     /// Affected-scope metadata when invoked via `--affected`.
     pub affected_proof: Option<AffectedProofMeta>,
+    /// One-shot failure context of a failing `xqua test`, sealed into evidence.
+    pub failure_context: Option<xqua_intel::FailureContextReport>,
+}
+
+/// One-shot failure context for a failed `xqua test`, or `None` when the run
+/// passed, the caller disabled it (`budget == None`), or no structured test
+/// failure exists. Passing runs never reach intel or `xquad`.
+///
+/// `seeds` receives the intel workspace root resolved from `start_dir` (the
+/// root `xqua-intel` itself resolves) so seed files are relative to it.
+fn failure_context_for(
+    home: &Home,
+    host: &Host<'_>,
+    budget: Option<usize>,
+    exit: i32,
+    json: bool,
+    start_dir: &Path,
+    seeds: impl FnOnce(&Path) -> Vec<xqua_intel::FailureSeed>,
+) -> Option<xqua_intel::FailureContextReport> {
+    let budget_bytes = budget.filter(|_| exit != 0)?;
+    let ws_root = intel_ws_root(host, start_dir).unwrap_or_else(|| start_dir.to_path_buf());
+    let seeds = seeds(&ws_root);
+    if seeds.is_empty() {
+        return None;
+    }
+    let report = crate::intel::build_failure_context_nonfatal(
+        home,
+        host,
+        &ws_root,
+        &xqua_intel::FailureContextRequest {
+            seeds,
+            budget_bytes,
+        },
+    );
+    if !json {
+        match &report.reason_code {
+            Some(code) => eprintln!("failure context: unavailable ({code})"),
+            None => eprintln!(
+                "failure context: {} frame(s), {}B",
+                report.frames.len(),
+                report.used_bytes
+            ),
+        }
+        for frame in &report.frames {
+            let file = frame.file.as_deref().unwrap_or("?");
+            match frame.focus_line.or(frame.start_line) {
+                Some(line) => eprintln!("  {file}:{line} {}", frame.test),
+                None => eprintln!("  {file} {}", frame.test),
+            }
+        }
+    }
+    Some(report)
+}
+
+/// The workspace root `xqua-intel` resolves from `start_dir` (Cargo workspace
+/// root for Rust, detected ecosystem root otherwise), canonicalized.
+fn intel_ws_root(host: &Host<'_>, start_dir: &Path) -> Option<PathBuf> {
+    let detected = discover_workspace(host, start_dir, None, None).ok()?;
+    let raw = if detected.kind == EcosystemKind::Rust {
+        xqua_eco_rust::manifest::discover_root(host, Some(start_dir))
+            .ok()?
+            .0
+    } else {
+        detected.root
+    };
+    Some(xqua_intel::normalize_fs_path(
+        &host.fs.canonicalize(&raw).unwrap_or(raw),
+    ))
+}
+
+/// Failure-context seeds of a serialized `DiagnosticsReport`.
+fn value_failure_seeds(
+    diagnostics: Option<&Value>,
+    eco_root: &Path,
+    ws_root: &Path,
+) -> Vec<xqua_intel::FailureSeed> {
+    diagnostics
+        .cloned()
+        .and_then(|value| serde_json::from_value::<xqua_build::DiagnosticsReport>(value).ok())
+        .map(|report| crate::intel::failure_seeds(&report, eco_root, ws_root))
+        .unwrap_or_default()
+}
+
+pub(crate) fn js_lint_tool(name: Option<&str>) -> Option<xqua_build::JsLintTool> {
+    match name {
+        Some("oxlint") => Some(xqua_build::JsLintTool::Oxlint),
+        Some("biome") => Some(xqua_build::JsLintTool::Biome),
+        Some("eslint") => Some(xqua_build::JsLintTool::Eslint),
+        _ => None,
+    }
+}
+
+fn js_test_runner(name: Option<&str>) -> Option<xqua_build::JsTestRunner> {
+    match name {
+        Some("node") => Some(xqua_build::JsTestRunner::Node),
+        Some("bun") => Some(xqua_build::JsTestRunner::Bun),
+        Some("deno") => Some(xqua_build::JsTestRunner::Deno),
+        Some("vitest") => Some(xqua_build::JsTestRunner::Vitest),
+        _ => None,
+    }
+}
+
+/// `data.tests` of a non-Rust test run: the normalized `test_diff` entries of
+/// the unit diagnostics (never a CLI re-parse of raw tool output).
+fn unit_test_diffs(diagnostics: &xqua_build::DiagnosticsReport) -> Value {
+    json!(
+        diagnostics
+            .items
+            .iter()
+            .filter_map(|item| item.test_diff.clone())
+            .collect::<Vec<_>>()
+    )
 }
 
 pub(crate) fn resolve_workspace_for_policy(
@@ -2580,6 +2851,9 @@ pub struct ExecBuild {
 }
 
 /// Execute one engine run with optional `read_patch` and `RemoteFlags` overrides.
+///
+/// `defer_failed_event` leaves the failing run's rank-`90` `build.failed`
+/// event to the caller, which appends it after sealing evidence.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_engine_with_opts(
     home: &Home,
@@ -2594,6 +2868,7 @@ pub fn execute_engine_with_opts(
     cwd: &Path,
     read_patch_override: Option<ReadPatchMode>,
     remote_flags: crate::remote::RemoteFlags,
+    defer_failed_event: bool,
 ) -> Result<EngineDone> {
     if purpose == Purpose::Gate && host.deferred().is_some() {
         return Err(Error::invariant(
@@ -2823,23 +3098,8 @@ pub fn execute_engine_with_opts(
         .map_err(crate::output::event_after_change)?;
         #[cfg(feature = "test-hooks")]
         maybe_dev_kill_after("f4");
-    } else if run.exit != 0 {
-        let unit = run
-            .units
-            .iter()
-            .find(|u| u.state == "failed")
-            .map(|u| u.unit.clone());
-        let _ = events.append(
-            "build.failed",
-            actor,
-            subject,
-            json!({
-                "code": run.diagnosis,
-                "exit": run.exit,
-                "unit": unit,
-                "receipt": run.receipt_path,
-            }),
-        );
+    } else if run.exit != 0 && !defer_failed_event {
+        let _ = events.append("build.failed", actor, subject, engine_failed_event(&run));
     }
     Ok(EngineDone {
         run,
@@ -2852,6 +3112,22 @@ pub fn execute_engine_with_opts(
         selected_check_targets,
         network,
         affected_proof: None,
+        failure_context: None,
+    })
+}
+
+/// `build.failed` payload of a failed engine run.
+fn engine_failed_event(run: &xqua_engine::EngineRun) -> Value {
+    let unit = run
+        .units
+        .iter()
+        .find(|u| u.state == "failed")
+        .map(|u| u.unit.clone());
+    json!({
+        "code": run.diagnosis,
+        "exit": run.exit,
+        "unit": unit,
+        "receipt": run.receipt_path,
     })
 }
 
@@ -3130,6 +3406,7 @@ fn action_body(
             {
                 map.insert("remote".to_string(), json!(remote));
             }
+            insert_failure_context(&mut value, done.failure_context.as_ref());
             value
         },
         proof: Some(engine_proof_summary(argv, done)),
@@ -3261,6 +3538,7 @@ pub fn engine_value(done: &EngineDone, evidence: &str) -> Value {
     {
         map.insert("remote".to_string(), json!(remote));
     }
+    insert_failure_context(&mut data, done.failure_context.as_ref());
     data
 }
 
@@ -3347,10 +3625,15 @@ pub fn run_engine_exec_with_affected(
         affected,
         crate::remote::RemoteFlags::default(),
         true,
+        None,
     )
 }
 
 /// Like [`run_engine_exec_with_affected`], passing explicit [`crate::remote::RemoteFlags`].
+///
+/// With `seal` and a `failure_budget`, a failing run flushes the write-ahead
+/// barrier, assembles the one-shot failure context on the raw `host` (intel
+/// ranks `31..32`), seals evidence (`80`), then appends `build.failed` (`90`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_engine_exec_with_opts(
     home: &Home,
@@ -3363,7 +3646,9 @@ pub fn run_engine_exec_with_opts(
     affected: Option<AffectedProofMeta>,
     remote_flags: crate::remote::RemoteFlags,
     seal: bool,
+    failure_budget: Option<usize>,
 ) -> Result<ExecBuild> {
+    let failure_path = seal && failure_budget.is_some();
     #[cfg(feature = "test-hooks")]
     let raw_hook_fs = WalFailFs::new(host.fs);
     #[cfg(feature = "test-hooks")]
@@ -3388,6 +3673,7 @@ pub fn run_engine_exec_with_opts(
             cwd,
             None,
             remote_flags,
+            failure_path,
         )?;
         done.affected_proof = affected;
         let home = &home.renew_lock_deadline(dev_host.clock.mono_ns());
@@ -3402,6 +3688,39 @@ pub fn run_engine_exec_with_opts(
                 args.argv(),
                 &done,
             )?
+        } else if failure_path {
+            dev_host.barrier()?;
+            done.failure_context = failure_context_for(
+                home,
+                host,
+                failure_budget,
+                done.run.exit,
+                json,
+                &done.workspace_root,
+                |ws_root| {
+                    crate::intel::failure_seeds(
+                        &done.run.diagnostics,
+                        &done.workspace_root,
+                        ws_root,
+                    )
+                },
+            );
+            let home = &home.renew_lock_deadline(host.clock.mono_ns());
+            let sealed = seal_engine_run(
+                home,
+                &dev_host,
+                &actor_for(context),
+                &subject_for(context),
+                args.argv(),
+                &done,
+            );
+            let _ = EventLog::new(home, &dev_host).append(
+                "build.failed",
+                actor_for(context),
+                subject_for(context),
+                engine_failed_event(&done.run),
+            );
+            sealed?
         } else {
             seal_engine_run(
                 home,
@@ -3467,6 +3786,7 @@ fn run_engine(
             remote_require: cli.remote_require,
         },
         seal,
+        cli.failure_budget(),
     )?;
     let exit = built.done.run.exit;
     Ok((built.data, exit))
@@ -3784,6 +4104,7 @@ fn run_engine_affected(
             remote_require: cli.remote_require,
         },
         seal,
+        cli.failure_budget(),
     )?;
     let affected = if is_check_mode {
         let selected_targets: Vec<xqua_intel::AffectedCheckTarget> = built
@@ -4299,6 +4620,8 @@ mod tests {
                 eco: xqua_eco_js::EcosystemFilter::Auto,
                 sandbox: None,
                 allow_daemon_auto_start: true,
+                no_failure_context: false,
+                context_budget_bytes: None,
             })
         );
 
@@ -4342,6 +4665,8 @@ mod tests {
                 eco: xqua_eco_js::EcosystemFilter::Auto,
                 sandbox: None,
                 allow_daemon_auto_start: true,
+                no_failure_context: false,
+                context_budget_bytes: None,
             })
         );
 
@@ -4368,6 +4693,8 @@ mod tests {
                 eco: xqua_eco_js::EcosystemFilter::Auto,
                 sandbox: None,
                 allow_daemon_auto_start: true,
+                no_failure_context: false,
+                context_budget_bytes: None,
             })
         );
 
@@ -4395,6 +4722,8 @@ mod tests {
                 eco: xqua_eco_js::EcosystemFilter::Auto,
                 sandbox: None,
                 allow_daemon_auto_start: true,
+                no_failure_context: false,
+                context_budget_bytes: None,
             })
         );
 
@@ -4423,6 +4752,8 @@ mod tests {
                 eco: xqua_eco_js::EcosystemFilter::Auto,
                 sandbox: None,
                 allow_daemon_auto_start: true,
+                no_failure_context: false,
+                context_budget_bytes: None,
             })
         );
 
@@ -4460,6 +4791,8 @@ mod tests {
                 eco: xqua_eco_js::EcosystemFilter::Auto,
                 sandbox: None,
                 allow_daemon_auto_start: true,
+                no_failure_context: false,
+                context_budget_bytes: None,
             })
         );
 

@@ -883,7 +883,7 @@ fn handshake(
         "idle_timeout_secs": shared.idle_timeout_secs,
         "proto_min": PROTO_MIN,
         "proto_max": PROTO_MAX,
-        "capabilities": ["intel_v1"],
+        "capabilities": crate::proto::WELCOME_CAPABILITIES,
     });
     let _ = write_frame(&mut *writer.lock().expect("writer"), &welcome);
     Ok(())

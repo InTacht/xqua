@@ -20,6 +20,11 @@ use crate::{
     overlay,
 };
 
+mod failure;
+
+pub use failure::build_failure_context;
+pub(crate) use failure::finish_failure_context;
+
 const MAX_PRIMARY_SEEDS: usize = 32;
 const MAX_AMBIGUOUS_PER_REF: usize = 4;
 const MIN_REMAINING_PACK_BYTES: usize = 64;

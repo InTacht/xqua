@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Added
+
+- `xqua-cli`, `xqua-intel`, `xqua-daemon`, and `xqua-mcp`: a failing native `xqua test` attaches a budgeted `failure_context` (failing test body, focus line, `left`/`right`, callee signatures) to `--json` data and to its sealed evidence. `--no-failure-context` turns it off and `--context-budget-bytes <1024..32768>` sizes it (default `8192`). Both flags are `xqua test`-only (`test.unsupported_context_flag`). Passing runs do no extra work and an intel failure reports `status: "unavailable"` without changing the test exit code.
+- `xqua-engine` and `xqua-cli`: `xqua fix --machine-applicable --eco auto|rust|js|python|go|all` and `--sandbox auto|require|off` apply safe Oxlint/Biome, Ruff, and `gofmt` edits. One invocation is one transaction: a rollback or error in any phase restores files from every earlier phase.
+
+### Changed
+
+- `xqua fix` on a polyglot tree now fixes every detected ecosystem (`rust`, `js`, `python`, `go`) instead of Rust alone, and `xqua fix` on a JS, Python, or Go workspace no longer returns `fix.eco_unsupported`. Migration: pass `--eco rust` to keep the Rust-only behavior. `--affected` without `--eco` still fixes Rust alone; `--affected` with `--eco js|python|go|all` returns `eco.unsupported_flag`. Rollback: pin `v0.7.0`.
+
 ## [0.7.0] - 2026-12-16
 
 ### Added

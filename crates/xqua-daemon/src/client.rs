@@ -16,7 +16,8 @@ use xqua_os::{
 use crate::{
     policy::{DaemonPolicy, auto_start_policy_with},
     proto::{
-        FrameError, PROTO_MIN, WireActionSpec, read_frame, read_frame_cancellable, write_frame,
+        CAP_INTEL_V1, FrameError, PROTO_MIN, WireActionSpec, read_frame, read_frame_cancellable,
+        required_capability_for, write_frame,
     },
     server::{endpoint, lock_path},
 };
@@ -93,7 +94,13 @@ struct WelcomeInfo {
     daemon_version: Option<String>,
     transport: String,
     idle_timeout_secs: u64,
-    has_intel_v1: bool,
+    capabilities: Vec<String>,
+}
+
+impl WelcomeInfo {
+    fn has_capability(&self, cap: &str) -> bool {
+        self.capabilities.iter().any(|item| item == cap)
+    }
 }
 
 enum VersionCheck {
@@ -184,10 +191,16 @@ fn connect(home: &Home) -> Result<(LocalIpcStream, WelcomeInfo)> {
         .get("idle_timeout_secs")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let has_intel_v1 = welcome
+    let capabilities = welcome
         .get("capabilities")
         .and_then(Value::as_array)
-        .is_some_and(|caps| caps.iter().any(|item| item.as_str() == Some("intel_v1")));
+        .map(|caps| {
+            caps.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
     Ok((
         stream,
         WelcomeInfo {
@@ -195,7 +208,7 @@ fn connect(home: &Home) -> Result<(LocalIpcStream, WelcomeInfo)> {
             daemon_version,
             transport,
             idle_timeout_secs,
-            has_intel_v1,
+            capabilities,
         },
     ))
 }
@@ -304,7 +317,7 @@ pub(crate) fn ensure_auto_with(
             }
             match connect(home) {
                 Ok((mut stream, welcome)) => {
-                    match negotiate_version(home, &mut stream, &welcome, false) {
+                    match negotiate_version(home, &mut stream, &welcome, false, CAP_INTEL_V1) {
                         VersionCheck::Matches => DaemonAvailability::Ready,
                         VersionCheck::BusyMismatch { running_version } => {
                             DaemonAvailability::BusyVersionMismatch {
@@ -324,7 +337,7 @@ pub(crate) fn ensure_auto_with(
         DaemonPolicy::AutoStart => {
             match connect(home) {
                 Ok((mut stream, welcome)) => {
-                    match negotiate_version(home, &mut stream, &welcome, true) {
+                    match negotiate_version(home, &mut stream, &welcome, true, CAP_INTEL_V1) {
                         VersionCheck::Matches => return DaemonAvailability::Ready,
                         VersionCheck::BusyMismatch { running_version } => {
                             return DaemonAvailability::BusyVersionMismatch {
@@ -365,7 +378,7 @@ pub(crate) fn ensure_auto_with(
             loop {
                 match connect(home) {
                     Ok((mut stream, welcome)) => {
-                        match negotiate_version(home, &mut stream, &welcome, true) {
+                        match negotiate_version(home, &mut stream, &welcome, true, CAP_INTEL_V1) {
                             VersionCheck::Matches => return DaemonAvailability::Ready,
                             VersionCheck::BusyMismatch { running_version } => {
                                 return DaemonAvailability::BusyVersionMismatch {
@@ -438,7 +451,7 @@ fn adopt_running_daemon(
     stream: &mut LocalIpcStream,
     welcome: &WelcomeInfo,
 ) -> Result<bool> {
-    match negotiate_version(home, stream, welcome, true) {
+    match negotiate_version(home, stream, welcome, true, CAP_INTEL_V1) {
         VersionCheck::Matches => Ok(true),
         VersionCheck::StoppedOld => Ok(false),
         VersionCheck::BusyMismatch { running_version } => Err(Error::operational(
@@ -449,14 +462,18 @@ fn adopt_running_daemon(
     }
 }
 
+/// A running daemon is compatible only when its version matches and it
+/// advertises `required`. Without `adopt` this never writes to the stream.
 fn negotiate_version(
     home: &Home,
     stream: &mut LocalIpcStream,
     welcome: &WelcomeInfo,
     adopt: bool,
+    required: &str,
 ) -> VersionCheck {
     let current = env!("CARGO_PKG_VERSION");
-    let compatible = welcome.has_intel_v1 && welcome.daemon_version.as_deref() == Some(current);
+    let compatible =
+        welcome.has_capability(required) && welcome.daemon_version.as_deref() == Some(current);
     if compatible {
         return VersionCheck::Matches;
     }
@@ -959,8 +976,10 @@ pub fn is_intel_fallback_error(error: &Error) -> bool {
 /// in-process `xqua-intel`. Domain errors are returned verbatim.
 ///
 /// A compatible daemon is used on the same stream that completed the
-/// handshake. `ConnectOnly` (`allow_auto_start == false`, CI, or
-/// `[daemon].enabled = false`) never sends `shutdown { if_idle: true }`.
+/// handshake and advertises [`required_capability_for`] `req`. `ConnectOnly`
+/// (`allow_auto_start == false`, CI, or `[daemon].enabled = false`) never sends
+/// `shutdown { if_idle: true }`, so a running daemon lacking the capability
+/// yields `Ok(None)`.
 pub fn query_intel(
     home: &Home,
     config: &xqua_home::Config,
@@ -985,7 +1004,9 @@ fn query_intel_with(
     get_env: impl Fn(&str) -> Option<String>,
     spawn_fn: impl FnMut() -> Result<Option<DetachedChild>>,
 ) -> Result<Option<xqua_intel::IntelRpcResponse>> {
-    let Some(mut stream) = open_intel_stream(home, config, allow_auto_start, get_env, spawn_fn)?
+    let required = required_capability_for(req);
+    let Some(mut stream) =
+        open_intel_stream(home, config, allow_auto_start, required, get_env, spawn_fn)?
     else {
         return Ok(None);
     };
@@ -1043,6 +1064,7 @@ fn open_intel_stream(
     home: &Home,
     config: &xqua_home::Config,
     allow_auto_start: bool,
+    required: &str,
     get_env: impl Fn(&str) -> Option<String>,
     mut spawn_fn: impl FnMut() -> Result<Option<DetachedChild>>,
 ) -> Result<Option<LocalIpcStream>> {
@@ -1051,7 +1073,7 @@ fn open_intel_stream(
         return Ok(None);
     }
     let adopt = allow_auto_start && matches!(policy, DaemonPolicy::AutoStart);
-    match classify_stream(home, adopt) {
+    match classify_stream(home, adopt, required) {
         StreamAttempt::Ready(stream) => return Ok(Some(stream)),
         StreamAttempt::GiveUp => return Ok(None),
         StreamAttempt::Replace => {}
@@ -1072,7 +1094,7 @@ fn open_intel_stream(
     }
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        match classify_stream(home, true) {
+        match classify_stream(home, true, required) {
             StreamAttempt::Ready(stream) => return Ok(Some(stream)),
             StreamAttempt::GiveUp => return Ok(None),
             StreamAttempt::Replace => {}
@@ -1101,16 +1123,20 @@ fn open_intel_stream(
     }
 }
 
-fn classify_stream(home: &Home, adopt: bool) -> StreamAttempt {
+fn classify_stream(home: &Home, adopt: bool, required: &str) -> StreamAttempt {
     if !adopt && !is_running(home) {
         return StreamAttempt::GiveUp;
     }
     match connect(home) {
-        Ok((mut stream, welcome)) => match negotiate_version(home, &mut stream, &welcome, adopt) {
-            VersionCheck::Matches => StreamAttempt::Ready(stream),
-            VersionCheck::BusyMismatch { .. } | VersionCheck::Failed(_) => StreamAttempt::GiveUp,
-            VersionCheck::StoppedOld => StreamAttempt::Replace,
-        },
+        Ok((mut stream, welcome)) => {
+            match negotiate_version(home, &mut stream, &welcome, adopt, required) {
+                VersionCheck::Matches => StreamAttempt::Ready(stream),
+                VersionCheck::BusyMismatch { .. } | VersionCheck::Failed(_) => {
+                    StreamAttempt::GiveUp
+                }
+                VersionCheck::StoppedOld => StreamAttempt::Replace,
+            }
+        }
         Err(err) if is_fatal_auto_connect_error(&err) => StreamAttempt::GiveUp,
         Err(_) => {
             if adopt {
@@ -1698,6 +1724,162 @@ mod tests {
             "proto_max": 1,
             "capabilities": ["intel_v1"]
         })
+    }
+
+    struct IntelMock {
+        intel_queries: Arc<AtomicUsize>,
+        saw_shutdown: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+        join: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Drop for IntelMock {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(join) = self.join.take() {
+                join.join().expect("intel mock");
+            }
+        }
+    }
+
+    /// Same-version daemon advertising `capabilities` that answers every
+    /// `intel_query` and refuses `shutdown { if_idle: true }` as busy.
+    fn spawn_intel_mock(home: &Home, capabilities: Value) -> IntelMock {
+        let ep = endpoint(home).expect("ep");
+        #[cfg(unix)]
+        if let xqua_os::IpcEndpoint::UnixSocket(ref path) = ep {
+            let _ = std::fs::remove_file(path);
+        }
+        let mut listener = LocalIpcListener::bind(&ep).expect("bind");
+        let lock = xqua_os::try_lock(&lock_path(home), LockMode::Exclusive)
+            .expect("lock")
+            .expect("free");
+        let intel_queries = Arc::new(AtomicUsize::new(0));
+        let saw_shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (queries_c, shutdown_c, stop_c) = (
+            Arc::clone(&intel_queries),
+            Arc::clone(&saw_shutdown),
+            Arc::clone(&stop),
+        );
+        let mut welcome = welcome_with_intel();
+        welcome["capabilities"] = capabilities;
+        let join = thread::spawn(move || {
+            let _lock = lock;
+            while !stop_c.load(Ordering::SeqCst) {
+                let Ok(Some(mut stream)) = listener.accept_timeout(Duration::from_millis(20))
+                else {
+                    continue;
+                };
+                if read_frame(&mut stream).is_err() || write_frame(&mut stream, &welcome).is_err() {
+                    continue;
+                }
+                while let Ok(req) = read_frame(&mut stream) {
+                    let reply = match req.get("type").and_then(Value::as_str) {
+                        Some("intel_query") => {
+                            queries_c.fetch_add(1, Ordering::SeqCst);
+                            if req["request"]["op"] == "failure_context" {
+                                let report =
+                                    xqua_intel::FailureContextReport::unavailable("mock", 2048);
+                                json!({
+                                    "type": "intel_result",
+                                    "response": xqua_intel::IntelRpcResponse::FailureContext(report),
+                                })
+                            } else {
+                                index_result_frame()
+                            }
+                        }
+                        Some("shutdown") => {
+                            shutdown_c.store(true, Ordering::SeqCst);
+                            json!({"type": "status", "running": 1, "queued": 0, "stopped": false})
+                        }
+                        _ => break,
+                    };
+                    if write_frame(&mut stream, &reply).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        IntelMock {
+            intel_queries,
+            saw_shutdown,
+            stop,
+            join: Some(join),
+        }
+    }
+
+    fn failure_context_req() -> xqua_intel::IntelRpcRequest {
+        xqua_intel::IntelRpcRequest::FailureContext {
+            start_dir: PathBuf::from("/ws"),
+            request: xqua_intel::FailureContextRequest {
+                seeds: Vec::new(),
+                budget_bytes: 2048,
+            },
+        }
+    }
+
+    #[test]
+    fn test_required_capability_per_request() {
+        assert_eq!(required_capability_for(&index_req()), "intel_v1");
+        assert_eq!(required_capability_for(&failure_context_req()), "intel_v2");
+        assert_eq!(
+            crate::proto::WELCOME_CAPABILITIES,
+            &["intel_v1", "intel_v2"]
+        );
+    }
+
+    #[test]
+    fn test_failure_context_falls_back_on_intel_v1_daemon() {
+        let cfg = xqua_home::Config {
+            daemon_enabled: true,
+            ..Default::default()
+        };
+        let fc = failure_context_req();
+
+        // ConnectOnly: never shuts down or replaces the v1 daemon, which still
+        // serves Slice 1 requests on the same version.
+        let (_d, home) = test_home("fc-v1-connect-only");
+        let mock = spawn_intel_mock(&home, json!(["intel_v1"]));
+        let none = query_intel_with(&home, &cfg, false, &fc, |_| None, || panic!("no spawn"));
+        assert!(none.expect("fc connect-only").is_none());
+        let index = query_intel_with(
+            &home,
+            &cfg,
+            false,
+            &index_req(),
+            |_| None,
+            || panic!("no spawn"),
+        );
+        assert!(matches!(
+            index.expect("index"),
+            Some(xqua_intel::IntelRpcResponse::Index(_))
+        ));
+        assert_eq!(mock.intel_queries.load(Ordering::SeqCst), 1);
+        assert!(!mock.saw_shutdown.load(Ordering::SeqCst));
+        drop(mock);
+
+        // AutoStart against a busy v1 daemon: idle-upgrade is refused, so the
+        // caller falls back in-process without spawning.
+        let (_d, home) = test_home("fc-v1-busy");
+        let mock = spawn_intel_mock(&home, json!(["intel_v1"]));
+        let none = query_intel_with(&home, &cfg, true, &fc, |_| None, || panic!("no spawn"));
+        assert!(none.expect("fc busy").is_none());
+        assert_eq!(mock.intel_queries.load(Ordering::SeqCst), 0);
+        assert!(mock.saw_shutdown.load(Ordering::SeqCst));
+        drop(mock);
+
+        // intel_v2 daemon serves the request on the handshake stream.
+        let (_d, home) = test_home("fc-v2");
+        let mock = spawn_intel_mock(&home, json!(["intel_v1", "intel_v2"]));
+        let served = query_intel_with(&home, &cfg, false, &fc, |_| None, || panic!("no spawn"));
+        assert!(matches!(
+            served.expect("fc v2"),
+            Some(xqua_intel::IntelRpcResponse::FailureContext(report))
+                if report.reason_code.as_deref() == Some("mock")
+        ));
+        assert_eq!(mock.intel_queries.load(Ordering::SeqCst), 1);
+        assert!(!mock.saw_shutdown.load(Ordering::SeqCst));
     }
 
     #[test]

@@ -1064,6 +1064,7 @@ fn run_engine_gate(
         cwd,
         gate.spec.read_patch.or(gate.ws_read_patch),
         remote_flags,
+        false,
     ) {
         Ok(done) => done,
         Err(error) => {

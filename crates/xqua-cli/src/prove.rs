@@ -1293,6 +1293,7 @@ fn compile_phase_1(
             ws_root,
             read_patch,
             crate::remote::RemoteFlags::default(),
+            false,
         )?;
         if done.run.exit != 0 {
             let detail = done
