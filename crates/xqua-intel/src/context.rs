@@ -33,6 +33,46 @@ pub fn build_context(
     start_dir: &Path,
     request: &ContextRequest,
 ) -> Result<ContextReport> {
+    let prepared = prepare_context_request(request)?;
+
+    // Single-load helper releases all 31/32 locks before returning.
+    let (impact_opt, eff, ws_git, config) = if request.affected {
+        let impact_req = ImpactRequest {
+            base_ref: request.base_ref.clone(),
+            session_base_commit: request.session_base_commit.clone(),
+            files: None,
+        };
+        let (impact, eff, ws_git, config) =
+            crate::compute_impact_with_eff(home, host, start_dir, &impact_req, true)?;
+        (Some(impact), eff, ws_git, config)
+    } else {
+        let config = home.config(host)?;
+        let ws_git = overlay::resolve_workspace_git(home, host, start_dir)?;
+        let eff = overlay::load_effective_workspace(home, host, &config, &ws_git, false, true)?;
+        (None, eff, ws_git, config)
+    };
+
+    finish_context(
+        host,
+        &config,
+        &ws_git.ws_root,
+        &eff.payload,
+        eff.base_commit,
+        &eff.overlay_replaced,
+        &eff.worktree_symlinks,
+        impact_opt.as_ref(),
+        request,
+        &prepared,
+    )
+}
+
+/// Validated selector inputs shared by the cold path and [`crate::warm::WarmIntelEngine`].
+pub(crate) struct PreparedContextRequest {
+    pub query: Option<String>,
+    pub file_filter: Option<String>,
+}
+
+pub(crate) fn prepare_context_request(request: &ContextRequest) -> Result<PreparedContextRequest> {
     if request.base_ref.is_some() && !request.affected {
         return Err(Error::usage(
             "intel.base_requires_affected",
@@ -67,57 +107,49 @@ pub fn build_context(
             "xqua intel context requires at least one selector: QUERY, --file, -p/--package, or --affected",
         ));
     }
+    Ok(PreparedContextRequest { query, file_filter })
+}
 
+/// Pack a context report from an already loaded effective workspace.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_context(
+    host: &Host<'_>,
+    config: &Config,
+    ws_root: &Path,
+    payload: &BaseIndexPayload,
+    eff_base_commit: Option<String>,
+    overlay_replaced: &BTreeSet<String>,
+    worktree_symlinks: &BTreeSet<String>,
+    impact_opt: Option<&ImpactReport>,
+    request: &ContextRequest,
+    prepared: &PreparedContextRequest,
+) -> Result<ContextReport> {
     let budget_bytes = request
         .budget_bytes
         .clamp(MIN_CONTEXT_BUDGET_BYTES, MAX_CONTEXT_BUDGET_BYTES);
 
-    // Single-load helper releases all 31/32 locks before returning.
-    let (impact_opt, eff, ws_git, config) = if request.affected {
-        let impact_req = ImpactRequest {
-            base_ref: request.base_ref.clone(),
-            session_base_commit: request.session_base_commit.clone(),
-            files: None,
-        };
-        let (impact, eff, ws_git, config) =
-            crate::compute_impact_with_eff(home, host, start_dir, &impact_req, true)?;
-        (Some(impact), eff, ws_git, config)
-    } else {
-        let config = home.config(host)?;
-        let ws_git = overlay::resolve_workspace_git(home, host, start_dir)?;
-        let eff = overlay::load_effective_workspace(home, host, &config, &ws_git, false, true)?;
-        (None, eff, ws_git, config)
-    };
-
     let canon_ws_root = normalize_fs_path(
         &host
             .fs
-            .canonicalize(&ws_git.ws_root)
+            .canonicalize(ws_root)
             .map_err(|e| Error::from_io("intel.read_failed", e))?,
     );
 
-    if let Some(ff) = &file_filter {
-        validate_requested_file_not_symlink(
-            host,
-            &ws_git.ws_root,
-            &canon_ws_root,
-            ff,
-            &eff.worktree_symlinks,
-        )?;
+    if let Some(ff) = &prepared.file_filter {
+        validate_requested_file_not_symlink(host, ws_root, &canon_ws_root, ff, worktree_symlinks)?;
     }
 
     let base_commit = impact_opt
-        .as_ref()
         .map(|i| i.base_commit.clone())
-        .unwrap_or(eff.base_commit);
+        .unwrap_or(eff_base_commit);
 
     let (projected, candidates) = select_cone(
-        &eff.payload,
-        &eff.overlay_replaced,
-        impact_opt.as_ref(),
+        payload,
+        overlay_replaced,
+        impact_opt,
         request,
-        query.as_deref(),
-        file_filter.as_deref(),
+        prepared.query.as_deref(),
+        prepared.file_filter.as_deref(),
     );
 
     let mut file_cache: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
@@ -136,9 +168,9 @@ pub fn build_context(
         let sym = &projected[cand.sym_idx];
         let Some(lines) = read_safe_lines(
             host,
-            &ws_git.ws_root,
+            ws_root,
             &canon_ws_root,
-            &config,
+            config,
             &sym.file,
             &mut file_cache,
         )?
@@ -172,9 +204,9 @@ pub fn build_context(
     debug_assert!(used_bytes <= budget_bytes);
 
     Ok(ContextReport {
-        workspace_root: ws_git.ws_root.to_string_lossy().into_owned(),
+        workspace_root: ws_root.to_string_lossy().into_owned(),
         base_commit,
-        overlay_files: eff.overlay_replaced.len(),
+        overlay_files: overlay_replaced.len(),
         budget_bytes,
         used_bytes,
         hops: request.hops,

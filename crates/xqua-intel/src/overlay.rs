@@ -593,19 +593,19 @@ pub fn is_worktree_symlink(host: &Host<'_>, abs: &Path) -> bool {
     normalize_fs_path(&canon_file) != normalize_fs_path(&canon_parent.join(name))
 }
 
-fn is_in_node_modules(path: &str) -> bool {
+pub(crate) fn is_in_node_modules(path: &str) -> bool {
     let clean = path.replace('\\', "/");
     clean == "node_modules"
         || clean.starts_with("node_modules/")
         || clean.contains("/node_modules/")
 }
 
-fn is_in_vendor(path: &str) -> bool {
+pub(crate) fn is_in_vendor(path: &str) -> bool {
     let clean = path.replace('\\', "/");
     clean == "vendor" || clean.starts_with("vendor/") || clean.contains("/vendor/")
 }
 
-fn is_py_config_path(path: &str) -> bool {
+pub(crate) fn is_py_config_path(path: &str) -> bool {
     let base = path.rsplit('/').next().unwrap_or(path);
     matches!(
         base,
@@ -622,7 +622,7 @@ fn is_py_config_path(path: &str) -> bool {
     )
 }
 
-fn is_js_or_workspace_manifest_path(path: &str) -> bool {
+pub(crate) fn is_js_or_workspace_manifest_path(path: &str) -> bool {
     let base = path.rsplit('/').next().unwrap_or(path);
     base == "package.json"
         || base == "package-lock.json"
@@ -638,7 +638,7 @@ fn is_repo_or_ws_config(repo_path: &str, ws_rel: Option<&str>) -> bool {
     ws_rel.is_some_and(|path| is_js_or_workspace_manifest_path(path) || is_go_config_path(path))
 }
 
-fn read_and_parse_worktree_source(
+pub(crate) fn read_and_parse_worktree_source(
     host: &Host<'_>,
     abs: &Path,
     ws_rel: &str,

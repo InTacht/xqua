@@ -27,6 +27,7 @@ serde_json = { workspace = true }
 xqua-build = { workspace = true }
 xqua-cas = { workspace = true }
 xqua-home = { workspace = true }
+xqua-intel = { workspace = true }
 xqua-os = { workspace = true }
 xqua-record = { workspace = true }
 

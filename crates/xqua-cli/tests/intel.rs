@@ -845,7 +845,8 @@ fn test_intel_corrupt_recovery_cache_disable_and_lru_gc() {
     }
 
     // Part C: LRU eviction with max_commits = 2.
-    // Index c2, sleep, warm-read c1 (updates intel/used/<k1> so c2 becomes LRU), then index c3.
+    // Index c2, drop the warm daemon (a RAM hit does not refresh intel/used),
+    // then re-read c1 from disk so its sidecar is newer than c2, then index c3.
     std::thread::sleep(Duration::from_millis(30));
     let idx2 = xqua(&home, &ws, &["intel", "index", "--rev", &c2, "--json"]);
     ok(&idx2, "index c2");
@@ -855,8 +856,9 @@ fn test_intel_corrupt_recovery_cache_disable_and_lru_gc() {
         .to_string();
 
     std::thread::sleep(Duration::from_millis(30));
+    let _ = xqua(&home, &ws, &["daemon", "stop", "--json"]);
     let touch1 = xqua(&home, &ws, &["intel", "index", "--rev", &c1, "--json"]);
-    ok(&touch1, "warm read c1 to refresh LRU sidecar");
+    ok(&touch1, "disk read c1 to refresh LRU sidecar");
     assert_eq!(json(&touch1)["data"]["cached"], true);
 
     std::thread::sleep(Duration::from_millis(30));

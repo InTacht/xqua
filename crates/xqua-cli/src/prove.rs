@@ -13,7 +13,7 @@ use xqua_eco_rust::xqua_lock::XquaLock;
 use xqua_engine::{EngineRun, Mode, parse_engine_argv};
 use xqua_git::Git;
 use xqua_home::Home;
-use xqua_intel::{ChangedFile, ImpactReport, ImpactRequest, WideningScope, compute_impact};
+use xqua_intel::{ChangedFile, ImpactReport, ImpactRequest, WideningScope};
 use xqua_os::{Error, Host, ReadPatchMode, Result, SandboxMode};
 use xqua_prove::{
     BuiltinSimOutcome, BuiltinSimQuery, ProveCommand, ProveEnv, ProveLane, ProveProofSummary,
@@ -449,17 +449,29 @@ pub fn run_argv(
     argv: &[String],
     in_gate: bool,
 ) -> Result<ProveOutput> {
-    let request = parse_prove_argv(argv, in_gate)?;
-    execute_in_dir(home, host, cwd, &request, argv)
+    run_argv_with_daemon(home, host, cwd, argv, in_gate, true)
 }
 
-/// Execute a parsed [`ProveRequest`] inside `cwd`.
-pub fn execute_in_dir(
+/// Parse and run `xqua prove`, optionally refusing to auto-start `xquad`.
+pub(crate) fn run_argv_with_daemon(
+    home: &Home,
+    host: &Host<'_>,
+    cwd: &Path,
+    argv: &[String],
+    in_gate: bool,
+    allow_auto_start: bool,
+) -> Result<ProveOutput> {
+    let request = parse_prove_argv(argv, in_gate)?;
+    execute_in_dir_with(home, host, cwd, &request, argv, allow_auto_start)
+}
+
+fn execute_in_dir_with(
     home: &Home,
     host: &Host<'_>,
     cwd: &Path,
     request: &ProveRequest,
     argv: &[String],
+    allow_auto_start: bool,
 ) -> Result<ProveOutput> {
     let purpose = if request.in_gate {
         Purpose::Gate
@@ -476,6 +488,7 @@ pub fn execute_in_dir(
         argv,
         None,
         false,
+        allow_auto_start,
     )?;
     Ok(out)
 }
@@ -553,6 +566,7 @@ pub(crate) fn run_gate_prove(
         argv,
         Some(gate_sandbox),
         network,
+        true,
     )?;
     gate_done.ok_or_else(|| {
         Error::usage(
@@ -904,6 +918,7 @@ fn compute_prove_impact(
     ws_root: &Path,
     context: Option<&run::Context>,
     base_ref: Option<&str>,
+    allow_auto_start: bool,
 ) -> Result<ImpactReport> {
     let session_base = context.and_then(build::session_base_commit);
     let impact_req = ImpactRequest {
@@ -911,7 +926,7 @@ fn compute_prove_impact(
         session_base_commit: session_base.clone(),
         files: None,
     };
-    match compute_impact(home, host, ws_root, &impact_req) {
+    match crate::intel::compute_impact_auto(home, host, ws_root, &impact_req, allow_auto_start) {
         Ok(report) => Ok(report),
         Err(err) if err.code == "intel.not_workspace" || err.code.starts_with("manifest.") => {
             let git = Git::new(home, host);
@@ -1729,6 +1744,7 @@ fn execute_resolved(
     argv: &[String],
     gate_sandbox: Option<SandboxMode>,
     network: bool,
+    allow_auto_start: bool,
 ) -> Result<(ProveOutput, Option<ProveGateDone>)> {
     if request.base.is_some() && !request.affected {
         return Err(Error::usage(
@@ -1844,6 +1860,7 @@ fn execute_resolved(
                 &resolved.ws_root,
                 context,
                 request.base.as_deref(),
+                allow_auto_start,
             )?;
             let outcome =
                 filter_prove_spec_by_impact(&resolved.prove_spec, &request.command, impact);

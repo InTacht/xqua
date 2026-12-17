@@ -22,6 +22,7 @@ mod py_index;
 mod store;
 mod test_prune;
 mod tree_fs;
+mod warm;
 
 use std::{collections::BTreeSet, path::Path};
 
@@ -60,6 +61,11 @@ pub use store::base_index_key;
 pub use test_prune::{
     PruneCandidateTarget, PruneTargetKind, TestFilterPrunePlan, TestFilterPruneRequest,
     prune_test_targets_for_filter, prune_test_targets_with_payload,
+};
+pub use warm::{
+    IntelRpcRequest, IntelRpcResponse, MAX_DIRTY_BYTES_PER_REPO, MAX_DIRTY_FILE_ENTRIES_PER_REPO,
+    MAX_SINGLE_WARM_ENTRY_BYTES, MAX_WARM_BYTES, MAX_WARM_COMMITS, MAX_WARM_REPOS,
+    RACY_STAT_WINDOW_NS, WarmIntelEngine, WarmIntelStats,
 };
 use xqua_git::{DiffEntry, DiffStatus, Git};
 use xqua_home::{Config, Home};

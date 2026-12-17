@@ -84,6 +84,11 @@ impl Fs for RealFs {
         })
     }
 
+    fn file_stat(&self, path: &Path) -> io::Result<Option<crate::FileStat>> {
+        let stripped = strip_trailing_path_sep(path);
+        crate::file_stat(stripped.as_deref().unwrap_or(path))
+    }
+
     fn is_symlink(&self, p: &Path) -> io::Result<bool> {
         crate::file_stat(p).map(|opt| opt.is_some_and(|s| s.is_symlink))
     }
@@ -381,6 +386,37 @@ impl LockHandle for RealLock {
 impl Drop for RealLock {
     fn drop(&mut self) {
         let _ = self.release();
+    }
+}
+
+/// Strip a trailing `/` or `\` so Win32 `GetFileAttributes` does not return
+/// `ERROR_INVALID_NAME` (123) for untracked nested paths such as `sub/`.
+/// A root path (`/` or `\`) is left unchanged.
+fn strip_trailing_path_sep(path: &Path) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.len() <= 1 || (bytes[bytes.len() - 1] != b'/' && bytes[bytes.len() - 1] != b'\\') {
+            return None;
+        }
+        let mut end = bytes.len();
+        while end > 1 && (bytes[end - 1] == b'/' || bytes[end - 1] == b'\\') {
+            end -= 1;
+        }
+        Some(PathBuf::from(OsStr::from_bytes(&bytes[..end])))
+    }
+    #[cfg(not(unix))]
+    {
+        let text = path.to_string_lossy();
+        if text.len() <= 1 || !(text.ends_with('/') || text.ends_with('\\')) {
+            return None;
+        }
+        let trimmed = text.trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(PathBuf::from(trimmed))
     }
 }
 

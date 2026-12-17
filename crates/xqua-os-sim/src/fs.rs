@@ -11,8 +11,8 @@ use std::{
 };
 
 use xqua_os::{
-    DirEntry, DirLink, FileMode, Fs, FsKind, LockHandle, LockMode, Meta, ReadPatchBackend,
-    ReadPatchProbe,
+    DirEntry, DirLink, FileMode, FileStat, Fs, FsKind, LockHandle, LockMode, Meta,
+    ReadPatchBackend, ReadPatchProbe,
 };
 use xqua_rs::{EphemeralFsConfig, NodeId, SimEphemeralFs, VirtualFile, VirtualFs};
 
@@ -314,6 +314,35 @@ impl Fs for SimFs {
             .into_iter()
             .map(|(name, is_dir)| DirEntry { name, is_dir })
             .collect())
+    }
+
+    fn file_stat(&self, path: &Path) -> io::Result<Option<FileStat>> {
+        let vp = vpath(path);
+        if vp.as_os_str().is_empty() || !self.exists(&vp) {
+            return Ok(None);
+        }
+        let meta = self.metadata(&vp)?;
+        let is_symlink = self.symlinks.lock().expect("links").contains_key(&vp);
+        let mtime_ns = meta
+            .modified_ms
+            .map(|ms| i128::from(ms).saturating_mul(1_000_000))
+            .unwrap_or(0);
+        Ok(Some(FileStat {
+            dev: 1,
+            ino: stable_ino(&vp),
+            size: meta.len,
+            mtime_ns,
+            ctime_ns: mtime_ns,
+            is_dir: meta.is_dir && !is_symlink,
+            is_symlink,
+            mode: if is_symlink {
+                0o777
+            } else if meta.is_dir {
+                0o755
+            } else {
+                0o644
+            },
+        }))
     }
 
     fn metadata(&self, p: &Path) -> io::Result<Meta> {
@@ -751,6 +780,15 @@ fn rekey_map<V>(map: &mut BTreeMap<PathBuf, V>, from: &Path, to: &Path) {
             map.insert(next, val);
         }
     }
+}
+
+fn stable_ino(path: &Path) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in path.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 fn vpath(p: &Path) -> PathBuf {

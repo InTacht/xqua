@@ -38,6 +38,9 @@ use crate::proto::{
 /// result is also in the CAS, so this only covers the attach window.
 const RESULT_TTL_MS: u64 = 60_000;
 
+/// Concurrent intel RPCs above this cap receive `daemon.intel_busy`.
+const MAX_CONCURRENT_INTEL_REQUESTS: u32 = 32;
+
 /// Run `xquad` until shutdown or idle expiry. Returns the process exit code.
 pub fn serve() -> i32 {
     xqua_os::install_termination_flag();
@@ -207,10 +210,12 @@ struct Shared {
     running_total: AtomicU32,
     queued: AtomicU32,
     active_connections: AtomicU32,
+    active_intel: AtomicU32,
     last_activity_mono_ns: AtomicU64,
     jobs: Mutex<BTreeMap<String, JobState>>,
     queue: Mutex<VecDeque<Job>>,
     supervisor: Option<PathBuf>,
+    intel: Arc<xqua_intel::WarmIntelEngine>,
 }
 
 impl Shared {
@@ -225,10 +230,12 @@ impl Shared {
         }
         // Load all activity counters strictly before loading last_activity_mono_ns
         // so we pair with writers that update last_activity_mono_ns before
-        // decrementing running_total / active_connections / queued.
+        // decrementing running_total / active_connections / queued / active_intel.
         if self.active_connections.load(Ordering::SeqCst) != 0
             || self.running_total.load(Ordering::SeqCst) != 0
             || self.queued.load(Ordering::SeqCst) != 0
+            || self.active_intel.load(Ordering::SeqCst) != 0
+            || self.intel.is_bg_running()
         {
             return false;
         }
@@ -289,11 +296,35 @@ fn prune_jobs(jobs: &mut BTreeMap<String, JobState>) {
 
 fn drain_connections(shared: &Shared) {
     let deadline = std::time::Instant::now() + Duration::from_millis(500);
-    while shared.active_connections.load(Ordering::SeqCst) > 0
+    while (shared.active_connections.load(Ordering::SeqCst) > 0 || shared.intel.is_bg_running())
         && std::time::Instant::now() < deadline
     {
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+struct IntelWorkGuard<'a> {
+    shared: &'a Shared,
+}
+
+impl Drop for IntelWorkGuard<'_> {
+    fn drop(&mut self) {
+        self.shared.touch_activity();
+        self.shared.active_intel.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn begin_intel(shared: &Shared) -> bool {
+    shared
+        .active_intel
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+            if current < MAX_CONCURRENT_INTEL_REQUESTS {
+                Some(current.saturating_add(1))
+            } else {
+                None
+            }
+        })
+        .is_ok()
 }
 
 fn run(home: &Home, host: &Host<'_>, supervisor: Option<PathBuf>) -> Result<()> {
@@ -369,10 +400,16 @@ fn run(home: &Home, host: &Host<'_>, supervisor: Option<PathBuf>) -> Result<()> 
         running_total: AtomicU32::new(0),
         queued: AtomicU32::new(0),
         active_connections: AtomicU32::new(0),
+        active_intel: AtomicU32::new(0),
         last_activity_mono_ns: AtomicU64::new(now_mono_ns()),
         jobs: Mutex::new(BTreeMap::new()),
         queue: Mutex::new(VecDeque::new()),
         supervisor,
+        intel: {
+            let intel = Arc::new(xqua_intel::WarmIntelEngine::new());
+            intel.bind_shared();
+            intel
+        },
     });
     let dispatcher_handle = {
         let dispatcher = Arc::clone(&shared);
@@ -417,9 +454,11 @@ fn run(home: &Home, host: &Host<'_>, supervisor: Option<PathBuf>) -> Result<()> 
     }
 
     shared.stop.store(true, Ordering::SeqCst);
+    shared.intel.notify_shutdown();
     drop(listener);
     let _ = dispatcher_handle.join();
     drain_connections(&shared);
+    shared.intel.join_bg();
     drop(_lock);
     drop(_instance);
     if let Some(err) = accept_err {
@@ -739,10 +778,51 @@ fn handle(mut stream: LocalIpcStream, shared: Arc<Shared>, mut guard: ConnGuard)
                 let frame = status_frame(&shared);
                 let _ = write_frame(&mut *writer.lock().expect("writer"), &frame);
             }
+            Request::Intel(req) => {
+                guard.record_activity();
+                if !begin_intel(&shared) {
+                    let _ = send_error(
+                        &writer,
+                        "daemon.intel_busy",
+                        "daemon intel worker cap reached",
+                    );
+                    continue;
+                }
+                let work = IntelWorkGuard { shared: &shared };
+                let host = Host::real();
+                match shared
+                    .intel
+                    .execute(&shared.home, &host, &req, &shared.stop)
+                {
+                    Ok(resp) => {
+                        let frame = json!({"type": "intel_result", "response": resp});
+                        let write_result =
+                            write_frame(&mut *writer.lock().expect("writer"), &frame);
+                        if let Err(err) = write_result {
+                            if err.kind() == std::io::ErrorKind::InvalidData
+                                && err.to_string().contains("exceeds 8 MiB")
+                            {
+                                let _ = send_error(
+                                    &writer,
+                                    "daemon.frame_too_large",
+                                    "intel result frame exceeds 8 MiB",
+                                );
+                            }
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = send_error_value(&writer, &error);
+                    }
+                }
+                drop(work);
+            }
             Request::Shutdown { if_idle } => {
                 if if_idle
                     && (shared.running_total.load(Ordering::SeqCst) > 0
                         || shared.queued.load(Ordering::SeqCst) > 0
+                        || shared.active_intel.load(Ordering::SeqCst) > 0
+                        || shared.intel.is_bg_running()
                         || shared.active_connections.load(Ordering::SeqCst) > 1)
                 {
                     let mut frame = status_frame(&shared);
@@ -799,6 +879,7 @@ fn handshake(
         "idle_timeout_secs": shared.idle_timeout_secs,
         "proto_min": PROTO_MIN,
         "proto_max": PROTO_MAX,
+        "capabilities": ["intel_v1"],
     });
     let _ = write_frame(&mut *writer.lock().expect("writer"), &welcome);
     Ok(())
@@ -1085,7 +1166,9 @@ fn subscribe(since: Option<String>, writer: &Arc<Mutex<LocalIpcStream>>, shared:
 fn status_frame(shared: &Shared) -> Value {
     let running = shared.running_total.load(Ordering::SeqCst);
     let queued = shared.queued.load(Ordering::SeqCst);
-    let idle_secs = if running > 0 || queued > 0 {
+    let active_intel = shared.active_intel.load(Ordering::SeqCst);
+    let idle_secs = if running > 0 || queued > 0 || active_intel > 0 || shared.intel.is_bg_running()
+    {
         0
     } else {
         let last = shared.last_activity_mono_ns.load(Ordering::SeqCst);
@@ -1099,9 +1182,11 @@ fn status_frame(shared: &Shared) -> Value {
         "pid": std::process::id(),
         "running": running,
         "queued": queued,
+        "active_intel": active_intel,
         "max_jobs": shared.max_jobs,
         "idle_timeout_secs": shared.idle_timeout_secs,
         "idle_secs": idle_secs,
+        "intel": shared.intel.stats(),
     })
 }
 
@@ -1191,11 +1276,31 @@ mod tests {
             running_total: AtomicU32::new(0),
             queued: AtomicU32::new(0),
             active_connections: AtomicU32::new(0),
+            active_intel: AtomicU32::new(0),
             last_activity_mono_ns: AtomicU64::new(now_mono_ns()),
             jobs: Mutex::new(BTreeMap::new()),
             queue: Mutex::new(VecDeque::new()),
             supervisor: None,
+            intel: {
+                let intel = Arc::new(xqua_intel::WarmIntelEngine::new());
+                intel.bind_shared();
+                intel
+            },
         })
+    }
+
+    #[test]
+    fn test_idle_expired_blocks_on_active_intel() {
+        let (_dir, home, _) = fixture("idle-intel");
+        let mut shared = shared(home);
+        Arc::get_mut(&mut shared).expect("unique").idle_timeout_secs = 1;
+        shared.last_activity_mono_ns.store(0, Ordering::SeqCst);
+        assert!(shared.is_idle_expired());
+        shared.active_intel.store(1, Ordering::SeqCst);
+        assert!(!shared.is_idle_expired());
+        shared.active_intel.store(0, Ordering::SeqCst);
+        assert!(shared.is_idle_expired());
+        assert!(!shared.intel.is_bg_running());
     }
 
     fn wait_for_queued_job(shared: &Shared) -> Job {

@@ -106,6 +106,8 @@ pub struct BridgeCli {
     pub eco: EcosystemFilter,
     /// `--sandbox <auto|require|off>` override.
     pub sandbox: Option<SandboxMode>,
+    /// When true, `--affected` may auto-start `xquad`. MCP passes false.
+    pub allow_daemon_auto_start: bool,
 }
 
 /// True when `-q` or `--quiet` appears in `argv` before `--`.
@@ -391,6 +393,7 @@ fn split_argv_inner(raw: &[OsString], allow_run: bool) -> Option<BridgeCli> {
         cwd: None,
         eco,
         sandbox,
+        allow_daemon_auto_start: true,
     })
 }
 
@@ -1468,7 +1471,13 @@ fn run_js_bridge_inner(
             session_base_commit: session_base_commit(&context),
             ..xqua_intel::ImpactRequest::default()
         };
-        if let Ok(impact) = xqua_intel::compute_impact(home, host, &cwd, &request) {
+        if let Ok(impact) = crate::intel::compute_impact_auto(
+            home,
+            host,
+            &cwd,
+            &request,
+            cli.allow_daemon_auto_start,
+        ) {
             let widened = impact.widened == xqua_intel::WideningScope::Workspace;
             let selected = match mode {
                 xqua_engine::js::JsMode::Test => !impact.affected_targets.is_empty(),
@@ -1777,7 +1786,13 @@ fn run_py_bridge_inner(
             session_base_commit: session_base_commit(&context),
             ..xqua_intel::ImpactRequest::default()
         };
-        if let Ok(impact) = xqua_intel::compute_impact(home, host, &cwd, &request) {
+        if let Ok(impact) = crate::intel::compute_impact_auto(
+            home,
+            host,
+            &cwd,
+            &request,
+            cli.allow_daemon_auto_start,
+        ) {
             let widened = impact.widened == xqua_intel::WideningScope::Workspace;
             let selected = match mode {
                 xqua_engine::PyMode::Test => !impact.affected_targets.is_empty(),
@@ -2064,7 +2079,13 @@ fn run_go_bridge_inner(
             session_base_commit: session_base_commit(&context),
             ..xqua_intel::ImpactRequest::default()
         };
-        if let Ok(impact) = xqua_intel::compute_impact(home, host, &cwd, &request) {
+        if let Ok(impact) = crate::intel::compute_impact_auto(
+            home,
+            host,
+            &cwd,
+            &request,
+            cli.allow_daemon_auto_start,
+        ) {
             let widened = impact.widened == xqua_intel::WideningScope::Workspace;
             let selected = match mode {
                 xqua_engine::GoMode::Test => !impact.affected_targets.is_empty(),
@@ -2471,7 +2492,7 @@ fn compute_filter_prune(
         include_doctests: true,
         candidates,
     };
-    let plan = xqua_intel::prune_test_targets_for_filter(home, host, start_dir, &req)?;
+    let plan = crate::intel::prune_test_targets_auto(home, host, start_dir, &req, false)?;
     let mut pruned_targets = BTreeSet::new();
     let mut pruned_doctests = BTreeSet::new();
     for target in plan.pruned_targets {
@@ -3636,7 +3657,7 @@ fn run_engine_affected(
     } else {
         None
     };
-    let impact = xqua_intel::compute_impact(
+    let impact = crate::intel::compute_impact_auto(
         home,
         host,
         policy_dir,
@@ -3645,6 +3666,7 @@ fn run_engine_affected(
             session_base_commit: session_base,
             files: None,
         },
+        cli.allow_daemon_auto_start,
     )?;
 
     let is_check_mode = matches!(
@@ -3824,7 +3846,7 @@ fn run_bridge_affected(
     } else {
         None
     };
-    let impact = xqua_intel::compute_impact(
+    let impact = crate::intel::compute_impact_auto(
         home,
         host,
         &cwd,
@@ -3833,6 +3855,7 @@ fn run_bridge_affected(
             session_base_commit: session_base,
             files: None,
         },
+        cli.allow_daemon_auto_start,
     )?;
 
     let skipped_json = |impact: &xqua_intel::ImpactReport| -> Value {
@@ -4275,6 +4298,7 @@ mod tests {
                 cwd: None,
                 eco: xqua_eco_js::EcosystemFilter::Auto,
                 sandbox: None,
+                allow_daemon_auto_start: true,
             })
         );
 
@@ -4317,6 +4341,7 @@ mod tests {
                 cwd: None,
                 eco: xqua_eco_js::EcosystemFilter::Auto,
                 sandbox: None,
+                allow_daemon_auto_start: true,
             })
         );
 
@@ -4342,6 +4367,7 @@ mod tests {
                 cwd: None,
                 eco: xqua_eco_js::EcosystemFilter::Auto,
                 sandbox: None,
+                allow_daemon_auto_start: true,
             })
         );
 
@@ -4368,6 +4394,7 @@ mod tests {
                 cwd: None,
                 eco: xqua_eco_js::EcosystemFilter::Auto,
                 sandbox: None,
+                allow_daemon_auto_start: true,
             })
         );
 
@@ -4395,6 +4422,7 @@ mod tests {
                 cwd: None,
                 eco: xqua_eco_js::EcosystemFilter::Auto,
                 sandbox: None,
+                allow_daemon_auto_start: true,
             })
         );
 
@@ -4431,6 +4459,7 @@ mod tests {
                 cwd: None,
                 eco: xqua_eco_js::EcosystemFilter::Auto,
                 sandbox: None,
+                allow_daemon_auto_start: true,
             })
         );
 

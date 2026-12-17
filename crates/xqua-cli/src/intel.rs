@@ -4,11 +4,10 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 use serde_json::json;
-use xqua_home::Home;
+use xqua_home::{Config, Home};
 use xqua_intel::{
     ContextRequest, DEFAULT_CONTEXT_BUDGET_BYTES, DEFAULT_CONTEXT_HOPS, DEFAULT_SYMBOLS_LIMIT,
-    ImpactRequest, SymbolKind, SymbolQuery, build_context, compute_impact, index_workspace,
-    query_symbols,
+    ImpactRequest, SymbolKind, SymbolQuery,
 };
 use xqua_os::{Error, Host, Result};
 use xqua_session::{SessionId, Sessions};
@@ -192,6 +191,151 @@ pub(crate) fn resolve_intel_target(
     Ok((cwd.to_path_buf(), session_base))
 }
 
+fn daemon_config(home: &Home, host: &Host<'_>) -> Result<Config> {
+    if home.path("config.toml").exists() {
+        home.config(host)
+    } else {
+        Ok(Config::default())
+    }
+}
+
+fn mismatched_intel(op: &str) -> Error {
+    Error::operational(
+        "daemon.unknown_frame",
+        format!("intel response op did not match {op}"),
+    )
+}
+
+/// Index via warm `xquad` when policy allows, otherwise in-process `xqua-intel`.
+pub(crate) fn index_workspace_auto(
+    home: &Home,
+    host: &Host<'_>,
+    start_dir: &Path,
+    rev: Option<&str>,
+    rebuild: bool,
+    allow_auto_start: bool,
+) -> Result<xqua_intel::IndexReport> {
+    let config = daemon_config(home, host)?;
+    let req = xqua_intel::IntelRpcRequest::Index {
+        start_dir: start_dir.to_path_buf(),
+        rev: rev.map(str::to_string),
+        rebuild,
+    };
+    match xqua_daemon::query_intel(home, &config, allow_auto_start, &req)? {
+        Some(xqua_intel::IntelRpcResponse::Index(report)) => Ok(report),
+        Some(_) => Err(mismatched_intel("index")),
+        None => xqua_intel::index_workspace(home, host, start_dir, rev, rebuild),
+    }
+}
+
+/// Query symbols via warm `xquad` when policy allows, otherwise in-process.
+pub(crate) fn query_symbols_auto(
+    home: &Home,
+    host: &Host<'_>,
+    start_dir: &Path,
+    query: &xqua_intel::SymbolQuery,
+    allow_auto_start: bool,
+) -> Result<xqua_intel::SymbolsReport> {
+    if query.limit == 0 {
+        return Err(Error::usage(
+            "intel.bad_limit",
+            "--limit must be at least 1",
+        ));
+    }
+    let config = daemon_config(home, host)?;
+    let req = xqua_intel::IntelRpcRequest::Symbols {
+        start_dir: start_dir.to_path_buf(),
+        query: query.clone(),
+    };
+    match xqua_daemon::query_intel(home, &config, allow_auto_start, &req)? {
+        Some(xqua_intel::IntelRpcResponse::Symbols(report)) => Ok(report),
+        Some(_) => Err(mismatched_intel("symbols")),
+        None => xqua_intel::query_symbols(home, host, start_dir, query),
+    }
+}
+
+/// Compute impact via warm `xquad` when policy allows, otherwise in-process.
+pub(crate) fn compute_impact_auto(
+    home: &Home,
+    host: &Host<'_>,
+    start_dir: &Path,
+    request: &xqua_intel::ImpactRequest,
+    allow_auto_start: bool,
+) -> Result<xqua_intel::ImpactReport> {
+    if request.base_ref.is_some() && request.files.is_some() {
+        return Err(Error::usage(
+            "intel.conflicting_args",
+            "--base and --files are mutually exclusive",
+        ));
+    }
+    let config = daemon_config(home, host)?;
+    let req = xqua_intel::IntelRpcRequest::Impact {
+        start_dir: start_dir.to_path_buf(),
+        request: request.clone(),
+    };
+    match xqua_daemon::query_intel(home, &config, allow_auto_start, &req)? {
+        Some(xqua_intel::IntelRpcResponse::Impact(report)) => Ok(report),
+        Some(_) => Err(mismatched_intel("impact")),
+        None => xqua_intel::compute_impact(home, host, start_dir, request),
+    }
+}
+
+/// Build a context cone via warm `xquad` when policy allows, otherwise in-process.
+pub(crate) fn build_context_auto(
+    home: &Home,
+    host: &Host<'_>,
+    start_dir: &Path,
+    request: &xqua_intel::ContextRequest,
+    allow_auto_start: bool,
+) -> Result<xqua_intel::ContextReport> {
+    if request.base_ref.is_some() && !request.affected {
+        return Err(Error::usage(
+            "intel.base_requires_affected",
+            "--base requires --affected",
+        ));
+    }
+    if request.hops > xqua_intel::MAX_CONTEXT_HOPS {
+        return Err(Error::usage(
+            "intel.bad_hops",
+            format!(
+                "--hops must be between 0 and {}, got {}",
+                xqua_intel::MAX_CONTEXT_HOPS,
+                request.hops
+            ),
+        ));
+    }
+    let config = daemon_config(home, host)?;
+    let req = xqua_intel::IntelRpcRequest::Context {
+        start_dir: start_dir.to_path_buf(),
+        request: request.clone(),
+    };
+    match xqua_daemon::query_intel(home, &config, allow_auto_start, &req)? {
+        Some(xqua_intel::IntelRpcResponse::Context(report)) => Ok(report),
+        Some(_) => Err(mismatched_intel("context")),
+        None => xqua_intel::build_context(home, host, start_dir, request),
+    }
+}
+
+/// Prune `xqua test -- <filter>` targets via a running warm `xquad`, else in-process.
+pub(crate) fn prune_test_targets_auto(
+    home: &Home,
+    host: &Host<'_>,
+    start_dir: &Path,
+    request: &xqua_intel::TestFilterPruneRequest,
+    allow_auto_start: bool,
+) -> Result<xqua_intel::TestFilterPrunePlan> {
+    let config = daemon_config(home, host)?;
+    let req = xqua_intel::IntelRpcRequest::PruneTestTargets {
+        start_dir: start_dir.to_path_buf(),
+        request: request.clone(),
+    };
+    match xqua_daemon::query_intel(home, &config, allow_auto_start, &req)? {
+        Some(xqua_intel::IntelRpcResponse::PruneTestTargets(plan)) => Ok(plan),
+        Some(_) => Err(mismatched_intel("prune_test_targets")),
+        None => xqua_intel::prune_test_targets_for_filter(home, host, start_dir, request),
+    }
+}
+
 /// Execute `xqua intel ...`.
 pub fn run(home: &Home, host: &Host<'_>, args: &IntelArgs) -> Result<Output> {
     let cwd = std::env::current_dir().map_err(|e| Error::from_io("intel.cwd", e))?;
@@ -199,12 +343,26 @@ pub fn run(home: &Home, host: &Host<'_>, args: &IntelArgs) -> Result<Output> {
 }
 
 /// Execute `xqua intel ...` with an explicit caller working directory.
+///
+/// CLI entry points auto-start `xquad` when `[daemon]` policy is `AutoStart`.
 pub fn run_in(
     home: &Home,
     host: &Host<'_>,
     args: &IntelArgs,
     cwd: &Path,
     explicit_cwd: bool,
+) -> Result<Output> {
+    run_in_with_daemon(home, host, args, cwd, explicit_cwd, true)
+}
+
+/// Execute `xqua intel ...`, optionally refusing to auto-start `xquad`.
+pub(crate) fn run_in_with_daemon(
+    home: &Home,
+    host: &Host<'_>,
+    args: &IntelArgs,
+    cwd: &Path,
+    explicit_cwd: bool,
+    allow_auto_start: bool,
 ) -> Result<Output> {
     match &args.cmd {
         IntelCmd::Index {
@@ -215,7 +373,14 @@ pub fn run_in(
         } => {
             let (start_dir, _) =
                 resolve_intel_target(home, host, input.as_deref(), cwd, explicit_cwd)?;
-            let report = index_workspace(home, host, &start_dir, rev.as_deref(), *rebuild)?;
+            let report = index_workspace_auto(
+                home,
+                host,
+                &start_dir,
+                rev.as_deref(),
+                *rebuild,
+                allow_auto_start,
+            )?;
             if !*json_mode && report.rebuilt_from_corrupt {
                 eprintln!(
                     "warning: corrupt intel base index {} was rebuilt",
@@ -254,7 +419,7 @@ pub fn run_in(
             };
             let (start_dir, _) =
                 resolve_intel_target(home, host, input.as_deref(), cwd, explicit_cwd)?;
-            let report = query_symbols(
+            let report = query_symbols_auto(
                 home,
                 host,
                 &start_dir,
@@ -267,6 +432,7 @@ pub fn run_in(
                     public_only: *public_only,
                     limit: *limit,
                 },
+                allow_auto_start,
             )?;
             let mut lines = Vec::new();
             for sym in &report.symbols {
@@ -301,7 +467,7 @@ pub fn run_in(
             }
             let (start_dir, session_base) =
                 resolve_intel_target(home, host, input.as_deref(), cwd, explicit_cwd)?;
-            let report = compute_impact(
+            let report = compute_impact_auto(
                 home,
                 host,
                 &start_dir,
@@ -310,6 +476,7 @@ pub fn run_in(
                     session_base_commit: session_base,
                     files: files.clone(),
                 },
+                allow_auto_start,
             )?;
             let human = format!(
                 "base={} ({}) widened={} changed_files={} affected_packages={} affected_targets={}",
@@ -348,7 +515,7 @@ pub fn run_in(
         } => {
             let (start_dir, session_base) =
                 resolve_intel_target(home, host, input.as_deref(), cwd, explicit_cwd)?;
-            let report = build_context(
+            let report = build_context_auto(
                 home,
                 host,
                 &start_dir,
@@ -367,6 +534,7 @@ pub fn run_in(
                     hops: *hops,
                     include_tests: *include_tests,
                 },
+                allow_auto_start,
             )?;
             let mut lines = Vec::new();
             for item in &report.items {

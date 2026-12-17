@@ -88,6 +88,17 @@ pub fn run(home: &Home, host: &Host<'_>, args: &FixArgs) -> Result<(Value, i32)>
 
 /// Run `xqua fix` with an explicit caller working directory.
 pub fn run_in(home: &Home, host: &Host<'_>, args: &FixArgs, cwd: &Path) -> Result<(Value, i32)> {
+    run_in_with_daemon(home, host, args, cwd, true)
+}
+
+/// Run `xqua fix`, optionally refusing to auto-start `xquad` for `--affected`.
+pub(crate) fn run_in_with_daemon(
+    home: &Home,
+    host: &Host<'_>,
+    args: &FixArgs,
+    cwd: &Path,
+    allow_auto_start: bool,
+) -> Result<(Value, i32)> {
     if args.base.is_some() && !args.affected {
         return Err(Error::usage(
             "intel.base_requires_affected",
@@ -178,7 +189,7 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &FixArgs, cwd: &Path) -> Resul
         } else {
             None
         };
-        let impact = xqua_intel::compute_impact(
+        let impact = crate::intel::compute_impact_auto(
             home,
             host,
             policy_dir,
@@ -187,6 +198,7 @@ pub fn run_in(home: &Home, host: &Host<'_>, args: &FixArgs, cwd: &Path) -> Resul
                 session_base_commit: session_base,
                 files: None,
             },
+            allow_auto_start,
         )?;
         let filter = to_engine_affected_check_filter(&impact.affected_check_targets);
         (Some(impact), Some(filter))

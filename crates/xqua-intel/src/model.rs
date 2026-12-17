@@ -524,7 +524,7 @@ pub struct IndexReport {
 }
 
 /// Query parameters for `query_symbols`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SymbolQuery {
     pub query: Option<String>,
     pub packages: Vec<String>,
@@ -645,7 +645,7 @@ pub struct ChangedSymbol {
 }
 
 /// Request options for `compute_impact`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImpactRequest {
     /// Explicit `--base <ref>`.
     pub base_ref: Option<String>,
@@ -689,7 +689,7 @@ pub enum ContextRepresentation {
 }
 
 /// Request options for `build_context`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextRequest {
     pub query: Option<String>,
     pub packages: Vec<String>,

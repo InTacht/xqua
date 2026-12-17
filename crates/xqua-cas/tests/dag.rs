@@ -241,6 +241,7 @@ fn allowed_edges(name: &str) -> Option<&'static [&'static str]> {
             "xqua-build",
             "xqua-cas",
             "xqua-home",
+            "xqua-intel",
             "xqua-os",
             "xqua-record",
         ],
