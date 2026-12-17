@@ -1050,6 +1050,34 @@ fn land_base_not_landed_for_queue_rebased_session() {
 }
 
 #[test]
+fn queue_base_not_landed_waits_instead_of_ejecting() {
+    let fixture = Fixture::new("queue-d4-wait");
+    setup_plain(&fixture);
+    let sessions = fixture.sessions();
+    let record = prepare(&fixture, "w", "d4wait", "d4w.txt", "w\n");
+    let tip = bare_tip(&fixture, &record);
+    sessions.queue_enter(&record.id).unwrap();
+    let ready = advance(&sessions, &record.id, &HelpLand::Off);
+    assert!(matches!(ready, QueueStep::Ready { .. }));
+    let mut stored = sessions.load(&record.id).unwrap();
+    assert!(stored.repos[0].approval_origin.is_some());
+    stored.repos[0].base_commit = stored.repos[0].commit.clone();
+    fixture.files().write(&stored).unwrap();
+    let drive = sessions.queue_drive(&record.id).unwrap().unwrap();
+    let (step, _) = sessions.queue_step(&drive, &HelpLand::Off).unwrap();
+    assert!(matches!(step, QueueStep::Retry));
+    assert!(matches!(
+        phase_of(&sessions, &record.id),
+        QueuePhase::Waiting
+    ));
+    assert_eq!(
+        sessions.load(&record.id).unwrap().state,
+        SessionState::Gated
+    );
+    assert_eq!(bare_tip(&fixture, &record), tip);
+}
+
+#[test]
 fn queue_active_rebase_sets_origin_plain_land_hits_d4() {
     let fixture = Fixture::new("queue-active");
     setup_plain(&fixture);

@@ -768,7 +768,7 @@ impl Sessions<'_> {
                 record,
                 QueueStep::AwaitingApproval { head },
             ),
-            "land.not_fast_forward" => {
+            "land.not_fast_forward" | "land.base_not_landed" => {
                 if !self.write_phase(repo_id, snap, QueuePhase::Waiting, record)? {
                     return Ok(QueueStep::Retry);
                 }
