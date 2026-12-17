@@ -2283,8 +2283,11 @@ mod tests {
         time::Duration,
     };
 
+    use xqua_git::Git;
     use xqua_home::{Home, MapEnv};
-    use xqua_os::{Clock, DirEntry, FileMode, Fs, FsKind, LockHandle, Meta, NoFailpoints, RealFs};
+    use xqua_os::{
+        Clock, DirEntry, FileMode, Fs, FsKind, Host, LockHandle, Meta, NoFailpoints, RealFs,
+    };
 
     use super::*;
 
@@ -2445,11 +2448,16 @@ mod tests {
             )
             .expect("manifest");
             fs::write(ws.join("src/lib.rs"), "pub fn alpha() -> u32 { 1 }\n").expect("lib");
-            git(&ws, &["init", "-q"]);
-            git(&ws, &["config", "user.email", "test@example.com"]);
-            git(&ws, &["config", "user.name", "Test"]);
-            git(&ws, &["add", "-A"]);
-            git(&ws, &["commit", "-q", "-m", "init"]);
+            git(&home, &host, &ws, &["init", "-q"]);
+            git(
+                &home,
+                &host,
+                &ws,
+                &["config", "user.email", "test@example.com"],
+            );
+            git(&home, &host, &ws, &["config", "user.name", "Test"]);
+            git(&home, &host, &ws, &["add", "-A"]);
+            git(&home, &host, &ws, &["commit", "-q", "-m", "init"]);
             Self {
                 home,
                 ws,
@@ -2464,16 +2472,8 @@ mod tests {
         }
     }
 
-    fn git(dir: &Path, args: &[&str]) {
-        let mut cmd = std::process::Command::new("git");
-        cmd.current_dir(dir)
-            .env(
-                "GIT_CONFIG_GLOBAL",
-                if cfg!(windows) { "NUL" } else { "/dev/null" },
-            )
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .args(args);
-        let out = xqua_os::spawn_probe(&mut cmd).expect("git");
+    fn git(home: &Home, host: &Host<'_>, dir: &Path, args: &[&str]) {
+        let out = Git::new(home, host).run_in(dir, args).expect("git");
         assert!(
             out.status.success(),
             "git {args:?} failed: {}",
@@ -2785,8 +2785,13 @@ mod tests {
             )
             .expect("write");
         }
-        git(&fx.ws, &["add", "-A"]);
-        git(&fx.ws, &["commit", "-q", "-m", "files"]);
+        git(&fx.home, &fx.host(), &fx.ws, &["add", "-A"]);
+        git(
+            &fx.home,
+            &fx.host(),
+            &fx.ws,
+            &["commit", "-q", "-m", "files"],
+        );
         for name in ["a", "b", "c", "d", "e"] {
             fs::write(
                 fx.ws.join(format!("src/{name}.rs")),
@@ -3014,8 +3019,13 @@ mod tests {
     fn file_cap_is_mapped_per_caller() {
         let fx = Fixture::new("warm-cap");
         fs::write(fx.ws.join("src/extra.rs"), "pub fn extra() -> u32 { 2 }\n").expect("extra");
-        git(&fx.ws, &["add", "-A"]);
-        git(&fx.ws, &["commit", "-q", "-m", "extra"]);
+        git(&fx.home, &fx.host(), &fx.ws, &["add", "-A"]);
+        git(
+            &fx.home,
+            &fx.host(),
+            &fx.ws,
+            &["commit", "-q", "-m", "extra"],
+        );
         fs::write(fx.home.path("config.toml"), "[intel]\nmax_files = 1\n").expect("cap");
         let engine = WarmIntelEngine::new();
         let stop = AtomicBool::new(false);

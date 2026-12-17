@@ -1758,6 +1758,15 @@ impl<'a> Git<'a> {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
+    /// Run `git` in `cwd` through [`Self::base_command`].
+    ///
+    /// Local fixture setup uses this so no other crate constructs
+    /// `Command::new("git")`.
+    pub fn run_in(&self, cwd: &Path, args: &[&str]) -> Result<Output> {
+        let owned: Vec<String> = args.iter().copied().map(str::to_string).collect();
+        self.run(&owned, Some(cwd))
+    }
+
     /// The only place a git process is built. Every call inherits the transport
     /// allowlist, the disabled external and pack-object hooks, no system or
     /// global config, and optional locks off, so no call site can forget.
