@@ -131,7 +131,7 @@ side_effect = true
 
 ## Session Lifecycle and Crash Recovery (`xqua-session`)
 
-Sessions are managed via `xqua session new|ls|open|status|gate|land|reconcile|abandon|recover` and persisted under `<home>/sessions/<id>/session.toml` (`schema = 1`, `id` = 32 random hex, slug `[a-z0-9][a-z0-9-]{0,39}`).
+Sessions are managed via `xqua session new|ls|open|status|gate|land|reconcile|abandon|recover|lease` and persisted under `<home>/sessions/<id>/session.toml` (`schema = 1`, `id` = 32 random hex, slug `[a-z0-9][a-z0-9-]{0,39}`).
 
 ### Work vs. Review Sessions
 
@@ -175,6 +175,26 @@ Every transition follows a strict lock-free git execution order:
 - It reads `pending.json` (or the current `session.toml` state if `pending.json` is absent) and re-runs the idempotent effects (`record`, `alloc`, `worktrees`, `verify-worktrees`, `check-approvals`, `fast-forward`, `reconcile`, `cleanup`).
 - Terminal states (`landed`, `abandoned`) are never resurrected.
 - A session directory left with `pending.json` and no `session.toml` appears in `session ls` as `pending-new` and is cleaned up by `recover`.
+
+### Session Namespaces
+
+- `xqua session new ... --namespace <ns>` labels a session for a swarm (grammar `[a-z0-9][a-z0-9-]{0,39}`, `session.bad_namespace`, exit `1`; default `default`). `session.toml` stores a top-level `namespace` key only when it is not `default`, so legacy records parse and re-render byte-identically. An invalid stored value is `session.record_corrupt` (exit `4`).
+- `xqua session ls [--namespace <ns>]` filters by namespace, and `ls`, `status`, and lease views report it. `fork` copies the parent namespace and never copies leases.
+- A namespace is a labeling and MCP confinement boundary only. It never weakens lease safety: sessions in different namespaces conflict exactly like sessions in the same namespace.
+- `xqua mcp [--namespace <ns>] [--session <id>]` pins a server. Every tool except `xqua_discover` admits only calls that resolve (through the `session` argument or a `cwd` inside a session worktree) to the pinned session or namespace; anything else, including a call that resolves to no session, fails with `session.namespace_denied` (exit `1`). A bad pin (bad grammar, unknown session, or a session outside the pinned namespace) fails at startup with `mcp.bad_pin` (exit `1`).
+
+### Path Leases (`OwnedPaths`)
+
+A `work` session in `created` or `active` claims repo-relative paths in one repository so parallel agents cannot overlap silently.
+
+- **CLI**: `xqua session lease claim <id> --path <P>... [--repo <repo_id|label>]`, `xqua session lease release <id> [--path <P>...] [--repo <sel>]` (no paths releases everything the session holds), and `xqua session lease ls [--namespace <ns>] [--repo <repo_id>] [--session <id>]`, all with `--json`. `xqua session status` lists the session's leases. MCP `xqua_session` exposes `lease_claim`, `lease_release`, and `lease_ls`.
+- **Paths**: `a/b.rs` (exact file), `a/b/**` (directory prefix), or `**` (whole repository). Paths are printable ASCII without glob metacharacters, `.`/`..`/`.git` components, or leading/trailing `/`, at most `1024` bytes (`lease.bad_path`). Overlap is compared on ASCII-lowercased components so case-insensitive filesystems fail closed.
+- **Registry**: `<home>/state/leases/<repo_id>.json` (`schema = 1`, monotonic `epoch`, entries sorted by path and session), written atomically under lock rank `75` (`state/leases/<repo_id>.lock`) taken after the session's rank `70`. The directory is created lazily on the first claim only. A bad registry is `lease.registry_corrupt` (exit `4`) and is never auto-reset.
+- **Claim semantics**: all-or-nothing. Overlap with a live lease of another session fails with `lease.conflict` (exit `2`) and writes nothing. Own paths already covered are reported as `already_held`, and own leases covered by a wider claim are `subsumed`. Caps (`256` paths per claim, `256` leases per session and repo, `4096` leases per repo) fail with `lease.cap_exceeded`. A claim on a session with a transition in flight fails with `lease.session_busy`.
+- **Lifetime**: there is no TTL. Leases are released explicitly, by cleanup on `land`, `reconcile`, `abandon`, or `recover`, or reaped on the next claim in that repo when the holder session is terminal or missing. A holder whose `session.toml` fails to parse stays live. Cleanup never creates `state/leases/` on a home that has never made a claim.
+- **Gate and land enforcement**: `session gate`, `session land`, and `session recover` (toward `gated` or `landed`) reject a diff that touches another session's lease (`foreign`) or, when the session holds any lease in that repo, a path outside its own leases (`uncovered`), with `session.lease_violation` (exit `2`). The session state is unchanged at gate and land; `recover` demotes `gated` to `active` and moves no landing ref. Sessions without leases in a repo with no foreign leases behave exactly as before. `reconcile` does not re-check leases.
+- **Forks**: a fork inherits the parent's `base_commit`, so every path the parent has leased is foreign to the child until the parent releases, lands, or abandons.
+- **Ceilings**: the lease domain is `repo_id`, not `(repo_id, landing pin)`. Non-ASCII files are leased through a parent `dir/**`. Rank `75` is never held across git, so a foreign claim made between the land pre-check and each per-repo `update_ref` is not blocked (the first claimant wins against an unleased `gated` session). Deleting `state/leases/` while no `xqua` process runs drops every lease and resets `epoch` to `0`.
 
 ## Gated Landing
 

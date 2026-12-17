@@ -270,6 +270,16 @@ fn lock_rank(path: &Path) -> Option<u8> {
     {
         return Some(70);
     }
+    // rank 75: state/leases/<repo_id>.lock (32 lowercase hex)
+    if let Some(stem) = name.strip_suffix(".lock")
+        && stem.len() == 32
+        && stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && path
+            .parent()
+            .is_some_and(|parent| parent.ends_with("state/leases"))
+    {
+        return Some(75);
+    }
     None
 }
 
@@ -1273,6 +1283,30 @@ mod tests {
         ] {
             assert_eq!(lock_rank(Path::new(unranked)), None, "{unranked}");
         }
+    }
+
+    #[test]
+    fn test_lock_rank_mapping_leases() {
+        let lease = "/x/state/leases/0123456789abcdef0123456789abcdef.lock";
+        assert_eq!(lock_rank(Path::new(lease)), Some(75));
+        // Uppercase, wrong length, wrong extension, or neighbour directories must not map.
+        for unranked in [
+            "/x/state/leases/0123456789ABCDEF0123456789abcdef.lock",
+            "/x/state/leases/0123456789abcdef0123456789abcde.lock",
+            "/x/state/leases/0123456789abcdef0123456789abcdef0.lock",
+            "/x/state/leases/0123456789abcdef0123456789abcdef.json",
+            "/x/state/leases/.lock",
+            "/x/state/leases",
+            "/x/other/leases/0123456789abcdef0123456789abcdef.lock",
+            "/x/leases/0123456789abcdef0123456789abcdef.lock",
+        ] {
+            assert_eq!(lock_rank(Path::new(unranked)), None, "{unranked}");
+        }
+        // The session lock keeps rank 70.
+        assert_eq!(
+            lock_rank(Path::new("/x/sessions/0123456789abcdef/.lock")),
+            Some(70)
+        );
     }
 
     #[test]

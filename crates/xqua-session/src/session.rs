@@ -22,8 +22,8 @@ use xqua_workspace::{
 use crate::{
     model::{
         Alloc, AllocEntry, Effect, ForkOrigin, ForkRequest, Pending, ReconcileMode, RepoReconcile,
-        RepoRecord, RepoSnapshot, SessionId, SessionKind, SessionRecord, SessionSnapshot,
-        SessionState, SessionStats, SnapshotId, effects_for, validate_slug,
+        RepoRecord, RepoSnapshot, SessionId, SessionKind, SessionNamespace, SessionRecord,
+        SessionSnapshot, SessionState, SessionStats, SnapshotId, effects_for, validate_slug,
         validate_snapshot_label,
     },
     record::{CreationRequest, SessionFiles},
@@ -33,6 +33,9 @@ use crate::{
     },
     stats::compute_stats,
 };
+
+/// `(repo_id, repo-relative paths changed in base_commit..commit)` per repo.
+pub(crate) type RepoDiffs = Vec<(String, Vec<String>)>;
 
 /// A request to create a session.
 #[derive(Clone, Debug)]
@@ -47,6 +50,8 @@ pub struct NewSession {
     pub kind: SessionKind,
     /// Base branch or `commit:<hex>`; absent uses the workspace pin.
     pub base: Option<String>,
+    /// Swarm label for the new session.
+    pub namespace: SessionNamespace,
 }
 
 impl NewSession {
@@ -58,6 +63,7 @@ impl NewSession {
             repos: Vec::new(),
             kind: SessionKind::Work,
             base: None,
+            namespace: SessionNamespace::default_ns(),
         }
     }
 
@@ -69,6 +75,7 @@ impl NewSession {
             repos: Vec::new(),
             kind: SessionKind::Review,
             base: None,
+            namespace: SessionNamespace::default_ns(),
         }
     }
 }
@@ -106,6 +113,8 @@ pub struct SessionSummary {
     pub workspace: String,
     /// Repository count.
     pub repos: usize,
+    /// Swarm label; default for orphans without a record.
+    pub namespace: SessionNamespace,
 }
 
 /// One repository's live state for `session status`.
@@ -134,9 +143,9 @@ pub struct SessionStatus {
 
 /// Session operations bound to one home.
 pub struct Sessions<'a> {
-    home: &'a Home,
-    host: &'a Host<'a>,
-    files: SessionFiles<'a>,
+    pub(crate) home: &'a Home,
+    pub(crate) host: &'a Host<'a>,
+    pub(crate) files: SessionFiles<'a>,
 }
 
 impl<'a> Sessions<'a> {
@@ -266,7 +275,8 @@ impl<'a> Sessions<'a> {
             let workspace = self.workspaces().load(&record.workspace)?;
             let mut current = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
             self.refresh_heads(&mut current)?;
-            self.verify_scope(&mut current, &workspace)?;
+            let changed = self.verify_scope(&mut current, &workspace)?;
+            self.verify_leases(&current, &changed)?;
             self.verify_gates(&current, &workspace, 1)?;
             {
                 let _lock = self.files.lock(&id)?;
@@ -302,21 +312,23 @@ impl<'a> Sessions<'a> {
             return Err(error);
         }
         let mut checked = record.clone();
-        let min_approvals = self.approval_floor(&mut checked, &workspace)?;
+        let (min_approvals, changed) = self.approval_floor(&mut checked, &workspace)?;
         if let Err(error) = self.verify_gates(&checked, &workspace, min_approvals) {
             if is_change(&error) {
                 self.detect_change(&id, &record, &error)?;
             }
             return Err(error);
         }
+        self.verify_leases(&checked, &changed)?;
         self.begin("session.land", &record)?;
         let result: Result<()> = (|| {
             self.prologue(&id, SessionState::Landed)?;
             self.step("session.land.1")?;
             let mut current = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
             self.check_gated_heads(&current)?;
-            let min_approvals = self.approval_floor(&mut current, &workspace)?;
+            let (min_approvals, changed) = self.approval_floor(&mut current, &workspace)?;
             self.verify_gates(&current, &workspace, min_approvals)?;
+            self.verify_leases(&current, &changed)?;
             self.land_repos(&id, current, &workspace)?;
             self.step("session.land.2")?;
             self.epilogue(&id, SessionState::Landed, "session.land")?;
@@ -384,7 +396,7 @@ impl<'a> Sessions<'a> {
             return Err(error);
         }
         let mut checked = record.clone();
-        let min_approvals = self.approval_floor(&mut checked, &workspace)?;
+        let (min_approvals, _) = self.approval_floor(&mut checked, &workspace)?;
         if let Err(error) = self.verify_gates(&checked, &workspace, min_approvals) {
             if is_change(&error) {
                 self.detect_change(&id, &record, &error)?;
@@ -412,7 +424,7 @@ impl<'a> Sessions<'a> {
             self.step("session.reconcile.1")?;
             let mut current = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
             self.check_gated_heads_unlanded(&current)?;
-            let min_approvals = self.approval_floor(&mut current, &workspace)?;
+            let (min_approvals, _) = self.approval_floor(&mut current, &workspace)?;
             self.verify_gates(&current, &workspace, min_approvals)?;
             let (_updated, reconciled) = self.reconcile_repos(&id, current, &workspace)?;
             self.step("session.reconcile.2")?;
@@ -1017,14 +1029,14 @@ impl<'a> Sessions<'a> {
                     let mut current = self.files.read(&id)?.ok_or_else(|| not_found(&id))?;
                     let workspace = self.workspaces().load(&current.workspace)?;
                     self.refresh_heads(&mut current)?;
-                    let next = match self.verify_scope(&mut current, &workspace) {
-                        Ok(_) => match self.verify_gates(&current, &workspace, 1) {
-                            Ok(_) => SessionState::Gated,
-                            Err(_) => {
-                                clear_high_risk(&mut current);
-                                SessionState::Active
-                            }
-                        },
+                    let verified =
+                        self.verify_scope(&mut current, &workspace)
+                            .and_then(|changed| {
+                                self.verify_gates(&current, &workspace, 1)?;
+                                self.verify_leases(&current, &changed)
+                            });
+                    let next = match verified {
+                        Ok(()) => SessionState::Gated,
                         Err(_) => {
                             clear_high_risk(&mut current);
                             SessionState::Active
@@ -1052,8 +1064,12 @@ impl<'a> Sessions<'a> {
                         if is_reconcile {
                             self.check_gated_heads_unlanded(&current)?;
                         }
-                        let min_approvals = self.approval_floor(&mut current, &workspace)?;
+                        let (min_approvals, changed) =
+                            self.approval_floor(&mut current, &workspace)?;
                         self.verify_gates(&current, &workspace, min_approvals)?;
+                        if !is_reconcile {
+                            self.verify_leases(&current, &changed)?;
+                        }
                     }
                     if is_reconcile {
                         self.reconcile_repos(&id, current, &workspace)?;
@@ -1100,7 +1116,7 @@ impl<'a> Sessions<'a> {
         self.load_sid(&id)
     }
 
-    fn load_sid(&self, id: &SessionId) -> Result<SessionRecord> {
+    pub(crate) fn load_sid(&self, id: &SessionId) -> Result<SessionRecord> {
         let record = self.files.read(id)?.ok_or_else(|| not_found(id))?;
         self.validate_record(&record)?;
         Ok(record)
@@ -1131,6 +1147,7 @@ impl<'a> Sessions<'a> {
                         pending: pending.map(|pending| pending.target.as_str().to_string()),
                         workspace: record.workspace.clone(),
                         repos: record.repos.len(),
+                        namespace: record.namespace.clone(),
                     });
                 }
                 None => {
@@ -1152,6 +1169,7 @@ impl<'a> Sessions<'a> {
                             pending: pending.map(|pending| pending.target.as_str().to_string()),
                             workspace: String::new(),
                             repos: 0,
+                            namespace: SessionNamespace::default_ns(),
                         });
                     }
                 }
@@ -1236,6 +1254,7 @@ impl<'a> Sessions<'a> {
             landed_repos: Vec::new(),
             reviewed: Vec::new(),
             forked_from: None,
+            namespace: request.namespace.clone(),
         };
         {
             let _lock = self.files.lock(id)?;
@@ -1564,7 +1583,8 @@ impl<'a> Sessions<'a> {
         Ok(())
     }
 
-    fn verify_scope(&self, record: &mut SessionRecord, workspace: &Workspace) -> Result<()> {
+    /// Scope check over each repo diff. Returns the diffs for the lease check.
+    fn verify_scope(&self, record: &mut SessionRecord, workspace: &Workspace) -> Result<RepoDiffs> {
         if glob_set(&record.protected_globs) != glob_set(&workspace.scope.protected)
             || glob_set(&record.high_risk_globs) != glob_set(&workspace.scope.high_risk)
         {
@@ -1581,11 +1601,13 @@ impl<'a> Sessions<'a> {
         let multi = record.repos.len() > 1;
         let mut protected = Vec::new();
         let mut computed = Vec::new();
+        let mut changed_by_repo = Vec::with_capacity(record.repos.len());
         for repo in &record.repos {
             let repo_id = RepoId::parse(repo.repo_id.clone())?;
             let meta = git.open_meta(&repo_id)?;
             let changed = git.diff_paths(&meta, &repo.base_commit, &repo.commit)?;
             let class = classify_paths(&policy, &changed);
+            changed_by_repo.push((repo.repo_id.clone(), changed));
             for path in class.protected_hits {
                 if multi {
                     protected.push(format!("{}:{path}", repo.repo_id));
@@ -1627,18 +1649,23 @@ impl<'a> Sessions<'a> {
                 repo.high_risk_paths = hits;
             }
         }
-        Ok(())
+        Ok(changed_by_repo)
     }
 
     /// Scope check plus the approval floor it implies. `2` when any repo diff
-    /// touched a high_risk path, otherwise `1`.
-    fn approval_floor(&self, record: &mut SessionRecord, workspace: &Workspace) -> Result<usize> {
-        self.verify_scope(record, workspace)?;
-        Ok(if record.extra_approval_required() {
+    /// touched a high_risk path, otherwise `1`. Also returns the scope diff.
+    fn approval_floor(
+        &self,
+        record: &mut SessionRecord,
+        workspace: &Workspace,
+    ) -> Result<(usize, RepoDiffs)> {
+        let changed = self.verify_scope(record, workspace)?;
+        let floor = if record.extra_approval_required() {
             2
         } else {
             1
-        })
+        };
+        Ok((floor, changed))
     }
 
     fn verify_gates(
@@ -2116,6 +2143,16 @@ impl<'a> Sessions<'a> {
                 failed.get_or_insert(error);
             }
         }
+        let lease_repos: BTreeSet<&str> = record
+            .repos
+            .iter()
+            .map(|repo| repo.repo_id.as_str())
+            .collect();
+        for repo_id in lease_repos {
+            if let Err(error) = self.release_session_leases(&id, repo_id) {
+                failed.get_or_insert(error);
+            }
+        }
         let git = self.git();
         let checkouts = self.workspaces().checkouts();
         let trash = self.home.path("state/trash");
@@ -2365,11 +2402,11 @@ impl<'a> Sessions<'a> {
         );
     }
 
-    fn step(&self, point: &str) -> Result<()> {
+    pub(crate) fn step(&self, point: &str) -> Result<()> {
         self.host.fp.check(point).map_err(Error::from_fault)
     }
 
-    fn actor(&self, id: &str) -> Actor {
+    pub(crate) fn actor(&self, id: &str) -> Actor {
         Actor {
             user: std::env::var("USER").unwrap_or_else(|_| "unknown".to_string()),
             session: id.to_string(),
@@ -2378,7 +2415,7 @@ impl<'a> Sessions<'a> {
         }
     }
 
-    fn subject(&self, record: &SessionRecord) -> Subject {
+    pub(crate) fn subject(&self, record: &SessionRecord) -> Subject {
         Subject {
             session: record.id.clone(),
             repos: record.subject_repos(),
@@ -2393,7 +2430,7 @@ impl<'a> Sessions<'a> {
         Workspaces::new(self.home, self.host)
     }
 
-    fn events(&self) -> EventLog<'a> {
+    pub(crate) fn events(&self) -> EventLog<'a> {
         EventLog::new(self.home, self.host)
     }
 
@@ -2545,6 +2582,7 @@ impl<'a> Sessions<'a> {
                 session_id: parent.id.clone(),
                 snapshot_id: request.from_snapshot.clone(),
             }),
+            namespace: parent.namespace.clone(),
         };
         {
             let _lock = self.files.lock(new_id)?;
@@ -2719,7 +2757,7 @@ impl<'a> Sessions<'a> {
         self.files.snapshot_exists(id, &snap_id)
     }
 
-    fn now(&self) -> String {
+    pub(crate) fn now(&self) -> String {
         self.host.clock.wall_ms().to_string()
     }
 }
@@ -2734,7 +2772,7 @@ struct ForkSource {
     deleted: Vec<String>,
 }
 
-fn worktree_label(repo: &RepoRecord) -> String {
+pub(crate) fn worktree_label(repo: &RepoRecord) -> String {
     Path::new(&repo.worktree)
         .file_name()
         .and_then(|s| s.to_str())
@@ -2857,7 +2895,7 @@ fn invalid_transition(record: &SessionRecord, event: &str) -> Error {
     )
 }
 
-fn not_found(id: impl std::fmt::Display) -> Error {
+pub(crate) fn not_found(id: impl std::fmt::Display) -> Error {
     Error::usage("session.not_found", format!("session {id} does not exist"))
 }
 

@@ -223,6 +223,7 @@ jobs:
             --test sandbox \
             --test scheduler \
             --test scope_gate \
+            --test session_leases \
             --test session_snapshots \
             --test shared_cache \
             --test shim \

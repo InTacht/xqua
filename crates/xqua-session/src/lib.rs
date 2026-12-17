@@ -8,6 +8,7 @@
 //! approval by a different session. Terminal states are never resurrected.
 
 mod gate;
+mod lease;
 mod model;
 mod record;
 mod session;
@@ -15,11 +16,17 @@ mod snapshot;
 mod stats;
 
 pub use gate::{GateEvidenceBody, repo_subject};
+pub use lease::{
+    LEASE_SCHEMA, LeaseClaim, LeaseClaimOutcome, LeaseEntry, LeaseFilter, LeasePath,
+    LeaseReleaseOutcome, LeaseView, MAX_LEASE_PATH_BYTES, MAX_LEASES_PER_REPO,
+    MAX_LEASES_PER_SESSION_REPO, MAX_PATHS_PER_CLAIM,
+};
 pub use model::{
-    Alloc, AllocEntry, BuildStats, Effect, EventStats, EvidenceId, EvidenceStats, ForkOrigin,
-    ForkRequest, Pending, ReconcileMode, RepoReconcile, RepoRecord, RepoSnapshot, SessionId,
-    SessionKind, SessionRecord, SessionSnapshot, SessionState, SessionStats, SessionStatsSummary,
-    SnapshotId, SnapshotStats, TestStats, effects_for, validate_slug,
+    Alloc, AllocEntry, BuildStats, DEFAULT_NAMESPACE, Effect, EventStats, EvidenceId,
+    EvidenceStats, ForkOrigin, ForkRequest, Pending, ReconcileMode, RepoReconcile, RepoRecord,
+    RepoSnapshot, SessionId, SessionKind, SessionNamespace, SessionRecord, SessionSnapshot,
+    SessionState, SessionStats, SessionStatsSummary, SnapshotId, SnapshotStats, TestStats,
+    effects_for, validate_slug,
 };
 pub use record::SessionFiles;
 pub use session::{NewSession, Recovery, RepoStatus, SessionStatus, SessionSummary, Sessions};
