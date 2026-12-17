@@ -39,8 +39,8 @@ pub use ipc::{IpcEndpoint, LocalIpcListener, LocalIpcStream, MAX_UNIX_SOCKET_PAT
 pub use jobserver::Jobserver;
 pub use link::dir_link;
 pub use lock::{
-    DEFAULT_LOCK_TIMEOUT_NS, RankFloor, RankedFile, flock_excludes, lock, lock_file, lock_with,
-    rank_floor, try_lock, try_lock_file, try_lock_with,
+    DEFAULT_LOCK_TIMEOUT_NS, RankFloor, RankedFile, flock_excludes, held_ranks, lock, lock_file,
+    lock_with, rank_floor, try_lock, try_lock_file, try_lock_with,
 };
 pub use probe::{
     XQUA_SHIM_MARKER_PREFIX, XQUA_SHIM_MARKER_SUFFIX, exec_passthrough, is_xqua_shim_binary,

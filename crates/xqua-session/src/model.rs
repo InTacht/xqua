@@ -5,7 +5,7 @@ use std::fmt;
 use xqua_cas::{TreeHash, hash::is_hex32};
 use xqua_os::{Error, Result};
 use xqua_record::RepoSubject;
-use xqua_workspace::TrustedKey;
+use xqua_workspace::{QueueApprovals, TrustedKey};
 
 /// A session id: exactly 32 lowercase hex characters.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -351,6 +351,22 @@ pub struct RepoRecord {
     /// Repo-relative paths in `base_commit..commit` that matched `high_risk`.
     /// Empty until `session gate` classifies the diff.
     pub high_risk_paths: Vec<String>,
+    /// The subject approvals were collected over before the queue first
+    /// rebased this repo. When set, landing requires `base_commit` to have
+    /// landed already (`land.base_not_landed`).
+    pub approval_origin: Option<ApprovalOrigin>,
+}
+
+/// A pre-rebase subject (`origin_base`, `origin_commit`, `origin_tree` in the
+/// repo table: all three or none).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalOrigin {
+    /// The base commit at the origin.
+    pub base_commit: String,
+    /// The origin HEAD commit.
+    pub commit: String,
+    /// The origin HEAD tree.
+    pub tree: String,
 }
 
 /// Lineage recorded on a forked session (`[forked_from]` in `session.toml`, omitted when `None`).
@@ -401,6 +417,8 @@ pub struct SessionRecord {
     pub forked_from: Option<ForkOrigin>,
     /// Swarm label; omitted from `session.toml` when default.
     pub namespace: SessionNamespace,
+    /// Queue approval carry policy frozen at creation; omitted when `Fresh`.
+    pub queue_approvals: QueueApprovals,
 }
 
 impl SessionRecord {

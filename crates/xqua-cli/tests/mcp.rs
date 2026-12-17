@@ -2894,3 +2894,469 @@ fn test_mcp_pin_admits_on_all_tools_but_discover_and_denies_unresolved() {
     let (code, _, _) = client.close_and_wait();
     assert_eq!(code, 0);
 }
+
+struct QueueWorld {
+    home: PathBuf,
+    wsdir: PathBuf,
+    repo_id: String,
+}
+
+fn git_out(cwd: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_AUTHOR_NAME", "McpTest")
+        .env("GIT_AUTHOR_EMAIL", "mcp@example.com")
+        .env("GIT_COMMITTER_NAME", "McpTest")
+        .env("GIT_COMMITTER_EMAIL", "mcp@example.com")
+        .output()
+        .expect("git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// One repo, workspace `q`, required gate `check` = `true`.
+fn queue_world(tag: &str) -> QueueWorld {
+    let dir = xqua_test_support::scratch(tag);
+    let home = fresh_home(&dir);
+    let repo = dir.join("repo");
+    write(&repo.join("a.txt"), "0\n");
+    write(&repo.join("b.txt"), "0\n");
+    git(&repo, &["init", "-q", "-b", "main"]);
+    commit_all(&repo, "init");
+    let repo_add = xqua(
+        &home,
+        &dir,
+        &["repo", "add", repo.to_str().unwrap(), "--json"],
+    );
+    ok(&repo_add, "repo add");
+    let repo_id = json_out(&repo_add)["data"]["repo_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let wsdir = dir.join("ws");
+    ok(
+        &xqua(
+            &home,
+            &dir,
+            &["workspace", "init", wsdir.to_str().unwrap(), "--name", "q"],
+        ),
+        "workspace init",
+    );
+    write(
+        &wsdir.join("xqua.toml"),
+        &format!(
+            "[workspace]\nschema = 1\nname = \"q\"\n\
+             members = [{{ repo = \"{repo_id}\", pin = \"main\" }}]\n\n\
+             [sessions]\nlanding = \"gated\"\n\n\
+             [gates]\nrequired = [\"check\"]\n\
+             [[gates.checks]]\nname = \"check\"\nargv = [\"true\"]\n"
+        ),
+    );
+    QueueWorld {
+        home,
+        wsdir,
+        repo_id,
+    }
+}
+
+/// Gated work session whose one commit writes `file`: `(id, worktree, head)`.
+fn queue_gated(
+    world: &QueueWorld,
+    slug: &str,
+    namespace: &str,
+    file: &str,
+    body: &str,
+) -> (String, PathBuf, String) {
+    let created = xqua(
+        &world.home,
+        &world.wsdir,
+        &[
+            "session",
+            "new",
+            "--workspace",
+            "q",
+            "--slug",
+            slug,
+            "--namespace",
+            namespace,
+            "--json",
+        ],
+    );
+    ok(&created, "session new");
+    let data = &json_out(&created)["data"];
+    let id = data["id"].as_str().unwrap().to_string();
+    let worktree = PathBuf::from(data["repos"][0]["worktree"].as_str().unwrap());
+    ok(
+        &xqua(&world.home, &worktree, &["session", "open", &id, "--json"]),
+        "open",
+    );
+    write(&worktree.join(file), body);
+    commit_all(&worktree, "edit");
+    let head = git_out(&worktree, &["rev-parse", "HEAD"]);
+    ok(
+        &xqua(
+            &world.home,
+            &worktree,
+            &[
+                "run", "--in", &id, "--gate", "check", "--json", "--", "true",
+            ],
+        ),
+        "gate run",
+    );
+    let review_slug = format!("{slug}-rev");
+    let base = format!("commit:{head}");
+    let review = xqua(
+        &world.home,
+        &world.wsdir,
+        &[
+            "session",
+            "new",
+            "--kind",
+            "review",
+            "--workspace",
+            "q",
+            "--slug",
+            &review_slug,
+            "--base",
+            &base,
+            "--json",
+        ],
+    );
+    ok(&review, "review session");
+    let review_id = json_out(&review)["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let listed = xqua(
+        &world.home,
+        &world.wsdir,
+        &[
+            "evidence",
+            "ls",
+            "--session",
+            &id,
+            "--kind",
+            "gate",
+            "--json",
+        ],
+    );
+    ok(&listed, "evidence ls");
+    let gate_id = json_out(&listed)["data"]["records"]
+        .as_array()
+        .and_then(|records| records.last())
+        .and_then(|row| row["id"].as_str())
+        .expect("gate id")
+        .to_string();
+    ok(
+        &xqua(
+            &world.home,
+            &world.wsdir,
+            &[
+                "evidence",
+                "approve",
+                &gate_id,
+                "--session",
+                &review_id,
+                "--json",
+            ],
+        ),
+        "approve",
+    );
+    let gated = xqua(&world.home, &worktree, &["session", "gate", &id, "--json"]);
+    ok(&gated, "session gate");
+    assert_eq!(json_out(&gated)["data"]["state"], "gated", "{gated:?}");
+    (id, worktree, head)
+}
+
+fn tool_ok(resp: &Value) -> Value {
+    assert_eq!(resp["result"]["isError"], false, "{resp}");
+    resp["result"]["structuredContent"]["data"].clone()
+}
+
+fn record_state(world: &QueueWorld, id: &str) -> String {
+    let status = xqua(
+        &world.home,
+        &world.wsdir,
+        &["session", "status", id, "--json"],
+    );
+    ok(&status, "status");
+    json_out(&status)["data"]["record"]["state"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn queue_phase(world: &QueueWorld, id: &str) -> Option<String> {
+    let listed = xqua(
+        &world.home,
+        &world.wsdir,
+        &["session", "queue", "ls", "--json"],
+    );
+    ok(&listed, "queue ls");
+    json_out(&listed)["data"]["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["session"] == id)
+        .and_then(|entry| entry["phase"].as_str().map(str::to_string))
+}
+
+#[test]
+fn mcp_session_queue_ops_and_tools_list_budget() {
+    let world = queue_world("mcp-queue-ops");
+    let (id, _, head) = queue_gated(&world, "s", "swarm", "a.txt", "A\n");
+    let mut client = McpClient::spawn(&world.home, &world.wsdir, &[]);
+    client.initialize();
+
+    let listed = client.request("tools/list", None);
+    let tools_json = serde_json::to_string(&listed["result"]).unwrap();
+    assert!(tools_json.len() <= 8_192, "tools/list {}", tools_json.len());
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 7);
+    let ops = &tools
+        .iter()
+        .find(|tool| tool["name"] == "xqua_session")
+        .unwrap()["inputSchema"]["properties"]["op"]["enum"];
+    for op in ["queue_enter", "queue_step", "queue_leave", "queue_ls"] {
+        assert!(
+            ops.as_array().unwrap().iter().any(|value| value == op),
+            "{op} missing from {ops}"
+        );
+    }
+
+    let entered =
+        tool_ok(&client.call_tool("xqua_session", json!({"op": "queue_enter", "id": id})));
+    assert_eq!(entered["session"], id.as_str());
+    assert_eq!(entered["namespace"], "swarm");
+    assert_eq!(entered["repo_id"], world.repo_id.as_str());
+    assert_eq!(entered["pin"], "main");
+    assert_eq!(entered["position"], 0);
+    assert_eq!(entered["phase"], "waiting");
+    let seq = entered["seq"].clone();
+    let again = tool_ok(&client.call_tool("xqua_session", json!({"op": "queue_enter", "id": id})));
+    assert_eq!(again["seq"], seq, "a live entry re-enters idempotently");
+
+    let listed = tool_ok(&client.call_tool("xqua_session", json!({"op": "queue_ls"})));
+    assert_eq!(listed["queue"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        tool_ok(&client.call_tool(
+            "xqua_session",
+            json!({"op": "queue_ls", "namespace": "swarm"}),
+        ))["queue"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        tool_ok(&client.call_tool(
+            "xqua_session",
+            json!({"op": "queue_ls", "namespace": "default", "repos": [world.repo_id]}),
+        ))["queue"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    let two_repos = client.call_tool(
+        "xqua_session",
+        json!({"op": "queue_ls", "repos": ["a", "b"]}),
+    );
+    assert_eq!(two_repos["error"]["code"], -32602, "{two_repos}");
+    let waited = client.call_tool(
+        "xqua_session",
+        json!({"op": "queue_step", "id": id, "wait": "1s"}),
+    );
+    assert_eq!(waited["error"]["code"], -32602, "{waited}");
+
+    let ready = tool_ok(&client.call_tool("xqua_session", json!({"op": "queue_step", "id": id})));
+    assert_eq!(
+        ready["step"], "ready",
+        "one MCP step does not land: {ready}"
+    );
+    assert!(ready.get("helped_land").is_none(), "{ready}");
+    assert_eq!(ready["carry"], false);
+    assert_eq!(record_state(&world, &id), "gated");
+
+    let landed = tool_ok(&client.call_tool("xqua_session", json!({"op": "queue_step", "id": id})));
+    assert_eq!(landed["step"], "landed", "{landed}");
+    assert_eq!(landed["landed_commit"], head.as_str());
+    assert_eq!(landed["carry"], false);
+    assert_eq!(record_state(&world, &id), "landed");
+    let bare = world
+        .home
+        .join("git")
+        .join(format!("{}.git", world.repo_id));
+    assert_eq!(git_out(&bare, &["rev-parse", "refs/heads/main"]), head);
+    assert!(
+        tool_ok(&client.call_tool("xqua_session", json!({"op": "queue_ls"})))["queue"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let missing = client.call_tool("xqua_session", json!({"op": "queue_step", "id": id}));
+    assert_eq!(tool_error_code(&missing), "queue.not_enqueued", "{missing}");
+    let left = client.call_tool("xqua_session", json!({"op": "queue_leave", "id": id}));
+    assert_eq!(tool_error_code(&left), "queue.not_enqueued", "{left}");
+    let bad_id = client.call_tool("xqua_session", json!({"op": "queue_enter", "id": "nothex"}));
+    assert_eq!(tool_error_code(&bad_id), "session.bad_id", "{bad_id}");
+
+    let active = xqua(
+        &world.home,
+        &world.wsdir,
+        &[
+            "session",
+            "new",
+            "--workspace",
+            "q",
+            "--slug",
+            "active",
+            "--json",
+        ],
+    );
+    ok(&active, "active new");
+    let active_id = json_out(&active)["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ok(
+        &xqua(
+            &world.home,
+            &world.wsdir,
+            &["session", "open", &active_id, "--json"],
+        ),
+        "active open",
+    );
+    let bad_state = client.call_tool(
+        "xqua_session",
+        json!({"op": "queue_enter", "id": active_id}),
+    );
+    assert_eq!(
+        tool_error_code(&bad_state),
+        "queue.bad_state",
+        "{bad_state}"
+    );
+
+    let (code, _, _) = client.close_and_wait();
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn mcp_queue_pin_denies_foreign_and_help_land_respects_namespace() {
+    let world = queue_world("mcp-queue-pin");
+    let (alpha, _, alpha_head) = queue_gated(&world, "alpha", "alpha", "a.txt", "A\n");
+    let (beta, _, _) = queue_gated(&world, "beta", "beta", "b.txt", "B\n");
+    let bare = world
+        .home
+        .join("git")
+        .join(format!("{}.git", world.repo_id));
+    assert_ne!(
+        git_out(&bare, &["rev-parse", "refs/heads/main"]),
+        alpha_head
+    );
+    for id in [&alpha, &beta] {
+        ok(
+            &xqua(
+                &world.home,
+                &world.wsdir,
+                &["session", "queue", "enter", id, "--json"],
+            ),
+            "queue enter",
+        );
+    }
+
+    let mut alpha_pin = McpClient::spawn(&world.home, &world.wsdir, &["--namespace", "alpha"]);
+    alpha_pin.initialize();
+    for (op, id) in [
+        ("queue_enter", beta.as_str()),
+        ("queue_step", beta.as_str()),
+        ("queue_leave", beta.as_str()),
+    ] {
+        assert_denied(
+            &alpha_pin.call_tool("xqua_session", json!({"op": op, "id": id})),
+            op,
+        );
+    }
+    assert_denied(
+        &alpha_pin.call_tool(
+            "xqua_session",
+            json!({"op": "queue_ls", "namespace": "beta"}),
+        ),
+        "queue_ls foreign namespace",
+    );
+    let visible = tool_ok(&alpha_pin.call_tool("xqua_session", json!({"op": "queue_ls"})));
+    let ids: Vec<&str> = visible["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["session"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![alpha.as_str()]);
+    let ready =
+        tool_ok(&alpha_pin.call_tool("xqua_session", json!({"op": "queue_step", "id": alpha})));
+    assert_eq!(ready["step"], "ready", "{ready}");
+    assert!(ready.get("helped_land").is_none(), "{ready}");
+    assert_eq!(record_state(&world, &alpha), "gated");
+    assert_eq!(queue_phase(&world, &alpha).as_deref(), Some("ready"));
+    let (code, _, _) = alpha_pin.close_and_wait();
+    assert_eq!(code, 0);
+
+    let mut beta_pin = McpClient::spawn(&world.home, &world.wsdir, &["--namespace", "beta"]);
+    beta_pin.initialize();
+    let beta_only = tool_ok(&beta_pin.call_tool("xqua_session", json!({"op": "queue_ls"})));
+    assert!(
+        beta_only["queue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["session"] == beta.as_str()),
+        "namespace pin hides alpha: {beta_only}"
+    );
+    let parked =
+        tool_ok(&beta_pin.call_tool("xqua_session", json!({"op": "queue_step", "id": beta})));
+    assert!(parked.get("helped_land").is_none(), "{parked}");
+    assert_ne!(parked["step"], "landed", "{parked}");
+    assert_eq!(record_state(&world, &alpha), "gated");
+    assert_eq!(queue_phase(&world, &alpha).as_deref(), Some("ready"));
+    let (code, _, _) = beta_pin.close_and_wait();
+    assert_eq!(code, 0);
+
+    let mut session_pin = McpClient::spawn(&world.home, &world.wsdir, &["--session", &beta]);
+    session_pin.initialize();
+    assert_denied(
+        &session_pin.call_tool("xqua_session", json!({"op": "queue_step", "id": alpha})),
+        "session pin foreign step",
+    );
+    let held =
+        tool_ok(&session_pin.call_tool("xqua_session", json!({"op": "queue_step", "id": beta})));
+    assert!(held.get("helped_land").is_none(), "{held}");
+    assert_eq!(record_state(&world, &alpha), "gated");
+    assert_eq!(queue_phase(&world, &alpha).as_deref(), Some("ready"));
+    let (code, _, _) = session_pin.close_and_wait();
+    assert_eq!(code, 0);
+
+    let mut open = McpClient::spawn(&world.home, &world.wsdir, &[]);
+    open.initialize();
+    let helped = tool_ok(&open.call_tool("xqua_session", json!({"op": "queue_step", "id": beta})));
+    assert_eq!(helped["helped_land"], alpha.as_str(), "{helped}");
+    assert_ne!(
+        helped["step"], "landed",
+        "the rebased successor still needs its own approval: {helped}"
+    );
+    assert_eq!(record_state(&world, &alpha), "landed");
+    assert_eq!(
+        git_out(&bare, &["rev-parse", "refs/heads/main"]),
+        alpha_head
+    );
+    let (code, _, _) = open.close_and_wait();
+    assert_eq!(code, 0);
+}

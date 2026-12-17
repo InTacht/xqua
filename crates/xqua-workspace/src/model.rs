@@ -40,6 +40,41 @@ pub struct Workspace {
     pub python: PythonWorkspaceConfig,
     /// Go ecosystem configuration declared under `[go]`.
     pub go: GoWorkspaceConfig,
+    /// Queue approval policy declared under `[sessions].queue_approvals`,
+    /// frozen into work sessions at creation.
+    pub queue_approvals: QueueApprovals,
+}
+
+/// Whether approvals of a session's pre-rebase subject count after a merge
+/// queue rebases it (`[sessions].queue_approvals`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QueueApprovals {
+    /// A rebased subject needs its own approvals (default).
+    #[default]
+    Fresh,
+    /// Origin approvals carry when the rebase is proven path-disjoint and the
+    /// rebased subject has fresh passing gate evidence.
+    CarryDisjoint,
+}
+
+impl QueueApprovals {
+    /// Canonical spelling (`"fresh"` or `"carry-disjoint"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::CarryDisjoint => "carry-disjoint",
+        }
+    }
+
+    /// Parse `"fresh"` or `"carry-disjoint"`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "fresh" => Some(Self::Fresh),
+            "carry-disjoint" => Some(Self::CarryDisjoint),
+            _ => None,
+        }
+    }
 }
 
 /// Test-result cache policy for gate execution (`[gates].test_cache` and `[[gates.checks]].test_cache`).

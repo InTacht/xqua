@@ -18,7 +18,7 @@ mod origin;
 
 pub use git::{
     AddReport, DiffEntry, DiffStatus, Git, GitStore, HeadFile, MAX_RECONCILE_SCAN, PorcelainEntry,
-    PorcelainStatus, ResolvedSource,
+    PorcelainStatus, RebaseOutcome, ResolvedSource,
 };
 pub use ids::{
     CheckoutId, GitRef, RepoId, safe_path_arg, validate_fetch_target, validate_oid,

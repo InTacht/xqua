@@ -1,18 +1,25 @@
-//! `xqua session new|ls|open|status|snapshot|snapshots|restore|fork|stats|gate|land|reconcile|abandon|recover|lease`.
+//! `xqua session new|ls|open|status|snapshot|snapshots|restore|fork|stats|gate|land|reconcile|abandon|recover|lease|queue`.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
 use clap::{Args, Subcommand};
 use serde_json::{Map, Value, json};
 use xqua_home::Home;
 use xqua_os::{Error, Host, Result};
 use xqua_session::{
-    ForkRequest, LeaseClaim, LeaseEntry, LeaseFilter, LeaseView, NewSession, Recovery,
-    RepoReconcile, SessionFiles, SessionId, SessionKind, SessionNamespace, SessionRecord,
-    SessionSnapshot, SessionStats, SessionSummary, Sessions,
+    ForkRequest, GateFailure, HelpLand, LeaseClaim, LeaseEntry, LeaseFilter, LeaseView, NewSession,
+    QueueFilter, QueuePhase, QueueStep, QueueView, Recovery, RepoReconcile, SessionFiles,
+    SessionId, SessionKind, SessionNamespace, SessionRecord, SessionSnapshot, SessionStats,
+    SessionSummary, Sessions,
 };
+use xqua_workspace::{QueueApprovals, Workspaces};
 
-use crate::output::Output;
+use crate::{output::Output, run};
+
+/// Sleep between blocked steps of `queue step --wait`.
+const QUEUE_POLL_MS: u64 = 500;
+/// The `queue step --wait` ceiling.
+const MAX_QUEUE_WAIT_SECS: u64 = 3_600;
 
 /// `xqua session` arguments.
 #[derive(Args, Debug)]
@@ -181,6 +188,56 @@ pub enum SessionCmd {
         #[command(subcommand)]
         cmd: LeaseCmd,
     },
+    /// Enter, drive, leave, or list the per-(repo, pin) merge queue.
+    Queue {
+        /// Queue subcommand.
+        #[command(subcommand)]
+        cmd: QueueCmd,
+    },
+}
+
+/// `xqua session queue` subcommands.
+#[derive(Subcommand, Debug)]
+pub enum QueueCmd {
+    /// Enter a gated single-repo work session into its lane.
+    Enter {
+        /// Session id.
+        id: String,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Drive the entry: rebase, run required gates, await approvals, land.
+    Step {
+        /// Session id.
+        id: String,
+        /// Keep stepping until landed, up to this long (`<n>s`, `<n>m`, `<n>ms`; max 3600s).
+        #[arg(long, value_name = "DUR", default_value = "0s")]
+        wait: String,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove the entry or its ejected tombstone.
+    Leave {
+        /// Session id.
+        id: String,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List queue entries.
+    Ls {
+        /// Only entries in this repository id.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Only entries of sessions in this namespace.
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// `xqua session lease` subcommands.
@@ -258,6 +315,18 @@ impl SessionArgs {
             SessionCmd::Lease {
                 cmd: LeaseCmd::Ls { .. },
             } => "session.lease.ls",
+            SessionCmd::Queue {
+                cmd: QueueCmd::Enter { .. },
+            } => "session.queue.enter",
+            SessionCmd::Queue {
+                cmd: QueueCmd::Step { .. },
+            } => "session.queue.step",
+            SessionCmd::Queue {
+                cmd: QueueCmd::Leave { .. },
+            } => "session.queue.leave",
+            SessionCmd::Queue {
+                cmd: QueueCmd::Ls { .. },
+            } => "session.queue.ls",
         }
     }
 
@@ -283,6 +352,13 @@ impl SessionArgs {
                     LeaseCmd::Claim { json, .. }
                     | LeaseCmd::Release { json, .. }
                     | LeaseCmd::Ls { json, .. },
+            }
+            | SessionCmd::Queue {
+                cmd:
+                    QueueCmd::Enter { json, .. }
+                    | QueueCmd::Step { json, .. }
+                    | QueueCmd::Leave { json, .. }
+                    | QueueCmd::Ls { json, .. },
             } => json,
         }
     }
@@ -375,7 +451,378 @@ pub fn run(home: &Home, host: &Host<'_>, args: &SessionArgs) -> Result<Output> {
         }
         SessionCmd::Recover { id, .. } => recover(&sessions, id),
         SessionCmd::Lease { cmd } => lease(home, host, &sessions, cmd),
+        SessionCmd::Queue { cmd } => queue(home, host, &sessions, cmd),
     }
+}
+
+fn queue(home: &Home, host: &Host<'_>, sessions: &Sessions<'_>, cmd: &QueueCmd) -> Result<Output> {
+    match cmd {
+        QueueCmd::Enter { id, .. } => {
+            let id = session_id(id)?;
+            Ok(queue_view_output(&sessions.queue_enter(id.as_str())?))
+        }
+        QueueCmd::Step { id, wait, .. } => {
+            let id = session_id(id)?;
+            queue_step(
+                home,
+                host,
+                &id,
+                Some(parse_wait(wait)?),
+                &HelpLand::Any,
+                true,
+            )
+        }
+        QueueCmd::Leave { id, .. } => {
+            let id = session_id(id)?;
+            Ok(queue_view_output(&sessions.queue_leave(id.as_str())?))
+        }
+        QueueCmd::Ls {
+            repo, namespace, ..
+        } => {
+            let filter = QueueFilter {
+                namespace: namespace.clone().map(SessionNamespace::parse).transpose()?,
+                repo_id: repo.clone(),
+                session: None,
+            };
+            let views = sessions.queue_ls(&filter)?;
+            let human = views
+                .iter()
+                .map(queue_view_human)
+                .collect::<Vec<_>>()
+                .join("\n");
+            Ok(Output::new(
+                json!({ "queue": views.iter().map(queue_view_json).collect::<Vec<_>>() }),
+                human,
+            ))
+        }
+    }
+}
+
+/// `--wait` as nanoseconds: `<n>`, `<n>s`, `<n>m`, or `<n>ms`, at most 3600s.
+fn parse_wait(text: &str) -> Result<u64> {
+    let bad = || {
+        Error::usage(
+            "queue.bad_wait",
+            format!("--wait is <n>s, <n>m, or <n>ms up to 3600s, not {text:?}"),
+        )
+    };
+    let (digits, unit_ns) = if let Some(rest) = text.strip_suffix("ms") {
+        (rest, 1_000_000)
+    } else if let Some(rest) = text.strip_suffix('s') {
+        (rest, 1_000_000_000)
+    } else if let Some(rest) = text.strip_suffix('m') {
+        (rest, 60_000_000_000)
+    } else {
+        (text, 1_000_000_000)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let wait_ns = digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit_ns))
+        .ok_or_else(bad)?;
+    if wait_ns > MAX_QUEUE_WAIT_SECS * 1_000_000_000 {
+        return Err(bad());
+    }
+    Ok(wait_ns)
+}
+
+/// Drive `id`'s queue entry under its drive lock. `wait: None` runs one step
+/// (MCP). `Some(0)` steps until a step repeats; `Some(ns)` steps until
+/// landed, sleeping [`QUEUE_POLL_MS`] while blocked, and fails
+/// `queue.wait_timeout` at the deadline. Gates run between `queue_step` and
+/// `queue_gated` with no ranked lock held, so the home deadline is renewed
+/// before each locked call.
+pub(crate) fn queue_step(
+    home: &Home,
+    host: &Host<'_>,
+    id: &SessionId,
+    wait: Option<u64>,
+    help: &HelpLand,
+    allow_auto_start: bool,
+) -> Result<Output> {
+    let drive = Sessions::new(home, host)
+        .queue_drive(id.as_str())?
+        .ok_or_else(|| {
+            Error::operational(
+                "queue.busy",
+                format!("another caller is driving the queue entry of session {id}"),
+            )
+        })?;
+    let deadline = host.clock.mono_ns().saturating_add(wait.unwrap_or(0));
+    let mut helped = None;
+    let mut last = None;
+    let step = loop {
+        // A positive `--wait` starts no further step once the host clock is past
+        // the deadline. The poll sleep below is the only wall-time call.
+        if matches!(wait, Some(wait_ns) if wait_ns > 0) && host.clock.mono_ns() >= deadline {
+            return Err(Error::operational(
+                "queue.wait_timeout",
+                format!("session {id} did not land within --wait"),
+            ));
+        }
+        let renewed = home.renew_lock_deadline(host.clock.mono_ns());
+        let (mut step, helped_now) = Sessions::new(&renewed, host).queue_step(&drive, help)?;
+        helped = helped_now.or(helped);
+        if let QueueStep::RunGates { head, gates } = step {
+            let failure = run_queue_gates(home, host, id, &gates, allow_auto_start)?;
+            let renewed = home.renew_lock_deadline(host.clock.mono_ns());
+            step = Sessions::new(&renewed, host).queue_gated(&drive, &head, failure)?;
+        }
+        let Some(wait_ns) = wait else {
+            break step;
+        };
+        if matches!(step, QueueStep::Landed { .. }) {
+            break step;
+        }
+        let rendered = step_json(&step);
+        let repeated = last.as_ref() == Some(&rendered);
+        last = Some(rendered);
+        if !repeated {
+            continue;
+        }
+        if wait_ns == 0 {
+            break step;
+        }
+        std::thread::sleep(Duration::from_millis(QUEUE_POLL_MS));
+    };
+    drop(drive);
+    queue_step_output(home, host, id, &step, helped.as_ref())
+}
+
+/// Run `gates` in order in the session worktree; the first non-zero exit is
+/// the failure handed to `queue_gated`.
+fn run_queue_gates(
+    home: &Home,
+    host: &Host<'_>,
+    id: &SessionId,
+    gates: &[String],
+    allow_auto_start: bool,
+) -> Result<Option<GateFailure>> {
+    let record = session_record(home, host, id)?;
+    let worktree = record
+        .repos
+        .first()
+        .map(|repo| PathBuf::from(&repo.worktree))
+        .ok_or_else(|| {
+            Error::usage(
+                "queue.multi_repo_unsupported",
+                format!("session {id} has no repository"),
+            )
+        })?;
+    let workspace = Workspaces::new(home, host).load(&record.workspace)?;
+    for name in gates {
+        let spec = workspace.gate(name).ok_or_else(|| {
+            Error::usage(
+                "gate.undeclared",
+                format!("the workspace does not declare gate {name}"),
+            )
+        })?;
+        let args = run::gate_run_args(id.as_str(), spec, false);
+        let renewed = home.renew_lock_deadline(host.clock.mono_ns());
+        let exit = run::run_in_with_daemon(&renewed, host, &args, &worktree, allow_auto_start)?
+            .exit_code();
+        if exit != 0 {
+            return Ok(Some(GateFailure {
+                gate: name.clone(),
+                exit,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+fn session_record(home: &Home, host: &Host<'_>, id: &SessionId) -> Result<SessionRecord> {
+    SessionFiles::new(home, host)
+        .read(id)?
+        .ok_or_else(|| Error::usage("session.not_found", format!("session {id} does not exist")))
+}
+
+/// The session's queue entry, looked up per repo it holds (lock-free).
+fn session_queue_view(
+    sessions: &Sessions<'_>,
+    record: &SessionRecord,
+    id: &SessionId,
+) -> Result<Option<QueueView>> {
+    let repo_ids: BTreeSet<&str> = record
+        .repos
+        .iter()
+        .map(|repo| repo.repo_id.as_str())
+        .collect();
+    for repo_id in repo_ids {
+        let mut views = sessions.queue_ls(&QueueFilter {
+            namespace: None,
+            repo_id: Some(repo_id.to_string()),
+            session: Some(id.clone()),
+        })?;
+        if !views.is_empty() {
+            return Ok(Some(views.swap_remove(0)));
+        }
+    }
+    Ok(None)
+}
+
+fn queue_step_output(
+    home: &Home,
+    host: &Host<'_>,
+    id: &SessionId,
+    step: &QueueStep,
+    helped: Option<&SessionId>,
+) -> Result<Output> {
+    let record = session_record(home, host, id)?;
+    let view = session_queue_view(&Sessions::new(home, host), &record, id)?;
+    let first = record.repos.first();
+    let mut data = Map::new();
+    data.insert("session".to_string(), json!(id.as_str()));
+    data.insert(
+        "repo_id".to_string(),
+        json!(view.as_ref().map_or_else(
+            || first.map(|repo| repo.repo_id.as_str()),
+            |view| Some(view.repo_id.as_str())
+        )),
+    );
+    data.insert(
+        "pin".to_string(),
+        json!(view.as_ref().map_or_else(
+            || first.map(|repo| repo.base_ref.as_str()),
+            |view| Some(view.entry.pin.as_str())
+        )),
+    );
+    data.insert(
+        "position".to_string(),
+        json!(view.as_ref().and_then(|view| view.position)),
+    );
+    match &view {
+        Some(view) => insert_phase(&mut data, &view.entry.phase),
+        None => {
+            data.insert("phase".to_string(), Value::Null);
+        }
+    }
+    if let Some(base) = view.as_ref().and_then(|view| phase_base(&view.entry.phase)) {
+        data.insert("spec_base".to_string(), json!(base));
+    }
+    data.extend(step_json(step));
+    if let Some(helped) = helped {
+        data.insert("helped_land".to_string(), json!(helped.as_str()));
+    }
+    data.insert(
+        "carry".to_string(),
+        json!(
+            matches!(record.queue_approvals, QueueApprovals::CarryDisjoint)
+                && record
+                    .repos
+                    .iter()
+                    .any(|repo| repo.approval_origin.is_some())
+        ),
+    );
+    let human = format!(
+        "{} step={} phase={} position={}{}",
+        id,
+        data["step"].as_str().unwrap_or("-"),
+        data["phase"].as_str().unwrap_or("-"),
+        data["position"],
+        helped.map_or_else(String::new, |helped| format!(" helped_land={helped}"))
+    );
+    Ok(Output::new(Value::Object(data), human))
+}
+
+fn step_json(step: &QueueStep) -> Map<String, Value> {
+    let value = match step {
+        QueueStep::Waiting { ahead, position } => {
+            json!({"step": "waiting", "ahead": ahead.as_str(), "position": position})
+        }
+        QueueStep::RunGates { head, gates } => {
+            json!({"step": "run_gates", "head": head, "gates": gates})
+        }
+        QueueStep::AwaitingApproval { head } => json!({"step": "awaiting_approval", "head": head}),
+        QueueStep::Ready { head, position } => {
+            json!({"step": "ready", "head": head, "position": position})
+        }
+        QueueStep::Landed { commit } => json!({"step": "landed", "landed_commit": commit}),
+        QueueStep::Retry => json!({"step": "retry"}),
+    };
+    match value {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
+}
+
+fn phase_name(phase: &QueuePhase) -> &'static str {
+    match phase {
+        QueuePhase::Waiting => "waiting",
+        QueuePhase::Rebasing { .. } => "rebasing",
+        QueuePhase::Gating { .. } => "gating",
+        QueuePhase::Approval { .. } => "approval",
+        QueuePhase::Ready { .. } => "ready",
+        QueuePhase::Ejected { .. } => "ejected",
+    }
+}
+
+fn insert_phase(map: &mut Map<String, Value>, phase: &QueuePhase) {
+    let mut put = |key: &str, value: &str| {
+        map.insert(key.to_string(), json!(value));
+    };
+    put("phase", phase_name(phase));
+    match phase {
+        QueuePhase::Waiting => {}
+        QueuePhase::Rebasing { from, onto } => {
+            put("from", from);
+            put("onto", onto);
+        }
+        QueuePhase::Gating { base, head }
+        | QueuePhase::Approval { base, head }
+        | QueuePhase::Ready { base, head } => {
+            put("base", base);
+            put("head", head);
+        }
+        QueuePhase::Ejected { reason } => put("reason", reason),
+    }
+}
+
+fn phase_base(phase: &QueuePhase) -> Option<&str> {
+    match phase {
+        QueuePhase::Gating { base, .. }
+        | QueuePhase::Approval { base, .. }
+        | QueuePhase::Ready { base, .. } => Some(base),
+        QueuePhase::Waiting | QueuePhase::Rebasing { .. } | QueuePhase::Ejected { .. } => None,
+    }
+}
+
+fn queue_view_json(view: &QueueView) -> Value {
+    let entry = &view.entry;
+    let mut map = Map::new();
+    map.insert("session".to_string(), json!(entry.session_id.as_str()));
+    map.insert("slug".to_string(), json!(entry.slug));
+    map.insert("namespace".to_string(), json!(entry.namespace.as_str()));
+    map.insert("repo_id".to_string(), json!(view.repo_id));
+    map.insert("pin".to_string(), json!(entry.pin));
+    map.insert("seq".to_string(), json!(entry.seq));
+    map.insert("position".to_string(), json!(view.position));
+    map.insert("stale".to_string(), json!(view.stale));
+    insert_phase(&mut map, &entry.phase);
+    Value::Object(map)
+}
+
+fn queue_view_human(view: &QueueView) -> String {
+    format!(
+        "{} {} {} {} seq={} position={} phase={} ns={}{}",
+        view.repo_id,
+        view.entry.pin,
+        view.entry.session_id,
+        view.entry.slug,
+        view.entry.seq,
+        view.position
+            .map_or_else(|| "-".to_string(), |position| position.to_string()),
+        phase_name(&view.entry.phase),
+        view.entry.namespace,
+        if view.stale { " stale" } else { "" }
+    )
+}
+
+fn queue_view_output(view: &QueueView) -> Output {
+    Output::new(queue_view_json(view), queue_view_human(view))
 }
 
 fn lease(home: &Home, host: &Host<'_>, sessions: &Sessions<'_>, cmd: &LeaseCmd) -> Result<Output> {
@@ -571,6 +1018,7 @@ fn status(sessions: &Sessions<'_>, id: &str) -> Result<Output> {
             session: Some(id.clone()),
         })?);
     }
+    let queue = session_queue_view(sessions, &status.record, &id)?;
     let repos: Vec<Value> = status
         .repos
         .iter()
@@ -592,14 +1040,18 @@ fn status(sessions: &Sessions<'_>, id: &str) -> Result<Output> {
         "repos": repos,
         "cleanup_pending": status.cleanup_pending,
         "leases": leases_json(&leases),
+        "queue": queue.as_ref().map(queue_view_json),
     });
     let human = format!(
-        "{} {} pending={} cleanup_pending={} leases={}",
+        "{} {} pending={} cleanup_pending={} leases={} queue={}",
         status.record.id,
         status.record.state.as_str(),
         pending.unwrap_or("none"),
         status.cleanup_pending,
-        leases.len()
+        leases.len(),
+        queue
+            .as_ref()
+            .map_or("none", |view| phase_name(&view.entry.phase))
     );
     Ok(Output::new(data, human))
 }

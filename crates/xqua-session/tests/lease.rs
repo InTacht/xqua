@@ -9,6 +9,7 @@ use std::{
     sync::Mutex,
 };
 
+use serde_json::Value;
 use xqua_git::{Git, RepoId};
 use xqua_home::{Home, MapEnv};
 use xqua_os::{Failpoints, Fault, Host};
@@ -660,11 +661,15 @@ fn gate_and_land_without_leases_identical_to_legacy() {
     sessions.gate(&plain.id).expect("gate");
     let landed = sessions.land(&plain.id).expect("land");
     assert_eq!(landed.state, SessionState::Landed);
+    let after: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.registry(&repo_id)).unwrap()).unwrap();
+    let before: serde_json::Value = serde_json::from_slice(&before).unwrap();
     assert_eq!(
-        fs::read(fixture.registry(&repo_id)).expect("registry"),
-        before,
-        "an unleased session never writes the registry"
+        after["leases"], before["leases"],
+        "an unleased land adds no lease"
     );
+    assert_eq!(after["schema"], 1);
+    assert!(after.get("queue").is_none() && after.get("landing").is_none());
 }
 
 #[test]
@@ -684,6 +689,20 @@ fn legacy_land_and_abandon_never_create_state_leases() {
         !fixture.leases_dir().exists(),
         "state/leases must not exist on a home that never claimed"
     );
+    assert!(
+        !fixture
+            .home
+            .path(format!("sessions/{}/queue.lock", landed.id))
+            .exists(),
+        "land must not create a queue drive lock"
+    );
+    assert!(
+        !fixture
+            .home
+            .path(format!("sessions/{}/queue.lock", abandoned.id))
+            .exists(),
+        "abandon must not create a queue drive lock"
+    );
 }
 
 #[test]
@@ -693,6 +712,7 @@ fn recover_after_land_1_crash_rechecks_leases_no_ref_move() {
     let sessions = fixture.sessions();
     let lander = open(&fixture, "lander");
     let other = open(&fixture, "other");
+    claim(&fixture, &other.id, &["elsewhere/**"]).expect("registry already exists");
     commit(&lander, &["file.txt"]);
     sessions.gate(&lander.id).expect("gate");
     let base = landing_ref(&fixture, &lander);
@@ -874,4 +894,265 @@ fn fork_child_sees_parent_leases_as_foreign_until_parent_releases() {
         .lease_release(&parent.id, None, &[])
         .expect("parent releases");
     sessions.gate(&child.id).expect("gate once parent released");
+}
+
+fn crash_host(faults: &CrashAt) -> Host<'_> {
+    Host {
+        fs: &REAL_FS,
+        clock: &REAL_CLOCK,
+        fp: faults,
+    }
+}
+
+fn diverge_main(fixture: &Fixture, record: &SessionRecord) {
+    let repo_id = RepoId::parse(record.repos[0].repo_id.clone()).expect("repo");
+    let bare = Git::new(&fixture.home, &fixture.host).bare_path(&repo_id);
+    let bare = bare.to_str().unwrap();
+    let tmp = fixture.dir.join(format!("diverge-{}", record.slug));
+    git_ok(
+        &fixture.dir,
+        &[
+            "--git-dir",
+            bare,
+            "worktree",
+            "add",
+            tmp.to_str().unwrap(),
+            "-b",
+            &format!("other-{}", record.slug),
+            &record.repos[0].base_commit,
+        ],
+    );
+    fs::write(tmp.join("other.txt"), "diverged\n").expect("write");
+    git_ok(&tmp, &["add", "."]);
+    git_ok(&tmp, &["commit", "-m", "diverge"]);
+    let divergent = git_ok(&tmp, &["rev-parse", "HEAD"]);
+    git_ok(
+        &fixture.dir,
+        &[
+            "--git-dir",
+            bare,
+            "worktree",
+            "remove",
+            "--force",
+            tmp.to_str().unwrap(),
+        ],
+    );
+    git_ok(
+        &fixture.dir,
+        &[
+            "--git-dir",
+            bare,
+            "update-ref",
+            "refs/heads/main",
+            &divergent,
+            &record.repos[0].base_commit,
+        ],
+    );
+}
+
+#[test]
+fn land_intent_blocks_overlapping_claim_at_intent_1_crash_then_recover_lands() {
+    let fixture = Fixture::new("intent-crash");
+    setup_workspace(&fixture);
+    let holder = create(&fixture, "holder", "default");
+    claim(&fixture, &holder.id, &["elsewhere/**"]).expect("registry exists");
+    let lander = open(&fixture, "lander");
+    commit(&lander, &["src/x.rs"]);
+    fixture.sessions().gate(&lander.id).expect("gate");
+    let before = landing_ref(&fixture, &lander);
+    let faults = CrashAt::default();
+    faults.arm("session.land.intent.1");
+    let host = crash_host(&faults);
+    let crashing = Sessions::new(&fixture.home, &host);
+    let error = crashing.land(&lander.id).expect_err("intent crash");
+    assert_eq!(error.code, "os.failpoint_crash");
+    let error = claim(&fixture, &holder.id, &["src/**"]).expect_err("intent blocks");
+    assert_eq!(error.code, "lease.landing_in_flight");
+    crashing.recover(&lander.id).expect("recover");
+    assert_eq!(state(&fixture, &lander.id), SessionState::Landed);
+    assert_ne!(landing_ref(&fixture, &lander), before);
+}
+
+#[test]
+fn first_claim_refused_while_legacy_land_in_flight() {
+    let fixture = Fixture::new("intent-legacy");
+    setup_workspace(&fixture);
+    let lander = open(&fixture, "lander");
+    commit(&lander, &["src/x.rs"]);
+    fixture.sessions().gate(&lander.id).expect("gate");
+    assert!(!fixture.leases_dir().exists());
+    let faults = CrashAt::default();
+    faults.arm("session.land.intent.1");
+    let host = crash_host(&faults);
+    let crashing = Sessions::new(&fixture.home, &host);
+    let error = crashing
+        .land(&lander.id)
+        .expect_err("crash before registry");
+    assert_eq!(error.code, "os.failpoint_crash");
+    let claimer = create(&fixture, "claimer", "default");
+    let error = claim(&fixture, &claimer.id, &["src/x.rs"]).expect_err("all intent");
+    assert_eq!(error.code, "lease.landing_in_flight");
+    assert!(held(&fixture, &claimer.id).is_empty());
+    let repo_id = lander.repos[0].repo_id.clone();
+    let text = fs::read_to_string(fixture.registry(&repo_id)).expect("registry");
+    assert!(
+        text.contains("\"all\":true") || text.contains("\"all\": true"),
+        "{text}"
+    );
+}
+
+#[test]
+fn stale_intent_after_failed_land_reaped_by_next_claim() {
+    let fixture = Fixture::new("intent-stale");
+    setup_workspace(&fixture);
+    let holder = create(&fixture, "holder", "default");
+    claim(&fixture, &holder.id, &["elsewhere/**"]).expect("registry");
+    let lander = open(&fixture, "lander");
+    commit(&lander, &["file.txt"]);
+    fixture.sessions().gate(&lander.id).expect("gate");
+    diverge_main(&fixture, &lander);
+    let error = fixture.sessions().land(&lander.id).expect_err("not ff");
+    assert_eq!(error.code, "land.not_fast_forward");
+    assert!(
+        fixture
+            .files()
+            .read_pending(&SessionId::parse(lander.id.clone()).unwrap())
+            .unwrap()
+            .is_none()
+    );
+    claim(&fixture, &holder.id, &["file.txt"]).expect("stale intent reaped");
+    assert!(held(&fixture, &holder.id).contains(&"file.txt".to_string()));
+}
+
+#[test]
+fn intent_over_total_byte_cap_becomes_all() {
+    let fixture = Fixture::new("intent-cap");
+    setup_workspace(&fixture);
+    let holder = create(&fixture, "holder", "default");
+    claim(&fixture, &holder.id, &["elsewhere/**"]).expect("registry");
+    let lander = open(&fixture, "wide");
+    let worktree = Path::new(&lander.repos[0].worktree);
+    for index in 0..1200 {
+        let name = format!("{:0>240}", index);
+        fs::write(worktree.join(&name), "x").expect("file");
+    }
+    git_ok(worktree, &["add", "-A"]);
+    git_ok(worktree, &["commit", "-m", "wide"]);
+    fixture.sessions().gate(&lander.id).expect("gate");
+    let faults = CrashAt::default();
+    faults.arm("session.land.intent.1");
+    let host = crash_host(&faults);
+    let crashing = Sessions::new(&fixture.home, &host);
+    let error = crashing.land(&lander.id).expect_err("crash after intent");
+    assert_eq!(error.code, "os.failpoint_crash");
+    let text = fs::read_to_string(fixture.registry(&lander.repos[0].repo_id)).expect("registry");
+    assert!(
+        text.contains("\"all\":true") || text.contains("\"all\": true"),
+        "{text}"
+    );
+}
+
+#[test]
+fn registry_schema1_bytes_identical_when_queue_empty_schema1_with_queue_corrupt_schema2_roundtrip()
+{
+    let fixture = Fixture::new("registry-schema");
+    setup_workspace(&fixture);
+    let holder = create(&fixture, "holder", "default");
+    claim(&fixture, &holder.id, &["src/**"]).expect("claim");
+    let repo_id = holder.repos[0].repo_id.clone();
+    let schema1 = fs::read(fixture.registry(&repo_id)).expect("schema 1");
+    let value: Value = serde_json::from_slice(&schema1).unwrap();
+    assert_eq!(value["schema"], 1);
+    assert!(value.get("queue").is_none());
+    assert!(value.get("landing").is_none());
+    let queued_session = open(&fixture, "queued");
+    commit(&queued_session, &["file.txt"]);
+    fixture.sessions().gate(&queued_session.id).expect("gate");
+    fixture
+        .sessions()
+        .queue_enter(&queued_session.id)
+        .expect("enter");
+    let queued = fs::read(fixture.registry(&repo_id)).unwrap();
+    let value: Value = serde_json::from_slice(&queued).unwrap();
+    assert_eq!(value["schema"], 2);
+    assert!(value["queue"].as_array().unwrap().len() == 1);
+    let views = fixture
+        .sessions()
+        .queue_ls(&xqua_session::QueueFilter {
+            repo_id: Some(repo_id.clone()),
+            ..xqua_session::QueueFilter::default()
+        })
+        .unwrap();
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].entry.phase.as_str(), "waiting");
+    fixture.sessions().queue_leave(&queued_session.id).unwrap();
+    let restored = fs::read(fixture.registry(&repo_id)).unwrap();
+    let value: Value = serde_json::from_slice(&restored).unwrap();
+    assert_eq!(value["schema"], 1);
+    assert!(value.get("queue").is_none());
+    let mut corrupt = value.clone();
+    corrupt["queue"] = Value::Array(vec![]);
+    fs::write(
+        fixture.registry(&repo_id),
+        serde_json::to_vec(&corrupt).unwrap(),
+    )
+    .unwrap();
+    let error = fixture
+        .sessions()
+        .queue_ls(&xqua_session::QueueFilter::default())
+        .unwrap_err();
+    assert_eq!(error.code, "lease.registry_corrupt");
+}
+
+#[test]
+fn registry_empty_schema2_and_bad_eject_reason_are_corrupt() {
+    let fixture = Fixture::new("registry-corrupt");
+    setup_workspace(&fixture);
+    let holder = create(&fixture, "holder", "default");
+    let repo_id = holder.repos[0].repo_id.clone();
+    fs::create_dir_all(fixture.leases_dir()).unwrap();
+    let empty = serde_json::json!({
+        "schema": 2,
+        "repo_id": repo_id,
+        "epoch": 0,
+        "leases": [],
+        "queue": [],
+        "landing": []
+    });
+    fs::write(
+        fixture.registry(&repo_id),
+        serde_json::to_vec(&empty).unwrap(),
+    )
+    .unwrap();
+    let error = fixture
+        .sessions()
+        .queue_ls(&xqua_session::QueueFilter::default())
+        .unwrap_err();
+    assert_eq!(error.code, "lease.registry_corrupt");
+    let bad = serde_json::json!({
+        "schema": 2,
+        "repo_id": repo_id,
+        "epoch": 1,
+        "leases": [],
+        "queue": [{
+            "session_id": holder.id,
+            "slug": holder.slug,
+            "namespace": "default",
+            "pin": "main",
+            "seq": 1,
+            "phase": "ejected",
+            "reason": "Nope"
+        }],
+        "landing": []
+    });
+    fs::write(
+        fixture.registry(&repo_id),
+        serde_json::to_vec(&bad).unwrap(),
+    )
+    .unwrap();
+    let error = fixture
+        .sessions()
+        .queue_ls(&xqua_session::QueueFilter::default())
+        .unwrap_err();
+    assert_eq!(error.code, "lease.registry_corrupt");
 }

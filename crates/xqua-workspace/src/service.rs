@@ -327,6 +327,7 @@ fn parse_workspace_bytes(bytes: &[u8], root: &Path) -> Result<Workspace> {
         js: config.js,
         python: config.python,
         go: config.go,
+        queue_approvals: config.queue_approvals,
     })
 }
 

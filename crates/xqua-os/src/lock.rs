@@ -50,6 +50,12 @@ pub fn rank_floor(floor: u8) -> RankFloor {
     RankFloor { previous }
 }
 
+/// Ranks held by this thread, in acquisition order. Unranked locks never
+/// appear. Test and debug-assert use only.
+pub fn held_ranks() -> Vec<u8> {
+    HELD_RANKS.with(|held| held.borrow().iter().map(|&(rank, _)| rank).collect())
+}
+
 impl RankFloor {
     /// Every rank this thread took since the floor was set, ascending.
     pub fn taken(&self) -> Vec<u8> {
