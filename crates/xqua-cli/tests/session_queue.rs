@@ -42,6 +42,7 @@ fn xqua(home: &Path, cwd: &Path, args: &[&str]) -> Output {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
         .env_remove("XQUA_NO_DAEMON")
         .env_remove("XQUA_IN_ACTION")
         .env_remove("XQUA_ACTION_KEY")
