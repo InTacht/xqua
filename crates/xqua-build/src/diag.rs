@@ -614,37 +614,146 @@ pub enum PyTestRunner {
     Unittest,
 }
 
-fn normalize_js_diag_path(ws_root: &Path, raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+/// Normalize a tool-reported path to a worktree-relative POSIX path.
+///
+/// `shadow_root` is stripped before `ws_root` because the shadow workspace lives
+/// under the xqua home, which may itself sit inside the worktree.
+fn normalize_js_diag_path(ws_root: &Path, shadow_root: Option<&Path>, raw: &str) -> String {
+    let unwrapped = strip_file_url(raw.trim());
+    if unwrapped.is_empty() {
         return String::new();
     }
-    let posix = trimmed.replace('\\', "/");
-    let ws_posix = ws_root.to_string_lossy().replace('\\', "/");
-    let ws_trimmed = ws_posix.trim_end_matches('/');
-
-    let cleaned = lexical_clean_posix(&posix);
-    if !ws_trimmed.is_empty()
-        && let Some(rest) = strip_prefix_dir(&cleaned, ws_trimmed)
-    {
-        return if rest.is_empty() {
-            ".".to_string()
-        } else {
-            rest.to_string()
-        };
-    }
-    if let Ok(canon_ws) = std::fs::canonicalize(ws_root) {
-        let canon_posix = canon_ws.to_string_lossy().replace('\\', "/");
-        let canon_trimmed = canon_posix.trim_end_matches('/');
-        if let Some(rest) = strip_prefix_dir(&cleaned, canon_trimmed) {
-            return if rest.is_empty() {
-                ".".to_string()
-            } else {
-                rest.to_string()
-            };
+    let cleaned = lexical_clean_posix(&unwrapped.replace('\\', "/"));
+    for root in shadow_root.into_iter().chain(std::iter::once(ws_root)) {
+        if let Some(rel) = strip_root_dir(&cleaned, root) {
+            return rel;
         }
     }
     cleaned
+}
+
+fn strip_root_dir(cleaned: &str, root: &Path) -> Option<String> {
+    let rel_or_dot = |rest: &str| {
+        if rest.is_empty() {
+            ".".to_string()
+        } else {
+            rest.to_string()
+        }
+    };
+    let posix = root.to_string_lossy().replace('\\', "/");
+    let trimmed = posix.trim_end_matches('/');
+    if !trimmed.is_empty()
+        && let Some(rest) = strip_prefix_dir(cleaned, trimmed)
+    {
+        return Some(rel_or_dot(rest));
+    }
+    let canon = std::fs::canonicalize(root).ok()?;
+    let canon_posix = canon.to_string_lossy().replace('\\', "/");
+    strip_prefix_dir(cleaned, canon_posix.trim_end_matches('/')).map(rel_or_dot)
+}
+
+/// Strip a `file://` URL scheme (Deno, Node ESM stacks) and percent-decode it.
+fn strip_file_url(raw: &str) -> String {
+    let Some(rest) = raw.strip_prefix("file://") else {
+        return raw.to_string();
+    };
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    let bytes = rest.as_bytes();
+    let rest = if bytes.len() >= 3 && bytes[0] == b'/' && has_drive_prefix(&rest[1..]) {
+        &rest[1..]
+    } else {
+        rest
+    };
+    percent_decode(rest).unwrap_or_else(|| rest.to_string())
+}
+
+fn percent_decode(text: &str) -> Option<String> {
+    if !text.contains('%') {
+        return Some(text.to_string());
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = text.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn has_drive_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Parse a worktree-relative [`DiagnosticSpan`] from a test failure `panic_location`
+/// (`path:line:col` or `path:line`, optionally a `file://` URL or a parenthesized
+/// stack frame), stripping `shadow_root` (e.g. `<home>/build/js/dirs/<key>/ws`) and
+/// `workspace_root` prefixes.
+///
+/// Returns `None` for NUL bytes, a missing or zero line, or a path that escapes
+/// `workspace_root` (`..` or an absolute path outside both roots).
+pub fn span_from_failure_location(
+    workspace_root: &Path,
+    shadow_root: Option<&Path>,
+    raw_location: &str,
+) -> Option<DiagnosticSpan> {
+    if raw_location.contains('\0') {
+        return None;
+    }
+    let mut raw = raw_location.trim();
+    if raw.ends_with(')')
+        && let Some(open) = raw.rfind('(')
+    {
+        raw = &raw[open + 1..raw.len() - 1];
+    }
+    let raw = raw
+        .trim()
+        .trim_start_matches("at ")
+        .trim_matches(['\'', '"']);
+    let (path, line, col) = split_failure_location(raw)?;
+    if line == 0 {
+        return None;
+    }
+    let file = normalize_js_diag_path(workspace_root, shadow_root, path);
+    if file.is_empty()
+        || file == "."
+        || file == ".."
+        || file.starts_with('/')
+        || file.starts_with("../")
+        || has_drive_prefix(&file)
+    {
+        return None;
+    }
+    Some(DiagnosticSpan {
+        file,
+        line_start: line,
+        col_start: col,
+        line_end: line,
+        col_end: col,
+        label: None,
+    })
+}
+
+fn split_failure_location(raw: &str) -> Option<(&str, u32, u32)> {
+    let (head, last) = raw.rsplit_once(':')?;
+    let last: u32 = last.trim().parse().ok()?;
+    if let Some((path, mid)) = head.rsplit_once(':')
+        && let Ok(line) = mid.trim().parse::<u32>()
+        && !path.is_empty()
+    {
+        return Some((path, line, last.max(1)));
+    }
+    if head.is_empty() {
+        return None;
+    }
+    Some((head, last, 1))
 }
 
 fn strip_prefix_dir<'a>(path: &'a str, base: &str) -> Option<&'a str> {
@@ -685,6 +794,16 @@ fn lexical_clean_posix(posix: &str) -> String {
 /// Parse `tsc` / `tsgo` `--pretty false` diagnostics into [`DiagnosticSummary`] items
 /// ready for [`compress_diagnostics`].
 pub fn parse_tsc_diagnostics(output: &str, workspace_root: &Path) -> Vec<DiagnosticSummary> {
+    parse_tsc_diagnostics_with_shadow(output, workspace_root, None)
+}
+
+/// [`parse_tsc_diagnostics`] for a tool run whose cwd is the shadow workspace
+/// `shadow_root`; shadow paths normalize to worktree-relative paths.
+pub fn parse_tsc_diagnostics_with_shadow(
+    output: &str,
+    workspace_root: &Path,
+    shadow_root: Option<&Path>,
+) -> Vec<DiagnosticSummary> {
     let clean = strip_ansi_escapes(output);
     let mut out: Vec<DiagnosticSummary> = Vec::new();
 
@@ -701,14 +820,18 @@ pub fn parse_tsc_diagnostics(output: &str, workspace_root: &Path) -> Vec<Diagnos
             continue;
         }
 
-        if let Some(diag) = parse_tsc_header_line(line, workspace_root) {
+        if let Some(diag) = parse_tsc_header_line(line, workspace_root, shadow_root) {
             out.push(diag);
         }
     }
     out
 }
 
-fn parse_tsc_header_line(line: &str, workspace_root: &Path) -> Option<DiagnosticSummary> {
+fn parse_tsc_header_line(
+    line: &str,
+    workspace_root: &Path,
+    shadow_root: Option<&Path>,
+) -> Option<DiagnosticSummary> {
     if let Some((loc_part, msg_part)) = line.split_once("): ")
         && let Some((file_part, coords_part)) = loc_part.rsplit_once('(')
         && let Some((line_str, col_str)) = coords_part.split_once(',')
@@ -718,7 +841,7 @@ fn parse_tsc_header_line(line: &str, workspace_root: &Path) -> Option<Diagnostic
         )
     {
         let (level, code, msg) = parse_tsc_severity_code_msg(msg_part.trim())?;
-        let file = normalize_js_diag_path(workspace_root, file_part);
+        let file = normalize_js_diag_path(workspace_root, shadow_root, file_part);
         return Some(DiagnosticSummary {
             level,
             code,
@@ -784,36 +907,251 @@ fn parse_tsc_severity_code_msg(text: &str) -> Option<(DiagnosticLevel, Option<St
     }
 }
 
+/// Coordinate system of a parsed linter fix edit before file-byte validation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RawEditRange {
+    /// Zero-based UTF-8 byte offsets `[byte_start, byte_end)` into the file.
+    ByteSpan { byte_start: usize, byte_end: usize },
+    /// One-based `(row, col)` Unicode scalar offsets `[start, end)` as emitted by
+    /// `ruff`. A missing tool coordinate is carried as `0`, which never resolves,
+    /// so the consumer counts it as an invalid span instead of dropping it.
+    OneBasedChar {
+        row_start: u32,
+        col_start: u32,
+        row_end: u32,
+        col_end: u32,
+    },
+}
+
+/// One unvalidated replacement targeting a worktree-relative file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawFixEdit {
+    pub file: String,
+    pub range: RawEditRange,
+    pub replacement: String,
+}
+
+/// One safe linter fix; its edits apply together or not at all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawFixCandidate {
+    pub code: Option<String>,
+    pub message: String,
+    pub edits: Vec<RawFixEdit>,
+}
+
+/// Lint diagnostics plus safe fix candidates parsed from one tool run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedLintOutput {
+    pub diagnostics: Vec<DiagnosticSummary>,
+    pub fix_candidates: Vec<RawFixCandidate>,
+    /// Diagnostics that advertise a fix (Biome `fixable` tag, or a fix object
+    /// without usable inline spans) but carry no extractable edits. These can
+    /// only be recovered by a read-only-worktree tool-write staging pass.
+    pub fixable_without_edits: usize,
+}
+
 /// Parse JSON output from `oxlint`, `biome`, or `eslint` into [`DiagnosticSummary`] items.
 pub fn parse_js_lint_json(
     tool: JsLintTool,
     stdout: &str,
     workspace_root: &Path,
 ) -> Result<Vec<DiagnosticSummary>> {
+    parse_js_lint_json_with_fixes(tool, stdout, workspace_root, None).map(|out| out.diagnostics)
+}
+
+/// Parse `oxlint --format json`, `biome lint --reporter json`, or `eslint` JSON
+/// into diagnostics plus safe inline fix candidates. Paths under `shadow_root`
+/// (the linter cwd) or `workspace_root` normalize to worktree-relative POSIX
+/// paths. `eslint` never yields candidates.
+pub fn parse_js_lint_json_with_fixes(
+    tool: JsLintTool,
+    stdout: &str,
+    workspace_root: &Path,
+    shadow_root: Option<&Path>,
+) -> Result<ParsedLintOutput> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ParsedLintOutput::default());
     }
     let val: Value = serde_json::from_str(trimmed).map_err(|e| {
         Error::operational("js.diag_parse", format!("invalid lint JSON output: {e}"))
     })?;
+    let roots = (workspace_root, shadow_root);
+    Ok(match tool {
+        JsLintTool::Oxlint => parse_oxlint_value(&val, roots),
+        JsLintTool::Biome => parse_biome_value(&val, roots),
+        JsLintTool::Eslint => ParsedLintOutput {
+            diagnostics: parse_eslint_value(&val, roots),
+            ..ParsedLintOutput::default()
+        },
+    })
+}
 
-    match tool {
-        JsLintTool::Oxlint => Ok(parse_oxlint_value(&val, workspace_root)),
-        JsLintTool::Biome => Ok(parse_biome_value(&val, workspace_root)),
-        JsLintTool::Eslint => Ok(parse_eslint_value(&val, workspace_root)),
+/// Outcome of inspecting one diagnostic's fix payload.
+enum LintFix {
+    Absent,
+    /// A fix exists but its applicability is not safe; carries the tool label.
+    Gated(String),
+    NoEdits,
+    Candidates(Vec<RawFixCandidate>),
+}
+
+impl LintFix {
+    fn record(self, diag: &mut DiagnosticSummary, out: &mut ParsedLintOutput) {
+        match self {
+            Self::Absent => {}
+            Self::Gated(applicability) => diag.fix_applicability = Some(applicability),
+            Self::NoEdits => out.fixable_without_edits += 1,
+            Self::Candidates(candidates) => {
+                diag.fix_applicability = Some("machine_applicable".to_string());
+                out.fix_candidates.extend(candidates);
+            }
+        }
     }
 }
 
-fn parse_oxlint_value(val: &Value, workspace_root: &Path) -> Vec<DiagnosticSummary> {
+fn json_replacement<'a>(obj: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| obj.get(*key).and_then(Value::as_str))
+}
+
+fn json_usize(value: Option<&Value>) -> Option<usize> {
+    usize::try_from(value?.as_u64()?).ok()
+}
+
+fn oxlint_fix(
+    obj: &serde_json::Map<String, Value>,
+    file: &str,
+    code: Option<&String>,
+    message: &str,
+) -> LintFix {
+    let fixes: Vec<&serde_json::Map<String, Value>> = match (obj.get("fix"), obj.get("fixes")) {
+        (Some(Value::Object(fix)), _) => vec![fix],
+        (_, Some(Value::Array(list))) => list.iter().filter_map(Value::as_object).collect(),
+        _ => return LintFix::Absent,
+    };
+    if fixes.is_empty() {
+        return LintFix::Absent;
+    }
+    if file.is_empty() {
+        return LintFix::NoEdits;
+    }
+    let mut candidates = Vec::with_capacity(fixes.len());
+    for fix in fixes {
+        if let Some(applicability) = fix.get("applicability").and_then(Value::as_str)
+            && !matches!(applicability, "safe" | "machine_applicable" | "always")
+        {
+            return LintFix::Gated(applicability.to_string());
+        }
+        let parts: Vec<&serde_json::Map<String, Value>> =
+            match fix.get("edits").and_then(Value::as_array) {
+                Some(list) => list.iter().filter_map(Value::as_object).collect(),
+                None => vec![fix],
+            };
+        let mut edits = Vec::with_capacity(parts.len());
+        for part in parts {
+            let Some(span) = part.get("span").and_then(Value::as_object) else {
+                return LintFix::NoEdits;
+            };
+            let (Some(byte_start), Some(length), Some(replacement)) = (
+                json_usize(span.get("offset")),
+                json_usize(span.get("length")).or(Some(0)),
+                json_replacement(part, &["content", "replacement"]),
+            ) else {
+                return LintFix::NoEdits;
+            };
+            let Some(byte_end) = byte_start.checked_add(length) else {
+                return LintFix::NoEdits;
+            };
+            edits.push(RawFixEdit {
+                file: file.to_string(),
+                range: RawEditRange::ByteSpan {
+                    byte_start,
+                    byte_end,
+                },
+                replacement: replacement.to_string(),
+            });
+        }
+        if edits.is_empty() {
+            return LintFix::NoEdits;
+        }
+        candidates.push(RawFixCandidate {
+            code: code.cloned(),
+            message: json_str(fix, &["message"]).unwrap_or(message).to_string(),
+            edits,
+        });
+    }
+    LintFix::Candidates(candidates)
+}
+
+fn biome_fix(
+    obj: &serde_json::Map<String, Value>,
+    file: &str,
+    code: Option<&String>,
+    message: &str,
+) -> LintFix {
+    let tagged_fixable = match obj.get("tags") {
+        Some(Value::Array(tags)) => tags.iter().any(|t| t.as_str() == Some("fixable")),
+        Some(Value::Object(tags)) => tags.get("fixable").and_then(Value::as_bool) == Some(true),
+        _ => false,
+    };
+    let Some(fix) = obj.get("fix").and_then(Value::as_object) else {
+        return if tagged_fixable {
+            LintFix::NoEdits
+        } else {
+            LintFix::Absent
+        };
+    };
+    match fix.get("applicability").and_then(Value::as_str) {
+        Some("safe" | "always" | "machine_applicable") => {}
+        Some(other) if !other.is_empty() => return LintFix::Gated(other.to_string()),
+        _ => return LintFix::NoEdits,
+    }
+    let Some(parts) = fix.get("edits").and_then(Value::as_array) else {
+        return LintFix::NoEdits;
+    };
+    if parts.is_empty() || file.is_empty() {
+        return LintFix::NoEdits;
+    }
+    let mut edits = Vec::with_capacity(parts.len());
+    for part in parts {
+        let Some(part) = part.as_object() else {
+            return LintFix::NoEdits;
+        };
+        let span = part.get("span").and_then(Value::as_array);
+        let (Some(byte_start), Some(byte_end), Some(replacement)) = (
+            json_usize(span.and_then(|s| s.first())),
+            json_usize(span.and_then(|s| s.get(1))),
+            json_replacement(part, &["content", "replacement"]),
+        ) else {
+            return LintFix::NoEdits;
+        };
+        edits.push(RawFixEdit {
+            file: file.to_string(),
+            range: RawEditRange::ByteSpan {
+                byte_start,
+                byte_end,
+            },
+            replacement: replacement.to_string(),
+        });
+    }
+    LintFix::Candidates(vec![RawFixCandidate {
+        code: code.cloned(),
+        message: json_str(fix, &["message"]).unwrap_or(message).to_string(),
+        edits,
+    }])
+}
+
+fn parse_oxlint_value(val: &Value, roots: (&Path, Option<&Path>)) -> ParsedLintOutput {
+    let (workspace_root, shadow_root) = roots;
+    let mut out = ParsedLintOutput::default();
     let arr = if let Some(items) = val.get("diagnostics").and_then(Value::as_array) {
         items
     } else if let Some(items) = val.as_array() {
         items
     } else {
-        return Vec::new();
+        return out;
     };
-    let mut out = Vec::new();
     for item in arr {
         let Some(obj) = item.as_object() else {
             continue;
@@ -853,23 +1191,25 @@ fn parse_oxlint_value(val: &Value, workspace_root: &Path) -> Vec<DiagnosticSumma
             .and_then(|s| s.get("column"))
             .and_then(Value::as_u64)
             .map_or(1, |v| v as u32);
-        let primary_span = if raw_file.is_empty() {
-            None
+        let file = if raw_file.is_empty() {
+            String::new()
         } else {
-            Some(DiagnosticSpan {
-                file: normalize_js_diag_path(workspace_root, raw_file),
-                line_start,
-                col_start,
-                line_end: line_start,
-                col_end: col_start,
-                label: first_label
-                    .and_then(|l| l.get("message"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
-            })
+            normalize_js_diag_path(workspace_root, shadow_root, raw_file)
         };
-        out.push(DiagnosticSummary {
+        let fix = oxlint_fix(obj, &file, code.as_ref(), &message);
+        let primary_span = (!file.is_empty()).then(|| DiagnosticSpan {
+            file,
+            line_start,
+            col_start,
+            line_end: line_start,
+            col_end: col_start,
+            label: first_label
+                .and_then(|l| l.get("message"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        });
+        let mut diag = DiagnosticSummary {
             level,
             code,
             primary_span,
@@ -880,20 +1220,23 @@ fn parse_oxlint_value(val: &Value, workspace_root: &Path) -> Vec<DiagnosticSumma
             duplicate_count: 1,
             unit: None,
             test_diff: None,
-        });
+        };
+        fix.record(&mut diag, &mut out);
+        out.diagnostics.push(diag);
     }
     out
 }
 
-fn parse_biome_value(val: &Value, workspace_root: &Path) -> Vec<DiagnosticSummary> {
+fn parse_biome_value(val: &Value, roots: (&Path, Option<&Path>)) -> ParsedLintOutput {
+    let (workspace_root, shadow_root) = roots;
+    let mut out = ParsedLintOutput::default();
     let arr = if let Some(items) = val.get("diagnostics").and_then(Value::as_array) {
         items
     } else if let Some(items) = val.as_array() {
         items
     } else {
-        return Vec::new();
+        return out;
     };
-    let mut out = Vec::new();
     for item in arr {
         let Some(obj) = item.as_object() else {
             continue;
@@ -929,19 +1272,21 @@ fn parse_biome_value(val: &Value, workspace_root: &Path) -> Vec<DiagnosticSummar
                 Some((ls, cs, le, ce))
             })
             .unwrap_or((1, 1, 1, 1));
-        let primary_span = if raw_file.is_empty() {
-            None
+        let file = if raw_file.is_empty() {
+            String::new()
         } else {
-            Some(DiagnosticSpan {
-                file: normalize_js_diag_path(workspace_root, raw_file),
-                line_start,
-                col_start,
-                line_end,
-                col_end,
-                label: None,
-            })
+            normalize_js_diag_path(workspace_root, shadow_root, raw_file)
         };
-        out.push(DiagnosticSummary {
+        let fix = biome_fix(obj, &file, code.as_ref(), &message);
+        let primary_span = (!file.is_empty()).then_some(DiagnosticSpan {
+            file,
+            line_start,
+            col_start,
+            line_end,
+            col_end,
+            label: None,
+        });
+        let mut diag = DiagnosticSummary {
             level,
             code,
             primary_span,
@@ -952,7 +1297,9 @@ fn parse_biome_value(val: &Value, workspace_root: &Path) -> Vec<DiagnosticSummar
             duplicate_count: 1,
             unit: None,
             test_diff: None,
-        });
+        };
+        fix.record(&mut diag, &mut out);
+        out.diagnostics.push(diag);
     }
     out
 }
@@ -996,7 +1343,8 @@ fn byte_offset_to_line_col(src: &str, offset: usize) -> (u32, u32) {
     (line, col)
 }
 
-fn parse_eslint_value(val: &Value, workspace_root: &Path) -> Vec<DiagnosticSummary> {
+fn parse_eslint_value(val: &Value, roots: (&Path, Option<&Path>)) -> Vec<DiagnosticSummary> {
+    let (workspace_root, shadow_root) = roots;
     let Some(files) = val.as_array() else {
         return Vec::new();
     };
@@ -1009,7 +1357,7 @@ fn parse_eslint_value(val: &Value, workspace_root: &Path) -> Vec<DiagnosticSumma
             .get("filePath")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let norm_file = normalize_js_diag_path(workspace_root, raw_file);
+        let norm_file = normalize_js_diag_path(workspace_root, shadow_root, raw_file);
         let Some(messages) = file_obj.get("messages").and_then(Value::as_array) else {
             continue;
         };
@@ -1438,9 +1786,19 @@ fn parse_deno_test_failures(stdout: &str, stderr: &str) -> Vec<TestFailureDiff> 
 ///
 /// A `safe` fix is reported as `machine_applicable`.
 pub fn parse_ruff_json(stdout: &str, workspace_root: &Path) -> Result<Vec<DiagnosticSummary>> {
+    parse_ruff_json_with_fixes(stdout, workspace_root).map(|out| out.diagnostics)
+}
+
+/// Parse `ruff check --output-format json` into diagnostics plus one
+/// [`RawFixCandidate`] per `safe` fix. Edits keep Ruff's one-based
+/// `(row, column)` codepoint coordinates verbatim (including the EOF position
+/// `(last_row + 1, 1)`); byte conversion and validation belong to the consumer.
+/// `unsafe` and `display` fixes never become candidates.
+pub fn parse_ruff_json_with_fixes(stdout: &str, workspace_root: &Path) -> Result<ParsedLintOutput> {
+    let mut out = ParsedLintOutput::default();
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
-        return Ok(Vec::new());
+        return Ok(out);
     }
     let val: Value = serde_json::from_str(trimmed).map_err(|err| {
         Error::operational("py.diag_parse", format!("invalid ruff JSON output: {err}"))
@@ -1450,9 +1808,8 @@ pub fn parse_ruff_json(stdout: &str, workspace_root: &Path) -> Result<Vec<Diagno
     } else if let Some(list) = val.get("diagnostics").and_then(Value::as_array) {
         list
     } else {
-        return Ok(Vec::new());
+        return Ok(out);
     };
-    let mut out = Vec::new();
     for item in items {
         let Some(obj) = item.as_object() else {
             continue;
@@ -1483,20 +1840,24 @@ pub fn parse_ruff_json(stdout: &str, workspace_root: &Path) -> Result<Vec<Diagno
         let (line_start, col_start) = json_row_col(obj, "location").unwrap_or((1, 1));
         let (line_end, col_end) =
             json_row_col(obj, "end_location").unwrap_or((line_start, col_start));
-        let primary_span = if raw_file.is_empty() {
-            None
+        let file = if raw_file.is_empty() {
+            String::new()
         } else {
-            Some(DiagnosticSpan {
-                file: normalize_js_diag_path(workspace_root, raw_file),
-                line_start,
-                col_start,
-                line_end,
-                col_end,
-                label: None,
-            })
+            normalize_js_diag_path(workspace_root, None, raw_file)
         };
+        if let Some(candidate) = ruff_candidate(obj, &file, code.as_ref(), &message) {
+            out.fix_candidates.push(candidate);
+        }
+        let primary_span = (!file.is_empty()).then_some(DiagnosticSpan {
+            file,
+            line_start,
+            col_start,
+            line_end,
+            col_end,
+            label: None,
+        });
         let (fix_applicability, suggested_replacement) = ruff_fix(obj);
-        out.push(DiagnosticSummary {
+        out.diagnostics.push(DiagnosticSummary {
             level,
             code,
             primary_span,
@@ -1510,6 +1871,54 @@ pub fn parse_ruff_json(stdout: &str, workspace_root: &Path) -> Result<Vec<Diagno
         });
     }
     Ok(out)
+}
+
+fn ruff_candidate(
+    obj: &serde_json::Map<String, Value>,
+    file: &str,
+    code: Option<&String>,
+    message: &str,
+) -> Option<RawFixCandidate> {
+    let fix = obj.get("fix")?.as_object()?;
+    if !matches!(
+        fix.get("applicability").and_then(Value::as_str),
+        Some("safe" | "machine_applicable")
+    ) || file.is_empty()
+    {
+        return None;
+    }
+    let edits: Vec<RawFixEdit> = fix
+        .get("edits")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_object)
+        .map(|edit| {
+            let (row_start, col_start) = json_row_col(edit, "location").unwrap_or((0, 0));
+            let (row_end, col_end) = json_row_col(edit, "end_location").unwrap_or((0, 0));
+            RawFixEdit {
+                file: file.to_string(),
+                range: RawEditRange::OneBasedChar {
+                    row_start,
+                    col_start,
+                    row_end,
+                    col_end,
+                },
+                replacement: edit
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            }
+        })
+        .collect();
+    if edits.is_empty() {
+        return None;
+    }
+    Some(RawFixCandidate {
+        code: code.cloned(),
+        message: json_str(fix, &["message"]).unwrap_or(message).to_string(),
+        edits,
+    })
 }
 
 fn json_row_col(obj: &serde_json::Map<String, Value>, key: &str) -> Option<(u32, u32)> {
@@ -1590,7 +1999,7 @@ pub fn parse_pyright_json(stdout: &str, workspace_root: &Path) -> Result<Vec<Dia
             None
         } else {
             Some(DiagnosticSpan {
-                file: normalize_js_diag_path(workspace_root, raw_file),
+                file: normalize_js_diag_path(workspace_root, None, raw_file),
                 line_start,
                 col_start,
                 line_end,
@@ -1840,7 +2249,7 @@ fn py_text_diag(
     workspace_root: &Path,
 ) -> DiagnosticSummary {
     let primary_span = loc.map(|(file, line_no, col)| DiagnosticSpan {
-        file: normalize_js_diag_path(workspace_root, &file),
+        file: normalize_js_diag_path(workspace_root, None, &file),
         line_start: line_no,
         col_start: col,
         line_end: line_no,
@@ -2376,7 +2785,7 @@ fn parse_go_text_diagnostic(line: &str, workspace_root: &Path) -> Option<Diagnos
         level,
         code,
         primary_span: Some(DiagnosticSpan {
-            file: normalize_js_diag_path(workspace_root, &file),
+            file: normalize_js_diag_path(workspace_root, None, &file),
             line_start: line_no,
             col_start: col,
             line_end: line_no,
@@ -2570,7 +2979,7 @@ fn span_from_point(
         .unwrap_or(col_start)
         .max(1);
     Some(DiagnosticSpan {
-        file: normalize_js_diag_path(workspace_root, file),
+        file: normalize_js_diag_path(workspace_root, None, file),
         line_start,
         col_start,
         line_end,
@@ -2587,7 +2996,7 @@ fn span_from_posn(posn: &str, workspace_root: &Path) -> Option<DiagnosticSpan> {
     let line_no = line_no.max(1);
     let col = col.max(1);
     Some(DiagnosticSpan {
-        file: normalize_js_diag_path(workspace_root, &file),
+        file: normalize_js_diag_path(workspace_root, None, &file),
         line_start: line_no,
         col_start: col,
         line_end: line_no,
@@ -3813,5 +4222,262 @@ AssertionError: 'a' != 'b'
             parse_go_test_json("{", "").expect_err("bad test json").code,
             "go.diag_parse"
         );
+    }
+
+    fn span_of(ws: &Path, shadow: Option<&Path>, raw: &str) -> Option<(String, u32, u32)> {
+        span_from_failure_location(ws, shadow, raw).map(|s| (s.file, s.line_start, s.col_start))
+    }
+
+    #[test]
+    fn test_span_from_failure_location_strips_roots_and_rejects_escapes() {
+        let ws = Path::new("/ws");
+        let shadow = Path::new("/home/u/.xqua/build/js/dirs/abc/ws");
+        let hit = |file: &str, line, col| Some((file.to_string(), line, col));
+
+        assert_eq!(
+            span_of(ws, None, "/ws/test/add.test.mjs:4:3"),
+            hit("test/add.test.mjs", 4, 3)
+        );
+        assert_eq!(
+            span_of(
+                ws,
+                Some(shadow),
+                "/home/u/.xqua/build/js/dirs/abc/ws/test/a.test.ts:9:5"
+            ),
+            hit("test/a.test.ts", 9, 5)
+        );
+        assert_eq!(
+            span_of(
+                ws,
+                Some(shadow),
+                "file:///home/u/.xqua/build/js/dirs/abc/ws/my%20dir/a.ts:3"
+            ),
+            hit("my dir/a.ts", 3, 1)
+        );
+        assert_eq!(
+            span_of(ws, None, "./math_test.ts:3:6"),
+            hit("math_test.ts", 3, 6)
+        );
+        assert_eq!(span_of(ws, None, "pkg/mod.py:12"), hit("pkg/mod.py", 12, 1));
+        assert_eq!(
+            span_of(ws, None, "at Object.<anonymous> (/ws/src/x.js:7:11)"),
+            hit("src/x.js", 7, 11)
+        );
+        assert_eq!(
+            span_of(ws, None, "  at /ws/b.test.ts:5:3"),
+            hit("b.test.ts", 5, 3)
+        );
+        assert_eq!(
+            span_of(ws, None, "'src/lib.rs:8:1'"),
+            hit("src/lib.rs", 8, 1)
+        );
+
+        for bad in [
+            "../outside.rs:1:1",
+            "src/../../outside.rs:1",
+            "/etc/passwd:1:1",
+            "C:/Windows/x.ts:3:4",
+            "src/a.rs:0:1",
+            "src/a.rs",
+            ":12",
+            "/ws:3",
+            "src/a\0.rs:1:1",
+        ] {
+            assert_eq!(span_of(ws, Some(shadow), bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn test_tsc_shadow_paths_normalize_to_worktree() {
+        let ws = Path::new("/ws");
+        let shadow = Path::new("/ws/.xqua/build/js/dirs/k/ws");
+        let out = "/ws/.xqua/build/js/dirs/k/ws/src/a.ts(3,7): error TS2322: Type mismatch.\n";
+        let diags = parse_tsc_diagnostics_with_shadow(out, ws, Some(shadow));
+        assert_eq!(diags[0].primary_span.as_ref().unwrap().file, "src/a.ts");
+        let legacy = parse_tsc_diagnostics(out, ws);
+        assert_eq!(
+            legacy[0].primary_span.as_ref().unwrap().file,
+            ".xqua/build/js/dirs/k/ws/src/a.ts"
+        );
+    }
+
+    fn byte_edit(file: &str, byte_start: usize, byte_end: usize, text: &str) -> RawFixEdit {
+        RawFixEdit {
+            file: file.to_string(),
+            range: RawEditRange::ByteSpan {
+                byte_start,
+                byte_end,
+            },
+            replacement: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn test_oxlint_and_biome_fix_extraction_and_shadow_strip() {
+        let ws = Path::new("/ws");
+        let shadow = Path::new("/sh/ws");
+        let oxlint = r#"{"diagnostics":[
+  {"message":"debugger","code":"eslint(no-debugger)","severity":"error","filename":"/sh/ws/src/a.ts",
+   "labels":[{"span":{"offset":10,"length":9,"line":2,"column":1}}],
+   "fix":{"span":{"offset":10,"length":9},"content":""}},
+  {"message":"multi","code":"m","severity":"warning","filename":"src/b.ts",
+   "fix":{"applicability":"safe","message":"rewrite","edits":[
+     {"span":{"offset":0,"length":1},"content":"x"},{"span":{"offset":4,"length":0},"content":";"}]}},
+  {"message":"risky","code":"r","severity":"error","filename":"src/c.ts",
+   "fix":{"applicability":"dangerous","span":{"offset":0,"length":1},"content":""}},
+  {"message":"no span","code":"n","severity":"error","filename":"src/d.ts","fix":{"content":""}},
+  {"message":"plain","code":"p","severity":"error","filename":"src/e.ts"}
+]}"#;
+        let out =
+            parse_js_lint_json_with_fixes(JsLintTool::Oxlint, oxlint, ws, Some(shadow)).unwrap();
+        assert_eq!(out.diagnostics.len(), 5);
+        assert_eq!(
+            out.diagnostics[0].primary_span.as_ref().unwrap().file,
+            "src/a.ts"
+        );
+        let apps: Vec<Option<&str>> = out
+            .diagnostics
+            .iter()
+            .map(|d| d.fix_applicability.as_deref())
+            .collect();
+        assert_eq!(
+            apps,
+            [
+                Some("machine_applicable"),
+                Some("machine_applicable"),
+                Some("dangerous"),
+                None,
+                None
+            ]
+        );
+        assert_eq!(out.fixable_without_edits, 1);
+        assert_eq!(
+            out.fix_candidates,
+            [
+                RawFixCandidate {
+                    code: Some("eslint(no-debugger)".to_string()),
+                    message: "debugger".to_string(),
+                    edits: vec![byte_edit("src/a.ts", 10, 19, "")],
+                },
+                RawFixCandidate {
+                    code: Some("m".to_string()),
+                    message: "rewrite".to_string(),
+                    edits: vec![
+                        byte_edit("src/b.ts", 0, 1, "x"),
+                        byte_edit("src/b.ts", 4, 4, ";")
+                    ],
+                },
+            ]
+        );
+        assert_eq!(
+            compress_diagnostics(out.diagnostics).machine_applicable_fixes,
+            2
+        );
+
+        let biome = r#"{"diagnostics":[
+  {"category":"lint/style/useConst","severity":"error","description":"use const",
+   "location":{"path":{"file":"/sh/ws/src/a.ts"},"span":[0,3],"sourceCode":"let x = 1;"},
+   "fix":{"applicability":"safe","edits":[{"span":[0,3],"content":"const"}]}},
+  {"category":"lint/x","severity":"error","description":"unsafe one",
+   "location":{"path":{"file":"src/b.ts"}},
+   "fix":{"applicability":"unsafe","edits":[{"span":[0,1],"content":""}]}},
+  {"category":"lint/y","severity":"warning","description":"tagged",
+   "location":{"path":{"file":"src/c.ts"}},"tags":["fixable"]}
+]}"#;
+        let out =
+            parse_js_lint_json_with_fixes(JsLintTool::Biome, biome, ws, Some(shadow)).unwrap();
+        assert_eq!(
+            out.diagnostics[0].primary_span.as_ref().unwrap().file,
+            "src/a.ts"
+        );
+        assert_eq!(
+            out.diagnostics[1].fix_applicability.as_deref(),
+            Some("unsafe")
+        );
+        assert_eq!(out.fixable_without_edits, 1);
+        assert_eq!(out.fix_candidates.len(), 1);
+        assert_eq!(
+            out.fix_candidates[0].edits,
+            [byte_edit("src/a.ts", 0, 3, "const")]
+        );
+
+        let eslint = r#"[{"filePath":"/sh/ws/src/a.js","messages":[{"severity":2,"message":"m","ruleId":"r","line":1,"column":1}]}]"#;
+        let out =
+            parse_js_lint_json_with_fixes(JsLintTool::Eslint, eslint, ws, Some(shadow)).unwrap();
+        assert_eq!(
+            out.diagnostics[0].primary_span.as_ref().unwrap().file,
+            "src/a.js"
+        );
+        assert!(out.fix_candidates.is_empty());
+
+        let legacy = parse_js_lint_json(JsLintTool::Oxlint, oxlint, ws).unwrap();
+        assert_eq!(legacy.len(), 5);
+    }
+
+    #[test]
+    fn test_ruff_fix_candidates_keep_one_based_coords_and_gate_safe() {
+        let ws = Path::new("/ws");
+        let ruff = r#"[
+  {"code":"W292","message":"no newline","filename":"/ws/src/app.py",
+   "location":{"row":3,"column":5},"end_location":{"row":3,"column":5},
+   "fix":{"applicability":"safe","message":"Add newline","edits":[
+     {"content":"\n","location":{"row":3,"column":5},"end_location":{"row":3,"column":5}}]}},
+  {"code":"W391","message":"trailing blank","filename":"/ws/src/app.py",
+   "location":{"row":4,"column":1},"end_location":{"row":5,"column":1},
+   "fix":{"applicability":"safe","edits":[
+     {"content":null,"location":{"row":4,"column":1},"end_location":{"row":5,"column":1}},
+     {"content":"","location":{"row":1,"column":1}}]}},
+  {"code":"F841","message":"unused","filename":"/ws/src/app.py",
+   "location":{"row":2,"column":1},"end_location":{"row":2,"column":4},
+   "fix":{"applicability":"unsafe","edits":[
+     {"content":"","location":{"row":2,"column":1},"end_location":{"row":2,"column":4}}]}},
+  {"code":"E999","message":"display","filename":"/ws/src/app.py",
+   "fix":{"applicability":"display","edits":[]}}
+]"#;
+        let out = parse_ruff_json_with_fixes(ruff, ws).unwrap();
+        assert_eq!(out.diagnostics.len(), 4);
+        assert_eq!(out.fix_candidates.len(), 2);
+        let first = &out.fix_candidates[0];
+        assert_eq!(first.code.as_deref(), Some("W292"));
+        assert_eq!(first.message, "Add newline");
+        assert_eq!(
+            first.edits,
+            [RawFixEdit {
+                file: "src/app.py".to_string(),
+                range: RawEditRange::OneBasedChar {
+                    row_start: 3,
+                    col_start: 5,
+                    row_end: 3,
+                    col_end: 5
+                },
+                replacement: "\n".to_string(),
+            }]
+        );
+        let eof = &out.fix_candidates[1];
+        assert_eq!(eof.message, "trailing blank");
+        assert_eq!(
+            eof.edits[0].range,
+            RawEditRange::OneBasedChar {
+                row_start: 4,
+                col_start: 1,
+                row_end: 5,
+                col_end: 1
+            }
+        );
+        assert_eq!(eof.edits[0].replacement, "");
+        assert_eq!(
+            eof.edits[1].range,
+            RawEditRange::OneBasedChar {
+                row_start: 1,
+                col_start: 1,
+                row_end: 0,
+                col_end: 0
+            }
+        );
+        assert_eq!(
+            out.diagnostics[2].fix_applicability.as_deref(),
+            Some("unsafe")
+        );
+        assert_eq!(parse_ruff_json(ruff, ws).unwrap(), out.diagnostics);
     }
 }

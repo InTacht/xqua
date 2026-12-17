@@ -336,6 +336,113 @@ pub(crate) fn prune_test_targets_auto(
     }
 }
 
+/// One-shot failure context for a failing `xqua test`, never fatal to the run.
+///
+/// Queries a running `intel_v2` `xquad` without auto-starting it, else packs
+/// in-process. Any intel error degrades to `status = "unavailable"` so the
+/// caller keeps the real test exit code. Callers hold no engine (`19..35`),
+/// evidence (`80`), or event (`90`) locks and pass the raw (non-`WalFs`) host.
+pub(crate) fn build_failure_context_nonfatal(
+    home: &Home,
+    host: &Host<'_>,
+    start_dir: &Path,
+    request: &xqua_intel::FailureContextRequest,
+) -> xqua_intel::FailureContextReport {
+    let resolved = (|| {
+        let config = daemon_config(home, host)?;
+        let req = xqua_intel::IntelRpcRequest::FailureContext {
+            start_dir: start_dir.to_path_buf(),
+            request: request.clone(),
+        };
+        match xqua_daemon::query_intel(home, &config, false, &req)? {
+            Some(xqua_intel::IntelRpcResponse::FailureContext(report)) => Ok(report),
+            Some(_) => Err(mismatched_intel("failure_context")),
+            None => xqua_intel::build_failure_context(home, host, start_dir, request),
+        }
+    })();
+    resolved.unwrap_or_else(|error| {
+        xqua_intel::FailureContextReport::unavailable(&error.code, request.budget_bytes)
+    })
+}
+
+/// Failure-context seeds from the structured test failures in `diagnostics`.
+///
+/// Diagnostic paths are relative to `eco_root`; seed files are rebased onto
+/// workspace-relative POSIX paths under `ws_root` (`file://` and absolute
+/// paths included). A path escaping `ws_root` leaves the seed assertion-only.
+pub(crate) fn failure_seeds(
+    diagnostics: &xqua_build::DiagnosticsReport,
+    eco_root: &Path,
+    ws_root: &Path,
+) -> Vec<xqua_intel::FailureSeed> {
+    diagnostics
+        .items
+        .iter()
+        .filter_map(|item| {
+            let diff = item.test_diff.as_ref()?;
+            let (file, line, column) = match &item.primary_span {
+                Some(span) => (
+                    Some(span.file.clone()),
+                    Some(span.line_start),
+                    Some(span.col_start),
+                ),
+                None => diff
+                    .panic_location
+                    .as_deref()
+                    .map(split_failure_location)
+                    .unwrap_or_default(),
+            };
+            Some(xqua_intel::FailureSeed {
+                suite: diff.suite.clone(),
+                test: diff.test.clone(),
+                file: file.and_then(|raw| rebase_seed_file(&raw, eco_root, ws_root)),
+                line,
+                column,
+                message: diff.message.clone(),
+                left: diff.left.clone(),
+                right: diff.right.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Split `path[:line[:col]]`, peeling at most two numeric suffixes so a
+/// Windows drive colon stays in the path.
+fn split_failure_location(raw: &str) -> (Option<String>, Option<u32>, Option<u32>) {
+    let mut path = raw;
+    let mut nums = Vec::with_capacity(2);
+    while nums.len() < 2 {
+        match path.rsplit_once(':') {
+            Some((head, tail)) if !head.is_empty() => match tail.parse::<u32>() {
+                Ok(n) => {
+                    nums.push(n);
+                    path = head;
+                }
+                Err(_) => break,
+            },
+            _ => break,
+        }
+    }
+    nums.reverse();
+    (
+        Some(path.to_string()),
+        nums.first().copied(),
+        nums.get(1).copied(),
+    )
+}
+
+fn rebase_seed_file(raw: &str, eco_root: &Path, ws_root: &Path) -> Option<String> {
+    let raw = raw.strip_prefix("file://").unwrap_or(raw);
+    let path = Path::new(raw);
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        eco_root.join(path)
+    };
+    xqua_intel::to_workspace_rel(ws_root, &abs)
+        .filter(|rel| !rel.is_empty() && rel != "." && !rel.starts_with("../"))
+}
+
 /// Execute `xqua intel ...`.
 pub fn run(home: &Home, host: &Host<'_>, args: &IntelArgs) -> Result<Output> {
     let cwd = std::env::current_dir().map_err(|e| Error::from_io("intel.cwd", e))?;
@@ -570,5 +677,39 @@ pub(crate) fn run_in_with_daemon(
             ));
             Ok(Output::new(json!(report), lines.join("\n")))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_location_split_and_rebase() {
+        assert_eq!(
+            split_failure_location("src/lib.rs:13:9"),
+            (Some("src/lib.rs".to_string()), Some(13), Some(9))
+        );
+        assert_eq!(
+            split_failure_location("C:\\ws\\a.ts:4"),
+            (Some("C:\\ws\\a.ts".to_string()), Some(4), None)
+        );
+        assert_eq!(
+            split_failure_location("math_test.go"),
+            (Some("math_test.go".to_string()), None, None)
+        );
+
+        let ws = Path::new("/ws");
+        let eco = Path::new("/ws/frontend");
+        assert_eq!(
+            rebase_seed_file("src/a.test.ts", eco, ws).as_deref(),
+            Some("frontend/src/a.test.ts")
+        );
+        assert_eq!(
+            rebase_seed_file("file:///ws/frontend/src/a.ts", eco, ws).as_deref(),
+            Some("frontend/src/a.ts")
+        );
+        assert_eq!(rebase_seed_file("/elsewhere/a.ts", eco, ws), None);
+        assert_eq!(rebase_seed_file("../../etc/passwd", eco, ws), None);
     }
 }

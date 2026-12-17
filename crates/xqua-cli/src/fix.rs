@@ -11,19 +11,25 @@ use serde_json::{Value, json};
 use xqua_bridge::Purpose;
 use xqua_build::DiagnosticsReport;
 use xqua_cas::Cas;
-use xqua_engine::{EngineArgs, FixOptions, FixReport, ProgressMode};
+use xqua_eco_js::{DetectedWorkspace, EcosystemFilter, discover_workspace};
+use xqua_engine::{
+    EngineArgs, FixOptions, FixPassOutcome, FixReport, FixScope, GoMode, GoRunOptions, JsMode,
+    JsRunOptions, ProgressMode, PyMode, PyRunOptions, WorkspaceFixTransaction,
+};
 use xqua_home::Home;
-use xqua_os::{Error, Host, Result};
+use xqua_os::{Error, Host, Result, SandboxMode};
 use xqua_record::EventLog;
 
 use crate::{
     build::{
         SelectedAffectedTargets, affected_metadata_json, build_context_for_manifest,
-        canon_simplified, engine_check_target_to_intel, relevant_engine_check_targets,
-        resolve_context_for_manifest, root_and_checkout, run_engine_exec, session_base_commit,
-        to_engine_affected_check_filter,
+        canon_simplified, engine_check_target_to_intel, js_lint_tool, manifest_selects_go,
+        manifest_selects_js, manifest_selects_py, manifest_selects_rust,
+        relevant_engine_check_targets, resolve_context_for_manifest, resolve_workspace_for_policy,
+        root_and_checkout, run_engine_exec, session_base_commit, to_engine_affected_check_filter,
+        workspace_has_go, workspace_has_python,
     },
-    run::{actor_for, subject_for},
+    run::{Context, actor_for, subject_for},
 };
 
 /// `xqua fix` arguments.
@@ -75,9 +81,35 @@ pub struct FixArgs {
     /// Check and fix only test targets.
     #[arg(long)]
     pub tests: bool,
+    /// Ecosystem(s) to fix: auto, rust, js, python, go, or all.
+    #[arg(long, value_name = "ECO")]
+    pub eco: Option<String>,
+    /// OS sandbox mode for fix passes: auto, require, or off.
+    #[arg(long, value_name = "MODE")]
+    pub sandbox: Option<String>,
     /// Print the JSON envelope.
     #[arg(long)]
     pub json: bool,
+}
+
+/// Ecosystem a fix phase runs over; declaration order is phase order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FixEco {
+    Rust,
+    Js,
+    Python,
+    Go,
+}
+
+impl FixEco {
+    fn as_str(self) -> &'static str {
+        match self {
+            FixEco::Rust => "rust",
+            FixEco::Js => "js",
+            FixEco::Python => "python",
+            FixEco::Go => "go",
+        }
+    }
 }
 
 /// Run `xqua fix` using the process working directory.
@@ -121,6 +153,46 @@ pub(crate) fn run_in_with_daemon(
             ));
         }
     }
+    let eco_filter = match args.eco.as_deref() {
+        None => EcosystemFilter::Auto,
+        Some(raw) => EcosystemFilter::parse(raw).ok_or_else(|| {
+            Error::usage(
+                "eco.unsupported_flag",
+                format!("unsupported --eco `{raw}` (expected auto, rust, js, python, go, or all)"),
+            )
+        })?,
+    };
+    let sandbox_override = args
+        .sandbox
+        .as_deref()
+        .map(|raw| {
+            SandboxMode::parse(raw).ok_or_else(|| {
+                Error::usage(
+                    "fmt.bad_sandbox",
+                    format!("unsupported --sandbox `{raw}` (expected auto, require, or off)"),
+                )
+            })
+        })
+        .transpose()?;
+    let rust_selectors = !args.packages.is_empty()
+        || !args.excludes.is_empty()
+        || args.workspace
+        || args.all_targets
+        || args.lib
+        || args.bins
+        || args.tests;
+    if rust_selectors
+        && matches!(
+            eco_filter,
+            EcosystemFilter::Js | EcosystemFilter::Python | EcosystemFilter::Go
+        )
+    {
+        return Err(Error::usage(
+            "eco.unsupported_flag",
+            "-p, --exclude, --workspace, --all-targets, --lib, --bins, and --tests select Rust \
+             targets and are not supported with --eco js, python, or go",
+        ));
+    }
     let use_lint = args.lint || args.clippy;
 
     let (context, canon_mp) = resolve_context_for_manifest(
@@ -132,102 +204,127 @@ pub(crate) fn run_in_with_daemon(
     )?;
     let manifest_dir = canon_mp.as_deref().and_then(|p| p.parent());
     let policy_dir = manifest_dir.unwrap_or(cwd);
-    let (root, _) = root_and_checkout(home, host, &context, policy_dir)?;
     let ceiling = if context.session.is_some() {
         Some(canon_simplified(host, &context.worktree))
     } else {
         None
     };
-    let (discovered_ws_root, _) =
-        xqua_eco_rust::manifest::discover_root_bounded(host, Some(policy_dir), ceiling.as_deref())?;
-    let ws_root = canon_simplified(host, &discovered_ws_root);
-    let (scope_root, protected_globs) = if let Some(rec) = &context.session {
-        (
-            canon_simplified(host, &context.worktree),
-            rec.protected_globs.clone(),
-        )
-    } else {
-        let mut found_scope = root.clone();
-        let mut found_globs = Vec::new();
-        let mut cur = Some(ws_root.clone());
-        while let Some(dir) = cur {
-            let xqua_toml_path = dir.join("xqua.toml");
-            if host.fs.is_symlink(&xqua_toml_path).unwrap_or(false) {
-                return Err(Error::operational(
-                    "workspace.invalid_schema",
-                    "xqua.toml must not be a symlink",
-                ));
-            }
-            if host.fs.is_regular_file(&xqua_toml_path).unwrap_or(false) {
-                let bytes = host
-                    .fs
-                    .read(&xqua_toml_path)
-                    .map_err(|e| Error::from_io("fix.scope_config", e))?;
-                let text = std::str::from_utf8(&bytes).map_err(|_| {
-                    Error::operational("workspace.invalid_schema", "xqua.toml is not valid UTF-8")
-                })?;
-                found_scope = dir;
-                found_globs = xqua_workspace::parse_toml(text)?.scope.protected;
-                break;
-            }
-            if dir == root || !dir.starts_with(&root) {
-                break;
-            }
-            cur = dir.parent().map(Path::to_path_buf);
+    let (mut ecos, detected) = fix_ecosystems(
+        host,
+        policy_dir,
+        ceiling.as_deref(),
+        canon_mp.as_deref(),
+        eco_filter,
+    )?;
+    if args.affected {
+        if eco_filter == EcosystemFilter::Auto && ecos.contains(&FixEco::Rust) {
+            ecos = vec![FixEco::Rust];
+        } else if ecos != [FixEco::Rust] {
+            return Err(Error::usage(
+                "eco.unsupported_flag",
+                "--affected only scopes Rust fix passes; drop --eco or pass --eco rust",
+            ));
         }
-        (found_scope, found_globs)
+    }
+    let rust_only = ecos == [FixEco::Rust];
+    let root = match (
+        root_and_checkout(home, host, &context, policy_dir),
+        &detected,
+    ) {
+        (Ok((root, _)), _) => root,
+        (Err(err), Some(found)) if !rust_only && err.code == "manifest.parse" => {
+            canon_simplified(host, &found.root)
+        }
+        (Err(err), _) => return Err(err),
     };
+    let rust_ws_root = if ecos.contains(&FixEco::Rust) {
+        let rust_start = match &detected {
+            Some(found) if !rust_only => found
+                .cargo_manifest
+                .as_deref()
+                .and_then(Path::parent)
+                .unwrap_or(policy_dir),
+            _ => policy_dir,
+        };
+        let (discovered, _) = xqua_eco_rust::manifest::discover_root_bounded(
+            host,
+            Some(rust_start),
+            ceiling.as_deref(),
+        )?;
+        Some(canon_simplified(host, &discovered))
+    } else {
+        None
+    };
+    let scope_start = if rust_only {
+        rust_ws_root.clone()
+    } else {
+        detected
+            .as_ref()
+            .map(|found| canon_simplified(host, &found.root))
+    }
+    .unwrap_or_else(|| canon_simplified(host, policy_dir));
+    let (scope_root, protected_globs) = fix_scope(host, &context, &root, scope_start)?;
     let protected_checker = |rel_posix: &str| -> bool {
         protected_globs
             .iter()
             .any(|pat| xqua_workspace::glob_match(pat, rel_posix))
     };
 
-    let (impact_opt, affected_filter) = if args.affected {
-        let session_base = if args.base.is_none() {
-            session_base_commit(&context)
+    let mut impact_opt = None;
+    let mut rust_phase = None;
+    if let Some(ws_root) = rust_ws_root {
+        let affected_filter = if args.affected {
+            let session_base = if args.base.is_none() {
+                session_base_commit(&context)
+            } else {
+                None
+            };
+            let impact = crate::intel::compute_impact_auto(
+                home,
+                host,
+                policy_dir,
+                &xqua_intel::ImpactRequest {
+                    base_ref: args.base.clone(),
+                    session_base_commit: session_base,
+                    files: None,
+                },
+                allow_auto_start,
+            )?;
+            let filter = to_engine_affected_check_filter(&impact.affected_check_targets);
+            impact_opt = Some(impact);
+            Some(filter)
         } else {
             None
         };
-        let impact = crate::intel::compute_impact_auto(
-            home,
-            host,
-            policy_dir,
-            &xqua_intel::ImpactRequest {
-                base_ref: args.base.clone(),
-                session_base_commit: session_base,
-                files: None,
-            },
-            allow_auto_start,
+        let mut engine_args = EngineArgs::for_fix(
+            use_lint,
+            args.packages.clone(),
+            args.excludes.clone(),
+            args.workspace,
+            args.all_targets,
+            args.lib,
+            args.bins,
+            args.tests,
+            affected_filter,
+            args.json,
+            ProgressMode::Auto,
         )?;
-        let filter = to_engine_affected_check_filter(&impact.affected_check_targets);
-        (Some(impact), Some(filter))
-    } else {
-        (None, None)
-    };
+        let rust_manifest = if rust_only {
+            canon_mp.clone()
+        } else {
+            detected
+                .as_ref()
+                .and_then(|found| found.cargo_manifest.as_deref())
+                .map(|mp| canon_simplified(host, mp))
+        };
+        if let Some(mp) = rust_manifest {
+            engine_args.set_manifest_path(mp);
+        }
 
-    let mut engine_args = EngineArgs::for_fix(
-        use_lint,
-        args.packages.clone(),
-        args.excludes.clone(),
-        args.workspace,
-        args.all_targets,
-        args.lib,
-        args.bins,
-        args.tests,
-        affected_filter,
-        args.json,
-        ProgressMode::Auto,
-    )?;
-    if let Some(mp) = canon_mp {
-        engine_args.set_manifest_path(mp);
-    }
-
-    if let Some(impact) = &impact_opt {
-        let targets_empty =
-            relevant_engine_check_targets(engine_args.argv(), &impact.affected_check_targets)
-                .is_empty();
-        if targets_empty {
+        if let Some(impact) = &impact_opt
+            && relevant_engine_check_targets(engine_args.argv(), &impact.affected_check_targets)
+                .is_empty()
+        {
             let (ctx, _) = build_context_for_manifest(
                 home,
                 host,
@@ -249,31 +346,7 @@ pub(crate) fn run_in_with_daemon(
             let prepared = xqua_engine::prepare(host, home, &cas, plan, progress)?;
             drop(prepared);
 
-            let report = FixReport {
-                dry_run: args.dry_run,
-                lint: use_lint,
-                clippy: use_lint,
-                iterations: 0,
-                pre_errors: 0,
-                pre_warnings: 0,
-                post_errors: 0,
-                post_warnings: 0,
-                fixes_applied: 0,
-                planned_fixes: 0,
-                files_modified: Vec::new(),
-                planned_files: Vec::new(),
-                skipped_protected: 0,
-                skipped_conflicts: 0,
-                skipped_macro: 0,
-                skipped_invalid: 0,
-                rolled_back: false,
-                rollback_reason: None,
-                error_code: None,
-                exit: 0,
-                diagnostics: DiagnosticsReport::default(),
-            };
-            let mut data = serde_json::to_value(&report)
-                .map_err(|e| Error::invariant("fix.encode", e.to_string()))?;
+            let mut data = encode_report(&empty_report(args.dry_run, use_lint))?;
             if let Some(map) = data.as_object_mut() {
                 map.insert(
                     "affected".to_string(),
@@ -284,9 +357,11 @@ pub(crate) fn run_in_with_daemon(
                         true,
                     ),
                 );
+                map.insert("ecosystem".to_string(), json!(FixEco::Rust.as_str()));
             }
             return Ok((data, 0));
         }
+        rust_phase = Some((ws_root, engine_args));
     }
 
     let actor = actor_for(&context);
@@ -304,6 +379,7 @@ pub(crate) fn run_in_with_daemon(
                 "packages": args.packages,
                 "excludes": args.excludes,
                 "workspace": args.workspace,
+                "ecosystems": ecos.iter().map(|eco| eco.as_str()).collect::<Vec<_>>(),
             }),
         )
         .map_err(|error| {
@@ -313,7 +389,10 @@ pub(crate) fn run_in_with_daemon(
             )
         })?;
 
-    let sandbox_mode = home.config(host)?.build_sandbox;
+    let sandbox_mode = match sandbox_override {
+        Some(mode) => mode,
+        None => home.config(host)?.build_sandbox,
+    };
     let opts = FixOptions {
         machine_applicable: true,
         clippy: use_lint,
@@ -321,37 +400,108 @@ pub(crate) fn run_in_with_daemon(
         json_output: args.json,
         sandbox_mode,
     };
+    let policy = if rust_only {
+        None
+    } else {
+        resolve_workspace_for_policy(home, host, Some(&context), policy_dir)?
+    };
+    let mut tx = WorkspaceFixTransaction::new();
+    let mut phases: Vec<(FixEco, FixReport)> = Vec::new();
     let mut selected_check_targets = Vec::new();
-    let run_res = xqua_engine::fix::run_fix(
-        host,
-        &ws_root,
-        &scope_root,
-        &opts,
-        &protected_checker,
-        &mut || {
-            let pass_home = home.renew_lock_deadline(host.clock.mono_ns());
-            let built = run_engine_exec(
-                &pass_home,
-                host,
-                &context,
-                &engine_args,
-                args.json,
-                sandbox_mode,
-                cwd,
-            )?;
-            selected_check_targets = built.done.selected_check_targets;
-            Ok(built.done.run)
-        },
-    );
+    let mut run_res = Ok(());
+    for &eco in &ecos {
+        let phase = match (eco, &rust_phase, &detected) {
+            (FixEco::Rust, Some((ws_root, engine_args)), _) => {
+                xqua_engine::run_fix_with_transaction(
+                    host,
+                    ws_root,
+                    &scope_root,
+                    &opts,
+                    &mut tx,
+                    &protected_checker,
+                    &mut || {
+                        let pass_home = home.renew_lock_deadline(host.clock.mono_ns());
+                        let built = run_engine_exec(
+                            &pass_home,
+                            host,
+                            &context,
+                            engine_args,
+                            args.json,
+                            sandbox_mode,
+                            cwd,
+                        )?;
+                        selected_check_targets = built.done.selected_check_targets;
+                        Ok(built.done.run.into())
+                    },
+                )
+            }
+            (FixEco::Js | FixEco::Python | FixEco::Go, _, Some(found)) => {
+                let manifest = canon_mp
+                    .clone()
+                    .filter(|mp| manifest_selects(eco, mp))
+                    .or_else(|| eco_manifest(eco, found).map(Path::to_path_buf));
+                let eco_root = canon_simplified(
+                    host,
+                    manifest
+                        .as_deref()
+                        .and_then(Path::parent)
+                        .unwrap_or(&found.root),
+                );
+                run_eco_phase(
+                    EcoPhase {
+                        home,
+                        host,
+                        eco,
+                        eco_root: &eco_root,
+                        scope_root: &scope_root,
+                        ceiling: ceiling.as_deref(),
+                        manifest,
+                        policy: policy.as_ref(),
+                        opts: &opts,
+                        protected: &protected_checker,
+                    },
+                    &mut tx,
+                )
+            }
+            _ => Err(Error::invariant(
+                "fix.phase_unresolved",
+                format!("no workspace root resolved for {} fix phase", eco.as_str()),
+            )),
+        };
+        match phase {
+            Ok(report) => {
+                let rolled_back = report.rolled_back;
+                phases.push((eco, report));
+                if rolled_back {
+                    break;
+                }
+            }
+            Err(error) => {
+                run_res = Err(error);
+                break;
+            }
+        }
+    }
+    if let Err(error) = &mut run_res
+        && let Err(rollback) = tx.rollback_all(host)
+    {
+        *error = rollback;
+    }
 
     let renewed = home.renew_lock_deadline(host.clock.mono_ns());
     let events = EventLog::new(&renewed, host);
-    let report = match run_res {
-        Ok(report) => report,
-        Err(error) => {
-            let _ = events.append("fix.failed", actor, subject, json!({"code": error.code}));
-            return Err(error);
+    if let Err(error) = run_res {
+        let _ = events.append("fix.failed", actor, subject, json!({"code": error.code}));
+        return Err(error);
+    }
+    if phases.iter().any(|(_, report)| report.rolled_back) {
+        for (_, report) in &mut phases {
+            report.files_modified.clear();
         }
+    }
+    let report = match phases.as_slice() {
+        [(_, single)] if ecos.len() == 1 => single.clone(),
+        _ => merge_reports(&phases, args.dry_run, use_lint),
     };
 
     if report.rolled_back {
@@ -404,27 +554,318 @@ pub(crate) fn run_in_with_daemon(
     }
 
     let exit = report.exit;
-    let mut data =
-        serde_json::to_value(&report).map_err(|e| Error::invariant("fix.encode", e.to_string()))?;
-    if let Some(impact) = &impact_opt
-        && let Some(map) = data.as_object_mut()
-    {
-        let intel_targets: Vec<xqua_intel::AffectedCheckTarget> = selected_check_targets
-            .iter()
-            .map(engine_check_target_to_intel)
-            .collect();
-        let skipped_all = intel_targets.is_empty();
-        map.insert(
-            "affected".to_string(),
-            affected_metadata_json(
-                impact,
-                "target",
-                SelectedAffectedTargets::Check(&intel_targets),
-                skipped_all,
-            ),
-        );
+    let mut data = encode_report(&report)?;
+    if let Some(map) = data.as_object_mut() {
+        if let [eco] = ecos.as_slice() {
+            map.insert("ecosystem".to_string(), json!(eco.as_str()));
+        } else {
+            map.insert("ecosystem".to_string(), json!("polyglot"));
+            for (eco, phase) in &phases {
+                let mut sub = encode_report(phase)?;
+                if let Some(sub_map) = sub.as_object_mut() {
+                    sub_map.insert("ecosystem".to_string(), json!(eco.as_str()));
+                }
+                map.insert(eco.as_str().to_string(), sub);
+            }
+        }
+        if let Some(impact) = &impact_opt {
+            let intel_targets: Vec<xqua_intel::AffectedCheckTarget> = selected_check_targets
+                .iter()
+                .map(engine_check_target_to_intel)
+                .collect();
+            let skipped_all = intel_targets.is_empty();
+            map.insert(
+                "affected".to_string(),
+                affected_metadata_json(
+                    impact,
+                    "target",
+                    SelectedAffectedTargets::Check(&intel_targets),
+                    skipped_all,
+                ),
+            );
+        }
     }
     Ok((data, exit))
+}
+
+/// Select fix phases (in phase order) and the detected workspace they run in.
+/// `None` means a Rust-only tree that ecosystem discovery does not recognize.
+fn fix_ecosystems(
+    host: &Host<'_>,
+    start: &Path,
+    ceiling: Option<&Path>,
+    manifest: Option<&Path>,
+    filter: EcosystemFilter,
+) -> Result<(Vec<FixEco>, Option<DetectedWorkspace>)> {
+    let detected = match discover_workspace(host, start, ceiling, manifest) {
+        Ok(found) => found,
+        Err(err)
+            if err.code == "eco.not_workspace"
+                && matches!(filter, EcosystemFilter::Auto | EcosystemFilter::Rust) =>
+        {
+            return Ok((vec![FixEco::Rust], None));
+        }
+        Err(err) => return Err(err),
+    };
+    let present: Vec<FixEco> = [
+        (FixEco::Rust, detected.cargo_manifest.is_some()),
+        (
+            FixEco::Js,
+            detected.js_manifest.is_some()
+                || detected.js_lock.is_some()
+                || !detected.tsconfigs.is_empty(),
+        ),
+        (FixEco::Python, workspace_has_python(&detected)),
+        (FixEco::Go, workspace_has_go(&detected)),
+    ]
+    .into_iter()
+    .filter_map(|(eco, has)| has.then_some(eco))
+    .collect();
+    let wanted = match filter {
+        EcosystemFilter::Rust => Some(FixEco::Rust),
+        EcosystemFilter::Js => Some(FixEco::Js),
+        EcosystemFilter::Python => Some(FixEco::Python),
+        EcosystemFilter::Go => Some(FixEco::Go),
+        EcosystemFilter::Auto if manifest.is_some() => Some(
+            [FixEco::Go, FixEco::Python, FixEco::Js]
+                .into_iter()
+                .find(|eco| manifest.is_some_and(|mp| manifest_selects(*eco, mp)))
+                .unwrap_or(FixEco::Rust),
+        ),
+        EcosystemFilter::Auto | EcosystemFilter::All => None,
+    };
+    let ecos = match wanted {
+        Some(eco) if present.contains(&eco) => vec![eco],
+        Some(eco) => {
+            return Err(Error::operational(
+                "eco.not_workspace",
+                format!("workspace has no {} project to fix", eco.as_str()),
+            ));
+        }
+        None => present,
+    };
+    if ecos.is_empty() {
+        return Err(Error::operational(
+            "eco.not_workspace",
+            "workspace has no Rust, JavaScript/TypeScript, Python, or Go project to fix",
+        ));
+    }
+    Ok((ecos, Some(detected)))
+}
+
+fn manifest_selects(eco: FixEco, manifest: &Path) -> bool {
+    match eco {
+        FixEco::Rust => manifest_selects_rust(Some(manifest)),
+        FixEco::Js => manifest_selects_js(Some(manifest)),
+        FixEco::Python => manifest_selects_py(Some(manifest)),
+        FixEco::Go => manifest_selects_go(Some(manifest)),
+    }
+}
+
+fn eco_manifest(eco: FixEco, detected: &DetectedWorkspace) -> Option<&Path> {
+    match eco {
+        FixEco::Rust => detected.cargo_manifest.as_deref(),
+        FixEco::Js => detected.js_manifest.as_deref(),
+        FixEco::Python => detected.py_manifest.as_deref(),
+        FixEco::Go => detected.go_work.as_deref().or(detected.go_mod.as_deref()),
+    }
+}
+
+/// Resolve the shared `scope_root` and its `[scope].protected` globs: the
+/// session worktree, else the nearest `xqua.toml` from `start` up to `root`.
+fn fix_scope(
+    host: &Host<'_>,
+    context: &Context,
+    root: &Path,
+    start: PathBuf,
+) -> Result<(PathBuf, Vec<String>)> {
+    if let Some(rec) = &context.session {
+        return Ok((
+            canon_simplified(host, &context.worktree),
+            rec.protected_globs.clone(),
+        ));
+    }
+    let mut cur = Some(start);
+    while let Some(dir) = cur {
+        let xqua_toml_path = dir.join("xqua.toml");
+        if host.fs.is_symlink(&xqua_toml_path).unwrap_or(false) {
+            return Err(Error::operational(
+                "workspace.invalid_schema",
+                "xqua.toml must not be a symlink",
+            ));
+        }
+        if host.fs.is_regular_file(&xqua_toml_path).unwrap_or(false) {
+            let bytes = host
+                .fs
+                .read(&xqua_toml_path)
+                .map_err(|e| Error::from_io("fix.scope_config", e))?;
+            let text = std::str::from_utf8(&bytes).map_err(|_| {
+                Error::operational("workspace.invalid_schema", "xqua.toml is not valid UTF-8")
+            })?;
+            let globs = xqua_workspace::parse_toml(text)?.scope.protected;
+            return Ok((dir, globs));
+        }
+        if dir == root || !dir.starts_with(root) {
+            break;
+        }
+        cur = dir.parent().map(Path::to_path_buf);
+    }
+    Ok((root.to_path_buf(), Vec::new()))
+}
+
+/// Inputs of one JS, Python, or Go fix phase.
+struct EcoPhase<'a, 'h> {
+    home: &'a Home,
+    host: &'a Host<'h>,
+    eco: FixEco,
+    eco_root: &'a Path,
+    scope_root: &'a Path,
+    ceiling: Option<&'a Path>,
+    manifest: Option<PathBuf>,
+    policy: Option<&'a xqua_workspace::Workspace>,
+    opts: &'a FixOptions,
+    protected: &'a dyn Fn(&str) -> bool,
+}
+
+fn run_eco_phase(phase: EcoPhase<'_, '_>, tx: &mut WorkspaceFixTransaction) -> Result<FixReport> {
+    let EcoPhase {
+        home,
+        host,
+        eco,
+        eco_root,
+        scope_root,
+        ceiling,
+        manifest,
+        policy,
+        opts,
+        protected,
+    } = phase;
+    let supervisor = std::env::current_exe().ok();
+    let scope = FixScope::new(host, eco_root, scope_root, protected)?;
+    let pass_home = || home.renew_lock_deadline(host.clock.mono_ns());
+    let mut run = |pass: &mut dyn FnMut() -> Result<FixPassOutcome>| {
+        xqua_engine::run_fix_with_transaction(host, eco_root, scope_root, opts, tx, protected, pass)
+    };
+    match eco {
+        FixEco::Js => {
+            let mut options = JsRunOptions::new(JsMode::Lint, eco_root);
+            options.ceiling = ceiling.map(Path::to_path_buf);
+            options.manifest_path = manifest;
+            options.sandbox = opts.sandbox_mode;
+            options.lint_tool = js_lint_tool(policy.and_then(|ws| ws.js.linter.as_deref()));
+            options.supervisor = supervisor;
+            run(&mut || {
+                let home = pass_home();
+                xqua_engine::fix_pass_js(host, &home, &Cas::new(&home, host), &options, &scope)
+            })
+        }
+        FixEco::Python => {
+            let mut options = PyRunOptions::new(PyMode::Lint, eco_root);
+            options.manifest_path = manifest;
+            options.sandbox = opts.sandbox_mode;
+            options.offline = true;
+            options.typechecker = policy.and_then(|ws| ws.python.typechecker.clone());
+            options.supervisor = supervisor;
+            run(&mut || {
+                let home = pass_home();
+                xqua_engine::fix_pass_py(host, &home, &Cas::new(&home, host), &options)
+            })
+        }
+        FixEco::Go => {
+            let mut options = GoRunOptions::new(GoMode::Check, eco_root);
+            options.manifest_path = manifest;
+            options.sandbox = opts.sandbox_mode;
+            options.offline = true;
+            options.supervisor = supervisor;
+            let mut first = true;
+            run(&mut || {
+                let home = pass_home();
+                let gofmt = std::mem::take(&mut first);
+                xqua_engine::fix_pass_go(
+                    host,
+                    &home,
+                    &Cas::new(&home, host),
+                    &options,
+                    &scope,
+                    gofmt,
+                )
+            })
+        }
+        FixEco::Rust => Err(Error::invariant(
+            "fix.phase_unresolved",
+            "Rust fix phases run through the native engine",
+        )),
+    }
+}
+
+/// Polyglot envelope totals: counts and file lists summed across phases; the
+/// rolled-back phase (always the last) supplies the rollback fields and exit.
+fn merge_reports(phases: &[(FixEco, FixReport)], dry_run: bool, lint: bool) -> FixReport {
+    let mut out = empty_report(dry_run, lint);
+    for (_, report) in phases {
+        out.iterations += report.iterations;
+        out.pre_errors += report.pre_errors;
+        out.pre_warnings += report.pre_warnings;
+        out.post_errors += report.post_errors;
+        out.post_warnings += report.post_warnings;
+        out.fixes_applied += report.fixes_applied;
+        out.planned_fixes += report.planned_fixes;
+        out.files_modified
+            .extend(report.files_modified.iter().cloned());
+        out.planned_files
+            .extend(report.planned_files.iter().cloned());
+        out.skipped_protected += report.skipped_protected;
+        out.skipped_conflicts += report.skipped_conflicts;
+        out.skipped_macro += report.skipped_macro;
+        out.skipped_invalid += report.skipped_invalid;
+        let diags = &mut out.diagnostics;
+        diags.total_raw += report.diagnostics.total_raw;
+        diags.errors += report.diagnostics.errors;
+        diags.warnings += report.diagnostics.warnings;
+        diags.deduplicated += report.diagnostics.deduplicated;
+        diags.suppressed_cascade += report.diagnostics.suppressed_cascade;
+        diags.machine_applicable_fixes += report.diagnostics.machine_applicable_fixes;
+        diags.items.extend(report.diagnostics.items.iter().cloned());
+        if report.rolled_back {
+            out.rolled_back = true;
+            out.rollback_reason.clone_from(&report.rollback_reason);
+            out.error_code.clone_from(&report.error_code);
+            out.exit = report.exit;
+        } else if out.exit == 0 {
+            out.exit = report.exit;
+        }
+    }
+    out
+}
+
+fn empty_report(dry_run: bool, lint: bool) -> FixReport {
+    FixReport {
+        dry_run,
+        lint,
+        clippy: lint,
+        iterations: 0,
+        pre_errors: 0,
+        pre_warnings: 0,
+        post_errors: 0,
+        post_warnings: 0,
+        fixes_applied: 0,
+        planned_fixes: 0,
+        files_modified: Vec::new(),
+        planned_files: Vec::new(),
+        skipped_protected: 0,
+        skipped_conflicts: 0,
+        skipped_macro: 0,
+        skipped_invalid: 0,
+        rolled_back: false,
+        rollback_reason: None,
+        error_code: None,
+        exit: 0,
+        diagnostics: DiagnosticsReport::default(),
+    }
+}
+
+fn encode_report(report: &FixReport) -> Result<Value> {
+    serde_json::to_value(report).map_err(|e| Error::invariant("fix.encode", e.to_string()))
 }
 
 /// Print a concise human summary for `xqua fix` (without `--json`) to stderr.

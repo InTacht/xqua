@@ -359,6 +359,7 @@ impl CliMcpHandler {
             let lint = opt_bool(args, "lint").unwrap_or(false);
             let clippy = opt_bool(args, "clippy").unwrap_or(false);
             let dry_run = opt_bool(args, "dry_run").unwrap_or(false);
+            let eco = eco_arg(args);
             return Ok((|| {
                 let home = self.open_home(host)?;
                 let call_cwd = resolve_call_cwd(
@@ -391,6 +392,8 @@ impl CliMcpHandler {
                     lib: false,
                     bins: false,
                     tests: false,
+                    eco,
+                    sandbox: None,
                     json: true,
                 };
                 let (data, exit) =
@@ -582,15 +585,7 @@ impl CliMcpHandler {
                     argv.push(mp_str.to_string());
                 }
             }
-            let eco = opt_str(args, "eco").or_else(|| {
-                opt_str(args, "language").and_then(|language| match language.as_str() {
-                    "rust" => Some("rust".to_string()),
-                    "js" | "ts" => Some("js".to_string()),
-                    "py" | "python" => Some("python".to_string()),
-                    "go" => Some("go".to_string()),
-                    _ => None,
-                })
-            });
+            let eco = eco_arg(args);
             let eco_filter = match eco.as_deref() {
                 Some("rust") => xqua_eco_js::EcosystemFilter::Rust,
                 Some("js") => xqua_eco_js::EcosystemFilter::Js,
@@ -619,6 +614,8 @@ impl CliMcpHandler {
                 eco: eco_filter,
                 sandbox: None,
                 allow_daemon_auto_start: false,
+                no_failure_context: opt_bool(args, "failure_context") == Some(false),
+                context_budget_bytes: opt_usize(args, "context_budget_bytes"),
             };
             let (raw_data, exit) = build::run_bridge(&home, host, &cli)?;
             let home = home.renew_lock_deadline(host.clock.mono_ns());
@@ -1190,6 +1187,8 @@ fn validate_build_extra_args(
         "--target-dir",
         "-V",
         "--version",
+        "--no-failure-context",
+        "--context-budget-bytes",
     ];
     const FORBIDDEN_PREFIX: &[&str] = &[
         "--in=",
@@ -1204,6 +1203,7 @@ fn validate_build_extra_args(
         "--remote-require=",
         "--manifest-path=",
         "--target-dir=",
+        "--context-budget-bytes=",
     ];
 
     for token in extra_args {
@@ -1224,6 +1224,55 @@ fn validate_build_extra_args(
         }
     }
     Ok(())
+}
+
+/// Compact per-ecosystem summary keys of a polyglot run (the sealed phase
+/// summary shape; nested `receipt` and `units` never reach compact output).
+const POLYGLOT_PHASE_KEYS: [(&str, &[&str]); 4] = [
+    ("rust", &["exit", "evidence", "state"]),
+    ("js", &["exit", "buildkey", "nm_key", "network"]),
+    ("python", &["exit", "buildkey", "env_key", "network"]),
+    ("go", &["exit", "buildkey", "modcache_key", "network"]),
+];
+
+/// Compact `xqua_build` data for a JS, Python, Go, or polyglot run.
+fn compact_eco_data(raw: &Value, eco: &str) -> Value {
+    let mut out = Map::new();
+    for key in [
+        "ecosystem",
+        "engine",
+        "state",
+        "exit",
+        "evidence",
+        "replayed",
+        "skipped",
+        "widened",
+        "buildkey",
+        "nm_key",
+        "env_key",
+        "modcache_key",
+        "diagnostics",
+        "tests",
+        "failure_context",
+        "artifacts",
+        "affected",
+    ] {
+        if let Some(v) = raw.get(key) {
+            out.insert(key.to_string(), v.clone());
+        }
+    }
+    if eco == "polyglot" {
+        for (phase, keys) in POLYGLOT_PHASE_KEYS {
+            if let Some(sub) = raw.get(phase).and_then(Value::as_object) {
+                let summary: Map<String, Value> = keys
+                    .iter()
+                    .filter_map(|key| sub.get(*key).map(|v| (key.to_string(), v.clone())))
+                    .collect();
+                out.insert(phase.to_string(), Value::Object(summary));
+            }
+        }
+    }
+    Value::Object(out)
 }
 
 fn project_build_data(
@@ -1287,10 +1336,12 @@ fn project_build_data(
                 "shared_hits",
                 "executed_portable",
                 "external_path_deps",
+                "ecosystem",
                 "diagnosis",
                 "diagnostics",
                 "artifacts",
                 "tests",
+                "failure_context",
                 "affected",
                 "why_rerun",
                 "remote",
@@ -1323,6 +1374,15 @@ fn project_build_data(
             }
             raw
         }
+    } else if let Some(eco) = raw
+        .get("ecosystem")
+        .and_then(Value::as_str)
+        .filter(|eco| matches!(*eco, "js" | "python" | "go" | "polyglot"))
+    {
+        if detail == DetailLevel::Full {
+            return raw;
+        }
+        compact_eco_data(&raw, eco)
     } else {
         let excerpt = if exit != 0 {
             let stderr_key = raw.get("stderr_blob").and_then(Value::as_str).unwrap_or("");
@@ -1720,6 +1780,19 @@ fn req_str(
     }
 }
 
+/// `eco`, else the ecosystem of `language`.
+fn eco_arg(args: &BTreeMap<String, Value>) -> Option<String> {
+    opt_str(args, "eco").or_else(|| {
+        opt_str(args, "language").and_then(|language| match language.as_str() {
+            "rust" => Some("rust".to_string()),
+            "js" | "ts" => Some("js".to_string()),
+            "py" | "python" => Some("python".to_string()),
+            "go" => Some("go".to_string()),
+            _ => None,
+        })
+    })
+}
+
 fn opt_bool(args: &BTreeMap<String, Value>, key: &str) -> Option<bool> {
     args.get(key).and_then(Value::as_bool)
 }
@@ -1788,4 +1861,49 @@ fn opt_str_vec_opt(args: &BTreeMap<String, Value>, key: &str) -> Option<Vec<Stri
             .map(str::to_string)
             .collect()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::compact_eco_data;
+
+    #[test]
+    fn polyglot_compact_keeps_phase_summaries_without_receipts() {
+        let raw = json!({
+            "ecosystem": "polyglot",
+            "exit": 101,
+            "evidence": "ev1",
+            "units": [{"name": "u"}],
+            "failure_context": {"status": "ok"},
+            "rust": {"exit": 101, "evidence": "ev0", "state": "failed", "receipt": "r", "units": 3},
+            "js": {"exit": 0, "buildkey": "jk", "nm_key": "nk", "network": false, "receipt": "r"},
+            "python": {"exit": 0, "buildkey": "pk", "env_key": "ek", "network": false},
+            "go": {"exit": 0, "buildkey": "gk", "modcache_key": "mk", "network": false, "units": []},
+        });
+        let out = compact_eco_data(&raw, "polyglot");
+        assert!(!out.to_string().contains("receipt"), "{out}");
+        assert!(out.get("units").is_none());
+        assert_eq!(out["failure_context"]["status"], "ok");
+        assert_eq!(
+            out["rust"],
+            json!({"exit": 101, "evidence": "ev0", "state": "failed"})
+        );
+        assert_eq!(
+            out["js"],
+            json!({"exit": 0, "buildkey": "jk", "nm_key": "nk", "network": false})
+        );
+        assert_eq!(out["go"]["modcache_key"], "mk");
+        assert!(out["go"].get("units").is_none());
+
+        let js = compact_eco_data(
+            &json!({"ecosystem": "js", "exit": 1, "tests": {"failed": 1}, "receipt": "r"}),
+            "js",
+        );
+        assert_eq!(
+            js,
+            json!({"ecosystem": "js", "exit": 1, "tests": {"failed": 1}})
+        );
+    }
 }

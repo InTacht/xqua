@@ -664,6 +664,25 @@ pub(crate) fn finalize_report(raw: Vec<DiagnosticSummary>) -> DiagnosticsReport 
     compress_diagnostics_ranked(raw, &rust_root_error_rank)
 }
 
+/// Error diagnostic for one structured test failure, anchored at `span`.
+pub(crate) fn test_failure_diagnostic(
+    diff: xqua_build::TestFailureDiff,
+    span: Option<DiagnosticSpan>,
+) -> DiagnosticSummary {
+    DiagnosticSummary {
+        level: DiagnosticLevel::Error,
+        code: None,
+        primary_span: span,
+        primary_message: diff.message.clone(),
+        fix_applicability: None,
+        suggested_replacement: None,
+        secondary_count: 0,
+        duplicate_count: 1,
+        unit: Some(diff.test.clone()),
+        test_diff: Some(diff),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

@@ -1323,6 +1323,70 @@ pub fn alpha_value() -> i32 {
 }
 
 #[test]
+fn test_mcp_failure_context_and_fix_eco_forwarding() {
+    let dir = xqua_test_support::scratch("mcp-failure-context");
+    let home = fresh_home(&dir);
+    let ws = make_cargo_git_repo(&dir, "repo");
+
+    let mut client = McpClient::spawn(&home, &dir, &["--cwd", ws.to_str().unwrap()]);
+    client.initialize();
+
+    for bad in [
+        json!({"op": "check", "failure_context": false}),
+        json!({"op": "build", "context_budget_bytes": 4096}),
+        json!({"op": "test", "extra_args": ["--no-failure-context"]}),
+        json!({"op": "test", "extra_args": ["--context-budget-bytes", "4096"]}),
+        json!({"op": "test", "extra_args": ["--context-budget-bytes=4096"]}),
+    ] {
+        let resp = client.call_tool("xqua_build", bad.clone());
+        assert_eq!(
+            resp["error"]["code"], -32602,
+            "expected -32602 for {bad}: {resp}"
+        );
+    }
+
+    let not_python = client.call_tool("xqua_build", json!({"op": "fix", "eco": "python"}));
+    assert_eq!(
+        not_python["result"]["structuredContent"]["error"]["code"], "eco.not_workspace",
+        "fix eco is forwarded: {not_python}"
+    );
+
+    write(
+        &ws.join("a/src/lib.rs"),
+        "pub fn alpha_value() -> i32 {\n    42\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn a_fails() {\n        assert_eq!(super::alpha_value(), 7);\n    }\n}\n",
+    );
+    let failed = client.call_tool(
+        "xqua_build",
+        json!({"op": "test", "packages": ["a"], "context_budget_bytes": 4096}),
+    );
+    assert_eq!(failed["result"]["isError"], true, "failed: {failed}");
+    let context = &failed["result"]["structuredContent"]["data"]["failure_context"];
+    assert_eq!(context["status"], "ok", "failed: {failed}");
+    assert_eq!(context["budget_bytes"], 4096);
+    assert!(
+        context["frames"]
+            .as_array()
+            .is_some_and(|frames| frames.iter().any(|f| f["file"] == "a/src/lib.rs")),
+        "context: {context}"
+    );
+
+    let quiet = client.call_tool(
+        "xqua_build",
+        json!({"op": "test", "packages": ["a"], "failure_context": false}),
+    );
+    assert_eq!(quiet["result"]["isError"], true, "quiet: {quiet}");
+    assert!(
+        quiet["result"]["structuredContent"]["data"]
+            .get("failure_context")
+            .is_none(),
+        "quiet: {quiet}"
+    );
+
+    let (code, _, _) = client.close_and_wait();
+    assert_eq!(code, 0);
+}
+
+#[test]
 fn test_mcp_workspace_tasks_and_secret_redaction() {
     let dir = xqua_test_support::scratch("mcp-workspace-tasks");
     let home = fresh_home(&dir);

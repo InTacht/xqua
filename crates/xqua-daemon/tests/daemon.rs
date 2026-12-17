@@ -397,6 +397,84 @@ fn test_daemon_incompatible_protocol() {
     );
 }
 
+#[test]
+fn test_warm_daemon_failure_context_rpc_and_v1_fallback() {
+    let (dir, home) = fixture("failure-context");
+    let ws = dir.join("ws");
+    fs::create_dir_all(ws.join("src")).expect("ws");
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("manifest");
+    fs::write(
+        ws.join("src/lib.rs"),
+        "pub fn two() -> u32 {\n    3\n}\n#[test]\nfn two_is_two() {\n    assert_eq!(two(), 2);\n}\n",
+    )
+    .expect("lib");
+    let req = xqua_intel::IntelRpcRequest::FailureContext {
+        start_dir: ws.clone(),
+        request: xqua_intel::FailureContextRequest {
+            seeds: vec![xqua_intel::FailureSeed {
+                suite: "demo".into(),
+                test: "two_is_two".into(),
+                file: Some("src/lib.rs".into()),
+                line: Some(6),
+                column: None,
+                message: "assertion `left == right` failed".into(),
+                left: Some("3".into()),
+                right: Some("2".into()),
+            }],
+            budget_bytes: xqua_intel::DEFAULT_FAILURE_CONTEXT_BUDGET_BYTES,
+        },
+    };
+    let cfg = Config {
+        daemon_enabled: true,
+        ..Default::default()
+    };
+
+    // No daemon running and no auto-start: in-process fallback, nothing spawned.
+    assert!(
+        xqua_daemon::query_intel(&home, &cfg, false, &req)
+            .expect("offline")
+            .is_none()
+    );
+    assert!(!xqua_daemon::is_running(&home));
+
+    let _daemon = Daemon::start(&home);
+    let ep = xqua_daemon::endpoint(&home).expect("endpoint");
+    let mut stream = LocalIpcStream::connect(&ep).expect("connect");
+    xqua_daemon::write_frame(
+        &mut stream,
+        &json!({"type":"hello","v":1,"client_version":"test","proto":1}),
+    )
+    .expect("hello");
+    let welcome = xqua_daemon::read_frame(&mut stream).expect("welcome");
+    assert_eq!(welcome["capabilities"], json!(["intel_v1", "intel_v2"]));
+    drop(stream);
+
+    let warm = xqua_daemon::query_intel(&home, &cfg, false, &req)
+        .expect("warm")
+        .expect("served by xquad");
+    let host = Host::real();
+    let cold = xqua_intel::build_failure_context(
+        &home,
+        &host,
+        &ws,
+        match &req {
+            xqua_intel::IntelRpcRequest::FailureContext { request, .. } => request,
+            _ => unreachable!(),
+        },
+    )
+    .expect("cold");
+    assert_eq!(
+        warm,
+        xqua_intel::IntelRpcResponse::FailureContext(cold.clone())
+    );
+    assert_eq!(cold.frames[0].symbol.as_deref(), Some("two_is_two"));
+    assert_eq!(cold.frames[0].callees[0].qualified_name, "two");
+}
+
 /// test_scheduler_fairness: five sessions share a two-slot daemon; all finish
 /// and the running count never exceeds the budget. Round-robin selection keeps
 /// a session from occupying both slots while a peer waits.

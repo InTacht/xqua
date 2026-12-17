@@ -23,11 +23,11 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use xqua_build::{
-    ActionSpec, Budget, DiagnosticLevel, DiagnosticSummary, DiagnosticsReport, EphemeralRequest,
-    EphemeralStdio, Mount, ProcessOutcome, RelPath, Scheduler, Sink, Stream, ToolId,
-    TracedEphemeralRequest, compress_diagnostics, materialize_read_patch,
+    ActionSpec, Budget, DiagnosticLevel, DiagnosticSpan, DiagnosticSummary, DiagnosticsReport,
+    EphemeralRequest, EphemeralStdio, Mount, ProcessOutcome, RelPath, Scheduler, Sink, Stream,
+    ToolId, TracedEphemeralRequest, compress_diagnostics, materialize_read_patch,
     parse_go_compiler_and_vet_output, parse_go_test_json, parse_golangci_lint_json,
-    parse_staticcheck_json,
+    parse_staticcheck_json, span_from_failure_location,
 };
 use xqua_cas::{
     BlobKey, Cas,
@@ -47,8 +47,23 @@ use xqua_os::{
     reject_wide_go_mount, share_file, sync_dir_path, system_optional_ro, toolchain_root,
 };
 
+use crate::{
+    diag::FixCandidate,
+    fix::{
+        FixPassOutcome, FixScope, invalid_placeholder, is_valid_rel_posix, minimal_edit,
+        protected_placeholder,
+    },
+};
+
 const DOMAIN_GO_SOURCE: &str = "xqua/go-source/v1";
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Largest `.go` file `xqua fix` reformats; larger generated files are skipped.
+pub const MAX_GOFMT_CANDIDATE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Argv bytes per `gofmt -d` invocation: half the Windows `CreateProcessW` 32 KiB limit.
+const GOFMT_ARGV_BUDGET: usize = 16 * 1024;
+/// Argv bytes held back for the pinned `gofmt` path and `-d`.
+const GOFMT_ARGV_RESERVE: usize = 1024;
 
 /// How diagnostics for one Go action are parsed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,6 +244,8 @@ pub struct GoPrepared {
     goarch: String,
     manifest_rel: String,
     sandbox_mode: SandboxMode,
+    /// `(module path, worktree-relative module dir)` for test failure spans.
+    module_dirs: Vec<(String, String)>,
     home: Home,
 }
 
@@ -309,15 +326,12 @@ impl GoPrepared {
     pub fn execute(&self, host: &Host<'_>) -> Result<GoUnitReport> {
         host.barrier()?;
         if self.skip_spawn {
-            return unit_from(
-                self.mode,
-                self.diag_kind,
+            return self.unit_from(
                 ProcessOutcome::Exited { exit: 0 },
                 Vec::new(),
                 Vec::new(),
                 "off",
                 String::new(),
-                false,
             );
         }
         let budget = Budget::from_config(&self.home.config(host)?);
@@ -396,51 +410,47 @@ impl GoPrepared {
         {
             process = ProcessOutcome::Exited { exit: 1 };
         }
-        unit_from(
-            self.mode,
-            self.diag_kind,
-            process,
+        self.unit_from(process, stdout, stderr, &status, canon)
+    }
+
+    fn unit_from(
+        &self,
+        outcome: ProcessOutcome,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        status: &str,
+        canon: String,
+    ) -> Result<GoUnitReport> {
+        let stdout = String::from_utf8_lossy(&stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&stderr).into_owned();
+        let diagnostics = if self.fmt_check {
+            DiagnosticsReport::default()
+        } else {
+            compress_diagnostics(parse_mode_diagnostics(
+                self.diag_kind,
+                &self.worktree,
+                &self.module_dirs,
+                &stdout,
+                &stderr,
+            )?)
+        };
+        Ok(GoUnitReport {
+            mode: self.mode,
+            exit_code: outcome.exit_code(),
+            outcome,
+            diagnostics,
             stdout,
             stderr,
-            &status,
-            canon,
-            self.fmt_check,
-        )
+            read_patch_status: status.to_string(),
+            read_patch_canon: canon,
+        })
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn unit_from(
-    mode: GoMode,
-    diag_kind: DiagKind,
-    outcome: ProcessOutcome,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    status: &str,
-    canon: String,
-    fmt_check: bool,
-) -> Result<GoUnitReport> {
-    let stdout = String::from_utf8_lossy(&stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&stderr).into_owned();
-    let diagnostics = if fmt_check {
-        DiagnosticsReport::default()
-    } else {
-        compress_diagnostics(parse_mode_diagnostics(diag_kind, &stdout, &stderr)?)
-    };
-    Ok(GoUnitReport {
-        mode,
-        exit_code: outcome.exit_code(),
-        outcome,
-        diagnostics,
-        stdout,
-        stderr,
-        read_patch_status: status.to_string(),
-        read_patch_canon: canon,
-    })
 }
 
 fn parse_mode_diagnostics(
     kind: DiagKind,
+    worktree: &Path,
+    module_dirs: &[(String, String)],
     stdout: &str,
     stderr: &str,
 ) -> Result<Vec<DiagnosticSummary>> {
@@ -463,7 +473,10 @@ fn parse_mode_diagnostics(
                 .map(|diff| DiagnosticSummary {
                     level: DiagnosticLevel::Error,
                     code: None,
-                    primary_span: None,
+                    primary_span: diff
+                        .panic_location
+                        .as_deref()
+                        .and_then(|loc| go_failure_span(worktree, module_dirs, &diff.suite, loc)),
                     primary_message: diff.message.clone(),
                     fix_applicability: None,
                     suggested_replacement: None,
@@ -475,6 +488,282 @@ fn parse_mode_diagnostics(
                 .collect())
         }
     }
+}
+
+/// Resolve a Go test failure location onto a worktree-relative span.
+///
+/// `go test -json` reports a bare `name_test.go:line[:col]` with the package
+/// import path in `suite`. The longest module path prefixing `suite` maps the
+/// package onto its directory; locations that already carry a directory are
+/// normalized as-is.
+fn go_failure_span(
+    worktree: &Path,
+    module_dirs: &[(String, String)],
+    suite: &str,
+    loc: &str,
+) -> Option<DiagnosticSpan> {
+    let split = loc.find(".go:")? + 3;
+    let (file, rest) = loc.split_at(split);
+    if file.contains('/') || file.contains('\\') {
+        return span_from_failure_location(worktree, None, loc);
+    }
+    let (module, dir) = module_dirs
+        .iter()
+        .filter(|(module, _)| {
+            suite == module
+                || suite
+                    .strip_prefix(module.as_str())
+                    .is_some_and(|tail| tail.starts_with('/'))
+        })
+        .max_by_key(|(module, _)| module.len())?;
+    let pkg = suite[module.len()..].trim_start_matches('/');
+    let rel: Vec<&str> = [dir.as_str(), pkg, file]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect();
+    span_from_failure_location(worktree, None, &format!("{}{rest}", rel.join("/")))
+}
+
+/// Split `files` into `gofmt -d` argv chunks of at most [`GOFMT_ARGV_BUDGET`] bytes.
+fn gofmt_chunks(files: &[String]) -> Vec<Vec<String>> {
+    let mut chunks = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let mut used = GOFMT_ARGV_RESERVE;
+    for file in files {
+        let cost = file.len() + 1;
+        if !current.is_empty() && used + cost > GOFMT_ARGV_BUDGET {
+            chunks.push(std::mem::take(&mut current));
+            used = GOFMT_ARGV_RESERVE;
+        }
+        used += cost;
+        current.push(file.clone());
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+struct DiffHunk {
+    old_start: usize,
+    old_len: usize,
+    /// `(' ' | '-' | '+', content without '\n', followed by "\ No newline")`.
+    lines: Vec<(u8, String, bool)>,
+}
+
+fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize)> {
+    let body = line.strip_prefix("@@ -")?;
+    let (ranges, _) = body.split_once(" @@")?;
+    let (old, new) = ranges.split_once(" +")?;
+    let parse = |range: &str| -> Option<(usize, usize)> {
+        match range.split_once(',') {
+            Some((start, len)) => Some((start.parse().ok()?, len.parse().ok()?)),
+            None => Some((range.parse().ok()?, 1)),
+        }
+    };
+    let (old_start, old_len) = parse(old)?;
+    let (_, new_len) = parse(new)?;
+    Some((old_start, old_len, new_len))
+}
+
+/// Parse `gofmt -d` unified diffs into `(path, hunks)` per file; `None`
+/// marks a file whose hunk body is truncated or malformed.
+///
+/// Hunk bodies are consumed by their declared line counts, so content lines
+/// starting with `---` or `+++` are never mistaken for headers.
+fn parse_gofmt_diff(diff: &str) -> Vec<(String, Option<Vec<DiffHunk>>)> {
+    let mut files: Vec<(String, Option<Vec<DiffHunk>>)> = Vec::new();
+    let mut lines = diff.split('\n').peekable();
+    while let Some(line) = lines.next() {
+        if let Some(path) = line.strip_prefix("+++ ") {
+            let path = path.split('\t').next().unwrap_or("").trim_end_matches('\r');
+            files.push((path.to_string(), Some(Vec::new())));
+            continue;
+        }
+        let Some((old_start, old_len, new_len)) = parse_hunk_header(line) else {
+            continue;
+        };
+        let Some((_, file_hunks)) = files.last_mut() else {
+            continue;
+        };
+        let (mut old_left, mut new_left) = (old_len, new_len);
+        let mut body = Vec::new();
+        while old_left > 0 || new_left > 0 {
+            let Some(raw) = lines.next() else {
+                break;
+            };
+            let Some(&tag) = raw.as_bytes().first() else {
+                break;
+            };
+            match tag {
+                b' ' if old_left > 0 && new_left > 0 => {
+                    old_left -= 1;
+                    new_left -= 1;
+                }
+                b'-' if old_left > 0 => old_left -= 1,
+                b'+' if new_left > 0 => new_left -= 1,
+                _ => break,
+            }
+            let no_newline = lines.peek().is_some_and(|next| next.starts_with('\\'));
+            if no_newline {
+                lines.next();
+            }
+            body.push((tag, raw[1..].to_string(), no_newline));
+        }
+        if old_left > 0 || new_left > 0 {
+            *file_hunks = None;
+        } else if let Some(hunks) = file_hunks {
+            hunks.push(DiffHunk {
+                old_start,
+                old_len,
+                lines: body,
+            });
+        }
+    }
+    files
+}
+
+/// Apply verified hunks to `old`. Any context or removal mismatch returns `None`.
+fn apply_hunks(old: &str, hunks: &[DiffHunk]) -> Option<String> {
+    let old_lines: Vec<&str> = old.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(old.len());
+    let mut cursor = 0usize;
+    for hunk in hunks {
+        let at = if hunk.old_len == 0 {
+            hunk.old_start
+        } else {
+            hunk.old_start.checked_sub(1)?
+        };
+        if at < cursor || at > old_lines.len() {
+            return None;
+        }
+        out.extend(old_lines[cursor..at].iter().copied());
+        let mut idx = at;
+        for (tag, content, no_newline) in &hunk.lines {
+            match tag {
+                b'+' => {
+                    out.push_str(content);
+                    if !no_newline {
+                        out.push('\n');
+                    }
+                }
+                _ => {
+                    let orig = *old_lines.get(idx)?;
+                    let body = orig.strip_suffix('\n');
+                    if body.unwrap_or(orig) != content || body.is_none() != *no_newline {
+                        return None;
+                    }
+                    if *tag == b' ' {
+                        out.push_str(orig);
+                    }
+                    idx += 1;
+                }
+            }
+        }
+        cursor = idx;
+    }
+    out.extend(old_lines[cursor..].iter().copied());
+    Some(out)
+}
+
+/// One `FixCandidate` per file reformatted by `gofmt -d`.
+fn gofmt_candidates(host: &Host<'_>, worktree: &Path, diff: &str) -> Vec<FixCandidate> {
+    let mut out = Vec::new();
+    for (rel, hunks) in parse_gofmt_diff(diff) {
+        let edit = is_valid_rel_posix(&rel)
+            .then(|| host.fs.read(&join_rel(worktree, &rel)).ok())
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|old| {
+                let new = apply_hunks(&old, hunks.as_deref()?)?;
+                Some(minimal_edit(&rel, &old, &new))
+            });
+        match edit {
+            Some(Some(edit)) => out.push(FixCandidate {
+                code: Some("gofmt".to_string()),
+                message: format!("gofmt {rel}"),
+                edits: vec![edit],
+                unsafe_reason: None,
+            }),
+            Some(None) => {}
+            None => out.push(invalid_placeholder(&rel)),
+        }
+    }
+    out
+}
+
+/// One `xqua fix --eco go` pass: `go vet ./...` for the error baseline plus,
+/// when `gofmt` is set (the first iteration; `gofmt` is idempotent), read-only
+/// `gofmt -d` candidates.
+///
+/// `gofmt` never receives `-w`: the worktree stays read-only in the sandbox and
+/// edits go through [`crate::fix::run_fix_with_transaction`]. `testdata/`,
+/// `vendor/`, `.`/`_` paths, and protected files never enter the argv
+/// (protected files count toward `skipped_protected`). Every `GoPrepared`
+/// drops before this returns.
+pub fn fix_pass_go(
+    host: &Host<'_>,
+    home: &Home,
+    cas: &Cas<'_>,
+    options: &GoRunOptions,
+    scope: &FixScope<'_>,
+    gofmt: bool,
+) -> Result<FixPassOutcome> {
+    let mut check = options.clone();
+    check.mode = GoMode::Check;
+    check.check = false;
+    let prepared = prepare_go(host, home, cas, &check)?;
+    let worktree = prepared.worktree.clone();
+    let vet = prepared.execute(host)?;
+    drop(prepared);
+    let mut outcomes = vec![vet.outcome];
+    let mut candidates = Vec::new();
+    if gofmt && !xqua_os::termination_requested() {
+        let mut files = Vec::new();
+        for rel in collect_named(&worktree, false, |name| name.ends_with(".go"))? {
+            if rel
+                .split('/')
+                .any(|seg| seg == "vendor" || seg.starts_with('.') || seg.starts_with('_'))
+            {
+                continue;
+            }
+            if scope.is_protected(&rel) {
+                candidates.push(protected_placeholder(&rel));
+                continue;
+            }
+            let fits = host
+                .fs
+                .metadata(&join_rel(&worktree, &rel))
+                .is_ok_and(|meta| meta.len <= MAX_GOFMT_CANDIDATE_FILE_BYTES);
+            if fits {
+                files.push(rel);
+            } else {
+                candidates.push(invalid_placeholder(&rel));
+            }
+        }
+        let mut fmt = options.clone();
+        fmt.mode = GoMode::Fmt;
+        fmt.check = true;
+        fmt.extra_args.clear();
+        for chunk in gofmt_chunks(&files) {
+            if xqua_os::termination_requested() {
+                break;
+            }
+            let prepared = prepare_go_with(host, home, cas, &fmt, Some(&chunk))?;
+            let unit = prepared.execute(host)?;
+            drop(prepared);
+            if !matches!(unit.outcome, ProcessOutcome::Exited { .. }) {
+                outcomes.push(unit.outcome);
+                break;
+            }
+            candidates.extend(gofmt_candidates(host, &worktree, &unit.stdout));
+        }
+    }
+    Ok(FixPassOutcome::from_tools(
+        &outcomes,
+        vet.diagnostics,
+        candidates,
+    ))
 }
 
 /// `gofmt -l` exits 0 even when it lists files. A listed path is a failed check.
@@ -495,6 +784,25 @@ pub fn prepare_go(
     cas: &Cas<'_>,
     options: &GoRunOptions,
 ) -> Result<GoPrepared> {
+    prepare_go_with(host, home, cas, options, None)
+}
+
+/// [`prepare_go`], or with `gofmt_diff` a read-only `gofmt -d <files>` action
+/// (`options` must be `Fmt` with `check`). Every diff chunk shares one build
+/// key so chunks reuse one build dir.
+fn prepare_go_with(
+    host: &Host<'_>,
+    home: &Home,
+    cas: &Cas<'_>,
+    options: &GoRunOptions,
+    gofmt_diff: Option<&[String]>,
+) -> Result<GoPrepared> {
+    if gofmt_diff.is_some() && !(options.mode == GoMode::Fmt && options.check) {
+        return Err(Error::invariant(
+            "go.materialize",
+            "gofmt -d requires a read-only fmt action",
+        ));
+    }
     home.ensure_go_dirs(host)?;
     let worktree = host
         .fs
@@ -548,7 +856,22 @@ pub fn prepare_go(
     };
 
     let manifest_rel = rel_inside(&worktree, &manifest)?;
-    let go_files = collect_named(&worktree, true, |name| name.ends_with(".go"))?;
+    let module_dirs = modules
+        .iter()
+        .map(|module| {
+            let dir = module
+                .path
+                .parent()
+                .and_then(|dir| rel_inside(&worktree, dir).ok())
+                .unwrap_or_default();
+            let dir = if dir == "." { String::new() } else { dir };
+            (module.module.clone(), dir)
+        })
+        .collect();
+    let go_files = match gofmt_diff {
+        Some(files) => files.to_vec(),
+        None => collect_named(&worktree, true, |name| name.ends_with(".go"))?,
+    };
     let fmt_skip = options.mode == GoMode::Fmt && go_files.is_empty();
     let skip_spawn = skip_spawn || fmt_skip;
     let mut extra_fields: Vec<Vec<u8>> = options
@@ -558,6 +881,9 @@ pub fn prepare_go(
         .collect();
     if options.check {
         extra_fields.push(b"--check".to_vec());
+    }
+    if gofmt_diff.is_some() {
+        extra_fields.push(b"--gofmt-diff".to_vec());
     }
     let extra_refs: Vec<&[u8]> = extra_fields.iter().map(Vec::as_slice).collect();
     let extra_hash = hex_encode(&hash("xqua/go-extra-args/v1", &extra_refs));
@@ -620,7 +946,7 @@ pub fn prepare_go(
             .create_dir_all(&scratch_dir.join(sub))
             .map_err(|err| Error::from_io("go.materialize", err))?;
     }
-    let argv = if skip_spawn {
+    let mut argv = if skip_spawn {
         Vec::new()
     } else {
         build_argv(
@@ -633,6 +959,11 @@ pub fn prepare_go(
             flags.race,
         )
     };
+    if gofmt_diff.is_some()
+        && let Some(flag) = argv.get_mut(1)
+    {
+        *flag = "-d".to_string();
+    }
     let env_vars = hermetic_env(
         &scratch_dir,
         &modcache_dir,
@@ -729,6 +1060,7 @@ pub fn prepare_go(
         goarch: probe.goarch,
         manifest_rel,
         sandbox_mode: options.sandbox,
+        module_dirs,
         home: home.clone(),
     })
 }
@@ -1671,6 +2003,7 @@ fn quoted_list(value: &str) -> Vec<String> {
 
 struct LoadedMod {
     path: PathBuf,
+    module: String,
     requires: Vec<xqua_eco_go::GoRequire>,
     replaces: Vec<xqua_eco_go::GoReplace>,
 }
@@ -1692,6 +2025,7 @@ fn load_modules(
             path.clone(),
             vec![LoadedMod {
                 path,
+                module: file.module.as_str().to_string(),
                 requires: file.requires,
                 replaces: file.replaces,
             }],
@@ -1707,6 +2041,7 @@ fn load_modules(
             let file = load_go_mod(host, &mod_path)?;
             modules.push(LoadedMod {
                 path: mod_path,
+                module: file.module.as_str().to_string(),
                 requires: file.requires,
                 replaces: file.replaces,
             });
@@ -1731,6 +2066,7 @@ fn load_modules(
             }
             modules.push(LoadedMod {
                 path: mod_path,
+                module: file.module.as_str().to_string(),
                 requires: file.requires,
                 replaces: file.replaces,
             });
@@ -1753,6 +2089,7 @@ fn load_modules(
         path.clone(),
         vec![LoadedMod {
             path,
+            module: file.module.as_str().to_string(),
             requires: file.requires,
             replaces: file.replaces,
         }],
@@ -2450,5 +2787,95 @@ mod tests {
         let host = Host::real();
         let missing = xqua_test_support::scratch("go-rm").join("nope");
         remove_path_nofollow(&host, &missing, "go.materialize").expect("missing");
+    }
+
+    fn apply(old: &str, edit: &crate::SpanEdit) -> String {
+        format!(
+            "{}{}{}",
+            &old[..edit.byte_start],
+            edit.replacement,
+            &old[edit.byte_end..]
+        )
+    }
+
+    #[test]
+    fn gofmt_diff_candidates_apply_hunks_and_reject_drift() {
+        let dir = xqua_test_support::scratch("go-gofmt-diff");
+        std::fs::create_dir_all(dir.join("pkg")).unwrap();
+        let a_old = "package a\n\nfunc  f() {}\n--x\nvar  y = 1";
+        let b_old = "package b\nvar  z = 2\n";
+        std::fs::write(dir.join("a.go"), a_old).unwrap();
+        std::fs::write(dir.join("pkg/b.go"), b_old).unwrap();
+        std::fs::write(dir.join("c.go"), "package c\nvar  q = 3\n").unwrap();
+        let diff = "diff a.go.orig a.go\n--- a.go.orig\n+++ a.go\n@@ -3,3 +3,2 @@\n\
+                    -func  f() {}\n---x\n-var  y = 1\n\\ No newline at end of file\n\
+                    +func f() {}\n+var y = 1\n\
+                    diff -u pkg/b.go.orig pkg/b.go\n--- pkg/b.go.orig\t2026-01-01\n\
+                    +++ pkg/b.go\t2026-01-01\n@@ -1,2 +1,2 @@\n package b\n-var  z = 2\n+var z = 2\n\
+                    --- c.go.orig\n+++ c.go\n@@ -2,1 +2,1 @@\n-var  drifted = 3\n+var drifted = 3\n\
+                    --- ../escape.go.orig\n+++ ../escape.go\n@@ -1,1 +1,1 @@\n-a\n+b\n";
+        let host = Host::real();
+        let got = gofmt_candidates(&host, &dir, diff);
+        assert_eq!(got.len(), 4);
+        assert_eq!(got[0].edits[0].file, "a.go");
+        assert_eq!(
+            apply(a_old, &got[0].edits[0]),
+            "package a\n\nfunc f() {}\nvar y = 1\n"
+        );
+        assert_eq!(got[1].edits[0].file, "pkg/b.go");
+        assert_eq!(apply(b_old, &got[1].edits[0]), "package b\nvar z = 2\n");
+        for bad in &got[2..] {
+            assert_eq!(bad.unsafe_reason, Some(crate::FixSkipReason::InvalidSpan));
+        }
+        let truncated = "+++ a.go\n@@ -3,3 +3,2 @@\n-func  f() {}\n";
+        assert!(parse_gofmt_diff(truncated)[0].1.is_none());
+    }
+
+    #[test]
+    fn gofmt_chunks_stay_under_argv_budget() {
+        let files: Vec<String> = (0..2000)
+            .map(|i| format!("pkg{i:04}/file_{i}.go"))
+            .collect();
+        let chunks = gofmt_chunks(&files);
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            let bytes: usize = chunk.iter().map(|f| f.len() + 1).sum();
+            assert!(GOFMT_ARGV_RESERVE + bytes <= GOFMT_ARGV_BUDGET);
+        }
+        assert_eq!(chunks.concat(), files);
+        assert!(gofmt_chunks(&[]).is_empty());
+    }
+
+    #[test]
+    fn go_test_failure_span_maps_suite_onto_module_dir() {
+        let ws = Path::new("/ws");
+        let mods = vec![
+            ("example.com/app".to_string(), String::new()),
+            ("example.com/app/tools".to_string(), "tools".to_string()),
+        ];
+        let span = |suite: &str, loc: &str| {
+            go_failure_span(ws, &mods, suite, loc).map(|s| (s.file, s.line_start, s.col_start))
+        };
+        assert_eq!(
+            span("example.com/app/internal/calc", "calc_test.go:14:5"),
+            Some(("internal/calc/calc_test.go".to_string(), 14, 5))
+        );
+        assert_eq!(
+            span("example.com/app", "main_test.go:3"),
+            Some(("main_test.go".to_string(), 3, 1))
+        );
+        assert_eq!(
+            span("example.com/app/tools/gen", "gen_test.go:9:2"),
+            Some(("tools/gen/gen_test.go".to_string(), 9, 2))
+        );
+        assert_eq!(
+            span("example.com/application", "x_test.go:1"),
+            None,
+            "module prefix must end on a path segment"
+        );
+        assert_eq!(
+            span("other.org/x", "/ws/sub/x_test.go:2:1"),
+            Some(("sub/x_test.go".to_string(), 2, 1))
+        );
     }
 }

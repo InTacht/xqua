@@ -736,6 +736,143 @@ pub struct ContextReport {
     pub items: Vec<ContextItem>,
 }
 
+/// Minimum byte budget for `build_failure_context`.
+pub const MIN_FAILURE_CONTEXT_BUDGET_BYTES: usize = 1_024;
+/// Default byte budget for `build_failure_context`.
+pub const DEFAULT_FAILURE_CONTEXT_BUDGET_BYTES: usize = 8_192;
+/// Maximum byte budget for `build_failure_context`.
+pub const MAX_FAILURE_CONTEXT_BUDGET_BYTES: usize = 32_768;
+/// Maximum distinct failing tests resolved per report.
+pub const MAX_FAILURE_CONTEXT_ITEMS: usize = 8;
+/// Line radius of a fallback window around a failing line outside indexed symbols.
+pub const FALLBACK_SNIPPET_RADIUS_LINES: u32 = 12;
+
+/// Input seed extracted from one failing test assertion or panic.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct FailureSeed {
+    pub suite: String,
+    pub test: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<u32>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right: Option<String>,
+}
+
+/// Request sent to `build_failure_context` / `IntelRpcRequest::FailureContext`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureContextRequest {
+    pub seeds: Vec<FailureSeed>,
+    pub budget_bytes: usize,
+}
+
+/// How the primary source block for a failing frame was resolved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureFrameKind {
+    /// Indexed symbol enclosing `(file, line)` or matching the test name.
+    EnclosingSymbol,
+    /// Bounded line window when `(file, line)` is outside indexed symbols.
+    LineWindow,
+    /// No workspace-contained source file could be resolved.
+    AssertionOnly,
+}
+
+/// One 1-hop production callee signature referenced by a failing frame.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureCalleeSlice {
+    pub package: String,
+    pub qualified_name: String,
+    pub kind: SymbolKind,
+    pub file: String,
+    pub start_line: u32,
+    pub sig_end_line: u32,
+    pub content: String,
+    pub content_bytes: usize,
+}
+
+/// One resolved failure frame: assertion diff, primary code, and 1-hop callees.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureFrameContext {
+    pub suite: String,
+    pub test: String,
+    pub frame_kind: FailureFrameKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<u32>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    pub content_bytes: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub callees: Vec<FailureCalleeSlice>,
+}
+
+/// `failure_context` payload attached to non-zero `xqua test` runs.
+///
+/// `used_bytes` counts raw `content` bytes (frames plus callees), not JSON.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureContextReport {
+    /// `"ok"` when resolved, or `"unavailable"` on non-fatal intel fallback.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    pub overlay_files: usize,
+    pub budget_bytes: usize,
+    pub used_bytes: usize,
+    pub truncated: bool,
+    pub omitted_failures: usize,
+    pub omitted_callees: usize,
+    pub frames: Vec<FailureFrameContext>,
+}
+
+impl FailureContextReport {
+    /// Non-fatal degraded report: the test exit code stays authoritative.
+    pub fn unavailable(reason_code: &str, budget_bytes: usize) -> Self {
+        Self {
+            status: "unavailable".to_string(),
+            reason_code: Some(reason_code.to_string()),
+            base_commit: None,
+            overlay_files: 0,
+            budget_bytes: clamp_failure_budget(budget_bytes),
+            used_bytes: 0,
+            truncated: false,
+            omitted_failures: 0,
+            omitted_callees: 0,
+            frames: Vec::new(),
+        }
+    }
+}
+
+/// Clamp a requested failure-context budget into its supported range.
+pub fn clamp_failure_budget(budget_bytes: usize) -> usize {
+    budget_bytes.clamp(
+        MIN_FAILURE_CONTEXT_BUDGET_BYTES,
+        MAX_FAILURE_CONTEXT_BUDGET_BYTES,
+    )
+}
+
 /// Normalize a filesystem path lexically, stripping Windows verbatim prefixes.
 pub fn normalize_fs_path(path: &Path) -> PathBuf {
     let simplified = xqua_os::simplify_windows_verbatim(path.to_path_buf());

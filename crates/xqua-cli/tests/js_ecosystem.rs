@@ -430,9 +430,26 @@ fn js_check_build_test_lint_fmt_clean_init_do_not_mutate_worktree() {
     let via = xqua(&home, &ws, &["check", "--via", "cargo", "--json"]);
     assert_eq!(via.status.code(), Some(1));
     assert_eq!(json_out(&via)["error"]["code"], "eco.unsupported_flag");
-    let fixed = xqua(&home, &ws, &["fix", "--json"]);
-    assert_eq!(fixed.status.code(), Some(1));
-    assert_eq!(json_out(&fixed)["error"]["code"], "fix.eco_unsupported");
+    let fixed = xqua(
+        &home,
+        &ws,
+        &[
+            "fix",
+            "--machine-applicable",
+            "--json",
+            "--sandbox",
+            sandbox,
+        ],
+    );
+    assert!(
+        fixed.status.success(),
+        "fix: {}\n{}",
+        String::from_utf8_lossy(&fixed.stdout),
+        String::from_utf8_lossy(&fixed.stderr)
+    );
+    let fixed = json_out(&fixed);
+    assert_eq!(fixed["data"]["ecosystem"], "js");
+    assert_eq!(fixed["data"]["files_modified"], serde_json::json!([]));
 
     let cleaned = xqua(&home, &ws, &["clean", "--all", "--json"]);
     assert!(
@@ -457,6 +474,88 @@ fn js_check_build_test_lint_fmt_clean_init_do_not_mutate_worktree() {
     );
     let intel = &json_out(&init)["data"]["intel"];
     assert_ne!(intel["reason"], "not_rust");
+}
+
+/// Inline Oxlint fix deleting `const unused = 1;\n` from `src/app.ts`.
+#[cfg(unix)]
+const OXLINT_FIXABLE: &str = r#"[{"message":"'unused' is declared but never used","code":"eslint(no-unused-vars)","severity":"warning","filename":"src/app.ts","labels":[{"span":{"offset":6,"length":6,"line":1,"column":7}}],"fix":{"span":{"offset":0,"length":18},"content":""}}]"#;
+
+#[cfg(unix)]
+fn sh_shim(path: &Path, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    write(path, body);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    path.to_path_buf()
+}
+
+#[cfg(unix)]
+#[test]
+fn test_js_fix_typecheck_regression_rolls_back() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = unique("js-fix-rollback");
+    let home = init_home(&dir);
+    let ws = dir.join("ws");
+    write(
+        &ws.join("package.json"),
+        r#"{"name":"demo","version":"1.0.0"}"#,
+    );
+    write(&ws.join("package-lock.json"), &canonical_lock(3));
+    write(
+        &ws.join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true}}"#,
+    );
+    let app = ws.join("src/app.ts");
+    let original = "const unused = 1;\nexport const n = 1;\n";
+    write(&app, original);
+    fs::set_permissions(&app, fs::Permissions::from_mode(0o640)).unwrap();
+    let app_s = app.display().to_string();
+    let version = "case \"$1\" in --version|-v|-V) echo 1.0.0; exit 0 ;; esac\n";
+    let tsgo = sh_shim(
+        &dir.join("tools/tsgo.sh"),
+        &format!(
+            "#!/bin/sh\n{version}if grep -q 'const unused' '{app_s}'; then exit 0; fi\n\
+             echo \"src/app.ts(1,14): error TS2304: Cannot find name 'unused'.\"\nexit 2\n"
+        ),
+    );
+    let oxlint = sh_shim(
+        &dir.join("tools/oxlint.sh"),
+        &format!(
+            "#!/bin/sh\n{version}if grep -q 'const unused' '{app_s}'; then printf '%s' '{OXLINT_FIXABLE}'; \
+             else printf '[]'; fi\nexit 0\n"
+        ),
+    );
+    adopt(&home, &ws, &tsgo, "tsgo");
+    adopt(&home, &ws, &oxlint, "oxlint");
+
+    let out = xqua(
+        &home,
+        &ws,
+        &[
+            "fix",
+            "--machine-applicable",
+            "--eco",
+            "js",
+            "--sandbox",
+            "off",
+            "--json",
+        ],
+    );
+    let data = json_out(&out)["data"].clone();
+    assert_eq!(out.status.code(), Some(2), "{data}");
+    assert_eq!(data["ecosystem"], "js", "{data}");
+    assert_eq!(data["pre_errors"], 0, "{data}");
+    assert!(data["post_errors"].as_u64().unwrap() >= 1, "{data}");
+    assert_eq!(data["rolled_back"], true, "{data}");
+    assert_eq!(data["rollback_reason"], "fix_introduced_errors", "{data}");
+    assert_eq!(data["error_code"], "fix.rolled_back", "{data}");
+    assert_eq!(data["files_modified"], json!([]));
+    assert_eq!(fs::read(&app).unwrap(), original.as_bytes());
+    assert_eq!(
+        fs::metadata(&app).unwrap().mode() & 0o777,
+        0o640,
+        "rollback must keep unix mode"
+    );
 }
 
 #[test]

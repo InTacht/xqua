@@ -44,6 +44,15 @@ pub const DEFAULT_INTEL_CONTEXT_HOPS: u8 = 1;
 /// Maximum `xqua_intel` `context` reference hop depth.
 pub const MAX_INTEL_CONTEXT_HOPS: u8 = 2;
 
+/// Default `xqua_build` `test` one-shot `failure_context` byte budget.
+pub const DEFAULT_FAILURE_CONTEXT_BUDGET_BYTES: usize = 8_192;
+
+/// Minimum `xqua_build` `test` `context_budget_bytes`.
+pub const MIN_FAILURE_CONTEXT_BUDGET_BYTES: usize = 1_024;
+
+/// Maximum `xqua_build` `test` `context_budget_bytes`.
+pub const MAX_FAILURE_CONTEXT_BUDGET_BYTES: usize = 32_768;
+
 /// Output verbosity level for tool responses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DetailLevel {
@@ -477,6 +486,19 @@ const BUILD_PROPS: &[PropSpec] = &[
     PropSpec {
         name: "rerun_flaky",
         kind: PropKind::Bool,
+        required: false,
+    },
+    PropSpec {
+        name: "failure_context",
+        kind: PropKind::Bool,
+        required: false,
+    },
+    PropSpec {
+        name: "context_budget_bytes",
+        kind: PropKind::IntRange {
+            min: MIN_FAILURE_CONTEXT_BUDGET_BYTES as u64,
+            max: MAX_FAILURE_CONTEXT_BUDGET_BYTES as u64,
+        },
         required: false,
     },
     PropSpec {
@@ -973,12 +995,14 @@ const BUILD_OPS: &[OpDoc] = &[
     },
     OpDoc {
         op: "test",
-        summary: "Run tests via the native engine or --via cargo, optionally scoped with affected=true.",
+        summary: "Run tests via the native engine or --via cargo, optionally scoped with affected=true; failing runs attach a byte-budgeted failure_context.",
         required_args: &["op"],
         optional_args: &[
             "session",
             "cwd",
             "manifest_path",
+            "eco",
+            "language",
             "packages",
             "exclude",
             "workspace",
@@ -988,6 +1012,8 @@ const BUILD_OPS: &[OpDoc] = &[
             "no_run",
             "no_test_cache",
             "rerun_flaky",
+            "failure_context",
+            "context_budget_bytes",
             "via",
             "read_patch",
             "why_rerun",
@@ -1000,26 +1026,32 @@ const BUILD_OPS: &[OpDoc] = &[
             ("no_run", "false"),
             ("no_test_cache", "false"),
             ("rerun_flaky", "false"),
+            ("failure_context", "true"),
+            ("context_budget_bytes", "8192"),
             ("detail", "compact"),
         ],
-        notes: "exclude requires workspace=true; base requires affected=true; reserved flags in extra_args before -- return -32602.",
+        notes: "exclude requires workspace=true; base requires affected=true; reserved flags in extra_args before -- return -32602. On exit != 0 with test failures, data.failure_context packs each failing test body plus 1-hop callee signatures within context_budget_bytes (1024..=32768); intel errors degrade to status=unavailable and never change the test exit. failure_context and context_budget_bytes are test-only.",
         error_codes: &[
             "build.exclude_requires_workspace",
             "build.no_packages_selected",
             "intel.base_requires_affected",
             "conformance.unsupported",
             "run.cwd_outside_session",
+            "test.bad_context_budget",
+            "test.unsupported_context_flag",
         ],
-        cli: "xqua test [--in <SESSION>] [--via cargo] [--affected] [--base <REF>] [-p <PKG>] [--workspace] [--exclude <PKG>] [--no-run] [--no-test-cache] [--rerun-flaky] --json",
+        cli: "xqua test [--in <SESSION>] [--via cargo] [--affected] [--base <REF>] [-p <PKG>] [--workspace] [--exclude <PKG>] [--no-run] [--no-test-cache] [--rerun-flaky] [--no-failure-context] [--context-budget-bytes <N>] --json",
     },
     OpDoc {
         op: "fix",
-        summary: "Transactionally apply MachineApplicable compiler or linter fixes with automatic error-regression rollback.",
+        summary: "Transactionally apply MachineApplicable compiler or linter fixes (Rust, JS/TS, Python, Go) with automatic error-regression rollback.",
         required_args: &["op"],
         optional_args: &[
             "session",
             "cwd",
             "manifest_path",
+            "eco",
+            "language",
             "packages",
             "exclude",
             "workspace",
@@ -1037,18 +1069,20 @@ const BUILD_OPS: &[OpDoc] = &[
             ("dry_run", "false"),
             ("detail", "compact"),
         ],
-        notes: "Native engine only (--via cargo refused); `clippy` is an alias for `lint`; exclude requires workspace=true; enforces [scope].protected globs and rolls back atomically on error increase.",
+        notes: "Native engine only (--via cargo refused); `clippy` is an alias for `lint`; exclude requires workspace=true; eco selects rust|js|python|go|all (rustc/clippy, oxlint/biome, ruff, gofmt) and Rust-only selectors fail with eco.unsupported_flag on js|python|go; one workspace-wide transaction enforces [scope].protected globs and rolls back every ecosystem atomically on error increase.",
         error_codes: &[
             "build.exclude_requires_workspace",
             "build.no_packages_selected",
+            "eco.unsupported_flag",
             "fix.rolled_back",
             "fix.apply_failed",
             "fix.rollback_failed",
+            "fix.snapshot_budget_exceeded",
             "intel.base_requires_affected",
             "conformance.unsupported",
             "run.cwd_outside_session",
         ],
-        cli: "xqua fix [--in <SESSION>] --machine-applicable [--lint] [--dry-run] [--affected] [--base <REF>] [-p <PKG>] [--workspace] [--exclude <PKG>] --json",
+        cli: "xqua fix [--in <SESSION>] --machine-applicable [--eco <auto|rust|js|python|go|all>] [--lint] [--dry-run] [--affected] [--base <REF>] [-p <PKG>] [--workspace] [--exclude <PKG>] --json",
     },
     OpDoc {
         op: "prove",
@@ -1735,6 +1769,16 @@ pub fn validate_tool_arguments(
         return Err("`rerun_flaky` is only supported for `xqua_build` op `test`".to_string());
     }
 
+    if tool == ToolName::XquaBuild && op != Some("test") {
+        for key in ["failure_context", "context_budget_bytes"] {
+            if args.contains_key(key) {
+                return Err(format!(
+                    "test.unsupported_context_flag: `{key}` is only supported for `xqua_build` op `test`"
+                ));
+            }
+        }
+    }
+
     if tool == ToolName::XquaBuild {
         let disallowed: &[&str] = match op {
             Some("prove") => &[
@@ -2099,15 +2143,14 @@ pub fn apply_budget(
     // Reserve space for `omitted_bytes` with a conservative placeholder.
     structured.insert("omitted_bytes".to_string(), json!(original_total));
 
-    // Stage 1: omit large `data.receipt` first if present.
-    if let Some(Value::Object(data_map)) = structured.get_mut("data")
-        && let Some(receipt) = data_map.get("receipt")
-    {
-        let receipt_bytes = canonical_json_bytes(receipt)?.len();
-        data_map.insert(
-            "receipt".to_string(),
-            json!({ "omitted": true, "omitted_bytes": receipt_bytes }),
-        );
+    // Stage 1: omit large `data.receipt` (and polyglot `data.<eco>.receipt`) first.
+    if let Some(Value::Object(data_map)) = structured.get_mut("data") {
+        omit_receipt(data_map)?;
+        for eco in POLYGLOT_ECO_KEYS {
+            if let Some(Value::Object(eco_map)) = data_map.get_mut(eco) {
+                omit_receipt(eco_map)?;
+            }
+        }
     }
     if finish_if_within(structured, budget, original_total)? {
         return Ok(());
@@ -2145,66 +2188,60 @@ pub fn apply_budget(
             }
         }
 
-        // Stage 2b: structurally trim large array fields inside `data` via binary search.
-        let mut array_keys: Vec<(String, usize)> = structured
+        // Stage 2a-fc: trim `failure_context.frames`, then omit `failure_context`,
+        // so diagnostics and tests outlive one-shot failure context.
+        trim_failure_context(structured, budget)?;
+        if finish_if_within(structured, budget, original_total)? {
+            return Ok(());
+        }
+
+        // Stage 2b: structurally trim large array fields inside `data` (top-level
+        // arrays and `data.diagnostics.items`) via binary search, largest first.
+        let mut array_paths: Vec<(ArrayPath, usize)> = structured
             .get("data")
             .and_then(Value::as_object)
             .map(|m| {
-                m.iter()
-                    .filter_map(|(k, v)| {
-                        v.as_array().map(|arr| {
-                            (
-                                k.clone(),
-                                canonical_json_bytes(v).map(|b| b.len()).unwrap_or(0) + arr.len(),
-                            )
-                        })
+                let mut paths: Vec<(ArrayPath, usize)> = m
+                    .iter()
+                    .filter(|(_, v)| v.is_array())
+                    .map(|(k, v)| {
+                        (
+                            ArrayPath {
+                                key: k.clone(),
+                                nested: None,
+                            },
+                            array_weight(v),
+                        )
                     })
-                    .collect()
+                    .collect();
+                if let Some(items) = m.get("diagnostics").and_then(|d| d.get("items"))
+                    && items.is_array()
+                {
+                    let path = ArrayPath {
+                        key: "diagnostics".to_string(),
+                        nested: Some("items"),
+                    };
+                    paths.push((path, array_weight(items)));
+                }
+                paths
             })
             .unwrap_or_default();
-        array_keys.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        array_paths.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        for (key, _) in array_keys {
+        for (path, _) in array_paths {
             if structured_len(structured)? <= budget {
                 break;
             }
-            let full_items = match structured
-                .get("data")
-                .and_then(Value::as_object)
-                .and_then(|m| m.get(&key))
-                .and_then(Value::as_array)
-            {
+            let full_items = match path.get(structured) {
                 Some(arr) if !arr.is_empty() => arr.clone(),
                 _ => continue,
             };
-
-            // Try shrinking to empty first to see if trimming this array alone can fit.
-            if let Some(Value::Object(data_map)) = structured.get_mut("data") {
-                data_map.insert(key.clone(), Value::Array(Vec::new()));
-            }
-            if structured_len(structured)? > budget {
-                // Keep empty and continue trimming other arrays.
-                continue;
-            }
-
-            // Binary search largest prefix of `full_items` that fits within `budget`.
-            let mut lo = 0usize;
-            let mut hi = full_items.len();
-            while lo < hi {
-                let mid = (lo + hi).div_ceil(2);
-                if let Some(Value::Object(data_map)) = structured.get_mut("data") {
-                    data_map.insert(key.clone(), Value::Array(full_items[..mid].to_vec()));
-                }
-                if structured_len(structured)? <= budget {
-                    lo = mid;
-                } else {
-                    hi = mid - 1;
-                }
-            }
-            if let Some(Value::Object(data_map)) = structured.get_mut("data") {
-                data_map.insert(key.clone(), Value::Array(full_items[..lo].to_vec()));
-            }
-            if finish_if_within(structured, budget, original_total)? {
+            // An array that cannot fit even when empty stays empty while later
+            // arrays are trimmed.
+            if fit_prefix(structured, budget, full_items.len(), |s, n| {
+                path.set(s, full_items[..n].to_vec());
+            })? && finish_if_within(structured, budget, original_total)?
+            {
                 return Ok(());
             }
         }
@@ -2265,6 +2302,151 @@ pub fn apply_budget(
     Ok(())
 }
 
+/// Per-ecosystem summary keys of a polyglot `xqua_build` result.
+const POLYGLOT_ECO_KEYS: [&str; 4] = ["rust", "js", "python", "go"];
+
+fn omit_receipt(map: &mut Map<String, Value>) -> Result<(), serde_json::Error> {
+    if let Some(receipt) = map.get("receipt") {
+        let receipt_bytes = canonical_json_bytes(receipt)?.len();
+        map.insert(
+            "receipt".to_string(),
+            json!({ "omitted": true, "omitted_bytes": receipt_bytes }),
+        );
+    }
+    Ok(())
+}
+
+/// Location of a trimmable array: `data.<key>` or `data.<key>.<nested>`.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ArrayPath {
+    key: String,
+    nested: Option<&'static str>,
+}
+
+impl ArrayPath {
+    fn get<'a>(&self, structured: &'a BTreeMap<String, Value>) -> Option<&'a Vec<Value>> {
+        let top = structured.get("data")?.get(&self.key)?;
+        match self.nested {
+            Some(inner) => top.get(inner)?.as_array(),
+            None => top.as_array(),
+        }
+    }
+
+    fn set(&self, structured: &mut BTreeMap<String, Value>, items: Vec<Value>) {
+        let Some(Value::Object(data_map)) = structured.get_mut("data") else {
+            return;
+        };
+        match self.nested {
+            Some(inner) => {
+                if let Some(Value::Object(obj)) = data_map.get_mut(&self.key) {
+                    obj.insert(inner.to_string(), Value::Array(items));
+                }
+            }
+            None => {
+                data_map.insert(self.key.clone(), Value::Array(items));
+            }
+        }
+    }
+}
+
+fn array_weight(value: &Value) -> usize {
+    let len = value.as_array().map_or(0, Vec::len);
+    canonical_json_bytes(value).map(|b| b.len()).unwrap_or(0) + len
+}
+
+/// Leave `apply(structured, n)` in place for the largest `n <= len` that fits
+/// `budget`. Returns `false`, leaving `apply(structured, 0)` in place, when even
+/// an empty prefix overflows.
+fn fit_prefix(
+    structured: &mut BTreeMap<String, Value>,
+    budget: usize,
+    len: usize,
+    mut apply: impl FnMut(&mut BTreeMap<String, Value>, usize),
+) -> Result<bool, serde_json::Error> {
+    apply(structured, 0);
+    if structured_len(structured)? > budget {
+        return Ok(false);
+    }
+    let mut lo = 0usize;
+    let mut hi = len;
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        apply(structured, mid);
+        if structured_len(structured)? <= budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    apply(structured, lo);
+    Ok(true)
+}
+
+fn frames_used_bytes(frames: &[Value]) -> u64 {
+    let content = |v: &Value| v.get("content_bytes").and_then(Value::as_u64).unwrap_or(0);
+    frames
+        .iter()
+        .map(|frame| {
+            let callees = frame
+                .get("callees")
+                .and_then(Value::as_array)
+                .map_or(0, |list| list.iter().map(content).sum());
+            content(frame) + callees
+        })
+        .sum()
+}
+
+/// Trim `data.failure_context.frames` to the longest fitting prefix (marking the
+/// report truncated, recomputing `used_bytes`, and adding dropped frames onto
+/// `omitted_failures`); if the result still overflows, replace the whole
+/// `failure_context` with `{ "omitted": true }`.
+fn trim_failure_context(
+    structured: &mut BTreeMap<String, Value>,
+    budget: usize,
+) -> Result<(), serde_json::Error> {
+    let Some(Value::Object(fc)) = structured
+        .get("data")
+        .and_then(|d| d.get("failure_context"))
+    else {
+        return Ok(());
+    };
+    if fc.get("omitted").is_some() || structured_len(structured)? <= budget {
+        return Ok(());
+    }
+    let frames = fc
+        .get("frames")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !frames.is_empty() {
+        let base_omitted = fc
+            .get("omitted_failures")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let fits = fit_prefix(structured, budget, frames.len(), |s, n| {
+            if let Some(Value::Object(data_map)) = s.get_mut("data")
+                && let Some(Value::Object(fc)) = data_map.get_mut("failure_context")
+            {
+                let kept = &frames[..n];
+                fc.insert("frames".to_string(), Value::Array(kept.to_vec()));
+                fc.insert("truncated".to_string(), json!(true));
+                fc.insert("used_bytes".to_string(), json!(frames_used_bytes(kept)));
+                fc.insert(
+                    "omitted_failures".to_string(),
+                    json!(base_omitted + (frames.len() - n) as u64),
+                );
+            }
+        })?;
+        if fits {
+            return Ok(());
+        }
+    }
+    if let Some(Value::Object(data_map)) = structured.get_mut("data") {
+        data_map.insert("failure_context".to_string(), json!({ "omitted": true }));
+    }
+    Ok(())
+}
+
 fn finish_if_within(
     structured: &mut BTreeMap<String, Value>,
     budget: usize,
@@ -2290,7 +2472,7 @@ mod tests {
     const GOLDEN_TOOLS_LIST_BYTES: &str = concat!(
         r#"{"tools":[{"description":"Load full parameter docs, error codes, and CLI equivalents for any xqua tool or op.","inputSchema":{"additionalProperties":false,"properties":{"detail":{"enum":["compact","full"],"type":"string"},"op":{"type":"string"},"tool":{"enum":["xqua_discover","xqua_intel","xqua_build","xqua_fmt","xqua_session","xqua_gate","xqua_workspace"],"type":"string"}},"required":[],"type":"object"},"name":"xqua_discover"},"#,
         r#"{"description":"Offline Rust symbol index, symbol search, and affected-target impact analysis.","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"budget_bytes":{"maximum":65536,"minimum":1024,"type":"integer"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"eco":{"enum":["rust","js","python","go","all"],"type":"string"},"file":{"type":"string"},"files":{"items":{"type":"string"},"type":"array"},"hops":{"maximum":2,"minimum":0,"type":"integer"},"include_tests":{"type":"boolean"},"kinds":{"items":{"type":"string"},"type":"array"},"language":{"enum":["rust","js","ts","py","go"],"type":"string"},"limit":{"maximum":500,"minimum":1,"type":"integer"},"op":{"enum":["index","symbols","impact","context"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"public_only":{"type":"boolean"},"query":{"type":"string"},"rebuild":{"type":"boolean"},"rev":{"type":"string"},"session":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_intel"},"#,
-        r#"{"description":"Run native or --via cargo check, build, lint, clippy, test, fix, prove, or prove_promote (with optional affected=true).","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"clippy":{"type":"boolean"},"crash_id":{"type":"string"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"dry_run":{"type":"boolean"},"eco":{"enum":["rust","js","python","go","all"],"type":"string"},"exclude":{"items":{"type":"string"},"type":"array"},"extra_args":{"items":{"type":"string"},"type":"array"},"language":{"enum":["rust","js","ts","py","go"],"type":"string"},"lint":{"type":"boolean"},"manifest_path":{"type":"string"},"no_run":{"type":"boolean"},"no_test_cache":{"type":"boolean"},"op":{"enum":["check","build","lint","clippy","test","fix","prove","prove_promote"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"prove_lane":{"enum":["all","fuzz","sim","formal"],"type":"string"},"read_patch":{"enum":["auto","require","off"],"type":"string"},"release":{"type":"boolean"},"require":{"type":"boolean"},"rerun_flaky":{"type":"boolean"},"seed":{"type":"string"},"session":{"type":"string"},"target":{"type":"string"},"via":{"enum":["native","cargo"],"type":"string"},"why_rerun":{"type":"boolean"},"workspace":{"type":"boolean"}},"required":["op"],"type":"object"},"name":"xqua_build"},"#,
+        r#"{"description":"Run native or --via cargo check, build, lint, clippy, test, fix, prove, or prove_promote (with optional affected=true).","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"clippy":{"type":"boolean"},"context_budget_bytes":{"maximum":32768,"minimum":1024,"type":"integer"},"crash_id":{"type":"string"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"dry_run":{"type":"boolean"},"eco":{"enum":["rust","js","python","go","all"],"type":"string"},"exclude":{"items":{"type":"string"},"type":"array"},"extra_args":{"items":{"type":"string"},"type":"array"},"failure_context":{"type":"boolean"},"language":{"enum":["rust","js","ts","py","go"],"type":"string"},"lint":{"type":"boolean"},"manifest_path":{"type":"string"},"no_run":{"type":"boolean"},"no_test_cache":{"type":"boolean"},"op":{"enum":["check","build","lint","clippy","test","fix","prove","prove_promote"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"prove_lane":{"enum":["all","fuzz","sim","formal"],"type":"string"},"read_patch":{"enum":["auto","require","off"],"type":"string"},"release":{"type":"boolean"},"require":{"type":"boolean"},"rerun_flaky":{"type":"boolean"},"seed":{"type":"string"},"session":{"type":"string"},"target":{"type":"string"},"via":{"enum":["native","cargo"],"type":"string"},"why_rerun":{"type":"boolean"},"workspace":{"type":"boolean"}},"required":["op"],"type":"object"},"name":"xqua_build"},"#,
         r#"{"description":"Check or apply Rust formatting via cargo fmt (check=true read-only by default).","inputSchema":{"additionalProperties":false,"properties":{"all":{"type":"boolean"},"check":{"type":"boolean"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"eco":{"enum":["rust","js","python","go","all"],"type":"string"},"session":{"type":"string"},"toolchain":{"type":"string"}},"required":[],"type":"object"},"name":"xqua_fmt"},"#,
         r#"{"description":"Manage xqua sessions: ls, status, new, open, snapshot, snapshots, restore, fork, stats, gate, land, reconcile, abandon, recover.","inputSchema":{"additionalProperties":false,"properties":{"base":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"fetch":{"type":"boolean"},"id":{"type":"string"},"kind":{"enum":["work","review"],"type":"string"},"label":{"type":"string"},"op":{"enum":["ls","status","new","open","snapshot","snapshots","restore","fork","stats","gate","land","reconcile","abandon","recover"],"type":"string"},"open":{"type":"boolean"},"repos":{"items":{"type":"string"},"type":"array"},"slug":{"type":"string"},"snapshot_id":{"type":"string"},"workspace":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_session"},"#,
         r#"{"description":"Run workspace-declared gates and inspect, verify, or approve sealed evidence.","inputSchema":{"additionalProperties":false,"properties":{"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"evidence_id":{"type":"string"},"from":{"type":"string"},"gate":{"type":"string"},"kind":{"type":"string"},"no_cache":{"type":"boolean"},"op":{"enum":["run","evidence_ls","evidence_show","evidence_verify","evidence_approve"],"type":"string"},"reviewer_session":{"type":"string"},"session":{"type":"string"},"sign_key":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_gate"},"#,
@@ -2835,6 +3017,172 @@ mod tests {
         let opt = doc["operation"]["optional_args"].as_array().unwrap();
         assert!(opt.contains(&json!("no_test_cache")));
         assert!(opt.contains(&json!("rerun_flaky")));
+    }
+
+    fn discover_op(tool: &str, op: &str) -> Value {
+        let mut disc = BTreeMap::new();
+        disc.insert("tool".to_string(), json!(tool));
+        disc.insert("op".to_string(), json!(op));
+        handle_discover(&disc, DetailLevel::Full).unwrap()["operation"].clone()
+    }
+
+    #[test]
+    fn test_build_failure_context_args_and_fix_eco_docs() {
+        for budget in [
+            MIN_FAILURE_CONTEXT_BUDGET_BYTES,
+            DEFAULT_FAILURE_CONTEXT_BUDGET_BYTES,
+            MAX_FAILURE_CONTEXT_BUDGET_BYTES,
+        ] {
+            let mut args = BTreeMap::new();
+            args.insert("op".to_string(), json!("test"));
+            args.insert("failure_context".to_string(), json!(false));
+            args.insert("context_budget_bytes".to_string(), json!(budget));
+            assert!(validate_tool_arguments(ToolName::XquaBuild, &args).is_ok());
+        }
+        for (key, bad_val) in [
+            (
+                "context_budget_bytes",
+                json!(MIN_FAILURE_CONTEXT_BUDGET_BYTES - 1),
+            ),
+            (
+                "context_budget_bytes",
+                json!(MAX_FAILURE_CONTEXT_BUDGET_BYTES + 1),
+            ),
+            ("context_budget_bytes", json!("8192")),
+            ("failure_context", json!("true")),
+        ] {
+            let mut bad = BTreeMap::new();
+            bad.insert("op".to_string(), json!("test"));
+            bad.insert(key.to_string(), bad_val);
+            assert!(validate_tool_arguments(ToolName::XquaBuild, &bad).is_err());
+        }
+        for (key, val) in [
+            ("failure_context", json!(true)),
+            ("context_budget_bytes", json!(4096)),
+        ] {
+            for non_test_op in ["check", "build", "lint", "clippy", "fix", "prove"] {
+                let mut bad = BTreeMap::new();
+                bad.insert("op".to_string(), json!(non_test_op));
+                bad.insert(key.to_string(), val.clone());
+                let err = validate_tool_arguments(ToolName::XquaBuild, &bad).unwrap_err();
+                assert!(err.starts_with("test.unsupported_context_flag"), "{err}");
+            }
+        }
+
+        let mut fix = BTreeMap::new();
+        fix.insert("op".to_string(), json!("fix"));
+        fix.insert("eco".to_string(), json!("python"));
+        fix.insert("language".to_string(), json!("py"));
+        assert!(validate_tool_arguments(ToolName::XquaBuild, &fix).is_ok());
+
+        let test_doc = discover_op("xqua_build", "test");
+        let opt = test_doc["optional_args"].as_array().unwrap();
+        for arg in ["eco", "language", "failure_context", "context_budget_bytes"] {
+            assert!(opt.contains(&json!(arg)), "test missing {arg}");
+        }
+        let codes = test_doc["error_codes"].as_array().unwrap();
+        assert!(codes.contains(&json!("test.bad_context_budget")));
+        assert!(codes.contains(&json!("test.unsupported_context_flag")));
+
+        let fix_doc = discover_op("xqua_build", "fix");
+        let opt = fix_doc["optional_args"].as_array().unwrap();
+        assert!(opt.contains(&json!("eco")) && opt.contains(&json!("language")));
+        let codes = fix_doc["error_codes"].as_array().unwrap();
+        assert!(codes.contains(&json!("eco.unsupported_flag")));
+        assert!(codes.contains(&json!("fix.snapshot_budget_exceeded")));
+        assert!(fix_doc["cli"].as_str().unwrap().contains("--eco"));
+    }
+
+    fn frame(test: &str, content_bytes: usize, callee_bytes: usize) -> Value {
+        json!({
+            "suite": "s",
+            "test": test,
+            "frame_kind": "enclosing_symbol",
+            "message": "assertion failed",
+            "content": "x".repeat(content_bytes),
+            "content_bytes": content_bytes,
+            "callees": [{"qualified_name": "helper", "content": "y".repeat(callee_bytes), "content_bytes": callee_bytes}],
+        })
+    }
+
+    fn diag_item(i: usize) -> Value {
+        json!({"level": "error", "primary_message": format!("e{i} {}", "m".repeat(200))})
+    }
+
+    #[test]
+    fn test_apply_budget_trims_failure_context_frames_before_diagnostics() {
+        let frames: Vec<Value> = (0..8)
+            .map(|i| frame(&format!("t{i}"), 3_000, 500))
+            .collect();
+        let items: Vec<Value> = (0..20).map(diag_item).collect();
+        let data = json!({
+            "exit": 101,
+            "stderr_excerpt": "z".repeat(100),
+            "tests": [{"suite": "s", "test": "t0", "message": "boom"}],
+            "diagnostics": {"errors": 20, "items": items},
+            "failure_context": {
+                "status": "ok",
+                "budget_bytes": 32_768,
+                "used_bytes": 28_000,
+                "truncated": false,
+                "omitted_failures": 3,
+                "omitted_callees": 0,
+                "frames": frames,
+            },
+        });
+        let result = finalize_tool_result(
+            ToolName::XquaBuild,
+            Some("test"),
+            DetailLevel::Compact,
+            ToolOutcome::NonZeroExit { exit: 101, data },
+        )
+        .unwrap();
+        let sc = &result.structured_content;
+        assert!(result.content[0].text.len() <= MAX_COMPACT_RESULT_BYTES);
+        assert_eq!(sc["truncated"], json!(true));
+        let fc = &sc["data"]["failure_context"];
+        let kept = fc["frames"].as_array().unwrap();
+        assert!(!kept.is_empty() && kept.len() < 8, "kept {}", kept.len());
+        assert_eq!(fc["truncated"], json!(true));
+        assert_eq!(fc["omitted_failures"], json!(3 + (8 - kept.len()) as u64));
+        assert_eq!(fc["used_bytes"], json!(kept.len() as u64 * 3_500));
+        assert_eq!(
+            sc["data"]["diagnostics"]["items"].as_array().unwrap().len(),
+            20
+        );
+        assert_eq!(sc["data"]["tests"].as_array().unwrap().len(), 1);
+        assert!(sc["data"]["stderr_excerpt"].as_str().unwrap().len() < 100);
+    }
+
+    #[test]
+    fn test_apply_budget_omits_failure_context_then_trims_diagnostic_items() {
+        let items: Vec<Value> = (0..400).map(diag_item).collect();
+        let data = json!({
+            "exit": 101,
+            "diagnostics": {"errors": 400, "items": items},
+            "failure_context": {
+                "status": "ok",
+                "omitted_failures": 0,
+                "reason_code": "r".repeat(2_000),
+                "frames": [frame("t0", 2_000, 0)],
+            },
+            "rust": {"exit": 101, "receipt": {"blob": "q".repeat(5_000)}},
+        });
+        let result = finalize_tool_result(
+            ToolName::XquaBuild,
+            Some("test"),
+            DetailLevel::Compact,
+            ToolOutcome::NonZeroExit { exit: 101, data },
+        )
+        .unwrap();
+        let sc = &result.structured_content;
+        assert!(result.content[0].text.len() <= MAX_COMPACT_RESULT_BYTES);
+        assert_eq!(sc["data"]["failure_context"], json!({ "omitted": true }));
+        assert_eq!(sc["data"]["rust"]["receipt"]["omitted"], json!(true));
+        let kept = sc["data"]["diagnostics"]["items"].as_array().unwrap().len();
+        assert!(kept > 0 && kept < 400, "kept {kept}");
+        assert_eq!(sc["data"]["diagnostics"]["errors"], json!(400));
+        assert_eq!(sc["data"]["exit"], json!(101));
     }
 
     #[test]

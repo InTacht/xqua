@@ -25,8 +25,9 @@ use xqua_home::{Config, Home};
 use xqua_os::{Error, FileStat, Host, Result, termination_requested};
 
 use crate::{
-    BaseSource, ContextReport, ContextRequest, GO_INDEX_SCHEMA, PY_INDEX_SCHEMA, SymbolsReport,
-    TestFilterPrunePlan, TestFilterPruneRequest, context,
+    BaseSource, ContextReport, ContextRequest, FailureContextReport, FailureContextRequest,
+    GO_INDEX_SCHEMA, PY_INDEX_SCHEMA, SymbolsReport, TestFilterPrunePlan, TestFilterPruneRequest,
+    context,
     go_index::is_go_config_path,
     graph::{self, build_payload_from_fs},
     model::{
@@ -94,6 +95,11 @@ pub enum IntelRpcRequest {
         start_dir: PathBuf,
         request: TestFilterPruneRequest,
     },
+    /// Requires the daemon `intel_v2` capability.
+    FailureContext {
+        start_dir: PathBuf,
+        request: FailureContextRequest,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -105,6 +111,7 @@ pub enum IntelRpcResponse {
     Impact(ImpactReport),
     Context(ContextReport),
     PruneTestTargets(TestFilterPrunePlan),
+    FailureContext(FailureContextReport),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -346,6 +353,11 @@ impl WarmIntelEngine {
             IntelRpcRequest::PruneTestTargets { start_dir, request } => {
                 let plan = self.exec_prune(home, host, start_dir, request, stop_flag)?;
                 Ok(IntelRpcResponse::PruneTestTargets(plan))
+            }
+            IntelRpcRequest::FailureContext { start_dir, request } => {
+                let report =
+                    self.exec_failure_context(home, host, start_dir, request, stop_flag)?;
+                Ok(IntelRpcResponse::FailureContext(report))
             }
         }
     }
@@ -649,6 +661,32 @@ impl WarmIntelEngine {
             None,
             request,
             &prepared,
+        )
+    }
+
+    fn exec_failure_context(
+        &self,
+        home: &Home,
+        host: &Host<'_>,
+        start_dir: &Path,
+        request: &FailureContextRequest,
+        stop: &AtomicBool,
+    ) -> Result<FailureContextReport> {
+        if request.seeds.is_empty() {
+            return context::build_failure_context(home, host, start_dir, request);
+        }
+        host.barrier()?;
+        let config = home.config(host)?;
+        let ws = overlay::resolve_workspace_git(home, host, start_dir)?;
+        let view = self.load_view(home, host, &config, &ws, false, true, stop)?;
+        context::finish_failure_context(
+            host,
+            &config,
+            &ws.ws_root,
+            &view.payload,
+            view.base_commit,
+            &view.overlay_replaced,
+            request,
         )
     }
 
@@ -1761,6 +1799,11 @@ fn execute_uncached(
                 crate::prune_test_targets_for_filter(home, host, start_dir, request)?,
             ))
         }
+        IntelRpcRequest::FailureContext { start_dir, request } => {
+            Ok(IntelRpcResponse::FailureContext(
+                crate::build_failure_context(home, host, start_dir, request)?,
+            ))
+        }
     }
 }
 
@@ -2573,6 +2616,79 @@ mod tests {
         let text = serde_json::to_string(&req).expect("ser");
         let back: IntelRpcRequest = serde_json::from_str(&text).expect("de");
         assert_eq!(req, back);
+
+        let fc = IntelRpcRequest::FailureContext {
+            start_dir: PathBuf::from("/tmp/demo"),
+            request: crate::FailureContextRequest {
+                seeds: Vec::new(),
+                budget_bytes: crate::DEFAULT_FAILURE_CONTEXT_BUDGET_BYTES,
+            },
+        };
+        let value = serde_json::to_value(&fc).expect("ser fc");
+        assert_eq!(value["op"], "failure_context");
+        assert_eq!(
+            serde_json::from_value::<IntelRpcRequest>(value).expect("de fc"),
+            fc
+        );
+        let resp =
+            IntelRpcResponse::FailureContext(FailureContextReport::unavailable("git.not_repo", 0));
+        let value = serde_json::to_value(&resp).expect("ser resp");
+        assert_eq!(value["op"], "failure_context");
+        assert_eq!(value["report"]["status"], "unavailable");
+        assert_eq!(value["report"]["budget_bytes"], 1_024);
+        assert_eq!(
+            serde_json::from_value::<IntelRpcResponse>(value).expect("de resp"),
+            resp
+        );
+    }
+
+    #[test]
+    fn failure_context_warm_matches_cold_and_reuses_commit() {
+        let fx = Fixture::new("warm-failure-context");
+        fs::write(
+            fx.ws.join("src/lib.rs"),
+            "pub fn alpha() -> u32 {\n    1\n}\n#[test]\nfn alpha_is_two() {\n    assert_eq!(alpha(), 2);\n}\n",
+        )
+        .expect("lib");
+        let host = fx.host();
+        let req = IntelRpcRequest::FailureContext {
+            start_dir: fx.ws.clone(),
+            request: crate::FailureContextRequest {
+                seeds: vec![crate::FailureSeed {
+                    suite: "demo".into(),
+                    test: "alpha_is_two".into(),
+                    file: Some("src/lib.rs".into()),
+                    line: Some(6),
+                    column: Some(5),
+                    message: "assertion `left == right` failed".into(),
+                    left: Some("1".into()),
+                    right: Some("2".into()),
+                }],
+                budget_bytes: crate::DEFAULT_FAILURE_CONTEXT_BUDGET_BYTES,
+            },
+        };
+        let stop = AtomicBool::new(false);
+        let engine = WarmIntelEngine::new();
+        let first = engine
+            .execute(&fx.home, &host, &req, &stop)
+            .expect("warm 1");
+        let second = engine
+            .execute(&fx.home, &host, &req, &stop)
+            .expect("warm 2");
+        let cold = execute_uncached(&fx.home, &host, &req).expect("cold");
+        assert_eq!(first, second);
+        assert_eq!(first, cold);
+        let IntelRpcResponse::FailureContext(report) = first else {
+            panic!("unexpected response");
+        };
+        assert_eq!(report.status, "ok");
+        assert_eq!(report.overlay_files, 1);
+        let frame = &report.frames[0];
+        assert_eq!(frame.frame_kind, crate::FailureFrameKind::EnclosingSymbol);
+        assert_eq!(frame.symbol.as_deref(), Some("alpha_is_two"));
+        assert_eq!(frame.callees[0].qualified_name, "alpha");
+        let stats = engine.stats();
+        assert_eq!((stats.commit_misses, stats.commit_hits), (1, 1));
     }
 
     #[test]
