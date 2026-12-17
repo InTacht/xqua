@@ -634,6 +634,57 @@ impl<'a> Git<'a> {
         Ok(files)
     }
 
+    /// `git -C <worktree> ls-tree -z <rev> -- <path>`. Exact-path entry, or `None`.
+    ///
+    /// `rev` is validated by [`validate_oid`]. `path` is relative, non-empty, and
+    /// contains no `..`, NUL, or leading `-`.
+    pub fn tree_file(&self, worktree: &Path, rev: &str, path: &str) -> Result<Option<HeadFile>> {
+        validate_oid(rev)?;
+        validate_tree_path(path)?;
+        let args = [
+            "-C".to_string(),
+            safe_path_arg(worktree)?,
+            "ls-tree".to_string(),
+            "-z".to_string(),
+            rev.to_string(),
+            "--".to_string(),
+            path.to_string(),
+        ];
+        let output = self.run(&args, None)?;
+        if !output.status.success() {
+            return Err(self.command_error(&args, &output));
+        }
+        let text = std::str::from_utf8(&output.stdout).map_err(|_| {
+            Error::invariant("repo.git_failed", "git ls-tree emitted non-UTF-8 output")
+        })?;
+        for entry in text.split('\0').filter(|entry| !entry.is_empty()) {
+            let Some((meta, found)) = entry.split_once('\t') else {
+                return Err(Error::invariant(
+                    "repo.git_failed",
+                    "git ls-tree emitted a malformed entry",
+                ));
+            };
+            if found != path {
+                continue;
+            }
+            let mut fields = meta.split(' ');
+            let (Some(mode), Some(_kind), Some(oid)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                return Err(Error::invariant(
+                    "repo.git_failed",
+                    "git ls-tree emitted a malformed header",
+                ));
+            };
+            return Ok(Some(HeadFile {
+                path: found.to_string(),
+                mode: mode.to_string(),
+                oid: oid.to_string(),
+            }));
+        }
+        Ok(None)
+    }
+
     /// Changed tracked files (`git diff --name-status -z --no-ext-diff --no-textconv --no-renames <base_oid>`)
     /// plus untracked non-ignored files (`git ls-files -z --others --exclude-standard`).
     /// Returned entries are sorted by repo-relative POSIX path with no duplicates.
@@ -2323,6 +2374,22 @@ fn validate_pin_prefix(prefix: &str) -> Result<()> {
     validate_ref_full(prefix.trim_end_matches('/'))
 }
 
+fn validate_tree_path(path: &str) -> Result<()> {
+    let bad = path.is_empty()
+        || path.starts_with('-')
+        || path.contains('\0')
+        || path.contains("..")
+        || path.starts_with('/')
+        || path.ends_with('/');
+    if bad {
+        return Err(Error::usage(
+            "git.bad_path",
+            "a tree path is relative, non-empty, and contains no '..'",
+        ));
+    }
+    Ok(())
+}
+
 fn parse_git_version(text: &str) -> Option<(u32, u32)> {
     let version = text
         .strip_prefix("git version ")
@@ -2896,6 +2963,58 @@ mod diff_paths_tests {
         assert!(!wt.join("untracked.txt").exists());
         assert!(wt.join("target/keep.bin").exists());
         assert!(git_store.is_clean(&wt).expect("clean"));
+    }
+
+    #[test]
+    fn tree_file_returns_mode_and_oid_rejects_bad_rev_and_path() {
+        let dir = xqua_test_support::scratch("tree-file");
+        let home_dir = dir.join("home");
+        fs::create_dir_all(&home_dir).expect("home dir");
+        let env = MapEnv::new().with_var("XQUA_HOME", home_dir.to_string_lossy().into_owned());
+        let host = Host::real();
+        let home = Home::resolve(&env, &host).expect("home");
+        home.ensure(&host).expect("ensure");
+        let store = Git::new(&home, &host);
+
+        let repo = dir.join("repo");
+        fs::create_dir_all(&repo).expect("repo");
+        git(&["init", "-b", "main"], Some(&repo));
+        fs::write(repo.join("Cargo.lock"), "version = 3\n").expect("lock");
+        git(&["add", "Cargo.lock"], Some(&repo));
+        git(&["commit", "-m", "init"], Some(&repo));
+        let rev = git(&["rev-parse", "HEAD"], Some(&repo));
+        let oid = git(&["rev-parse", "HEAD:Cargo.lock"], Some(&repo));
+        let found = store
+            .tree_file(&repo, &rev, "Cargo.lock")
+            .expect("tree file")
+            .expect("entry");
+        assert_eq!(found.mode, "100644");
+        assert_eq!(found.oid, oid);
+        assert_eq!(found.path, "Cargo.lock");
+        assert!(
+            store
+                .tree_file(&repo, &rev, "missing.lock")
+                .expect("missing")
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .tree_file(&repo, "HEAD", "Cargo.lock")
+                .unwrap_err()
+                .code,
+            "git.bad_oid"
+        );
+        assert_eq!(
+            store
+                .tree_file(&repo, &rev, "../Cargo.lock")
+                .unwrap_err()
+                .code,
+            "git.bad_path"
+        );
+        assert_eq!(
+            store.tree_file(&repo, &rev, "-rf").unwrap_err().code,
+            "git.bad_path"
+        );
     }
 }
 
