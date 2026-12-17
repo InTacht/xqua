@@ -86,6 +86,52 @@ fn write(path: &Path, text: &str) {
     std::fs::write(path, text).expect("write");
 }
 
+fn plant_portable_test_record(home_dir: &Path) -> String {
+    let host = xqua_os::Host::real();
+    let env = xqua_home::MapEnv::new()
+        .with_temp_dir(home_dir.join("unused-temp"))
+        .with_var("XQUA_HOME", home_dir.to_string_lossy().as_ref());
+    let home = xqua_home::Home::resolve(&env, &host).expect("resolve home");
+    home.ensure(&host).expect("ensure home");
+    let cas = xqua_cas::Cas::new(&home, &host);
+    let blob = cas
+        .put_blob(b"portable-read-patch")
+        .expect("read patch blob");
+    let key = "ab".repeat(32);
+    let record = xqua_engine::TestResultRecord {
+        schema: xqua_engine::TEST_RESULT_SCHEMA.to_string(),
+        v: 1,
+        kind: "test_result".to_string(),
+        key: key.clone(),
+        suite_kind: "bin_test".to_string(),
+        unit: "a 0.1.0 (lib test)".to_string(),
+        target: "x86_64-unknown-linux-gnu".to_string(),
+        replay_scope: "portable".to_string(),
+        test_args: Vec::new(),
+        env_digest: "b".repeat(64),
+        passed: 1,
+        failed: 0,
+        ignored: 0,
+        exit: 0,
+        stdout_blob: String::new(),
+        stderr_blob: String::new(),
+        duration_ms: 1,
+        sandbox: "landlock-v4".to_string(),
+        net_enforced: true,
+        read_patch_status: "verified".to_string(),
+        read_patch_backend: "seccomp-trace-v1".to_string(),
+        read_patch_blob: blob.as_str().to_string(),
+        read_patch_entries: 1,
+        created_at_ms: 1,
+        session: "cli".to_string(),
+        checkout: "c".repeat(32),
+        host: "test".to_string(),
+    };
+    let payload = xqua_cas::canonical_json(&record).expect("canonical record");
+    cas.put_record(&key, &payload).expect("put record");
+    key
+}
+
 struct ServerChild {
     child: Child,
     addr: String,
@@ -567,6 +613,20 @@ fn test_remote_action_task_rbac_file_http_s3_ssh_and_doctor() {
     );
     assert_eq!(pr_push.status.code(), Some(2), "{:?}", pr_push);
     assert_eq!(err_code(&pr_push), "remote.forbidden");
+
+    let test_key = plant_portable_test_record(&home_a);
+    let test_push = xqua_env(
+        &home_a,
+        &ws,
+        &["remote", "push", "--key", &test_key, "--json"],
+        &[
+            ("XQUA_REMOTE_URL", &url),
+            ("XQUA_REMOTE_MODE", "read-write"),
+            ("XQUA_REMOTE_TOKEN", read_tok),
+        ],
+    );
+    assert_eq!(test_push.status.code(), Some(2), "{test_push:?}");
+    assert_eq!(err_code(&test_push), "remote.forbidden");
 
     // 3. Cold home_b (PR read token) pulls action hit + verifies stdout/stderr blobs in local CAS.
     let run_b = ok_json(
@@ -1310,4 +1370,76 @@ fn test_remote_shared_engine_cross_home_eviction_and_noop_2fsync() {
     );
 
     drop(reg);
+}
+
+#[test]
+fn remote_push_all_reports_test_records_pushed() {
+    let dir = xqua_test_support::scratch("rcas-test-records");
+    let home = dir.join("home");
+    let ws = dir.join("ws");
+    let remote = dir.join("remote");
+    for path in [&home, &ws, &remote] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    write(
+        &home.join("config.toml"),
+        "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n",
+    );
+    write(
+        &ws.join("xqua.toml"),
+        "[workspace]\nschema = 1\nname = \"ws\"\nmembers = []\n",
+    );
+    let key = plant_portable_test_record(&home);
+    let url = file_url(&remote);
+    let pushed = ok_json(
+        &xqua_env(
+            &home,
+            &ws,
+            &["remote", "push", "--all", "--json"],
+            &[
+                ("XQUA_REMOTE_URL", url.as_str()),
+                ("XQUA_REMOTE_MODE", "read-write"),
+            ],
+        ),
+        "push --all test record",
+    );
+    let records = pushed["data"]["records_pushed"].as_u64().unwrap();
+    let test_records = pushed["data"]["test_records_pushed"].as_u64().unwrap();
+    assert_eq!(test_records, 1, "{pushed}");
+    assert!(test_records <= records, "{pushed}");
+    assert!(records >= 1, "{pushed}");
+    let again = ok_json(
+        &xqua_env(
+            &home,
+            &ws,
+            &["remote", "push", "--all", "--json"],
+            &[
+                ("XQUA_REMOTE_URL", url.as_str()),
+                ("XQUA_REMOTE_MODE", "read-write"),
+            ],
+        ),
+        "push --all again",
+    );
+    assert_eq!(again["data"]["test_records_pushed"], 0, "{again}");
+    assert_eq!(again["data"]["records_pushed"], 0, "{again}");
+    let home_b = dir.join("home-b");
+    std::fs::create_dir_all(&home_b).unwrap();
+    write(
+        &home_b.join("config.toml"),
+        "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n",
+    );
+    let pull = ok_json(
+        &xqua_env(
+            &home_b,
+            &ws,
+            &["remote", "pull", "--key", &key, "--json"],
+            &[
+                ("XQUA_REMOTE_URL", url.as_str()),
+                ("XQUA_REMOTE_MODE", "read"),
+            ],
+        ),
+        "pull planted record",
+    );
+    assert_eq!(pull["data"]["kind"], "record");
+    assert_eq!(pull["data"]["key"], key);
 }

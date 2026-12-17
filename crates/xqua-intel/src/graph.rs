@@ -2845,6 +2845,20 @@ fn seeds_for_path(
         {
             seeds.push(IntelGraphNode::JsPkg(pkg.name.clone()));
         }
+        // G2: the root member `"."` always wins `deepest_js_package`, so a
+        // lockfile also seeds every member whose directory lies under it.
+        if path.rsplit('/').next() == Some("package-lock.json") {
+            let lock_dir = parent_rel_posix(path);
+            for pkg in current
+                .js_packages
+                .iter()
+                .chain(diff_base.iter().flat_map(|base| base.js_packages.iter()))
+            {
+                if path_inside_dir(&pkg.dir, lock_dir) {
+                    seeds.push(IntelGraphNode::JsPkg(pkg.name.clone()));
+                }
+            }
+        }
         for proj in current
             .ts_projects
             .iter()
@@ -3109,7 +3123,7 @@ fn prefixes_overlap(a: &str, b: &str) -> bool {
 
 /// Evaluate exact impact and conservative widening over `diff_entries`.
 #[allow(clippy::too_many_arguments)]
-pub fn evaluate_impact(
+pub(crate) fn evaluate_impact(
     workspace_root: String,
     base_commit: Option<String>,
     base_source: BaseSource,
@@ -3119,6 +3133,7 @@ pub fn evaluate_impact(
     worktree_symlinks: &BTreeSet<String>,
     is_files_mode: bool,
     initial_widening: Option<(WideningScope, &'static str)>,
+    cargo_lock: Option<&crate::lock_delta::CargoLockDelta>,
 ) -> ImpactReport {
     let rev_cur = RevDepGraph::build(current);
     let current_js = JsImpactIndex::build(current);
@@ -3402,7 +3417,7 @@ pub fn evaluate_impact(
             continue;
         }
 
-        // Row 2: Lockfiles.
+        // Row 2: Lockfiles. Root Cargo.lock narrows check targets on a parsed delta.
         if p == "Cargo.lock" || p == "xqua.lock" {
             widen(
                 WideningScope::Workspace,
@@ -3411,7 +3426,36 @@ pub fn evaluate_impact(
                 &mut fallback_reasons,
             );
             rev_cur.add_all_workspace_targets(&mut affected_targets);
-            rev_cur.add_all_workspace_check_targets(&mut affected_check_targets);
+            if p == "Cargo.lock" {
+                match cargo_lock {
+                    Some(crate::lock_delta::CargoLockDelta::Narrow { seeds }) => {
+                        for name in seeds {
+                            rev_cur.propagate_check_pkg_name(name, &mut affected_check_targets);
+                        }
+                        let mut include_owners: BTreeSet<&str> = BTreeSet::new();
+                        for map in [&static_inc_cur, &static_inc_base] {
+                            if let Some(owners) = map.get("Cargo.lock") {
+                                for owner in owners {
+                                    include_owners.insert(owner.package.as_str());
+                                }
+                            }
+                        }
+                        for name in include_owners {
+                            rev_cur.propagate_check_pkg_name(name, &mut affected_check_targets);
+                        }
+                        fallback_reasons.insert("lockfile_delta_check".to_string());
+                    }
+                    Some(crate::lock_delta::CargoLockDelta::Unknown(why)) => {
+                        rev_cur.add_all_workspace_check_targets(&mut affected_check_targets);
+                        fallback_reasons.insert((*why).to_string());
+                    }
+                    None => {
+                        rev_cur.add_all_workspace_check_targets(&mut affected_check_targets);
+                    }
+                }
+            } else {
+                rev_cur.add_all_workspace_check_targets(&mut affected_check_targets);
+            }
             changed_files.push(ChangedFile {
                 path: p.to_string(),
                 status: diff_status_str(st).to_string(),
@@ -4043,6 +4087,7 @@ mod tests {
             &BTreeSet::new(),
             false,
             None,
+            None,
         );
         assert!(report.affected_packages.iter().any(|name| name == "pkg_a"));
         assert!(report.affected_packages.iter().any(|name| name == "pkg_b"));
@@ -4109,6 +4154,7 @@ mod tests {
             &BTreeSet::new(),
             false,
             None,
+            None,
         );
         assert!(
             test_report
@@ -4132,6 +4178,7 @@ mod tests {
             }],
             &BTreeSet::new(),
             false,
+            None,
             None,
         );
         assert!(
@@ -4312,6 +4359,7 @@ mod tests {
             &BTreeSet::new(),
             false,
             None,
+            None,
         );
 
         // Existing `affected_targets` skips `test = false` lib/bin of `a` and `b`.
@@ -4427,6 +4475,7 @@ mod tests {
             &BTreeSet::new(),
             false,
             None,
+            None,
         );
         assert_eq!(
             target_set(&r_cfg.affected_check_targets),
@@ -4455,6 +4504,7 @@ mod tests {
             }],
             &BTreeSet::new(),
             false,
+            None,
             None,
         );
         assert_eq!(
@@ -4489,6 +4539,7 @@ mod tests {
             }],
             &BTreeSet::new(),
             false,
+            None,
             None,
         );
         assert_eq!(
@@ -4575,6 +4626,7 @@ mod tests {
             &BTreeSet::new(),
             false,
             None,
+            None,
         );
         assert_eq!(r_pm.affected_check_packages, vec!["bs", "pm"]);
         assert!(
@@ -4600,6 +4652,7 @@ mod tests {
             }],
             &BTreeSet::new(),
             false,
+            None,
             None,
         );
         assert_eq!(r_bs.affected_check_packages, vec!["bs"]);
@@ -4827,6 +4880,7 @@ mod tests {
             &BTreeSet::new(),
             false,
             None,
+            None,
         );
         assert!(
             helper_edit
@@ -4867,6 +4921,7 @@ mod tests {
             &BTreeSet::new(),
             false,
             None,
+            None,
         );
         assert!(comment_edit.affected_packages.is_empty());
         assert!(comment_edit.affected_check_packages.is_empty());
@@ -4893,6 +4948,7 @@ mod tests {
             }],
             &BTreeSet::new(),
             false,
+            None,
             None,
         );
         assert_eq!(test_edit.affected_packages, vec!["@acme/app".to_string()]);
@@ -4923,6 +4979,7 @@ mod tests {
             &BTreeSet::new(),
             false,
             None,
+            None,
         );
         assert_eq!(syntax.widened, WideningScope::Package);
         assert!(syntax.fallback_reasons.iter().any(|r| r == "parse_error"));
@@ -4952,6 +5009,7 @@ mod tests {
             &BTreeSet::new(),
             false,
             None,
+            None,
         );
         assert!(cyclic.affected_packages.iter().any(|p| p == "core"));
         assert!(cyclic.affected_packages.iter().any(|p| p == "@acme/app"));
@@ -4980,5 +5038,454 @@ mod tests {
         assert_eq!(tasks.len(), 2);
         assert_eq!(tasks[0].name, "gen-ts");
         assert_eq!(tasks[1].inputs, vec!["app/src/main.ts".to_string()]);
+    }
+
+    fn names(list: &[String]) -> BTreeSet<&str> {
+        list.iter().map(String::as_str).collect()
+    }
+
+    fn lock_diff(path: &str) -> DiffEntry {
+        DiffEntry {
+            path: path.to_string(),
+            status: DiffStatus::Modified,
+        }
+    }
+
+    fn two_rust_pkgs() -> (IndexedPackage, IndexedPackage) {
+        let a = make_pkg(
+            "a",
+            "a",
+            false,
+            vec![make_target(
+                TargetKind::Lib,
+                "a",
+                "a/src/lib.rs",
+                true,
+                vec!["a/src/lib.rs"],
+            )],
+            vec![],
+            vec![],
+        );
+        let b = make_pkg(
+            "b",
+            "b",
+            false,
+            vec![make_target(
+                TargetKind::Lib,
+                "b",
+                "b/src/lib.rs",
+                true,
+                vec!["b/src/lib.rs"],
+            )],
+            vec!["a"],
+            vec![],
+        );
+        (a, b)
+    }
+
+    #[test]
+    fn impact_cargo_lock_delta_narrows_check_targets_only() {
+        let (a, b) = two_rust_pkgs();
+        let c = make_pkg(
+            "c",
+            "c",
+            false,
+            vec![make_target(
+                TargetKind::Lib,
+                "c",
+                "c/src/lib.rs",
+                true,
+                vec!["c/src/lib.rs"],
+            )],
+            vec![],
+            vec![],
+        );
+        let current = BaseIndexPayload {
+            packages: vec![a, b, c],
+            ..BaseIndexPayload::default()
+        };
+        let delta = crate::lock_delta::CargoLockDelta::Narrow {
+            seeds: BTreeSet::from(["a".to_string()]),
+        };
+        let report = evaluate_impact(
+            "/ws".into(),
+            Some("base".into()),
+            BaseSource::Head,
+            &current,
+            Some(&current),
+            &[lock_diff("Cargo.lock")],
+            &BTreeSet::new(),
+            false,
+            None,
+            Some(&delta),
+        );
+        assert_eq!(report.widened, WideningScope::Workspace);
+        assert_eq!(
+            names(&report.fallback_reasons),
+            BTreeSet::from(["lockfile_changed", "lockfile_delta_check"])
+        );
+        assert_eq!(
+            names(&report.affected_packages),
+            BTreeSet::from(["a", "b", "c"])
+        );
+        assert_eq!(
+            names(&report.affected_check_packages),
+            BTreeSet::from(["a", "b"])
+        );
+    }
+
+    #[test]
+    fn impact_cargo_lock_keeps_all_test_targets_workspace() {
+        let (a, b) = two_rust_pkgs();
+        let current = BaseIndexPayload {
+            packages: vec![a, b],
+            ..BaseIndexPayload::default()
+        };
+        let delta = crate::lock_delta::CargoLockDelta::Narrow {
+            seeds: BTreeSet::from(["a".to_string()]),
+        };
+        let report = evaluate_impact(
+            "/ws".into(),
+            Some("base".into()),
+            BaseSource::Head,
+            &current,
+            Some(&current),
+            &[lock_diff("Cargo.lock")],
+            &BTreeSet::new(),
+            false,
+            None,
+            Some(&delta),
+        );
+        let tests: BTreeSet<&str> = report
+            .affected_targets
+            .iter()
+            .map(|target| target.package.as_str())
+            .collect();
+        assert_eq!(tests, BTreeSet::from(["a", "b"]));
+        assert!(report.affected_targets.len() >= 2);
+    }
+
+    #[test]
+    fn impact_cargo_lock_static_include_owner_checked() {
+        let (a, mut b) = two_rust_pkgs();
+        b.normal_deps.clear();
+        b.normal_dep_dirs.clear();
+        let owner = make_pkg(
+            "owner",
+            "owner",
+            false,
+            vec![make_target(
+                TargetKind::Lib,
+                "owner",
+                "owner/src/lib.rs",
+                true,
+                vec!["owner/src/lib.rs"],
+            )],
+            vec![],
+            vec![],
+        );
+        let file = parse_rust_bytes(
+            "owner/src/lib.rs",
+            b"const LOCK: &str = include_str!(\"../../Cargo.lock\");\npub fn v() -> i32 { 1 }\n",
+            1024 * 1024,
+        );
+        assert!(
+            file.static_includes.iter().any(|inc| inc == "Cargo.lock"),
+            "{:?}",
+            file.static_includes
+        );
+        let mut files = BTreeMap::new();
+        files.insert("owner/src/lib.rs".to_string(), file);
+        let current = BaseIndexPayload {
+            packages: vec![a, b, owner],
+            files,
+            ..BaseIndexPayload::default()
+        };
+        let delta = crate::lock_delta::CargoLockDelta::Narrow {
+            seeds: BTreeSet::from(["a".to_string()]),
+        };
+        let report = evaluate_impact(
+            "/ws".into(),
+            Some("base".into()),
+            BaseSource::Head,
+            &current,
+            Some(&current),
+            &[lock_diff("Cargo.lock")],
+            &BTreeSet::new(),
+            false,
+            None,
+            Some(&delta),
+        );
+        assert!(names(&report.affected_check_packages).contains("owner"));
+        assert!(names(&report.affected_check_packages).contains("a"));
+        assert!(!names(&report.affected_check_packages).contains("b"));
+        assert!(names(&report.fallback_reasons).contains("lockfile_delta_check"));
+    }
+
+    #[test]
+    fn impact_cargo_lock_unknown_and_none_are_legacy_plus_reason() {
+        let (a, b) = two_rust_pkgs();
+        let current = BaseIndexPayload {
+            packages: vec![a, b],
+            ..BaseIndexPayload::default()
+        };
+        let unknown = crate::lock_delta::CargoLockDelta::Unknown("lockfile_structure");
+        let wide = evaluate_impact(
+            "/ws".into(),
+            Some("base".into()),
+            BaseSource::Head,
+            &current,
+            Some(&current),
+            &[lock_diff("Cargo.lock")],
+            &BTreeSet::new(),
+            false,
+            None,
+            Some(&unknown),
+        );
+        assert_eq!(
+            names(&wide.affected_check_packages),
+            BTreeSet::from(["a", "b"])
+        );
+        assert_eq!(
+            names(&wide.fallback_reasons),
+            BTreeSet::from(["lockfile_changed", "lockfile_structure"])
+        );
+        let legacy = evaluate_impact(
+            "/ws".into(),
+            Some("base".into()),
+            BaseSource::Head,
+            &current,
+            Some(&current),
+            &[lock_diff("Cargo.lock")],
+            &BTreeSet::new(),
+            false,
+            None,
+            None,
+        );
+        assert_eq!(
+            names(&legacy.affected_check_packages),
+            BTreeSet::from(["a", "b"])
+        );
+        assert_eq!(
+            names(&legacy.fallback_reasons),
+            BTreeSet::from(["lockfile_changed"])
+        );
+        let xqua_lock = evaluate_impact(
+            "/ws".into(),
+            Some("base".into()),
+            BaseSource::Head,
+            &current,
+            Some(&current),
+            &[lock_diff("xqua.lock")],
+            &BTreeSet::new(),
+            false,
+            None,
+            Some(&unknown),
+        );
+        assert_eq!(
+            names(&xqua_lock.fallback_reasons),
+            BTreeSet::from(["lockfile_changed"])
+        );
+        assert_eq!(
+            names(&xqua_lock.affected_check_packages),
+            BTreeSet::from(["a", "b"])
+        );
+    }
+
+    #[test]
+    fn js_root_lockfile_change_selects_every_member_package() {
+        let current = BaseIndexPayload {
+            js_packages: vec![
+                js_pkg("rootjs", ".", &[]),
+                js_pkg("ajs", "packages/a", &[]),
+                js_pkg("bjs", "packages/b", &[]),
+            ],
+            ..BaseIndexPayload::default()
+        };
+        let report = evaluate_impact(
+            "/ws".into(),
+            Some("base".into()),
+            BaseSource::Head,
+            &current,
+            Some(&current),
+            &[lock_diff("package-lock.json")],
+            &BTreeSet::new(),
+            false,
+            None,
+            None,
+        );
+        assert_eq!(report.widened, WideningScope::Package);
+        assert!(names(&report.fallback_reasons).contains("lockfile_changed"));
+        assert_eq!(
+            names(&report.affected_packages),
+            BTreeSet::from(["ajs", "bjs", "rootjs"])
+        );
+    }
+
+    #[test]
+    fn impact_widening_rows_regression_matrix() {
+        let plain = make_pkg(
+            "plain",
+            "plain",
+            false,
+            vec![make_target(
+                TargetKind::Lib,
+                "plain",
+                "plain/src/lib.rs",
+                true,
+                vec!["plain/src/lib.rs"],
+            )],
+            vec![],
+            vec![],
+        );
+        let pmacro = make_pkg(
+            "pmacro",
+            "pmacro",
+            true,
+            vec![make_target(
+                TargetKind::Lib,
+                "pmacro",
+                "pmacro/src/lib.rs",
+                true,
+                vec!["pmacro/src/lib.rs"],
+            )],
+            vec![],
+            vec![],
+        );
+        let builder = make_pkg(
+            "builder",
+            "builder",
+            false,
+            vec![
+                make_target(
+                    TargetKind::Lib,
+                    "builder",
+                    "builder/src/lib.rs",
+                    true,
+                    vec!["builder/src/lib.rs"],
+                ),
+                make_target(
+                    TargetKind::BuildScript,
+                    "build-script-build",
+                    "builder/build.rs",
+                    false,
+                    vec!["builder/build.rs"],
+                ),
+            ],
+            vec![],
+            vec![],
+        );
+        let go = crate::model::IndexedGoPackage {
+            name: "example.com/g".into(),
+            import_path: "example.com/g".into(),
+            module_path: "example.com/g".into(),
+            dir: "g".into(),
+            manifest_path: "g/go.mod".into(),
+            local_deps: Vec::new(),
+            owned_files: vec!["g/a.go".into()],
+            test_files: Vec::new(),
+            embed_patterns: vec!["data.txt".into()],
+            test_embed_patterns: Vec::new(),
+            conservative_wide: false,
+            wide_reasons: Vec::new(),
+        };
+        let py = IndexedPyPackage {
+            name: "pyname".into(),
+            import_name: "pyname".into(),
+            dir: "py".into(),
+            manifest_path: "py/pyproject.toml".into(),
+            src_root: String::new(),
+            local_deps: Vec::new(),
+            owned_files: vec!["py/pyname.py".into()],
+            test_files: Vec::new(),
+            conservative_wide: false,
+            wide_reasons: Vec::new(),
+        };
+        let current = BaseIndexPayload {
+            packages: vec![plain, pmacro, builder],
+            js_packages: vec![
+                js_pkg("rootjs", ".", &[]),
+                js_pkg("ajs", "packages/a", &[]),
+                js_pkg("bjs", "packages/b", &[]),
+            ],
+            py_packages: vec![py],
+            go_packages: vec![go],
+            ..BaseIndexPayload::default()
+        };
+        let run = |path: &str, symlinks: &[&str]| {
+            let mut links = BTreeSet::new();
+            for link in symlinks {
+                links.insert((*link).to_string());
+            }
+            evaluate_impact(
+                "/ws".into(),
+                Some("base".into()),
+                BaseSource::Head,
+                &current,
+                Some(&current),
+                &[lock_diff(path)],
+                &links,
+                false,
+                None,
+                None,
+            )
+        };
+        let workspace = BTreeSet::from(["builder", "example.com/g", "plain", "pmacro", "pyname"]);
+        let pm = run("pmacro/src/lib.rs", &[]);
+        assert_eq!(names(&pm.affected_packages), BTreeSet::from(["pmacro"]));
+        assert_eq!(
+            names(&pm.affected_check_packages),
+            BTreeSet::from(["pmacro"])
+        );
+        assert!(names(&pm.fallback_reasons).contains("proc_macro_crate"));
+        let bs = run("builder/build.rs", &[]);
+        assert_eq!(names(&bs.affected_packages), BTreeSet::from(["builder"]));
+        assert!(names(&bs.fallback_reasons).contains("build_script"));
+        let embed = run("g/data.txt", &[]);
+        assert_eq!(
+            names(&embed.affected_packages),
+            BTreeSet::from(["example.com/g"])
+        );
+        assert!(embed.fallback_reasons.is_empty());
+        let link = run("plain/src/lib.rs", &["plain/src/lib.rs"]);
+        assert_eq!(names(&link.affected_packages), BTreeSet::from(["plain"]));
+        assert!(names(&link.fallback_reasons).contains("symlink"));
+        let xqua = run("xqua.lock", &[]);
+        assert_eq!(names(&xqua.affected_packages), workspace.clone());
+        assert_eq!(names(&xqua.affected_check_packages), workspace.clone());
+        assert_eq!(
+            names(&xqua.fallback_reasons),
+            BTreeSet::from(["lockfile_changed"])
+        );
+        let root_manifest = run("Cargo.toml", &[]);
+        assert_eq!(names(&root_manifest.affected_packages), workspace.clone());
+        assert_eq!(
+            names(&root_manifest.fallback_reasons),
+            BTreeSet::from(["workspace_manifest"])
+        );
+        let member_manifest = run("plain/Cargo.toml", &[]);
+        assert_eq!(names(&member_manifest.affected_packages), workspace.clone());
+        assert_eq!(
+            names(&member_manifest.fallback_reasons),
+            BTreeSet::from(["member_manifest"])
+        );
+        let uv = run("uv.lock", &[]);
+        assert_eq!(names(&uv.affected_packages), workspace.clone());
+        assert_eq!(names(&uv.fallback_reasons), BTreeSet::from(["py_config"]));
+        let go_sum = run("go.sum", &[]);
+        assert_eq!(names(&go_sum.affected_packages), workspace.clone());
+        assert_eq!(
+            names(&go_sum.fallback_reasons),
+            BTreeSet::from(["go_config"])
+        );
+        let js_lock = run("package-lock.json", &[]);
+        let golden = BTreeSet::from(["rootjs"]);
+        let actual = names(&js_lock.affected_packages);
+        assert!(actual.is_superset(&golden));
+        assert!(actual.contains("ajs") && actual.contains("bjs"));
+        assert_eq!(
+            names(&js_lock.fallback_reasons),
+            BTreeSet::from(["lockfile_changed"])
+        );
     }
 }

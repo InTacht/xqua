@@ -257,6 +257,17 @@ jobs:
       - name: Script unit tests
         if: needs.changes.outputs.rust == 'true'
         run: python3 -I -m unittest discover -s scripts -p 'test_*.py' -v
+      - name: Seed remote CAS (main only)
+        if: success() && needs.changes.outputs.rust == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.XQUA_SEED_URL != ''
+        timeout-minutes: 15
+        env:
+          XQUA_REMOTE_URL: ${{ vars.XQUA_SEED_URL }}
+          XQUA_REMOTE_MODE: read-write
+          XQUA_REMOTE_TOKEN: ${{ secrets.XQUA_SEED_WRITE_TOKEN }}
+          XQUA_REMOTE_REQUIRE: "1"
+        run: |
+          xqua remote test --json
+          xqua remote push --all --json
       - name: Prune transient CI state before cache save
         if: success() && needs.changes.outputs.rust == 'true'
         run: |

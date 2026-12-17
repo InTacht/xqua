@@ -5,9 +5,11 @@
 #![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 
 use std::{
+    collections::BTreeMap,
     fs,
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
     time::Duration,
 };
 
@@ -73,7 +75,12 @@ fn command(home: &Path, cwd: &Path) -> Command {
         .env_remove("RUST_TEST_NOCAPTURE")
         .env_remove("LD_LIBRARY_PATH")
         .env_remove("DYLD_LIBRARY_PATH")
-        .env_remove("DYLD_FALLBACK_LIBRARY_PATH");
+        .env_remove("DYLD_FALLBACK_LIBRARY_PATH")
+        .env_remove("XQUA_REMOTE_URL")
+        .env_remove("XQUA_REMOTE_MODE")
+        .env_remove("XQUA_REMOTE_TOKEN")
+        .env_remove("XQUA_REMOTE_REQUIRE")
+        .env_remove("XQUA_REMOTE_ALLOW_INSECURE_HTTP");
     // Keep standard OS tool directories on PATH (dropping user dotdirs, /mnt/*, and /snap/bin)
     // so rustdoc linking doctests does not stat-probe non-immutable PATH directories under seccomp.
     #[cfg(unix)]
@@ -98,6 +105,20 @@ fn command(home: &Path, cwd: &Path) -> Command {
 
 fn xqua(home: &Path, cwd: &Path, args: &[&str]) -> Output {
     command(home, cwd).args(args).output().expect("run xqua")
+}
+
+fn xqua_env(home: &Path, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut cmd = command(home, cwd);
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    cmd.args(args).output().expect("run xqua")
+}
+
+fn ok_env(home: &Path, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Value {
+    let out = xqua_env(home, cwd, args, env);
+    ok(&out, &format!("xqua {}", args.join(" ")));
+    json_stdout(&out)
 }
 
 fn ok(output: &Output, what: &str) {
@@ -770,13 +791,28 @@ fn test_linux_remote_cas_portable_push_and_pull_across_homes() {
         "expected remote replay on Home B: {run_b}"
     );
     assert_eq!(run_b["data"]["tests"]["suites_executed"], 0, "{run_b}");
+    let reports = run_b["data"]["tests"]["suite_reports"].as_array().unwrap();
+    let remote_n = reports
+        .iter()
+        .filter(|r| r["cache_status"] == "replayed_remote")
+        .count();
+    assert!(remote_n >= 1, "{run_b}");
+    let ev_id = run_b["data"]["evidence"].as_str().unwrap();
+    let ev = ok_json(&home_b, &ws, &["evidence", "show", ev_id, "--json"]);
+    let lines: Vec<&str> = ev["data"]["body"]["proof"]["replayed_verified"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let needle = format!("tests:replayed_remote={remote_n}");
+    let verified_at = lines
+        .iter()
+        .position(|s| s.starts_with("tests:replayed_verified:"));
+    let remote_at = lines.iter().position(|s| *s == needle);
     assert!(
-        run_b["data"]["tests"]["suite_reports"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["cache_status"] == "replayed_remote"),
-        "{run_b}"
+        verified_at.is_some_and(|v| remote_at.is_some_and(|r| v < r)),
+        "proof lines {lines:?}"
     );
 }
 
@@ -1372,4 +1408,447 @@ fn test_filter_pruning_binary_doctest_and_conservative_macros() {
         ],
     );
     assert_eq!(unpruned["data"]["tests"]["suites_pruned"], 0, "{unpruned}");
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn strict_test_config() -> &'static str {
+    "[test]\nsandbox = \"auto\"\nenv_isolation = \"strict\"\n"
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+struct SeedServer {
+    child: Child,
+    addr: String,
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl SeedServer {
+    fn start(data_dir: &Path, read_tok: &str, write_tok: &str) -> Self {
+        fs::create_dir_all(data_dir).expect("server dir");
+        let mut cmd = Command::new(BIN);
+        cmd.args([
+            "server",
+            "--listen",
+            "127.0.0.1:0",
+            "--data-dir",
+            data_dir.to_str().expect("utf8"),
+            "--json",
+            "--read-token-env",
+            "TEST_READ_TOK",
+            "--write-token-env",
+            "TEST_WRITE_TOK",
+        ])
+        .env("TEST_READ_TOK", read_tok)
+        .env("TEST_WRITE_TOK", write_tok)
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn xqua server");
+        let stdout = child.stdout.take().expect("stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("server readiness");
+        let ready: Value = serde_json::from_str(&line).unwrap_or_else(|err| {
+            let mut stderr = String::new();
+            if let Some(mut err_pipe) = child.stderr.take() {
+                use std::io::Read;
+                let _ = err_pipe.read_to_string(&mut stderr);
+            }
+            panic!("bad server readiness ({err}): {line:?} stderr={stderr}");
+        });
+        assert_eq!(ready["ok"], true, "{ready}");
+        let addr = ready["data"]["listen"]
+            .as_str()
+            .expect("listen")
+            .to_string();
+        Self { child, addr }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl Drop for SeedServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn git_clone(src: &Path, dst: &Path) {
+    let status = Command::new("git")
+        .args(["clone", "--quiet"])
+        .arg(src)
+        .arg(dst)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .status()
+        .expect("git clone");
+    assert!(
+        status.success(),
+        "git clone {} -> {}",
+        src.display(),
+        dst.display()
+    );
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn proof_of(home: &Path, cwd: &Path, run: &Value) -> Value {
+    let ev_id = run["data"]["evidence"].as_str().expect("evidence id");
+    ok_json(home, cwd, &["evidence", "show", ev_id, "--json"])["data"]["body"]["proof"].clone()
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn proof_count(proof: &Value, prefix: &str) -> Option<u64> {
+    proof["replayed_verified"]
+        .as_array()?
+        .iter()
+        .find_map(|line| {
+            line.as_str()
+                .and_then(|text| text.strip_prefix(prefix))?
+                .parse()
+                .ok()
+        })
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn suite_keys(run: &Value) -> BTreeMap<String, String> {
+    let mut keys = BTreeMap::new();
+    for report in run["data"]["tests"]["suite_reports"].as_array().unwrap() {
+        if let (Some(suite), Some(key)) = (report["suite"].as_str(), report["test_key"].as_str()) {
+            keys.insert(suite.to_string(), key.to_string());
+        }
+    }
+    keys
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn init_strict_ws(home: &Path, ws: &Path) {
+    write_home_config(home, strict_test_config());
+    create_simple_ws(ws);
+    git(ws, &["init", "-q", "-b", "main"]);
+    commit_all(ws, "init");
+    adopt_toolchain(home, ws);
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn forge_record_scope(url: &str, key: &str, read_tok: &str, write_tok: &str) {
+    let record_url = format!("{url}/v1/records/{key}");
+    let got = ureq::get(&record_url)
+        .set("Authorization", &format!("Bearer {read_tok}"))
+        .call()
+        .unwrap_or_else(|err| panic!("get record {key}: {err}"));
+    let mut value: Value =
+        serde_json::from_str(&got.into_string().expect("record body")).expect("record json");
+    assert_eq!(value["key"], key);
+    assert_eq!(value["replay_scope"], "portable", "{value}");
+    value["replay_scope"] = Value::String("local".into());
+    let body = serde_json::to_vec(&value).expect("forged body");
+    let digest = xqua_cas::hash::hex_encode(&xqua_cas::hash::hash_bytes(
+        xqua_cas::hash::DOMAIN_RECORD,
+        &body,
+    ));
+    match ureq::put(&record_url)
+        .set("Authorization", &format!("Bearer {write_tok}"))
+        .set("Content-Type", "application/json")
+        .set("X-Xqua-Record-Digest", &digest)
+        .send_bytes(&body)
+    {
+        Ok(resp) => assert!(
+            matches!(resp.status(), 200 | 201),
+            "forge status {}",
+            resp.status()
+        ),
+        Err(ureq::Error::Status(code, resp)) => panic!(
+            "forge put {code}: {}",
+            resp.into_string().unwrap_or_default()
+        ),
+        Err(err) => panic!("forge put {err}"),
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn seed_replay_across_homes_and_checkout_paths() {
+    let root = unique("tc-seed-cross");
+    let read_tok = "seed-read-token-aaa";
+    let write_tok = "seed-write-token-bbb";
+    let server = SeedServer::start(&root.join("srv"), read_tok, write_tok);
+    let url = server.url();
+    let home_a = root.join("home-a");
+    let home_b = root.join("home-b");
+    let ws = root.join("ws");
+    let ws2 = root.join("ws-clone");
+    init_strict_ws(&home_a, &ws);
+    git_clone(&ws, &ws2);
+    write_home_config(&home_b, strict_test_config());
+    adopt_toolchain(&home_b, &ws2);
+    settle();
+
+    let producer_env = [
+        ("XQUA_REMOTE_URL", url.as_str()),
+        ("XQUA_REMOTE_MODE", "read-write"),
+        ("XQUA_REMOTE_TOKEN", write_tok),
+        ("XQUA_REMOTE_REQUIRE", "1"),
+    ];
+    let run_a = ok_env(
+        &home_a,
+        &ws,
+        &["test", "--workspace", "--json"],
+        &producer_env,
+    );
+    assert!(run_a["data"]["tests"]["suites_executed"].as_u64().unwrap() >= 2);
+    ok_env(
+        &home_a,
+        &ws,
+        &["remote", "push", "--all", "--json"],
+        &producer_env,
+    );
+
+    settle();
+    let consumer_env = [
+        ("XQUA_REMOTE_URL", url.as_str()),
+        ("XQUA_REMOTE_MODE", "read"),
+        ("XQUA_REMOTE_TOKEN", read_tok),
+        ("XQUA_REMOTE_REQUIRE", "1"),
+    ];
+    let run_b = ok_env(
+        &home_b,
+        &ws2,
+        &["test", "--workspace", "--json"],
+        &consumer_env,
+    );
+    let produced = suite_keys(&run_a);
+    let reports = run_b["data"]["tests"]["suite_reports"].as_array().unwrap();
+    let mut remote_n = 0usize;
+    for report in reports {
+        let suite = report["suite"].as_str().unwrap();
+        let cache = report["cache_status"].as_str().unwrap();
+        let status = report["status"].as_str().unwrap();
+        let key = report["test_key"].as_str();
+        if cache == "replayed_remote" {
+            remote_n += 1;
+            assert_eq!(
+                produced.get(suite).map(String::as_str),
+                key,
+                "remote hit key mismatch for {suite}: {report}"
+            );
+        } else {
+            assert_eq!(status, "executed", "{report}");
+            if let (Some(prod), Some(got)) = (produced.get(suite), key) {
+                assert_ne!(prod, got, "executed suite kept the producer key: {report}");
+            }
+        }
+    }
+    let proof = proof_of(&home_b, &ws2, &run_b);
+    let hits = proof_count(&proof, "engine:remote_shared_hits=");
+    assert!(hits.is_some_and(|n| n > 0), "{proof}");
+    assert_eq!(run_b["data"]["remote"]["hits"].as_u64(), hits, "{run_b}");
+    let lines: Vec<&str> = proof["replayed_verified"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    if remote_n > 0 {
+        let needle = format!("tests:replayed_remote={remote_n}");
+        let verified_at = lines
+            .iter()
+            .position(|s| s.starts_with("tests:replayed_verified:"));
+        let remote_at = lines.iter().position(|s| *s == needle);
+        assert!(
+            verified_at.is_some_and(|v| remote_at.is_some_and(|r| v < r)),
+            "{lines:?}"
+        );
+    } else {
+        assert!(
+            lines
+                .iter()
+                .all(|s| !s.starts_with("tests:replayed_remote=")),
+            "{lines:?}"
+        );
+    }
+    eprintln!("cross_path_replay={}", remote_n > 0);
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn remote_forged_local_scope_record_under_portable_key_misses() {
+    let root = unique("tc-seed-forge");
+    let read_tok = "forge-read-token-aaa";
+    let write_tok = "forge-write-token-bbb";
+    let server = SeedServer::start(&root.join("srv"), read_tok, write_tok);
+    let url = server.url();
+    let home_a = root.join("home-a");
+    let home_b = root.join("home-b");
+    let home_c = root.join("home-c");
+    let ws = root.join("ws");
+    init_strict_ws(&home_a, &ws);
+    write_home_config(&home_b, strict_test_config());
+    write_home_config(&home_c, strict_test_config());
+    adopt_toolchain(&home_b, &ws);
+    adopt_toolchain(&home_c, &ws);
+    settle();
+
+    let write_env = [
+        ("XQUA_REMOTE_URL", url.as_str()),
+        ("XQUA_REMOTE_MODE", "read-write"),
+        ("XQUA_REMOTE_TOKEN", write_tok),
+        ("XQUA_REMOTE_REQUIRE", "1"),
+    ];
+    ok_env(&home_a, &ws, &["test", "--workspace", "--json"], &write_env);
+    ok_env(
+        &home_a,
+        &ws,
+        &["remote", "push", "--all", "--json"],
+        &write_env,
+    );
+    let read_env = [
+        ("XQUA_REMOTE_URL", url.as_str()),
+        ("XQUA_REMOTE_MODE", "read"),
+        ("XQUA_REMOTE_TOKEN", read_tok),
+        ("XQUA_REMOTE_REQUIRE", "1"),
+    ];
+    settle();
+    let run_b = ok_env(&home_b, &ws, &["test", "--workspace", "--json"], &read_env);
+    let replayed: Vec<(String, String)> = run_b["data"]["tests"]["suite_reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["cache_status"] == "replayed_remote")
+        .map(|r| {
+            (
+                r["suite"].as_str().unwrap().to_string(),
+                r["test_key"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert!(!replayed.is_empty(), "control replay missed: {run_b}");
+    for (_, key) in &replayed {
+        forge_record_scope(&url, key, read_tok, write_tok);
+    }
+
+    settle();
+    let run_c = ok_env(&home_c, &ws, &["test", "--workspace", "--json"], &read_env);
+    let reports = run_c["data"]["tests"]["suite_reports"].as_array().unwrap();
+    for (suite, key) in &replayed {
+        let report = reports
+            .iter()
+            .find(|r| r["suite"] == suite.as_str())
+            .unwrap_or_else(|| panic!("missing {suite} in {run_c}"));
+        assert_ne!(report["cache_status"], "replayed_remote", "{report}");
+        assert_eq!(report["status"], "executed", "{report}");
+        assert_eq!(report["test_key"], key.as_str(), "{report}");
+    }
+    let proof = proof_of(&home_c, &ws, &run_c);
+    let lines = proof["replayed_verified"].as_array().unwrap();
+    assert!(
+        lines.iter().all(|v| !v
+            .as_str()
+            .unwrap_or("")
+            .starts_with("tests:replayed_remote=")),
+        "{proof}"
+    );
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn remote_test_auto_push_with_read_token_counts_error_not_silent() {
+    let root = unique("tc-seed-read-push");
+    let read_tok = "autopush-read-token-aaa";
+    let write_tok = "autopush-write-token-bbb";
+    let server = SeedServer::start(&root.join("srv"), read_tok, write_tok);
+    let url = server.url();
+    let home_a = root.join("home-a");
+    let home_b = root.join("home-b");
+    let ws = root.join("ws");
+    init_strict_ws(&home_a, &ws);
+    write_home_config(&home_b, strict_test_config());
+    settle();
+
+    let run_a = ok_env(
+        &home_a,
+        &ws,
+        &["test", "--workspace", "--json"],
+        &[
+            ("XQUA_REMOTE_URL", url.as_str()),
+            ("XQUA_REMOTE_MODE", "read-write"),
+            ("XQUA_REMOTE_TOKEN", read_tok),
+        ],
+    );
+    let errors = run_a["data"]["remote"]["errors"].as_u64().unwrap();
+    assert!(errors >= 1, "{run_a}");
+    let proof = proof_of(&home_a, &ws, &run_a);
+    let needle = format!("remote:errors={errors}");
+    assert!(
+        proof["unverified"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some(needle.as_str())),
+        "{proof}"
+    );
+    let key = run_a["data"]["tests"]["suite_reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|r| r["test_key"].as_str())
+        .expect("producer test_key")
+        .to_string();
+    let pull = xqua_env(
+        &home_b,
+        &ws,
+        &["remote", "pull", "--key", &key, "--json"],
+        &[
+            ("XQUA_REMOTE_URL", url.as_str()),
+            ("XQUA_REMOTE_MODE", "read"),
+            ("XQUA_REMOTE_TOKEN", write_tok),
+        ],
+    );
+    assert_eq!(pull.status.code(), Some(2), "{}", stderr_str(&pull));
+    assert_eq!(error_code(&pull), "remote.not_found");
 }

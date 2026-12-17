@@ -14,6 +14,7 @@ mod context;
 mod go_index;
 mod graph;
 mod index;
+mod lock_delta;
 mod model;
 mod overlay;
 mod parse;
@@ -317,6 +318,7 @@ pub(crate) fn compute_impact_with_eff(
                 &eff.worktree_symlinks,
                 true,
                 Some((WideningScope::Workspace, "file_cap_exceeded")),
+                None,
             );
             return Ok((report, eff, ws_git, config));
         }
@@ -343,6 +345,7 @@ pub(crate) fn compute_impact_with_eff(
             &diff_entries,
             &symlinks,
             true,
+            None,
             None,
         );
         return Ok((report, eff, ws_git, config));
@@ -405,6 +408,7 @@ pub(crate) fn compute_impact_with_eff(
             &eff.worktree_symlinks,
             false,
             Some((WideningScope::Workspace, "file_cap_exceeded")),
+            None,
         );
         return Ok((report, eff, ws_git, config));
     }
@@ -420,6 +424,7 @@ pub(crate) fn compute_impact_with_eff(
             &eff.worktree_symlinks,
             false,
             initial_widening,
+            None,
         );
         return Ok((report, eff, ws_git, config));
     };
@@ -453,6 +458,7 @@ pub(crate) fn compute_impact_with_eff(
             &eff.worktree_symlinks,
             false,
             Some((WideningScope::Workspace, "file_cap_exceeded")),
+            None,
         );
         return Ok((report, eff, ws_git, config));
     };
@@ -472,6 +478,17 @@ pub(crate) fn compute_impact_with_eff(
         &mut symlinks,
     );
 
+    let cargo_lock = lock_delta::cargo_lock_from_diff(
+        &git,
+        host,
+        repo_root,
+        &ws_git.ws_root,
+        &ws_git.workspace_rel,
+        &base_commit,
+        &diff_entries,
+        &symlinks,
+        &eff.payload,
+    );
     let report = graph::evaluate_impact(
         ws_root_str,
         Some(base_commit),
@@ -482,6 +499,7 @@ pub(crate) fn compute_impact_with_eff(
         &symlinks,
         false,
         initial_widening,
+        cargo_lock.as_ref(),
     );
     Ok((report, eff, ws_git, config))
 }

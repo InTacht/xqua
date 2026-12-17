@@ -1013,6 +1013,8 @@ struct PushStats {
     blobs_pushed: usize,
     trees_pushed: usize,
     records_pushed: usize,
+    /// Portable `TestResultRecord` uploads included in `records_pushed`.
+    test_records_pushed: u64,
     shared_pushed: usize,
     skipped_existing: usize,
     bytes_up: u64,
@@ -1100,6 +1102,7 @@ fn run_push(
         "blobs_pushed": stats.blobs_pushed,
         "trees_pushed": stats.trees_pushed,
         "records_pushed": stats.records_pushed,
+        "test_records_pushed": stats.test_records_pushed,
         "shared_pushed": stats.shared_pushed,
         "skipped_existing": stats.skipped_existing,
         "bytes_up": stats.bytes_up,
@@ -1223,6 +1226,7 @@ fn push_test_result_record(
         let payload = canonical_json(record)?;
         client.put_record(&record.key, &payload)?;
         stats.records_pushed += 1;
+        stats.test_records_pushed = stats.test_records_pushed.saturating_add(1);
         stats.bytes_up = stats.bytes_up.saturating_add(payload.len() as u64);
     }
     Ok(())

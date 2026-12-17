@@ -3209,6 +3209,14 @@ pub(crate) fn engine_proof_summary(argv: &[String], done: &EngineDone) -> Verifi
                 counts.suites_replayed, counts.replayed_passed, counts.doc_replayed_passed,
             ));
         }
+        let replayed_remote = t
+            .suite_reports
+            .iter()
+            .filter(|r| r.cache_status == "replayed_remote")
+            .count();
+        if replayed_remote > 0 {
+            replayed_verified.push(format!("tests:replayed_remote={replayed_remote}"));
+        }
     }
     let mut assumptions = vec![
         format!("sandbox:{}", run.sandbox),

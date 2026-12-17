@@ -17,10 +17,16 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - `xqua-workspace` and `xqua-record`: `[sessions].queue_approvals = "fresh" | "carry-disjoint"` (default `"fresh"`), frozen per session. Under `"carry-disjoint"`, approvals of a session's pre-rebase subject also count for its queue-rebased subject when the rebase is proven path-disjoint and the rebased subject has its own passing gate record.
 - `xqua-session`: landing intents. Every non-reconcile land on a repository with a lease registry records the paths it is landing under rank `75` before moving the ref, closing the race between the land's lease check and `update_ref`.
 - `xqua-os`: `xqua_os::held_ranks()` reports the ranked locks the calling thread holds, for debug assertions.
+- `xqua-cli`: evidence proof adds `tests:replayed_remote=N` after `tests:replayed_verified:` when `N > 0` (`N` is the number of suite reports with `cache_status` `replayed_remote`). `xqua remote push --json` adds `test_records_pushed`, the count of portable test records actually uploaded, included in `records_pushed`. The Linux CI full-gate job seeds a remote CAS on `push` to `main` when the repository variable `XQUA_SEED_URL` is set. That variable stays unset until a receipt shows the seed step finishing in under 10 minutes. The write token exists only in that step's env.
 
 ### Changed
 
 - `xqua-session`: a session the merge queue has rebased lands only when its `base_commit` is an ancestor of the landing tip (`land.base_not_landed`). A lease claim that overlaps an in-flight land now fails with `lease.landing_in_flight` instead of succeeding.
+- `xqua-intel`: `check`, `clippy`, `lint`, and `fix --affected` narrow on root `Cargo.lock` content deltas. Test selection on `Cargo.lock` is unchanged. Narrowing applies to the native engine and `fix` only. `--via cargo` and `prove` still run the full selection on any `Cargo.lock` change.
+
+### Fixed
+
+- `xqua-intel`: a `package-lock.json` change now also selects every JS member whose directory lies under the lock's directory. That set is a superset of the `v0.7.0` selection.
 
 ### Breaking Changes
 
@@ -42,6 +48,12 @@ The session merge queue adds no breaking change. Homes and sessions that never e
 - Remove `[sessions].queue_approvals` from `xqua.toml` first; older releases reject the unknown key.
 - `v0.7.0` ignores the registry, `queue.lock`, and the `origin_*` and `queue_approvals` keys, so queue-rebased `active` sessions need fresh approvals (fails closed).
 - A pre-queue `0.8.0` build fails closed with `lease.registry_corrupt` on a `schema = 2` registry. Leave every queue (`xqua session queue leave`) and let in-flight lands finish before downgrading, or remove `state/leases/` while no `xqua` process runs.
+
+Check-target narrowing on root `Cargo.lock`, the `package-lock.json` superset, `tests:replayed_remote=N`, and `test_records_pushed` are additive. `HOME_VERSION` stays `2`. An existing `v0.7.0` `~/.xqua` is adopted with no migration. Remote content seeded by `0.8.0` is readable by `0.7.0` byte for byte. The server still evicts by LRU, so readers miss when a record's blobs were partially evicted.
+
+- **Impact**: JSON consumers that match `fallback_reasons` exactly will see new additive reason strings (`lockfile_delta_check`, `lockfile_added_or_deleted`, `lockfile_symlink`, `lockfile_base_unavailable`, `lockfile_too_large`, `lockfile_unparsed`, `lockfile_structure`, `lockfile_member_missing`). Check narrowing has no new false negatives except two declared, report-not-claim ceilings: registry or git build scripts and proc-macros that read the workspace `Cargo.lock` at compile time (C1), and clippy `cargo`-group lints such as `multiple_crate_versions` (C2, tripwire-guarded by `scripts/test_lint_ceiling_tripwire.py`). Proof lines without a remote suite hit stay byte-identical because `tests:replayed_remote=N` is omitted when `N` is 0.
+- **Mitigation**: On any suspected false negative, run without `--affected`. Declared gates never use `--affected`. Unset the repository variable `XQUA_SEED_URL` to skip seeding, and revoke the write token on the server.
+- **Rollback**: `xqua daemon stop && xqua upgrade --version 0.7.0`. Check selection returns to the full workspace on lock edits, which is strictly wider.
 
 ## [0.7.0] - 2026-12-16
 

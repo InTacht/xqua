@@ -766,6 +766,7 @@ impl WarmIntelEngine {
                     &view.worktree_symlinks,
                     true,
                     Some((WideningScope::Workspace, "file_cap_exceeded")),
+                    None,
                 );
                 return Ok((report, view));
             }
@@ -793,6 +794,7 @@ impl WarmIntelEngine {
                 &symlinks,
                 true,
                 None,
+                None,
             );
             return Ok((report, view));
         }
@@ -811,6 +813,7 @@ impl WarmIntelEngine {
                 &view.worktree_symlinks,
                 false,
                 Some((WideningScope::Workspace, "file_cap_exceeded")),
+                None,
             );
             return Ok((report, view));
         }
@@ -825,6 +828,7 @@ impl WarmIntelEngine {
                 &view.worktree_symlinks,
                 false,
                 initial_widening,
+                None,
             );
             return Ok((report, view));
         };
@@ -856,6 +860,7 @@ impl WarmIntelEngine {
                 &view.worktree_symlinks,
                 false,
                 Some((WideningScope::Workspace, "file_cap_exceeded")),
+                None,
             );
             return Ok((report, view));
         };
@@ -873,6 +878,17 @@ impl WarmIntelEngine {
             &raw_diff,
             &mut symlinks,
         );
+        let cargo_lock = crate::lock_delta::cargo_lock_from_diff(
+            &git,
+            host,
+            repo_root,
+            &ws.ws_root,
+            &ws.workspace_rel,
+            &base_commit,
+            &diff_entries,
+            &symlinks,
+            &view.payload,
+        );
         let report = graph::evaluate_impact(
             ws_root_str,
             Some(base_commit),
@@ -883,6 +899,7 @@ impl WarmIntelEngine {
             &symlinks,
             false,
             initial_widening,
+            cargo_lock.as_ref(),
         );
         Ok((report, view))
     }
