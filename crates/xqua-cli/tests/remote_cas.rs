@@ -496,9 +496,14 @@ fn test_remote_action_task_rbac_file_http_s3_ssh_and_doctor() {
     let cfg = "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n";
     write(&home_a.join("config.toml"), cfg);
     write(&home_b.join("config.toml"), cfg);
+    // Git bash rewrites any argv that contains `/` before `sh` parses it, so
+    // `out/res.txt` never appears and Windows returns path-not-found (os error 3).
+    // `cd out` keeps the slash out of the script. Sandbox stays off, same as the
+    // `xqua run` calls below: the Windows auto sandbox is a restricted token and
+    // is not what this remote test is proving.
     write(
         &ws.join("xqua.toml"),
-        "[workspace]\nschema = 1\nname = \"ws\"\nmembers = []\n\n[[tasks]]\nname = \"gen\"\nargv = [\"sh\", \"-c\", \"echo task-out && echo task-err >&2 && mkdir -p out && echo artifact > out/res.txt\"]\noutputs = [\"out/res.txt\"]\n",
+        "[workspace]\nschema = 1\nname = \"ws\"\nmembers = []\n\n[[tasks]]\nname = \"gen\"\nargv = [\"sh\", \"-c\", \"echo task-out && echo task-err >&2 && mkdir -p out && cd out && echo artifact > res.txt\"]\noutputs = [\"out/res.txt\"]\nsandbox = \"off\"\n",
     );
 
     let read_tok = "pr-read-token-xyz-111";

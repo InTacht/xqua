@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-17
+
 ### Added
 
 - `xqua-cli`, `xqua-intel`, `xqua-daemon`, and `xqua-mcp`: a failing native `xqua test` attaches a budgeted `failure_context` (failing test body, focus line, `left`/`right`, callee signatures) to `--json` data and to its sealed evidence. `--no-failure-context` turns it off and `--context-budget-bytes <1024..32768>` sizes it (default `8192`). Both flags are `xqua test`-only (`test.unsupported_context_flag`). Passing runs do no extra work and an intel failure reports `status: "unavailable"` without changing the test exit code.
@@ -26,6 +28,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - `xqua-cli`: `xqua fmt` invokes the resolved toolchain `rustfmt` directly. It no longer delegates to `cargo fmt` or requires `cargo-fmt`. `--toolchain`, `--check`, `--all`, `--in`, `--sandbox`, `--json`, and `-- <rustfmt-args>` stay, including the Landlock or Seatbelt mounts, ancestor config allowlist, scratch `CARGO_HOME` and `TMPDIR`, and the action-cache bypass.
 - `xqua-cli`: plain `xqua upgrade` on a `0.y.z` build states the Cargo caret boundary in the human text and in `--json` (`boundary`, `recipes.major`, `recipes.version`). A `0.7.x` CLI stays on the `0.7` line, names an available `0.8.0`, and prints `xqua upgrade --major` and `xqua upgrade --version 0.8.0`. `--major` still installs the newest release. `--version` still pins or downgrades and still conflicts with `--major`.
 - `xqua-mcp`: `xqua_fmt` describes `rustfmt`. The `tools/list` catalog stays within 8,192 bytes.
+- `README.md` and `website/public/index.html`: refresh the current version to `v0.8.0`.
 
 ### Fixed
 
@@ -35,7 +38,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 - **Impact**: `xqua fix --machine-applicable` without `--eco` (and MCP `xqua_build` `op = "fix"` without `eco`) now defaults to `--eco auto`. On a polyglot tree it fixes every detected ecosystem (`rust`, `js`, `python`, `go`) in one transaction instead of Rust alone, so Oxlint/Biome, Ruff, and `gofmt` edits can land in non-Rust files, and a rollback in any phase also restores the Rust edits. On a JS, Python, or Go workspace it applies fixes instead of returning `fix.eco_unsupported`. The JSON report adds `ecosystem`, and polyglot runs return a `polyglot` envelope with per-ecosystem sub-reports. `--affected` without `--eco` still fixes Rust alone; `--affected` with `--eco js|python|go|all` returns `eco.unsupported_flag`.
 - **Mitigation / Migration**: Pass `--eco rust` (MCP `eco: "rust"`) to keep the `v0.7.0` Rust-only behavior and its exact `FixReport` shape. Preview the polyglot plan with `--dry-run`, and list paths that must never be rewritten under `[scope].protected` in `xqua.toml`. Existing `~/.xqua` homes adopt unchanged (`HOME_VERSION` stays `2`).
-- **Rollback**: `xqua upgrade --version 0.7.0`. No home migration is involved, so `v0.7.0` reuses the same `~/.xqua`.
+- **Rollback**: `xqua daemon stop && xqua upgrade --version 0.7.0`. No home migration is involved, so `v0.7.0` reuses the same `~/.xqua`.
 
 ### Release Compatibility & Home Adoption
 
@@ -58,7 +61,7 @@ Check-target narrowing on root `Cargo.lock`, the `package-lock.json` superset, `
 - **Mitigation**: On any suspected false negative, run without `--affected`. Declared gates never use `--affected`. Unset the repository variable `XQUA_SEED_URL` to skip seeding, and revoke the write token on the server.
 - **Rollback**: `xqua daemon stop && xqua upgrade --version 0.7.0`. Check selection returns to the full workspace on lock edits, which is strictly wider.
 
-Native `rustfmt` and the `0.y` upgrade messages are CLI-only. `HOME_VERSION` stays `2`. They add no home directory, schema, or migration. **Rollback** of this cleanup is the same pin: `xqua upgrade --version 0.7.0`.
+Native `rustfmt` and the `0.y` upgrade messages are CLI-only. `HOME_VERSION` stays `2`. They add no home directory, schema, or migration. **Rollback** of this cleanup is the same pin: `xqua daemon stop && xqua upgrade --version 0.7.0`.
 
 ## [0.7.0] - 2026-12-16
 
