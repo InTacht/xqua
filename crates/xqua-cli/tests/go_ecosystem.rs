@@ -771,6 +771,169 @@ fn fmt_check_passes_list_and_does_not_mutate() {
     assert_eq!(fs::read_to_string(&victim).expect("victim"), source);
 }
 
+/// `go` shim for `xqua fix --eco go`. The hermetic env sets no `PATH`, so it
+/// uses shell builtins only. `go vet` fails once `main.go` is formatted while
+/// the worktree holds `VET_FAIL`.
+#[cfg(target_os = "linux")]
+const GO_FIX_SHIM: &str = r#"#!/bin/sh
+has() { while IFS= read -r line; do case "$line" in *"$2"*) return 0 ;; esac; done < "$1"; return 1; }
+case "$1" in
+  env) printf '%s\n' go1.22.5 linux amd64; exit 0 ;;
+  version) echo go version go1.22.5 linux/amd64; exit 0 ;;
+  vet)
+    if [ -f VET_FAIL ] && has main.go 'func main() {}'; then
+      echo 'main.go:3:1: vet regression' >&2
+      exit 1
+    fi
+    exit 0 ;;
+esac
+exit 0
+"#;
+
+/// `gofmt` shim: tries to write into the worktree, then prints a `main.go`
+/// diff only for a clean `-d` argv (no `-w`, `testdata/`, or protected `gen/`).
+#[cfg(target_os = "linux")]
+const GOFMT_FIX_SHIM: &str = r#"#!/bin/sh
+has() { while IFS= read -r line; do case "$line" in *"$2"*) return 0 ;; esac; done < "$1"; return 1; }
+case "$1" in --version|-V) echo tool 1.0.0; exit 0 ;; esac
+(: > ro-probe) 2>/dev/null
+diff=0
+for arg in "$@"; do
+  case "$arg" in
+    -d) diff=1 ;;
+    -w|testdata/*|*/testdata/*|gen/*) exit 2 ;;
+  esac
+done
+[ "$diff" = 1 ] || exit 2
+for arg in "$@"; do
+  if [ "$arg" = main.go ] && has main.go 'main()  {}'; then
+    printf '%s\n' 'diff main.go.orig main.go' '--- main.go.orig' '+++ main.go' '@@ -1,3 +1,3 @@' ' package main' ' ' '-func main()  {}' '+func main() {}'
+  fi
+done
+exit 0
+"#;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_go_gofmt_fix_readonly_worktree_protected_and_vet_rollback() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = unique("go-fix");
+    let home = init_home(&dir);
+    let ws = dir.join("ws");
+    module(&ws, "");
+    let unformatted = "package main\n\nfunc main()  {}\n";
+    let protected = "package gen\n\nfunc G()  {}\n";
+    let fixture = "package bad\nfunc {\n";
+    write(&ws.join("main.go"), unformatted);
+    fs::set_permissions(ws.join("main.go"), fs::Permissions::from_mode(0o640)).unwrap();
+    write(&ws.join("gen/gen.go"), protected);
+    write(&ws.join("testdata/bad.go"), fixture);
+    write(
+        &ws.join("xqua.toml"),
+        "[workspace]\nschema = 1\nname = \"gofix\"\nmembers = []\n\n[scope]\nprotected = [\"gen/**\"]\n",
+    );
+    git(&ws, &["init", "-q", "-b", "main"]);
+    let tools = dir.join("tools");
+    let go_bin = install_bytes(&tools.join("go"), "go.sh", GO_FIX_SHIM);
+    let gofmt = install_bytes(&tools.join("fmt"), "gofmt.sh", GOFMT_FIX_SHIM);
+    adopt(&home, &ws, &go_bin, "go");
+    adopt(&home, &ws, &gofmt, "gofmt");
+
+    let stamp = |rel: &str| {
+        let meta = fs::metadata(ws.join(rel)).expect(rel);
+        (meta.ino(), meta.mtime(), meta.mtime_nsec())
+    };
+    let protected_stamp = stamp("gen/gen.go");
+    let fixture_stamp = stamp("testdata/bad.go");
+    let fix = |extra: &[&str]| {
+        let mut argv = vec![
+            "fix",
+            "--machine-applicable",
+            "--eco",
+            "go",
+            "--sandbox",
+            "require",
+            "--json",
+        ];
+        argv.extend_from_slice(extra);
+        let out = xqua(&home, &ws, &argv);
+        let body = json_out(&out);
+        assert!(
+            !ws.join("ro-probe").exists(),
+            "gofmt wrote into the read-only worktree"
+        );
+        assert_eq!(
+            stamp("gen/gen.go"),
+            protected_stamp,
+            "protected file touched"
+        );
+        assert_eq!(stamp("testdata/bad.go"), fixture_stamp, "testdata touched");
+        (out.status.code(), body["data"].clone())
+    };
+
+    let (code, dry) = fix(&["--dry-run"]);
+    assert_eq!(code, Some(0), "{dry}");
+    assert_eq!(dry["ecosystem"], "go", "{dry}");
+    assert_eq!(
+        dry["planned_files"],
+        serde_json::json!(["main.go"]),
+        "gofmt argv must be -d without -w, testdata, or protected files: {dry}"
+    );
+    assert!(dry["skipped_protected"].as_u64().unwrap() >= 1, "{dry}");
+    assert_eq!(dry["files_modified"], serde_json::json!([]));
+    assert_eq!(fs::read_to_string(ws.join("main.go")).unwrap(), unformatted);
+
+    write(&ws.join("VET_FAIL"), "");
+    let (code, rolled) = fix(&[]);
+    assert_eq!(code, Some(2), "{rolled}");
+    assert_eq!(rolled["rolled_back"], true, "{rolled}");
+    assert_eq!(rolled["error_code"], "fix.rolled_back", "{rolled}");
+    assert_eq!(
+        rolled["rollback_reason"], "fix_introduced_errors",
+        "{rolled}"
+    );
+    assert_eq!(rolled["pre_errors"], 0, "{rolled}");
+    assert!(rolled["post_errors"].as_u64().unwrap() >= 1, "{rolled}");
+    assert_eq!(rolled["files_modified"], serde_json::json!([]));
+    assert_eq!(fs::read_to_string(ws.join("main.go")).unwrap(), unformatted);
+    assert_eq!(
+        fs::metadata(ws.join("main.go")).unwrap().mode() & 0o777,
+        0o640,
+        "rollback must keep unix mode"
+    );
+
+    fs::remove_file(ws.join("VET_FAIL")).unwrap();
+    let main_ino = stamp("main.go").0;
+    let (code, applied) = fix(&[]);
+    assert_eq!(code, Some(0), "{applied}");
+    assert_eq!(applied["rolled_back"], false, "{applied}");
+    assert_eq!(applied["files_modified"], serde_json::json!(["main.go"]));
+    assert!(
+        applied["skipped_protected"].as_u64().unwrap() >= 1,
+        "{applied}"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("main.go")).unwrap(),
+        "package main\n\nfunc main() {}\n"
+    );
+    let formatted = fs::metadata(ws.join("main.go")).unwrap();
+    assert_eq!(formatted.mode() & 0o777, 0o640);
+    assert_ne!(
+        formatted.ino(),
+        main_ino,
+        "apply goes through atomic rename"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("gen/gen.go")).unwrap(),
+        protected
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("testdata/bad.go")).unwrap(),
+        fixture
+    );
+}
+
 #[test]
 fn mcp_tools_list_stays_within_byte_budget() {
     let dir = unique("go-mcp");

@@ -12,9 +12,11 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - `xqua-cli`, `xqua-intel`, `xqua-daemon`, and `xqua-mcp`: a failing native `xqua test` attaches a budgeted `failure_context` (failing test body, focus line, `left`/`right`, callee signatures) to `--json` data and to its sealed evidence. `--no-failure-context` turns it off and `--context-budget-bytes <1024..32768>` sizes it (default `8192`). Both flags are `xqua test`-only (`test.unsupported_context_flag`). Passing runs do no extra work and an intel failure reports `status: "unavailable"` without changing the test exit code.
 - `xqua-engine` and `xqua-cli`: `xqua fix --machine-applicable --eco auto|rust|js|python|go|all` and `--sandbox auto|require|off` apply safe Oxlint/Biome, Ruff, and `gofmt` edits. One invocation is one transaction: a rollback or error in any phase restores files from every earlier phase.
 
-### Changed
+### Breaking Changes
 
-- `xqua fix` on a polyglot tree now fixes every detected ecosystem (`rust`, `js`, `python`, `go`) instead of Rust alone, and `xqua fix` on a JS, Python, or Go workspace no longer returns `fix.eco_unsupported`. Migration: pass `--eco rust` to keep the Rust-only behavior. `--affected` without `--eco` still fixes Rust alone; `--affected` with `--eco js|python|go|all` returns `eco.unsupported_flag`. Rollback: pin `v0.7.0`.
+- **Impact**: `xqua fix --machine-applicable` without `--eco` (and MCP `xqua_build` `op = "fix"` without `eco`) now defaults to `--eco auto`. On a polyglot tree it fixes every detected ecosystem (`rust`, `js`, `python`, `go`) in one transaction instead of Rust alone, so Oxlint/Biome, Ruff, and `gofmt` edits can land in non-Rust files, and a rollback in any phase also restores the Rust edits. On a JS, Python, or Go workspace it applies fixes instead of returning `fix.eco_unsupported`. The JSON report adds `ecosystem`, and polyglot runs return a `polyglot` envelope with per-ecosystem sub-reports. `--affected` without `--eco` still fixes Rust alone; `--affected` with `--eco js|python|go|all` returns `eco.unsupported_flag`.
+- **Mitigation / Migration**: Pass `--eco rust` (MCP `eco: "rust"`) to keep the `v0.7.0` Rust-only behavior and its exact `FixReport` shape. Preview the polyglot plan with `--dry-run`, and list paths that must never be rewritten under `[scope].protected` in `xqua.toml`. Existing `~/.xqua` homes adopt unchanged (`HOME_VERSION` stays `2`).
+- **Rollback**: `xqua upgrade --version 0.7.0`. No home migration is involved, so `v0.7.0` reuses the same `~/.xqua`.
 
 ## [0.7.0] - 2026-12-16
 
