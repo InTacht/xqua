@@ -36,6 +36,48 @@ impl fmt::Display for SessionId {
     }
 }
 
+/// The namespace every session belongs to unless one is requested.
+pub const DEFAULT_NAMESPACE: &str = "default";
+
+/// A swarm label on a session: `[a-z0-9][a-z0-9-]{0,39}` (the slug grammar).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SessionNamespace(String);
+
+impl SessionNamespace {
+    /// Validate and wrap a namespace.
+    pub fn parse(value: impl Into<String>) -> Result<Self> {
+        let value = value.into();
+        if !is_slug(&value) {
+            return Err(Error::usage(
+                "session.bad_namespace",
+                "a namespace matches [a-z0-9][a-z0-9-]{0,39}",
+            ));
+        }
+        Ok(Self(value))
+    }
+
+    /// The `default` namespace.
+    pub fn default_ns() -> Self {
+        Self(DEFAULT_NAMESPACE.to_string())
+    }
+
+    /// True for the `default` namespace.
+    pub fn is_default(&self) -> bool {
+        self.0 == DEFAULT_NAMESPACE
+    }
+
+    /// The namespace string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SessionNamespace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// The total session state set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionState {
@@ -357,6 +399,8 @@ pub struct SessionRecord {
     pub reviewed: Vec<RepoSubject>,
     /// Parent lineage when created via `fork`.
     pub forked_from: Option<ForkOrigin>,
+    /// Swarm label; omitted from `session.toml` when default.
+    pub namespace: SessionNamespace,
 }
 
 impl SessionRecord {
@@ -471,20 +515,23 @@ pub fn effects_for(target: SessionState) -> Vec<Effect> {
 
 /// Validate a slug: `[a-z0-9][a-z0-9-]{0,39}`.
 pub fn validate_slug(slug: &str) -> Result<()> {
-    let bytes = slug.as_bytes();
-    let valid = !bytes.is_empty()
-        && bytes.len() <= 40
-        && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
-        && bytes
-            .iter()
-            .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'));
-    if !valid {
+    if !is_slug(slug) {
         return Err(Error::usage(
             "session.bad_slug",
             "a slug matches [a-z0-9][a-z0-9-]{0,39}",
         ));
     }
     Ok(())
+}
+
+fn is_slug(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 40
+        && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
+        && bytes
+            .iter()
+            .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'))
 }
 
 /// Maximum byte length for a snapshot identifier.

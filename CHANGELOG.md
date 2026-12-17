@@ -11,12 +11,23 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 - `xqua-cli`, `xqua-intel`, `xqua-daemon`, and `xqua-mcp`: a failing native `xqua test` attaches a budgeted `failure_context` (failing test body, focus line, `left`/`right`, callee signatures) to `--json` data and to its sealed evidence. `--no-failure-context` turns it off and `--context-budget-bytes <1024..32768>` sizes it (default `8192`). Both flags are `xqua test`-only (`test.unsupported_context_flag`). Passing runs do no extra work and an intel failure reports `status: "unavailable"` without changing the test exit code.
 - `xqua-engine` and `xqua-cli`: `xqua fix --machine-applicable --eco auto|rust|js|python|go|all` and `--sandbox auto|require|off` apply safe Oxlint/Biome, Ruff, and `gofmt` edits. One invocation is one transaction: a rollback or error in any phase restores files from every earlier phase.
+- `xqua-session`, `xqua-os`, `xqua-cli`, and `xqua-mcp`: session path leases for parallel `OwnedPaths` agents. `xqua session lease claim|release|ls` (and MCP `xqua_session` `op = "lease_claim" | "lease_release" | "lease_ls"`) record repo-relative `a/b.rs`, `a/b/**`, or `**` claims in `state/leases/<repo_id>.json` under new lock rank `75`, taken after the session's rank `70`. Overlapping claims fail with `lease.conflict` and write nothing. `session gate`, `land`, and `recover` reject diffs touching another session's leases, or paths outside a leased session's own leases, with `session.lease_violation`. Leases end on release, land, reconcile, abandon, or recover, with no TTL.
+- `xqua-session`, `xqua-cli`, and `xqua-mcp`: session namespaces. `xqua session new --namespace <ns>` labels a session, `xqua session ls --namespace <ns>` filters, `fork` inherits the label, and `xqua mcp --namespace <ns> | --session <id>` confines every tool except `xqua_discover` to that namespace or session (`session.namespace_denied`). Namespaces never relax lease conflicts.
 
 ### Breaking Changes
 
 - **Impact**: `xqua fix --machine-applicable` without `--eco` (and MCP `xqua_build` `op = "fix"` without `eco`) now defaults to `--eco auto`. On a polyglot tree it fixes every detected ecosystem (`rust`, `js`, `python`, `go`) in one transaction instead of Rust alone, so Oxlint/Biome, Ruff, and `gofmt` edits can land in non-Rust files, and a rollback in any phase also restores the Rust edits. On a JS, Python, or Go workspace it applies fixes instead of returning `fix.eco_unsupported`. The JSON report adds `ecosystem`, and polyglot runs return a `polyglot` envelope with per-ecosystem sub-reports. `--affected` without `--eco` still fixes Rust alone; `--affected` with `--eco js|python|go|all` returns `eco.unsupported_flag`.
 - **Mitigation / Migration**: Pass `--eco rust` (MCP `eco: "rust"`) to keep the `v0.7.0` Rust-only behavior and its exact `FixReport` shape. Preview the polyglot plan with `--dry-run`, and list paths that must never be rewritten under `[scope].protected` in `xqua.toml`. Existing `~/.xqua` homes adopt unchanged (`HOME_VERSION` stays `2`).
 - **Rollback**: `xqua upgrade --version 0.7.0`. No home migration is involved, so `v0.7.0` reuses the same `~/.xqua`.
+
+### Release Compatibility & Home Adoption
+
+Session leases and namespaces are additive. `HOME_VERSION` stays `2` and `session.toml` stays `schema = 1`, so an existing `v0.7.0` `~/.xqua` is adopted with no migration: a home without `state/leases/` has no leases, a record without `namespace` is in `default`, and legacy sessions re-render byte-identically. Landing and abandoning sessions that never claimed a lease never create `state/leases/`. **Rollback** (`xqua daemon stop && xqua upgrade --version 0.7.0`):
+
+- Pre-`0.8.0` binaries ignore leases and do not enforce them.
+- A `v0.7.0` rewrite of `session.toml` drops `namespace`, and the session reverts to `default`.
+- Leases held by sessions that `v0.7.0` lands or abandons are reaped automatically by `0.8.0` on the next claim in that repository.
+- `rm -rf ~/.xqua/state/leases` is safe while no `xqua` process runs. It drops every lease and resets each registry `epoch` to `0`.
 
 ## [0.7.0] - 2026-12-16
 

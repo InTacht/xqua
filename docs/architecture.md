@@ -223,10 +223,12 @@ Contended blocking waits (`lock_with`) block in the kernel (on a duplicate file 
 | `34` | `loops/locks/<2-hex>.lock` | Per-shard loop pack publish, verify, and read lock |
 | `35` | `run/slots/<n>.lock` | Cross-process job concurrency slot |
 | `37` | `state/test-quarantine/<ws_key>.lock` | Per-workspace test flake detection and quarantine ledger (`state/test-quarantine/<ws_key>.json`) |
+| `38` | `state/shim.lock` | `xqua shim install` and `xqua shim uninstall` updates to the `state/shim.json` record |
 | `40` | `registry/locks/root/<name>.lock` | Per-workspace `state/roots/fetch-<id>` read-modify-write mutex (`Exclusive`) |
 | `50` | `cas/locks/<k[0..2]>/<k>` | CAS blob or tree publish/verify lock |
 | `60` | `cas/packs/<pack_id>.lock` | CAS record pack append/truncate/quarantine |
 | `70` | `sessions/<id>/.lock` | Single session record and `pending.json` transitions |
+| `75` | `state/leases/<repo_id>.lock` | Per-repo session path-lease registry (`state/leases/<repo_id>.json`) claim, release, reap, and cleanup release-all. At most one rank-75 lock is held at a time |
 | `80` | `evidence/log.lock` | Evidence chain coordination and migration/repair |
 | `90` | `events/log.lock` | Journal segment append, tail truncation, and migration/repair |
 
@@ -240,6 +242,7 @@ Additional rules:
   - Native engine run: `(19s)` -> `(20)` released -> `(21s, 23s)` -> release `19` -> `(26x)` -> per unit `(28, 35)` then `(28, 50, 60)` -> optional test coordinator `(37)` -> release `26, 23, 21` -> seal `(80, 90)`
   - `xqua prove` corpus/formal root commit: `(18x, 50, 60)` -> `(18x, 20x)` -> release `18x` -> seal `(80, 90)`
   - Bridge workspace materialize and exec: `(17x -> 50 -> 60)` for CAS blob and tree writes, then `(17x -> 20x)` for `Cas::retain_trees` under GC root `bridge-ws-<ws_key>`. Spawned target processes start with an empty rank stack and do not inherit the rank-17 fd. `xqua clean --all` drops each rank-17 guard before `cas.release` and before the next workspace.
+  - Session lease claim and release: `(70x, 75x)` for one repo, release both, then `(90)` for the `session.lease.*` event. `cleanup` release-all takes `(75x)` alone per repo in ascending `repo_id`, only when the registry exists and holds an entry of that session. Gate, land, and recover read the registry lock-free, so rank `75` is never held across `xqua-git`.
   - Journal commit (`Journal::commit`) and readers: take no ranked lock.
 - **Unranked try-only locks**:
   - Shared-store unit claim locks (`build/shared/claims/<pre>.lock`): unranked, `try_lock` only, inherited by the unit's supervisor process group.

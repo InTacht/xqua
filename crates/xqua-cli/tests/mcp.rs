@@ -2461,3 +2461,436 @@ fn test_mcp_build_prove_and_prove_promote_compact_budget() {
     let (code, _, _) = client.close_and_wait();
     assert_eq!(code, 0);
 }
+
+struct PinWorld {
+    dir: PathBuf,
+    home: PathBuf,
+    wsdir: PathBuf,
+}
+
+fn pin_world(tag: &str) -> PinWorld {
+    let dir = xqua_test_support::scratch(tag);
+    let home = fresh_home(&dir);
+    let repo = make_cargo_git_repo(&dir, "repo");
+    let repo_add = xqua(
+        &home,
+        &dir,
+        &["repo", "add", repo.to_str().unwrap(), "--json"],
+    );
+    ok(&repo_add, "repo add");
+    let repo_id = json_out(&repo_add)["data"]["repo_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let wsdir = dir.join("xws");
+    ok(
+        &xqua(
+            &home,
+            &dir,
+            &[
+                "workspace",
+                "init",
+                wsdir.to_str().unwrap(),
+                "--name",
+                "pin",
+            ],
+        ),
+        "workspace init",
+    );
+    write(
+        &wsdir.join("xqua.toml"),
+        &format!(
+            "[workspace]\nschema = 1\nname = \"pin\"\nmembers = [{{ repo = \"{repo_id}\", pin = \"main\" }}]\n"
+        ),
+    );
+    PinWorld { dir, home, wsdir }
+}
+
+/// A work session in `namespace`: `(id, worktree)`.
+fn pin_session(world: &PinWorld, slug: &str, namespace: &str) -> (String, PathBuf) {
+    let out = xqua(
+        &world.home,
+        &world.wsdir,
+        &[
+            "session",
+            "new",
+            "--workspace",
+            "pin",
+            "--slug",
+            slug,
+            "--namespace",
+            namespace,
+            "--json",
+        ],
+    );
+    ok(&out, "session new");
+    let data = &json_out(&out)["data"];
+    (
+        data["id"].as_str().unwrap().to_string(),
+        PathBuf::from(data["repos"][0]["worktree"].as_str().unwrap()),
+    )
+}
+
+fn tool_error_code(resp: &Value) -> Value {
+    resp["result"]["structuredContent"]["error"]["code"].clone()
+}
+
+fn assert_denied(resp: &Value, what: &str) {
+    assert_eq!(resp["result"]["isError"], true, "{what}: {resp}");
+    assert_eq!(
+        tool_error_code(resp),
+        "session.namespace_denied",
+        "{what}: {resp}"
+    );
+}
+
+fn assert_admitted(resp: &Value, what: &str) {
+    assert!(resp.get("result").is_some(), "{what}: {resp}");
+    assert_ne!(
+        tool_error_code(resp),
+        "session.namespace_denied",
+        "{what}: {resp}"
+    );
+}
+
+#[test]
+fn test_mcp_session_lease_ops_and_tools_list_budget() {
+    let world = pin_world("mcp-lease-ops");
+    let mut client = McpClient::spawn(&world.home, &world.dir, &[]);
+    client.initialize();
+
+    let listed = client.request("tools/list", None);
+    let tools_json = serde_json::to_string(&listed["result"]).unwrap();
+    assert!(tools_json.len() <= 8_192, "tools/list {}", tools_json.len());
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 7);
+    let session_tool = tools.iter().find(|t| t["name"] == "xqua_session").unwrap();
+    let ops = &session_tool["inputSchema"]["properties"]["op"]["enum"];
+    for op in ["lease_claim", "lease_release", "lease_ls"] {
+        assert!(ops.as_array().unwrap().iter().any(|v| v == op), "{op}");
+    }
+
+    let created = client.call_tool(
+        "xqua_session",
+        json!({"op": "new", "workspace": "pin", "slug": "lease-a", "namespace": "swarm"}),
+    );
+    assert_eq!(created["result"]["isError"], false, "{created}");
+    let data = &created["result"]["structuredContent"]["data"];
+    assert_eq!(data["namespace"], "swarm");
+    let id = data["id"].as_str().unwrap().to_string();
+
+    let claim = client.call_tool(
+        "xqua_session",
+        json!({"op": "lease_claim", "id": id, "paths": ["a/**", "b/src/lib.rs"]}),
+    );
+    assert_eq!(claim["result"]["isError"], false, "{claim}");
+    let claimed = &claim["result"]["structuredContent"]["data"];
+    assert_eq!(claimed["namespace"], "swarm");
+    assert_eq!(claimed["claimed"], json!(["a/**", "b/src/lib.rs"]));
+
+    let two_repos = client.call_tool(
+        "xqua_session",
+        json!({"op": "lease_claim", "id": id, "paths": ["c/**"], "repos": ["x", "y"]}),
+    );
+    assert_eq!(two_repos["error"]["code"], -32602, "{two_repos}");
+    let no_paths = client.call_tool("xqua_session", json!({"op": "lease_claim", "id": id}));
+    assert_eq!(no_paths["error"]["code"], -32602, "{no_paths}");
+    let bad_path = client.call_tool(
+        "xqua_session",
+        json!({"op": "lease_claim", "id": id, "paths": ["/abs"]}),
+    );
+    assert_eq!(tool_error_code(&bad_path), "lease.bad_path", "{bad_path}");
+
+    let leases = |client: &mut McpClient, args: Value| {
+        let resp = client.call_tool("xqua_session", args);
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        resp["result"]["structuredContent"]["data"]["leases"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(leases(&mut client, json!({"op": "lease_ls"})), 2);
+    assert_eq!(
+        leases(
+            &mut client,
+            json!({"op": "lease_ls", "namespace": "swarm", "id": id})
+        ),
+        2
+    );
+    assert_eq!(
+        leases(
+            &mut client,
+            json!({"op": "lease_ls", "namespace": "default"})
+        ),
+        0
+    );
+
+    let status = client.call_tool("xqua_session", json!({"op": "status", "id": id}));
+    assert_eq!(
+        status["result"]["structuredContent"]["data"]["leases"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "{status}"
+    );
+
+    let release = client.call_tool(
+        "xqua_session",
+        json!({"op": "lease_release", "id": id, "paths": ["a/**", "zz/**"]}),
+    );
+    let released = &release["result"]["structuredContent"]["data"];
+    assert_eq!(released["released"], json!(["a/**"]), "{release}");
+    assert_eq!(released["not_held"], json!(["zz/**"]));
+    let release_all = client.call_tool("xqua_session", json!({"op": "lease_release", "id": id}));
+    assert_eq!(
+        release_all["result"]["structuredContent"]["data"]["released"],
+        json!(["b/src/lib.rs"]),
+        "{release_all}"
+    );
+    assert_eq!(leases(&mut client, json!({"op": "lease_ls"})), 0);
+
+    let ls = client.call_tool("xqua_session", json!({"op": "ls", "namespace": "swarm"}));
+    let rows = ls["result"]["structuredContent"]["data"]["sessions"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["namespace"], "swarm");
+
+    let (code, _, _) = client.close_and_wait();
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn test_mcp_namespace_and_session_pin_denies_foreign_ids_cwd_and_new() {
+    let world = pin_world("mcp-pin-deny");
+    let (alpha, _) = pin_session(&world, "alpha-1", "alpha");
+    let (alpha2, _) = pin_session(&world, "alpha-2", "alpha");
+    let (beta, _) = pin_session(&world, "beta-1", "beta");
+
+    for (args, why) in [
+        (vec!["mcp", "--namespace", "Bad_NS"], "bad namespace"),
+        (
+            vec!["mcp", "--session", "0123456789abcdef0123456789abcdef"],
+            "unknown session",
+        ),
+        (vec!["mcp", "--session", "nothex"], "bad session id"),
+        (
+            vec!["mcp", "--namespace", "beta", "--session", alpha.as_str()],
+            "pin mismatch",
+        ),
+    ] {
+        let out = xqua(&world.home, &world.dir, &args);
+        assert_eq!(out.status.code(), Some(1), "{why}");
+        assert!(out.stdout.is_empty(), "{why}: zero stdout before serving");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("mcp.bad_pin"),
+            "{why}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let mut ns = McpClient::spawn(&world.home, &world.dir, &["--namespace", "alpha"]);
+    ns.initialize();
+    let ls = ns.call_tool("xqua_session", json!({"op": "ls"}));
+    let mut ids: Vec<String> = ls["result"]["structuredContent"]["data"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap().to_string())
+        .collect();
+    ids.sort();
+    let mut expected = vec![alpha.clone(), alpha2.clone()];
+    expected.sort();
+    assert_eq!(ids, expected);
+    assert_denied(
+        &ns.call_tool("xqua_session", json!({"op": "ls", "namespace": "beta"})),
+        "ls foreign namespace",
+    );
+    assert_denied(
+        &ns.call_tool("xqua_session", json!({"op": "status", "id": beta})),
+        "status foreign id",
+    );
+    assert_denied(
+        &ns.call_tool(
+            "xqua_session",
+            json!({"op": "status", "id": "0123456789abcdef0123456789abcdef"}),
+        ),
+        "status unknown id",
+    );
+    assert_denied(
+        &ns.call_tool(
+            "xqua_session",
+            json!({"op": "lease_claim", "id": beta, "paths": ["a/**"]}),
+        ),
+        "lease_claim foreign id",
+    );
+    assert_denied(
+        &ns.call_tool("xqua_session", json!({"op": "abandon", "id": beta})),
+        "abandon foreign id",
+    );
+    assert_denied(
+        &ns.call_tool(
+            "xqua_session",
+            json!({"op": "new", "workspace": "pin", "slug": "x", "namespace": "beta"}),
+        ),
+        "new foreign namespace",
+    );
+    assert_denied(
+        &ns.call_tool(
+            "xqua_session",
+            json!({"op": "lease_ls", "namespace": "beta"}),
+        ),
+        "lease_ls foreign namespace",
+    );
+    let status = ns.call_tool("xqua_session", json!({"op": "status", "id": alpha}));
+    assert_eq!(status["result"]["isError"], false, "{status}");
+    let created = ns.call_tool(
+        "xqua_session",
+        json!({"op": "new", "workspace": "pin", "slug": "alpha-3"}),
+    );
+    assert_eq!(created["result"]["isError"], false, "{created}");
+    assert_eq!(
+        created["result"]["structuredContent"]["data"]["namespace"],
+        "alpha"
+    );
+    let (code, _, _) = ns.close_and_wait();
+    assert_eq!(code, 0);
+
+    let claim = xqua(
+        &world.home,
+        &world.dir,
+        &[
+            "session", "lease", "claim", &beta, "--path", "b/**", "--json",
+        ],
+    );
+    ok(&claim, "beta lease claim");
+
+    let mut pinned = McpClient::spawn(&world.home, &world.dir, &["--session", &alpha]);
+    pinned.initialize();
+    assert_denied(
+        &pinned.call_tool("xqua_session", json!({"op": "status", "id": alpha2})),
+        "sibling session in pinned namespace",
+    );
+    assert_denied(
+        &pinned.call_tool(
+            "xqua_session",
+            json!({"op": "new", "workspace": "pin", "slug": "y"}),
+        ),
+        "new under session pin",
+    );
+    assert_denied(
+        &pinned.call_tool(
+            "xqua_session",
+            json!({"op": "fork", "id": alpha, "slug": "child"}),
+        ),
+        "fork under session pin",
+    );
+    let status = pinned.call_tool("xqua_session", json!({"op": "status", "id": alpha}));
+    assert_eq!(status["result"]["isError"], false, "{status}");
+    let ls = pinned.call_tool("xqua_session", json!({"op": "ls"}));
+    assert!(
+        ls["result"]["structuredContent"]["data"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["namespace"] == "alpha"),
+        "{ls}"
+    );
+    let lease_ls = pinned.call_tool("xqua_session", json!({"op": "lease_ls"}));
+    assert_eq!(
+        lease_ls["result"]["structuredContent"]["data"]["leases"],
+        json!([]),
+        "beta lease must not leak: {lease_ls}"
+    );
+    let (code, _, _) = pinned.close_and_wait();
+    assert_eq!(code, 0);
+
+    let both = McpClient::spawn(
+        &world.home,
+        &world.dir,
+        &["--namespace", "alpha", "--session", &alpha],
+    );
+    let (code, _, _) = both.close_and_wait();
+    assert_eq!(code, 0, "matching --namespace and --session serve");
+}
+
+#[test]
+fn test_mcp_pin_admits_on_all_tools_but_discover_and_denies_unresolved() {
+    let world = pin_world("mcp-pin-tools");
+    let (alpha, alpha_wt) = pin_session(&world, "alpha-1", "alpha");
+    let (beta, beta_wt) = pin_session(&world, "beta-1", "beta");
+    let mut client = McpClient::spawn(&world.home, &world.dir, &["--namespace", "alpha"]);
+    client.initialize();
+
+    let disc = client.call_tool("xqua_discover", json!({}));
+    assert_eq!(
+        disc["result"]["isError"], false,
+        "discover is exempt: {disc}"
+    );
+    let ws_ls = client.call_tool("xqua_workspace", json!({"op": "ls"}));
+    assert_eq!(ws_ls["result"]["isError"], false, "{ws_ls}");
+
+    let foreign = [
+        ("xqua_intel", json!({"op": "symbols", "session": beta})),
+        ("xqua_build", json!({"op": "check", "session": beta})),
+        ("xqua_build", json!({"op": "fix", "session": beta})),
+        ("xqua_build", json!({"op": "prove", "session": beta})),
+        ("xqua_fmt", json!({"session": beta})),
+        (
+            "xqua_gate",
+            json!({"op": "run", "session": beta, "gate": "g"}),
+        ),
+        ("xqua_gate", json!({"op": "evidence_ls", "session": beta})),
+        (
+            "xqua_gate",
+            json!({"op": "evidence_approve", "evidence_id": "e", "reviewer_session": beta}),
+        ),
+        ("xqua_workspace", json!({"op": "task_ls", "session": beta})),
+        (
+            "xqua_workspace",
+            json!({"op": "task_run", "task": "t", "session": beta}),
+        ),
+        ("xqua_session", json!({"op": "status", "id": beta})),
+        (
+            "xqua_intel",
+            json!({"op": "symbols", "cwd": beta_wt.to_str().unwrap()}),
+        ),
+    ];
+    for (tool, args) in foreign {
+        let what = format!("{tool} {args}");
+        assert_denied(&client.call_tool(tool, args), &what);
+    }
+
+    let unresolved = [
+        ("xqua_intel", json!({"op": "symbols"})),
+        ("xqua_build", json!({"op": "check"})),
+        ("xqua_fmt", json!({})),
+        ("xqua_gate", json!({"op": "evidence_ls"})),
+        ("xqua_gate", json!({"op": "evidence_verify"})),
+        ("xqua_workspace", json!({"op": "task_ls"})),
+        ("xqua_workspace", json!({"op": "task_run", "task": "t"})),
+    ];
+    for (tool, args) in unresolved {
+        let what = format!("unresolved {tool} {args}");
+        assert_denied(&client.call_tool(tool, args), &what);
+    }
+
+    let admitted = [
+        ("xqua_intel", json!({"op": "symbols", "session": alpha})),
+        (
+            "xqua_intel",
+            json!({"op": "symbols", "cwd": alpha_wt.to_str().unwrap()}),
+        ),
+        ("xqua_gate", json!({"op": "evidence_ls", "session": alpha})),
+        ("xqua_workspace", json!({"op": "task_ls", "session": alpha})),
+        ("xqua_session", json!({"op": "stats", "id": alpha})),
+    ];
+    for (tool, args) in admitted {
+        let what = format!("admitted {tool} {args}");
+        assert_admitted(&client.call_tool(tool, args), &what);
+    }
+
+    let (code, _, _) = client.close_and_wait();
+    assert_eq!(code, 0);
+}

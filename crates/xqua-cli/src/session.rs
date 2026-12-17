@@ -1,11 +1,14 @@
-//! `xqua session new|ls|open|status|snapshot|snapshots|restore|fork|stats|gate|land|reconcile|abandon|recover`.
+//! `xqua session new|ls|open|status|snapshot|snapshots|restore|fork|stats|gate|land|reconcile|abandon|recover|lease`.
+
+use std::collections::BTreeSet;
 
 use clap::{Args, Subcommand};
 use serde_json::{Map, Value, json};
 use xqua_home::Home;
 use xqua_os::{Error, Host, Result};
 use xqua_session::{
-    ForkRequest, NewSession, Recovery, RepoReconcile, SessionId, SessionKind, SessionRecord,
+    ForkRequest, LeaseClaim, LeaseEntry, LeaseFilter, LeaseView, NewSession, Recovery,
+    RepoReconcile, SessionFiles, SessionId, SessionKind, SessionNamespace, SessionRecord,
     SessionSnapshot, SessionStats, SessionSummary, Sessions,
 };
 
@@ -40,12 +43,18 @@ pub enum SessionCmd {
         /// Base branch or `commit:<hex>`; defaults to the workspace pin.
         #[arg(long)]
         base: Option<String>,
+        /// Swarm namespace, `[a-z0-9][a-z0-9-]{0,39}`; defaults to `default`.
+        #[arg(long)]
+        namespace: Option<String>,
         /// Print the JSON envelope.
         #[arg(long)]
         json: bool,
     },
     /// List sessions, including pending-new and alloc-only orphans.
     Ls {
+        /// Only sessions in this namespace.
+        #[arg(long)]
+        namespace: Option<String>,
         /// Print the JSON envelope.
         #[arg(long)]
         json: bool,
@@ -166,6 +175,60 @@ pub enum SessionCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Claim, release, or list repo-relative path leases.
+    Lease {
+        /// Lease subcommand.
+        #[command(subcommand)]
+        cmd: LeaseCmd,
+    },
+}
+
+/// `xqua session lease` subcommands.
+#[derive(Subcommand, Debug)]
+pub enum LeaseCmd {
+    /// Claim paths (`a/b.rs`, `a/b/**`, `**`) in one repository, all or nothing.
+    Claim {
+        /// Session id.
+        id: String,
+        /// Lease path; repeat for several.
+        #[arg(long = "path")]
+        paths: Vec<String>,
+        /// Repository id or worktree label; required for multi-repo sessions.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Release held paths; no `--path` and no `--repo` releases everything.
+    Release {
+        /// Session id.
+        id: String,
+        /// Held lease path; repeat for several.
+        #[arg(long = "path")]
+        paths: Vec<String>,
+        /// Repository id or worktree label.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List leases across sessions.
+    Ls {
+        /// Only leases held by sessions in this namespace.
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Only leases in this repository id.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Only leases held by this session.
+        #[arg(long)]
+        session: Option<String>,
+        /// Print the JSON envelope.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 impl SessionArgs {
@@ -186,6 +249,15 @@ impl SessionArgs {
             SessionCmd::Reconcile { .. } => "session.reconcile",
             SessionCmd::Abandon { .. } => "session.abandon",
             SessionCmd::Recover { .. } => "session.recover",
+            SessionCmd::Lease {
+                cmd: LeaseCmd::Claim { .. },
+            } => "session.lease.claim",
+            SessionCmd::Lease {
+                cmd: LeaseCmd::Release { .. },
+            } => "session.lease.release",
+            SessionCmd::Lease {
+                cmd: LeaseCmd::Ls { .. },
+            } => "session.lease.ls",
         }
     }
 
@@ -193,7 +265,7 @@ impl SessionArgs {
     pub fn json(&self) -> bool {
         match self.cmd {
             SessionCmd::New { json, .. }
-            | SessionCmd::Ls { json }
+            | SessionCmd::Ls { json, .. }
             | SessionCmd::Open { json, .. }
             | SessionCmd::Status { json, .. }
             | SessionCmd::Snapshot { json, .. }
@@ -205,7 +277,13 @@ impl SessionArgs {
             | SessionCmd::Land { json, .. }
             | SessionCmd::Reconcile { json, .. }
             | SessionCmd::Abandon { json, .. }
-            | SessionCmd::Recover { json, .. } => json,
+            | SessionCmd::Recover { json, .. }
+            | SessionCmd::Lease {
+                cmd:
+                    LeaseCmd::Claim { json, .. }
+                    | LeaseCmd::Release { json, .. }
+                    | LeaseCmd::Ls { json, .. },
+            } => json,
         }
     }
 }
@@ -220,6 +298,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &SessionArgs) -> Result<Output> {
             repos,
             kind,
             base,
+            namespace,
             ..
         } => new(
             &sessions,
@@ -228,8 +307,9 @@ pub fn run(home: &Home, host: &Host<'_>, args: &SessionArgs) -> Result<Output> {
             repos,
             kind,
             base.as_ref(),
+            namespace.as_deref(),
         ),
-        SessionCmd::Ls { .. } => list(&sessions),
+        SessionCmd::Ls { namespace, .. } => list(&sessions, namespace.as_deref()),
         SessionCmd::Open { id, .. } => {
             let id = SessionId::parse(id.clone())?;
             record_output(sessions.open(id.as_str())?)
@@ -294,7 +374,124 @@ pub fn run(home: &Home, host: &Host<'_>, args: &SessionArgs) -> Result<Output> {
             record_output(sessions.abandon(id.as_str())?)
         }
         SessionCmd::Recover { id, .. } => recover(&sessions, id),
+        SessionCmd::Lease { cmd } => lease(home, host, &sessions, cmd),
     }
+}
+
+fn lease(home: &Home, host: &Host<'_>, sessions: &Sessions<'_>, cmd: &LeaseCmd) -> Result<Output> {
+    match cmd {
+        LeaseCmd::Claim {
+            id, paths, repo, ..
+        } => {
+            let id = session_id(id)?;
+            let claim = LeaseClaim {
+                repo: repo.clone(),
+                paths: paths.clone(),
+            };
+            let outcome = sessions.lease_claim(id.as_str(), &claim)?;
+            let namespace = SessionFiles::new(home, host)
+                .read(&id)?
+                .map_or_else(SessionNamespace::default_ns, |record| record.namespace);
+            let data = json!({
+                "session": id.as_str(),
+                "namespace": namespace.as_str(),
+                "repo_id": outcome.repo_id,
+                "epoch": outcome.epoch,
+                "claimed": outcome.claimed,
+                "already_held": outcome.already_held,
+                "subsumed": outcome.subsumed,
+                "reaped": outcome.reaped.iter().map(lease_entry_json).collect::<Vec<_>>(),
+            });
+            let human = format!(
+                "{} repo={} epoch={} claimed={} already_held={} subsumed={} reaped={}",
+                id,
+                outcome.repo_id,
+                outcome.epoch,
+                outcome.claimed.len(),
+                outcome.already_held.len(),
+                outcome.subsumed.len(),
+                outcome.reaped.len()
+            );
+            Ok(Output::new(data, human))
+        }
+        LeaseCmd::Release {
+            id, paths, repo, ..
+        } => {
+            let id = session_id(id)?;
+            let outcome = sessions.lease_release(id.as_str(), repo.as_deref(), paths)?;
+            let data = json!({
+                "session": id.as_str(),
+                "repo_ids": outcome.repo_ids,
+                "released": outcome.released,
+                "not_held": outcome.not_held,
+            });
+            let human = format!(
+                "{} released={} not_held={}",
+                id,
+                outcome.released.len(),
+                outcome.not_held.len()
+            );
+            Ok(Output::new(data, human))
+        }
+        LeaseCmd::Ls {
+            namespace,
+            repo,
+            session,
+            ..
+        } => {
+            let filter = LeaseFilter {
+                namespace: namespace.clone().map(SessionNamespace::parse).transpose()?,
+                repo_id: repo.clone(),
+                session: session.as_deref().map(session_id).transpose()?,
+            };
+            let views = sessions.leases(&filter)?;
+            Ok(leases_output(&views))
+        }
+    }
+}
+
+fn leases_output(views: &[LeaseView]) -> Output {
+    let human = views
+        .iter()
+        .map(|view| {
+            format!(
+                "{} {} {} {} ns={}{}",
+                view.repo_id,
+                view.entry.path.spelling(),
+                view.entry.session_id,
+                view.entry.slug,
+                view.entry.namespace,
+                if view.stale { " stale" } else { "" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Output::new(json!({ "leases": leases_json(views) }), human)
+}
+
+fn leases_json(views: &[LeaseView]) -> Vec<Value> {
+    views
+        .iter()
+        .map(|view| {
+            let mut value = lease_entry_json(&view.entry);
+            if let Some(map) = value.as_object_mut() {
+                map.insert("repo_id".to_string(), json!(view.repo_id));
+                map.insert("stale".to_string(), json!(view.stale));
+            }
+            value
+        })
+        .collect()
+}
+
+fn lease_entry_json(entry: &LeaseEntry) -> Value {
+    json!({
+        "path": entry.path.spelling(),
+        "session": entry.session_id.as_str(),
+        "slug": entry.slug,
+        "namespace": entry.namespace.as_str(),
+        "seq": entry.seq,
+        "claimed_at": entry.claimed_at,
+    })
 }
 
 fn session_id(id: &str) -> Result<SessionId> {
@@ -308,6 +505,7 @@ fn new(
     repos: &[String],
     kind: &str,
     base: Option<&String>,
+    namespace: Option<&str>,
 ) -> Result<Output> {
     let kind = match kind {
         "work" => SessionKind::Work,
@@ -325,18 +523,32 @@ fn new(
         repos: repos.to_vec(),
         kind,
         base: base.cloned(),
+        namespace: namespace
+            .map(SessionNamespace::parse)
+            .transpose()?
+            .unwrap_or_else(SessionNamespace::default_ns),
     };
     record_output(sessions.create(&request)?)
 }
 
-fn list(sessions: &Sessions<'_>) -> Result<Output> {
-    let rows = sessions.list()?;
+fn list(sessions: &Sessions<'_>, namespace: Option<&str>) -> Result<Output> {
+    let namespace = namespace.map(SessionNamespace::parse).transpose()?;
+    let mut rows = sessions.list()?;
+    if let Some(namespace) = &namespace {
+        rows.retain(|row| &row.namespace == namespace);
+    }
     let data = json!({
         "sessions": rows.iter().map(summary_json).collect::<Vec<_>>(),
     });
     let human = rows
         .iter()
-        .map(|row| format!("{} {} {} repos={}", row.id, row.state, row.slug, row.repos))
+        .map(|row| {
+            let mut line = format!("{} {} {} repos={}", row.id, row.state, row.slug, row.repos);
+            if !row.namespace.is_default() {
+                line.push_str(&format!(" ns={}", row.namespace));
+            }
+            line
+        })
         .collect::<Vec<_>>()
         .join("\n");
     Ok(Output::new(data, human))
@@ -345,6 +557,20 @@ fn list(sessions: &Sessions<'_>) -> Result<Output> {
 fn status(sessions: &Sessions<'_>, id: &str) -> Result<Output> {
     let id = session_id(id)?;
     let status = sessions.status(id.as_str())?;
+    let repo_ids: BTreeSet<&str> = status
+        .record
+        .repos
+        .iter()
+        .map(|repo| repo.repo_id.as_str())
+        .collect();
+    let mut leases = Vec::new();
+    for repo_id in repo_ids {
+        leases.extend(sessions.leases(&LeaseFilter {
+            namespace: None,
+            repo_id: Some(repo_id.to_string()),
+            session: Some(id.clone()),
+        })?);
+    }
     let repos: Vec<Value> = status
         .repos
         .iter()
@@ -365,13 +591,15 @@ fn status(sessions: &Sessions<'_>, id: &str) -> Result<Output> {
         "pending": pending,
         "repos": repos,
         "cleanup_pending": status.cleanup_pending,
+        "leases": leases_json(&leases),
     });
     let human = format!(
-        "{} {} pending={} cleanup_pending={}",
+        "{} {} pending={} cleanup_pending={} leases={}",
         status.record.id,
         status.record.state.as_str(),
         pending.unwrap_or("none"),
-        status.cleanup_pending
+        status.cleanup_pending,
+        leases.len()
     );
     Ok(Output::new(data, human))
 }
@@ -643,6 +871,7 @@ fn record_json(record: &SessionRecord) -> Value {
         "created_at": record.created_at,
         "updated_at": record.updated_at,
         "workspace": record.workspace,
+        "namespace": record.namespace.as_str(),
         "required_gates": record.required_gates,
         "protected_globs": record.protected_globs,
         "high_risk_globs": record.high_risk_globs,
@@ -685,6 +914,7 @@ fn summary_json(summary: &SessionSummary) -> Value {
         "state": summary.state,
         "pending": summary.pending,
         "workspace": summary.workspace,
+        "namespace": summary.namespace.as_str(),
         "repos": summary.repos,
     })
 }

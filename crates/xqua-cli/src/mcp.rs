@@ -25,7 +25,9 @@ use xqua_mcp::{
     truncate_utf8,
 };
 use xqua_os::{Error, Host, ReadPatchMode, Result};
-use xqua_session::{SessionId, SessionKind, Sessions};
+use xqua_session::{
+    SessionFiles, SessionId, SessionKind, SessionNamespace, SessionRecord, Sessions,
+};
 use xqua_workspace::Workspaces;
 
 use crate::{
@@ -37,7 +39,7 @@ use crate::{
     intel::{self, IntelArgs, IntelCmd},
     prove,
     run::{self, RunArgs, path_contains},
-    session::{self, SessionArgs, SessionCmd},
+    session::{self, LeaseCmd, SessionArgs, SessionCmd},
     task::{self, TaskRunRequest},
     workspace::{self, WorkspaceArgs, WorkspaceCmd},
 };
@@ -48,9 +50,16 @@ pub struct McpArgs {
     /// Base working directory for tool calls (defaults to current directory).
     #[arg(long, value_name = "DIR")]
     pub cwd: Option<PathBuf>,
+    /// Confine every tool call except `xqua_discover` to sessions in this namespace.
+    #[arg(long, value_name = "NS")]
+    pub namespace: Option<String>,
+    /// Confine every tool call except `xqua_discover` to this session.
+    #[arg(long, value_name = "ID")]
+    pub session: Option<String>,
 }
 
-/// Entrypoint for `xqua mcp [--cwd <DIR>]`. Returns the process exit code.
+/// Entrypoint for `xqua mcp [--cwd <DIR>] [--namespace <NS>] [--session <ID>]`.
+/// Returns the process exit code.
 pub fn run(args: &McpArgs, lock_timeout_secs: u64) -> i32 {
     let base_cwd = match resolve_startup_cwd(args.cwd.as_deref()) {
         Ok(dir) => dir,
@@ -60,12 +69,21 @@ pub fn run(args: &McpArgs, lock_timeout_secs: u64) -> i32 {
         }
     };
 
-    xqua_os::install_termination_flag();
-
     let mut handler = CliMcpHandler {
         base_cwd,
         lock_timeout_secs,
+        pin: None,
     };
+    match handler.resolve_pin(args.namespace.as_deref(), args.session.as_deref()) {
+        Ok(pin) => handler.pin = pin,
+        Err(error) => {
+            eprintln!("xqua: {}: {}", error.code, error.message);
+            return error.exit;
+        }
+    }
+
+    xqua_os::install_termination_flag();
+
     let stdin = std::io::stdin().lock();
     let stdout = BufWriter::new(std::io::stdout().lock());
     let mut server = Server::new(&mut handler);
@@ -111,6 +129,57 @@ fn resolve_startup_cwd(explicit: Option<&Path>) -> Result<PathBuf> {
 struct CliMcpHandler {
     base_cwd: PathBuf,
     lock_timeout_secs: u64,
+    pin: Option<McpPin>,
+}
+
+/// Server confinement from `--namespace` and `--session`. A session pin also
+/// pins that session's namespace.
+struct McpPin {
+    namespace: SessionNamespace,
+    session: Option<SessionId>,
+}
+
+impl McpPin {
+    fn admits(&self, record: &SessionRecord) -> bool {
+        record.namespace == self.namespace
+            && self
+                .session
+                .as_ref()
+                .is_none_or(|id| record.id == id.as_str())
+    }
+
+    /// Default `namespace` to the pinned one; deny any other.
+    fn scope(&self, namespace: &mut Option<String>) -> Result<()> {
+        match namespace.as_deref() {
+            Some(requested) if requested != self.namespace.as_str() => {
+                Err(namespace_denied(format!(
+                    "namespace {requested} is outside the pinned namespace {}",
+                    self.namespace
+                )))
+            }
+            _ => {
+                *namespace = Some(self.namespace.as_str().to_string());
+                Ok(())
+            }
+        }
+    }
+
+    fn deny_new_session(&self) -> Result<()> {
+        match &self.session {
+            Some(id) => Err(namespace_denied(format!(
+                "this server is pinned to session {id}; new and fork are denied"
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
+fn namespace_denied(message: String) -> Error {
+    Error::usage("session.namespace_denied", message)
+}
+
+fn bad_pin(message: String) -> Error {
+    Error::usage("mcp.bad_pin", message)
 }
 
 impl CliMcpHandler {
@@ -126,6 +195,133 @@ impl CliMcpHandler {
             .with_lock_timeout(Some(timeout_ns));
         home.ensure_with(host, deadline, Some(&xqua_record::JournalUpgrade))?;
         Ok(home)
+    }
+
+    /// Validate `--namespace` / `--session` before serving.
+    fn resolve_pin(
+        &self,
+        namespace: Option<&str>,
+        session: Option<&str>,
+    ) -> Result<Option<McpPin>> {
+        let namespace = namespace
+            .map(|raw| SessionNamespace::parse(raw).map_err(|error| bad_pin(error.message)))
+            .transpose()?;
+        let Some(raw) = session else {
+            return Ok(namespace.map(|namespace| McpPin {
+                namespace,
+                session: None,
+            }));
+        };
+        let id = SessionId::parse(raw).map_err(|error| bad_pin(error.message))?;
+        let host = Host::real();
+        let home = self.open_home(&host)?;
+        let record = SessionFiles::new(&home, &host)
+            .read(&id)?
+            .ok_or_else(|| bad_pin(format!("--session {id} does not exist")))?;
+        if let Some(namespace) = &namespace
+            && *namespace != record.namespace
+        {
+            return Err(bad_pin(format!(
+                "--session {id} is in namespace {}, not {namespace}",
+                record.namespace
+            )));
+        }
+        Ok(Some(McpPin {
+            namespace: record.namespace,
+            session: Some(id),
+        }))
+    }
+
+    /// The `key` argument, defaulting to the pinned session.
+    fn session_arg(&self, args: &BTreeMap<String, Value>, key: &str) -> Option<String> {
+        opt_str(args, key).or_else(|| {
+            let id = self.pin.as_ref()?.session.as_ref()?;
+            Some(id.as_str().to_string())
+        })
+    }
+
+    /// Pin admission: no-op when unpinned. Otherwise `session` (or the session
+    /// whose worktree contains `cwd`) must exist and sit inside the pin.
+    fn admit(&self, home: &Home, host: &Host<'_>, session: Option<&str>, cwd: &Path) -> Result<()> {
+        let Some(pin) = &self.pin else {
+            return Ok(());
+        };
+        let record = match session {
+            Some(raw) => SessionFiles::new(home, host).read(&SessionId::parse(raw)?)?,
+            None => run::resolve_context(home, host, None, cwd)?.session,
+        };
+        match record {
+            Some(record) if pin.admits(&record) => Ok(()),
+            Some(record) => Err(namespace_denied(format!(
+                "session {} is outside this server's pin",
+                record.id
+            ))),
+            None => Err(namespace_denied(match session {
+                Some(raw) => format!("session {raw} is outside this server's pin"),
+                None => format!(
+                    "{} is not inside a session worktree and this server is pinned",
+                    cwd.display()
+                ),
+            })),
+        }
+    }
+
+    /// [`resolve_call_cwd`] followed by [`Self::admit`].
+    fn admitted_cwd(
+        &self,
+        home: &Home,
+        host: &Host<'_>,
+        explicit_cwd: Option<&str>,
+        session: Option<&str>,
+    ) -> Result<PathBuf> {
+        let call_cwd = resolve_call_cwd(home, host, &self.base_cwd, explicit_cwd, session)?;
+        self.admit(home, host, session, &call_cwd)?;
+        Ok(call_cwd)
+    }
+
+    /// Apply the pin to a session op: scope `ls`/`new`/`lease_ls`
+    /// namespaces, deny `new`/`fork` under a session pin, and admit the id.
+    fn confine(&self, home: &Home, host: &Host<'_>, cmd: &mut SessionCmd) -> Result<()> {
+        let Some(pin) = &self.pin else {
+            return Ok(());
+        };
+        let id = match cmd {
+            SessionCmd::Ls { namespace, .. } => return pin.scope(namespace),
+            SessionCmd::New { namespace, .. } => {
+                pin.deny_new_session()?;
+                return pin.scope(namespace);
+            }
+            SessionCmd::Lease {
+                cmd: LeaseCmd::Ls {
+                    namespace, session, ..
+                },
+            } => {
+                pin.scope(namespace)?;
+                match session {
+                    Some(id) => id,
+                    None => return Ok(()),
+                }
+            }
+            SessionCmd::Fork { id, .. } => {
+                pin.deny_new_session()?;
+                id
+            }
+            SessionCmd::Open { id, .. }
+            | SessionCmd::Status { id, .. }
+            | SessionCmd::Snapshot { id, .. }
+            | SessionCmd::Snapshots { id, .. }
+            | SessionCmd::Restore { id, .. }
+            | SessionCmd::Stats { id, .. }
+            | SessionCmd::Gate { id, .. }
+            | SessionCmd::Land { id, .. }
+            | SessionCmd::Reconcile { id, .. }
+            | SessionCmd::Abandon { id, .. }
+            | SessionCmd::Recover { id, .. }
+            | SessionCmd::Lease {
+                cmd: LeaseCmd::Claim { id, .. } | LeaseCmd::Release { id, .. },
+            } => id,
+        };
+        self.admit(home, host, Some(id.as_str()), &self.base_cwd)
     }
 }
 
@@ -178,7 +374,7 @@ impl CliMcpHandler {
         args: &BTreeMap<String, Value>,
     ) -> DispatchResult {
         let op = op.ok_or_else(|| ToolCallError::InvalidParams("missing `op`".to_string()))?;
-        let session = opt_str(args, "session");
+        let session = self.session_arg(args, "session");
         let explicit_cwd = opt_str(args, "cwd");
         let cmd = match op {
             "index" => IntelCmd::Index {
@@ -241,13 +437,8 @@ impl CliMcpHandler {
         };
         Ok((|| {
             let home = self.open_home(host)?;
-            let call_cwd = resolve_call_cwd(
-                &home,
-                host,
-                &self.base_cwd,
-                explicit_cwd.as_deref(),
-                session.as_deref(),
-            )?;
+            let call_cwd =
+                self.admitted_cwd(&home, host, explicit_cwd.as_deref(), session.as_deref())?;
             let output = intel::run_in_with_daemon(
                 &home,
                 host,
@@ -284,7 +475,7 @@ impl CliMcpHandler {
                 "`no_test_cache` and `rerun_flaky` are only supported for op `test`, not `{op}`"
             )));
         }
-        let session = opt_str(args, "session");
+        let session = self.session_arg(args, "session");
         let explicit_cwd = opt_str(args, "cwd");
         let manifest_path = opt_str(args, "manifest_path");
         let packages = opt_str_vec(args, "packages");
@@ -362,13 +553,8 @@ impl CliMcpHandler {
             let eco = eco_arg(args);
             return Ok((|| {
                 let home = self.open_home(host)?;
-                let call_cwd = resolve_call_cwd(
-                    &home,
-                    host,
-                    &self.base_cwd,
-                    explicit_cwd.as_deref(),
-                    session.as_deref(),
-                )?;
+                let call_cwd =
+                    self.admitted_cwd(&home, host, explicit_cwd.as_deref(), session.as_deref())?;
                 let (_, canon_mp) = build::resolve_context_for_manifest(
                     &home,
                     host,
@@ -452,13 +638,8 @@ impl CliMcpHandler {
             argv.push("--json".to_string());
             return Ok((|| {
                 let home = self.open_home(host)?;
-                let call_cwd = resolve_call_cwd(
-                    &home,
-                    host,
-                    &self.base_cwd,
-                    explicit_cwd.as_deref(),
-                    session.as_deref(),
-                )?;
+                let call_cwd =
+                    self.admitted_cwd(&home, host, explicit_cwd.as_deref(), session.as_deref())?;
                 let out = prove::run_argv_with_daemon(&home, host, &call_cwd, &argv, false, false)?;
                 let data = project_prove_data(out.data, detail);
                 if out.exit == 0 {
@@ -496,13 +677,8 @@ impl CliMcpHandler {
             argv.push("--json".to_string());
             return Ok((|| {
                 let home = self.open_home(host)?;
-                let call_cwd = resolve_call_cwd(
-                    &home,
-                    host,
-                    &self.base_cwd,
-                    explicit_cwd.as_deref(),
-                    session.as_deref(),
-                )?;
+                let call_cwd =
+                    self.admitted_cwd(&home, host, explicit_cwd.as_deref(), session.as_deref())?;
                 let out = prove::run_argv_with_daemon(&home, host, &call_cwd, &argv, false, false)?;
                 if out.exit == 0 {
                     Ok(ToolOutcome::Ok { data: out.data })
@@ -559,13 +735,8 @@ impl CliMcpHandler {
 
         Ok((|| {
             let home = self.open_home(host)?;
-            let call_cwd = resolve_call_cwd(
-                &home,
-                host,
-                &self.base_cwd,
-                explicit_cwd.as_deref(),
-                session.as_deref(),
-            )?;
+            let call_cwd =
+                self.admitted_cwd(&home, host, explicit_cwd.as_deref(), session.as_deref())?;
             let mut argv = argv;
             if via != "cargo"
                 && let Some(raw) = &manifest_path
@@ -631,19 +802,14 @@ impl CliMcpHandler {
     fn dispatch_fmt(&self, host: &Host<'_>, args: &BTreeMap<String, Value>) -> DispatchResult {
         let check = opt_bool(args, "check").unwrap_or(true);
         let all = opt_bool(args, "all").unwrap_or(false);
-        let session = opt_str(args, "session");
+        let session = self.session_arg(args, "session");
         let explicit_cwd = opt_str(args, "cwd");
         let toolchain = opt_str(args, "toolchain");
 
         Ok((|| {
             let home = self.open_home(host)?;
-            let call_cwd = resolve_call_cwd(
-                &home,
-                host,
-                &self.base_cwd,
-                explicit_cwd.as_deref(),
-                session.as_deref(),
-            )?;
+            let call_cwd =
+                self.admitted_cwd(&home, host, explicit_cwd.as_deref(), session.as_deref())?;
             let fmt_args = FmtArgs {
                 in_session: session,
                 toolchain,
@@ -670,8 +836,11 @@ impl CliMcpHandler {
         args: &BTreeMap<String, Value>,
     ) -> DispatchResult {
         let op = op.ok_or_else(|| ToolCallError::InvalidParams("missing `op`".to_string()))?;
-        let cmd = match op {
-            "ls" => SessionCmd::Ls { json: true },
+        let mut cmd = match op {
+            "ls" => SessionCmd::Ls {
+                namespace: opt_str(args, "namespace"),
+                json: true,
+            },
             "status" => SessionCmd::Status {
                 id: req_str(args, "id", "status")?,
                 json: true,
@@ -682,6 +851,7 @@ impl CliMcpHandler {
                 repos: opt_str_vec(args, "repos"),
                 kind: opt_str(args, "kind").unwrap_or_else(|| "work".to_string()),
                 base: opt_str(args, "base"),
+                namespace: opt_str(args, "namespace"),
                 json: true,
             },
             "open" => SessionCmd::Open {
@@ -735,6 +905,30 @@ impl CliMcpHandler {
                 id: req_str(args, "id", "recover")?,
                 json: true,
             },
+            "lease_claim" => SessionCmd::Lease {
+                cmd: LeaseCmd::Claim {
+                    id: req_str(args, "id", "lease_claim")?,
+                    paths: opt_str_vec(args, "paths"),
+                    repo: lease_repo(args)?,
+                    json: true,
+                },
+            },
+            "lease_release" => SessionCmd::Lease {
+                cmd: LeaseCmd::Release {
+                    id: req_str(args, "id", "lease_release")?,
+                    paths: opt_str_vec(args, "paths"),
+                    repo: lease_repo(args)?,
+                    json: true,
+                },
+            },
+            "lease_ls" => SessionCmd::Lease {
+                cmd: LeaseCmd::Ls {
+                    namespace: opt_str(args, "namespace"),
+                    repo: lease_repo(args)?,
+                    session: opt_str(args, "id"),
+                    json: true,
+                },
+            },
             other => {
                 return Err(ToolCallError::InvalidParams(format!(
                     "unknown xqua_session op `{other}`"
@@ -743,6 +937,7 @@ impl CliMcpHandler {
         };
         Ok((|| {
             let home = self.open_home(host)?;
+            self.confine(&home, host, &mut cmd)?;
             let output = session::run(&home, host, &SessionArgs { cmd })?;
             Ok(ToolOutcome::Ok { data: output.data })
         })())
@@ -774,6 +969,7 @@ impl CliMcpHandler {
 
                 Ok((|| {
                     let home = self.open_home(host)?;
+                    self.admit(&home, host, Some(&session), &self.base_cwd)?;
                     // M5: check SessionKind::Work BEFORE loading workspace so
                     // `gate.work_session` takes precedence over `workspace.not_found`.
                     let session_id = SessionId::parse(session.clone())?;
@@ -844,49 +1040,36 @@ impl CliMcpHandler {
                     }
                 })())
             }
-            "evidence_ls" => {
-                let cmd = EvidenceCmd::Ls {
-                    session: opt_str(args, "session"),
-                    kind: opt_str(args, "kind"),
-                    json: true,
+            "evidence_ls" | "evidence_show" | "evidence_verify" | "evidence_approve" => {
+                let mut session = self.session_arg(args, "session");
+                let cmd = match op {
+                    "evidence_ls" => EvidenceCmd::Ls {
+                        session: session.clone(),
+                        kind: opt_str(args, "kind"),
+                        json: true,
+                    },
+                    "evidence_show" => EvidenceCmd::Show {
+                        id: req_str(args, "evidence_id", "evidence_show")?,
+                        json: true,
+                    },
+                    "evidence_verify" => EvidenceCmd::Verify {
+                        from: opt_str(args, "from"),
+                        json: true,
+                    },
+                    _ => {
+                        let reviewer = req_str(args, "reviewer_session", "evidence_approve")?;
+                        session = Some(reviewer.clone());
+                        EvidenceCmd::Approve {
+                            gate_id: req_str(args, "evidence_id", "evidence_approve")?,
+                            session: reviewer,
+                            sign_key: opt_str(args, "sign_key"),
+                            json: true,
+                        }
+                    }
                 };
                 Ok((|| {
                     let home = self.open_home(host)?;
-                    let output = evidence::run(&home, host, &EvidenceArgs { cmd })?;
-                    Ok(ToolOutcome::Ok { data: output.data })
-                })())
-            }
-            "evidence_show" => {
-                let cmd = EvidenceCmd::Show {
-                    id: req_str(args, "evidence_id", "evidence_show")?,
-                    json: true,
-                };
-                Ok((|| {
-                    let home = self.open_home(host)?;
-                    let output = evidence::run(&home, host, &EvidenceArgs { cmd })?;
-                    Ok(ToolOutcome::Ok { data: output.data })
-                })())
-            }
-            "evidence_verify" => {
-                let cmd = EvidenceCmd::Verify {
-                    from: opt_str(args, "from"),
-                    json: true,
-                };
-                Ok((|| {
-                    let home = self.open_home(host)?;
-                    let output = evidence::run(&home, host, &EvidenceArgs { cmd })?;
-                    Ok(ToolOutcome::Ok { data: output.data })
-                })())
-            }
-            "evidence_approve" => {
-                let cmd = EvidenceCmd::Approve {
-                    gate_id: req_str(args, "evidence_id", "evidence_approve")?,
-                    session: req_str(args, "reviewer_session", "evidence_approve")?,
-                    sign_key: opt_str(args, "sign_key"),
-                    json: true,
-                };
-                Ok((|| {
-                    let home = self.open_home(host)?;
+                    self.admit(&home, host, session.as_deref(), &self.base_cwd)?;
                     let output = evidence::run(&home, host, &EvidenceArgs { cmd })?;
                     Ok(ToolOutcome::Ok { data: output.data })
                 })())
@@ -982,14 +1165,13 @@ impl CliMcpHandler {
                         )));
                     }
                 }
-                let session = opt_str(args, "session");
+                let session = self.session_arg(args, "session");
                 let explicit_cwd = opt_str(args, "cwd");
                 Ok((|| {
                     let home = self.open_home(host)?;
-                    let call_cwd = resolve_call_cwd(
+                    let call_cwd = self.admitted_cwd(
                         &home,
                         host,
-                        &self.base_cwd,
                         explicit_cwd.as_deref(),
                         session.as_deref(),
                     )?;
@@ -999,7 +1181,7 @@ impl CliMcpHandler {
             }
             "task_run" => {
                 let task_name = req_str(args, "task", "task_run")?;
-                let session = opt_str(args, "session");
+                let session = self.session_arg(args, "session");
                 let explicit_cwd = opt_str(args, "cwd");
                 let dry_run = opt_bool(args, "dry_run").unwrap_or(false);
                 let no_cache = opt_bool(args, "no_cache").unwrap_or(false);
@@ -1016,10 +1198,9 @@ impl CliMcpHandler {
 
                 Ok((|| {
                     let home = self.open_home(host)?;
-                    let call_cwd = resolve_call_cwd(
+                    let call_cwd = self.admitted_cwd(
                         &home,
                         host,
-                        &self.base_cwd,
                         explicit_cwd.as_deref(),
                         session.as_deref(),
                     )?;
@@ -1811,6 +1992,19 @@ fn opt_u8(args: &BTreeMap<String, Value>, key: &str) -> Option<u8> {
 
 fn opt_str_vec(args: &BTreeMap<String, Value>, key: &str) -> Vec<String> {
     opt_str_vec_opt(args, key).unwrap_or_default()
+}
+
+/// The lease repo selector: `repos` with at most one element.
+fn lease_repo(
+    args: &BTreeMap<String, Value>,
+) -> std::result::Result<Option<String>, ToolCallError> {
+    let mut repos = opt_str_vec(args, "repos");
+    if repos.len() > 1 {
+        return Err(ToolCallError::InvalidParams(
+            "lease ops take at most one `repos` entry".to_string(),
+        ));
+    }
+    Ok(repos.pop())
 }
 
 fn parse_mcp_task_params(

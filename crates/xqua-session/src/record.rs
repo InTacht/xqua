@@ -18,7 +18,8 @@ use xqua_workspace::{TrustedKey, validate_glob};
 
 use crate::model::{
     Alloc, AllocEntry, Effect, ForkOrigin, Pending, RepoRecord, RepoSnapshot, SessionId,
-    SessionKind, SessionRecord, SessionSnapshot, SessionState, SnapshotId, validate_snapshot_label,
+    SessionKind, SessionNamespace, SessionRecord, SessionSnapshot, SessionState, SnapshotId,
+    validate_snapshot_label,
 };
 
 /// File operations for one home's sessions.
@@ -484,6 +485,9 @@ fn render_record(record: &SessionRecord) -> String {
     doc["created_at"] = value(&record.created_at);
     doc["updated_at"] = value(&record.updated_at);
     doc["workspace"] = value(&record.workspace);
+    if !record.namespace.is_default() {
+        doc["namespace"] = value(record.namespace.as_str());
+    }
     doc["required_gates"] = Item::Value(Value::Array(string_array(&record.required_gates)));
     doc["protected_globs"] = Item::Value(Value::Array(string_array(&record.protected_globs)));
     doc["high_risk_globs"] = Item::Value(Value::Array(string_array(&record.high_risk_globs)));
@@ -607,6 +611,16 @@ fn parse_record(bytes: &[u8]) -> Result<SessionRecord> {
         }
     }
     let forked_from = parse_forked_from(&doc)?;
+    let namespace = match doc.get("namespace") {
+        None => SessionNamespace::default_ns(),
+        Some(item) => {
+            let text = item.as_str().ok_or_else(|| {
+                Error::invariant("session.record_corrupt", "namespace must be a string")
+            })?;
+            SessionNamespace::parse(text)
+                .map_err(|error| Error::invariant("session.record_corrupt", error.message))?
+        }
+    };
     let id = doc_string(&doc, "id")?;
     SessionId::parse(id.clone())?;
     Ok(SessionRecord {
@@ -627,6 +641,7 @@ fn parse_record(bytes: &[u8]) -> Result<SessionRecord> {
         landed_repos,
         reviewed,
         forked_from,
+        namespace,
     })
 }
 
@@ -1111,7 +1126,33 @@ mod tests {
     use xqua_cas::hash::{hex_encode, pubkey_id};
 
     use super::{parse_alloc, parse_record, render_record};
-    use crate::model::{ForkOrigin, SessionKind, SessionRecord, SessionState};
+    use crate::model::{ForkOrigin, SessionKind, SessionNamespace, SessionRecord, SessionState};
+
+    #[test]
+    fn record_namespace_default_omitted_and_corrupt_fails_closed() {
+        let legacy_text = base_toml("");
+        let legacy = parse_record(legacy_text.as_bytes()).expect("legacy record");
+        assert!(legacy.namespace.is_default());
+        let rendered = render_record(&legacy);
+        assert!(!rendered.contains("namespace"));
+        assert_eq!(parse_record(rendered.as_bytes()).expect("reparse"), legacy);
+
+        let mut named = legacy.clone();
+        named.namespace = SessionNamespace::parse("swarm-1").expect("namespace");
+        let rendered = render_record(&named);
+        assert!(rendered.contains("namespace = \"swarm-1\""));
+        assert_eq!(parse_record(rendered.as_bytes()).expect("reparse"), named);
+
+        for bad in [
+            "namespace = \"Bad\"\n",
+            "namespace = 1\n",
+            "namespace = \"\"\n",
+        ] {
+            let err = parse_record(base_toml(bad).as_bytes()).expect_err("bad namespace");
+            assert_eq!(err.code, "session.record_corrupt", "{bad}");
+            assert_eq!(err.exit, 4);
+        }
+    }
 
     fn base_toml(extra: &str) -> String {
         let sid = "a".repeat(32);
@@ -1166,6 +1207,7 @@ mod tests {
             landed_repos: Vec::new(),
             reviewed: Vec::new(),
             forked_from: None,
+            namespace: SessionNamespace::default_ns(),
         };
         let rendered = render_record(&record);
         assert!(rendered.contains("signing_required = true"));

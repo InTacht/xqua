@@ -253,6 +253,9 @@ const SESSION_OP_ENUM: &[&str] = &[
     "reconcile",
     "abandon",
     "recover",
+    "lease_claim",
+    "lease_release",
+    "lease_ls",
 ];
 const SESSION_KIND_ENUM: &[&str] = &["work", "review"];
 const GATE_OP_ENUM: &[&str] = &[
@@ -645,6 +648,16 @@ const SESSION_PROPS: &[PropSpec] = &[
     PropSpec {
         name: "open",
         kind: PropKind::Bool,
+        required: false,
+    },
+    PropSpec {
+        name: "namespace",
+        kind: PropKind::Str,
+        required: false,
+    },
+    PropSpec {
+        name: "paths",
+        kind: PropKind::StrArray,
         required: false,
     },
     PropSpec {
@@ -1175,11 +1188,15 @@ const SESSION_OPS: &[OpDoc] = &[
         op: "ls",
         summary: "List sessions including pending-new and alloc-only orphans.",
         required_args: &["op"],
-        optional_args: &["detail"],
+        optional_args: &["namespace", "detail"],
         defaults: &[("detail", "compact")],
-        notes: "Read-only listing.",
-        error_codes: &["session.corrupt"],
-        cli: "xqua session ls --json",
+        notes: "Read-only listing; namespace filters rows. A pinned server lists only its namespace.",
+        error_codes: &[
+            "session.corrupt",
+            "session.bad_namespace",
+            "session.namespace_denied",
+        ],
+        cli: "xqua session ls [--namespace <NS>] --json",
     },
     OpDoc {
         op: "status",
@@ -1195,11 +1212,20 @@ const SESSION_OPS: &[OpDoc] = &[
         op: "new",
         summary: "Create a work or review session.",
         required_args: &["op", "slug"],
-        optional_args: &["workspace", "repos", "kind", "base", "detail"],
-        defaults: &[("kind", "work"), ("detail", "compact")],
-        notes: "Work sessions require workspace.",
-        error_codes: &["session.bad_kind", "workspace.not_found"],
-        cli: "xqua session new --slug <SLUG> [--workspace <WS>] [--repo <LABEL>] [--kind work|review] [--base <REF>] --json",
+        optional_args: &["workspace", "repos", "kind", "base", "namespace", "detail"],
+        defaults: &[
+            ("kind", "work"),
+            ("namespace", "default"),
+            ("detail", "compact"),
+        ],
+        notes: "Work sessions require workspace. A namespace pin is the default namespace; a session pin denies new.",
+        error_codes: &[
+            "session.bad_kind",
+            "session.bad_namespace",
+            "session.namespace_denied",
+            "workspace.not_found",
+        ],
+        cli: "xqua session new --slug <SLUG> [--workspace <WS>] [--repo <LABEL>] [--kind work|review] [--base <REF>] [--namespace <NS>] --json",
     },
     OpDoc {
         op: "open",
@@ -1287,8 +1313,13 @@ const SESSION_OPS: &[OpDoc] = &[
         required_args: &["op", "id"],
         optional_args: &["detail"],
         defaults: &[("detail", "compact")],
-        notes: "Enforces [scope] protected_globs and high_risk_globs approval rules.",
-        error_codes: &["session.missing_gate", "session.protected_path"],
+        notes: "Enforces [scope] protected_globs, high_risk_globs approval rules, and path leases.",
+        error_codes: &[
+            "session.missing_gate",
+            "session.protected_path",
+            "session.lease_violation",
+            "lease.registry_corrupt",
+        ],
         cli: "xqua session gate <ID> --json",
     },
     OpDoc {
@@ -1297,8 +1328,13 @@ const SESSION_OPS: &[OpDoc] = &[
         required_args: &["op", "id"],
         optional_args: &["detail"],
         defaults: &[("detail", "compact")],
-        notes: "Requires session in gated state.",
-        error_codes: &["session.bad_state", "session.non_ff"],
+        notes: "Requires session in gated state; rechecks path leases and releases its own.",
+        error_codes: &[
+            "session.bad_state",
+            "session.non_ff",
+            "session.lease_violation",
+            "lease.registry_corrupt",
+        ],
         cli: "xqua session land <ID> --json",
     },
     OpDoc {
@@ -1330,6 +1366,55 @@ const SESSION_OPS: &[OpDoc] = &[
         notes: "Recovers interrupted session transitions.",
         error_codes: &["session.not_found"],
         cli: "xqua session recover <ID> --json",
+    },
+    OpDoc {
+        op: "lease_claim",
+        summary: "Claim repo-relative path leases (a/b.rs, a/b/**, or **) for a work session in one repo.",
+        required_args: &["op", "id", "paths"],
+        optional_args: &["repos", "detail"],
+        defaults: &[("detail", "compact")],
+        notes: "All or nothing: overlap with another live session fails and writes nothing. repos holds at most one repo_id or label, required for multi-repo sessions. Leases live until release, land, or abandon.",
+        error_codes: &[
+            "lease.bad_path",
+            "lease.repo_required",
+            "lease.unknown_repo",
+            "lease.session_state",
+            "lease.session_busy",
+            "lease.conflict",
+            "lease.cap_exceeded",
+            "lease.registry_corrupt",
+            "session.namespace_denied",
+        ],
+        cli: "xqua session lease claim <ID> --path <P>... [--repo <SEL>] --json",
+    },
+    OpDoc {
+        op: "lease_release",
+        summary: "Release path leases held by a session.",
+        required_args: &["op", "id"],
+        optional_args: &["paths", "repos", "detail"],
+        defaults: &[("detail", "compact")],
+        notes: "Without paths and repos releases everything the session holds. Paths match held spellings exactly; others are reported in not_held.",
+        error_codes: &[
+            "lease.bad_path",
+            "lease.unknown_repo",
+            "lease.registry_corrupt",
+            "session.namespace_denied",
+        ],
+        cli: "xqua session lease release <ID> [--path <P>...] [--repo <SEL>] --json",
+    },
+    OpDoc {
+        op: "lease_ls",
+        summary: "List path leases, optionally filtered by namespace, repo, or session id.",
+        required_args: &["op"],
+        optional_args: &["namespace", "repos", "id", "detail"],
+        defaults: &[("detail", "compact")],
+        notes: "Lock-free read; stale marks entries whose holder is terminal or missing. A pinned server lists only its namespace.",
+        error_codes: &[
+            "lease.registry_corrupt",
+            "session.bad_namespace",
+            "session.namespace_denied",
+        ],
+        cli: "xqua session lease ls [--namespace <NS>] [--repo <REPO_ID>] [--session <ID>] --json",
     },
 ];
 
@@ -1508,7 +1593,7 @@ const OPERATION_TABLE: &[ToolSpec] = &[
     },
     ToolSpec {
         tool: ToolName::XquaSession,
-        description: "Manage xqua sessions: ls, status, new, open, snapshot, snapshots, restore, fork, stats, gate, land, reconcile, abandon, recover.",
+        description: "Manage xqua sessions and path leases: ls, status, new, open, snapshot, snapshots, restore, fork, stats, gate, land, reconcile, abandon, recover, lease_*.",
         properties: SESSION_PROPS,
         operations: SESSION_OPS,
     },
@@ -2474,7 +2559,7 @@ mod tests {
         r#"{"description":"Offline Rust symbol index, symbol search, and affected-target impact analysis.","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"budget_bytes":{"maximum":65536,"minimum":1024,"type":"integer"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"eco":{"enum":["rust","js","python","go","all"],"type":"string"},"file":{"type":"string"},"files":{"items":{"type":"string"},"type":"array"},"hops":{"maximum":2,"minimum":0,"type":"integer"},"include_tests":{"type":"boolean"},"kinds":{"items":{"type":"string"},"type":"array"},"language":{"enum":["rust","js","ts","py","go"],"type":"string"},"limit":{"maximum":500,"minimum":1,"type":"integer"},"op":{"enum":["index","symbols","impact","context"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"public_only":{"type":"boolean"},"query":{"type":"string"},"rebuild":{"type":"boolean"},"rev":{"type":"string"},"session":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_intel"},"#,
         r#"{"description":"Run native or --via cargo check, build, lint, clippy, test, fix, prove, or prove_promote (with optional affected=true).","inputSchema":{"additionalProperties":false,"properties":{"affected":{"type":"boolean"},"base":{"type":"string"},"clippy":{"type":"boolean"},"context_budget_bytes":{"maximum":32768,"minimum":1024,"type":"integer"},"crash_id":{"type":"string"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"dry_run":{"type":"boolean"},"eco":{"enum":["rust","js","python","go","all"],"type":"string"},"exclude":{"items":{"type":"string"},"type":"array"},"extra_args":{"items":{"type":"string"},"type":"array"},"failure_context":{"type":"boolean"},"language":{"enum":["rust","js","ts","py","go"],"type":"string"},"lint":{"type":"boolean"},"manifest_path":{"type":"string"},"no_run":{"type":"boolean"},"no_test_cache":{"type":"boolean"},"op":{"enum":["check","build","lint","clippy","test","fix","prove","prove_promote"],"type":"string"},"packages":{"items":{"type":"string"},"type":"array"},"prove_lane":{"enum":["all","fuzz","sim","formal"],"type":"string"},"read_patch":{"enum":["auto","require","off"],"type":"string"},"release":{"type":"boolean"},"require":{"type":"boolean"},"rerun_flaky":{"type":"boolean"},"seed":{"type":"string"},"session":{"type":"string"},"target":{"type":"string"},"via":{"enum":["native","cargo"],"type":"string"},"why_rerun":{"type":"boolean"},"workspace":{"type":"boolean"}},"required":["op"],"type":"object"},"name":"xqua_build"},"#,
         r#"{"description":"Check or apply Rust formatting via cargo fmt (check=true read-only by default).","inputSchema":{"additionalProperties":false,"properties":{"all":{"type":"boolean"},"check":{"type":"boolean"},"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"eco":{"enum":["rust","js","python","go","all"],"type":"string"},"session":{"type":"string"},"toolchain":{"type":"string"}},"required":[],"type":"object"},"name":"xqua_fmt"},"#,
-        r#"{"description":"Manage xqua sessions: ls, status, new, open, snapshot, snapshots, restore, fork, stats, gate, land, reconcile, abandon, recover.","inputSchema":{"additionalProperties":false,"properties":{"base":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"fetch":{"type":"boolean"},"id":{"type":"string"},"kind":{"enum":["work","review"],"type":"string"},"label":{"type":"string"},"op":{"enum":["ls","status","new","open","snapshot","snapshots","restore","fork","stats","gate","land","reconcile","abandon","recover"],"type":"string"},"open":{"type":"boolean"},"repos":{"items":{"type":"string"},"type":"array"},"slug":{"type":"string"},"snapshot_id":{"type":"string"},"workspace":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_session"},"#,
+        r#"{"description":"Manage xqua sessions and path leases: ls, status, new, open, snapshot, snapshots, restore, fork, stats, gate, land, reconcile, abandon, recover, lease_*.","inputSchema":{"additionalProperties":false,"properties":{"base":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"fetch":{"type":"boolean"},"id":{"type":"string"},"kind":{"enum":["work","review"],"type":"string"},"label":{"type":"string"},"namespace":{"type":"string"},"op":{"enum":["ls","status","new","open","snapshot","snapshots","restore","fork","stats","gate","land","reconcile","abandon","recover","lease_claim","lease_release","lease_ls"],"type":"string"},"open":{"type":"boolean"},"paths":{"items":{"type":"string"},"type":"array"},"repos":{"items":{"type":"string"},"type":"array"},"slug":{"type":"string"},"snapshot_id":{"type":"string"},"workspace":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_session"},"#,
         r#"{"description":"Run workspace-declared gates and inspect, verify, or approve sealed evidence.","inputSchema":{"additionalProperties":false,"properties":{"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"evidence_id":{"type":"string"},"from":{"type":"string"},"gate":{"type":"string"},"kind":{"type":"string"},"no_cache":{"type":"boolean"},"op":{"enum":["run","evidence_ls","evidence_show","evidence_verify","evidence_approve"],"type":"string"},"reviewer_session":{"type":"string"},"session":{"type":"string"},"sign_key":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_gate"},"#,
         r#"{"description":"Inspect registered workspaces, status, doctor health checks, and list or run typed tasks.","inputSchema":{"additionalProperties":false,"properties":{"cwd":{"type":"string"},"detail":{"enum":["compact","full"],"type":"string"},"dry_run":{"type":"boolean"},"jobs":{"maximum":256,"minimum":1,"type":"integer"},"no_cache":{"type":"boolean"},"op":{"enum":["ls","status","doctor","task_ls","task_run"],"type":"string"},"params":{"type":"object"},"read_patch":{"enum":["auto","require","off"],"type":"string"},"session":{"type":"string"},"task":{"type":"string"}},"required":["op"],"type":"object"},"name":"xqua_workspace"}]}"#,
     );
@@ -2952,6 +3037,31 @@ mod tests {
                 ("open".into(), json!(true)),
             ]),
             BTreeMap::from([("op".into(), json!("stats")), ("id".into(), json!("s1"))]),
+            BTreeMap::from([
+                ("op".into(), json!("ls")),
+                ("namespace".into(), json!("ns")),
+            ]),
+            BTreeMap::from([
+                ("op".into(), json!("new")),
+                ("slug".into(), json!("a")),
+                ("namespace".into(), json!("ns")),
+            ]),
+            BTreeMap::from([
+                ("op".into(), json!("lease_claim")),
+                ("id".into(), json!("s1")),
+                ("paths".into(), json!(["src/**"])),
+                ("repos".into(), json!(["app"])),
+            ]),
+            BTreeMap::from([
+                ("op".into(), json!("lease_release")),
+                ("id".into(), json!("s1")),
+            ]),
+            BTreeMap::from([
+                ("op".into(), json!("lease_ls")),
+                ("namespace".into(), json!("ns")),
+                ("repos".into(), json!(["r"])),
+                ("id".into(), json!("s1")),
+            ]),
         ] {
             assert!(validate_tool_arguments(ToolName::XquaSession, &valid_sess).is_ok());
         }
@@ -2980,6 +3090,26 @@ mod tests {
                 ("fetch".into(), json!(true)),
             ]),
             BTreeMap::from([("op".into(), json!("ls")), ("id".into(), json!("s1"))]),
+            BTreeMap::from([
+                ("op".into(), json!("lease_claim")),
+                ("id".into(), json!("s1")),
+            ]),
+            BTreeMap::from([
+                ("op".into(), json!("lease_claim")),
+                ("id".into(), json!("s1")),
+                ("paths".into(), json!("src/**")),
+            ]),
+            BTreeMap::from([
+                ("op".into(), json!("lease_release")),
+                ("id".into(), json!("s1")),
+                ("namespace".into(), json!("ns")),
+            ]),
+            BTreeMap::from([
+                ("op".into(), json!("fork")),
+                ("id".into(), json!("s1")),
+                ("slug".into(), json!("c")),
+                ("namespace".into(), json!("ns")),
+            ]),
         ] {
             assert!(
                 validate_tool_arguments(ToolName::XquaSession, &bad_sess).is_err(),

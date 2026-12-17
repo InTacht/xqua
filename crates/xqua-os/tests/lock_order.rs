@@ -262,6 +262,58 @@ fn test_fetch_publish_ranks_29_and_40() {
 }
 
 #[test]
+fn test_lease_lock_rank_75_orders_after_session_70() {
+    let dir = scratch("lease-rank-75");
+    let host = Host::real();
+    let deadline = Some(host.clock.mono_ns() + 5_000_000_000);
+    let session = dir.join("sessions/0123456789abcdef0123456789abcdef/.lock");
+    let lease_a = dir.join("state/leases/0123456789abcdef0123456789abcdef.lock");
+    let lease_b = dir.join("state/leases/fedcba9876543210fedcba9876543210.lock");
+    let evidence = dir.join("evidence/log.lock");
+    let events = dir.join("events/log.lock");
+
+    // Claim chain: 70x -> 75x -> 80x -> 90x.
+    let g70 = lock_with(host.fs, &session, LockMode::Exclusive, deadline, host.clock).expect("70x");
+    let g75 = lock_with(host.fs, &lease_a, LockMode::Exclusive, deadline, host.clock)
+        .expect("75x after 70x");
+    let g80 = lock_with(
+        host.fs,
+        &evidence,
+        LockMode::Exclusive,
+        deadline,
+        host.clock,
+    )
+    .expect("80x after 75x");
+    let g90 = lock_with(host.fs, &events, LockMode::Exclusive, deadline, host.clock)
+        .expect("90x after 80x");
+    drop(g90);
+    drop(g80);
+
+    // A second exclusive rank-75 lock (another repo) is refused.
+    let err = match try_lock_with(host.fs, &lease_b, LockMode::Exclusive) {
+        Ok(_) => panic!("a second exclusive rank 75 must be refused"),
+        Err(error) => error,
+    };
+    assert_eq!(err.code, "lock.order");
+    drop(g75);
+    drop(g70);
+
+    // Descending 75 -> 70 is refused.
+    let g75 = lock_with(host.fs, &lease_a, LockMode::Exclusive, deadline, host.clock).expect("75x");
+    let err = match lock_with(host.fs, &session, LockMode::Exclusive, deadline, host.clock) {
+        Ok(_) => panic!("rank 70 after rank 75 must be refused"),
+        Err(error) => error,
+    };
+    assert_eq!(err.code, "lock.order");
+
+    // Cleanup release-all: 75x alone, then 90x.
+    let g90 = lock_with(host.fs, &events, LockMode::Exclusive, deadline, host.clock)
+        .expect("90x after 75x");
+    drop(g90);
+    drop(g75);
+}
+
+#[test]
 fn test_lock_with_no_starvation_under_tight_loop_contention() {
     use std::{
         sync::{
