@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 - `xqua-session`: a session the merge queue has rebased lands only when its `base_commit` is an ancestor of the landing tip (`land.base_not_landed`). A lease claim that overlaps an in-flight land now fails with `lease.landing_in_flight` instead of succeeding.
 - `xqua-intel`: `check`, `clippy`, `lint`, and `fix --affected` narrow on root `Cargo.lock` content deltas. Test selection on `Cargo.lock` is unchanged. Narrowing applies to the native engine and `fix` only. `--via cargo` and `prove` still run the full selection on any `Cargo.lock` change.
+- `xqua-cli`: `xqua fmt` invokes the resolved toolchain `rustfmt` directly. It no longer delegates to `cargo fmt` or requires `cargo-fmt`. `--toolchain`, `--check`, `--all`, `--in`, `--sandbox`, `--json`, and `-- <rustfmt-args>` stay, including the Landlock or Seatbelt mounts, ancestor config allowlist, scratch `CARGO_HOME` and `TMPDIR`, and the action-cache bypass.
+- `xqua-cli`: plain `xqua upgrade` on a `0.y.z` build states the Cargo caret boundary in the human text and in `--json` (`boundary`, `recipes.major`, `recipes.version`). A `0.7.x` CLI stays on the `0.7` line, names an available `0.8.0`, and prints `xqua upgrade --major` and `xqua upgrade --version 0.8.0`. `--major` still installs the newest release. `--version` still pins or downgrades and still conflicts with `--major`.
+- `xqua-mcp`: `xqua_fmt` describes `rustfmt`. The `tools/list` catalog stays within 8,192 bytes.
 
 ### Fixed
 
@@ -54,6 +57,8 @@ Check-target narrowing on root `Cargo.lock`, the `package-lock.json` superset, `
 - **Impact**: JSON consumers that match `fallback_reasons` exactly will see new additive reason strings (`lockfile_delta_check`, `lockfile_added_or_deleted`, `lockfile_symlink`, `lockfile_base_unavailable`, `lockfile_too_large`, `lockfile_unparsed`, `lockfile_structure`, `lockfile_member_missing`). Check narrowing has no new false negatives except two declared, report-not-claim ceilings: registry or git build scripts and proc-macros that read the workspace `Cargo.lock` at compile time (C1), and clippy `cargo`-group lints such as `multiple_crate_versions` (C2, tripwire-guarded by `scripts/test_lint_ceiling_tripwire.py`). Proof lines without a remote suite hit stay byte-identical because `tests:replayed_remote=N` is omitted when `N` is 0.
 - **Mitigation**: On any suspected false negative, run without `--affected`. Declared gates never use `--affected`. Unset the repository variable `XQUA_SEED_URL` to skip seeding, and revoke the write token on the server.
 - **Rollback**: `xqua daemon stop && xqua upgrade --version 0.7.0`. Check selection returns to the full workspace on lock edits, which is strictly wider.
+
+Native `rustfmt` and the `0.y` upgrade messages are CLI-only. `HOME_VERSION` stays `2`. They add no home directory, schema, or migration. **Rollback** of this cleanup is the same pin: `xqua upgrade --version 0.7.0`.
 
 ## [0.7.0] - 2026-12-16
 

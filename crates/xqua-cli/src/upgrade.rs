@@ -179,9 +179,7 @@ fn pinned_output(current: &Version, target: &Version, action: &str) -> Output {
 fn caret_output(current: &Version, latest: &Version, plan: &Plan) -> Output {
     let mut lines = Vec::new();
     if let Some(newer) = &plan.newer {
-        lines.push(format!(
-            "xqua {newer} is available but not compatible with {current}; install it with `xqua upgrade --major`."
-        ));
+        lines.push(incompatible_line(current, newer));
     }
     let (action, to) = match &plan.install {
         Some(target) => {
@@ -199,14 +197,52 @@ fn caret_output(current: &Version, latest: &Version, plan: &Plan) -> Output {
             ("already", current.to_string())
         }
     };
+    let boundary = plan.newer.as_ref().map(|_| caret_boundary(current));
+    let recipes = plan.newer.as_ref().map(|newer| {
+        json!({
+            "major": "xqua upgrade --major",
+            "version": format!("xqua upgrade --version {newer}"),
+        })
+    });
     Output::new(
         json!({
             "action": action,
             "from": current.to_string(),
             "to": to,
             "newer": plan.newer.as_ref().map(|version| version.to_string()),
+            "boundary": boundary,
+            "recipes": recipes,
         }),
         lines.join("\n"),
+    )
+}
+
+/// Cargo caret boundary for `current`: same `0.y`, same major from 1.0, or the
+/// same `0.0.z` version only.
+fn caret_boundary(current: &Version) -> &'static str {
+    match (current.major, current.minor) {
+        (0, 0) => "0.0.z",
+        (0, _) => "0.y",
+        _ => "major",
+    }
+}
+
+fn incompatible_line(current: &Version, newer: &Version) -> String {
+    let stay = match caret_boundary(current) {
+        "0.y" => format!(
+            "`xqua upgrade` stays on the {major}.{minor} line (Cargo caret: same 0.y)",
+            major = current.major,
+            minor = current.minor
+        ),
+        "major" => format!(
+            "`xqua upgrade` stays on major {major} (Cargo caret: same major)",
+            major = current.major
+        ),
+        _ => "`xqua upgrade` does not leave a 0.0.z release (Cargo caret: same version only)"
+            .to_string(),
+    };
+    format!(
+        "xqua {newer} is available but not compatible with {current}. {stay}. Install it with `xqua upgrade --major`, or pin it with `xqua upgrade --version {newer}`."
     )
 }
 
@@ -539,6 +575,97 @@ mod tests {
             plan_for("1.2.0", "v2.0.0", &["v2.0.0", "v1.9.0"], true).install,
             Some(v("2.0.0"))
         );
+    }
+
+    #[test]
+    fn a_zero_minor_boundary_names_major_and_version_recipes() {
+        let output = caret_output(
+            &v("0.7.4"),
+            &v("0.8.0"),
+            &Plan {
+                install: None,
+                newer: Some(v("0.8.0")),
+            },
+        );
+        assert_eq!(output.data["action"], "already");
+        assert_eq!(output.data["from"], "0.7.4");
+        assert_eq!(output.data["to"], "0.7.4");
+        assert_eq!(output.data["newer"], "0.8.0");
+        assert_eq!(output.data["boundary"], "0.y");
+        assert_eq!(output.data["recipes"]["major"], "xqua upgrade --major");
+        assert_eq!(
+            output.data["recipes"]["version"],
+            "xqua upgrade --version 0.8.0"
+        );
+        assert!(
+            output
+                .human
+                .contains("xqua 0.8.0 is available but not compatible with 0.7.4")
+        );
+        assert!(output.human.contains("stays on the 0.7 line"));
+        assert!(output.human.contains("`xqua upgrade --major`"));
+        assert!(output.human.contains("`xqua upgrade --version 0.8.0`"));
+
+        let within = caret_output(
+            &v("0.7.0"),
+            &v("0.8.0"),
+            &Plan {
+                install: Some(v("0.7.3")),
+                newer: Some(v("0.8.0")),
+            },
+        );
+        assert_eq!(within.data["action"], "upgraded");
+        assert_eq!(within.data["to"], "0.7.3");
+        assert_eq!(within.data["newer"], "0.8.0");
+        assert_eq!(within.data["boundary"], "0.y");
+        assert!(within.human.contains("CLI updated to 0.7.3"));
+        assert!(within.human.contains("`xqua upgrade --version 0.8.0`"));
+    }
+
+    #[test]
+    fn other_caret_boundaries_name_the_same_recipes() {
+        let major = caret_output(
+            &v("1.2.0"),
+            &v("2.0.0"),
+            &Plan {
+                install: Some(v("1.9.0")),
+                newer: Some(v("2.0.0")),
+            },
+        );
+        assert_eq!(major.data["boundary"], "major");
+        assert!(major.human.contains("stays on major 1"));
+        assert_eq!(
+            major.data["recipes"]["version"],
+            "xqua upgrade --version 2.0.0"
+        );
+
+        let patch = caret_output(
+            &v("0.0.1"),
+            &v("0.0.2"),
+            &Plan {
+                install: None,
+                newer: Some(v("0.0.2")),
+            },
+        );
+        assert_eq!(patch.data["boundary"], "0.0.z");
+        assert!(patch.human.contains("0.0.z"));
+        assert_eq!(
+            patch.data["recipes"]["version"],
+            "xqua upgrade --version 0.0.2"
+        );
+
+        let current = caret_output(
+            &v("0.7.4"),
+            &v("0.7.4"),
+            &Plan {
+                install: None,
+                newer: None,
+            },
+        );
+        assert!(current.data["boundary"].is_null());
+        assert!(current.data["recipes"].is_null());
+        assert_eq!(current.data["newer"], serde_json::Value::Null);
+        assert_eq!(current.human, "CLI is already 0.7.4");
     }
 
     #[test]

@@ -81,7 +81,7 @@ fn discover_fmt_toolchain() -> Option<String> {
         if name.is_empty() {
             continue;
         }
-        if rustup_tool_exists(name, "cargo-fmt") && rustup_tool_exists(name, "rustfmt") {
+        if rustup_tool_exists(name, "rustfmt") {
             candidates.push(name.to_string());
         }
     }
@@ -321,7 +321,7 @@ fn test_fmt_missing_cargo_or_rustfmt_fails_closed() {
     let body = json_stdout(&no_cargo);
     assert_eq!(body["error"]["code"], "toolchain.component_missing");
 
-    // 2. Path toolchain with `cargo` but missing `cargo-fmt` / `rustfmt` also fails closed.
+    // 2. Path toolchain with `cargo` but no `rustfmt` fails closed. `cargo-fmt` is not required.
     write_exec(
         &tc_dir.join("bin/cargo"),
         "#!/bin/sh\necho 'cargo 1.97.1 (000000000 2026-01-01)'\n",
@@ -333,6 +333,20 @@ fn test_fmt_missing_cargo_or_rustfmt_fails_closed() {
     assert_eq!(no_rustfmt.status.code(), Some(2));
     let body = json_stdout(&no_rustfmt);
     assert_eq!(body["error"]["code"], "toolchain.component_missing");
+
+    // 3. `rustfmt` beside `cargo` is enough. A missing `cargo-fmt` sibling must not fail closed.
+    write_exec(&tc_dir.join("bin/rustfmt"), "#!/bin/sh\nexit 0\n");
+    let rustfmt_only = command(&home, &ws)
+        .args(["fmt", "--json"])
+        .output()
+        .expect("fmt rustfmt without cargo-fmt");
+    assert!(
+        rustfmt_only.status.success(),
+        "rustfmt without cargo-fmt should format:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&rustfmt_only.stdout),
+        String::from_utf8_lossy(&rustfmt_only.stderr)
+    );
+    assert!(!tc_dir.join("bin/cargo-fmt").exists());
 }
 
 #[cfg(target_os = "linux")]
@@ -420,10 +434,12 @@ fn test_fmt_landlock_require_check_ro_and_edit_rw() {
     );
     write_exec(
         &tc_dir.join("bin/cargo"),
-        "#!/bin/sh\nif [ \"$1\" = \"-V\" ]; then echo 'cargo 1.97.1 (000000000 2026-01-01)'; exit 0; fi\necho probe > wrote-in-ws.txt\n",
+        "#!/bin/sh\nif [ \"$1\" = \"-V\" ]; then echo 'cargo 1.97.1 (000000000 2026-01-01)'; exit 0; fi\nexit 0\n",
     );
-    write_exec(&tc_dir.join("bin/cargo-fmt"), "#!/bin/sh\nexit 0\n");
-    write_exec(&tc_dir.join("bin/rustfmt"), "#!/bin/sh\nexit 0\n");
+    write_exec(
+        &tc_dir.join("bin/rustfmt"),
+        "#!/bin/sh\necho probe > wrote-in-ws.txt\n",
+    );
     write_file(
         &ws.join("rust-toolchain.toml"),
         &format!("[toolchain]\npath = \"{}\"\n", tc_dir.display()),
@@ -602,9 +618,12 @@ fn test_fmt_nested_workspace_ancestor_cargo_config() {
     let outer_cfg = dir.join(".cargo/config.toml");
     write_exec(
         &tc_dir.join("bin/cargo"),
+        "#!/bin/sh\nif [ \"$1\" = \"-V\" ]; then echo 'cargo 1.97.1 (000000000 2026-01-01)'; exit 0; fi\nexit 0\n",
+    );
+    write_exec(
+        &tc_dir.join("bin/rustfmt"),
         &format!(
             "#!/bin/sh\n\
-             if [ \"$1\" = \"-V\" ]; then echo 'cargo 1.97.1 (000000000 2026-01-01)'; exit 0; fi\n\
              cat \"{repo_cfg}\" >/dev/null || exit 11\n\
              if echo mutated >> \"{repo_cfg}\" 2>/dev/null; then exit 12; fi\n\
              if cat \"{repo_secret}\" >/dev/null 2>&1; then exit 13; fi\n\
@@ -615,8 +634,6 @@ fn test_fmt_nested_workspace_ancestor_cargo_config() {
             outer_cfg = outer_cfg.display(),
         ),
     );
-    write_exec(&tc_dir.join("bin/cargo-fmt"), "#!/bin/sh\nexit 0\n");
-    write_exec(&tc_dir.join("bin/rustfmt"), "#!/bin/sh\nexit 0\n");
     write_file(
         &sub.join("rust-toolchain.toml"),
         &format!("[toolchain]\npath = \"{}\"\n", tc_dir.display()),
