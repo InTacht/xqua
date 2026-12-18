@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Changed
+
+- CI: same-repo portable macOS and the `aarch64-apple-darwin` release build run on Blacksmith `blacksmith-6vcpu-macos-26`. Fork pull requests and any checkout that is not `InTacht/xqua` stay on GitHub-hosted `macos-26`. Ubuntu and Windows stay on GitHub-hosted runners. The required check name remains `macos-26 (portable)`.
+
 ## [0.8.0] - 2026-12-17
 
 ### Added

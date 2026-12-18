@@ -69,7 +69,10 @@ jobs:
   build:
     name: Build ${{ matrix.triple }}
     needs: channel
-    runs-on: ${{ matrix.os }}
+    # Same-repo macOS release builds use Blacksmith to avoid GitHub macos-26
+    # queue timeouts. Linux and Windows stay on GitHub-hosted runners. A
+    # checkout that is not InTacht/xqua falls back to GitHub-hosted macos-26.
+    runs-on: ${{ matrix.os == 'macos-26' && github.repository == 'InTacht/xqua' && 'blacksmith-6vcpu-macos-26' || matrix.os }}
     permissions:
       contents: read
     strategy:
