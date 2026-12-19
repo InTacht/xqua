@@ -96,10 +96,11 @@
 ├─ <b>workspaces/</b>  <span class="d"># workspace registrations</span>
 ├─ <b>sessions/</b>    <span class="d"># session state, worktrees</span>
 ├─ <b>pkgs/</b>        <span class="d"># fetched crate records</span>
-├─ <b>toolchains/</b>  <span class="d"># adopted Rust toolchains</span>
-├─ <b>build/</b>       <span class="d"># engine, shared store, receipts</span>
+├─ <b>toolchains/</b>  <span class="d"># adopted Rust, JS, Python, Go toolchains</span>
+├─ <b>build/</b>       <span class="d"># engine, shared store, js/py/go, receipts</span>
 ├─ <span class="hl"><b>intel/</b></span>       <span class="d"># per-commit AST symbol indexes</span>
 ├─ <span class="hl"><b>loops/</b></span>       <span class="d"># content-addressed loop packs</span>
+├─ <span class="hl"><b>prove/</b></span>       <span class="d"># fuzz corpus, formal certificates, locks</span>
 └─ <b>run/</b>         <span class="d"># capacity slots, daemon socket</span></pre>
       <span class="mono">From docs/storage-and-journal.md and xqua-home</span>
     </div>
@@ -132,7 +133,7 @@
       <h2 data-split>Many agents, many checkouts, one landing rule.</h2>
     </div>
     <div class="side">
-      <p class="lead" data-r style="--d:150ms">Agents working in parallel each need an isolated checkout, bounded CPU and memory concurrency, OS sandboxing, and a landing rule none of them can skip. A session lands only when sealed evidence, path scopes, and separate review approvals all agree.</p>
+      <p class="lead" data-r style="--d:150ms">Agents working in parallel each need an isolated checkout, bounded CPU and memory concurrency, OS sandboxing, and a landing rule none of them can skip. A session lands only when sealed evidence, path scopes, leases, and separate review approvals all agree. A gated single-repo session can join a FIFO merge queue instead of racing other sessions to fast-forward.</p>
       <div class="chips" data-r style="--d:260ms">
         <span class="chip a">xqua.toml</span>
         <span class="chip">[scope] globs</span>
@@ -151,7 +152,7 @@
       <div class="lrow">
         <span class="n">02</span>
         <h3>Session<span>isolated worktrees and frozen scopes</span></h3>
-        <p>A work session creates linked worktrees per repository, freezes required gates and scope globs onto the session, and prevents concurrent agents from clobbering each other's working trees or git indexes.</p>
+        <p>A work session creates linked worktrees per repository, freezes required gates and scope globs onto the session, and prevents concurrent agents from clobbering each other's working trees or git indexes. <code>xqua session new --namespace</code> labels a swarm; namespaces never relax lease conflicts.</p>
         <span class="where">xqua session new</span>
       </div>
       <div class="lrow">
@@ -163,8 +164,8 @@
       <div class="lrow">
         <span class="n">04</span>
         <h3>Land &amp; reconcile<span>scope checks, approvals, fast-forward</span></h3>
-        <p>Protected diffs refuse; <code>high_risk</code> diffs require two distinct review sessions. Local merges fast-forward by compare-and-swap, while <code>session reconcile</code> verifies ancestry or exact <code>rebased-tree</code> OIDs on PR merges.</p>
-        <span class="where">xqua session land<br>session reconcile</span>
+        <p>Protected diffs refuse; <code>high_risk</code> diffs require two distinct review sessions. Path leases (<code>session lease claim|release|ls</code>) reject overlapping claims and diffs outside a leased session's own paths. Local merges fast-forward by compare-and-swap, while <code>session reconcile</code> verifies ancestry or exact <code>rebased-tree</code> OIDs on PR merges. <code>session queue enter|step|leave|ls</code> rebases path-disjoint gated sessions and lands the lane head.</p>
+        <span class="where">xqua session land<br>session queue<br>session reconcile</span>
       </div>
     </div>
     <div class="duo">
@@ -262,13 +263,13 @@ xqua session land &lt;session_id&gt;</code></pre>
       <article data-r>
         <span class="mono">xqua-intel</span>
         <h3>Offline symbol graph and <code>--affected</code> builds.</h3>
-        <p>One-shot <code>xqua init</code> configures MCP, agent rules, and warm indexes while <code>xqua doctor</code> checks setup readiness. Offline per-commit <code>syn</code> symbol indexes under <code>&lt;home&gt;/intel/commits/</code> combine with an in-memory live worktree overlay so <code>xqua intel context</code> extracts byte-budgeted cones and <code>check</code>, <code>lint</code>, and <code>test --affected</code> skip unaffected crates cleanly.</p>
+        <p>One-shot <code>xqua init</code> configures MCP, agent rules, and warm indexes while <code>xqua doctor</code> checks setup readiness. Offline per-commit Rust, JS/TS, Python, and Go symbol indexes under <code>&lt;home&gt;/intel/commits/</code> combine with an in-memory live worktree overlay so <code>xqua intel context</code> extracts byte-budgeted cones and <code>check</code>, <code>lint</code>, <code>fix</code>, and <code>test --affected</code> skip unaffected crates cleanly. Native <code>check</code>, <code>clippy</code>, <code>lint</code>, and <code>fix --affected</code> also narrow on a parsed root <code>Cargo.lock</code> content delta.</p>
         <span class="chip a">--affected &amp; context</span>
       </article>
       <article data-r style="--d:100ms">
         <span class="mono">xqua-mcp &amp; fix</span>
         <h3>7-tool 8 KiB catalog, compressed diffs &amp; fixes.</h3>
-        <p><code>xqua mcp</code> serves pure <code>#![forbid(unsafe_code)]</code> JSON-RPC over stdio with <code>tools/list</code> capped at <code>8,192</code> bytes and CAS log offload. Root-cause diagnostic compression, <code>TestFailureDiff</code> parsing, and transactional <code>xqua fix --machine-applicable</code> reduce cascade token noise cleanly.</p>
+        <p><code>xqua mcp</code> serves pure <code>#![forbid(unsafe_code)]</code> JSON-RPC over stdio with <code>tools/list</code> capped at <code>8,192</code> bytes and CAS log offload. Root-cause diagnostic compression, <code>TestFailureDiff</code> parsing, budgeted <code>failure_context</code> on a failing native <code>xqua test</code>, and transactional <code>xqua fix --machine-applicable --eco auto</code> reduce cascade token noise cleanly. One <code>fix</code> invocation is one transaction across detected ecosystems.</p>
         <span class="chip c">compress &amp; fix</span>
       </article>
       <article data-r style="--d:200ms">
@@ -341,7 +342,7 @@ xqua mcp --in &lt;session_id&gt;</code></pre>
         <ul class="facts">
           <li><b>01</b><span><strong>Native <code>xqua lint</code>, <code>fix</code>, <code>metadata</code>, <code>rustc</code> &amp; <code>artifacts[]</code></strong>: canonical <code>xqua lint</code> (<code>clippy</code> alias), <code>--exclude</code>, <code>--manifest-path</code> with external path deps, <code>--target-dir</code> uplift, <code>--why-rerun</code>, and structured <code>artifacts[]</code> JSON reporting.</span></li>
           <li><b>02</b><span><strong>Affected checks, hermetic test caching &amp; cross targets</strong>: <code>check|lint|test --affected</code> skip untouched crates, <code>TestResultRecord</code> replays hermetic suites under <code>seccomp-trace-v1</code> impurity sensing and rank-<code>37</code> flake quarantine, plus 5-tier <code>rustflags</code>, custom linkers, mixed LTO, and WASM.</span></li>
-          <li><b>03</b><span><strong>Remote CAS, Linux offload &amp; sandboxed tools</strong>: four-transport zero-trust <code>RemoteCas</code>, self-hostable <code>xqua server</code>, opt-in <code>xqua remote exec</code> Linux offload (Landlock + <code>seccomp-trace-v1</code>), and sandboxed <code>xqua fmt</code> / <code>lock --update</code>.</span></li>
+          <li><b>03</b><span><strong>Remote CAS, Linux offload &amp; sandboxed tools</strong>: four-transport zero-trust <code>RemoteCas</code>, self-hostable <code>xqua server</code>, opt-in <code>xqua remote exec</code> Linux offload (Landlock + <code>seccomp-trace-v1</code>), and sandboxed native <code>xqua fmt</code> (the resolved toolchain <code>rustfmt</code>) / <code>lock --update</code>.</span></li>
           <li><b>04</b><span><strong>Cargo-less toolchain adoption &amp; parallel sparse fetch</strong>: <code>xqua fetch</code> verifies dual SHA-256 hashes and publishes CAS trees concurrently; <code>xqua toolchain resolve</code> adopts <code>bin/rustc</code> even without <code>bin/cargo</code>.</span></li>
           <li><b>05</b><span><strong>Live progress, diff compression &amp; bounded disk</strong>: pure-ASCII <code>--progress</code>, deduplicated cascade errors, <code>TestFailureDiff</code> summaries, and <code>[gc].budget_bytes</code> pruning via <code>xqua clean</code>.</span></li>
         </ul>
@@ -514,35 +515,35 @@ xqua clean --keep-latest 2          <span class="c"># trim old engine build gene
   <div class="sec-head">
     <div>
       <span class="idx mono" data-r><i>06</i>What is next</span>
-      <h2 data-split>Polyglot execution ships in v0.8.0.</h2>
+      <h2 data-split>Wave 5 ships in v0.8.0.</h2>
     </div>
     <div class="side">
-      <p class="lead" data-r style="--d:150ms"><code>v0.8.0</code> ships TypeScript/JavaScript, Python, and Go beside the Rust engine, across 27 workspace crates. <code>xqua sim</code> and <code>xqua prove</code> stay shipped. Cargo-independent resolution (<code>F.18</code>) shipped in <code>v0.6.0</code>.</p>
+      <p class="lead" data-r style="--d:150ms"><code>v0.8.0</code> ships Wave 5: budgeted <code>failure_context</code>, polyglot transactional <code>fix</code>, session leases and namespaces, a merge queue, finer <code>--affected</code> lock deltas, and native <code>rustfmt</code>. TypeScript/JavaScript, Python, and Go shipped in <code>v0.6.0</code> across 27 workspace crates. <code>xqua sim</code> and <code>xqua prove</code> stay shipped. Cargo-independent resolution (<code>F.18</code>) shipped in <code>v0.6.0</code>.</p>
     </div>
   </div>
   <div class="sec-body">
     <div class="cards3">
       <article data-r>
-        <span class="mono">wave 4 · shipped (v0.6.0)</span>
-        <h3>Cargo-independent Rust resolver (<code>F.18</code>).</h3>
-        <p>Resolve crates.io and loopback registry dependencies from the sparse index in Rust, without invoking external <code>cargo</code> resolution. <code>[patch]</code>, <code>[replace]</code>, git dependencies, and alternate registries stay on <code>--via cargo</code>.</p>
-        <span class="chip">shipped · v0.6.0</span>
+        <span class="mono">wave 5 · shipped (v0.8.0)</span>
+        <h3>Failure context, polyglot fix, native <code>rustfmt</code>.</h3>
+        <p>A failing native <code>xqua test</code> attaches budgeted <code>failure_context</code>. <code>xqua fix --machine-applicable</code> defaults to <code>--eco auto</code> and applies Oxlint/Biome, Ruff, and <code>gofmt</code> in one transaction. <code>xqua fmt</code> invokes the resolved toolchain <code>rustfmt</code> directly. On a <code>0.y.z</code> build, plain <code>xqua upgrade</code> names <code>--major</code> and <code>--version</code> when a newer incompatible release exists.</p>
+        <span class="chip">shipped · v0.8.0</span>
       </article>
       <article data-r style="--d:100ms">
-        <span class="mono">wave 4 · shipped (v0.8.0)</span>
-        <h3>TypeScript/JS &amp; Python support.</h3>
-        <p>Hermetic npm CAS fetch and virtual <code>node_modules</code> from <code>package-lock.json</code> v2/v3 or <code>pnpm-lock.yaml</code> v6.0/v6.1/v9.0 (<code>sha512</code>/<code>sha256</code> SRI, <code>oxlint</code>, <code>biome</code>, <code>eslint</code>, <code>tsc</code>/<code>tsgo</code>, <code>vitest</code>/<code>jest</code>/<code>node --test</code>, <code>INDEX_SCHEMA = 3</code>) plus Python wheels, <code>uv.lock</code>/<code>pylock.toml</code>, PEP 508 markers, and <code>ruff</code>/<code>pyright</code>/<code>ty</code>/<code>mypy</code>/<code>pytest</code> (<code>INDEX_SCHEMA = 4</code>).</p>
-        <span class="chip">shipped · F.19 and F.20</span>
+        <span class="mono">wave 5 · shipped (v0.8.0)</span>
+        <h3>Leases, namespaces, merge queue.</h3>
+        <p><code>xqua session lease claim|release|ls</code> records repo-relative path claims. Overlapping claims fail with <code>lease.conflict</code>. <code>--namespace</code> labels a swarm and confines MCP; it never relaxes lease conflicts. <code>xqua session queue enter|step|leave|ls</code> rebases path-disjoint gated sessions and lands the lane head.</p>
+        <span class="chip">shipped · v0.8.0</span>
       </article>
       <article data-r style="--d:200ms">
-        <span class="mono">wave 4 · shipped (v0.8.0)</span>
-        <h3>Go modules &amp; polyglot <code>xqua-intel</code>.</h3>
-        <p>Offline <code>GOMODCACHE</code>, exact <code>dirhash.Hash1</code>, <code>!upper</code> path escaping, <code>gofmt</code>/<code>go vet</code>/<code>go test -json</code>, and <code>INDEX_SCHEMA = 5</code> symbol graphs across Rust, JS/TS, Python, and Go, including non-test <code>//go:embed</code> reverse imports.</p>
-        <span class="chip c">shipped · F.21</span>
+        <span class="mono">wave 4 · shipped (v0.6.0)</span>
+        <h3>Polyglot JS, Python, Go, and <code>bun.lock</code>.</h3>
+        <p>Hermetic npm CAS fetch from <code>package-lock.json</code> v2/v3, <code>pnpm-lock.yaml</code> v6.0/v6.1/v9.0, or text <code>bun.lock</code> (<code>lockfileVersion: 1</code>, <code>sha512</code>/<code>sha256</code> SRI), Python wheels from <code>uv.lock</code>/<code>pylock.toml</code>, Go <code>GOMODCACHE</code>, and <code>INDEX_SCHEMA = 5</code> across Rust, JS/TS, Python, and Go. Cargo-independent resolution (<code>F.18</code>) also shipped in <code>v0.6.0</code>.</p>
+        <span class="chip c">shipped · F.18 to F.21</span>
       </article>
     </div>
   </div>
-  <div class="rule-note mono"><span>F.18 shipped in v0.6.0</span><span>See CHANGELOG.md for what has shipped</span></div>
+  <div class="rule-note mono"><span>Wave 5 shipped in v0.8.0</span><span>See CHANGELOG.md for what has shipped</span></div>
 </section>
 
 <!-- ============ 07 INSTALL ============ -->
@@ -580,7 +581,7 @@ xqua clean --keep-latest 2          <span class="c"># trim old engine build gene
           <code class="wrap" id="cmdAction">- uses: InTacht/xqua@v0</code>
           <button class="copybtn" type="button" data-copy="cmdAction" aria-label="Copy the GitHub Action step">Copy</button>
         </div>
-        <p class="small"><code>install.sh</code> targets Linux (<code>x86_64</code>, <code>arm64</code>; glibc 2.35+) and macOS Apple Silicon (<code>arm64</code>) into <code>~/.local/bin</code>; <code>install.ps1</code> installs into <code>%LOCALAPPDATA%\xqua\bin</code> and updates user <code>PATH</code>. Both check <code>SHA256SUMS</code> before installing. Updates run via <code>xqua upgrade</code> (or <code>--major</code>).</p>
+        <p class="small"><code>install.sh</code> targets Linux (<code>x86_64</code>, <code>arm64</code>; glibc 2.35+) and macOS Apple Silicon (<code>arm64</code>) into <code>~/.local/bin</code>; <code>install.ps1</code> installs into <code>%LOCALAPPDATA%\xqua\bin</code> and updates user <code>PATH</code>. Both check <code>SHA256SUMS</code> before installing. Updates run via <code>xqua upgrade</code> (or <code>--major</code> to cross a <code>0.y</code> boundary, or <code>--version &lt;VER&gt;</code> to pin or downgrade).</p>
         <span class="figtag"><i>source</i> clone, bootstrap, dogfood</span>
         <div class="cmdrow">
           <span class="lab">clone</span>
