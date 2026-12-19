@@ -30,13 +30,17 @@
 ├── git/<repo_id>.git        # Per-repository bare git stores
 ├── workspaces/<name>.toml   # Workspace registrations
 ├── checkouts/<id>.toml      # Checkout records
-├── sessions/<id>/           # Session state, pending.json, alloc.json, worktrees/
+├── sessions/<id>/           # Session state, pending.json, alloc.json, worktrees/, optional queue.lock
 ├── keys/<key_id>.key        # Ed25519 signing seeds (0700 dir, 0600 files; lazy on keygen)
 ├── pkgs/<k[0..2]>/<k>       # Fetched crate package records
 ├── registry/                # Sparse index cache, config.json, tmp, locks (crate/, index/, root/)
-├── toolchains/rust/         # Adopted toolchain metadata and probe caches
-├── build/                   # Actions, vendor dirs, cargo build dirs, engine dirs, shared store, receipts
-├── state/                   # roots/, trash/, quarantine/, registry.lock, roots.lock, roots-publish.lock, xqua-lock.lock
+├── toolchains/              # rust/, js/, python/, go/ adopted toolchain metadata and probe caches
+├── build/                   # Actions, vendor, cargo, engine, shared, js/, py/, go/, receipts
+├── intel/                   # commits/, locks/, used/
+├── loops/                   # packs/, staging/, locks/
+├── prove/                   # corpus/, formal/, locks/
+├── bridge-workspaces/       # locks/ and per-workspace materialize trees
+├── state/                   # roots/, trash/, quarantine/, test-quarantine/, leases/<repo_id>.json (lazy), registry.lock, roots.lock, roots-publish.lock, xqua-lock.lock
 └── run/                     # slots/, xquad.sock, xquad.lock, xquad.instance.lock
 ```
 

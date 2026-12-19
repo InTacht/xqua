@@ -1,6 +1,6 @@
 # Architecture
 
-`xqua` is organized as a 25-crate Rust workspace (edition 2024, MSRV 1.97) backing a single-binary CLI (`xqua`) that also serves as an auto-started, idle-reaped local scheduler daemon (`xqua --xqua-internal-daemon` / `xquad`). Every production subsystem separates pure domain logic from operating-system side effects behind a single injected seam (`xqua_os::Host`), uses one framed BLAKE3 content-ID scheme, and enforces a strict global file-lock rank order at runtime.
+`xqua` is organized as a 27-crate Rust workspace (edition 2024, MSRV 1.97) backing a single-binary CLI (`xqua`) that also serves as an auto-started, idle-reaped local scheduler daemon (`xqua --xqua-internal-daemon` / `xquad`). Every production subsystem separates pure domain logic from operating-system side effects behind a single injected seam (`xqua_os::Host`), uses one framed BLAKE3 content-ID scheme, and enforces a strict global file-lock rank order at runtime.
 
 ## Workspace Layout and Dependency DAG
 
@@ -16,14 +16,14 @@
 | `xqua-record` | Library | Safe Rust | Sealed evidence hash chain (`EvidenceLog`), durable event log (`EventLog`), engine/bridge receipts (`Receipts`), and v1-to-v2 `JournalUpgrade`. |
 | `xqua-git` | Library | `#![forbid(unsafe_code)]` | Canonical repository identity, per-source bare mirrors (`<home>/git/<repo_id>.git`), and hardened `git` plumbing execution. |
 | `xqua-workspace` | Library | Safe Rust | `xqua.toml` schema parsing/editing (`toml_edit`), typed `[[tasks]]` / `[[tasks.params]]`, template rendering, workspace registrations, and checkout records. |
-| `xqua-session` | Library | Safe Rust | Work and review sessions, total transition table, crash recovery (`pending.json`), and fast-forward gated landing. |
+| `xqua-session` | Library | Safe Rust | Work and review sessions, total transition table, crash recovery (`pending.json`), path leases, namespaces, merge queue, and fast-forward gated landing. |
 | `xqua-build` | Library | `#![forbid(unsafe_code)]` | Action model, tool identity, framed action keys, CAS result records, process-tree scheduler, ephemeral test runner, and language-agnostic diagnostic compression (`diag`). |
 | `xqua-daemon` | Library + `xquad` binary | `#![forbid(unsafe_code)]` | Cross-platform auto-started idle-reaped scheduler daemon (`xquad`) with single-user IPC, per-session fairness, live output streaming, and a warm `intel_v1` query path over `xqua-intel`. |
 | `xqua-eco-rust` | Library | `#![forbid(unsafe_code)]` | Cargo workspace discovery, manifest scope, byte-identical `Cargo.lock` v3/v4 I/O, strict `xqua.lock`, and toolchain adoption/probe cache. |
-| `xqua-eco-js` | Library | `#![forbid(unsafe_code)]` | `package.json` / `package-lock.json` v2/v3 / `tsconfig.json` discovery, `[[toolchain.js]]` pins, and deterministic JS/TS syntax outlines. |
+| `xqua-eco-js` | Library | `#![forbid(unsafe_code)]` | `package.json` / `package-lock.json` v2/v3 / `pnpm-lock.yaml` v6.0/v6.1/v9.0 / text `bun.lock` (`lockfileVersion: 1`) / `tsconfig.json` discovery, `[[toolchain.js]]` pins, and deterministic JS/TS syntax outlines. |
 | `xqua-eco-python` | Library | `#![forbid(unsafe_code)]` | `pyproject.toml` / `uv.lock` / `pylock.toml` discovery, `[[toolchain.python]]` pins, and a deterministic Python lexer. |
 | `xqua-eco-go` | Library | `#![forbid(unsafe_code)]` | `go.mod` / `go.work` / `go.sum` discovery, `h1:` dirhash, `[[toolchain.go]]` pins, and a deterministic Go lexer. |
-| `xqua-fetch` | Library | `#![forbid(unsafe_code)]` | Sole crate permitted network access: sparse crates.io index client, verified tarball download, safe extraction into CAS trees, package records, and fetch roots. |
+| `xqua-fetch` | Library | `#![forbid(unsafe_code)]` | Sparse crates.io index client, npm tarball fetch, PyPI wheel fetch, and Go module proxy fetch, with verified download and safe tar/ZIP extraction into CAS trees, package records, and fetch roots. |
 | `xqua-bridge` | Library | Safe Rust | `--via cargo` compatibility bridge: plan/refusal checks, read-only vendor directory, per-checkout cargo build directory, GC, and receipts. |
 | `xqua-engine` | Library | `#![forbid(unsafe_code)]` | Native content-keyed build, test, and fix engine (`xqua build`, `check`, `test`, `clippy`, `fix`): unit graph, keys, capacity grants, jobserver FIFO, stat caches, shared output store, doctests, diagnostic parsing, transactional auto-fixes, and binary uplift. |
 | `xqua-intel` | Library | `#![forbid(unsafe_code)]` | Offline per-commit Rust, JS/TS, Python, and Go symbol index (`<home>/intel/commits/`), pure `GitTreeFs` commit indexing, in-memory worktree overlay, byte-budgeted context cones (`xqua intel context`), conservative affected-target impact analysis, and the bounded `WarmIntelEngine` hosted by `xquad`. |
@@ -31,7 +31,7 @@
 | `xqua-mcp` | Library | `#![forbid(unsafe_code)]` | Pure deterministic stdio MCP protocol, JSON-RPC 2.0 lifecycle, static 7-tool catalog, `xqua_discover` progressive loader, and byte-budget truncation with zero workspace dependencies (`xqua mcp`). |
 | `xqua-prove` | Library | `#![forbid(unsafe_code)]` | Unified verification lanes (`xqua prove`): stable-Rust fuzzing, `ddmin` crash shrinking, CAS corpus store (`prove/corpus/`), `[scope].protected`-checked crash-to-test promotion, workspace & built-in DST orchestration, pinned Lean 4 `.olean`/certificate caching + whole-workspace axiom auditing, optional Rust formal backends (`kani`, `anneal`, `smt`), and Anneal-style proof summaries. |
 | `xqua-remote` | Library | `#![forbid(unsafe_code)]` | Four-transport zero-trust `RemoteCas` (`file://`, `https://`, `s3://` with pure-Rust SigV4, `ssh://` over `--stdio`), `XQR1` record framing, `SharedUnitEnvelope`, and pure-Rust HTTP/1.1 & `--stdio` `xqua server` over lock-free `ObjectStore` with `StorageIndex` LRU eviction. |
-| `xqua-cli` | `xqua` binary | Safe Rust | Top-level CLI dispatch (including `xqua task`, `xqua fix`, `xqua intel`, `xqua remote`, `xqua server`), JSON envelope (`v: 1`), supervisor entrypoint, and self-update (`xqua upgrade`). |
+| `xqua-cli` | `xqua` binary | Safe Rust | Top-level CLI dispatch (including `xqua task`, `xqua fix`, `xqua intel`, `xqua fmt`, `xqua remote`, `xqua server`), JSON envelope (`v: 1`), supervisor entrypoint, and self-update (`xqua upgrade`). |
 | `xqua-test-support` | Test-only library | Safe Rust | Isolated target-directory homes, lock fixtures, and `std`-only HTTP/1.1 fixture registry. Zero production dependencies. |
 
 The dependency graph is enforced by `crates/xqua-cas/tests/dag.rs` (`test_dag_no_sim_in_production`), which parses every workspace manifest against a closed production allowlist:
@@ -41,13 +41,22 @@ xqua-cli
  ├── xqua-sim ── xqua-rs (zero deps)
  ├── xqua-daemon ── xqua-build, xqua-intel
  ├── xqua-session ── xqua-workspace ── xqua-git ── (xqua-cas hash only)
- ├── xqua-intel ── xqua-eco-rust, xqua-git, xqua-home, (xqua-cas hash only)
+ ├── xqua-intel ── xqua-eco-rust, xqua-eco-js, xqua-eco-python, xqua-eco-go,
+ │                 xqua-git, xqua-home, xqua-os, (xqua-cas hash only)
  ├── xqua-loops ── xqua-home, xqua-os, (xqua-cas canonical_json/is_hex64 only)
  ├── xqua-mcp (zero workspace deps)
  ├── xqua-prove ── xqua-build, xqua-cas, xqua-eco-rust, xqua-home, xqua-os, xqua-workspace
  ├── xqua-remote ── xqua-cas, xqua-os
- ├── xqua-engine ── xqua-bridge ── xqua-fetch ── xqua-eco-rust ── (xqua-cas hash only)
+ ├── xqua-engine ── xqua-bridge, xqua-fetch, xqua-build, xqua-cas, xqua-home, xqua-os,
+ │                  xqua-eco-rust, xqua-eco-js, xqua-eco-python, xqua-eco-go
+ │    └── xqua-bridge ── xqua-fetch, xqua-build, xqua-cas, xqua-home, xqua-os,
+ │                       xqua-eco-rust
  └── xqua-record ── xqua-cas ── xqua-home ── xqua-os (libc / windows-sys)
+
+xqua-fetch ── xqua-eco-rust, xqua-eco-js, xqua-eco-python, xqua-eco-go,
+              xqua-cas, xqua-home, xqua-os
+xqua-eco-rust, xqua-eco-js, xqua-eco-python, xqua-eco-go
+              ── xqua-os, (xqua-cas hash only)
 
 Dev-only:  xqua-os-sim -> xqua-os, xqua-rs
 Standalone: xqua-sim-packs -> xqua-rs (linked by no other crate)
@@ -58,11 +67,11 @@ Key DAG invariants:
 
 - `xqua-rs` keeps an empty `[dependencies]` table.
 - `xqua-os-sim` is strictly a `[dev-dependencies]` edge; listing it under `[dependencies]` or `[target.*.dependencies]` fails the DAG test.
-- `xqua-git` and `xqua-eco-rust` depend on `xqua-cas` only for its pure BLAKE3 hashing and canonical JSON helpers; neither performs CAS storage writes.
+- `xqua-git`, `xqua-eco-rust`, `xqua-eco-js`, `xqua-eco-python`, and `xqua-eco-go` depend on `xqua-cas` only for its pure BLAKE3 hashing and canonical JSON helpers; none of them performs CAS storage writes.
 - `xqua-fetch` and `xqua-remote` are the only library crates permitted network clients (`ureq`), with no async runtime (`xqua-cli` also uses `ureq` for `xqua upgrade`). `xqua-cas`, `xqua-build`, `xqua-engine`, `xqua-daemon`, `xqua-workspace`, and `xqua-home` remain strictly network-free via trait dependency inversion (`RemoteActionStore`, `RemoteSharedStore`).
 - `xqua-remote` never depends on `xqua-home`, `xqua-workspace`, or `xqua-os-sim`.
 - `xqua-bridge` and `xqua-engine` never depend on `xqua-session` or `xqua-record`; `xqua-cli` resolves session context and seals evidence/events around builds.
-- `xqua-engine` never depends on `toml_edit`; all TOML config scanning stays in `xqua-bridge` and `xqua-eco-rust`.
+- `xqua-engine` never depends on `toml_edit`; TOML config scanning stays in `xqua-bridge`, `xqua-eco-rust`, `xqua-eco-js`, `xqua-eco-python`, and `xqua-eco-go`.
 - `xqua-prove` never depends on `xqua-os-sim`, `xqua-remote`, `ureq`, `xqua-session`, `xqua-engine`, `xqua-intel`, `xqua-record`, or `xqua-sim`; `xqua-cli` mediates `--affected` impact selection, target compilation, built-in `xqua-sim` dispatch, and `EvidenceLog` sealing.
 
 ## The Single OS Seam (`xqua-os`)
@@ -286,4 +295,4 @@ Additional rules:
 
 ## Shipped Ecosystems
 
-Rust, TypeScript/JavaScript, Python, and Go ship on the same OS seam, BLAKE3 CAS, run journal, bare git mirrors, gated sessions, action scheduler, MCP protocol (`xqua-mcp`), and loop pack store (`xqua-loops`).
+Rust, TypeScript/JavaScript, Python, and Go ship on the same OS seam, BLAKE3 CAS, run journal, bare git mirrors, gated sessions, action scheduler, MCP protocol (`xqua-mcp`), and loop pack store (`xqua-loops`). JS lockfiles are `package-lock.json` v2/v3, `pnpm-lock.yaml` v6.0/v6.1/v9.0, and text `bun.lock` (`lockfileVersion: 1`); `package-lock.json` wins, then `pnpm-lock.yaml`, then `bun.lock`. Binary `bun.lockb`, `yarn.lock`, and `deno.lock` fail closed (`js.lockfile_unsupported`) unless a supported JS lockfile is present.
