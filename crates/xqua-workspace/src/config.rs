@@ -748,7 +748,7 @@ fn parse_js(item: Option<&Item>) -> Result<JsWorkspaceConfig> {
     let package_manager = optional_enum_str(
         table.get("package_manager"),
         "[js].package_manager",
-        &["npm"],
+        &["npm", "pnpm", "bun"],
     )?;
     let projects = optional_strings(table.get("projects"), "[js].projects")?;
     for project in &projects {
@@ -3642,12 +3642,18 @@ mod tests {
         assert_eq!(valid.js.linter.as_deref(), Some("oxlint"));
         assert_eq!(valid.js.formatter.as_deref(), Some("oxfmt"));
 
+        for pm in ["npm", "pnpm", "bun"] {
+            let parsed = parse(&with_tasks(&format!("[js]\npackage_manager = \"{pm}\"\n")))
+                .expect("supported [js].package_manager");
+            assert_eq!(parsed.js.package_manager.as_deref(), Some(pm));
+        }
+
         let unknown_key =
             parse(&with_tasks("[js]\nunknown = true\n")).expect_err("unknown [js] key rejected");
         assert_eq!(unknown_key.code, "workspace.unknown_key");
 
         for bad in [
-            "[js]\npackage_manager = \"pnpm\"\n",
+            "[js]\npackage_manager = \"yarn\"\n",
             "[js]\ntest_runner = \"jest\"\n",
             "[js]\nlinter = \"tslint\"\n",
             "[js]\nformatter = \"dprint\"\n",

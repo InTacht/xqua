@@ -109,7 +109,7 @@ impl Default for NpmRegistryConfig {
 /// Home-wide `[js]` configuration in `config.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JsConfig {
-    /// Optional package manager override (`"npm"`).
+    /// Optional package manager override (`"npm"`, `"pnpm"`, or `"bun"`).
     pub package_manager: Option<String>,
 }
 
