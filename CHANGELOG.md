@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 - `xqua-cli` and `xqua-workspace`: `xqua init` now detects `pnpm-lock.yaml` (`"pnpm"`), text `bun.lock` (`"bun"`), and `package.json` `packageManager` hints (`"npm"`, `"pnpm"`, `"bun"`) with `package-lock.json` > `pnpm-lock.yaml` > `bun.lock` precedence, records additive `js_package_manager` in `DetectedStack`, protects the detected lockfile in generated `xqua.toml`, and expands `[js].package_manager` to accept `"npm"`, `"pnpm"`, and `"bun"`.
 - `xqua-eco-rust` and `xqua-cli`: added `CargoLock::refresh_workspace_versions` and `xqua lock --update --workspace` (`-w`) to refresh workspace path-package versions and internal dependency references strictly offline without touching the sparse index or external registry/git packages, plus `cargo update -w`/`--workspace` shim routing.
+- `xqua-engine` and `xqua-cli`: added C1 and C2 guards for `--affected` check-target narrowing across `Cargo.lock` deltas. Workspace units observed reading `Cargo.lock` via `ReadPatch` are persisted under `build/engine/cfg/lockfile-readers-<hex>.json` so future `check`/`clippy`/`lint`/`fix --affected` runs widen with `lockfile_readpatch_reader` (C1); `clippy`/`lint`/`fix --affected` invocations with clippy's `cargo` group or `multiple_crate_versions` enabled via CLI flags, manifest lint tables, or crate attributes widen with `lockfile_clippy_cargo_lint` (C2).
 
 ### Changed
 

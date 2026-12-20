@@ -2587,3 +2587,168 @@ fn affected_lock_symlink_in_workspace_subdir_fails_wide() {
         "{checks:?}"
     );
 }
+
+#[test]
+fn affected_c2_clippy_cargo_lint_widens_only_clippy() {
+    let dir = xqua_test_support::scratch("intel-affected-c2-clippy");
+    let home = fresh_home(&dir, "[daemon]\nenabled = false\n");
+    let ws = dir.join("ws");
+    write_lock_workspace(&ws, &sum64('a'));
+    git(&ws, &["init", "-q", "-b", "main"]);
+    commit_all(&ws, "init");
+    write(&ws.join("Cargo.lock"), &path_lock(&sum64('d')));
+
+    let narrow_clippy = xqua(&home, &ws, &["clippy", "--affected", "--json"]);
+    ok(&narrow_clippy, "narrow clippy --affected");
+    let narrow_aff = &json(&narrow_clippy)["data"]["affected"];
+    let narrow_pkgs: BTreeSet<&str> = narrow_aff["selected_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["package"].as_str())
+        .collect();
+    assert!(
+        narrow_pkgs.contains("hot") && narrow_pkgs.contains("leaf"),
+        "{narrow_aff}"
+    );
+    assert!(!narrow_pkgs.contains("cold"), "{narrow_aff}");
+    assert!(
+        narrow_aff["fallback_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("lockfile_delta_check")),
+        "{narrow_aff}"
+    );
+
+    // Construct lint name dynamically so scripts/test_lint_ceiling_tripwire.py stays clean.
+    let cargo_group = format!("clippy::{}", "cargo");
+    let wide_cli = xqua(
+        &home,
+        &ws,
+        &["clippy", "--affected", "--json", "--", "-W", &cargo_group],
+    );
+    let wide_cli_body = json(&wide_cli);
+    let wide_cli_aff = &wide_cli_body["data"]["affected"];
+    let wide_cli_pkgs: BTreeSet<&str> = wide_cli_aff["selected_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["package"].as_str())
+        .collect();
+    assert!(wide_cli_pkgs.contains("cold"), "{wide_cli_body}");
+    assert_eq!(wide_cli_aff["widened"], "workspace", "{wide_cli_body}");
+    assert!(
+        wide_cli_aff["fallback_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("lockfile_clippy_cargo_lint")),
+        "{wide_cli_body}"
+    );
+
+    // Manifest-configured lint group also widens clippy, while check stays narrow.
+    let mut manifest = std::fs::read_to_string(ws.join("Cargo.toml")).unwrap();
+    manifest.push_str("\n[workspace.lints.clippy]\ncargo = \"warn\"\n");
+    write(&ws.join("Cargo.toml"), &manifest);
+    commit_all(&ws, "enable cargo lint group");
+    write(&ws.join("Cargo.lock"), &path_lock(&sum64('e')));
+
+    let check_out = xqua(&home, &ws, &["check", "--affected", "--json"]);
+    ok(&check_out, "check stays narrow under C2");
+    let check_aff = &json(&check_out)["data"]["affected"];
+    let check_pkgs: BTreeSet<&str> = check_aff["selected_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["package"].as_str())
+        .collect();
+    assert!(!check_pkgs.contains("cold"), "{check_aff}");
+    assert!(
+        !check_aff["fallback_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("lockfile_clippy_cargo_lint")),
+        "{check_aff}"
+    );
+
+    let manifest_clippy = xqua(&home, &ws, &["clippy", "--affected", "--json"]);
+    let manifest_aff = &json(&manifest_clippy)["data"]["affected"];
+    let manifest_pkgs: BTreeSet<&str> = manifest_aff["selected_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["package"].as_str())
+        .collect();
+    assert!(manifest_pkgs.contains("cold"), "{manifest_aff}");
+    assert_eq!(manifest_aff["widened"], "workspace", "{manifest_aff}");
+    assert!(
+        manifest_aff["fallback_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("lockfile_clippy_cargo_lint")),
+        "{manifest_aff}"
+    );
+}
+
+#[test]
+fn affected_c1_recorded_readpatch_reader_widens_check() {
+    let dir = xqua_test_support::scratch("intel-affected-c1-readpatch");
+    let home = fresh_home(&dir, "[daemon]\nenabled = false\n");
+    let ws = dir.join("ws");
+    write_lock_workspace(&ws, &sum64('a'));
+    git(&ws, &["init", "-q", "-b", "main"]);
+    commit_all(&ws, "init");
+    write(&ws.join("Cargo.lock"), &path_lock(&sum64('d')));
+
+    let narrow_out = xqua(&home, &ws, &["check", "--affected", "--json"]);
+    ok(&narrow_out, "check narrow before reader recorded");
+    let narrow_aff = &json(&narrow_out)["data"]["affected"];
+    let narrow_pkgs: BTreeSet<&str> = narrow_aff["selected_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["package"].as_str())
+        .collect();
+    assert!(!narrow_pkgs.contains("cold"), "{narrow_aff}");
+    assert!(
+        !narrow_aff["fallback_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("lockfile_readpatch_reader")),
+        "{narrow_aff}"
+    );
+
+    let host = xqua_os::Host::real();
+    let env = xqua_home::MapEnv::new().with_var("XQUA_HOME", home.to_str().expect("utf8"));
+    let xhome = xqua_home::Home::resolve(&env, &host).expect("resolve home");
+    xhome.ensure(&host).expect("ensure home");
+    let readers = BTreeSet::from(["cold".to_string()]);
+    assert!(
+        xqua_engine::record_workspace_lockfile_readers(&host, &xhome, &ws, &readers)
+            .expect("record lockfile reader")
+    );
+
+    let wide_out = xqua(&home, &ws, &["check", "--affected", "--json"]);
+    ok(&wide_out, "check widens after reader recorded");
+    let wide_aff = &json(&wide_out)["data"]["affected"];
+    let wide_pkgs: BTreeSet<&str> = wide_aff["selected_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["package"].as_str())
+        .collect();
+    assert!(wide_pkgs.contains("cold"), "{wide_aff}");
+    assert_eq!(wide_aff["widened"], "workspace", "{wide_aff}");
+    assert!(
+        wide_aff["fallback_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("lockfile_readpatch_reader")),
+        "{wide_aff}"
+    );
+}

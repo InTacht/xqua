@@ -23,6 +23,7 @@ mod graph;
 pub mod js;
 mod keys;
 mod lints;
+mod lockfile_readers;
 pub mod metadata;
 mod plan;
 mod profile;
@@ -67,6 +68,7 @@ pub use js::{
     JsMode, JsOwnerRecord, JsPrepared, JsReadPatch, JsRun, JsRunOptions, JsUnitReport, fix_pass_js,
     js_nm_key, prepare_js, run_js,
 };
+pub use lockfile_readers::{record_workspace_lockfile_readers, workspace_lockfile_readers};
 pub use metadata::{MetadataMode, MetadataOptions, run_metadata};
 pub use plan::{
     EnginePlan, RootBin, TestPolicyConfig, UpliftedArtifact, enginekey, enginekey_for_workspace,
