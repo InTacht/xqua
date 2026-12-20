@@ -119,7 +119,10 @@ fn discover_real_sysroot() -> Option<PathBuf> {
         let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if !raw.is_empty()
             && let Some(root) = Path::new(&raw).parent().and_then(Path::parent)
-            && root.join("bin/cargo").is_file()
+            && root
+                .join("bin")
+                .join(format!("cargo{}", std::env::consts::EXE_SUFFIX))
+                .is_file()
         {
             return Some(root.to_path_buf());
         }
@@ -140,7 +143,10 @@ fn discover_real_sysroot() -> Option<PathBuf> {
             if which.status.success() {
                 let raw = String::from_utf8_lossy(&which.stdout).trim().to_string();
                 if let Some(root) = Path::new(&raw).parent().and_then(Path::parent)
-                    && root.join("bin/cargo").is_file()
+                    && root
+                        .join("bin")
+                        .join(format!("cargo{}", std::env::consts::EXE_SUFFIX))
+                        .is_file()
                 {
                     return Some(root.to_path_buf());
                 }
