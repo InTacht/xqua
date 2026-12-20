@@ -493,6 +493,10 @@ fn detect_stack(host: &Host<'_>, root: &Path) -> DetectedStack {
         (true, Some("pnpm".to_string()))
     } else if host.fs.metadata(&root.join("bun.lock")).is_ok() {
         (true, Some("bun".to_string()))
+    } else if host.fs.metadata(&root.join("yarn.lock")).is_ok() {
+        (true, Some("yarn".to_string()))
+    } else if host.fs.metadata(&root.join("deno.lock")).is_ok() {
+        (true, Some("deno".to_string()))
     } else {
         let pm = if js_package {
             detect_package_json_manager(host, &root.join("package.json"))
@@ -545,7 +549,7 @@ fn detect_package_json_manager(host: &Host<'_>, path: &Path) -> Option<String> {
     let raw = doc.get("packageManager")?.as_str()?;
     let name = raw.split('@').next()?.trim().to_ascii_lowercase();
     match name.as_str() {
-        "npm" | "pnpm" | "bun" => Some(name),
+        "npm" | "pnpm" | "bun" | "yarn" | "deno" => Some(name),
         _ => None,
     }
 }
@@ -625,6 +629,8 @@ fn render_xqua_toml(name: &str, stack: &DetectedStack) -> String {
         match stack.js_package_manager.as_deref() {
             Some("pnpm") => protected.push("\"pnpm-lock.yaml\""),
             Some("bun") => protected.push("\"bun.lock\""),
+            Some("yarn") => protected.push("\"yarn.lock\""),
+            Some("deno") => protected.push("\"deno.lock\""),
             Some("npm") | None => protected.push("\"package-lock.json\""),
             Some(_) => {}
         }
@@ -1225,6 +1231,8 @@ mod tests {
             ("npm", "package-lock.json"),
             ("pnpm", "pnpm-lock.yaml"),
             ("bun", "bun.lock"),
+            ("yarn", "yarn.lock"),
+            ("deno", "deno.lock"),
         ] {
             let stack = DetectedStack {
                 js_package: true,

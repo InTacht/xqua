@@ -541,4 +541,27 @@ fn test_init_detects_pnpm_and_bun_lockfiles_and_package_manager() {
     let pm_toml = fs::read_to_string(ws_pm_field.join("xqua.toml")).unwrap();
     assert!(!pm_toml.contains("pnpm-lock.yaml"));
     assert!(pm_toml.contains("[js]\npackage_manager = \"pnpm\""));
+
+    // 6. yarn.lock and deno.lock set js_lock + js_package_manager and protect lockfile.
+    for (name, lockfile, body, expected_pm) in [
+        ("ws-yarn", "yarn.lock", "# yarn lockfile v1\n", "yarn"),
+        ("ws-deno", "deno.lock", "{\"version\":\"4\"}\n", "deno"),
+    ] {
+        let ws_extra = dir.join(name);
+        fs::create_dir_all(&ws_extra).unwrap();
+        fs::write(
+            ws_extra.join("package.json"),
+            "{\"name\":\"extra-app\",\"private\":true}\n",
+        )
+        .unwrap();
+        fs::write(ws_extra.join(lockfile), body).unwrap();
+        let out = run_xqua(&home, &ws_extra, &["init", "--no-index", "--json"]);
+        assert_eq!(out.status.code(), Some(0));
+        let doc = json_out(&out);
+        assert_eq!(doc["data"]["stack"]["js_lock"], true);
+        assert_eq!(doc["data"]["stack"]["js_package_manager"], expected_pm);
+        let toml = fs::read_to_string(ws_extra.join("xqua.toml")).unwrap();
+        assert!(toml.contains(&format!("\"{lockfile}\"")));
+        assert!(toml.contains(&format!("[js]\npackage_manager = \"{expected_pm}\"")));
+    }
 }

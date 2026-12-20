@@ -136,6 +136,12 @@ impl PackageLock {
         if crate::bun_lock::is_bun_lock_input(path, text) {
             return crate::bun_lock::parse_bun_text(text, path);
         }
+        if crate::yarn_lock::is_yarn_lock_input(path, text) {
+            return crate::yarn_lock::parse_yarn_text(text, path);
+        }
+        if crate::deno_lock::is_deno_lock_input(path, text) {
+            return crate::deno_lock::parse_deno_text(text, path);
+        }
         let val: Value = serde_json::from_str(text).map_err(|e| {
             Error::operational("js.lock_invalid", format!("{}: {e}", path.display()))
         })?;
@@ -324,6 +330,12 @@ impl PackageLock {
         }
         if crate::bun_lock::looks_like_bun_lock(bytes) {
             return crate::bun_lock::check_bun_canonical(bytes);
+        }
+        if crate::yarn_lock::looks_like_yarn_lock(bytes) {
+            return crate::yarn_lock::check_yarn_canonical(bytes);
+        }
+        if crate::deno_lock::looks_like_deno_lock(bytes) {
+            return crate::deno_lock::check_deno_canonical(bytes);
         }
         let _parsed = Self::parse(bytes, Path::new("package-lock.json"))?;
         let text = std::str::from_utf8(bytes)
@@ -633,7 +645,7 @@ pub(crate) fn parse_lock_bin(
     }
 }
 
-fn parse_string_list(val: Option<&Value>) -> Result<Vec<String>> {
+pub(crate) fn parse_string_list(val: Option<&Value>) -> Result<Vec<String>> {
     let Some(val) = val else {
         return Ok(Vec::new());
     };

@@ -886,7 +886,9 @@ fn discover_for_fetch(
                 discover_workspace(host, &abs, None, None)
             } else if matches!(
                 abs.file_name().and_then(|s| s.to_str()),
-                Some("package-lock.json" | "pnpm-lock.yaml" | "bun.lock")
+                Some(
+                    "package-lock.json" | "pnpm-lock.yaml" | "bun.lock" | "yarn.lock" | "deno.lock"
+                )
             ) {
                 let parent = abs.parent().unwrap_or(&cwd);
                 discover_workspace(host, parent, None, None)
@@ -1997,7 +1999,7 @@ mod tests {
             r#"{"name":"app","version":"1.0.0"}"#,
         )
         .expect("pkg");
-        fs::write(ws.join("yarn.lock"), "# yarn lockfile v1\n").expect("yarn");
+        fs::write(ws.join("bun.lockb"), b"\0bun").expect("bun.lockb");
 
         let err = fetch_npm_and_js_tools(
             &host,
@@ -2008,11 +2010,16 @@ mod tests {
             },
             None,
         )
-        .expect_err("yarn unsupported");
+        .expect_err("bun.lockb unsupported");
         assert_eq!(err.code, "js.lockfile_unsupported");
+        assert!(
+            err.message.contains("bun install --save-text-lockfile"),
+            "{}",
+            err.message
+        );
 
         // Disallowed host rejected via --registry.
-        fs::remove_file(ws.join("yarn.lock")).expect("rm yarn");
+        fs::remove_file(ws.join("bun.lockb")).expect("rm bun.lockb");
         let err = fetch_npm_and_js_tools(
             &host,
             &home,
