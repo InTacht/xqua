@@ -3985,7 +3985,7 @@ fn run_engine_affected(
     } else {
         None
     };
-    let impact = crate::intel::compute_impact_auto(
+    let mut impact = crate::intel::compute_impact_auto(
         home,
         host,
         policy_dir,
@@ -4001,7 +4001,26 @@ fn run_engine_affected(
         args.mode(),
         xqua_engine::Mode::Check | xqua_engine::Mode::Clippy
     );
-    let (targets_empty, selected_count) = if is_check_mode {
+    let widen_reason = if is_check_mode {
+        crate::affected_guard::lockfile_delta_widen_reason(
+            host,
+            home,
+            Path::new(&impact.workspace_root),
+            args.mode() == xqua_engine::Mode::Clippy,
+            args.argv(),
+            &impact.fallback_reasons,
+        )
+    } else {
+        None
+    };
+    let (targets_empty, selected_count) = if let Some(reason) = widen_reason {
+        if !impact.fallback_reasons.iter().any(|r| r == reason) {
+            impact.fallback_reasons.push(reason.to_string());
+        }
+        impact.widened = xqua_intel::WideningScope::Workspace;
+        args.affected_filter = None;
+        (false, impact.affected_check_targets.len())
+    } else if is_check_mode {
         args.affected_filter = Some(to_engine_affected_check_filter(
             &impact.affected_check_targets,
         ));

@@ -753,6 +753,7 @@ struct Coordinator<'r> {
     remote_stats: Option<RemoteRunStats>,
     remote_probed: Vec<bool>,
     remote_fetching_run: Vec<Option<RunEntry>>,
+    lockfile_readers: BTreeSet<String>,
 }
 
 fn is_terminal(state: State) -> bool {
@@ -1020,6 +1021,7 @@ impl PreparedEngine {
             remote_stats,
             remote_probed: vec![false; n],
             remote_fetching_run: vec![None; n],
+            lockfile_readers: BTreeSet::new(),
             plan: &plan,
         };
         let noop_start = host.clock.mono_ns();
@@ -1373,6 +1375,14 @@ impl PreparedEngine {
             },
             &confirmed,
         )?;
+        if !co.lockfile_readers.is_empty() {
+            let _ = crate::lockfile_readers::record_workspace_lockfile_readers(
+                host,
+                home,
+                &plan.inputs.workspace_root,
+                &co.lockfile_readers,
+            );
+        }
         vendor
             .finish(host, home, &plan.inputs.vendor_id)
             .map_err(|e| Error::operational(e.code, e.message))?;
@@ -2774,6 +2784,17 @@ impl Coordinator<'_> {
                     (Err(error), _) => self.handle_remote_error(unit, error, jobs, ensure),
                 }
             }
+        }
+    }
+
+    fn observe_lockfile_reader(&mut self, unit: usize, patch: &ReadPatch) {
+        let pkg_idx = self.graph().units[unit].key.pkg;
+        let pkg = &self.graph().packages[pkg_idx];
+        if pkg.registry.is_some() || self.plan.is_external_path_pkg(pkg_idx) {
+            return;
+        }
+        if patch.entries.iter().any(|e| e.path() == "Cargo.lock") {
+            self.lockfile_readers.insert(pkg.manifest.name.clone());
         }
     }
 
@@ -4695,7 +4716,11 @@ impl Coordinator<'_> {
             }));
         }
         match self.check_slot_read_patch(unit, &slot)? {
-            Freshness::Fresh => {}
+            Freshness::Fresh => {
+                if let Some(patch) = &slot.read_patch {
+                    self.observe_lockfile_reader(unit, patch);
+                }
+            }
             stale => return Ok(stale),
         }
         let graph = &self.plan.graph;
@@ -5585,6 +5610,9 @@ impl Coordinator<'_> {
         self.reports[unit].racy = racy;
         let rp_truncated = needs_trace && slot_rp_status == "truncated";
         let rp_outside_root = slot_read_patch.as_ref().is_some_and(|p| p.outside_root);
+        if let Some(patch) = &slot_read_patch {
+            self.observe_lockfile_reader(unit, patch);
+        }
         self.reports[unit].read_patch_outside_root_samples = slot_read_patch
             .as_ref()
             .map(|p| p.outside_root_samples.clone())

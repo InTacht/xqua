@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand};
 use xqua_home::{Home, RealEnv};
 use xqua_os::Host;
 
+mod affected_guard;
 mod agents;
 mod build;
 mod clean;

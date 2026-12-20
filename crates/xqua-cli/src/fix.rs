@@ -279,7 +279,7 @@ pub(crate) fn run_in_with_daemon(
             } else {
                 None
             };
-            let impact = crate::intel::compute_impact_auto(
+            let mut impact = crate::intel::compute_impact_auto(
                 home,
                 host,
                 policy_dir,
@@ -290,9 +290,27 @@ pub(crate) fn run_in_with_daemon(
                 },
                 allow_auto_start,
             )?;
-            let filter = to_engine_affected_check_filter(&impact.affected_check_targets);
+            let widen_reason = crate::affected_guard::lockfile_delta_widen_reason(
+                host,
+                home,
+                Path::new(&impact.workspace_root),
+                use_lint,
+                &[],
+                &impact.fallback_reasons,
+            );
+            let filter = if let Some(reason) = widen_reason {
+                if !impact.fallback_reasons.iter().any(|r| r == reason) {
+                    impact.fallback_reasons.push(reason.to_string());
+                }
+                impact.widened = xqua_intel::WideningScope::Workspace;
+                None
+            } else {
+                Some(to_engine_affected_check_filter(
+                    &impact.affected_check_targets,
+                ))
+            };
             impact_opt = Some(impact);
-            Some(filter)
+            filter
         } else {
             None
         };
@@ -322,6 +340,7 @@ pub(crate) fn run_in_with_daemon(
         }
 
         if let Some(impact) = &impact_opt
+            && engine_args.affected_filter.is_some()
             && relevant_engine_check_targets(engine_args.argv(), &impact.affected_check_targets)
                 .is_empty()
         {
