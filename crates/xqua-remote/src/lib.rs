@@ -28,10 +28,13 @@ pub use exec::{
 };
 pub use file::FileTransport;
 pub use frame::{
-    DEFAULT_MAX_BLOB_BYTES, DOMAIN_SHARED_ENVELOPE, MAX_BATCH_KEYS, MAX_RECORD_BYTES,
-    MAX_SHARED_CANDIDATES, MAX_SHARED_ENVELOPE_BYTES, MAX_TREE_BYTES, RECORD_FRAME_HEADER_LEN,
-    RECORD_FRAME_MAGIC, SharedUnitEnvelope, SharedUnitEnvelopeBody, build_shared_envelope,
-    decode_record_frame, encode_record_frame, validate_record_key, validate_record_payload,
+    DEFAULT_MAX_BLOB_BYTES, DOMAIN_RECORD_ATTESTATION, DOMAIN_SHARED_ATTESTATION,
+    DOMAIN_SHARED_ENVELOPE, MAX_BATCH_KEYS, MAX_RECORD_BYTES, MAX_SHARED_CANDIDATES,
+    MAX_SHARED_ENVELOPE_BYTES, MAX_TREE_BYTES, RECORD_FRAME_HEADER_LEN, RECORD_FRAME_MAGIC,
+    RemoteAttestation, SharedUnitEnvelope, SharedUnitEnvelopeBody, attach_record_attestation,
+    build_shared_envelope, decode_record_frame, encode_record_frame, record_attestation_payload,
+    shared_attestation_payload, strip_record_attestation, validate_record_key,
+    validate_record_payload, verify_record_attestation, verify_shared_attestation,
     verify_shared_envelope,
 };
 pub use http::HttpTransport;

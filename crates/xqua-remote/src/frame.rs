@@ -14,6 +14,12 @@ use crate::SharedKind;
 /// Domain tag for canonical shared unit envelope digests.
 pub const DOMAIN_SHARED_ENVELOPE: &str = "xqua/shared-envelope/v1";
 
+/// Domain tag for Ed25519 signatures over shared unit envelopes.
+pub const DOMAIN_SHARED_ATTESTATION: &str = "xqua/remote-shared-attestation/v1";
+
+/// Domain tag for Ed25519 signatures over action/test records.
+pub const DOMAIN_RECORD_ATTESTATION: &str = "xqua/remote-record-attestation/v1";
+
 /// 4-byte magic prefix for self-verifying record frames on `file://` and `s3://`.
 pub const RECORD_FRAME_MAGIC: &[u8; 4] = b"XQR1";
 
@@ -52,6 +58,16 @@ pub struct SharedUnitEnvelopeBody {
     pub blobs: Vec<String>,
 }
 
+/// Detached Ed25519 producer attestation over a remote record or shared envelope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteAttestation {
+    /// 16 lowercase hex key id (`pubkey_id(public)`).
+    pub key_id: String,
+    /// 128 lowercase hex Ed25519 signature.
+    pub signature: String,
+}
+
 /// Self-verifying shared build unit envelope exchanged over remote CAS transports.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,6 +81,8 @@ pub struct SharedUnitEnvelope {
     pub out_dir_tree: String,
     pub blobs: Vec<String>,
     pub digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<RemoteAttestation>,
 }
 
 /// Validate a non-zero 64-lowercase-hex action key and decode it to 32 bytes.
@@ -214,6 +232,7 @@ pub fn build_shared_envelope(
         out_dir_tree: body.out_dir_tree,
         blobs: body.blobs,
         digest,
+        attestation: None,
     })
 }
 
@@ -388,4 +407,266 @@ fn check_file_ref_blob(
         ));
     }
     Ok(())
+}
+
+/// Canonical signing payload for a [`SharedUnitEnvelope`].
+pub fn shared_attestation_payload(env: &SharedUnitEnvelope) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        DOMAIN_SHARED_ATTESTATION.len()
+            + 1
+            + env.kind.as_str().len()
+            + 1
+            + env.pre.len()
+            + 1
+            + env.key.len()
+            + 1
+            + env.digest.len(),
+    );
+    out.extend_from_slice(DOMAIN_SHARED_ATTESTATION.as_bytes());
+    out.push(0);
+    out.extend_from_slice(env.kind.as_str().as_bytes());
+    out.push(0);
+    out.extend_from_slice(env.pre.as_bytes());
+    out.push(0);
+    out.extend_from_slice(env.key.as_bytes());
+    out.push(0);
+    out.extend_from_slice(env.digest.as_bytes());
+    out
+}
+
+/// Canonical signing payload for a remote record keyed by `key` over `canonical_body`.
+pub fn record_attestation_payload(key: &str, canonical_body: &[u8]) -> Result<Vec<u8>> {
+    let _ = validate_record_key(key)?;
+    let mut out = Vec::with_capacity(
+        DOMAIN_RECORD_ATTESTATION.len() + 1 + key.len() + 1 + canonical_body.len(),
+    );
+    out.extend_from_slice(DOMAIN_RECORD_ATTESTATION.as_bytes());
+    out.push(0);
+    out.extend_from_slice(key.as_bytes());
+    out.push(0);
+    out.extend_from_slice(canonical_body);
+    Ok(out)
+}
+
+fn verify_ed25519_attestation(
+    att: &RemoteAttestation,
+    payload: &[u8],
+    trusted_keys: &[(String, [u8; 32])],
+    subject: &str,
+) -> Result<()> {
+    let Some((_, pub32)) = trusted_keys.iter().find(|(id, _)| id == &att.key_id) else {
+        return Err(Error::operational(
+            "remote.attestation_untrusted",
+            format!("{subject} signed by untrusted key {}", att.key_id),
+        ));
+    };
+    let sig_bytes = hex::decode(&att.signature).map_err(|_| {
+        Error::operational(
+            "remote.attestation_invalid",
+            format!("{subject} attestation signature is not valid hex"),
+        )
+    })?;
+    if sig_bytes.len() != 64 || att.signature != att.signature.to_ascii_lowercase() {
+        return Err(Error::operational(
+            "remote.attestation_invalid",
+            format!("{subject} attestation signature must be 128 lowercase hex characters"),
+        ));
+    }
+    let pk = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, pub32);
+    pk.verify(payload, &sig_bytes).map_err(|_| {
+        Error::operational(
+            "remote.attestation_invalid",
+            format!("{subject} attestation signature failed Ed25519 verification"),
+        )
+    })
+}
+
+/// Verify a [`SharedUnitEnvelope`]'s producer attestation against `trusted_keys`.
+pub fn verify_shared_attestation(
+    env: &SharedUnitEnvelope,
+    trusted_keys: &[(String, [u8; 32])],
+) -> Result<()> {
+    let Some(att) = env.attestation.as_ref() else {
+        return Err(Error::operational(
+            "remote.attestation_missing",
+            format!(
+                "shared envelope {} {} is missing required attestation",
+                env.kind.as_str(),
+                env.key
+            ),
+        ));
+    };
+    let payload = shared_attestation_payload(env);
+    verify_ed25519_attestation(att, &payload, trusted_keys, "shared envelope")
+}
+
+/// Return canonical record JSON bytes with any `"attestation"` field removed.
+pub fn strip_record_attestation(payload: &[u8]) -> Result<Vec<u8>> {
+    let mut val: serde_json::Value = serde_json::from_slice(payload).map_err(|e| {
+        Error::invariant("remote.corrupt", format!("record payload is not JSON: {e}"))
+    })?;
+    let Some(obj) = val.as_object_mut() else {
+        return Err(Error::invariant(
+            "remote.corrupt",
+            "record payload must be a JSON object",
+        ));
+    };
+    if obj.remove("attestation").is_none() {
+        return Ok(payload.to_vec());
+    }
+    canonical_json(&val)
+}
+
+/// Attach a [`RemoteAttestation`] to a canonical record JSON payload.
+pub fn attach_record_attestation(
+    key: &str,
+    payload: &[u8],
+    att: &RemoteAttestation,
+) -> Result<Vec<u8>> {
+    let _ = validate_record_key(key)?;
+    let mut val: serde_json::Value = serde_json::from_slice(payload).map_err(|e| {
+        Error::invariant("remote.corrupt", format!("record payload is not JSON: {e}"))
+    })?;
+    let Some(obj) = val.as_object_mut() else {
+        return Err(Error::invariant(
+            "remote.corrupt",
+            "record payload must be a JSON object",
+        ));
+    };
+    let att_val = serde_json::to_value(att)
+        .map_err(|e| Error::invariant("remote.corrupt", format!("attestation encode: {e}")))?;
+    obj.insert("attestation".to_string(), att_val);
+    canonical_json(&val)
+}
+
+/// Verify a record's `"attestation"` field against `trusted_keys` and return
+/// the stripped canonical record JSON bytes.
+pub fn verify_record_attestation(
+    key: &str,
+    payload: &[u8],
+    trusted_keys: &[(String, [u8; 32])],
+) -> Result<Vec<u8>> {
+    let _ = validate_record_key(key)?;
+    let mut val: serde_json::Value = serde_json::from_slice(payload).map_err(|e| {
+        Error::invariant("remote.corrupt", format!("record payload is not JSON: {e}"))
+    })?;
+    let Some(obj) = val.as_object_mut() else {
+        return Err(Error::invariant(
+            "remote.corrupt",
+            "record payload must be a JSON object",
+        ));
+    };
+    let Some(att_val) = obj.remove("attestation") else {
+        return Err(Error::operational(
+            "remote.attestation_missing",
+            format!("record {key} is missing required attestation"),
+        ));
+    };
+    let att: RemoteAttestation = serde_json::from_value(att_val).map_err(|e| {
+        Error::operational(
+            "remote.attestation_invalid",
+            format!("record {key} attestation is malformed: {e}"),
+        )
+    })?;
+    let stripped = canonical_json(&val)?;
+    let sign_bytes = record_attestation_payload(key, &stripped)?;
+    verify_ed25519_attestation(&att, &sign_bytes, trusted_keys, "record")?;
+    Ok(stripped)
+}
+
+#[cfg(test)]
+mod attestation_tests {
+    use ring::{
+        rand::SystemRandom,
+        signature::{Ed25519KeyPair, KeyPair},
+    };
+    use xqua_cas::hash::pubkey_id;
+
+    use super::*;
+
+    fn gen_key() -> (Ed25519KeyPair, String, [u8; 32]) {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("pkcs8");
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("pair");
+        let pub32: [u8; 32] = pair.public_key().as_ref().try_into().expect("32 bytes");
+        let id = pubkey_id(&pub32);
+        (pair, id, pub32)
+    }
+
+    #[test]
+    fn test_shared_and_record_attestation_roundtrip_and_refusals() {
+        let (trusted_pair, trusted_id, trusted_pub) = gen_key();
+        let (other_pair, other_id, _) = gen_key();
+        let trusted = vec![(trusted_id.clone(), trusted_pub)];
+
+        let pre = "a".repeat(64);
+        let key = "b".repeat(64);
+        let mut env = build_shared_envelope(
+            SharedKind::Compile,
+            pre,
+            key.clone(),
+            serde_json::json!({"pre": "a".repeat(64), "key": "b".repeat(64)}),
+            String::new(),
+            Vec::new(),
+        )
+        .expect("build env");
+
+        assert_eq!(
+            verify_shared_attestation(&env, &trusted).unwrap_err().code,
+            "remote.attestation_missing"
+        );
+        let msg = shared_attestation_payload(&env);
+        env.attestation = Some(RemoteAttestation {
+            key_id: other_id.clone(),
+            signature: hex_encode(other_pair.sign(&msg).as_ref()),
+        });
+        assert_eq!(
+            verify_shared_attestation(&env, &trusted).unwrap_err().code,
+            "remote.attestation_untrusted"
+        );
+        env.attestation = Some(RemoteAttestation {
+            key_id: trusted_id.clone(),
+            signature: hex_encode(trusted_pair.sign(&msg).as_ref()),
+        });
+        verify_shared_attestation(&env, &trusted).expect("valid shared attestation");
+        let mut tampered = env.clone();
+        tampered.digest = "c".repeat(64);
+        assert_eq!(
+            verify_shared_attestation(&tampered, &trusted)
+                .unwrap_err()
+                .code,
+            "remote.attestation_invalid"
+        );
+
+        let body = canonical_json(&serde_json::json!({"key": key, "exit": 0})).expect("canon");
+        assert_eq!(strip_record_attestation(&body).expect("strip noop"), body);
+        assert_eq!(
+            verify_record_attestation(&key, &body, &trusted)
+                .unwrap_err()
+                .code,
+            "remote.attestation_missing"
+        );
+        let rec_msg = record_attestation_payload(&key, &body).expect("rec msg");
+        let att = RemoteAttestation {
+            key_id: trusted_id,
+            signature: hex_encode(trusted_pair.sign(&rec_msg).as_ref()),
+        };
+        let signed = attach_record_attestation(&key, &body, &att).expect("attach");
+        let verified = verify_record_attestation(&key, &signed, &trusted).expect("verify record");
+        assert_eq!(verified, body);
+        assert_eq!(strip_record_attestation(&signed).expect("strip"), body);
+
+        let bad_body = attach_record_attestation(
+            &key,
+            &canonical_json(&serde_json::json!({"key": key, "exit": 1})).expect("canon"),
+            &att,
+        )
+        .expect("attach tampered");
+        assert_eq!(
+            verify_record_attestation(&key, &bad_body, &trusted)
+                .unwrap_err()
+                .code,
+            "remote.attestation_invalid"
+        );
+    }
 }

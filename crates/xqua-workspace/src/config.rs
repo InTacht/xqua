@@ -942,7 +942,17 @@ fn parse_remote(item: Option<&Item>) -> Result<RemoteWorkspaceConfig> {
             ));
         }
     }
-    check_keys(table, &["url", "mode", "token_env"], "remote")?;
+    check_keys(
+        table,
+        &[
+            "url",
+            "mode",
+            "token_env",
+            "require_attestation",
+            "trusted_keys",
+        ],
+        "remote",
+    )?;
 
     let url = match table.get("url") {
         None => None,
@@ -987,10 +997,24 @@ fn parse_remote(item: Option<&Item>) -> Result<RemoteWorkspaceConfig> {
         }
     };
 
+    let require_attestation = optional_bool(
+        table.get("require_attestation"),
+        "remote.require_attestation",
+    )?;
+    let trusted_keys = parse_trusted_keys(table.get("trusted_keys"), "remote.trusted_keys")?;
+    if require_attestation && trusted_keys.is_empty() {
+        return Err(Error::operational(
+            "workspace.remote_attestation_no_trusted_keys",
+            "[remote].require_attestation = true needs at least one [[remote.trusted_keys]] entry",
+        ));
+    }
+
     Ok(RemoteWorkspaceConfig {
         url,
         mode,
         token_env,
+        require_attestation,
+        trusted_keys,
     })
 }
 
@@ -1044,15 +1068,25 @@ fn parse_signing(item: Option<&Item>) -> Result<SigningPolicy> {
         .ok_or_else(|| invalid_schema("[gates.signing] must be a table"))?;
     check_keys(table, &["required", "trusted_keys"], "gates.signing")?;
     let required = optional_bool(table.get("required"), "gates.signing.required")?;
-    let tables = table_array(table.get("trusted_keys"), "[[gates.signing.trusted_keys]]")?;
+    let trusted_keys = parse_trusted_keys(table.get("trusted_keys"), "gates.signing.trusted_keys")?;
+    if required && trusted_keys.is_empty() {
+        return Err(Error::operational(
+            "workspace.signing_no_trusted_keys",
+            "[gates.signing].required = true needs at least one trusted_keys entry",
+        ));
+    }
+    Ok(SigningPolicy {
+        required,
+        trusted_keys,
+    })
+}
+
+fn parse_trusted_keys(item: Option<&Item>, table_name: &str) -> Result<Vec<TrustedKey>> {
+    let tables = table_array(item, &format!("[[{table_name}]]"))?;
     let mut seen_ids = BTreeSet::new();
     let mut trusted_keys = Vec::with_capacity(tables.len());
     for entry in tables {
-        check_keys(
-            entry,
-            &["id", "public", "label"],
-            "gates.signing.trusted_keys",
-        )?;
+        check_keys(entry, &["id", "public", "label"], table_name)?;
         let id = entry
             .get("id")
             .and_then(Item::as_str)
@@ -1099,16 +1133,7 @@ fn parse_signing(item: Option<&Item>) -> Result<SigningPolicy> {
         }
         trusted_keys.push(TrustedKey { id, public, label });
     }
-    if required && trusted_keys.is_empty() {
-        return Err(Error::operational(
-            "workspace.signing_no_trusted_keys",
-            "[gates.signing].required = true needs at least one trusted_keys entry",
-        ));
-    }
-    Ok(SigningPolicy {
-        required,
-        trusted_keys,
-    })
+    Ok(trusted_keys)
 }
 
 fn parse_scope(item: Option<&Item>) -> Result<ScopePolicy> {
@@ -3222,6 +3247,8 @@ mod tests {
                     url: Some("https://cache.example.com/ci".to_string()),
                     mode: Some(expected),
                     token_env: Some("CI_REMOTE_TOKEN".to_string()),
+                    require_attestation: false,
+                    trusted_keys: Vec::new(),
                 }
             );
         }
@@ -3238,6 +3265,29 @@ mod tests {
         );
         assert_eq!(inline.remote.mode, Some(RemoteMode::ReadOnly));
         assert_eq!(inline.remote.token_env.as_deref(), Some("_TOK"));
+
+        let err = parse(&with_tasks(
+            "[remote]\nurl = \"https://cache.example.com\"\nrequire_attestation = true\n",
+        ))
+        .expect_err("require_attestation without trusted_keys");
+        assert_eq!(err.code, "workspace.remote_attestation_no_trusted_keys");
+
+        let pub_a = {
+            let bytes = [7u8; 32];
+            (
+                xqua_cas::hash::pubkey_id(&bytes),
+                xqua_cas::hash::hex_encode(&bytes),
+            )
+        };
+        let attested = parse(&with_tasks(&format!(
+            "[remote]\nurl = \"https://cache.example.com\"\nrequire_attestation = true\n\
+             [[remote.trusted_keys]]\nid = \"{}\"\npublic = \"{}\"\nlabel = \"seed\"\n",
+            pub_a.0, pub_a.1
+        )))
+        .expect("valid remote attestation config");
+        assert!(attested.remote.require_attestation);
+        assert_eq!(attested.remote.trusted_keys.len(), 1);
+        assert_eq!(attested.remote.trusted_keys[0].id, pub_a.0);
 
         for allowed_url in [
             "file:///var/cache/xqua",

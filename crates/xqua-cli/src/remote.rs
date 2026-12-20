@@ -21,8 +21,8 @@ use xqua_build::{
 use xqua_cas::{
     BlobKey, Cas, TreeHash, canonical_json,
     hash::{
-        DOMAIN_BLOB, DOMAIN_BRIDGE_WS, DOMAIN_TREE, hash, hash_bytes, hex_encode, hex_trunc,
-        is_hex64,
+        DOMAIN_BLOB, DOMAIN_BRIDGE_WS, DOMAIN_TREE, hash, hash_bytes, hex_decode_32, hex_encode,
+        hex_trunc, is_hex64,
     },
     validate_tree_entry_path, validate_tree_manifest,
 };
@@ -33,12 +33,16 @@ use xqua_engine::{
 use xqua_git::Git;
 use xqua_home::{Config, Home, RemoteMode};
 use xqua_os::{Error, FileMode, Host, Result, atomic_write, atomic_write_mode};
+use xqua_record::KeyStore;
 use xqua_remote::{
     ClientConfig, DEFAULT_EXEC_TIMEOUT_SECS, ExecReadPatchMode, ExecRequest, ExecSandboxMode,
     MAX_BATCH_KEYS, MAX_EXEC_ARGV, MAX_EXEC_ARGV_BYTES, MAX_EXEC_ENV_BYTES, MAX_EXEC_ENV_VARS,
-    MAX_EXEC_OUTPUTS, MAX_EXEC_WORKSPACE_FILES, ObjectKind, ObjectRef, RedactedSecret, RemoteCas,
-    RemoteUrl, SharedKind, SharedUnitEnvelope, open_http, parse_url, validate_exec_env_pair,
-    validate_record_key, validate_record_payload, verify_shared_envelope,
+    MAX_EXEC_OUTPUTS, MAX_EXEC_WORKSPACE_FILES, ObjectKind, ObjectRef, RedactedSecret,
+    RemoteAttestation, RemoteCas, RemoteUrl, SharedKind, SharedUnitEnvelope,
+    attach_record_attestation, open_http, parse_url, record_attestation_payload,
+    shared_attestation_payload, strip_record_attestation, validate_exec_env_pair,
+    validate_record_key, validate_record_payload, verify_record_attestation,
+    verify_shared_attestation, verify_shared_envelope,
 };
 use xqua_workspace::{RemoteWorkspaceConfig, Workspaces};
 
@@ -160,6 +164,9 @@ pub enum RemoteCmd {
         /// Push all local exited-0 action records and portable shared units.
         #[arg(long)]
         all: bool,
+        /// Ed25519 local key id (16 lowercase hex) used to sign pushed records and shared units.
+        #[arg(long = "sign-key", value_name = "KEY_ID")]
+        sign_key: Option<String>,
         /// Print the JSON envelope.
         #[arg(long)]
         json: bool,
@@ -281,6 +288,8 @@ pub struct ResolvedRemote {
     pub retries: u32,
     pub max_blob_bytes: u64,
     pub max_concurrency: u32,
+    pub require_attestation: bool,
+    pub trusted_keys: Vec<(String, [u8; 32])>,
     pub client_config: ClientConfig,
 }
 
@@ -393,6 +402,7 @@ pub fn resolve_remote(
     };
 
     let env_require = parse_env_bool("XQUA_REMOTE_REQUIRE");
+    let env_require_att = parse_env_bool("XQUA_REMOTE_REQUIRE_ATTESTATION");
     let allow_insecure_http = parse_env_bool("XQUA_REMOTE_ALLOW_INSECURE_HTTP")
         .unwrap_or(config.remote_allow_insecure_http);
     let s3_path_style = parse_env_bool("XQUA_S3_PATH_STYLE").unwrap_or(config.remote_s3_path_style);
@@ -473,6 +483,33 @@ pub fn resolve_remote(
         ssh_bin: env_nonempty("XQUA_SSH_BIN").map(PathBuf::from),
     };
 
+    let trusted_keys = ws_remote
+        .as_ref()
+        .map(|w| {
+            w.trusted_keys
+                .iter()
+                .map(|tk| {
+                    let pub32 = hex_decode_32(&tk.public).map_err(|_| {
+                        Error::invariant(
+                            "remote.attestation_invalid",
+                            format!("trusted remote key {} public hex is invalid", tk.id),
+                        )
+                    })?;
+                    Ok((tk.id.clone(), pub32))
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let require_attestation = env_require_att
+        .unwrap_or_else(|| ws_remote.as_ref().is_some_and(|w| w.require_attestation));
+    if require_attestation && trusted_keys.is_empty() && !flags.no_remote {
+        return Err(Error::operational(
+            "remote.attestation_no_trusted_keys",
+            "remote attestation is required but no [[remote.trusted_keys]] are configured in xqua.toml",
+        ));
+    }
+
     Ok(ResolvedRemote {
         parsed_url,
         mode,
@@ -485,6 +522,8 @@ pub fn resolve_remote(
         retries: config.remote_retries,
         max_blob_bytes: config.remote_max_blob_bytes,
         max_concurrency,
+        require_attestation,
+        trusted_keys,
         client_config,
     })
 }
@@ -494,6 +533,8 @@ pub struct CliRemoteAdapter {
     client: Arc<dyn RemoteCas>,
     mode: RemoteMode,
     require: bool,
+    require_attestation: bool,
+    trusted_keys: Vec<(String, [u8; 32])>,
     missing_token_env: Option<String>,
     hits: AtomicUsize,
     pushes: AtomicUsize,
@@ -516,6 +557,8 @@ impl CliRemoteAdapter {
             client,
             mode: resolved.mode,
             require: resolved.require,
+            require_attestation: resolved.require_attestation,
+            trusted_keys: resolved.trusted_keys.clone(),
             missing_token_env: resolved.missing_token_env.clone(),
             hits: AtomicUsize::new(0),
             pushes: AtomicUsize::new(0),
@@ -650,7 +693,15 @@ impl RemoteActionStore for CliRemoteAdapter {
 
     fn get_record(&self, key: &str) -> Result<Option<Vec<u8>>> {
         self.check_token_env()?;
-        self.client.get_record(key)
+        let Some(payload) = self.client.get_record(key)? else {
+            return Ok(None);
+        };
+        let normalized = if self.require_attestation {
+            verify_record_attestation(key, &payload, &self.trusted_keys)?
+        } else {
+            strip_record_attestation(&payload)?
+        };
+        Ok(Some(normalized))
     }
 
     fn put_record(&self, key: &str, payload: &[u8]) -> Result<()> {
@@ -763,6 +814,9 @@ impl RemoteSharedStore for CliRemoteAdapter {
         let Some(env) = self.client.get_shared(to_shared_kind(kind), pre, key)? else {
             return Ok(None);
         };
+        if self.require_attestation {
+            verify_shared_attestation(&env, &self.trusted_keys)?;
+        }
         Ok(Some(RemoteSharedEnvelope {
             v: env.v,
             kind: from_shared_kind(env.kind),
@@ -786,6 +840,7 @@ impl RemoteSharedStore for CliRemoteAdapter {
             out_dir_tree: envelope.out_dir_tree.clone(),
             blobs: envelope.blobs.clone(),
             digest: envelope.digest.clone(),
+            attestation: None,
         };
         self.client.put_shared(&wire)
     }
@@ -873,6 +928,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &RemoteArgs) -> Result<RemoteResu
             blob,
             shared,
             all,
+            sign_key,
             ..
         } => run_push(
             home,
@@ -882,6 +938,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &RemoteArgs) -> Result<RemoteResu
             blob.as_deref(),
             *shared,
             *all,
+            sign_key.as_deref(),
         )
         .map(RemoteResult::Output),
         RemoteCmd::Pull {
@@ -1020,6 +1077,7 @@ struct PushStats {
     bytes_up: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_push(
     home: &Home,
     host: &Host<'_>,
@@ -1028,6 +1086,7 @@ fn run_push(
     blob: Option<&str>,
     shared: bool,
     all: bool,
+    sign_key: Option<&str>,
 ) -> Result<Output> {
     if !resolved.is_active() {
         return Err(Error::operational(
@@ -1047,6 +1106,9 @@ fn run_push(
             "specify at least one of --key, --blob, --shared, or --all",
         ));
     }
+    let env_sign_key = env_nonempty("XQUA_REMOTE_SIGN_KEY");
+    let effective_sign_key = sign_key.or(env_sign_key.as_deref());
+    let key_store = effective_sign_key.map(|_| KeyStore::new(home, host));
     let client = require_client(resolved)?;
     let cas = Cas::new(home, host);
     let mut stats = PushStats::default();
@@ -1080,24 +1142,41 @@ fn run_push(
             Err(err) => return Err(err),
         };
         let record = decode_cas_record(record_key, &bytes, "result.corrupt")?;
-        push_cas_record(&cas, client.as_ref(), &record, &mut stats)?;
+        push_cas_record(
+            &cas,
+            client.as_ref(),
+            &record,
+            &mut stats,
+            key_store.as_ref().zip(effective_sign_key),
+        )?;
     }
 
     if all {
         for rec in list_exited_zero_records(home, host, &cas)? {
-            push_cas_record(&cas, client.as_ref(), &rec, &mut stats)?;
+            push_cas_record(
+                &cas,
+                client.as_ref(),
+                &rec,
+                &mut stats,
+                key_store.as_ref().zip(effective_sign_key),
+            )?;
         }
     }
 
     if shared || all {
         let items = list_entries_for_push(home)?;
         for item in items {
-            push_shared_item(client.as_ref(), item, &mut stats)?;
+            push_shared_item(
+                client.as_ref(),
+                item,
+                &mut stats,
+                key_store.as_ref().zip(effective_sign_key),
+            )?;
         }
     }
 
     let url = client.sanitized_url();
-    let data = json!({
+    let mut data = json!({
         "url": url,
         "blobs_pushed": stats.blobs_pushed,
         "trees_pushed": stats.trees_pushed,
@@ -1107,6 +1186,11 @@ fn run_push(
         "skipped_existing": stats.skipped_existing,
         "bytes_up": stats.bytes_up,
     });
+    if let Some(kid) = effective_sign_key
+        && let Some(map) = data.as_object_mut()
+    {
+        map.insert("signed_by".to_string(), json!(kid));
+    }
     let human = format!(
         "pushed url={} blobs={} trees={} records={} shared={} skipped={} bytes={}",
         url,
@@ -1154,10 +1238,11 @@ fn push_cas_record(
     client: &dyn RemoteCas,
     record: &CasRecord,
     stats: &mut PushStats,
+    signer: Option<(&KeyStore<'_>, &str)>,
 ) -> Result<()> {
     match record {
-        CasRecord::Action(action) => push_action_record(cas, client, action, stats),
-        CasRecord::Test(test) => push_test_result_record(cas, client, test, stats),
+        CasRecord::Action(action) => push_action_record(cas, client, action, stats, signer),
+        CasRecord::Test(test) => push_test_result_record(cas, client, test, stats, signer),
     }
 }
 
@@ -1166,6 +1251,7 @@ fn push_test_result_record(
     client: &dyn RemoteCas,
     record: &TestResultRecord,
     stats: &mut PushStats,
+    signer: Option<(&KeyStore<'_>, &str)>,
 ) -> Result<()> {
     record.validate(&record.key, "result.corrupt")?;
     if record.replay_scope != "portable" {
@@ -1223,7 +1309,19 @@ fn push_test_result_record(
         key: record.key.clone(),
     };
     if missing_set.contains(&rec_obj) {
-        let payload = canonical_json(record)?;
+        let mut payload = canonical_json(record)?;
+        if let Some((ks, key_id)) = signer {
+            let msg = record_attestation_payload(&record.key, &payload)?;
+            let signature = ks.sign_payload(key_id, &msg)?;
+            payload = attach_record_attestation(
+                &record.key,
+                &payload,
+                &RemoteAttestation {
+                    key_id: key_id.to_string(),
+                    signature,
+                },
+            )?;
+        }
         client.put_record(&record.key, &payload)?;
         stats.records_pushed += 1;
         stats.test_records_pushed = stats.test_records_pushed.saturating_add(1);
@@ -1237,6 +1335,7 @@ fn push_action_record(
     client: &dyn RemoteCas,
     record: &ResultRecord,
     stats: &mut PushStats,
+    signer: Option<(&KeyStore<'_>, &str)>,
 ) -> Result<()> {
     if !matches!(record.outcome, ProcessOutcome::Exited { exit: 0 }) {
         return Err(Error::operational(
@@ -1323,7 +1422,19 @@ fn push_action_record(
         key: record.key.clone(),
     };
     if missing_set.contains(&rec_obj) {
-        let payload = canonical_json(record)?;
+        let mut payload = canonical_json(record)?;
+        if let Some((ks, key_id)) = signer {
+            let msg = record_attestation_payload(&record.key, &payload)?;
+            let signature = ks.sign_payload(key_id, &msg)?;
+            payload = attach_record_attestation(
+                &record.key,
+                &payload,
+                &RemoteAttestation {
+                    key_id: key_id.to_string(),
+                    signature,
+                },
+            )?;
+        }
         client.put_record(&record.key, &payload)?;
         stats.records_pushed += 1;
         stats.bytes_up = stats.bytes_up.saturating_add(payload.len() as u64);
@@ -1335,6 +1446,7 @@ fn push_shared_item(
     client: &dyn RemoteCas,
     item: xqua_engine::SharedPushItem,
     stats: &mut PushStats,
+    signer: Option<(&KeyStore<'_>, &str)>,
 ) -> Result<()> {
     let mut refs: Vec<ObjectRef> = item
         .blobs
@@ -1382,7 +1494,7 @@ fn push_shared_item(
         }
     }
 
-    let wire = SharedUnitEnvelope {
+    let mut wire = SharedUnitEnvelope {
         v: item.envelope.v,
         kind: to_shared_kind(item.envelope.kind),
         pre: item.envelope.pre,
@@ -1391,7 +1503,16 @@ fn push_shared_item(
         out_dir_tree: item.envelope.out_dir_tree,
         blobs: item.envelope.blobs,
         digest: item.envelope.digest,
+        attestation: None,
     };
+    if let Some((ks, key_id)) = signer {
+        let msg = shared_attestation_payload(&wire);
+        let signature = ks.sign_payload(key_id, &msg)?;
+        wire.attestation = Some(RemoteAttestation {
+            key_id: key_id.to_string(),
+            signature,
+        });
+    }
     let env_bytes = serde_json::to_vec(&wire)
         .map(|v| v.len() as u64)
         .unwrap_or(0);
@@ -1503,14 +1624,19 @@ fn run_pull(
 
     if let Some(record_key) = key {
         let _ = validate_record_key(record_key)?;
-        let payload = client.get_record(record_key)?.ok_or_else(|| {
+        let raw_payload = client.get_record(record_key)?.ok_or_else(|| {
             Error::operational(
                 "remote.not_found",
                 format!("remote record {record_key} not found"),
             )
         })?;
-        let _ = validate_record_payload(record_key, &payload, None)?;
-        let mut bytes_down = payload.len() as u64;
+        let _ = validate_record_payload(record_key, &raw_payload, None)?;
+        let payload = if resolved.require_attestation {
+            verify_record_attestation(record_key, &raw_payload, &resolved.trusted_keys)?
+        } else {
+            strip_record_attestation(&raw_payload)?
+        };
+        let mut bytes_down = raw_payload.len() as u64;
         let decoded = decode_cas_record(record_key, &payload, "remote.corrupt")?;
         let mut blobs_to_commit: Vec<Vec<u8>> = Vec::new();
         let mut tree_to_commit: Option<Vec<u8>> = None;
@@ -1690,6 +1816,9 @@ fn run_pull(
             )
         })?;
         verify_shared_envelope(&env, kind, pre, &target_key)?;
+        if resolved.require_attestation {
+            verify_shared_attestation(&env, &resolved.trusted_keys)?;
+        }
         let mut bytes_down = serde_json::to_vec(&env)
             .map(|v| v.len() as u64)
             .unwrap_or(0);
