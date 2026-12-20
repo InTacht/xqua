@@ -475,7 +475,7 @@ pub fn prepare_js(
     let lock_path = detected.js_lock.as_deref().ok_or_else(|| {
         Error::operational(
             "js.lock_invalid",
-            "package-lock.json, pnpm-lock.yaml, or bun.lock is required to materialize node_modules",
+            "package-lock.json, pnpm-lock.yaml, bun.lock, yarn.lock, or deno.lock is required to materialize node_modules",
         )
     })?;
     let lock_bytes = host

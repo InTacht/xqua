@@ -886,7 +886,9 @@ fn discover_for_fetch(
                 discover_workspace(host, &abs, None, None)
             } else if matches!(
                 abs.file_name().and_then(|s| s.to_str()),
-                Some("package-lock.json" | "pnpm-lock.yaml" | "bun.lock")
+                Some(
+                    "package-lock.json" | "pnpm-lock.yaml" | "bun.lock" | "yarn.lock" | "deno.lock"
+                )
             ) {
                 let parent = abs.parent().unwrap_or(&cwd);
                 discover_workspace(host, parent, None, None)

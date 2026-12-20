@@ -8,6 +8,7 @@
 //! simulation dependencies are permitted here.
 
 pub mod bun_lock;
+mod deno_lock;
 pub mod detect;
 pub mod ids;
 pub mod lock;
@@ -16,6 +17,7 @@ pub mod pnpm_lock;
 pub mod syntax;
 pub mod toolchain;
 pub mod tsconfig;
+mod yarn_lock;
 
 pub use detect::{
     DetectedWorkspace, EcosystemFilter, EcosystemKind, JsLockKind, check_js_lock_supported,
