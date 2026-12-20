@@ -427,3 +427,118 @@ fn test_init_coexists_with_loops_and_handles_generic_non_rust_dir() {
     assert!(ws_generic.join("xqua.toml").is_file());
     assert!(ws_generic.join(".mcp.json").is_file());
 }
+
+#[test]
+fn test_init_detects_pnpm_and_bun_lockfiles_and_package_manager() {
+    let dir = scratch("init-js-pm");
+    let home = dir.join("home");
+    prepare_home(&home);
+
+    // 1. pnpm-lock.yaml sets js_lock + js_package_manager = "pnpm" and protects lockfile.
+    let ws_pnpm = dir.join("ws-pnpm");
+    fs::create_dir_all(&ws_pnpm).unwrap();
+    fs::write(
+        ws_pnpm.join("package.json"),
+        "{\"name\":\"pnpm-app\",\"private\":true}\n",
+    )
+    .unwrap();
+    fs::write(ws_pnpm.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+    let out_pnpm = run_xqua(&home, &ws_pnpm, &["init", "--no-index", "--json"]);
+    assert_eq!(out_pnpm.status.code(), Some(0));
+    let doc_pnpm = json_out(&out_pnpm);
+    assert_eq!(doc_pnpm["data"]["stack"]["js_package"], true);
+    assert_eq!(doc_pnpm["data"]["stack"]["js_lock"], true);
+    assert_eq!(doc_pnpm["data"]["stack"]["js_package_manager"], "pnpm");
+    let pnpm_toml = fs::read_to_string(ws_pnpm.join("xqua.toml")).unwrap();
+    assert!(pnpm_toml.contains("\"pnpm-lock.yaml\""));
+    assert!(pnpm_toml.contains("[js]\npackage_manager = \"pnpm\""));
+    let check_pnpm = run_xqua(
+        &home,
+        &ws_pnpm,
+        &["init", "--no-index", "--check", "--json"],
+    );
+    assert_eq!(check_pnpm.status.code(), Some(0));
+
+    // 2. Text bun.lock sets js_lock + js_package_manager = "bun" and protects lockfile.
+    let ws_bun = dir.join("ws-bun");
+    fs::create_dir_all(&ws_bun).unwrap();
+    fs::write(
+        ws_bun.join("package.json"),
+        "{\"name\":\"bun-app\",\"private\":true}\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_bun.join("bun.lock"),
+        "{\"lockfileVersion\":1,\"workspaces\":{},\"packages\":{}}\n",
+    )
+    .unwrap();
+    let out_bun = run_xqua(&home, &ws_bun, &["init", "--no-index", "--json"]);
+    assert_eq!(out_bun.status.code(), Some(0));
+    let doc_bun = json_out(&out_bun);
+    assert_eq!(doc_bun["data"]["stack"]["js_lock"], true);
+    assert_eq!(doc_bun["data"]["stack"]["js_package_manager"], "bun");
+    let bun_toml = fs::read_to_string(ws_bun.join("xqua.toml")).unwrap();
+    assert!(bun_toml.contains("\"bun.lock\""));
+    assert!(bun_toml.contains("[js]\npackage_manager = \"bun\""));
+    let check_bun = run_xqua(&home, &ws_bun, &["init", "--no-index", "--check", "--json"]);
+    assert_eq!(check_bun.status.code(), Some(0));
+
+    // 3. Precedence: package-lock.json wins over pnpm-lock.yaml.
+    let ws_both = dir.join("ws-both");
+    fs::create_dir_all(&ws_both).unwrap();
+    fs::write(
+        ws_both.join("package.json"),
+        "{\"name\":\"both-app\",\"private\":true}\n",
+    )
+    .unwrap();
+    fs::write(ws_both.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+    fs::write(
+        ws_both.join("package-lock.json"),
+        "{\"name\":\"both-app\",\"lockfileVersion\":3,\"packages\":{}}\n",
+    )
+    .unwrap();
+    let out_both = run_xqua(&home, &ws_both, &["init", "--no-index", "--json"]);
+    assert_eq!(out_both.status.code(), Some(0));
+    let doc_both = json_out(&out_both);
+    assert_eq!(doc_both["data"]["stack"]["js_lock"], true);
+    assert_eq!(doc_both["data"]["stack"]["js_package_manager"], "npm");
+    let both_toml = fs::read_to_string(ws_both.join("xqua.toml")).unwrap();
+    assert!(both_toml.contains("\"package-lock.json\""));
+    assert!(both_toml.contains("[js]\npackage_manager = \"npm\""));
+
+    // 4. Binary bun.lockb alone is not treated as a supported JS lockfile.
+    let ws_lockb = dir.join("ws-lockb");
+    fs::create_dir_all(&ws_lockb).unwrap();
+    fs::write(
+        ws_lockb.join("package.json"),
+        "{\"name\":\"lockb-app\",\"private\":true}\n",
+    )
+    .unwrap();
+    fs::write(ws_lockb.join("bun.lockb"), b"\x00\x01bun").unwrap();
+    let out_lockb = run_xqua(&home, &ws_lockb, &["init", "--no-index", "--json"]);
+    assert_eq!(out_lockb.status.code(), Some(0));
+    let doc_lockb = json_out(&out_lockb);
+    assert_eq!(doc_lockb["data"]["stack"]["js_lock"], false);
+    assert!(
+        doc_lockb["data"]["stack"]
+            .get("js_package_manager")
+            .is_none()
+    );
+
+    // 5. Lockless package.json packageManager field populates js_package_manager only.
+    let ws_pm_field = dir.join("ws-pm-field");
+    fs::create_dir_all(&ws_pm_field).unwrap();
+    fs::write(
+        ws_pm_field.join("package.json"),
+        "{\"name\":\"pm-field\",\"packageManager\":\"pnpm@9.12.0\"}\n",
+    )
+    .unwrap();
+    let out_pm = run_xqua(&home, &ws_pm_field, &["init", "--no-index", "--json"]);
+    assert_eq!(out_pm.status.code(), Some(0));
+    let doc_pm = json_out(&out_pm);
+    assert_eq!(doc_pm["data"]["stack"]["js_lock"], false);
+    assert_eq!(doc_pm["data"]["stack"]["js_package_manager"], "pnpm");
+    let pm_toml = fs::read_to_string(ws_pm_field.join("xqua.toml")).unwrap();
+    assert!(!pm_toml.contains("pnpm-lock.yaml"));
+    assert!(pm_toml.contains("[js]\npackage_manager = \"pnpm\""));
+}

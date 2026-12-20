@@ -22,6 +22,7 @@ use crate::events;
 const START_MARKER: &str = "<!-- xqua:start -->";
 const END_MARKER: &str = "<!-- xqua:end -->";
 const MAX_GENERATED_GUIDANCE_BYTES: usize = 2048;
+const MAX_PACKAGE_JSON_BYTES: u64 = 4 * 1024 * 1024;
 
 /// `xqua init` arguments.
 #[derive(Args, Debug)]
@@ -146,6 +147,8 @@ pub struct DetectedStack {
     pub js_package: bool,
     #[serde(default)]
     pub js_lock: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub js_package_manager: Option<String>,
     #[serde(default)]
     pub js_tsconfig: bool,
     #[serde(default)]
@@ -483,7 +486,21 @@ fn detect_stack(host: &Host<'_>, root: &Path) -> DetectedStack {
         matches!(host.fs.metadata(&root.join(".github/workflows")), Ok(m) if m.is_dir);
     let git_repo = host.fs.metadata(&root.join(".git")).is_ok();
     let js_package = host.fs.metadata(&root.join("package.json")).is_ok();
-    let js_lock = host.fs.metadata(&root.join("package-lock.json")).is_ok();
+    let (js_lock, js_package_manager) = if host.fs.metadata(&root.join("package-lock.json")).is_ok()
+    {
+        (true, Some("npm".to_string()))
+    } else if host.fs.metadata(&root.join("pnpm-lock.yaml")).is_ok() {
+        (true, Some("pnpm".to_string()))
+    } else if host.fs.metadata(&root.join("bun.lock")).is_ok() {
+        (true, Some("bun".to_string()))
+    } else {
+        let pm = if js_package {
+            detect_package_json_manager(host, &root.join("package.json"))
+        } else {
+            None
+        };
+        (false, pm)
+    };
     let js_tsconfig = host.fs.metadata(&root.join("tsconfig.json")).is_ok();
     let tsgo_locked = host
         .fs
@@ -507,6 +524,7 @@ fn detect_stack(host: &Host<'_>, root: &Path) -> DetectedStack {
         git_repo,
         js_package,
         js_lock,
+        js_package_manager,
         js_tsconfig,
         tsgo_locked,
         py_project,
@@ -514,6 +532,21 @@ fn detect_stack(host: &Host<'_>, root: &Path) -> DetectedStack {
         go_mod,
         go_work,
         go_sum,
+    }
+}
+
+fn detect_package_json_manager(host: &Host<'_>, path: &Path) -> Option<String> {
+    let meta = host.fs.metadata(path).ok()?;
+    if meta.len > MAX_PACKAGE_JSON_BYTES {
+        return None;
+    }
+    let bytes = host.fs.read(path).ok()?;
+    let doc: Value = serde_json::from_slice(&bytes).ok()?;
+    let raw = doc.get("packageManager")?.as_str()?;
+    let name = raw.split('@').next()?.trim().to_ascii_lowercase();
+    match name.as_str() {
+        "npm" | "pnpm" | "bun" => Some(name),
+        _ => None,
     }
 }
 
@@ -588,6 +621,14 @@ fn render_xqua_toml(name: &str, stack: &DetectedStack) -> String {
     if stack.rust_cargo {
         protected.push("\"Cargo.lock\"");
     }
+    if stack.js_lock {
+        match stack.js_package_manager.as_deref() {
+            Some("pnpm") => protected.push("\"pnpm-lock.yaml\""),
+            Some("bun") => protected.push("\"bun.lock\""),
+            Some("npm") | None => protected.push("\"package-lock.json\""),
+            Some(_) => {}
+        }
+    }
     protected.push("\"xqua.toml\"");
     if stack.github_workflows {
         protected.push("\".github/workflows/**\"");
@@ -638,6 +679,9 @@ fn render_xqua_toml(name: &str, stack: &DetectedStack) -> String {
         ));
     } else {
         out.push_str("required = []\n");
+    }
+    if let Some(pm) = stack.js_package_manager.as_deref() {
+        out.push_str(&format!("\n[js]\npackage_manager = \"{pm}\"\n"));
     }
     out
 }
@@ -1130,6 +1174,7 @@ mod tests {
                 git_repo: rust,
                 js_package: false,
                 js_lock: false,
+                js_package_manager: None,
                 js_tsconfig: false,
                 tsgo_locked: false,
                 py_project: false,
@@ -1175,6 +1220,24 @@ mod tests {
             let toml = render_xqua_toml("demo-ws", &stack);
             assert!(!toml.contains('\u{2014}'));
             parse_toml(&toml).expect("rendered xqua.toml must validate");
+        }
+        for (pm, lock_file) in [
+            ("npm", "package-lock.json"),
+            ("pnpm", "pnpm-lock.yaml"),
+            ("bun", "bun.lock"),
+        ] {
+            let stack = DetectedStack {
+                js_package: true,
+                js_lock: true,
+                js_package_manager: Some(pm.to_string()),
+                ..DetectedStack::default()
+            };
+            let toml = render_xqua_toml("js-ws", &stack);
+            assert!(!toml.contains('\u{2014}'));
+            assert!(toml.contains(&format!("\"{lock_file}\"")));
+            assert!(toml.contains(&format!("[js]\npackage_manager = \"{pm}\"")));
+            let parsed = parse_toml(&toml).expect("rendered js xqua.toml must validate");
+            assert_eq!(parsed.js.package_manager.as_deref(), Some(pm));
         }
     }
 
