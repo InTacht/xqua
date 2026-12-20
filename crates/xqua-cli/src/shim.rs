@@ -1056,7 +1056,7 @@ fn classify_cargo_argv(args: &[String]) -> Option<ShimTarget> {
             let mut i = 0;
             while i < rest.len() {
                 let tok = rest[i].as_str();
-                if tok == "--offline" {
+                if matches!(tok, "--offline" | "-w" | "--workspace") {
                     out.push(tok.to_string());
                     i += 1;
                 } else if tok == "--manifest-path" {
@@ -1091,7 +1091,7 @@ fn classify_cargo_argv(args: &[String]) -> Option<ShimTarget> {
             let mut i = 0;
             while i < rest.len() {
                 let tok = rest[i].as_str();
-                if tok == "--offline" {
+                if matches!(tok, "--offline" | "-w" | "--workspace") {
                     out.push(tok.to_string());
                     i += 1;
                 } else if matches!(tok, "--manifest-path" | "-p" | "--package" | "--precise") {
@@ -1436,6 +1436,16 @@ mod tests {
                 "xqua",
                 "lock",
                 "--generate",
+                "--offline"
+            ])))
+        );
+        assert_eq!(
+            classify_cargo_argv(&s(&["cargo", "update", "-w", "--offline"])),
+            Some(ShimTarget::Lock(s(&[
+                "xqua",
+                "lock",
+                "--update",
+                "-w",
                 "--offline"
             ])))
         );

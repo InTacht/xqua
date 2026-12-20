@@ -5,7 +5,7 @@
 //! exact bytes cargo wrote. Newly constructed sources render through cargo's
 //! two encoders: v3 uses the plain URL and v4 form-encodes the git reference.
 
-use std::{cmp::Ordering, fmt, path::Path};
+use std::{cmp::Ordering, collections::BTreeMap, fmt, path::Path};
 
 use semver::Version;
 use serde_json::{Value, json};
@@ -615,6 +615,78 @@ impl CargoLock {
         atomic_write_mode(host.fs, tmp_dir, path, rendered.as_bytes(), 0o644)
             .map_err(|e| Error::from_io("lock.write", e))?;
         Ok(true)
+    }
+
+    /// Refresh workspace path-package versions in place without touching the
+    /// sparse index or registry/git packages.
+    ///
+    /// Returns `lock.workspace_missing` if any member in `member_versions` is
+    /// absent as a path package (`source == None`).
+    pub fn refresh_workspace_versions(
+        &self,
+        member_versions: &BTreeMap<String, Version>,
+    ) -> Result<CargoLock> {
+        let mut changed: BTreeMap<String, (String, Version)> = BTreeMap::new();
+        for (name, new_ver) in member_versions {
+            let Some(pkg) = self
+                .packages
+                .iter()
+                .find(|p| p.source.is_none() && p.name == *name)
+            else {
+                return Err(Error::operational(
+                    "lock.workspace_missing",
+                    format!(
+                        "workspace member {name} is missing from Cargo.lock; run `xqua lock --update` for a full resolve"
+                    ),
+                ));
+            };
+            if pkg.version != *new_ver {
+                changed.insert(name.clone(), (pkg.version.to_string(), new_ver.clone()));
+            }
+        }
+
+        let mut updated = self.clone();
+        if changed.is_empty() {
+            return Ok(updated);
+        }
+
+        for pkg in &mut updated.packages {
+            if pkg.source.is_none()
+                && let Some((_, new_ver)) = changed.get(&pkg.name)
+            {
+                pkg.version = new_ver.clone();
+            }
+        }
+
+        let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for pkg in &updated.packages {
+            *name_counts.entry(pkg.name.clone()).or_insert(0) += 1;
+        }
+
+        let refresh_dep = |dep: &mut PackageId| {
+            if dep.source.is_some() {
+                return;
+            }
+            let Some((old_ver, new_ver)) = changed.get(&dep.name) else {
+                return;
+            };
+            if dep.version.as_deref() == Some(old_ver.as_str())
+                || (dep.version.is_none() && name_counts.get(&dep.name).copied().unwrap_or(0) > 1)
+            {
+                dep.version = Some(new_ver.to_string());
+            }
+        };
+
+        for pkg in &mut updated.packages {
+            for dep in &mut pkg.dependencies {
+                refresh_dep(dep);
+            }
+            if let Some(replace) = pkg.replace.as_mut() {
+                refresh_dep(replace);
+            }
+        }
+
+        Ok(updated)
     }
 }
 

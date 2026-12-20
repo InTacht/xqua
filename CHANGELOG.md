@@ -10,10 +10,12 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 ### Added
 
 - `xqua-cli` and `xqua-workspace`: `xqua init` now detects `pnpm-lock.yaml` (`"pnpm"`), text `bun.lock` (`"bun"`), and `package.json` `packageManager` hints (`"npm"`, `"pnpm"`, `"bun"`) with `package-lock.json` > `pnpm-lock.yaml` > `bun.lock` precedence, records additive `js_package_manager` in `DetectedStack`, protects the detected lockfile in generated `xqua.toml`, and expands `[js].package_manager` to accept `"npm"`, `"pnpm"`, and `"bun"`.
+- `xqua-eco-rust` and `xqua-cli`: added `CargoLock::refresh_workspace_versions` and `xqua lock --update --workspace` (`-w`) to refresh workspace path-package versions and internal dependency references strictly offline without touching the sparse index or external registry/git packages, plus `cargo update -w`/`--workspace` shim routing.
 
 ### Changed
 
 - CI: same-repo portable macOS and the `aarch64-apple-darwin` release build run on Blacksmith `blacksmith-6vcpu-macos-26`. Fork pull requests and any checkout that is not `InTacht/xqua` stay on GitHub-hosted `macos-26`. Ubuntu and Windows stay on GitHub-hosted runners. The required check name remains `macos-26 (portable)`.
+- `scripts/release.sh`: migrated `bump`, `tag`, and native macOS `build_cli` from `cargo` to `xqua` (`xqua lock --update --workspace --offline`, `xqua metadata --locked --offline --format-version 1`, and `xqua build --release -p xqua-cli --target`). The local macOS cross-target `cargo zigbuild` helper remains the narrowed ceiling.
 
 ## [0.8.0] - 2026-12-17
 
