@@ -286,6 +286,12 @@ pub struct RemoteWorkspaceConfig {
     /// Optional environment variable name holding the bearer token.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_env: Option<String>,
+    /// Require Ed25519 producer attestations signed by `trusted_keys`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_attestation: bool,
+    /// Trusted Ed25519 producer public keys for remote cache attestations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_keys: Vec<TrustedKey>,
 }
 
 /// Fuzzing engine for a `[[prove.fuzz]]` target.

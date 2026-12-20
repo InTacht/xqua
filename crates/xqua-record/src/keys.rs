@@ -240,6 +240,15 @@ impl<'a> KeyStore<'a> {
         })
     }
 
+    /// Sign an arbitrary payload with the local Ed25519 key identified by
+    /// `key_id`, returning the 128-lowercase-hex signature.
+    pub fn sign_payload(&self, key_id: &str, payload: &[u8]) -> Result<String> {
+        let key_id = KeyId::parse(key_id)?;
+        self.check_existing_keys_dir(key_id.as_str())?;
+        let (pair, _, _) = self.load_key_pair(&key_id)?;
+        Ok(hex_encode(pair.sign(payload).as_ref()))
+    }
+
     /// Sign a gate approval payload with the local key identified by `key_id`.
     pub fn sign_approval(
         &self,
@@ -410,4 +419,44 @@ fn check_keys_dir(fs: &dyn Fs, keys_dir: &Path, io_code: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use ring::signature::{ED25519, UnparsedPublicKey};
+    use xqua_cas::hash::hex_decode_32;
+    use xqua_home::MapEnv;
+
+    use super::*;
+
+    #[test]
+    fn test_sign_payload_verifies_with_ed25519() {
+        let fs = xqua_os_sim::SimFs::new();
+        let clock = xqua_os_sim::SimClock::new();
+        let faults = xqua_os_sim::SimFaults::new();
+        let host = Host {
+            fs: &fs,
+            clock: &clock,
+            fp: &faults,
+        };
+        let env = MapEnv::new().with_var("XQUA_HOME", "/home/sim/.xqua");
+        let home = Home::resolve(&env, &host).expect("resolve home");
+        home.ensure(&host).expect("ensure home");
+
+        let store = KeyStore::new(&home, &host);
+        let meta = store.keygen().expect("keygen");
+        let payload = b"xqua/remote-record-attestation/v1\0test-payload";
+        let sig_hex = store.sign_payload(&meta.id, payload).expect("sign_payload");
+        assert_eq!(sig_hex.len(), 128);
+        assert_eq!(sig_hex, sig_hex.to_ascii_lowercase());
+
+        let sig_bytes: Vec<u8> = (0..sig_hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&sig_hex[i..i + 2], 16).expect("hex byte"))
+            .collect();
+        let pub32 = hex_decode_32(&meta.public).expect("pub32");
+        UnparsedPublicKey::new(&ED25519, &pub32)
+            .verify(payload, &sig_bytes)
+            .expect("ed25519 verify");
+    }
 }

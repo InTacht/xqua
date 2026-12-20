@@ -38,6 +38,8 @@ fn command(home: &Path, cwd: &Path) -> Command {
         .env_remove("XQUA_REMOTE_MODE")
         .env_remove("XQUA_REMOTE_TOKEN")
         .env_remove("XQUA_REMOTE_REQUIRE")
+        .env_remove("XQUA_REMOTE_REQUIRE_ATTESTATION")
+        .env_remove("XQUA_REMOTE_SIGN_KEY")
         .env_remove("XQUA_REMOTE_ALLOW_INSECURE_HTTP")
         .env_remove("XQUA_S3_ENDPOINT")
         .env_remove("XQUA_S3_PATH_STYLE")
@@ -1447,4 +1449,174 @@ fn remote_push_all_reports_test_records_pushed() {
     );
     assert_eq!(pull["data"]["kind"], "record");
     assert_eq!(pull["data"]["key"], key);
+}
+
+#[test]
+fn test_remote_attested_push_pull_and_untrusted_rejection() {
+    let dir = xqua_test_support::scratch("remote-attested");
+    let home_prod = dir.join("home-prod");
+    let home_strict = dir.join("home-strict");
+    let home_unpinned = dir.join("home-unpinned");
+    let remote_unsigned = dir.join("remote-unsigned");
+    let remote_untrusted = dir.join("remote-untrusted");
+    let remote_trusted = dir.join("remote-trusted");
+    let ws = dir.join("ws");
+    let ws_strict = dir.join("ws-strict");
+    for d in [
+        &home_prod,
+        &home_strict,
+        &home_unpinned,
+        &remote_unsigned,
+        &remote_untrusted,
+        &remote_trusted,
+        &ws,
+        &ws_strict,
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    for h in [&home_prod, &home_strict, &home_unpinned] {
+        write(
+            &h.join("config.toml"),
+            "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n",
+        );
+    }
+    write(
+        &ws.join("xqua.toml"),
+        "[workspace]\nschema = 1\nname = \"ws\"\nmembers = []\n",
+    );
+
+    let trusted_key = ok_json(
+        &xqua_env(&home_prod, &ws, &["key", "keygen", "--json"], &[]),
+        "generate trusted key",
+    );
+    let trusted_id = trusted_key["data"]["id"].as_str().unwrap().to_string();
+    let trusted_pub = trusted_key["data"]["public"].as_str().unwrap().to_string();
+
+    let untrusted_key = ok_json(
+        &xqua_env(&home_prod, &ws, &["key", "keygen", "--json"], &[]),
+        "generate untrusted key",
+    );
+    let untrusted_id = untrusted_key["data"]["id"].as_str().unwrap().to_string();
+
+    write(
+        &ws_strict.join("xqua.toml"),
+        &format!(
+            "[workspace]\nschema = 1\nname = \"ws\"\nmembers = []\n\n\
+             [remote]\nrequire_attestation = true\n\n\
+             [[remote.trusted_keys]]\nid = \"{trusted_id}\"\npublic = \"{trusted_pub}\"\nlabel = \"seed\"\n"
+        ),
+    );
+
+    let key = plant_portable_test_record(&home_prod);
+
+    // 1. Unsigned push -> strict consumer rejects with remote.attestation_missing.
+    let url_unsigned = file_url(&remote_unsigned);
+    let _ = ok_json(
+        &xqua_env(
+            &home_prod,
+            &ws,
+            &["remote", "push", "--all", "--json"],
+            &[
+                ("XQUA_REMOTE_URL", url_unsigned.as_str()),
+                ("XQUA_REMOTE_MODE", "read-write"),
+            ],
+        ),
+        "unsigned push",
+    );
+    let miss_out = xqua_env(
+        &home_strict,
+        &ws_strict,
+        &["remote", "pull", "--key", &key, "--json"],
+        &[
+            ("XQUA_REMOTE_URL", url_unsigned.as_str()),
+            ("XQUA_REMOTE_MODE", "read"),
+        ],
+    );
+    assert!(!miss_out.status.success());
+    assert_eq!(err_code(&miss_out), "remote.attestation_missing");
+
+    // 2. Untrusted signer -> strict consumer rejects with remote.attestation_untrusted.
+    let url_untrusted = file_url(&remote_untrusted);
+    let pushed_bad = ok_json(
+        &xqua_env(
+            &home_prod,
+            &ws,
+            &[
+                "remote",
+                "push",
+                "--all",
+                "--sign-key",
+                &untrusted_id,
+                "--json",
+            ],
+            &[
+                ("XQUA_REMOTE_URL", url_untrusted.as_str()),
+                ("XQUA_REMOTE_MODE", "read-write"),
+            ],
+        ),
+        "untrusted signed push",
+    );
+    assert_eq!(pushed_bad["data"]["signed_by"], untrusted_id);
+    let bad_pull = xqua_env(
+        &home_strict,
+        &ws_strict,
+        &["remote", "pull", "--key", &key, "--json"],
+        &[
+            ("XQUA_REMOTE_URL", url_untrusted.as_str()),
+            ("XQUA_REMOTE_MODE", "read"),
+        ],
+    );
+    assert!(!bad_pull.status.success());
+    assert_eq!(err_code(&bad_pull), "remote.attestation_untrusted");
+
+    // 3. Trusted signer -> both strict consumer and unpinned consumer succeed.
+    let url_trusted = file_url(&remote_trusted);
+    let pushed_ok = ok_json(
+        &xqua_env(
+            &home_prod,
+            &ws,
+            &[
+                "remote",
+                "push",
+                "--all",
+                "--sign-key",
+                &trusted_id,
+                "--json",
+            ],
+            &[
+                ("XQUA_REMOTE_URL", url_trusted.as_str()),
+                ("XQUA_REMOTE_MODE", "read-write"),
+            ],
+        ),
+        "trusted signed push",
+    );
+    assert_eq!(pushed_ok["data"]["signed_by"], trusted_id);
+
+    let strict_pull = ok_json(
+        &xqua_env(
+            &home_strict,
+            &ws_strict,
+            &["remote", "pull", "--key", &key, "--json"],
+            &[
+                ("XQUA_REMOTE_URL", url_trusted.as_str()),
+                ("XQUA_REMOTE_MODE", "read"),
+            ],
+        ),
+        "strict pull verified",
+    );
+    assert_eq!(strict_pull["data"]["key"], key);
+
+    let unpinned_pull = ok_json(
+        &xqua_env(
+            &home_unpinned,
+            &ws,
+            &["remote", "pull", "--key", &key, "--json"],
+            &[
+                ("XQUA_REMOTE_URL", url_trusted.as_str()),
+                ("XQUA_REMOTE_MODE", "read"),
+            ],
+        ),
+        "unpinned pull strips attestation",
+    );
+    assert_eq!(unpinned_pull["data"]["key"], key);
 }
