@@ -25,6 +25,7 @@ BUMP=${BUMP:-patch}
 DIST="$ROOT/dist/release"
 CARGO_TOML="$ROOT/Cargo.toml"
 CHANGELOG="$ROOT/CHANGELOG.md"
+XQUA="${XQUA:-xqua}"
 
 die() { printf "error: %b\n" "$*" >&2; exit 1; }
 
@@ -163,7 +164,7 @@ do_bump() {
     return
   fi
   write_version "$ver"
-  cargo update -w --offline --quiet
+  env -u RUSTC_WRAPPER -u RUSTC "$XQUA" lock --update --workspace --offline
   rc=0
   date_changelog "$ver" || rc=$?
   [[ $rc -le 1 ]] || die "could not date CHANGELOG.md for $ver"
@@ -181,8 +182,8 @@ do_tag() {
   if tag_taken "$ver"; then
     die "tag v$ver already exists"
   fi
-  cargo metadata --locked --offline --format-version 1 >/dev/null ||
-    die "Cargo.lock does not match Cargo.toml. Run cargo update -w --offline and commit it"
+  env -u RUSTC_WRAPPER -u RUSTC "$XQUA" metadata --locked --offline --format-version 1 >/dev/null ||
+    die "Cargo.lock does not match Cargo.toml. Run xqua lock --update --workspace --offline and commit it"
   if dry_run; then
     date_changelog "$ver" check || rc=$?
     case $rc in
@@ -269,7 +270,7 @@ build_cli() {
   if [[ "$triple" == *linux* || "$triple" == *windows* ]]; then
     env -u CARGO_TARGET_DIR cargo zigbuild --release -p xqua-cli --target "$triple"
   else
-    env -u CARGO_TARGET_DIR cargo build --release -p xqua-cli --target "$triple"
+    env -u CARGO_TARGET_DIR -u RUSTC_WRAPPER -u RUSTC "$XQUA" build --release -p xqua-cli --target "$triple"
   fi
   local built="$ROOT/target/$triple/release"
   local stage="$DIST/cli-root/$triple"

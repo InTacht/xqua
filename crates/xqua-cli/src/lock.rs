@@ -56,6 +56,9 @@ pub struct LockArgs {
     /// Exact version for the single `--package` spec (requires `--update`).
     #[arg(long, value_name = "VER", allow_hyphen_values = true)]
     pub precise: Option<String>,
+    /// Refresh workspace path-package versions only, without resolving registry dependencies (requires `--update`).
+    #[arg(short = 'w', long = "workspace")]
+    pub workspace: bool,
     /// Resolve without network access (requires `--update` or `--generate`).
     #[arg(long)]
     pub offline: bool,
@@ -97,6 +100,7 @@ enum ResolveKind {
     Update {
         packages: Vec<String>,
         precise: Option<String>,
+        workspace: bool,
     },
 }
 
@@ -140,6 +144,7 @@ impl LockArgs {
         let is_resolve = self.update || self.generate;
         let has_resolve_flag = !self.package.is_empty()
             || self.precise.is_some()
+            || self.workspace
             || self.offline
             || self.refresh
             || self.registry.is_some()
@@ -149,7 +154,7 @@ impl LockArgs {
             if has_resolve_flag {
                 return Err(Error::usage(
                     "lock.update_required",
-                    "--package, --precise, --offline, --refresh, --registry, --via, and --sandbox require --update or --generate",
+                    "--package, --precise, --workspace, --offline, --refresh, --registry, --via, and --sandbox require --update or --generate",
                 ));
             }
             return Ok(if self.check {
@@ -158,10 +163,16 @@ impl LockArgs {
                 LockMode::Canonicalize
             });
         }
-        if self.generate && (!self.package.is_empty() || self.precise.is_some()) {
+        if self.generate && (!self.package.is_empty() || self.precise.is_some() || self.workspace) {
             return Err(Error::usage(
                 "lock.update_required",
-                "--package and --precise require --update",
+                "--package, --precise, and --workspace require --update",
+            ));
+        }
+        if self.workspace && (!self.package.is_empty() || self.precise.is_some()) {
+            return Err(Error::usage(
+                "lock.conflicting_flags",
+                "--workspace cannot be combined with --package or --precise",
             ));
         }
         if self.offline && self.refresh {
@@ -222,6 +233,7 @@ impl LockArgs {
             ResolveKind::Update {
                 packages: self.package,
                 precise: self.precise,
+                workspace: self.workspace,
             }
         };
         Ok(LockMode::Resolve(ResolveOpts {
@@ -621,12 +633,18 @@ fn run_native_resolve(
     let canon_manifest = workspace_root.join("Cargo.toml");
     let workspace = manifest::load_workspace(host, &canon_manifest)?;
 
-    let (generate_fresh, packages, precise_raw): (bool, &[String], Option<&str>) = match &opts.kind
-    {
-        ResolveKind::Generate => (true, &[], None),
-        ResolveKind::Update { packages, precise } => {
-            (false, packages.as_slice(), precise.as_deref())
-        }
+    let (generate_fresh, packages, precise_raw, workspace_only): (
+        bool,
+        &[String],
+        Option<&str>,
+        bool,
+    ) = match &opts.kind {
+        ResolveKind::Generate => (true, &[], None, false),
+        ResolveKind::Update {
+            packages,
+            precise,
+            workspace,
+        } => (false, packages.as_slice(), precise.as_deref(), *workspace),
     };
 
     let lock_path = workspace_root.join("Cargo.lock");
@@ -635,7 +653,7 @@ fn run_native_resolve(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(Error::from_io("lock.read", e)),
     };
-    if before_bytes.is_none() && !packages.is_empty() {
+    if before_bytes.is_none() && (workspace_only || !packages.is_empty()) {
         return Err(Error::operational(
             "lock.missing",
             format!(
@@ -643,6 +661,100 @@ fn run_native_resolve(
                 lock_path.display()
             ),
         ));
+    }
+
+    if workspace_only {
+        let existing_lock = CargoLock::load(host, &lock_path)?;
+        let events = EventLog::new(home, host);
+        events
+            .append(
+                "lock.requested",
+                actor(),
+                subject(),
+                json!({
+                    "path": lock_path.display().to_string(),
+                    "mode": "update",
+                    "engine": "native",
+                    "offline": true,
+                    "workspace": true,
+                }),
+            )
+            .map_err(|e| {
+                Error::operational(
+                    "event.append_failed",
+                    format!("change aborted, requested event failed: {}", e.message),
+                )
+            })?;
+        let started_ns = host.clock.mono_ns();
+        let member_versions: BTreeMap<String, semver::Version> = workspace
+            .members
+            .iter()
+            .map(|m| (m.name.clone(), m.version.clone()))
+            .collect();
+        let post = (|| -> Result<(CargoLock, Vec<u8>)> {
+            let refreshed = existing_lock.refresh_workspace_versions(&member_versions)?;
+            workspace.validate_lock_with_registry(host, &refreshed, opts.registry.as_deref())?;
+            let _ = refreshed.write(host, &home.cas_tmp(), &lock_path)?;
+            let after_bytes = host
+                .fs
+                .read(&lock_path)
+                .map_err(|e| Error::from_io("lock.read", e))?;
+            Ok((refreshed, after_bytes))
+        })();
+        let duration_ms = host.clock.mono_ns().saturating_sub(started_ns) / 1_000_000;
+        let (lock, after_bytes) = match post {
+            Ok(ok) => ok,
+            Err(error) => {
+                return Err(rollback_and_fail(
+                    home,
+                    host,
+                    &events,
+                    &lock_path,
+                    before_bytes.as_deref(),
+                    error,
+                ));
+            }
+        };
+        let changed = before_bytes.as_deref() != Some(after_bytes.as_slice());
+        let version = lock.version.number();
+        let packages_count = lock.packages.len();
+        events
+            .append(
+                "lock.completed",
+                actor(),
+                subject(),
+                json!({
+                    "path": lock_path.display().to_string(),
+                    "mode": "update",
+                    "engine": "native",
+                    "workspace": true,
+                    "version": version,
+                    "packages": packages_count,
+                    "changed": changed,
+                }),
+            )
+            .map_err(event_after_change)?;
+        let data = json!({
+            "exit": 0,
+            "path": lock_path.display().to_string(),
+            "version": version,
+            "packages": packages_count,
+            "changed": changed,
+            "offline": true,
+            "workspace": true,
+            "engine": "native",
+            "resolver": "workspace",
+            "sandbox": "in-process",
+            "duration_ms": duration_ms,
+            "stderr": "",
+            "stderr_truncated": false,
+        });
+        let human = lock_human_summary(&lock_path, changed, version, packages_count);
+        return Ok(LockResult::Exit {
+            data,
+            human,
+            exit: 0,
+        });
     }
 
     let update_specs = packages
@@ -836,11 +948,13 @@ fn run_update_via_cargo(
     let canon_manifest = workspace_root.join("Cargo.toml");
     let workspace = manifest::load_workspace(host, &canon_manifest)?;
 
-    let (generate_fresh, packages, precise) = match &opts.kind {
-        ResolveKind::Generate => (true, &[][..], None),
-        ResolveKind::Update { packages, precise } => {
-            (false, packages.as_slice(), precise.as_deref())
-        }
+    let (generate_fresh, packages, precise, workspace_only) = match &opts.kind {
+        ResolveKind::Generate => (true, &[][..], None, false),
+        ResolveKind::Update {
+            packages,
+            precise,
+            workspace,
+        } => (false, packages.as_slice(), precise.as_deref(), *workspace),
     };
 
     let xqua_lock = XquaLock::load(host, &workspace_root.join("xqua.lock"))?;
@@ -962,6 +1076,7 @@ fn run_update_via_cargo(
         !generate_fresh && before_bytes.is_some(),
         &canon_manifest,
         opts.offline,
+        workspace_only,
         packages,
         precise,
     );
@@ -1225,6 +1340,7 @@ fn build_cargo_argv(
     use_update: bool,
     manifest_path: &Path,
     offline: bool,
+    workspace_only: bool,
     packages: &[String],
     precise: Option<&str>,
 ) -> Vec<String> {
@@ -1241,6 +1357,9 @@ fn build_cargo_argv(
     ];
     if offline {
         argv.push("--offline".to_string());
+    }
+    if workspace_only {
+        argv.push("--workspace".to_string());
     }
     for spec in packages {
         argv.push("-p".to_string());
@@ -1303,6 +1422,7 @@ mod tests {
             generate: false,
             package: Vec::new(),
             precise: None,
+            workspace: false,
             offline: false,
             refresh: false,
             registry: None,
@@ -1340,12 +1460,33 @@ mod tests {
                 kind: ResolveKind::Update {
                     packages: vec!["serde".into()],
                     precise: Some("1.0.210".into()),
+                    workspace: false,
                 },
                 offline: true,
                 refresh: false,
                 registry: None,
                 engine: ResolveEngine::Cargo,
                 sandbox: SandboxMode::Require,
+            })
+        );
+
+        let mut ws_upd = base_args();
+        ws_upd.update = true;
+        ws_upd.workspace = true;
+        ws_upd.offline = true;
+        assert_eq!(
+            ws_upd.into_mode(SandboxMode::Auto).unwrap(),
+            LockMode::Resolve(ResolveOpts {
+                kind: ResolveKind::Update {
+                    packages: Vec::new(),
+                    precise: None,
+                    workspace: true,
+                },
+                offline: true,
+                refresh: false,
+                registry: None,
+                engine: ResolveEngine::Native,
+                sandbox: SandboxMode::Auto,
             })
         );
 
@@ -1399,6 +1540,20 @@ mod tests {
                 a.generate = true;
                 a.offline = true;
                 a.refresh = true;
+                a
+            },
+            {
+                let mut a = base_args();
+                a.update = true;
+                a.workspace = true;
+                a.package = vec!["foo".into()];
+                a
+            },
+            {
+                let mut a = base_args();
+                a.update = true;
+                a.workspace = true;
+                a.precise = Some("1.0.0".into());
                 a
             },
         ] {
@@ -1458,6 +1613,17 @@ mod tests {
                 let mut a = base_args();
                 a.generate = true;
                 a.precise = Some("1.0.0".into());
+                a
+            },
+            {
+                let mut a = base_args();
+                a.workspace = true;
+                a
+            },
+            {
+                let mut a = base_args();
+                a.generate = true;
+                a.workspace = true;
                 a
             },
         ] {
@@ -1532,7 +1698,7 @@ mod tests {
     fn test_build_cargo_argv() {
         let manifest = PathBuf::from("/ws/Cargo.toml");
         assert_eq!(
-            build_cargo_argv(false, &manifest, true, &[], None),
+            build_cargo_argv(false, &manifest, true, false, &[], None),
             [
                 "cargo",
                 "generate-lockfile",
@@ -1543,7 +1709,14 @@ mod tests {
         );
 
         assert_eq!(
-            build_cargo_argv(true, &manifest, false, &["serde".into()], Some("1.0.210")),
+            build_cargo_argv(
+                true,
+                &manifest,
+                false,
+                false,
+                &["serde".into()],
+                Some("1.0.210"),
+            ),
             [
                 "cargo",
                 "update",
@@ -1553,6 +1726,18 @@ mod tests {
                 "serde",
                 "--precise",
                 "1.0.210",
+            ]
+        );
+
+        assert_eq!(
+            build_cargo_argv(true, &manifest, true, true, &[], None),
+            [
+                "cargo",
+                "update",
+                "--manifest-path",
+                "/ws/Cargo.toml",
+                "--offline",
+                "--workspace",
             ]
         );
     }
