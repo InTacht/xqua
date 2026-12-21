@@ -4,100 +4,15 @@
 use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     time::Duration,
 };
 
 use serde_json::{Value, json};
 
-const BIN: &str = env!("CARGO_BIN_EXE_xqua");
+mod common;
 
-fn command(home: &Path, cwd: &Path) -> Command {
-    let mut cmd = Command::new(BIN);
-    cmd.current_dir(cwd)
-        .env("XQUA_HOME", home)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env_remove("XQUA_IN_ACTION")
-        .env_remove("XQUA_ACTION_KEY")
-        .env_remove("RUSTC_WRAPPER")
-        .env_remove("RUSTC_WORKSPACE_WRAPPER")
-        .env_remove("RUSTFLAGS")
-        .env_remove("CARGO_TARGET_DIR")
-        .env_remove("CARGO_TARGET_TMPDIR")
-        .env_remove("CARGO_BUILD_JOBS")
-        .env_remove("XQUA_TEST_HOOKS")
-        .env_remove("XQUA_TEST_WAL_FAIL")
-        .env_remove("XQUA_TEST_DEV_KILL_AFTER");
-    cmd
-}
-
-fn xqua(home: &Path, cwd: &Path, args: &[&str]) -> Output {
-    command(home, cwd).args(args).output().expect("run xqua")
-}
-
-fn ok(output: &Output, what: &str) {
-    assert!(
-        output.status.success(),
-        "{what} failed ({:?}):\nstdout: {}\nstderr: {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn json_out(output: &Output) -> Value {
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
-        panic!(
-            "stdout was not JSON ({e}):\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )
-    })
-}
-
-fn write(path: &Path, text: &str) {
-    std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
-    std::fs::write(path, text).expect("write");
-}
-
-fn git(cwd: &Path, args: &[&str]) {
-    let status = Command::new("git")
-        .current_dir(cwd)
-        .args(args)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdout(Stdio::null())
-        .status()
-        .expect("git");
-    assert!(status.success(), "git {args:?} failed in {}", cwd.display());
-}
-
-fn commit_all(cwd: &Path, message: &str) {
-    git(cwd, &["add", "-A"]);
-    git(
-        cwd,
-        &[
-            "-c",
-            "user.name=McpTest",
-            "-c",
-            "user.email=mcp@example.com",
-            "commit",
-            "-q",
-            "-m",
-            message,
-        ],
-    );
-}
-
-fn fresh_home(root: &Path) -> PathBuf {
-    let home = root.join("home");
-    std::fs::create_dir_all(&home).expect("home");
-    std::fs::write(home.join("config.toml"), "[daemon]\nenabled = false\n").expect("config");
-    home
-}
+use common::{command, commit_all, fresh_home, git, json_out, ok, write, xqua};
 
 fn make_cargo_git_repo(root: &Path, name: &str) -> PathBuf {
     let ws = root.join(name);

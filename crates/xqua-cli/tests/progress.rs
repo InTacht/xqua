@@ -15,46 +15,20 @@ use sha2::{Digest, Sha256};
 use xqua_eco_rust::lock::CargoLock;
 use xqua_test_support::registry::{RegistryEntry, RegistryServer};
 
-const BIN: &str = env!("CARGO_BIN_EXE_xqua");
+mod common;
+
+use common::{commit_all, git, json_out as parse_json, ok, write};
+
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
 fn command(home: &Path, cwd: &Path) -> Command {
-    let mut cmd = Command::new(BIN);
-    cmd.current_dir(cwd)
-        .env("XQUA_HOME", home)
-        .env(
-            "GIT_CONFIG_GLOBAL",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
-        )
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env_remove("XQUA_IN_ACTION")
-        .env_remove("XQUA_ACTION_KEY")
-        .env_remove("RUSTC")
-        .env_remove("RUSTC_WRAPPER")
-        .env_remove("RUSTC_WORKSPACE_WRAPPER")
-        .env_remove("RUSTFLAGS")
-        .env_remove("CARGO_TARGET_DIR")
-        .env_remove("CARGO_TARGET_TMPDIR")
-        .env_remove("CARGO_BUILD_JOBS")
-        .env_remove("XQUA_TEST_HOOKS")
-        .env_remove("XQUA_TEST_WAL_FAIL")
-        .env_remove("XQUA_TEST_DEV_KILL_AFTER");
+    let mut cmd = common::command(home, cwd);
+    cmd.env_remove("RUSTC");
     cmd
 }
 
 fn xqua(home: &Path, cwd: &Path, args: &[&str]) -> Output {
     command(home, cwd).args(args).output().expect("run xqua")
-}
-
-fn ok(output: &Output, what: &str) {
-    assert!(
-        output.status.success(),
-        "{what} failed ({:?}):\nstdout: {}\nstderr: {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 fn stdout_str(output: &Output) -> String {
@@ -99,54 +73,6 @@ fn assert_no_progress_lines(stderr: &str, context: &str) {
             "{context}: unexpected progress marker `{needle}` in stderr:\n{stderr}"
         );
     }
-}
-
-fn parse_json(output: &Output) -> Value {
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
-        panic!(
-            "stdout was not valid JSON ({e}):\nstdout: {}\nstderr: {}",
-            stdout_str(output),
-            stderr_str(output)
-        )
-    })
-}
-
-fn write(path: &Path, text: &str) {
-    std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
-    std::fs::write(path, text).expect("write");
-}
-
-fn git(cwd: &Path, args: &[&str]) {
-    let status = Command::new("git")
-        .current_dir(cwd)
-        .args(args)
-        .env(
-            "GIT_CONFIG_GLOBAL",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
-        )
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdout(Stdio::null())
-        .status()
-        .expect("git");
-    assert!(status.success(), "git {args:?} failed in {}", cwd.display());
-}
-
-fn commit_all(cwd: &Path, message: &str) {
-    git(cwd, &["add", "-A"]);
-    git(
-        cwd,
-        &[
-            "-c",
-            "user.name=ProgressTest",
-            "-c",
-            "user.email=progress@example.com",
-            "commit",
-            "-q",
-            "-m",
-            message,
-        ],
-    );
 }
 
 fn settle() {

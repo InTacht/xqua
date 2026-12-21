@@ -12,7 +12,9 @@ use std::{
 
 use serde_json::{Value, json};
 
-const BIN: &str = env!("CARGO_BIN_EXE_xqua");
+mod common;
+
+use common::{git, git_out as git_stdout, json_out, ok_json, write};
 
 fn engine_channel() -> &'static str {
     if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
@@ -29,16 +31,8 @@ fn engine_channel() -> &'static str {
 }
 
 fn command(home: &Path, cwd: &Path) -> Command {
-    let mut cmd = Command::new(BIN);
-    cmd.current_dir(cwd)
-        .env("XQUA_HOME", home)
-        .env(
-            "GIT_CONFIG_GLOBAL",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
-        )
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env_remove("CI")
+    let mut cmd = common::command(home, cwd);
+    cmd.env_remove("CI")
         .env_remove("GITHUB_ACTIONS")
         .env_remove("BUILDKITE")
         .env_remove("GITLAB_CI")
@@ -47,14 +41,7 @@ fn command(home: &Path, cwd: &Path) -> Command {
         .env_remove("TF_BUILD")
         .env_remove("XQUA_NO_DAEMON")
         .env_remove("XQUA_DAEMON")
-        .env_remove("XQUA_XQUAD")
-        .env_remove("XQUA_IN_ACTION")
-        .env_remove("XQUA_ACTION_KEY")
-        .env_remove("RUSTC_WRAPPER")
-        .env_remove("RUSTC_WORKSPACE_WRAPPER")
-        .env_remove("RUSTFLAGS")
-        .env_remove("CARGO_TARGET_DIR")
-        .env_remove("CARGO_BUILD_JOBS");
+        .env_remove("XQUA_XQUAD");
     cmd
 }
 
@@ -70,73 +57,8 @@ fn xqua_env(home: &Path, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Out
     cmd.args(args).output().expect("run xqua")
 }
 
-fn write(path: &Path, text: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create parent");
-    }
-    fs::write(path, text).expect("write file");
-}
-
-fn json_out(output: &Output) -> Value {
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
-        panic!(
-            "stdout was not JSON ({e}):\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )
-    })
-}
-
-fn ok_json(output: &Output, what: &str) -> Value {
-    assert!(
-        output.status.success(),
-        "{what} failed ({:?}):\nstdout: {}\nstderr: {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    json_out(output)
-}
-
 fn data_of(output: &Output, what: &str) -> Value {
     ok_json(output, what)["data"].clone()
-}
-
-fn git(cwd: &Path, args: &[&str]) {
-    let status = Command::new("git")
-        .current_dir(cwd)
-        .args(args)
-        .env(
-            "GIT_CONFIG_GLOBAL",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
-        )
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("git");
-    assert!(status.success(), "git {args:?} failed in {}", cwd.display());
-}
-
-fn git_stdout(cwd: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(cwd)
-        .args(args)
-        .env(
-            "GIT_CONFIG_GLOBAL",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
-        )
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
-        .expect("git");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
 fn commit_all(cwd: &Path, message: &str) {
