@@ -930,17 +930,9 @@ fn seal_gate(
     extra: GateExtra<'_>,
 ) -> Result<()> {
     if let GateExtra::Engine(done) = extra
-        && (gate.effective_test_cache == xqua_workspace::GateTestCachePolicy::Off || no_cache)
-        && done
-            .run
-            .tests
-            .as_ref()
-            .is_some_and(|t| t.suites_replayed > 0 || t.doctests_replayed > 0)
+        && let Some(tests) = done.run.tests.as_ref()
     {
-        return Err(Error::invariant(
-            "gate.cached_test_forbidden",
-            "a gate with test_cache = \"off\" (or --no-cache) must not replay cached test suites",
-        ));
+        enforce_gate_test_cache_policy(gate.effective_test_cache, no_cache, tests)?;
     }
     let session = context
         .session
@@ -1070,8 +1062,12 @@ fn run_engine_gate(
         xqua_workspace::GateTestCachePolicy::VerifiedOnly => {
             xqua_engine::GateTestCacheMode::VerifiedOnly
         }
+        xqua_workspace::GateTestCachePolicy::VerifiedOrConfined => {
+            xqua_engine::GateTestCacheMode::VerifiedOrConfined
+        }
     };
     effective_engine.set_gate_test_cache(gate_test_cache);
+    effective_engine.set_test_inputs(gate.ws_test.inputs.clone());
     effective_engine.set_gate_allow_quarantined(gate.spec.allow_quarantined);
     if gate_test_cache == xqua_engine::GateTestCacheMode::Off || no_cache {
         effective_engine.set_no_test_cache(true);
@@ -1171,17 +1167,14 @@ fn run_engine_gate(
         host: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
         sandbox: done.run.sandbox.clone(),
         network: gate.spec.network,
-        read_patch_status: if done.run.read_patch_mode == "off" {
-            "off".to_string()
-        } else if done.run.read_patch_truncated > 0 {
-            "truncated".to_string()
-        } else if done.run.read_patch_untraced > 0 {
-            "untraced".to_string()
-        } else if done.run.read_patch_verified > 0 {
-            "verified".to_string()
-        } else {
-            String::new()
-        },
+        read_patch_status: gate_read_patch_status(
+            &done.run.read_patch_mode,
+            &done.run.read_patch_backend,
+            done.run.read_patch_verified,
+            done.run.read_patch_untraced,
+            done.run.read_patch_truncated,
+            done.run.tests.as_ref(),
+        ),
         read_patch_backend: done.run.read_patch_backend.clone(),
         read_patch_blob: String::new(),
         read_patch_entries: 0,
@@ -1423,6 +1416,7 @@ fn execute(
         read_patch,
         read_patch_allowed_ro: Vec::new(),
         read_patch_root: None,
+        staged_snapshots: None,
         sink: if json {
             Box::new(crate::build::EnvelopeSink)
         } else {
@@ -1955,7 +1949,171 @@ pub(crate) fn action_sandbox(
         ro_paths: ro,
         rw_paths: vec![workdir.to_path_buf()],
         optional_ro_paths: xqua_os::system_optional_ro(network),
+        deny_ro_paths: Vec::new(),
+        ro_override_paths: Vec::new(),
         rw_files: vec![xqua_os::dev_null()],
         network,
     })
+}
+
+fn enforce_gate_test_cache_policy(
+    policy: xqua_workspace::GateTestCachePolicy,
+    no_cache: bool,
+    tests: &xqua_engine::TestSummary,
+) -> Result<()> {
+    let replayed_verified = tests.suites_replayed > 0 || tests.doctests_replayed > 0;
+    let replayed_confined =
+        tests.suites_replayed_confined > 0 || tests.doctests_replayed_confined > 0;
+    if (policy == xqua_workspace::GateTestCachePolicy::Off || no_cache)
+        && (replayed_verified || replayed_confined)
+    {
+        return Err(Error::invariant(
+            "gate.cached_test_forbidden",
+            "a gate with test_cache = \"off\" (or --no-cache) must not replay cached test suites",
+        ));
+    }
+    if policy == xqua_workspace::GateTestCachePolicy::VerifiedOnly && replayed_confined {
+        return Err(Error::invariant(
+            "gate.cached_test_forbidden",
+            "a gate with test_cache = \"verified_only\" must not replay Seatbelt-confined test suites",
+        ));
+    }
+    Ok(())
+}
+
+fn gate_read_patch_status(
+    read_patch_mode: &str,
+    read_patch_backend: &str,
+    read_patch_verified: usize,
+    read_patch_untraced: usize,
+    read_patch_truncated: usize,
+    tests: Option<&xqua_engine::TestSummary>,
+) -> String {
+    if read_patch_mode == "off" {
+        "off".to_string()
+    } else if read_patch_truncated > 0 {
+        "truncated".to_string()
+    } else if read_patch_untraced > 0 {
+        "untraced".to_string()
+    } else if tests.is_some_and(|t| {
+        t.suites_replayed_confined > 0
+            || t.doctests_replayed_confined > 0
+            || t.suite_reports
+                .iter()
+                .any(|r| r.read_patch_status == "confined")
+    }) || read_patch_backend == "confined-seatbelt-v1"
+    {
+        "confined".to_string()
+    } else if read_patch_verified > 0 {
+        "verified".to_string()
+    } else {
+        String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_summary(
+        suites_replayed: usize,
+        suites_replayed_confined: usize,
+    ) -> xqua_engine::TestSummary {
+        xqua_engine::TestSummary {
+            suites: suites_replayed + suites_replayed_confined,
+            passed: suites_replayed + suites_replayed_confined,
+            failed: 0,
+            ignored: 0,
+            doctests_passed: 0,
+            doctests_failed: 0,
+            no_run: false,
+            suites_executed: 0,
+            suites_replayed,
+            suites_replayed_confined,
+            suites_pruned: 0,
+            suites_quarantined: 0,
+            quarantined_failed: 0,
+            flaky_suites: 0,
+            doctests_executed: 0,
+            doctests_replayed: 0,
+            doctests_replayed_confined: 0,
+            cache_withheld: 0,
+            suite_reports: Vec::new(),
+            test_cache_roots: None,
+            test_witness_cap_exceeded: false,
+        }
+    }
+
+    #[test]
+    fn test_gate_test_cache_policy_and_status_precedence() {
+        use xqua_workspace::GateTestCachePolicy::{Off, VerifiedOnly, VerifiedOrConfined};
+        let verified = test_summary(1, 0);
+        let confined = test_summary(0, 2);
+        let mixed = test_summary(1, 1);
+
+        // Off forbids both verified and confined.
+        assert_eq!(
+            enforce_gate_test_cache_policy(Off, false, &verified)
+                .unwrap_err()
+                .code,
+            "gate.cached_test_forbidden"
+        );
+        assert_eq!(
+            enforce_gate_test_cache_policy(Off, false, &confined)
+                .unwrap_err()
+                .code,
+            "gate.cached_test_forbidden"
+        );
+        // --no-cache forbids even under VerifiedOrConfined.
+        assert_eq!(
+            enforce_gate_test_cache_policy(VerifiedOrConfined, true, &confined)
+                .unwrap_err()
+                .code,
+            "gate.cached_test_forbidden"
+        );
+        // VerifiedOnly allows verified, rejects confined and mixed.
+        enforce_gate_test_cache_policy(VerifiedOnly, false, &verified).unwrap();
+        assert_eq!(
+            enforce_gate_test_cache_policy(VerifiedOnly, false, &confined)
+                .unwrap_err()
+                .code,
+            "gate.cached_test_forbidden"
+        );
+        assert_eq!(
+            enforce_gate_test_cache_policy(VerifiedOnly, false, &mixed)
+                .unwrap_err()
+                .code,
+            "gate.cached_test_forbidden"
+        );
+        // VerifiedOrConfined allows verified, confined, and mixed.
+        enforce_gate_test_cache_policy(VerifiedOrConfined, false, &verified).unwrap();
+        enforce_gate_test_cache_policy(VerifiedOrConfined, false, &confined).unwrap();
+        enforce_gate_test_cache_policy(VerifiedOrConfined, false, &mixed).unwrap();
+
+        // Status precedence: off > truncated > untraced > confined > verified.
+        assert_eq!(
+            gate_read_patch_status("off", "confined-seatbelt-v1", 1, 1, 1, Some(&confined)),
+            "off"
+        );
+        assert_eq!(
+            gate_read_patch_status("auto", "confined-seatbelt-v1", 1, 1, 1, Some(&confined)),
+            "truncated"
+        );
+        assert_eq!(
+            gate_read_patch_status("auto", "confined-seatbelt-v1", 1, 1, 0, Some(&confined)),
+            "untraced"
+        );
+        assert_eq!(
+            gate_read_patch_status("auto", "confined-seatbelt-v1", 1, 0, 0, Some(&mixed)),
+            "confined"
+        );
+        assert_eq!(
+            gate_read_patch_status("auto", "seccomp-trace-v1", 1, 0, 0, Some(&mixed)),
+            "confined"
+        );
+        assert_eq!(
+            gate_read_patch_status("auto", "seccomp-trace-v1", 1, 0, 0, Some(&verified)),
+            "verified"
+        );
+    }
 }

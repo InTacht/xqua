@@ -40,8 +40,9 @@ use crate::{
     action::{ActionKey, ActionSpec, Budget, ProcessOutcome, RelPath, build_key},
     readpatch::{
         CaptureClock, DirDigestResult, NormalizeConfig, ReadPatch, ReadPatchVerification,
-        ReplayPolicy, collect_output_parent_stats, hash_dir_listing, hash_regular_file_blob,
-        materialize_read_patch, read_patch_status_allows_replay, verify_read_patch,
+        ReplayPolicy, StagedSnapshot, collect_output_parent_stats, hash_dir_listing,
+        hash_regular_file_blob, materialize_read_patch, read_patch_status_allows_replay,
+        verify_read_patch,
     },
     remote::{RemoteActionStore, RemoteObjKind, RemoteObjRef},
     result::{ResultRecord, load_result, store_result},
@@ -152,6 +153,9 @@ pub struct RunRequest {
     /// `workdir`; `xqua-engine` sets `workspace_root` for path units and
     /// `vendor_pkg_dir` for registry units).
     pub read_patch_root: Option<PathBuf>,
+    /// Optional pre-spawn snapshots for staged task inputs keyed by
+    /// slash-separated relative path under `read_patch_root` (or `workdir`).
+    pub staged_snapshots: Option<BTreeMap<String, StagedSnapshot>>,
 }
 
 /// Standard I/O and process-group wiring for an ephemeral child process.
@@ -379,6 +383,47 @@ impl<'a> Scheduler<'a> {
 
     /// Run or attach to one action.
     pub fn execute(&self, request: RunRequest) -> Result<Outcome> {
+        self.execute_inner(request, false)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Run or attach to one action, returning the held rank-28 action lock so
+    /// staged callers can finish atomic output promotion before GC sweeps the
+    /// staged directory. Call [`Self::push_remote_record`] after dropping the
+    /// lock if remote push is desired.
+    pub fn execute_holding_lock(
+        &self,
+        request: RunRequest,
+    ) -> Result<(Outcome, Option<RankedFile>)> {
+        self.execute_inner(request, true)
+    }
+
+    /// Push a finished result record to the configured remote cache (if any).
+    pub fn push_remote_record(&self, record: &ResultRecord) -> Result<()> {
+        if !matches!(record.outcome, ProcessOutcome::Exited { exit: 0 }) {
+            return Ok(());
+        }
+        let Some(ref remote) = self.remote else {
+            return Ok(());
+        };
+        if !remote.can_write() {
+            return Ok(());
+        }
+        let cas = Cas::new(self.home, self.host);
+        if let Err(error) = try_remote_push(&cas, remote.as_ref(), record) {
+            if remote.is_required() {
+                return Err(error);
+            }
+            remote.record_warning(&error.code, &error.message);
+        }
+        Ok(())
+    }
+
+    fn execute_inner(
+        &self,
+        request: RunRequest,
+        hold_lock: bool,
+    ) -> Result<(Outcome, Option<RankedFile>)> {
         self.host.barrier()?;
         let RunRequest {
             spec,
@@ -396,6 +441,7 @@ impl<'a> Scheduler<'a> {
             read_patch,
             read_patch_allowed_ro,
             read_patch_root,
+            staged_snapshots,
         } = request;
         let rp_root = read_patch_root.as_deref().unwrap_or(&workdir);
         if slot_wait == SlotWait::UntilCancelled && cancel.is_none() {
@@ -456,7 +502,7 @@ impl<'a> Scheduler<'a> {
             )
             && self.read_patch_replay_ok(&home, &record, read_patch, rp_root)?
         {
-            return Ok(Outcome::Replayed(record));
+            return Ok((Outcome::Replayed(record), hold_lock.then_some(lock_file)));
         }
 
         if !no_cache
@@ -472,7 +518,7 @@ impl<'a> Scheduler<'a> {
                 read_patch,
                 rp_root,
             ) {
-                Ok(Some(outcome)) => return Ok(outcome),
+                Ok(Some(outcome)) => return Ok((outcome, hold_lock.then_some(lock_file))),
                 Ok(None) => {}
                 Err(error) => {
                     if remote.is_required() {
@@ -614,6 +660,13 @@ impl<'a> Scheduler<'a> {
             return Err(map_trace_setup_error(kind, errno, reason));
         }
 
+        if let Some(ref snaps) = staged_snapshots
+            && let Err(err) = verify_staged_snapshots(rp_root, snaps)
+        {
+            let _ = self.host.fs.remove_file(&marker);
+            return Err(err);
+        }
+
         let home = self.home.renew_lock_deadline(clock.mono_ns());
         let cas = Cas::new(&home, self.host);
         let stdout_blob = cas.put_blob(&run.outcome.stdout)?.as_str().to_string();
@@ -672,6 +725,7 @@ impl<'a> Scheduler<'a> {
                         sense_impurities: false,
                         pre_output_parent_stats: &pre_output_parent_stats,
                         t0,
+                        staged_snapshots: staged_snapshots.as_ref(),
                     },
                 )?;
                 if read_patch == ReadPatchMode::Require
@@ -762,19 +816,13 @@ impl<'a> Scheduler<'a> {
         }
         store_result(&cas, &record)?;
         let _ = self.host.fs.remove_file(&marker);
+        if hold_lock {
+            return Ok((Outcome::Executed(record), Some(lock_file)));
+        }
         // Release rank 28 before remote push so waiting local peers can replay immediately.
         drop(lock_file);
-        if matches!(record.outcome, ProcessOutcome::Exited { exit: 0 })
-            && let Some(ref remote) = self.remote
-            && remote.can_write()
-            && let Err(error) = try_remote_push(&cas, remote.as_ref(), &record)
-        {
-            if remote.is_required() {
-                return Err(error);
-            }
-            remote.record_warning(&error.code, &error.message);
-        }
-        Ok(Outcome::Executed(record))
+        self.push_remote_record(&record)?;
+        Ok((Outcome::Executed(record), None))
     }
 
     /// Run a non-cached, lock-free child process (e.g. a compiled test binary,
@@ -946,9 +994,11 @@ impl<'a> Scheduler<'a> {
                 } else {
                     ReadPatchBackend::Unsupported
                 };
-                read_patch_status_allows_replay(&record.read_patch_status, mode, backend)
+                read_patch_status_allows_replay(&record.read_patch_status, mode, backend, false)
             }
-            other => read_patch_status_allows_replay(other, mode, ReadPatchBackend::Unsupported),
+            other => {
+                read_patch_status_allows_replay(other, mode, ReadPatchBackend::Unsupported, false)
+            }
         };
         match policy {
             ReplayPolicy::SkipPhase2 => Ok(true),
@@ -1002,9 +1052,11 @@ impl<'a> Scheduler<'a> {
                 } else {
                     ReadPatchBackend::Unsupported
                 };
-                read_patch_status_allows_replay(&record.read_patch_status, mode, backend)
+                read_patch_status_allows_replay(&record.read_patch_status, mode, backend, false)
             }
-            other => read_patch_status_allows_replay(other, mode, ReadPatchBackend::Unsupported),
+            other => {
+                read_patch_status_allows_replay(other, mode, ReadPatchBackend::Unsupported, false)
+            }
         };
         match policy {
             ReplayPolicy::SkipPhase2 => true,
@@ -1862,6 +1914,72 @@ fn try_remote_push(
     Ok(())
 }
 
+fn verify_staged_snapshots(root: &Path, snaps: &BTreeMap<String, StagedSnapshot>) -> Result<()> {
+    for (rel, snap) in snaps {
+        let full = root.join(rel);
+        let st = match xqua_os::file_stat(&full) {
+            Ok(Some(st)) => st,
+            Ok(None) => {
+                return Err(Error::operational(
+                    "task.stage_mutated",
+                    format!("staged input {rel:?} disappeared during execution"),
+                ));
+            }
+            Err(e) => {
+                return Err(Error::operational(
+                    "task.stage_mutated",
+                    format!("staged input {rel:?} could not be stat'd post-exit: {e}"),
+                ));
+            }
+        };
+        if st.is_symlink || st.is_dir {
+            return Err(Error::operational(
+                "task.stage_mutated",
+                format!("staged input {rel:?} changed type during execution"),
+            ));
+        }
+        let Some(blob) = hash_regular_file_blob(&full)? else {
+            return Err(Error::operational(
+                "task.stage_mutated",
+                format!("staged input {rel:?} ceased to be a regular file during execution"),
+            ));
+        };
+        // Compare stat + digest directly (not `matches_unchanged`, which
+        // gates on `unshared` for racy_read suppression) so unmutated ext4
+        // hardlink fallbacks pass while any mutation triggers stage_mutated.
+        let unchanged = snap.dev == st.dev
+            && snap.ino == st.ino
+            && snap.size == st.size
+            && snap.mtime_ns == st.mtime_ns
+            && snap.ctime_ns == st.ctime_ns
+            && snap.blob == blob;
+        if !unchanged {
+            return Err(Error::operational(
+                "task.stage_mutated",
+                format!("staged input {rel:?} was mutated during execution"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Return `true` when `record` carries a `ReadPatch` blob whose `racy` flag is set.
+///
+/// Returns `false` when `record` has no `ReadPatch` blob, the blob is missing,
+/// or the blob cannot be decoded as a [`ReadPatch`].
+pub fn last_read_patch_racy(cas: &Cas<'_>, record: &ResultRecord) -> bool {
+    if record.read_patch_blob.is_empty() {
+        return false;
+    }
+    let Ok(key) = BlobKey::parse(record.read_patch_blob.clone()) else {
+        return false;
+    };
+    let Ok(bytes) = cas.get_blob(&key) else {
+        return false;
+    };
+    serde_json::from_slice::<ReadPatch>(&bytes).is_ok_and(|patch| patch.racy)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2192,6 +2310,7 @@ mod tests {
                 read_patch: ReadPatchMode::Require,
                 read_patch_allowed_ro: Vec::new(),
                 read_patch_root: None,
+                staged_snapshots: None,
             })
             .expect_err("require without supervisor must fail");
         assert_eq!(err.code, "readpatch.unsupported");
@@ -2216,6 +2335,7 @@ mod tests {
                 read_patch: ReadPatchMode::Auto,
                 read_patch_allowed_ro: Vec::new(),
                 read_patch_root: None,
+                staged_snapshots: None,
             })
             .expect("auto without supervisor runs");
         assert_eq!(out.record().read_patch_status, "untraced");
@@ -2262,6 +2382,41 @@ mod tests {
             .expect_err("corrupt blob");
         assert_eq!(err.code, "readpatch.corrupt");
         assert_eq!(err.exit, xqua_os::EXIT_INVARIANT);
+        assert!(!last_read_patch_racy(&cas, &rec));
+
+        // Clean vs racy ReadPatch blobs report exact racy flag.
+        let clean_patch = ReadPatch {
+            v: crate::readpatch::READ_PATCH_VERSION,
+            backend: "seccomp-trace-v1".to_string(),
+            entries: Vec::new(),
+            outside_root: false,
+            outside_root_samples: Vec::new(),
+            racy: false,
+            unexpected_writes: false,
+            unexpected_write_samples: Vec::new(),
+            network_attempts: false,
+            network_attempt_samples: Vec::new(),
+            nondet_probes: false,
+            nondet_probe_samples: Vec::new(),
+        };
+        let clean_blob = cas
+            .put_blob(&canonical_json(&clean_patch).unwrap())
+            .expect("put clean");
+        rec.read_patch_blob = clean_blob.as_str().to_string();
+        assert!(!last_read_patch_racy(&cas, &rec));
+
+        let racy_patch = ReadPatch {
+            racy: true,
+            ..clean_patch
+        };
+        let racy_blob = cas
+            .put_blob(&canonical_json(&racy_patch).unwrap())
+            .expect("put racy");
+        rec.read_patch_blob = racy_blob.as_str().to_string();
+        assert!(last_read_patch_racy(&cas, &rec));
+
+        rec.read_patch_blob.clear();
+        assert!(!last_read_patch_racy(&cas, &rec));
     }
 
     #[derive(Default)]
@@ -2432,6 +2587,7 @@ mod tests {
             read_patch: ReadPatchMode::Auto,
             read_patch_allowed_ro: Vec::new(),
             read_patch_root: None,
+            staged_snapshots: None,
         }
     }
 

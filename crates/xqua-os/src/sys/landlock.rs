@@ -616,6 +616,8 @@ mod tests {
             ro_paths: vec![file],
             rw_paths: vec![dir],
             optional_ro_paths: vec![PathBuf::from("/no/such/landlock/optional")],
+            deny_ro_paths: Vec::new(),
+            ro_override_paths: Vec::new(),
             rw_files: vec![crate::sandbox::dev_null()],
             network: false,
         };
@@ -640,6 +642,8 @@ mod tests {
             ro_paths: Vec::new(),
             rw_paths: vec![inside.clone()],
             optional_ro_paths: crate::sandbox::system_optional_ro(network),
+            deny_ro_paths: Vec::new(),
+            ro_override_paths: Vec::new(),
             rw_files: vec![crate::sandbox::dev_null()],
             network,
         };

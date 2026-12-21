@@ -317,6 +317,7 @@ impl JsPrepared {
             sense_impurities: self.read_patch.sense_impurities,
             pre_output_parent_stats: &parents,
             t0,
+            staged_snapshots: None,
         };
         let captured = materialize_read_patch(trace_outcome, self.read_patch_mode, &norm)?;
         if self.read_patch_mode == ReadPatchMode::Require
@@ -1365,6 +1366,8 @@ fn build_sandbox_policy(inputs: &SandboxInputs<'_>) -> Result<SandboxPolicy> {
         ro_paths,
         rw_paths,
         optional_ro_paths: system_optional_ro(false),
+        deny_ro_paths: Vec::new(),
+        ro_override_paths: Vec::new(),
         rw_files: vec![dev_null()],
         network: false,
     })

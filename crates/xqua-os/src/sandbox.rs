@@ -129,6 +129,13 @@ pub struct SandboxPolicy {
     pub rw_paths: Vec<PathBuf>,
     /// Read and execute, skipped when the path is missing.
     pub optional_ro_paths: Vec<PathBuf>,
+    /// Read and execute paths denied on macOS Seatbelt (emits both `file-read*`
+    /// and `process-exec*` denies). Fails closed if missing or un-canonicalizable.
+    pub deny_ro_paths: Vec<PathBuf>,
+    /// Engine-computed read and execute allowlist paths (for example
+    /// `target/deps` or `host/deps`) emitted after enclosing non-`.git` denies
+    /// in `deny_ro_paths` on macOS Seatbelt. `.git` denies always stay last.
+    pub ro_override_paths: Vec<PathBuf>,
     /// File-only read and write paths, such as `/dev/null`.
     pub rw_files: Vec<PathBuf>,
     /// Allow TCP bind and connect when the ABI supports network rules.
@@ -142,6 +149,8 @@ impl Default for SandboxPolicy {
             ro_paths: Vec::new(),
             rw_paths: Vec::new(),
             optional_ro_paths: Vec::new(),
+            deny_ro_paths: Vec::new(),
+            ro_override_paths: Vec::new(),
             rw_files: Vec::new(),
             network: false,
         }
@@ -382,6 +391,11 @@ pub fn go_modcache_root(home_root: &Path) -> PathBuf {
     home_root.join("build/go/modcache")
 }
 
+/// Root of ephemeral staged task sandboxes (`<home>/build/scratch/staged`).
+pub fn staged_scratch_root(home_root: &Path) -> PathBuf {
+    home_root.join("build/scratch/staged")
+}
+
 /// True for a broad `toolchains/go`, `toolchains/go/<tool>`, `build/go/store`,
 /// `build/go/modcache`, or `build/go/modcache/<key>` mount.
 pub fn is_wide_go_mount(path: &Path) -> bool {
@@ -562,5 +576,6 @@ mod tests {
         );
         assert_eq!(go_store_root(&dir), dir.join("build/go/store"));
         assert_eq!(go_modcache_root(&dir), dir.join("build/go/modcache"));
+        assert_eq!(staged_scratch_root(&dir), dir.join("build/scratch/staged"));
     }
 }

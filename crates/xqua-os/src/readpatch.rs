@@ -67,6 +67,9 @@ impl ReadPatchMode {
 pub enum ReadPatchBackend {
     /// Unprivileged Linux `seccomp-RET_TRACE` + `ptrace` supervisor.
     SeccompTraceV1,
+    /// macOS Seatbelt default-deny filesystem and network confinement.
+    /// Never emits `ReadPatchStatus::Verified`.
+    ConfinedSeatbeltV1,
     /// Host OS/architecture or container does not permit `seccomp-trace-v1`.
     Unsupported,
     /// Tracing disabled by policy (`ReadPatchMode::Off`).
@@ -74,10 +77,11 @@ pub enum ReadPatchBackend {
 }
 
 impl ReadPatchBackend {
-    /// Receipt label (`seccomp-trace-v1`, `unsupported`, or `off`).
+    /// Receipt label (`seccomp-trace-v1`, `confined-seatbelt-v1`, `unsupported`, or `off`).
     pub fn label(self) -> &'static str {
         match self {
             Self::SeccompTraceV1 => "seccomp-trace-v1",
+            Self::ConfinedSeatbeltV1 => "confined-seatbelt-v1",
             Self::Unsupported => "unsupported",
             Self::Off => "off",
         }
@@ -89,6 +93,8 @@ impl ReadPatchBackend {
 pub enum ReadPatchStatus {
     /// Trace completed without truncation, escape, or racy capture.
     Verified,
+    /// Executed under enforced OS confinement without live syscall tracing.
+    Confined,
     /// Executed without live syscall tracing (e.g. unsupported host under `Auto`).
     Untraced,
     /// Trace exceeded event, path, pipe, or entry limits (or non-UTF-8 path).
@@ -98,10 +104,11 @@ pub enum ReadPatchStatus {
 }
 
 impl ReadPatchStatus {
-    /// Stable serialized string (`verified`, `untraced`, `truncated`, or `off`).
+    /// Stable serialized string (`verified`, `confined`, `untraced`, `truncated`, or `off`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Verified => "verified",
+            Self::Confined => "confined",
             Self::Untraced => "untraced",
             Self::Truncated => "truncated",
             Self::Off => "off",
@@ -112,6 +119,7 @@ impl ReadPatchStatus {
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "verified" => Some(Self::Verified),
+            "confined" => Some(Self::Confined),
             "untraced" => Some(Self::Untraced),
             "truncated" => Some(Self::Truncated),
             "off" => Some(Self::Off),
@@ -580,6 +588,7 @@ mod tests {
 
         for (raw, status) in [
             ("verified", ReadPatchStatus::Verified),
+            ("confined", ReadPatchStatus::Confined),
             ("untraced", ReadPatchStatus::Untraced),
             ("truncated", ReadPatchStatus::Truncated),
             ("off", ReadPatchStatus::Off),
@@ -588,6 +597,15 @@ mod tests {
             assert_eq!(status.as_str(), raw);
         }
         assert_eq!(ReadPatchStatus::parse(""), None);
+
+        for (raw, backend) in [
+            ("seccomp-trace-v1", ReadPatchBackend::SeccompTraceV1),
+            ("confined-seatbelt-v1", ReadPatchBackend::ConfinedSeatbeltV1),
+            ("unsupported", ReadPatchBackend::Unsupported),
+            ("off", ReadPatchBackend::Off),
+        ] {
+            assert_eq!(backend.label(), raw);
+        }
     }
 
     #[test]

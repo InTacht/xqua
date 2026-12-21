@@ -615,6 +615,7 @@ fn run_job(shared: Arc<Shared>, job: Job) {
         read_patch: job.read_patch,
         read_patch_allowed_ro: Vec::new(),
         read_patch_root: None,
+        staged_snapshots: None,
     };
     let outcome = scheduler.execute(request);
     let message: JobOutcome = match outcome {
@@ -1080,9 +1081,9 @@ fn verify_cached_record(
             } else {
                 ReadPatchBackend::Unsupported
             };
-            read_patch_status_allows_replay(&record.read_patch_status, mode, backend)
+            read_patch_status_allows_replay(&record.read_patch_status, mode, backend, false)
         }
-        other => read_patch_status_allows_replay(other, mode, ReadPatchBackend::Unsupported),
+        other => read_patch_status_allows_replay(other, mode, ReadPatchBackend::Unsupported, false),
     };
     match policy {
         ReplayPolicy::SkipPhase2 => Ok(true),

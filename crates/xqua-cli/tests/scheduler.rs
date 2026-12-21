@@ -1300,6 +1300,7 @@ fn test_sibling_child_never_holds_action_lock() {
         read_patch: xqua_os::ReadPatchMode::Auto,
         read_patch_allowed_ro: Vec::new(),
         read_patch_root: None,
+        staged_snapshots: None,
         sink: Box::new(NullSink),
     };
     for supervised in [false, true] {

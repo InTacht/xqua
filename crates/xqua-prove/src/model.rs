@@ -718,6 +718,8 @@ pub fn build_prove_sandbox_policy(
         ro_paths: clean_ro,
         rw_paths: clean_rw,
         optional_ro_paths: optional_ro,
+        deny_ro_paths: Vec::new(),
+        ro_override_paths: Vec::new(),
         rw_files: vec![dev_null()],
         network: false,
     })
@@ -834,6 +836,7 @@ pub fn materialize_prove_read_patch(
         sense_impurities,
         pre_output_parent_stats: &empty_parent_stats,
         t0,
+        staged_snapshots: None,
     };
     let captured = materialize_read_patch(traced.trace.clone(), mode, &cfg)?;
     let mut impurities = Vec::new();

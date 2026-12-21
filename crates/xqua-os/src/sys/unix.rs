@@ -806,7 +806,7 @@ fn supervise(mut args: Vec<OsString>) -> ! {
 
 #[cfg(target_os = "macos")]
 fn supervise_sb(mut args: Vec<OsString>) -> ! {
-    const MAX_SBPL_BYTES: usize = 4 * 1024 * 1024;
+    use super::seatbelt::MAX_SBPL_BYTES;
 
     if args.len() < 5 {
         eprintln!("xqua supervisor: malformed seatbelt invocation");
@@ -945,8 +945,8 @@ pub fn fs_kind_real(_path: &Path) -> io::Result<FsKind> {
     Ok(FsKind::Local)
 }
 
-/// `FICLONE` is a Linux ioctl; other unix targets report unsupported so the
-/// caller falls back to a copy.
+/// Copy-on-write file clone (`FICLONE` on Linux, `clonefile(2)` on macOS).
+/// Other unix targets report unsupported so the caller falls back to a copy.
 #[cfg(target_os = "linux")]
 pub fn reflink(src: &Path, dst: &Path) -> io::Result<()> {
     const FICLONE: libc::c_ulong = 0x4004_9409;
@@ -970,11 +970,33 @@ pub fn reflink(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub fn reflink(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    unsafe extern "C" {
+        fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32)
+        -> libc::c_int;
+    }
+    if std::fs::metadata(src)?.is_dir() {
+        return Err(io::Error::from_raw_os_error(libc::EISDIR));
+    }
+    let c_src = CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul in path"))?;
+    let c_dst = CString::new(dst.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul in path"))?;
+    let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 pub fn reflink(_src: &Path, _dst: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "reflink is Linux-only",
+        "reflink is only supported on Linux and macOS",
     ))
 }
 
@@ -1319,3 +1341,37 @@ impl io::Write for UnixIpcStream {
 
 pub type LocalIpcListener = UnixIpcListener;
 pub type LocalIpcStream = UnixIpcStream;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reflink_missing_source_fails_and_leaves_no_dst() {
+        let dir = xqua_test_support::scratch("unix-reflink");
+        let missing = dir.join("missing");
+        let dst = dir.join("dst");
+        assert!(reflink(&missing, &dst).is_err());
+        assert!(!dst.exists());
+
+        #[cfg(target_os = "macos")]
+        {
+            let src = dir.join("src");
+            std::fs::write(&src, b"hello").unwrap();
+            let sub = dir.join("subdir");
+            std::fs::create_dir_all(&sub).unwrap();
+            assert_eq!(
+                reflink(&sub, &dst).unwrap_err().raw_os_error(),
+                Some(libc::EISDIR)
+            );
+            assert_eq!(
+                reflink(Path::new("/tmp/a\0b"), &dst).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            if reflink(&src, &dst).is_ok() {
+                assert_eq!(std::fs::read(&dst).unwrap(), b"hello");
+                let _ = std::fs::remove_file(&dst);
+            }
+        }
+    }
+}

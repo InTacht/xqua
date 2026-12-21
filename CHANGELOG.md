@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Added
+
+- `xqua-os`, `xqua-home`, `xqua-workspace`, `xqua-build`, `xqua-record`, `xqua-engine`, and `xqua-cli`: added hybrid macOS Seatbelt test-result caching (`confined-seatbelt-v1`, status `"confined"`, local CAS only), explicit `[test].confinement = "auto"|"package"|"workspace"` and `[test].inputs` (max 256 safe repo-relative patterns rejecting `.`, `.git`, and `target`), explicit `[gates].test_cache = "verified_or_confined"` (keeping `"verified_only"` strictly Linux `seccomp-trace-v1` and recording `tests:replayed_confined=<N>` inside `VerificationSummary.assumptions` so `EvidenceBody` stays rollback-compatible with zero `record.chain_break`), and opt-in `[[tasks]].stage_inputs = true` (separate RO `in/`, RW `out/`, and `tmp/` staging under `<home>/build/scratch/staged/`, `Sharing::Reflink` with `clonefile` on macOS, hardlink-safe `chmod` and `racy_read` suppression strictly for unshared inodes, rank-28 held through atomic output promotion, `task.stage_mutated` aborting promotion, and `xqua task run --why-rerun` hinting `stage_inputs = true` on `racy_read`).
+
+### Changed
+
+- `xqua-engine`: `CleanReport` adds `staged_scratch` sweeping stale `<home>/build/scratch/staged/*` directories older than `gc.grace_secs` via rank-28 try-lock.
+- `AGENTS.md`: updated the non-Linux `ReadPatch` ceiling note to reflect macOS `confined-seatbelt-v1` local test caching while keeping live syscall tracing Linux-only and Windows `Unsupported`.
+
 ## [0.9.0] - 2026-12-21
 
 ### Added

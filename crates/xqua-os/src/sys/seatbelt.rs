@@ -17,6 +17,9 @@ use std::{
 
 use crate::sandbox::SandboxPolicy;
 
+/// Maximum rendered SBPL profile size accepted by the Seatbelt supervisor.
+pub(crate) const MAX_SBPL_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum RuleKind {
     Dir,
@@ -41,6 +44,8 @@ pub(crate) struct PathRule {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SbplSpec {
     pub(crate) ro: Vec<PathRule>,
+    pub(crate) ro_override: Vec<PathRule>,
+    pub(crate) deny_read: Vec<PathRule>,
     pub(crate) rw: Vec<PathRule>,
     pub(crate) rw_files: Vec<String>,
     pub(crate) exec_files: Vec<String>,
@@ -195,12 +200,70 @@ fn resolve_entry(
     Ok(Some(rules))
 }
 
+fn resolve_deny_entry(path: &Path) -> io::Result<Vec<PathRule>> {
+    let raw = absolutize_and_validate(path)?;
+    // Fail closed if canonicalization or metadata fails for a deny entry.
+    let canonical = std::fs::canonicalize(path).map_err(setup)?;
+    let meta = std::fs::metadata(&canonical).map_err(setup)?;
+    let canonical = validate_path_str(&canonical)?;
+    let kind = if meta.is_dir() {
+        RuleKind::Dir
+    } else {
+        RuleKind::File
+    };
+    let rules = expand_macos_variants(&raw, Some(&canonical))
+        .into_iter()
+        .map(|p| PathRule { path: p, kind })
+        .collect();
+    Ok(rules)
+}
+
+fn is_git_path(path: &str) -> bool {
+    Path::new(path)
+        .components()
+        .any(|comp| matches!(comp, Component::Normal(name) if name == ".git"))
+}
+
+fn is_strict_ancestor(ancestor: &str, child: &str) -> bool {
+    if ancestor == "/" {
+        return child.starts_with('/') && child != "/";
+    }
+    child
+        .strip_prefix(ancestor)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn check_sbpl_len(out: &str) -> io::Result<()> {
+    if out.len() > MAX_SBPL_BYTES {
+        return Err(setup_msg("SBPL profile exceeds 4 MiB limit"));
+    }
+    Ok(())
+}
+
+fn write_ro_rule(out: &mut String, rule: &PathRule) -> io::Result<()> {
+    let pred = rule.kind.sbpl_pred();
+    let esc = escape_sbpl_str(&rule.path)?;
+    let _ = writeln!(out, "(allow file-read* ({pred} \"{esc}\"))");
+    let _ = writeln!(out, "(allow process-exec* ({pred} \"{esc}\"))");
+    check_sbpl_len(out)
+}
+
+fn write_deny_rule(out: &mut String, rule: &PathRule) -> io::Result<()> {
+    let pred = rule.kind.sbpl_pred();
+    let esc = escape_sbpl_str(&rule.path)?;
+    let _ = writeln!(out, "(deny file-read* ({pred} \"{esc}\"))");
+    let _ = writeln!(out, "(deny process-exec* ({pred} \"{esc}\"))");
+    check_sbpl_len(out)
+}
+
 pub(crate) fn collect_sbpl_spec(
     policy: &SandboxPolicy,
     tool_path: &Path,
     supervisor: Option<&Path>,
 ) -> io::Result<SbplSpec> {
     let mut ro = BTreeSet::new();
+    let mut ro_override = BTreeSet::new();
+    let mut deny_read = BTreeSet::new();
     let mut rw = BTreeSet::new();
     let mut rw_files = BTreeSet::new();
     let mut exec_files = BTreeSet::new();
@@ -214,6 +277,14 @@ pub(crate) fn collect_sbpl_spec(
         if let Some(rules) = resolve_entry(path, true, true)? {
             ro.extend(rules);
         }
+    }
+    for path in &policy.ro_override_paths {
+        if let Some(rules) = resolve_entry(path, false, true)? {
+            ro_override.extend(rules);
+        }
+    }
+    for path in &policy.deny_ro_paths {
+        deny_read.extend(resolve_deny_entry(path)?);
     }
     for path in &policy.rw_paths {
         if let Some(rules) = resolve_entry(path, false, true)? {
@@ -236,6 +307,8 @@ pub(crate) fn collect_sbpl_spec(
 
     Ok(SbplSpec {
         ro: ro.into_iter().collect(),
+        ro_override: ro_override.into_iter().collect(),
+        deny_read: deny_read.into_iter().collect(),
         rw: rw.into_iter().collect(),
         rw_files: rw_files.into_iter().collect(),
         exec_files: exec_files.into_iter().collect(),
@@ -307,10 +380,45 @@ pub(crate) fn render_sbpl(spec: &SbplSpec) -> io::Result<String> {
 
     let ro: BTreeSet<&PathRule> = spec.ro.iter().collect();
     for rule in ro {
-        let pred = rule.kind.sbpl_pred();
-        let esc = escape_sbpl_str(&rule.path)?;
-        let _ = writeln!(out, "(allow file-read* ({pred} \"{esc}\"))");
-        let _ = writeln!(out, "(allow process-exec* ({pred} \"{esc}\"))");
+        write_ro_rule(&mut out, rule)?;
+    }
+
+    let ro_override: BTreeSet<&PathRule> = spec.ro_override.iter().collect();
+    let deny_read: BTreeSet<&PathRule> = spec.deny_read.iter().collect();
+
+    // Last-matching-rule-wins order:
+    //   deny_before_override (enclosing non-.git denies such as target/)
+    //   -> ro_override (engine allowlist inside target/)
+    //   -> deny_after_override (equal or more specific non-.git denies)
+    //   -> git_deny (.git is always denied last after ro_override)
+    let mut deny_before_override = Vec::new();
+    let mut deny_after_override = Vec::new();
+    let mut git_deny = Vec::new();
+    for rule in deny_read {
+        if is_git_path(&rule.path) {
+            git_deny.push(rule);
+        } else if rule.kind == RuleKind::Dir
+            && ro_override
+                .iter()
+                .any(|ov| is_strict_ancestor(&rule.path, &ov.path))
+        {
+            deny_before_override.push(rule);
+        } else {
+            deny_after_override.push(rule);
+        }
+    }
+
+    for rule in deny_before_override {
+        write_deny_rule(&mut out, rule)?;
+    }
+    for rule in ro_override {
+        write_ro_rule(&mut out, rule)?;
+    }
+    for rule in deny_after_override {
+        write_deny_rule(&mut out, rule)?;
+    }
+    for rule in git_deny {
+        write_deny_rule(&mut out, rule)?;
     }
 
     let rw: BTreeSet<&PathRule> = spec.rw.iter().collect();
@@ -319,12 +427,14 @@ pub(crate) fn render_sbpl(spec: &SbplSpec) -> io::Result<String> {
         let esc = escape_sbpl_str(&rule.path)?;
         let _ = writeln!(out, "(allow file-read* file-write* ({pred} \"{esc}\"))");
         let _ = writeln!(out, "(allow process-exec* ({pred} \"{esc}\"))");
+        check_sbpl_len(&out)?;
     }
 
     let rw_files: BTreeSet<&str> = spec.rw_files.iter().map(String::as_str).collect();
     for file in rw_files {
         let esc = escape_sbpl_str(file)?;
         let _ = writeln!(out, "(allow file-read* file-write* (literal \"{esc}\"))");
+        check_sbpl_len(&out)?;
     }
 
     let exec_files: BTreeSet<&str> = spec.exec_files.iter().map(String::as_str).collect();
@@ -332,6 +442,7 @@ pub(crate) fn render_sbpl(spec: &SbplSpec) -> io::Result<String> {
         let esc = escape_sbpl_str(exe)?;
         let _ = writeln!(out, "(allow file-read* (literal \"{esc}\"))");
         let _ = writeln!(out, "(allow process-exec* (literal \"{esc}\"))");
+        check_sbpl_len(&out)?;
     }
 
     if spec.network {
@@ -347,6 +458,7 @@ pub(crate) fn render_sbpl(spec: &SbplSpec) -> io::Result<String> {
         );
     }
 
+    check_sbpl_len(&out)?;
     Ok(out)
 }
 
@@ -459,6 +571,8 @@ mod tests {
                     kind: RuleKind::Dir,
                 },
             ],
+            ro_override: Vec::new(),
+            deny_read: Vec::new(),
             rw: vec![PathRule {
                 path: r#"/tmp/a"b\c"#.to_string(),
                 kind: RuleKind::Dir,
@@ -530,6 +644,149 @@ mod tests {
             ..SandboxPolicy::default()
         };
         let err = collect_sbpl_spec(&dir_as_rw_file, &tool, None).unwrap_err();
+        assert!(err.to_string().starts_with("sandbox.setup_failed:"));
+    }
+
+    #[test]
+    fn deny_read_order_and_git_last_after_ro_override() {
+        let spec = SbplSpec {
+            ro: vec![PathRule {
+                path: "/ws".to_string(),
+                kind: RuleKind::Dir,
+            }],
+            ro_override: vec![
+                PathRule {
+                    path: "/ws/target/deps".to_string(),
+                    kind: RuleKind::Dir,
+                },
+                PathRule {
+                    path: "/ws/pkg".to_string(),
+                    kind: RuleKind::Dir,
+                },
+                PathRule {
+                    path: "/ws/.git/HEAD".to_string(),
+                    kind: RuleKind::File,
+                },
+            ],
+            deny_read: vec![
+                PathRule {
+                    path: "/ws/target".to_string(),
+                    kind: RuleKind::Dir,
+                },
+                PathRule {
+                    path: "/ws/target/deps/evil.rlib".to_string(),
+                    kind: RuleKind::File,
+                },
+                PathRule {
+                    path: "/ws/pkg/secret".to_string(),
+                    kind: RuleKind::Dir,
+                },
+                PathRule {
+                    path: "/ws/.git".to_string(),
+                    kind: RuleKind::Dir,
+                },
+            ],
+            rw: vec![PathRule {
+                path: "/ws/scratch".to_string(),
+                kind: RuleKind::Dir,
+            }],
+            rw_files: vec!["/dev/null".to_string()],
+            exec_files: vec!["/ws/target/deps/test-bin".to_string()],
+            network: false,
+        };
+        let rendered = render_sbpl(&spec).unwrap();
+        let pos = |needle: &str| rendered.find(needle).expect(needle);
+
+        let allow_ws = pos("(allow file-read* (subpath \"/ws\"))");
+        let deny_target_read = pos("(deny file-read* (subpath \"/ws/target\"))");
+        let deny_target_exec = pos("(deny process-exec* (subpath \"/ws/target\"))");
+        let allow_deps = pos("(allow file-read* (subpath \"/ws/target/deps\"))");
+        let allow_pkg = pos("(allow file-read* (subpath \"/ws/pkg\"))");
+        let allow_git_head = pos("(allow file-read* (literal \"/ws/.git/HEAD\"))");
+        let deny_evil_read = pos("(deny file-read* (literal \"/ws/target/deps/evil.rlib\"))");
+        let deny_evil_exec = pos("(deny process-exec* (literal \"/ws/target/deps/evil.rlib\"))");
+        let deny_secret_read = pos("(deny file-read* (subpath \"/ws/pkg/secret\"))");
+        let deny_secret_exec = pos("(deny process-exec* (subpath \"/ws/pkg/secret\"))");
+        let deny_git_read = pos("(deny file-read* (subpath \"/ws/.git\"))");
+        let deny_git_exec = pos("(deny process-exec* (subpath \"/ws/.git\"))");
+        let allow_rw = pos("(allow file-read* file-write* (subpath \"/ws/scratch\"))");
+        let allow_exec = pos("(allow process-exec* (literal \"/ws/target/deps/test-bin\"))");
+
+        assert!(allow_ws < deny_target_read);
+        assert!(deny_target_read < deny_target_exec);
+        assert!(deny_target_exec < allow_deps);
+        assert!(deny_target_exec < allow_pkg);
+        assert!(deny_target_exec < allow_git_head);
+        assert!(allow_deps < deny_evil_read);
+        assert!(deny_evil_read < deny_evil_exec);
+        assert!(allow_pkg < deny_secret_read);
+        assert!(deny_secret_read < deny_secret_exec);
+        assert!(allow_git_head < deny_git_read);
+        assert!(deny_evil_exec < deny_git_read);
+        assert!(deny_secret_exec < deny_git_read);
+        assert!(deny_git_read < deny_git_exec);
+        assert!(deny_git_exec < allow_rw);
+        assert!(allow_rw < allow_exec);
+    }
+
+    #[test]
+    fn deny_read_fails_closed_on_missing_or_dangling_canonicalize() {
+        let dir = xqua_test_support::scratch("seatbelt-deny-fail-closed");
+        let tool = dir.join("tool");
+        let git_dir = dir.join(".git");
+        let target_dir = dir.join("target");
+        let deps_dir = target_dir.join("deps");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::create_dir_all(&deps_dir).unwrap();
+        std::fs::write(&tool, b"tool").unwrap();
+
+        let ok_policy = SandboxPolicy {
+            ro_paths: vec![dir.clone()],
+            deny_ro_paths: vec![git_dir.clone(), target_dir.clone()],
+            ro_override_paths: vec![deps_dir.clone()],
+            ..SandboxPolicy::default()
+        };
+        let spec = collect_sbpl_spec(&ok_policy, &tool, None).unwrap();
+        assert!(!spec.deny_read.is_empty());
+        assert!(!spec.ro_override.is_empty());
+        let rendered = render_sbpl(&spec).unwrap();
+        assert!(rendered.contains("(deny file-read* (subpath \""));
+        assert!(rendered.contains("(deny process-exec* (subpath \""));
+
+        let missing_policy = SandboxPolicy {
+            deny_ro_paths: vec![dir.join("does-not-exist")],
+            ..SandboxPolicy::default()
+        };
+        let err = collect_sbpl_spec(&missing_policy, &tool, None).unwrap_err();
+        assert!(err.to_string().starts_with("sandbox.setup_failed:"));
+
+        #[cfg(unix)]
+        {
+            let dangling = dir.join("dangling-deny");
+            std::os::unix::fs::symlink(dir.join("missing-target"), &dangling).unwrap();
+            let dangling_policy = SandboxPolicy {
+                deny_ro_paths: vec![dangling],
+                ..SandboxPolicy::default()
+            };
+            let err = collect_sbpl_spec(&dangling_policy, &tool, None).unwrap_err();
+            assert!(err.to_string().starts_with("sandbox.setup_failed:"));
+        }
+    }
+
+    #[test]
+    fn render_sbpl_rejects_oversized_profile() {
+        let count = (MAX_SBPL_BYTES / 64) + 1024;
+        let ro = (0..count)
+            .map(|i| PathRule {
+                path: format!("/opt/very-long-sandbox-entry-path-for-size-limit-{i:08}"),
+                kind: RuleKind::Dir,
+            })
+            .collect();
+        let spec = SbplSpec {
+            ro,
+            ..SbplSpec::default()
+        };
+        let err = render_sbpl(&spec).unwrap_err();
         assert!(err.to_string().starts_with("sandbox.setup_failed:"));
     }
 }

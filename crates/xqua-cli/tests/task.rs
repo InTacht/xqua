@@ -670,3 +670,187 @@ outputs = ["final.txt"]
         );
     }
 }
+
+#[test]
+fn test_task_stage_inputs_lifecycle_mutation_protected_and_cleanup() {
+    let dir = xqua_test_support::scratch("task-stage-inputs");
+    let home = fresh_home(&dir);
+    let ws = dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    write(&ws.join("in.txt"), "hello-staged\n");
+    write(
+        &ws.join("xqua.toml"),
+        r#"[workspace]
+schema = 1
+name = "staged-demo"
+members = []
+
+[scope]
+protected = ["protected/**"]
+
+[[tasks]]
+name = "staged_ok"
+argv = ["sh", "-c", "cp \"$XQUA_STAGE_IN/in.txt\" \"$XQUA_STAGE_OUT/dist/out.txt\""]
+inputs = ["in.txt"]
+outputs = ["dist/out.txt"]
+stage_inputs = true
+
+[[tasks]]
+name = "staged_fail"
+argv = ["sh", "-c", "echo partial > \"$XQUA_STAGE_OUT/fail.txt\"; exit 3"]
+inputs = ["in.txt"]
+outputs = ["fail.txt"]
+stage_inputs = true
+
+[[tasks]]
+name = "staged_mutate"
+argv = ["sh", "-c", "chmod u+w \"$XQUA_STAGE_IN/in.txt\" 2>/dev/null || true; echo TAMPER >> \"$XQUA_STAGE_IN/in.txt\"; echo bad > \"$XQUA_STAGE_OUT/mut.txt\""]
+inputs = ["in.txt"]
+outputs = ["mut.txt"]
+stage_inputs = true
+sandbox = "off"
+
+[[tasks]]
+name = "staged_protected"
+argv = ["sh", "-c", "echo nope > \"$XQUA_STAGE_OUT/protected/secret.txt\""]
+inputs = ["in.txt"]
+outputs = ["protected/secret.txt"]
+stage_inputs = true
+"#,
+    );
+
+    let staged_root = home.join("build/scratch/staged");
+
+    // 1. task ls and --dry-run expose stage_inputs.
+    let ls = ok_json(&xqua(&home, &ws, &["task", "ls", "--json"]), "task ls");
+    assert_eq!(ls["data"]["tasks"][0]["stage_inputs"], true);
+    let dry = ok_json(
+        &xqua(
+            &home,
+            &ws,
+            &["task", "run", "staged_ok", "--dry-run", "--json"],
+        ),
+        "dry run",
+    );
+    assert_eq!(dry["data"]["waves"][0]["tasks"][0]["stage_inputs"], true);
+
+    // 2. Exit 0 promotes output atomically, cleans scratch, and replays on second run.
+    let run1 = ok_json(
+        &xqua(&home, &ws, &["task", "run", "staged_ok", "--json"]),
+        "staged_ok 1",
+    );
+    assert_eq!(run1["data"]["waves"][0]["tasks"][0]["stage_inputs"], true);
+    assert_eq!(run1["data"]["waves"][0]["tasks"][0]["replayed"], false);
+    assert_eq!(
+        fs::read_to_string(ws.join("dist/out.txt")).unwrap(),
+        "hello-staged\n"
+    );
+    let leftovers = fs::read_dir(&staged_root).map(|it| it.count()).unwrap_or(0);
+    assert_eq!(leftovers, 0, "staged scratch dir must be cleaned");
+
+    // Workspace source file must stay writable (never chmod 0o444'd via hardlink).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::symlink_metadata(ws.join("in.txt"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o200, 0, "workspace source must remain writable");
+    }
+
+    let run2 = ok_json(
+        &xqua(&home, &ws, &["task", "run", "staged_ok", "--json"]),
+        "staged_ok 2",
+    );
+    // On Linux seccomp-trace-v1 with unshared staging, run2 replays. Even on
+    // hardlink fallback within MARGIN_NS, it succeeds cleanly with output intact.
+    assert_eq!(run2["data"]["exit"], 0);
+    assert_eq!(
+        fs::read_to_string(ws.join("dist/out.txt")).unwrap(),
+        "hello-staged\n"
+    );
+
+    // 3. Non-zero exit does NOT promote outputs and cleans scratch.
+    let fail = xqua(&home, &ws, &["task", "run", "staged_fail", "--json"]);
+    assert_eq!(fail.status.code(), Some(3));
+    assert!(!ws.join("fail.txt").exists());
+    let leftovers = fs::read_dir(&staged_root).map(|it| it.count()).unwrap_or(0);
+    assert_eq!(
+        leftovers, 0,
+        "staged scratch dir must be cleaned on failure"
+    );
+
+    // 4. Mutated staged input triggers task.stage_mutated (exit 2), aborts promotion, skips cache, cleans scratch.
+    let mut_out1 = xqua(&home, &ws, &["task", "run", "staged_mutate", "--json"]);
+    assert_eq!(mut_out1.status.code(), Some(2), "{:?}", json_out(&mut_out1));
+    assert_eq!(json_out(&mut_out1)["error"]["code"], "task.stage_mutated");
+    assert!(!ws.join("mut.txt").exists());
+    let leftovers = fs::read_dir(&staged_root).map(|it| it.count()).unwrap_or(0);
+    assert_eq!(
+        leftovers, 0,
+        "staged scratch dir must be cleaned on mutation"
+    );
+
+    // Not cached: running again still fails with task.stage_mutated.
+    let mut_out2 = xqua(&home, &ws, &["task", "run", "staged_mutate", "--json"]);
+    assert_eq!(mut_out2.status.code(), Some(2));
+    assert_eq!(json_out(&mut_out2)["error"]["code"], "task.stage_mutated");
+    assert!(!ws.join("mut.txt").exists());
+
+    // 5. Protected output declaration is refused with task.protected_output (exit 4).
+    let prot = xqua(&home, &ws, &["task", "run", "staged_protected", "--json"]);
+    assert_eq!(prot.status.code(), Some(4));
+    assert_eq!(json_out(&prot)["error"]["code"], "task.protected_output");
+    assert!(!ws.join("protected/secret.txt").exists());
+}
+
+#[test]
+fn test_task_why_rerun_racy_read_hint() {
+    let dir = xqua_test_support::scratch("task-why-rerun");
+    let home = fresh_home(&dir);
+    let ws = dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    write(
+        &ws.join("xqua.toml"),
+        r#"[workspace]
+schema = 1
+name = "why-demo"
+members = []
+
+[[tasks]]
+name = "copy_fresh"
+argv = ["sh", "-c", "cp fresh.txt out.txt"]
+inputs = ["fresh.txt"]
+outputs = ["out.txt"]
+"#,
+    );
+    // Write input immediately before running so it lands inside MARGIN_NS.
+    write(&ws.join("fresh.txt"), "just-written\n");
+    let out = ok_json(
+        &xqua(
+            &home,
+            &ws,
+            &["task", "run", "copy_fresh", "--why-rerun", "--json"],
+        ),
+        "why rerun",
+    );
+    let entries = out["data"]["why_rerun"]
+        .as_array()
+        .expect("why_rerun array present");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["unit"], "copy_fresh");
+    #[cfg(target_os = "linux")]
+    {
+        if out["data"]["waves"][0]["tasks"][0]["read_patch_status"] == "verified" {
+            assert_eq!(entries[0]["reason"], "racy_read", "{entries:?}");
+            let details = entries[0]["details"].as_array().expect("details array");
+            assert!(
+                details.iter().any(|d| d
+                    .as_str()
+                    .is_some_and(|s| s.contains("stage_inputs = true"))),
+                "expected stage_inputs=true hint, got {details:?}"
+            );
+        }
+    }
+}

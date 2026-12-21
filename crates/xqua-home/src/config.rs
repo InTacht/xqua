@@ -240,6 +240,39 @@ impl TestCacheMode {
     }
 }
 
+/// Test execution filesystem confinement granularity on Seatbelt hosts (`[test].confinement`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TestConfinementMode {
+    /// Confine lib/bin/doctest suites to package scope and integration tests to workspace scope.
+    #[default]
+    Auto,
+    /// Confine all suites to package scope.
+    Package,
+    /// Confine all suites to workspace scope.
+    Workspace,
+}
+
+impl TestConfinementMode {
+    /// Canonical lowercase spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Package => "package",
+            Self::Workspace => "workspace",
+        }
+    }
+
+    /// Parse `"auto"`, `"package"`, or `"workspace"`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "auto" => Some(Self::Auto),
+            "package" => Some(Self::Package),
+            "workspace" => Some(Self::Workspace),
+            _ => None,
+        }
+    }
+}
+
 /// Test execution sandbox posture (`[test].sandbox`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TestSandboxMode {
@@ -379,6 +412,8 @@ pub struct TestConfig {
     pub cache: TestCacheMode,
     /// Test execution sandbox posture.
     pub sandbox: TestSandboxMode,
+    /// Filesystem confinement granularity on Seatbelt hosts (`auto`, `package`, or `workspace`).
+    pub confinement: TestConfinementMode,
     /// Environment isolation policy for test suites.
     pub env_isolation: TestEnvIsolation,
     /// Caller environment variable names forwarded in `strict` mode (Dev only).
@@ -406,6 +441,7 @@ impl Default for TestConfig {
         Self {
             cache: TestCacheMode::Auto,
             sandbox: TestSandboxMode::Trace,
+            confinement: TestConfinementMode::Auto,
             env_isolation: TestEnvIsolation::Fingerprint,
             env_allowlist: Vec::new(),
             network: false,
@@ -1092,7 +1128,7 @@ impl Config {
              read_timeout_secs = {}\nrequest_timeout_secs = {}\n\
              retries = {}\nmax_blob_bytes = {}\nmax_concurrency = {}\n\
              s3_path_style = {}\n\n\
-             [test]\ncache = \"{}\"\nsandbox = \"{}\"\nenv_isolation = \"{}\"\n\
+             [test]\ncache = \"{}\"\nsandbox = \"{}\"\nconfinement = \"{}\"\nenv_isolation = \"{}\"\n\
              env_allowlist = {}\nnetwork = {}\nstrict_ro_workspace = {}\n\
              filter_prune = {}\nflake_detect = \"{}\"\n{}\
              quarantine_threshold = {}\nquarantine_ttl_secs = {}\n\
@@ -1156,6 +1192,7 @@ impl Config {
             self.remote_s3_path_style,
             self.test.cache.as_str(),
             self.test.sandbox.as_str(),
+            self.test.confinement.as_str(),
             self.test.env_isolation.as_str(),
             env_allowlist,
             self.test.network,
@@ -1477,6 +1514,13 @@ fn parse_test_config(
         TestSandboxMode::parse,
         "trace, auto, require, or off",
     )?;
+    let confinement = enum_field(
+        table,
+        "confinement",
+        defaults.confinement,
+        TestConfinementMode::parse,
+        "auto, package, or workspace",
+    )?;
     let env_isolation = enum_field(
         table,
         "env_isolation",
@@ -1560,6 +1604,7 @@ fn parse_test_config(
         &[
             "cache",
             "sandbox",
+            "confinement",
             "env_isolation",
             "env_allowlist",
             "network",
@@ -1577,6 +1622,7 @@ fn parse_test_config(
     Ok(TestConfig {
         cache,
         sandbox,
+        confinement,
         env_isolation,
         env_allowlist,
         network,
@@ -2169,6 +2215,24 @@ mod tests {
         assert_eq!(TestSandboxMode::parse("off"), Some(TestSandboxMode::Off));
         assert_eq!(TestSandboxMode::parse("none"), None);
 
+        assert_eq!(TestConfinementMode::default(), TestConfinementMode::Auto);
+        assert_eq!(TestConfinementMode::Auto.as_str(), "auto");
+        assert_eq!(TestConfinementMode::Package.as_str(), "package");
+        assert_eq!(TestConfinementMode::Workspace.as_str(), "workspace");
+        assert_eq!(
+            TestConfinementMode::parse("auto"),
+            Some(TestConfinementMode::Auto)
+        );
+        assert_eq!(
+            TestConfinementMode::parse("package"),
+            Some(TestConfinementMode::Package)
+        );
+        assert_eq!(
+            TestConfinementMode::parse("workspace"),
+            Some(TestConfinementMode::Workspace)
+        );
+        assert_eq!(TestConfinementMode::parse("strict"), None);
+
         assert_eq!(TestEnvIsolation::default(), TestEnvIsolation::Fingerprint);
         assert_eq!(TestEnvIsolation::Fingerprint.as_str(), "fingerprint");
         assert_eq!(TestEnvIsolation::Strict.as_str(), "strict");
@@ -2212,6 +2276,7 @@ mod tests {
         let defaults = Config::default();
         assert_eq!(defaults.test.cache, TestCacheMode::Auto);
         assert_eq!(defaults.test.sandbox, TestSandboxMode::Trace);
+        assert_eq!(defaults.test.confinement, TestConfinementMode::Auto);
         assert_eq!(defaults.test.env_isolation, TestEnvIsolation::Fingerprint);
         assert!(defaults.test.env_allowlist.is_empty());
         assert!(!defaults.test.network);
@@ -2248,11 +2313,19 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(legacy.test, TestConfig::default());
 
+        // Legacy v2 config with [test] missing confinement adopts Auto with zero warnings.
+        let (legacy_test, warnings) =
+            Config::parse(b"[test]\ncache = \"auto\"\nsandbox = \"trace\"\n")
+                .expect("legacy [test]");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(legacy_test.test.confinement, TestConfinementMode::Auto);
+
         // Full [test] configuration parses and round-trips cleanly.
         let (configured, warnings) = Config::parse(
             b"[test]\n\
               cache = \"require\"\n\
               sandbox = \"auto\"\n\
+              confinement = \"package\"\n\
               env_isolation = \"strict\"\n\
               env_allowlist = [\"MY_VAR\", \"TEST_MODE\"]\n\
               network = true\n\
@@ -2268,6 +2341,7 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(configured.test.cache, TestCacheMode::Require);
         assert_eq!(configured.test.sandbox, TestSandboxMode::Auto);
+        assert_eq!(configured.test.confinement, TestConfinementMode::Package);
         assert_eq!(configured.test.env_isolation, TestEnvIsolation::Strict);
         assert_eq!(
             configured.test.env_allowlist,
@@ -2286,6 +2360,14 @@ mod tests {
         let (rt, rt_warnings) = Config::parse(configured.render().as_bytes()).expect("roundtrip");
         assert!(rt_warnings.is_empty(), "{rt_warnings:?}");
         assert_eq!(rt, configured);
+
+        let (ws_conf, warnings) =
+            Config::parse(b"[test]\nconfinement = \"workspace\"\n").expect("workspace conf");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(ws_conf.test.confinement, TestConfinementMode::Workspace);
+        let (ws_rt, ws_rt_warnings) = Config::parse(ws_conf.render().as_bytes()).expect("ws rt");
+        assert!(ws_rt_warnings.is_empty(), "{ws_rt_warnings:?}");
+        assert_eq!(ws_rt.test.confinement, TestConfinementMode::Workspace);
 
         // Unknown key in [test] warns without failing.
         let (_, warnings) = Config::parse(b"[test]\nfuture_key = 1\n").expect("unknown warns");
@@ -2315,6 +2397,8 @@ mod tests {
             b"[test]\ncache = 1\n".as_slice(),
             b"[test]\nsandbox = \"strict\"\n".as_slice(),
             b"[test]\nsandbox = false\n".as_slice(),
+            b"[test]\nconfinement = \"global\"\n".as_slice(),
+            b"[test]\nconfinement = true\n".as_slice(),
             b"[test]\nenv_isolation = \"off\"\n".as_slice(),
             b"[test]\nenv_allowlist = \"FOO\"\n".as_slice(),
             b"[test]\nenv_allowlist = [123]\n".as_slice(),

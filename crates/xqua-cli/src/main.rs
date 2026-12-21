@@ -336,8 +336,11 @@ fn main() -> anyhow::Result<()> {
                     Ok(task::TaskRunOutput::Run { data, human, exit }) => {
                         if json {
                             output::print_data(command, exit == 0, data);
-                        } else if !human.is_empty() {
-                            eprintln!("{human}");
+                        } else {
+                            if !human.is_empty() {
+                                eprintln!("{human}");
+                            }
+                            print_why_rerun(&data);
                         }
                         exit
                     }

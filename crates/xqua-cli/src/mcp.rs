@@ -1257,6 +1257,7 @@ impl CliMcpHandler {
                             no_remote: false,
                             remote_require: false,
                             json: true,
+                            why_rerun: false,
                             excerpt_budget: detail.excerpt_budget(),
                             allow_daemon_auto_start: false,
                         },

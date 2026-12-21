@@ -249,6 +249,7 @@ pub(crate) fn collect(
             format!("{f} bytes free is under build.low_disk_bytes = {low} after eviction"),
         ));
     }
+    let _ = clean_staged_scratch(host, home, config.gc_grace_secs, false)?;
     Ok(notes)
 }
 
@@ -323,6 +324,9 @@ pub struct CleanReport {
     /// `<home>/bridge-workspaces/<ws_key>` trees reclaimed by `xqua clean --all`.
     #[serde(default)]
     pub bridge_workspaces: CleanAreaReport,
+    /// `<home>/build/scratch/staged/*` entries older than `gc.grace_secs`.
+    #[serde(default)]
+    pub staged_scratch: CleanAreaReport,
 }
 
 fn dir_mtime_ms(path: &Path) -> u64 {
@@ -439,12 +443,20 @@ pub fn clean(
     options: &CleanOptions,
 ) -> Result<CleanReport> {
     let mut report = CleanReport::default();
+    let home_config = if matches!(options.scope, CleanScope::All) {
+        Some(home.config(host)?)
+    } else {
+        None
+    };
 
     // 1. Shared store (home-wide only).
     if matches!(options.scope, CleanScope::All) {
         let shared_root = home.path("build/shared");
         let budget = if options.keep_latest.is_some_and(|n| n > 0) {
-            home.config(host)?.effective_shared_budget_bytes()
+            home_config
+                .as_ref()
+                .expect("home_config")
+                .effective_shared_budget_bytes()
         } else {
             0
         };
@@ -565,8 +577,111 @@ pub fn clean(
     clean_py(host, home, options, &mut report)?;
     clean_go(host, home, options, &mut report)?;
     clean_bridge_workspaces(host, home, cas, options, &mut report)?;
+    if let Some(cfg) = &home_config {
+        report.staged_scratch =
+            clean_staged_scratch(host, home, cfg.gc_grace_secs, options.dry_run)?;
+    }
 
     Ok(report)
+}
+
+fn staged_action_key(entry_name: &str) -> Option<&str> {
+    let (action_key, rand) = entry_name.rsplit_once('-')?;
+    if action_key.is_empty()
+        || rand.is_empty()
+        || action_key == "."
+        || action_key == ".."
+        || action_key.contains(['/', '\\'])
+    {
+        return None;
+    }
+    Some(action_key)
+}
+
+fn chmod_staged_writable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        if meta.is_dir() {
+            let mode = meta.permissions().mode() | 0o700;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    chmod_staged_writable(&entry.path());
+                }
+            }
+        } else if meta.is_file() && meta.nlink() == 1 {
+            let mode = meta.permissions().mode() | 0o600;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// Sweep stale `<home>/build/scratch/staged/<action_key>-<rand16>` directories
+/// older than `grace_secs`, skipping any whose rank-28 action lock is busy.
+fn clean_staged_scratch(
+    host: &Host<'_>,
+    home: &Home,
+    grace_secs: u64,
+    dry_run: bool,
+) -> Result<CleanAreaReport> {
+    let mut area = CleanAreaReport::default();
+    let root = home.path("build/scratch/staged");
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return Ok(area);
+    };
+    let grace_ms = grace_secs.saturating_mul(1000);
+    let now_ms = host.clock.wall_ms();
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            names.push(name);
+        }
+    }
+    names.sort();
+    for name in names {
+        let Some(action_key) = staged_action_key(&name) else {
+            continue;
+        };
+        let dir = root.join(&name);
+        let mtime_ms = dir_mtime_ms(&dir);
+        if now_ms.saturating_sub(mtime_ms) < grace_ms {
+            continue;
+        }
+        let lock_path = home.path("build/actions").join(action_key).join("lock");
+        let guard = if lock_path.exists() {
+            match xqua_os::try_lock_with(host.fs, &lock_path, LockMode::Exclusive)? {
+                Some(guard) => Some(guard),
+                None => {
+                    area.skipped_busy += 1;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let bytes = tree_bytes(&dir);
+        if !dry_run {
+            host.barrier()?;
+            chmod_staged_writable(&dir);
+            remove_tree(&dir);
+        }
+        drop(guard);
+        area.removed += 1;
+        area.bytes = area.bytes.saturating_add(bytes);
+    }
+    Ok(area)
 }
 
 /// Reclaim `<home>/bridge-workspaces/<ws_key>` for `xqua clean --all`.
@@ -1659,5 +1774,85 @@ mod tests {
         assert!(report.go_store.removed >= 1);
         assert!(!store.exists());
         assert!(!build_store.exists());
+    }
+
+    #[test]
+    fn test_clean_staged_scratch_respects_grace_and_skips_busy_rank28() {
+        let dir = xqua_test_support::scratch("engine-gc-staged");
+        let host = Host::real();
+        let env = MapEnv::new().with_var("XQUA_HOME", dir.to_str().expect("utf8"));
+        let home = Home::resolve(&env, &host).expect("home");
+        home.ensure(&host).expect("ensure");
+        let staged_root = home.path("build/scratch/staged");
+        let stale_free = staged_root.join("actfree-0001");
+        let stale_busy = staged_root.join("actbusy-0002");
+        let fresh = staged_root.join("actfresh-0003");
+        for d in [&stale_free, &stale_busy, &fresh] {
+            std::fs::create_dir_all(d.join("in")).unwrap();
+        }
+        let ro_file = stale_free.join("in").join("input.txt");
+        std::fs::write(&ro_file, b"hello").unwrap();
+        let ext_src = dir.join("ext_hardlink.txt");
+        std::fs::write(&ext_src, b"shared").unwrap();
+        let hl_dst = stale_free.join("in").join("hardlink.txt");
+        let _ = std::fs::hard_link(&ext_src, &hl_dst);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+            std::fs::set_permissions(&ext_src, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        std::fs::write(stale_busy.join("in").join("b.txt"), b"busy").unwrap();
+        std::fs::write(fresh.join("in").join("f.txt"), b"fresh").unwrap();
+
+        let busy_lock = home.path("build/actions/actbusy/lock");
+        std::fs::create_dir_all(busy_lock.parent().unwrap()).unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let host = Host::real();
+            let guard =
+                xqua_os::lock_with(host.fs, &busy_lock, LockMode::Exclusive, None, host.clock)
+                    .unwrap();
+            ready_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(guard);
+        });
+        ready_rx.recv().unwrap();
+
+        // Dry run removes nothing and reports busy entry.
+        let dry = clean_staged_scratch(&host, &home, 0, true).unwrap();
+        assert_eq!(dry.skipped_busy, 1);
+        assert_eq!(dry.removed, 2);
+        assert!(stale_free.exists());
+        assert!(stale_busy.exists());
+
+        // Grace window prevents sweeping fresh dirs.
+        let graced = clean_staged_scratch(&host, &home, 86_400, false).unwrap();
+        assert_eq!(graced.removed, 0);
+        assert!(stale_free.exists());
+
+        // With grace_secs = 0, unlocked stale dir is removed and busy rank-28 dir is skipped.
+        let swept = clean_staged_scratch(&host, &home, 0, false).unwrap();
+        assert_eq!(swept.skipped_busy, 1);
+        assert_eq!(swept.removed, 2);
+        assert!(!stale_free.exists());
+        assert!(stale_busy.exists());
+        assert!(!fresh.exists());
+
+        // Hardlinked source permissions were never widened.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&ext_src)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o444);
+        }
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
     }
 }

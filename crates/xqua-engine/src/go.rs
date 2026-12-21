@@ -388,6 +388,7 @@ impl GoPrepared {
                         sense_impurities: self.read_patch.sense_impurities,
                         pre_output_parent_stats: &BTreeMap::new(),
                         t0,
+                        staged_snapshots: None,
                     },
                 )?;
                 let canon = captured
@@ -1829,6 +1830,8 @@ fn build_sandbox_policy(
         ro_paths,
         rw_paths,
         optional_ro_paths: system_optional_ro(false),
+        deny_ro_paths: Vec::new(),
+        ro_override_paths: Vec::new(),
         rw_files: vec![dev_null()],
         network: false,
     })

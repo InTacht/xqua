@@ -431,6 +431,9 @@ pub struct EvidenceVerifyReport {
     /// Records asserting verified replay entries.
     #[serde(default)]
     pub replayed_verified_records: usize,
+    /// Records asserting confined Seatbelt replay entries in `assumptions`.
+    #[serde(default)]
+    pub replayed_confined_records: usize,
     /// Records whose proof summary contains unverified entries.
     #[serde(default)]
     pub unverified_records: usize,
@@ -438,8 +441,10 @@ pub struct EvidenceVerifyReport {
 
 const DISALLOWED_TEST_REPLAY_ASSUMPTIONS: &[&str] = &[
     "readpatch:off",
+    "readpatch:confined",
     "readpatch_backend:off",
     "readpatch_backend:unsupported",
+    "readpatch_backend:confined-seatbelt-v1",
     "sandbox:off",
     "sandbox:windows-restricted-v1",
     "sandbox:windows-restricted-v2",
@@ -448,6 +453,76 @@ const DISALLOWED_TEST_REPLAY_ASSUMPTIONS: &[&str] = &[
     "sandbox:landlock-v2",
     "sandbox:landlock-v3",
 ];
+
+const REQUIRED_CONFINED_REPLAY_ASSUMPTIONS: &[&str] = &[
+    "sandbox:seatbelt-v1",
+    "network:false",
+    "readpatch_backend:confined-seatbelt-v1",
+    "readpatch:confined",
+];
+
+const DISALLOWED_CONFINED_REPLAY_ASSUMPTIONS: &[&str] = &[
+    "readpatch:off",
+    "readpatch:untraced",
+    "readpatch_backend:off",
+    "readpatch_backend:unsupported",
+    "readpatch_backend:seccomp-trace-v1",
+    "network:true",
+    "sandbox:off",
+    "sandbox:unsupported",
+];
+
+fn is_disallowed_confined_assumption(a: &str) -> bool {
+    DISALLOWED_CONFINED_REPLAY_ASSUMPTIONS.contains(&a)
+        || a.starts_with("sandbox:landlock-")
+        || a.starts_with("sandbox:windows-restricted-")
+}
+
+fn check_action_test_cache_roots(record: &Evidence, label: &str) -> Result<()> {
+    let valid_roots = record
+        .body
+        .body
+        .get("test_cache_roots")
+        .and_then(|roots| roots.get("records"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            !arr.is_empty() && arr.iter().all(|item| item.as_str().is_some_and(is_hex64))
+        });
+    if !valid_roots {
+        return Err(Error::invariant(
+            "evidence.proof_inconsistent",
+            format!(
+                "action record {} asserts {label} without valid non-empty body.test_cache_roots.records",
+                record.id
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_replayed_confined_count(
+    summary: &VerificationSummary,
+) -> Option<std::result::Result<usize, String>> {
+    let entries: Vec<&str> = summary
+        .assumptions
+        .iter()
+        .filter_map(|a| a.strip_prefix("tests:replayed_confined="))
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    if entries.len() > 1 {
+        return Some(Err("multiple tests:replayed_confined entries".to_string()));
+    }
+    match entries[0].parse::<usize>() {
+        Ok(n) if n > 0 => Some(Ok(n)),
+        Ok(_) => Some(Err("tests:replayed_confined must be > 0".to_string())),
+        Err(_) => Some(Err(format!(
+            "invalid tests:replayed_confined count {:?}",
+            entries[0]
+        ))),
+    }
+}
 
 const DISALLOWED_FORMAL_PROVEN_ASSUMPTIONS: &[&str] = &[
     "lean:sorry_allowed",
@@ -562,27 +637,45 @@ pub fn verify_proof_consistency(record: &Evidence) -> Result<()> {
         }
         match kind {
             "gate" => check_gate_replay_evidence(record, summary, "tests:replayed_verified")?,
-            "action" => {
-                let valid_roots = record
-                    .body
-                    .body
-                    .get("test_cache_roots")
-                    .and_then(|roots| roots.get("records"))
-                    .and_then(Value::as_array)
-                    .is_some_and(|arr| {
-                        !arr.is_empty()
-                            && arr.iter().all(|item| item.as_str().is_some_and(is_hex64))
-                    });
-                if !valid_roots {
-                    return Err(Error::invariant(
-                        "evidence.proof_inconsistent",
-                        format!(
-                            "action record {} asserts tests:replayed_verified without valid non-empty body.test_cache_roots.records",
-                            record.id
-                        ),
-                    ));
-                }
-            }
+            "action" => check_action_test_cache_roots(record, "tests:replayed_verified")?,
+            _ => {}
+        }
+    }
+    if let Some(count_res) = parse_replayed_confined_count(summary) {
+        if let Err(reason) = count_res {
+            return Err(Error::invariant(
+                "evidence.proof_inconsistent",
+                format!("{kind} record {} {reason}", record.id),
+            ));
+        }
+        if let Some(missing) = REQUIRED_CONFINED_REPLAY_ASSUMPTIONS
+            .iter()
+            .find(|req| !summary.assumptions.iter().any(|a| a == **req))
+        {
+            return Err(Error::invariant(
+                "evidence.proof_inconsistent",
+                format!(
+                    "{kind} record {} asserts tests:replayed_confined without required assumption {missing}",
+                    record.id
+                ),
+            ));
+        }
+        if let Some(bad) = summary
+            .assumptions
+            .iter()
+            .find(|a| is_disallowed_confined_assumption(a.as_str()))
+        {
+            return Err(Error::invariant(
+                "evidence.proof_inconsistent",
+                format!(
+                    "{kind} record {} asserts tests:replayed_confined under disallowed assumption {bad}",
+                    record.id
+                ),
+            ));
+        }
+        match kind {
+            "gate" => check_gate_replay_evidence(record, summary, "tests:replayed_confined")?,
+            "action" => check_action_test_cache_roots(record, "tests:replayed_confined")?,
             _ => {}
         }
     }
@@ -1127,6 +1220,7 @@ impl<'a> EvidenceLog<'a> {
         let mut signatures_verified = 0usize;
         let mut proof_checked = 0usize;
         let mut replayed_verified_records = 0usize;
+        let mut replayed_confined_records = 0usize;
         let mut unverified_records = 0usize;
         for record in &raw {
             if let Some((gate_id, sig)) = parse_record_signature(record)? {
@@ -1144,6 +1238,13 @@ impl<'a> EvidenceLog<'a> {
                 if !summary.replayed_verified.is_empty() {
                     replayed_verified_records += 1;
                 }
+                if summary
+                    .assumptions
+                    .iter()
+                    .any(|a| a.starts_with("tests:replayed_confined="))
+                {
+                    replayed_confined_records += 1;
+                }
                 if !summary.unverified.is_empty() {
                     unverified_records += 1;
                 }
@@ -1157,6 +1258,7 @@ impl<'a> EvidenceLog<'a> {
             signatures_verified,
             proof_checked,
             replayed_verified_records,
+            replayed_confined_records,
             unverified_records,
         };
         if let Ok(entries) = self.host.raw_fs().read_dir(&self.records_dir()) {
@@ -1774,8 +1876,10 @@ mod tests {
         let valid_hex = "ef".repeat(32);
         let disallowed = [
             "readpatch:off",
+            "readpatch:confined",
             "readpatch_backend:off",
             "readpatch_backend:unsupported",
+            "readpatch_backend:confined-seatbelt-v1",
             "sandbox:off",
             "sandbox:windows-restricted-v1",
             "sandbox:windows-restricted-v2",
@@ -1878,5 +1982,182 @@ mod tests {
                 ("evidence.proof_inconsistent", 4)
             );
         }
+    }
+
+    #[test]
+    fn verify_proof_consistency_confined_seatbelt_records() {
+        let valid_hex = "ab".repeat(32);
+        let valid_assumptions = || {
+            vec![
+                "sandbox:seatbelt-v1".to_string(),
+                "network:false".to_string(),
+                "readpatch:confined".to_string(),
+                "readpatch_backend:confined-seatbelt-v1".to_string(),
+                "tests:replayed_confined=2".to_string(),
+            ]
+        };
+
+        // 1. Valid action + gate confined records increment replayed_confined_records only.
+        let fs = SimFs::new();
+        let clock = SimClock::new();
+        let fp = SimFaults::new();
+        let (home, host) = setup_log(&fs, &clock, &fp);
+        let log = EvidenceLog::new(&home, &host);
+        let action_ev = log
+            .append(base_body(
+                "action",
+                json!({"test_cache_roots": {"records": [valid_hex]}}),
+                Some(VerificationSummary {
+                    assumptions: valid_assumptions(),
+                    ..VerificationSummary::default()
+                }),
+            ))
+            .expect("append confined action");
+        log.append(base_body(
+            "gate",
+            json!({"action_evidence": action_ev.id}),
+            Some(VerificationSummary {
+                assumptions: valid_assumptions(),
+                ..VerificationSummary::default()
+            }),
+        ))
+        .expect("append confined gate");
+        let report = log.verify().expect("verify valid confined chain");
+        assert_eq!(report.replayed_verified_records, 0);
+        assert_eq!(report.replayed_confined_records, 2);
+
+        // 2. Missing any of the 4 required AND assumptions fails with evidence.proof_inconsistent.
+        for missing in [
+            "sandbox:seatbelt-v1",
+            "network:false",
+            "readpatch:confined",
+            "readpatch_backend:confined-seatbelt-v1",
+        ] {
+            let assumptions: Vec<String> = valid_assumptions()
+                .into_iter()
+                .filter(|a| a != missing)
+                .collect();
+            let ev = Evidence {
+                id: "test".into(),
+                seq: 1,
+                prev: "0".into(),
+                body: base_body(
+                    "action",
+                    json!({"test_cache_roots": {"records": [valid_hex]}}),
+                    Some(VerificationSummary {
+                        assumptions,
+                        ..VerificationSummary::default()
+                    }),
+                ),
+            };
+            let err = verify_proof_consistency(&ev).expect_err("missing required assumption");
+            assert_eq!(
+                (err.code.as_str(), err.exit),
+                ("evidence.proof_inconsistent", 4)
+            );
+        }
+
+        // 3. Disallowed assumptions alongside valid required ones fail.
+        for bad in [
+            "readpatch_backend:seccomp-trace-v1",
+            "sandbox:landlock-v4",
+            "sandbox:windows-restricted-v2",
+            "network:true",
+            "sandbox:off",
+            "readpatch:untraced",
+            "readpatch:off",
+        ] {
+            let mut assumptions = valid_assumptions();
+            assumptions.push(bad.to_string());
+            let ev = Evidence {
+                id: "test".into(),
+                seq: 1,
+                prev: "0".into(),
+                body: base_body(
+                    "action",
+                    json!({"test_cache_roots": {"records": [valid_hex]}}),
+                    Some(VerificationSummary {
+                        assumptions,
+                        ..VerificationSummary::default()
+                    }),
+                ),
+            };
+            let err = verify_proof_consistency(&ev).expect_err("disallowed confined assumption");
+            assert_eq!(
+                (err.code.as_str(), err.exit),
+                ("evidence.proof_inconsistent", 4)
+            );
+        }
+
+        // 4. Zero count, malformed count, duplicate count, and missing witnesses fail.
+        for bad_count in [
+            vec!["tests:replayed_confined=0"],
+            vec!["tests:replayed_confined=abc"],
+            vec!["tests:replayed_confined=1", "tests:replayed_confined=2"],
+        ] {
+            let mut assumptions: Vec<String> = valid_assumptions()
+                .into_iter()
+                .filter(|a| !a.starts_with("tests:replayed_confined="))
+                .collect();
+            assumptions.extend(bad_count.into_iter().map(String::from));
+            let ev = Evidence {
+                id: "test".into(),
+                seq: 1,
+                prev: "0".into(),
+                body: base_body(
+                    "action",
+                    json!({"test_cache_roots": {"records": [valid_hex]}}),
+                    Some(VerificationSummary {
+                        assumptions,
+                        ..VerificationSummary::default()
+                    }),
+                ),
+            };
+            let err = verify_proof_consistency(&ev).expect_err("bad confined count");
+            assert_eq!(
+                (err.code.as_str(), err.exit),
+                ("evidence.proof_inconsistent", 4)
+            );
+        }
+
+        let no_witness_action = Evidence {
+            id: "test".into(),
+            seq: 1,
+            prev: "0".into(),
+            body: base_body(
+                "action",
+                json!({}),
+                Some(VerificationSummary {
+                    assumptions: valid_assumptions(),
+                    ..VerificationSummary::default()
+                }),
+            ),
+        };
+        assert_eq!(
+            verify_proof_consistency(&no_witness_action)
+                .expect_err("missing action witness")
+                .code,
+            "evidence.proof_inconsistent"
+        );
+
+        let no_witness_gate = Evidence {
+            id: "test".into(),
+            seq: 1,
+            prev: "0".into(),
+            body: base_body(
+                "gate",
+                json!({}),
+                Some(VerificationSummary {
+                    assumptions: valid_assumptions(),
+                    ..VerificationSummary::default()
+                }),
+            ),
+        };
+        assert_eq!(
+            verify_proof_consistency(&no_witness_gate)
+                .expect_err("missing gate witness")
+                .code,
+            "evidence.proof_inconsistent"
+        );
     }
 }
