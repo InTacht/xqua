@@ -1160,7 +1160,11 @@ fn expand_test_inputs(
         .map_err(|e| Error::from_io("sandbox.setup_failed", e))?;
     let mut out = BTreeSet::new();
 
-    fn check_no_symlink_and_contained(path: &Path, canon_ws: &Path) -> Result<bool> {
+    fn check_no_symlink_and_contained(
+        host: &Host<'_>,
+        path: &Path,
+        canon_ws: &Path,
+    ) -> Result<bool> {
         let meta = match std::fs::symlink_metadata(path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -1175,8 +1179,10 @@ fn expand_test_inputs(
                 ),
             ));
         }
-        let canon =
-            std::fs::canonicalize(path).map_err(|e| Error::from_io("sandbox.setup_failed", e))?;
+        let canon = host
+            .fs
+            .canonicalize(path)
+            .map_err(|e| Error::from_io("sandbox.setup_failed", e))?;
         if !canon.starts_with(canon_ws) {
             return Err(Error::operational(
                 "sandbox.setup_failed",
@@ -1190,6 +1196,7 @@ fn expand_test_inputs(
     }
 
     fn walk_pattern(
+        host: &Host<'_>,
         dir: &Path,
         segments: &[&str],
         canon_ws: &Path,
@@ -1197,7 +1204,7 @@ fn expand_test_inputs(
         out: &mut BTreeSet<PathBuf>,
     ) -> Result<()> {
         if segments.is_empty() {
-            if check_no_symlink_and_contained(dir, canon_ws)? {
+            if check_no_symlink_and_contained(host, dir, canon_ws)? {
                 out.insert(dir.to_path_buf());
             }
             return Ok(());
@@ -1205,11 +1212,11 @@ fn expand_test_inputs(
         let seg = segments[0];
         let rest = &segments[1..];
         if seg.is_empty() || seg == "." {
-            return walk_pattern(dir, rest, canon_ws, is_root, out);
+            return walk_pattern(host, dir, rest, canon_ws, is_root, out);
         }
         let is_glob = seg.contains('*') || seg.contains('?');
         if seg == "**" {
-            walk_pattern(dir, rest, canon_ws, is_root, out)?;
+            walk_pattern(host, dir, rest, canon_ws, is_root, out)?;
             let Ok(entries) = std::fs::read_dir(dir) else {
                 return Ok(());
             };
@@ -1230,20 +1237,20 @@ fn expand_test_inputs(
                     ));
                 }
                 if meta.is_dir() {
-                    walk_pattern(&child, segments, canon_ws, false, out)?;
+                    walk_pattern(host, &child, segments, canon_ws, false, out)?;
                 }
             }
             return Ok(());
         }
         if !is_glob {
             let child = dir.join(seg);
-            if !check_no_symlink_and_contained(&child, canon_ws)? {
+            if !check_no_symlink_and_contained(host, &child, canon_ws)? {
                 return Ok(());
             }
             if rest.is_empty() {
                 out.insert(child);
             } else if child.is_dir() {
-                walk_pattern(&child, rest, canon_ws, false, out)?;
+                walk_pattern(host, &child, rest, canon_ws, false, out)?;
             }
             return Ok(());
         }
@@ -1263,13 +1270,13 @@ fn expand_test_inputs(
                 continue;
             }
             let child = entry.path();
-            if !check_no_symlink_and_contained(&child, canon_ws)? {
+            if !check_no_symlink_and_contained(host, &child, canon_ws)? {
                 continue;
             }
             if rest.is_empty() {
                 out.insert(child);
             } else if child.is_dir() {
-                walk_pattern(&child, rest, canon_ws, false, out)?;
+                walk_pattern(host, &child, rest, canon_ws, false, out)?;
             }
         }
         Ok(())
@@ -1278,7 +1285,7 @@ fn expand_test_inputs(
     for pattern in patterns {
         validate_test_input_pattern(pattern)?;
         let segments: Vec<&str> = pattern.split('/').collect();
-        walk_pattern(workspace_root, &segments, &canon_ws, true, &mut out)?;
+        walk_pattern(host, workspace_root, &segments, &canon_ws, true, &mut out)?;
     }
     Ok(out.into_iter().collect())
 }
