@@ -34,6 +34,8 @@ pub struct TestSuiteKey {
     pub env_digest: String,
     pub replay_scope: String,
     pub test_args: Vec<String>,
+    /// Present only for Seatbelt-confined suites; keeps those records local-only in Wave 6A.
+    pub confinement_tag: Option<String>,
 }
 
 /// Inputs for computing a canonical [`TestSuiteKey`] for a compiled test binary.
@@ -58,6 +60,7 @@ pub(crate) struct BinTestKeyInputs<'a> {
     pub(crate) env_allowlist: &'a [String],
     pub(crate) sandbox_posture: (&'a str, bool, bool),
     pub(crate) replay_scope: &'a str,
+    pub(crate) confinement_tag: Option<&'a str>,
 }
 
 /// Inputs for computing a canonical [`TestSuiteKey`] for a `rustdoc --test` doctest suite.
@@ -84,6 +87,7 @@ pub(crate) struct DoctestKeyInputs<'a> {
     pub(crate) env_allowlist: &'a [String],
     pub(crate) sandbox_posture: (&'a str, bool, bool),
     pub(crate) replay_scope: &'a str,
+    pub(crate) confinement_tag: Option<&'a str>,
 }
 
 /// Cached hermetic test execution record stored in CAS packs (`xqua.test_result.v1`).
@@ -144,6 +148,16 @@ impl TestResultRecord {
     /// Validate record invariants; `corrupt_code` is `"test.cache_corrupt"` for
     /// local CAS or `"remote.corrupt"` for remote CAS.
     pub fn validate(&self, expected_key: &str, corrupt_code: &'static str) -> Result<()> {
+        let status_backend_ok = match (
+            self.read_patch_status.as_str(),
+            self.read_patch_backend.as_str(),
+        ) {
+            ("verified", "seccomp-trace-v1") => true,
+            ("confined", "confined-seatbelt-v1") => {
+                self.sandbox == "seatbelt-v1" && self.net_enforced
+            }
+            _ => false,
+        };
         if self.schema != TEST_RESULT_SCHEMA
             || self.v != 1
             || self.kind != "test_result"
@@ -152,7 +166,7 @@ impl TestResultRecord {
             || !matches!(self.replay_scope.as_str(), "local" | "portable")
             || self.exit != 0
             || self.failed != 0
-            || self.read_patch_status != "verified"
+            || !status_backend_ok
             || self.read_patch_blob.is_empty()
         {
             return Err(Error::invariant(
@@ -190,8 +204,18 @@ pub(crate) fn replay_posture_ok(
     is_gate: bool,
     sandbox_mode: TestSandboxMode,
     expected_replay_scope: &str,
+    allow_confined: bool,
 ) -> bool {
-    if record.read_patch_status != "verified" || record.exit != 0 || record.failed != 0 {
+    if record.exit != 0 || record.failed != 0 {
+        return false;
+    }
+    let is_verified =
+        record.read_patch_status == "verified" && record.read_patch_backend == "seccomp-trace-v1";
+    let is_confined = record.read_patch_status == "confined"
+        && record.read_patch_backend == "confined-seatbelt-v1"
+        && record.sandbox == "seatbelt-v1"
+        && record.net_enforced;
+    if !is_verified && !(allow_confined && is_confined) {
         return false;
     }
     if is_gate {
@@ -207,10 +231,7 @@ pub(crate) fn replay_posture_ok(
         TestSandboxMode::Auto | TestSandboxMode::Require => {
             record.net_enforced && is_enforced_sandbox_label(&record.sandbox)
         }
-        TestSandboxMode::Trace => {
-            record.read_patch_status == "verified"
-                && record.read_patch_backend == "seccomp-trace-v1"
-        }
+        TestSandboxMode::Trace => is_verified,
     }
 }
 
@@ -251,30 +272,53 @@ pub(crate) fn compute_bin_test_key(
         effective_rust_test_threads(inputs.workers, inputs.test_args, inputs.env_exec);
     let canon_args = inputs.test_args.to_vec();
 
-    let payload = keys::canon(&(
-        (
-            1u32,
-            "bin_test",
-            inputs.target,
-            inputs.package_name,
-            inputs.target_label,
-        ),
-        (
-            exe_blob,
-            bin_exe_blobs,
-            plugin_dylib_blobs,
-            out_dir_tree,
-            own_envs_norm,
-        ),
-        (inputs.test_name, &canon_args, eff_threads, &test_env_norm),
-        (inputs.sandbox_posture, inputs.replay_scope, "required"),
-    ));
+    let payload = if let Some(tag) = inputs.confinement_tag {
+        keys::canon(&(
+            (
+                1u32,
+                "bin_test",
+                inputs.target,
+                inputs.package_name,
+                inputs.target_label,
+            ),
+            (
+                exe_blob,
+                bin_exe_blobs,
+                plugin_dylib_blobs,
+                out_dir_tree,
+                own_envs_norm,
+            ),
+            (inputs.test_name, &canon_args, eff_threads, &test_env_norm),
+            (inputs.sandbox_posture, inputs.replay_scope, "required"),
+            tag,
+        ))
+    } else {
+        keys::canon(&(
+            (
+                1u32,
+                "bin_test",
+                inputs.target,
+                inputs.package_name,
+                inputs.target_label,
+            ),
+            (
+                exe_blob,
+                bin_exe_blobs,
+                plugin_dylib_blobs,
+                out_dir_tree,
+                own_envs_norm,
+            ),
+            (inputs.test_name, &canon_args, eff_threads, &test_env_norm),
+            (inputs.sandbox_posture, inputs.replay_scope, "required"),
+        ))
+    };
     let key = keys::key(TEST_RESULT_DOMAIN, &[&payload]);
     Ok(TestSuiteKey {
         key,
         env_digest,
         replay_scope: inputs.replay_scope.to_string(),
         test_args: canon_args,
+        confinement_tag: inputs.confinement_tag.map(str::to_string),
     })
 }
 
@@ -309,31 +353,55 @@ pub(crate) fn compute_doctest_key(
     let canon_args = inputs.test_args.to_vec();
     let target_label = format!("doctest:{}", inputs.crate_name);
 
-    let payload = keys::canon(&(
-        (
-            1u32,
-            "doctest",
-            inputs.target,
-            inputs.package_name,
-            target_label,
-        ),
-        (
-            inputs.lib_unit_key,
-            &inputs.rustdoc.file_hash,
-            &inputs.rustdoc.version_hash,
-            inputs.extern_digests,
-            inputs.rustdoc_flags,
-        ),
-        (plugin_dylib_blobs, out_dir_tree, own_envs_norm),
-        (inputs.test_name, &canon_args, eff_threads, &test_env_norm),
-        (inputs.sandbox_posture, inputs.replay_scope, "required"),
-    ));
+    let payload = if let Some(tag) = inputs.confinement_tag {
+        keys::canon(&(
+            (
+                1u32,
+                "doctest",
+                inputs.target,
+                inputs.package_name,
+                target_label,
+            ),
+            (
+                inputs.lib_unit_key,
+                &inputs.rustdoc.file_hash,
+                &inputs.rustdoc.version_hash,
+                inputs.extern_digests,
+                inputs.rustdoc_flags,
+            ),
+            (plugin_dylib_blobs, out_dir_tree, own_envs_norm),
+            (inputs.test_name, &canon_args, eff_threads, &test_env_norm),
+            (inputs.sandbox_posture, inputs.replay_scope, "required"),
+            tag,
+        ))
+    } else {
+        keys::canon(&(
+            (
+                1u32,
+                "doctest",
+                inputs.target,
+                inputs.package_name,
+                target_label,
+            ),
+            (
+                inputs.lib_unit_key,
+                &inputs.rustdoc.file_hash,
+                &inputs.rustdoc.version_hash,
+                inputs.extern_digests,
+                inputs.rustdoc_flags,
+            ),
+            (plugin_dylib_blobs, out_dir_tree, own_envs_norm),
+            (inputs.test_name, &canon_args, eff_threads, &test_env_norm),
+            (inputs.sandbox_posture, inputs.replay_scope, "required"),
+        ))
+    };
     let key = keys::key(TEST_RESULT_DOMAIN, &[&payload]);
     Ok(TestSuiteKey {
         key,
         env_digest,
         replay_scope: inputs.replay_scope.to_string(),
         test_args: canon_args,
+        confinement_tag: inputs.confinement_tag.map(str::to_string),
     })
 }
 
@@ -543,6 +611,7 @@ pub(crate) fn lookup_cached_suite(
     suite_key: &TestSuiteKey,
     is_gate: bool,
     sandbox_mode: TestSandboxMode,
+    allow_confined: bool,
 ) -> Result<CacheLookup> {
     match cas.get_record(&suite_key.key) {
         Ok(payload) => {
@@ -553,7 +622,13 @@ pub(crate) fn lookup_cached_suite(
                 )
             })?;
             record.validate(&suite_key.key, "test.cache_corrupt")?;
-            if !replay_posture_ok(&record, is_gate, sandbox_mode, &suite_key.replay_scope) {
+            if !replay_posture_ok(
+                &record,
+                is_gate,
+                sandbox_mode,
+                &suite_key.replay_scope,
+                allow_confined,
+            ) {
                 return Ok(CacheLookup::Miss {
                     stale_reason: None,
                     remote_warning: None,
@@ -576,6 +651,15 @@ pub(crate) fn lookup_cached_suite(
                     format!("corrupt local ReadPatch blob: {e}"),
                 )
             })?;
+            if patch.backend != record.read_patch_backend {
+                return Err(Error::invariant(
+                    "test.cache_corrupt",
+                    format!(
+                        "local ReadPatch backend `{}` does not match record backend `{}`",
+                        patch.backend, record.read_patch_backend
+                    ),
+                ));
+            }
             if patch.outside_root
                 || patch.racy
                 || patch.unexpected_writes
@@ -642,7 +726,10 @@ pub(crate) fn lookup_cached_suite(
             remote_warning: None,
         });
     };
-    if !remote.can_read() || suite_key.replay_scope != "portable" {
+    if !remote.can_read()
+        || suite_key.replay_scope != "portable"
+        || suite_key.confinement_tag.is_some()
+    {
         return Ok(CacheLookup::Miss {
             stale_reason: None,
             remote_warning: None,
@@ -656,6 +743,7 @@ pub(crate) fn lookup_cached_suite(
         suite_key,
         is_gate,
         sandbox_mode,
+        allow_confined,
     ) {
         Ok(Some(hit)) => Ok(hit),
         Ok(None) => Ok(CacheLookup::Miss {
@@ -682,6 +770,7 @@ fn try_remote_lookup(
     suite_key: &TestSuiteKey,
     is_gate: bool,
     sandbox_mode: TestSandboxMode,
+    allow_confined: bool,
 ) -> Result<Option<CacheLookup>> {
     let Some(payload) = remote.get_record(&suite_key.key)? else {
         return Ok(None);
@@ -690,7 +779,19 @@ fn try_remote_lookup(
     let record: TestResultRecord = serde_json::from_slice(&payload)
         .map_err(|e| Error::invariant("remote.corrupt", format!("remote TestResultRecord: {e}")))?;
     record.validate(&suite_key.key, "remote.corrupt")?;
-    if !replay_posture_ok(&record, is_gate, sandbox_mode, &suite_key.replay_scope) {
+    if record.read_patch_backend == "confined-seatbelt-v1" {
+        return Err(Error::invariant(
+            "remote.corrupt",
+            "remote returned local-only confined-seatbelt-v1 test record",
+        ));
+    }
+    if !replay_posture_ok(
+        &record,
+        is_gate,
+        sandbox_mode,
+        &suite_key.replay_scope,
+        allow_confined,
+    ) {
         return Ok(None);
     }
 
@@ -702,6 +803,15 @@ fn try_remote_lookup(
     verify_blob_hash(&rp_key, &rp_bytes)?;
     let patch: ReadPatch = serde_json::from_slice(&rp_bytes)
         .map_err(|e| Error::invariant("remote.corrupt", format!("remote ReadPatch: {e}")))?;
+    if patch.backend != record.read_patch_backend {
+        return Err(Error::invariant(
+            "remote.corrupt",
+            format!(
+                "remote ReadPatch backend `{}` does not match record backend `{}`",
+                patch.backend, record.read_patch_backend
+            ),
+        ));
+    }
     if patch.outside_root
         || patch.racy
         || patch.unexpected_writes
@@ -797,6 +907,21 @@ pub(crate) fn store_local_record(
     stderr: &[u8],
 ) -> Result<()> {
     record.validate(&record.key, "test.cache_corrupt")?;
+    let patch: ReadPatch = serde_json::from_slice(read_patch_bytes).map_err(|e| {
+        Error::invariant(
+            "test.cache_corrupt",
+            format!("corrupt ReadPatch blob before store: {e}"),
+        )
+    })?;
+    if patch.backend != record.read_patch_backend {
+        return Err(Error::invariant(
+            "test.cache_corrupt",
+            format!(
+                "ReadPatch backend `{}` does not match record backend `{}`",
+                patch.backend, record.read_patch_backend
+            ),
+        ));
+    }
     if !stdout.is_empty() {
         cas.put_blob(stdout)?;
     }
@@ -817,7 +942,10 @@ pub(crate) fn push_remote_record(
     stdout: &[u8],
     stderr: &[u8],
 ) -> Result<u64> {
-    if !remote.can_write() || record.replay_scope != "portable" {
+    if !remote.can_write()
+        || record.replay_scope != "portable"
+        || record.read_patch_backend == "confined-seatbelt-v1"
+    {
         return Ok(0);
     }
     let mut refs = Vec::with_capacity(4);
@@ -924,13 +1052,15 @@ mod tests {
             &local_ok,
             false,
             TestSandboxMode::Trace,
-            "local"
+            "local",
+            false,
         ));
         assert!(!replay_posture_ok(
             &local_ok,
             true,
             TestSandboxMode::Auto,
-            "portable"
+            "portable",
+            false,
         ));
 
         let portable_ok = sample_record(&key, "portable", true, "landlock-v4");
@@ -939,13 +1069,15 @@ mod tests {
             &portable_ok,
             true,
             TestSandboxMode::Auto,
-            "portable"
+            "portable",
+            false,
         ));
         assert!(replay_posture_ok(
             &portable_ok,
             false,
             TestSandboxMode::Require,
-            "portable"
+            "portable",
+            false,
         ));
 
         let mut bad_failed = portable_ok.clone();
@@ -1075,6 +1207,7 @@ mod tests {
             env_digest: rec.env_digest.clone(),
             replay_scope: "local".to_string(),
             test_args: rec.test_args.clone(),
+            confinement_tag: None,
         };
         let mut stat = StatCache::load(&dir.join("statcache"), Vec::new(), true);
         let stat_mutex = Mutex::new(&mut stat);
@@ -1086,6 +1219,7 @@ mod tests {
             &suite_key,
             false,
             TestSandboxMode::Trace,
+            false,
         )
         .unwrap();
         assert!(matches!(hit, CacheLookup::HitLocal { .. }));
@@ -1100,6 +1234,7 @@ mod tests {
             &suite_key,
             false,
             TestSandboxMode::Trace,
+            false,
         )
         .unwrap();
         assert!(matches!(
@@ -1109,5 +1244,375 @@ mod tests {
                 ..
             } if r == "file_changed" && p == "fixture.txt"
         ));
+    }
+
+    struct StubRemote {
+        record: Option<Vec<u8>>,
+        blobs: BTreeMap<String, Vec<u8>>,
+        required: bool,
+        reads: std::sync::atomic::AtomicUsize,
+        writes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl RemoteActionStore for StubRemote {
+        fn sanitized_url(&self) -> String {
+            "stub://local".to_string()
+        }
+        fn can_read(&self) -> bool {
+            true
+        }
+        fn can_write(&self) -> bool {
+            true
+        }
+        fn is_required(&self) -> bool {
+            self.required
+        }
+        fn get_record(&self, _key: &str) -> Result<Option<Vec<u8>>> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.record.clone())
+        }
+        fn get_blob(&self, key: &BlobKey) -> Result<Option<Vec<u8>>> {
+            Ok(self.blobs.get(key.as_str()).cloned())
+        }
+        fn get_tree(&self, _hash: &xqua_cas::TreeHash) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn find_missing(&self, refs: &[RemoteObjRef]) -> Result<Vec<RemoteObjRef>> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(refs.to_vec())
+        }
+        fn put_blob(&self, _key: &BlobKey, _bytes: &[u8]) -> Result<()> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        fn put_tree(&self, _hash: &xqua_cas::TreeHash, _bytes: &[u8]) -> Result<()> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        fn put_record(&self, _key: &str, _bytes: &[u8]) -> Result<()> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        fn record_hit(&self, _bytes_down: u64) {}
+        fn record_push(&self, _bytes_up: u64) {}
+        fn record_warning(&self, _code: &str, _message: &str) {}
+    }
+
+    #[test]
+    fn test_confined_validation_and_posture() {
+        let key = "a".repeat(64);
+        let mut confined = sample_record(&key, "portable", true, "seatbelt-v1");
+        confined.read_patch_status = "confined".to_string();
+        confined.read_patch_backend = "confined-seatbelt-v1".to_string();
+        confined.validate(&key, "test.cache_corrupt").unwrap();
+
+        assert!(!replay_posture_ok(
+            &confined,
+            true,
+            TestSandboxMode::Auto,
+            "portable",
+            false,
+        ));
+        assert!(replay_posture_ok(
+            &confined,
+            true,
+            TestSandboxMode::Auto,
+            "portable",
+            true,
+        ));
+        assert!(!replay_posture_ok(
+            &confined,
+            false,
+            TestSandboxMode::Trace,
+            "portable",
+            true,
+        ));
+        assert!(replay_posture_ok(
+            &confined,
+            false,
+            TestSandboxMode::Auto,
+            "portable",
+            true,
+        ));
+
+        let mut bad_sb = confined.clone();
+        bad_sb.sandbox = "landlock-v4".to_string();
+        assert_eq!(
+            bad_sb
+                .validate(&key, "test.cache_corrupt")
+                .unwrap_err()
+                .code,
+            "test.cache_corrupt"
+        );
+
+        let mut bad_net = confined.clone();
+        bad_net.net_enforced = false;
+        assert_eq!(
+            bad_net
+                .validate(&key, "test.cache_corrupt")
+                .unwrap_err()
+                .code,
+            "test.cache_corrupt"
+        );
+
+        let mut forged_verified = confined.clone();
+        forged_verified.read_patch_status = "verified".to_string();
+        assert_eq!(
+            forged_verified
+                .validate(&key, "test.cache_corrupt")
+                .unwrap_err()
+                .code,
+            "test.cache_corrupt"
+        );
+
+        let mut forged_backend = sample_record(&key, "portable", true, "seatbelt-v1");
+        forged_backend.read_patch_status = "confined".to_string();
+        assert_eq!(
+            forged_backend
+                .validate(&key, "test.cache_corrupt")
+                .unwrap_err()
+                .code,
+            "test.cache_corrupt"
+        );
+    }
+
+    #[test]
+    fn test_suite_key_byte_identical_without_confinement_tag() {
+        let dir = xqua_test_support::scratch("test-suite-key-pre-wave6a");
+        let exe = dir.join("unit_test_bin");
+        std::fs::write(&exe, b"bin").unwrap();
+        let pkg_dir = dir.join("pkg");
+        let scratch = dir.join("scratch");
+        let tokens = keys::Tokens::new(&[(dir.as_path(), "<WS>")]);
+        let env_exec = BTreeMap::new();
+        let bin_exes = BTreeMap::new();
+        let mut stat = StatCache::load(&dir.join("statcache"), Vec::new(), true);
+
+        let inputs = BinTestKeyInputs {
+            target: "x86_64-unknown-linux-gnu",
+            package_name: "app",
+            target_label: "lib",
+            exe: &exe,
+            bin_exes: &bin_exes,
+            plugin_search_dirs: &[],
+            out_dir: None,
+            own_directive_envs: &[],
+            test_name: None,
+            test_args: &[],
+            workers: 4,
+            env_exec: &env_exec,
+            tokens: &tokens,
+            pkg_dir: &pkg_dir,
+            scratch_dir: &scratch,
+            cargo_exe: None,
+            isolation_mode: TestEnvIsolation::Strict,
+            env_allowlist: &[],
+            sandbox_posture: ("auto", false, true),
+            replay_scope: "portable",
+            confinement_tag: None,
+        };
+        let computed = compute_bin_test_key(&inputs, &mut stat).unwrap();
+        assert_eq!(computed.confinement_tag, None);
+
+        let exe_blob = hash_file_with_stat(&exe, &mut stat).unwrap();
+        let test_env_norm = normalize_test_env(
+            &tokens,
+            &pkg_dir,
+            &scratch,
+            None,
+            None,
+            &env_exec,
+            TestEnvIsolation::Strict,
+            &[],
+        );
+        let legacy_payload = keys::canon(&(
+            (1u32, "bin_test", "x86_64-unknown-linux-gnu", "app", "lib"),
+            (
+                exe_blob,
+                BTreeMap::<String, String>::new(),
+                BTreeMap::<String, String>::new(),
+                String::new(),
+                BTreeMap::<String, String>::new(),
+            ),
+            (
+                Option::<&str>::None,
+                &Vec::<String>::new(),
+                "",
+                &test_env_norm,
+            ),
+            (("auto", false, true), "portable", "required"),
+        ));
+        let legacy_key = keys::key(TEST_RESULT_DOMAIN, &[&legacy_payload]);
+        assert_eq!(computed.key, legacy_key);
+
+        let confined_inputs = BinTestKeyInputs {
+            confinement_tag: Some("confined:seatbelt-v1:pkg:abc"),
+            ..inputs
+        };
+        let confined = compute_bin_test_key(&confined_inputs, &mut stat).unwrap();
+        assert_ne!(confined.key, legacy_key);
+        assert_eq!(
+            confined.confinement_tag.as_deref(),
+            Some("confined:seatbelt-v1:pkg:abc")
+        );
+    }
+
+    #[test]
+    fn test_forged_patch_backend_and_remote_confined_guards() {
+        let dir = xqua_test_support::scratch("test-cache-forged-backend");
+        let home_dir = dir.join("home");
+        let ws_dir = dir.join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let host = xqua_os::Host::real();
+        let home = xqua_home::Home::resolve(
+            &xqua_home::MapEnv::new().with_var("XQUA_HOME", home_dir.to_string_lossy().as_ref()),
+            &host,
+        )
+        .unwrap();
+        home.ensure(&host).unwrap();
+        let cas = Cas::new(&home, &host);
+
+        let forged_patch = ReadPatch {
+            v: 1,
+            backend: "seccomp-trace-v1".to_string(),
+            entries: Vec::new(),
+            outside_root: false,
+            outside_root_samples: Vec::new(),
+            racy: false,
+            unexpected_writes: false,
+            unexpected_write_samples: Vec::new(),
+            network_attempts: false,
+            network_attempt_samples: Vec::new(),
+            nondet_probes: false,
+            nondet_probe_samples: Vec::new(),
+        };
+        let forged_rp_bytes = canonical_json(&forged_patch).unwrap();
+        let forged_rp_blob = hex_encode(&hash_bytes(DOMAIN_BLOB, &forged_rp_bytes));
+        let key = "f".repeat(64);
+        let mut confined_rec = sample_record(&key, "portable", true, "seatbelt-v1");
+        confined_rec.read_patch_status = "confined".to_string();
+        confined_rec.read_patch_backend = "confined-seatbelt-v1".to_string();
+        confined_rec.read_patch_blob = forged_rp_blob.clone();
+
+        // store_local_record rejects patch.backend mismatch.
+        let err = store_local_record(&cas, &confined_rec, &forged_rp_bytes, b"", b"").unwrap_err();
+        assert_eq!(err.code, "test.cache_corrupt");
+
+        // Write mismatched local CAS entry directly to verify lookup_local rejects it.
+        cas.put_blob(&forged_rp_bytes).unwrap();
+        cas.put_record(&key, &canonical_json(&confined_rec).unwrap())
+            .unwrap();
+        let suite_key = TestSuiteKey {
+            key: key.clone(),
+            env_digest: confined_rec.env_digest.clone(),
+            replay_scope: "portable".to_string(),
+            test_args: confined_rec.test_args.clone(),
+            confinement_tag: None,
+        };
+        let mut stat = StatCache::load(&dir.join("statcache"), Vec::new(), true);
+        let stat_mutex = Mutex::new(&mut stat);
+        let err = lookup_cached_suite(
+            &cas,
+            None,
+            &ws_dir,
+            &stat_mutex,
+            &suite_key,
+            true,
+            TestSandboxMode::Auto,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "test.cache_corrupt");
+
+        // push_remote_record skips confined-seatbelt-v1.
+        let remote_push = StubRemote {
+            record: None,
+            blobs: BTreeMap::new(),
+            required: true,
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            writes: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let pushed =
+            push_remote_record(&remote_push, &confined_rec, &forged_rp_bytes, b"", b"").unwrap();
+        assert_eq!(pushed, 0);
+        assert_eq!(
+            remote_push.writes.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        // lookup_cached_suite skips remote pull when confinement_tag is Some.
+        let confined_key = TestSuiteKey {
+            key: "0".repeat(64),
+            confinement_tag: Some("confined:seatbelt-v1:pkg:xyz".to_string()),
+            ..suite_key.clone()
+        };
+        let miss = lookup_cached_suite(
+            &cas,
+            Some(&remote_push),
+            &ws_dir,
+            &stat_mutex,
+            &confined_key,
+            true,
+            TestSandboxMode::Auto,
+            true,
+        )
+        .unwrap();
+        assert!(matches!(miss, CacheLookup::Miss { .. }));
+        assert_eq!(
+            remote_push.reads.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        // try_remote_lookup fails closed with remote.corrupt on confined-seatbelt-v1.
+        let remote_confined = StubRemote {
+            record: Some(canonical_json(&confined_rec).unwrap()),
+            blobs: BTreeMap::from([(forged_rp_blob.clone(), forged_rp_bytes.clone())]),
+            required: true,
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            writes: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let err = try_remote_lookup(
+            &remote_confined,
+            &ws_dir,
+            &stat_mutex,
+            &suite_key,
+            true,
+            TestSandboxMode::Auto,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "remote.corrupt");
+
+        // try_remote_lookup fails closed with remote.corrupt on forged patch.backend mismatch.
+        let mut verified_rec = sample_record(&key, "portable", true, "landlock-v4");
+        let bad_patch = ReadPatch {
+            backend: "confined-seatbelt-v1".to_string(),
+            ..forged_patch
+        };
+        let bad_rp_bytes = canonical_json(&bad_patch).unwrap();
+        let bad_rp_blob = hex_encode(&hash_bytes(DOMAIN_BLOB, &bad_rp_bytes));
+        verified_rec.read_patch_blob = bad_rp_blob.clone();
+        let remote_mismatch = StubRemote {
+            record: Some(canonical_json(&verified_rec).unwrap()),
+            blobs: BTreeMap::from([(bad_rp_blob, bad_rp_bytes)]),
+            required: true,
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            writes: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let err = try_remote_lookup(
+            &remote_mismatch,
+            &ws_dir,
+            &stat_mutex,
+            &suite_key,
+            true,
+            TestSandboxMode::Auto,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "remote.corrupt");
     }
 }

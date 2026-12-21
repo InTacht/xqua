@@ -197,11 +197,12 @@ fn verify(log: &EvidenceLog<'_>, from: Option<&str>) -> Result<Output> {
         "signatures_verified": report.signatures_verified,
         "proof_checked": report.proof_checked,
         "replayed_verified_records": report.replayed_verified_records,
+        "replayed_confined_records": report.replayed_confined_records,
         "unverified_records": report.unverified_records,
         "ok": report.orphans.is_empty(),
     });
     let human = format!(
-        "checked={} orphans={} journal_segments={} journal_gaps={} signatures_verified={} proof_checked={} replayed_verified_records={} unverified_records={}",
+        "checked={} orphans={} journal_segments={} journal_gaps={} signatures_verified={} proof_checked={} replayed_verified_records={} replayed_confined_records={} unverified_records={}",
         report.checked,
         report.orphans.len(),
         report.journal_segments,
@@ -209,6 +210,7 @@ fn verify(log: &EvidenceLog<'_>, from: Option<&str>) -> Result<Output> {
         report.signatures_verified,
         report.proof_checked,
         report.replayed_verified_records,
+        report.replayed_confined_records,
         report.unverified_records,
     );
     Ok(Output::new(data, human))

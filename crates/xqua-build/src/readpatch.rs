@@ -22,6 +22,8 @@ use crate::action::RelPath;
 pub const READ_PATCH_VERSION: u32 = 1;
 /// Maximum normalized workspace entries before failing closed as `Truncated`.
 pub const MAX_READPATCH_ENTRIES: usize = 8_192;
+/// Maximum entries captured in a confined Seatbelt input manifest before `Truncated`.
+pub const MAX_CONFINED_INPUT_ENTRIES: usize = 65_536;
 /// Maximum symlink traversal depth before treating a path as uncontained.
 pub const MAX_SYMLINK_DEPTH: usize = 40;
 /// Maximum entries in a single directory listing digest before `Truncated`.
@@ -190,6 +192,42 @@ pub struct CaptureClock {
     pub t0_wall_ns: i128,
 }
 
+/// Pre-spawn snapshot of one staged task input file.
+///
+/// Used to suppress `racy_read` false misses only when `unshared == true` and
+/// post-exit stat and BLAKE3 blob hash match this snapshot identically.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedSnapshot {
+    /// Canonical `xqua/blob/v1` BLAKE3 digest captured after staging.
+    pub blob: String,
+    /// Filesystem device id (`st_dev`).
+    pub dev: u64,
+    /// Filesystem inode (`st_ino`).
+    pub ino: u64,
+    /// File byte size (`st_size`).
+    pub size: u64,
+    /// Last modification timestamp in nanoseconds.
+    pub mtime_ns: i128,
+    /// Status-change timestamp in nanoseconds.
+    pub ctime_ns: i128,
+    /// True only when staging produced an unshared file (`Reflink` or `Copy`
+    /// with verified `nlink == 1` and read-only mode applied).
+    pub unshared: bool,
+}
+
+impl StagedSnapshot {
+    /// True when `self` is unshared and matches the post-exit stat and digest.
+    pub fn matches_unchanged(&self, st: &FileStat, blob: &str) -> bool {
+        self.unshared
+            && self.dev == st.dev
+            && self.ino == st.ino
+            && self.size == st.size
+            && self.mtime_ns == st.mtime_ns
+            && self.ctime_ns == st.ctime_ns
+            && self.blob == blob
+    }
+}
+
 /// Configuration for normalizing raw trace events into a canonical [`ReadPatch`].
 pub struct NormalizeConfig<'a> {
     /// Canonical root against which workspace/package entries are relativized
@@ -218,6 +256,11 @@ pub struct NormalizeConfig<'a> {
     pub pre_output_parent_stats: &'a BTreeMap<String, Option<FileStat>>,
     /// Pre-spawn sentinel and wall-clock timestamps for racy checks.
     pub t0: CaptureClock,
+    /// Optional pre-spawn snapshots for staged task inputs keyed by
+    /// slash-separated relative path under `root`. Racy suppression applies
+    /// only when every snapshot has `unshared == true` and post-exit
+    /// stat+BLAKE3 matches.
+    pub staged_snapshots: Option<&'a BTreeMap<String, StagedSnapshot>>,
 }
 
 /// Materialized trace capture ready for CAS storage and `ResultRecord` persistence.
@@ -427,6 +470,12 @@ pub fn materialize_read_patch(
 
     let mut entries = Vec::with_capacity(observed_symlinks.len() + observed_paths.len());
     let mut racy = false;
+    let (all_unshared, staged_parent_dirs) = match cfg.staged_snapshots {
+        Some(snaps) if !snaps.is_empty() && snaps.values().all(|s| s.unshared) => {
+            (true, collect_staged_parent_dirs(snaps))
+        }
+        _ => (false, BTreeSet::new()),
+    };
 
     for (rel_path, (target, st)) in observed_symlinks {
         if entries.len() >= MAX_READPATCH_ENTRIES {
@@ -453,6 +502,13 @@ pub fn materialize_read_patch(
         let stat_opt = file_stat(&full).map_err(|e| Error::from_io("readpatch.stat", e))?;
         match stat_opt {
             None => {
+                if all_unshared
+                    && cfg
+                        .staged_snapshots
+                        .is_some_and(|snaps| snaps.contains_key(&rel_path))
+                {
+                    racy = true;
+                }
                 entries.push(ReadPatchEntry::Absent { path: rel_path });
             }
             Some(st) if st.is_symlink => {
@@ -469,8 +525,9 @@ pub fn materialize_read_patch(
                 });
             }
             Some(st) if st.is_dir => {
+                let staged_dir_clean = all_unshared && staged_parent_dirs.contains(&rel_path);
                 if flags.dir {
-                    if stat_is_racy(&st, cfg.t0) {
+                    if stat_is_racy(&st, cfg.t0) && !staged_dir_clean {
                         racy = true;
                     }
                     match hash_dir_listing(&full) {
@@ -506,13 +563,16 @@ pub fn materialize_read_patch(
                                 && !stat_is_racy(pre, cfg.t0)
                                 && pre.dev == st.dev
                                 && pre.ino == st.ino;
-                            if stat_is_racy(&st, cfg.t0) && !output_parent_clean {
+                            if stat_is_racy(&st, cfg.t0)
+                                && !output_parent_clean
+                                && !staged_dir_clean
+                            {
                                 racy = true;
                             }
                             entries.push(ReadPatchEntry::DirExists { path: rel_path });
                         }
                         _ => {
-                            if stat_is_racy(&st, cfg.t0) {
+                            if stat_is_racy(&st, cfg.t0) && !staged_dir_clean {
                                 racy = true;
                             }
                             entries.push(ReadPatchEntry::DirExists { path: rel_path });
@@ -537,8 +597,21 @@ pub fn materialize_read_patch(
                 }
                 match hash_regular_file_blob(&full)? {
                     Some(blob) => {
-                        if stat_is_racy(&st, cfg.t0) {
-                            racy = true;
+                        let snap = if all_unshared {
+                            cfg.staged_snapshots.and_then(|snaps| snaps.get(&rel_path))
+                        } else {
+                            None
+                        };
+                        match snap {
+                            Some(s) if s.matches_unchanged(&st, &blob) => {}
+                            Some(_) => {
+                                racy = true;
+                            }
+                            None => {
+                                if stat_is_racy(&st, cfg.t0) {
+                                    racy = true;
+                                }
+                            }
                         }
                         entries.push(ReadPatchEntry::File {
                             path: rel_path,
@@ -1193,18 +1266,257 @@ where
     Ok(ReadPatchVerification::Fresh)
 }
 
+/// Capture a deterministic `ReadPatch` manifest covering every readable file,
+/// directory listing, and symlink reachable under `ro_paths` inside `root`.
+///
+/// Always emits [`ReadPatchStatus::Confined`] and
+/// [`ReadPatchBackend::ConfinedSeatbeltV1`] on success (never `Verified` or
+/// `"seccomp-trace-v1"`). Skips `.git` and `exclude_under_root`, rejects
+/// symlink escapes and special files via `outside_root`, and caps captured
+/// entries at [`MAX_CONFINED_INPUT_ENTRIES`].
+pub fn capture_confined_manifest(
+    root: &Path,
+    ro_paths: &[PathBuf],
+    exclude_under_root: &[PathBuf],
+    t0: CaptureClock,
+) -> Result<CapturedReadPatch> {
+    let backend = ReadPatchBackend::ConfinedSeatbeltV1;
+    let canonical_root = canonicalize_lenient(root);
+    let lexical_root = lexical_normalize_abs(root);
+    let exclude_prefixes = expand_root_excludes(root, &canonical_root, exclude_under_root);
+
+    let mut entries: BTreeSet<ReadPatchEntry> = BTreeSet::new();
+    let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut outside_samples: BTreeSet<String> = BTreeSet::new();
+    let mut racy = false;
+    let mut queue: VecDeque<PathBuf> = VecDeque::new();
+
+    for raw_p in ro_paths {
+        let lex_abs = if raw_p.is_absolute() {
+            lexical_normalize_abs(raw_p)
+        } else {
+            lexical_normalize_abs(&canonical_root.join(raw_p))
+        };
+        let candidate = if path_is_inside(&lex_abs, &canonical_root) {
+            lex_abs
+        } else if let Ok(rel) = lex_abs.strip_prefix(&lexical_root) {
+            canonical_root.join(rel)
+        } else {
+            outside_samples.insert(lex_abs.to_string_lossy().into_owned());
+            continue;
+        };
+        if let Ok(rel) = candidate.strip_prefix(&canonical_root)
+            && has_git_component(rel)
+        {
+            continue;
+        }
+        if matches_any_prefix(&candidate, &exclude_prefixes) {
+            continue;
+        }
+        queue.push_back(candidate);
+    }
+
+    while let Some(candidate) = queue.pop_front() {
+        if entries.len() >= MAX_CONFINED_INPUT_ENTRIES {
+            return Ok(truncated_capture(backend, "entry_cap"));
+        }
+        let Ok(rel) = candidate.strip_prefix(&canonical_root) else {
+            outside_samples.insert(candidate.to_string_lossy().into_owned());
+            continue;
+        };
+        if has_git_component(rel) || matches_any_prefix(&candidate, &exclude_prefixes) {
+            continue;
+        }
+        let Some(rel_str) = rel_to_slash_utf8(rel) else {
+            return Ok(truncated_capture(backend, "non_utf8_path"));
+        };
+
+        let stat_opt = file_stat(&candidate).map_err(|e| Error::from_io("readpatch.stat", e))?;
+        let Some(st) = stat_opt else {
+            entries.insert(ReadPatchEntry::Absent { path: rel_str });
+            continue;
+        };
+
+        if st.is_symlink {
+            let target = match std::fs::read_link(&candidate) {
+                Ok(t) => t,
+                Err(_) => {
+                    outside_samples.insert(format!("readlink_err:{rel_str}"));
+                    continue;
+                }
+            };
+            let Some(target_str) = target.to_str() else {
+                return Ok(truncated_capture(backend, "non_utf8_path"));
+            };
+            let resolved = match resolve_symlinks_only(&candidate) {
+                Ok(Ok(p)) => p,
+                Ok(Err(sample)) => {
+                    outside_samples.insert(sample);
+                    continue;
+                }
+                Err(TruncateReason::NonUtf8Path) => {
+                    return Ok(truncated_capture(backend, "non_utf8_path"));
+                }
+            };
+            if !path_is_inside(&resolved, &canonical_root) {
+                outside_samples.insert(format!("symlink_escape:{rel_str}"));
+                continue;
+            }
+            if stat_is_racy(&st, t0) {
+                racy = true;
+            }
+            entries.insert(ReadPatchEntry::Symlink {
+                path: rel_str,
+                target: target_str.to_string(),
+            });
+            continue;
+        }
+
+        let resolved = match resolve_symlinks_only(&candidate) {
+            Ok(Ok(p)) => p,
+            Ok(Err(sample)) => {
+                outside_samples.insert(sample);
+                continue;
+            }
+            Err(TruncateReason::NonUtf8Path) => {
+                return Ok(truncated_capture(backend, "non_utf8_path"));
+            }
+        };
+        if !path_is_inside(&resolved, &canonical_root) {
+            outside_samples.insert(format!("escape:{rel_str}"));
+            continue;
+        }
+
+        if st.is_dir {
+            if !visited_dirs.insert(candidate.clone()) {
+                continue;
+            }
+            if stat_is_racy(&st, t0) {
+                racy = true;
+            }
+            match hash_dir_listing(&candidate) {
+                Ok(DirDigestResult::Digest(digest)) => {
+                    entries.insert(ReadPatchEntry::Dir {
+                        path: rel_str,
+                        digest,
+                    });
+                }
+                Ok(DirDigestResult::Truncated) => {
+                    return Ok(truncated_capture(backend, "dir_entry_cap"));
+                }
+                Err(err) if err.code == "io.not_found" => {
+                    racy = true;
+                    entries.insert(ReadPatchEntry::Absent { path: rel_str });
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+            let dir_iter = match std::fs::read_dir(&candidate) {
+                Ok(iter) => iter,
+                Err(e) if is_absent_io(&e) => {
+                    racy = true;
+                    continue;
+                }
+                Err(e) => return Err(Error::from_io("readpatch.read_dir", e)),
+            };
+            let mut children: Vec<PathBuf> = Vec::new();
+            for item in dir_iter {
+                let item = match item {
+                    Ok(item) => item,
+                    Err(e) if is_absent_io(&e) => continue,
+                    Err(e) => return Err(Error::from_io("readpatch.read_dir", e)),
+                };
+                let name = item.file_name();
+                if name == OsStr::new(".git") {
+                    continue;
+                }
+                let child = candidate.join(name);
+                if matches_any_prefix(&child, &exclude_prefixes) {
+                    continue;
+                }
+                children.push(child);
+            }
+            children.sort();
+            for child in children {
+                queue.push_back(child);
+            }
+        } else {
+            let meta = match std::fs::symlink_metadata(&candidate) {
+                Ok(meta) => meta,
+                Err(e) if is_absent_io(&e) => {
+                    racy = true;
+                    entries.insert(ReadPatchEntry::Absent { path: rel_str });
+                    continue;
+                }
+                Err(e) => return Err(Error::from_io("readpatch.stat", e)),
+            };
+            if !meta.file_type().is_file() {
+                outside_samples.insert(format!("special:{rel_str}"));
+                continue;
+            }
+            match hash_regular_file_blob(&candidate)? {
+                Some(blob) => {
+                    if stat_is_racy(&st, t0) {
+                        racy = true;
+                    }
+                    entries.insert(ReadPatchEntry::File {
+                        path: rel_str,
+                        blob,
+                    });
+                }
+                None => {
+                    racy = true;
+                    entries.insert(ReadPatchEntry::Absent { path: rel_str });
+                }
+            }
+        }
+    }
+
+    let outside_root = !outside_samples.is_empty();
+    let outside_root_samples: Vec<String> = outside_samples
+        .into_iter()
+        .take(MAX_OUTSIDE_ROOT_SAMPLES)
+        .collect();
+
+    Ok(CapturedReadPatch {
+        status: ReadPatchStatus::Confined,
+        backend,
+        patch: Some(ReadPatch {
+            v: READ_PATCH_VERSION,
+            backend: backend.label().to_string(),
+            entries: entries.into_iter().collect(),
+            outside_root,
+            outside_root_samples,
+            racy,
+            unexpected_writes: false,
+            unexpected_write_samples: Vec::new(),
+            network_attempts: false,
+            network_attempt_samples: Vec::new(),
+            nondet_probes: false,
+            nondet_probe_samples: Vec::new(),
+        }),
+        detail: String::new(),
+    })
+}
+
 /// Check whether a stored `read_patch_status` satisfies `requested` on a host
 /// with `host_backend`.
+///
+/// Callers must explicitly pass `allow_confined = true` to accept
+/// `"confined"` records; legacy callers pass `false` so Seatbelt-confined
+/// records never leak into `verified_only` or trace-only paths.
 pub fn read_patch_status_allows_replay(
     stored_status: &str,
     requested: ReadPatchMode,
     host_backend: ReadPatchBackend,
+    allow_confined: bool,
 ) -> ReplayPolicy {
     if requested == ReadPatchMode::Off {
         return ReplayPolicy::SkipPhase2;
     }
     match stored_status {
         "verified" => ReplayPolicy::VerifyBlob,
+        "confined" if allow_confined => ReplayPolicy::VerifyBlob,
         "untraced" | "" => match requested {
             ReadPatchMode::Off => ReplayPolicy::SkipPhase2,
             ReadPatchMode::Auto => {
@@ -1243,6 +1555,28 @@ fn truncated_capture(backend: ReadPatchBackend, detail: &str) -> CapturedReadPat
         patch: None,
         detail: detail.to_string(),
     }
+}
+
+fn collect_staged_parent_dirs(snaps: &BTreeMap<String, StagedSnapshot>) -> BTreeSet<String> {
+    let mut dirs = BTreeSet::new();
+    for key in snaps.keys() {
+        let mut cur = key.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if parent.is_empty() {
+                break;
+            }
+            if !dirs.insert(parent.to_string()) {
+                break;
+            }
+            cur = parent;
+        }
+    }
+    dirs
+}
+
+fn has_git_component(rel: &Path) -> bool {
+    rel.components()
+        .any(|c| c == Component::Normal(OsStr::new(".git")))
 }
 
 fn stat_is_racy(st: &FileStat, t0: CaptureClock) -> bool {
@@ -1545,6 +1879,7 @@ mod tests {
             sense_impurities: false,
             pre_output_parent_stats,
             t0,
+            staged_snapshots: None,
         }
     }
 
@@ -1554,59 +1889,120 @@ mod tests {
         use ReadPatchMode::{Auto, Off, Require};
         use ReplayPolicy::{MustReexecute as Reexec, SkipPhase2 as Skip, VerifyBlob as Verify};
 
-        for status in ["verified", "untraced", "", "truncated", "off", "unknown"] {
-            assert_eq!(read_patch_status_allows_replay(status, Off, Sup), Skip);
-            assert_eq!(read_patch_status_allows_replay(status, Off, Unsup), Skip);
-            assert_eq!(read_patch_status_allows_replay(status, Off, BOff), Skip);
+        for status in [
+            "verified",
+            "confined",
+            "untraced",
+            "",
+            "truncated",
+            "off",
+            "unknown",
+        ] {
+            assert_eq!(
+                read_patch_status_allows_replay(status, Off, Sup, false),
+                Skip
+            );
+            assert_eq!(
+                read_patch_status_allows_replay(status, Off, Unsup, false),
+                Skip
+            );
+            assert_eq!(
+                read_patch_status_allows_replay(status, Off, BOff, false),
+                Skip
+            );
+            assert_eq!(
+                read_patch_status_allows_replay(status, Off, Sup, true),
+                Skip
+            );
         }
 
         assert_eq!(
-            read_patch_status_allows_replay("verified", Auto, Sup),
+            read_patch_status_allows_replay("verified", Auto, Sup, false),
             Verify
         );
         assert_eq!(
-            read_patch_status_allows_replay("verified", Auto, Unsup),
+            read_patch_status_allows_replay("verified", Auto, Unsup, false),
             Verify
         );
         assert_eq!(
-            read_patch_status_allows_replay("verified", Require, Sup),
+            read_patch_status_allows_replay("verified", Require, Sup, false),
             Verify
         );
         assert_eq!(
-            read_patch_status_allows_replay("verified", Require, Unsup),
+            read_patch_status_allows_replay("verified", Require, Unsup, false),
             Verify
         );
 
         assert_eq!(
-            read_patch_status_allows_replay("untraced", Auto, Sup),
+            read_patch_status_allows_replay("confined", Auto, Sup, false),
             Reexec
         );
         assert_eq!(
-            read_patch_status_allows_replay("untraced", Auto, Unsup),
+            read_patch_status_allows_replay("confined", Auto, Unsup, false),
+            Reexec
+        );
+        assert_eq!(
+            read_patch_status_allows_replay("confined", Require, Unsup, false),
+            Reexec
+        );
+        assert_eq!(
+            read_patch_status_allows_replay("confined", Auto, Sup, true),
+            Verify
+        );
+        assert_eq!(
+            read_patch_status_allows_replay("confined", Auto, Unsup, true),
+            Verify
+        );
+        assert_eq!(
+            read_patch_status_allows_replay("confined", Require, Unsup, true),
+            Verify
+        );
+
+        assert_eq!(
+            read_patch_status_allows_replay("untraced", Auto, Sup, false),
+            Reexec
+        );
+        assert_eq!(
+            read_patch_status_allows_replay("untraced", Auto, Unsup, false),
             Skip
         );
         assert_eq!(
-            read_patch_status_allows_replay("untraced", Require, Sup),
+            read_patch_status_allows_replay("untraced", Require, Sup, false),
             Reexec
         );
         assert_eq!(
-            read_patch_status_allows_replay("untraced", Require, Unsup),
+            read_patch_status_allows_replay("untraced", Require, Unsup, false),
             Reexec
         );
 
-        assert_eq!(read_patch_status_allows_replay("", Auto, Sup), Reexec);
-        assert_eq!(read_patch_status_allows_replay("", Auto, Unsup), Skip);
-        assert_eq!(read_patch_status_allows_replay("", Require, Sup), Reexec);
+        assert_eq!(
+            read_patch_status_allows_replay("", Auto, Sup, false),
+            Reexec
+        );
+        assert_eq!(
+            read_patch_status_allows_replay("", Auto, Unsup, false),
+            Skip
+        );
+        assert_eq!(
+            read_patch_status_allows_replay("", Require, Sup, false),
+            Reexec
+        );
 
         for status in ["truncated", "off"] {
-            assert_eq!(read_patch_status_allows_replay(status, Auto, Sup), Reexec);
-            assert_eq!(read_patch_status_allows_replay(status, Auto, Unsup), Reexec);
             assert_eq!(
-                read_patch_status_allows_replay(status, Require, Sup),
+                read_patch_status_allows_replay(status, Auto, Sup, false),
                 Reexec
             );
             assert_eq!(
-                read_patch_status_allows_replay(status, Require, Unsup),
+                read_patch_status_allows_replay(status, Auto, Unsup, false),
+                Reexec
+            );
+            assert_eq!(
+                read_patch_status_allows_replay(status, Require, Sup, false),
+                Reexec
+            );
+            assert_eq!(
+                read_patch_status_allows_replay(status, Require, Unsup, false),
                 Reexec
             );
         }
@@ -2447,6 +2843,7 @@ mod tests {
             sense_impurities: true,
             pre_output_parent_stats: &empty,
             t0,
+            staged_snapshots: None,
         };
 
         // 1. Clean run: writes in scratch/target_tmp, /dev/null, allowed unix sock in scratch,
@@ -2760,5 +3157,206 @@ mod tests {
                 path: nondet_only.nondet_probe_samples.first().cloned(),
             }
         );
+    }
+
+    #[test]
+    fn test_staged_snapshots_racy_suppression_unshared_vs_hardlink_and_parent_dir() {
+        let dir = xqua_test_support::scratch("rp-staged-snaps");
+        let stage = dir.join("stage");
+        let in_dir = stage.join("in");
+        let sub_dir = in_dir.join("sub");
+        let home = dir.join("home");
+        let scratch = home.join("scratch");
+        fs::create_dir_all(&sub_dir).expect("sub_dir");
+        fs::create_dir_all(&scratch).expect("scratch");
+        let a_path = sub_dir.join("a.txt");
+        fs::write(&a_path, b"alpha").expect("write a");
+        let b_path = in_dir.join("b.txt");
+        fs::write(&b_path, b"beta").expect("write b");
+
+        let a_st = file_stat(&a_path).expect("stat a").expect("a exists");
+        let b_st = file_stat(&b_path).expect("stat b").expect("b exists");
+        let a_blob = hash_regular_file_blob(&a_path)
+            .expect("hash a")
+            .expect("a blob");
+        let b_blob = hash_regular_file_blob(&b_path)
+            .expect("hash b")
+            .expect("b blob");
+
+        let racy_t0 = CaptureClock {
+            dev: a_st.dev,
+            mtime_ns: a_st.mtime_ns.max(b_st.mtime_ns) + 100_000,
+            t0_wall_ns: a_st.mtime_ns.max(b_st.mtime_ns) + 100_000,
+        };
+        let empty = BTreeMap::new();
+        let events = vec![
+            RawTraceEvent {
+                kind: RawTraceKind::Path,
+                abs_path: a_path.to_string_lossy().into_owned().into_bytes(),
+            },
+            RawTraceEvent {
+                kind: RawTraceKind::Dir,
+                abs_path: in_dir.to_string_lossy().into_owned().into_bytes(),
+            },
+            RawTraceEvent {
+                kind: RawTraceKind::Path,
+                abs_path: sub_dir.to_string_lossy().into_owned().into_bytes(),
+            },
+        ];
+
+        // 1. All unshared + matching stat+blob suppresses racy on file, Dir(in), and DirExists(in/sub).
+        let mut unshared_snaps = BTreeMap::new();
+        unshared_snaps.insert(
+            "in/sub/a.txt".to_string(),
+            StagedSnapshot {
+                blob: a_blob.clone(),
+                dev: a_st.dev,
+                ino: a_st.ino,
+                size: a_st.size,
+                mtime_ns: a_st.mtime_ns,
+                ctime_ns: a_st.ctime_ns,
+                unshared: true,
+            },
+        );
+        unshared_snaps.insert(
+            "in/b.txt".to_string(),
+            StagedSnapshot {
+                blob: b_blob.clone(),
+                dev: b_st.dev,
+                ino: b_st.ino,
+                size: b_st.size,
+                mtime_ns: b_st.mtime_ns,
+                ctime_ns: b_st.ctime_ns,
+                unshared: true,
+            },
+        );
+        let mut c = cfg(&stage, &scratch, &home, &[], &[], &empty, racy_t0);
+        c.staged_snapshots = Some(&unshared_snaps);
+        let clean = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: events.clone(),
+            },
+            ReadPatchMode::Auto,
+            &c,
+        )
+        .expect("materialize unshared");
+        assert!(!clean.patch.expect("patch").racy);
+
+        // 2. If any staged snapshot has unshared == false (hardlink fallback), racy is NOT suppressed.
+        let mut mixed_snaps = unshared_snaps.clone();
+        mixed_snaps.get_mut("in/b.txt").unwrap().unshared = false;
+        c.staged_snapshots = Some(&mixed_snaps);
+        let mixed = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: events.clone(),
+            },
+            ReadPatchMode::Auto,
+            &c,
+        )
+        .expect("materialize mixed");
+        assert!(mixed.patch.expect("patch").racy);
+
+        // 3. Matching blob alone with changed mtime/ino/size/ctime sets racy = true (ABA safe).
+        let mut bad_stat_snaps = unshared_snaps.clone();
+        bad_stat_snaps.get_mut("in/sub/a.txt").unwrap().ino = a_st.ino.wrapping_add(1);
+        c.staged_snapshots = Some(&bad_stat_snaps);
+        let bad_stat = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events: events.clone(),
+            },
+            ReadPatchMode::Auto,
+            &c,
+        )
+        .expect("materialize bad stat");
+        assert!(bad_stat.patch.expect("patch").racy);
+
+        let mut bad_blob_snaps = unshared_snaps.clone();
+        bad_blob_snaps.get_mut("in/sub/a.txt").unwrap().blob = "0".repeat(64);
+        c.staged_snapshots = Some(&bad_blob_snaps);
+        let bad_blob = materialize_read_patch(
+            TraceOutcome::Captured {
+                backend: ReadPatchBackend::SeccompTraceV1,
+                events,
+            },
+            ReadPatchMode::Auto,
+            &c,
+        )
+        .expect("materialize bad blob");
+        assert!(bad_blob.patch.expect("patch").racy);
+    }
+
+    #[test]
+    fn test_capture_confined_manifest_skips_git_and_catches_symlink_escape() {
+        let dir = xqua_test_support::scratch("rp-confined-manifest");
+        let ws = dir.join("ws");
+        let src = ws.join("src");
+        let git = ws.join(".git");
+        let excluded = ws.join("target/tmp");
+        fs::create_dir_all(&src).expect("src");
+        fs::create_dir_all(&git).expect("git");
+        fs::create_dir_all(&excluded).expect("excluded");
+        let lib = src.join("lib.rs");
+        fs::write(&lib, b"pub fn ok() {}").expect("lib");
+        fs::write(git.join("HEAD"), b"ref: refs/heads/main\n").expect("head");
+        fs::write(excluded.join("scratch.tmp"), b"tmp").expect("tmp");
+        let outside_file = dir.join("outside.txt");
+        fs::write(&outside_file, b"secret").expect("outside");
+
+        let t0 = clean_clock_for(&lib);
+        let cap = capture_confined_manifest(
+            &ws,
+            &[
+                PathBuf::from("src"),
+                PathBuf::from(".git"),
+                PathBuf::from("missing.cfg"),
+            ],
+            &[PathBuf::from("target/tmp")],
+            t0,
+        )
+        .expect("confined capture");
+        assert_eq!(cap.status, ReadPatchStatus::Confined);
+        assert_eq!(cap.backend, ReadPatchBackend::ConfinedSeatbeltV1);
+        let patch = cap.patch.expect("patch");
+        assert_eq!(patch.backend, "confined-seatbelt-v1");
+        assert!(!patch.outside_root);
+        assert!(!patch.racy);
+        assert!(
+            patch
+                .entries
+                .iter()
+                .any(|e| matches!(e, ReadPatchEntry::File { path, .. } if path == "src/lib.rs"))
+        );
+        assert!(
+            patch
+                .entries
+                .iter()
+                .any(|e| matches!(e, ReadPatchEntry::Dir { path, .. } if path == "src"))
+        );
+        assert!(
+            patch
+                .entries
+                .iter()
+                .any(|e| matches!(e, ReadPatchEntry::Absent { path } if path == "missing.cfg"))
+        );
+        assert!(!patch.entries.iter().any(|e| e.path().starts_with(".git")));
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_file, src.join("escape.txt")).expect("symlink");
+            let esc = capture_confined_manifest(&ws, &[PathBuf::from("src")], &[], t0)
+                .expect("escape capture");
+            assert_eq!(esc.status, ReadPatchStatus::Confined);
+            let esc_patch = esc.patch.expect("esc patch");
+            assert!(esc_patch.outside_root);
+            assert!(
+                esc_patch
+                    .outside_root_samples
+                    .iter()
+                    .any(|s| s.contains("escape.txt"))
+            );
+        }
     }
 }

@@ -18,19 +18,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use xqua_bridge::{Note, Purpose};
 use xqua_build::{
-    CancelToken, CaptureClock, DiagnosticLevel, DiagnosticSpan, DiagnosticSummary,
-    EphemeralOutcome, NormalizeConfig, ProcessOutcome, RemoteActionStore, Scheduler, Sink, Stream,
-    TracedEphemeralRequest, materialize_read_patch, parse_libtest_failure_diffs, tool_at,
+    CancelToken, CaptureClock, CapturedReadPatch, DiagnosticLevel, DiagnosticSpan,
+    DiagnosticSummary, EphemeralOutcome, NormalizeConfig, ProcessOutcome, RemoteActionStore,
+    Scheduler, Sink, Stream, TracedEphemeralRequest, capture_confined_manifest,
+    materialize_read_patch, parse_libtest_failure_diffs, tool_at,
 };
 use xqua_cas::{
     Cas, canonical_json,
     hash::{DOMAIN_BLOB, hash_bytes, hex_encode},
 };
 use xqua_eco_rust::HOST_TRIPLE;
-use xqua_home::{FlakeDetectMode, Home, QuarantineMode, TestCacheMode, TestSandboxMode};
+use xqua_home::{
+    FlakeDetectMode, Home, QuarantineMode, TestCacheMode, TestConfinementMode, TestSandboxMode,
+};
 use xqua_os::{
-    Error, Host, ReadPatchMode, ReadPatchStatus, Result, SandboxMode, SandboxPolicy, SandboxStatus,
-    TraceOutcome, TraceRequest,
+    Error, Host, ReadPatchBackend, ReadPatchMode, ReadPatchStatus, Result, SandboxBackend,
+    SandboxMode, SandboxPolicy, SandboxStatus, TraceOutcome, TraceRequest,
 };
 
 use crate::{
@@ -101,6 +104,8 @@ pub struct TestSummary {
     #[serde(default)]
     pub suites_replayed: usize,
     #[serde(default)]
+    pub suites_replayed_confined: usize,
+    #[serde(default)]
     pub suites_pruned: usize,
     #[serde(default)]
     pub suites_quarantined: usize,
@@ -112,6 +117,8 @@ pub struct TestSummary {
     pub doctests_executed: usize,
     #[serde(default)]
     pub doctests_replayed: usize,
+    #[serde(default)]
+    pub doctests_replayed_confined: usize,
     #[serde(default)]
     pub cache_withheld: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -130,19 +137,23 @@ pub struct TestProofCounts {
     pub exec_failed: usize,
     pub suites_replayed: usize,
     pub replayed_passed: usize,
+    pub suites_replayed_confined: usize,
+    pub replayed_confined_passed: usize,
     pub doc_exec_passed: usize,
     pub doc_exec_total: usize,
     pub doc_replayed_passed: usize,
+    pub doc_replayed_confined_passed: usize,
     pub untraced_suites: usize,
     pub impure_suites: usize,
 }
 
 impl TestSummary {
-    /// Compute split `executed` vs `replayed_verified` counts for evidence proof summaries.
+    /// Compute split `executed` vs `replayed_verified` vs `replayed_confined` counts.
     pub fn proof_counts(&self) -> TestProofCounts {
         let mut counts = TestProofCounts {
             suites_executed: self.suites_executed,
             suites_replayed: self.suites_replayed,
+            suites_replayed_confined: self.suites_replayed_confined,
             ..TestProofCounts::default()
         };
         if self.suite_reports.is_empty() {
@@ -161,6 +172,13 @@ impl TestSummary {
                         counts.replayed_passed += r.passed;
                     }
                 }
+                "replayed_confined" => {
+                    if r.kind == "doctest" {
+                        counts.doc_replayed_confined_passed += r.passed;
+                    } else {
+                        counts.replayed_confined_passed += r.passed;
+                    }
+                }
                 "executed" | "quarantined_executed" => {
                     if r.kind == "doctest" {
                         counts.doc_exec_passed += r.passed;
@@ -169,7 +187,7 @@ impl TestSummary {
                         counts.exec_passed += r.passed;
                         counts.exec_failed += r.failed;
                     }
-                    if r.read_patch_status != "verified" {
+                    if !matches!(r.read_patch_status.as_str(), "verified" | "confined") {
                         counts.untraced_suites += 1;
                     }
                     if r.withheld_reason
@@ -275,6 +293,45 @@ impl Sink for NullSink {
     fn data(&mut self, _stream: Stream, _bytes: &[u8]) {}
 }
 
+pub(crate) const MAX_SBPL_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EffectiveConfinement {
+    Package,
+    Workspace,
+}
+
+impl EffectiveConfinement {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Package => "package",
+            Self::Workspace => "workspace",
+        }
+    }
+}
+
+fn resolve_effective_confinement(
+    configured: TestConfinementMode,
+    is_integration: bool,
+) -> EffectiveConfinement {
+    match configured {
+        TestConfinementMode::Auto => {
+            if is_integration {
+                EffectiveConfinement::Workspace
+            } else {
+                EffectiveConfinement::Package
+            }
+        }
+        TestConfinementMode::Package => EffectiveConfinement::Package,
+        TestConfinementMode::Workspace => EffectiveConfinement::Workspace,
+    }
+}
+
+struct ConfinedManifestConfig {
+    manifest_roots: Vec<PathBuf>,
+    excludes: Vec<PathBuf>,
+}
+
 struct SuiteSpec {
     suite_id: String,
     unit_label: String,
@@ -287,6 +344,7 @@ struct SuiteSpec {
     scratch_dir: PathBuf,
     allowed_external_ro: Vec<PathBuf>,
     sandbox_policy: Option<SandboxPolicy>,
+    confined: Option<ConfinedManifestConfig>,
     quarantined: bool,
     suspected: bool,
     cache_eligible: bool,
@@ -307,6 +365,7 @@ struct DoctestSpec {
     scratch_dir: PathBuf,
     allowed_external_ro: Vec<PathBuf>,
     sandbox_policy: Option<SandboxPolicy>,
+    confined: Option<ConfinedManifestConfig>,
     quarantined: bool,
     suspected: bool,
     cache_eligible: bool,
@@ -1014,9 +1073,361 @@ pub(crate) fn build_test_sandbox_policy(
         ro_paths,
         rw_paths,
         optional_ro_paths: optional_ro,
+        deny_ro_paths: Vec::new(),
+        ro_override_paths: Vec::new(),
         rw_files: vec![xqua_os::dev_null()],
         network: test_network,
     })
+}
+
+fn validate_test_input_pattern(pattern: &str) -> Result<()> {
+    let invalid = |why: &str| {
+        Error::operational(
+            "workspace.invalid_schema",
+            format!("invalid [test].inputs entry `{pattern}`: {why}"),
+        )
+    };
+    if pattern.is_empty() {
+        return Err(invalid("must not be empty"));
+    }
+    if pattern.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(invalid("must not contain control bytes or NUL"));
+    }
+    if pattern.starts_with('/') {
+        return Err(invalid("must be relative"));
+    }
+    if pattern.contains('\\') {
+        return Err(invalid("must not contain backslashes"));
+    }
+    let parts: Vec<&str> = pattern.split('/').collect();
+    if parts.contains(&"..") {
+        return Err(invalid("must not contain `..`"));
+    }
+    if pattern == "." {
+        return Err(invalid("must not target `.`"));
+    }
+    if matches!(parts.first().copied(), Some(".git" | "target")) {
+        return Err(invalid("must not target `.git` or `target`"));
+    }
+    Ok(())
+}
+
+fn segment_glob_match(pattern: &str, name: &str) -> bool {
+    let p = pattern.as_bytes();
+    let s = name.as_bytes();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_si = si;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn expand_test_inputs(
+    host: &Host<'_>,
+    workspace_root: &Path,
+    patterns: &[String],
+) -> Result<Vec<PathBuf>> {
+    if patterns.is_empty() {
+        return Ok(Vec::new());
+    }
+    if patterns.len() > 256 {
+        return Err(Error::operational(
+            "workspace.invalid_schema",
+            "[test].inputs exceeds maximum of 256 entries",
+        ));
+    }
+    let canon_ws = host
+        .fs
+        .canonicalize(workspace_root)
+        .map_err(|e| Error::from_io("sandbox.setup_failed", e))?;
+    let mut out = BTreeSet::new();
+
+    fn check_no_symlink_and_contained(path: &Path, canon_ws: &Path) -> Result<bool> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(Error::from_io("sandbox.setup_failed", e)),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(Error::operational(
+                "sandbox.setup_failed",
+                format!(
+                    "[test].inputs entry `{}` must not be or traverse a symlink",
+                    path.display()
+                ),
+            ));
+        }
+        let canon =
+            std::fs::canonicalize(path).map_err(|e| Error::from_io("sandbox.setup_failed", e))?;
+        if !canon.starts_with(canon_ws) {
+            return Err(Error::operational(
+                "sandbox.setup_failed",
+                format!(
+                    "[test].inputs entry `{}` escapes workspace root",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(true)
+    }
+
+    fn walk_pattern(
+        dir: &Path,
+        segments: &[&str],
+        canon_ws: &Path,
+        is_root: bool,
+        out: &mut BTreeSet<PathBuf>,
+    ) -> Result<()> {
+        if segments.is_empty() {
+            if check_no_symlink_and_contained(dir, canon_ws)? {
+                out.insert(dir.to_path_buf());
+            }
+            return Ok(());
+        }
+        let seg = segments[0];
+        let rest = &segments[1..];
+        if seg.is_empty() || seg == "." {
+            return walk_pattern(dir, rest, canon_ws, is_root, out);
+        }
+        let is_glob = seg.contains('*') || seg.contains('?');
+        if seg == "**" {
+            walk_pattern(dir, rest, canon_ws, is_root, out)?;
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return Ok(());
+            };
+            for entry in entries {
+                let entry = entry.map_err(|e| Error::from_io("sandbox.setup_failed", e))?;
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if is_root && matches!(name_str.as_ref(), ".git" | "target") {
+                    continue;
+                }
+                let child = entry.path();
+                let meta = std::fs::symlink_metadata(&child)
+                    .map_err(|e| Error::from_io("sandbox.setup_failed", e))?;
+                if meta.file_type().is_symlink() {
+                    return Err(Error::operational(
+                        "sandbox.setup_failed",
+                        format!("[test].inputs matched symlink `{}`", child.display()),
+                    ));
+                }
+                if meta.is_dir() {
+                    walk_pattern(&child, segments, canon_ws, false, out)?;
+                }
+            }
+            return Ok(());
+        }
+        if !is_glob {
+            let child = dir.join(seg);
+            if !check_no_symlink_and_contained(&child, canon_ws)? {
+                return Ok(());
+            }
+            if rest.is_empty() {
+                out.insert(child);
+            } else if child.is_dir() {
+                walk_pattern(&child, rest, canon_ws, false, out)?;
+            }
+            return Ok(());
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Ok(());
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| Error::from_io("sandbox.setup_failed", e))?;
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if is_root && matches!(name_str, ".git" | "target") {
+                continue;
+            }
+            if !segment_glob_match(seg, name_str) {
+                continue;
+            }
+            let child = entry.path();
+            if !check_no_symlink_and_contained(&child, canon_ws)? {
+                continue;
+            }
+            if rest.is_empty() {
+                out.insert(child);
+            } else if child.is_dir() {
+                walk_pattern(&child, rest, canon_ws, false, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    for pattern in patterns {
+        validate_test_input_pattern(pattern)?;
+        let segments: Vec<&str> = pattern.split('/').collect();
+        walk_pattern(workspace_root, &segments, &canon_ws, true, &mut out)?;
+    }
+    Ok(out.into_iter().collect())
+}
+
+fn estimate_sbpl_bytes(policy: &SandboxPolicy) -> usize {
+    let mut bytes = 1024usize;
+    for path in policy
+        .ro_paths
+        .iter()
+        .chain(policy.rw_paths.iter())
+        .chain(policy.optional_ro_paths.iter())
+        .chain(policy.rw_files.iter())
+        .chain(policy.ro_override_paths.iter())
+    {
+        bytes = bytes.saturating_add(path.as_os_str().len().saturating_mul(2).saturating_add(64));
+    }
+    for path in &policy.deny_ro_paths {
+        bytes = bytes.saturating_add(path.as_os_str().len().saturating_mul(4).saturating_add(128));
+    }
+    bytes
+}
+
+fn confined_key_tag(
+    mode: EffectiveConfinement,
+    workspace_root: &Path,
+    pkg_dir: &Path,
+    expanded_inputs: &[PathBuf],
+) -> String {
+    let pkg_rel = pkg_dir
+        .strip_prefix(workspace_root)
+        .unwrap_or(pkg_dir)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let inputs_rel: Vec<String> = expanded_inputs
+        .iter()
+        .map(|p| {
+            p.strip_prefix(workspace_root)
+                .unwrap_or(p.as_path())
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    let payload = crate::keys::canon(&(mode.as_str(), pkg_rel, inputs_rel));
+    let digest = crate::keys::key("xqua/test-confinement/v1", &[&payload]);
+    format!("confined:seatbelt-v1:{}:{}", mode.as_str(), digest)
+}
+
+fn has_external_path_deps(host: &Host<'_>, plan: &EnginePlan) -> bool {
+    let canon_ws = crate::plan::canon_simplified(host, &plan.inputs.workspace_root);
+    plan.graph.packages.iter().any(|pkg| {
+        pkg.registry.is_none()
+            && !crate::plan::canon_simplified(host, &pkg.manifest.dir).starts_with(&canon_ws)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_confined_sandbox_policy(
+    workspace_root: &Path,
+    pkg_dir: &Path,
+    target_dir: &Path,
+    confinement: EffectiveConfinement,
+    test_sandbox_mode: TestSandboxMode,
+    allowed_external_ro: &[PathBuf],
+    engine_target_overrides: &[PathBuf],
+    expanded_inputs: &[PathBuf],
+    scratch_dir: &Path,
+    tmp: &Path,
+) -> Result<SandboxPolicy> {
+    let mode = match test_sandbox_mode {
+        TestSandboxMode::Auto => SandboxMode::Auto,
+        TestSandboxMode::Require => SandboxMode::Require,
+        TestSandboxMode::Trace | TestSandboxMode::Off => {
+            return Err(Error::invariant(
+                "sandbox.setup_failed",
+                "confined Seatbelt policy requires auto or require sandbox mode",
+            ));
+        }
+    };
+    let optional_ro = xqua_os::system_optional_ro(false);
+    let virtual_rustc = Path::new("/rustc");
+    let virtual_xq = Path::new("/xq");
+    let mut ro_override_paths = Vec::new();
+    for path in engine_target_overrides {
+        if path.exists() && !ro_override_paths.contains(path) {
+            ro_override_paths.push(path.clone());
+        }
+    }
+    let mut ro_paths: Vec<PathBuf> = allowed_external_ro
+        .iter()
+        .filter(|path| {
+            let p = path.as_path();
+            p != virtual_rustc
+                && p != virtual_xq
+                && p != tmp
+                && !optional_ro.iter().any(|opt| opt.as_path() == p)
+                && !ro_override_paths.iter().any(|ov| ov.as_path() == p)
+                && p.exists()
+        })
+        .cloned()
+        .collect();
+    match confinement {
+        EffectiveConfinement::Package => {
+            if pkg_dir.exists() {
+                ro_paths.push(pkg_dir.to_path_buf());
+            }
+            for input in expanded_inputs {
+                if input.exists() && !ro_paths.contains(input) {
+                    ro_paths.push(input.clone());
+                }
+            }
+        }
+        EffectiveConfinement::Workspace => {
+            if workspace_root.exists() {
+                ro_paths.push(workspace_root.to_path_buf());
+            }
+        }
+    }
+    let mut deny_ro_paths = Vec::new();
+    let git_dir = workspace_root.join(".git");
+    if std::fs::symlink_metadata(&git_dir).is_ok() {
+        deny_ro_paths.push(git_dir);
+    }
+    if std::fs::symlink_metadata(target_dir).is_ok() {
+        deny_ro_paths.push(target_dir.to_path_buf());
+    }
+    let ws_target = workspace_root.join("target");
+    if ws_target != target_dir
+        && std::fs::symlink_metadata(&ws_target).is_ok()
+        && !deny_ro_paths.contains(&ws_target)
+    {
+        deny_ro_paths.push(ws_target);
+    }
+    let policy = SandboxPolicy {
+        mode,
+        ro_paths,
+        rw_paths: vec![scratch_dir.to_path_buf()],
+        optional_ro_paths: optional_ro,
+        deny_ro_paths,
+        ro_override_paths,
+        rw_files: vec![xqua_os::dev_null()],
+        network: false,
+    };
+    if estimate_sbpl_bytes(&policy) > MAX_SBPL_BYTES {
+        return Err(Error::operational(
+            "sandbox.setup_failed",
+            format!("rendered Seatbelt profile exceeds MAX_SBPL_BYTES ({MAX_SBPL_BYTES})"),
+        ));
+    }
+    Ok(policy)
 }
 
 #[derive(Clone, Debug)]
@@ -1044,6 +1455,7 @@ fn evaluate_executed_capture(
     scratch_dir: &Path,
     allowed_external_ro: &[PathBuf],
     tmp: &Path,
+    confined: Option<&ConfinedManifestConfig>,
     env_isolated: bool,
     quarantined: bool,
     flaky: bool,
@@ -1054,22 +1466,48 @@ fn evaluate_executed_capture(
     parsed: &ParsedOutput,
     capture: &ExecutedCapture,
 ) -> Result<EvaluatedRun> {
-    let empty_parent_stats = BTreeMap::new();
-    let exclude = [tmp.to_path_buf()];
-    let allowed_rw = [scratch_dir, tmp];
-    let norm_cfg = NormalizeConfig {
-        root: &plan.inputs.workspace_root,
-        scratch_dir,
-        home_root: home.root(),
-        exclude_under_root: &exclude,
-        allowed_external_ro,
-        allowed_rw_dirs: &allowed_rw,
-        exempt_home_root: false,
-        sense_impurities: effective_rp_mode != ReadPatchMode::Off,
-        pre_output_parent_stats: &empty_parent_stats,
-        t0: capture.t0,
+    let seatbelt_net_enforced = matches!(
+        capture.sandbox_status,
+        SandboxStatus::Enforced {
+            backend: SandboxBackend::Seatbelt,
+            net_enforced: true,
+        }
+    );
+    let captured = if let Some(conf_cfg) = confined {
+        if seatbelt_net_enforced {
+            capture_confined_manifest(
+                &plan.inputs.workspace_root,
+                &conf_cfg.manifest_roots,
+                &conf_cfg.excludes,
+                capture.t0,
+            )?
+        } else {
+            CapturedReadPatch {
+                status: ReadPatchStatus::Untraced,
+                backend: ReadPatchBackend::Unsupported,
+                patch: None,
+                detail: "seatbelt_net_unenforced".to_string(),
+            }
+        }
+    } else {
+        let empty_parent_stats = BTreeMap::new();
+        let exclude = [tmp.to_path_buf()];
+        let allowed_rw = [scratch_dir, tmp];
+        let norm_cfg = NormalizeConfig {
+            root: &plan.inputs.workspace_root,
+            scratch_dir,
+            home_root: home.root(),
+            exclude_under_root: &exclude,
+            allowed_external_ro,
+            allowed_rw_dirs: &allowed_rw,
+            exempt_home_root: false,
+            sense_impurities: effective_rp_mode != ReadPatchMode::Off,
+            pre_output_parent_stats: &empty_parent_stats,
+            t0: capture.t0,
+            staged_snapshots: None,
+        };
+        materialize_read_patch(capture.trace.clone(), effective_rp_mode, &norm_cfg)?
     };
-    let captured = materialize_read_patch(capture.trace.clone(), effective_rp_mode, &norm_cfg)?;
     let rp_status = captured.status.as_str();
     let rp_backend = captured.backend.label().to_string();
     let rp_entries = captured
@@ -1097,6 +1535,12 @@ fn evaluate_executed_capture(
         ));
     }
 
+    let status_cacheable = if confined.is_some() {
+        captured.status == ReadPatchStatus::Confined && seatbelt_net_enforced
+    } else {
+        captured.status == ReadPatchStatus::Verified
+    };
+
     let mut impure_samples = Vec::new();
     let mut withheld_reason: Option<String> = None;
     let mut why_code = "test_cache_miss";
@@ -1116,11 +1560,14 @@ fn evaluate_executed_capture(
         withheld_reason = Some("flaky".to_string());
     } else if capture.outcome.stdout_truncated || capture.outcome.stderr_truncated {
         withheld_reason = Some("output_truncated".to_string());
-    } else if captured.status != ReadPatchStatus::Verified {
+    } else if !status_cacheable {
         why_code = "test_read_patch_unsupported";
         withheld_reason = Some(match captured.status {
             ReadPatchStatus::Off => "readpatch_off".to_string(),
             ReadPatchStatus::Truncated => "readpatch_truncated".to_string(),
+            _ if confined.is_some() && !seatbelt_net_enforced => {
+                "sandbox_net_unenforced".to_string()
+            }
             _ => "readpatch_untraced".to_string(),
         });
     } else if matches!(
@@ -1181,7 +1628,7 @@ fn evaluate_executed_capture(
     let can_cache = exit_ok
         && withheld_reason.is_none()
         && no_cache_reason.is_none()
-        && captured.status == ReadPatchStatus::Verified
+        && status_cacheable
         && captured.patch.is_some();
 
     if can_cache {
@@ -1332,6 +1779,7 @@ fn execute_suite_traced(
     scratch_dir: &Path,
     mut sandbox_policy: Option<SandboxPolicy>,
     effective_rp_mode: ReadPatchMode,
+    confined_mode: bool,
     sink: Box<dyn Sink>,
 ) -> Result<ExecutedCapture> {
     ensure_tmp_and_barrier(host, plan, tmp, needs_tmp, tmp_ready)?;
@@ -1344,10 +1792,14 @@ fn execute_suite_traced(
         policy.rw_paths.push(tmp.to_path_buf());
     }
     let t0 = capture_clock(scratch_dir, host.clock);
-    let trace = (effective_rp_mode != ReadPatchMode::Off).then_some(TraceRequest {
-        mode: effective_rp_mode,
-        sense_impurities: true,
-    });
+    let trace = if confined_mode || effective_rp_mode == ReadPatchMode::Off {
+        None
+    } else {
+        Some(TraceRequest {
+            mode: effective_rp_mode,
+            sense_impurities: true,
+        })
+    };
     let traced = sched.run_ephemeral_traced(TracedEphemeralRequest {
         program: program.to_path_buf(),
         argv: argv.to_vec(),
@@ -1482,6 +1934,39 @@ pub(crate) fn run(
     } else {
         "local"
     };
+    let allow_confined = if is_gate {
+        plan.test_policy.gate_test_cache == GateTestCacheMode::VerifiedOrConfined
+    } else {
+        cfg!(target_os = "macos")
+            && matches!(
+                test_sandbox_mode,
+                TestSandboxMode::Auto | TestSandboxMode::Require
+            )
+    };
+    let confined_candidate = cfg!(target_os = "macos")
+        && matches!(
+            test_sandbox_mode,
+            TestSandboxMode::Auto | TestSandboxMode::Require
+        )
+        && !test_network
+        && effective_rp_mode != ReadPatchMode::Off;
+    let external_path_deps = confined_candidate && has_external_path_deps(host, plan);
+    let confined_enabled =
+        confined_candidate && test_cfg.strict_ro_workspace && !external_path_deps;
+    let expanded_test_inputs = if confined_enabled {
+        expand_test_inputs(
+            host,
+            &plan.inputs.workspace_root,
+            &plan.test_policy.test_inputs,
+        )?
+    } else {
+        Vec::new()
+    };
+    let suite_replay_scope = if confined_enabled {
+        "portable"
+    } else {
+        replay_scope
+    };
     let sandbox_posture = (
         test_sandbox_mode.as_str(),
         test_network,
@@ -1568,6 +2053,16 @@ pub(crate) fn run(
         Some(("test_no_cache_flag", "rerun_flaky".to_string()))
     } else if effective_rp_mode == ReadPatchMode::Off {
         Some(("test_read_patch_unsupported", "readpatch_off".to_string()))
+    } else if confined_candidate && !test_cfg.strict_ro_workspace {
+        Some((
+            "test_confined_requires_ro_workspace",
+            "confined_requires_strict_ro_workspace".to_string(),
+        ))
+    } else if confined_candidate && external_path_deps {
+        Some((
+            "test_confined_external_path_dep",
+            "confined_external_path_dep".to_string(),
+        ))
     } else {
         None
     };
@@ -1630,6 +2125,16 @@ pub(crate) fn run(
             Some(&placeholder_scratch),
         );
         let target_label = target_label_for_unit(graph, unit);
+        let eff_confinement =
+            confined_enabled.then(|| resolve_effective_confinement(test_cfg.confinement, is_it));
+        let confinement_tag = eff_confinement.map(|mode| {
+            confined_key_tag(
+                mode,
+                &plan.inputs.workspace_root,
+                &pkg_manifest.dir,
+                &expanded_test_inputs,
+            )
+        });
         let suite_key = test_cache::compute_bin_test_key(
             &BinTestKeyInputs {
                 target: &plan.target,
@@ -1651,7 +2156,8 @@ pub(crate) fn run(
                 isolation_mode: base_env.isolation_mode,
                 env_allowlist: &test_cfg.env_allowlist,
                 sandbox_posture,
-                replay_scope,
+                replay_scope: suite_replay_scope,
+                confinement_tag: confinement_tag.as_deref(),
             },
             stat,
         )?;
@@ -1680,15 +2186,68 @@ pub(crate) fn run(
             &tmp,
             test_network,
         );
-        let sandbox_policy = build_test_sandbox_policy(
-            &plan.inputs.workspace_root,
-            test_sandbox_mode,
-            test_network,
-            test_cfg.strict_ro_workspace,
-            &allowed_external_ro,
-            &scratch_dir,
-            &tmp,
-        );
+        let (sandbox_policy, confined) = if let Some(mode) = eff_confinement {
+            let mut engine_overrides = vec![
+                exe.clone(),
+                layout.target_deps.clone(),
+                layout.host_deps.clone(),
+            ];
+            if let Some(parent) = exe.parent() {
+                engine_overrides.push(parent.to_path_buf());
+            }
+            if let Some(out) = out_dir {
+                engine_overrides.push(out.to_path_buf());
+            }
+            for bin in bin_exes.values() {
+                if let Some(parent) = bin.parent() {
+                    engine_overrides.push(parent.to_path_buf());
+                }
+            }
+            engine_overrides.extend(plugin_search_dirs.iter().cloned());
+            let policy = build_confined_sandbox_policy(
+                &plan.inputs.workspace_root,
+                &pkg_manifest.dir,
+                plan.target_dir(),
+                mode,
+                test_sandbox_mode,
+                &allowed_external_ro,
+                &engine_overrides,
+                &expanded_test_inputs,
+                &scratch_dir,
+                &tmp,
+            )?;
+            let mut manifest_roots = match mode {
+                EffectiveConfinement::Package => {
+                    let mut roots = vec![pkg_manifest.dir.clone()];
+                    roots.extend(expanded_test_inputs.iter().cloned());
+                    roots
+                }
+                EffectiveConfinement::Workspace => vec![plan.inputs.workspace_root.clone()],
+            };
+            manifest_roots.sort();
+            manifest_roots.dedup();
+            let excludes = vec![tmp.clone(), plan.target_dir().to_path_buf()];
+            (
+                Some(policy),
+                Some(ConfinedManifestConfig {
+                    manifest_roots,
+                    excludes,
+                }),
+            )
+        } else {
+            (
+                build_test_sandbox_policy(
+                    &plan.inputs.workspace_root,
+                    test_sandbox_mode,
+                    test_network,
+                    test_cfg.strict_ro_workspace,
+                    &allowed_external_ro,
+                    &scratch_dir,
+                    &tmp,
+                ),
+                None,
+            )
+        };
         let header = format_suite_header(plan, unit, &exe);
         let mut argv = vec![exe.to_string_lossy().into_owned()];
         if let Some(name) = &plan.args.test_name {
@@ -1720,6 +2279,7 @@ pub(crate) fn run(
             scratch_dir,
             allowed_external_ro,
             sandbox_policy,
+            confined,
             quarantined,
             suspected,
             cache_eligible,
@@ -1788,6 +2348,16 @@ pub(crate) fn run(
                 extern_digests.insert(name.clone(), key.clone());
             }
         }
+        let eff_confinement =
+            confined_enabled.then(|| resolve_effective_confinement(test_cfg.confinement, false));
+        let confinement_tag = eff_confinement.map(|mode| {
+            confined_key_tag(
+                mode,
+                &plan.inputs.workspace_root,
+                &pkg_manifest.dir,
+                &expanded_test_inputs,
+            )
+        });
         let suite_key = test_cache::compute_doctest_key(
             &DoctestKeyInputs {
                 target: &plan.target,
@@ -1811,7 +2381,8 @@ pub(crate) fn run(
                 isolation_mode: base_env.isolation_mode,
                 env_allowlist: &test_cfg.env_allowlist,
                 sandbox_posture,
-                replay_scope,
+                replay_scope: suite_replay_scope,
+                confinement_tag: confinement_tag.as_deref(),
             },
             stat,
         )?;
@@ -1834,15 +2405,56 @@ pub(crate) fn run(
             &tmp,
             test_network,
         );
-        let sandbox_policy = build_test_sandbox_policy(
-            &plan.inputs.workspace_root,
-            test_sandbox_mode,
-            test_network,
-            test_cfg.strict_ro_workspace,
-            &allowed_external_ro,
-            &scratch_dir,
-            &tmp,
-        );
+        let (sandbox_policy, confined) = if let Some(mode) = eff_confinement {
+            let mut engine_overrides = vec![layout.target_deps.clone(), layout.host_deps.clone()];
+            if let Some(out) = out_dir {
+                engine_overrides.push(out.to_path_buf());
+            }
+            engine_overrides.extend(plugin_search_dirs.iter().cloned());
+            let policy = build_confined_sandbox_policy(
+                &plan.inputs.workspace_root,
+                &pkg_manifest.dir,
+                plan.target_dir(),
+                mode,
+                test_sandbox_mode,
+                &allowed_external_ro,
+                &engine_overrides,
+                &expanded_test_inputs,
+                &scratch_dir,
+                &tmp,
+            )?;
+            let mut manifest_roots = match mode {
+                EffectiveConfinement::Package => {
+                    let mut roots = vec![pkg_manifest.dir.clone()];
+                    roots.extend(expanded_test_inputs.iter().cloned());
+                    roots
+                }
+                EffectiveConfinement::Workspace => vec![plan.inputs.workspace_root.clone()],
+            };
+            manifest_roots.sort();
+            manifest_roots.dedup();
+            let excludes = vec![tmp.clone(), plan.target_dir().to_path_buf()];
+            (
+                Some(policy),
+                Some(ConfinedManifestConfig {
+                    manifest_roots,
+                    excludes,
+                }),
+            )
+        } else {
+            (
+                build_test_sandbox_policy(
+                    &plan.inputs.workspace_root,
+                    test_sandbox_mode,
+                    test_network,
+                    test_cfg.strict_ro_workspace,
+                    &allowed_external_ro,
+                    &scratch_dir,
+                    &tmp,
+                ),
+                None,
+            )
+        };
         let no_cache_reason = global_no_cache_reason.clone().or_else(|| {
             if quarantined {
                 Some(("test_quarantined", "quarantined".to_string()))
@@ -1869,6 +2481,7 @@ pub(crate) fn run(
             scratch_dir,
             allowed_external_ro,
             sandbox_policy,
+            confined,
             quarantined,
             suspected,
             cache_eligible,
@@ -1916,6 +2529,7 @@ pub(crate) fn run(
                         &spec.suite_key,
                         is_gate,
                         test_sandbox_mode,
+                        allow_confined,
                     )?
                 } else {
                     CacheLookup::Miss {
@@ -1974,6 +2588,7 @@ pub(crate) fn run(
                             &spec.scratch_dir,
                             spec.sandbox_policy.clone(),
                             effective_rp_mode,
+                            spec.confined.is_some(),
                             Box::new(TestSink { json_output }),
                         )?;
                         cap.stale_reason = stale_reason;
@@ -2026,6 +2641,7 @@ pub(crate) fn run(
                 json_output,
                 is_gate,
                 test_sandbox_mode,
+                allow_confined,
                 effective_rp_mode,
                 test_cfg.quarantine_mode,
                 &tmp,
@@ -2055,15 +2671,24 @@ pub(crate) fn run(
                     if observed_read_patch_backend.is_none() {
                         observed_read_patch_backend = Some(record.read_patch_backend.clone());
                     }
+                    let is_confined_hit = record.read_patch_status == "confined";
                     summary.suites += 1;
-                    summary.suites_replayed += 1;
+                    if is_confined_hit {
+                        summary.suites_replayed_confined += 1;
+                    } else {
+                        summary.suites_replayed += 1;
+                    }
                     summary.passed += record.passed;
                     summary.ignored += record.ignored;
                     record_cache_root(&record, &mut root_records, &mut root_blobs);
                     summary.suite_reports.push(TestSuiteReport {
                         suite: spec.suite_id.clone(),
                         kind: "bin_test".to_string(),
-                        status: "replayed_verified".to_string(),
+                        status: if is_confined_hit {
+                            "replayed_confined".to_string()
+                        } else {
+                            "replayed_verified".to_string()
+                        },
                         cache_status: "replayed_local".to_string(),
                         withheld_reason: None,
                         read_patch_status: record.read_patch_status,
@@ -2102,15 +2727,24 @@ pub(crate) fn run(
                     if observed_read_patch_backend.is_none() {
                         observed_read_patch_backend = Some(record.read_patch_backend.clone());
                     }
+                    let is_confined_hit = record.read_patch_status == "confined";
                     summary.suites += 1;
-                    summary.suites_replayed += 1;
+                    if is_confined_hit {
+                        summary.suites_replayed_confined += 1;
+                    } else {
+                        summary.suites_replayed += 1;
+                    }
                     summary.passed += record.passed;
                     summary.ignored += record.ignored;
                     record_cache_root(&record, &mut root_records, &mut root_blobs);
                     summary.suite_reports.push(TestSuiteReport {
                         suite: spec.suite_id.clone(),
                         kind: "bin_test".to_string(),
-                        status: "replayed_verified".to_string(),
+                        status: if is_confined_hit {
+                            "replayed_confined".to_string()
+                        } else {
+                            "replayed_verified".to_string()
+                        },
                         cache_status: "replayed_remote".to_string(),
                         withheld_reason: None,
                         read_patch_status: record.read_patch_status,
@@ -2184,6 +2818,7 @@ pub(crate) fn run(
                                     &spec.scratch_dir,
                                     spec.sandbox_policy.clone(),
                                     effective_rp_mode,
+                                    spec.confined.is_some(),
                                     Box::new(NullSink),
                                 )?;
                                 if retry_cap.outcome.outcome == ProcessOutcome::Cancelled {
@@ -2241,6 +2876,7 @@ pub(crate) fn run(
                         &spec.scratch_dir,
                         &spec.allowed_external_ro,
                         &tmp,
+                        spec.confined.as_ref(),
                         spec.env.env_isolated,
                         spec.quarantined,
                         flaky,
@@ -2315,6 +2951,7 @@ pub(crate) fn run(
                         if let Some(r) = remote
                             && r.can_write()
                             && record.replay_scope == "portable"
+                            && record.read_patch_backend != "confined-seatbelt-v1"
                         {
                             match test_cache::push_remote_record(
                                 r,
@@ -2403,6 +3040,7 @@ pub(crate) fn run(
                     &spec.suite_key,
                     is_gate,
                     test_sandbox_mode,
+                    allow_confined,
                 )?
             } else {
                 CacheLookup::Miss {
@@ -2421,15 +3059,25 @@ pub(crate) fn run(
                     if observed_read_patch_backend.is_none() {
                         observed_read_patch_backend = Some(record.read_patch_backend.clone());
                     }
+                    let is_confined_hit = record.read_patch_status == "confined";
                     summary.suites += 1;
-                    summary.suites_replayed += 1;
-                    summary.doctests_replayed += 1;
+                    if is_confined_hit {
+                        summary.suites_replayed_confined += 1;
+                        summary.doctests_replayed_confined += 1;
+                    } else {
+                        summary.suites_replayed += 1;
+                        summary.doctests_replayed += 1;
+                    }
                     summary.doctests_passed += record.passed;
                     record_cache_root(&record, &mut root_records, &mut root_blobs);
                     summary.suite_reports.push(TestSuiteReport {
                         suite: spec.suite_id.clone(),
                         kind: "doctest".to_string(),
-                        status: "replayed_verified".to_string(),
+                        status: if is_confined_hit {
+                            "replayed_confined".to_string()
+                        } else {
+                            "replayed_verified".to_string()
+                        },
                         cache_status: "replayed_local".to_string(),
                         withheld_reason: None,
                         read_patch_status: record.read_patch_status,
@@ -2470,15 +3118,25 @@ pub(crate) fn run(
                     if observed_read_patch_backend.is_none() {
                         observed_read_patch_backend = Some(record.read_patch_backend.clone());
                     }
+                    let is_confined_hit = record.read_patch_status == "confined";
                     summary.suites += 1;
-                    summary.suites_replayed += 1;
-                    summary.doctests_replayed += 1;
+                    if is_confined_hit {
+                        summary.suites_replayed_confined += 1;
+                        summary.doctests_replayed_confined += 1;
+                    } else {
+                        summary.suites_replayed += 1;
+                        summary.doctests_replayed += 1;
+                    }
                     summary.doctests_passed += record.passed;
                     record_cache_root(&record, &mut root_records, &mut root_blobs);
                     summary.suite_reports.push(TestSuiteReport {
                         suite: spec.suite_id.clone(),
                         kind: "doctest".to_string(),
-                        status: "replayed_verified".to_string(),
+                        status: if is_confined_hit {
+                            "replayed_confined".to_string()
+                        } else {
+                            "replayed_verified".to_string()
+                        },
                         cache_status: "replayed_remote".to_string(),
                         withheld_reason: None,
                         read_patch_status: record.read_patch_status,
@@ -2524,6 +3182,7 @@ pub(crate) fn run(
                         &spec.scratch_dir,
                         spec.sandbox_policy.clone(),
                         effective_rp_mode,
+                        spec.confined.is_some(),
                         Box::new(TestSink { json_output }),
                     )?;
                     cap.stale_reason = stale_reason;
@@ -2564,6 +3223,7 @@ pub(crate) fn run(
                                     &spec.scratch_dir,
                                     spec.sandbox_policy.clone(),
                                     effective_rp_mode,
+                                    spec.confined.is_some(),
                                     Box::new(NullSink),
                                 )?;
                                 if retry_cap.outcome.outcome == ProcessOutcome::Cancelled {
@@ -2621,6 +3281,7 @@ pub(crate) fn run(
                         &spec.scratch_dir,
                         &spec.allowed_external_ro,
                         &tmp,
+                        spec.confined.as_ref(),
                         spec.env.env_isolated,
                         spec.quarantined,
                         flaky,
@@ -2703,6 +3364,7 @@ pub(crate) fn run(
                         if let Some(r) = remote
                             && r.can_write()
                             && record.replay_scope == "portable"
+                            && record.read_patch_backend != "confined-seatbelt-v1"
                         {
                             match test_cache::push_remote_record(
                                 r,
@@ -2849,6 +3511,7 @@ fn run_parallel_suites(
     json_output: bool,
     is_gate: bool,
     test_sandbox_mode: TestSandboxMode,
+    allow_confined: bool,
     effective_rp_mode: ReadPatchMode,
     quarantine_mode: QuarantineMode,
     tmp: &Path,
@@ -2918,6 +3581,7 @@ fn run_parallel_suites(
                                 &spec.suite_key,
                                 is_gate,
                                 test_sandbox_mode,
+                                allow_confined,
                             )
                         } else {
                             Ok(CacheLookup::Miss {
@@ -2976,6 +3640,7 @@ fn run_parallel_suites(
                                     &spec.scratch_dir,
                                     spec.sandbox_policy.clone(),
                                     effective_rp_mode,
+                                    spec.confined.is_some(),
                                     Box::new(NullSink),
                                 )
                             }
@@ -3467,12 +4132,14 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             no_run: false,
             suites_executed: 2,
             suites_replayed: 1,
+            suites_replayed_confined: 0,
             suites_pruned: 1,
             suites_quarantined: 0,
             quarantined_failed: 0,
             flaky_suites: 0,
             doctests_executed: 0,
             doctests_replayed: 1,
+            doctests_replayed_confined: 0,
             cache_withheld: 1,
             suite_reports: vec![
                 TestSuiteReport {
@@ -3575,5 +4242,231 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         for opt in xqua_os::system_optional_ro(false) {
             assert!(!pol.ro_paths.contains(&opt));
         }
+    }
+
+    #[test]
+    fn test_summary_proof_counts_confined_disjoint_and_not_untraced() {
+        let summary = TestSummary {
+            suites: 3,
+            passed: 7,
+            failed: 0,
+            ignored: 0,
+            doctests_passed: 4,
+            doctests_failed: 0,
+            no_run: false,
+            suites_executed: 1,
+            suites_replayed: 0,
+            suites_replayed_confined: 2,
+            suites_pruned: 0,
+            suites_quarantined: 0,
+            quarantined_failed: 0,
+            flaky_suites: 0,
+            doctests_executed: 0,
+            doctests_replayed: 0,
+            doctests_replayed_confined: 1,
+            cache_withheld: 0,
+            suite_reports: vec![
+                TestSuiteReport {
+                    suite: "app::lib".into(),
+                    kind: "bin_test".into(),
+                    status: "executed".into(),
+                    cache_status: "cached".into(),
+                    withheld_reason: None,
+                    read_patch_status: "confined".into(),
+                    read_patch_entries: 3,
+                    impure_samples: Vec::new(),
+                    test_key: None,
+                    flaky: false,
+                    quarantined: false,
+                    passed: 2,
+                    failed: 0,
+                    ignored: 0,
+                },
+                TestSuiteReport {
+                    suite: "app::test:it".into(),
+                    kind: "bin_test".into(),
+                    status: "replayed_confined".into(),
+                    cache_status: "replayed_local".into(),
+                    withheld_reason: None,
+                    read_patch_status: "confined".into(),
+                    read_patch_entries: 5,
+                    impure_samples: Vec::new(),
+                    test_key: None,
+                    flaky: false,
+                    quarantined: false,
+                    passed: 5,
+                    failed: 0,
+                    ignored: 0,
+                },
+                TestSuiteReport {
+                    suite: "app::doctest".into(),
+                    kind: "doctest".into(),
+                    status: "replayed_confined".into(),
+                    cache_status: "replayed_local".into(),
+                    withheld_reason: None,
+                    read_patch_status: "confined".into(),
+                    read_patch_entries: 2,
+                    impure_samples: Vec::new(),
+                    test_key: None,
+                    flaky: false,
+                    quarantined: false,
+                    passed: 4,
+                    failed: 0,
+                    ignored: 0,
+                },
+            ],
+            test_cache_roots: None,
+            test_witness_cap_exceeded: false,
+        };
+        let counts = summary.proof_counts();
+        assert_eq!(counts.suites_replayed, 0);
+        assert_eq!(counts.replayed_passed, 0);
+        assert_eq!(counts.doc_replayed_passed, 0);
+        assert_eq!(counts.suites_replayed_confined, 2);
+        assert_eq!(counts.replayed_confined_passed, 5);
+        assert_eq!(counts.doc_replayed_confined_passed, 4);
+        assert_eq!(counts.untraced_suites, 0);
+    }
+
+    #[test]
+    fn test_resolve_effective_confinement_hybrid_auto_and_overrides() {
+        assert_eq!(
+            resolve_effective_confinement(TestConfinementMode::Auto, false),
+            EffectiveConfinement::Package
+        );
+        assert_eq!(
+            resolve_effective_confinement(TestConfinementMode::Auto, true),
+            EffectiveConfinement::Workspace
+        );
+        assert_eq!(
+            resolve_effective_confinement(TestConfinementMode::Package, true),
+            EffectiveConfinement::Package
+        );
+        assert_eq!(
+            resolve_effective_confinement(TestConfinementMode::Workspace, false),
+            EffectiveConfinement::Workspace
+        );
+    }
+
+    #[test]
+    fn test_expand_test_inputs_globs_rejects_symlinks_and_forbidden_paths() {
+        let dir = xqua_test_support::scratch("expand-test-inputs");
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(ws.join("fixtures/sub")).unwrap();
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(ws.join("target")).unwrap();
+        std::fs::write(ws.join("fixtures/a.json"), b"a").unwrap();
+        std::fs::write(ws.join("fixtures/sub/b.json"), b"b").unwrap();
+        std::fs::write(ws.join(".git/HEAD"), b"ref").unwrap();
+        std::fs::write(ws.join("target/x.json"), b"t").unwrap();
+        let host = Host::real();
+
+        let matched = expand_test_inputs(&host, &ws, &["fixtures/**/*.json".to_string()]).unwrap();
+        assert_eq!(
+            matched,
+            vec![ws.join("fixtures/a.json"), ws.join("fixtures/sub/b.json")]
+        );
+        let broad = expand_test_inputs(&host, &ws, &["**/*.json".to_string()]).unwrap();
+        assert!(!broad.iter().any(|p| p.starts_with(ws.join("target"))));
+        assert!(!broad.iter().any(|p| p.starts_with(ws.join(".git"))));
+
+        for bad in [
+            ".",
+            ".git",
+            ".git/HEAD",
+            "target",
+            "target/debug",
+            "../outside",
+            "/etc/passwd",
+            "a\\b",
+        ] {
+            let err = expand_test_inputs(&host, &ws, &[bad.to_string()]).unwrap_err();
+            assert_eq!(err.code, "workspace.invalid_schema", "pattern={bad}");
+        }
+
+        #[cfg(unix)]
+        {
+            let ext = dir.join("secret.txt");
+            std::fs::write(&ext, b"secret").unwrap();
+            std::os::unix::fs::symlink(&ext, ws.join("fixtures/link.txt")).unwrap();
+            let err =
+                expand_test_inputs(&host, &ws, &["fixtures/link.txt".to_string()]).unwrap_err();
+            assert_eq!(err.code, "sandbox.setup_failed");
+        }
+    }
+
+    #[test]
+    fn test_build_confined_sandbox_policy_rules_and_sbpl_limit() {
+        let dir = xqua_test_support::scratch("confined-sandbox-policy");
+        let ws = dir.join("ws");
+        let pkg = ws.join("crates/app");
+        let target_dir = ws.join("target");
+        let deps = target_dir.join("debug/deps");
+        let exe = deps.join("app-123");
+        let fixture = ws.join("fixtures/data.txt");
+        let scratch = dir.join("scratch/tmp");
+        let tmp = target_dir.join("tmp");
+        for d in [
+            pkg.clone(),
+            ws.join(".git"),
+            deps.clone(),
+            ws.join("fixtures"),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(&exe, b"bin").unwrap();
+        std::fs::write(&fixture, b"data").unwrap();
+
+        let allowed = vec![deps.clone(), exe.clone(), tmp.clone()];
+        let overrides = vec![deps.clone(), exe.clone()];
+        let pol = build_confined_sandbox_policy(
+            &ws,
+            &pkg,
+            &target_dir,
+            EffectiveConfinement::Package,
+            TestSandboxMode::Auto,
+            &allowed,
+            &overrides,
+            std::slice::from_ref(&fixture),
+            &scratch,
+            &tmp,
+        )
+        .unwrap();
+        assert!(!pol.network);
+        assert!(pol.ro_paths.contains(&pkg));
+        assert!(pol.ro_paths.contains(&fixture));
+        assert!(!pol.ro_paths.contains(&deps));
+        assert!(!pol.ro_paths.contains(&exe));
+        assert!(!pol.rw_paths.contains(&ws));
+        assert!(!pol.rw_paths.contains(&pkg));
+        assert!(pol.deny_ro_paths.contains(&ws.join(".git")));
+        assert!(pol.deny_ro_paths.contains(&target_dir));
+        assert!(pol.ro_override_paths.contains(&deps));
+        assert!(pol.ro_override_paths.contains(&exe));
+
+        let tag_a = confined_key_tag(
+            EffectiveConfinement::Package,
+            &ws,
+            &pkg,
+            std::slice::from_ref(&fixture),
+        );
+        let tag_b = confined_key_tag(
+            EffectiveConfinement::Package,
+            &ws,
+            &pkg,
+            std::slice::from_ref(&fixture),
+        );
+        let tag_c = confined_key_tag(EffectiveConfinement::Workspace, &ws, &pkg, &[fixture]);
+        assert_eq!(tag_a, tag_b);
+        assert_ne!(tag_a, tag_c);
+
+        let huge_inputs: Vec<PathBuf> = (0..5_000)
+            .map(|i| ws.join(format!("fixtures/{}-{i}", "x".repeat(500))))
+            .collect();
+        let huge_pol = SandboxPolicy {
+            ro_paths: huge_inputs,
+            ..pol
+        };
+        assert!(estimate_sbpl_bytes(&huge_pol) > MAX_SBPL_BYTES);
     }
 }

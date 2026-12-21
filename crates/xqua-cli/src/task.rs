@@ -16,13 +16,14 @@ use clap::{Args, Subcommand};
 use serde_json::{Map, Value, json};
 use xqua_build::{
     ActionSpec, Budget, CancelToken, EphemeralRequest, EphemeralStdio, Mount, Outcome,
-    ProcessOutcome, RelPath, RunRequest, Scheduler, Sink, SlotWait, Stream, default_env,
-    outputs_tree, tree_from_paths,
+    ProcessOutcome, RelPath, RunRequest, Scheduler, Sink, SlotWait, StagedSnapshot, Stream,
+    default_env, hash_regular_file_blob, last_read_patch_racy, load_result, outputs_tree,
+    tree_from_paths,
 };
 use xqua_cas::{BlobKey, Cas, TreeHash, validate_tree_entry_path};
 use xqua_home::Home;
 use xqua_mcp::truncate_utf8;
-use xqua_os::{Error, Host, ReadPatchMode, Result};
+use xqua_os::{Error, Host, ReadPatchMode, Result, SandboxMode, SandboxPolicy, Sharing};
 use xqua_record::EventLog;
 use xqua_workspace::{
     TaskSpec, Workspaces, glob_match, render_task_template, validate_task_param_value,
@@ -39,6 +40,18 @@ use crate::{
 
 const MAX_TASK_JOBS: u32 = 256;
 const DEFAULT_EXCERPT_CAP_BYTES: usize = 65_536;
+const MAX_STAGE_FILES: usize = 65_536;
+const MAX_STAGE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+#[derive(Clone, Debug, serde::Serialize, PartialEq, Eq)]
+struct WhyRerunEntry {
+    unit: String,
+    reason: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    details: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shared_hit: bool,
+}
 
 /// `xqua task` arguments.
 #[derive(Args, Debug)]
@@ -88,6 +101,9 @@ pub enum TaskCmd {
         /// Fail closed on any remote CAS error or unavailability.
         #[arg(long = "remote-require")]
         remote_require: bool,
+        /// Explain why cached tasks executed instead of replaying.
+        #[arg(long = "why-rerun")]
+        why_rerun: bool,
         /// Print the JSON envelope.
         #[arg(long)]
         json: bool,
@@ -138,6 +154,7 @@ pub struct TaskRunRequest<'a> {
     pub no_remote: bool,
     pub remote_require: bool,
     pub json: bool,
+    pub why_rerun: bool,
     pub excerpt_budget: usize,
     pub allow_daemon_auto_start: bool,
 }
@@ -188,6 +205,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &TaskArgs) -> Result<TaskRunOutpu
             read_patch,
             no_remote,
             remote_require,
+            why_rerun,
             json,
         } => {
             let cli_read_patch = match read_patch {
@@ -214,6 +232,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &TaskArgs) -> Result<TaskRunOutpu
                     no_remote: *no_remote,
                     remote_require: *remote_require,
                     json: *json,
+                    why_rerun: *why_rerun,
                     excerpt_budget: DEFAULT_EXCERPT_CAP_BYTES,
                     allow_daemon_auto_start: true,
                 },
@@ -248,6 +267,7 @@ pub fn run_ls_in(
                 "outputs": t.outputs,
                 "secrets": t.secrets,
                 "cache": t.cache,
+                "stage_inputs": t.stage_inputs,
                 "side_effect": t.side_effect,
                 "network": t.network,
                 "sandbox": t.sandbox.as_str(),
@@ -272,10 +292,18 @@ pub fn run_ls_in(
                     t.depends_on.join(",")
                 };
                 let desc = t.description.as_deref().unwrap_or("");
-                if desc.is_empty() {
-                    format!("{}\tdeps=[{}]\tcache={}", t.name, deps, t.cache)
+                let stage_tag = if t.stage_inputs {
+                    "\tstage_inputs=true"
                 } else {
-                    format!("{}\tdeps=[{}]\tcache={}\t{}", t.name, deps, t.cache, desc)
+                    ""
+                };
+                if desc.is_empty() {
+                    format!("{}\tdeps=[{}]\tcache={}{stage_tag}", t.name, deps, t.cache)
+                } else {
+                    format!(
+                        "{}\tdeps=[{}]\tcache={}{stage_tag}\t{}",
+                        t.name, deps, t.cache, desc
+                    )
                 }
             })
             .collect::<Vec<_>>()
@@ -884,6 +912,7 @@ struct TaskExecutionResult {
     redacted_stdout: Vec<u8>,
     redacted_stderr: Vec<u8>,
     streamed_live: bool,
+    why_rerun: Option<WhyRerunEntry>,
 }
 
 /// Execute `task run` rooted at `cwd`.
@@ -930,6 +959,7 @@ pub fn run_task_in(
                     "cwd": r.cwd_str,
                     "depends_on": t.depends_on,
                     "outputs": t.outputs,
+                    "stage_inputs": t.stage_inputs,
                     "sandbox": t.sandbox.as_str(),
                     "network": t.network,
                     "read_patch": req.read_patch.or(t.read_patch).or(tc.ws_build_read_patch).unwrap_or(config.build_read_patch).as_str(),
@@ -991,6 +1021,7 @@ pub fn run_task_in(
     let mut dep_output_trees: BTreeMap<String, String> = BTreeMap::new();
     let mut dep_no_output_tree: BTreeSet<String> = BTreeSet::new();
     let mut wave_json = Vec::with_capacity(waves.len());
+    let mut why_rerun_entries: Vec<WhyRerunEntry> = Vec::new();
     let mut final_exit = 0i32;
     let mut primary_excerpt: Option<(String, usize)> = None;
     let mut fatal_err: Option<Error> = None;
@@ -1119,6 +1150,9 @@ pub fn run_task_in(
                         wave_primary_exit = Some((done.exit, ex));
                     }
                     tasks_json.push(done.json_entry);
+                    if let Some(entry) = done.why_rerun {
+                        why_rerun_entries.push(entry);
+                    }
                 }
                 Err(err) => {
                     if err.code == xqua_build::RUN_CANCELLED {
@@ -1212,6 +1246,11 @@ pub fn run_task_in(
         && let Some(map) = data.as_object_mut()
     {
         map.insert("remote".to_string(), json!(adapter.stats_snapshot()));
+    }
+    if req.why_rerun
+        && let Some(map) = data.as_object_mut()
+    {
+        map.insert("why_rerun".to_string(), json!(why_rerun_entries));
     }
     let human = format!(
         "task={} exit={} waves={}",
@@ -1340,7 +1379,8 @@ fn execute_single_task(
     if use_cache {
         debug_assert!(task.secrets.is_empty());
         let cas = Cas::new(home, host);
-        let inputs = collect_task_inputs(home, host, &cas, &tc.ws_root, task, dep_output_trees)?;
+        let (inputs, input_files) =
+            collect_task_inputs_with_files(home, host, &cas, &tc.ws_root, task, dep_output_trees)?;
         let any_dep_without_tree = task
             .depends_on
             .iter()
@@ -1348,7 +1388,7 @@ fn execute_single_task(
         let effective_no_cache = req.no_cache || any_dep_without_tree;
         let host_label = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
         let spec = ActionSpec {
-            tool,
+            tool: tool.clone(),
             argv: rendered.argv.clone(),
             cwd: rendered.cwd_rel.clone(),
             inputs,
@@ -1363,8 +1403,21 @@ fn execute_single_task(
             .or(task.read_patch)
             .or(tc.ws_build_read_patch)
             .unwrap_or(config_read_patch);
+        let action_key = scheduler.key(&spec)?.key;
+        let prev_record = if req.why_rerun && !effective_no_cache {
+            load_result(&cas, &action_key)?
+        } else {
+            None
+        };
+        let prev_racy = prev_record
+            .as_ref()
+            .is_some_and(|r| last_read_patch_racy(&cas, r));
+
+        // Bypass daemon IPC when staging inputs so the rank-28 lock stays held
+        // through atomic output promotion and staged snapshots are verified in-process.
+        let use_task_daemon = use_daemon && !task.stage_inputs;
         let mut daemon_outcome: Option<Outcome> = None;
-        if use_daemon {
+        if use_task_daemon {
             let mut daemon_sink = |stream: Stream, bytes: &[u8]| {
                 if let Some(ref state) = sink_state {
                     if let Ok(mut guard) = state.lock() {
@@ -1407,8 +1460,64 @@ fn execute_single_task(
                 Err(error) => return Err(error),
             }
         }
+        let mut staged_guard: Option<StagedTaskGuard> = None;
+        let mut held_lock: Option<xqua_os::RankedFile> = None;
         let outcome = match daemon_outcome {
             Some(outcome) => outcome,
+            None if task.stage_inputs => {
+                let stage = StagedTaskGuard::create(
+                    home,
+                    host,
+                    &action_key,
+                    &tc.ws_root,
+                    &input_files,
+                    &rendered.cwd_rel,
+                    &task.outputs,
+                    &rendered.output_rels,
+                )?;
+                let mut base_env = BTreeMap::new();
+                xqua_os::env_upsert(
+                    &mut base_env,
+                    "XQUA_STAGE_IN",
+                    stage.in_dir.to_string_lossy().into_owned(),
+                );
+                xqua_os::env_upsert(
+                    &mut base_env,
+                    "XQUA_STAGE_OUT",
+                    stage.out_dir.to_string_lossy().into_owned(),
+                );
+                let staged_sandbox = staged_action_sandbox(
+                    &tool.tool_path,
+                    &stage.in_dir,
+                    &stage.out_dir,
+                    &stage.tmp_dir,
+                    task.sandbox,
+                    task.network,
+                );
+                let snapshots = stage.snapshots.clone();
+                let req_run = RunRequest {
+                    spec: spec.clone(),
+                    workdir: stage.out_dir.clone(),
+                    session: session_id.to_string(),
+                    checkout: tc.context.checkout.clone(),
+                    no_cache: effective_no_cache,
+                    cancel: Some(cancel.clone()),
+                    slot_wait: SlotWait::UntilCancelled,
+                    base_env,
+                    scratch: Some(stage.tmp_dir.clone()),
+                    inherit: Vec::new(),
+                    sink: sink_box,
+                    sandbox: staged_sandbox,
+                    read_patch: effective_read_patch,
+                    read_patch_allowed_ro: Vec::new(),
+                    read_patch_root: Some(stage.in_dir.clone()),
+                    staged_snapshots: Some(snapshots),
+                };
+                staged_guard = Some(stage);
+                let (outcome, lock) = scheduler.execute_holding_lock(req_run)?;
+                held_lock = lock;
+                outcome
+            }
             None => scheduler.execute(RunRequest {
                 spec: spec.clone(),
                 workdir: tc.ws_root.clone(),
@@ -1425,6 +1534,7 @@ fn execute_single_task(
                 read_patch: effective_read_patch,
                 read_patch_allowed_ro: Vec::new(),
                 read_patch_root: None,
+                staged_snapshots: None,
             })?,
         };
 
@@ -1453,7 +1563,42 @@ fn execute_single_task(
         }
 
         let mut restored_outputs = false;
-        if matches!(record.outcome, ProcessOutcome::Exited { exit: 0 })
+        if let Some(stage) = staged_guard.as_ref() {
+            // Rank-28 lock stays held through atomic output promotion so GC
+            // cannot sweep the staged directory mid-promotion.
+            if matches!(record.outcome, ProcessOutcome::Exited { exit: 0 })
+                && !record.output_tree.is_empty()
+            {
+                if replayed {
+                    drop(held_lock.take());
+                    restore_output_tree(
+                        home,
+                        host,
+                        &cas,
+                        &tc.ws_root,
+                        &record.output_tree,
+                        &tc.protected_globs,
+                    )?;
+                    restored_outputs = true;
+                } else {
+                    promote_staged_outputs(
+                        home,
+                        host,
+                        &stage.out_dir,
+                        &tc.ws_root,
+                        &rendered.output_rels,
+                        &tc.protected_globs,
+                    )?;
+                    drop(held_lock.take());
+                    scheduler.push_remote_record(&record)?;
+                }
+            } else {
+                drop(held_lock.take());
+                if !replayed {
+                    scheduler.push_remote_record(&record)?;
+                }
+            }
+        } else if matches!(record.outcome, ProcessOutcome::Exited { exit: 0 })
             && !record.output_tree.is_empty()
         {
             if replayed {
@@ -1476,6 +1621,63 @@ fn execute_single_task(
                 )?;
             }
         }
+        drop(held_lock);
+        drop(staged_guard);
+
+        let why_rerun = if req.why_rerun && !replayed {
+            let cur_racy = last_read_patch_racy(&cas, &record);
+            if effective_no_cache {
+                let details = if any_dep_without_tree {
+                    vec!["dep_without_output_tree".to_string()]
+                } else {
+                    Vec::new()
+                };
+                Some(WhyRerunEntry {
+                    unit: task.name.clone(),
+                    reason: "no_cache".to_string(),
+                    details,
+                    shared_hit: false,
+                })
+            } else if prev_racy || cur_racy {
+                let hint = if !task.stage_inputs {
+                    vec!["hint: set stage_inputs = true on task".to_string()]
+                } else {
+                    vec!["stage_inputs_unshared_fallback".to_string()]
+                };
+                Some(WhyRerunEntry {
+                    unit: task.name.clone(),
+                    reason: "racy_read".to_string(),
+                    details: hint,
+                    shared_hit: false,
+                })
+            } else if prev_record.is_none() {
+                Some(WhyRerunEntry {
+                    unit: task.name.clone(),
+                    reason: "no_cached_result".to_string(),
+                    details: Vec::new(),
+                    shared_hit: false,
+                })
+            } else if prev_record
+                .as_ref()
+                .is_some_and(|p| p.read_patch_status != "verified")
+            {
+                Some(WhyRerunEntry {
+                    unit: task.name.clone(),
+                    reason: "read_patch_untraced".to_string(),
+                    details: Vec::new(),
+                    shared_hit: false,
+                })
+            } else {
+                Some(WhyRerunEntry {
+                    unit: task.name.clone(),
+                    reason: "cache_miss".to_string(),
+                    details: Vec::new(),
+                    shared_hit: false,
+                })
+            }
+        } else {
+            None
+        };
 
         let seal_home = home.renew_lock_deadline(host.clock.mono_ns());
         let evidence_id = seal_action_with_remote(
@@ -1501,6 +1703,7 @@ fn execute_single_task(
         let mut json_entry = json!({
             "name": task.name,
             "mode": "cached",
+            "stage_inputs": task.stage_inputs,
             "exit": exit,
             "state": record.outcome.as_str(),
             "replayed": replayed,
@@ -1534,6 +1737,7 @@ fn execute_single_task(
             redacted_stdout,
             redacted_stderr,
             streamed_live: !buffer_output,
+            why_rerun,
         });
     }
 
@@ -1639,6 +1843,7 @@ fn execute_single_task(
         redacted_stdout,
         redacted_stderr,
         streamed_live: !buffer_output,
+        why_rerun: None,
     })
 }
 
@@ -1696,14 +1901,356 @@ fn excerpt_from_redacted(
     Some((prefix.to_string(), omitted))
 }
 
-fn collect_task_inputs(
+struct StagedTaskGuard {
+    root: PathBuf,
+    in_dir: PathBuf,
+    out_dir: PathBuf,
+    tmp_dir: PathBuf,
+    snapshots: BTreeMap<String, StagedSnapshot>,
+}
+
+impl StagedTaskGuard {
+    #[allow(clippy::too_many_arguments)]
+    fn create(
+        home: &Home,
+        host: &Host<'_>,
+        action_key: &str,
+        ws_root: &Path,
+        input_files: &[String],
+        cwd_rel: &RelPath,
+        raw_outputs: &[String],
+        output_rels: &[RelPath],
+    ) -> Result<Self> {
+        if input_files.len() > MAX_STAGE_FILES {
+            return Err(Error::operational(
+                "task.stage_cap_exceeded",
+                format!(
+                    "staged input file count {} exceeds cap {MAX_STAGE_FILES}",
+                    input_files.len()
+                ),
+            ));
+        }
+        let rand_hex =
+            xqua_os::random_16_hex().map_err(|e| Error::from_io("task.stage_failed", e))?;
+        let root = xqua_os::staged_scratch_root(home.root())
+            .join(format!("{action_key}-{}", &rand_hex[..16]));
+        let in_dir = root.join("in");
+        let out_dir = root.join("out");
+        let tmp_dir = root.join("tmp");
+        for dir in [&in_dir, &out_dir, &tmp_dir] {
+            host.fs
+                .create_dir_all(dir)
+                .map_err(|e| Error::from_io("task.stage_failed", e))?;
+        }
+        let guard = Self {
+            root,
+            in_dir,
+            out_dir,
+            tmp_dir,
+            snapshots: BTreeMap::new(),
+        };
+        let mut this = guard;
+        if cwd_rel.as_str() != "." {
+            host.fs
+                .create_dir_all(&this.out_dir.join(cwd_rel.as_str()))
+                .map_err(|e| Error::from_io("task.stage_failed", e))?;
+        }
+        for (raw, rel) in raw_outputs.iter().zip(output_rels.iter()) {
+            let target = this.out_dir.join(rel.as_str());
+            let dir_to_make = if raw.ends_with('/') {
+                Some(target.as_path())
+            } else {
+                target.parent()
+            };
+            if let Some(dir) = dir_to_make {
+                host.fs
+                    .create_dir_all(dir)
+                    .map_err(|e| Error::from_io("task.stage_failed", e))?;
+            }
+        }
+        let canon_ws = host
+            .fs
+            .canonicalize(ws_root)
+            .map_err(|e| Error::from_io("task.stage_failed", e))?;
+        let mut total_bytes = 0u64;
+        for rel in input_files {
+            check_rel_path_symlinks_and_containment(host.fs, ws_root, &canon_ws, rel, true)
+                .map_err(|_| {
+                    Error::operational(
+                        "task.stage_failed",
+                        format!("staged input {rel:?} is a symlink or escapes workspace root"),
+                    )
+                })?;
+            let src = ws_root.join(rel);
+            let src_meta = std::fs::symlink_metadata(&src)
+                .map_err(|e| Error::from_io("task.stage_failed", e))?;
+            if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+                return Err(Error::operational(
+                    "task.stage_failed",
+                    format!("staged input {rel:?} is not a regular file"),
+                ));
+            }
+            total_bytes = total_bytes.saturating_add(src_meta.len());
+            if total_bytes > MAX_STAGE_BYTES {
+                return Err(Error::operational(
+                    "task.stage_cap_exceeded",
+                    format!("staged input bytes {total_bytes} exceed cap {MAX_STAGE_BYTES}"),
+                ));
+            }
+            let dst = this.in_dir.join(rel);
+            if let Some(parent) = dst.parent() {
+                host.fs
+                    .create_dir_all(parent)
+                    .map_err(|e| Error::from_io("task.stage_failed", e))?;
+            }
+            let sharing = xqua_os::share_file(host.fs, &src, &dst, Sharing::Reflink)
+                .map_err(|e| Error::from_io("task.stage_failed", e))?;
+            let unshared = match sharing {
+                Sharing::Reflink | Sharing::Copy => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                        let dst_meta = std::fs::symlink_metadata(&dst)
+                            .map_err(|e| Error::from_io("task.stage_failed", e))?;
+                        if dst_meta.nlink() == 1 {
+                            let ro_mode = if (src_meta.permissions().mode() & 0o111) != 0 {
+                                0o555
+                            } else {
+                                0o444
+                            };
+                            std::fs::set_permissions(
+                                &dst,
+                                std::fs::Permissions::from_mode(ro_mode),
+                            )
+                            .map_err(|e| Error::from_io("task.stage_failed", e))?;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        true
+                    }
+                }
+                // Hardlink fallback (e.g. ext4): never chmod, keep unshared = false
+                // so normal MARGIN_NS racy_read checks run (ext4 A->B->A ABA safety).
+                Sharing::Hardlink => false,
+            };
+            let st = xqua_os::file_stat(&dst)
+                .map_err(|e| Error::from_io("task.stage_failed", e))?
+                .ok_or_else(|| {
+                    Error::operational(
+                        "task.stage_failed",
+                        format!("staged input {rel:?} disappeared immediately after staging"),
+                    )
+                })?;
+            let blob = hash_regular_file_blob(&dst)?.ok_or_else(|| {
+                Error::operational(
+                    "task.stage_failed",
+                    format!("staged input {rel:?} ceased to be a regular file after staging"),
+                )
+            })?;
+            this.snapshots.insert(
+                rel.clone(),
+                StagedSnapshot {
+                    blob,
+                    dev: st.dev,
+                    ino: st.ino,
+                    size: st.size,
+                    mtime_ns: st.mtime_ns,
+                    ctime_ns: st.ctime_ns,
+                    unshared,
+                },
+            );
+        }
+        Ok(this)
+    }
+}
+
+impl Drop for StagedTaskGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        make_tree_removable(&self.root);
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[cfg(unix)]
+fn make_tree_removable(path: &Path) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    if meta.is_dir() {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            make_tree_removable(&entry.path());
+        }
+    } else if meta.is_file() && meta.nlink() == 1 {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+fn staged_action_sandbox(
+    tool: &Path,
+    in_dir: &Path,
+    out_dir: &Path,
+    tmp_dir: &Path,
+    mode: SandboxMode,
+    network: bool,
+) -> Option<SandboxPolicy> {
+    if mode == SandboxMode::Off {
+        return None;
+    }
+    let mut ro = vec![in_dir.to_path_buf()];
+    if let Some(dir) = xqua_os::toolchain_root(tool) {
+        ro.push(dir);
+    }
+    if let Some(dir) = xqua_os::toolchain_link_root(tool) {
+        ro.push(dir);
+    }
+    Some(SandboxPolicy {
+        mode,
+        ro_paths: ro,
+        rw_paths: vec![out_dir.to_path_buf(), tmp_dir.to_path_buf()],
+        optional_ro_paths: xqua_os::system_optional_ro(network),
+        deny_ro_paths: Vec::new(),
+        ro_override_paths: Vec::new(),
+        rw_files: vec![xqua_os::dev_null()],
+        network,
+    })
+}
+
+fn promote_staged_outputs(
+    home: &Home,
+    host: &Host<'_>,
+    stage_out: &Path,
+    ws_root: &Path,
+    output_rels: &[RelPath],
+    protected_globs: &[String],
+) -> Result<()> {
+    let canon_out = host
+        .fs
+        .canonicalize(stage_out)
+        .map_err(|e| Error::from_io("task.stage_out", e))?;
+    let canon_ws = host
+        .fs
+        .canonicalize(ws_root)
+        .map_err(|e| Error::from_io("task.ws_root", e))?;
+    let mut files_to_promote: Vec<(String, PathBuf, bool)> = Vec::new();
+    for rel in output_rels {
+        let rel_str = rel.as_str();
+        check_rel_path_symlinks_and_containment(host.fs, stage_out, &canon_out, rel_str, true)?;
+        let abs = stage_out.join(rel_str);
+        let meta = host
+            .fs
+            .metadata(&abs)
+            .map_err(|e| Error::operational("run.output_missing", format!("{rel_str}: {e}")))?;
+        if meta.is_dir {
+            let mut stack = vec![(abs, rel_str.to_string())];
+            while let Some((dir, cur_rel)) = stack.pop() {
+                let entries = host
+                    .fs
+                    .read_dir(&dir)
+                    .map_err(|e| Error::from_io("run.output_dir", e))?;
+                for entry in entries {
+                    let child_rel = format!("{cur_rel}/{}", entry.name);
+                    let child_abs = dir.join(&entry.name);
+                    if host
+                        .fs
+                        .is_symlink(&child_abs)
+                        .map_err(|e| Error::from_io("task.output_check", e))?
+                    {
+                        return Err(Error::invariant(
+                            "task.output_symlink_forbidden",
+                            format!("output {child_rel:?} is a symlink"),
+                        ));
+                    }
+                    let canon_child = host.fs.canonicalize(&child_abs).map_err(|_| {
+                        Error::invariant(
+                            "task.output_escape",
+                            format!("failed to canonicalize output {child_rel:?}"),
+                        )
+                    })?;
+                    if !canon_child.starts_with(&canon_out) {
+                        return Err(Error::invariant(
+                            "task.output_escape",
+                            format!("output {child_rel:?} escapes staged output root"),
+                        ));
+                    }
+                    if entry.is_dir {
+                        stack.push((child_abs, child_rel));
+                    } else if is_path_protected(&child_rel, protected_globs) {
+                        return Err(Error::invariant(
+                            "task.protected_output",
+                            format!("output {child_rel:?} matches [scope].protected"),
+                        )
+                        .with_detail_list("paths", vec![child_rel]));
+                    } else {
+                        let exec = is_exec_file(&child_abs);
+                        files_to_promote.push((child_rel, child_abs, exec));
+                    }
+                }
+            }
+        } else if is_path_protected(rel_str, protected_globs) {
+            return Err(Error::invariant(
+                "task.protected_output",
+                format!("output {rel_str:?} matches [scope].protected"),
+            )
+            .with_detail_list("paths", vec![rel_str.to_string()]));
+        } else {
+            let exec = is_exec_file(&abs);
+            files_to_promote.push((rel_str.to_string(), abs, exec));
+        }
+    }
+    files_to_promote.sort_by(|a, b| a.0.cmp(&b.0));
+    for (rel, _, _) in &files_to_promote {
+        check_rel_path_symlinks_and_containment(host.fs, ws_root, &canon_ws, rel, false)?;
+    }
+    for (rel, src_abs, exec) in files_to_promote {
+        let bytes = host
+            .fs
+            .read(&src_abs)
+            .map_err(|e| Error::from_io("task.promote", e))?;
+        let dst = ws_root.join(&rel);
+        let mode = if exec { 0o755 } else { 0o644 };
+        xqua_os::atomic_write_mode(host.fs, &home.cas_tmp(), &dst, &bytes, mode)
+            .map_err(|e| Error::from_io("task.promote", e))?;
+        host.fs
+            .set_file_mode(&dst, mode)
+            .map_err(|e| Error::from_io("task.promote_mode", e))?;
+    }
+    Ok(())
+}
+
+fn is_exec_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::symlink_metadata(path).is_ok_and(|m| (m.permissions().mode() & 0o111) != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn collect_task_inputs_with_files(
     home: &Home,
     host: &Host<'_>,
     cas: &Cas<'_>,
     ws_root: &Path,
     task: &TaskSpec,
     dep_output_trees: &BTreeMap<String, String>,
-) -> Result<BTreeMap<Mount, TreeHash>> {
+) -> Result<(BTreeMap<Mount, TreeHash>, Vec<String>)> {
     let mut inputs = BTreeMap::new();
     let tracked = list_files(home, host, ws_root);
     let mut files = if task.inputs.is_empty() {
@@ -1738,7 +2285,7 @@ fn collect_task_inputs(
             );
         }
     }
-    Ok(inputs)
+    Ok((inputs, files))
 }
 
 fn is_excluded_output(rel: &str, outputs: &[String]) -> bool {
@@ -2088,6 +2635,7 @@ mod tests {
             env: BTreeMap::new(),
             secrets: Vec::new(),
             cache: true,
+            stage_inputs: false,
             side_effect: false,
             network: false,
             sandbox: SandboxMode::Auto,

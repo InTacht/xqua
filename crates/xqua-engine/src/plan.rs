@@ -42,6 +42,7 @@ use crate::{
 pub struct TestPolicyConfig {
     pub config: xqua_home::TestConfig,
     pub pinned_quarantine: BTreeSet<String>,
+    pub test_inputs: Vec<String>,
     pub gate_test_cache: GateTestCacheMode,
     pub gate_allow_quarantined: bool,
 }
@@ -76,6 +77,7 @@ impl TestPolicyConfig {
         Self {
             config: test_cfg,
             pinned_quarantine: args.pinned_quarantine.clone(),
+            test_inputs: args.test_inputs.clone(),
             gate_test_cache,
             gate_allow_quarantined: args.gate_allow_quarantined,
         }
@@ -1946,5 +1948,27 @@ mod tests {
         assert_ne!(other_key, root_key);
         assert_ne!(gpui_key, other_key);
         assert_eq!(gpui_key.len(), 16);
+    }
+
+    #[test]
+    fn test_policy_config_forwards_gate_mode_and_test_inputs() {
+        let mut args = crate::parse_engine_argv(&["xqua".to_string(), "test".to_string()])
+            .unwrap()
+            .unwrap();
+        args.set_gate_test_cache(GateTestCacheMode::VerifiedOrConfined);
+        args.set_test_inputs(vec!["data/*.json".to_string()]);
+        let cfg = Config::default();
+
+        let gate_policy = TestPolicyConfig::resolve(&args, &cfg, Purpose::Gate);
+        assert_eq!(
+            gate_policy.gate_test_cache,
+            GateTestCacheMode::VerifiedOrConfined
+        );
+        assert_eq!(gate_policy.test_inputs, ["data/*.json"]);
+        assert_eq!(gate_policy.config.cache, xqua_home::TestCacheMode::Auto);
+
+        let dev_policy = TestPolicyConfig::resolve(&args, &cfg, Purpose::Dev);
+        assert_eq!(dev_policy.gate_test_cache, GateTestCacheMode::Off);
+        assert_eq!(dev_policy.test_inputs, ["data/*.json"]);
     }
 }

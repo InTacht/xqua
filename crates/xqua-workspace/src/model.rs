@@ -86,22 +86,26 @@ pub enum GateTestCachePolicy {
     Off,
     /// Allow replaying only verified hermetic test records (`read_patch = "verified"`, `net_enforced = true`).
     VerifiedOnly,
+    /// Allow replaying verified hermetic or Seatbelt-confined test records (`read_patch = "verified"` or `"confined"`, `net_enforced = true`).
+    VerifiedOrConfined,
 }
 
 impl GateTestCachePolicy {
-    /// Canonical lowercase spelling (`"off"` or `"verified_only"`).
+    /// Canonical lowercase spelling (`"off"`, `"verified_only"`, or `"verified_or_confined"`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::VerifiedOnly => "verified_only",
+            Self::VerifiedOrConfined => "verified_or_confined",
         }
     }
 
-    /// Parse `"off"` or `"verified_only"`.
+    /// Parse `"off"`, `"verified_only"`, or `"verified_or_confined"`.
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "off" => Some(Self::Off),
             "verified_only" => Some(Self::VerifiedOnly),
+            "verified_or_confined" => Some(Self::VerifiedOrConfined),
             _ => None,
         }
     }
@@ -122,6 +126,12 @@ pub struct WorkspaceTestSpec {
         serialize_with = "serialize_opt_test_sandbox_mode"
     )]
     pub sandbox: Option<xqua_home::TestSandboxMode>,
+    /// Optional Seatbelt test confinement granularity override.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_test_confinement_mode"
+    )]
+    pub confinement: Option<xqua_home::TestConfinementMode>,
     /// Optional environment isolation policy override.
     #[serde(
         skip_serializing_if = "Option::is_none",
@@ -164,6 +174,9 @@ pub struct WorkspaceTestSpec {
     /// Declarative quarantined suite identifiers (`pkg::kind:name`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quarantine: Vec<String>,
+    /// Repo-relative input globs exposed during confined test execution (max 256).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<String>,
 }
 
 impl WorkspaceTestSpec {
@@ -178,6 +191,7 @@ impl WorkspaceTestSpec {
         xqua_home::TestConfig {
             cache: self.cache.unwrap_or(base.cache),
             sandbox: self.sandbox.unwrap_or(base.sandbox),
+            confinement: self.confinement.unwrap_or(base.confinement),
             env_isolation: self.env_isolation.unwrap_or(base.env_isolation),
             env_allowlist,
             network: self.network.unwrap_or(base.network),
@@ -653,6 +667,9 @@ pub struct TaskSpec {
     pub secrets: Vec<String>,
     /// Whether CAS caching is enabled.
     pub cache: bool,
+    /// Stage declared inputs into an isolated directory before execution. Default false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stage_inputs: bool,
     /// Whether the task has external side effects.
     pub side_effect: bool,
     /// Allow TCP bind and connect for this task. Default false.
@@ -760,6 +777,16 @@ fn serialize_opt_test_cache_mode<S: Serializer>(
 
 fn serialize_opt_test_sandbox_mode<S: Serializer>(
     mode: &Option<xqua_home::TestSandboxMode>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match mode {
+        Some(mode) => serializer.serialize_str(mode.as_str()),
+        None => serializer.serialize_none(),
+    }
+}
+
+fn serialize_opt_test_confinement_mode<S: Serializer>(
+    mode: &Option<xqua_home::TestConfinementMode>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     match mode {

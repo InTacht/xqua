@@ -16,8 +16,8 @@ use xqua_cas::hash::{argv_digest, hex_decode_32, is_hex16, pubkey_id};
 use xqua_git::{GitRef, RepoId, validate_oid};
 use xqua_home::{
     FlakeDetectMode, MAX_FLAKE_RETRIES, MAX_QUARANTINE_THRESHOLD, MAX_QUARANTINE_TTL_SECS,
-    MIN_QUARANTINE_THRESHOLD, QuarantineMode, RemoteMode, TestCacheMode, TestEnvIsolation,
-    TestSandboxMode, invalid_test_env_allowlist_reason,
+    MIN_QUARANTINE_THRESHOLD, QuarantineMode, RemoteMode, TestCacheMode, TestConfinementMode,
+    TestEnvIsolation, TestSandboxMode, invalid_test_env_allowlist_reason,
 };
 use xqua_os::{Error, ReadPatchMode, Result, SandboxMode};
 
@@ -61,6 +61,7 @@ const TASK_KEYS: &[&str] = &[
     "env",
     "secrets",
     "cache",
+    "stage_inputs",
     "side_effect",
     "network",
     "sandbox",
@@ -69,6 +70,9 @@ const TASK_KEYS: &[&str] = &[
 ];
 /// Param table keys accepted in `[[tasks.params]]`.
 const TASK_PARAM_KEYS: &[&str] = &["name", "type", "values", "default", "required"];
+/// Maximum number of glob entries allowed in `[test].inputs`.
+const MAX_TEST_INPUTS: usize = 256;
+
 /// `default_env` keys that cannot be declared as task secrets.
 const RESERVED_SECRET_ENV_KEYS: &[&str] = &[
     "HOME",
@@ -616,6 +620,7 @@ fn parse_test(item: Option<&Item>) -> Result<WorkspaceTestSpec> {
         &[
             "cache",
             "sandbox",
+            "confinement",
             "env_isolation",
             "env_allowlist",
             "network",
@@ -627,6 +632,7 @@ fn parse_test(item: Option<&Item>) -> Result<WorkspaceTestSpec> {
             "quarantine_ttl_secs",
             "quarantine_mode",
             "quarantine",
+            "inputs",
         ],
         "test",
     )?;
@@ -640,6 +646,11 @@ fn parse_test(item: Option<&Item>) -> Result<WorkspaceTestSpec> {
         table.get("sandbox"),
         TestSandboxMode::parse,
         "[test].sandbox must be trace, auto, require, or off",
+    )?;
+    let confinement = optional_enum(
+        table.get("confinement"),
+        TestConfinementMode::parse,
+        "[test].confinement must be auto, package, or workspace",
     )?;
     let env_isolation = optional_enum(
         table.get("env_isolation"),
@@ -697,10 +708,21 @@ fn parse_test(item: Option<&Item>) -> Result<WorkspaceTestSpec> {
             ));
         }
     }
+    let inputs = optional_strings(table.get("inputs"), "[test].inputs")?;
+    if inputs.len() > MAX_TEST_INPUTS {
+        return Err(invalid_schema(format!(
+            "[test].inputs accepts at most {MAX_TEST_INPUTS} entries, got {}",
+            inputs.len()
+        )));
+    }
+    for pattern in &inputs {
+        validate_test_input(pattern)?;
+    }
 
     Ok(WorkspaceTestSpec {
         cache,
         sandbox,
+        confinement,
         env_isolation,
         env_allowlist,
         network,
@@ -712,7 +734,22 @@ fn parse_test(item: Option<&Item>) -> Result<WorkspaceTestSpec> {
         quarantine_ttl_secs,
         quarantine_mode,
         quarantine,
+        inputs,
     })
+}
+
+fn validate_test_input(pattern: &str) -> Result<()> {
+    validate_glob(pattern).map_err(|err| {
+        invalid_schema(format!("[test].inputs entry {pattern:?}: {}", err.message))
+    })?;
+    let body = pattern.strip_suffix('/').unwrap_or(pattern);
+    let first = body.split('/').next().unwrap_or("");
+    if first == ".git" || first == "target" {
+        return Err(invalid_schema(format!(
+            "[test].inputs entry {pattern:?} must not reference .git or target"
+        )));
+    }
+    Ok(())
 }
 
 fn parse_build(item: Option<&Item>) -> Result<BuildConfig> {
@@ -1662,11 +1699,14 @@ fn optional_gate_test_cache_value(
 fn parse_gate_test_cache(text: Option<&str>, what: &str) -> Result<GateTestCachePolicy> {
     let Some(text) = text else {
         return Err(invalid_schema(format!(
-            "{what} must be off or verified_only"
+            "{what} must be off, verified_only, or verified_or_confined"
         )));
     };
-    GateTestCachePolicy::parse(text)
-        .ok_or_else(|| invalid_schema(format!("{what} must be off or verified_only")))
+    GateTestCachePolicy::parse(text).ok_or_else(|| {
+        invalid_schema(format!(
+            "{what} must be off, verified_only, or verified_or_confined"
+        ))
+    })
 }
 
 fn optional_enum<T>(
@@ -2268,6 +2308,15 @@ fn parse_task(table: &dyn TableLike, seen_names: &mut BTreeSet<String>) -> Resul
         Some(val) => val,
         None => secrets.is_empty() && !side_effect,
     };
+    let stage_inputs = optional_bool(table.get("stage_inputs"), "task stage_inputs")?;
+    if stage_inputs && (!cache || side_effect || !secrets.is_empty()) {
+        return Err(Error::operational(
+            "workspace.task_stage_inputs_requires_cache",
+            format!(
+                "task {name} requires cache = true, side_effect = false, and no secrets when stage_inputs = true"
+            ),
+        ));
+    }
 
     let network = optional_bool(table.get("network"), "task network")?;
     let sandbox = optional_sandbox(table.get("sandbox"), "task sandbox")?;
@@ -2295,6 +2344,7 @@ fn parse_task(table: &dyn TableLike, seen_names: &mut BTreeSet<String>) -> Resul
         env,
         secrets,
         cache,
+        stage_inputs,
         side_effect,
         network,
         sandbox,
@@ -2845,6 +2895,47 @@ mod tests {
     }
 
     #[test]
+    fn task_stage_inputs_defaults_and_validation() {
+        let parsed = parse(&with_tasks(
+            "[[tasks]]\nname = \"plain\"\nargv = [\"true\"]\n\
+             [[tasks]]\nname = \"staged\"\nargv = [\"true\"]\nstage_inputs = true\n",
+        ))
+        .expect("valid stage_inputs");
+        assert!(!parsed.tasks[0].stage_inputs);
+        assert!(parsed.tasks[1].stage_inputs);
+        assert!(parsed.tasks[1].cache);
+
+        let staged_json =
+            String::from_utf8(xqua_cas::canonical_json(&parsed.tasks[1]).expect("canon"))
+                .expect("utf8");
+        let plain_json =
+            String::from_utf8(xqua_cas::canonical_json(&parsed.tasks[0]).expect("canon"))
+                .expect("utf8");
+        assert!(staged_json.contains("\"stage_inputs\":true"));
+        assert!(!plain_json.contains("stage_inputs"));
+
+        for bad in [
+            "[[tasks]]\nname = \"t\"\nargv = [\"true\"]\ncache = false\nstage_inputs = true\n",
+            "[[tasks]]\nname = \"t\"\nargv = [\"true\"]\nside_effect = true\nstage_inputs = true\n",
+            "[[tasks]]\nname = \"t\"\nargv = [\"true\"]\nsecrets = [\"API_KEY\"]\nstage_inputs = true\n",
+        ] {
+            let err = parse(&with_tasks(bad)).expect_err("stage_inputs requires cache");
+            assert_eq!(
+                err.code, "workspace.task_stage_inputs_requires_cache",
+                "case: {bad}"
+            );
+            assert_eq!(err.exit, 2);
+        }
+
+        let bad_type = parse(&with_tasks(
+            "[[tasks]]\nname = \"t\"\nargv = [\"true\"]\nstage_inputs = \"yes\"\n",
+        ))
+        .expect_err("bad stage_inputs type");
+        assert_eq!(bad_type.code, "workspace.invalid_schema");
+        assert_eq!(bad_type.exit, 2);
+    }
+
+    #[test]
     fn task_templates_r1_literals_validation_and_single_pass_render() {
         let valid = parse(&with_tasks(
             "[[tasks]]\nname = \"t\"\n\
@@ -3375,8 +3466,8 @@ mod tests {
     #[test]
     fn workspace_test_section_validation_precedence_and_compat() {
         use xqua_home::{
-            FlakeDetectMode, QuarantineMode, TestCacheMode, TestConfig, TestEnvIsolation,
-            TestSandboxMode,
+            FlakeDetectMode, QuarantineMode, TestCacheMode, TestConfig, TestConfinementMode,
+            TestEnvIsolation, TestSandboxMode,
         };
 
         use super::DEFINED_TABLES;
@@ -3397,6 +3488,7 @@ mod tests {
             "[test]\n\
              cache = \"require\"\n\
              sandbox = \"auto\"\n\
+             confinement = \"workspace\"\n\
              env_isolation = \"strict\"\n\
              env_allowlist = [\"APP_ENV\", \"CUSTOM_FLAG\"]\n\
              network = true\n\
@@ -3407,11 +3499,13 @@ mod tests {
              quarantine_threshold = 5\n\
              quarantine_ttl_secs = 31536000\n\
              quarantine_mode = \"warn\"\n\
-             quarantine = [\"app::test:net_it\", \"util::lib\"]\n",
+             quarantine = [\"app::test:net_it\", \"util::lib\"]\n\
+             inputs = [\"fixtures/**\", \".github/workflows/ci.yml\", \"tests/target/sample.txt\"]\n",
         ))
         .expect("full [test]");
         assert_eq!(full.test.cache, Some(TestCacheMode::Require));
         assert_eq!(full.test.sandbox, Some(TestSandboxMode::Auto));
+        assert_eq!(full.test.confinement, Some(TestConfinementMode::Workspace));
         assert_eq!(full.test.env_isolation, Some(TestEnvIsolation::Strict));
         assert_eq!(
             full.test.env_allowlist,
@@ -3429,6 +3523,31 @@ mod tests {
             full.test.quarantine,
             vec!["app::test:net_it".to_string(), "util::lib".to_string()]
         );
+        assert_eq!(
+            full.test.inputs,
+            vec![
+                "fixtures/**".to_string(),
+                ".github/workflows/ci.yml".to_string(),
+                "tests/target/sample.txt".to_string(),
+            ]
+        );
+
+        // Max boundary for [test].inputs (256 accepted, 257 rejected).
+        let exact_256 = (0..256)
+            .map(|i| format!("\"f{i}.txt\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ok_256 = parse(&with_tasks(&format!("[test]\ninputs = [{exact_256}]\n")))
+            .expect("256 inputs accepted");
+        assert_eq!(ok_256.test.inputs.len(), 256);
+        let too_many_257 = (0..257)
+            .map(|i| format!("\"f{i}.txt\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let err_257 = parse(&with_tasks(&format!("[test]\ninputs = [{too_many_257}]\n")))
+            .expect_err("257 inputs rejected");
+        assert_eq!(err_257.code, "workspace.invalid_schema");
+        assert_eq!(err_257.exit, 2);
 
         // Inline table and sparse Option<u32> flake_retries precedence over home config.
         let sparse = parse(&format!(
@@ -3484,6 +3603,8 @@ mod tests {
             "[test]\ncache = \"trace\"\n",
             "[test]\ncache = 1\n",
             "[test]\nsandbox = \"strict\"\n",
+            "[test]\nconfinement = \"invalid\"\n",
+            "[test]\nconfinement = 1\n",
             "[test]\nenv_isolation = \"off\"\n",
             "[test]\nenv_allowlist = \"FOO\"\n",
             "[test]\nenv_allowlist = [1]\n",
@@ -3502,6 +3623,25 @@ mod tests {
             "[test]\nquarantine = \"app::lib\"\n",
             "[test]\nquarantine = [\"\"]\n",
             "[test]\nquarantine = [\"app::test\\u0000it\"]\n",
+            "[test]\ninputs = \"fixtures/**\"\n",
+            "[test]\ninputs = [\"\"]\n",
+            "[test]\ninputs = [\"/etc/passwd\"]\n",
+            "[test]\ninputs = [\"a\\\\b\"]\n",
+            "[test]\ninputs = [\"..\"]\n",
+            "[test]\ninputs = [\"../outside\"]\n",
+            "[test]\ninputs = [\"a/../b\"]\n",
+            "[test]\ninputs = [\"a\\u0000b\"]\n",
+            "[test]\ninputs = [\"a\\nb\"]\n",
+            "[test]\ninputs = [\".\"]\n",
+            "[test]\ninputs = [\"./fixtures\"]\n",
+            "[test]\ninputs = [\".git\"]\n",
+            "[test]\ninputs = [\".git/\"]\n",
+            "[test]\ninputs = [\".git/**\"]\n",
+            "[test]\ninputs = [\".git/HEAD\"]\n",
+            "[test]\ninputs = [\"target\"]\n",
+            "[test]\ninputs = [\"target/\"]\n",
+            "[test]\ninputs = [\"target/**\"]\n",
+            "[test]\ninputs = [\"target/debug/app\"]\n",
         ] {
             let doc = if bad.starts_with("test =") {
                 format!("{bad}\n{}", with_tasks(""))
@@ -3525,12 +3665,20 @@ mod tests {
         assert_eq!(GateTestCachePolicy::Off.as_str(), "off");
         assert_eq!(GateTestCachePolicy::VerifiedOnly.as_str(), "verified_only");
         assert_eq!(
+            GateTestCachePolicy::VerifiedOrConfined.as_str(),
+            "verified_or_confined"
+        );
+        assert_eq!(
             GateTestCachePolicy::parse("off"),
             Some(GateTestCachePolicy::Off)
         );
         assert_eq!(
             GateTestCachePolicy::parse("verified_only"),
             Some(GateTestCachePolicy::VerifiedOnly)
+        );
+        assert_eq!(
+            GateTestCachePolicy::parse("verified_or_confined"),
+            Some(GateTestCachePolicy::VerifiedOrConfined)
         );
         assert_eq!(GateTestCachePolicy::parse("auto"), None);
 
@@ -3641,7 +3789,7 @@ mod tests {
         assert!(inline_json.contains("\"test_cache\":\"verified_only\""));
         assert!(inline_json.contains("\"allow_quarantined\":true"));
 
-        // Ensure GateSpec type compiles with explicit test_cache serialization when Off.
+        // Ensure GateSpec type compiles with explicit test_cache serialization when Off and VerifiedOrConfined.
         let explicit_off = GateSpec {
             test_cache: Some(GateTestCachePolicy::Off),
             ..inline.gates[0].clone()
@@ -3649,6 +3797,31 @@ mod tests {
         let off_json =
             String::from_utf8(canonical_json(&explicit_off).expect("canon")).expect("utf8");
         assert!(off_json.contains("\"test_cache\":\"off\""));
+
+        let confined = parse(&with_tasks(
+            "[gates]\n\
+             required = [\"mac\"]\n\
+             test_cache = \"verified_or_confined\"\n\
+             [[gates.checks]]\n\
+             name = \"mac\"\n\
+             argv = [\"xqua\", \"test\"]\n",
+        ))
+        .expect("verified_or_confined gate");
+        assert_eq!(
+            confined.gates_test_cache,
+            GateTestCachePolicy::VerifiedOrConfined
+        );
+        assert_eq!(
+            confined.effective_test_cache("mac"),
+            GateTestCachePolicy::VerifiedOrConfined
+        );
+        let explicit_confined = GateSpec {
+            test_cache: Some(GateTestCachePolicy::VerifiedOrConfined),
+            ..inline.gates[0].clone()
+        };
+        let confined_json =
+            String::from_utf8(canonical_json(&explicit_confined).expect("canon")).expect("utf8");
+        assert!(confined_json.contains("\"test_cache\":\"verified_or_confined\""));
 
         // Invalid values fail with workspace.invalid_schema (exit 2).
         for bad in [

@@ -1582,6 +1582,8 @@ fn lock_sandbox(
         ro_paths,
         rw_paths: vec![workspace_root.to_path_buf(), scratch_dir.to_path_buf()],
         optional_ro_paths: xqua_os::system_optional_ro(network),
+        deny_ro_paths: Vec::new(),
+        ro_override_paths: Vec::new(),
         rw_files: vec![xqua_os::dev_null()],
         network,
     }

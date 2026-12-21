@@ -1082,6 +1082,8 @@ fn build_sandbox_policy(
             canon_home.to_path_buf(),
         ],
         optional_ro_paths,
+        deny_ro_paths: Vec::new(),
+        ro_override_paths: Vec::new(),
         rw_files: vec![dev_null()],
         network: false,
     }

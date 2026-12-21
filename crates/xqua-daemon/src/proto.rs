@@ -327,6 +327,8 @@ fn parse_sandbox(value: &Value) -> Result<xqua_os::SandboxPolicy> {
         ro_paths: path_list(value, "ro_paths")?,
         rw_paths: path_list(value, "rw_paths")?,
         optional_ro_paths: path_list(value, "optional_ro_paths")?,
+        deny_ro_paths: path_list(value, "deny_ro_paths")?,
+        ro_override_paths: path_list(value, "ro_override_paths")?,
         rw_files: path_list(value, "rw_files")?,
     })
 }

@@ -2070,3 +2070,104 @@ fn test_legacy_pre_f16_home_adoption() {
         "v2"
     );
 }
+
+#[test]
+fn test_wave6a_rollback_evidence_verify_confined_record() {
+    struct EnvPath(PathBuf);
+    impl xqua_home::Env for EnvPath {
+        fn var(&self, key: &str) -> Option<String> {
+            (key == "XQUA_HOME").then(|| self.0.to_string_lossy().into_owned())
+        }
+        fn temp_dir(&self) -> PathBuf {
+            PathBuf::from("/nonexistent-temp-dir")
+        }
+    }
+
+    let dir = unique("rp-wave6a-rollback");
+    let home_dir = dir.join("home");
+    write_home_config(&home_dir, "");
+    ok(&xqua(&home_dir, &dir, &["doctor", "--json"]), "init home");
+
+    let host = xqua_os::Host::real();
+    let home = xqua_home::Home::resolve(&EnvPath(home_dir.clone()), &host).expect("home");
+    let log = xqua_record::EvidenceLog::new(&home, &host);
+    let actor = xqua_record::Actor {
+        session: "s1".to_string(),
+        ..xqua_record::Actor::default()
+    };
+    let subject = xqua_record::Subject {
+        session: "s1".to_string(),
+        repos: Vec::new(),
+    };
+    let confined_assumptions = vec![
+        "sandbox:seatbelt-v1".to_string(),
+        "network:false".to_string(),
+        "readpatch:confined".to_string(),
+        "readpatch_backend:confined-seatbelt-v1".to_string(),
+        "tests:replayed_confined=2".to_string(),
+    ];
+    let action_proof = xqua_record::VerificationSummary {
+        executed: vec!["engine:test:executed=0".to_string()],
+        assumptions: confined_assumptions.clone(),
+        ..xqua_record::VerificationSummary::default()
+    };
+    // Ensure VerificationSummary stays byte-compatible with zero new fields.
+    let proof_json = serde_json::to_value(&action_proof).expect("serialize proof");
+    assert!(proof_json.get("replayed_confined").is_none());
+    assert!(
+        proof_json["replayed_verified"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    );
+
+    let action = log
+        .append(xqua_record::EvidenceBody {
+            v: 1,
+            kind: "action".to_string(),
+            actor: actor.clone(),
+            subject: subject.clone(),
+            exit: 0,
+            body: json!({
+                "key": "engine-wave6a",
+                "test_cache_roots": {
+                    "records": ["c".repeat(64)],
+                }
+            }),
+            proof: Some(action_proof),
+            ..xqua_record::EvidenceBody::default()
+        })
+        .expect("append action");
+
+    let mut gate_assumptions = vec!["gate:head_tree_verified_at_seal".to_string()];
+    gate_assumptions.extend(confined_assumptions);
+    let gate_proof = xqua_record::VerificationSummary {
+        assumptions: gate_assumptions,
+        ..xqua_record::VerificationSummary::default()
+    };
+    log.append(xqua_record::EvidenceBody {
+        v: 1,
+        kind: "gate".to_string(),
+        actor,
+        subject,
+        exit: 0,
+        body: json!({
+            "gate_name": "test",
+            "action_evidence": action.id,
+        }),
+        proof: Some(gate_proof),
+        ..xqua_record::EvidenceBody::default()
+    })
+    .expect("append gate");
+
+    let verify_json = json_stdout(&xqua(&home_dir, &dir, &["evidence", "verify", "--json"]));
+    assert_eq!(verify_json["ok"], true, "{verify_json}");
+    assert_eq!(verify_json["data"]["orphans"], json!([]));
+    assert_eq!(verify_json["data"]["replayed_verified_records"], 0);
+    assert_eq!(verify_json["data"]["replayed_confined_records"], 2);
+
+    let verify_human = xqua(&home_dir, &dir, &["evidence", "verify"]);
+    assert!(verify_human.status.success());
+    let stdout = String::from_utf8_lossy(&verify_human.stdout);
+    assert!(stdout.contains("replayed_confined_records=2"), "{stdout}");
+    assert!(stdout.contains("replayed_verified_records=0"), "{stdout}");
+}

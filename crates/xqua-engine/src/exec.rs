@@ -1208,8 +1208,12 @@ impl PreparedEngine {
                 }
                 notes.append(&mut outcome.notes);
                 test_why_rerun = outcome.why_rerun;
-                if co.observed_read_patch_backend.is_none() {
-                    co.observed_read_patch_backend = outcome.observed_read_patch_backend;
+                if let Some(test_backend) = outcome.observed_read_patch_backend
+                    && (co.observed_read_patch_backend.is_none()
+                        || (co.observed_read_patch_backend.as_deref() == Some("unsupported")
+                            && test_backend != "unsupported"))
+                {
+                    co.observed_read_patch_backend = Some(test_backend);
                 }
                 let _ = outcome.test_cache_roots;
                 let _ = outcome.witness_cap_exceeded;
@@ -1699,6 +1703,7 @@ fn run_job(
                     read_patch: job.read_patch,
                     read_patch_allowed_ro: job.read_patch_allowed_ro,
                     read_patch_root: job.read_patch_root,
+                    staged_snapshots: None,
                 })
                 .map(|outcome| outcome.record().clone());
             Event::Finished {
@@ -3040,6 +3045,7 @@ impl Coordinator<'_> {
                     &slot.read_patch_status,
                     self.read_patch_mode,
                     backend,
+                    false,
                 ) {
                     ReplayPolicy::SkipPhase2 => Ok(Freshness::Fresh),
                     ReplayPolicy::MustReexecute => Ok(Freshness::Stale(RerunReason {
@@ -3109,7 +3115,8 @@ impl Coordinator<'_> {
                     return Ok(true);
                 }
                 let backend = self.read_patch_backend();
-                match read_patch_status_allows_replay(status, self.read_patch_mode, backend) {
+                match read_patch_status_allows_replay(status, self.read_patch_mode, backend, false)
+                {
                     ReplayPolicy::SkipPhase2 => Ok(true),
                     ReplayPolicy::MustReexecute => Ok(false),
                     ReplayPolicy::VerifyBlob => {
@@ -5079,6 +5086,8 @@ impl Coordinator<'_> {
             ro_paths: ro,
             rw_paths: rw,
             optional_ro_paths: optional,
+            deny_ro_paths: Vec::new(),
+            ro_override_paths: Vec::new(),
             rw_files,
             network: self.sandbox_network,
         }

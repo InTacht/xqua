@@ -552,6 +552,8 @@ fn run_js_fmt(home: &Home, host: &Host<'_>, args: &FmtArgs, cwd: &Path) -> Resul
             vec![workspace_root.clone(), scratch.path().to_path_buf()]
         },
         optional_ro_paths: xqua_os::system_optional_ro(false),
+        deny_ro_paths: Vec::new(),
+        ro_override_paths: Vec::new(),
         rw_files: vec![xqua_os::dev_null()],
         network: false,
     };
@@ -967,6 +969,8 @@ fn fmt_sandbox(
         ro_paths,
         rw_paths,
         optional_ro_paths,
+        deny_ro_paths: Vec::new(),
+        ro_override_paths: Vec::new(),
         rw_files: vec![xqua_os::dev_null()],
         network: false,
     }

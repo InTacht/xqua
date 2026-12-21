@@ -811,6 +811,7 @@ pub fn execute_bridge(
             read_patch: ReadPatchMode::Off,
             read_patch_allowed_ro: Vec::new(),
             read_patch_root: None,
+            staged_snapshots: None,
             sink: if json {
                 Box::new(EnvelopeSink)
             } else {
@@ -2895,6 +2896,9 @@ pub fn execute_engine_with_opts(
         let resolved_test = ws.test.resolve(&config.test);
         effective_args.set_test_config_override(resolved_test);
         effective_args.set_pinned_quarantine(ws.test.quarantine.iter().cloned().collect());
+        if effective_args.test_inputs().is_empty() {
+            effective_args.set_test_inputs(ws.test.inputs.clone());
+        }
     }
     let args = &effective_args;
     let remote_resolved = crate::remote::resolve_remote(
@@ -3218,12 +3222,37 @@ pub(crate) fn engine_proof_summary(argv: &[String], done: &EngineDone) -> Verifi
             replayed_verified.push(format!("tests:replayed_remote={replayed_remote}"));
         }
     }
+    let has_confined_replay = test_counts.is_some_and(|counts| {
+        run.tests.as_ref().is_some_and(|t| {
+            !t.no_run
+                && (counts.suites_replayed_confined > 0 || counts.doc_replayed_confined_passed > 0)
+        })
+    });
+    let effective_rp_backend = if has_confined_replay && run.read_patch_backend == "unsupported" {
+        "confined-seatbelt-v1"
+    } else {
+        run.read_patch_backend.as_str()
+    };
     let mut assumptions = vec![
         format!("sandbox:{}", run.sandbox),
         format!("network:{}", done.network),
         format!("readpatch:{}", run.read_patch_mode),
-        format!("readpatch_backend:{}", run.read_patch_backend),
+        format!("readpatch_backend:{effective_rp_backend}"),
     ];
+    if has_confined_replay && let Some(counts) = test_counts {
+        for entry in [
+            "readpatch:confined".to_string(),
+            "readpatch_backend:confined-seatbelt-v1".to_string(),
+            format!(
+                "tests:replayed_confined={}",
+                counts.suites_replayed_confined
+            ),
+        ] {
+            if !assumptions.contains(&entry) {
+                assumptions.push(entry);
+            }
+        }
+    }
     if let Some(remote) = &run.remote {
         assumptions.push(format!("remote:{}", remote.url));
     }
@@ -3583,6 +3612,8 @@ fn bridge_sandbox(
             cargo_home.clone(),
         ],
         optional_ro_paths: optional,
+        deny_ro_paths: Vec::new(),
+        ro_override_paths: Vec::new(),
         rw_files: vec![xqua_os::dev_null()],
         network,
     }

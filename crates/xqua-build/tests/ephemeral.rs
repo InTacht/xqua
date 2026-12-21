@@ -301,6 +301,8 @@ fn test_run_ephemeral_sandbox_and_stdio() {
         ro_paths: Vec::new(),
         rw_paths: vec![dir.clone()],
         optional_ro_paths: xqua_os::system_optional_ro(false),
+        deny_ro_paths: Vec::new(),
+        ro_override_paths: Vec::new(),
         rw_files: vec![xqua_os::dev_null()],
         network: false,
     };

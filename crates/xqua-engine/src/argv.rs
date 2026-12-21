@@ -82,6 +82,7 @@ pub enum GateTestCacheMode {
     #[default]
     Off,
     VerifiedOnly,
+    VerifiedOrConfined,
 }
 
 /// Structured `libtest` filter and flags extracted from `EngineArgs`.
@@ -147,6 +148,8 @@ pub struct EngineArgs {
     pub test_config_override: Option<xqua_home::TestConfig>,
     /// Declarative pinned suites from `xqua.toml` `[test].quarantine`.
     pub pinned_quarantine: BTreeSet<String>,
+    /// Declarative `[test].inputs` glob patterns forwarded from `xqua.toml`.
+    pub test_inputs: Vec<String>,
     /// Explicit gate test-cache policy (`None` in Dev).
     pub gate_test_cache: Option<GateTestCacheMode>,
     /// Whether `[[gates.checks]].allow_quarantined` permits quarantined suites in Gate.
@@ -250,6 +253,7 @@ impl EngineArgs {
             rustc_args: Vec::new(),
             test_config_override: None,
             pinned_quarantine: BTreeSet::new(),
+            test_inputs: Vec::new(),
             gate_test_cache: None,
             gate_allow_quarantined: false,
             sandbox_override: None,
@@ -381,6 +385,7 @@ impl EngineArgs {
             rustc_args: Vec::new(),
             test_config_override: None,
             pinned_quarantine: BTreeSet::new(),
+            test_inputs: Vec::new(),
             gate_test_cache: None,
             gate_allow_quarantined: false,
             sandbox_override: None,
@@ -524,7 +529,17 @@ impl EngineArgs {
         self.pinned_quarantine = suites;
     }
 
-    /// Set gate test-cache policy (`Off` or `VerifiedOnly`).
+    /// Set declarative `[test].inputs` glob patterns from `xqua.toml`.
+    pub fn set_test_inputs(&mut self, inputs: Vec<String>) {
+        self.test_inputs = inputs;
+    }
+
+    /// Declarative `[test].inputs` glob patterns from `xqua.toml`.
+    pub fn test_inputs(&self) -> &[String] {
+        &self.test_inputs
+    }
+
+    /// Set gate test-cache policy (`Off`, `VerifiedOnly`, or `VerifiedOrConfined`).
     pub fn set_gate_test_cache(&mut self, mode: GateTestCacheMode) {
         self.gate_test_cache = Some(mode);
     }
@@ -780,6 +795,7 @@ pub fn parse_engine_argv(argv: &[String]) -> Result<Option<EngineArgs>> {
         rustc_args: Vec::new(),
         test_config_override: None,
         pinned_quarantine: BTreeSet::new(),
+        test_inputs: Vec::new(),
         gate_test_cache: None,
         gate_allow_quarantined: false,
         sandbox_override: None,
@@ -2243,5 +2259,19 @@ mod tests {
             .unwrap();
         let fc = parse_libtest_filter(&custom);
         assert!(fc.unknown_flag);
+    }
+
+    #[test]
+    fn test_gate_test_cache_verified_or_confined_and_test_inputs() {
+        let mut a = parse_engine_argv(&argv("xqua test")).unwrap().unwrap();
+        assert!(a.test_inputs().is_empty());
+        assert_eq!(a.gate_test_cache, None);
+        a.set_gate_test_cache(GateTestCacheMode::VerifiedOrConfined);
+        a.set_test_inputs(vec!["fixtures/**".to_string()]);
+        assert_eq!(
+            a.gate_test_cache,
+            Some(GateTestCacheMode::VerifiedOrConfined)
+        );
+        assert_eq!(a.test_inputs(), ["fixtures/**"]);
     }
 }

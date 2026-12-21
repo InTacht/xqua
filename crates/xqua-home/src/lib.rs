@@ -20,8 +20,8 @@ pub use config::{
     MAX_PROVE_FUZZ_MAX_RUNS, MAX_PROVE_FUZZ_TIMEOUT_MS, MAX_QUARANTINE_THRESHOLD,
     MAX_QUARANTINE_TTL_SECS, MIN_PROVE_FUZZ_MAX_RUNS, MIN_PROVE_FUZZ_TIMEOUT_MS,
     MIN_QUARANTINE_THRESHOLD, NpmRegistryConfig, ProveConfig, PypiRegistryConfig, PythonConfig,
-    QuarantineMode, RemoteMode, TestCacheMode, TestConfig, TestEnvIsolation, TestSandboxMode,
-    invalid_test_env_allowlist_reason,
+    QuarantineMode, RemoteMode, TestCacheMode, TestConfig, TestConfinementMode, TestEnvIsolation,
+    TestSandboxMode, invalid_test_env_allowlist_reason,
 };
 pub use env::{Env, MapEnv, RealEnv};
 
