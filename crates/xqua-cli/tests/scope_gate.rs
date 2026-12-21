@@ -3,35 +3,17 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Command,
 };
 
 use serde_json::{Value, json};
 
+mod common;
+
+use common::{git_out as git, json_out as envelope, xqua};
+
 fn scratch(tag: &str) -> PathBuf {
     xqua_test_support::scratch(tag)
-}
-
-fn git(cwd: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
-        .env("LC_ALL", "C")
-        .output()
-        .expect("run git");
-    assert!(
-        output.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
 fn git_dir(bare: &Path, args: &[&str]) -> String {
@@ -39,7 +21,7 @@ fn git_dir(bare: &Path, args: &[&str]) -> String {
     full.extend_from_slice(args);
     let output = Command::new("git")
         .args(&full)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", common::git_null_config())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("LC_ALL", "C")
         .output()
@@ -50,25 +32,6 @@ fn git_dir(bare: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
-
-fn xqua(home: &Path, cwd: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_xqua"))
-        .env("XQUA_HOME", home)
-        .current_dir(cwd)
-        .args(args)
-        .output()
-        .expect("run xqua")
-}
-
-fn envelope(output: &Output) -> Value {
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
-        panic!(
-            "stdout was not JSON ({error}): {} / stderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )
-    })
 }
 
 fn ok_json(home: &Path, cwd: &Path, args: &[&str]) -> Value {

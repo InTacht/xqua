@@ -2,40 +2,18 @@
 
 use std::{
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Command,
 };
 
-use serde_json::Value;
+mod common;
 
-const BIN: &str = env!("CARGO_BIN_EXE_xqua");
-
-fn xqua(home: &Path, cwd: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
-        .current_dir(cwd)
-        .args(args)
-        .env("XQUA_HOME", home)
-        .env_remove("XQUA_IN_ACTION")
-        .env_remove("XQUA_ACTION_KEY")
-        .output()
-        .expect("run xqua")
-}
+use common::{json_out as parse_json, xqua};
 
 fn write_file(path: &Path, content: &[u8]) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("create parent");
     }
     std::fs::write(path, content).expect("write file");
-}
-
-fn parse_json(out: &Output) -> Value {
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    serde_json::from_str(&stdout).unwrap_or_else(|e| {
-        panic!(
-            "invalid JSON ({e}):\nstatus: {:?}\nstdout: {stdout}\nstderr: {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr)
-        )
-    })
 }
 
 fn build_standard_pack(root: &Path, crlf: bool) {

@@ -14,20 +14,15 @@ use std::{
 
 use serde_json::{Value, json};
 
-const BIN: &str = env!("CARGO_BIN_EXE_xqua");
+mod common;
+
+use common::{json_out as json_stdout, ok, write as write_file};
 
 fn unique(tag: &str) -> PathBuf {
     let dir = xqua_test_support::scratch(tag);
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("scratch");
     dir
-}
-
-fn write_file(path: &Path, body: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create parent");
-    }
-    fs::write(path, body).expect("write file");
 }
 
 fn write_home_config(home: &Path, extra: &str) {
@@ -45,27 +40,11 @@ fn write_home_config(home: &Path, extra: &str) {
 }
 
 fn command(home: &Path, cwd: &Path) -> Command {
-    let mut cmd = Command::new(BIN);
-    cmd.current_dir(cwd)
-        .env("XQUA_HOME", home)
-        .env(
-            "GIT_CONFIG_GLOBAL",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
-        )
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env_remove("XQUA_IN_ACTION")
-        .env_remove("XQUA_ACTION_KEY")
-        .env_remove("RUSTUP_TOOLCHAIN")
+    let mut cmd = common::command(home, cwd);
+    cmd.env_remove("RUSTUP_TOOLCHAIN")
         .env_remove("RUSTC")
         .env_remove("RUSTDOC")
-        .env_remove("RUSTC_WRAPPER")
-        .env_remove("RUSTC_WORKSPACE_WRAPPER")
-        .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
-        .env_remove("CARGO_TARGET_DIR")
-        .env_remove("CARGO_TARGET_TMPDIR")
-        .env_remove("CARGO_BUILD_JOBS")
         .env_remove("CARGO_BUILD_TARGET")
         .env_remove("CARGO_BUILD_WARNINGS")
         .env_remove("RUST_TEST_THREADS")
@@ -85,26 +64,6 @@ fn xqua_with_path(home: &Path, cwd: &Path, args: &[&str], path_env: &std::ffi::O
         .args(args)
         .output()
         .expect("run xqua")
-}
-
-fn ok(output: &Output, what: &str) {
-    assert!(
-        output.status.success(),
-        "{what} failed ({:?}):\nstdout: {}\nstderr: {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn json_stdout(output: &Output) -> Value {
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
-        panic!(
-            "stdout was not JSON ({e}):\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )
-    })
 }
 
 fn ok_json(home: &Path, cwd: &Path, args: &[&str]) -> Value {
