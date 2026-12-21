@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-21
+
 ### Added
 
 - `xqua-cli` and `xqua-workspace`: `xqua init` now detects `pnpm-lock.yaml` (`"pnpm"`), text `bun.lock` (`"bun"`), and `package.json` `packageManager` hints (`"npm"`, `"pnpm"`, `"bun"`) with `package-lock.json` > `pnpm-lock.yaml` > `bun.lock` precedence, records additive `js_package_manager` in `DetectedStack`, protects the detected lockfile in generated `xqua.toml`, and expands `[js].package_manager` to accept `"npm"`, `"pnpm"`, and `"bun"`.
@@ -20,12 +22,19 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 - CI: same-repo portable macOS and the `aarch64-apple-darwin` release build run on Blacksmith `blacksmith-6vcpu-macos-26`. Fork pull requests and any checkout that is not `InTacht/xqua` stay on GitHub-hosted `macos-26`. Ubuntu and Windows stay on GitHub-hosted runners. The required check name remains `macos-26 (portable)`.
 - `scripts/release.sh`: migrated `bump`, `tag`, and native macOS `build_cli` from `cargo` to `xqua` (`xqua lock --update --workspace --offline`, `xqua metadata --locked --offline --format-version 1`, and `xqua build --release -p xqua-cli --target`). The local macOS cross-target `cargo zigbuild` helper remains the narrowed ceiling.
+- `website/`: adopted the obsidian/vermilion (`#09090B` / `#F4F1EA` / `#FF5B2E`) landing redesign across `website/theme.css`, `website/public/site.css`, `website/public/index.html`, and `website/public/404.html`, added qualitative `1200x630` `website/public/og.png` with `og:image`/`twitter:image` meta tags, removed the initial boot splash (keeping `.pre` strictly as a 300 ms delayed fallback on real page transitions), trimmed legacy CSS, and synced feature copy (PR #146, PR #147).
+- `crates/xqua-cli/tests/`: extracted shared CLI/MCP integration test helpers into `tests/common/mod.rs` and deduplicated 12 suites with zero test or assertion loss (PR #148).
+- `README.md` and `website/public/index.html`: refresh the current version and shipped capability notes to `v0.9.0`.
 
 ### Breaking Changes
 
 - **Impact**: Multi-repo merge queue entries add a `"group"` object inside `state/leases/<repo_id>.json` (`schema = 2`). `v0.8.0` enforces exact field sets in `entry_from_json` and fails closed with `lease.registry_corrupt` (exit `4`) when reading a registry containing a multi-repo entry. Single-repo queue registries and `HOME_VERSION = 2` are unchanged.
 - **Mitigation / Migration**: Run `xqua session queue leave <id>` on the new binary for all multi-repo entries (also clearing any `queue-multi.json` `pending`) before downgrading to `v0.8.0`.
 - **Rollback**: After draining multi-repo queue entries, run `xqua daemon stop && xqua upgrade --version 0.8.0`.
+
+### Release Compatibility & Home Adoption
+
+`HOME_VERSION` remains `2`, `XQUA_LOCK_VERSION` remains `1`, and `INDEX_SCHEMA` remains `5`. Existing `v0.8.0` and earlier `~/.xqua` homes adopt with no migration conflicts: single-repo queue registries keep their exact `v0.8.0` bytes, `lockfile-readers-*.json` is written only when `ReadPatch` observes a `Cargo.lock` reader, and unpinned remote CAS consumers strip optional `"attestation"` fields cleanly. See **Breaking Changes** above before downgrading from a home with active multi-repo merge queue entries.
 
 ## [0.8.0] - 2026-12-17
 
