@@ -314,6 +314,46 @@ fn test_lease_lock_rank_75_orders_after_session_70() {
 }
 
 #[test]
+fn test_queue_multi_lock_rank_74_order() {
+    let dir = scratch("queue-multi-rank-74");
+    let host = Host::real();
+    let deadline = Some(host.clock.mono_ns() + 5_000_000_000);
+    let session = dir.join("sessions/0123456789abcdef0123456789abcdef/.lock");
+    let multi = dir.join("state/leases/queue-multi.lock");
+    let lease_a = dir.join("state/leases/0123456789abcdef0123456789abcdef.lock");
+
+    // Ascending 70 -> 74 -> 75 succeeds.
+    let g70 = lock_with(host.fs, &session, LockMode::Exclusive, deadline, host.clock).expect("70x");
+    let g74 = lock_with(host.fs, &multi, LockMode::Exclusive, deadline, host.clock)
+        .expect("74x after 70x");
+    let g75 = lock_with(host.fs, &lease_a, LockMode::Exclusive, deadline, host.clock)
+        .expect("75x after 74x");
+    drop(g75);
+    drop(g74);
+    drop(g70);
+
+    // Descending 75 -> 74 fails with lock.order.
+    let g75 = lock_with(host.fs, &lease_a, LockMode::Exclusive, deadline, host.clock).expect("75x");
+    let err = match lock_with(host.fs, &multi, LockMode::Exclusive, deadline, host.clock) {
+        Ok(_) => panic!("rank 74 after rank 75 must be refused"),
+        Err(error) => error,
+    };
+    assert_eq!(err.code, "lock.order");
+    assert_eq!(err.exit, xqua_os::EXIT_INVARIANT);
+    drop(g75);
+
+    // Descending 74 -> 70 fails with lock.order.
+    let g74 = lock_with(host.fs, &multi, LockMode::Exclusive, deadline, host.clock).expect("74x");
+    let err = match lock_with(host.fs, &session, LockMode::Exclusive, deadline, host.clock) {
+        Ok(_) => panic!("rank 70 after rank 74 must be refused"),
+        Err(error) => error,
+    };
+    assert_eq!(err.code, "lock.order");
+    assert_eq!(err.exit, xqua_os::EXIT_INVARIANT);
+    drop(g74);
+}
+
+#[test]
 fn test_queue_drive_lock_unranked() {
     let dir = scratch("queue-drive");
     let host = Host::real();
