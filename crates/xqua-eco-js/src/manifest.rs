@@ -27,6 +27,8 @@ pub struct PackageJson {
     pub dependencies: BTreeMap<String, String>,
     pub dev_dependencies: BTreeMap<String, String>,
     pub peer_dependencies: BTreeMap<String, String>,
+    #[serde(default)]
+    pub optional_peer_dependencies: BTreeSet<String>,
     pub optional_dependencies: BTreeMap<String, String>,
     pub workspaces: Vec<String>,
     pub bin: BTreeMap<String, String>,
@@ -122,6 +124,8 @@ impl PackageJson {
         let dependencies = string_map(obj.get("dependencies"), "dependencies", path)?;
         let dev_dependencies = string_map(obj.get("devDependencies"), "devDependencies", path)?;
         let peer_dependencies = string_map(obj.get("peerDependencies"), "peerDependencies", path)?;
+        let optional_peer_dependencies =
+            parse_optional_peer_deps(obj.get("peerDependenciesMeta"), path)?;
         let optional_dependencies = string_map(
             obj.get("optionalDependencies"),
             "optionalDependencies",
@@ -139,6 +143,7 @@ impl PackageJson {
             dependencies,
             dev_dependencies,
             peer_dependencies,
+            optional_peer_dependencies,
             optional_dependencies,
             workspaces,
             bin,
@@ -292,6 +297,27 @@ fn string_map(val: Option<&Value>, key: &str, path: &Path) -> Result<BTreeMap<St
             )
         })?;
         out.insert(k.clone(), s.to_string());
+    }
+    Ok(out)
+}
+
+fn parse_optional_peer_deps(val: Option<&Value>, path: &Path) -> Result<BTreeSet<String>> {
+    let Some(val) = val else {
+        return Ok(BTreeSet::new());
+    };
+    let obj = val.as_object().ok_or_else(|| {
+        Error::operational(
+            "js.manifest_invalid",
+            format!("{}: peerDependenciesMeta must be an object", path.display()),
+        )
+    })?;
+    let mut out = BTreeSet::new();
+    for (name, meta) in obj {
+        if let Some(meta_obj) = meta.as_object()
+            && meta_obj.get("optional").and_then(Value::as_bool) == Some(true)
+        {
+            out.insert(name.clone());
+        }
     }
     Ok(out)
 }

@@ -27,8 +27,8 @@ use sha2::{Digest, Sha256, Sha512};
 use xqua_cas::{BlobKey, Cas, TreeHash, canonical_json, validate_tree_entry_path};
 use xqua_eco_js::{
     JsToolchainSpec, JsWorkspace, NpmIntegrity, NpmIntegrityAlgo, NpmLockPackage, PackageLock,
-    check_js_lock_supported, discover_workspace, hash_tool_binary, ids, js_toolchain_dir,
-    parse_sri_integrity, resolve_locked_js_tool, tsgo_npm_package_for_host,
+    Packument, PackumentSource, check_js_lock_supported, discover_workspace, hash_tool_binary, ids,
+    js_toolchain_dir, parse_sri_integrity, resolve_locked_js_tool, tsgo_npm_package_for_host,
 };
 use xqua_eco_rust::xqua_lock::XquaLock;
 use xqua_home::{Home, NpmRegistryConfig};
@@ -1219,6 +1219,95 @@ fn fetch_one_npm(
         blobs.len(),
         bytes,
     ))
+}
+
+/// Reusable packument client implementing [`PackumentSource`] over `xqua-fetch`'s
+/// cached npm metadata store and host allowlist.
+pub struct NpmPackumentClient<'a> {
+    host: &'a Host<'a>,
+    home: &'a Home,
+    net: NetworkConfig,
+    npm_cfg: NpmRegistryConfig,
+    transport: Arc<dyn Transport>,
+    base: RegistryUrl,
+    refresh: bool,
+    cache: BTreeMap<String, Packument>,
+}
+
+impl<'a> NpmPackumentClient<'a> {
+    /// Validate a resolved tarball URL against the configured npm host allowlist.
+    pub fn check_url(&self, raw: &str) -> Result<()> {
+        let _ = parse_and_check_npm_url(raw, &self.npm_cfg.allowed_hosts)?;
+        Ok(())
+    }
+}
+
+impl PackumentSource for NpmPackumentClient<'_> {
+    fn get_packument(&mut self, name: &str) -> Result<Packument> {
+        if let Some(cached) = self.cache.get(name) {
+            return Ok(cached.clone());
+        }
+        let bytes = fetch_packument(
+            self.host,
+            self.home,
+            &self.net,
+            &self.npm_cfg,
+            &self.transport,
+            &self.base,
+            name,
+            self.refresh,
+        )?;
+        let parsed = Packument::parse(name, &bytes)?;
+        self.cache.insert(name.to_string(), parsed.clone());
+        Ok(parsed)
+    }
+}
+
+/// Open an [`NpmPackumentClient`] backed by the default [`UreqTransport`].
+pub fn open_npm_packument_client<'a>(
+    host: &'a Host<'a>,
+    home: &'a Home,
+    registry: Option<&str>,
+    offline: bool,
+    refresh: bool,
+) -> Result<NpmPackumentClient<'a>> {
+    let config = home.config(host)?;
+    let mut net = NetworkConfig::from_config(&config);
+    if offline {
+        net.offline = true;
+    }
+    let transport: Arc<dyn Transport> = Arc::new(UreqTransport::new(&net));
+    open_npm_packument_client_with_transport(host, home, registry, offline, refresh, transport)
+}
+
+/// Open an [`NpmPackumentClient`] over an injected [`Transport`].
+pub fn open_npm_packument_client_with_transport<'a>(
+    host: &'a Host<'a>,
+    home: &'a Home,
+    registry: Option<&str>,
+    offline: bool,
+    refresh: bool,
+    transport: Arc<dyn Transport>,
+) -> Result<NpmPackumentClient<'a>> {
+    home.ensure_js_dirs(host)?;
+    let config = home.config(host)?;
+    let mut net = NetworkConfig::from_config(&config);
+    if offline {
+        net.offline = true;
+    }
+    let npm_cfg = config.registry_npm.clone();
+    let reg_text = registry.unwrap_or(&npm_cfg.default_url);
+    let base = parse_and_check_npm_url(reg_text, &npm_cfg.allowed_hosts)?;
+    Ok(NpmPackumentClient {
+        host,
+        home,
+        net,
+        npm_cfg,
+        transport,
+        base,
+        refresh,
+        cache: BTreeMap::new(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
