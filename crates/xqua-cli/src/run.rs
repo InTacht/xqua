@@ -1178,6 +1178,8 @@ fn run_engine_gate(
         read_patch_backend: done.run.read_patch_backend.clone(),
         read_patch_blob: String::new(),
         read_patch_entries: 0,
+        write_patch_blob: None,
+        write_patch_entries: None,
     };
     events
         .append(
@@ -1303,6 +1305,8 @@ fn run_prove_gate(
         read_patch_backend: "xqua-prove".to_string(),
         read_patch_blob: String::new(),
         read_patch_entries: 0,
+        write_patch_blob: None,
+        write_patch_entries: None,
     };
     events
         .append(

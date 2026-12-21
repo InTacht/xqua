@@ -746,6 +746,32 @@ pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// Rename `from` onto `to` without stripping read-only attributes from either
+/// path. On Windows, `ERROR_ACCESS_DENIED` (5) fails immediately so hardlinked
+/// CAS blobs are never made mutable; only `ERROR_SHARING_VIOLATION` (32)
+/// retries across `WINDOWS_REPLACE_BACKOFF_MS`. On Unix, this performs an
+/// atomic `rename(2)`.
+pub fn replace_file_no_unprotect(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut delays = WINDOWS_REPLACE_BACKOFF_MS.iter().copied();
+        loop {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.raw_os_error() == Some(32) => match delays.next() {
+                    Some(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                    None => return Err(err),
+                },
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
+}
+
 fn is_windows_reserved_name(component: &str) -> bool {
     let stem = component.split('.').next().unwrap_or(component);
     let upper = stem.to_ascii_uppercase();
@@ -931,6 +957,33 @@ mod tests {
                 .permissions()
                 .readonly(),
             "a lost replace must not clear an already-published read-only blob"
+        );
+    }
+
+    #[test]
+    fn test_replace_file_no_unprotect_preserves_readonly_target() {
+        let dir = xqua_test_support::scratch("replace-no-unprotect");
+        let target = dir.join("blob");
+        let src = dir.join("src");
+        fs::write(&target, b"immutable").expect("write target");
+        let mut perms = fs::metadata(&target).expect("meta").permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&target, perms).expect("readonly target");
+        fs::write(&src, b"replacement").expect("write src");
+
+        let err = replace_file_no_unprotect(&src, &target)
+            .expect_err("must not strip readonly attribute on destination");
+        assert!(
+            err.kind() == io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(5),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(fs::read(&target).expect("read target"), b"immutable");
+        assert!(
+            fs::metadata(&target)
+                .expect("meta")
+                .permissions()
+                .readonly(),
+            "target must remain read-only"
         );
     }
 }

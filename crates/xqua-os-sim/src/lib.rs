@@ -7,8 +7,10 @@
 mod clock;
 mod fault;
 mod fs;
+pub mod watch;
 
 pub use clock::SimClock;
 pub use fault::SimFaults;
 pub use fs::{SimFs, Suffix};
+pub use watch::{SimWatcher, SimWatcherControl};
 pub use xqua_os::{ReadPatchBackend, ReadPatchProbe};

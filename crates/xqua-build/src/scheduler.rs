@@ -802,6 +802,8 @@ impl<'a> Scheduler<'a> {
             read_patch_backend,
             read_patch_blob,
             read_patch_entries,
+            write_patch_blob: None,
+            write_patch_entries: None,
         };
         // Test-only window between child exit and result publication, so a
         // crash test can kill the supervisor exactly there. Compiled only with
@@ -2053,6 +2055,8 @@ mod tests {
             read_patch_backend: String::new(),
             read_patch_blob: String::new(),
             read_patch_entries: 0,
+            write_patch_blob: None,
+            write_patch_entries: None,
         }
     }
 

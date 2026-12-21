@@ -30,6 +30,7 @@ mod sys;
 mod trash;
 mod vsock;
 mod wal;
+mod watch;
 
 pub use atomic::{atomic_write, atomic_write_mode, replace_unsynced};
 pub use error::{EXIT_HOME, EXIT_INVARIANT, EXIT_OK, EXIT_OPERATIONAL, EXIT_USAGE, Error, Result};
@@ -56,8 +57,8 @@ pub use readpatch::{
     TraceRequest, TraceSetupErrorKind, probe_read_patch,
 };
 pub use real::{
-    NoFailpoints, RealClock, RealFs, replace_file, simplify_windows_verbatim, sync_file_path,
-    touch_mtime,
+    NoFailpoints, RealClock, RealFs, replace_file, replace_file_no_unprotect,
+    simplify_windows_verbatim, sync_file_path, touch_mtime,
 };
 pub use sandbox::{
     SandboxBackend, SandboxMode, SandboxPolicy, SandboxStatus, dev_null, go_modcache_root,
@@ -68,10 +69,13 @@ pub use sandbox::{
 pub use seam::{
     Clock, DirEntry, Failpoints, Fault, FileMode, Fs, FsKind, Host, LockHandle, LockMode, Meta,
 };
-pub use sharing::{DirLink, FsCaps, Sharing, probe, share_file};
+pub use sharing::{
+    DirLink, FsCaps, Sharing, copy_file_exclusive, is_single_link, nlink, probe, reflink_new,
+    share_file, share_file_with_mode,
+};
 pub use short::short_path;
 pub use sys::{
-    FileStat, PreparedSandbox, WINDOWS_FALLBACK_LABEL, file_stat, inherit_in_child,
+    FileStat, PreparedSandbox, WINDOWS_FALLBACK_LABEL, file_nlink, file_stat, inherit_in_child,
     install_termination_flag, kill_group, predict_status, prepare_sandbox, probe_landlock_abi,
     require_satisfiable, run_supervisor_if_requested, set_inheritable, terminate_pid,
     termination_requested,
@@ -83,6 +87,10 @@ pub use vsock::{
     spawn_piped_bridge,
 };
 pub use wal::{Commit, Deferred, WalFs, WriteAhead, barrier};
+pub use watch::{
+    DEFAULT_MAX_WATCH_DIRS, FsWatcher, OsWatcher, RescanReason, WatchEvent, WatchEventQueue,
+    WatchOptions, WatchRootId, is_ignored_path, new_os_watcher, watch_backend_name,
+};
 
 /// Sixteen random bytes from the OS.
 pub fn random_16() -> io::Result<[u8; 16]> {

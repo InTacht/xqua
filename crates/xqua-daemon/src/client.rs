@@ -1825,7 +1825,7 @@ mod tests {
         assert_eq!(required_capability_for(&failure_context_req()), "intel_v2");
         assert_eq!(
             crate::proto::WELCOME_CAPABILITIES,
-            &["intel_v1", "intel_v2"]
+            &["intel_v1", "intel_v2", "watch_v1", "write_patch_v1"]
         );
     }
 

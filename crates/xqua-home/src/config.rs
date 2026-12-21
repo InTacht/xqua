@@ -80,6 +80,29 @@ pub const MAX_PROVE_FUZZ_TIMEOUT_MS: u64 = 3_600_000;
 /// Default `[prove].fuzz_timeout_ms` value.
 pub const DEFAULT_PROVE_FUZZ_TIMEOUT_MS: u64 = 5_000;
 
+/// Default `[watch].enabled` value.
+pub const DEFAULT_WATCH_ENABLED: bool = true;
+/// Default `[watch].max_roots` value.
+pub const DEFAULT_WATCH_MAX_ROOTS: u32 = 16;
+/// Minimum allowed `[watch].max_roots` value.
+pub const MIN_WATCH_MAX_ROOTS: u32 = 1;
+/// Maximum allowed `[watch].max_roots` value.
+pub const MAX_WATCH_MAX_ROOTS: u32 = 256;
+/// Default `[watch].max_dirs_per_root` value.
+pub const DEFAULT_WATCH_MAX_DIRS_PER_ROOT: u32 = 4_096;
+/// Minimum allowed `[watch].max_dirs_per_root` value.
+pub const MIN_WATCH_MAX_DIRS_PER_ROOT: u32 = 64;
+/// Maximum allowed `[watch].max_dirs_per_root` value.
+pub const MAX_WATCH_MAX_DIRS_PER_ROOT: u32 = 65_536;
+/// Default `[watch].hash_cache_bytes` value (32 MiB; `0` disables cache).
+pub const DEFAULT_WATCH_HASH_CACHE_BYTES: u64 = 33_554_432;
+/// Maximum allowed `[watch].hash_cache_bytes` value (1 GiB).
+pub const MAX_WATCH_HASH_CACHE_BYTES: u64 = 1_073_741_824;
+/// Default `[watch].hash_cache_max_entries` value (`0` disables cache).
+pub const DEFAULT_WATCH_HASH_CACHE_MAX_ENTRIES: u32 = 65_536;
+/// Maximum allowed `[watch].hash_cache_max_entries` value.
+pub const MAX_WATCH_HASH_CACHE_MAX_ENTRIES: u32 = 1_048_576;
+
 /// Default `[registry.npm].default_url` value.
 pub const DEFAULT_NPM_REGISTRY_URL: &str = "https://registry.npmjs.org/";
 /// Default `[registry.npm].metadata_ttl_secs` value.
@@ -204,6 +227,74 @@ impl Default for ProveConfig {
             fuzz_max_runs: DEFAULT_PROVE_FUZZ_MAX_RUNS,
             fuzz_timeout_ms: DEFAULT_PROVE_FUZZ_TIMEOUT_MS,
         }
+    }
+}
+
+/// Home-wide `[watch]` configuration in `config.toml`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchConfig {
+    /// Enable native OS file watching in `xquad`. Default `true`.
+    pub enabled: bool,
+    /// Maximum concurrently watched workspace roots (`1..=256`, default `16`).
+    pub max_roots: u32,
+    /// Maximum watched directories per root (`64..=65_536`, default `4_096`).
+    pub max_dirs_per_root: u32,
+    /// Warm BLAKE3 hash cache byte budget (`0` disables cache, max `1_073_741_824`, default `33_554_432`).
+    pub hash_cache_bytes: u64,
+    /// Warm BLAKE3 hash cache entry cap (`0` disables cache, max `1_048_576`, default `65_536`).
+    pub hash_cache_max_entries: u32,
+}
+
+impl Default for WatchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: DEFAULT_WATCH_ENABLED,
+            max_roots: DEFAULT_WATCH_MAX_ROOTS,
+            max_dirs_per_root: DEFAULT_WATCH_MAX_DIRS_PER_ROOT,
+            hash_cache_bytes: DEFAULT_WATCH_HASH_CACHE_BYTES,
+            hash_cache_max_entries: DEFAULT_WATCH_HASH_CACHE_MAX_ENTRIES,
+        }
+    }
+}
+
+impl WatchConfig {
+    /// Validate bounds for all numeric `[watch]` fields.
+    pub fn validate(&self) -> Result<()> {
+        if !(MIN_WATCH_MAX_ROOTS..=MAX_WATCH_MAX_ROOTS).contains(&self.max_roots) {
+            return Err(Error::operational(
+                "config.type",
+                format!(
+                    "max_roots must be an integer between {MIN_WATCH_MAX_ROOTS} and {MAX_WATCH_MAX_ROOTS}"
+                ),
+            ));
+        }
+        if !(MIN_WATCH_MAX_DIRS_PER_ROOT..=MAX_WATCH_MAX_DIRS_PER_ROOT)
+            .contains(&self.max_dirs_per_root)
+        {
+            return Err(Error::operational(
+                "config.type",
+                format!(
+                    "max_dirs_per_root must be an integer between {MIN_WATCH_MAX_DIRS_PER_ROOT} and {MAX_WATCH_MAX_DIRS_PER_ROOT}"
+                ),
+            ));
+        }
+        if self.hash_cache_bytes > MAX_WATCH_HASH_CACHE_BYTES {
+            return Err(Error::operational(
+                "config.type",
+                format!(
+                    "hash_cache_bytes must be an integer between 0 and {MAX_WATCH_HASH_CACHE_BYTES}"
+                ),
+            ));
+        }
+        if self.hash_cache_max_entries > MAX_WATCH_HASH_CACHE_MAX_ENTRIES {
+            return Err(Error::operational(
+                "config.type",
+                format!(
+                    "hash_cache_max_entries must be an integer between 0 and {MAX_WATCH_HASH_CACHE_MAX_ENTRIES}"
+                ),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -599,6 +690,8 @@ pub struct Config {
     pub registry_go: GoRegistryConfig,
     /// Home-wide Go defaults under `[go]`.
     pub go: GoConfig,
+    /// Home-wide watcher and warm BLAKE3 hash cache settings under `[watch]`.
+    pub watch: WatchConfig,
 }
 
 impl Default for Config {
@@ -660,6 +753,7 @@ impl Default for Config {
             python: PythonConfig::default(),
             registry_go: GoRegistryConfig::default(),
             go: GoConfig::default(),
+            watch: WatchConfig::default(),
         }
     }
 }
@@ -707,6 +801,7 @@ impl Config {
                     | "js"
                     | "python"
                     | "go"
+                    | "watch"
             ) {
                 warnings.push(format!("unknown config key [{key}]"));
             }
@@ -724,6 +819,7 @@ impl Config {
         let js = table(&doc, "js", &mut warnings)?;
         let python = table(&doc, "python", &mut warnings)?;
         let go = table(&doc, "go", &mut warnings)?;
+        let watch = table(&doc, "watch", &mut warnings)?;
 
         let mut config = defaults.clone();
         if let Some(jobs) = jobs {
@@ -1074,6 +1170,9 @@ impl Config {
         if let Some(go) = go {
             config.go = parse_go_config(go, &mut warnings)?;
         }
+        if let Some(watch) = watch {
+            config.watch = parse_watch_config(watch, &defaults.watch, &mut warnings)?;
+        }
         Ok((config, warnings))
     }
 
@@ -1103,6 +1202,7 @@ impl Config {
             toml_edit::Value::from(self.registry_go.default_url.as_str()).to_string();
         let go_allowed_hosts = string_array(&self.registry_go.allowed_hosts);
         let go_lines = render_go_config(&self.go);
+        let watch_section = render_watch_section(&self.watch);
         format!(
             "[jobs]\ncpu = {}\nmem_bytes = {}\nmem_per_job = {}\noutput_bytes = {}\n\n\
              [gc]\nbudget_bytes = {}\ngrace_secs = {}\n\n\
@@ -1137,7 +1237,7 @@ impl Config {
              fuzz_max_runs = {}\nfuzz_timeout_ms = {}\n\n\
              [js]\n{}\
              [python]\n{}\n\
-             [go]\n{}\n",
+             [go]\n{}\n{}",
             self.jobs_cpu,
             self.mem_bytes,
             self.mem_per_job,
@@ -1210,6 +1310,7 @@ impl Config {
             js_package_manager_line,
             python_lines,
             go_lines,
+            watch_section,
         )
     }
 }
@@ -1493,6 +1594,64 @@ fn render_go_config(go: &GoConfig) -> String {
         out.push_str("race = true\n");
     }
     out
+}
+
+fn render_watch_section(watch: &WatchConfig) -> String {
+    if *watch == WatchConfig::default() {
+        return String::new();
+    }
+    format!(
+        "[watch]\nenabled = {}\nmax_roots = {}\nmax_dirs_per_root = {}\n\
+         hash_cache_bytes = {}\nhash_cache_max_entries = {}\n",
+        watch.enabled,
+        watch.max_roots,
+        watch.max_dirs_per_root,
+        watch.hash_cache_bytes,
+        watch.hash_cache_max_entries,
+    )
+}
+
+fn parse_watch_config(
+    table: &Table,
+    defaults: &WatchConfig,
+    warnings: &mut Vec<String>,
+) -> Result<WatchConfig> {
+    let cfg = WatchConfig {
+        enabled: bool_field(table, "enabled", defaults.enabled, warnings)?,
+        max_roots: u32_field(table, "max_roots", defaults.max_roots, warnings)?,
+        max_dirs_per_root: u32_field(
+            table,
+            "max_dirs_per_root",
+            defaults.max_dirs_per_root,
+            warnings,
+        )?,
+        hash_cache_bytes: u64_field(
+            table,
+            "hash_cache_bytes",
+            defaults.hash_cache_bytes,
+            warnings,
+        )?,
+        hash_cache_max_entries: u32_field(
+            table,
+            "hash_cache_max_entries",
+            defaults.hash_cache_max_entries,
+            warnings,
+        )?,
+    };
+    cfg.validate()?;
+    unknown_keys(
+        table,
+        &[
+            "enabled",
+            "max_roots",
+            "max_dirs_per_root",
+            "hash_cache_bytes",
+            "hash_cache_max_entries",
+        ],
+        "watch",
+        warnings,
+    );
+    Ok(cfg)
 }
 
 fn parse_test_config(
@@ -2621,5 +2780,154 @@ mod tests {
         let (ok, warnings) = Config::parse(b"[go]\ncgo = true\nrace = true\n").expect("cgo race");
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(ok.go.cgo && ok.go.race);
+    }
+
+    #[test]
+    fn test_home_config_watch_defaults_roundtrip_and_validation() {
+        let defaults = Config::default();
+        assert!(defaults.watch.enabled);
+        assert_eq!(defaults.watch.max_roots, 16);
+        assert_eq!(defaults.watch.max_dirs_per_root, 4_096);
+        assert_eq!(defaults.watch.hash_cache_bytes, 33_554_432);
+        assert_eq!(defaults.watch.hash_cache_max_entries, 65_536);
+
+        // Default render omits [watch] for v2 compatibility and round-trips cleanly.
+        let rendered_default = defaults.render();
+        assert!(!rendered_default.contains("[watch]"));
+        let (parsed_default, warnings) =
+            Config::parse(rendered_default.as_bytes()).expect("render default");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(parsed_default, defaults);
+
+        // Legacy v2 config omitting [watch] adopts defaults with zero warnings.
+        let (legacy, warnings) =
+            Config::parse(b"[jobs]\ncpu = 2\n[daemon]\nenabled = true\n").expect("legacy");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(legacy.watch, WatchConfig::default());
+
+        // Empty [watch] table adopts defaults and omits [watch] when rendered.
+        let (empty_watch, warnings) = Config::parse(b"[watch]\n").expect("empty watch");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(empty_watch.watch, WatchConfig::default());
+        assert!(!empty_watch.render().contains("[watch]"));
+
+        // Custom [watch] parses, renders, and round-trips cleanly.
+        let (custom, warnings) = Config::parse(
+            b"[watch]\n\
+              enabled = false\n\
+              max_roots = 32\n\
+              max_dirs_per_root = 8192\n\
+              hash_cache_bytes = 67108864\n\
+              hash_cache_max_entries = 131072\n",
+        )
+        .expect("custom watch");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!custom.watch.enabled);
+        assert_eq!(custom.watch.max_roots, 32);
+        assert_eq!(custom.watch.max_dirs_per_root, 8_192);
+        assert_eq!(custom.watch.hash_cache_bytes, 67_108_864);
+        assert_eq!(custom.watch.hash_cache_max_entries, 131_072);
+        let custom_rendered = custom.render();
+        assert!(custom_rendered.contains("[watch]\n"));
+        let (rt, rt_warnings) = Config::parse(custom_rendered.as_bytes()).expect("roundtrip");
+        assert!(rt_warnings.is_empty(), "{rt_warnings:?}");
+        assert_eq!(rt, custom);
+
+        // Lower boundary values (including 0 to disable hash cache).
+        let (min_cfg, warnings) = Config::parse(
+            b"[watch]\n\
+              max_roots = 1\n\
+              max_dirs_per_root = 64\n\
+              hash_cache_bytes = 0\n\
+              hash_cache_max_entries = 0\n",
+        )
+        .expect("min bounds");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(min_cfg.watch.enabled);
+        assert_eq!(min_cfg.watch.max_roots, 1);
+        assert_eq!(min_cfg.watch.max_dirs_per_root, 64);
+        assert_eq!(min_cfg.watch.hash_cache_bytes, 0);
+        assert_eq!(min_cfg.watch.hash_cache_max_entries, 0);
+
+        // Upper boundary values.
+        let (max_cfg, warnings) = Config::parse(
+            b"[watch]\n\
+              max_roots = 256\n\
+              max_dirs_per_root = 65536\n\
+              hash_cache_bytes = 1073741824\n\
+              hash_cache_max_entries = 1048576\n",
+        )
+        .expect("max bounds");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(max_cfg.watch.max_roots, 256);
+        assert_eq!(max_cfg.watch.max_dirs_per_root, 65_536);
+        assert_eq!(max_cfg.watch.hash_cache_bytes, 1_073_741_824);
+        assert_eq!(max_cfg.watch.hash_cache_max_entries, 1_048_576);
+
+        // Unknown key warns without failing.
+        let (_, warnings) = Config::parse(b"[watch]\nfuture_opt = 1\n").expect("unknown warns");
+        assert_eq!(
+            warnings,
+            vec!["unknown config key [watch] future_opt".to_string()]
+        );
+
+        // Out-of-range values and wrong types fail with config.type (exit 2).
+        for bad in [
+            b"watch = true\n".as_slice(),
+            b"[watch]\nenabled = \"yes\"\n".as_slice(),
+            b"[watch]\nmax_roots = 0\n".as_slice(),
+            b"[watch]\nmax_roots = -1\n".as_slice(),
+            b"[watch]\nmax_roots = 257\n".as_slice(),
+            b"[watch]\nmax_roots = \"16\"\n".as_slice(),
+            b"[watch]\nmax_dirs_per_root = 63\n".as_slice(),
+            b"[watch]\nmax_dirs_per_root = 65537\n".as_slice(),
+            b"[watch]\nmax_dirs_per_root = 64.5\n".as_slice(),
+            b"[watch]\nhash_cache_bytes = -1\n".as_slice(),
+            b"[watch]\nhash_cache_bytes = 1073741825\n".as_slice(),
+            b"[watch]\nhash_cache_bytes = true\n".as_slice(),
+            b"[watch]\nhash_cache_max_entries = -1\n".as_slice(),
+            b"[watch]\nhash_cache_max_entries = 1048577\n".as_slice(),
+            b"[watch]\nhash_cache_max_entries = \"0\"\n".as_slice(),
+        ] {
+            let err = Config::parse(bad).expect_err("invalid [watch] field refused");
+            assert_eq!(err.code, "config.type");
+            assert_eq!(err.exit, 2);
+        }
+
+        // Direct WatchConfig::validate catches programmatically constructed invalid structs.
+        for (label, cfg) in [
+            (
+                "max_roots 0",
+                WatchConfig {
+                    max_roots: 0,
+                    ..WatchConfig::default()
+                },
+            ),
+            (
+                "dirs 63",
+                WatchConfig {
+                    max_dirs_per_root: 63,
+                    ..WatchConfig::default()
+                },
+            ),
+            (
+                "bytes over max",
+                WatchConfig {
+                    hash_cache_bytes: MAX_WATCH_HASH_CACHE_BYTES + 1,
+                    ..WatchConfig::default()
+                },
+            ),
+            (
+                "entries over max",
+                WatchConfig {
+                    hash_cache_max_entries: MAX_WATCH_HASH_CACHE_MAX_ENTRIES + 1,
+                    ..WatchConfig::default()
+                },
+            ),
+        ] {
+            let err = cfg.validate().expect_err(label);
+            assert_eq!(err.code, "config.type");
+            assert_eq!(err.exit, 2);
+        }
     }
 }

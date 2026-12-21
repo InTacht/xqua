@@ -24,6 +24,7 @@ mod remote;
 mod result;
 mod scheduler;
 mod tree;
+pub mod writepatch;
 
 pub use action::{
     ActionKey, ActionSpec, Budget, Mount, ProcessOutcome, RUSTUP_PROXIED_TOOLS, RelPath, ToolId,

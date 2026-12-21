@@ -450,7 +450,10 @@ fn test_warm_daemon_failure_context_rpc_and_v1_fallback() {
     )
     .expect("hello");
     let welcome = xqua_daemon::read_frame(&mut stream).expect("welcome");
-    assert_eq!(welcome["capabilities"], json!(["intel_v1", "intel_v2"]));
+    assert_eq!(
+        welcome["capabilities"],
+        json!(["intel_v1", "intel_v2", "watch_v1", "write_patch_v1"])
+    );
     drop(stream);
 
     let warm = xqua_daemon::query_intel(&home, &cfg, false, &req)

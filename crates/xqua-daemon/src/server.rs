@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 use xqua_build::{
     ActionSpec, Budget, CancelToken, DirDigestResult, Outcome, RUN_CANCELLED, ReadPatch,
     ReadPatchVerification, ReplayPolicy, RunRequest, Scheduler, Sink, SlotWait, Stream,
-    hash_dir_listing, hash_regular_file_blob, inflight_ok, inflight_read_patch_ok,
-    read_patch_status_allows_replay, replay_ok, verify_read_patch,
+    hash_dir_listing, inflight_ok, inflight_read_patch_ok, read_patch_status_allows_replay,
+    replay_ok, verify_read_patch,
 };
 use xqua_home::{Home, RealEnv};
 #[cfg(unix)]
@@ -30,8 +30,12 @@ use xqua_os::{
 };
 use xqua_record::EventLog;
 
-use crate::proto::{
-    FrameError, PROTO_MAX, PROTO_MIN, Request, encode_hex, parse_request, read_frame, write_frame,
+use crate::{
+    proto::{
+        FrameError, PROTO_MAX, PROTO_MIN, Request, encode_hex, parse_request, read_frame,
+        write_frame,
+    },
+    watch::DaemonWatchService,
 };
 
 /// How long a finished job's result stays available to a racing attach. The
@@ -216,6 +220,7 @@ struct Shared {
     queue: Mutex<VecDeque<Job>>,
     supervisor: Option<PathBuf>,
     intel: Arc<xqua_intel::WarmIntelEngine>,
+    watch: Arc<DaemonWatchService>,
 }
 
 impl Shared {
@@ -393,6 +398,7 @@ fn run(home: &Home, host: &Host<'_>, supervisor: Option<PathBuf>) -> Result<()> 
     let config = home.config(host)?;
     let budget = Budget::from_config(&config);
     let daemon_id = xqua_os::random_16_hex().map_err(|e| Error::from_io("daemon.id", e))?;
+    let watch = DaemonWatchService::start(config.watch.clone());
     let shared = Arc::new(Shared {
         home: home.clone(),
         daemon_id,
@@ -414,6 +420,7 @@ fn run(home: &Home, host: &Host<'_>, supervisor: Option<PathBuf>) -> Result<()> 
             intel.bind_shared();
             intel
         },
+        watch,
     });
     let dispatcher_handle = {
         let dispatcher = Arc::clone(&shared);
@@ -458,10 +465,12 @@ fn run(home: &Home, host: &Host<'_>, supervisor: Option<PathBuf>) -> Result<()> 
     }
 
     shared.stop.store(true, Ordering::SeqCst);
+    shared.watch.notify_shutdown();
     shared.intel.notify_shutdown();
     drop(listener);
     let _ = dispatcher_handle.join();
     drain_connections(&shared);
+    shared.watch.join();
     shared.intel.join_bg();
     drop(_lock);
     drop(_instance);
@@ -952,7 +961,14 @@ fn submit(
             });
             if let Some(record) = candidate {
                 drop(jobs);
-                match verify_cached_record(&shared.home, &host, &record, read_patch, &workdir) {
+                match verify_cached_record(
+                    &shared.home,
+                    &host,
+                    &record,
+                    read_patch,
+                    &workdir,
+                    &shared.watch,
+                ) {
                     Ok(true) => {
                         deliver(
                             &writer,
@@ -1069,6 +1085,7 @@ fn verify_cached_record(
     record: &xqua_build::ResultRecord,
     mode: ReadPatchMode,
     workdir: &Path,
+    watch: &DaemonWatchService,
 ) -> Result<bool> {
     if mode == ReadPatchMode::Off {
         return Ok(true);
@@ -1109,7 +1126,7 @@ fn verify_cached_record(
             let verification = verify_read_patch(
                 workdir,
                 &patch,
-                &mut |path| hash_regular_file_blob(path),
+                &mut |path| watch.hash_file_for_workdir(host, workdir, path),
                 &mut |path| match hash_dir_listing(path) {
                     Ok(DirDigestResult::Digest(digest)) => Ok(Some(digest)),
                     Ok(DirDigestResult::Truncated) => Ok(None),
@@ -1192,6 +1209,7 @@ fn status_frame(shared: &Shared) -> Value {
         "idle_timeout_secs": shared.idle_timeout_secs,
         "idle_secs": idle_secs,
         "intel": shared.intel.stats(),
+        "watch": shared.watch.stats(),
     })
 }
 
@@ -1220,7 +1238,9 @@ fn send_error_value(writer: &Arc<Mutex<LocalIpcStream>>, error: &Error) -> std::
 mod tests {
     use std::time::Instant;
 
-    use xqua_build::{ActionSpec, RelPath, ToolId, default_env, resolve_tool};
+    use xqua_build::{
+        ActionSpec, RelPath, ToolId, default_env, hash_regular_file_blob, resolve_tool,
+    };
     use xqua_home::MapEnv;
     use xqua_os::SandboxMode;
 
@@ -1291,6 +1311,7 @@ mod tests {
                 intel.bind_shared();
                 intel
             },
+            watch: DaemonWatchService::disabled(),
         })
     }
 
@@ -1357,6 +1378,8 @@ mod tests {
             read_patch_backend: String::new(),
             read_patch_blob: String::new(),
             read_patch_entries: 0,
+            write_patch_blob: None,
+            write_patch_entries: None,
         }
     }
 
