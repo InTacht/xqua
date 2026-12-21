@@ -28,8 +28,13 @@ pub const PROTO_MAX: u32 = 1;
 pub const CAP_INTEL_V1: &str = "intel_v1";
 /// Adds the `failure_context` intel RPC.
 pub const CAP_INTEL_V2: &str = "intel_v2";
+/// Native OS file watcher and warm BLAKE3 hash cache support (Wave 6b).
+pub const CAP_WATCH_V1: &str = "watch_v1";
+/// Structured CAS `WritePatch` manifest support (Wave 6b).
+pub const CAP_WRITE_PATCH_V1: &str = "write_patch_v1";
 /// Capability tokens advertised in `welcome.capabilities`.
-pub const WELCOME_CAPABILITIES: &[&str] = &[CAP_INTEL_V1, CAP_INTEL_V2];
+pub const WELCOME_CAPABILITIES: &[&str] =
+    &[CAP_INTEL_V1, CAP_INTEL_V2, CAP_WATCH_V1, CAP_WRITE_PATCH_V1];
 
 /// The `welcome.capabilities` token a daemon must advertise to serve `req`.
 pub fn required_capability_for(req: &xqua_intel::IntelRpcRequest) -> &'static str {

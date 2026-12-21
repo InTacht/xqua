@@ -2,7 +2,8 @@
 //!
 //! An `exited` result (exit 0 or nonzero) is replayed on a repeat request. A
 //! `signaled` or `cancelled` result is never replayed. Outputs are hashed into
-//! a tree; no blob is ever linked into a worktree.
+//! a tree; blobs are copied or reflinked by default and hardlinked into a
+//! worktree only when opt-in read-only hardlinking is enabled (`0o444` on Unix).
 
 use std::collections::BTreeMap;
 
@@ -82,6 +83,13 @@ pub struct ResultRecord {
     /// Number of entries in the `ReadPatch` when `verified`, else `0`.
     #[serde(default)]
     pub read_patch_entries: u32,
+    /// Optional 64-hex CAS blob hash of the canonical `WritePatch` manifest
+    /// stored in `cas/blobs` under `DOMAIN_BLOB`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_patch_blob: Option<String>,
+    /// Number of entries in the `WritePatch` manifest when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_patch_entries: Option<u32>,
 }
 
 /// Store a result record under its action key, before the action lock is
@@ -140,5 +148,7 @@ mod tests {
         assert_eq!(record.read_patch_backend, "");
         assert_eq!(record.read_patch_blob, "");
         assert_eq!(record.read_patch_entries, 0);
+        assert_eq!(record.write_patch_blob, None);
+        assert_eq!(record.write_patch_entries, None);
     }
 }

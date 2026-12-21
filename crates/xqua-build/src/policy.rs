@@ -122,6 +122,8 @@ mod tests {
             read_patch_backend: String::new(),
             read_patch_blob: String::new(),
             read_patch_entries: 0,
+            write_patch_blob: None,
+            write_patch_entries: None,
         }
     }
 

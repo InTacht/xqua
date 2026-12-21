@@ -948,8 +948,25 @@ pub fn fs_kind_real(_path: &Path) -> io::Result<FsKind> {
 /// Copy-on-write file clone (`FICLONE` on Linux, `clonefile(2)` on macOS).
 /// Other unix targets report unsupported so the caller falls back to a copy.
 #[cfg(target_os = "linux")]
+const FICLONE: libc::c_ulong = 0x4004_9409;
+
+#[cfg(target_os = "linux")]
+fn ficlone_or_cleanup(source: &File, dest: File, dst: &Path) -> io::Result<()> {
+    let rc = unsafe { libc::ioctl(dest.as_raw_fd(), FICLONE, source.as_raw_fd()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        let error = io::Error::last_os_error();
+        // Close the destination descriptor before removing so no partial file
+        // masquerades as a clone.
+        drop(dest);
+        let _ = std::fs::remove_file(dst);
+        Err(error)
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub fn reflink(src: &Path, dst: &Path) -> io::Result<()> {
-    const FICLONE: libc::c_ulong = 0x4004_9409;
     let source = File::open(src)?;
     let dest = std::fs::OpenOptions::new()
         .write(true)
@@ -957,17 +974,21 @@ pub fn reflink(src: &Path, dst: &Path) -> io::Result<()> {
         .truncate(true)
         .mode(0o600)
         .open(dst)?;
-    let rc = unsafe { libc::ioctl(dest.as_raw_fd(), FICLONE, source.as_raw_fd()) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        let error = io::Error::last_os_error();
-        // A failed ioctl leaves the destination we opened behind; never let it
-        // masquerade as a clone.
-        drop(dest);
-        let _ = std::fs::remove_file(dst);
-        Err(error)
-    }
+    ficlone_or_cleanup(&source, dest, dst)
+}
+
+/// Exclusive copy-on-write clone that never truncates existing files or follows
+/// symlinks at `dst`.
+#[cfg(target_os = "linux")]
+pub fn reflink_new(src: &Path, dst: &Path) -> io::Result<()> {
+    let source = File::open(src)?;
+    let dest = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dst)?;
+    ficlone_or_cleanup(&source, dest, dst)
 }
 
 #[cfg(target_os = "macos")]
@@ -992,8 +1013,24 @@ pub fn reflink(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
+/// Exclusive copy-on-write clone; `clonefile(2)` natively fails with `EEXIST`
+/// on existing files or symlinks without modifying them.
+#[cfg(target_os = "macos")]
+pub fn reflink_new(src: &Path, dst: &Path) -> io::Result<()> {
+    reflink(src, dst)
+}
+
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 pub fn reflink(_src: &Path, _dst: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "reflink is only supported on Linux and macOS",
+    ))
+}
+
+/// Exclusive copy-on-write clone fallback for unsupported Unix targets.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub fn reflink_new(_src: &Path, _dst: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "reflink is only supported on Linux and macOS",
@@ -1080,6 +1117,24 @@ pub fn file_stat(path: &Path) -> io::Result<Option<super::FileStat>> {
                 mode: meta.mode() & 0o7777,
             }))
         }
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Return the hard-link count of `path` without following symlinks, or
+/// `Ok(None)` when `path` does not exist.
+pub fn file_nlink(path: &Path) -> io::Result<Option<u64>> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta.nlink())),
         Err(error)
             if matches!(
                 error.kind(),

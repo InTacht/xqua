@@ -41,4 +41,28 @@ mod windows;
 #[cfg(windows)]
 pub use windows::*;
 
+#[cfg(target_os = "linux")]
+pub(crate) mod watch_linux;
+#[cfg(target_os = "linux")]
+pub(crate) use watch_linux as watch;
+
+#[cfg(target_os = "macos")]
+pub(crate) mod watch_macos;
+#[cfg(target_os = "macos")]
+pub(crate) use watch_macos as watch;
+
+#[cfg(windows)]
+pub(crate) mod watch_windows;
+#[cfg(windows)]
+pub(crate) use watch_windows as watch;
+#[cfg(windows)]
+pub use watch_windows::{file_nlink, reflink_new};
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub(crate) mod watch_stub;
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub(crate) use watch_stub as watch;
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub use watch_stub::{file_nlink, reflink_new};
+
 pub(crate) mod vsock;

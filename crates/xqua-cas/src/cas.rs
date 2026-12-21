@@ -33,6 +33,7 @@ const VERIFY_SAMPLE: usize = 64;
 pub const PACK_HEADER_BYTES: usize = 68 + PACK_NONCE_BYTES;
 const PACK_NONCE_BYTES: usize = 16;
 const HEADER_KEY: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+const WRITE_PATCH_DOMAIN: &str = "xqua/writepatch/v1";
 
 /// One GC run.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -475,6 +476,39 @@ impl<'a> Cas<'a> {
             ));
         }
         Ok(bytes)
+    }
+
+    /// Expose a stored blob's path to `f` under its rank-50 shared lock after
+    /// checking that the object exists (failing with `cas.missing` if absent).
+    ///
+    /// Holding `cas/locks/<2-hex>/<key>` shared prevents GC from moving the
+    /// blob while `f` executes. Callers must treat the path as strictly
+    /// read-only (never write, truncate, or chmod it).
+    pub fn with_shared_blob_path<T>(
+        &self,
+        key: &BlobKey,
+        f: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<T> {
+        let fs = self.host.fs;
+        let path = self.object_path("blob", key.as_str());
+        let check_exists = || match fs.metadata(&path) {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(Error::operational(
+                "cas.missing",
+                format!("blob {key} is not in the store"),
+            )),
+            Err(e) => Err(Error::from_io("cas.meta", e)),
+        };
+        check_exists()?;
+        let _lock = lock_with(
+            fs,
+            &self.lock_path(key.as_str()),
+            LockMode::Shared,
+            self.wait_deadline(),
+            self.host.clock,
+        )?;
+        check_exists()?;
+        f(&path)
     }
 
     /// Read a tree manifest.
@@ -1361,6 +1395,79 @@ impl<'a> Cas<'a> {
             .map_err(|e| Error::from_io("cas.root_write", e))
     }
 
+    /// Atomically retain `WritePatch` manifest blobs and every child
+    /// `payload.blob` key they reference under `root` (rank 20 exclusive).
+    ///
+    /// Manifests live in `cas/blobs` under `DOMAIN_BLOB` and carry
+    /// `"domain": "xqua/writepatch/v1"` in their canonical JSON body. Both the
+    /// manifest keys and all referenced child blob keys are written into the
+    /// root file so `Cas::gc` keeps every referenced blob reachable without
+    /// changing GC root expansion.
+    pub fn retain_write_patch_keys(&self, root: &RootId, manifest_keys: &[BlobKey]) -> Result<()> {
+        let fs = self.host.fs;
+        let _lock = lock_with(
+            fs,
+            &self.home.path("state/roots.lock"),
+            LockMode::Exclusive,
+            self.wait_deadline(),
+            self.host.clock,
+        )?;
+        let manifest_set: BTreeSet<String> = manifest_keys
+            .iter()
+            .map(|k| k.as_str().to_string())
+            .collect();
+        let mut child_blobs = BTreeSet::new();
+        for k in &manifest_set {
+            let manifest_path = self.object_path("blob", k);
+            let bytes = match fs.read(&manifest_path) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Err(Error::operational(
+                        "cas.root_missing",
+                        format!("{k} is not in the store"),
+                    ));
+                }
+                Err(e) => return Err(Error::from_io("cas.read", e)),
+            };
+            if hex_encode(&hash_bytes(DOMAIN_BLOB, &bytes)) != *k {
+                self.quarantine(&manifest_path, k)?;
+                return Err(Error::invariant(
+                    "cas.corrupt",
+                    format!("write patch manifest {k} failed its hash check"),
+                ));
+            }
+            for blob in write_patch_payload_blobs(k, &bytes)? {
+                child_blobs.insert(blob);
+            }
+        }
+        for blob in &child_blobs {
+            match fs.metadata(&self.object_path("blob", blob)) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Err(Error::operational(
+                        "cas.root_missing",
+                        format!("{blob} is not in the store"),
+                    ));
+                }
+                Err(e) => return Err(Error::from_io("cas.meta", e)),
+            }
+        }
+        let mut retained = manifest_set;
+        retained.extend(child_blobs);
+        let sorted_keys: Vec<String> = retained.into_iter().collect();
+        let path = self.root_path(root);
+        let body = crate::canonical_json(&json!({"kind": "retained", "keys": sorted_keys}))?;
+        if fs.read(&path).ok().as_deref() == Some(body.as_slice()) {
+            if let Some(dir) = path.parent() {
+                fs.sync_dir(dir)
+                    .map_err(|e| Error::from_io("cas.root_write", e))?;
+            }
+            return Ok(());
+        }
+        atomic_write(fs, &self.home.cas_tmp(), &path, &body, FileMode::Private)
+            .map_err(|e| Error::from_io("cas.root_write", e))
+    }
+
     /// List all existing root ids in `state/roots/` whose raw filename starts
     /// with `prefix`, sorted ascending. Lock-free directory read.
     pub fn list_roots_with_prefix(&self, prefix: &str) -> Result<Vec<RootId>> {
@@ -1961,6 +2068,76 @@ pub fn validate_tree_manifest(manifest: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Extract and validate all `entries[*].payload.blob` keys from a canonical
+/// `WritePatch` manifest stored under `DOMAIN_BLOB`.
+fn write_patch_payload_blobs(manifest_key: &str, bytes: &[u8]) -> Result<Vec<String>> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|e| {
+        Error::invariant(
+            "cas.corrupt",
+            format!("write patch manifest {manifest_key} is not JSON: {e}"),
+        )
+    })?;
+    if value.get("domain").and_then(Value::as_str) != Some(WRITE_PATCH_DOMAIN) {
+        return Err(Error::invariant(
+            "cas.corrupt",
+            format!("write patch manifest {manifest_key} has invalid domain"),
+        ));
+    }
+    let entries = value
+        .get("entries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            Error::invariant(
+                "cas.corrupt",
+                format!("write patch manifest {manifest_key} has no entries array"),
+            )
+        })?;
+    let mut blobs = Vec::new();
+    for entry in entries {
+        let Some(entry_obj) = entry.as_object() else {
+            return Err(Error::invariant(
+                "cas.corrupt",
+                format!("write patch manifest {manifest_key} entry is not an object"),
+            ));
+        };
+        let Some(payload) = entry_obj.get("payload") else {
+            continue;
+        };
+        if payload.is_null() {
+            continue;
+        }
+        let Some(payload_obj) = payload.as_object() else {
+            return Err(Error::invariant(
+                "cas.corrupt",
+                format!("write patch manifest {manifest_key} entry payload is not an object"),
+            ));
+        };
+        if let Some(blob_val) = payload_obj.get("blob") {
+            let Some(blob) = blob_val.as_str() else {
+                return Err(Error::invariant(
+                    "cas.corrupt",
+                    format!("write patch manifest {manifest_key} entry has non-string blob"),
+                ));
+            };
+            if !is_hex64(blob) {
+                return Err(Error::invariant(
+                    "cas.corrupt",
+                    format!(
+                        "write patch manifest {manifest_key} entry has invalid blob key {blob:?}"
+                    ),
+                ));
+            }
+            blobs.push(blob.to_string());
+        } else if payload_obj.get("kind").and_then(Value::as_str) == Some("file") {
+            return Err(Error::invariant(
+                "cas.corrupt",
+                format!("write patch manifest {manifest_key} file entry is missing blob"),
+            ));
+        }
+    }
+    Ok(blobs)
+}
+
 fn old_enough(now: u64, modified_ms: Option<u64>, grace_ms: u64) -> bool {
     let Some(modified) = modified_ms else {
         return true;
@@ -2304,6 +2481,233 @@ mod tests {
         assert_eq!(
             Cas::scan_pack(&pack, &key),
             Some((new_offset, b"new-record".len()))
+        );
+    }
+
+    fn sim_home(
+        grace_secs: u64,
+    ) -> (
+        xqua_os_sim::SimFs,
+        xqua_os_sim::SimClock,
+        xqua_os_sim::SimFaults,
+        Home,
+    ) {
+        use xqua_os::Fs;
+        let fs = xqua_os_sim::SimFs::new();
+        let clock = xqua_os_sim::SimClock::new();
+        let faults = xqua_os_sim::SimFaults::new();
+        let home = {
+            let host = Host {
+                fs: &fs,
+                clock: &clock,
+                fp: &faults,
+            };
+            let env = xqua_home::MapEnv::new().with_var("XQUA_HOME", "/xqua");
+            let home = Home::resolve(&env, &host).expect("resolve");
+            home.ensure(&host).expect("ensure");
+            home
+        };
+        let mut writer = fs
+            .create_writer(&home.path("config.toml"), FileMode::Private)
+            .expect("config");
+        write!(
+            writer,
+            "[gc]\nbudget_bytes = 10737418240\ngrace_secs = {grace_secs}\n"
+        )
+        .expect("write config");
+        (fs, clock, faults, home)
+    }
+
+    #[test]
+    fn test_with_shared_blob_path_existing_and_missing() {
+        use xqua_os::Fs;
+        let (fs, clock, faults, home) = sim_home(0);
+        let host = Host {
+            fs: &fs,
+            clock: &clock,
+            fp: &faults,
+        };
+        let cas = Cas::new(&home, &host);
+        let missing = BlobKey::parse("f".repeat(64)).expect("missing key");
+        let err = cas
+            .with_shared_blob_path(&missing, |_| Ok(()))
+            .expect_err("missing blob must fail");
+        assert_eq!(err.code, "cas.missing");
+
+        let key = cas.put_blob(b"shared-payload").expect("put blob");
+        let expected = cas.object_path("blob", key.as_str());
+        let bytes = cas
+            .with_shared_blob_path(&key, |path| {
+                assert_eq!(path, expected.as_path());
+                assert_eq!(xqua_os::held_ranks(), vec![50]);
+                fs.read(path).map_err(|e| Error::from_io("cas.read", e))
+            })
+            .expect("shared blob path");
+        assert_eq!(bytes, b"shared-payload");
+        assert!(xqua_os::held_ranks().is_empty());
+    }
+
+    #[test]
+    fn test_retain_write_patch_keys_preserves_manifest_and_children_across_gc() {
+        let (fs, clock, faults, home) = sim_home(0);
+        let host = Host {
+            fs: &fs,
+            clock: &clock,
+            fp: &faults,
+        };
+        let cas = Cas::new(&home, &host);
+        let blob_a = cas.put_blob(b"alpha").expect("put alpha");
+        let blob_b = cas.put_blob(b"beta").expect("put beta");
+        let orphan = cas.put_blob(b"orphan").expect("put orphan");
+        let manifest = crate::canonical_json(&json!({
+            "domain": WRITE_PATCH_DOMAIN,
+            "v": 1,
+            "entries": [
+                {
+                    "op": "created",
+                    "path": "a.txt",
+                    "payload": { "kind": "file", "blob": blob_a.as_str(), "mode": 420 }
+                },
+                {
+                    "op": "modified",
+                    "path": "b.txt",
+                    "payload": { "kind": "file", "blob": blob_b.as_str(), "mode": 420 }
+                },
+                {
+                    "op": "created",
+                    "path": "link",
+                    "payload": { "kind": "symlink", "target": "a.txt" }
+                },
+                {
+                    "op": "removed",
+                    "path": "old.txt",
+                    "payload": null
+                }
+            ]
+        }))
+        .expect("canonical manifest");
+        let manifest_key = cas.put_blob(&manifest).expect("put manifest");
+        let root = RootId::parse("wp-test").expect("root id");
+        cas.retain_write_patch_keys(&root, std::slice::from_ref(&manifest_key))
+            .expect("retain write patch");
+        // Idempotent repeat with duplicate input.
+        cas.retain_write_patch_keys(&root, &[manifest_key.clone(), manifest_key.clone()])
+            .expect("retain write patch idempotent");
+
+        cas.gc(false).expect("gc while retained");
+        assert_eq!(cas.get_blob(&manifest_key).expect("manifest"), manifest);
+        assert_eq!(cas.get_blob(&blob_a).expect("blob_a"), b"alpha");
+        assert_eq!(cas.get_blob(&blob_b).expect("blob_b"), b"beta");
+        assert_eq!(
+            cas.get_blob(&orphan).expect_err("orphan swept").code,
+            "cas.missing"
+        );
+
+        cas.release(&root).expect("release root");
+        cas.gc(false).expect("gc after release");
+        for key in [&manifest_key, &blob_a, &blob_b] {
+            assert_eq!(
+                cas.get_blob(key).expect_err("swept after release").code,
+                "cas.missing"
+            );
+        }
+    }
+
+    #[test]
+    fn test_retain_write_patch_keys_rejects_bad_manifest_and_missing_child() {
+        use xqua_os::Fs;
+        let (fs, clock, faults, home) = sim_home(0);
+        let host = Host {
+            fs: &fs,
+            clock: &clock,
+            fp: &faults,
+        };
+        let cas = Cas::new(&home, &host);
+        let root = RootId::parse("wp-bad").expect("root id");
+
+        let missing = BlobKey::parse("0".repeat(64)).expect("key");
+        assert_eq!(
+            cas.retain_write_patch_keys(&root, std::slice::from_ref(&missing))
+                .expect_err("missing manifest")
+                .code,
+            "cas.root_missing"
+        );
+
+        let wrong_domain = cas
+            .put_blob(br#"{"domain":"xqua/blob/v1","entries":[]}"#)
+            .expect("put wrong domain");
+        assert_eq!(
+            cas.retain_write_patch_keys(&root, std::slice::from_ref(&wrong_domain))
+                .expect_err("wrong domain")
+                .code,
+            "cas.corrupt"
+        );
+        // Valid DOMAIN_BLOB object must not be quarantined on schema mismatch.
+        assert!(cas.get_blob(&wrong_domain).is_ok());
+
+        let bad_hex = crate::canonical_json(&json!({
+            "domain": WRITE_PATCH_DOMAIN,
+            "entries": [{
+                "op": "created",
+                "path": "a",
+                "payload": { "kind": "file", "blob": "BAD" }
+            }]
+        }))
+        .expect("json");
+        let bad_hex_key = cas.put_blob(&bad_hex).expect("put bad hex");
+        assert_eq!(
+            cas.retain_write_patch_keys(&root, &[bad_hex_key])
+                .expect_err("bad hex64")
+                .code,
+            "cas.corrupt"
+        );
+
+        let missing_blob_field = crate::canonical_json(&json!({
+            "domain": WRITE_PATCH_DOMAIN,
+            "entries": [{ "op": "created", "path": "a", "payload": { "kind": "file" } }]
+        }))
+        .expect("json");
+        let missing_blob_field_key = cas.put_blob(&missing_blob_field).expect("put missing blob");
+        assert_eq!(
+            cas.retain_write_patch_keys(&root, &[missing_blob_field_key])
+                .expect_err("missing blob field")
+                .code,
+            "cas.corrupt"
+        );
+
+        let missing_child = crate::canonical_json(&json!({
+            "domain": WRITE_PATCH_DOMAIN,
+            "entries": [{
+                "op": "created",
+                "path": "a",
+                "payload": { "kind": "file", "blob": missing.as_str() }
+            }]
+        }))
+        .expect("json");
+        let missing_child_key = cas.put_blob(&missing_child).expect("put missing child");
+        assert_eq!(
+            cas.retain_write_patch_keys(&root, &[missing_child_key])
+                .expect_err("missing child blob")
+                .code,
+            "cas.root_missing"
+        );
+
+        let corrupted_key = cas.put_blob(b"valid").expect("put valid");
+        let corrupted_path = cas.object_path("blob", corrupted_key.as_str());
+        let mut writer = fs
+            .create_writer(&corrupted_path, FileMode::Private)
+            .expect("corrupt");
+        writer.write_all(b"tampered").expect("write");
+        drop(writer);
+        assert_eq!(
+            cas.retain_write_patch_keys(&root, std::slice::from_ref(&corrupted_key))
+                .expect_err("hash mismatch")
+                .code,
+            "cas.corrupt"
+        );
+        assert_eq!(
+            cas.get_blob(&corrupted_key).expect_err("quarantined").code,
+            "cas.missing"
         );
     }
 }

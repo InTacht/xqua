@@ -8,9 +8,11 @@
 //! on Windows it is a single-user named pipe `\\.\pipe\xqua-d-<hash16>`.
 
 pub mod client;
+pub mod hash_cache;
 pub mod policy;
 pub mod proto;
 pub mod server;
+pub mod watch;
 
 pub use client::{
     DaemonAvailability, DaemonStatus, SubmitOptions, cancel_action, ensure, ensure_auto,
