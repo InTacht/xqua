@@ -237,6 +237,7 @@ Contended blocking waits (`lock_with`) block in the kernel (on a duplicate file 
 | `50` | `cas/locks/<k[0..2]>/<k>` | CAS blob or tree publish/verify lock |
 | `60` | `cas/packs/<pack_id>.lock` | CAS record pack append/truncate/quarantine |
 | `70` | `sessions/<id>/.lock` | Single session record and `pending.json` transitions |
+| `74` | `state/leases/queue-multi.lock` | Multi-repo merge queue ticket counter and `state/leases/queue-multi.json` pending enrollment repair |
 | `75` | `state/leases/<repo_id>.lock` | Per-repo session registry (`state/leases/<repo_id>.json`): path-lease claim, release, reap, and cleanup release-all, merge-queue lane writes, and landing intents. At most one rank-75 lock is held at a time |
 | `80` | `evidence/log.lock` | Evidence chain coordination and migration/repair |
 | `90` | `events/log.lock` | Journal segment append, tail truncation, and migration/repair |
@@ -252,7 +253,7 @@ Additional rules:
   - `xqua prove` corpus/formal root commit: `(18x, 50, 60)` -> `(18x, 20x)` -> release `18x` -> seal `(80, 90)`
   - Bridge workspace materialize and exec: `(17x -> 50 -> 60)` for CAS blob and tree writes, then `(17x -> 20x)` for `Cas::retain_trees` under GC root `bridge-ws-<ws_key>`. Spawned target processes start with an empty rank stack and do not inherit the rank-17 fd. `xqua clean --all` drops each rank-17 guard before `cas.release` and before the next workspace.
   - Session lease claim and release: `(70x, 75x)` for one repo, release both, then `(90)` for the `session.lease.*` event. `cleanup` release-all takes `(75x)` alone per repo in ascending `repo_id`, only when the registry exists and holds an entry of that session. Gate, land, and recover read the registry lock-free, so rank `75` is never held across `xqua-git`.
-  - Session merge queue: `queue enter` takes `(70x, 80s)` for the origin evidence read, then `(70x, 75x)`, releases both, then `(90)`. Each `queue step` registry write is a short `(75x)` section. A land writes its intent under `(75x)` per repo in ascending `repo_id` after its `prologue`, then drops `75` before `update_ref`. No ranked lock is held across `xqua-git`, a gate run, or an event append; `queue.rs` debug-asserts `xqua_os::held_ranks()` is empty before each.
+  - Session merge queue: single-repo `queue enter` takes `(70x, 80s)` for the origin evidence read, drops both, then takes `(75x)`, releases `75`, then `(90)`. Multi-repo `queue enter` takes `(70x, 80s)`, drops both, then `(74x)` [repairing any pending `queue-multi.json`], loops ascending `repo_id` with `(74x, 75x)`, clears pending, drops `74`, then `(90)`. Pending repair under `(74x)` reads `session.toml` and `pending.json` lock-free (never takes `70` under `74`). Each `queue step` registry write is a short `(75x)` section. A land writes its intent under `(75x)` per repo in ascending `repo_id` after its `prologue`, then drops `75` before `update_ref`. No ranked lock is held across `xqua-git`, a gate run, or an event append; `queue.rs` debug-asserts `xqua_os::held_ranks()` is empty before each.
   - Journal commit (`Journal::commit`) and readers: take no ranked lock.
 - **Unranked try-only locks**:
   - Shared-store unit claim locks (`build/shared/claims/<pre>.lock`): unranked, `try_lock` only, inherited by the unit's supervisor process group.

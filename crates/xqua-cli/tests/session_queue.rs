@@ -805,3 +805,334 @@ fn queue_regate_reexecutes_suite_with_changed_inputs_replays_only_verified() {
         "{verify}"
     );
 }
+
+#[test]
+fn cli_multi_repo_queue_enter_step_ls_leave_gates_and_lands() {
+    let root = xqua_test_support::scratch("cli-mq-e2e");
+    let home = root.join("home");
+    let repo_a = root.join("repo-a");
+    let repo_b = root.join("repo-b");
+    let workspace = root.join("ws");
+    fs::create_dir_all(&home).expect("home");
+    fs::write(home.join("config.toml"), "[daemon]\nenabled = false\n").expect("config");
+    fs::create_dir_all(&repo_a).expect("repo_a");
+    fs::create_dir_all(&repo_b).expect("repo_b");
+    fs::create_dir_all(&workspace).expect("workspace");
+
+    for (repo, name) in [(&repo_a, "a"), (&repo_b, "b")] {
+        fs::write(repo.join("README.md"), format!("{name}\n")).expect("readme");
+        git(repo, &["init", "-b", "main"]);
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-m", "init"]);
+    }
+    ok_json(
+        &home,
+        &workspace,
+        &[
+            "workspace",
+            "init",
+            workspace.to_str().expect("utf8"),
+            "--name",
+            "mws",
+            "--json",
+        ],
+    );
+    ok_json(
+        &home,
+        &workspace,
+        &[
+            "workspace",
+            "add",
+            repo_a.to_str().expect("utf8"),
+            "--pin",
+            "main",
+            "--json",
+        ],
+    );
+    ok_json(
+        &home,
+        &workspace,
+        &[
+            "workspace",
+            "add",
+            repo_b.to_str().expect("utf8"),
+            "--pin",
+            "main",
+            "--json",
+        ],
+    );
+    let toml_raw = fs::read_to_string(workspace.join("xqua.toml")).expect("toml");
+    let mut repo_ids: Vec<String> = toml_raw
+        .split("repo = \"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next().map(str::to_string))
+        .collect();
+    repo_ids.sort();
+    assert_eq!(repo_ids.len(), 2);
+
+    // Gate runs strictly inside each sandboxed repo worktree.
+    // It passes before rebase and exits 7 once both v1.txt (from s3) and w1.txt (from s4)
+    // coexist in repo 1's rebased worktree, proving first-failure-wins across active repos.
+    let gate_cmd = "if [ -f v1.txt ] && [ -f w1.txt ]; then exit 7; fi; exit 0";
+    let members = repo_ids
+        .iter()
+        .map(|id| format!("{{ repo = \"{id}\", pin = \"main\" }}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let argv = serde_json::to_string(&["/bin/sh", "-c", gate_cmd]).unwrap();
+    fs::write(
+        workspace.join("xqua.toml"),
+        format!(
+            "[workspace]\nschema = 1\nname = \"mws\"\nmembers = [{members}]\n\n\
+             [sessions]\nlanding = \"gated\"\nqueue_approvals = \"carry-disjoint\"\n\n\
+             [gates]\nrequired = [\"check\"]\n[[gates.checks]]\nname = \"check\"\nargv = {argv}\n"
+        ),
+    )
+    .expect("rewrite toml");
+
+    let run_gate_multi = |id: &str, wt: &Path| {
+        ok_json(
+            &home,
+            wt,
+            &[
+                "run", "--in", id, "--gate", "check", "--json", "--", "/bin/sh", "-c", gate_cmd,
+            ],
+        );
+    };
+    let approve_multi =
+        |work_id: &str, slug: &str, wts: &std::collections::BTreeMap<String, PathBuf>| {
+            let listed = ok_json(
+                &home,
+                &workspace,
+                &[
+                    "evidence",
+                    "ls",
+                    "--session",
+                    work_id,
+                    "--kind",
+                    "gate",
+                    "--json",
+                ],
+            );
+            for (idx, row) in listed["records"]
+                .as_array()
+                .expect("records")
+                .iter()
+                .enumerate()
+            {
+                let gate_id = row["id"].as_str().expect("gate id");
+                let full = ok_json(&home, &workspace, &["evidence", "show", gate_id, "--json"]);
+                let rid = full["body"]["subject"]["repos"][0]["repo_id"]
+                    .as_str()
+                    .expect("repo_id");
+                let commit = full["body"]["subject"]["repos"][0]["commit"]
+                    .as_str()
+                    .expect("commit");
+                let label = wts[rid]
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .expect("label");
+                let review = ok_json(
+                    &home,
+                    &workspace,
+                    &[
+                        "session",
+                        "new",
+                        "--kind",
+                        "review",
+                        "--workspace",
+                        "mws",
+                        "--repo",
+                        label,
+                        "--slug",
+                        &format!("{slug}-{idx}"),
+                        "--base",
+                        &format!("commit:{commit}"),
+                        "--json",
+                    ],
+                );
+                let rev_id = review["id"].as_str().expect("rev id");
+                ok_json(
+                    &home,
+                    &workspace,
+                    &[
+                        "evidence",
+                        "approve",
+                        gate_id,
+                        "--session",
+                        rev_id,
+                        "--json",
+                    ],
+                );
+            }
+        };
+    let make_gated = |slug: &str,
+                      edits: &[(&str, &str, &str)]|
+     -> (String, std::collections::BTreeMap<String, PathBuf>) {
+        let created = ok_json(
+            &home,
+            &workspace,
+            &[
+                "session",
+                "new",
+                "--workspace",
+                "mws",
+                "--slug",
+                slug,
+                "--json",
+            ],
+        );
+        let id = created["id"].as_str().expect("id").to_string();
+        let mut wts = std::collections::BTreeMap::new();
+        for r in created["repos"].as_array().expect("repos") {
+            wts.insert(
+                r["repo_id"].as_str().expect("rid").to_string(),
+                PathBuf::from(r["worktree"].as_str().expect("wt")),
+            );
+        }
+        ok_json(&home, &workspace, &["session", "open", &id, "--json"]);
+        for (rid, file, body) in edits {
+            edit_commit(&wts[*rid], &[(file, body)]);
+        }
+        for rid in &repo_ids {
+            run_gate_multi(&id, &wts[rid]);
+        }
+        approve_multi(&id, &format!("{slug}-rev"), &wts);
+        let g = ok_json(&home, &workspace, &["session", "gate", &id, "--json"]);
+        assert_eq!(g["state"], "gated", "{g}");
+        (id, wts)
+    };
+
+    // Enter + ls shows group {ticket, repos} + leave removes both lanes.
+    let (s_leave, _) = make_gated("leave", &[(&repo_ids[0], "l0.txt", "1\n")]);
+    let entered = ok_json(
+        &home,
+        &workspace,
+        &["session", "queue", "enter", &s_leave, "--json"],
+    );
+    assert_eq!(entered["group"]["repos"], json!(repo_ids));
+    assert!(entered["group"]["ticket"].as_u64().unwrap() >= 1);
+    let ls = ok_json(&home, &workspace, &["session", "queue", "ls", "--json"]);
+    assert_eq!(ls["queue"].as_array().unwrap().len(), 2);
+    for row in ls["queue"].as_array().unwrap() {
+        assert_eq!(row["group"]["repos"], json!(repo_ids));
+    }
+    ok_json(
+        &home,
+        &workspace,
+        &["session", "queue", "leave", &s_leave, "--json"],
+    );
+    let ls_after = ok_json(&home, &workspace, &["session", "queue", "ls", "--json"]);
+    assert!(ls_after["queue"].as_array().unwrap().is_empty());
+
+    // Upstream lands, follower rebases, gates run in ascending repo_id order, and lands.
+    let (s1, _) = make_gated(
+        "s1",
+        &[
+            (&repo_ids[0], "u0.txt", "1\n"),
+            (&repo_ids[1], "u1.txt", "1\n"),
+        ],
+    );
+    let (s2, _) = make_gated(
+        "s2",
+        &[
+            (&repo_ids[0], "f0.txt", "1\n"),
+            (&repo_ids[1], "f1.txt", "1\n"),
+        ],
+    );
+    ok_json(
+        &home,
+        &workspace,
+        &["session", "queue", "enter", &s1, "--json"],
+    );
+    ok_json(
+        &home,
+        &workspace,
+        &["session", "queue", "enter", &s2, "--json"],
+    );
+    let l1 = ok_json(
+        &home,
+        &workspace,
+        &["session", "queue", "step", &s1, "--wait", "5s", "--json"],
+    );
+    assert_eq!(l1["step"], "landed", "{l1}");
+    let l2 = ok_json(
+        &home,
+        &workspace,
+        &["session", "queue", "step", &s2, "--wait", "5s", "--json"],
+    );
+    assert_eq!(l2["step"], "landed", "{l2}");
+    // Last two gate evidence records for s2 prove gates ran in ascending repo_id order.
+    let s2_gates = ok_json(
+        &home,
+        &workspace,
+        &[
+            "evidence",
+            "ls",
+            "--session",
+            &s2,
+            "--kind",
+            "gate",
+            "--json",
+        ],
+    );
+    let recs = s2_gates["records"].as_array().expect("records");
+    assert!(recs.len() >= 4, "{recs:?}");
+    let last_two: Vec<String> = recs[recs.len() - 2..]
+        .iter()
+        .map(|row| {
+            let gid = row["id"].as_str().expect("gid");
+            let full = ok_json(&home, &workspace, &["evidence", "show", gid, "--json"]);
+            full["body"]["subject"]["repos"][0]["repo_id"]
+                .as_str()
+                .expect("repo_id")
+                .to_string()
+        })
+        .collect();
+    assert_eq!(last_two, repo_ids, "gates must run ascending by repo_id");
+
+    // First gate failure on second repo ejects whole group.
+    let (s3, _) = make_gated(
+        "s3",
+        &[
+            (&repo_ids[0], "v0.txt", "1\n"),
+            (&repo_ids[1], "v1.txt", "1\n"),
+        ],
+    );
+    let (s4, _) = make_gated(
+        "s4",
+        &[
+            (&repo_ids[0], "w0.txt", "1\n"),
+            (&repo_ids[1], "w1.txt", "1\n"),
+        ],
+    );
+    ok_json(
+        &home,
+        &workspace,
+        &["session", "queue", "enter", &s3, "--json"],
+    );
+    ok_json(
+        &home,
+        &workspace,
+        &["session", "queue", "enter", &s4, "--json"],
+    );
+    let l3 = ok_json(
+        &home,
+        &workspace,
+        &["session", "queue", "step", &s3, "--wait", "5s", "--json"],
+    );
+    assert_eq!(l3["step"], "landed", "{l3}");
+    err_json(
+        &home,
+        &workspace,
+        &["session", "queue", "step", &s4, "--json"],
+        2,
+        "queue.gate_failed",
+    );
+    let ls_ej = ok_json(&home, &workspace, &["session", "queue", "ls", "--json"]);
+    assert_eq!(ls_ej["queue"].as_array().unwrap().len(), 2);
+    for row in ls_ej["queue"].as_array().unwrap() {
+        assert_eq!(row["phase"], "ejected");
+        assert_eq!(row["reason"], "queue.gate_failed");
+    }
+}

@@ -199,7 +199,7 @@ pub enum SessionCmd {
 /// `xqua session queue` subcommands.
 #[derive(Subcommand, Debug)]
 pub enum QueueCmd {
-    /// Enter a gated single-repo work session into its lane.
+    /// Enter a gated work session into its lane(s).
     Enter {
         /// Session id.
         id: String,
@@ -566,10 +566,10 @@ pub(crate) fn queue_step(
         let renewed = home.renew_lock_deadline(host.clock.mono_ns());
         let (mut step, helped_now) = Sessions::new(&renewed, host).queue_step(&drive, help)?;
         helped = helped_now.or(helped);
-        if let QueueStep::RunGates { head, gates } = step {
-            let failure = run_queue_gates(home, host, id, &gates, allow_auto_start)?;
+        if let QueueStep::RunGates { head, heads, gates } = step {
+            let failure = run_queue_gates(home, host, id, &heads, &gates, allow_auto_start)?;
             let renewed = home.renew_lock_deadline(host.clock.mono_ns());
-            step = Sessions::new(&renewed, host).queue_gated(&drive, &head, failure)?;
+            step = Sessions::new(&renewed, host).queue_gated(&drive, &head, &heads, failure)?;
         }
         let Some(wait_ns) = wait else {
             break step;
@@ -592,26 +592,50 @@ pub(crate) fn queue_step(
     queue_step_output(home, host, id, &step, helped.as_ref())
 }
 
-/// Run `gates` in order in the session worktree; the first non-zero exit is
-/// the failure handed to `queue_gated`.
+/// Run `gates` in declared order across active session worktrees in ascending
+/// `repo_id` order; the first non-zero exit is the failure handed to `queue_gated`.
 fn run_queue_gates(
     home: &Home,
     host: &Host<'_>,
     id: &SessionId,
+    heads: &[(String, String)],
     gates: &[String],
     allow_auto_start: bool,
 ) -> Result<Option<GateFailure>> {
     let record = session_record(home, host, id)?;
-    let worktree = record
-        .repos
-        .first()
-        .map(|repo| PathBuf::from(&repo.worktree))
-        .ok_or_else(|| {
-            Error::usage(
-                "queue.multi_repo_unsupported",
-                format!("session {id} has no repository"),
-            )
-        })?;
+    if record.repos.is_empty() {
+        return Err(Error::usage(
+            "queue.multi_repo_unsupported",
+            format!("session {id} has no repository"),
+        ));
+    }
+    let mut active_repos: Vec<&xqua_session::RepoRecord> = if heads.is_empty() {
+        record
+            .repos
+            .iter()
+            .filter(|repo| !record.landed_repos.contains(&repo.repo_id))
+            .collect()
+    } else {
+        let mut selected = Vec::with_capacity(heads.len());
+        for (repo_id, _) in heads {
+            if record.landed_repos.contains(repo_id) {
+                continue;
+            }
+            let repo = record
+                .repos
+                .iter()
+                .find(|repo| repo.repo_id == *repo_id)
+                .ok_or_else(|| {
+                    Error::invariant(
+                        "session.record_corrupt",
+                        format!("session {id} is missing repository {repo_id}"),
+                    )
+                })?;
+            selected.push(repo);
+        }
+        selected
+    };
+    active_repos.sort_by(|a, b| a.repo_id.cmp(&b.repo_id));
     let workspace = Workspaces::new(home, host).load(&record.workspace)?;
     for name in gates {
         let spec = workspace.gate(name).ok_or_else(|| {
@@ -621,14 +645,17 @@ fn run_queue_gates(
             )
         })?;
         let args = run::gate_run_args(id.as_str(), spec, false);
-        let renewed = home.renew_lock_deadline(host.clock.mono_ns());
-        let exit = run::run_in_with_daemon(&renewed, host, &args, &worktree, allow_auto_start)?
-            .exit_code();
-        if exit != 0 {
-            return Ok(Some(GateFailure {
-                gate: name.clone(),
-                exit,
-            }));
+        for repo in &active_repos {
+            let worktree = PathBuf::from(&repo.worktree);
+            let renewed = home.renew_lock_deadline(host.clock.mono_ns());
+            let exit = run::run_in_with_daemon(&renewed, host, &args, &worktree, allow_auto_start)?
+                .exit_code();
+            if exit != 0 {
+                return Ok(Some(GateFailure {
+                    gate: name.clone(),
+                    exit,
+                }));
+            }
         }
     }
     Ok(None)
@@ -733,8 +760,16 @@ fn step_json(step: &QueueStep) -> Map<String, Value> {
         QueueStep::Waiting { ahead, position } => {
             json!({"step": "waiting", "ahead": ahead.as_str(), "position": position})
         }
-        QueueStep::RunGates { head, gates } => {
-            json!({"step": "run_gates", "head": head, "gates": gates})
+        QueueStep::RunGates { head, heads, gates } => {
+            if heads.len() > 1 {
+                let heads_json: Vec<Value> = heads
+                    .iter()
+                    .map(|(repo_id, h)| json!({"repo_id": repo_id, "head": h}))
+                    .collect();
+                json!({"step": "run_gates", "head": head, "heads": heads_json, "gates": gates})
+            } else {
+                json!({"step": "run_gates", "head": head, "gates": gates})
+            }
         }
         QueueStep::AwaitingApproval { head } => json!({"step": "awaiting_approval", "head": head}),
         QueueStep::Ready { head, position } => {
@@ -802,6 +837,12 @@ fn queue_view_json(view: &QueueView) -> Value {
     map.insert("position".to_string(), json!(view.position));
     map.insert("stale".to_string(), json!(view.stale));
     insert_phase(&mut map, &entry.phase);
+    if let Some(group) = &entry.group {
+        map.insert(
+            "group".to_string(),
+            json!({"ticket": group.ticket, "repos": group.repos}),
+        );
+    }
     Value::Object(map)
 }
 

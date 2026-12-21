@@ -21,6 +21,12 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - CI: same-repo portable macOS and the `aarch64-apple-darwin` release build run on Blacksmith `blacksmith-6vcpu-macos-26`. Fork pull requests and any checkout that is not `InTacht/xqua` stay on GitHub-hosted `macos-26`. Ubuntu and Windows stay on GitHub-hosted runners. The required check name remains `macos-26 (portable)`.
 - `scripts/release.sh`: migrated `bump`, `tag`, and native macOS `build_cli` from `cargo` to `xqua` (`xqua lock --update --workspace --offline`, `xqua metadata --locked --offline --format-version 1`, and `xqua build --release -p xqua-cli --target`). The local macOS cross-target `cargo zigbuild` helper remains the narrowed ceiling.
 
+### Breaking Changes
+
+- **Impact**: Multi-repo merge queue entries add a `"group"` object inside `state/leases/<repo_id>.json` (`schema = 2`). `v0.8.0` enforces exact field sets in `entry_from_json` and fails closed with `lease.registry_corrupt` (exit `4`) when reading a registry containing a multi-repo entry. Single-repo queue registries and `HOME_VERSION = 2` are unchanged.
+- **Mitigation / Migration**: Run `xqua session queue leave <id>` on the new binary for all multi-repo entries (also clearing any `queue-multi.json` `pending`) before downgrading to `v0.8.0`.
+- **Rollback**: After draining multi-repo queue entries, run `xqua daemon stop && xqua upgrade --version 0.8.0`.
+
 ## [0.8.0] - 2026-12-17
 
 ### Added

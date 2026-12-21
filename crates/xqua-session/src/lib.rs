@@ -30,8 +30,9 @@ pub use model::{
     TestStats, effects_for, validate_slug,
 };
 pub use queue::{
-    GateFailure, HelpLand, MAX_EJECT_REASON_BYTES, MAX_INTENT_BYTES, MAX_QUEUE_PER_REPO,
-    MAX_SPECULATIVE_DEPTH, QueueDrive, QueueEntry, QueueFilter, QueuePhase, QueueStep, QueueView,
+    GateFailure, HelpLand, MAX_EJECT_REASON_BYTES, MAX_INTENT_BYTES, MAX_QUEUE_GROUP_REPOS,
+    MAX_QUEUE_PER_REPO, MAX_SPECULATIVE_DEPTH, QueueDrive, QueueEntry, QueueFilter, QueueGroup,
+    QueuePhase, QueueStep, QueueView,
 };
 pub use record::SessionFiles;
 pub use session::{NewSession, Recovery, RepoStatus, SessionStatus, SessionSummary, Sessions};

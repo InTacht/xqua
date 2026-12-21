@@ -665,6 +665,9 @@ impl Sessions<'_> {
         let id = SessionId::parse(record.id.clone())?;
         let mut check = LeaseCheck::new(changed_by_repo.len() > 1);
         for (repo_id, changed) in changed_by_repo {
+            if record.landed_repos.contains(repo_id) {
+                continue;
+            }
             let Some(registry) = self.read_registry(repo_id)? else {
                 continue;
             };
@@ -1268,6 +1271,19 @@ fn intent_to_json(intent: &LandingIntent) -> Value {
 fn check_registry(repo_id: &str, registry: &Registry) -> Result<()> {
     check_leases(repo_id, &registry.leases)?;
     check_queue(&registry.queue, registry.epoch).map_err(|why| corrupt(repo_id, why))?;
+    for entry in &registry.queue {
+        if let Some(group) = &entry.group
+            && group.repos.binary_search(&repo_id.to_string()).is_err()
+        {
+            return Err(corrupt(
+                repo_id,
+                format!(
+                    "queue group for {} does not contain {repo_id}",
+                    entry.session_id
+                ),
+            ));
+        }
+    }
     let mut sessions = BTreeSet::new();
     for intent in &registry.landing {
         if !sessions.insert(&intent.session_id) {
@@ -1390,7 +1406,10 @@ mod tests {
     };
     use crate::{
         model::{SessionId, SessionNamespace},
-        queue::{MAX_EJECT_REASON_BYTES, QueueEntry, QueuePhase},
+        queue::{
+            MAX_EJECT_REASON_BYTES, QueueEntry, QueueGroup, QueuePhase, parse_multi_state,
+            render_multi_state,
+        },
     };
 
     fn path(spelling: &str) -> LeasePath {
@@ -1542,6 +1561,7 @@ mod tests {
             pin: pin.into(),
             seq,
             phase,
+            group: None,
         };
         let mut registry = Registry {
             epoch: 9,
@@ -1581,6 +1601,10 @@ mod tests {
         let bytes = render_registry(&repo, &mut registry).expect("render");
         let text = String::from_utf8(bytes.clone()).expect("utf8");
         assert!(text.contains("\"schema\":2"));
+        assert!(
+            !text.contains("\"group\""),
+            "single-repo entries must omit group for v0.8.0 byte identity"
+        );
         let mut parsed = parse_registry(&bytes, &repo).expect("parse");
         assert_eq!(parsed.queue[0].seq, 3, "queue sorted by (pin, seq)");
         assert_eq!(parsed.landing[0].session_id, a, "landing sorted by session");
@@ -1643,5 +1667,155 @@ mod tests {
         assert_eq!(IntentPaths::of(&fine), IntentPaths::Listed(fine.clone()));
         assert!(IntentPaths::All.overlaps(&path("x.rs")));
         assert!(IntentPaths::Listed(fine).overlaps(&path("**")));
+    }
+
+    #[test]
+    fn registry_schema2_group_roundtrip_and_multi_state_validation() {
+        let repo_a = "1".repeat(32);
+        let repo_b = "2".repeat(32);
+        let repo_c = "3".repeat(32);
+        let s = SessionId::parse("a".repeat(32)).expect("id");
+        let make_entry = |group: Option<QueueGroup>| QueueEntry {
+            session_id: s.clone(),
+            slug: "s".into(),
+            namespace: SessionNamespace::default_ns(),
+            pin: "main".into(),
+            seq: 1,
+            phase: QueuePhase::Waiting,
+            group,
+        };
+
+        // Single-repo omits group completely.
+        let mut single = Registry {
+            epoch: 1,
+            queue: vec![make_entry(None)],
+            ..Registry::default()
+        };
+        let single_bytes = render_registry(&repo_a, &mut single).expect("render single");
+        let single_text = String::from_utf8(single_bytes).expect("utf8");
+        assert!(!single_text.contains("\"group\""));
+
+        // Valid multi-repo group roundtrips canonically.
+        let mut grouped = Registry {
+            epoch: 1,
+            queue: vec![make_entry(Some(QueueGroup {
+                ticket: 7,
+                repos: vec![repo_a.clone(), repo_b.clone()],
+            }))],
+            ..Registry::default()
+        };
+        let bytes = render_registry(&repo_a, &mut grouped).expect("render grouped");
+        let text = String::from_utf8(bytes.clone()).expect("utf8");
+        assert!(text.contains(&format!(
+            "\"group\":{{\"repos\":[\"{repo_a}\",\"{repo_b}\"],\"ticket\":7}}"
+        )));
+        let mut parsed = parse_registry(&bytes, &repo_a).expect("parse grouped");
+        assert_eq!(parsed.queue[0].group, grouped.queue[0].group);
+        assert_eq!(render_registry(&repo_a, &mut parsed).expect("again"), bytes);
+
+        // Wrong repo_id (not in group.repos) fails closed.
+        let err = parse_registry(&bytes, &repo_c).expect_err("repo_c not in group");
+        assert_eq!(err.code, "lease.registry_corrupt");
+        assert_eq!(err.exit, 4);
+
+        // Bad group shapes fail closed.
+        let bad_groups = [
+            // ticket == 0
+            text.replacen("\"ticket\":7", "\"ticket\":0", 1),
+            // extra field in group
+            text.replacen("\"ticket\":7", "\"extra\":1,\"ticket\":7", 1),
+            // 1-repo group
+            text.replacen(
+                &format!("[\"{repo_a}\",\"{repo_b}\"]"),
+                &format!("[\"{repo_a}\"]"),
+                1,
+            ),
+            // 17-repo group
+            {
+                let repos: Vec<String> = (0..17).map(|i| format!("{i:032x}")).collect();
+                let list = repos
+                    .iter()
+                    .map(|r| format!("\"{r}\""))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                text.replacen(
+                    &format!("[\"{repo_a}\",\"{repo_b}\"]"),
+                    &format!("[{list}]"),
+                    1,
+                )
+            },
+            // unsorted group
+            text.replacen(
+                &format!("[\"{repo_a}\",\"{repo_b}\"]"),
+                &format!("[\"{repo_b}\",\"{repo_a}\"]"),
+                1,
+            ),
+            // duplicate repo in group
+            text.replacen(
+                &format!("[\"{repo_a}\",\"{repo_b}\"]"),
+                &format!("[\"{repo_a}\",\"{repo_a}\"]"),
+                1,
+            ),
+            // non-hex32 repo
+            text.replacen(&repo_b, "nothex", 1),
+        ];
+        for bad in &bad_groups {
+            let err = parse_registry(bad.as_bytes(), &repo_a).expect_err(bad);
+            assert_eq!(err.code, "lease.registry_corrupt", "{bad}");
+            assert_eq!(err.exit, 4);
+        }
+
+        // queue-multi.json roundtrip and validation.
+        let idle = crate::queue::MultiQueueState {
+            schema: 1,
+            next_ticket: 3,
+            pending: None,
+        };
+        let idle_bytes = render_multi_state(&idle).expect("render idle");
+        assert_eq!(
+            String::from_utf8(idle_bytes.clone()).expect("utf8"),
+            "{\"next_ticket\":3,\"pending\":null,\"schema\":1}"
+        );
+        assert_eq!(parse_multi_state(&idle_bytes).expect("parse idle"), idle);
+
+        let pending = crate::queue::MultiQueueState {
+            schema: 1,
+            next_ticket: 4,
+            pending: Some(crate::queue::MultiEnterPending {
+                session: s,
+                ticket: 4,
+                repos: vec![repo_a.clone(), repo_b.clone()],
+                pins: vec!["main".into(), "dev".into()],
+            }),
+        };
+        let p_bytes = render_multi_state(&pending).expect("render pending");
+        let p_text = String::from_utf8(p_bytes.clone()).expect("utf8");
+        assert_eq!(parse_multi_state(&p_bytes).expect("parse pending"), pending);
+
+        let bad_multi = [
+            p_text.replacen("\"schema\":1", "\"schema\":2", 1),
+            p_text.replacen("\"ticket\":4", "\"ticket\":5", 1),
+            p_text.replacen("\"ticket\":4", "\"ticket\":0", 1),
+            p_text.replacen("\"pins\":[\"main\",\"dev\"]", "\"pins\":[\"main\"]", 1),
+            p_text.replacen("\"main\"", "\"commit:deadbeef\"", 1),
+            p_text.replacen(
+                &format!("[\"{repo_a}\",\"{repo_b}\"]"),
+                &format!("[\"{repo_b}\",\"{repo_a}\"]"),
+                1,
+            ),
+            p_text.replacen(
+                &format!("[\"{repo_a}\",\"{repo_b}\"]"),
+                &format!("[\"{repo_a}\"]"),
+                1,
+            ),
+            p_text.replacen("\"schema\":1", "\"extra\":true,\"schema\":1", 1),
+            p_text.replacen("\"ticket\":4", "\"extra\":1,\"ticket\":4", 1),
+            "{bad".to_string(),
+        ];
+        for bad in &bad_multi {
+            let err = parse_multi_state(bad.as_bytes()).expect_err(bad);
+            assert_eq!(err.code, "lease.registry_corrupt", "{bad}");
+            assert_eq!(err.exit, 4);
+        }
     }
 }

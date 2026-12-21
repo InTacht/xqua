@@ -15,8 +15,8 @@ use xqua_os::{Failpoints, Fault, Host};
 use xqua_record::{Actor, CommandSpec, EvidenceBody, EvidenceLog, RepoSubject, Subject};
 use xqua_session::{
     ApprovalOrigin, Effect, ForkRequest, GateEvidenceBody, GateFailure, HelpLand, LeaseClaim,
-    NewSession, Pending, QueueApprovals, QueueFilter, QueuePhase, QueueStep, SessionFiles,
-    SessionId, SessionRecord, SessionState, Sessions,
+    MAX_QUEUE_GROUP_REPOS, MAX_QUEUE_PER_REPO, NewSession, Pending, QueueApprovals, QueueFilter,
+    QueuePhase, QueueStep, SessionFiles, SessionId, SessionRecord, SessionState, Sessions,
 };
 use xqua_workspace::{GateSpec, Workspace, Workspaces};
 
@@ -227,8 +227,10 @@ fn phase_of(sessions: &Sessions<'_>, id: &str) -> QueuePhase {
 fn advance(sessions: &Sessions<'_>, id: &str, help: &HelpLand) -> QueueStep {
     let drive = sessions.queue_drive(id).expect("drive").expect("free");
     let (step, _) = sessions.queue_step(&drive, help).expect("step");
-    if let QueueStep::RunGates { head, .. } = &step {
-        sessions.queue_gated(&drive, head, None).expect("gated")
+    if let QueueStep::RunGates { head, heads, .. } = &step {
+        sessions
+            .queue_gated(&drive, head, heads, None)
+            .expect("gated")
     } else {
         step
     }
@@ -381,8 +383,9 @@ fn queue_enter_requires_gated_single_repo_branch_pin_idempotent_tombstone_requeu
     let multi = sessions.open(&multi.id).expect("open");
     commit_file(&multi, "file.txt", "m");
     sessions.gate(&multi.id).expect("gate multi");
-    let error = sessions.queue_enter(&multi.id).expect_err("two repos");
-    assert_eq!(error.code, "queue.multi_repo_unsupported");
+    let multi_view = sessions.queue_enter(&multi.id).expect("multi-repo enters");
+    assert!(multi_view.entry.group.is_some());
+    sessions.queue_leave(&multi.id).expect("leave multi");
 
     let pinned = fixture.dir.join("pinned-repo");
     init_repo(&pinned, "pinned");
@@ -676,11 +679,11 @@ fn queue_fresh_policy_parks_in_approval_until_rebased_subject_approved() {
     advance(&sessions, &a.id, &HelpLand::Off);
     let drive = sessions.queue_drive(&b.id).unwrap().unwrap();
     let (step, _) = sessions.queue_step(&drive, &HelpLand::Off).unwrap();
-    let QueueStep::RunGates { head, .. } = step else {
+    let QueueStep::RunGates { head, heads, .. } = step else {
         panic!("{step:?}");
     };
     seal_current(&fixture, &sessions.load(&b.id).unwrap());
-    let parked = sessions.queue_gated(&drive, &head, None).unwrap();
+    let parked = sessions.queue_gated(&drive, &head, &heads, None).unwrap();
     assert!(matches!(parked, QueueStep::AwaitingApproval { .. }));
     assert!(matches!(
         phase_of(&sessions, &b.id),
@@ -709,11 +712,11 @@ fn queue_carry_policy_carries_origin_approvals_refuses_after_s_path_edit() {
     advance(&sessions, &a.id, &HelpLand::Off);
     let drive = sessions.queue_drive(&b.id).unwrap().unwrap();
     let (step, _) = sessions.queue_step(&drive, &HelpLand::Off).unwrap();
-    let QueueStep::RunGates { head, .. } = step else {
+    let QueueStep::RunGates { head, heads, .. } = step else {
         panic!("{step:?}");
     };
     seal_current(&fixture, &sessions.load(&b.id).unwrap());
-    let carried = sessions.queue_gated(&drive, &head, None).unwrap();
+    let carried = sessions.queue_gated(&drive, &head, &heads, None).unwrap();
     assert!(
         matches!(carried, QueueStep::Ready { .. }),
         "origin approvals must carry, got {carried:?}"
@@ -1026,11 +1029,11 @@ fn queue_old_gate_evidence_never_satisfies_rebased_subject() {
     advance(&sessions, &a.id, &HelpLand::Off);
     let drive = sessions.queue_drive(&b.id).unwrap().unwrap();
     let (step, _) = sessions.queue_step(&drive, &HelpLand::Off).unwrap();
-    let QueueStep::RunGates { head, .. } = step else {
+    let QueueStep::RunGates { head, heads, .. } = step else {
         panic!("{step:?}");
     };
     let error = sessions
-        .queue_gated(&drive, &head, None)
+        .queue_gated(&drive, &head, &heads, None)
         .expect_err("old gate");
     assert_eq!(error.code, "record.gate_missing");
     assert_eq!(sessions.load(&b.id).unwrap().state, SessionState::Active);
@@ -1097,7 +1100,7 @@ fn queue_active_rebase_sets_origin_plain_land_hits_d4() {
     let drive = sessions.queue_drive(&b.id).unwrap().unwrap();
     let (step, helped) = sessions.queue_step(&drive, &HelpLand::Off).unwrap();
     assert!(helped.is_none());
-    let QueueStep::RunGates { head, .. } = step else {
+    let QueueStep::RunGates { head, heads, .. } = step else {
         panic!("{step:?}");
     };
     let after = sessions.load(&b.id).unwrap();
@@ -1109,7 +1112,7 @@ fn queue_active_rebase_sets_origin_plain_land_hits_d4() {
             tree: origin_tree,
         })
     );
-    sessions.queue_gated(&drive, &head, None).unwrap();
+    sessions.queue_gated(&drive, &head, &heads, None).unwrap();
     drop(drive);
     let tip = bare_tip(&fixture, &b);
     sessions.queue_leave(&b.id).unwrap();
@@ -1297,11 +1300,11 @@ fn queue_approval_row_gated_verifies_lock_free_recovery_row3_finishes_epilogue_d
     advance(&sessions, &a.id, &HelpLand::Off);
     let drive = sessions.queue_drive(&b.id).unwrap().unwrap();
     let (step, _) = sessions.queue_step(&drive, &HelpLand::Off).unwrap();
-    let QueueStep::RunGates { head, .. } = step else {
+    let QueueStep::RunGates { head, heads, .. } = step else {
         panic!("{step:?}");
     };
     seal_current(&fixture, &sessions.load(&b.id).unwrap());
-    let parked = sessions.queue_gated(&drive, &head, None).unwrap();
+    let parked = sessions.queue_gated(&drive, &head, &heads, None).unwrap();
     assert!(matches!(parked, QueueStep::AwaitingApproval { .. }));
     drop(drive);
     approve(&fixture, &sessions.load(&b.id).unwrap(), &workspace);
@@ -1376,13 +1379,14 @@ fn queue_gate_failure_ejects_and_keeps_session_active() {
     advance(&sessions, &a.id, &HelpLand::Off);
     let drive = sessions.queue_drive(&b.id).unwrap().unwrap();
     let (step, _) = sessions.queue_step(&drive, &HelpLand::Off).unwrap();
-    let QueueStep::RunGates { head, .. } = step else {
+    let QueueStep::RunGates { head, heads, .. } = step else {
         panic!("{step:?}");
     };
     let error = sessions
         .queue_gated(
             &drive,
             &head,
+            &heads,
             Some(GateFailure {
                 gate: "check".to_string(),
                 exit: 7,
@@ -1391,4 +1395,989 @@ fn queue_gate_failure_ejects_and_keeps_session_active() {
         .unwrap_err();
     assert_eq!(error.code, "queue.gate_failed");
     assert_eq!(sessions.load(&b.id).unwrap().state, SessionState::Active);
+}
+
+// ---------------------------------------------------------------------------
+// Multi-repo session merge queue tests (a) to (i)
+// ---------------------------------------------------------------------------
+
+fn setup_multi_ws(
+    fixture: &Fixture,
+    ws_name: &str,
+    repo_dirs: &[(&str, &Path)],
+    policy: Option<&str>,
+) -> Vec<String> {
+    let workspaces = Workspaces::new(&fixture.home, &fixture.host);
+    let ws = workspaces
+        .init(Some(&fixture.dir.join(ws_name)), Some(ws_name))
+        .expect("init ws");
+    if policy.is_some() {
+        fs::write(ws.root.join("xqua.toml"), toml_for(ws_name, policy)).expect("toml");
+    }
+    let mut ids = Vec::new();
+    for (label, path) in repo_dirs {
+        let _ = label;
+        workspaces
+            .add_member(ws_name, path.to_str().unwrap(), Some("main"))
+            .expect("add member");
+    }
+    let loaded = workspaces.load(ws_name).expect("load ws");
+    for member in &loaded.members {
+        ids.push(member.repo.clone());
+    }
+    ids.sort();
+    ids
+}
+
+fn commit_in_repo(wt: &Path, file: &str, body: &str) -> String {
+    let full = wt.join(file);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).expect("parent");
+    }
+    fs::write(full, body).expect("write");
+    git_ok(wt, &["add", "--", file]);
+    git_ok(wt, &["commit", "-m", file]);
+    git_ok(wt, &["rev-parse", "HEAD"])
+}
+
+fn bare_tip_by_id(fixture: &Fixture, repo_id: &str) -> String {
+    let id = RepoId::parse(repo_id.to_string()).expect("repo id");
+    let bare = Git::new(&fixture.home, &fixture.host).bare_path(&id);
+    git_ok(
+        &fixture.dir,
+        &[
+            "--git-dir",
+            bare.to_str().unwrap(),
+            "rev-parse",
+            "refs/heads/main",
+        ],
+    )
+}
+
+fn repo_wt<'a>(record: &'a SessionRecord, repo_id: &str) -> &'a Path {
+    Path::new(
+        &record
+            .repos
+            .iter()
+            .find(|r| r.repo_id == repo_id)
+            .expect("repo")
+            .worktree,
+    )
+}
+
+fn seal_all_current(fixture: &Fixture, record: &SessionRecord) {
+    let workspace = Workspaces::new(&fixture.home, &fixture.host)
+        .load(&record.workspace)
+        .expect("workspace");
+    let Some(gate) = workspace.gate("check") else {
+        return;
+    };
+    for repo in &record.repos {
+        let wt = Path::new(&repo.worktree);
+        let commit = git_ok(wt, &["rev-parse", "HEAD"]);
+        let tree = git_ok(wt, &["rev-parse", "HEAD^{tree}"]);
+        seal_gate(fixture, &record.id, &repo.repo_id, &commit, &tree, gate);
+    }
+}
+
+fn approve_all(fixture: &Fixture, record: &SessionRecord, workspace: &Workspace) {
+    let gate = workspace.gate("check").expect("gate spec");
+    for repo in &record.repos {
+        let wt = Path::new(&repo.worktree);
+        let commit = git_ok(wt, &["rev-parse", "HEAD"]);
+        let tree = git_ok(wt, &["rev-parse", "HEAD^{tree}"]);
+        let gate_id = seal_gate(fixture, &record.id, &repo.repo_id, &commit, &tree, gate);
+        let evidence = EvidenceBody {
+            v: 1,
+            kind: "approval".to_string(),
+            actor: actor("reviewer"),
+            subject: Subject {
+                session: record.id.clone(),
+                repos: vec![RepoSubject {
+                    repo_id: repo.repo_id.clone(),
+                    commit,
+                    tree,
+                }],
+            },
+            command: CommandSpec {
+                tool: "xqua".to_string(),
+                argv: vec!["xqua".to_string()],
+                cwd: "/".to_string(),
+            },
+            inputs: json!({}),
+            outputs: json!({}),
+            exit: 0,
+            started_at: 1,
+            ended_at: 2,
+            body: json!({"gate": gate_id}),
+            proof: None,
+        };
+        EvidenceLog::new(&fixture.home, &fixture.host)
+            .append(evidence)
+            .expect("approval");
+    }
+}
+
+fn prepare_multi(
+    fixture: &Fixture,
+    ws: &str,
+    slug: &str,
+    edits: &[(&str, &str, &str)],
+    with_approval: bool,
+) -> SessionRecord {
+    let sessions = fixture.sessions();
+    let rec = create_in(fixture, ws, slug);
+    let rec = sessions.open(&rec.id).expect("open");
+    for (repo_id, file, body) in edits {
+        commit_in_repo(repo_wt(&rec, repo_id), file, body);
+    }
+    if with_approval {
+        let loaded = Workspaces::new(&fixture.home, &fixture.host)
+            .load(ws)
+            .expect("ws");
+        approve_all(fixture, &rec, &loaded);
+    }
+    sessions.gate(&rec.id).expect("gate")
+}
+
+fn views_of(sessions: &Sessions<'_>, id: &str) -> Vec<xqua_session::QueueView> {
+    let sid = SessionId::parse(id.to_string()).expect("sid");
+    sessions
+        .queue_ls(&QueueFilter {
+            session: Some(sid),
+            ..QueueFilter::default()
+        })
+        .expect("ls")
+}
+
+fn create_subset_session(
+    fixture: &Fixture,
+    ws: &str,
+    slug: &str,
+    repo_ids: &[String],
+) -> SessionRecord {
+    let git = Git::new(&fixture.home, &fixture.host);
+    let mut labels = Vec::with_capacity(repo_ids.len());
+    for rid in repo_ids {
+        let meta = git
+            .open_meta(&RepoId::parse(rid.clone()).expect("repo id"))
+            .expect("meta");
+        let source_val = meta
+            .primary_source
+            .as_ref()
+            .and_then(|sid| meta.sources.iter().find(|s| &s.source_id == sid))
+            .map(|s| s.value.as_str())
+            .expect("primary source");
+        let label = source_val
+            .rsplit(['/', '\\'])
+            .next()
+            .expect("label")
+            .to_ascii_lowercase();
+        labels.push(label);
+    }
+    let mut req = NewSession::work(slug);
+    req.workspace = Some(ws.to_string());
+    req.repos = labels;
+    fixture.sessions().create(&req).expect("create subset")
+}
+
+#[test]
+fn multi_repo_enter_enrolls_all_lanes_caps_at_16_checks_full_and_branch_pin_zero_repo_refused() {
+    let fixture = Fixture::new("mq-a");
+    let dir_a = fixture.dir.join("repo-a");
+    let dir_b = fixture.dir.join("repo-b");
+    init_repo(&dir_a, "a");
+    init_repo(&dir_b, "b");
+    let ids = setup_multi_ws(&fixture, "m", &[("a", &dir_a), ("b", &dir_b)], None);
+    let sessions = fixture.sessions();
+
+    // Single-repo enter omits group and never creates queue-multi.{json,lock}.
+    let dir_s = fixture.dir.join("repo-s");
+    init_repo(&dir_s, "s");
+    let s_ids = setup_multi_ws(&fixture, "s", &[("s", &dir_s)], None);
+    let single = prepare_multi(
+        &fixture,
+        "s",
+        "single",
+        &[(&s_ids[0], "s.txt", "1\n")],
+        false,
+    );
+    let s_view = sessions.queue_enter(&single.id).expect("single enter");
+    assert!(s_view.entry.group.is_none());
+    let multi_json = fixture.home.path("state/leases/queue-multi.json");
+    let multi_lock = fixture.home.path("state/leases/queue-multi.lock");
+    assert!(
+        !multi_json.exists(),
+        "single-repo must not create queue-multi.json"
+    );
+    assert!(
+        !multi_lock.exists(),
+        "single-repo must not create queue-multi.lock"
+    );
+    let reg_text = fs::read_to_string(fixture.home.path(format!("state/leases/{}.json", s_ids[0])))
+        .expect("read single reg");
+    assert!(!reg_text.contains("\"group\""));
+
+    // Zero-repo session refused with queue.multi_repo_unsupported.
+    let mut zero = create_in(&fixture, "s", "zero");
+    zero = sessions.open(&zero.id).expect("open");
+    zero = sessions.gate(&zero.id).expect("gate");
+    zero.repos.clear();
+    fixture.files().write(&zero).expect("write zero");
+    let err = sessions.queue_enter(&zero.id).expect_err("zero repos");
+    assert_eq!(err.code, "queue.multi_repo_unsupported");
+    assert_eq!(err.exit, 1);
+
+    // 17-repo session refused with queue.group_too_large (zero writes).
+    let mut seventeen_repos = Vec::new();
+    let mut seventeen_dirs = Vec::new();
+    for i in 0..=MAX_QUEUE_GROUP_REPOS {
+        let p = fixture.dir.join(format!("cap-{i}"));
+        init_repo(&p, &format!("cap-{i}"));
+        seventeen_dirs.push((format!("r{i}"), p));
+    }
+    let borrowed: Vec<(&str, &Path)> = seventeen_dirs
+        .iter()
+        .map(|(n, p)| (n.as_str(), p.as_path()))
+        .collect();
+    let cap_ids = setup_multi_ws(&fixture, "cap", &borrowed, None);
+    let mut cap_rec = create_in(&fixture, "cap", "cap17");
+    cap_rec = sessions.open(&cap_rec.id).expect("open");
+    cap_rec = sessions.gate(&cap_rec.id).expect("gate");
+    let err = sessions.queue_enter(&cap_rec.id).expect_err("17 repos");
+    assert_eq!(err.code, "queue.group_too_large");
+    assert_eq!(err.exit, 1);
+    for rid in &cap_ids {
+        assert!(
+            !fixture
+                .home
+                .path(format!("state/leases/{rid}.json"))
+                .exists()
+        );
+    }
+    seventeen_repos.extend(cap_ids);
+    let _ = seventeen_repos;
+
+    // Multi-repo enter enrolls both lanes with ascending group.repos and ticket = 1.
+    let m = prepare_multi(
+        &fixture,
+        "m",
+        "multi1",
+        &[(&ids[0], "a.txt", "1\n"), (&ids[1], "b.txt", "1\n")],
+        false,
+    );
+    let v0 = sessions.queue_enter(&m.id).expect("enter multi");
+    let again = sessions.queue_enter(&m.id).expect("idempotent enter");
+    assert_eq!(v0.entry.group, again.entry.group);
+    let g = v0.entry.group.expect("group");
+    assert_eq!(g.ticket, 1);
+    assert_eq!(g.repos, ids);
+    let vs = views_of(&sessions, &m.id);
+    assert_eq!(vs.len(), 2);
+    assert_eq!(vs[0].entry.group, Some(g.clone()));
+    assert_eq!(vs[1].entry.group, Some(g));
+
+    // Commit pin in one member refuses with land.pin_not_branch (zero writes).
+    let dir_p1 = fixture.dir.join("pin-1");
+    let dir_p2 = fixture.dir.join("pin-2");
+    init_repo(&dir_p1, "p1");
+    init_repo(&dir_p2, "p2");
+    let oid2 = git_ok(&dir_p2, &["rev-parse", "HEAD"]);
+    let workspaces = Workspaces::new(&fixture.home, &fixture.host);
+    workspaces
+        .init(Some(&fixture.dir.join("mpin")), Some("mpin"))
+        .expect("init");
+    workspaces
+        .add_member("mpin", dir_p1.to_str().unwrap(), Some("main"))
+        .expect("p1");
+    workspaces
+        .add_member(
+            "mpin",
+            dir_p2.to_str().unwrap(),
+            Some(&format!("commit:{oid2}")),
+        )
+        .expect("p2");
+    let p_rec = create_in(&fixture, "mpin", "pinned-m");
+    let p_rec = sessions.open(&p_rec.id).expect("open");
+    let p_rec = sessions.gate(&p_rec.id).expect("gate");
+    let err = sessions.queue_enter(&p_rec.id).expect_err("commit pin");
+    assert_eq!(err.code, "land.pin_not_branch");
+    assert_eq!(err.exit, 4);
+
+    // Full check across every lane before any write: fill lane B to MAX_QUEUE_PER_REPO.
+    let dir_full_a = fixture.dir.join("full-a");
+    let dir_full_b = fixture.dir.join("full-b");
+    init_repo(&dir_full_a, "fa");
+    init_repo(&dir_full_b, "fb");
+    let full_ids = setup_multi_ws(
+        &fixture,
+        "full",
+        &[("fa", &dir_full_a), ("fb", &dir_full_b)],
+        None,
+    );
+    for i in 0..MAX_QUEUE_PER_REPO {
+        let s = create_subset_session(
+            &fixture,
+            "full",
+            &format!("f{i}"),
+            std::slice::from_ref(&full_ids[1]),
+        );
+        let s = sessions.open(&s.id).expect("open");
+        let s = sessions.gate(&s.id).expect("gate");
+        sessions.queue_enter(&s.id).expect("fill b");
+    }
+    let blocked = prepare_multi(
+        &fixture,
+        "full",
+        "blocked",
+        &[
+            (&full_ids[0], "a.txt", "1\n"),
+            (&full_ids[1], "b.txt", "1\n"),
+        ],
+        false,
+    );
+    let err = sessions.queue_enter(&blocked.id).expect_err("lane b full");
+    assert_eq!(err.code, "queue.full");
+    assert_eq!(err.exit, 2);
+    assert!(
+        !fixture
+            .home
+            .path(format!("state/leases/{}.json", full_ids[0]))
+            .exists(),
+        "lane A must not be written when lane B is full"
+    );
+}
+
+#[test]
+fn multi_repo_ticket_order_consistent_across_shared_lanes_and_no_deadlock() {
+    let fixture = Fixture::new("mq-b");
+    let da = fixture.dir.join("a");
+    let db = fixture.dir.join("b");
+    let dc = fixture.dir.join("c");
+    init_repo(&da, "a");
+    init_repo(&db, "b");
+    init_repo(&dc, "c");
+    let ids = setup_multi_ws(&fixture, "w", &[("a", &da), ("b", &db), ("c", &dc)], None);
+    let sessions = fixture.sessions();
+
+    let m1 = create_subset_session(&fixture, "w", "m1", &[ids[0].clone(), ids[1].clone()]);
+    let m1 = sessions.open(&m1.id).unwrap();
+    commit_in_repo(repo_wt(&m1, &ids[0]), "m1a.txt", "1\n");
+    commit_in_repo(repo_wt(&m1, &ids[1]), "m1b.txt", "1\n");
+    let m1 = sessions.gate(&m1.id).unwrap();
+
+    let s_mid = create_subset_session(&fixture, "w", "smid", std::slice::from_ref(&ids[1]));
+    let s_mid = sessions.open(&s_mid.id).unwrap();
+    commit_in_repo(repo_wt(&s_mid, &ids[1]), "smid.txt", "1\n");
+    let s_mid = sessions.gate(&s_mid.id).unwrap();
+
+    let m2 = create_subset_session(&fixture, "w", "m2", &[ids[1].clone(), ids[2].clone()]);
+    let m2 = sessions.open(&m2.id).unwrap();
+    commit_in_repo(repo_wt(&m2, &ids[1]), "m2b.txt", "1\n");
+    commit_in_repo(repo_wt(&m2, &ids[2]), "m2c.txt", "1\n");
+    let m2 = sessions.gate(&m2.id).unwrap();
+
+    let v1 = sessions.queue_enter(&m1.id).unwrap();
+    sessions.queue_enter(&s_mid.id).unwrap();
+    let v2 = sessions.queue_enter(&m2.id).unwrap();
+    let t1 = v1.entry.group.unwrap().ticket;
+    let t2 = v2.entry.group.unwrap().ticket;
+    assert!(t1 < t2);
+
+    // In shared lane B, seq(m1) < seq(s_mid) < seq(m2).
+    let lane_b = sessions
+        .queue_ls(&QueueFilter {
+            repo_id: Some(ids[1].clone()),
+            ..QueueFilter::default()
+        })
+        .unwrap();
+    let seq_of = |sid: &str| {
+        lane_b
+            .iter()
+            .find(|v| v.entry.session_id.as_str() == sid)
+            .unwrap()
+            .entry
+            .seq
+    };
+    assert!(seq_of(&m1.id) < seq_of(&s_mid.id));
+    assert!(seq_of(&s_mid.id) < seq_of(&m2.id));
+
+    // Bounded step loop lands all three with zero deadlock.
+    let mut landed = BTreeSet::new();
+    for _ in 0..20 {
+        for rec in [&m1, &s_mid, &m2] {
+            if landed.contains(&rec.id) {
+                continue;
+            }
+            if sessions.load(&rec.id).unwrap().state == SessionState::Landed {
+                landed.insert(rec.id.clone());
+                continue;
+            }
+            let drive = sessions.queue_drive(&rec.id).unwrap().unwrap();
+            let (step, helped) = sessions.queue_step(&drive, &HelpLand::Any).unwrap();
+            if let Some(h) = helped {
+                landed.insert(h.as_str().to_string());
+            }
+            let final_step = match step {
+                QueueStep::RunGates { head, heads, .. } => {
+                    seal_all_current(&fixture, &sessions.load(&rec.id).unwrap());
+                    sessions.queue_gated(&drive, &head, &heads, None).unwrap()
+                }
+                other => other,
+            };
+            if matches!(final_step, QueueStep::Landed { .. }) {
+                landed.insert(rec.id.clone());
+            }
+        }
+        if landed.len() == 3 {
+            break;
+        }
+    }
+    assert_eq!(landed.len(), 3, "all three sessions must land");
+}
+
+#[test]
+fn multi_repo_crash_enter_multi_1_repairs_roll_forward_when_gated_roll_back_otherwise() {
+    let fixture = Fixture::new("mq-c");
+    let da = fixture.dir.join("a");
+    let db = fixture.dir.join("b");
+    init_repo(&da, "a");
+    init_repo(&db, "b");
+    let ids = setup_multi_ws(&fixture, "w", &[("a", &da), ("b", &db)], None);
+
+    let faults: &'static CrashAt = Box::leak(Box::new(CrashAt::default()));
+    let host = Host {
+        fs: &REAL_FS,
+        clock: &REAL_CLOCK,
+        fp: faults,
+    };
+    let sessions = Sessions::new(&fixture.home, &host);
+
+    // Case 1: crash at session.queue.enter.multi.1 while Gated -> rolls forward (creates missing B registry).
+    let m1 = prepare_multi(
+        &fixture,
+        "w",
+        "c1",
+        &[(&ids[0], "a1.txt", "1\n"), (&ids[1], "b1.txt", "1\n")],
+        false,
+    );
+    faults.arm("session.queue.enter.multi.1");
+    let err = sessions.queue_enter(&m1.id).expect_err("crash multi.1");
+    assert_eq!(err.code, "os.failpoint_crash");
+    assert_eq!(views_of(&sessions, &m1.id).len(), 1, "only lane A written");
+    assert!(
+        !fixture
+            .home
+            .path(format!("state/leases/{}.json", ids[1]))
+            .exists()
+    );
+    // Next queue_step repairs pending by rolling forward into lane B.
+    let drive = sessions.queue_drive(&m1.id).unwrap().unwrap();
+    let (step, _) = sessions.queue_step(&drive, &HelpLand::Off).unwrap();
+    assert!(matches!(step, QueueStep::Ready { .. }), "{step:?}");
+    assert_eq!(
+        views_of(&sessions, &m1.id).len(),
+        2,
+        "rolled forward to both lanes"
+    );
+    drop(drive);
+    sessions.queue_leave(&m1.id).unwrap();
+
+    // Case 2: crash at session.queue.enter.multi.1, then session leaves Gated -> rolls back.
+    let m2 = prepare_multi(
+        &fixture,
+        "w",
+        "c2",
+        &[(&ids[0], "a2.txt", "1\n"), (&ids[1], "b2.txt", "1\n")],
+        false,
+    );
+    faults.arm("session.queue.enter.multi.1");
+    let err = sessions.queue_enter(&m2.id).expect_err("crash multi.1");
+    assert_eq!(err.code, "os.failpoint_crash");
+    let mut moved_rec = sessions.load(&m2.id).unwrap();
+    moved_rec.state = SessionState::Active;
+    fixture.files().write(&moved_rec).unwrap();
+    let err = {
+        let drive = sessions.queue_drive(&m2.id).unwrap().unwrap();
+        sessions.queue_step(&drive, &HelpLand::Off).unwrap_err()
+    };
+    assert_eq!(err.code, "queue.not_enqueued");
+    assert!(
+        views_of(&sessions, &m2.id).is_empty(),
+        "rolled back all partial lanes"
+    );
+
+    // Case 3: crash at multi.1, then racing single-repo fills lane B -> roll-forward switches to roll-back.
+    let m3 = prepare_multi(
+        &fixture,
+        "w",
+        "c3",
+        &[(&ids[0], "a3.txt", "1\n"), (&ids[1], "b3.txt", "1\n")],
+        false,
+    );
+    faults.arm("session.queue.enter.multi.1");
+    let err = sessions.queue_enter(&m3.id).expect_err("crash multi.1");
+    assert_eq!(err.code, "os.failpoint_crash");
+    for i in 0..MAX_QUEUE_PER_REPO {
+        let s = create_subset_session(
+            &fixture,
+            "w",
+            &format!("r{i}"),
+            std::slice::from_ref(&ids[1]),
+        );
+        let s = sessions.open(&s.id).unwrap();
+        let s = sessions.gate(&s.id).unwrap();
+        sessions.queue_enter(&s.id).unwrap();
+    }
+    let err = {
+        let drive = sessions.queue_drive(&m3.id).unwrap().unwrap();
+        sessions.queue_step(&drive, &HelpLand::Off).unwrap_err()
+    };
+    assert_eq!(err.code, "queue.not_enqueued");
+    assert!(
+        views_of(&sessions, &m3.id).is_empty(),
+        "lane A entry must be rolled back when lane B filled concurrently"
+    );
+}
+
+#[test]
+fn multi_repo_no_speculation_waits_for_position_zero_reports_first_blocking_lane() {
+    let fixture = Fixture::new("mq-d");
+    let da = fixture.dir.join("a");
+    let db = fixture.dir.join("b");
+    init_repo(&da, "a");
+    init_repo(&db, "b");
+    let ids = setup_multi_ws(&fixture, "w", &[("a", &da), ("b", &db)], None);
+    let sessions = fixture.sessions();
+
+    // Put a single-repo blocker at position 0 in lane B only.
+    let blocker = create_subset_session(&fixture, "w", "blk", std::slice::from_ref(&ids[1]));
+    let blocker = sessions.open(&blocker.id).unwrap();
+    commit_in_repo(repo_wt(&blocker, &ids[1]), "blk.txt", "1\n");
+    let blocker = sessions.gate(&blocker.id).unwrap();
+    sessions.queue_enter(&blocker.id).unwrap();
+    let _ = advance(&sessions, &blocker.id, &HelpLand::Off);
+
+    // Group is position 0 in lane A, position 1 in lane B.
+    let m = prepare_multi(
+        &fixture,
+        "w",
+        "mwait",
+        &[(&ids[0], "a.txt", "1\n"), (&ids[1], "b.txt", "1\n")],
+        false,
+    );
+    sessions.queue_enter(&m.id).unwrap();
+    let drive = sessions.queue_drive(&m.id).unwrap().unwrap();
+    let (step, _) = sessions.queue_step(&drive, &HelpLand::Off).unwrap();
+    assert_eq!(
+        step,
+        QueueStep::Waiting {
+            ahead: SessionId::parse(blocker.id.clone()).unwrap(),
+            position: 1,
+        }
+    );
+}
+
+#[test]
+fn multi_repo_overlap_in_one_repo_ejects_whole_group_worktrees_untouched() {
+    let fixture = Fixture::new("mq-e");
+    let da = fixture.dir.join("a");
+    let db = fixture.dir.join("b");
+    init_repo(&da, "a");
+    init_repo(&db, "b");
+    let ids = setup_multi_ws(&fixture, "w", &[("a", &da), ("b", &db)], None);
+    let sessions = fixture.sessions();
+
+    let first = create_subset_session(&fixture, "w", "first", std::slice::from_ref(&ids[1]));
+    let first = sessions.open(&first.id).unwrap();
+    commit_in_repo(repo_wt(&first, &ids[1]), "shared.txt", "first\n");
+    let first = sessions.gate(&first.id).unwrap();
+    sessions.queue_enter(&first.id).unwrap();
+
+    let m = prepare_multi(
+        &fixture,
+        "w",
+        "m-ov",
+        &[
+            (&ids[0], "clean.txt", "1\n"),
+            (&ids[1], "SHARED.TXT", "m\n"),
+        ],
+        false,
+    );
+    let head_a_before = git_ok(repo_wt(&m, &ids[0]), &["rev-parse", "HEAD"]);
+    let head_b_before = git_ok(repo_wt(&m, &ids[1]), &["rev-parse", "HEAD"]);
+    sessions.queue_enter(&m.id).unwrap();
+    land_queued(&sessions, &first.id);
+
+    let err = {
+        let drive = sessions.queue_drive(&m.id).unwrap().unwrap();
+        sessions.queue_step(&drive, &HelpLand::Off).unwrap_err()
+    };
+    assert_eq!(err.code, "queue.overlap");
+    assert_eq!(
+        git_ok(repo_wt(&m, &ids[0]), &["rev-parse", "HEAD"]),
+        head_a_before
+    );
+    assert_eq!(
+        git_ok(repo_wt(&m, &ids[1]), &["rev-parse", "HEAD"]),
+        head_b_before
+    );
+    let vs = views_of(&sessions, &m.id);
+    assert_eq!(vs.len(), 2);
+    assert!(matches!(vs[0].entry.phase, QueuePhase::Ejected { .. }));
+    assert!(matches!(vs[1].entry.phase, QueuePhase::Ejected { .. }));
+}
+
+#[test]
+fn multi_repo_rebase_gates_all_repos_and_carry_or_fresh_approvals() {
+    // Part 1: fresh policy waits for approvals after rebase; validates heads arg.
+    let fixture = Fixture::new("mq-f-fresh");
+    let da = fixture.dir.join("a");
+    let db = fixture.dir.join("b");
+    init_repo(&da, "a");
+    init_repo(&db, "b");
+    let ids = setup_multi_ws(&fixture, "w", &[("a", &da), ("b", &db)], Some("fresh"));
+    let sessions = fixture.sessions();
+    let workspace = Workspaces::new(&fixture.home, &fixture.host)
+        .load("w")
+        .unwrap();
+
+    let up = prepare_multi(
+        &fixture,
+        "w",
+        "up",
+        &[(&ids[0], "ua.txt", "1\n"), (&ids[1], "ub.txt", "1\n")],
+        true,
+    );
+    let m = prepare_multi(
+        &fixture,
+        "w",
+        "m",
+        &[(&ids[0], "ma.txt", "1\n"), (&ids[1], "mb.txt", "1\n")],
+        true,
+    );
+    sessions.queue_enter(&up.id).unwrap();
+    sessions.queue_enter(&m.id).unwrap();
+    land_queued(&sessions, &up.id);
+
+    let drive = sessions.queue_drive(&m.id).unwrap().unwrap();
+    let (step, _) = sessions.queue_step(&drive, &HelpLand::Off).unwrap();
+    let QueueStep::RunGates { head, heads, .. } = step else {
+        panic!("expected RunGates, got {step:?}");
+    };
+    assert_eq!(heads.len(), 2);
+    assert_eq!(heads[0].0, ids[0]);
+    assert_eq!(heads[1].0, ids[1]);
+    // Malformed heads rejected with queue.bad_arg (exit 1).
+    let err = sessions
+        .queue_gated(&drive, &head, &heads[..1], None)
+        .expect_err("missing repo head");
+    assert_eq!(err.code, "queue.bad_arg");
+    assert_eq!(err.exit, 1);
+
+    seal_all_current(&fixture, &sessions.load(&m.id).unwrap());
+    let parked = sessions.queue_gated(&drive, &head, &heads, None).unwrap();
+    assert!(matches!(parked, QueueStep::AwaitingApproval { .. }));
+    drop(drive);
+    approve_all(&fixture, &sessions.load(&m.id).unwrap(), &workspace);
+    let ready = advance(&sessions, &m.id, &HelpLand::Off);
+    assert!(matches!(ready, QueueStep::Ready { .. }));
+    assert!(matches!(
+        advance(&sessions, &m.id, &HelpLand::Off),
+        QueueStep::Landed { .. }
+    ));
+
+    // Part 2: recover_rebase with onto != tip_r returns Retry without premature Gating.
+    let fixture_r = Fixture::new("mq-f-rec");
+    let ra = fixture_r.dir.join("a");
+    let rb = fixture_r.dir.join("b");
+    init_repo(&ra, "a");
+    init_repo(&rb, "b");
+    let rids = setup_multi_ws(
+        &fixture_r,
+        "w",
+        &[("a", &ra), ("b", &rb)],
+        Some("carry-disjoint"),
+    );
+    let faults: &'static CrashAt = Box::leak(Box::new(CrashAt::default()));
+    let host_r = Host {
+        fs: &REAL_FS,
+        clock: &REAL_CLOCK,
+        fp: faults,
+    };
+    let rs = Sessions::new(&fixture_r.home, &host_r);
+    let u1 = prepare_multi(
+        &fixture_r,
+        "w",
+        "u1",
+        &[(&rids[0], "u1a.txt", "1\n"), (&rids[1], "u1b.txt", "1\n")],
+        true,
+    );
+    let u2 = create_subset_session(&fixture_r, "w", "u2", std::slice::from_ref(&rids[0]));
+    let u2 = rs.open(&u2.id).unwrap();
+    commit_in_repo(repo_wt(&u2, &rids[0]), "u2a.txt", "1\n");
+    let ws_r = Workspaces::new(&fixture_r.home, &fixture_r.host)
+        .load("w")
+        .unwrap();
+    approve_all(&fixture_r, &u2, &ws_r);
+    let u2 = rs.gate(&u2.id).unwrap();
+    let mc = prepare_multi(
+        &fixture_r,
+        "w",
+        "mc",
+        &[(&rids[0], "mca.txt", "1\n"), (&rids[1], "mcb.txt", "1\n")],
+        true,
+    );
+    rs.queue_enter(&u1.id).unwrap();
+    rs.queue_enter(&mc.id).unwrap();
+    land_queued(&rs, &u1.id);
+    faults.arm("session.queue.rebase.1");
+    {
+        let drive = rs.queue_drive(&mc.id).unwrap().unwrap();
+        assert_eq!(
+            rs.queue_step(&drive, &HelpLand::Off).unwrap_err().code,
+            "os.failpoint_crash"
+        );
+    }
+    // Advance bare refs/heads/main on repo A past Rebasing.onto so onto != tip_r.
+    let u2_wt = repo_wt(&u2, &rids[0]);
+    let tip_after_u1 = bare_tip_by_id(&fixture_r, &rids[0]);
+    git_ok(u2_wt, &["rebase", &tip_after_u1]);
+    let u2_new_head = git_ok(u2_wt, &["rev-parse", "HEAD"]);
+    let bare_a = Git::new(&fixture_r.home, &fixture_r.host)
+        .bare_path(&RepoId::parse(rids[0].clone()).unwrap());
+    git_ok(
+        &fixture_r.dir,
+        &[
+            "--git-dir",
+            bare_a.to_str().unwrap(),
+            "update-ref",
+            "refs/heads/main",
+            &u2_new_head,
+            &tip_after_u1,
+        ],
+    );
+    let drive = rs.queue_drive(&mc.id).unwrap().unwrap();
+    let (retry, _) = rs.queue_step(&drive, &HelpLand::Off).unwrap();
+    assert_eq!(retry, QueueStep::Retry);
+    // Next step rebases onto new tip_A and carry-disjoint goes straight to Ready.
+    let (step, _) = rs.queue_step(&drive, &HelpLand::Off).unwrap();
+    let QueueStep::RunGates { head, heads, .. } = step else {
+        panic!("expected RunGates, got {step:?}");
+    };
+    seal_all_current(&fixture_r, &rs.load(&mc.id).unwrap());
+    let carried = rs.queue_gated(&drive, &head, &heads, None).unwrap();
+    assert!(matches!(carried, QueueStep::Ready { .. }), "{carried:?}");
+}
+
+#[test]
+fn multi_repo_inconsistent_sibling_missing_or_ejected_ejects_group() {
+    let fixture = Fixture::new("mq-g");
+    let da = fixture.dir.join("a");
+    let db = fixture.dir.join("b");
+    init_repo(&da, "a");
+    init_repo(&db, "b");
+    let ids = setup_multi_ws(&fixture, "w", &[("a", &da), ("b", &db)], None);
+    let sessions = fixture.sessions();
+
+    // Case 1: sibling missing in lane B -> ejects remaining lane A with queue.group_inconsistent.
+    let m1 = prepare_multi(
+        &fixture,
+        "w",
+        "g1",
+        &[(&ids[0], "a.txt", "1\n"), (&ids[1], "b.txt", "1\n")],
+        false,
+    );
+    sessions.queue_enter(&m1.id).unwrap();
+    let path_b = fixture.home.path(format!("state/leases/{}.json", ids[1]));
+    fs::remove_file(&path_b).unwrap();
+    let err = {
+        let drive = sessions.queue_drive(&m1.id).unwrap().unwrap();
+        sessions.queue_step(&drive, &HelpLand::Off).unwrap_err()
+    };
+    assert_eq!(err.code, "queue.group_inconsistent");
+    let vs = views_of(&sessions, &m1.id);
+    assert_eq!(vs.len(), 1);
+    assert!(matches!(
+        &vs[0].entry.phase,
+        QueuePhase::Ejected { reason } if reason == "queue.group_inconsistent"
+    ));
+
+    // Case 2: sibling ejected in lane B -> ejects lane A with queue.group_inconsistent.
+    let m2 = prepare_multi(
+        &fixture,
+        "w",
+        "g2",
+        &[(&ids[0], "a2.txt", "1\n"), (&ids[1], "b2.txt", "1\n")],
+        false,
+    );
+    sessions.queue_enter(&m2.id).unwrap();
+    let reg_b = fs::read_to_string(&path_b).unwrap();
+    let mutated = reg_b.replacen(
+        "\"phase\":\"waiting\"",
+        "\"phase\":\"ejected\",\"reason\":\"queue.overlap\"",
+        1,
+    );
+    fs::write(&path_b, mutated).unwrap();
+    let err = {
+        let drive = sessions.queue_drive(&m2.id).unwrap().unwrap();
+        sessions.queue_step(&drive, &HelpLand::Off).unwrap_err()
+    };
+    assert_eq!(err.code, "queue.group_inconsistent");
+    let vs = views_of(&sessions, &m2.id);
+    assert!(matches!(
+        &vs[0].entry.phase,
+        QueuePhase::Ejected { reason } if reason == "queue.group_inconsistent"
+    ));
+}
+
+#[test]
+fn multi_repo_partial_land_releases_landed_repos_and_retries_remaining_without_inconsistent() {
+    let fixture = Fixture::new("mq-h");
+    let da = fixture.dir.join("a");
+    let db = fixture.dir.join("b");
+    init_repo(&da, "a");
+    init_repo(&db, "b");
+    let ids = setup_multi_ws(&fixture, "w", &[("a", &da), ("b", &db)], None);
+    let sessions = fixture.sessions();
+
+    let m = create_in(&fixture, "w", "part");
+    let m = sessions.open(&m.id).unwrap();
+    commit_in_repo(repo_wt(&m, &ids[0]), "a.txt", "1\n");
+    commit_in_repo(repo_wt(&m, &ids[1]), "b.txt", "1\n");
+    sessions
+        .lease_claim(
+            &m.id,
+            &LeaseClaim {
+                repo: Some(ids[0].clone()),
+                paths: vec!["a.txt".into()],
+            },
+        )
+        .unwrap();
+    let m = sessions.gate(&m.id).unwrap();
+    sessions.queue_enter(&m.id).unwrap();
+    // Advance to Ready in both lanes.
+    let ready = advance(&sessions, &m.id, &HelpLand::Off);
+    assert!(matches!(ready, QueueStep::Ready { .. }));
+
+    // Simulate a partial land where repo A already landed and another session now leases a.txt on A.
+    let mut rec = sessions.load(&m.id).unwrap();
+    rec.landed_repos.push(ids[0].clone());
+    fixture.files().write(&rec).unwrap();
+    // Lingering entry in landed repo A must be swept cleanly by queue_step without group_inconsistent.
+    let other = create_subset_session(&fixture, "w", "other", std::slice::from_ref(&ids[0]));
+    let other = sessions.open(&other.id).unwrap();
+    let drive = sessions.queue_drive(&m.id).unwrap().unwrap();
+    let (step, _) = sessions.queue_step(&drive, &HelpLand::Off).unwrap();
+    assert!(matches!(step, QueueStep::Landed { .. }), "{step:?}");
+    // Now verify_leases also skips landed_repos even with foreign lease on A.
+    let _ = other;
+    assert_eq!(sessions.load(&m.id).unwrap().state, SessionState::Landed);
+    assert!(views_of(&sessions, &m.id).is_empty());
+
+    // Explicit check: verify_leases skips landed_repos when a foreign session holds a lease on repo A.
+    let m2 = prepare_multi(
+        &fixture,
+        "w",
+        "part2",
+        &[(&ids[0], "a2.txt", "2\n"), (&ids[1], "b2.txt", "2\n")],
+        false,
+    );
+    sessions.queue_enter(&m2.id).unwrap();
+    let step_m2 = advance(&sessions, &m2.id, &HelpLand::Off);
+    let step_m2 = match step_m2 {
+        QueueStep::Ready { .. } => step_m2,
+        other => panic!("expected Ready after disjoint rebase, got {other:?}"),
+    };
+    let _ = step_m2;
+    let mut rec2 = sessions.load(&m2.id).unwrap();
+    rec2.landed_repos.push(ids[0].clone());
+    fixture.files().write(&rec2).unwrap();
+    // Sweep releases A via queue_step_group; another session holds a lease on a2.txt in repo A.
+    let other2 = create_subset_session(&fixture, "w", "other2", std::slice::from_ref(&ids[0]));
+    let other2 = sessions.open(&other2.id).unwrap();
+    sessions
+        .lease_claim(
+            &other2.id,
+            &LeaseClaim {
+                repo: Some(ids[0].clone()),
+                paths: vec!["a2.txt".into()],
+            },
+        )
+        .unwrap();
+    let landed = advance(&sessions, &m2.id, &HelpLand::Off);
+    assert!(matches!(landed, QueueStep::Landed { .. }), "{landed:?}");
+    assert_eq!(sessions.load(&m2.id).unwrap().state, SessionState::Landed);
+}
+
+#[test]
+fn multi_repo_help_land_requires_all_lanes_ready_and_leave_removes_all_lanes() {
+    let fixture = Fixture::new("mq-i");
+    let da = fixture.dir.join("a");
+    let db = fixture.dir.join("b");
+    init_repo(&da, "a");
+    init_repo(&db, "b");
+    let ids = setup_multi_ws(&fixture, "w", &[("a", &da), ("b", &db)], None);
+    let sessions = fixture.sessions();
+
+    // Group head at position 0 in both A and B, but only lane A is Ready (lane B is Waiting).
+    let m = prepare_multi(
+        &fixture,
+        "w",
+        "half",
+        &[(&ids[0], "a.txt", "1\n"), (&ids[1], "b.txt", "1\n")],
+        false,
+    );
+    sessions.queue_enter(&m.id).unwrap();
+    let path_a = fixture.home.path(format!("state/leases/{}.json", ids[0]));
+    let tip_a = bare_tip_by_id(&fixture, &ids[0]);
+    let head_a = git_ok(repo_wt(&m, &ids[0]), &["rev-parse", "HEAD"]);
+    let reg_a = fs::read_to_string(&path_a).unwrap();
+    let ready_a = reg_a.replacen(
+        "\"phase\":\"waiting\"",
+        &format!("\"base\":\"{tip_a}\",\"head\":\"{head_a}\",\"phase\":\"ready\""),
+        1,
+    );
+    fs::write(&path_a, ready_a).unwrap();
+
+    // A single-repo follower in lane A calling help_land MUST NOT land the half-ready group.
+    let follower = create_subset_session(&fixture, "w", "fol", std::slice::from_ref(&ids[0]));
+    let follower = sessions.open(&follower.id).unwrap();
+    commit_in_repo(repo_wt(&follower, &ids[0]), "fol.txt", "1\n");
+    let follower = sessions.gate(&follower.id).unwrap();
+    sessions.queue_enter(&follower.id).unwrap();
+    let drive_f = sessions.queue_drive(&follower.id).unwrap().unwrap();
+    let (_, helped) = sessions.queue_step(&drive_f, &HelpLand::Any).unwrap();
+    assert!(helped.is_none(), "half-ready group must not be help-landed");
+    drop(drive_f);
+
+    // Once lane B is also Ready, the single-repo follower DOES help-land the group.
+    let path_b = fixture.home.path(format!("state/leases/{}.json", ids[1]));
+    let tip_b = bare_tip_by_id(&fixture, &ids[1]);
+    let head_b = git_ok(repo_wt(&m, &ids[1]), &["rev-parse", "HEAD"]);
+    let reg_b = fs::read_to_string(&path_b).unwrap();
+    let ready_b = reg_b.replacen(
+        "\"phase\":\"waiting\"",
+        &format!("\"base\":\"{tip_b}\",\"head\":\"{head_b}\",\"phase\":\"ready\""),
+        1,
+    );
+    fs::write(&path_b, ready_b).unwrap();
+    let drive_f = sessions.queue_drive(&follower.id).unwrap().unwrap();
+    let (_, helped) = sessions.queue_step(&drive_f, &HelpLand::Any).unwrap();
+    assert_eq!(helped.as_ref().map(SessionId::as_str), Some(m.id.as_str()));
+    assert_eq!(sessions.load(&m.id).unwrap().state, SessionState::Landed);
+    drop(drive_f);
+
+    // Leave removes all lanes of a multi-repo group.
+    let m2 = prepare_multi(
+        &fixture,
+        "w",
+        "leave",
+        &[(&ids[0], "la.txt", "1\n"), (&ids[1], "lb.txt", "1\n")],
+        false,
+    );
+    sessions.queue_enter(&m2.id).unwrap();
+    assert_eq!(views_of(&sessions, &m2.id).len(), 2);
+    sessions.queue_leave(&m2.id).unwrap();
+    assert!(views_of(&sessions, &m2.id).is_empty());
 }

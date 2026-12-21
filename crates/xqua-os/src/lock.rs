@@ -276,6 +276,10 @@ fn lock_rank(path: &Path) -> Option<u8> {
     {
         return Some(70);
     }
+    // rank 74: state/leases/queue-multi.lock
+    if path.ends_with("state/leases/queue-multi.lock") {
+        return Some(74);
+    }
     // rank 75: state/leases/<repo_id>.lock (32 lowercase hex)
     if let Some(stem) = name.strip_suffix(".lock")
         && stem.len() == 32
@@ -1312,6 +1316,28 @@ mod tests {
         assert_eq!(
             lock_rank(Path::new("/x/sessions/0123456789abcdef/.lock")),
             Some(70)
+        );
+    }
+
+    #[test]
+    fn test_queue_multi_lock_rank_74() {
+        assert_eq!(
+            lock_rank(Path::new("/x/state/leases/queue-multi.lock")),
+            Some(74)
+        );
+        for unranked in [
+            "/x/state/leases/queue-multi.json",
+            "/x/other/leases/queue-multi.lock",
+            "/x/leases/queue-multi.lock",
+            "/x/state/leases/foo.lock",
+        ] {
+            assert_eq!(lock_rank(Path::new(unranked)), None, "{unranked}");
+        }
+        assert_eq!(
+            lock_rank(Path::new(
+                "/x/state/leases/0123456789abcdef0123456789abcdef.lock"
+            )),
+            Some(75)
         );
     }
 
