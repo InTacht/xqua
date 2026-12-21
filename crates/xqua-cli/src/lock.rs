@@ -433,11 +433,25 @@ fn js_lock_prelude(
     xqua_eco_js::detect::check_js_lock_supported(&detected)?;
     let js_only =
         detected.kind == xqua_eco_js::EcosystemKind::Js && detected.cargo_manifest.is_none();
-    if js_only && matches!(mode, LockMode::Resolve(_)) {
-        return Err(Error::usage(
-            "lock.js_generate_unsupported",
-            "xqua lock --generate and --update do not resolve package-lock.json",
-        ));
+    if js_only && let LockMode::Resolve(opts) = mode {
+        let lock_name = detected
+            .js_lock
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|name| name.to_str());
+        if matches!(
+            lock_name,
+            Some("pnpm-lock.yaml" | "bun.lock" | "yarn.lock" | "deno.lock")
+        ) {
+            let name = lock_name.unwrap_or("lockfile");
+            return Err(Error::usage(
+                "lock.js_generate_unsupported",
+                format!(
+                    "xqua lock --generate and --update do not resolve {name}; {name} is check-only"
+                ),
+            ));
+        }
+        return run_js_resolve(home, host, &detected, opts).map(Some);
     }
     let Some(lock_path) = detected.js_lock.clone() else {
         return Ok(None);
@@ -515,6 +529,173 @@ fn js_lock_prelude(
             parsed.packages.len()
         ),
     ))))
+}
+
+fn run_js_resolve(
+    home: &Home,
+    host: &Host<'_>,
+    detected: &xqua_eco_js::DetectedWorkspace,
+    opts: &ResolveOpts,
+) -> Result<LockResult> {
+    if opts.engine == ResolveEngine::Cargo {
+        return Err(Error::usage(
+            "lock.js_flag_unsupported",
+            "--via cargo is not supported for JavaScript workspaces",
+        ));
+    }
+    let (generate_fresh, packages, precise_raw, workspace_only) = match &opts.kind {
+        ResolveKind::Generate => (true, &[][..], None, false),
+        ResolveKind::Update {
+            packages,
+            precise,
+            workspace,
+        } => (false, packages.as_slice(), precise.as_deref(), *workspace),
+    };
+    if workspace_only {
+        return Err(Error::usage(
+            "lock.js_flag_unsupported",
+            "--workspace is not supported for JavaScript workspaces",
+        ));
+    }
+    let Some(manifest_path) = detected.js_manifest.as_deref() else {
+        return Err(Error::operational(
+            "js.manifest_invalid",
+            "package.json is required for xqua lock --generate/--update",
+        ));
+    };
+    let ws_root = manifest_path.parent().unwrap_or(detected.root.as_path());
+    let lock_path = ws_root.join("package-lock.json");
+    let before_bytes = match host.fs.read(&lock_path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(Error::from_io("lock.read", e)),
+    };
+    if !generate_fresh && !packages.is_empty() && before_bytes.is_none() {
+        return Err(Error::operational(
+            "lock.missing",
+            format!(
+                "{} does not exist; generate it before updating specific packages",
+                lock_path.display()
+            ),
+        ));
+    }
+    let ws = xqua_eco_js::JsWorkspace::load(host, ws_root)?;
+    let existing_lock = if !generate_fresh && before_bytes.is_some() {
+        Some(xqua_eco_js::PackageLock::load(host, &lock_path)?)
+    } else {
+        None
+    };
+
+    let mode_label = if generate_fresh { "generate" } else { "update" };
+    let events = EventLog::new(home, host);
+    events
+        .append(
+            "lock.requested",
+            actor(),
+            subject(),
+            json!({
+                "path": lock_path.display().to_string(),
+                "mode": mode_label,
+                "ecosystem": "js",
+                "engine": "native",
+                "offline": opts.offline,
+                "refresh": opts.refresh,
+                "packages": packages,
+                "precise": precise_raw,
+            }),
+        )
+        .map_err(|e| {
+            Error::operational(
+                "event.append_failed",
+                format!("change aborted, requested event failed: {}", e.message),
+            )
+        })?;
+
+    let started_ns = host.clock.mono_ns();
+    let update_packages: BTreeSet<String> = packages.iter().cloned().collect();
+    let req = xqua_eco_js::JsResolveRequest {
+        workspace: &ws,
+        existing_lock: existing_lock.as_ref(),
+        generate_fresh,
+        update_packages,
+        precise: precise_raw,
+    };
+    let post = (|| -> Result<xqua_eco_js::JsResolveOutcome> {
+        let mut client = xqua_fetch::open_npm_packument_client(
+            host,
+            home,
+            opts.registry.as_deref(),
+            opts.offline,
+            opts.refresh,
+        )?;
+        let outcome = xqua_eco_js::resolve_npm_lock(&req, &mut client)?;
+        let parsed = xqua_eco_js::PackageLock::parse(&outcome.bytes, &lock_path)?;
+        parsed.validate_workspace(&ws)?;
+        for pkg in parsed.packages.values() {
+            if pkg.is_external_tarball()
+                && let Some(url) = pkg.resolved.as_deref()
+            {
+                client.check_url(url)?;
+            }
+        }
+        xqua_os::atomic_write_mode(host.fs, &home.cas_tmp(), &lock_path, &outcome.bytes, 0o644)
+            .map_err(|e| Error::from_io("lock.write", e))?;
+        Ok(outcome)
+    })();
+    let duration_ms = host.clock.mono_ns().saturating_sub(started_ns) / 1_000_000;
+    let outcome = match post {
+        Ok(ok) => ok,
+        Err(error) => {
+            return Err(rollback_and_fail(
+                home,
+                host,
+                &events,
+                &lock_path,
+                before_bytes.as_deref(),
+                error,
+            ));
+        }
+    };
+    let changed = before_bytes.as_deref() != Some(outcome.bytes.as_slice());
+    events
+        .append(
+            "lock.completed",
+            actor(),
+            subject(),
+            json!({
+                "path": lock_path.display().to_string(),
+                "mode": mode_label,
+                "ecosystem": "js",
+                "engine": "native",
+                "lockfile_version": outcome.lockfile_version,
+                "packages": outcome.packages,
+                "changed": changed,
+            }),
+        )
+        .map_err(event_after_change)?;
+
+    let data = json!({
+        "exit": 0,
+        "path": lock_path.display().to_string(),
+        "ecosystem": "js",
+        "lockfile_version": outcome.lockfile_version,
+        "packages": outcome.packages,
+        "changed": changed,
+        "offline": opts.offline,
+        "engine": "native",
+        "duration_ms": duration_ms,
+    });
+    let human = lock_human_summary(
+        &lock_path,
+        changed,
+        i64::from(outcome.lockfile_version),
+        outcome.packages,
+    );
+    Ok(LockResult::Exit {
+        data,
+        human,
+        exit: 0,
+    })
 }
 
 fn run_check_or_canonicalize(

@@ -13,7 +13,10 @@ pub mod detect;
 pub mod ids;
 pub mod lock;
 pub mod manifest;
+pub mod npm_semver;
+pub mod packument;
 pub mod pnpm_lock;
+pub mod resolve;
 pub mod syntax;
 pub mod toolchain;
 pub mod tsconfig;
@@ -33,6 +36,11 @@ pub use lock::{
     NpmLockPackage, PackageLock, parse_sri_integrity,
 };
 pub use manifest::{JsMember, JsWorkspace, MAX_PACKAGE_JSON_BYTES, PackageJson};
+pub use npm_semver::{DepSpec, NpmRange, cmp_precedence};
+pub use packument::{Packument, PackumentVersion};
+pub use resolve::{
+    JsResolveOutcome, JsResolveRequest, MAX_RESOLVED_PACKAGES, PackumentSource, resolve_npm_lock,
+};
 pub use syntax::{
     DOMAIN_INTEL_NONTEST, JsImportKind, JsImportSpec, JsModuleOutline, JsParseStatus,
     JsParsedSymbol, JsParsedTest, JsSymbolKind, MAX_SYMBOL_REFS, is_js_test_file, parse_js_bytes,

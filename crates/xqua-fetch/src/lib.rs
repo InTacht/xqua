@@ -33,9 +33,10 @@ pub use index_client::{
 };
 pub use npm::{
     LockedNpmPackage, MAX_NPM_PACKUMENT_BYTES, MAX_NPM_TARBALL_BYTES, NpmFetchReport,
-    NpmPackageRecord, fetch_npm_and_js_tools, fetch_npm_and_js_tools_with_transport,
-    fetch_tsgo_from_npm, fetch_tsgo_from_npm_with_transport, locked_npm_trees,
-    npm_package_record_key, npm_record_path, read_npm_record,
+    NpmPackageRecord, NpmPackumentClient, fetch_npm_and_js_tools,
+    fetch_npm_and_js_tools_with_transport, fetch_tsgo_from_npm, fetch_tsgo_from_npm_with_transport,
+    locked_npm_trees, npm_package_record_key, npm_record_path, open_npm_packument_client,
+    open_npm_packument_client_with_transport, read_npm_record,
 };
 pub use pypi::{
     PypiFetchOptions, PypiFetchReport, PypiFetchedWheel, PypiPackageRecord, PypiWheelRequest,

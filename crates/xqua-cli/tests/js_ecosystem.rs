@@ -258,16 +258,269 @@ fn package_lock_v2_v3_check_and_generate_refusal() {
     );
 
     write(&ws.join("package-lock.json"), &canonical_lock(3));
-    let generated = xqua(&home, &ws, &["lock", "--generate", "--json"]);
-    assert_eq!(generated.status.code(), Some(1));
+    let unsupported_flag = xqua(&home, &ws, &["lock", "--update", "--workspace", "--json"]);
+    assert_eq!(unsupported_flag.status.code(), Some(1));
     assert_eq!(
-        json_out(&generated)["error"]["code"],
-        "lock.js_generate_unsupported"
+        json_out(&unsupported_flag)["error"]["code"],
+        "lock.js_flag_unsupported"
     );
-    let upd = xqua(&home, &ws, &["lock", "--update", "--json"]);
-    assert_eq!(upd.status.code(), Some(1));
+    let via_cargo = xqua(
+        &home,
+        &ws,
+        &["lock", "--update", "--via", "cargo", "--json"],
+    );
+    assert_eq!(via_cargo.status.code(), Some(1));
     assert_eq!(
-        json_out(&upd)["error"]["code"],
+        json_out(&via_cargo)["error"]["code"],
+        "lock.js_flag_unsupported"
+    );
+}
+
+#[test]
+fn js_lock_generate_update_precise_and_offline() {
+    let dir = unique("js-lock-resolve");
+    let home = init_home(&dir);
+    let ws = dir.join("ws");
+
+    let scoped_tgz = make_tgz(&[
+        (
+            "package/package.json",
+            0o644,
+            br#"{"name":"@scope/util","version":"1.0.0"}"#,
+        ),
+        ("package/index.js", 0o644, b"module.exports = 1;\n"),
+    ]);
+    let scoped_sri = sri_sha512(&scoped_tgz);
+
+    let foo_v1_tgz = make_tgz(&[
+        (
+            "package/package.json",
+            0o644,
+            br#"{"name":"foo","version":"1.0.0"}"#,
+        ),
+        ("package/index.js", 0o644, b"module.exports = 'v1';\n"),
+    ]);
+    let foo_v1_sri = sri_sha512(&foo_v1_tgz);
+
+    let foo_v2_tgz = make_tgz(&[
+        (
+            "package/package.json",
+            0o644,
+            br#"{"name":"foo","version":"1.2.0"}"#,
+        ),
+        ("package/index.js", 0o644, b"module.exports = 'v2';\n"),
+    ]);
+    let foo_v2_sri = sri_sha512(&foo_v2_tgz);
+
+    let server = xqua_test_support::registry::RegistryServer::start(vec![]).expect("server");
+    let base = server.url();
+    let foo_v1_url = format!("{base}foo/-/foo-1.0.0.tgz");
+    let foo_v2_url = format!("{base}foo/-/foo-1.2.0.tgz");
+    let scoped_url = format!("{base}@scope/util/-/util-1.0.0.tgz");
+
+    let set_foo_packument = |latest: &str, include_v2: bool| {
+        let mut versions = serde_json::Map::new();
+        versions.insert(
+            "1.0.0".to_string(),
+            json!({
+                "dist": { "tarball": foo_v1_url, "integrity": foo_v1_sri },
+                "dependencies": { "@scope/util": "^1.0.0" }
+            }),
+        );
+        if include_v2 {
+            versions.insert(
+                "1.2.0".to_string(),
+                json!({
+                    "dist": { "tarball": foo_v2_url, "integrity": foo_v2_sri },
+                    "dependencies": { "@scope/util": "^1.0.0" }
+                }),
+            );
+        }
+        let body = json!({
+            "name": "foo",
+            "dist-tags": { "latest": latest },
+            "versions": versions
+        });
+        server.set_entry(xqua_test_support::registry::RegistryEntry::new(
+            "/foo",
+            serde_json::to_vec(&body).expect("foo packument"),
+        ));
+    };
+
+    set_foo_packument("1.0.0", false);
+    server.set_entry(xqua_test_support::registry::RegistryEntry::new(
+        "/foo/-/foo-1.0.0.tgz",
+        foo_v1_tgz,
+    ));
+    server.set_entry(xqua_test_support::registry::RegistryEntry::new(
+        "/foo/-/foo-1.2.0.tgz",
+        foo_v2_tgz,
+    ));
+    let scoped_packument = json!({
+        "name": "@scope/util",
+        "dist-tags": { "latest": "1.0.0" },
+        "versions": {
+            "1.0.0": { "dist": { "tarball": scoped_url, "integrity": scoped_sri } }
+        }
+    });
+    server.set_entry(xqua_test_support::registry::RegistryEntry::new(
+        "/%40scope%2Futil",
+        serde_json::to_vec(&scoped_packument).expect("scoped packument"),
+    ));
+    server.set_entry(xqua_test_support::registry::RegistryEntry::new(
+        "/@scope/util/-/util-1.0.0.tgz",
+        scoped_tgz,
+    ));
+
+    write(
+        &ws.join("package.json"),
+        r#"{"name":"demo","version":"1.0.0","dependencies":{"foo":"^1.0.0"}}"#,
+    );
+
+    // 1. Generate lockfile from scratch -> check -> fetch.
+    let generated = xqua(
+        &home,
+        &ws,
+        &["lock", "--generate", "--registry", &base, "--json"],
+    );
+    assert!(generated.status.success(), "{}", json_out(&generated));
+    let gen_json = json_out(&generated);
+    assert_eq!(gen_json["data"]["ecosystem"], "js");
+    assert_eq!(gen_json["data"]["lockfile_version"], 3);
+    assert_eq!(gen_json["data"]["packages"], 2);
+    assert_eq!(gen_json["data"]["changed"], true);
+
+    let chk = xqua(&home, &ws, &["lock", "--check", "--json"]);
+    assert!(chk.status.success(), "{}", json_out(&chk));
+    let fetched = xqua(&home, &ws, &["fetch", "--json"]);
+    assert!(fetched.status.success(), "{}", json_out(&fetched));
+
+    // 2. Idempotent second generate reports changed: false.
+    let gen2 = xqua(
+        &home,
+        &ws,
+        &["lock", "--generate", "--registry", &base, "--json"],
+    );
+    assert!(gen2.status.success(), "{}", json_out(&gen2));
+    assert_eq!(json_out(&gen2)["data"]["changed"], false);
+
+    // 3. Publish newer 1.2.0; --update without -p keeps 1.0.0.
+    set_foo_packument("1.2.0", true);
+    let upd_keep = xqua(
+        &home,
+        &ws,
+        &[
+            "lock",
+            "--update",
+            "--refresh",
+            "--registry",
+            &base,
+            "--json",
+        ],
+    );
+    assert!(upd_keep.status.success(), "{}", json_out(&upd_keep));
+    assert_eq!(json_out(&upd_keep)["data"]["changed"], false);
+    let lock_val: Value =
+        serde_json::from_slice(&fs::read(ws.join("package-lock.json")).expect("read"))
+            .expect("json");
+    assert_eq!(lock_val["packages"]["node_modules/foo"]["version"], "1.0.0");
+
+    // 4. --update -p foo bumps to 1.2.0.
+    let upd_bump = xqua(
+        &home,
+        &ws,
+        &[
+            "lock",
+            "--update",
+            "-p",
+            "foo",
+            "--refresh",
+            "--registry",
+            &base,
+            "--json",
+        ],
+    );
+    assert!(upd_bump.status.success(), "{}", json_out(&upd_bump));
+    assert_eq!(json_out(&upd_bump)["data"]["changed"], true);
+    let bumped_bytes = fs::read(ws.join("package-lock.json")).expect("read bumped");
+    let bumped_val: Value = serde_json::from_slice(&bumped_bytes).expect("json");
+    assert_eq!(
+        bumped_val["packages"]["node_modules/foo"]["version"],
+        "1.2.0"
+    );
+
+    // 5. --precise unsatisfiable fails lock.unresolvable and leaves bytes intact.
+    let bad_precise = xqua(
+        &home,
+        &ws,
+        &[
+            "lock",
+            "--update",
+            "-p",
+            "foo",
+            "--precise",
+            "9.9.9",
+            "--registry",
+            &base,
+            "--json",
+        ],
+    );
+    assert!(!bad_precise.status.success());
+    assert_eq!(json_out(&bad_precise)["error"]["code"], "lock.unresolvable");
+    assert_eq!(
+        fs::read(ws.join("package-lock.json")).expect("read after fail"),
+        bumped_bytes
+    );
+
+    // 6. --offline --update succeeds from cache after server clears entries.
+    drop(server);
+    let off = xqua(
+        &home,
+        &ws,
+        &[
+            "lock",
+            "--update",
+            "--offline",
+            "--registry",
+            &base,
+            "--json",
+        ],
+    );
+    assert!(off.status.success(), "{}", json_out(&off));
+    assert_eq!(json_out(&off)["data"]["offline"], true);
+    assert_eq!(json_out(&off)["data"]["changed"], false);
+
+    // 7. Unsupported spec (github:) fails closed with lock.js_spec_unsupported.
+    let bad_ws = dir.join("bad-spec");
+    write(
+        &bad_ws.join("package.json"),
+        r#"{"name":"bad","version":"1.0.0","dependencies":{"x":"github:org/repo"}}"#,
+    );
+    let bad_spec = xqua(
+        &home,
+        &bad_ws,
+        &["lock", "--generate", "--registry", &base, "--json"],
+    );
+    assert!(!bad_spec.status.success());
+    assert_eq!(
+        json_out(&bad_spec)["error"]["code"],
+        "lock.js_spec_unsupported"
+    );
+
+    // 8. pnpm-lock.yaml stays refused with lock.js_generate_unsupported.
+    let pnpm_ws = dir.join("pnpm-ws");
+    write(
+        &pnpm_ws.join("package.json"),
+        r#"{"name":"pnpm-app","version":"1.0.0"}"#,
+    );
+    write(
+        &pnpm_ws.join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\n\nimporters:\n  .:\n    dependencies: {}\n",
+    );
+    let pnpm_gen = xqua(&home, &pnpm_ws, &["lock", "--generate", "--json"]);
+    assert_eq!(pnpm_gen.status.code(), Some(1));
+    assert_eq!(
+        json_out(&pnpm_gen)["error"]["code"],
         "lock.js_generate_unsupported"
     );
 }
