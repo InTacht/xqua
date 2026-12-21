@@ -6,16 +6,16 @@ and the docs it describes. `build.sh` injects `__XQUA_VERSION__` from
 
 ## Shape
 
-- `public/index.html`, `public/404.html`, `public/site.css`: the site source.
-  Plain HTML and CSS with one inline script block. The page reads in full with
-  scripts disabled; the script adds reveal motion, the small-screen menu, the copy
-  buttons and the footer wordmark fill.
+- `public/index.html`, `public/404.html`, `public/site.css`, `public/og.png`: the
+  site source and qualitative social preview image. Plain HTML and CSS with one
+  inline script block. The page reads in full with scripts disabled; the script
+  adds reveal motion, the pinned stack, tabs, copy buttons, simulation grid, and
+  a delayed page-transition fallback loader (no initial boot splash).
 - `public/_redirects`: Cloudflare Workers static-asset redirects. `/install.sh`
   and `/install.ps1` return `302` to
   `https://github.com/InTacht/xqua/releases/latest/download/install.{sh,ps1}`.
-- `theme.css`: the brand token (`--primary`). `site.css` derives the page
-  accent from it and falls back to a fixed blue in browsers without relative
-  color syntax.
+- `theme.css`: the brand token (`--primary`). `site.css` uses it for the
+  vermilion page accent (`#FF5B2E`).
 - `build.sh`: copies `public/` and `theme.css` into `dist/`, and replaces
   `__XQUA_VERSION__` in `index.html` with the `[workspace.package]` version
   from `../Cargo.toml`. Set `XQUA_VERSION` to override that version.
@@ -43,8 +43,9 @@ npm run check      # build, then wrangler deploy --dry-run
 npm run deploy     # build, then deploy Worker xqua-dev
 ```
 
-npm exists only to run wrangler. Fonts are Geist and Geist Mono from Google
-Fonts; there are no other external requests.
+npm exists only to run wrangler. Fonts are Geist, Geist Mono, and Instrument
+Serif from Google Fonts, plus GSAP and anime.js from cdnjs for progressive
+motion; the page reads in full with scripts disabled.
 
 ## Content rules
 
