@@ -94,7 +94,7 @@ if [ -z "$VERSION" ] || ! is_semver "$VERSION"; then
 fi
 
 echo "plan: xqua.dev"
-echo "  page in:    $PUBLIC/index.html, $PUBLIC/404.html, $PUBLIC/site.css, $PUBLIC/_redirects"
+echo "  page in:    $PUBLIC/index.html, $PUBLIC/404.html, $PUBLIC/site.css, $PUBLIC/og.png, $PUBLIC/_redirects"
 echo "  tokens in:  $THEME"
 echo "  version: $VERSION"
 echo "  out:        $OUT"
@@ -104,7 +104,7 @@ if [ "$DRY_RUN" = 1 ]; then
   exit 0
 fi
 
-for f in "$PUBLIC/index.html" "$PUBLIC/404.html" "$PUBLIC/site.css" "$PUBLIC/_redirects" "$THEME"; do
+for f in "$PUBLIC/index.html" "$PUBLIC/404.html" "$PUBLIC/site.css" "$PUBLIC/og.png" "$PUBLIC/_redirects" "$THEME"; do
   if [ ! -f "$f" ]; then
     echo "error: missing $f" >&2
     exit 1
