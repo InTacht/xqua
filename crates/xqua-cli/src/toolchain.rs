@@ -286,7 +286,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ToolchainArgs) -> Result<Output>
                         "--js/--tsgo cannot be combined with --lean",
                     ));
                 }
-                return show_js_cmd(host, *tsgo, tool.as_deref(), manifest_path.as_deref());
+                return show_js_cmd(home, host, *tsgo, tool.as_deref(), manifest_path.as_deref());
             }
             if *lean {
                 return show_lean_cmd(host, lake_dir.as_deref(), manifest_path.as_deref());
@@ -839,7 +839,7 @@ fn resolve_js_cmd(
             false,
         )?;
         write_js_pin(home, host, &lock_path, &spec, locked)?;
-        return Ok(js_spec_output(&spec, true));
+        return Ok(js_spec_output(home, host, &spec, true));
     }
     let names = js_tool_names(js, tsgo, tool)?;
     if path.is_some() && names.len() != 1 {
@@ -855,26 +855,30 @@ fn resolve_js_cmd(
         let kind = xqua_eco_js::JsToolKind::parse(name).ok_or_else(|| {
             Error::usage("toolchain.invalid_arg", format!("unknown js tool {name}"))
         })?;
-        let bin = if let Some(path) = path {
-            path.to_path_buf()
+        if let Some(path) = path {
+            let ver = match version {
+                Some(ver) => ver.to_string(),
+                None => xqua_eco_js::JsToolchainProbe::tool_version(&probe, kind, path)?,
+            };
+            specs.push(stage_js_tool(home, host, name, &ver, path)?);
+        } else if let Some(found) = xqua_eco_js::JsToolchainProbe::which(&probe, kind.bin_name())? {
+            let ver = match version {
+                Some(ver) => ver.to_string(),
+                None => xqua_eco_js::JsToolchainProbe::tool_version(&probe, kind, &found)?,
+            };
+            specs.push(stage_js_tool(home, host, name, &ver, &found)?);
+        } else if name == "tsgo"
+            && let Some((staged, _bin)) = find_staged_tsgo(home, host, &lock_path, version)?
+        {
+            specs.push(staged);
+        } else if names.len() > 1 {
+            continue;
         } else {
-            match xqua_eco_js::JsToolchainProbe::which(&probe, kind.bin_name())? {
-                Some(found) => found,
-                None if names.len() > 1 => continue,
-                None => {
-                    return Err(Error::operational(
-                        "toolchain.not_installed",
-                        format!("{name} was not found on PATH"),
-                    ));
-                }
-            }
-        };
-        let ver = match version {
-            Some(ver) => ver.to_string(),
-            None => xqua_eco_js::JsToolchainProbe::tool_version(&probe, kind, &bin)?,
-        };
-        let staged = stage_js_tool(home, host, name, &ver, &bin)?;
-        specs.push(staged);
+            return Err(Error::operational(
+                "toolchain.not_installed",
+                format!("{name} was not found on PATH"),
+            ));
+        }
     }
     if specs.is_empty() {
         return Err(Error::operational(
@@ -886,7 +890,13 @@ fn resolve_js_cmd(
         write_js_pin(home, host, &lock_path, spec, locked)?;
     }
     let data = json!({
-        "tools": specs.iter().map(js_spec_value).collect::<Vec<_>>(),
+        "tools": specs
+            .iter()
+            .map(|spec| {
+                let binary_path = xqua_eco_js::resolve_locked_js_tool(host, home.root(), spec).ok();
+                js_spec_value(spec, binary_path.as_deref())
+            })
+            .collect::<Vec<_>>(),
         "fetched": false,
     });
     let human = specs
@@ -1051,22 +1061,133 @@ fn write_js_pin(
     Ok(())
 }
 
-fn js_spec_value(spec: &xqua_eco_js::JsToolchainSpec) -> serde_json::Value {
+fn js_spec_from_pin(
+    pin: &xqua_eco_rust::xqua_lock::JsToolchainPin,
+) -> xqua_eco_js::JsToolchainSpec {
+    xqua_eco_js::JsToolchainSpec {
+        tool: pin.tool.clone(),
+        host: pin.host.clone(),
+        version: pin.version.clone(),
+        source: pin.source.clone(),
+        binary_hash: pin.binary_hash.clone(),
+        npm_package: pin.npm_package.clone(),
+        integrity: pin.integrity.clone(),
+        registry: pin.registry.clone(),
+    }
+}
+
+fn find_staged_tsgo(
+    home: &Home,
+    host: &Host<'_>,
+    lock_path: &Path,
+    version: Option<&str>,
+) -> Result<Option<(xqua_eco_js::JsToolchainSpec, PathBuf)>> {
+    let host_triple = xqua_eco_rust::HOST_TRIPLE;
+    if let Some(lock) = XquaLock::load(host, lock_path)?
+        && let Some(pin) = lock.js_pin_for("tsgo", host_triple)
+        && version.is_none_or(|v| v == pin.version)
+    {
+        let spec = js_spec_from_pin(pin);
+        if let Ok(bin) = xqua_eco_js::resolve_locked_js_tool(host, home.root(), &spec) {
+            return Ok(Some((spec, bin)));
+        }
+    }
+
+    let tsgo_dir = home.root().join("toolchains/js/tsgo");
+    let Ok(entries) = host.fs.read_dir(&tsgo_dir) else {
+        return Ok(None);
+    };
+    let host_suffix = format!("-{host_triple}");
+    let npm_pkg_rel = xqua_eco_js::tsgo_npm_package_for_host(host_triple).ok();
+    let mut candidates: Vec<(String, String, xqua_eco_js::JsToolchainSpec, PathBuf)> = Vec::new();
+    for entry in entries {
+        let name = entry.name.as_str();
+        let entry_path = tsgo_dir.join(name);
+        let Some((ver_host, hash16)) = name.rsplit_once('-') else {
+            continue;
+        };
+        let Some(ver) = ver_host.strip_suffix(&host_suffix) else {
+            continue;
+        };
+        if hash16.len() < 8 || version.is_some_and(|v| v != ver) {
+            continue;
+        }
+        if let Some((pkg_name, rel_bin)) = npm_pkg_rel {
+            let npm_bin = entry_path.join("package").join(rel_bin);
+            if host.fs.metadata(&npm_bin).is_ok_and(|m| !m.is_dir)
+                && let Ok(hash) = xqua_eco_js::hash_tool_binary(host, &npm_bin)
+                && hash.starts_with(hash16)
+            {
+                let spec = xqua_eco_js::JsToolchainSpec {
+                    tool: "tsgo".to_string(),
+                    host: host_triple.to_string(),
+                    version: ver.to_string(),
+                    source: "npm".to_string(),
+                    binary_hash: hash,
+                    npm_package: Some(pkg_name.to_string()),
+                    integrity: None,
+                    registry: None,
+                };
+                candidates.push((ver.to_string(), name.to_string(), spec, npm_bin));
+                continue;
+            }
+        }
+        let bin_dir = entry_path.join("bin");
+        if let Ok(bin_entries) = host.fs.read_dir(&bin_dir) {
+            for bin_entry in bin_entries {
+                let bin_path = bin_dir.join(&bin_entry.name);
+                if !host.fs.metadata(&bin_path).is_ok_and(|m| !m.is_dir) {
+                    continue;
+                }
+                if let Ok(hash) = xqua_eco_js::hash_tool_binary(host, &bin_path)
+                    && hash.starts_with(hash16)
+                {
+                    let spec = xqua_eco_js::JsToolchainSpec {
+                        tool: "tsgo".to_string(),
+                        host: host_triple.to_string(),
+                        version: ver.to_string(),
+                        source: "path".to_string(),
+                        binary_hash: hash,
+                        npm_package: None,
+                        integrity: None,
+                        registry: None,
+                    };
+                    candidates.push((ver.to_string(), name.to_string(), spec, bin_path));
+                    break;
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(candidates.pop().map(|(_, _, spec, bin)| (spec, bin)))
+}
+
+fn js_spec_value(
+    spec: &xqua_eco_js::JsToolchainSpec,
+    binary_path: Option<&Path>,
+) -> serde_json::Value {
     json!({
         "tool": spec.tool,
         "host": spec.host,
         "version": spec.version,
         "source": spec.source,
         "binary_hash": spec.binary_hash,
+        "binary_path": binary_path.map(|p| p.to_string_lossy().into_owned()),
         "npm_package": spec.npm_package,
         "integrity": spec.integrity,
         "registry": spec.registry,
     })
 }
 
-fn js_spec_output(spec: &xqua_eco_js::JsToolchainSpec, fetched: bool) -> Output {
+fn js_spec_output(
+    home: &Home,
+    host: &Host<'_>,
+    spec: &xqua_eco_js::JsToolchainSpec,
+    fetched: bool,
+) -> Output {
+    let binary_path = xqua_eco_js::resolve_locked_js_tool(host, home.root(), spec).ok();
     let data = json!({
-        "tools": [js_spec_value(spec)],
+        "tools": [js_spec_value(spec, binary_path.as_deref())],
         "fetched": fetched,
     });
     let human = format!(
@@ -1077,6 +1198,7 @@ fn js_spec_output(spec: &xqua_eco_js::JsToolchainSpec, fetched: bool) -> Output 
 }
 
 fn show_js_cmd(
+    home: &Home,
     host: &Host<'_>,
     tsgo: bool,
     tool: Option<&str>,
@@ -1097,13 +1219,9 @@ fn show_js_cmd(
             true
         })
         .map(|pin| {
-            json!({
-                "tool": pin.tool,
-                "host": pin.host,
-                "version": pin.version,
-                "source": pin.source,
-                "binary_hash": pin.binary_hash,
-            })
+            let spec = js_spec_from_pin(pin);
+            let binary_path = xqua_eco_js::resolve_locked_js_tool(host, home.root(), &spec).ok();
+            js_spec_value(&spec, binary_path.as_deref())
         })
         .collect();
     if pins.is_empty() {

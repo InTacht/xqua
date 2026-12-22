@@ -788,3 +788,79 @@ fn test_relative_to_and_bounded_toolchain_discovery() {
         Some(canon(&wt))
     );
 }
+
+#[test]
+fn test_external_sibling_workspace_deps_in_target_cfg_succeeds() {
+    let base = scratch("gpui-layout-ok");
+    let host = Host::real();
+    write(
+        &base,
+        "Cargo.toml",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/ext-base\"]\nexclude = [\"crates/gpui\"]\n[workspace.package]\nversion = \"0.3.0\"\nedition = \"2024\"\n",
+    );
+    write(
+        &base,
+        "crates/ext-base/Cargo.toml",
+        "[package]\nname = \"ext-base\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    write(&base, "crates/ext-base/src/lib.rs", "");
+    write(
+        &base,
+        "crates/gpui/Cargo.toml",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"host\"]\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace.dependencies]\next-base = { version = \"0.3.0\", path = \"../ext-base\", default-features = false }\n",
+    );
+    write(
+        &base,
+        "crates/gpui/host/Cargo.toml",
+        "[package]\nname = \"host\"\nversion.workspace = true\nedition.workspace = true\n[target.'cfg(any(target_os = \"linux\", target_os = \"macos\", windows))'.dependencies]\next-base.workspace = true\n",
+    );
+    write(&base, "crates/gpui/host/src/lib.rs", "");
+    let lock = CargoLock::parse(
+        b"version = 4\n\n[[package]]\nname = \"ext-base\"\nversion = \"0.3.0\"\n\n[[package]]\nname = \"host\"\nversion = \"0.1.0\"\ndependencies = [\n \"ext-base\",\n]\n",
+    )
+    .expect("parse lock");
+
+    let ws = manifest::load_workspace(&host, &base.join("crates/gpui/Cargo.toml")).expect("ws");
+    let closure = manifest::path_closure(&host, &ws).expect("closure");
+    assert!(closure.contains(&("ext-base".to_string(), "0.3.0".to_string())));
+    assert!(closure.contains(&("host".to_string(), "0.1.0".to_string())));
+    ws.validate_lock(&host, &lock).expect("validate_lock");
+}
+
+#[test]
+fn test_external_sibling_workspace_deps_stale_lock_version_reports_lock_stale() {
+    let base = scratch("gpui-layout-stale");
+    let host = Host::real();
+    write(
+        &base,
+        "Cargo.toml",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/ext-base\"]\nexclude = [\"crates/gpui\"]\n[workspace.package]\nversion = \"0.3.0\"\nedition = \"2024\"\n",
+    );
+    write(
+        &base,
+        "crates/ext-base/Cargo.toml",
+        "[package]\nname = \"ext-base\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    write(&base, "crates/ext-base/src/lib.rs", "");
+    write(
+        &base,
+        "crates/gpui/Cargo.toml",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"host\"]\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace.dependencies]\next-base = { version = \"0.1.0\", path = \"../ext-base\", default-features = false }\n",
+    );
+    write(
+        &base,
+        "crates/gpui/host/Cargo.toml",
+        "[package]\nname = \"host\"\nversion.workspace = true\nedition.workspace = true\n[target.'cfg(any(target_os = \"linux\", target_os = \"macos\", windows))'.dependencies]\next-base.workspace = true\n",
+    );
+    write(&base, "crates/gpui/host/src/lib.rs", "");
+    let lock = CargoLock::parse(
+        b"version = 4\n\n[[package]]\nname = \"ext-base\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"host\"\nversion = \"0.1.0\"\ndependencies = [\n \"ext-base\",\n]\n",
+    )
+    .expect("parse lock");
+
+    let ws = manifest::load_workspace(&host, &base.join("crates/gpui/Cargo.toml")).expect("ws");
+    let err = ws.validate_lock(&host, &lock).expect_err("stale lock");
+    assert_eq!(err.code, "lock.stale");
+    assert!(err.message.contains("0.1.0"), "{}", err.message);
+    assert!(err.message.contains("0.3.0"), "{}", err.message);
+}
