@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Changed
 
+- `xqua-home`: when `config.toml` does not set `[gc] budget_bytes`, the limit is now 20% of the total size of the disk that holds the xqua home, at least 20 GiB and at most 120 GiB (20 GiB when the size cannot be read), instead of a fixed 10 GiB. The old limit also capped the larger `[build]` budgets, so a mid-size workspace could evict shared units it still needed. Existing homes get the new limit on upgrade without edits: `budget_bytes = 10737418240`, which 0.10.1 and earlier wrote into every new `config.toml`, now counts as unset. `config.toml` is not rewritten, and every other value still wins. For a limit of about 10 GiB, write another number, for example `10000000000`. `low_disk_bytes` is unchanged. `xqua doctor` and `xqua store gc --budget --json` report the effective limit and its source. Rolling back to 0.10.1 only means more eviction.
 - `.github/workflows/ci.yml` and `docs/architecture.md`: run the `xqua-cli` integration suites in a parallel `ubuntu-24.04 (cli integration)` job, and save the home caches only on pushes to `main` (pull requests only restore). The Linux x86_64 cache starts fresh because the old one was missing shared units that the 10 GiB `[gc] budget_bytes` limit had evicted.
 
 ### Fixed
