@@ -2848,8 +2848,6 @@ pub struct ExecBuild {
     pub done: EngineDone,
     /// The envelope payload for `--json`.
     pub data: Value,
-    /// The canonical workspace root.
-    pub root: PathBuf,
 }
 
 /// Execute one engine run with optional `read_patch` and `RemoteFlags` overrides.
@@ -3777,8 +3775,7 @@ pub fn run_engine_exec_with_opts(
         #[cfg(feature = "test-hooks")]
         maybe_dev_kill_after("f5");
         let data = engine_value(&done, &evidence);
-        let root = done.root.clone();
-        Ok(ExecBuild { done, data, root })
+        Ok(ExecBuild { done, data })
     })();
     if !wal.is_unarmed() {
         let _ = dev_host.barrier();

@@ -594,6 +594,450 @@ fn main() {
             "{off_out}"
         );
     }
+
+    // ---- `xqua exec` as a declared gate
+
+    const GATE_APP: &str = r#"use std::path::Path;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
+    match arg(0) {
+        "test" => {
+            assert!(Path::new(arg(1)).is_dir(), "gate cwd is not the worktree root");
+            println!("IN_ACTION={}", std::env::var("XQUA_IN_ACTION").unwrap_or_default());
+            println!("CALLER={}", std::env::var("GATE_CALLER_VAR").is_ok());
+        }
+        "exit" => std::process::exit(arg(1).parse().unwrap()),
+        "abort" => std::process::abort(),
+        "write" => {
+            let wrote = std::fs::write(arg(1), "written by the gate\n").is_ok();
+            println!("WROTE={wrote}");
+        }
+        "bind" => println!("BOUND={}", std::net::TcpListener::bind("127.0.0.1:0").is_ok()),
+        "swap" => {
+            let exe = std::env::current_exe().unwrap();
+            std::fs::remove_file(&exe).unwrap();
+            std::fs::write(&exe, "not the binary that was built\n").unwrap();
+        }
+        other => panic!("unknown mode {other}"),
+    }
+}
+"#;
+
+    struct ExecGateFx {
+        dir: PathBuf,
+        home: PathBuf,
+        worktree: PathBuf,
+        session: String,
+        ws_toml: PathBuf,
+    }
+
+    fn xqua_ok(home: &Path, cwd: &Path, args: &[&str]) -> Value {
+        let out = command(home, cwd).args(args).output().expect("run xqua");
+        assert!(
+            out.status.success(),
+            "xqua {args:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap_or(Value::Null)
+    }
+
+    fn git(cwd: &Path, args: &[&str]) {
+        git_stdout(cwd, args);
+    }
+
+    fn git_stdout(cwd: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    impl ExecGateFx {
+        fn new(tag: &str) -> Self {
+            let dir = unique(tag);
+            let home = init_home(&dir);
+            let repo = dir.join("repo");
+            write_toolchain(&repo);
+            write_file(
+                &repo.join("Cargo.toml"),
+                "[workspace]\nmembers = [\"crates/tool\"]\nresolver = \"2\"\n",
+            );
+            write_file(
+                &repo.join("crates/tool/Cargo.toml"),
+                "[package]\nname = \"tool-command\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [[bin]]\nname = \"tool\"\npath = \"src/main.rs\"\n",
+            );
+            write_lock(&repo, &[("tool-command", "0.1.0")]);
+            write_file(&repo.join("crates/tool/src/main.rs"), GATE_APP);
+            write_file(&repo.join("examples/play/tracked.txt"), "original\n");
+            write_file(&repo.join(".gitignore"), "/target\n/xqua.lock\n");
+            git(&repo, &["init", "-b", "main", "-q"]);
+            git(&repo, &["add", "-A"]);
+            git(&repo, &["commit", "-q", "-m", "init"]);
+            let added = xqua_ok(
+                &home,
+                &dir,
+                &["repo", "add", repo.to_str().unwrap(), "--json"],
+            );
+            let repo_id = added["data"]["repo_id"].as_str().expect("repo id");
+            let ws = dir.join("xws");
+            xqua_ok(
+                &home,
+                &dir,
+                &["workspace", "init", ws.to_str().unwrap(), "--name", "xws"],
+            );
+            let ws_toml = ws.join("xqua.toml");
+            write_file(
+                &ws_toml,
+                &format!(
+                    "[workspace]\nschema = 1\nname = \"xws\"\n\
+                     members = [{{ repo = \"{repo_id}\", pin = \"main\" }}]\n\n\
+                     [sessions]\nlanding = \"gated\"\n\n[gates]\nrequired = []\n"
+                ),
+            );
+            let created = xqua_ok(
+                &home,
+                &ws,
+                &[
+                    "session",
+                    "new",
+                    "--workspace",
+                    "xws",
+                    "--repo",
+                    "repo",
+                    "--slug",
+                    "s1",
+                    "--json",
+                ],
+            );
+            let session = created["data"]["id"].as_str().expect("session").to_string();
+            let worktree = PathBuf::from(
+                created["data"]["repos"][0]["worktree"]
+                    .as_str()
+                    .expect("worktree"),
+            );
+            xqua_ok(&home, &worktree, &["session", "open", &session]);
+            settle();
+            Self {
+                dir,
+                home,
+                worktree,
+                session,
+                ws_toml,
+            }
+        }
+
+        /// Declare gate `name` with `extra` TOML lines, run it, and return the
+        /// process output.
+        fn gate(&self, name: &str, argv: &[&str], extra: &str) -> Output {
+            let mut toml = fs::read_to_string(&self.ws_toml).expect("toml");
+            toml.push_str(&format!(
+                "\n[[gates.checks]]\nname = \"{name}\"\nargv = {}\n{extra}",
+                serde_json::to_string(argv).unwrap()
+            ));
+            write_file(&self.ws_toml, &toml);
+            self.rerun(name, argv)
+        }
+
+        fn gate_ok(&self, name: &str, argv: &[&str], extra: &str) -> Value {
+            let out = self.gate(name, argv, extra);
+            assert!(
+                out.status.success(),
+                "gate {name} failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            json_stdout(&out)
+        }
+
+        fn rerun(&self, name: &str, argv: &[&str]) -> Output {
+            // A plain gate resolves `xqua` on PATH: put the binary under test
+            // first so no installed release answers for it.
+            let path = format!(
+                "{}:{}",
+                Path::new(BIN).parent().unwrap().display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            command(&self.home, &self.worktree)
+                .args(["run", "--gate", name, "--in", &self.session, "--json", "--"])
+                .args(argv)
+                .env("PATH", path)
+                .env("GATE_CALLER_VAR", "leaked")
+                .output()
+                .expect("run gate")
+        }
+
+        fn records(&self, kind: &str) -> Vec<Value> {
+            let listed = xqua_ok(
+                &self.home,
+                &self.worktree,
+                &[
+                    "evidence",
+                    "ls",
+                    "--session",
+                    &self.session,
+                    "--kind",
+                    kind,
+                    "--json",
+                ],
+            );
+            listed["data"]["records"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        }
+
+        fn show(&self, id: &str) -> Value {
+            xqua_ok(
+                &self.home,
+                &self.worktree,
+                &["evidence", "show", id, "--json"],
+            )["data"]["body"]
+                .clone()
+        }
+
+        fn gate_body(&self, name: &str) -> Value {
+            self.records("gate")
+                .iter()
+                .filter_map(|r| r["id"].as_str())
+                .map(|id| self.show(id))
+                .find(|body| body["body"]["gate_name"] == name)
+                .unwrap_or_else(|| panic!("gate {name} sealed no evidence"))
+        }
+
+        fn stdout_of(&self, action: &Value) -> String {
+            let key = action["body"]["stdout_blob"].as_str().expect("stdout blob");
+            let path = self.dir.join("stdout.txt");
+            xqua_ok(
+                &self.home,
+                &self.worktree,
+                &["store", "get", key, "--out", path.to_str().unwrap()],
+            );
+            fs::read_to_string(path).expect("stdout blob")
+        }
+    }
+
+    fn exec_argv<'a>(args: &[&'a str]) -> Vec<&'a str> {
+        let mut argv = vec!["xqua", "exec", "-p", "tool-command", "--bin", "tool", "--"];
+        argv.extend_from_slice(args);
+        argv
+    }
+
+    fn strings(value: &Value) -> Vec<String> {
+        value
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The shape of a real consumer gate: `xqua exec -p P --bin B -- test DIR`
+    /// with `sandbox = "off"`.
+    #[test]
+    fn test_exec_gate_seals_evidence_bound_to_commit_and_binary() {
+        let fx = ExecGateFx::new("exec-gate");
+        let argv = exec_argv(&["test", "examples/play"]);
+        let first = fx.gate_ok("play-tests", &argv, "sandbox = \"off\"\nnetwork = false\n");
+        assert_eq!(first["data"]["replayed"], false, "{first}");
+        assert_eq!(first["data"]["sandbox"], "off", "{first}");
+
+        let gate = fx.gate_body("play-tests");
+        let proof = &gate["proof"];
+        let commit = git_stdout(&fx.worktree, &["rev-parse", "HEAD"]);
+        assert_eq!(gate["body"]["exit"], 0);
+        assert_eq!(gate["command"]["argv"], serde_json::json!(argv));
+        assert_eq!(proof["witnesses"]["commit"], commit.as_str());
+        let blob = proof["witnesses"]["binary_blob"].as_str().expect("binary");
+        assert_eq!(first["data"]["key"], format!("exec-{blob}"));
+        let bin = fx.worktree.join("target/debug/tool");
+        let added = xqua_ok(
+            &fx.home,
+            &fx.worktree,
+            &[
+                "store",
+                "add",
+                "--no-retain",
+                "--json",
+                bin.to_str().unwrap(),
+            ],
+        );
+        assert!(added.to_string().contains(blob), "{added} lacks {blob}");
+        let assumed = strings(&proof["assumptions"]);
+        assert!(assumed.contains(&"sandbox:off".to_string()), "{proof}");
+        assert!(
+            assumed.contains(&"build:sandbox:off".to_string()),
+            "{proof}"
+        );
+        let unverified = strings(&proof["unverified"]);
+        for item in ["sandbox:unenforced", "readpatch:unverified"] {
+            assert!(unverified.contains(&item.to_string()), "{proof}");
+        }
+
+        // The gate names the run of the binary, and that names its build.
+        let action = fx.show(gate["body"]["action_evidence"].as_str().unwrap());
+        assert_eq!(action["command"]["tool"], "target/debug/tool");
+        assert_eq!(action["body"]["sandbox"], "off");
+        assert_eq!(action["proof"]["witnesses"]["binary_blob"], blob);
+        let build = fx.show(
+            action["proof"]["witnesses"]["build_evidence"]
+                .as_str()
+                .unwrap(),
+        );
+        assert_eq!(build["command"]["argv"][1], "build");
+        assert_eq!(build["body"]["engine"], "native");
+        assert_eq!(build["exit"], 0);
+
+        // The command stays inside an action (a nested engine run is still
+        // refused) and sees no caller environment.
+        let stdout = fx.stdout_of(&action);
+        assert_eq!(stdout, "IN_ACTION=1\nCALLER=false\n");
+
+        // An unchanged gate runs again instead of replaying.
+        let second = fx.rerun("play-tests", &argv);
+        assert!(second.status.success());
+        assert_eq!(json_stdout(&second)["data"]["replayed"], false);
+        assert_eq!(fx.records("gate").len(), 2);
+        assert_eq!(fx.records("action").len(), 4);
+        xqua_ok(&fx.home, &fx.worktree, &["evidence", "verify", "--json"]);
+    }
+
+    #[test]
+    fn test_exec_gate_sandbox_modes_and_network() {
+        let fx = ExecGateFx::new("exec-gate-sandbox");
+        let leak = fx.dir.join("leak.txt");
+        let write = exec_argv(&["write", leak.to_str().unwrap()]);
+        for (mode, enforced) in [("off", false), ("auto", true), ("require", true)] {
+            let _ = fs::remove_file(&leak);
+            let name = format!("write-{mode}");
+            fx.gate_ok(&name, &write, &format!("sandbox = \"{mode}\"\n"));
+            let gate = fx.gate_body(&name);
+            let action = fx.show(gate["body"]["action_evidence"].as_str().unwrap());
+            let label = action["body"]["sandbox"].as_str().unwrap();
+            assert_eq!(label.starts_with("landlock-v"), enforced, "{mode}: {label}");
+            assert_eq!(leak.exists(), !enforced, "{mode}");
+            assert_eq!(
+                fx.stdout_of(&action),
+                format!("WROTE={}\n", !enforced),
+                "{mode}"
+            );
+            let proof = &gate["proof"];
+            assert!(
+                strings(&proof["assumptions"]).contains(&format!("sandbox:{label}")),
+                "{proof}"
+            );
+            assert_eq!(
+                strings(&proof["unverified"]).contains(&"sandbox:unenforced".to_string()),
+                !enforced,
+                "{proof}"
+            );
+        }
+        for (name, network) in [("net-closed", false), ("net-open", true)] {
+            fx.gate_ok(
+                name,
+                &exec_argv(&["bind"]),
+                &format!("sandbox = \"require\"\nnetwork = {network}\n"),
+            );
+            let gate = fx.gate_body(name);
+            let action = fx.show(gate["body"]["action_evidence"].as_str().unwrap());
+            assert_eq!(action["body"]["network"], network);
+            assert_eq!(fx.stdout_of(&action), format!("BOUND={network}\n"));
+        }
+    }
+
+    #[test]
+    fn test_exec_gate_failures_seal_no_gate_evidence() {
+        let fx = ExecGateFx::new("exec-gate-fail");
+        let off = "sandbox = \"off\"\n";
+        let exit = fx.gate("exit", &exec_argv(&["exit", "7"]), off);
+        assert_eq!(exit.status.code(), Some(7));
+        assert_eq!(json_stdout(&exit)["data"]["exit"], 7);
+        let abort = fx.gate("abort", &exec_argv(&["abort"]), off);
+        assert_eq!(abort.status.code(), Some(134));
+
+        let refused = |name: &str, argv: &[&str], extra: &str, code: &str| {
+            let out = fx.gate(name, argv, extra);
+            assert!(!out.status.success(), "{name} passed");
+            assert_eq!(json_stdout(&out)["error"]["code"], code, "{name}");
+        };
+        // The run replaces its own binary.
+        refused("swap", &exec_argv(&["swap"]), off, "gate.binary_changed");
+        // The run changes a tracked file.
+        let tracked = "examples/play/tracked.txt";
+        refused(
+            "tree",
+            &exec_argv(&["write", tracked]),
+            off,
+            "gate.tree_changed",
+        );
+        // The tree is now dirty.
+        let test = exec_argv(&["test", "examples/play"]);
+        refused("dirty", &test, off, "gate.dirty_worktree");
+        git(&fx.worktree, &["checkout", "-q", "--", tracked]);
+
+        refused(
+            "traced",
+            &test,
+            "sandbox = \"off\"\nread_patch = \"require\"\n",
+            "readpatch.unsupported",
+        );
+        for (i, flags) in [
+            vec!["--sandbox", "off"],
+            vec!["--network"],
+            vec!["--read-patch", "off"],
+            vec!["--in", fx.session.as_str()],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut argv = vec!["xqua", "exec"];
+            argv.extend(flags);
+            argv.extend(["-p", "tool-command", "--", "test", "examples/play"]);
+            refused(
+                &format!("override-{i}"),
+                &argv,
+                off,
+                "gate.override_forbidden",
+            );
+        }
+        refused(
+            "unknown-flag",
+            &["xqua", "exec", "--no-such-flag"],
+            off,
+            "exec.bad_args",
+        );
+
+        // A build failure never reaches the binary.
+        let main = fx.worktree.join("crates/tool/src/main.rs");
+        write_file(&main, "fn main() { let x: u32 = \"no\"; }\n");
+        git(&fx.worktree, &["commit", "-q", "-am", "break the build"]);
+        settle();
+        let broken = fx.gate("broken", &test, off);
+        assert_eq!(broken.status.code(), Some(101));
+        assert!(
+            json_stdout(&broken)["data"]["key"]
+                .as_str()
+                .unwrap()
+                .starts_with("engine-")
+        );
+        assert!(fx.records("gate").is_empty(), "gate evidence was sealed");
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]

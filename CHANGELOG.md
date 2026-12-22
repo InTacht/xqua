@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 ### Fixed
 
 - `xqua-engine`: `xqua test` now hands test slots to waiting suites in arrival order. Before, a worker that finished a suite could take the free slot again before a waiting suite woke, so a long suite could wait until the queue was almost empty and then run alone at the end.
+- `xqua-cli` and `xqua-engine`: a `[[gates.checks]]` entry whose argv is `xqua exec ...` no longer always fails with `conformance.nested_engine`. The gate builds the binary with the in-process gate engine, runs it under the gate's own `sandbox` and `network`, and seals evidence that names the commit, the digest of the binary that ran, and the evidence of its build. The run never replays from a cache. Such a gate refuses `--in`, `--sandbox`, `--network`, and `--read-patch` in its argv (`gate.override_forbidden`), `read_patch = "require"` (`readpatch.unsupported`), and a binary that changed around the run (`gate.binary_changed`). Record formats are unchanged, and `v0.10.1` reads the new records.
 
 ## [0.10.1] - 2026-12-22
 
