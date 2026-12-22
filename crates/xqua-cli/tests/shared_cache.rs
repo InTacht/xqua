@@ -204,11 +204,12 @@ impl RegCrate {
     /// the lib), records `NUM_JOBS` and `TMPDIR` in `OUT_DIR/env.txt`, and
     /// while `<ctl>/hold` exists starts a `setsid` waiter (outside the
     /// supervisor group, so it outlives a group kill with every inherited
-    /// descriptor) and sleeps, touching `<ctl>/started`.
+    /// descriptor) and sleeps. The waiter itself touches `<ctl>/started`, so
+    /// the file appears only after `setsid` moved it out of the group.
     fn genreg(ctl: Option<&Path>) -> Self {
         let ctl_block = match ctl {
             Some(ctl) => format!(
-                "    let ctl = Path::new({:?});\n    if ctl.join(\"hold\").exists() {{\n        let wait = format!(\"while [ -e {{}} ]; do sleep 0.05; done\", ctl.join(\"hold\").display());\n        std::process::Command::new(\"setsid\").args([\"sh\", \"-c\", &wait]).spawn().unwrap();\n        std::fs::write(ctl.join(\"started\"), b\"\").unwrap();\n        while ctl.join(\"hold\").exists() {{\n            std::thread::sleep(std::time::Duration::from_millis(50));\n        }}\n    }}\n",
+                "    let ctl = Path::new({:?});\n    if ctl.join(\"hold\").exists() {{\n        let wait = format!(\": > {{}}; while [ -e {{}} ]; do sleep 0.05; done\", ctl.join(\"started\").display(), ctl.join(\"hold\").display());\n        std::process::Command::new(\"setsid\").args([\"sh\", \"-c\", &wait]).spawn().unwrap();\n        while ctl.join(\"hold\").exists() {{\n            std::thread::sleep(std::time::Duration::from_millis(50));\n        }}\n    }}\n",
                 ctl.display().to_string()
             ),
             None => String::new(),

@@ -171,6 +171,22 @@ impl Profile {
         }
     }
 
+    /// The profile as `-C metadata` hashes it. `test` and `bench` keep `dev`'s
+    /// and `release`'s spelling, so a dependency whose settings match is one
+    /// compile across `build` and `test`, as in cargo. A profile with LTO keeps
+    /// its own name: the same unit gets other LTO flags below a test root.
+    pub(crate) fn identity(&self) -> Profile {
+        let mut out = self.clone();
+        if self.lto == LtoSetting::False {
+            out.name = match out.name {
+                ProfileName::Test => ProfileName::Dev,
+                ProfileName::Bench => ProfileName::Release,
+                other => other,
+            };
+        }
+        out
+    }
+
     /// The part of a parent lib unit's profile a build-script run carries:
     /// its name, ancestor release flag, opt-level, debuginfo, and
     /// debug-assertions.

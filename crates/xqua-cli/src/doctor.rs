@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use xqua_cas::{Cas, Journal, journal::Kind};
 use xqua_daemon::DaemonPolicy;
 use xqua_git::Git;
-use xqua_home::{Config, HOME_VERSION, Home, RealEnv};
+use xqua_home::{HOME_VERSION, Home, RealEnv};
 use xqua_intel::{IndexFreshness, index_status};
 use xqua_os::{FsKind, Host, LockMode, Result, lock_with, probe};
 use xqua_record::{JournalUpgrade, Receipts, legacy_after_base};
@@ -195,11 +195,16 @@ pub fn run_in(
     };
     checks.push(check("read_patch", true, rp_detail));
 
-    let config = if home.path("config.toml").exists() {
-        home.config(host)?
-    } else {
-        Config::default()
-    };
+    let config = home.config(host)?;
+    checks.push(check(
+        "gc_budget",
+        true,
+        format!(
+            "{} bytes ({})",
+            config.gc_budget_bytes,
+            config.gc_budget_source.as_str()
+        ),
+    ));
     let auto_start = matches!(
         xqua_daemon::auto_start_policy(&config),
         DaemonPolicy::AutoStart

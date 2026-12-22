@@ -1106,6 +1106,17 @@ pub fn dir_link(src: &Path, dst: &Path) -> io::Result<()> {
 
 /// Bytes available to an unprivileged writer on the filesystem holding `path`.
 pub fn free_bytes(path: &Path) -> io::Result<Option<u64>> {
+    disk_space(path).map(|(available, _)| Some(available))
+}
+
+/// Total size of the volume holding `path`. `GetDiskFreeSpaceExW` reports the
+/// caller's quota when per-user quotas are on.
+pub fn total_bytes(path: &Path) -> io::Result<u64> {
+    disk_space(path).map(|(_, total)| total)
+}
+
+/// `(available, total)` bytes for the caller on the volume holding `path`.
+fn disk_space(path: &Path) -> io::Result<(u64, u64)> {
     let dir = if path.is_file() {
         path.parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -1115,16 +1126,17 @@ pub fn free_bytes(path: &Path) -> io::Result<Option<u64>> {
     };
     let wide_path = wide(dir);
     let mut available: u64 = 0;
+    let mut total: u64 = 0;
     let ok = unsafe {
         GetDiskFreeSpaceExW(
             wide_path.as_ptr(),
             &mut available,
-            std::ptr::null_mut(),
+            &mut total,
             std::ptr::null_mut(),
         )
     };
     if ok != 0 {
-        Ok(Some(available))
+        Ok((available, total))
     } else {
         Err(io::Error::last_os_error())
     }

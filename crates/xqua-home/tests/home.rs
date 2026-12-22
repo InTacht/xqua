@@ -10,7 +10,8 @@ use std::{
 };
 
 use xqua_home::{
-    Config, DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, Env, HOME_DIRS, HOME_VERSION, Home, MapEnv, Upgrade,
+    Config, DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, Env, GcBudgetSource, HOME_DIRS, HOME_VERSION, Home,
+    MapEnv, Upgrade,
 };
 use xqua_os::{
     DirEntry, FileMode, Fs, FsKind, Host, LockHandle, LockMode, Meta, NoFailpoints, RealClock,
@@ -320,6 +321,60 @@ fn test_home_config_never_overwritten() {
     let config = home.config(&host).expect("read config");
     assert_eq!(config.gc_budget_bytes, 12345);
     assert_eq!(config.gc_grace_secs, 7);
+}
+
+/// A home written by an older release without the key, a fresh home, and a
+/// home on an unreadable disk all get the sized default; a written value wins.
+#[test]
+fn test_home_config_sizes_unset_gc_budget_from_disk() {
+    let dir = scratch("gc-budget-default");
+    let host = Host::real();
+    let env = MapEnv::new().with_var("XQUA_HOME", dir.to_str().expect("utf-8"));
+    let home = Home::resolve(&env, &host).expect("resolve");
+    let want = xqua_home::default_gc_budget(xqua_os::total_bytes(&dir).ok());
+    let budget = |text: &str| {
+        std::fs::write(home.path("config.toml"), text).expect("write config");
+        home.config(&host).expect("config").gc_budget_bytes
+    };
+    assert_eq!(budget("[gc]\ngrace_secs = 7\n"), want);
+    assert_eq!(budget("[jobs]\ncpu = 2\n"), want);
+    assert_eq!(budget("[gc]\nbudget_bytes = 10737418240\n"), want);
+    assert_eq!(budget("[gc]\nbudget_bytes = 10000000000\n"), 10_000_000_000);
+    std::fs::remove_file(home.path("config.toml")).expect("remove config");
+    home.ensure(&host).expect("ensure");
+    let fresh = home.config(&host).expect("fresh config");
+    assert_eq!(fresh.gc_budget_bytes, want);
+    assert_eq!(fresh.gc_budget_source, GcBudgetSource::Default);
+
+    let (fs, clock, faults) = (SimFs::new(), SimClock::new(), SimFaults::new());
+    let host = sim_host(&fs, &clock, &faults);
+    let env = MapEnv::new().with_var("XQUA_HOME", abs("xqua-absent-disk"));
+    let home = Home::resolve(&env, &host).expect("resolve");
+    assert_eq!(
+        home.config(&host).expect("config").gc_budget_bytes,
+        xqua_home::default_gc_budget(None)
+    );
+}
+
+/// The file 0.10.1 wrote gets the new default and is not rewritten.
+#[test]
+fn test_home_config_0_10_1_generated_file_gets_new_gc_budget() {
+    let dir = scratch("gc-budget-0-10-1");
+    let host = Host::real();
+    let env = MapEnv::new().with_var("XQUA_HOME", dir.to_str().expect("utf-8"));
+    let home = Home::resolve(&env, &host).expect("resolve");
+    let text = "[jobs]\ncpu = 16\nmem_bytes = 8589934592\nmem_per_job = 2147483648\n\
+                output_bytes = 67108864\n\n[gc]\nbudget_bytes = 10737418240\n\
+                grace_secs = 3600\n\n[daemon]\nenabled = true\nidle_timeout_secs = 1800\n";
+    std::fs::write(home.path("config.toml"), text).expect("write config");
+    home.ensure(&host).expect("ensure");
+    let config = home.config(&host).expect("config");
+    let disk = xqua_os::total_bytes(&dir).ok();
+    assert_eq!(config.gc_budget_bytes, xqua_home::default_gc_budget(disk));
+    assert_eq!(config.gc_budget_source, GcBudgetSource::GeneratedDefault);
+    assert_eq!((config.jobs_cpu, config.gc_grace_secs), (16, 3600));
+    let after = std::fs::read_to_string(home.path("config.toml")).expect("read config");
+    assert_eq!(after, text);
 }
 
 #[test]

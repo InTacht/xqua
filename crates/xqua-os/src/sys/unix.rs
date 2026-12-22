@@ -1042,7 +1042,22 @@ pub fn dir_link(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 /// Bytes available to an unprivileged writer on the filesystem holding `path`.
+#[allow(clippy::unnecessary_cast)]
 pub fn free_bytes(path: &Path) -> io::Result<Option<u64>> {
+    let stat = statvfs(path)?;
+    Ok(Some(
+        (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64),
+    ))
+}
+
+/// Total size of the filesystem holding `path`.
+#[allow(clippy::unnecessary_cast)]
+pub fn total_bytes(path: &Path) -> io::Result<u64> {
+    let stat = statvfs(path)?;
+    Ok((stat.f_blocks as u64).saturating_mul(stat.f_frsize as u64))
+}
+
+fn statvfs(path: &Path) -> io::Result<libc::statvfs> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul in path"))?;
@@ -1051,10 +1066,7 @@ pub fn free_bytes(path: &Path) -> io::Result<Option<u64>> {
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    #[allow(clippy::unnecessary_cast)]
-    Ok(Some(
-        (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64),
-    ))
+    Ok(stat)
 }
 
 /// Create a FIFO at `path` with `mode`.

@@ -17,15 +17,15 @@ pub use config::{
     DEFAULT_NPM_REGISTRY_URL, DEFAULT_PROVE_FUZZ_MAX_RUNS, DEFAULT_PROVE_FUZZ_TIMEOUT_MS,
     DEFAULT_PYPI_SIMPLE_URL, DEFAULT_QUARANTINE_THRESHOLD, DEFAULT_QUARANTINE_TTL_SECS,
     DEFAULT_WATCH_ENABLED, DEFAULT_WATCH_HASH_CACHE_BYTES, DEFAULT_WATCH_HASH_CACHE_MAX_ENTRIES,
-    DEFAULT_WATCH_MAX_DIRS_PER_ROOT, DEFAULT_WATCH_MAX_ROOTS, FlakeDetectMode, GoConfig,
-    GoRegistryConfig, JsConfig, MAX_FLAKE_RETRIES, MAX_PROVE_FUZZ_MAX_RUNS,
+    DEFAULT_WATCH_MAX_DIRS_PER_ROOT, DEFAULT_WATCH_MAX_ROOTS, FlakeDetectMode, GcBudgetSource,
+    GoConfig, GoRegistryConfig, JsConfig, MAX_FLAKE_RETRIES, MAX_PROVE_FUZZ_MAX_RUNS,
     MAX_PROVE_FUZZ_TIMEOUT_MS, MAX_QUARANTINE_THRESHOLD, MAX_QUARANTINE_TTL_SECS,
     MAX_WATCH_HASH_CACHE_BYTES, MAX_WATCH_HASH_CACHE_MAX_ENTRIES, MAX_WATCH_MAX_DIRS_PER_ROOT,
     MAX_WATCH_MAX_ROOTS, MIN_PROVE_FUZZ_MAX_RUNS, MIN_PROVE_FUZZ_TIMEOUT_MS,
     MIN_QUARANTINE_THRESHOLD, MIN_WATCH_MAX_DIRS_PER_ROOT, MIN_WATCH_MAX_ROOTS, NpmRegistryConfig,
     ProveConfig, PypiRegistryConfig, PythonConfig, QuarantineMode, RemoteMode, TestCacheMode,
     TestConfig, TestConfinementMode, TestEnvIsolation, TestSandboxMode, WatchConfig,
-    invalid_test_env_allowlist_reason,
+    default_gc_budget, invalid_test_env_allowlist_reason,
 };
 pub use env::{Env, MapEnv, RealEnv};
 
@@ -632,20 +632,26 @@ impl Home {
         .map_err(|e| Error::from_io("home.config_write", e))
     }
 
-    /// Parse the home config, warning on unknown keys.
+    /// Parse the home config, warning on unknown keys. An unset
+    /// `[gc] budget_bytes` is sized from the disk that holds the home.
     pub fn config(&self, host: &Host<'_>) -> Result<Config> {
         let path = self.root.join("config.toml");
-        match host.fs.read(&path) {
+        let mut config = match host.fs.read(&path) {
             Ok(bytes) => {
                 let (config, warnings) = Config::parse(&bytes)?;
                 for warning in warnings {
                     eprintln!("warning: {warning}");
                 }
-                Ok(config)
+                config
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
-            Err(e) => Err(Error::from_io("home.config_read", e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+            Err(e) => return Err(Error::from_io("home.config_read", e)),
+        };
+        if config.gc_budget_source != GcBudgetSource::User {
+            let disk = xqua_os::total_bytes(&self.root).ok();
+            config.gc_budget_bytes = default_gc_budget(disk);
         }
+        Ok(config)
     }
 }
 
