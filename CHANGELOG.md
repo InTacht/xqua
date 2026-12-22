@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Added
+
+- `xqua-engine`: units in the `--json` receipt report `shared_lookup` (`hit`, `miss`, or `rejected`) and, for a rejected entry, `shared_reject` with a stable `reason` and the recorded `path` that differs ([#164](https://github.com/InTacht/xqua/issues/164)).
+- `docs/build-engine.md`: the rejection reasons, which directories are safe to delete before saving `XQUA_HOME` in a CI cache, and what else empties such a cache.
+
 ### Changed
 
 - `xqua-home`: when `config.toml` does not set `[gc] budget_bytes`, the limit is now 20% of the total size of the disk that holds the xqua home, at least 20 GiB and at most 120 GiB (20 GiB when the size cannot be read), instead of a fixed 10 GiB. The old limit also capped the larger `[build]` budgets, so a mid-size workspace could evict shared units it still needed. Existing homes get the new limit on upgrade without edits: `budget_bytes = 10737418240`, which 0.10.1 and earlier wrote into every new `config.toml`, now counts as unset. `config.toml` is not rewritten, and every other value still wins. For a limit of about 10 GiB, write another number, for example `10000000000`. `low_disk_bytes` is unchanged. `xqua doctor` and `xqua store gc --budget --json` report the effective limit and its source. Rolling back to 0.10.1 only means more eviction.
@@ -19,6 +24,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 - `xqua-engine`: `xqua test` now hands test slots to waiting suites in arrival order. Before, a worker that finished a suite could take the free slot again before a waiting suite woke, so a long suite could wait until the queue was almost empty and then run alone at the end.
 - `xqua-cli` and `xqua-engine`: a `[[gates.checks]]` entry whose argv is `xqua exec ...` no longer always fails with `conformance.nested_engine`. The gate builds the binary with the in-process gate engine, runs it under the gate's own `sandbox` and `network`, and seals evidence that names the commit, the digest of the binary that ran, and the evidence of its build. The binary sees the caller's `PATH`, `HOME`, `TERM`, `LANG`, `LC_ALL`, and `TZ` (on Windows also the system and MSVC variables listed in `docs/workspaces-and-sessions.md`), as any plain gate does. Those values, the arguments, the inputs, and the binary's digest make up the key of the run, and the values themselves are not written to evidence. Background children still in the binary's process group are killed when it exits. The run never replays from a cache. Such a gate refuses `--in`, `--sandbox`, `--network`, and `--read-patch` in its argv (`gate.override_forbidden`), `read_patch = "require"` (`readpatch.unsupported`), and a binary that changed around the run, even if it was restored (`gate.binary_changed`). Record formats are unchanged, and `v0.10.1` reads the new records.
+- `xqua-engine`: on Linux, compile units published under `--read-patch auto` were refused by every later `--read-patch require` run, which rebuilt them in the checkout each time. The first such run now adds its input trace to the shared entry when the outputs are equal, so later runs reuse it. Entries in an existing `~/.xqua` are upgraded the same way; the entry format is unchanged and older versions read it ([#164](https://github.com/InTacht/xqua/issues/164)).
 
 ## [0.10.1] - 2026-12-22
 
