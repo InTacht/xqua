@@ -39,6 +39,19 @@ pub(crate) struct Hashed {
     pub(crate) stat: Stat,
 }
 
+/// The most that links to directories may add to one tree digest. Debian's
+/// `/usr/lib/x86_64-linux-gnu` holds about 1.2 GB in 2,700 files.
+#[derive(Clone, Copy, Debug)]
+struct LinkCap {
+    entries: u64,
+    bytes: u64,
+}
+
+const LINK_CAP: LinkCap = LinkCap {
+    entries: 100_000,
+    bytes: 8 << 30,
+};
+
 /// The cache of one engine dir profile.
 pub(crate) struct StatCache {
     path: PathBuf,
@@ -48,6 +61,10 @@ pub(crate) struct StatCache {
     dirty: bool,
     workdir: Option<PathBuf>,
     warm_hasher: Option<Arc<dyn WarmFileHasher>>,
+    /// Directories that a followed link may not contain: the user's home and
+    /// the xqua home, canonical.
+    refused: Vec<PathBuf>,
+    link_cap: LinkCap,
     /// Files actually hashed this run (for tests and the receipt).
     pub(crate) hashed: u64,
 }
@@ -71,6 +88,8 @@ impl StatCache {
             dirty: false,
             workdir: None,
             warm_hasher: None,
+            refused: Vec::new(),
+            link_cap: LINK_CAP,
             hashed: 0,
         }
     }
@@ -92,6 +111,15 @@ impl StatCache {
         self
     }
 
+    /// Refuse to follow a link to any of `dirs` or to a directory above one.
+    pub(crate) fn refusing_links_to(mut self, dirs: impl Iterator<Item = PathBuf>) -> Self {
+        self.refused = dirs
+            .filter(|dir| dir.is_absolute())
+            .filter_map(|dir| canonical(&dir).ok())
+            .collect();
+        self
+    }
+
     /// Persist the cache (atomic rename), unless bypassed or unchanged.
     pub(crate) fn save(&self) -> io::Result<()> {
         if self.bypass || !self.dirty {
@@ -107,7 +135,8 @@ impl StatCache {
     }
 
     /// The blob id of a file, `None` when absent or a directory. Hashes, then
-    /// stats. An error names the path.
+    /// stats. An error names the path. A FIFO, socket, or device is never
+    /// opened: its `blob` is its type.
     pub(crate) fn file(&mut self, path: &Path) -> io::Result<Option<Hashed>> {
         self.hash_file(path).map_err(|e| at(path, e))
     }
@@ -133,6 +162,13 @@ impl StatCache {
         {
             return Ok(Some(Hashed {
                 blob: entry.blob.clone(),
+                stat: before,
+            }));
+        }
+        if let Some(kind) = special_kind(path)? {
+            self.forget(path);
+            return Ok(Some(Hashed {
+                blob: kind.to_owned(),
                 stat: before,
             }));
         }
@@ -290,17 +326,18 @@ impl StatCache {
     /// A link to a directory is followed, as cargo follows it, so a change
     /// behind the link changes the digest. Each real directory is read once; a
     /// further link to it records where it was first read, which also ends
-    /// link cycles.
+    /// link cycles. What links add is capped, and a link to the home
+    /// directory, the xqua home, or a directory above them is an error.
     pub(crate) fn tree(
         &mut self,
         root: &Path,
         skip: &dyn Fn(&Path) -> bool,
         seen: &mut dyn FnMut(&Path, &Stat),
     ) -> io::Result<String> {
-        let mut files: Vec<(String, bool, String)> = Vec::new();
+        let mut files: Vec<TreeFile> = Vec::new();
         let mut links = BTreeSet::new();
         let mut real_dirs = Vec::new();
-        self.walk(root, root, &mut files, &mut links, seen, &mut |dir| {
+        self.walk(root, root, &mut files, &mut links, None, seen, &mut |dir| {
             if dir != root && skip(dir) {
                 return Visit::Skip;
             }
@@ -316,39 +353,81 @@ impl StatCache {
                     (canon_root.join(rel), relative(dir, root))
                 })
                 .collect();
+            let mut left = self.link_cap;
             while let Some(link) = links.pop_first() {
                 let target = canonical(&link)?;
-                if target.parent().is_none() {
-                    return Err(at(&link, io::Error::other("links to a filesystem root")));
+                if !read.contains_key(&target) && !skip(&link) && !skip(&target) {
+                    self.check_link_target(&target).map_err(|e| at(&link, e))?;
                 }
-                self.walk(root, &link, &mut files, &mut links, seen, &mut |dir| {
-                    let real = target.join(dir.strip_prefix(&link).unwrap_or(dir));
-                    if skip(dir) || skip(&real) {
-                        return Visit::Skip;
-                    }
-                    if let Some(first) = read.get(&real) {
-                        return Visit::AlreadyRead(first.clone());
-                    }
-                    read.insert(real, relative(dir, root));
-                    Visit::Read
-                })?;
+                let budget = Some((link.as_path(), &mut left));
+                self.walk(
+                    root,
+                    &link,
+                    &mut files,
+                    &mut links,
+                    budget,
+                    seen,
+                    &mut |dir| {
+                        let real = target.join(dir.strip_prefix(&link).unwrap_or(dir));
+                        if skip(dir) || skip(&real) {
+                            return Visit::Skip;
+                        }
+                        if let Some(first) = read.get(&real) {
+                            return Visit::AlreadyRead(first.clone());
+                        }
+                        read.insert(real, relative(dir, root));
+                        Visit::Read
+                    },
+                )?;
             }
         }
-        files.sort();
-        Ok(format!(
-            "t:{}",
-            keys::key(DIR_TREE, &[&keys::canon(&files)])
-        ))
+        Ok(tree_key(files))
+    }
+
+    /// The tree digest of a build script's `OUT_DIR`. A link to a directory
+    /// is recorded as its text and not entered: the script's output is the
+    /// link, and its target may hold the target directory (`cxx-build` links
+    /// to the package root), which every build changes.
+    pub(crate) fn out_dir_tree(&mut self, root: &Path) -> io::Result<String> {
+        let mut files = Vec::new();
+        let mut links = BTreeSet::new();
+        let seen = &mut |_: &Path, _: &Stat| {};
+        self.walk(root, root, &mut files, &mut links, None, seen, &mut |_| {
+            Visit::Read
+        })?;
+        for link in links {
+            let text = std::fs::read_link(&link).map_err(|e| at(&link, e))?;
+            let text = format!("link:{}", text.to_string_lossy());
+            files.push((relative(&link, root), false, text));
+        }
+        Ok(tree_key(files))
+    }
+
+    fn check_link_target(&self, target: &Path) -> io::Result<()> {
+        let what = if target.parent().is_none() {
+            "a filesystem root"
+        } else if self.refused.iter().any(|dir| dir.starts_with(target)) {
+            "a directory that holds the home directory or the xqua home"
+        } else {
+            return Ok(());
+        };
+        Err(io::Error::other(format!(
+            "links to {what} ({}), which is not hashed",
+            target.display()
+        )))
     }
 
     /// Hash the files below `start`, asking `visit` before each directory.
-    /// Links to directories are collected in `links`, not entered.
+    /// Links to directories are collected in `links`, not entered. Below a
+    /// followed link, `budget` names it and holds what may still be read.
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         &mut self,
         root: &Path,
         start: &Path,
-        files: &mut Vec<(String, bool, String)>,
+        files: &mut Vec<TreeFile>,
         links: &mut BTreeSet<PathBuf>,
+        mut budget: Option<(&Path, &mut LinkCap)>,
         seen: &mut dyn FnMut(&Path, &Stat),
         visit: &mut dyn FnMut(&Path) -> Visit,
     ) -> io::Result<()> {
@@ -365,12 +444,19 @@ impl StatCache {
             let entries = match std::fs::read_dir(&dir) {
                 Ok(entries) => entries,
                 Err(error) if clock::absent(&error) => continue,
+                Err(error) if budget.is_some() && closed(&dir, &error) => {
+                    files.push((relative(&dir, root), false, "unreadable".to_string()));
+                    continue;
+                }
                 Err(error) => return Err(at(&dir, error)),
             };
             for entry in entries {
                 let entry = entry.map_err(|e| at(&dir, e))?;
                 let path = entry.path();
                 let kind = entry.file_type().map_err(|e| at(&path, e))?;
+                if let Some((link, left)) = &mut budget {
+                    left.spend(&path, kind.is_dir()).map_err(|e| at(link, e))?;
+                }
                 if kind.is_dir() {
                     stack.push(path);
                 } else if kind.is_symlink()
@@ -387,6 +473,76 @@ impl StatCache {
         }
         Ok(())
     }
+}
+
+impl LinkCap {
+    /// Take one entry, and a regular file's bytes, before it is read.
+    fn spend(&mut self, path: &Path, is_dir: bool) -> io::Result<()> {
+        let size = if is_dir {
+            0
+        } else {
+            match std::fs::metadata(path) {
+                Ok(meta) if meta.is_file() => meta.len(),
+                Ok(_) => 0,
+                Err(error) if clock::absent(&error) => 0,
+                Err(error) => return Err(at(path, error)),
+            }
+        };
+        match (self.entries.checked_sub(1), self.bytes.checked_sub(size)) {
+            (Some(entries), Some(bytes)) => {
+                *self = LinkCap { entries, bytes };
+                Ok(())
+            }
+            _ => Err(io::Error::other(format!(
+                "links to directories lead to more than {} entries or {} GiB, too much to hash (stopped at {})",
+                LINK_CAP.entries,
+                LINK_CAP.bytes >> 30,
+                path.display()
+            ))),
+        }
+    }
+}
+
+/// One tree digest row: the relative path, the executable bit, and the blob
+/// id or a marker.
+type TreeFile = (String, bool, String);
+
+fn tree_key(mut files: Vec<TreeFile>) -> String {
+    files.sort();
+    format!("t:{}", keys::key(DIR_TREE, &[&keys::canon(&files)]))
+}
+
+/// Whether nothing below `dir` can be reached: neither listed nor opened by
+/// name. Cargo skips every unreadable directory; one that still opens files
+/// by name could hide a change, so it stays an error.
+fn closed(dir: &Path, error: &io::Error) -> bool {
+    let denied = |e: &io::Error| e.kind() == io::ErrorKind::PermissionDenied;
+    denied(error) && xqua_os::file_stat(&dir.join(".")).is_err_and(|e| denied(&e))
+}
+
+/// The type of a FIFO, socket, or device, which must not be opened: a FIFO
+/// blocks or hands over job tokens, and a device may never end.
+#[cfg(unix)]
+fn special_kind(path: &Path) -> io::Result<Option<&'static str>> {
+    use std::os::unix::fs::FileTypeExt;
+    let kind = match std::fs::metadata(path) {
+        Ok(meta) => meta.file_type(),
+        Err(error) if clock::absent(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok([
+        (kind.is_fifo(), "special:fifo"),
+        (kind.is_socket(), "special:socket"),
+        (kind.is_char_device(), "special:char"),
+        (kind.is_block_device(), "special:block"),
+    ]
+    .into_iter()
+    .find_map(|(is, name)| is.then_some(name)))
+}
+
+#[cfg(not(unix))]
+fn special_kind(_path: &Path) -> io::Result<Option<&'static str>> {
+    Ok(None)
 }
 
 /// What a tree walk does with a directory.
@@ -543,6 +699,124 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("pkg/everything: "), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_out_dir_tree_records_directory_links_without_entering() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("out-dir-link");
+        let out = dir.join("out");
+        for sub in ["out/crate", "pkg/target", "other"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let digest = || {
+            StatCache::load(Path::new(""), Vec::new(), true)
+                .out_dir_tree(&out)
+                .unwrap()
+        };
+        let plain = digest();
+        symlink("../../pkg", out.join("crate/me")).unwrap();
+        let linked = digest();
+        assert_ne!(linked, plain);
+        std::fs::write(dir.join("pkg/target/built"), b"new").unwrap();
+        assert_eq!(digest(), linked, "the target is not part of the output");
+        std::fs::remove_file(out.join("crate/me")).unwrap();
+        symlink("../../other", out.join("crate/me")).unwrap();
+        assert_ne!(digest(), linked, "a retargeted link is a change");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_tree_records_special_files_by_type_without_opening_them() {
+        let dir = scratch("special");
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(dir.join("outside")).unwrap();
+        // Opening a FIFO without a writer blocks, and `/dev/zero` never ends,
+        // so the digests run on a thread with a deadline.
+        for fifo in [root.join("fifo"), dir.join("outside/fifo")] {
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            assert!(made.unwrap().success());
+        }
+        std::os::unix::fs::symlink("/dev/zero", root.join("zero")).unwrap();
+        std::os::unix::fs::symlink("../outside", root.join("link")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let digest = |path: &Path| {
+                StatCache::load(Path::new(""), Vec::new(), true)
+                    .path(path, &mut |_, _| {})
+                    .unwrap()
+            };
+            let direct = digest(&root.join("fifo"));
+            let before = digest(&root);
+            std::fs::remove_file(root.join("fifo")).unwrap();
+            std::fs::write(root.join("fifo"), b"").unwrap();
+            tx.send((direct, before, digest(&root))).unwrap();
+        });
+        let (direct, before, after) = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("a special file was opened");
+        assert_eq!(direct, "f:special:fifo");
+        assert_ne!(before, after, "the type is part of the digest");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_followed_links_are_capped_and_never_reach_a_home() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = scratch("link-cap");
+        let root = dir.join("root");
+        let big = dir.join("user/big");
+        for sub in [&root, &big] {
+            std::fs::create_dir_all(sub).unwrap();
+        }
+        for name in ["a", "b", "c"] {
+            std::fs::write(big.join(name), b"0123456789").unwrap();
+            std::fs::write(root.join(name), b"0123456789").unwrap();
+        }
+        symlink(&big, root.join("big")).unwrap();
+        let digest = |entries, bytes, home: &Path| {
+            let mut cache = StatCache::load(Path::new(""), Vec::new(), true)
+                .refusing_links_to([home.to_path_buf()].into_iter());
+            cache.link_cap = LinkCap { entries, bytes };
+            cache.path(&root, &mut |_, _| {}).map_err(|e| e.to_string())
+        };
+        // Only what the link adds counts.
+        let whole = digest(3, 30, &dir.join("none")).unwrap();
+        for (entries, bytes) in [(2, 30), (3, 29)] {
+            let error = digest(entries, bytes, &dir.join("none")).unwrap_err();
+            assert!(error.contains("root/big: links to"), "{error}");
+        }
+        // A home below or at the target is refused; one beside it is not.
+        assert_eq!(digest(3, 30, &dir.join("user")).unwrap(), whole);
+        assert!(digest(3, 30, &big).is_err());
+        std::fs::remove_file(root.join("big")).unwrap();
+        symlink(dir.join("user"), root.join("up")).unwrap();
+        let error = digest(99, 999, &big).unwrap_err();
+        assert!(error.contains("root/up: links to"), "{error}");
+
+        // A directory nothing can reach is recorded; one that still opens
+        // files by name could hide a change.
+        let open = digest(99, 999, &root).unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(&big, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o000);
+        let closed = std::fs::read_dir(&big)
+            .is_err()
+            .then(|| digest(99, 999, &root));
+        mode(0o111);
+        let by_name = std::fs::read_dir(&big)
+            .is_err()
+            .then(|| digest(99, 999, &root));
+        mode(0o755);
+        // Root reads both, so there is nothing to check.
+        if let (Some(closed), Some(by_name)) = (closed, by_name) {
+            assert_ne!(closed.unwrap(), open);
+            let error = by_name.unwrap_err();
+            assert!(error.contains("root/up/big: "), "{error}");
+        }
     }
 
     #[test]

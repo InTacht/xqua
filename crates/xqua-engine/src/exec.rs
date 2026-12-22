@@ -915,7 +915,14 @@ impl PreparedEngine {
             sentinels,
             gate,
         )
-        .with_warm_hasher(plan.inputs.workspace_root.clone(), warm_hasher);
+        .with_warm_hasher(plan.inputs.workspace_root.clone(), warm_hasher)
+        .refusing_links_to(
+            ["HOME", "USERPROFILE"]
+                .into_iter()
+                .filter_map(std::env::var_os)
+                .map(PathBuf::from)
+                .chain([home.root().to_path_buf()]),
+        );
         layout.store_runs = store.root().join("r");
         let toolchain_root = plan
             .inputs
@@ -3502,7 +3509,7 @@ impl Coordinator<'_> {
         let out = self.run_out[unit].clone();
         let tree = self
             .stat
-            .tree(&out, &|_| false, &mut |_, _| {})
+            .out_dir_tree(&out)
             .map_err(hash_error(&self.plan.graph, unit))?;
         let side = self.side_path(unit, "directives");
         let source = self.store.run_directives(&entry.bs_pre);
@@ -4755,7 +4762,7 @@ impl Coordinator<'_> {
                 Some(path) if name == "out_dir" => {
                     let current = self
                         .stat
-                        .tree(path, &|_| false, &mut |_, _| {})
+                        .out_dir_tree(path)
                         .map_err(hash_error(&self.plan.graph, unit))?;
                     &current == recorded
                 }
@@ -5427,7 +5434,7 @@ impl Coordinator<'_> {
             let out_dir = self.run_out[unit].clone();
             let out_tree = self
                 .stat
-                .tree(&out_dir, &|_| false, &mut |_, _| {})
+                .out_dir_tree(&out_dir)
                 .map_err(hash_error(&self.plan.graph, unit))?;
             outputs.insert("directives".to_string(), directives_blob.clone());
             outputs.insert("out_dir".to_string(), out_tree.clone());

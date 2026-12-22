@@ -721,6 +721,65 @@ fn test_directory_link_in_a_tracked_directory_is_hashed_and_named_on_error() {
     }
 }
 
+/// `cxx-build` links the package directory into `OUT_DIR`. The link is part of
+/// the output, but the target directory behind it is not.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_link_to_the_package_in_out_dir_stays_fresh() {
+    use std::os::unix::fs::symlink;
+    let dir = unique("out-dir-link");
+    let _ = fs::remove_dir_all(&dir);
+    let (home, ws) = script_package(
+        &dir,
+        r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let link = out.join("crate/me");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(std::env::var("CARGO_MANIFEST_DIR").unwrap(), &link).unwrap();
+}
+"#,
+    );
+    let build = || {
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        json_stdout(&xqua(&home, &ws, &["build", "--json"]))["data"]["receipt"]["units"].take()
+    };
+    let stale = |units: &Value| {
+        let units = units.as_array().expect("units");
+        units.iter().filter(|unit| unit["fresh"] != true).count()
+    };
+    assert_ne!(stale(&build()), 0);
+    for _ in 0..2 {
+        let units = build();
+        assert_eq!(stale(&units), 0, "{units:#}");
+    }
+    let mut stack = vec![home.clone(), ws.clone()];
+    let mut link = None;
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).expect("read_dir").flatten() {
+            if entry.file_type().expect("type").is_dir() {
+                stack.push(entry.path());
+            } else if entry.path().ends_with("crate/me") {
+                link = Some(entry.path());
+            }
+        }
+    }
+    let link = link.expect("the link in OUT_DIR");
+    let parent = link.parent().unwrap();
+    let mut mode = fs::metadata(parent).expect("mode").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
+    fs::set_permissions(parent, mode).expect("writable");
+    fs::remove_file(&link).expect("remove link");
+    symlink(ws.join("src"), &link).expect("retarget");
+    let units = build();
+    assert_ne!(
+        stale(&units),
+        0,
+        "a retargeted link must be noticed: {units:#}"
+    );
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn rustup_tool_exists(toolchain: &str, tool: &str) -> bool {
     let Ok(output) = Command::new("rustup")
