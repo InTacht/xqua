@@ -21,7 +21,7 @@ use xqua_build::{
     CancelToken, CaptureClock, CapturedReadPatch, DiagnosticLevel, DiagnosticSpan,
     DiagnosticSummary, EphemeralOutcome, NormalizeConfig, ProcessOutcome, RemoteActionStore,
     Scheduler, Sink, Stream, TracedEphemeralRequest, capture_confined_manifest,
-    materialize_read_patch, parse_libtest_failure_diffs, tool_at,
+    materialize_read_patch_tracked, parse_libtest_failure_diffs, tool_at,
 };
 use xqua_cas::{
     Cas, canonical_json,
@@ -40,7 +40,7 @@ use crate::{
     GateTestCacheMode,
     exec::WhyRerunEntry,
     graph::{Target, UnitGraph},
-    keys::Tokens,
+    keys::{self, Tokens},
     plan::EnginePlan,
     quarantine::{self, FlakeLedger},
     remote::RemoteRunStats,
@@ -977,6 +977,35 @@ pub(crate) fn ensure_scratch_dir(scratch_dir: &Path) -> Result<()> {
         .map_err(|e| Error::invariant("engine.test_io", e.to_string()))
 }
 
+/// Path dependencies outside the workspace root. A test may read them, but the
+/// suite key covers only the compiled binary, not their runtime files.
+fn external_pkg_dirs(plan: &EnginePlan) -> Vec<PathBuf> {
+    plan.graph
+        .packages
+        .iter()
+        .filter(|pkg| {
+            pkg.registry.is_none() && !pkg.manifest.dir.starts_with(&plan.inputs.workspace_root)
+        })
+        .map(|pkg| pkg.manifest.dir.clone())
+        .collect()
+}
+
+/// Give a suite with `external_pkgs` its own key. Their reads are recorded by
+/// absolute path, so a checkout with other directories needs another record, and
+/// a record stored before they were tracked must not match. Every other suite
+/// keeps its key, for this binary and for older ones.
+fn separate_untracked_records(suite_key: &mut TestSuiteKey, external_pkgs: &[PathBuf]) {
+    if !external_pkgs.is_empty() {
+        let mut dirs: Vec<&[u8]> = external_pkgs
+            .iter()
+            .map(|dir| dir.as_os_str().as_encoded_bytes())
+            .collect();
+        dirs.sort_unstable();
+        dirs.insert(0, suite_key.key.as_bytes());
+        suite_key.key = keys::key("xqua/test-result-external/v1", &dirs);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_allowed_external_ro(
     plan: &EnginePlan,
@@ -1031,12 +1060,9 @@ fn build_allowed_external_ro(
             allowed.push(dir.clone());
         }
     }
-    for pkg in &plan.graph.packages {
-        if pkg.registry.is_none()
-            && !pkg.manifest.dir.starts_with(&plan.inputs.workspace_root)
-            && !allowed.contains(&pkg.manifest.dir)
-        {
-            allowed.push(pkg.manifest.dir.clone());
+    for dir in external_pkg_dirs(plan) {
+        if !allowed.contains(&dir) {
+            allowed.push(dir);
         }
     }
     if !tmp.starts_with(&plan.inputs.workspace_root) {
@@ -1522,12 +1548,21 @@ fn evaluate_executed_capture(
         let empty_parent_stats = BTreeMap::new();
         let exclude = [tmp.to_path_buf()];
         let allowed_rw = [scratch_dir, tmp];
+        let tracked = external_pkg_dirs(plan);
+        // ceiling: toolchain, vendor, and build output directories stay exempt
+        // because the suite key covers the binaries and the toolchain, revisit:
+        // if a test reads other mutable files there.
+        let exempt: Vec<PathBuf> = allowed_external_ro
+            .iter()
+            .filter(|dir| !tracked.contains(dir))
+            .cloned()
+            .collect();
         let norm_cfg = NormalizeConfig {
             root: &plan.inputs.workspace_root,
             scratch_dir,
             home_root: home.root(),
             exclude_under_root: &exclude,
-            allowed_external_ro,
+            allowed_external_ro: &exempt,
             allowed_rw_dirs: &allowed_rw,
             exempt_home_root: false,
             sense_impurities: effective_rp_mode != ReadPatchMode::Off,
@@ -1535,7 +1570,12 @@ fn evaluate_executed_capture(
             t0: capture.t0,
             staged_snapshots: None,
         };
-        materialize_read_patch(capture.trace.clone(), effective_rp_mode, &norm_cfg)?
+        materialize_read_patch_tracked(
+            capture.trace.clone(),
+            effective_rp_mode,
+            &norm_cfg,
+            &tracked,
+        )?
     };
     let rp_status = captured.status.as_str();
     let rp_backend = captured.backend.label().to_string();
@@ -2096,6 +2136,7 @@ pub(crate) fn run(
         None
     };
 
+    let external_pkgs = external_pkg_dirs(plan);
     let mut suites = Vec::with_capacity(test_units.len());
     for unit in test_units {
         let Some(exe) = rustc_args::artifacts(graph, layout, unit).link else {
@@ -2164,7 +2205,7 @@ pub(crate) fn run(
                 &expanded_test_inputs,
             )
         });
-        let suite_key = test_cache::compute_bin_test_key(
+        let mut suite_key = test_cache::compute_bin_test_key(
             &BinTestKeyInputs {
                 target: &plan.target,
                 package_name: &pkg_manifest.name,
@@ -2190,6 +2231,7 @@ pub(crate) fn run(
             },
             stat,
         )?;
+        separate_untracked_records(&mut suite_key, &external_pkgs);
         let scratch_dir = home.path("build/scratch").join(&suite_key.key).join("tmp");
         let final_env = rustc_args::resolve_test_env(
             plan,
@@ -2387,7 +2429,7 @@ pub(crate) fn run(
                 &expanded_test_inputs,
             )
         });
-        let suite_key = test_cache::compute_doctest_key(
+        let mut suite_key = test_cache::compute_doctest_key(
             &DoctestKeyInputs {
                 target: &plan.target,
                 package_name: &pkg_manifest.name,
@@ -2415,6 +2457,7 @@ pub(crate) fn run(
             },
             stat,
         )?;
+        separate_untracked_records(&mut suite_key, &external_pkgs);
         let scratch_dir = home.path("build/scratch").join(&suite_key.key).join("tmp");
         let (inv, final_env, _) = rustc_args::rustdoc_invocation_with_env(
             plan,

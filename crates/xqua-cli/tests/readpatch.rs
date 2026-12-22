@@ -887,6 +887,355 @@ mod linux_live {
         );
     }
 
+    fn write_tool(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        write_file(path, body);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod tool");
+        touch_old(path);
+    }
+
+    /// `[replayed, replayed, replayed]` of three runs: cold, unchanged, and
+    /// after `edit`. The task envelope and the run envelope differ in shape.
+    fn replayed_around(
+        fx: &SessionFixture,
+        args: &[&str],
+        env: &[(&str, &str)],
+        edit: impl FnOnce(),
+    ) -> [bool; 3] {
+        let run = || {
+            let mut cmd = command(&fx.home, &fx.worktree);
+            cmd.args(args).envs(env.iter().copied());
+            let out = cmd.output().expect("run xqua");
+            ok(&out, "replayed_around");
+            let data = json_stdout(&out)["data"].take();
+            let action = match data["waves"][0]["tasks"][0].clone() {
+                Value::Null => data,
+                task => task,
+            };
+            assert_eq!(action["read_patch_status"], "verified", "{action}");
+            action["replayed"].as_bool().expect("replayed")
+        };
+        settle();
+        let (cold, warm) = (run(), run());
+        edit();
+        settle();
+        [cold, warm, run()]
+    }
+
+    const REVALIDATED: [bool; 3] = [false, true, false];
+    const TOOL_SCRIPT: &str = "#!/bin/sh\ncat \"$(dirname \"$0\")/data.txt\"\n";
+
+    #[test]
+    fn test_external_tool_reads_are_recorded_and_revalidated() {
+        require_live_seccomp();
+        let tools = unique("rp-ext-tool");
+        let user_home = tools.join("user");
+        let plain = tools.join("plain/tool.sh");
+        let home_bin = user_home.join("bin/home-tool");
+        let local_bin = user_home.join(".local/bin/local-tool");
+        let v1 = tools.join("v1/linked-tool");
+        let v2 = tools.join("v2/linked-tool");
+        for tool in [&plain, &home_bin, &local_bin, &v1, &v2] {
+            write_tool(tool, TOOL_SCRIPT);
+            write_file(&tool.with_file_name("data.txt"), "alpha\n");
+            touch_old(&tool.with_file_name("data.txt"));
+        }
+        let current = tools.join("current");
+        std::os::unix::fs::symlink("v1", &current).expect("link v1");
+        let plain_str = plain.to_str().unwrap();
+        let task = |name: &str, argv: &str| {
+            format!(
+                "\n[[tasks]]\nname = {name:?}\nargv = [{argv:?}]\ninputs = [\"tracked.txt\"]\ncache = true\n"
+            )
+        };
+        let ws_extra = format!(
+            "\n[[gates.checks]]\nname = \"g-plain\"\nargv = [{plain_str:?}]\n{}{}{}",
+            task("t-plain", plain_str),
+            task("t-home", "home-tool"),
+            task("t-local", "local-tool"),
+        );
+        let fx = session_fixture("rp-ext-tool-ws", "", &ws_extra);
+        let path = format!(
+            "{}:{}:{}:/usr/local/bin:/usr/bin:/bin",
+            home_bin.parent().unwrap().display(),
+            local_bin.parent().unwrap().display(),
+            current.display()
+        );
+        let env = [("HOME", user_home.to_str().unwrap()), ("PATH", &path)];
+        let edit = |tool: &Path, body: &'static str| {
+            let data = tool.with_file_name("data.txt");
+            move || {
+                write_file(&data, body);
+                touch_old(&data);
+            }
+        };
+
+        for (name, tool) in [
+            ("t-plain", &plain),
+            ("t-home", &home_bin),
+            ("t-local", &local_bin),
+        ] {
+            let args = ["task", "run", name, "--json"];
+            assert_eq!(
+                replayed_around(&fx, &args, &env, edit(tool, "beta\n")),
+                REVALIDATED,
+                "{name}"
+            );
+        }
+        // Same action key as `t-plain`, so its last record already replays.
+        let args = ["run", "--json", "--", plain_str];
+        assert_eq!(
+            replayed_around(&fx, &args, &env, edit(&plain, "gamma\n")),
+            [true, true, false],
+            "run"
+        );
+        let gate = [
+            "run",
+            "--in",
+            &fx.session,
+            "--gate",
+            "g-plain",
+            "--json",
+            "--",
+            plain_str,
+        ];
+        let [_, warm, edited] = replayed_around(&fx, &gate, &env, edit(&plain, "delta\n"));
+        assert_eq!((warm, edited), (true, false), "gate");
+
+        // Tools a shell finds through `PATH`, which the action key never hashes.
+        let via_path =
+            |cmd: &'static str| ["run", "--sandbox", "off", "--json", "--", "sh", "-c", cmd];
+        assert_eq!(
+            replayed_around(&fx, &via_path("home-tool"), &env, edit(&home_bin, "eps\n")),
+            REVALIDATED,
+            "PATH tool data"
+        );
+        assert_eq!(
+            replayed_around(&fx, &via_path("linked-tool"), &env, || {
+                fs::remove_file(&current).expect("unlink");
+                std::os::unix::fs::symlink("v2", &current).expect("link v2");
+            }),
+            REVALIDATED,
+            "retargeted PATH symlink"
+        );
+        assert_eq!(
+            replayed_around(&fx, &via_path("later-tool || echo none"), &env, || {
+                write_tool(
+                    &home_bin.with_file_name("later-tool"),
+                    "#!/bin/sh\necho hi\n",
+                );
+            }),
+            REVALIDATED,
+            "tool installed into a PATH directory"
+        );
+    }
+
+    #[test]
+    fn test_records_stored_without_external_reads_do_not_replay() {
+        require_live_seccomp();
+        let tools = unique("rp-ext-legacy");
+        let tool = tools.join("tool.sh");
+        write_tool(&tool, TOOL_SCRIPT);
+        write_file(&tools.join("data.txt"), "alpha\n");
+        touch_old(&tools.join("data.txt"));
+        let fx = session_fixture("rp-ext-legacy-ws", "", "");
+        settle();
+
+        // Rewrite each stored record as an older binary left it: version 1 and
+        // no trace of the external read.
+        let replays_legacy = |argv: &[&str]| {
+            let mut args = vec!["run", "--json", "--"];
+            args.extend(argv);
+            let run = || {
+                let out = command(&fx.home, &fx.worktree)
+                    .args(&args)
+                    .env("PATH", "/usr/bin:/bin")
+                    .output()
+                    .expect("run xqua");
+                ok(&out, "legacy run");
+                json_stdout(&out)["data"].take()
+            };
+            let key = run()["key"].as_str().expect("key").to_string();
+            let env = MapEnv::new().with_var("XQUA_HOME", fx.home.to_string_lossy().into_owned());
+            let host = Host::real();
+            let home = Home::resolve(&env, &host).expect("home");
+            let cas = Cas::new(&home, &host);
+            let mut record = xqua_build::load_result(&cas, &key)
+                .expect("load")
+                .expect("record");
+            let blob = xqua_cas::BlobKey::parse(record.read_patch_blob.clone()).expect("key");
+            let mut patch: xqua_build::ReadPatch =
+                serde_json::from_slice(&cas.get_blob(&blob).expect("blob")).expect("patch");
+            patch.v = xqua_build::READ_PATCH_VERSION;
+            patch.entries.retain(|entry| !entry.is_external());
+            let bytes = xqua_cas::canonical_json(&patch).expect("json");
+            record.read_patch_blob = cas.put_blob(&bytes).expect("put").as_str().to_string();
+            xqua_build::store_result(&cas, &record).expect("store");
+            let first = run()["replayed"].as_bool().expect("replayed");
+            (first, run()["replayed"].as_bool().expect("replayed"))
+        };
+        assert_eq!(
+            replays_legacy(&[tool.to_str().unwrap()]),
+            (false, true),
+            "an old record of an external tool is refused and then replaced"
+        );
+        assert_eq!(
+            replays_legacy(&["cat", "tracked.txt"]),
+            (true, true),
+            "an old record with nothing to hide keeps replaying"
+        );
+    }
+
+    #[test]
+    fn test_inputs_read_then_deleted_do_not_replay() {
+        require_live_seccomp();
+        let tools = unique("rp-vanish");
+        let tool = tools.join("tool.sh");
+        write_tool(
+            &tool,
+            "#!/bin/sh\nf=\"$(dirname \"$0\")/once.txt\"\ncat \"$f\" 2>/dev/null && rm \"$f\"\necho end\n",
+        );
+        let fx = session_fixture("rp-vanish-ws", "", "");
+        let ext_once = tools.join("once.txt");
+        let ws_once = fx.worktree.join("once.txt");
+        for once in [&ext_once, &ws_once] {
+            write_file(once, "once\n");
+            touch_old(once);
+        }
+        let ws_moved = fx.worktree.join("moved.txt");
+        write_file(&ws_moved, "moved\n");
+        touch_old(&ws_moved);
+        settle();
+
+        // The first run saw a file the second cannot see.
+        let env = [("PATH", "/usr/bin:/bin")];
+        let run = |argv: &[&str]| {
+            let mut args = vec!["run", "--input", "worktree=tracked.txt"];
+            args.extend(["--sandbox", "off", "--json", "--"]);
+            args.extend(argv);
+            replayed_around(&fx, &args, &env, || ())
+        };
+        for (what, argv) in [
+            ("external file", vec![tool.to_str().unwrap()]),
+            (
+                "workspace file",
+                vec![
+                    "sh",
+                    "-c",
+                    "cat once.txt 2>/dev/null && rm once.txt; echo end",
+                ],
+            ),
+            (
+                "renamed workspace file",
+                vec![
+                    "sh",
+                    "-c",
+                    "cat moved.txt 2>/dev/null && mv moved.txt kept.txt; echo end",
+                ],
+            ),
+        ] {
+            assert_eq!(run(&argv), [false, false, true], "{what}");
+        }
+
+        // Files and directories the action makes for itself are not inputs. The
+        // pause keeps their birth time apart from the start of the run.
+        for cmd in [
+            "echo a > made.txt; cat made.txt; rm made.txt",
+            "sleep 0.1; echo a > tmp.txt; mv tmp.txt made.txt; cat made.txt; rm made.txt",
+            "sleep 0.1; mkdir made; echo a > made/f; ls made; cat made/f; rm made/f; rmdir made",
+        ] {
+            assert_eq!(run(&["sh", "-c", cmd]), [false, true, true], "{cmd}");
+        }
+    }
+
+    struct ExtDepWorkspace {
+        home: PathBuf,
+        ws: PathBuf,
+        fixture: PathBuf,
+    }
+
+    impl ExtDepWorkspace {
+        /// `dir/ws` with a test that prints `dir/ext/fixture.txt` and fails
+        /// when it says `bad`. The test source is the same for every `dir`.
+        fn new(home: &Path, dir: &Path) -> Self {
+            let ws = dir.join("ws");
+            write_file(
+                &ws.join("Cargo.toml"),
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 [dependencies]\next = { path = \"../ext\" }\n",
+            );
+            write_file(
+                &ws.join("src/lib.rs"),
+                "#[test]\nfn reads() {\n    \
+                 let text = std::fs::read_to_string(\"../ext/fixture.txt\").unwrap();\n    \
+                 println!(\"{text}\");\n    assert_ne!(text, \"bad\\n\");\n}\n",
+            );
+            write_file(
+                &dir.join("ext/Cargo.toml"),
+                "[package]\nname = \"ext\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            );
+            write_file(&dir.join("ext/src/lib.rs"), "");
+            write_file(
+                &ws.join("Cargo.lock"),
+                "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
+                 dependencies = [\n \"ext\",\n]\n\n[[package]]\nname = \"ext\"\nversion = \"0.1.0\"\n",
+            );
+            adopt_toolchain(home, &ws);
+            Self {
+                home: home.to_path_buf(),
+                ws,
+                fixture: dir.join("ext/fixture.txt"),
+            }
+        }
+
+        fn put(&self, body: &str) {
+            write_file(&self.fixture, body);
+            touch_old(&self.fixture);
+            settle();
+        }
+
+        fn test(&self) -> Output {
+            command(&self.home, &self.ws)
+                .args(["test", "--lib", "--json"])
+                .env_remove("LD_LIBRARY_PATH")
+                .output()
+                .expect("run xqua")
+        }
+
+        fn replayed(&self) -> u64 {
+            let out = self.test();
+            ok(&out, "xqua test");
+            let tests = json_stdout(&out)["data"]["tests"].take();
+            assert_eq!(tests["cache_withheld"], 0, "{tests}");
+            tests["suites_replayed"].as_u64().expect("suites_replayed")
+        }
+    }
+
+    #[test]
+    fn test_suite_reads_of_external_path_dep_are_revalidated() {
+        require_live_seccomp();
+        let dir = unique("rp-ext-fixture");
+        let home = dir.join("home");
+        write_home_config(&home, "");
+        let a = ExtDepWorkspace::new(&home, &dir.join("a"));
+        a.put("alpha\n");
+        assert_eq!((a.replayed(), a.replayed()), (0, 1));
+        a.put("beta\n");
+        assert_eq!((a.replayed(), a.replayed()), (0, 1));
+
+        // Another checkout on the same home reads its own `../ext`.
+        let b = ExtDepWorkspace::new(&home, &dir.join("b"));
+        b.put("bad\n");
+        let out = b.test();
+        assert!(
+            !out.status.success(),
+            "b replayed the pass of a: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        b.put("good\n");
+        assert_eq!((b.replayed(), b.replayed(), a.replayed()), (0, 1, 1));
+    }
+
     #[test]
     fn test_run_racy_window_and_phase1_exempt() {
         require_live_seccomp();

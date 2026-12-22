@@ -20,6 +20,10 @@ use crate::action::RelPath;
 
 /// Current canonical `ReadPatch` schema version.
 pub const READ_PATCH_VERSION: u32 = 1;
+/// Schema of a capture that had [mutable external roots](materialize_read_patch_tracked):
+/// reads below them are entries with absolute paths. A binary that only knows
+/// version 1 sees a version mismatch and re-executes.
+pub const READ_PATCH_TRACKED_VERSION: u32 = 2;
 /// Maximum normalized workspace entries before failing closed as `Truncated`.
 pub const MAX_READPATCH_ENTRIES: usize = 8_192;
 /// Maximum entries captured in a confined Seatbelt input manifest before `Truncated`.
@@ -60,7 +64,7 @@ const NONDET_HOST_PROBES: &[&str] = &[
 /// Canonical observed input set for one traced execution.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadPatch {
-    /// Schema version (`1`).
+    /// Schema version ([`READ_PATCH_VERSION`] or [`READ_PATCH_TRACKED_VERSION`]).
     pub v: u32,
     /// Backend label (`"seccomp-trace-v1"`).
     pub backend: String,
@@ -96,7 +100,15 @@ pub struct ReadPatch {
     pub nondet_probe_samples: Vec<String>,
 }
 
-/// One normalized observed filesystem fact relative to the action root.
+impl ReadPatch {
+    /// True when any entry lies outside the action root, at a local path.
+    pub fn has_external_reads(&self) -> bool {
+        self.entries.iter().any(ReadPatchEntry::is_external)
+    }
+}
+
+/// One normalized observed filesystem fact relative to the action root, or at
+/// an absolute path when it lies in a tracked external root.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ReadPatchEntry {
@@ -113,7 +125,12 @@ pub enum ReadPatchEntry {
 }
 
 impl ReadPatchEntry {
-    /// Relative path carried by this entry.
+    /// True for a fact outside the action root, recorded by absolute path.
+    pub fn is_external(&self) -> bool {
+        Path::new(self.path()).is_absolute()
+    }
+
+    /// Path carried by this entry.
     pub fn path(&self) -> &str {
         match self {
             ReadPatchEntry::File { path, .. }
@@ -239,7 +256,8 @@ pub struct NormalizeConfig<'a> {
     pub home_root: &'a Path,
     /// Declared output paths (relative to `root` or absolute) excluded as self-produced.
     pub exclude_under_root: &'a [PathBuf],
-    /// Additional allowed read-only external prefixes that do not trigger `outside_root`.
+    /// External prefixes whose content the action key already covers. Reads
+    /// below them are neither recorded nor flagged as `outside_root`.
     pub allowed_external_ro: &'a [PathBuf],
     /// Allowed read-write directories (e.g. `[scratch_dir, target_tmp]`) for test impurity sensing.
     pub allowed_rw_dirs: &'a [&'a Path],
@@ -353,6 +371,18 @@ pub fn materialize_read_patch(
     mode: ReadPatchMode,
     cfg: &NormalizeConfig<'_>,
 ) -> Result<CapturedReadPatch> {
+    materialize_read_patch_tracked(outcome, mode, cfg, &[])
+}
+
+/// [`materialize_read_patch`] for an action that may read `tracked`: external
+/// prefixes that can change without changing the action key. Reads below them,
+/// and external symlinks on the way, become entries with absolute paths.
+pub fn materialize_read_patch_tracked(
+    outcome: TraceOutcome,
+    mode: ReadPatchMode,
+    cfg: &NormalizeConfig<'_>,
+    tracked: &[PathBuf],
+) -> Result<CapturedReadPatch> {
     let events_and_backend = match outcome {
         TraceOutcome::Off => {
             return Ok(CapturedReadPatch {
@@ -420,6 +450,7 @@ pub fn materialize_read_patch(
     let home_prefixes = expand_prefixes(&[cfg.home_root]);
     let exclude_prefixes = expand_root_excludes(cfg.root, &canonical_root, cfg.exclude_under_root);
     let allowed_ro_prefixes = expand_allowed_ro(&canonical_root, cfg.allowed_external_ro);
+    let tracked_prefixes = expand_allowed_ro(&canonical_root, tracked);
     let allowed_rw_prefixes = expand_prefixes(cfg.allowed_rw_dirs);
 
     let mut observed_symlinks: BTreeMap<String, (String, FileStat)> = BTreeMap::new();
@@ -429,6 +460,9 @@ pub fn materialize_read_patch(
     let mut network_attempt_samples: BTreeSet<String> = BTreeSet::new();
     let mut nondet_probe_samples: BTreeSet<String> = BTreeSet::new();
 
+    let (vanished, events): (Vec<_>, Vec<_>) = events
+        .into_iter()
+        .partition(|event| event.kind == RawTraceKind::Vanished);
     for event in events {
         match process_raw_event(
             &event,
@@ -438,6 +472,7 @@ pub fn materialize_read_patch(
             &home_prefixes,
             &exclude_prefixes,
             &allowed_ro_prefixes,
+            &tracked_prefixes,
             &allowed_rw_prefixes,
             cfg.exempt_home_root,
             cfg.sense_impurities,
@@ -470,6 +505,29 @@ pub fn materialize_read_patch(
 
     let mut entries = Vec::with_capacity(observed_symlinks.len() + observed_paths.len());
     let mut racy = false;
+    for event in vanished {
+        // Resolve it like the read it belongs to; only a recorded path matters.
+        let mut paths = BTreeMap::new();
+        let resolved = process_raw_event(
+            &RawTraceEvent {
+                kind: RawTraceKind::Path,
+                abs_path: event.abs_path,
+            },
+            &canonical_root,
+            &lexical_root,
+            &scratch_prefixes,
+            &home_prefixes,
+            &exclude_prefixes,
+            &allowed_ro_prefixes,
+            &tracked_prefixes,
+            &allowed_rw_prefixes,
+            cfg.exempt_home_root,
+            cfg.sense_impurities,
+            &mut BTreeMap::new(),
+            &mut paths,
+        );
+        racy |= resolved.is_err() || paths.keys().any(|path| observed_paths.contains_key(path));
+    }
     let (all_unshared, staged_parent_dirs) = match cfg.staged_snapshots {
         Some(snaps) if !snaps.is_empty() && snaps.values().all(|s| s.unshared) => {
             (true, collect_staged_parent_dirs(snaps))
@@ -499,7 +557,16 @@ pub fn materialize_read_patch(
         } else {
             canonical_root.join(&rel_path)
         };
-        let stat_opt = file_stat(&full).map_err(|e| Error::from_io("readpatch.stat", e))?;
+        // An external path the supervisor cannot inspect cannot be revalidated.
+        let external = Path::new(&rel_path).is_absolute();
+        let stat_opt = match file_stat(&full) {
+            Ok(stat) => stat,
+            Err(_) if external => {
+                outside_samples.insert(rel_path);
+                continue;
+            }
+            Err(e) => return Err(Error::from_io("readpatch.stat", e)),
+        };
         match stat_opt {
             None => {
                 if all_unshared
@@ -543,6 +610,9 @@ pub fn materialize_read_patch(
                         Err(err) if err.code == "io.not_found" => {
                             racy = true;
                             entries.push(ReadPatchEntry::Absent { path: rel_path });
+                        }
+                        Err(_) if external => {
+                            outside_samples.insert(rel_path);
                         }
                         Err(err) => return Err(err),
                     }
@@ -595,7 +665,14 @@ pub fn materialize_read_patch(
                     outside_samples.insert(format!("special:{rel_path}"));
                     continue;
                 }
-                match hash_regular_file_blob(&full)? {
+                let hashed = match hash_regular_file_blob(&full) {
+                    Err(_) if external => {
+                        outside_samples.insert(rel_path);
+                        continue;
+                    }
+                    hashed => hashed?,
+                };
+                match hashed {
                     Some(blob) => {
                         let snap = if all_unshared {
                             cfg.staged_snapshots.and_then(|snaps| snaps.get(&rel_path))
@@ -653,7 +730,11 @@ pub fn materialize_read_patch(
         status: ReadPatchStatus::Verified,
         backend,
         patch: Some(ReadPatch {
-            v: READ_PATCH_VERSION,
+            v: if tracked.is_empty() {
+                READ_PATCH_VERSION
+            } else {
+                READ_PATCH_TRACKED_VERSION
+            },
             backend: backend.label().to_string(),
             entries,
             outside_root,
@@ -744,6 +825,7 @@ fn process_raw_event(
     home_prefixes: &[PathBuf],
     exclude_prefixes: &[PathBuf],
     allowed_ro_prefixes: &[PathBuf],
+    tracked_prefixes: &[PathBuf],
     allowed_rw_prefixes: &[PathBuf],
     exempt_home_root: bool,
     sense_impurities: bool,
@@ -820,7 +902,10 @@ fn process_raw_event(
                 resolved.to_string_lossy().into_owned(),
             ));
         }
-        RawTraceKind::Path | RawTraceKind::Dir | RawTraceKind::WriteCreate => {}
+        RawTraceKind::Path
+        | RawTraceKind::Dir
+        | RawTraceKind::WriteCreate
+        | RawTraceKind::Vanished => {}
     }
 
     let raw_path = xqua_os::simplify_windows_verbatim(
@@ -829,6 +914,14 @@ fn process_raw_event(
     if !raw_path.is_absolute() {
         return Ok(EventEffect::None);
     }
+
+    let is_exempt_external = |path: &Path| {
+        matches_any_prefix(path, scratch_prefixes)
+            || (exempt_home_root && matches_any_prefix(path, home_prefixes))
+            || matches_any_prefix(path, allowed_ro_prefixes)
+            || is_immutable_system_tree(path)
+            || is_absent_terminfo_probe(path)
+    };
 
     let mut queue: VecDeque<PathStep> = raw_path.components().map(step_from_component).collect();
     let mut cur = PathBuf::new();
@@ -916,6 +1009,24 @@ fn process_raw_event(
                                     )));
                                 }
                             };
+                            // Retargeting `~/tools/current` changes what a
+                            // tracked root holds, so the link is a fact too.
+                            if !tracked_prefixes.is_empty()
+                                && !path_is_inside(&cur, canonical_root)
+                                && !is_exempt_external(&cur)
+                            {
+                                let (Some(path), Some(link)) = (cur.to_str(), target.to_str())
+                                else {
+                                    return Ok(EventEffect::OutsideRoot(
+                                        cur.to_string_lossy().into_owned(),
+                                    ));
+                                };
+                                if let Ok(Some(st)) = file_stat(&cur) {
+                                    observed_symlinks
+                                        .entry(path.to_string())
+                                        .or_insert_with(|| (link.to_string(), st));
+                                }
+                            }
                             if target.is_absolute() {
                                 cur = PathBuf::new();
                             } else {
@@ -986,7 +1097,10 @@ fn process_raw_event(
         match event.kind {
             RawTraceKind::Path | RawTraceKind::WriteCreate => entry.path = true,
             RawTraceKind::Dir => entry.dir = true,
-            RawTraceKind::WriteMutation | RawTraceKind::NetAttempt | RawTraceKind::NondetProbe => {}
+            RawTraceKind::WriteMutation
+            | RawTraceKind::NetAttempt
+            | RawTraceKind::NondetProbe
+            | RawTraceKind::Vanished => {}
         }
         return Ok(EventEffect::None);
     }
@@ -995,22 +1109,37 @@ fn process_raw_event(
         return Ok(EventEffect::NondetProbe(cur.to_string_lossy().into_owned()));
     }
 
-    // Outside canonical_root: check ancestor exemption, scratch, home, allowed RO,
-    // and immutable Linux system trees. Mutable /tmp and /var/tmp outside scratch_dir
+    // Outside canonical_root. Mutable /tmp and /var/tmp outside scratch_dir
     // remain untracked external reads and trigger outside_root = true.
+    if is_exempt_external(&cur) {
+        return Ok(EventEffect::None);
+    }
+    // Checked before the ancestor exemption: listing a tracked directory that
+    // holds an exempt file (the tool itself) is still an observed read.
+    if matches_any_prefix(&cur, tracked_prefixes) {
+        if event.kind == RawTraceKind::WriteCreate {
+            return Ok(EventEffect::None);
+        }
+        let Some(path) = cur.to_str() else {
+            return Ok(EventEffect::OutsideRoot(cur.to_string_lossy().into_owned()));
+        };
+        let entry = observed_paths.entry(path.to_string()).or_default();
+        if event.kind == RawTraceKind::Dir {
+            entry.dir = true;
+        } else {
+            entry.path = true;
+        }
+        return Ok(EventEffect::None);
+    }
+    // ceiling: listing an ancestor of the root, scratch, home, or an exempt or
+    // tracked prefix is not recorded, revisit: when path resolution (stat) and
+    // enumeration (getdents) of ancestors are told apart here.
     if is_strict_ancestor(&cur, canonical_root)
         || is_strict_ancestor(&cur, lexical_root)
         || is_strict_ancestor_of_any(&cur, scratch_prefixes)
         || (exempt_home_root && is_strict_ancestor_of_any(&cur, home_prefixes))
         || is_strict_ancestor_of_any(&cur, allowed_ro_prefixes)
-    {
-        return Ok(EventEffect::None);
-    }
-    if matches_any_prefix(&cur, scratch_prefixes)
-        || (exempt_home_root && matches_any_prefix(&cur, home_prefixes))
-        || matches_any_prefix(&cur, allowed_ro_prefixes)
-        || is_immutable_system_tree(&cur)
-        || is_absent_terminfo_probe(&cur)
+        || is_strict_ancestor_of_any(&cur, tracked_prefixes)
     {
         return Ok(EventEffect::None);
     }
@@ -1142,7 +1271,7 @@ where
     FFile: FnMut(&Path) -> Result<Option<String>>,
     FDir: FnMut(&Path) -> Result<Option<String>>,
 {
-    if patch.v != READ_PATCH_VERSION {
+    if !(READ_PATCH_VERSION..=READ_PATCH_TRACKED_VERSION).contains(&patch.v) {
         return Ok(ReadPatchVerification::Stale {
             reason: "version_mismatch".to_string(),
             path: None,
@@ -1181,30 +1310,45 @@ where
     let canonical_root = canonicalize_lenient(root);
 
     for entry in &patch.entries {
-        let rel = RelPath::parse(entry.path()).map_err(|e| {
-            Error::invariant(
-                "readpatch.corrupt",
-                format!(
-                    "invalid readpatch entry path {:?}: {}",
-                    entry.path(),
-                    e.message
-                ),
-            )
-        })?;
-        let candidate = if rel.as_str() == "." {
-            root.to_path_buf()
+        let external = patch.v == READ_PATCH_TRACKED_VERSION && entry.is_external();
+        let (candidate, bound) = if external {
+            let path = PathBuf::from(entry.path());
+            let top = path.ancestors().last().unwrap_or(&path).to_path_buf();
+            (path, top)
         } else {
-            root.join(rel.as_str())
+            let rel = RelPath::parse(entry.path()).map_err(|e| {
+                Error::invariant(
+                    "readpatch.corrupt",
+                    format!(
+                        "invalid readpatch entry path {:?}: {}",
+                        entry.path(),
+                        e.message
+                    ),
+                )
+            })?;
+            let candidate = if rel.as_str() == "." {
+                root.to_path_buf()
+            } else {
+                root.join(rel.as_str())
+            };
+            (candidate, canonical_root.clone())
         };
+        // An external path that can no longer be inspected is a changed input.
+        if external && file_stat(&candidate).is_err() {
+            return Ok(ReadPatchVerification::Stale {
+                reason: "external_unreadable".to_string(),
+                path: Some(entry.path().to_string()),
+            });
+        }
         match entry {
             ReadPatchEntry::File { path, blob } => {
-                let Some(resolved) = resolve_contained(&candidate, &canonical_root, true) else {
+                let Some(resolved) = resolve_contained(&candidate, &bound, true) else {
                     return Ok(ReadPatchVerification::Stale {
                         reason: "file_changed".to_string(),
                         path: Some(path.clone()),
                     });
                 };
-                match hash_file(&resolved)? {
+                match hash_file(&resolved).or_else(|e| if external { Ok(None) } else { Err(e) })? {
                     Some(cur) if cur == *blob => {}
                     _ => {
                         return Ok(ReadPatchVerification::Stale {
@@ -1224,13 +1368,13 @@ where
                 }
             }
             ReadPatchEntry::Dir { path, digest } => {
-                let Some(resolved) = resolve_contained(&candidate, &canonical_root, false) else {
+                let Some(resolved) = resolve_contained(&candidate, &bound, false) else {
                     return Ok(ReadPatchVerification::Stale {
                         reason: "dir_changed".to_string(),
                         path: Some(path.clone()),
                     });
                 };
-                match hash_dir(&resolved)? {
+                match hash_dir(&resolved).or_else(|e| if external { Ok(None) } else { Err(e) })? {
                     Some(cur) if cur == *digest => {}
                     _ => {
                         return Ok(ReadPatchVerification::Stale {
@@ -1241,7 +1385,7 @@ where
                 }
             }
             ReadPatchEntry::DirExists { path } => {
-                if resolve_contained(&candidate, &canonical_root, false).is_none() {
+                if resolve_contained(&candidate, &bound, false).is_none() {
                     return Ok(ReadPatchVerification::Stale {
                         reason: "dir_missing".to_string(),
                         path: Some(path.clone()),
@@ -1731,7 +1875,10 @@ fn matches_any_prefix(path: &Path, prefixes: &[PathBuf]) -> bool {
     prefixes.iter().any(|prefix| path_is_inside(path, prefix))
 }
 
-fn is_immutable_system_tree(path: &Path) -> bool {
+// ceiling: system trees (`/usr`, `/etc`, `/lib*`, ...) are exempt although a
+// package upgrade or an `/etc` or `/usr/local` edit changes them without
+// changing the key, revisit: if a cheap system-image identity can enter the key.
+pub(crate) fn is_immutable_system_tree(path: &Path) -> bool {
     SYSTEM_TREES
         .iter()
         .any(|tree| path_is_inside(path, Path::new(tree)))
@@ -2678,7 +2825,7 @@ mod tests {
         );
 
         let version_bad = ReadPatch {
-            v: READ_PATCH_VERSION + 1,
+            v: READ_PATCH_TRACKED_VERSION + 1,
             ..fake_patch.clone()
         };
         assert_eq!(

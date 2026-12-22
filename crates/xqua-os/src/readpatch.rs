@@ -24,6 +24,7 @@ pub(crate) const TAG_WRITE_CREATE: u8 = 0x03;
 pub(crate) const TAG_WRITE_MUTATION: u8 = 0x04;
 pub(crate) const TAG_NET_ATTEMPT: u8 = 0x05;
 pub(crate) const TAG_NONDET_PROBE: u8 = 0x06;
+pub(crate) const TAG_VANISHED: u8 = 0x07;
 pub(crate) const FOOTER_OK: u8 = 0x80;
 pub(crate) const FOOTER_TRUNCATED: u8 = 0x81;
 pub(crate) const FOOTER_UNTRACED: u8 = 0x82;
@@ -167,6 +168,9 @@ pub enum RawTraceKind {
     /// Nondeterministic escape probe observed when `sense_impurities == true`
     /// (e.g. `"io_uring"`).
     NondetProbe,
+    /// Path that existed when the action first named it and was gone when the
+    /// action ended, so its content at the time of the read is unknown.
+    Vanished,
 }
 
 /// One deduplicated raw filesystem event from the syscall tracer.
@@ -423,7 +427,7 @@ pub(crate) fn decode_trace_reader<R: Read>(mut reader: R) -> TraceOutcome {
         let tag = tag_buf[0];
         match tag {
             TAG_PATH | TAG_DIR | TAG_WRITE_CREATE | TAG_WRITE_MUTATION | TAG_NET_ATTEMPT
-            | TAG_NONDET_PROBE => {
+            | TAG_NONDET_PROBE | TAG_VANISHED => {
                 let len = match read_u32_le(&mut reader, &mut total_bytes) {
                     Ok(len) => len as usize,
                     Err(_) => {
@@ -463,6 +467,7 @@ pub(crate) fn decode_trace_reader<R: Read>(mut reader: R) -> TraceOutcome {
                             TAG_WRITE_CREATE => RawTraceKind::WriteCreate,
                             TAG_WRITE_MUTATION => RawTraceKind::WriteMutation,
                             TAG_NET_ATTEMPT => RawTraceKind::NetAttempt,
+                            TAG_VANISHED => RawTraceKind::Vanished,
                             _ => RawTraceKind::NondetProbe,
                         };
                         events.push(RawTraceEvent { kind, abs_path });
@@ -617,6 +622,7 @@ mod tests {
         push_event(&mut stream, TAG_WRITE_MUTATION, b"/work/mut.txt");
         push_event(&mut stream, TAG_NET_ATTEMPT, b"socket:af_inet");
         push_event(&mut stream, TAG_NONDET_PROBE, b"io_uring");
+        push_event(&mut stream, TAG_VANISHED, b"/work/gone.txt");
         stream.push(FOOTER_OK);
         assert_eq!(
             decode_trace_reader(Cursor::new(stream)),
@@ -646,6 +652,10 @@ mod tests {
                     RawTraceEvent {
                         kind: RawTraceKind::NondetProbe,
                         abs_path: b"io_uring".to_vec(),
+                    },
+                    RawTraceEvent {
+                        kind: RawTraceKind::Vanished,
+                        abs_path: b"/work/gone.txt".to_vec(),
                     },
                 ],
             }

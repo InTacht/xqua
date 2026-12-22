@@ -88,7 +88,7 @@ fn write(path: &Path, text: &str) {
     std::fs::write(path, text).expect("write");
 }
 
-fn plant_portable_test_record(home_dir: &Path) -> String {
+fn plant_portable_test_record(home_dir: &Path, key: &str, read_patch: &[u8]) -> String {
     let host = xqua_os::Host::real();
     let env = xqua_home::MapEnv::new()
         .with_temp_dir(home_dir.join("unused-temp"))
@@ -96,10 +96,8 @@ fn plant_portable_test_record(home_dir: &Path) -> String {
     let home = xqua_home::Home::resolve(&env, &host).expect("resolve home");
     home.ensure(&host).expect("ensure home");
     let cas = xqua_cas::Cas::new(&home, &host);
-    let blob = cas
-        .put_blob(b"portable-read-patch")
-        .expect("read patch blob");
-    let key = "ab".repeat(32);
+    let blob = cas.put_blob(read_patch).expect("read patch blob");
+    let key = key.repeat(32);
     let record = xqua_engine::TestResultRecord {
         schema: xqua_engine::TEST_RESULT_SCHEMA.to_string(),
         v: 1,
@@ -621,7 +619,7 @@ fn test_remote_action_task_rbac_file_http_s3_ssh_and_doctor() {
     assert_eq!(pr_push.status.code(), Some(2), "{:?}", pr_push);
     assert_eq!(err_code(&pr_push), "remote.forbidden");
 
-    let test_key = plant_portable_test_record(&home_a);
+    let test_key = plant_portable_test_record(&home_a, "ab", b"portable-read-patch");
     let test_push = xqua_env(
         &home_a,
         &ws,
@@ -1396,7 +1394,19 @@ fn remote_push_all_reports_test_records_pushed() {
         &ws.join("xqua.toml"),
         "[workspace]\nschema = 1\nname = \"ws\"\nmembers = []\n",
     );
-    let key = plant_portable_test_record(&home);
+    let key = plant_portable_test_record(&home, "ab", b"portable-read-patch");
+    let external = plant_portable_test_record(
+        &home,
+        "cd",
+        &xqua_cas::canonical_json(&serde_json::json!({
+            "v": xqua_build::READ_PATCH_TRACKED_VERSION,
+            "backend": "seccomp-trace-v1",
+            "entries": [{ "kind": "absent", "path": dir.join("ext/fixture.txt") }],
+            "outside_root": false,
+            "racy": false,
+        }))
+        .unwrap(),
+    );
     let url = file_url(&remote);
     let pushed = ok_json(
         &xqua_env(
@@ -1429,6 +1439,16 @@ fn remote_push_all_reports_test_records_pushed() {
     );
     assert_eq!(again["data"]["test_records_pushed"], 0, "{again}");
     assert_eq!(again["data"]["records_pushed"], 0, "{again}");
+    let refused = xqua_env(
+        &home,
+        &ws,
+        &["remote", "push", "--key", &external, "--json"],
+        &[
+            ("XQUA_REMOTE_URL", url.as_str()),
+            ("XQUA_REMOTE_MODE", "read-write"),
+        ],
+    );
+    assert_eq!(err_code(&refused), "remote.push_non_portable");
     let home_b = dir.join("home-b");
     std::fs::create_dir_all(&home_b).unwrap();
     write(
@@ -1507,7 +1527,7 @@ fn test_remote_attested_push_pull_and_untrusted_rejection() {
         ),
     );
 
-    let key = plant_portable_test_record(&home_prod);
+    let key = plant_portable_test_record(&home_prod, "ab", b"portable-read-patch");
 
     // 1. Unsigned push -> strict consumer rejects with remote.attestation_missing.
     let url_unsigned = file_url(&remote_unsigned);

@@ -31,6 +31,11 @@ pub trait RemoteActionStore: Send + Sync {
     fn put_tree(&self, key: &TreeHash, bytes: &[u8]) -> Result<()>;
     fn get_record(&self, key: &str) -> Result<Option<Vec<u8>>>;
     fn put_record(&self, key: &str, payload: &[u8]) -> Result<()>;
+    /// Overwrite a record that this binary refused. A store may keep an entry
+    /// that `payload` cannot stand in for; returns whether it was replaced.
+    fn replace_record(&self, key: &str, payload: &[u8]) -> Result<bool> {
+        self.put_record(key, payload).map(|()| true)
+    }
     fn record_hit(&self, bytes_down: u64);
     fn record_push(&self, bytes_up: u64);
     fn record_warning(&self, code: &str, message: &str);

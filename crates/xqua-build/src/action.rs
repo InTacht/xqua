@@ -32,6 +32,13 @@ pub struct ToolId {
     pub version_hash: String,
 }
 
+impl ToolId {
+    /// True when the tool reported a version that is part of the action key.
+    pub(crate) fn has_version(&self) -> bool {
+        !self.version_hash.is_empty() && self.version_hash != unprobed_version_hash()
+    }
+}
+
 /// A validated relative path: UTF-8, `/` separated, relative, no `..`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RelPath(String);
@@ -405,7 +412,7 @@ pub fn resolve_tool_in_env(
     }
 
     let file_hash = hash_file(&real)?;
-    let version_hash = hex_encode(&hash("xqua/tool-version/v1", &[b""]));
+    let version_hash = unprobed_version_hash();
     Ok(ToolId {
         invoked: invoked.to_string(),
         tool_path: real,
@@ -425,6 +432,11 @@ pub fn tool_at(invoked: &str, tool_path: &Path, version_hash: String) -> Result<
         file_hash,
         version_hash,
     })
+}
+
+/// The version hash of a tool whose version was never probed.
+fn unprobed_version_hash() -> String {
+    hex_encode(&hash("xqua/tool-version/v1", &[b""]))
 }
 
 fn hash_file(path: &Path) -> Result<String> {

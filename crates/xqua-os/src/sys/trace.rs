@@ -38,7 +38,7 @@ mod imp {
 mod imp {
     use std::{
         collections::{HashMap, HashSet},
-        ffi::{CString, OsString},
+        ffi::{CString, OsStr, OsString},
         fs::File,
         io::{self, Read, Write},
         os::unix::{
@@ -46,15 +46,16 @@ mod imp {
             io::{FromRawFd, RawFd},
             process::ExitStatusExt,
         },
-        path::PathBuf,
+        path::{Path, PathBuf},
         process::ExitStatus,
+        time::{Duration, SystemTime},
     };
 
     use crate::readpatch::{
         FOOTER_OK, FOOTER_SETUP_ERROR, FOOTER_TRUNCATED, FOOTER_UNTRACED, MAX_TRACE_EVENTS_RAW,
         MAX_TRACE_PATH_BYTES, MAX_TRACE_PIPE_BYTES, RawTraceKind, ReadPatchBackend, ReadPatchMode,
-        ReadPatchProbe, TAG_DIR, TAG_NET_ATTEMPT, TAG_NONDET_PROBE, TAG_PATH, TAG_WRITE_CREATE,
-        TAG_WRITE_MUTATION, TRACE_MAGIC, TraceSetupErrorKind,
+        ReadPatchProbe, TAG_DIR, TAG_NET_ATTEMPT, TAG_NONDET_PROBE, TAG_PATH, TAG_VANISHED,
+        TAG_WRITE_CREATE, TAG_WRITE_MUTATION, TRACE_MAGIC, TraceSetupErrorKind,
     };
 
     const TRACE_DATA_FOREIGN_ARCH: u32 = 0xFFFF;
@@ -483,10 +484,34 @@ mod imp {
         unsafe { libc::_exit(127) }
     }
 
+    /// State of a path just before the first system call that named it.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FirstSeen {
+        /// Absent, or created after the run started.
+        NotAnInput,
+        /// Resolves to an existing file or directory.
+        Exists,
+        /// A symlink whose target does not exist.
+        DanglingLink,
+    }
+
+    /// Clock that stamps new inodes, so a birth time compares with it exactly.
+    fn inode_clock_now() -> SystemTime {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut ts) };
+        SystemTime::UNIX_EPOCH + Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+    }
+
     struct TraceStream {
         file: File,
         bytes_written: usize,
         seen: HashSet<(u8, Vec<u8>)>,
+        /// Every path named so far, and how it existed at that moment.
+        first_seen: HashMap<Vec<u8>, FirstSeen>,
+        started: SystemTime,
         truncated_reason: Option<String>,
         untraced_reason: Option<(i32, String)>,
     }
@@ -497,6 +522,8 @@ mod imp {
                 file,
                 bytes_written: 0,
                 seen: HashSet::new(),
+                first_seen: HashMap::new(),
+                started: inode_clock_now(),
                 truncated_reason: None,
                 untraced_reason: None,
             }
@@ -539,6 +566,7 @@ mod imp {
                 RawTraceKind::WriteMutation => TAG_WRITE_MUTATION,
                 RawTraceKind::NetAttempt => TAG_NET_ATTEMPT,
                 RawTraceKind::NondetProbe => TAG_NONDET_PROBE,
+                RawTraceKind::Vanished => TAG_VANISHED,
             };
             let key = (tag, abs_path);
             if self.seen.contains(&key) {
@@ -560,7 +588,53 @@ mod imp {
                 return;
             }
             self.bytes_written += frame_len;
+            if matches!(
+                kind,
+                RawTraceKind::Path
+                    | RawTraceKind::Dir
+                    | RawTraceKind::WriteCreate
+                    | RawTraceKind::WriteMutation
+            ) && !self.first_seen.contains_key(&key.1)
+            {
+                let state = self.look_at(&key.1);
+                self.first_seen.insert(key.1.clone(), state);
+            }
             self.seen.insert(key);
+        }
+
+        /// The tracee is stopped at the entry of the call that names `path`,
+        /// so the call itself has not changed anything yet.
+        fn look_at(&self, path: &[u8]) -> FirstSeen {
+            let path = Path::new(OsStr::from_bytes(path));
+            match std::fs::metadata(path) {
+                // Absence was the state before the run, and that is what the
+                // patch records for a path that is gone at its end.
+                // ceiling: a file another process creates or replaces during
+                // the run, and the action then deletes, counts as the action's
+                // own, revisit: when `rename` and `mkdir` are traced for every
+                // action.
+                Ok(meta) if meta.created().is_ok_and(|born| born > self.started) => {
+                    FirstSeen::NotAnInput
+                }
+                Ok(_) => FirstSeen::Exists,
+                Err(_) if std::fs::symlink_metadata(path).is_ok() => FirstSeen::DanglingLink,
+                Err(_) => FirstSeen::NotAnInput,
+            }
+        }
+
+        /// Report every path that existed when first named and is gone now.
+        fn emit_vanished(&mut self) {
+            for (path, state) in std::mem::take(&mut self.first_seen) {
+                let on_disk = Path::new(OsStr::from_bytes(&path));
+                let now = match state {
+                    FirstSeen::NotAnInput => continue,
+                    FirstSeen::Exists => std::fs::metadata(on_disk),
+                    FirstSeen::DanglingLink => std::fs::symlink_metadata(on_disk),
+                };
+                if now.is_err() {
+                    self.emit(RawTraceKind::Vanished, path);
+                }
+            }
         }
 
         fn write_footer_ok(&mut self) {
@@ -606,6 +680,7 @@ mod imp {
         }
 
         fn finish(mut self, root_status: Option<libc::c_int>) {
+            self.emit_vanished();
             if let Some((errno, reason)) = self.untraced_reason.take() {
                 self.write_footer_untraced(errno, &reason);
             } else if let Some(reason) = self.truncated_reason.take() {
