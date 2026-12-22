@@ -2328,7 +2328,7 @@ fn metadata(graph: &mut UnitGraph, toolchain_id: &str, target_triple: &str) -> R
             .map(|dep| graph.units[dep.unit].metadata.as_str())
             .collect();
         dep_meta.sort();
-        let profile = format!("{:?}", key.profile);
+        let profile = format!("{:?}", key.profile.identity());
         let features = key.features.join(",");
         let version = pkg.manifest.version.to_string();
         let deps = dep_meta.join(",");
@@ -2624,6 +2624,39 @@ mod tests {
         check_collision(&mut seen, "0123456789abcdef", 1).unwrap();
         let error = check_collision(&mut seen, "0123456789abcdef", 2).unwrap_err();
         assert_eq!(error.code, "engine.metadata_collision");
+    }
+
+    #[test]
+    fn test_metadata_shared_between_build_and_test_profiles() {
+        let kit = kit("metadata-test-profile");
+        let shared_meta = |profiles: &Profiles, name: ProfileName, mode: Mode| {
+            let (graph, _) = testkit::graph(kit.load(), &["app"], profiles, name, mode).unwrap();
+            let metas: BTreeSet<String> = units_of(&graph, "shared", Target::Lib)
+                .into_iter()
+                .chain(units_of(&graph, "hostonly", Target::Run))
+                .map(|u| graph.units[u].metadata.clone())
+                .collect();
+            assert!(metas.len() >= 2, "{metas:?}");
+            metas
+        };
+        use ProfileName::{Bench, Dev, Release, Test};
+        let plain = Profiles::default();
+        let dev = shared_meta(&plain, Dev, Mode::Build);
+        let release = shared_meta(&plain, Release, Mode::Build);
+        assert_eq!(dev, shared_meta(&plain, Test, Mode::Test));
+        assert_eq!(release, shared_meta(&plain, Bench, Mode::Test));
+        assert_ne!(dev, release);
+        // Any setting of its own splits the test profile again.
+        let mut own = Profiles::default();
+        own.test.opt_level = Some("1".into());
+        assert_ne!(dev, shared_meta(&own, Test, Mode::Test));
+        // LTO flags depend on the root kind, so the names stay apart.
+        let mut fat = Profiles::default();
+        fat.release.lto = Some(xqua_eco_rust::build_manifest::Lto::Fat);
+        assert_ne!(
+            shared_meta(&fat, Release, Mode::Build),
+            shared_meta(&fat, Bench, Mode::Test)
+        );
     }
 
     #[test]

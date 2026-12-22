@@ -3,7 +3,9 @@
 //! trusted only when the tuple matches and both times are below `hashed_at`
 //! minus 1 s, where `hashed_at` is the mtime of a sentinel rewritten at run
 //! start on the same device (git's index rule). A path on a device without a
-//! sentinel is never cached. A gate run neither reads nor writes it.
+//! sentinel is never stored: a file there is remembered in memory for this run
+//! only, when both its times are older than the run. A gate run neither reads
+//! nor writes any of it.
 
 use std::{
     collections::BTreeMap,
@@ -43,6 +45,8 @@ pub(crate) struct Hashed {
 pub(crate) struct StatCache {
     path: PathBuf,
     entries: BTreeMap<String, Entry>,
+    /// Files hashed this run on devices without a sentinel. Never saved.
+    foreign: BTreeMap<String, Hashed>,
     sentinels: Vec<Sentinel>,
     bypass: bool,
     dirty: bool,
@@ -66,6 +70,7 @@ impl StatCache {
         StatCache {
             path: path.to_path_buf(),
             entries,
+            foreign: BTreeMap::new(),
             sentinels,
             bypass,
             dirty: false,
@@ -106,6 +111,20 @@ impl StatCache {
         self.sentinels.iter().find(|s| s.dev == dev)
     }
 
+    /// Whether `stat` is on a device without a sentinel and both its times are
+    /// more than the margin older than this run.
+    fn foreign_and_old(&self, stat: &Stat) -> bool {
+        self.sentinel(stat.dev).is_none()
+            && self
+                .sentinels
+                .iter()
+                .map(|s| s.mtime_ns)
+                .min()
+                .is_some_and(|start| {
+                    stat.mtime_ns < start - MARGIN_NS && stat.ctime_ns < start - MARGIN_NS
+                })
+    }
+
     /// The blob id of a file, `None` when absent. Hashes, then stats.
     pub(crate) fn file(&mut self, path: &Path) -> io::Result<Option<Hashed>> {
         let Some(before) = stat(path)? else {
@@ -129,6 +148,12 @@ impl StatCache {
             }));
         }
         if !self.bypass
+            && let Some(hashed) = self.foreign.get(&name)
+            && hashed.stat == before
+        {
+            return Ok(Some(hashed.clone()));
+        }
+        if !self.bypass
             && let (Some(workdir), Some(hasher)) = (&self.workdir, &self.warm_hasher)
             && let Ok(Some(blob)) = hasher.hash_file(workdir, path)
         {
@@ -148,6 +173,15 @@ impl StatCache {
         };
         self.hashed += 1;
         let after = stat(path)?.unwrap_or(before);
+        if before == after && !self.bypass && self.foreign_and_old(&after) {
+            self.foreign.insert(
+                name.clone(),
+                Hashed {
+                    blob: blob.clone(),
+                    stat: after,
+                },
+            );
+        }
         self.record_file(path, name, after, &blob);
         Ok(Some(Hashed { blob, stat: after }))
     }
@@ -371,6 +405,40 @@ mod tests {
         let mut cache = StatCache::load(&dir.join("other"), vec![foreign], false);
         cache.file(&file).unwrap();
         assert!(cache.entries.is_empty());
+    }
+
+    /// An old file on a device without a sentinel is hashed once per run, and
+    /// nothing about it reaches the next run.
+    #[test]
+    fn test_statcache_foreign_device_hashes_once_per_run() {
+        let dir = scratch("foreign");
+        let file = dir.join("a.lib");
+        std::fs::write(&file, b"one").unwrap();
+        let clock = touch(&dir.join("clock")).unwrap();
+        let foreign = |offset| Sentinel {
+            dev: clock.dev.wrapping_add(1),
+            mtime_ns: clock.mtime_ns + offset,
+        };
+        let cache_path = dir.join("statcache");
+        let hashes = |sentinel, bypass| {
+            let mut cache = StatCache::load(&cache_path, vec![sentinel], bypass);
+            let first = cache.file(&file).unwrap().unwrap().blob;
+            assert_eq!(cache.file(&file).unwrap().unwrap().blob, first);
+            cache.save().unwrap();
+            cache.hashed
+        };
+        assert_eq!(hashes(foreign(5 * MARGIN_NS), false), 1);
+        assert_eq!(hashes(foreign(5 * MARGIN_NS), false), 1, "not persisted");
+        assert!(!cache_path.exists());
+        assert_eq!(hashes(foreign(0), false), 2, "written during the run");
+        assert_eq!(hashes(foreign(5 * MARGIN_NS), true), 2, "a gate rehashes");
+
+        let mut cache = StatCache::load(&cache_path, vec![foreign(5 * MARGIN_NS)], false);
+        let first = cache.file(&file).unwrap().unwrap().blob;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&file, b"two").unwrap();
+        assert_ne!(cache.file(&file).unwrap().unwrap().blob, first);
+        assert_eq!(cache.hashed, 2, "a change is seen in the same run");
     }
 
     #[test]

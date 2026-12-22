@@ -516,6 +516,8 @@ fn prove_fuzz_shrink_cas_corpus_gc_and_promote() {
 
         // Regression check: a pre-spawn `engine.hash` failure on the directory
         // symlink must return promptly instead of deadlocking `ev_rx`.
+        // The edit makes `test` compile the lib instead of reusing `build`'s.
+        write_file(&ws.join("app/src/lib.rs"), "pub fn ok() -> u8 { 2 }\n");
         let err_test = xqua(&home, &ws, &["test", "--json"]);
         assert!(
             !err_test.status.success(),
