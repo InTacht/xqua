@@ -91,10 +91,10 @@ The 27 crates under `crates/` are original `xqua` code licensed under [Apache-2.
 | `subtle` | `2.6.1` | BSD-3-Clause | `LICENSE` |
 | `syn` | `3.0.10` | MIT OR Apache-2.0 | `LICENSE-APACHE`, `LICENSE-MIT` |
 | `synstructure` | `0.14.0` | MIT | `LICENSE` |
-| `tar` | `0.4.46` | MIT OR Apache-2.0 | `LICENSE-APACHE`, `LICENSE-MIT` |
+| `tar` | `0.4.47` | MIT OR Apache-2.0 | `LICENSE-APACHE`, `LICENSE-MIT` |
 | `tinystr` | `0.8.4` | Unicode-3.0 | `LICENSE` |
 | `toml_datetime` | `1.1.3+spec-1.1.0` | MIT OR Apache-2.0 | `LICENSE-APACHE`, `LICENSE-MIT` |
-| `toml_edit` | `0.25.21+spec-1.1.0` | MIT OR Apache-2.0 | `LICENSE-APACHE`, `LICENSE-MIT` |
+| `toml_edit` | `0.25.22+spec-1.1.0` | MIT OR Apache-2.0 | `LICENSE-APACHE`, `LICENSE-MIT` |
 | `toml_parser` | `1.1.7+spec-1.1.0` | MIT OR Apache-2.0 | `LICENSE-APACHE`, `LICENSE-MIT` |
 | `toml_writer` | `1.2.0+spec-1.1.0` | MIT OR Apache-2.0 | `LICENSE-APACHE`, `LICENSE-MIT` |
 | `typenum` | `1.20.1` | MIT OR Apache-2.0 | `LICENSE`, `LICENSE-APACHE`, `LICENSE-MIT` |
@@ -603,7 +603,7 @@ Published by: `anstream 1.0.0` (`LICENSE-APACHE`), `anstyle 1.0.14` (`LICENSE-AP
 
 ### Text 5
 
-Published by: `anstream 1.0.0` (`LICENSE-MIT`), `anstyle 1.0.14` (`LICENSE-MIT`), `anstyle-parse 1.0.0` (`LICENSE-MIT`), `anstyle-query 1.1.5` (`LICENSE-MIT`), `anstyle-wincon 3.0.11` (`LICENSE-MIT`), `clap 4.6.10` (`LICENSE-MIT`), `clap_builder 4.6.10` (`LICENSE-MIT`), `clap_derive 4.6.9` (`LICENSE-MIT`), `clap_lex 1.1.1` (`LICENSE-MIT`), `colorchoice 1.0.5` (`LICENSE-MIT`), `is_terminal_polyfill 1.70.2` (`LICENSE-MIT`), `once_cell_polyfill 1.70.2` (`LICENSE-MIT`), `toml_datetime 1.1.3+spec-1.1.0` (`LICENSE-MIT`), `toml_edit 0.25.21+spec-1.1.0` (`LICENSE-MIT`), `toml_parser 1.1.7+spec-1.1.0` (`LICENSE-MIT`), `toml_writer 1.2.0+spec-1.1.0` (`LICENSE-MIT`)
+Published by: `anstream 1.0.0` (`LICENSE-MIT`), `anstyle 1.0.14` (`LICENSE-MIT`), `anstyle-parse 1.0.0` (`LICENSE-MIT`), `anstyle-query 1.1.5` (`LICENSE-MIT`), `anstyle-wincon 3.0.11` (`LICENSE-MIT`), `clap 4.6.10` (`LICENSE-MIT`), `clap_builder 4.6.10` (`LICENSE-MIT`), `clap_derive 4.6.9` (`LICENSE-MIT`), `clap_lex 1.1.1` (`LICENSE-MIT`), `colorchoice 1.0.5` (`LICENSE-MIT`), `is_terminal_polyfill 1.70.2` (`LICENSE-MIT`), `once_cell_polyfill 1.70.2` (`LICENSE-MIT`), `toml_datetime 1.1.3+spec-1.1.0` (`LICENSE-MIT`), `toml_edit 0.25.22+spec-1.1.0` (`LICENSE-MIT`), `toml_parser 1.1.7+spec-1.1.0` (`LICENSE-MIT`), `toml_writer 1.2.0+spec-1.1.0` (`LICENSE-MIT`)
 
 ~~~~
 Copyright (c) Individual contributors
@@ -812,7 +812,7 @@ END OF TERMS AND CONDITIONS
 
 ### Text 7
 
-Published by: `arrayvec 0.7.9` (`LICENSE-APACHE`), `base64 0.22.1` (`LICENSE-APACHE`), `cc 1.8.0` (`LICENSE-APACHE`), `cfg-if 1.0.5` (`LICENSE-APACHE`), `displaydoc 0.2.7` (`LICENSE-APACHE`), `equivalent 1.0.3` (`LICENSE-APACHE`), `filetime 0.2.29` (`LICENSE-APACHE`), `find-msvc-tools 0.1.14` (`LICENSE-APACHE`), `flate2 1.1.11` (`LICENSE-APACHE`), `form_urlencoded 1.2.2` (`LICENSE-APACHE`), `hashbrown 0.17.2` (`LICENSE-APACHE`), `heck 0.5.0` (`LICENSE-APACHE`), `idna 1.1.0` (`LICENSE-APACHE`), `idna_adapter 1.2.2` (`LICENSE-APACHE`), `indexmap 2.14.2` (`LICENSE-APACHE`), `log 0.4.34` (`LICENSE-APACHE`), `once_cell 1.21.4` (`LICENSE-APACHE`), `percent-encoding 2.3.2` (`LICENSE-APACHE`), `rustls 0.23.46` (`LICENSE-APACHE`), `smallvec 1.16.3` (`LICENSE-APACHE`), `stable_deref_trait 1.2.1` (`LICENSE-APACHE`), `tar 0.4.46` (`LICENSE-APACHE`), `url 2.5.8` (`LICENSE-APACHE`), `wasi 0.11.1+wasi-snapshot-preview1` (`LICENSE-APACHE`)
+Published by: `arrayvec 0.7.9` (`LICENSE-APACHE`), `base64 0.22.1` (`LICENSE-APACHE`), `cc 1.8.0` (`LICENSE-APACHE`), `cfg-if 1.0.5` (`LICENSE-APACHE`), `displaydoc 0.2.7` (`LICENSE-APACHE`), `equivalent 1.0.3` (`LICENSE-APACHE`), `filetime 0.2.29` (`LICENSE-APACHE`), `find-msvc-tools 0.1.14` (`LICENSE-APACHE`), `flate2 1.1.11` (`LICENSE-APACHE`), `form_urlencoded 1.2.2` (`LICENSE-APACHE`), `hashbrown 0.17.2` (`LICENSE-APACHE`), `heck 0.5.0` (`LICENSE-APACHE`), `idna 1.1.0` (`LICENSE-APACHE`), `idna_adapter 1.2.2` (`LICENSE-APACHE`), `indexmap 2.14.2` (`LICENSE-APACHE`), `log 0.4.34` (`LICENSE-APACHE`), `once_cell 1.21.4` (`LICENSE-APACHE`), `percent-encoding 2.3.2` (`LICENSE-APACHE`), `rustls 0.23.46` (`LICENSE-APACHE`), `smallvec 1.16.3` (`LICENSE-APACHE`), `stable_deref_trait 1.2.1` (`LICENSE-APACHE`), `tar 0.4.47` (`LICENSE-APACHE`), `url 2.5.8` (`LICENSE-APACHE`), `wasi 0.11.1+wasi-snapshot-preview1` (`LICENSE-APACHE`)
 
 ~~~~
                               Apache License
@@ -1913,7 +1913,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### Text 16
 
-Published by: `clap 4.6.10` (`LICENSE-APACHE`), `clap_builder 4.6.10` (`LICENSE-APACHE`), `clap_derive 4.6.9` (`LICENSE-APACHE`), `clap_lex 1.1.1` (`LICENSE-APACHE`), `toml_datetime 1.1.3+spec-1.1.0` (`LICENSE-APACHE`), `toml_edit 0.25.21+spec-1.1.0` (`LICENSE-APACHE`), `toml_parser 1.1.7+spec-1.1.0` (`LICENSE-APACHE`), `toml_writer 1.2.0+spec-1.1.0` (`LICENSE-APACHE`)
+Published by: `clap 4.6.10` (`LICENSE-APACHE`), `clap_builder 4.6.10` (`LICENSE-APACHE`), `clap_derive 4.6.9` (`LICENSE-APACHE`), `clap_lex 1.1.1` (`LICENSE-APACHE`), `toml_datetime 1.1.3+spec-1.1.0` (`LICENSE-APACHE`), `toml_edit 0.25.22+spec-1.1.0` (`LICENSE-APACHE`), `toml_parser 1.1.7+spec-1.1.0` (`LICENSE-APACHE`), `toml_writer 1.2.0+spec-1.1.0` (`LICENSE-APACHE`)
 
 ~~~~
                                  Apache License
@@ -4165,7 +4165,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ### Text 61
 
-Published by: `tar 0.4.46` (`LICENSE-MIT`)
+Published by: `tar 0.4.47` (`LICENSE-MIT`)
 
 ~~~~
 Copyright (c) The tar-rs Project Contributors
