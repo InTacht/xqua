@@ -605,6 +605,59 @@ fn main() {{
     );
 }
 
+/// A tracked directory may hold links to directories, as the
+/// `/usr/lib/x86_64-linux-gnu` that `pkg-config` scripts search does. They are
+/// followed, so a change behind the link causes a rebuild, and an unhashable
+/// input is named.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_directory_link_in_a_tracked_directory_is_hashed_and_named_on_error() {
+    use std::os::unix::fs::symlink;
+    let dir = unique("dir-link");
+    let _ = fs::remove_dir_all(&dir);
+    let (home, ws) = script_package(
+        &dir,
+        r#"fn main() {
+    println!("cargo:rerun-if-changed=assets");
+    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    println!("cargo:rustc-link-search=native={dir}/native");
+}
+"#,
+    );
+    fs::create_dir_all(ws.join("assets")).expect("assets");
+    fs::create_dir_all(ws.join("shared/icons")).expect("shared");
+    fs::write(ws.join("shared/icons/a.svg"), "one").expect("icon");
+    symlink("../shared", ws.join("assets/shared")).expect("link");
+    fs::create_dir_all(ws.join("native")).expect("native");
+    fs::create_dir_all(ws.join("versions/1")).expect("versions");
+    fs::write(ws.join("versions/1/data"), "one").expect("data");
+    symlink("../versions/1", ws.join("native/current")).expect("link");
+    // Whether the build script and the library were executed.
+    let build = || {
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        let body = json_stdout(&xqua(&home, &ws, &["build", "--json"]));
+        let units = body["data"]["receipt"]["units"].as_array().expect("units");
+        ["run", "lib"].map(|kind| {
+            let unit = units.iter().find(|unit| unit["kind"] == kind);
+            !unit.expect("unit")["fresh"].as_bool().expect("fresh")
+        })
+    };
+    assert_eq!(build(), [true, true]);
+    assert_eq!(build(), [false, false], "unchanged targets must stay fresh");
+    fs::write(ws.join("shared/icons/a.svg"), "two").expect("icon");
+    assert!(build()[0], "a change behind the link must rerun the script");
+    fs::write(ws.join("versions/1/data"), "two").expect("data");
+    assert_eq!(build(), [false, true], "only the library searches `native`");
+
+    symlink("looped", ws.join("assets/looped")).expect("looped link");
+    let failed = output(&home, &ws, &["build", "--json"]);
+    assert_eq!(failed.status.code(), Some(2));
+    let text = String::from_utf8_lossy(&failed.stdout).into_owned();
+    for part in ["engine.hash", "scripted 0.1.0 (", "assets/looped: "] {
+        assert!(text.contains(part), "missing {part:?}: {text}");
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn rustup_tool_exists(toolchain: &str, tool: &str) -> bool {
     let Ok(output) = Command::new("rustup")

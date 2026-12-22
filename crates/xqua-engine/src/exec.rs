@@ -55,7 +55,7 @@ use crate::{
         PORTABLE_SCOPE, Placement, Producer, Published, RunEntry, Scope, SharedPushItem, Store,
         StoreHold,
     },
-    statcache::StatCache,
+    statcache::{StatCache, at},
     test_run::{self, TestCacheRoots, TestSummary},
     uplift,
 };
@@ -370,6 +370,11 @@ impl PreparedEngine {
 
 fn io(code: &'static str) -> impl Fn(std::io::Error) -> Error {
     move |e| Error::from_io(code, e)
+}
+
+/// `engine.hash` naming the unit; the stat cache has named the path.
+fn hash_error(graph: &UnitGraph, unit: usize) -> impl Fn(std::io::Error) -> Error {
+    move |e| Error::operational("engine.hash", format!("{}: {e}", graph.label(unit)))
 }
 
 /// Pass the store turnstile (rank 19 shared), hold the vendor dir shared
@@ -2984,18 +2989,24 @@ impl Coordinator<'_> {
             .backend
     }
 
-    fn verify_patch_freshness(&mut self, root: &Path, patch: &ReadPatch) -> Result<Freshness> {
+    fn verify_patch_freshness(
+        &mut self,
+        unit: usize,
+        root: &Path,
+        patch: &ReadPatch,
+    ) -> Result<Freshness> {
+        let graph = &self.plan.graph;
         let stat = std::cell::RefCell::new(&mut self.stat);
         let mut hash_file = |path: &Path| -> Result<Option<String>> {
             stat.borrow_mut()
                 .file(path)
                 .map(|opt| opt.map(|h| h.blob))
-                .map_err(io("engine.hash"))
+                .map_err(hash_error(graph, unit))
         };
         let mut hash_dir = |path: &Path| -> Result<Option<String>> {
             stat.borrow_mut()
                 .dir_digest(path)
-                .map_err(io("engine.hash"))
+                .map_err(hash_error(graph, unit))
         };
         match verify_read_patch(root, patch, &mut hash_file, &mut hash_dir)? {
             ReadPatchVerification::Fresh => Ok(Freshness::Fresh),
@@ -3012,9 +3023,9 @@ impl Coordinator<'_> {
         }
     }
 
-    fn verify_patch(&mut self, root: &Path, patch: &ReadPatch) -> Result<bool> {
+    fn verify_patch(&mut self, unit: usize, root: &Path, patch: &ReadPatch) -> Result<bool> {
         Ok(matches!(
-            self.verify_patch_freshness(root, patch)?,
+            self.verify_patch_freshness(unit, root, patch)?,
             Freshness::Fresh
         ))
     }
@@ -3041,13 +3052,13 @@ impl Coordinator<'_> {
                     }));
                 };
                 let root = self.unit_read_patch_root(unit);
-                self.verify_patch_freshness(&root, patch)
+                self.verify_patch_freshness(unit, &root, patch)
             }
             "untraced" | "" => {
                 if !needs_trace {
                     if let Some(patch) = &slot.read_patch {
                         let root = self.unit_read_patch_root(unit);
-                        return self.verify_patch_freshness(&root, patch);
+                        return self.verify_patch_freshness(unit, &root, patch);
                     }
                     return Ok(Freshness::Fresh);
                 }
@@ -3071,7 +3082,7 @@ impl Coordinator<'_> {
                             }));
                         };
                         let root = self.unit_read_patch_root(unit);
-                        self.verify_patch_freshness(&root, patch)
+                        self.verify_patch_freshness(unit, &root, patch)
                     }
                 }
             }
@@ -3093,7 +3104,7 @@ impl Coordinator<'_> {
                 let pkg_dir = self.graph().pkg(unit).manifest.dir.clone();
                 let ws_root = self.plan.inputs.workspace_root.clone();
                 if let Some(expanded) = expand_pkg_patch_to_ws(patch, &pkg_dir, &ws_root) {
-                    return self.verify_patch(&ws_root, &expanded);
+                    return self.verify_patch(unit, &ws_root, &expanded);
                 }
                 if patch.entries.iter().any(|e| e.path().starts_with("<WS>/")) {
                     return Ok(false);
@@ -3101,7 +3112,7 @@ impl Coordinator<'_> {
             }
         }
         let root = self.unit_shared_read_patch_root(unit);
-        self.verify_patch(&root, patch)
+        self.verify_patch(unit, &root, patch)
     }
 
     fn shared_entry_read_patch_fresh(&mut self, unit: usize, entry: &Entry) -> Result<bool> {
@@ -3456,7 +3467,7 @@ impl Coordinator<'_> {
         let tree = self
             .stat
             .tree(&out, &|_| false, &mut |_, _| {})
-            .map_err(io("engine.hash"))?;
+            .map_err(hash_error(&self.plan.graph, unit))?;
         let side = self.side_path(unit, "directives");
         let source = self.store.run_directives(&entry.bs_pre);
         // Bytes only: a copy would carry the store's 0444 mode onto the
@@ -3949,7 +3960,7 @@ impl Coordinator<'_> {
                         let digest = self
                             .stat
                             .path(&path, &mut |_, _| {})
-                            .map_err(io("engine.hash"))?;
+                            .map_err(hash_error(&self.plan.graph, unit))?;
                         script_digests.insert(format!("native:{}", path.display()), digest);
                     }
                 }
@@ -3961,7 +3972,7 @@ impl Coordinator<'_> {
             self.plan.rustflags_for(u.key.kind),
             &u.key.extra_rustc_args,
         )
-        .map_err(io("engine.hash"))?;
+        .map_err(hash_error(&self.plan.graph, unit))?;
         if let Some(ref digest) = user_inputs {
             script_digests.insert("user:linker-inputs".to_string(), digest.clone());
         }
@@ -4028,11 +4039,13 @@ impl Coordinator<'_> {
                     .as_ref()
                     .unwrap_or(&self.tokens)
                     .apply(&candidate.to_string_lossy());
-                let digest = match clock::stat(&candidate).map_err(io("engine.hash"))? {
+                let digest = match clock::stat(&candidate)
+                    .map_err(|e| hash_error(graph, unit)(at(&candidate, e)))?
+                {
                     Some(st) if !st.is_dir => self
                         .stat
                         .file(&candidate)
-                        .map_err(io("engine.hash"))?
+                        .map_err(hash_error(&self.plan.graph, unit))?
                         .map(|h| h.blob)
                         .unwrap_or_else(|| ABSENT.to_string()),
                     _ => ABSENT.to_string(),
@@ -4523,7 +4536,7 @@ impl Coordinator<'_> {
         };
         self.stat
             .path(&path, &mut |_, _| {})
-            .map_err(io("engine.hash"))
+            .map_err(hash_error(&self.plan.graph, unit))
     }
 
     fn package_tree(&mut self, unit: usize, seen: &mut dyn FnMut(&Path, &Stat)) -> Result<String> {
@@ -4557,7 +4570,9 @@ impl Coordinator<'_> {
                 || path.starts_with(&engine)
                 || path.join("Cargo.toml").is_file()
         };
-        self.stat.tree(&dir, &skip, seen).map_err(io("engine.hash"))
+        self.stat
+            .tree(&dir, &skip, seen)
+            .map_err(hash_error(&self.plan.graph, unit))
     }
 
     fn check_fresh(&mut self, unit: usize) -> Result<Freshness> {
@@ -4705,10 +4720,14 @@ impl Coordinator<'_> {
                     let current = self
                         .stat
                         .tree(path, &|_| false, &mut |_, _| {})
-                        .map_err(io("engine.hash"))?;
+                        .map_err(hash_error(&self.plan.graph, unit))?;
                     &current == recorded
                 }
-                Some(path) => match self.stat.file(path).map_err(io("engine.hash"))? {
+                Some(path) => match self
+                    .stat
+                    .file(path)
+                    .map_err(hash_error(&self.plan.graph, unit))?
+                {
                     Some(hashed) => &hashed.blob == recorded,
                     None => false,
                 },
@@ -5347,7 +5366,7 @@ impl Coordinator<'_> {
                     let digest = self
                         .stat
                         .path(&path, &mut window)
-                        .map_err(io("engine.hash"))?;
+                        .map_err(hash_error(&self.plan.graph, unit))?;
                     if portable_scope {
                         if let Some(pkg_rel) = resolve_within_pkg(&path, &canon_pkg) {
                             manifest.insert(pkg_rel, digest);
@@ -5366,14 +5385,14 @@ impl Coordinator<'_> {
             let directives_blob = self
                 .stat
                 .file(&self.side_path(unit, "directives"))
-                .map_err(io("engine.hash"))?
+                .map_err(hash_error(&self.plan.graph, unit))?
                 .map(|h| h.blob)
                 .unwrap_or_default();
             let out_dir = self.run_out[unit].clone();
             let out_tree = self
                 .stat
                 .tree(&out_dir, &|_| false, &mut |_, _| {})
-                .map_err(io("engine.hash"))?;
+                .map_err(hash_error(&self.plan.graph, unit))?;
             outputs.insert("directives".to_string(), directives_blob.clone());
             outputs.insert("out_dir".to_string(), out_tree.clone());
             let key = keys::key(
@@ -5449,7 +5468,7 @@ impl Coordinator<'_> {
                 let digest = self
                     .stat
                     .path(path, &mut window)
-                    .map_err(io("engine.hash"))?;
+                    .map_err(hash_error(&self.plan.graph, unit))?;
                 let key_name = if shared && is_path_pkg {
                     match resolve_within_pkg(path, &canon_pkg)
                         .or_else(|| resolve_within_store_runs(path, &self.layout.store_runs))
@@ -5497,7 +5516,8 @@ impl Coordinator<'_> {
                 let ws_root = &self.plan.inputs.workspace_root;
                 let ceiling = &self.plan.inputs.toolchain_ceiling;
                 for candidate in clippy_config_candidates(pkg_dir, ws_root, ceiling) {
-                    if let Some(st) = clock::stat(&candidate).map_err(io("engine.hash"))?
+                    if let Some(st) = clock::stat(&candidate)
+                        .map_err(|e| hash_error(graph, unit)(at(&candidate, e)))?
                         && window_racy(&st, t0)
                     {
                         racy.set(true);
@@ -5509,7 +5529,7 @@ impl Coordinator<'_> {
                 let digest = self
                     .stat
                     .file(&path)
-                    .map_err(io("engine.hash"))?
+                    .map_err(hash_error(&self.plan.graph, unit))?
                     .map(|h| h.blob)
                     .ok_or_else(|| {
                         Error::invariant(
@@ -5567,7 +5587,9 @@ impl Coordinator<'_> {
                     match rp_entry {
                         ReadPatchEntry::File { path, .. } | ReadPatchEntry::Dir { path, .. } => {
                             let full = rp_root.join(path);
-                            match clock::stat(&full).map_err(io("engine.hash"))? {
+                            match clock::stat(&full)
+                                .map_err(|e| hash_error(graph, unit)(at(&full, e)))?
+                            {
                                 Some(st) => window(&full, &st),
                                 None => {
                                     if vendor_dir.as_ref().is_some_and(|v| full.starts_with(v)) {

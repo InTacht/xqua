@@ -6,7 +6,7 @@
 //! sentinel is never cached. A gate run neither reads nor writes it.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{self, Read},
     path::{Path, PathBuf},
     sync::Arc,
@@ -106,11 +106,19 @@ impl StatCache {
         self.sentinels.iter().find(|s| s.dev == dev)
     }
 
-    /// The blob id of a file, `None` when absent. Hashes, then stats.
+    /// The blob id of a file, `None` when absent or a directory. Hashes, then
+    /// stats. An error names the path.
     pub(crate) fn file(&mut self, path: &Path) -> io::Result<Option<Hashed>> {
-        let Some(before) = stat(path)? else {
-            self.forget(path);
-            return Ok(None);
+        self.hash_file(path).map_err(|e| at(path, e))
+    }
+
+    fn hash_file(&mut self, path: &Path) -> io::Result<Option<Hashed>> {
+        let before = match stat(path)? {
+            Some(before) if !before.is_dir => before,
+            _ => {
+                self.forget(path);
+                return Ok(None);
+            }
         };
         let name = path.to_string_lossy().into_owned();
         if !self.bypass
@@ -195,6 +203,10 @@ impl StatCache {
     /// A directory's single-level listing digest, `None` when absent, not a
     /// directory, or truncated. Never calls `xqua_os::read_dir_counted` or fsyncs.
     pub(crate) fn dir_digest(&mut self, path: &Path) -> io::Result<Option<String>> {
+        self.hash_dir(path).map_err(|e| at(path, e))
+    }
+
+    fn hash_dir(&mut self, path: &Path) -> io::Result<Option<String>> {
         let Some(before) = stat(path)? else {
             self.forget_dir(path);
             return Ok(None);
@@ -259,7 +271,7 @@ impl StatCache {
         path: &Path,
         seen: &mut dyn FnMut(&Path, &Stat),
     ) -> io::Result<String> {
-        match stat(path)? {
+        match stat(path).map_err(|e| at(path, e))? {
             None => Ok(ABSENT.to_string()),
             Some(meta) if meta.is_dir => self.tree(path, &|_| false, seen),
             Some(_) => Ok(match self.file(path)? {
@@ -274,6 +286,11 @@ impl StatCache {
 
     /// A directory's tree digest over sorted relative paths, executable bits,
     /// and blob ids. `skip` prunes directories by path.
+    ///
+    /// A link to a directory is followed, as cargo follows it, so a change
+    /// behind the link changes the digest. Each real directory is read once; a
+    /// further link to it records where it was first read, which also ends
+    /// link cycles.
     pub(crate) fn tree(
         &mut self,
         root: &Path,
@@ -281,32 +298,40 @@ impl StatCache {
         seen: &mut dyn FnMut(&Path, &Stat),
     ) -> io::Result<String> {
         let mut files: Vec<(String, bool, String)> = Vec::new();
-        let mut stack = vec![root.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            let entries = match std::fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                Err(error) if clock::absent(&error) => continue,
-                Err(error) => return Err(error),
-            };
-            for entry in entries {
-                let entry = entry?;
-                let path = entry.path();
-                let kind = entry.file_type()?;
-                if kind.is_dir() {
-                    if !skip(&path) {
-                        stack.push(path);
+        let mut links = BTreeSet::new();
+        let mut real_dirs = Vec::new();
+        self.walk(root, root, &mut files, &mut links, seen, &mut |dir| {
+            if dir != root && skip(dir) {
+                return Visit::Skip;
+            }
+            real_dirs.push(dir.to_path_buf());
+            Visit::Read
+        })?;
+        if !links.is_empty() {
+            let canon_root = canonical(root)?;
+            let mut read: BTreeMap<PathBuf, String> = real_dirs
+                .iter()
+                .map(|dir| {
+                    let rel = dir.strip_prefix(root).unwrap_or(dir);
+                    (canon_root.join(rel), relative(dir, root))
+                })
+                .collect();
+            while let Some(link) = links.pop_first() {
+                let target = canonical(&link)?;
+                if target.parent().is_none() {
+                    return Err(at(&link, io::Error::other("links to a filesystem root")));
+                }
+                self.walk(root, &link, &mut files, &mut links, seen, &mut |dir| {
+                    let real = target.join(dir.strip_prefix(&link).unwrap_or(dir));
+                    if skip(dir) || skip(&real) {
+                        return Visit::Skip;
                     }
-                    continue;
-                }
-                if let Some(hashed) = self.file(&path)? {
-                    seen(&path, &hashed.stat);
-                    let rel = path
-                        .strip_prefix(root)
-                        .unwrap_or(&path)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    files.push((rel, hashed.stat.executable, hashed.blob));
-                }
+                    if let Some(first) = read.get(&real) {
+                        return Visit::AlreadyRead(first.clone());
+                    }
+                    read.insert(real, relative(dir, root));
+                    Visit::Read
+                })?;
             }
         }
         files.sort();
@@ -315,6 +340,80 @@ impl StatCache {
             keys::key(DIR_TREE, &[&keys::canon(&files)])
         ))
     }
+
+    /// Hash the files below `start`, asking `visit` before each directory.
+    /// Links to directories are collected in `links`, not entered.
+    fn walk(
+        &mut self,
+        root: &Path,
+        start: &Path,
+        files: &mut Vec<(String, bool, String)>,
+        links: &mut BTreeSet<PathBuf>,
+        seen: &mut dyn FnMut(&Path, &Stat),
+        visit: &mut dyn FnMut(&Path) -> Visit,
+    ) -> io::Result<()> {
+        let mut stack = vec![start.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            match visit(&dir) {
+                Visit::Read => {}
+                Visit::Skip => continue,
+                Visit::AlreadyRead(first) => {
+                    files.push((relative(&dir, root), false, format!("dir:{first}")));
+                    continue;
+                }
+            }
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(error) if clock::absent(&error) => continue,
+                Err(error) => return Err(at(&dir, error)),
+            };
+            for entry in entries {
+                let entry = entry.map_err(|e| at(&dir, e))?;
+                let path = entry.path();
+                let kind = entry.file_type().map_err(|e| at(&path, e))?;
+                if kind.is_dir() {
+                    stack.push(path);
+                } else if kind.is_symlink()
+                    && stat(&path)
+                        .map_err(|e| at(&path, e))?
+                        .is_some_and(|st| st.is_dir)
+                {
+                    links.insert(path);
+                } else if let Some(hashed) = self.file(&path)? {
+                    seen(&path, &hashed.stat);
+                    files.push((relative(&path, root), hashed.stat.executable, hashed.blob));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What a tree walk does with a directory.
+enum Visit {
+    Read,
+    Skip,
+    /// Already read under this relative path.
+    AlreadyRead(String),
+}
+
+/// `error` with the path it happened at.
+pub(crate) fn at(path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
+fn canonical(path: &Path) -> io::Result<PathBuf> {
+    std::fs::canonicalize(path)
+        .map(xqua_os::simplify_windows_verbatim)
+        .map_err(|e| at(path, e))
+}
+
+/// `path` below `root` with `/` separators; empty for `root` itself.
+fn relative(path: &Path, root: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 fn dir_cache_key(path: &Path) -> String {
@@ -398,6 +497,74 @@ mod tests {
         let before = std::fs::read(&cache_path).unwrap();
         gate.save().unwrap();
         assert_eq!(std::fs::read(&cache_path).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_tree_follows_directory_links_and_tracks_their_content() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("dirlink");
+        let root = dir.join("pkg");
+        let outside = dir.join("outside");
+        for sub in [root.join("real"), outside.join("deep")] {
+            std::fs::create_dir_all(sub).unwrap();
+        }
+        std::fs::write(root.join("real/a"), b"a").unwrap();
+        std::fs::write(outside.join("deep/b"), b"one").unwrap();
+        let digest = || {
+            StatCache::load(Path::new(""), Vec::new(), true)
+                .path(&root, &mut |_, _| {})
+                .unwrap()
+        };
+        let plain = digest();
+        symlink(&outside, root.join("out")).unwrap();
+        let linked = digest();
+        assert_ne!(linked, plain);
+        // A change behind the link changes the digest.
+        std::fs::write(outside.join("deep/b"), b"two").unwrap();
+        let changed = digest();
+        assert_ne!(changed, linked);
+        // Links to directories already read, to the root itself, and between
+        // each other all terminate, and are part of the digest.
+        symlink("real", root.join("alias")).unwrap();
+        let aliased = digest();
+        assert_ne!(aliased, changed);
+        symlink("..", root.join("real/up")).unwrap();
+        symlink(&root, outside.join("back")).unwrap();
+        symlink(&outside, outside.join("deep/self")).unwrap();
+        let cyclic = digest();
+        assert_ne!(cyclic, aliased);
+        std::fs::write(outside.join("deep/b"), b"three").unwrap();
+        assert_ne!(digest(), cyclic);
+        // A filesystem root is refused by name rather than walked.
+        symlink("/", root.join("everything")).unwrap();
+        let error = StatCache::load(Path::new(""), Vec::new(), true)
+            .path(&root, &mut |_, _| {})
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("pkg/everything: "), "{error}");
+    }
+
+    #[test]
+    fn test_directory_as_a_file_input_and_error_paths() {
+        let dir = scratch("dir-as-file");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let mut cache = StatCache::load(Path::new(""), Vec::new(), true);
+        assert!(cache.file(&dir.join("sub")).unwrap().is_none());
+        assert_ne!(
+            cache.path(&dir.join("sub"), &mut |_, _| {}).unwrap(),
+            ABSENT
+        );
+        #[cfg(unix)]
+        {
+            let looped = dir.join("sub/looped");
+            std::os::unix::fs::symlink("looped", &looped).unwrap();
+            let error = cache.path(&dir, &mut |_, _| {}).unwrap_err().to_string();
+            assert!(
+                error.starts_with(&format!("{}: ", looped.display())),
+                "{error}"
+            );
+        }
     }
 
     #[test]
