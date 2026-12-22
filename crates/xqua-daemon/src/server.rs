@@ -32,8 +32,8 @@ use xqua_record::EventLog;
 
 use crate::{
     proto::{
-        FrameError, PROTO_MAX, PROTO_MIN, Request, encode_hex, parse_request, read_frame,
-        write_frame,
+        FrameError, MAX_HASH_BATCH, PROTO_MAX, PROTO_MIN, Request, encode_hex, parse_request,
+        read_frame, write_frame,
     },
     watch::DaemonWatchService,
 };
@@ -790,6 +790,94 @@ fn handle(mut stream: LocalIpcStream, shared: Arc<Shared>, mut guard: ConnGuard)
             }
             Request::Status => {
                 let frame = status_frame(&shared);
+                let _ = write_frame(&mut *writer.lock().expect("writer"), &frame);
+            }
+            Request::WatchRegister { workdir } => {
+                guard.record_activity();
+                if !workdir.is_absolute() {
+                    let _ = send_error_value(
+                        &writer,
+                        &Error::usage(
+                            "daemon.bad_request",
+                            "watch_register workdir must be absolute",
+                        ),
+                    );
+                    continue;
+                }
+                let host = Host::real();
+                match shared.watch.register_repo(&host, &workdir) {
+                    Ok(_) => {
+                        let frame = json!({
+                            "type": "watch_registered",
+                            "watch": shared.watch.stats(),
+                        });
+                        let _ = write_frame(&mut *writer.lock().expect("writer"), &frame);
+                    }
+                    Err(error) => {
+                        let _ = send_error_value(&writer, &error);
+                    }
+                }
+            }
+            Request::WatchHashFiles { workdir, paths } => {
+                guard.record_activity();
+                if !workdir.is_absolute() {
+                    let _ = send_error_value(
+                        &writer,
+                        &Error::usage(
+                            "daemon.bad_request",
+                            "watch_hash_files workdir must be absolute",
+                        ),
+                    );
+                    continue;
+                }
+                if paths.len() > MAX_HASH_BATCH {
+                    let _ = send_error_value(
+                        &writer,
+                        &Error::usage(
+                            "daemon.bad_request",
+                            format!(
+                                "watch_hash_files accepts at most {MAX_HASH_BATCH} paths (got {})",
+                                paths.len()
+                            ),
+                        ),
+                    );
+                    continue;
+                }
+                let host = Host::real();
+                let mut hashes = Vec::with_capacity(paths.len());
+                let mut failed = None;
+                for path in &paths {
+                    let resolved = if path.is_absolute() {
+                        path.clone()
+                    } else {
+                        workdir.join(path)
+                    };
+                    match shared
+                        .watch
+                        .hash_file_for_workdir(&host, &workdir, &resolved)
+                    {
+                        Ok(digest) => hashes.push(digest),
+                        Err(error) => {
+                            failed = Some(error);
+                            break;
+                        }
+                    }
+                }
+                if let Some(error) = failed {
+                    let _ = send_error_value(&writer, &error);
+                } else {
+                    let frame = json!({
+                        "type": "watch_hashes",
+                        "hashes": hashes,
+                    });
+                    let _ = write_frame(&mut *writer.lock().expect("writer"), &frame);
+                }
+            }
+            Request::WatchStatus => {
+                let frame = json!({
+                    "type": "watch_status",
+                    "watch": shared.watch.stats(),
+                });
                 let _ = write_frame(&mut *writer.lock().expect("writer"), &frame);
             }
             Request::Intel(req) => {
@@ -1886,5 +1974,117 @@ mod tests {
         let err = outcome.err().expect("expected error");
         assert_eq!(err.code, RUN_CANCELLED);
         assert!(!shared.jobs.lock().unwrap().get(&key).unwrap().running);
+    }
+
+    #[test]
+    fn test_watch_rpc_register_hash_hit_miss_invalidation_and_batch_cap() {
+        let (dir, home, _) = fixture("watch-rpc");
+        let workdir = dir.join("ws");
+        std::fs::create_dir_all(&workdir).expect("ws");
+        let file_a = workdir.join("a.txt");
+        std::fs::write(&file_a, b"alpha-v1").expect("write a");
+        // Wait past the 2s racy-stat window so `ctime_ns` and `mtime_ns` settle.
+        std::thread::sleep(Duration::from_millis(2100));
+
+        let mut shared = shared(home);
+        Arc::get_mut(&mut shared).expect("unique").watch =
+            DaemonWatchService::start(xqua_home::WatchConfig::default());
+
+        let (server, mut client) = LocalIpcStream::pair().expect("pair");
+        let shared_for_conn = Arc::clone(&shared);
+        let conn = thread::spawn(move || {
+            let guard = ConnGuard::new(Arc::clone(&shared_for_conn));
+            handle(server, shared_for_conn, guard);
+        });
+
+        write_frame(
+            &mut client,
+            &json!({"type": "hello", "v": 1, "client_version": "0.0.0", "proto": PROTO_MIN}),
+        )
+        .expect("hello");
+        let welcome = read_frame(&mut client).expect("welcome");
+        assert_eq!(welcome["type"].as_str(), Some("welcome"));
+        assert!(
+            welcome["capabilities"]
+                .as_array()
+                .expect("caps")
+                .iter()
+                .any(|c| c.as_str() == Some(crate::proto::CAP_WATCH_V1))
+        );
+
+        write_frame(
+            &mut client,
+            &json!({"type": "watch_register", "workdir": workdir}),
+        )
+        .expect("watch_register");
+        let reg = read_frame(&mut client).expect("watch_registered");
+        assert_eq!(reg["type"].as_str(), Some("watch_registered"));
+        assert_eq!(reg["watch"]["enabled"].as_bool(), Some(true));
+
+        write_frame(
+            &mut client,
+            &json!({
+                "type": "watch_hash_files",
+                "workdir": workdir,
+                "paths": ["a.txt", "missing.txt"],
+            }),
+        )
+        .expect("first batch");
+        let first = read_frame(&mut client).expect("watch_hashes 1");
+        assert_eq!(first["type"].as_str(), Some("watch_hashes"));
+        let h1 = first["hashes"][0].as_str().expect("a.txt hash").to_string();
+        assert!(first["hashes"][1].is_null());
+
+        write_frame(
+            &mut client,
+            &json!({
+                "type": "watch_hash_files",
+                "workdir": workdir,
+                "paths": [file_a],
+            }),
+        )
+        .expect("second batch");
+        let second = read_frame(&mut client).expect("watch_hashes 2");
+        assert_eq!(second["hashes"][0].as_str(), Some(h1.as_str()));
+
+        write_frame(&mut client, &json!({"type": "watch_status"})).expect("watch_status");
+        let st = read_frame(&mut client).expect("watch_status reply");
+        assert_eq!(st["type"].as_str(), Some("watch_status"));
+        assert!(st["watch"]["hash_cache"]["misses"].as_u64().unwrap_or(0) >= 1);
+        assert!(st["watch"]["hash_cache"]["hits"].as_u64().unwrap_or(0) >= 1);
+
+        std::fs::write(&file_a, b"alpha-v2-modified-length").expect("rewrite a");
+        write_frame(
+            &mut client,
+            &json!({
+                "type": "watch_hash_files",
+                "workdir": workdir,
+                "paths": ["a.txt"],
+            }),
+        )
+        .expect("third batch");
+        let third = read_frame(&mut client).expect("watch_hashes 3");
+        let h2 = third["hashes"][0].as_str().expect("updated hash");
+        assert_ne!(h2, h1);
+
+        let too_many: Vec<String> = (0..=MAX_HASH_BATCH).map(|i| format!("f{i}.txt")).collect();
+        write_frame(
+            &mut client,
+            &json!({
+                "type": "watch_hash_files",
+                "workdir": workdir,
+                "paths": too_many,
+            }),
+        )
+        .expect("oversized batch");
+        let err = read_frame(&mut client).expect("error frame");
+        assert_eq!(err["type"].as_str(), Some("error"));
+        assert_eq!(err["code"].as_str(), Some("daemon.bad_request"));
+        assert_eq!(err["exit"].as_i64(), Some(1));
+
+        drop(client);
+        conn.join().expect("conn");
+        shared.watch.notify_shutdown();
+        shared.watch.join();
     }
 }

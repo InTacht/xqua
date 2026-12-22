@@ -1090,6 +1090,24 @@ pub fn hash_dir_listing(dir: &Path) -> Result<DirDigestResult> {
     )))
 }
 
+/// Optional warm file content hasher (for example backed by `xquad`'s
+/// watch-invalidated `WarmHashCache`) used on local statcache misses in dev
+/// mode without adding an `xqua-daemon` dependency to `xqua-build`.
+pub trait WarmFileHasher: Send + Sync {
+    /// Return the `xqua/blob/v1` hex digest for `path` under `workdir`, or
+    /// `Ok(None)` when `path` is absent or not a regular file.
+    fn hash_file(&self, workdir: &Path, path: &Path) -> Result<Option<String>>;
+
+    /// Batch-hash `paths` under `workdir`, preserving input order.
+    fn hash_files(&self, workdir: &Path, paths: &[PathBuf]) -> Result<Vec<Option<String>>> {
+        let mut out = Vec::with_capacity(paths.len());
+        for path in paths {
+            out.push(self.hash_file(workdir, path)?);
+        }
+        Ok(out)
+    }
+}
+
 /// Stream-hash a regular file under `xqua/blob/v1` without ever opening a
 /// FIFO, socket, device node, directory, or symlink.
 pub fn hash_regular_file_blob(path: &Path) -> Result<Option<String>> {

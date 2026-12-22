@@ -19,8 +19,8 @@ use xqua_bridge::{Note, Purpose, VendorHold};
 use xqua_build::{
     ActionSpec, DiagnosticSummary, DiagnosticsReport, ProcessOutcome, RUN_CANCELLED, ReadPatch,
     ReadPatchEntry, ReadPatchVerification, RelPath, RemoteActionStore, ReplayPolicy, ResultRecord,
-    RunRequest, Scheduler, Sink, SlotWait, Stream, ToolId, read_patch_status_allows_replay,
-    tool_at, verify_read_patch,
+    RunRequest, Scheduler, Sink, SlotWait, Stream, ToolId, WarmFileHasher,
+    read_patch_status_allows_replay, tool_at, verify_read_patch,
 };
 use xqua_cas::{BlobKey, Cas, Confirmed, RootConfirm};
 use xqua_home::{Config, Home};
@@ -321,6 +321,7 @@ pub struct PreparedEngine {
     read_patch_override: Option<ReadPatchMode>,
     remote: Option<Arc<dyn RemoteSharedStore>>,
     remote_actions: Option<Arc<dyn RemoteActionStore>>,
+    warm_hasher: Option<Arc<dyn WarmFileHasher>>,
 }
 
 impl PreparedEngine {
@@ -357,6 +358,13 @@ impl PreparedEngine {
     /// Attach a remote action CAS store for portable `TestResultRecord` push/pull.
     pub fn set_remote_actions(&mut self, remote: Arc<dyn RemoteActionStore>) {
         self.remote_actions = Some(remote);
+    }
+
+    /// Attach a warm file hasher for dev-mode statcache misses (ignored for `Purpose::Gate`).
+    pub fn set_warm_hasher(&mut self, hasher: Arc<dyn WarmFileHasher>) {
+        if self.plan.ctx.purpose != Purpose::Gate {
+            self.warm_hasher = Some(hasher);
+        }
     }
 }
 
@@ -455,6 +463,7 @@ pub fn prepare(
         read_patch_override: None,
         remote: None,
         remote_actions: None,
+        warm_hasher: None,
     })
 }
 
@@ -834,6 +843,7 @@ impl PreparedEngine {
             read_patch_override,
             remote,
             remote_actions,
+            warm_hasher,
         } = self;
         let remote_stats = remote.as_ref().map(|r| RemoteRunStats {
             url: r.sanitized_url(),
@@ -895,7 +905,8 @@ impl PreparedEngine {
             &layout.target_profile_dir.join("statcache"),
             sentinels,
             gate,
-        );
+        )
+        .with_warm_hasher(plan.inputs.workspace_root.clone(), warm_hasher);
         layout.store_runs = store.root().join("r");
         let toolchain_root = plan
             .inputs

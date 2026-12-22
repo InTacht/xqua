@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Added
+
+- `xqua-build`, `xqua-engine`, `xqua-daemon`, and `xqua-cli`: wired `xquad`'s `DaemonWatchService` and `WarmHashCache` into `xqua-daemon` IPC (`watch_register`, `watch_hash_files` capped at `MAX_HASH_BATCH = 512`, `watch_status`, and `DaemonStatus::active_watch` in `xqua daemon status --json`), attached `WarmFileHasher` (`DaemonWarmFileHasher`) to `xqua-engine`'s `StatCache` on dev-mode local misses while preserving gate-mode bypass and the 2-fsync warm no-op budget, and wired `WritePatch` emission/materialization (`Scheduler::materialize_outputs`) with `Cas::retain_write_patch_keys` GC retention while keeping `output_tree` and `HOME_VERSION = 2` backward-compatible.
+
 ## [0.10.0] - 2026-12-22
 
 ### Added

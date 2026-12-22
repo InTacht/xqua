@@ -9,9 +9,11 @@ use std::{
     collections::BTreeMap,
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use serde::{Deserialize, Serialize};
+use xqua_build::WarmFileHasher;
 use xqua_cas::hash::{DOMAIN_BLOB, hash_stream, hex_encode};
 
 use crate::{
@@ -44,6 +46,8 @@ pub(crate) struct StatCache {
     sentinels: Vec<Sentinel>,
     bypass: bool,
     dirty: bool,
+    workdir: Option<PathBuf>,
+    warm_hasher: Option<Arc<dyn WarmFileHasher>>,
     /// Files actually hashed this run (for tests and the receipt).
     pub(crate) hashed: u64,
 }
@@ -65,8 +69,27 @@ impl StatCache {
             sentinels,
             bypass,
             dirty: false,
+            workdir: None,
+            warm_hasher: None,
             hashed: 0,
         }
+    }
+
+    /// Attach an optional warm file hasher for dev-mode statcache misses.
+    /// Gate runs (`bypass == true`) always ignore and clear it.
+    pub(crate) fn with_warm_hasher(
+        mut self,
+        workdir: PathBuf,
+        hasher: Option<Arc<dyn WarmFileHasher>>,
+    ) -> Self {
+        if self.bypass {
+            self.workdir = None;
+            self.warm_hasher = None;
+        } else {
+            self.workdir = Some(workdir);
+            self.warm_hasher = hasher;
+        }
+        self
     }
 
     /// Persist the cache (atomic rename), unless bypassed or unchanged.
@@ -105,6 +128,16 @@ impl StatCache {
                 stat: before,
             }));
         }
+        if !self.bypass
+            && let (Some(workdir), Some(hasher)) = (&self.workdir, &self.warm_hasher)
+            && let Ok(Some(blob)) = hasher.hash_file(workdir, path)
+        {
+            let after = stat(path)?.unwrap_or(before);
+            if before == after {
+                self.record_file(path, name, after, &blob);
+            }
+            return Ok(Some(Hashed { blob, stat: after }));
+        }
         let blob = match std::fs::File::open(path) {
             Ok(mut file) => hex_encode(&hash_stream(DOMAIN_BLOB, &mut file as &mut dyn Read)?),
             Err(error) if clock::absent(&error) => {
@@ -115,27 +148,32 @@ impl StatCache {
         };
         self.hashed += 1;
         let after = stat(path)?.unwrap_or(before);
-        if !self.bypass {
-            match self.sentinel(after.dev).copied() {
-                Some(sentinel) => {
-                    self.entries.insert(
-                        name,
-                        Entry {
-                            dev: after.dev,
-                            ino: after.ino,
-                            size: after.size,
-                            mtime_ns: after.mtime_ns,
-                            ctime_ns: after.ctime_ns,
-                            blob: blob.clone(),
-                            hashed_at_ns: sentinel.mtime_ns,
-                        },
-                    );
-                    self.dirty = true;
-                }
-                None => self.forget(path),
-            }
-        }
+        self.record_file(path, name, after, &blob);
         Ok(Some(Hashed { blob, stat: after }))
+    }
+
+    fn record_file(&mut self, path: &Path, name: String, after: Stat, blob: &str) {
+        if self.bypass {
+            return;
+        }
+        match self.sentinel(after.dev).copied() {
+            Some(sentinel) => {
+                self.entries.insert(
+                    name,
+                    Entry {
+                        dev: after.dev,
+                        ino: after.ino,
+                        size: after.size,
+                        mtime_ns: after.mtime_ns,
+                        ctime_ns: after.ctime_ns,
+                        blob: blob.to_owned(),
+                        hashed_at_ns: sentinel.mtime_ns,
+                    },
+                );
+                self.dirty = true;
+            }
+            None => self.forget(path),
+        }
     }
 
     fn forget(&mut self, path: &Path) {
@@ -419,5 +457,145 @@ mod tests {
         let second = cache.dir_digest(&sub).unwrap().unwrap();
         assert_ne!(first, second);
         assert_eq!(cache.hashed, 1);
+    }
+
+    enum MockReply {
+        Blob(String),
+        None,
+        Err,
+        MutateAndReturn(String),
+    }
+
+    struct MockWarmHasher {
+        calls: std::sync::atomic::AtomicUsize,
+        reply: MockReply,
+    }
+
+    impl MockWarmHasher {
+        fn new(reply: MockReply) -> Arc<Self> {
+            Arc::new(Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                reply,
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl WarmFileHasher for MockWarmHasher {
+        fn hash_file(&self, _workdir: &Path, path: &Path) -> xqua_os::Result<Option<String>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match &self.reply {
+                MockReply::Blob(blob) => Ok(Some(blob.clone())),
+                MockReply::None => Ok(None),
+                MockReply::Err => Err(xqua_os::Error::operational("watch.io", "mock error")),
+                MockReply::MutateAndReturn(blob) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    std::fs::write(path, b"mutated-contents").unwrap();
+                    Ok(Some(blob.clone()))
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_statcache_warm_hasher_dev_miss_and_settled_hit() {
+        let dir = scratch("warm-dev");
+        let file = dir.join("a.rs");
+        std::fs::write(&file, b"one").unwrap();
+        let cache_path = dir.join("statcache");
+        let sentinel = touch(&dir.join("clock")).unwrap();
+        let later = Sentinel {
+            dev: sentinel.dev,
+            mtime_ns: sentinel.mtime_ns + 5 * MARGIN_NS,
+        };
+        let hasher = MockWarmHasher::new(MockReply::Blob("warm-blob-1".to_string()));
+        let mut cache = StatCache::load(&cache_path, vec![later], false)
+            .with_warm_hasher(dir.clone(), Some(hasher.clone()));
+        let first = cache.file(&file).unwrap().unwrap();
+        assert_eq!(first.blob, "warm-blob-1");
+        assert_eq!(hasher.calls(), 1);
+        assert_eq!(cache.hashed, 0);
+        assert!(cache.dirty);
+        cache.save().unwrap();
+
+        let mut cache = StatCache::load(&cache_path, vec![later], false)
+            .with_warm_hasher(dir.clone(), Some(hasher.clone()));
+        let second = cache.file(&file).unwrap().unwrap();
+        assert_eq!(second.blob, "warm-blob-1");
+        assert_eq!(
+            hasher.calls(),
+            1,
+            "settled local hit must not query warm hasher"
+        );
+        assert_eq!(cache.hashed, 0);
+    }
+
+    #[test]
+    fn test_statcache_warm_hasher_bypass_in_gate_mode() {
+        let dir = scratch("warm-gate");
+        let file = dir.join("a.rs");
+        std::fs::write(&file, b"one").unwrap();
+        let cache_path = dir.join("statcache");
+        let sentinel = touch(&dir.join("clock")).unwrap();
+        let later = Sentinel {
+            dev: sentinel.dev,
+            mtime_ns: sentinel.mtime_ns + 5 * MARGIN_NS,
+        };
+        let hasher = MockWarmHasher::new(MockReply::Blob("wrong-warm-blob".to_string()));
+        let mut gate = StatCache::load(&cache_path, vec![later], true)
+            .with_warm_hasher(dir.clone(), Some(hasher.clone()));
+        let res = gate.file(&file).unwrap().unwrap();
+        assert_ne!(res.blob, "wrong-warm-blob");
+        assert_eq!(hasher.calls(), 0);
+        assert_eq!(gate.hashed, 1);
+        assert!(!gate.dirty);
+    }
+
+    #[test]
+    fn test_statcache_warm_hasher_fallback_on_none_and_err() {
+        let dir = scratch("warm-fallback");
+        let file = dir.join("a.rs");
+        std::fs::write(&file, b"one").unwrap();
+        let cache_path = dir.join("statcache");
+        let sentinel = touch(&dir.join("clock")).unwrap();
+
+        let none_hasher = MockWarmHasher::new(MockReply::None);
+        let mut cache = StatCache::load(&cache_path, vec![sentinel], false)
+            .with_warm_hasher(dir.clone(), Some(none_hasher.clone()));
+        let from_none = cache.file(&file).unwrap().unwrap();
+        assert_eq!(none_hasher.calls(), 1);
+        assert_eq!(cache.hashed, 1);
+
+        let err_hasher = MockWarmHasher::new(MockReply::Err);
+        let mut cache = StatCache::load(&cache_path, vec![sentinel], false)
+            .with_warm_hasher(dir.clone(), Some(err_hasher.clone()));
+        let from_err = cache.file(&file).unwrap().unwrap();
+        assert_eq!(err_hasher.calls(), 1);
+        assert_eq!(cache.hashed, 1);
+        assert_eq!(from_none.blob, from_err.blob);
+    }
+
+    #[test]
+    fn test_statcache_warm_hasher_skips_caching_when_stat_changes() {
+        let dir = scratch("warm-race");
+        let file = dir.join("a.rs");
+        std::fs::write(&file, b"one").unwrap();
+        let cache_path = dir.join("statcache");
+        let sentinel = touch(&dir.join("clock")).unwrap();
+        let later = Sentinel {
+            dev: sentinel.dev,
+            mtime_ns: sentinel.mtime_ns + 5 * MARGIN_NS,
+        };
+        let hasher = MockWarmHasher::new(MockReply::MutateAndReturn("stale-blob".to_string()));
+        let mut cache = StatCache::load(&cache_path, vec![later], false)
+            .with_warm_hasher(dir.clone(), Some(hasher.clone()));
+        let res = cache.file(&file).unwrap().unwrap();
+        assert_eq!(res.blob, "stale-blob");
+        assert_eq!(hasher.calls(), 1);
+        assert!(cache.entries.is_empty());
+        assert!(!cache.dirty);
     }
 }
