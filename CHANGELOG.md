@@ -21,10 +21,6 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - `AGENTS.md`: updated the non-Linux `ReadPatch` ceiling note to reflect macOS `confined-seatbelt-v1` local test caching while keeping live syscall tracing Linux-only and Windows `Unsupported`.
 - `README.md` and `website/public/index.html`: refresh the current version and shipped capability notes to `v0.10.0`.
 
-### Breaking Changes
-
-- None.
-
 ### Release Compatibility & Home Adoption
 
 - `HOME_VERSION = 2`, `XQUA_LOCK_VERSION = 1`, `INDEX_SCHEMA = 5`, and `PROTO_MIN = PROTO_MAX = 1` are unchanged from `v0.9.0`. Existing `~/.xqua` directories are adopted in place without migration.

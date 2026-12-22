@@ -290,9 +290,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04-arm, macos-26, windows-2022]
-    runs-on: ${{ matrix.os == 'macos-26' && github.repository == 'InTacht/xqua' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'blacksmith-6vcpu-macos-26' || matrix.os }}
+    runs-on: ${{ needs.changes.outputs.rust != 'true' && 'ubuntu-24.04' || (matrix.os == 'macos-26' && github.repository == 'InTacht/xqua' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'blacksmith-6vcpu-macos-26' || matrix.os) }}
     steps:
       - name: Check out
+        if: needs.changes.outputs.rust == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Docs/website-only fast path
         if: needs.changes.outputs.rust != 'true'
