@@ -20,13 +20,12 @@ permissions:
   contents: read
 
 # The xqua home caches are saved only on pushes to `main`; pull requests only
-# restore. A pull request that changes `Cargo.lock` restores the newest older
-# `main` entry through `restore-keys` and rebuilds registry crates on every
-# push until `main` has saved the new key.
+# restore. A pull request that changes `Cargo.lock` rebuilds registry crates on
+# every push until `main` has saved the new key. Only the Linux x86_64 jobs use
+# `restore-keys`; the portable jobs start from an empty home instead.
 #
-# `build/shared` plus `build/engine` over the 10 GiB `[gc] budget_bytes` evicts
-# shared units. The Linux x86_64 key is `v2` because `v1` entries were saved
-# after the integration test binaries had pushed the home over that budget.
+# The Linux x86_64 key is `v2` because `v1` entries had lost shared units to the
+# fixed 10 GiB `[gc] budget_bytes` of xqua up to 0.10.1.
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -426,9 +425,11 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.workspace }}/.xqua-ci
-          # A cache from another xqua version or another Cargo.lock has no unit
-          # this run can reuse: both are part of every shared unit key. So there
-          # are no restore-keys, which would only restore and re-save dead units.
+          # A cache from another xqua version or another Cargo.lock has no
+          # registry unit this run can reuse. Every compile key contains PATH,
+          # and the setup action adds a directory named after the xqua version
+          # to it; the vendored crate paths contain a hash of Cargo.lock. So
+          # there are no restore-keys, which would only restore dead units.
           key: xqua-ci-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-xqua.outputs.version }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-${{ hashFiles('Cargo.lock') }}
       - name: Prepare isolated xqua home
         if: needs.changes.outputs.rust == 'true'

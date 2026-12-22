@@ -1725,6 +1725,56 @@ fn assert_lines_contiguous(text: &str, prefix_a: &str, prefix_b: &str, count: us
     );
 }
 
+/// `build` emits the `cdylib` of a root lib and `test --test` links the same
+/// lib as an rlib only: both stay fresh when the two commands alternate.
+/// `CARGO_MANIFEST_DIR` keeps the units out of the shared store, which would
+/// hide a recompile.
+#[test]
+fn test_build_and_test_alternate_fresh_with_cdylib() {
+    let (_dir, home, ws) = local_ws_fixture(
+        "alternate-cdylib",
+        &[(
+            "app",
+            "pub const DIR: &str = env!(\"CARGO_MANIFEST_DIR\");\n",
+        )],
+    );
+    write(
+        &ws.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [lib]\ncrate-type = [\"cdylib\", \"rlib\"]\n",
+    );
+    write(
+        &ws.join("app/src/main.rs"),
+        "fn main() { assert_eq!(app::DIR, env!(\"CARGO_MANIFEST_DIR\")); }\n",
+    );
+    write(
+        &ws.join("app/tests/i.rs"),
+        "#[test]\nfn runs() {\n    assert!(app::DIR.ends_with(\"app\"));\n    \
+         let bin = env!(\"CARGO_BIN_EXE_app\");\n    \
+         assert!(std::process::Command::new(bin).status().unwrap().success());\n}\n",
+    );
+    settle();
+    let build: &[&str] = &["build", "-p", "app", "--json"];
+    let test: &[&str] = &["test", "-p", "app", "--test", "i", "--json"];
+    let executed: Vec<u64> = [build, test, build, test, build, test]
+        .iter()
+        .map(|args| {
+            let output = xqua(&home, &ws, args);
+            ok(&output, &args.join(" "));
+            json(&output)["data"]["executed"]
+                .as_u64()
+                .expect("executed")
+        })
+        .collect();
+    assert!(executed[0] > 0, "{executed:?}");
+    assert!(ws.join("target/debug/libapp.so").is_file());
+    assert_eq!(
+        executed[2..],
+        [0, 0, 0, 0],
+        "executed per run: {executed:?}"
+    );
+}
+
 #[test]
 fn test_parallel_test_speedup_and_non_interleaved_output() {
     let (_dir, home, ws) = local_ws_fixture(
