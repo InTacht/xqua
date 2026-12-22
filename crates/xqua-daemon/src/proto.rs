@@ -19,6 +19,8 @@ use xqua_os::{Error, Result};
 
 /// Largest accepted frame body.
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
+/// Maximum number of file paths accepted in a single `watch_hash_files` request.
+pub const MAX_HASH_BATCH: usize = 512;
 /// Oldest supported protocol.
 pub const PROTO_MIN: u32 = 1;
 /// Newest supported protocol.
@@ -309,6 +311,20 @@ pub enum Request {
     },
     /// Run one warm intel query.
     Intel(xqua_intel::IntelRpcRequest),
+    /// Register a workdir with the daemon watch service.
+    WatchRegister {
+        /// Workdir root to watch.
+        workdir: PathBuf,
+    },
+    /// Hash a batch of files for a workdir via the daemon warm hash cache.
+    WatchHashFiles {
+        /// Workdir root owning the files.
+        workdir: PathBuf,
+        /// File paths to hash (relative to `workdir` or absolute, capped at [`MAX_HASH_BATCH`]).
+        paths: Vec<PathBuf>,
+    },
+    /// Query daemon watch service and warm hash cache counters.
+    WatchStatus,
 }
 
 fn parse_sandbox(value: &Value) -> Result<xqua_os::SandboxPolicy> {
@@ -455,6 +471,45 @@ pub fn parse_request(frame: &Frame) -> Result<Request> {
                 .map(str::to_string),
         }),
         "intel_query" => parse_intel_query(frame),
+        "watch_register" => {
+            let workdir = non_empty_str_field(frame, "workdir", "watch_register needs workdir")?;
+            Ok(Request::WatchRegister {
+                workdir: PathBuf::from(workdir),
+            })
+        }
+        "watch_hash_files" => {
+            let workdir = non_empty_str_field(frame, "workdir", "watch_hash_files needs workdir")?;
+            let array = frame
+                .get("paths")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    Error::usage("daemon.bad_request", "watch_hash_files needs paths")
+                })?;
+            if array.len() > MAX_HASH_BATCH {
+                return Err(Error::usage(
+                    "daemon.bad_request",
+                    format!(
+                        "watch_hash_files accepts at most {MAX_HASH_BATCH} paths (got {})",
+                        array.len()
+                    ),
+                ));
+            }
+            let mut paths = Vec::with_capacity(array.len());
+            for item in array {
+                let text = item.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+                    Error::usage(
+                        "daemon.bad_request",
+                        "watch_hash_files paths must be non-empty strings",
+                    )
+                })?;
+                paths.push(PathBuf::from(text));
+            }
+            Ok(Request::WatchHashFiles {
+                workdir: PathBuf::from(workdir),
+                paths,
+            })
+        }
+        "watch_status" => Ok(Request::WatchStatus),
         "status" => Ok(Request::Status),
         "shutdown" => {
             let if_idle = match frame.get("if_idle") {
@@ -474,6 +529,14 @@ pub fn parse_request(frame: &Frame) -> Result<Request> {
             format!("unknown frame type {other:?}"),
         )),
     }
+}
+
+fn non_empty_str_field<'a>(frame: &'a Frame, key: &str, msg: &str) -> Result<&'a str> {
+    frame
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Error::usage("daemon.bad_request", msg))
 }
 
 fn parse_intel_query(frame: &Frame) -> Result<Request> {
@@ -806,5 +869,65 @@ mod tests {
         })
         .expect_err("cancelled");
         assert!(matches!(err, FrameError::Cancelled));
+    }
+
+    #[test]
+    fn test_parse_watch_requests() {
+        assert!(matches!(
+            parse_request(&json!({"type": "watch_status"})).expect("watch_status"),
+            Request::WatchStatus
+        ));
+
+        match parse_request(&json!({"type": "watch_register", "workdir": "/ws"}))
+            .expect("watch_register")
+        {
+            Request::WatchRegister { workdir } => assert_eq!(workdir, PathBuf::from("/ws")),
+            other => panic!("expected WatchRegister, got {other:?}"),
+        }
+
+        assert_eq!(
+            parse_request(&json!({"type": "watch_register"}))
+                .expect_err("missing workdir")
+                .code,
+            "daemon.bad_request"
+        );
+        assert_eq!(
+            parse_request(&json!({"type": "watch_register", "workdir": ""}))
+                .expect_err("empty workdir")
+                .code,
+            "daemon.bad_request"
+        );
+
+        let paths: Vec<String> = (0..MAX_HASH_BATCH).map(|i| format!("f{i}.rs")).collect();
+        match parse_request(&json!({
+            "type": "watch_hash_files",
+            "workdir": "/ws",
+            "paths": paths,
+        }))
+        .expect("max batch")
+        {
+            Request::WatchHashFiles { workdir, paths } => {
+                assert_eq!(workdir, PathBuf::from("/ws"));
+                assert_eq!(paths.len(), MAX_HASH_BATCH);
+            }
+            other => panic!("expected WatchHashFiles, got {other:?}"),
+        }
+
+        let too_many: Vec<String> = (0..=MAX_HASH_BATCH).map(|i| format!("f{i}.rs")).collect();
+        let err = parse_request(&json!({
+            "type": "watch_hash_files",
+            "workdir": "/ws",
+            "paths": too_many,
+        }))
+        .expect_err("over max batch");
+        assert_eq!(err.code, "daemon.bad_request");
+        assert_eq!(err.exit, 1);
+
+        assert_eq!(
+            parse_request(&json!({"type": "watch_hash_files", "workdir": "/ws"}))
+                .expect_err("missing paths")
+                .code,
+            "daemon.bad_request"
+        );
     }
 }

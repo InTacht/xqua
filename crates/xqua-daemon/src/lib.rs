@@ -15,19 +15,21 @@ pub mod server;
 pub mod watch;
 
 pub use client::{
-    DaemonAvailability, DaemonStatus, SubmitOptions, cancel_action, ensure, ensure_auto,
-    is_connection_error, is_intel_fallback_error, is_running, query_intel, status, stop, submit,
-    submit_outcome, submit_with_read_patch,
+    DaemonAvailability, DaemonStatus, SubmitOptions, WatchClient, cancel_action, ensure,
+    ensure_auto, hash_files, is_connection_error, is_intel_fallback_error, is_running, query_intel,
+    status, stop, submit, submit_outcome, submit_with_read_patch, watch_register,
 };
 pub use policy::{
     DaemonPolicy, auto_start_policy, auto_start_policy_with, is_ci, is_ci_with, should_auto_start,
 };
 pub use proto::{
-    Frame, FrameError, MAX_FRAME, PROTO_MAX, PROTO_MIN, Request, WireActionSpec, WireToolId,
-    decode_hex, encode_hex, read_frame, read_frame_cancellable, write_frame,
+    CAP_WATCH_V1, CAP_WRITE_PATCH_V1, Frame, FrameError, MAX_FRAME, MAX_HASH_BATCH, PROTO_MAX,
+    PROTO_MIN, Request, WireActionSpec, WireToolId, decode_hex, encode_hex, read_frame,
+    read_frame_cancellable, write_frame,
 };
 #[cfg(unix)]
 pub use server::socket_path;
 pub use server::{endpoint, lock_path, serve, serve_in};
+pub use watch::WatchServiceStats;
 /// The crate's stable failure codes are constructed with [`xqua_os::Error`].
 pub use xqua_os::{Error, Result};
