@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-22
+
 ### Added
 
 - `xqua-build`, `xqua-engine`, `xqua-daemon`, and `xqua-cli`: wired `xquad`'s `DaemonWatchService` and `WarmHashCache` into `xqua-daemon` IPC (`watch_register`, `watch_hash_files` capped at `MAX_HASH_BATCH = 512`, `watch_status`, and `DaemonStatus::active_watch` in `xqua daemon status --json`), attached `WarmFileHasher` (`DaemonWarmFileHasher`) to `xqua-engine`'s `StatCache` on dev-mode local misses while preserving gate-mode bypass and the 2-fsync warm no-op budget, and wired `WritePatch` emission/materialization (`Scheduler::materialize_outputs`) with `Cas::retain_write_patch_keys` GC retention while keeping `output_tree` and `HOME_VERSION = 2` backward-compatible.
@@ -14,11 +16,17 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 ### Changed
 
 - `xqua-cli`: expose `"binary_path"` in `xqua toolchain resolve --js/--tsgo/--tool --json` and `xqua toolchain show --js/--tsgo/--tool --json`, and allow `xqua toolchain resolve --tsgo` without `--fetch` to reuse an already-staged `tsgo` binary from `~/.xqua` when `tsgo` is absent from `PATH`.
+- `README.md`: refresh current version notes to `v0.10.1`.
 
 ### Fixed
 
 - `xqua-eco-js`: fixed `scan_punct` in `syntax.rs` to advance by `ch.len_utf8()` instead of 1 byte over multibyte UTF-8 punctuation (such as `'›'`) so subsequent token slicing never panics off a char boundary, and ensured regex escape scanning advances by full UTF-8 character width.
 - `xqua-eco-rust`: in `validate_lock_with_closure`, report `lock.stale` naming both the locked version and on-disk path dependency version when a locked path package exists in the reachable path closure at a different version, instead of `lock.path_unknown`.
+
+### Release Compatibility & Home Adoption
+
+- `HOME_VERSION = 2`, `XQUA_LOCK_VERSION = 1`, `INDEX_SCHEMA = 5`, and `PROTO_MIN = PROTO_MAX = 1` are unchanged from `v0.10.0`. Existing `~/.xqua` directories are adopted in place without migration.
+- **Rollback**: Run `xqua daemon stop && xqua upgrade --version 0.10.0`.
 
 ## [0.10.0] - 2026-12-22
 
