@@ -13,6 +13,7 @@ use std::{
     ffi::OsString,
     io::{IsTerminal, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use clap::Args;
@@ -20,8 +21,8 @@ use serde_json::{Value, json};
 use xqua_bridge::{BridgeArgs, BridgeContext, Note, Purpose};
 use xqua_build::{
     ActionSpec, Budget, DirDigestResult, Mount, ReadPatch, ReadPatchVerification, ResultRecord,
-    RunRequest, Scheduler, Sink, Stream, hash_dir_listing, hash_regular_file_blob, tree_from_paths,
-    verify_read_patch,
+    RunRequest, Scheduler, Sink, Stream, WarmFileHasher, hash_dir_listing, hash_regular_file_blob,
+    tree_from_paths, verify_read_patch,
 };
 use xqua_cas::{
     BlobKey, Cas, TreeHash,
@@ -3012,6 +3013,9 @@ pub fn execute_engine_with_opts(
     let cas = Cas::new(home, host);
     let events = EventLog::new(home, host);
     prepared.set_json_output(json);
+    if purpose == Purpose::Dev {
+        prepared.set_warm_hasher(Arc::new(DaemonWarmFileHasher::new(home)));
+    }
     let remote_adapter = remote_store.clone();
     if let Some(remote_store) = remote_store {
         prepared.set_remote(remote_store.clone());
@@ -4634,6 +4638,124 @@ impl xqua_os::Fs for WalFailFs<'_> {
     }
 }
 
+struct DaemonHasherState {
+    client: Option<xqua_daemon::WatchClient>,
+    fallback: bool,
+}
+
+/// Warm file hasher backed by `xquad` watch/hash-cache IPC for dev runs.
+///
+/// Never auto-starts `xquad`; latches in-process fallback on the first
+/// disabled environment, stopped daemon, or IPC/watch error.
+pub struct DaemonWarmFileHasher {
+    home: Home,
+    state: Mutex<DaemonHasherState>,
+}
+
+fn daemon_watch_disabled_with(get_env: impl Fn(&str) -> Option<String>) -> bool {
+    xqua_daemon::is_ci_with(&get_env)
+        || matches!(
+            xqua_daemon::auto_start_policy_with(&xqua_home::Config::default(), get_env),
+            xqua_daemon::DaemonPolicy::DisabledByEnv { .. }
+        )
+}
+
+fn ensure_watch_client<'a>(
+    state: &'a mut DaemonHasherState,
+    home: &Home,
+) -> Option<&'a mut xqua_daemon::WatchClient> {
+    if state.fallback {
+        return None;
+    }
+    if state.client.is_none() {
+        if !xqua_daemon::is_running(home) {
+            state.fallback = true;
+            return None;
+        }
+        match xqua_daemon::WatchClient::connect(home) {
+            Ok(client) => state.client = Some(client),
+            Err(_) => {
+                state.fallback = true;
+                return None;
+            }
+        }
+    }
+    state.client.as_mut()
+}
+
+impl DaemonWarmFileHasher {
+    /// Create a warm hasher for `home`, latching fallback immediately if
+    /// daemon watch hashing is disabled by environment.
+    pub fn new(home: &Home) -> Self {
+        Self::new_with_env(home, |name| std::env::var(name).ok())
+    }
+
+    fn new_with_env(home: &Home, get_env: impl Fn(&str) -> Option<String>) -> Self {
+        let disabled = daemon_watch_disabled_with(get_env);
+        Self {
+            home: home.clone(),
+            state: Mutex::new(DaemonHasherState {
+                client: None,
+                fallback: disabled,
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_fallback(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fallback
+    }
+
+    fn hash_local_files(paths: &[PathBuf]) -> Result<Vec<Option<String>>> {
+        paths
+            .iter()
+            .map(|path| hash_regular_file_blob(path))
+            .collect()
+    }
+}
+
+impl WarmFileHasher for DaemonWarmFileHasher {
+    fn hash_file(&self, workdir: &Path, path: &Path) -> Result<Option<String>> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(client) = ensure_watch_client(&mut guard, &self.home) else {
+            drop(guard);
+            return hash_regular_file_blob(path);
+        };
+        match client.hash_files(workdir, &[path.to_path_buf()]) {
+            Ok(mut hashes) if hashes.len() == 1 => Ok(hashes.pop().flatten()),
+            Ok(_) | Err(_) => {
+                guard.client = None;
+                guard.fallback = true;
+                drop(guard);
+                hash_regular_file_blob(path)
+            }
+        }
+    }
+
+    fn hash_files(&self, workdir: &Path, paths: &[PathBuf]) -> Result<Vec<Option<String>>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(client) = ensure_watch_client(&mut guard, &self.home) else {
+            drop(guard);
+            return Self::hash_local_files(paths);
+        };
+        match client.hash_files(workdir, paths) {
+            Ok(hashes) if hashes.len() == paths.len() => Ok(hashes),
+            Ok(_) | Err(_) => {
+                guard.client = None;
+                guard.fallback = true;
+                drop(guard);
+                Self::hash_local_files(paths)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
@@ -5069,5 +5191,77 @@ mod tests {
             assert_eq!(surviving, vec!["c"]);
             assert_eq!(rewritten, vec!["-p", "c"]);
         }
+    }
+
+    #[test]
+    fn test_daemon_warm_file_hasher_latches_fallback_when_stopped() {
+        let dir = xqua_test_support::scratch("daemon-warm-hasher-stopped");
+        let host = xqua_os::Host::real();
+        let home_dir = dir.join("home");
+        let env = xqua_home::MapEnv::new().with_var("XQUA_HOME", home_dir.to_str().expect("utf8"));
+        let home = super::Home::resolve(&env, &host).expect("resolve home");
+        home.ensure(&host).expect("ensure home");
+
+        let workdir = dir.join("ws");
+        std::fs::create_dir_all(&workdir).expect("mkdir workdir");
+        let file = workdir.join("lib.rs");
+        std::fs::write(&file, b"pub fn hello() {}\n").expect("write file");
+        let expected = super::hash_regular_file_blob(&file).expect("local hash");
+
+        let hasher = super::DaemonWarmFileHasher::new_with_env(&home, |_| None);
+        assert!(!hasher.is_fallback());
+
+        let got = super::WarmFileHasher::hash_file(&hasher, &workdir, &file).expect("hash_file");
+        assert_eq!(got, expected);
+        assert!(hasher.is_fallback());
+        assert!(!xqua_daemon::is_running(&home));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_daemon_warm_file_hasher_latches_fallback_on_ci_and_env_disable() {
+        let dir = xqua_test_support::scratch("daemon-warm-hasher-ci");
+        let host = xqua_os::Host::real();
+        let home_dir = dir.join("home");
+        let env = xqua_home::MapEnv::new().with_var("XQUA_HOME", home_dir.to_str().expect("utf8"));
+        let home = super::Home::resolve(&env, &host).expect("resolve home");
+        home.ensure(&host).expect("ensure home");
+
+        let workdir = dir.join("ws");
+        std::fs::create_dir_all(&workdir).expect("mkdir workdir");
+        let file_a = workdir.join("a.rs");
+        let file_b = workdir.join("b.rs");
+        std::fs::write(&file_a, b"pub fn a() {}\n").expect("write a");
+        std::fs::write(&file_b, b"pub fn b() {}\n").expect("write b");
+
+        let ci_hasher = super::DaemonWarmFileHasher::new_with_env(&home, |k| {
+            (k == "CI").then(|| "true".to_string())
+        });
+        assert!(ci_hasher.is_fallback());
+
+        let batch = super::WarmFileHasher::hash_files(
+            &ci_hasher,
+            &workdir,
+            &[file_a.clone(), file_b.clone()],
+        )
+        .expect("hash_files");
+        assert_eq!(
+            batch,
+            vec![
+                super::hash_regular_file_blob(&file_a).expect("hash a"),
+                super::hash_regular_file_blob(&file_b).expect("hash b"),
+            ]
+        );
+
+        let no_daemon_hasher = super::DaemonWarmFileHasher::new_with_env(&home, |k| {
+            (k == "XQUA_NO_DAEMON").then(|| "1".to_string())
+        });
+        assert!(no_daemon_hasher.is_fallback());
+
+        let daemon_zero_hasher = super::DaemonWarmFileHasher::new_with_env(&home, |k| {
+            (k == "XQUA_DAEMON").then(|| "0".to_string())
+        });
+        assert!(daemon_zero_hasher.is_fallback());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

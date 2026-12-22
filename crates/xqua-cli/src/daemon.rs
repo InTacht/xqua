@@ -132,35 +132,13 @@ pub fn run(home: &Home, host: &Host<'_>, args: &DaemonArgs) -> Result<Output> {
                 config.daemon_idle_timeout_secs
             };
             let intel = &status.intel;
-            let data = json!({
-                "running": status.running,
-                "daemon_id": status.daemon_id,
-                "pid": status.pid,
-                "jobs": status.running_jobs,
-                "queued": status.queued,
-                "active_intel": status.active_intel,
-                "max_jobs": status.max_jobs,
-                "version": status.version,
-                "transport": transport,
-                "idle_timeout_secs": idle_timeout_secs,
-                "idle_secs": status.idle_secs,
-                "auto_start": auto_start,
-                "ci_disabled": ci_disabled,
-                "intel": {
-                    "warm_repos": intel.warm_repos,
-                    "warm_commits": intel.warm_commits,
-                    "warm_bytes": intel.warm_bytes,
-                    "max_warm_repos": intel.max_warm_repos,
-                    "max_warm_commits": intel.max_warm_commits,
-                    "max_warm_bytes": intel.max_warm_bytes,
-                    "commit_hits": intel.commit_hits,
-                    "commit_misses": intel.commit_misses,
-                    "snapshot_hits": intel.snapshot_hits,
-                    "snapshot_rebuilds": intel.snapshot_rebuilds,
-                    "singleflight_waits": intel.singleflight_waits,
-                    "evictions": intel.evictions,
-                },
-            });
+            let data = status_json_payload(
+                &status,
+                &transport,
+                idle_timeout_secs,
+                auto_start,
+                ci_disabled,
+            );
             let human = if status.running {
                 format!(
                     "running daemon_id={} pid={} version={} transport={} jobs={} queued={} max_jobs={} idle={}s/{}s auto_start={} ci_disabled={} warm_repos={} warm_commits={} warm_bytes={}",
@@ -186,5 +164,87 @@ pub fn run(home: &Home, host: &Host<'_>, args: &DaemonArgs) -> Result<Output> {
             };
             Ok(Output::new(data, human))
         }
+    }
+}
+
+fn status_json_payload(
+    status: &xqua_daemon::DaemonStatus,
+    transport: &str,
+    idle_timeout_secs: u64,
+    auto_start: bool,
+    ci_disabled: bool,
+) -> serde_json::Value {
+    let intel = &status.intel;
+    let mut data = json!({
+        "running": status.running,
+        "daemon_id": status.daemon_id,
+        "pid": status.pid,
+        "jobs": status.running_jobs,
+        "queued": status.queued,
+        "active_intel": status.active_intel,
+        "max_jobs": status.max_jobs,
+        "version": status.version,
+        "transport": transport,
+        "idle_timeout_secs": idle_timeout_secs,
+        "idle_secs": status.idle_secs,
+        "auto_start": auto_start,
+        "ci_disabled": ci_disabled,
+        "intel": {
+            "warm_repos": intel.warm_repos,
+            "warm_commits": intel.warm_commits,
+            "warm_bytes": intel.warm_bytes,
+            "max_warm_repos": intel.max_warm_repos,
+            "max_warm_commits": intel.max_warm_commits,
+            "max_warm_bytes": intel.max_warm_bytes,
+            "commit_hits": intel.commit_hits,
+            "commit_misses": intel.commit_misses,
+            "snapshot_hits": intel.snapshot_hits,
+            "snapshot_rebuilds": intel.snapshot_rebuilds,
+            "singleflight_waits": intel.singleflight_waits,
+            "evictions": intel.evictions,
+        },
+    });
+    if let Some(ref active_watch) = status.active_watch
+        && let Some(obj) = data.as_object_mut()
+    {
+        obj.insert("active_watch".to_string(), json!(active_watch));
+    }
+    data
+}
+
+#[cfg(test)]
+mod tests {
+    use xqua_daemon::{DaemonStatus, watch::WatchServiceStats};
+
+    use super::status_json_payload;
+
+    #[test]
+    fn test_status_json_omits_active_watch_when_none() {
+        let status = DaemonStatus::default();
+        let data = status_json_payload(&status, "unix", 300, true, false);
+        let obj = data.as_object().expect("status payload is an object");
+        assert!(!obj.contains_key("active_watch"));
+    }
+
+    #[test]
+    fn test_status_json_includes_active_watch_when_some() {
+        let status = DaemonStatus {
+            running: true,
+            active_watch: Some(WatchServiceStats {
+                enabled: true,
+                watched_roots: 2,
+                max_roots: 64,
+                max_dirs_per_root: 4096,
+                events_applied: 5,
+                ..WatchServiceStats::default()
+            }),
+            ..DaemonStatus::default()
+        };
+        let data = status_json_payload(&status, "unix", 300, true, false);
+        let obj = data.as_object().expect("status payload is an object");
+        let watch = obj.get("active_watch").expect("active_watch present");
+        assert_eq!(watch["enabled"], true);
+        assert_eq!(watch["watched_roots"], 2);
+        assert_eq!(watch["events_applied"], 5);
     }
 }

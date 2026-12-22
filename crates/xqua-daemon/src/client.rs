@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use xqua_build::{ActionSpec, CancelToken, Outcome, RUN_CANCELLED, ResultRecord, Stream};
 use xqua_home::Home;
@@ -16,14 +17,15 @@ use xqua_os::{
 use crate::{
     policy::{DaemonPolicy, auto_start_policy_with},
     proto::{
-        CAP_INTEL_V1, FrameError, PROTO_MIN, WireActionSpec, read_frame, read_frame_cancellable,
-        required_capability_for, write_frame,
+        CAP_INTEL_V1, CAP_WATCH_V1, FrameError, MAX_HASH_BATCH, PROTO_MIN, WireActionSpec,
+        read_frame, read_frame_cancellable, required_capability_for, write_frame,
     },
     server::{endpoint, lock_path},
+    watch::WatchServiceStats,
 };
 
 /// The daemon's liveness and queue state.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DaemonStatus {
     /// True when the liveness lock is held.
     pub running: bool,
@@ -49,6 +51,9 @@ pub struct DaemonStatus {
     pub active_intel: u32,
     /// Warm intel cache counters. Default when the daemon omits `intel`.
     pub intel: xqua_intel::WarmIntelStats,
+    /// Watch service and warm hash cache counters when reported by the daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_watch: Option<WatchServiceStats>,
 }
 
 /// Outcome of policy-aware daemon readiness negotiation in [`ensure_auto`].
@@ -641,6 +646,10 @@ pub fn status(home: &Home) -> Result<DaemonStatus> {
         .cloned()
         .and_then(|value| serde_json::from_value(value).ok())
         .unwrap_or_default();
+    let active_watch = frame
+        .get("watch")
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok());
     Ok(DaemonStatus {
         running: true,
         daemon_id: welcome.daemon_id,
@@ -657,6 +666,7 @@ pub fn status(home: &Home) -> Result<DaemonStatus> {
             .and_then(Value::as_u64)
             .unwrap_or(0) as u32,
         intel,
+        active_watch,
     })
 }
 
@@ -957,6 +967,112 @@ fn operational(error: std::io::Error) -> Error {
 /// is allowed.
 pub fn is_connection_error(error: &Error) -> bool {
     error.code == "daemon.connection" || error.code == "daemon.unreachable"
+}
+
+/// Persistent local-IPC client for daemon watch registration and batched warm
+/// file hashing (`CAP_WATCH_V1`).
+pub struct WatchClient {
+    stream: LocalIpcStream,
+}
+
+impl WatchClient {
+    /// Connect to a running daemon and verify it advertises [`CAP_WATCH_V1`].
+    pub fn connect(home: &Home) -> Result<Self> {
+        let (stream, welcome) = connect(home)?;
+        if !welcome.has_capability(CAP_WATCH_V1) {
+            return Err(Error::operational(
+                "daemon.incompatible_protocol",
+                "daemon does not advertise watch_v1 capability",
+            ));
+        }
+        Ok(Self { stream })
+    }
+
+    /// Register `workdir` with the daemon watch service.
+    pub fn register(&mut self, workdir: &Path) -> Result<WatchServiceStats> {
+        let frame = json!({
+            "type": "watch_register",
+            "workdir": workdir.to_string_lossy(),
+        });
+        write_frame(&mut self.stream, &frame).map_err(connection)?;
+        let reply = read_watch_reply(&mut self.stream)?;
+        if reply.get("type").and_then(Value::as_str) != Some("watch_registered") {
+            return Err(connection_err("unexpected watch_register reply"));
+        }
+        let stats = reply
+            .get("watch")
+            .cloned()
+            .ok_or_else(|| connection_err("watch_registered missing watch stats"))?;
+        serde_json::from_value(stats).map_err(|_| connection_err("invalid watch stats"))
+    }
+
+    /// Hash `paths` for `workdir` via the daemon warm hash cache, chunking
+    /// requests larger than [`MAX_HASH_BATCH`].
+    pub fn hash_files(&mut self, workdir: &Path, paths: &[PathBuf]) -> Result<Vec<Option<String>>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let workdir_str = workdir.to_string_lossy().into_owned();
+        let mut out = Vec::with_capacity(paths.len());
+        for chunk in paths.chunks(MAX_HASH_BATCH) {
+            let chunk_paths: Vec<String> = chunk
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            let frame = json!({
+                "type": "watch_hash_files",
+                "workdir": workdir_str,
+                "paths": chunk_paths,
+            });
+            write_frame(&mut self.stream, &frame).map_err(connection)?;
+            let reply = read_watch_reply(&mut self.stream)?;
+            if reply.get("type").and_then(Value::as_str) != Some("watch_hashes") {
+                return Err(connection_err("unexpected watch_hash_files reply"));
+            }
+            let hashes_val = reply
+                .get("hashes")
+                .cloned()
+                .ok_or_else(|| connection_err("watch_hashes missing hashes"))?;
+            let batch: Vec<Option<String>> = serde_json::from_value(hashes_val)
+                .map_err(|_| connection_err("invalid watch_hashes payload"))?;
+            if batch.len() != chunk.len() {
+                return Err(connection_err("watch_hashes length mismatch"));
+            }
+            out.extend(batch);
+        }
+        Ok(out)
+    }
+}
+
+fn read_watch_reply(stream: &mut LocalIpcStream) -> Result<Value> {
+    let reply = read_frame(stream).map_err(|err| match err {
+        FrameError::TooLarge => {
+            Error::operational("daemon.frame_too_large", "watch reply exceeds 8 MiB")
+        }
+        FrameError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::TimedOut => {
+            Error::operational("daemon.timeout", "timed out waiting for watch reply")
+        }
+        FrameError::Eof | FrameError::Io(_) | FrameError::Invalid | FrameError::Cancelled => {
+            connection_err("invalid or closed watch reply")
+        }
+    })?;
+    if reply.get("type").and_then(Value::as_str) == Some("error") {
+        return Err(frame_error(&reply));
+    }
+    Ok(reply)
+}
+
+/// Connect to a running daemon and register `workdir` for watching.
+pub fn watch_register(home: &Home, workdir: &Path) -> Result<WatchServiceStats> {
+    WatchClient::connect(home)?.register(workdir)
+}
+
+/// Connect to a running daemon and hash `paths` for `workdir` in bounded batches.
+pub fn hash_files(home: &Home, workdir: &Path, paths: &[PathBuf]) -> Result<Vec<Option<String>>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    WatchClient::connect(home)?.hash_files(workdir, paths)
 }
 
 /// True when an intel RPC failure should fall back to in-process `xqua-intel`.
@@ -1987,6 +2103,166 @@ mod tests {
             .expect("oversized");
         assert!(oversized.is_none());
         assert_eq!(hellos.load(Ordering::SeqCst), 4);
+
+        stop.store(true, Ordering::SeqCst);
+        join.join().expect("mock");
+    }
+
+    #[test]
+    fn test_daemon_status_active_watch_serialization() {
+        let default_status = DaemonStatus::default();
+        let default_json = serde_json::to_value(&default_status).expect("serialize default");
+        assert!(default_json.get("active_watch").is_none());
+        let decoded_default: DaemonStatus =
+            serde_json::from_value(default_json).expect("deserialize default");
+        assert!(decoded_default.active_watch.is_none());
+
+        let with_watch = DaemonStatus {
+            running: true,
+            active_watch: Some(WatchServiceStats {
+                enabled: true,
+                watched_roots: 2,
+                max_roots: 16,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&with_watch).expect("serialize with watch");
+        assert_eq!(encoded["active_watch"]["enabled"].as_bool(), Some(true));
+        assert_eq!(encoded["active_watch"]["watched_roots"].as_u64(), Some(2));
+        let round_trip: DaemonStatus =
+            serde_json::from_value(encoded).expect("deserialize with watch");
+        assert_eq!(round_trip.active_watch, with_watch.active_watch);
+    }
+
+    #[test]
+    fn test_watch_client_requires_cap_and_chunks_batches() {
+        let (dir, home) = test_home("watch-client");
+        let ep = endpoint(&home).expect("ep");
+        #[cfg(unix)]
+        if let xqua_os::IpcEndpoint::UnixSocket(ref p) = ep {
+            let _ = std::fs::remove_file(p);
+        }
+        let mut listener = LocalIpcListener::bind(&ep).expect("bind");
+        let lock = xqua_os::try_lock(&lock_path(&home), LockMode::Exclusive)
+            .expect("try_lock")
+            .expect("lock free");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let advertise_watch = Arc::new(AtomicBool::new(false));
+        let advertise_c = Arc::clone(&advertise_watch);
+        let batch_sizes = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let batch_sizes_c = Arc::clone(&batch_sizes);
+        let join = thread::spawn(move || {
+            let _lock = lock;
+            while !stop_c.load(Ordering::SeqCst) {
+                match listener.accept_timeout(Duration::from_millis(20)) {
+                    Ok(Some(mut stream)) => {
+                        if read_frame(&mut stream).is_err() {
+                            continue;
+                        }
+                        let caps = if advertise_c.load(Ordering::SeqCst) {
+                            vec![CAP_WATCH_V1]
+                        } else {
+                            Vec::new()
+                        };
+                        let welcome = json!({
+                            "type": "welcome",
+                            "v": 1,
+                            "daemon_id": "d-watch",
+                            "daemon_version": env!("CARGO_PKG_VERSION"),
+                            "transport": "unix-socket",
+                            "idle_timeout_secs": 900,
+                            "proto_min": 1,
+                            "proto_max": 1,
+                            "capabilities": caps,
+                        });
+                        if write_frame(&mut stream, &welcome).is_err() {
+                            continue;
+                        }
+                        while let Ok(req) = read_frame(&mut stream) {
+                            match req.get("type").and_then(Value::as_str) {
+                                Some("status") => {
+                                    let _ = write_frame(
+                                        &mut stream,
+                                        &json!({
+                                            "type": "status",
+                                            "daemon_id": "d-watch",
+                                            "watch": WatchServiceStats {
+                                                enabled: true,
+                                                watched_roots: 1,
+                                                ..Default::default()
+                                            }
+                                        }),
+                                    );
+                                }
+                                Some("watch_register") => {
+                                    let _ = write_frame(
+                                        &mut stream,
+                                        &json!({
+                                            "type": "watch_registered",
+                                            "watch": WatchServiceStats {
+                                                enabled: true,
+                                                watched_roots: 1,
+                                                ..Default::default()
+                                            }
+                                        }),
+                                    );
+                                }
+                                Some("watch_hash_files") => {
+                                    let paths = req["paths"].as_array().expect("paths");
+                                    batch_sizes_c.lock().unwrap().push(paths.len());
+                                    let hashes: Vec<Option<String>> = paths
+                                        .iter()
+                                        .map(|p| Some(format!("h:{}", p.as_str().unwrap_or(""))))
+                                        .collect();
+                                    let _ = write_frame(
+                                        &mut stream,
+                                        &json!({
+                                            "type": "watch_hashes",
+                                            "hashes": hashes,
+                                        }),
+                                    );
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let err = match WatchClient::connect(&home) {
+            Ok(_) => panic!("missing CAP_WATCH_V1 must fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, "daemon.incompatible_protocol");
+
+        advertise_watch.store(true, Ordering::SeqCst);
+        let st = status(&home).expect("status");
+        assert_eq!(st.active_watch.as_ref().map(|w| w.watched_roots), Some(1));
+
+        let ws = dir.join("ws");
+        assert!(hash_files(&home, &ws, &[]).expect("empty").is_empty());
+
+        let mut client = WatchClient::connect(&home).expect("connect");
+        let reg = client.register(&ws).expect("register");
+        assert!(reg.enabled);
+
+        let many: Vec<PathBuf> = (0..(MAX_HASH_BATCH + 10))
+            .map(|i| PathBuf::from(format!("f{i}.rs")))
+            .collect();
+        let hashes = client.hash_files(&ws, &many).expect("chunked hash_files");
+        assert_eq!(hashes.len(), MAX_HASH_BATCH + 10);
+        assert_eq!(hashes[0].as_deref(), Some("h:f0.rs"));
+        assert_eq!(hashes[MAX_HASH_BATCH + 9].as_deref(), Some("h:f521.rs"));
+        assert_eq!(*batch_sizes.lock().unwrap(), vec![MAX_HASH_BATCH, 10]);
+        drop(client);
+
+        let reg_convenience = watch_register(&home, &ws).expect("watch_register");
+        assert!(reg_convenience.enabled);
 
         stop.store(true, Ordering::SeqCst);
         join.join().expect("mock");

@@ -47,6 +47,11 @@ use crate::{
     remote::{RemoteActionStore, RemoteObjKind, RemoteObjRef},
     result::{ResultRecord, load_result, store_result},
     tree::outputs_tree,
+    writepatch::{
+        ERR_BAD_PATH, ERR_IO, ERR_TOO_LARGE, MAX_WRITE_PATCH_ENTRIES, MaterializeOptions,
+        MaterializeReport, WritePatch, WritePatchEntry, WritePatchPayload, load_write_patch,
+        materialize_write_patch, store_write_patch,
+    },
 };
 
 /// Set to `1` in every action's environment, outside the action key. A
@@ -419,6 +424,25 @@ impl<'a> Scheduler<'a> {
         Ok(())
     }
 
+    /// Materialize declared outputs from `record.write_patch_blob` into
+    /// `dst_root` when a `WritePatch` manifest is attached. Returns `Ok(None)`
+    /// when `record.write_patch_blob` is `None`.
+    pub fn materialize_outputs(
+        &self,
+        record: &ResultRecord,
+        dst_root: &Path,
+        opts: MaterializeOptions,
+    ) -> Result<Option<MaterializeReport>> {
+        let Some(ref blob_str) = record.write_patch_blob else {
+            return Ok(None);
+        };
+        let key = BlobKey::parse(blob_str.clone())?;
+        let cas = Cas::new(self.home, self.host);
+        let patch = load_write_patch(&cas, &key)?;
+        let report = materialize_write_patch(self.host, &cas, &patch, dst_root, opts)?;
+        Ok(Some(report))
+    }
+
     fn execute_inner(
         &self,
         request: RunRequest,
@@ -678,6 +702,16 @@ impl<'a> Scheduler<'a> {
                 .as_str()
                 .to_string()
         };
+        let (write_patch_blob, write_patch_entries) = if !spec.outputs.is_empty()
+            && matches!(run.outcome.outcome, ProcessOutcome::Exited { exit: 0 })
+        {
+            match build_outputs_write_patch(self.host.fs, &cas, &workdir, &spec.outputs)? {
+                Some((blob, entries)) => (Some(blob.as_str().to_string()), Some(entries)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
 
         let (read_patch_status, read_patch_backend, read_patch_blob, read_patch_entries) =
             if matches!(run.outcome.outcome, ProcessOutcome::Exited { .. }) {
@@ -802,8 +836,8 @@ impl<'a> Scheduler<'a> {
             read_patch_backend,
             read_patch_blob,
             read_patch_entries,
-            write_patch_blob: None,
-            write_patch_entries: None,
+            write_patch_blob,
+            write_patch_entries,
         };
         // Test-only window between child exit and result publication, so a
         // crash test can kill the supervisor exactly there. Compiled only with
@@ -1982,6 +2016,109 @@ pub fn last_read_patch_racy(cas: &Cas<'_>, record: &ResultRecord) -> bool {
     serde_json::from_slice::<ReadPatch>(&bytes).is_ok_and(|patch| patch.racy)
 }
 
+fn build_outputs_write_patch(
+    fs: &dyn Fs,
+    cas: &Cas<'_>,
+    workdir: &Path,
+    outputs: &[RelPath],
+) -> Result<Option<(BlobKey, u32)>> {
+    if outputs.is_empty() {
+        return Ok(None);
+    }
+    // BTreeSet deduplicates overlapping declared outputs and orders by UTF-8 path bytes.
+    let mut collected: BTreeSet<String> = BTreeSet::new();
+    for rel in outputs {
+        let abs = workdir.join(rel.as_str());
+        let Some(stat) = fs.file_stat(&abs).map_err(|e| Error::from_io(ERR_IO, e))? else {
+            return Err(Error::operational(
+                "run.output_missing",
+                format!("{}: missing output", rel.as_str()),
+            ));
+        };
+        if stat.is_dir {
+            let mut stack = vec![(abs, rel.as_str().to_string())];
+            while let Some((dir, dir_rel)) = stack.pop() {
+                let dir_entries = fs.read_dir(&dir).map_err(|e| Error::from_io(ERR_IO, e))?;
+                for entry in dir_entries {
+                    let child_rel = format!("{dir_rel}/{}", entry.name);
+                    let child_abs = dir.join(&entry.name);
+                    let Some(child_stat) = fs
+                        .file_stat(&child_abs)
+                        .map_err(|e| Error::from_io(ERR_IO, e))?
+                    else {
+                        continue;
+                    };
+                    if child_stat.is_dir {
+                        stack.push((child_abs, child_rel));
+                    } else {
+                        collected.insert(child_rel);
+                        if collected.len() > MAX_WRITE_PATCH_ENTRIES {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        } else {
+            collected.insert(rel.as_str().to_string());
+            if collected.len() > MAX_WRITE_PATCH_ENTRIES {
+                return Ok(None);
+            }
+        }
+    }
+
+    let mut entries = Vec::with_capacity(collected.len());
+    for rel_str in collected {
+        let abs = workdir.join(&rel_str);
+        let Some(stat) = fs.file_stat(&abs).map_err(|e| Error::from_io(ERR_IO, e))? else {
+            return Err(Error::operational(
+                "run.output_missing",
+                format!("{rel_str}: missing output"),
+            ));
+        };
+        if stat.is_symlink {
+            let target = fs.read_link(&abs).map_err(|e| Error::from_io(ERR_IO, e))?;
+            let target_str = target
+                .to_str()
+                .ok_or_else(|| {
+                    Error::invariant(
+                        ERR_BAD_PATH,
+                        format!("non-UTF-8 symlink target at {rel_str:?}"),
+                    )
+                })?
+                .to_string();
+            entries.push(WritePatchEntry::Created {
+                path: rel_str,
+                payload: WritePatchPayload::Symlink { target: target_str },
+            });
+        } else if !stat.is_dir {
+            let bytes = fs.read(&abs).map_err(|e| Error::from_io(ERR_IO, e))?;
+            let blob = cas.put_blob(&bytes)?;
+            let mode = stat.mode & 0o777;
+            let size = bytes.len() as u64;
+            entries.push(WritePatchEntry::Created {
+                path: rel_str,
+                payload: WritePatchPayload::File { blob, mode, size },
+            });
+        }
+    }
+
+    let count = entries.len();
+    if count > MAX_WRITE_PATCH_ENTRIES {
+        return Ok(None);
+    }
+    let patch = match WritePatch::new(entries) {
+        Ok(patch) => patch,
+        Err(err) if err.code == ERR_TOO_LARGE => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let manifest_key = match store_write_patch(cas, &patch) {
+        Ok(key) => key,
+        Err(err) if err.code == ERR_TOO_LARGE => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    Ok(Some((manifest_key, count as u32)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2922,5 +3059,128 @@ mod tests {
             assert_eq!(cancelled.outcome.outcome, ProcessOutcome::Cancelled);
             assert!(!marker.exists(), "cancelled slot wait must not spawn");
         });
+    }
+
+    #[test]
+    fn test_scheduler_write_patch_execute_materialize_and_gc_retain() {
+        let (dir, home, mut spec) = test_home_and_spec(
+            "sched-wp-ok",
+            "mkdir -p out/sub && printf 'hello' > out/hello.txt && printf 'nested' > out/sub/nested.txt && ln -s hello.txt out/link.txt",
+        );
+        // Overlapping outputs ("out" and "out/hello.txt") must deduplicate cleanly.
+        spec.outputs = vec![
+            RelPath::parse("out").unwrap(),
+            RelPath::parse("out/hello.txt").unwrap(),
+        ];
+        let workdir = dir.join("work");
+        std::fs::create_dir_all(&workdir).expect("workdir");
+
+        let host = Host::real();
+        let sched = Scheduler::new(&home, &host, test_budget());
+        let outcome = sched
+            .execute(run_req(spec, &workdir, false))
+            .expect("execute");
+        let Outcome::Executed(record) = outcome else {
+            panic!("expected executed outcome");
+        };
+        assert_eq!(record.outcome, ProcessOutcome::Exited { exit: 0 });
+        assert_eq!(record.write_patch_entries, Some(3));
+        let manifest_hex = record
+            .write_patch_blob
+            .as_ref()
+            .expect("write_patch_blob recorded");
+        let manifest_key = BlobKey::parse(manifest_hex.clone()).expect("manifest key");
+
+        let dst_root = dir.join("dst");
+        std::fs::create_dir_all(&dst_root).expect("dst_root");
+        let report = sched
+            .materialize_outputs(&record, &dst_root, MaterializeOptions::default())
+            .expect("materialize")
+            .expect("some report");
+        assert_eq!(report.applied, 3);
+        assert_eq!(report.symlinks, 1);
+        assert_eq!(
+            std::fs::read(dst_root.join("out/hello.txt")).expect("read hello"),
+            b"hello"
+        );
+        assert_eq!(
+            std::fs::read(dst_root.join("out/sub/nested.txt")).expect("read nested"),
+            b"nested"
+        );
+        assert_eq!(
+            std::fs::read_link(dst_root.join("out/link.txt")).expect("read link"),
+            PathBuf::from("hello.txt")
+        );
+
+        std::fs::write(home.path("config.toml"), "[gc]\ngrace_secs = 0\n").expect("write config");
+        let cas = Cas::new(&home, &host);
+        let patch = load_write_patch(&cas, &manifest_key).expect("load manifest");
+        let file_blobs: Vec<BlobKey> = patch
+            .entries
+            .iter()
+            .filter_map(|e| match e.payload() {
+                Some(WritePatchPayload::File { blob, .. }) => Some(blob.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(file_blobs.len(), 2);
+
+        let orphan = cas.put_blob(b"orphan-wp-blob").expect("put orphan");
+        let root = xqua_cas::RootId::parse("sched-wp-root").expect("root id");
+        cas.retain_write_patch_keys(&root, std::slice::from_ref(&manifest_key))
+            .expect("retain write patch");
+        cas.gc(false).expect("gc while retained");
+
+        assert!(cas.get_blob(&manifest_key).is_ok());
+        for blob in &file_blobs {
+            assert!(cas.get_blob(blob).is_ok());
+        }
+        assert_eq!(
+            cas.get_blob(&orphan).expect_err("orphan swept").code,
+            "cas.missing"
+        );
+
+        cas.release(&root).expect("release root");
+        cas.gc(false).expect("gc after release");
+        assert_eq!(
+            cas.get_blob(&manifest_key)
+                .expect_err("manifest swept")
+                .code,
+            "cas.missing"
+        );
+        for blob in &file_blobs {
+            assert_eq!(
+                cas.get_blob(blob).expect_err("child blob swept").code,
+                "cas.missing"
+            );
+        }
+    }
+
+    #[test]
+    fn test_scheduler_write_patch_skips_nonzero_exit_and_none_materialize() {
+        let (dir, home, mut spec) =
+            test_home_and_spec("sched-wp-fail", "printf 'partial' > out.txt; exit 1");
+        spec.outputs = vec![RelPath::parse("out.txt").unwrap()];
+        let workdir = dir.join("work");
+        std::fs::create_dir_all(&workdir).expect("workdir");
+
+        let host = Host::real();
+        let sched = Scheduler::new(&home, &host, test_budget());
+        let outcome = sched
+            .execute(run_req(spec, &workdir, false))
+            .expect("execute");
+        let Outcome::Executed(record) = outcome else {
+            panic!("expected executed outcome");
+        };
+        assert_eq!(record.outcome, ProcessOutcome::Exited { exit: 1 });
+        assert_eq!(record.write_patch_blob, None);
+        assert_eq!(record.write_patch_entries, None);
+
+        let dst_root = dir.join("dst");
+        std::fs::create_dir_all(&dst_root).expect("dst_root");
+        let report = sched
+            .materialize_outputs(&record, &dst_root, MaterializeOptions::default())
+            .expect("materialize");
+        assert_eq!(report, None);
     }
 }
