@@ -19,6 +19,15 @@ on:
 permissions:
   contents: read
 
+# The xqua home caches are saved only on pushes to `main`; pull requests only
+# restore. A pull request that changes `Cargo.lock` restores the newest older
+# `main` entry through `restore-keys` and rebuilds registry crates on every
+# push until `main` has saved the new key.
+#
+# `build/shared` plus `build/engine` over the 10 GiB `[gc] budget_bytes` evicts
+# shared units. The Linux x86_64 key is `v2` because `v1` entries were saved
+# after the integration test binaries had pushed the home over that budget.
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -113,13 +122,14 @@ jobs:
           rustup toolchain install "$RUST_ENGINE" --profile minimal --component clippy --component rustfmt --target wasm32-unknown-unknown
           rustup toolchain install "$RUST_NIGHTLY" --profile minimal --component rustfmt
       - name: Restore xqua home cache
+        id: home-cache
         if: needs.changes.outputs.rust == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.workspace }}/.xqua-ci
-          key: xqua-ci-v1-linux-${{ runner.arch }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-${{ hashFiles('Cargo.lock') }}
+          key: xqua-ci-v2-linux-${{ runner.arch }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            xqua-ci-v1-linux-${{ runner.arch }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-
+            xqua-ci-v2-linux-${{ runner.arch }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-
       - name: Dogfood released xqua (native check and warm no-op)
         if: needs.changes.outputs.rust == 'true'
         run: |
@@ -188,6 +198,103 @@ jobs:
           xqua test --workspace --exclude xqua-cli --exclude xqua-os
           xqua test -p xqua-os --read-patch off
           xqua test -p xqua-cli --bins
+      - name: Test-hooks suites
+        if: needs.changes.outputs.rust == 'true'
+        run: |
+          xqua test -p xqua-cli --features test-hooks --read-patch off --test scheduler --test journal_wal --test capacity_bench
+          xqua test -p xqua-daemon --features test-hooks
+      - name: Simulation smoke
+        if: needs.changes.outputs.rust == 'true'
+        run: xqua exec -p xqua-cli --bin xqua -- sim --suite all
+      - name: Third-party notices are current
+        if: needs.changes.outputs.rust == 'true'
+        run: python3 scripts/notices.py --check
+      - name: Script unit tests
+        if: needs.changes.outputs.rust == 'true'
+        run: python3 -I -m unittest discover -s scripts -p 'test_*.py' -v
+      - name: Seed remote CAS (main only)
+        if: success() && needs.changes.outputs.rust == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.XQUA_SEED_URL != ''
+        timeout-minutes: 15
+        env:
+          XQUA_REMOTE_URL: ${{ vars.XQUA_SEED_URL }}
+          XQUA_REMOTE_MODE: read-write
+          XQUA_REMOTE_TOKEN: ${{ secrets.XQUA_SEED_WRITE_TOKEN }}
+          XQUA_REMOTE_REQUIRE: "1"
+        run: |
+          xqua remote test --json
+          xqua remote push --all --json
+      - name: Prune transient CI state before cache save
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.home-cache.outputs.cache-hit != 'true'
+        run: |
+          for sub in build/engine build/cargo build/actions build/scratch build/receipts state/trash run; do
+            chmod -R u+w "$RUNNER_WORKSPACE/.xqua-ci/$sub" 2>/dev/null || true
+            rm -rf "$RUNNER_WORKSPACE/.xqua-ci/$sub"
+          done
+      - name: Save xqua home cache (main only)
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.home-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.workspace }}/.xqua-ci
+          key: ${{ steps.home-cache.outputs.cache-primary-key }}
+
+  linux-cli:
+    # The `xqua-cli` integration suites, split from the full gate so both run
+    # in parallel. This job restores the full gate's home cache and never
+    # saves it: one key has one writer.
+    name: ubuntu-24.04 (cli integration)
+    needs: changes
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out
+        if: needs.changes.outputs.rust == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Docs/website-only fast path
+        if: needs.changes.outputs.rust != 'true'
+        run: |
+          echo "Docs/website-only PR: skipping xqua-cli integration suites."
+      - name: Setup xqua (released binary)
+        id: setup-xqua
+        if: needs.changes.outputs.rust == 'true'
+        uses: ./
+        with:
+          version: latest
+      - name: Verify action-installed xqua
+        if: needs.changes.outputs.rust == 'true'
+        env:
+          EXPECTED_VERSION: ${{ steps.setup-xqua.outputs.version }}
+        run: |
+          set -euo pipefail
+          actual="$(xqua --version | tr -d '\r')"
+          if [ "$actual" != "xqua $EXPECTED_VERSION" ]; then
+            echo "expected 'xqua $EXPECTED_VERSION', got '$actual'" >&2
+            exit 1
+          fi
+      - name: Install the pinned toolchains
+        if: needs.changes.outputs.rust == 'true'
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup toolchain install "$RUST_ENGINE" --profile minimal --component clippy --component rustfmt --target wasm32-unknown-unknown
+          rustup toolchain install "$RUST_NIGHTLY" --profile minimal --component rustfmt
+      - name: Restore xqua home cache
+        if: needs.changes.outputs.rust == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.workspace }}/.xqua-ci
+          key: xqua-ci-v2-linux-${{ runner.arch }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            xqua-ci-v2-linux-${{ runner.arch }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-
+      - name: Prepare isolated xqua home
+        if: needs.changes.outputs.rust == 'true'
+        run: |
+          set -euo pipefail
+          export XQUA_HOME="$RUNNER_WORKSPACE/.xqua-ci"
+          echo "XQUA_HOME=$XQUA_HOME" >> "$GITHUB_ENV"
+          mkdir -p "$XQUA_HOME"
+          xqua fetch
+      - name: Test xqua-cli integration suites
+        if: needs.changes.outputs.rust == 'true'
+        run: |
+          set -euo pipefail
           # Integration suites that spawn xqua with read-patch auto or off.
           # `--test engine` passed 41/41 on Linux with default read-patch.
           xqua test -p xqua-cli \
@@ -243,38 +350,6 @@ jobs:
             --test remote_cas \
             --test remote_exec \
             --test test_cache
-      - name: Test-hooks suites
-        if: needs.changes.outputs.rust == 'true'
-        run: |
-          xqua test -p xqua-cli --features test-hooks --read-patch off --test scheduler --test journal_wal --test capacity_bench
-          xqua test -p xqua-daemon --features test-hooks
-      - name: Simulation smoke
-        if: needs.changes.outputs.rust == 'true'
-        run: xqua exec -p xqua-cli --bin xqua -- sim --suite all
-      - name: Third-party notices are current
-        if: needs.changes.outputs.rust == 'true'
-        run: python3 scripts/notices.py --check
-      - name: Script unit tests
-        if: needs.changes.outputs.rust == 'true'
-        run: python3 -I -m unittest discover -s scripts -p 'test_*.py' -v
-      - name: Seed remote CAS (main only)
-        if: success() && needs.changes.outputs.rust == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.XQUA_SEED_URL != ''
-        timeout-minutes: 15
-        env:
-          XQUA_REMOTE_URL: ${{ vars.XQUA_SEED_URL }}
-          XQUA_REMOTE_MODE: read-write
-          XQUA_REMOTE_TOKEN: ${{ secrets.XQUA_SEED_WRITE_TOKEN }}
-          XQUA_REMOTE_REQUIRE: "1"
-        run: |
-          xqua remote test --json
-          xqua remote push --all --json
-      - name: Prune transient CI state before cache save
-        if: success() && needs.changes.outputs.rust == 'true'
-        run: |
-          for sub in build/engine build/cargo build/actions build/scratch build/receipts state/trash run; do
-            chmod -R u+w "$RUNNER_WORKSPACE/.xqua-ci/$sub" 2>/dev/null || true
-            rm -rf "$RUNNER_WORKSPACE/.xqua-ci/$sub"
-          done
 
   portable:
     # The portable matrix verifies the CLI, simulation crates, core engine
@@ -336,8 +411,9 @@ jobs:
             Write-Host "Defender exclusion skipped: $($_.Exception.Message)"
           }
       - name: Restore xqua home cache
+        id: home-cache
         if: needs.changes.outputs.rust == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.workspace }}/.xqua-ci
           key: xqua-ci-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-${{ hashFiles('Cargo.lock') }}
@@ -381,10 +457,16 @@ jobs:
         shell: bash
         run: xqua exec -p xqua-cli --bin xqua -- sim --suite all
       - name: Prune transient CI state before cache save
-        if: success() && needs.changes.outputs.rust == 'true'
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.home-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           for sub in build/engine build/cargo build/actions build/scratch build/receipts state/trash run; do
             chmod -R u+w "$RUNNER_WORKSPACE/.xqua-ci/$sub" 2>/dev/null || true
             rm -rf "$RUNNER_WORKSPACE/.xqua-ci/$sub"
           done
+      - name: Save xqua home cache (main only)
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.home-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.workspace }}/.xqua-ci
+          key: ${{ steps.home-cache.outputs.cache-primary-key }}
