@@ -512,10 +512,15 @@ fn desired_suite_threads(integration: bool, jobs: u32, remaining_in_queue: usize
 struct BudgetInner {
     available: u32,
     in_use: u32,
+    next_ticket: u64,
+    now_serving: u64,
 }
 
-/// Shared pool of `jobs` libtest thread tokens. A claim never waits while at
-/// least one token is free, and the guard returns every token on drop.
+/// Shared pool of `jobs` libtest thread tokens, handed out in arrival order.
+/// The oldest claim never waits while at least one token is free. A later claim
+/// waits behind it even when tokens are free, so a worker that finishes a suite
+/// cannot overtake a suite that already waits. The guard returns every token on
+/// drop, including during a panic.
 struct JobBudget {
     jobs: u32,
     inner: Mutex<BudgetInner>,
@@ -535,6 +540,8 @@ impl JobBudget {
             inner: Mutex::new(BudgetInner {
                 available: jobs,
                 in_use: 0,
+                next_ticket: 0,
+                now_serving: 0,
             }),
             cv: Condvar::new(),
         }
@@ -554,12 +561,22 @@ impl JobBudget {
         self.lock().in_use
     }
 
+    /// Claims that hold a ticket but no tokens yet.
+    #[cfg(test)]
+    fn waiting(&self) -> u64 {
+        let inner = self.lock();
+        inner.next_ticket - inner.now_serving
+    }
+
     fn claim(&self, desired: u32) -> JobGrant<'_> {
         let desired = desired.max(1).min(self.jobs);
         let mut inner = self.lock();
-        while inner.available == 0 {
+        let ticket = inner.next_ticket;
+        inner.next_ticket += 1;
+        while inner.now_serving != ticket || inner.available == 0 {
             inner = self.cv.wait(inner).unwrap_or_else(|err| err.into_inner());
         }
+        inner.now_serving += 1;
         let take = desired.min(inner.available);
         inner.available -= take;
         inner.in_use += take;
@@ -569,6 +586,11 @@ impl JobBudget {
             inner.in_use,
             self.jobs
         );
+        // The next ticket may have woken before this one was served and gone
+        // back to sleep, so wake it again for the tokens left over.
+        if inner.available > 0 {
+            self.cv.notify_all();
+        }
         drop(inner);
         JobGrant {
             budget: self,
@@ -4019,6 +4041,72 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         });
         assert_eq!(budget.available(), 4);
         assert_eq!(budget.in_use(), 0);
+    }
+
+    fn await_waiting(budget: &JobBudget, count: u64) {
+        while budget.waiting() != count {
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn test_job_budget_serves_claims_in_arrival_order() {
+        let budget = JobBudget::new(1);
+        let order = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            let running = budget.claim(1);
+            for id in 0..3u64 {
+                let (budget, order) = (&budget, &order);
+                scope.spawn(move || {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _grant = budget.claim(1);
+                        order.lock().unwrap().push(id);
+                        if id == 1 {
+                            // A panicking holder must still pass its token on.
+                            std::panic::resume_unwind(Box::new("boom"));
+                        }
+                    }));
+                });
+                await_waiting(budget, id + 1);
+            }
+            // A worker that finishes a suite claims again at once.
+            drop(running);
+            let _newcomer = budget.claim(1);
+            order.lock().unwrap().push(3);
+        });
+        assert_eq!(order.into_inner().unwrap(), vec![0, 1, 2, 3]);
+        assert_eq!(budget.available(), 1);
+    }
+
+    #[test]
+    fn test_job_budget_wakes_every_waiter_that_fits() {
+        // Repeated because the waiters wake in either order.
+        for _ in 0..200 {
+            let budget = JobBudget::new(2);
+            std::thread::scope(|scope| {
+                let (tx, rx) = mpsc::channel();
+                let running = budget.claim(2);
+                for count in 1..=2 {
+                    let (budget, tx) = (&budget, tx.clone());
+                    scope.spawn(move || {
+                        let _ = tx.send(budget.claim(1));
+                    });
+                    await_waiting(budget, count);
+                }
+                drop(running);
+                // Both grants stay held, so the second needs the leftover token.
+                // The timeout only turns a lost wakeup into a failure.
+                let held: Vec<_> = (0..2)
+                    .map(|_| {
+                        rx.recv_timeout(std::time::Duration::from_secs(30))
+                            .expect("a waiter slept while a token was free")
+                    })
+                    .collect();
+                assert_eq!(held.len(), 2);
+                assert_eq!(budget.in_use(), 2);
+            });
+            assert_eq!(budget.available(), 2);
+        }
     }
 
     #[test]

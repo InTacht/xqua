@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 - `.github/workflows/ci.yml` and `docs/architecture.md`: run the `xqua-cli` integration suites in a parallel `ubuntu-24.04 (cli integration)` job, and save the home caches only on pushes to `main` (pull requests only restore). The Linux x86_64 cache starts fresh because the old one was missing shared units that the 10 GiB `[gc] budget_bytes` limit had evicted.
 
+### Fixed
+
+- `xqua-engine`: `xqua test` now hands test slots to waiting suites in arrival order. Before, a worker that finished a suite could take the free slot again before a waiting suite woke, so a long suite could wait until the queue was almost empty and then run alone at the end.
+
 ## [0.10.1] - 2026-12-22
 
 ### Added
