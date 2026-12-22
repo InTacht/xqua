@@ -1332,3 +1332,81 @@ fn deno_lock_v4_check_fetch_and_jsr_refusal() {
         "js.lockfile_unsupported"
     );
 }
+
+#[test]
+fn toolchain_resolve_and_show_expose_binary_path_and_reuse_staged_tsgo() {
+    let dir = unique("js-tsgo-bin-path");
+    let home = init_home(&dir);
+    let ws1 = dir.join("ws1");
+    write(
+        &ws1.join("package.json"),
+        r#"{"name":"ws1","version":"1.0.0"}"#,
+    );
+    let stub = compile_stub(&dir);
+
+    let resolved = xqua(
+        &home,
+        &ws1,
+        &[
+            "toolchain",
+            "resolve",
+            "--tsgo",
+            "--version",
+            "0.1.0",
+            "--path",
+            stub.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert!(
+        resolved.status.success(),
+        "resolve --tsgo --path failed: {}\n{}",
+        String::from_utf8_lossy(&resolved.stdout),
+        String::from_utf8_lossy(&resolved.stderr)
+    );
+    let resolved_json = json_out(&resolved);
+    let bin_path = resolved_json["data"]["tools"][0]["binary_path"]
+        .as_str()
+        .expect("binary_path in resolve");
+    assert!(
+        Path::new(bin_path).is_file(),
+        "binary_path {bin_path} must exist"
+    );
+    assert!(Path::new(bin_path).starts_with(&home));
+
+    let shown = xqua(&home, &ws1, &["toolchain", "show", "--tsgo", "--json"]);
+    assert!(
+        shown.status.success(),
+        "show --tsgo failed: {}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    let shown_json = json_out(&shown);
+    assert_eq!(
+        shown_json["data"]["tools"][0]["binary_path"].as_str(),
+        Some(bin_path)
+    );
+
+    // Fresh workspace without xqua.lock and empty PATH reuses staged tsgo from home.
+    let ws2 = dir.join("ws2");
+    write(
+        &ws2.join("package.json"),
+        r#"{"name":"ws2","version":"1.0.0"}"#,
+    );
+    let reused = command(&home, &ws2)
+        .env("PATH", "")
+        .args(["toolchain", "resolve", "--tsgo", "--json"])
+        .output()
+        .expect("xqua resolve --tsgo");
+    assert!(
+        reused.status.success(),
+        "resolve --tsgo without PATH failed: {}\n{}",
+        String::from_utf8_lossy(&reused.stdout),
+        String::from_utf8_lossy(&reused.stderr)
+    );
+    let reused_json = json_out(&reused);
+    assert_eq!(
+        reused_json["data"]["tools"][0]["binary_path"].as_str(),
+        Some(bin_path)
+    );
+    assert!(ws2.join("xqua.lock").is_file());
+}

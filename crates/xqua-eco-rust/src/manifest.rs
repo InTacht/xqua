@@ -1519,6 +1519,17 @@ fn validate_lock_with_closure(
             let key = (package.name.clone(), package.version.to_string());
             locked_paths.insert(key.clone());
             if !closure.contains(&key) {
+                if let Some((_, actual_ver)) =
+                    closure.iter().find(|(name, _)| name == &package.name)
+                {
+                    return Err(Error::operational(
+                        "lock.stale",
+                        format!(
+                            "{} is locked at {}, but path dependency on disk is {actual_ver}; update Cargo.toml/Cargo.lock",
+                            package.name, package.version
+                        ),
+                    ));
+                }
                 return Err(Error::operational(
                     "lock.path_unknown",
                     format!(

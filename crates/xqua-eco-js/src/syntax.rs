@@ -526,7 +526,7 @@ fn tokenize(text: &str, is_jsx: bool) -> std::result::Result<Vec<Tok>, ()> {
         }
 
         // Multi-char operators and single punctuation
-        let op = scan_punct(bytes, &mut i);
+        let op = scan_punct(text, &mut i);
         let kind = TokKind::Punct(op);
         prev_sig = Some(kind.clone());
         out.push(Tok { kind, line });
@@ -623,10 +623,13 @@ fn scan_regex_literal(text: &str, bytes: &[u8], i: &mut usize) -> std::result::R
             return Err(());
         }
         if b == b'\\' {
-            *i += 2;
-            if *i > bytes.len() {
+            let Some(esc) = text[*i + 1..].chars().next() else {
+                return Err(());
+            };
+            if esc == '\n' || esc == '\r' {
                 return Err(());
             }
+            *i += 1 + esc.len_utf8();
             continue;
         }
         if b == b'[' {
@@ -742,7 +745,7 @@ fn is_ident_continue(ch: char) -> bool {
     ch == '_' || ch == '$' || ch.is_alphanumeric()
 }
 
-fn scan_punct(bytes: &[u8], i: &mut usize) -> String {
+fn scan_punct(text: &str, i: &mut usize) -> String {
     const THREE: &[&[u8]] = &[
         b"...", b"===", b"!==", b">>>", b"**=", b"<<=", b">>=", b"&&=", b"||=", b"??=",
     ];
@@ -750,7 +753,7 @@ fn scan_punct(bytes: &[u8], i: &mut usize) -> String {
         b"=>", b"==", b"!=", b"<=", b">=", b"&&", b"||", b"??", b"?.", b"++", b"--", b"**", b"<<",
         b">>", b"+=", b"-=", b"*=", b"/=", b"%=", b"&=", b"|=", b"^=",
     ];
-    let rem = &bytes[*i..];
+    let rem = &text.as_bytes()[*i..];
     for pat in THREE {
         if rem.starts_with(pat) {
             *i += 3;
@@ -763,8 +766,11 @@ fn scan_punct(bytes: &[u8], i: &mut usize) -> String {
             return String::from_utf8_lossy(pat).into_owned();
         }
     }
-    let ch = bytes[*i] as char;
-    *i += 1;
+    let ch = text[*i..]
+        .chars()
+        .next()
+        .expect("scan_punct called at non-empty char boundary");
+    *i += ch.len_utf8();
     ch.to_string()
 }
 
@@ -1810,5 +1816,40 @@ export function makeObj(x: number): { a: number } {
             parse_js_bytes("a.ts", b"export const x = 1;", 4).parse_status,
             JsParseStatus::TooLarge
         );
+    }
+
+    #[test]
+    fn test_multibyte_utf8_punct_and_literals_no_panic() {
+        let ts_src = r#"
+// › → 🚀 日本語
+/* block › → 🚀 日本語 */
+export const sym = 1 › 2 → 3;
+export const emojiBare = 🚀;
+export const str = "hello › → 🚀 日本語 \›";
+export const tmpl = `a ${sym} › → 🚀 日本語`;
+export const re = /a›b→🚀日本語/g;
+export const reEsc = /\›/u;
+export function greet日本語(x: string): string {
+  return x + "→";
+}
+"#;
+        let ts_out = parse_js_bytes("src/utf8.ts", ts_src.as_bytes(), 1024 * 1024);
+        assert_eq!(ts_out.parse_status, JsParseStatus::Ok);
+        assert!(ts_out.symbols.iter().any(|s| s.name == "greet日本語"));
+
+        let tsx_src = r#"
+export function Breadcrumb() {
+  const sep = "›";
+  return (
+    <nav aria-label="日本語 → 🚀">
+      <span>Home › Docs → 🚀 日本語</span>
+      {sep}
+    </nav>
+  );
+}
+"#;
+        let tsx_out = parse_js_bytes("src/Breadcrumb.tsx", tsx_src.as_bytes(), 1024 * 1024);
+        assert_eq!(tsx_out.parse_status, JsParseStatus::Ok);
+        assert!(tsx_out.symbols.iter().any(|s| s.name == "Breadcrumb"));
     }
 }
