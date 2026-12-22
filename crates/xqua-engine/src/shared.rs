@@ -542,6 +542,12 @@ impl Store {
         Ok(xqua_os::try_lock(&path, LockMode::Exclusive)?.map(Claim))
     }
 
+    /// Exclusive try-lock for replacing the record of entry `key`: the claim
+    /// does not exclude, because it also covers inputs that `key` leaves out.
+    fn try_trace_lock(&self, key: &str) -> Result<Option<Claim>> {
+        self.try_claim_keyed(&format!("trace-{key}"))
+    }
+
     fn pre_dir(&self, kind: Kind, pre: &str) -> PathBuf {
         let half = match kind {
             Kind::Compile => "u",
@@ -952,6 +958,8 @@ impl Store {
 
     /// Replace the `entry.json` of the published `target` with the stage's
     /// synced one. Readers see the old record or the new one, never a mix.
+    /// The caller holds `try_trace_lock`: a second replace would restore the
+    /// read-only mode between this one's `set_mode` and its rename.
     fn replace_entry(stage: &Path, target: &Path) -> Result<()> {
         set_mode(target, 0o755).map_err(io("build.store_write"))?;
         let replaced = xqua_os::replace_file(&stage.join("entry.json"), &target.join("entry.json"));
@@ -1032,15 +1040,21 @@ impl Store {
             .as_ref()
             .is_some_and(|t| matches!(t.read_patch_status.as_str(), "untraced" | ""));
         let theirs = theirs.map(|t| digests(&t)).unwrap_or_default();
-        let add_trace = ours == theirs && untraced && entry.read_patch_status == "verified";
-        let added = if add_trace {
-            Self::replace_entry(&stage, &target)
+        let add_trace = ours == theirs
+            && untraced
+            && entry.read_patch_status == "verified"
+            && entry.read_patch.is_some();
+        // The trace is optional: when another run is adding one, or the record
+        // cannot be replaced, the published entry stays as it is.
+        let lock = if add_trace {
+            self.try_trace_lock(&entry.key).ok().flatten()
         } else {
-            Ok(())
+            None
         };
+        let added = lock.is_some() && Self::replace_entry(&stage, &target).is_ok();
+        drop(lock);
         self.discard(host, &stage);
-        added?;
-        if add_trace {
+        if added {
             self.touch_used(Kind::Compile, &entry.pre, &entry.key);
             return Ok(Published::Traced);
         }
@@ -2449,6 +2463,73 @@ mod tests {
         assert!(leftovers.is_empty(), "a temp copy was left behind");
     }
 
+    #[cfg(unix)]
+    fn empty_patch() -> xqua_build::ReadPatch {
+        serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "backend": "seccomp-trace-v1",
+            "entries": [],
+            "outside_root": false,
+            "racy": false,
+        }))
+        .expect("patch")
+    }
+
+    /// Several runs may add a trace to one entry at once; none of them fails,
+    /// and a run that finds other outputs meanwhile still poisons the key.
+    #[cfg(unix)]
+    #[test]
+    fn test_concurrent_trace_upgrades() {
+        let (dir, store) = store("upgrade-race");
+        for round in 0..40u8 {
+            let p = pre(100 + round);
+            let at = dir.join(format!("r{round}"));
+            let (entry, srcs) = outputs(&at.join("first"), &p, "k", "same");
+            store
+                .publish_compile(&Host::real(), None, entry, &srcs)
+                .expect("publish");
+            let diverge = round % 2 == 1;
+            let start = std::sync::Barrier::new(6);
+            let results: Vec<Published> = std::thread::scope(|scope| {
+                let runs: Vec<_> = (0..6)
+                    .map(|n| {
+                        let (store, start, p, at) = (&store, &start, &p, &at);
+                        scope.spawn(move || {
+                            let text = if diverge && n == 0 { "other" } else { "same" };
+                            let (mut entry, srcs) = outputs(&at.join(n.to_string()), p, "k", text);
+                            entry.read_patch_status = "verified".to_string();
+                            entry.read_patch = Some(empty_patch());
+                            start.wait();
+                            store.publish_compile(&Host::real(), None, entry, &srcs)
+                        })
+                    })
+                    .collect();
+                runs.into_iter()
+                    .map(|run| run.join().expect("join").expect("publish"))
+                    .collect()
+            });
+            let target = store.pre_dir(Kind::Compile, &p).join("k");
+            assert_eq!(mode(&target), 0o555);
+            let found = store
+                .lookup(Kind::Compile, &p, &mut |_| Ok("k".to_string()))
+                .expect("lookup");
+            if diverge {
+                assert!(
+                    matches!(results[0], Published::Divergent { .. }),
+                    "{results:?}"
+                );
+                assert_eq!(found, Lookup::Poisoned);
+            } else {
+                assert!(results.contains(&Published::Traced), "{results:?}");
+                assert!(
+                    matches!(found, Lookup::Hit(Entry::Compile(ref e))
+                        if e.read_patch == Some(empty_patch())),
+                    "{found:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_shared_publish_atomic() {
         let (dir, store) = store("atomic");
@@ -2498,7 +2579,15 @@ mod tests {
         #[cfg(unix)]
         {
             let (mut entry, srcs) = outputs(&dir.join("t"), &p, "k", "same");
+            // A verified status without its trace changes nothing.
             entry.read_patch_status = "verified".to_string();
+            assert_eq!(
+                store
+                    .publish_compile(&Host::real(), None, entry.clone(), &srcs)
+                    .unwrap(),
+                Published::Discarded
+            );
+            entry.read_patch = Some(empty_patch());
             assert_eq!(
                 store
                     .publish_compile(&Host::real(), None, entry, &srcs)
@@ -2517,6 +2606,7 @@ mod tests {
             let stored: CompileEntry =
                 serde_json::from_slice(&std::fs::read(target.join("entry.json")).unwrap()).unwrap();
             assert_eq!(stored.read_patch_status, "verified");
+            assert_eq!(stored.read_patch, Some(empty_patch()));
         }
         // An output that changed after its digest was taken exits 4.
         let (entry, srcs) = outputs(&dir.join("c"), &pre(6), "k", "x");

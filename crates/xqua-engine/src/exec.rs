@@ -189,6 +189,9 @@ pub struct UnitReport {
     /// Why the found entry was refused.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared_reject: Option<SharedReject>,
+    /// The first input outside the package behind `withheld:outside_pkg`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_withheld_path: Option<String>,
     /// Total milliseconds spent deferred on a busy claim.
     pub claim_wait_ms: u64,
     /// A compile that executed without its claim after the wait.
@@ -982,6 +985,7 @@ impl PreparedEngine {
                     shared: None,
                     shared_lookup: None,
                     shared_reject: None,
+                    shared_withheld_path: None,
                     claim_wait_ms: 0,
                     claim_bypassed: false,
                     shared_from: None,
@@ -5318,7 +5322,7 @@ impl Coordinator<'_> {
         let mut manifest: BTreeMap<String, String> = BTreeMap::new();
         let mut env_deps: BTreeMap<String, String> = BTreeMap::new();
         let mut outputs: BTreeMap<String, String> = BTreeMap::new();
-        let mut outside_pkg = false;
+        let mut outside_pkg: Option<String> = None;
         let mut env_checkout_leak = false;
         let mut run_remote_withhold = false;
         if is_run {
@@ -5502,8 +5506,9 @@ impl Coordinator<'_> {
                         }) {
                         Some(pkg_rel) => pkg_rel,
                         None => {
-                            outside_pkg = true;
-                            path.to_string_lossy().into_owned()
+                            let outside = path.to_string_lossy().into_owned();
+                            outside_pkg.get_or_insert_with(|| outside.clone());
+                            outside
                         }
                     }
                 } else if shared {
@@ -5647,9 +5652,9 @@ impl Coordinator<'_> {
                             relativize_ws_patch_to_pkg(p, &canon_ws, &canon_pkg)
                         };
                         match rel_res {
-                            Some(rel_patch) => Some(rel_patch),
-                            None => {
-                                outside_pkg = true;
+                            Ok(rel_patch) => Some(rel_patch),
+                            Err(outside) => {
+                                outside_pkg.get_or_insert(outside);
                                 None
                             }
                         }
@@ -5712,7 +5717,7 @@ impl Coordinator<'_> {
             Some("withheld:readpatch_truncated")
         } else if rp_outside_root {
             Some("withheld:outside_root")
-        } else if outside_pkg {
+        } else if outside_pkg.is_some() {
             Some("withheld:outside_pkg")
         } else if env_checkout_leak {
             Some("withheld:checkout_env")
@@ -5723,6 +5728,9 @@ impl Coordinator<'_> {
         };
         if let Some(why) = withheld {
             self.facts[unit].result = Some(why.to_string());
+            if why == "withheld:outside_pkg" {
+                self.reports[unit].shared_withheld_path = outside_pkg;
+            }
             self.claims[unit] = None;
             if is_run {
                 // Its outputs serve this run only; its readers fall back.
@@ -5998,11 +6006,19 @@ fn is_ws_ancestor_clippy_config(ws_rel: &str, canon_ws: &Path, canon_pkg: &Path)
     }
 }
 
+/// A name that linking looks up in its working directory, the workspace root:
+/// `libgcc_s.so.1` (from the `libgcc_s.so` linker script), and with GNU ld each
+/// `-l<name>` argument. Only its absence is portable, and it stays a recorded
+/// input.
+fn is_linker_cwd_probe(path: &str) -> bool {
+    path == "libgcc_s.so.1" || (path.starts_with("-l") && !path.contains('/'))
+}
+
 fn relativize_ws_patch_to_pkg(
     patch: &ReadPatch,
     canon_ws: &Path,
     canon_pkg: &Path,
-) -> Option<ReadPatch> {
+) -> std::result::Result<ReadPatch, String> {
     let mut entries = Vec::with_capacity(patch.entries.len());
     for entry in &patch.entries {
         let converted = match entry {
@@ -6020,24 +6036,26 @@ fn relativize_ws_patch_to_pkg(
                         blob: blob.clone(),
                     }
                 } else {
-                    return None;
+                    return Err(path.clone());
                 }
             }
             ReadPatchEntry::Absent { path } => {
                 if let Some(pkg_rel) = relativize_ws_rel_to_pkg(path, canon_ws, canon_pkg) {
                     ReadPatchEntry::Absent { path: pkg_rel }
-                } else if matches!(path.as_str(), "libgcc_s.so.1" | "Cargo.toml")
+                } else if path == "Cargo.toml"
+                    || is_linker_cwd_probe(path)
                     || is_ws_ancestor_clippy_config(path, canon_ws, canon_pkg)
                 {
                     ReadPatchEntry::Absent {
                         path: format!("<WS>/{path}"),
                     }
                 } else {
-                    return None;
+                    return Err(path.clone());
                 }
             }
             ReadPatchEntry::Dir { path, digest } => ReadPatchEntry::Dir {
-                path: relativize_ws_rel_to_pkg(path, canon_ws, canon_pkg)?,
+                path: relativize_ws_rel_to_pkg(path, canon_ws, canon_pkg)
+                    .ok_or_else(|| path.clone())?,
                 digest: digest.clone(),
             },
             ReadPatchEntry::DirExists { path } => {
@@ -6053,14 +6071,15 @@ fn relativize_ws_patch_to_pkg(
                     // ancestors emit Symlink / Dir above and still withhold.)
                     continue;
                 } else {
-                    return None;
+                    return Err(path.clone());
                 }
             }
             ReadPatchEntry::Symlink { path, target } => {
                 if Path::new(target).is_absolute() {
-                    return None;
+                    return Err(path.clone());
                 }
-                let pkg_rel = relativize_ws_rel_to_pkg(path, canon_ws, canon_pkg)?;
+                let pkg_rel = relativize_ws_rel_to_pkg(path, canon_ws, canon_pkg)
+                    .ok_or_else(|| path.clone())?;
                 let parent_in_pkg = Path::new(&pkg_rel).parent().unwrap_or(Path::new(""));
                 let target_clean = lexical_clean(&parent_in_pkg.join(target));
                 if target_clean.components().any(|c| {
@@ -6071,7 +6090,7 @@ fn relativize_ws_patch_to_pkg(
                             | std::path::Component::Prefix(_)
                     )
                 }) {
-                    return None;
+                    return Err(path.clone());
                 }
                 ReadPatchEntry::Symlink {
                     path: pkg_rel,
@@ -6081,11 +6100,17 @@ fn relativize_ws_patch_to_pkg(
         };
         entries.push(converted);
     }
-    if patch.unexpected_writes || patch.network_attempts || patch.nondet_probes {
-        return None;
+    for (flag, name) in [
+        (patch.unexpected_writes, "unexpected_writes"),
+        (patch.network_attempts, "network_attempts"),
+        (patch.nondet_probes, "nondet_probes"),
+    ] {
+        if flag {
+            return Err(name.to_string());
+        }
     }
     entries.sort();
-    Some(ReadPatch {
+    Ok(ReadPatch {
         v: patch.v,
         backend: patch.backend.clone(),
         entries,
@@ -6899,6 +6924,9 @@ mod tests {
                 ReadPatchEntry::Absent {
                     path: "crates/.clippy.toml".to_string(),
                 },
+                ReadPatchEntry::Absent {
+                    path: "-lc".to_string(),
+                },
                 ReadPatchEntry::File {
                     path: "crates/clippy.toml".to_string(),
                     blob: "33".repeat(32),
@@ -6922,6 +6950,9 @@ mod tests {
                     path: ".".to_string(),
                 },
                 ReadPatchEntry::Absent {
+                    path: "<WS>/-lc".to_string(),
+                },
+                ReadPatchEntry::Absent {
                     path: "<WS>/crates/.clippy.toml".to_string(),
                 },
                 ReadPatchEntry::File {
@@ -6942,9 +6973,11 @@ mod tests {
         assert!(!expanded.entries.contains(&ReadPatchEntry::DirExists {
             path: "crates".to_string()
         }));
-        assert!(expanded.entries.contains(&ReadPatchEntry::Absent {
-            path: "crates/.clippy.toml".to_string()
-        }));
+        for path in ["crates/.clippy.toml", "-lc"] {
+            assert!(expanded.entries.contains(&ReadPatchEntry::Absent {
+                path: path.to_string()
+            }));
+        }
         assert!(expanded.entries.contains(&ReadPatchEntry::File {
             path: "crates/clippy.toml".to_string(),
             blob: "33".repeat(32)
@@ -7069,10 +7102,10 @@ mod tests {
                 nondet_probe_samples: Vec::new(),
             },
         ] {
-            assert!(relativize_ws_patch_to_pkg(&rejected, ws, pkg).is_none());
+            assert!(relativize_ws_patch_to_pkg(&rejected, ws, pkg).is_err());
         }
 
-        let outside = ReadPatch {
+        let mut outside = ReadPatch {
             v: 1,
             backend: "seccomp-trace-v1".to_string(),
             entries: vec![ReadPatchEntry::File {
@@ -7089,7 +7122,19 @@ mod tests {
             nondet_probes: false,
             nondet_probe_samples: Vec::new(),
         };
-        assert!(relativize_ws_patch_to_pkg(&outside, ws, pkg).is_none());
+        assert_eq!(
+            relativize_ws_patch_to_pkg(&outside, ws, pkg),
+            Err("schema.sql".to_string())
+        );
+        // A linker probe that finds a file is an input outside the package.
+        outside.entries = vec![ReadPatchEntry::File {
+            path: "-lc".to_string(),
+            blob: "22".repeat(32),
+        }];
+        assert_eq!(
+            relativize_ws_patch_to_pkg(&outside, ws, pkg),
+            Err("-lc".to_string())
+        );
 
         let escaping_link = ReadPatch {
             v: 1,
@@ -7108,7 +7153,7 @@ mod tests {
             nondet_probes: false,
             nondet_probe_samples: Vec::new(),
         };
-        assert!(relativize_ws_patch_to_pkg(&escaping_link, ws, pkg).is_none());
+        assert!(relativize_ws_patch_to_pkg(&escaping_link, ws, pkg).is_err());
     }
 
     #[test]

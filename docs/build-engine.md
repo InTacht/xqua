@@ -132,7 +132,9 @@ Each unit in the `--json` receipt that was looked up in `build/shared` carries `
 | `trace_unusable`, `version_mismatch`, `outside_root`, `racy_capture`, `unexpected_writes`, `network_attempts`, `nondet_probes` | The recorded trace cannot prove its inputs. |
 | `poisoned`, `local`, `entry_unreadable` | The entry is marked unusable, always stale, or damaged. |
 
-An `untraced` compile entry is not a dead end. The unit executes traced under the same key, and when its outputs are equal, publication adds the trace to the entry (`"shared": "traced"`), so later runs that need a trace reuse it. Different outputs poison the key as usual. `ceiling: an untraced build-script run entry is refused without being upgraded, revisit: if a supported Linux host can publish one`.
+A unit that executed but was not published carries `"shared": "withheld:<why>"`. For `withheld:outside_pkg`, `shared_withheld_path` names the first input outside the package, relative to the workspace root where possible.
+
+An `untraced` compile entry is not a dead end. The unit executes traced under the same key, and when its outputs are equal, publication adds the trace to the entry (`"shared": "traced"`), so later runs that need a trace reuse it. Different outputs poison the key as usual. `ceiling: an untraced build-script run entry is refused without being upgraded, revisit: if a supported Linux host can publish one`. The trace is added to the local store only: a remote cache receives new entries, never an upgraded one. `ceiling: an untraced remote entry stays untraced, so each home that fetches it executes the unit traced once, revisit: when the remote store can replace an entry record`.
 
 #### Saving `XQUA_HOME` in a CI cache
 
@@ -149,7 +151,7 @@ Keep `build/shared` whole: an entry is valid only with all of its files. Keep `b
 
 Two things leave a saved cache with few useful entries:
 
-- **The size limit.** `[gc].budget_bytes` covers `build/engine`, `build/cargo`, and `build/shared` together, checked when a run starts. Engine dirs not in use go first. Shared entries are then evicted, least recently used first, until the total fits or the store is down to half the limit. The engine dir in use is never evicted, so the real upper bound is that dir, plus `build/cargo`, plus half the limit. Low disk space (`[build].low_disk_bytes`) and a smaller `[build].shared_budget_bytes` still evict below half. `gc_notes` in the receipt lists each eviction as `build.evicted` with its `reason`; later runs see plain misses.
+- **The size limit.** `[gc].budget_bytes` covers `build/engine`, `build/cargo`, and `build/shared` together, checked when a run starts. Engine dirs not in use go first. Shared entries are then evicted, least recently used first, until the total fits or the store is down to half the limit. Engine dirs in use, or locked by another run, are never evicted. The upper bound when a run starts is therefore the larger of the limit and the sum of those dirs, `build/cargo`, and half the limit; a run can grow past it until the next one starts. Low disk space (`[build].low_disk_bytes`) and a smaller `[build].shared_budget_bytes` still evict below half. `gc_notes` in the receipt lists each eviction as `build.evicted` with its `reason`; later runs see plain misses.
 - **Mixed `--read-patch` modes.** Entries published under `auto` are mostly untraced and are refused once by `require`. Use one mode for every step that fills the cache.
 
 Cache actions do not save again after an exact key hit, so a poor cache stays poor. After upgrading `xqua` or changing these settings, change the cache key once.

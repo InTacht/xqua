@@ -1532,6 +1532,7 @@ read_patch = "off"
             .find(|u| u["unit"].as_str().unwrap_or("").starts_with("corelib "))
             .expect("corelib unit");
         assert_eq!(corelib_u1["shared"], "withheld:outside_pkg");
+        assert_eq!(corelib_u1["shared_withheld_path"], "outside.txt");
 
         // Case 2: Portable `corelib` reads `corelib/in_pkg.txt` (inside `corelib` pkg_dir) ->
         // Checkout A publishes; Checkout B with different `in_pkg.txt` gets `Lookup::OtherKey`
@@ -1769,6 +1770,116 @@ read_patch = "off"
             source["shared_reject"]["reason"], "inputs_changed",
             "{source}"
         );
+    }
+
+    /// GNU ld, the default on aarch64, also looks for each `-l<name>` argument in
+    /// the workspace root. That does not keep a linked unit out of the store.
+    #[test]
+    fn test_gnu_ld_probes_stay_shared() {
+        require_live_seccomp();
+        let (home, ws) = restore_fixture("rp-gnu-ld");
+        // rustc links with lld by default on x86_64 only, and rejects
+        // `link-self-contained` elsewhere.
+        let flags = if cfg!(target_arch = "x86_64") {
+            "-Clink-self-contained=no -Clink-arg=-fuse-ld=bfd"
+        } else {
+            "-Clink-arg=-fuse-ld=bfd"
+        };
+        let build = || {
+            let out = command(&home, &ws)
+                .args(["build", "--workspace", "--read-patch", "require", "--json"])
+                .env("RUSTFLAGS", flags)
+                .output()
+                .expect("run xqua");
+            ok(&out, "xqua build");
+            json_stdout(&out)["data"]["receipt"]["units"]
+                .as_array()
+                .expect("units")
+                .clone()
+        };
+        let linked = build();
+        let linked = unit_named(&linked, "macros ");
+        assert_eq!(linked["shared"], "published", "{linked}");
+        prune_and_restore(&home, &ws);
+        let reused = build();
+        assert_eq!(unit_named(&reused, "macros ")["shared"], "hit");
+
+        // The probes stay inputs: a file with such a name refuses the entry.
+        write_file(&ws.join("-lc"), "");
+        prune_and_restore(&home, &ws);
+        let units = build();
+        let refused = unit_named(&units, "macros ");
+        assert_eq!(refused["shared_reject"]["reason"], "absent_created");
+        assert_eq!(refused["shared_reject"]["path"], "-lc", "{refused}");
+    }
+
+    /// Checkouts whose packages differ in a file no unit reads share keys but
+    /// not claims, so they add traces to the same entries at the same time.
+    #[test]
+    fn test_concurrent_checkouts_add_traces() {
+        require_live_seccomp();
+        let dir = unique("rp-trace-race");
+        let home = dir.join("home");
+        write_home_config(&home, "");
+        let names: Vec<String> = (0..30).map(|n| format!("c{n:02}")).collect();
+        let checkouts: Vec<PathBuf> = (0..3).map(|n| dir.join(format!("co{n}/ws"))).collect();
+        for (n, ws) in checkouts.iter().enumerate() {
+            let members: Vec<String> = names.iter().map(|c| format!("{c:?}")).collect();
+            write_file(
+                &ws.join("Cargo.toml"),
+                &format!(
+                    "[workspace]\nresolver = \"2\"\nmembers = [{}]\n",
+                    members.join(", ")
+                ),
+            );
+            let mut lock = "version = 4\n".to_string();
+            for name in &names {
+                let package = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+                write_file(
+                    &ws.join(name).join("Cargo.toml"),
+                    &format!("{package}edition = \"2021\"\n"),
+                );
+                write_file(
+                    &ws.join(name).join("src/lib.rs"),
+                    "pub fn one() -> u32 { 1 }\n",
+                );
+                write_file(&ws.join(name).join("NOTES.txt"), &format!("checkout {n}\n"));
+                lock.push_str(&format!(
+                    "\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n"
+                ));
+            }
+            write_file(&ws.join("Cargo.lock"), &lock);
+            adopt_toolchain(&home, ws);
+        }
+        settle();
+        let check = |ws: &Path, mode: &str| {
+            command(&home, ws)
+                .args(["check", "--workspace", "-j", "2", "--read-patch", mode])
+                .arg("--json")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn")
+        };
+        ok(
+            &check(&checkouts[0], "auto").wait_with_output().unwrap(),
+            "publish",
+        );
+        remove_store(&checkouts[0].join("target"));
+        remove_store(&home.join("build/engine"));
+        let runs: Vec<_> = checkouts.iter().map(|ws| check(ws, "require")).collect();
+        for run in runs {
+            ok(&run.wait_with_output().unwrap(), "concurrent check");
+        }
+
+        // Every entry got its trace.
+        remove_store(&home.join("build/engine"));
+        let out = check(&checkouts[0], "require").wait_with_output().unwrap();
+        ok(&out, "reuse");
+        let body = json_stdout(&out);
+        for u in body["data"]["receipt"]["units"].as_array().expect("units") {
+            assert_eq!(u["shared"], "hit", "{u}");
+        }
     }
 
     #[test]
