@@ -605,6 +605,69 @@ fn main() {{
     );
 }
 
+/// An SDK below `$HOME/.*` stays closed to the build script, and the build
+/// says so: with the variable and the path, only when the script fails, and in
+/// the receipt either way.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_dropped_sdk_root_is_reported_and_stays_denied() {
+    let dir = unique("dropped-sdk");
+    let _ = fs::remove_dir_all(&dir);
+    let user_home = dir.join("user-home");
+    let clang = user_home.join(".sdk/ndk/bin/clang");
+    fs::create_dir_all(clang.parent().unwrap()).expect("sdk");
+    fs::copy("/bin/sh", &clang).expect("clang");
+    let build_rs = r#"fn main() {
+    println!("cargo:rerun-if-changed=mode");
+    let cc = std::env::var("CC").unwrap();
+    let run = std::process::Command::new(&cc).args(["-c", "exit 0"]).status();
+    assert!(run.is_err(), "the hidden SDK must stay denied: {run:?}");
+    if std::fs::read_to_string("mode").unwrap() == "fail" {
+        panic!("{cc}: {run:?}");
+    }
+}
+"#;
+    let (home, ws) = script_package(&dir, build_rs);
+    let rustup_home = std::env::var("RUSTUP_HOME")
+        .unwrap_or_else(|_| format!("{}/.rustup", std::env::var("HOME").expect("HOME")));
+    let build = |mode: &str| {
+        fs::write(ws.join("mode"), mode).expect("mode");
+        let out = command(&home, &ws)
+            .args(["build", "--json"])
+            .env("HOME", &user_home)
+            .env("RUSTUP_HOME", &rustup_home)
+            .env("CC", &clang)
+            .output()
+            .expect("run xqua");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), json_stdout(&out), stderr)
+    };
+    let root = fs::canonicalize(user_home.join(".sdk/ndk")).expect("canonical root");
+    let expected = serde_json::json!([
+        {"variable": "CC", "path": root.to_str().unwrap(), "reason": "hidden_home"}
+    ]);
+    let dropped = |body: &Value| {
+        body["data"]["receipt"]["units"]
+            .as_array()
+            .unwrap_or_else(|| panic!("units: {body}"))
+            .iter()
+            .find(|unit| unit["kind"] == "run")
+            .unwrap_or_else(|| panic!("run unit: {body}"))["sandbox_dropped_roots"]
+            .clone()
+    };
+
+    let (ok, body, stderr) = build("fail");
+    assert!(!ok, "{body}");
+    assert_eq!(dropped(&body), expected, "{body}");
+    let note = format!("the sandbox denies {} (from CC)", root.display());
+    assert!(stderr.contains(&note), "{stderr}");
+
+    let (ok, body, stderr) = build("pass");
+    assert!(ok, "{body}{stderr}");
+    assert_eq!(dropped(&body), expected, "{body}");
+    assert!(!stderr.contains("the sandbox denies"), "{stderr}");
+}
+
 /// A tracked directory may hold links to directories, as the
 /// `/usr/lib/x86_64-linux-gnu` that `pkg-config` scripts search does. They are
 /// followed, so a change behind the link causes a rebuild, and an unhashable

@@ -35,7 +35,7 @@ use crate::{
     clock::{self, Sentinel, Stat},
     depinfo,
     diag::{self, FixCandidate},
-    flags,
+    flags::{self, DroppedRoot},
     graph::{CompileKind, Target, UnitGraph, UnitMode},
     keys::{
         self, ABSENT, BS_KEY, BsPre, ENV_UNKEYED, PreParts, RUSTC_KEY, RustcPre, SCRIPT_OUT,
@@ -197,6 +197,10 @@ pub struct UnitReport {
     /// Sample external or uncontained paths that triggered `outside_root = true` (omitted when empty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_patch_outside_root_samples: Vec<String>,
+    /// Compiler and SDK roots named by caller variables that the sandbox kept
+    /// closed to this executed build script (omitted when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_dropped_roots: Vec<DroppedRoot>,
     /// Why this unit missed its local slot when `--why-rerun` is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerun_reason: Option<RerunReason>,
@@ -982,6 +986,7 @@ impl PreparedEngine {
                     read_patch_status: String::new(),
                     read_patch_entries: 0,
                     read_patch_outside_root_samples: Vec::new(),
+                    sandbox_dropped_roots: Vec::new(),
                     rerun_reason: None,
                     remote_hit: false,
                 })
@@ -2372,6 +2377,11 @@ impl Coordinator<'_> {
                 if !record.sandbox.is_empty() {
                     self.observed_sandbox = Some(record.sandbox.clone());
                 }
+                if self.graph().units[unit].key.target == Target::Run
+                    && xqua_os::is_enforced_sandbox_label(&record.sandbox)
+                {
+                    self.reports[unit].sandbox_dropped_roots = self.dropped_ro_roots(unit);
+                }
                 if self.read_patch_mode == ReadPatchMode::Off {
                     self.reports[unit].read_patch_status = "off".to_string();
                     self.reports[unit].read_patch_entries = 0;
@@ -2418,6 +2428,15 @@ impl Coordinator<'_> {
                             Some(record.duration_ms),
                         )?;
                         self.print_output(unit, &record, true);
+                        for root in &self.reports[unit].sandbox_dropped_roots {
+                            eprintln!(
+                                "note: {}: the sandbox denies {} (from {}) because {}; move it elsewhere if the script needs it",
+                                self.reports[unit].unit,
+                                root.path.display(),
+                                root.variable,
+                                root.reason.describe(),
+                            );
+                        }
                         Ok(())
                     }
                 }
@@ -2931,7 +2950,7 @@ impl Coordinator<'_> {
                 anc = dir.parent();
             }
         }
-        for root in self.external_ro_roots(unit, is_run) {
+        for root in self.external_ro_roots(unit, is_run).roots {
             if !allowed.contains(&root) {
                 allowed.push(root);
             }
@@ -2939,7 +2958,7 @@ impl Coordinator<'_> {
         allowed
     }
 
-    fn external_ro_roots(&self, unit: usize, is_run: bool) -> Vec<PathBuf> {
+    fn external_ro_roots(&self, unit: usize, is_run: bool) -> flags::ExternalRoots {
         let graph = self.graph();
         let u = &graph.units[unit];
         let linker_arg = if is_run {
@@ -2973,6 +2992,23 @@ impl Coordinator<'_> {
             cwd,
             &self.home_root,
         )
+    }
+
+    /// Roots the caller's tool and SDK variables name that the sandbox kept
+    /// closed to this build script, less those another rule opens anyway.
+    fn dropped_ro_roots(&self, unit: usize) -> Vec<DroppedRoot> {
+        let mut dropped = self.external_ro_roots(unit, true).dropped;
+        if !dropped.is_empty() {
+            let policy = self.unit_policy(unit, true);
+            let open: Vec<PathBuf> = [policy.ro_paths, policy.rw_paths, policy.optional_ro_paths]
+                .into_iter()
+                .flatten()
+                .filter_map(|path| std::fs::canonicalize(path).ok())
+                .map(xqua_os::simplify_windows_verbatim)
+                .collect();
+            dropped.retain(|root| !open.iter().any(|path| root.path.starts_with(path)));
+        }
+        dropped
     }
 
     fn read_patch_backend(&mut self) -> ReadPatchBackend {
@@ -5099,7 +5135,7 @@ impl Coordinator<'_> {
                 }
             }
         }
-        for root in self.external_ro_roots(unit, is_run) {
+        for root in self.external_ro_roots(unit, is_run).roots {
             if !optional.contains(&root) {
                 optional.push(root);
             }
