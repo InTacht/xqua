@@ -3063,10 +3063,14 @@ mod tests {
 
     #[test]
     fn test_scheduler_write_patch_execute_materialize_and_gc_retain() {
-        let (dir, home, mut spec) = test_home_and_spec(
-            "sched-wp-ok",
-            "mkdir -p out/sub && printf 'hello' > out/hello.txt && printf 'nested' > out/sub/nested.txt && ln -s hello.txt out/link.txt",
-        );
+        let cmd = if cfg!(unix) {
+            "mkdir -p out/sub && printf 'hello' > out/hello.txt && printf 'nested' > out/sub/nested.txt && ln -s hello.txt out/link.txt"
+        } else {
+            "mkdir -p out/sub && printf 'hello' > out/hello.txt && printf 'nested' > out/sub/nested.txt"
+        };
+        let expected_entries: u32 = if cfg!(unix) { 3 } else { 2 };
+        let expected_symlinks: usize = if cfg!(unix) { 1 } else { 0 };
+        let (dir, home, mut spec) = test_home_and_spec("sched-wp-ok", cmd);
         // Overlapping outputs ("out" and "out/hello.txt") must deduplicate cleanly.
         spec.outputs = vec![
             RelPath::parse("out").unwrap(),
@@ -3084,7 +3088,7 @@ mod tests {
             panic!("expected executed outcome");
         };
         assert_eq!(record.outcome, ProcessOutcome::Exited { exit: 0 });
-        assert_eq!(record.write_patch_entries, Some(3));
+        assert_eq!(record.write_patch_entries, Some(expected_entries));
         let manifest_hex = record
             .write_patch_blob
             .as_ref()
@@ -3097,8 +3101,8 @@ mod tests {
             .materialize_outputs(&record, &dst_root, MaterializeOptions::default())
             .expect("materialize")
             .expect("some report");
-        assert_eq!(report.applied, 3);
-        assert_eq!(report.symlinks, 1);
+        assert_eq!(report.applied, expected_entries as usize);
+        assert_eq!(report.symlinks, expected_symlinks);
         assert_eq!(
             std::fs::read(dst_root.join("out/hello.txt")).expect("read hello"),
             b"hello"
@@ -3107,6 +3111,7 @@ mod tests {
             std::fs::read(dst_root.join("out/sub/nested.txt")).expect("read nested"),
             b"nested"
         );
+        #[cfg(unix)]
         assert_eq!(
             std::fs::read_link(dst_root.join("out/link.txt")).expect("read link"),
             PathBuf::from("hello.txt")
