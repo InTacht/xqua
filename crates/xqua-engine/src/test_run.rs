@@ -332,6 +332,29 @@ struct ConfinedManifestConfig {
     excludes: Vec<PathBuf>,
 }
 
+/// Everything a confined suite may read. The manifest covers the workspace
+/// only, so with `external_pkgs` it is `outside_root` and nothing is stored.
+fn confined_manifest_roots(
+    mode: EffectiveConfinement,
+    workspace_root: &Path,
+    pkg_dir: &Path,
+    test_inputs: &[PathBuf],
+    external_pkgs: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut roots = match mode {
+        EffectiveConfinement::Package => {
+            let mut roots = vec![pkg_dir.to_path_buf()];
+            roots.extend_from_slice(test_inputs);
+            roots
+        }
+        EffectiveConfinement::Workspace => vec![workspace_root.to_path_buf()],
+    };
+    roots.extend_from_slice(external_pkgs);
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
 struct SuiteSpec {
     suite_id: String,
     unit_label: String,
@@ -1554,7 +1577,7 @@ fn evaluate_executed_capture(
         // if a test reads other mutable files there.
         let exempt: Vec<PathBuf> = allowed_external_ro
             .iter()
-            .filter(|dir| !tracked.contains(dir))
+            .filter(|dir| !tracked.iter().any(|root| dir.starts_with(root)))
             .cloned()
             .collect();
         let norm_cfg = NormalizeConfig {
@@ -2287,22 +2310,17 @@ pub(crate) fn run(
                 &scratch_dir,
                 &tmp,
             )?;
-            let mut manifest_roots = match mode {
-                EffectiveConfinement::Package => {
-                    let mut roots = vec![pkg_manifest.dir.clone()];
-                    roots.extend(expanded_test_inputs.iter().cloned());
-                    roots
-                }
-                EffectiveConfinement::Workspace => vec![plan.inputs.workspace_root.clone()],
-            };
-            manifest_roots.sort();
-            manifest_roots.dedup();
-            let excludes = vec![tmp.clone(), plan.target_dir().to_path_buf()];
             (
                 Some(policy),
                 Some(ConfinedManifestConfig {
-                    manifest_roots,
-                    excludes,
+                    manifest_roots: confined_manifest_roots(
+                        mode,
+                        &plan.inputs.workspace_root,
+                        &pkg_manifest.dir,
+                        &expanded_test_inputs,
+                        &external_pkgs,
+                    ),
+                    excludes: vec![tmp.clone(), plan.target_dir().to_path_buf()],
                 }),
             )
         } else {
@@ -2495,22 +2513,17 @@ pub(crate) fn run(
                 &scratch_dir,
                 &tmp,
             )?;
-            let mut manifest_roots = match mode {
-                EffectiveConfinement::Package => {
-                    let mut roots = vec![pkg_manifest.dir.clone()];
-                    roots.extend(expanded_test_inputs.iter().cloned());
-                    roots
-                }
-                EffectiveConfinement::Workspace => vec![plan.inputs.workspace_root.clone()],
-            };
-            manifest_roots.sort();
-            manifest_roots.dedup();
-            let excludes = vec![tmp.clone(), plan.target_dir().to_path_buf()];
             (
                 Some(policy),
                 Some(ConfinedManifestConfig {
-                    manifest_roots,
-                    excludes,
+                    manifest_roots: confined_manifest_roots(
+                        mode,
+                        &plan.inputs.workspace_root,
+                        &pkg_manifest.dir,
+                        &expanded_test_inputs,
+                        &external_pkgs,
+                    ),
+                    excludes: vec![tmp.clone(), plan.target_dir().to_path_buf()],
                 }),
             )
         } else {
@@ -3852,6 +3865,32 @@ fn run_parallel_suites(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confined_manifest_with_external_packages_is_not_replayable() {
+        let dir = xqua_test_support::scratch("confined-external");
+        let ws = dir.join("ws");
+        let ext = dir.join("ext");
+        for root in [&ws, &ext] {
+            std::fs::create_dir_all(root).expect("dir");
+            std::fs::write(root.join("f"), "x").expect("file");
+        }
+        for mode in [
+            EffectiveConfinement::Package,
+            EffectiveConfinement::Workspace,
+        ] {
+            for (external, outside) in [(vec![], false), (vec![ext.clone()], true)] {
+                let roots = confined_manifest_roots(mode, &ws, &ws, &[], &external);
+                let clock = CaptureClock {
+                    dev: 0,
+                    mtime_ns: 0,
+                    t0_wall_ns: 0,
+                };
+                let captured = capture_confined_manifest(&ws, &roots, &[], clock).expect("capture");
+                assert_eq!(captured.patch.expect("patch").outside_root, outside);
+            }
+        }
+    }
 
     #[test]
     fn non_gate_cli_sandbox_off_is_honored_and_gate_refuses_weakening() {

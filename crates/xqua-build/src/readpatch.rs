@@ -49,6 +49,8 @@ const SYSTEM_TREES: &[&str] = &[
     "/var/run",
 ];
 const KERNEL_PSEUDO_FS: &[&str] = &["/proc", "/sys", "/dev"];
+/// Ordinary files below a kernel file system: read by name, never recorded.
+const SHARED_MEMORY: &str = "/dev/shm/";
 const NONDET_HOST_PROBES: &[&str] = &[
     "/etc/machine-id",
     "/var/lib/dbus/machine-id",
@@ -507,6 +509,7 @@ pub fn materialize_read_patch_tracked(
     let mut racy = false;
     for event in vanished {
         // Resolve it like the read it belongs to; only a recorded path matters.
+        racy |= event.abs_path.starts_with(SHARED_MEMORY.as_bytes());
         let mut paths = BTreeMap::new();
         let resolved = process_raw_event(
             &RawTraceEvent {
@@ -902,6 +905,12 @@ fn process_raw_event(
                 resolved.to_string_lossy().into_owned(),
             ));
         }
+        RawTraceKind::Opaque => {
+            return Ok(EventEffect::OutsideRoot(format!(
+                "unseen:{}",
+                String::from_utf8_lossy(&event.abs_path)
+            )));
+        }
         RawTraceKind::Path
         | RawTraceKind::Dir
         | RawTraceKind::WriteCreate
@@ -918,7 +927,7 @@ fn process_raw_event(
     let is_exempt_external = |path: &Path| {
         matches_any_prefix(path, scratch_prefixes)
             || (exempt_home_root && matches_any_prefix(path, home_prefixes))
-            || matches_any_prefix(path, allowed_ro_prefixes)
+            || (matches_any_prefix(path, allowed_ro_prefixes) && !is_shared_memory_file(path))
             || is_immutable_system_tree(path)
             || is_absent_terminfo_probe(path)
     };
@@ -940,7 +949,10 @@ fn process_raw_event(
                 if sense_impurities && is_nondet_host_probe(&cur) {
                     return Ok(EventEffect::NondetProbe(cur.to_string_lossy().into_owned()));
                 }
+                let toward_shared_memory =
+                    !queue.is_empty() && Path::new(SHARED_MEMORY).starts_with(&cur);
                 if is_kernel_pseudo_fs(&cur)
+                    && !toward_shared_memory
                     && !path_is_inside(&cur, canonical_root)
                     && !(sense_impurities && is_nondet_probe_prefix(&cur))
                 {
@@ -1100,7 +1112,8 @@ fn process_raw_event(
             RawTraceKind::WriteMutation
             | RawTraceKind::NetAttempt
             | RawTraceKind::NondetProbe
-            | RawTraceKind::Vanished => {}
+            | RawTraceKind::Vanished
+            | RawTraceKind::Opaque => {}
         }
         return Ok(EventEffect::None);
     }
@@ -1140,6 +1153,13 @@ fn process_raw_event(
         || (exempt_home_root && is_strict_ancestor_of_any(&cur, home_prefixes))
         || is_strict_ancestor_of_any(&cur, allowed_ro_prefixes)
         || is_strict_ancestor_of_any(&cur, tracked_prefixes)
+    {
+        return Ok(EventEffect::None);
+    }
+
+    // Semaphores and buffers the action made and removed are its own.
+    if is_shared_memory_file(&cur)
+        && matches!(std::fs::symlink_metadata(&cur), Err(ref e) if is_absent_io(e))
     {
         return Ok(EventEffect::None);
     }
@@ -1846,6 +1866,7 @@ fn is_kernel_pseudo_fs(path: &Path) -> bool {
     KERNEL_PSEUDO_FS
         .iter()
         .any(|tree| path_is_inside(path, Path::new(tree)))
+        && !is_shared_memory_file(path)
 }
 
 fn is_nondet_host_probe(path: &Path) -> bool {
@@ -1882,6 +1903,11 @@ pub(crate) fn is_immutable_system_tree(path: &Path) -> bool {
     SYSTEM_TREES
         .iter()
         .any(|tree| path_is_inside(path, Path::new(tree)))
+        && !is_shared_memory_file(path)
+}
+
+fn is_shared_memory_file(path: &Path) -> bool {
+    path != Path::new(SHARED_MEMORY) && path.starts_with(SHARED_MEMORY)
 }
 
 fn expand_prefixes(paths: &[&Path]) -> Vec<PathBuf> {
