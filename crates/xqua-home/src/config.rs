@@ -590,8 +590,11 @@ pub struct Config {
     pub mem_per_job: u64,
     /// Per-stream captured output ceiling in bytes.
     pub output_bytes: u64,
-    /// GC disk budget in bytes.
+    /// GC disk budget in bytes. Unless the user set it, `Home::config` sizes
+    /// it from the disk with [`default_gc_budget`].
     pub gc_budget_bytes: u64,
+    /// Where `gc_budget_bytes` comes from.
+    pub gc_budget_source: GcBudgetSource,
     /// Minimum age before an unreachable key may be swept.
     pub gc_grace_secs: u64,
     /// Whether the optional daemon may auto-start.
@@ -704,7 +707,8 @@ impl Default for Config {
             mem_bytes: 8 * GIB,
             mem_per_job: 2 * GIB,
             output_bytes: 64 * 1024 * 1024,
-            gc_budget_bytes: 10 * GIB,
+            gc_budget_bytes: default_gc_budget(None),
+            gc_budget_source: GcBudgetSource::Default,
             gc_grace_secs: 3600,
             daemon_enabled: true,
             daemon_idle_timeout_secs: DEFAULT_DAEMON_IDLE_TIMEOUT_SECS,
@@ -756,6 +760,42 @@ impl Default for Config {
             watch: WatchConfig::default(),
         }
     }
+}
+
+/// The `[gc] budget_bytes` value that releases up to 0.10.1 wrote into every
+/// new `config.toml`. It is their default, not a user's choice.
+const GENERATED_GC_BUDGET: u64 = 10 * GIB;
+
+/// Where the effective `[gc] budget_bytes` comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GcBudgetSource {
+    /// Unset: sized from the disk.
+    Default,
+    /// `config.toml` holds the value older releases generated, which counts as
+    /// unset.
+    GeneratedDefault,
+    /// Any other value in `config.toml`.
+    User,
+}
+
+impl GcBudgetSource {
+    /// The description `xqua doctor` and `xqua store gc --budget` print.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GcBudgetSource::Default => "default, 20% of the disk within 20..120 GiB",
+            GcBudgetSource::GeneratedDefault => {
+                "default, 20% of the disk within 20..120 GiB; the 10737418240 in config.toml \
+                 is the old generated default and is ignored"
+            }
+            GcBudgetSource::User => "config.toml",
+        }
+    }
+}
+
+/// The `[gc] budget_bytes` default: 20% of the disk that holds the home,
+/// between 20 GiB and 120 GiB. An unreadable disk size gets the minimum.
+pub fn default_gc_budget(disk_bytes: Option<u64>) -> u64 {
+    (disk_bytes.unwrap_or(0) / 5).clamp(20 * GIB, 120 * GIB)
 }
 
 impl Config {
@@ -837,8 +877,13 @@ impl Config {
             );
         }
         if let Some(gc) = gc {
-            config.gc_budget_bytes =
-                u64_field(gc, "budget_bytes", defaults.gc_budget_bytes, &mut warnings)?;
+            let bytes = u64_field(gc, "budget_bytes", defaults.gc_budget_bytes, &mut warnings)?;
+            if bytes == GENERATED_GC_BUDGET {
+                config.gc_budget_source = GcBudgetSource::GeneratedDefault;
+            } else if gc.contains_key("budget_bytes") {
+                config.gc_budget_bytes = bytes;
+                config.gc_budget_source = GcBudgetSource::User;
+            }
             config.gc_grace_secs =
                 u64_field(gc, "grace_secs", defaults.gc_grace_secs, &mut warnings)?;
             unknown_keys(gc, &["budget_bytes", "grace_secs"], "gc", &mut warnings);
@@ -1186,6 +1231,12 @@ impl Config {
             toml_edit::Value::from(self.registry_npm.default_url.as_str()).to_string();
         let npm_allowed_hosts = string_array(&self.registry_npm.allowed_hosts);
         let env_allowlist = string_array(&self.test.env_allowlist);
+        let gc_budget_line = if self.gc_budget_source == GcBudgetSource::User {
+            format!("budget_bytes = {}\n", self.gc_budget_bytes)
+        } else {
+            "# budget_bytes is unset: 20% of the disk, at least 20 GiB, at most 120 GiB\n"
+                .to_string()
+        };
         let flake_retries_line = match self.test.flake_retries {
             Some(n) => format!("flake_retries = {n}\n"),
             None => String::new(),
@@ -1205,7 +1256,7 @@ impl Config {
         let watch_section = render_watch_section(&self.watch);
         format!(
             "[jobs]\ncpu = {}\nmem_bytes = {}\nmem_per_job = {}\noutput_bytes = {}\n\n\
-             [gc]\nbudget_bytes = {}\ngrace_secs = {}\n\n\
+             [gc]\n{}grace_secs = {}\n\n\
              [daemon]\nenabled = {}\nidle_timeout_secs = {}\n\n\
              [registry]\noffline = {}\nindex_ttl_secs = {}\nconfig_ttl_secs = {}\n\
              connect_timeout_secs = {}\nread_timeout_secs = {}\nrequest_timeout_secs = {}\n\
@@ -1242,7 +1293,7 @@ impl Config {
             self.mem_bytes,
             self.mem_per_job,
             self.output_bytes,
-            self.gc_budget_bytes,
+            gc_budget_line,
             self.gc_grace_secs,
             self.daemon_enabled,
             self.daemon_idle_timeout_secs,
@@ -2099,12 +2150,64 @@ mod tests {
     }
 
     #[test]
+    fn test_default_gc_budget_scales_with_disk() {
+        for (disk, want) in [
+            (Some(0), 20 * GIB),
+            (Some(50 * GIB), 20 * GIB),
+            (Some(100 * GIB), 20 * GIB),
+            (Some(150 * GIB), 30 * GIB),
+            (Some(600 * GIB), 120 * GIB),
+            (Some(8000 * GIB), 120 * GIB),
+            (Some(u64::MAX), 120 * GIB),
+            (None, 20 * GIB),
+        ] {
+            assert_eq!(default_gc_budget(disk), want, "{disk:?}");
+        }
+    }
+
+    #[test]
+    fn test_gc_budget_user_value_round_trips_and_default_is_not_written() {
+        let rendered = Config::default().render();
+        assert!(!rendered.contains("\nbudget_bytes = 21474836480"));
+        let (unset, warnings) = Config::parse(rendered.as_bytes()).expect("render");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(unset.gc_budget_source, GcBudgetSource::Default);
+        for bytes in [
+            0,
+            512,
+            10_000_000_000,
+            10 * GIB - 1,
+            10 * GIB + 1,
+            500 * GIB,
+        ] {
+            let text = format!("[gc]\nbudget_bytes = {bytes}\n");
+            let (set, _) = Config::parse(text.as_bytes()).expect("parse");
+            assert_eq!(set.gc_budget_source, GcBudgetSource::User);
+            assert_eq!(set.gc_budget_bytes, bytes);
+            assert_eq!(
+                Config::parse(set.render().as_bytes()).expect("render").0,
+                set
+            );
+        }
+    }
+
+    #[test]
     fn test_effective_budgets_capped_by_gc_budget() {
-        let mut cfg = Config::default();
-        assert_eq!(cfg.effective_engine_dir_budget_bytes(), 10 * GIB);
-        assert_eq!(cfg.effective_shared_budget_bytes(), 10 * GIB);
-        assert_eq!(cfg.effective_build_dir_budget_bytes(), 10 * GIB);
-        assert_eq!(cfg.effective_joint_dir_budget_bytes(), 10 * GIB);
+        // A disk large enough for the maximum: each `[build]` budget applies.
+        let mut cfg = Config {
+            gc_budget_bytes: default_gc_budget(Some(2000 * GIB)),
+            ..Config::default()
+        };
+        assert_eq!(cfg.effective_engine_dir_budget_bytes(), 50 * GIB);
+        assert_eq!(cfg.effective_shared_budget_bytes(), 30 * GIB);
+        assert_eq!(cfg.effective_build_dir_budget_bytes(), 100 * GIB);
+        assert_eq!(cfg.effective_joint_dir_budget_bytes(), 120 * GIB);
+        // Disk size unknown: the minimum caps all four.
+        let unknown = Config::default();
+        assert_eq!(unknown.effective_engine_dir_budget_bytes(), 20 * GIB);
+        assert_eq!(unknown.effective_shared_budget_bytes(), 20 * GIB);
+        assert_eq!(unknown.effective_build_dir_budget_bytes(), 20 * GIB);
+        assert_eq!(unknown.effective_joint_dir_budget_bytes(), 20 * GIB);
 
         let (small_gc, _) = Config::parse(b"[gc]\nbudget_bytes = 512\n").expect("parse");
         assert_eq!(small_gc.effective_engine_dir_budget_bytes(), 512);

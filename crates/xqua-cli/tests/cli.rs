@@ -246,6 +246,32 @@ fn test_cli_retained_root_blocks_gc() {
     );
 }
 
+/// `doctor` shows the effective gc limit and where it came from.
+#[test]
+fn test_cli_doctor_reports_gc_budget_source() {
+    let home = home("doctor-gc-budget");
+    std::fs::create_dir_all(&home).expect("create home");
+    for (bytes, limit, source) in [
+        (10_737_418_240_u64, None, "old generated default"),
+        (10_000_000_000, Some("10000000000 bytes"), "config.toml"),
+    ] {
+        let text = format!("[gc]\nbudget_bytes = {bytes}\n");
+        std::fs::write(home.join("config.toml"), text).expect("write config");
+        let value = json(&run(&home, &["doctor", "--json"]));
+        let checks = value["data"]["checks"].as_array().expect("checks");
+        let detail = checks
+            .iter()
+            .find(|check| check["name"] == "gc_budget")
+            .and_then(|check| check["detail"].as_str())
+            .expect("gc_budget check");
+        assert!(detail.contains(source), "{detail}");
+        match limit {
+            Some(limit) => assert!(detail.starts_with(limit), "{detail}"),
+            None => assert!(!detail.starts_with("10737418240 "), "{detail}"),
+        }
+    }
+}
+
 #[test]
 fn test_cli_doctor_honesty() {
     let home = home("doctor");

@@ -3,7 +3,10 @@
 //! trusted only when the tuple matches and both times are below `hashed_at`
 //! minus 1 s, where `hashed_at` is the mtime of a sentinel rewritten at run
 //! start on the same device (git's index rule). A path on a device without a
-//! sentinel is never cached. A gate run neither reads nor writes it.
+//! sentinel is never stored: a file there is remembered in memory for this run
+//! only, when its filesystem is local and both its times are more than 3 s
+//! older than the run. A gate run neither reads
+//! nor writes any of it.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,11 +18,16 @@ use std::{
 use serde::{Deserialize, Serialize};
 use xqua_build::WarmFileHasher;
 use xqua_cas::hash::{DOMAIN_BLOB, hash_stream, hex_encode};
+use xqua_os::FsKind;
 
 use crate::{
     clock::{self, MARGIN_NS, Sentinel, Stat, stat},
     keys::{self, ABSENT, DIR_TREE},
 };
+
+/// The margin of the in-memory rule: above the 2 s write-time tick of FAT and
+/// exFAT.
+const FOREIGN_MARGIN_NS: i128 = 3 * MARGIN_NS;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Entry {
@@ -56,6 +64,12 @@ const LINK_CAP: LinkCap = LinkCap {
 pub(crate) struct StatCache {
     path: PathBuf,
     entries: BTreeMap<String, Entry>,
+    /// Files hashed this run on devices without a sentinel. Never saved.
+    foreign: BTreeMap<String, Hashed>,
+    /// Whether each device seen without a sentinel is a local filesystem: a
+    /// file server's clock says nothing about this run's start.
+    local: BTreeMap<u64, bool>,
+    fs_kind: fn(&Path) -> io::Result<FsKind>,
     sentinels: Vec<Sentinel>,
     bypass: bool,
     dirty: bool,
@@ -83,6 +97,9 @@ impl StatCache {
         StatCache {
             path: path.to_path_buf(),
             entries,
+            foreign: BTreeMap::new(),
+            local: BTreeMap::new(),
+            fs_kind: resolved_fs_kind,
             sentinels,
             bypass,
             dirty: false,
@@ -134,6 +151,26 @@ impl StatCache {
         self.sentinels.iter().find(|s| s.dev == dev)
     }
 
+    /// Whether `path` is on a local device without a sentinel and both its
+    /// times are more than the foreign margin older than this run.
+    fn foreign_and_old(&mut self, path: &Path, stat: &Stat) -> bool {
+        let old = self.sentinel(stat.dev).is_none()
+            && self
+                .sentinels
+                .iter()
+                .map(|s| s.mtime_ns)
+                .min()
+                .is_some_and(|start| {
+                    stat.mtime_ns < start - FOREIGN_MARGIN_NS
+                        && stat.ctime_ns < start - FOREIGN_MARGIN_NS
+                });
+        let fs_kind = self.fs_kind;
+        old && *self
+            .local
+            .entry(stat.dev)
+            .or_insert_with(|| fs_kind(path).is_ok_and(|kind| kind == FsKind::Local))
+    }
+
     /// The blob id of a file, `None` when absent or a directory. Hashes, then
     /// stats. An error names the path. A FIFO, socket, or device is never
     /// opened: its `blob` is its type.
@@ -165,6 +202,12 @@ impl StatCache {
                 stat: before,
             }));
         }
+        if !self.bypass
+            && let Some(hashed) = self.foreign.get(&name)
+            && hashed.stat == before
+        {
+            return Ok(Some(hashed.clone()));
+        }
         if let Some(kind) = special_kind(path)? {
             self.forget(path);
             return Ok(Some(Hashed {
@@ -192,6 +235,15 @@ impl StatCache {
         };
         self.hashed += 1;
         let after = stat(path)?.unwrap_or(before);
+        if before == after && !self.bypass && self.foreign_and_old(path, &after) {
+            self.foreign.insert(
+                name.clone(),
+                Hashed {
+                    blob: blob.clone(),
+                    stat: after,
+                },
+            );
+        }
         self.record_file(path, name, after, &blob);
         Ok(Some(Hashed { blob, stat: after }))
     }
@@ -572,6 +624,12 @@ fn relative(path: &Path, root: &Path) -> String {
         .replace('\\', "/")
 }
 
+/// The filesystem kind behind `path`, following symlinks as `stat` does.
+fn resolved_fs_kind(path: &Path) -> io::Result<FsKind> {
+    let path = xqua_os::simplify_windows_verbatim(std::fs::canonicalize(path)?);
+    xqua_os::fs_kind(&path)
+}
+
 fn dir_cache_key(path: &Path) -> String {
     format!("dir\0{}", path.to_string_lossy())
 }
@@ -626,6 +684,51 @@ mod tests {
         let mut cache = StatCache::load(&dir.join("other"), vec![foreign], false);
         cache.file(&file).unwrap();
         assert!(cache.entries.is_empty());
+    }
+
+    /// An old file on a device without a sentinel is hashed once per run, and
+    /// nothing about it reaches the next run.
+    #[test]
+    fn test_statcache_foreign_device_hashes_once_per_run() {
+        let dir = scratch("foreign");
+        let file = dir.join("a.lib");
+        std::fs::write(&file, b"one").unwrap();
+        let clock = touch(&dir.join("clock")).unwrap();
+        let foreign = |offset| Sentinel {
+            dev: clock.dev.wrapping_add(1),
+            mtime_ns: clock.mtime_ns + offset,
+        };
+        let cache_path = dir.join("statcache");
+        let hashes_on = |sentinel, bypass, fs_kind| {
+            let mut cache = StatCache::load(&cache_path, vec![sentinel], bypass);
+            cache.fs_kind = fs_kind;
+            let first = cache.file(&file).unwrap().unwrap().blob;
+            assert_eq!(cache.file(&file).unwrap().unwrap().blob, first);
+            cache.save().unwrap();
+            cache.hashed
+        };
+        let hashes = |sentinel, bypass| hashes_on(sentinel, bypass, resolved_fs_kind);
+        assert_eq!(hashes(foreign(5 * MARGIN_NS), false), 1);
+        assert_eq!(hashes(foreign(5 * MARGIN_NS), false), 1, "not persisted");
+        assert!(!cache_path.exists());
+        assert_eq!(hashes(foreign(0), false), 2, "written during the run");
+        // One FAT tick plus the common margin is still too young.
+        assert_eq!(hashes(foreign(5 * MARGIN_NS / 2), false), 2, "FAT tick");
+        for fs_kind in [
+            (|_| Ok(FsKind::Network)) as fn(&Path) -> io::Result<FsKind>,
+            |_| Err(io::Error::other("unknown")),
+        ] {
+            let later = foreign(5 * MARGIN_NS);
+            assert_eq!(hashes_on(later, false, fs_kind), 2, "not known to be local");
+        }
+        assert_eq!(hashes(foreign(5 * MARGIN_NS), true), 2, "a gate rehashes");
+
+        let mut cache = StatCache::load(&cache_path, vec![foreign(5 * MARGIN_NS)], false);
+        let first = cache.file(&file).unwrap().unwrap().blob;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&file, b"two").unwrap();
+        assert_ne!(cache.file(&file).unwrap().unwrap().blob, first);
+        assert_eq!(cache.hashed, 2, "a change is seen in the same run");
     }
 
     #[test]

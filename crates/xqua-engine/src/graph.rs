@@ -2301,7 +2301,10 @@ fn calculate(graph: &UnitGraph, map: &mut BTreeMap<usize, Lto>, id: usize, paren
 
 /// `-C metadata` and `-C extra-filename`: 16 hex each over the unit's
 /// package, target, compile kind, effective triple, mode, resolved profile,
-/// features, toolchain, and its dependencies' metadata. Refuses a collision
+/// features, toolchain, and its dependencies' metadata, plus the crate types
+/// of a dependency lib that emits other ones than its manifest declares (a
+/// `cdylib` is built for a root only): the same lib as a root is another
+/// artifact. Refuses a collision
 /// between distinct identities.
 fn metadata(graph: &mut UnitGraph, toolchain_id: &str, target_triple: &str) -> Result<()> {
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
@@ -2328,11 +2331,16 @@ fn metadata(graph: &mut UnitGraph, toolchain_id: &str, target_triple: &str) -> R
             .map(|dep| graph.units[dep.unit].metadata.as_str())
             .collect();
         dep_meta.sort();
-        let profile = format!("{:?}", key.profile);
+        let profile = format!("{:?}", key.profile.identity());
         let features = key.features.join(",");
         let version = pkg.manifest.version.to_string();
         let deps = dep_meta.join(",");
-        let base_fields: [&[u8]; 11] = [
+        let narrowed = pkg.manifest.lib.as_ref().and_then(|lib| {
+            let own = key.target == Target::Lib && !graph.units[id].root && !pkg.is_proc_macro();
+            let types = graph.effective_crate_types(id);
+            (own && types != lib.crate_types).then(|| keys::canon(&types))
+        });
+        let mut fields: Vec<&[u8]> = vec![
             pkg.manifest.name.as_bytes(),
             version.as_bytes(),
             pkg.source_text.as_bytes(),
@@ -2345,20 +2353,23 @@ fn metadata(graph: &mut UnitGraph, toolchain_id: &str, target_triple: &str) -> R
             toolchain_id.as_bytes(),
             deps.as_bytes(),
         ];
+        if let Some(types) = &narrowed {
+            fields.push(b"crate-types");
+            fields.push(types);
+        }
         let (meta, extra) = if key.crate_type_override.is_none() && key.extra_rustc_args.is_empty()
         {
             (
-                hex_trunc(&hash("xqua/rustc-meta/v1", &base_fields), 8),
-                hex_trunc(&hash("xqua/rustc-extra/v1", &base_fields), 8),
+                hex_trunc(&hash("xqua/rustc-meta/v1", &fields), 8),
+                hex_trunc(&hash("xqua/rustc-extra/v1", &fields), 8),
             )
         } else {
             let override_bytes = keys::canon(&(&key.crate_type_override, &key.extra_rustc_args));
-            let mut extended: Vec<&[u8]> = base_fields.to_vec();
-            extended.push(b"rustc-override");
-            extended.push(&override_bytes);
+            fields.push(b"rustc-override");
+            fields.push(&override_bytes);
             (
-                hex_trunc(&hash("xqua/rustc-meta/v1", &extended), 8),
-                hex_trunc(&hash("xqua/rustc-extra/v1", &extended), 8),
+                hex_trunc(&hash("xqua/rustc-meta/v1", &fields), 8),
+                hex_trunc(&hash("xqua/rustc-extra/v1", &fields), 8),
             )
         };
         check_collision(&mut seen, &meta, id)?;
@@ -2624,6 +2635,39 @@ mod tests {
         check_collision(&mut seen, "0123456789abcdef", 1).unwrap();
         let error = check_collision(&mut seen, "0123456789abcdef", 2).unwrap_err();
         assert_eq!(error.code, "engine.metadata_collision");
+    }
+
+    #[test]
+    fn test_metadata_shared_between_build_and_test_profiles() {
+        let kit = kit("metadata-test-profile");
+        let shared_meta = |profiles: &Profiles, name: ProfileName, mode: Mode| {
+            let (graph, _) = testkit::graph(kit.load(), &["app"], profiles, name, mode).unwrap();
+            let metas: BTreeSet<String> = units_of(&graph, "shared", Target::Lib)
+                .into_iter()
+                .chain(units_of(&graph, "hostonly", Target::Run))
+                .map(|u| graph.units[u].metadata.clone())
+                .collect();
+            assert!(metas.len() >= 2, "{metas:?}");
+            metas
+        };
+        use ProfileName::{Bench, Dev, Release, Test};
+        let plain = Profiles::default();
+        let dev = shared_meta(&plain, Dev, Mode::Build);
+        let release = shared_meta(&plain, Release, Mode::Build);
+        assert_eq!(dev, shared_meta(&plain, Test, Mode::Test));
+        assert_eq!(release, shared_meta(&plain, Bench, Mode::Test));
+        assert_ne!(dev, release);
+        // Any setting of its own splits the test profile again.
+        let mut own = Profiles::default();
+        own.test.opt_level = Some("1".into());
+        assert_ne!(dev, shared_meta(&own, Test, Mode::Test));
+        // LTO flags depend on the root kind, so the names stay apart.
+        let mut fat = Profiles::default();
+        fat.release.lto = Some(xqua_eco_rust::build_manifest::Lto::Fat);
+        assert_ne!(
+            shared_meta(&fat, Release, Mode::Build),
+            shared_meta(&fat, Bench, Mode::Test)
+        );
     }
 
     #[test]

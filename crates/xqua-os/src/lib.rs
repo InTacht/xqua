@@ -119,6 +119,11 @@ pub fn free_bytes(path: &Path) -> io::Result<Option<u64>> {
     crate::sys::free_bytes(path)
 }
 
+/// Total size in bytes of the filesystem holding `path`.
+pub fn total_bytes(path: &Path) -> io::Result<u64> {
+    crate::sys::total_bytes(path)
+}
+
 /// Classify the real filesystem holding `path`.
 pub fn fs_kind(path: &Path) -> io::Result<FsKind> {
     crate::sys::fs_kind_real(path)

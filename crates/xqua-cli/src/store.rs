@@ -375,6 +375,7 @@ fn gc(
     });
     if budget {
         data["budget_bytes"] = json!(config.gc_budget_bytes);
+        data["budget_source"] = json!(config.gc_budget_source.as_str());
         data["within_budget"] = json!(report.bytes <= config.gc_budget_bytes);
     }
     let human = format!(

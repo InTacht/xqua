@@ -520,6 +520,8 @@ fn prove_fuzz_shrink_cas_corpus_gc_and_promote() {
         // itself) must return promptly instead of deadlocking `ev_rx`.
         let looped = ws.join("app/tests/looped");
         std::os::unix::fs::symlink("looped", &looped).expect("create looped symlink");
+        // The edit makes `test` compile the lib instead of reusing `build`'s.
+        write_file(&ws.join("app/src/lib.rs"), "pub fn ok() -> u8 { 2 }\n");
         let err_test = xqua(&home, &ws, &["test", "--json"]);
         assert!(
             !err_test.status.success(),

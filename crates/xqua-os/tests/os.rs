@@ -1100,6 +1100,9 @@ fn test_free_bytes_and_touch_mtime() {
         .expect("free_bytes on dir")
         .expect("free_bytes measured on host");
     assert!(dir_free > 0, "expected positive free bytes");
+    let total = xqua_os::total_bytes(&dir).expect("total_bytes on dir");
+    assert!(total >= dir_free, "{total} < {dir_free}");
+    assert!(xqua_os::total_bytes(&dir.join("absent")).is_err());
 
     let clock = dir.join("clock");
     xqua_os::touch_mtime(&clock).expect("initial touch");
