@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 ### Fixed
 
 - `xqua-engine`: `xqua test` now hands test slots to waiting suites in arrival order. Before, a worker that finished a suite could take the free slot again before a waiting suite woke, so a long suite could wait until the queue was almost empty and then run alone at the end.
+- `xqua-engine` (#163): build scripts now get `RUSTFMT` set to the resolved toolchain's own `rustfmt` when that component is installed. They used to find the rustup proxy in `~/.cargo/bin` on `PATH`, which the sandbox denies, so `bindgen` wrote unformatted bindings and the `aarch64-apple-ios` link of `quickjs-jit-sys` failed. A caller's own `RUSTFMT` is still not forwarded; an `[env]` entry in `.cargo/config.toml` still wins. The value is keyed as `<TOOLCHAIN>/bin/rustfmt`, so it holds no machine path, and every build script runs once more after the upgrade, which also replaces output cached without formatting.
 
 ## [0.10.1] - 2026-12-22
 

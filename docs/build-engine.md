@@ -81,6 +81,7 @@ For unsupported target kinds, flags, or projects requiring stock Cargo, `xqua bu
   - `rustc_pre` folds toolchain ID, target, emit, normalized argv, normalized env, `scope` (`checkout_id` or `"portable/v1"`), dependency closure digests, script digests, linker ID (`xqua/linker/v1`), crate root, and raw vendor dir; `rustc_key` adds the tokenized `dep-info` manifest and `option_env!` values.
   - `bs_pre` folds script binary digest, normalized script env, scope, and vendor dir; `bs_key` adds `rerun-if-changed` and `rerun-if-env-changed` values. Dependent units fold only `xqua/script-out/v1` (directives + `OUT_DIR` tree), cutting off downstream rebuilds when a script produces identical outputs.
   - Paths are tokenized (`<ENGINE>`, `<VENDOR>`, `<WS>`, `<TOOLCHAIN>`, `<SYSROOT>`); `--color`, `--diagnostic-width`, `NUM_JOBS`, and jobserver paths never enter a key.
+  - Build scripts get `RUSTC`, `RUSTDOC`, and, when the component is installed, `RUSTFMT` from the resolved toolchain (keyed as `<TOOLCHAIN>/bin/...`). A caller's `RUSTFMT` is not forwarded; an `[env]` entry wins. A bare `rustc`, `cargo`, or `rustfmt` looked up on `PATH` can still find a rustup proxy in the cargo home, which the sandbox denies.
   - **Environment isolation**: In dev runs, units inherit `base_env` (forwarding caller `RUSTC_*`/`SOURCE_DATE_EPOCH` into `rustc_pre`). In gate runs (`xqua run --gate`), zero caller environment is forwarded (`test_gate_engine_fixed_env`).
 
 ### Capacity Grants, Jobserver, and Scheduling

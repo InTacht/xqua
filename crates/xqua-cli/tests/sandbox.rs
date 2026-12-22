@@ -501,6 +501,110 @@ fn test_build_script_cannot_write_outside_out_dir() {
     assert!(!leak.exists(), "leak file");
 }
 
+/// A single package whose build script is `build_rs`, under
+/// `sandbox = "require"`, with an adopted toolchain.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn script_package(dir: &Path, build_rs: &str) -> (PathBuf, PathBuf) {
+    let home = dir.join("home");
+    fs::create_dir_all(&home).expect("home");
+    fs::write(
+        home.join("config.toml"),
+        "[jobs]\ncpu = 2\nmem_bytes = 1073741824\nmem_per_job = 268435456\n\n\
+         [gc]\nbudget_bytes = 10737418240\ngrace_secs = 0\n\n[daemon]\nenabled = false\n\
+         [build]\nsandbox = \"require\"\n",
+    )
+    .expect("config");
+    let ws = dir.join("ws");
+    fs::create_dir_all(ws.join("src")).expect("src");
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"scripted\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("manifest");
+    fs::write(ws.join("src/lib.rs"), "pub fn scripted() {}\n").expect("lib");
+    fs::write(ws.join("build.rs"), build_rs).expect("build.rs");
+    fs::write(
+        ws.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"scripted\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("Cargo.lock");
+    adopt_toolchain(&home, &ws);
+    (home, ws)
+}
+
+/// A build script formats code the way `bindgen` does: `RUSTFMT` first, then
+/// `rustfmt` on `PATH`. The rustup proxy on `PATH` lives in the cargo home,
+/// which stays closed, so `RUSTFMT` has to name the toolchain's own binary.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_build_script_runs_toolchain_rustfmt_while_cargo_home_and_ssh_stay_denied() {
+    let dir = unique("script-rustfmt");
+    let _ = fs::remove_dir_all(&dir);
+    let user_home = dir.join("user-home");
+    let secrets = [
+        user_home.join(".ssh/id_ed25519"),
+        user_home.join(".cargo/credentials.toml"),
+    ];
+    for secret in &secrets {
+        fs::create_dir_all(secret.parent().unwrap()).expect("secret dir");
+        fs::write(secret, "secret\n").expect("secret");
+    }
+    let proxy = user_home.join(".cargo/bin/rustfmt");
+    fs::create_dir_all(proxy.parent().unwrap()).expect("proxy dir");
+    fs::copy("/bin/sh", &proxy).expect("proxy");
+    let build_rs = format!(
+        r##"use std::io::Write;
+use std::process::{{Command, Stdio}};
+fn main() {{
+    let proxy = Command::new({proxy:?}).args(["-c", "exit 0"]).status();
+    assert!(proxy.is_err(), "the cargo home proxy must stay denied: {{proxy:?}}");
+    for secret in {secrets:?} {{
+        let read = std::fs::read(secret);
+        assert!(read.is_err(), "{{secret}} must stay unreadable");
+    }}
+    let rustfmt = std::env::var("RUSTFMT").unwrap_or_else(|_| {proxy:?}.to_string());
+    let mut child = Command::new(&rustfmt)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run {{rustfmt}}: {{e}}"));
+    child.stdin.take().unwrap().write_all(b"# [ link_name = \"x\" ] fn  f( ) {{ }}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{{rustfmt}}: {{out:?}}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.starts_with("#[link_name = \"x\"]\nfn f() {{}}"), "{{text}}");
+}}
+"##,
+        proxy = proxy.to_str().unwrap(),
+        secrets = secrets.each_ref().map(|p| p.to_str().unwrap()),
+    );
+    let (home, ws) = script_package(&dir, &build_rs);
+    // rustfmt searches upward for its config and must stop inside the package.
+    fs::write(ws.join("rustfmt.toml"), "").expect("rustfmt.toml");
+    // The rustup home must stay reachable once `HOME` moves.
+    let rustup_home = std::env::var("RUSTUP_HOME")
+        .unwrap_or_else(|_| format!("{}/.rustup", std::env::var("HOME").expect("HOME")));
+    let built = command(&home, &ws)
+        .args(["build", "--json"])
+        .env("HOME", &user_home)
+        .env("RUSTUP_HOME", rustup_home)
+        .env("CARGO_HOME", user_home.join(".cargo"))
+        .env("RUSTFMT", &proxy)
+        .output()
+        .expect("run xqua");
+    assert!(
+        built.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&built.stdout),
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let body = json_stdout(&built);
+    assert_enforced_sandbox(
+        body["data"]["receipt"]["sandbox"].as_str().unwrap_or(""),
+        &body,
+    );
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn rustup_tool_exists(toolchain: &str, tool: &str) -> bool {
     let Ok(output) = Command::new("rustup")
