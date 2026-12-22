@@ -410,15 +410,26 @@ jobs:
           } catch {
             Write-Host "Defender exclusion skipped: $($_.Exception.Message)"
           }
+      - name: Hide the unused ATL/MFC libraries
+        # `cc` adds the ATL/MFC library directory to every native link search
+        # path when it exists. xqua uses neither, and xqua up to 0.10.1 hashes
+        # that directory again for every dependent unit (16 to 51 s per step).
+        # ceiling: xqua 0.10.1, revisit: remove after the next release.
+        if: needs.changes.outputs.rust == 'true' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-ChildItem "$env:ProgramFiles\Microsoft Visual Studio\2022\*\VC\Tools\MSVC\*\atlmfc" -Directory -ErrorAction SilentlyContinue |
+            ForEach-Object { Rename-Item $_.FullName "atlmfc.unused"; Write-Host "hid $($_.FullName)" }
       - name: Restore xqua home cache
         id: home-cache
         if: needs.changes.outputs.rust == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.workspace }}/.xqua-ci
-          key: xqua-ci-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            xqua-ci-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-
+          # A cache from another xqua version or another Cargo.lock has no unit
+          # this run can reuse: both are part of every shared unit key. So there
+          # are no restore-keys, which would only restore and re-save dead units.
+          key: xqua-ci-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-xqua.outputs.version }}-${{ env.RUST_STABLE }}-${{ env.RUST_ENGINE }}-${{ hashFiles('Cargo.lock') }}
       - name: Prepare isolated xqua home
         if: needs.changes.outputs.rust == 'true'
         shell: bash
@@ -441,7 +452,8 @@ jobs:
       - name: Build the CLI
         if: needs.changes.outputs.rust == 'true'
         shell: bash
-        run: xqua build -p xqua-cli
+        # The test profile, so the test steps reuse these units.
+        run: xqua build --profile test -p xqua-cli
       - name: Test simulation and portable engine crates
         if: needs.changes.outputs.rust == 'true'
         shell: bash
@@ -455,7 +467,9 @@ jobs:
       - name: Simulation smoke
         if: needs.changes.outputs.rust == 'true'
         shell: bash
-        run: xqua exec -p xqua-cli --bin xqua -- sim --suite all
+        # The binary the build step made: `xqua exec` would compile it again with
+        # the dev profile.
+        run: target/debug/xqua sim --suite all
       - name: Prune transient CI state before cache save
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.home-cache.outputs.cache-hit != 'true'
         shell: bash
