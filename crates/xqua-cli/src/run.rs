@@ -1128,12 +1128,13 @@ impl ExecGateRun {
 }
 
 /// Run the binary a gate build just produced as the gate's own command: from
-/// the worktree root, with the fixed gate environment and the gate's sandbox and
-/// network settings. It is never looked up in, stored to, or attached through the
+/// the worktree root, with `default_env` (as a plain gate) and the gate's sandbox
+/// and network settings. It is never looked up in, stored to, or attached through the
 /// action cache.
 ///
-/// `ceiling: the binary is bound by hashing it before and after the run, revisit:
-/// execution from a sealed descriptor`.
+/// `ceiling: the binary is bound by comparing its digest, device, inode, and
+/// change time before and after the run, revisit: execution from a sealed
+/// descriptor`.
 #[allow(clippy::too_many_arguments)]
 fn run_gate_binary(
     home: &Home,
@@ -1160,8 +1161,18 @@ fn run_gate_binary(
                 "the gate build reported no digest for its binary",
             )
         })?;
+    // The digest alone misses a binary swapped and restored during the run; a
+    // restore cannot bring back the inode's change time.
+    let identity = || -> Result<Option<(u64, u64, i128)>> {
+        Ok(xqua_os::file_stat(&bin.path)
+            .map_err(|e| Error::from_io("gate.binary_stat", e))?
+            .map(|stat| (stat.dev, stat.ino, stat.ctime_ns)))
+    };
+    let built = identity()?;
     let check_binary = || -> Result<()> {
-        if xqua_build::hash_regular_file_blob(&bin.path)?.as_ref() == Some(&binary_blob) {
+        if xqua_build::hash_regular_file_blob(&bin.path)?.as_ref() == Some(&binary_blob)
+            && identity()? == built
+        {
             return Ok(());
         }
         Err(Error::usage(
@@ -1177,31 +1188,6 @@ fn run_gate_binary(
     // Like any gate action, the command may not start another engine run.
     let mut env = default_env(&BTreeMap::new());
     xqua_os::env_upsert(&mut env, xqua_build::IN_ACTION_ENV, "1".to_string());
-    let started_at = host.clock.wall_ms();
-    let ran = crate::exec::run_bin(
-        home,
-        host,
-        done,
-        bin,
-        crate::exec::BinRun {
-            args: &exec.args,
-            cwd: done.root.clone(),
-            env: env.clone(),
-            sandbox: gate.spec.sandbox,
-            network: gate.spec.network,
-            stdio: xqua_build::EphemeralStdio::PipedNullStdin,
-            sink: if json {
-                Box::new(crate::build::EnvelopeSink)
-            } else {
-                Box::new(CliSink)
-            },
-        },
-    )?;
-    let ended_at = host.clock.wall_ms();
-    check_binary()?;
-
-    let home = &home.renew_lock_deadline(host.clock.mono_ns());
-    let cas = Cas::new(home, host);
     let host_label = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
     let mut argv = vec![bin.path.to_string_lossy().into_owned()];
     argv.extend(exec.args.iter().cloned());
@@ -1214,7 +1200,7 @@ fn run_gate_binary(
                 .to_string_lossy()
                 .replace('\\', "/"),
             tool_path: bin.path.clone(),
-            file_hash: String::new(),
+            file_hash: binary_blob.clone(),
             version_hash: String::new(),
         },
         argv,
@@ -1225,10 +1211,41 @@ fn run_gate_binary(
         target: host_label.clone(),
         outputs: Vec::new(),
     };
+    // Keyed like a plain gate action, with the binary's digest as the tool hash.
+    // Only `TMPDIR` and the `CARGO_*` names `run_bin` derives from the binary
+    // are left out.
+    let action_key =
+        Scheduler::new(home, host, Budget::from_config(&home.config(host)?)).key(&spec)?;
+    let started_at = host.clock.wall_ms();
+    let ran = crate::exec::run_bin(
+        home,
+        host,
+        done,
+        bin,
+        crate::exec::BinRun {
+            args: &exec.args,
+            cwd: done.root.clone(),
+            env: spec.env.clone(),
+            sandbox: gate.spec.sandbox,
+            network: gate.spec.network,
+            stdio: xqua_build::EphemeralStdio::PipedNullStdin,
+            sink: if json {
+                Box::new(crate::build::EnvelopeSink)
+            } else {
+                Box::new(CliSink)
+            },
+            kill_leftovers: true,
+        },
+    )?;
+    let ended_at = host.clock.wall_ms();
+    check_binary()?;
+
+    let home = &home.renew_lock_deadline(host.clock.mono_ns());
+    let cas = Cas::new(home, host);
     let record = xqua_build::ResultRecord {
-        key: format!("exec-{binary_blob}"),
-        platform_key: String::new(),
-        task_key: String::new(),
+        key: format!("exec-{}", action_key.key),
+        platform_key: action_key.platform_key,
+        task_key: action_key.task_key,
         tool: spec.tool.clone(),
         argv: spec.argv.clone(),
         cwd: ".".to_string(),

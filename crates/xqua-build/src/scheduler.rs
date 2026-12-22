@@ -350,6 +350,7 @@ pub struct Scheduler<'a> {
     budget: Budget,
     supervisor: Option<PathBuf>,
     remote: Option<Arc<dyn RemoteActionStore>>,
+    kill_leftovers: bool,
 }
 
 impl<'a> Scheduler<'a> {
@@ -361,6 +362,7 @@ impl<'a> Scheduler<'a> {
             budget,
             supervisor: None,
             remote: None,
+            kill_leftovers: false,
         }
     }
 
@@ -371,6 +373,17 @@ impl<'a> Scheduler<'a> {
     /// without a supervisor spawns the command directly.
     pub fn with_supervisor(mut self, exe: PathBuf) -> Self {
         self.supervisor = Some(exe);
+        self
+    }
+
+    /// Kill what a piped child left running in its process group (its Job Object
+    /// on Windows) as soon as the child itself exits. Foreground children share
+    /// the caller's group and are never affected.
+    ///
+    /// `ceiling: on Unix a descendant that moved to another process group
+    /// (setsid, setpgid) survives, revisit: cgroup or subreaper containment`.
+    pub fn with_leftovers_killed(mut self) -> Self {
+        self.kill_leftovers = true;
         self
     }
 
@@ -1422,7 +1435,7 @@ impl<'a> Scheduler<'a> {
         // left descendants alive; never let them outlive a cancelled result.
         // Terminate the whole tree (Job Object on Windows) and drop `tree`
         // before joining pipe readers so inherited grandchild pipes close.
-        if killed.load(Ordering::SeqCst) {
+        if killed.load(Ordering::SeqCst) || self.kill_leftovers {
             if !foreground {
                 let _ = tree.kill();
             }

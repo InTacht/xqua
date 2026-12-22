@@ -307,6 +307,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
             network: args.network,
             stdio,
             sink: Box::new(NullSink),
+            kill_leftovers: false,
         },
     )?;
     let exit = outcome.outcome.exit_code();
@@ -368,6 +369,8 @@ pub(crate) struct BinRun<'a> {
     pub(crate) stdio: EphemeralStdio,
     /// Live output consumer.
     pub(crate) sink: Box<dyn Sink>,
+    /// Kill background children once the binary exits.
+    pub(crate) kill_leftovers: bool,
 }
 
 /// Phase 2: run the built binary lock-free and uncached.
@@ -440,6 +443,9 @@ pub(crate) fn run_bin(
     let mut scheduler = Scheduler::new(home, host, Budget::from_config(&config));
     if let Ok(exe) = std::env::current_exe() {
         scheduler = scheduler.with_supervisor(exe);
+    }
+    if run.kill_leftovers {
+        scheduler = scheduler.with_leftovers_killed();
     }
     let outcome = scheduler.run_ephemeral(EphemeralRequest {
         program: bin.path.clone(),

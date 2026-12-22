@@ -133,7 +133,11 @@ fn test_exec_non_linux_reports_platform_unsupported() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux_native {
-    use std::{io::Write, process::Stdio, time::Duration};
+    use std::{
+        io::Write,
+        process::Stdio,
+        time::{Duration, Instant},
+    };
 
     use super::*;
 
@@ -620,6 +624,27 @@ fn main() {
             std::fs::remove_file(&exe).unwrap();
             std::fs::write(&exe, "not the binary that was built\n").unwrap();
         }
+        "swap-restore" => {
+            let exe = std::env::current_exe().unwrap();
+            let kept = exe.with_extension("kept");
+            std::fs::rename(&exe, &kept).unwrap();
+            std::fs::write(&exe, "not the binary that was built\n").unwrap();
+            std::fs::rename(&kept, &exe).unwrap();
+        }
+        "background" => {
+            let null = std::process::Stdio::null;
+            std::process::Command::new("/bin/sh")
+                .args(["-c", "sleep 2; echo late > \"$0\"", arg(1)])
+                .stdin(null())
+                .stdout(null())
+                .stderr(null())
+                .spawn()
+                .unwrap();
+        }
+        "sleep" => {
+            std::fs::write(arg(1), std::process::id().to_string()).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(120));
+        }
         other => panic!("unknown mode {other}"),
     }
 }
@@ -663,6 +688,16 @@ fn main() {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A plain gate resolves `xqua` on PATH: put the binary under test first so
+    /// no installed release answers for it.
+    fn gate_path() -> String {
+        format!(
+            "{}:{}",
+            Path::new(BIN).parent().unwrap().display(),
+            std::env::var("PATH").unwrap_or_default()
+        )
     }
 
     impl ExecGateFx {
@@ -743,13 +778,17 @@ fn main() {
         /// Declare gate `name` with `extra` TOML lines, run it, and return the
         /// process output.
         fn gate(&self, name: &str, argv: &[&str], extra: &str) -> Output {
+            self.declare(name, argv, extra);
+            self.rerun(name, argv)
+        }
+
+        fn declare(&self, name: &str, argv: &[&str], extra: &str) {
             let mut toml = fs::read_to_string(&self.ws_toml).expect("toml");
             toml.push_str(&format!(
                 "\n[[gates.checks]]\nname = \"{name}\"\nargv = {}\n{extra}",
                 serde_json::to_string(argv).unwrap()
             ));
             write_file(&self.ws_toml, &toml);
-            self.rerun(name, argv)
         }
 
         fn gate_ok(&self, name: &str, argv: &[&str], extra: &str) -> Value {
@@ -764,20 +803,16 @@ fn main() {
         }
 
         fn rerun(&self, name: &str, argv: &[&str]) -> Output {
-            // A plain gate resolves `xqua` on PATH: put the binary under test
-            // first so no installed release answers for it.
-            let path = format!(
-                "{}:{}",
-                Path::new(BIN).parent().unwrap().display(),
-                std::env::var("PATH").unwrap_or_default()
-            );
-            command(&self.home, &self.worktree)
-                .args(["run", "--gate", name, "--in", &self.session, "--json", "--"])
+            self.gate_command(name, argv).output().expect("run gate")
+        }
+
+        fn gate_command(&self, name: &str, argv: &[&str]) -> Command {
+            let mut cmd = command(&self.home, &self.worktree);
+            cmd.args(["run", "--gate", name, "--in", &self.session, "--json", "--"])
                 .args(argv)
-                .env("PATH", path)
-                .env("GATE_CALLER_VAR", "leaked")
-                .output()
-                .expect("run gate")
+                .env("PATH", gate_path())
+                .env("GATE_CALLER_VAR", "leaked");
+            cmd
         }
 
         fn records(&self, kind: &str) -> Vec<Value> {
@@ -865,7 +900,6 @@ fn main() {
         assert_eq!(gate["command"]["argv"], serde_json::json!(argv));
         assert_eq!(proof["witnesses"]["commit"], commit.as_str());
         let blob = proof["witnesses"]["binary_blob"].as_str().expect("binary");
-        assert_eq!(first["data"]["key"], format!("exec-{blob}"));
         let bin = fx.worktree.join("target/debug/tool");
         let added = xqua_ok(
             &fx.home,
@@ -905,7 +939,7 @@ fn main() {
         assert_eq!(build["exit"], 0);
 
         // The command stays inside an action (a nested engine run is still
-        // refused) and sees no caller environment.
+        // refused) and sees no caller variable outside the forwarded set.
         let stdout = fx.stdout_of(&action);
         assert_eq!(stdout, "IN_ACTION=1\nCALLER=false\n");
 
@@ -976,8 +1010,10 @@ fn main() {
             assert!(!out.status.success(), "{name} passed");
             assert_eq!(json_stdout(&out)["error"]["code"], code, "{name}");
         };
-        // The run replaces its own binary.
-        refused("swap", &exec_argv(&["swap"]), off, "gate.binary_changed");
+        // The run replaces its own binary, for good or only for a moment.
+        for mode in ["swap", "swap-restore"] {
+            refused(mode, &exec_argv(&[mode]), off, "gate.binary_changed");
+        }
         // The run changes a tracked file.
         let tracked = "examples/play/tracked.txt";
         refused(
@@ -997,11 +1033,15 @@ fn main() {
             "sandbox = \"off\"\nread_patch = \"require\"\n",
             "readpatch.unsupported",
         );
+        let in_flag = format!("--in={}", fx.session);
         for (i, flags) in [
             vec!["--sandbox", "off"],
             vec!["--network"],
             vec!["--read-patch", "off"],
             vec!["--in", fx.session.as_str()],
+            vec!["--sandbox=off"],
+            vec!["--read-patch=off"],
+            vec![in_flag.as_str()],
         ]
         .into_iter()
         .enumerate()
@@ -1037,6 +1077,113 @@ fn main() {
                 .starts_with("engine-")
         );
         assert!(fx.records("gate").is_empty(), "gate evidence was sealed");
+    }
+
+    /// The forwarded environment, the arguments, and the committed inputs are
+    /// all part of the key; no environment value reaches the evidence.
+    #[test]
+    fn test_exec_gate_key_covers_environment_argv_and_inputs() {
+        let fx = ExecGateFx::new("exec-gate-key");
+        let argv = exec_argv(&["test", "examples/play"]);
+        let off = "sandbox = \"off\"\n";
+        let key = |value: &Value| value["data"]["key"].as_str().expect("key").to_string();
+        let blobs = || -> std::collections::BTreeSet<String> {
+            fx.records("gate")
+                .iter()
+                .map(|r| fx.show(r["id"].as_str().unwrap()))
+                .map(|b| b["proof"]["witnesses"]["binary_blob"].to_string())
+                .collect()
+        };
+        let base = key(&fx.gate_ok("base", &argv, off));
+        assert_eq!(key(&json_stdout(&fx.rerun("base", &argv))), base);
+
+        let marker = "gate-path-marker";
+        let path = format!("{}:{}", fx.dir.join(marker).display(), gate_path());
+        let moved = fx
+            .gate_command("base", &argv)
+            .env("PATH", path)
+            .output()
+            .expect("run gate");
+        assert!(moved.status.success());
+        assert_ne!(key(&json_stdout(&moved)), base, "PATH is not in the key");
+        let zoned = fx
+            .gate_command("base", &argv)
+            .env("TZ", marker)
+            .output()
+            .expect("run gate");
+        assert!(zoned.status.success());
+        assert_ne!(key(&json_stdout(&zoned)), base, "TZ is not in the key");
+        let other_args = exec_argv(&["test", "examples"]);
+        assert_ne!(key(&fx.gate_ok("args", &other_args, off)), base);
+
+        write_file(&fx.worktree.join("examples/play/tracked.txt"), "changed\n");
+        git(&fx.worktree, &["commit", "-q", "-am", "change an input"]);
+        settle();
+        let input = fx.rerun("base", &argv);
+        assert!(input.status.success());
+        assert_ne!(key(&json_stdout(&input)), base, "inputs are not in the key");
+
+        assert_eq!(blobs().len(), 1, "one binary ran every time");
+        for kind in ["action", "gate"] {
+            for record in fx.records(kind) {
+                let body = fx.show(record["id"].as_str().unwrap()).to_string();
+                assert!(!body.contains(marker), "{kind} evidence leaks a value");
+            }
+        }
+    }
+
+    #[test]
+    fn test_exec_gate_kills_background_children() {
+        let fx = ExecGateFx::new("exec-gate-background");
+        let late = fx.dir.join("late.txt");
+        fx.gate_ok(
+            "background",
+            &exec_argv(&["background", late.to_str().unwrap()]),
+            "sandbox = \"off\"\n",
+        );
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(!late.exists(), "a background child outlived the gate");
+    }
+
+    #[test]
+    fn test_exec_gate_cancelled_seals_no_gate_evidence() {
+        let fx = ExecGateFx::new("exec-gate-cancel");
+        let pid_file = fx.dir.join("run.pid");
+        let argv = exec_argv(&["sleep", pid_file.to_str().unwrap()]);
+        fx.declare("cancel", &argv, "sandbox = \"off\"\n");
+        let gate = fx
+            .gate_command("cancel", &argv)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn gate");
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let pid = loop {
+            if let Ok(pid) = fs::read_to_string(&pid_file)
+                .unwrap_or_default()
+                .parse::<u32>()
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "the gate binary never started");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let sent = Command::new("kill")
+            .args(["-INT", &gate.id().to_string()])
+            .status()
+            .expect("kill");
+        assert!(sent.success());
+        let out = gate.wait_with_output().expect("wait");
+        assert_eq!(out.status.code(), Some(130), "{out:?}");
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        assert!(fx.records("gate").is_empty(), "gate evidence was sealed");
+        for record in fx.records("action") {
+            let body = fx.show(record["id"].as_str().unwrap());
+            if body["command"]["tool"] == "target/debug/tool" {
+                assert_eq!(body["body"]["state"], "cancelled", "{body}");
+            }
+        }
     }
 }
 
