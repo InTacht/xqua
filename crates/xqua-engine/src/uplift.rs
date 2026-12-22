@@ -153,6 +153,7 @@ pub(crate) fn copy_into(src: &Path, dst: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Uplift one artifact and return the blob id of its built bytes.
 fn uplift_one(
     host: &Host<'_>,
     containment_root: Option<&Path>,
@@ -160,7 +161,7 @@ fn uplift_one(
     stat: &mut StatCache,
     built: &Path,
     target: &Path,
-) -> Result<()> {
+) -> Result<Option<String>> {
     xqua_bridge::validate_target_dir_chain(containment_root, target_dir, target, false)?;
     let digest = |stat: &mut StatCache, path: &Path| {
         stat.file(path)
@@ -169,13 +170,13 @@ fn uplift_one(
     };
     let built_digest = digest(stat, built)?;
     if built_digest.is_some() && built_digest == digest(stat, target)? {
-        return Ok(());
+        return Ok(built_digest);
     }
     if !same_bytes(built, target).map_err(|e| Error::from_io("engine.uplift", e))? {
         host.barrier()?;
         copy_bytes(host, containment_root, target_dir, built, target)?;
     }
-    Ok(())
+    Ok(built_digest)
 }
 
 /// Uplift every selected bin and root `cdylib`/`staticlib` of a successful
@@ -211,7 +212,7 @@ pub(crate) fn uplift_roots(
                 let filename =
                     rustc_args::target_artifact_name(naming, rustc_args::ArtifactKind::Bin, name);
                 let dst = dest.join(filename);
-                uplift_one(
+                let blob = uplift_one(
                     host,
                     plan.containment_root(),
                     plan.target_dir(),
@@ -227,6 +228,7 @@ pub(crate) fn uplift_roots(
                         path: dst,
                         target: plan.target.clone(),
                         profile: profile.clone(),
+                        blob,
                     });
                 }
             }
@@ -241,7 +243,7 @@ pub(crate) fn uplift_roots(
                         &crate_name,
                     );
                     let dst = dest.join(filename);
-                    uplift_one(
+                    let blob = uplift_one(
                         host,
                         plan.containment_root(),
                         plan.target_dir(),
@@ -256,6 +258,7 @@ pub(crate) fn uplift_roots(
                         path: dst,
                         target: plan.target.clone(),
                         profile: profile.clone(),
+                        blob,
                     });
                 }
                 if let Some(built) = art.staticlib {
@@ -265,7 +268,7 @@ pub(crate) fn uplift_roots(
                         &crate_name,
                     );
                     let dst = dest.join(filename);
-                    uplift_one(
+                    let blob = uplift_one(
                         host,
                         plan.containment_root(),
                         plan.target_dir(),
@@ -280,6 +283,7 @@ pub(crate) fn uplift_roots(
                         path: dst,
                         target: plan.target.clone(),
                         profile: profile.clone(),
+                        blob,
                     });
                 }
             }

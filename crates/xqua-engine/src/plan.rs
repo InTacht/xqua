@@ -112,6 +112,10 @@ pub struct UpliftedArtifact {
     pub target: String,
     /// Effective profile directory name (e.g. `debug`, `release`, `web`).
     pub profile: String,
+    /// Blob id (`xqua/blob/v1`) of the bytes the engine built, taken while the
+    /// engine lock was held.
+    #[serde(skip)]
+    pub blob: Option<String>,
 }
 
 /// Everything an engine run needs, resolved and refused before any lock.
