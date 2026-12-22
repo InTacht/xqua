@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 ### Added
 
 - `xqua-engine`: units in the `--json` receipt report `shared_lookup` (`hit`, `miss`, or `rejected`) and, for a rejected entry, `shared_reject` with a stable `reason` and the recorded `path` that differs ([#164](https://github.com/InTacht/xqua/issues/164)).
-- `docs/build-engine.md`: the rejection reasons, which directories are safe to delete before saving `XQUA_HOME` in a CI cache, and what else empties such a cache.
+- `docs/build-engine.md`: the rejection reasons, which directories are safe to delete before saving `XQUA_HOME` in a CI cache, and what else leaves such a cache with few entries.
 
 ### Changed
 
@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - `xqua-engine`: a file on a different disk from both the xqua home and the workspace is hashed once per run instead of once per dependent unit, when its filesystem is local and it is more than 3 s older than the run. Nothing about it is stored. On Windows with Visual Studio on another drive, hashing one library directory again stalled the build for up to 51 s.
 - `.github/workflows/ci.yml` and `docs/architecture.md`: the portable jobs key their home cache on the installed `xqua` version and no longer fall back to caches of another `Cargo.lock`, build the CLI with the test profile so the test steps reuse it, and on Windows hide the unused ATL/MFC libraries that 0.10.1 hashes repeatedly.
 - `.github/workflows/ci.yml` and `docs/architecture.md`: run the `xqua-cli` integration suites in a parallel `ubuntu-24.04 (cli integration)` job, and save the home caches only on pushes to `main` (pull requests only restore). The Linux x86_64 cache starts fresh because the old one was missing shared units that the 10 GiB `[gc] budget_bytes` limit had evicted.
+
+- `xqua-engine`: the joint limit over engine, bridge, and shared build dirs no longer empties `build/shared` when the engine dir in use is over it by itself. Shared entries are evicted only until the total fits or the store is down to half the limit, so disk use can reach the engine dir in use, plus bridge build dirs, plus half the limit. `shared_budget_bytes` and low-disk eviction are unchanged ([#164](https://github.com/InTacht/xqua/issues/164)).
 
 ### Fixed
 

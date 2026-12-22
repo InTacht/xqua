@@ -147,10 +147,12 @@ Restore the home at the same absolute path. With no `xqua` process running, thes
 
 Keep `build/shared` whole: an entry is valid only with all of its files. Keep `build/vendor`, `registry`, and `cas` to avoid fetching and unpacking again.
 
-Two things empty a saved cache of useful entries:
+Two things leave a saved cache with few useful entries:
 
-- **The size limit.** `[gc].budget_bytes` (10 GiB by default) covers `build/engine` and `build/shared` together, and the engine dir in use is never evicted. When that dir alone is over the limit, the next run evicts every shared entry. `gc_notes` in that run's receipt lists each as `build.evicted` with reason `joint_budget` or `over_budget`; later runs see plain misses. Raise the limit in `config.toml`, or delete `build/engine` between large steps.
+- **The size limit.** `[gc].budget_bytes` covers `build/engine`, `build/cargo`, and `build/shared` together, checked when a run starts. Engine dirs not in use go first. Shared entries are then evicted, least recently used first, until the total fits or the store is down to half the limit. The engine dir in use is never evicted, so the real upper bound is that dir, plus `build/cargo`, plus half the limit. Low disk space (`[build].low_disk_bytes`) and a smaller `[build].shared_budget_bytes` still evict below half. `gc_notes` in the receipt lists each eviction as `build.evicted` with its `reason`; later runs see plain misses.
 - **Mixed `--read-patch` modes.** Entries published under `auto` are mostly untraced and are refused once by `require`. Use one mode for every step that fills the cache.
+
+Cache actions do not save again after an exact key hit, so a poor cache stays poor. After upgrading `xqua` or changing these settings, change the cache key once.
 
 ### Self-Dogfooding (`make dogfood`)
 

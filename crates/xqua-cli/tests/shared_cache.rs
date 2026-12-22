@@ -934,6 +934,30 @@ fn test_shared_gc_receipt() {
     );
 }
 
+/// An engine dir over the joint ceiling by itself does not cost the shared
+/// entries: a rebuild of that checkout hits all of them.
+#[test]
+fn test_shared_survives_oversized_engine_dir() {
+    let fx = standard("shared-joint-floor");
+    let one = fx.checkout("one", "");
+    settle();
+    let first = fx.engine_ok(&one, &["build"]);
+    let joint = 4 * first["receipt"]["store_bytes"].as_u64().expect("bytes");
+    fx.config(&format!("\n[build]\njoint_dir_budget_bytes = {joint}\n"));
+    let key = first["enginekey"].as_str().expect("enginekey");
+    remove_tree(&fx.home.join("build/engine/dirs").join(key));
+    remove_tree(&one.join("target"));
+    let owner = fx.home.join(format!("build/engine/owners/{key}.json"));
+    let mut record: Value =
+        serde_json::from_slice(&std::fs::read(&owner).expect("owner")).expect("owner json");
+    record["bytes"] = (2 * joint).into();
+    std::fs::write(&owner, record.to_string()).expect("owner");
+    assert_all_hits(
+        &fx.engine_ok(&one, &["build"]),
+        "engine dir over the ceiling",
+    );
+}
+
 /// A busy claim defers the unit and returns its token; it runs once the
 /// claim frees.
 #[test]
