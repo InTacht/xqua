@@ -237,11 +237,18 @@ pub fn run_in_with_daemon(
     // action, so no action ever nests inside another.
     // Likewise a declared `xqua build|check|test|clippy ...` without `--via`
     // runs the native engine in this process.
-    let engine = match &gate_info {
-        Some(_) => {
+    // A declared `xqua exec ...` builds its binary the same way, then runs it as
+    // the gate's own command.
+    let exec_gate = match &gate_info {
+        Some(_) => crate::exec::parse_gate_argv(&args.command)?,
+        None => None,
+    };
+    let engine = match (&gate_info, &exec_gate) {
+        (Some(_), Some(exec)) => Some(exec.engine_args()?),
+        (Some(_), None) => {
             xqua_engine::parse_engine_argv_for_purpose(&args.command, xqua_bridge::Purpose::Gate)?
         }
-        None => None,
+        (None, _) => None,
     };
     let bridge = match (&gate_info, &engine) {
         (Some(_), None) => xqua_bridge::parse_bridge_argv(&args.command)?,
@@ -443,6 +450,19 @@ pub fn run_in_with_daemon(
         }
     }
 
+    if let (Some(_), Some(gate)) = (&exec_gate, &gate_info) {
+        let read_patch = match gate.spec.read_patch.or(gate.ws_read_patch) {
+            Some(mode) => mode,
+            None => home.config(host)?.build_read_patch,
+        };
+        if read_patch == ReadPatchMode::Require {
+            return Err(Error::operational(
+                "readpatch.unsupported",
+                "read_patch = \"require\" cannot cover an xqua exec gate: the run of the binary is not traced",
+            ));
+        }
+    }
+
     let actor = actor_for(&context);
     let subject = subject_for(&context);
     let events = EventLog::new(home, host);
@@ -472,6 +492,7 @@ pub fn run_in_with_daemon(
             &context,
             gate,
             engine,
+            exec_gate.as_ref(),
             inputs,
             &actor,
             &subject,
@@ -749,6 +770,7 @@ fn action_proof_summary(
 enum GateExtra<'a> {
     None,
     Engine(&'a crate::build::EngineDone),
+    Exec(&'a crate::build::EngineDone, &'a ExecGateRun),
     Prove(&'a crate::prove::ProveGateDone),
 }
 
@@ -796,6 +818,24 @@ fn gate_proof_summary(
             push_unique_items(&mut assumptions, eng.assumptions);
             push_unique_items(&mut unverified, eng.unverified);
             for (k, v) in eng.witnesses {
+                witnesses.entry(k).or_insert(v);
+            }
+        }
+        GateExtra::Exec(done, ran) => {
+            // `sandbox:`, `network:`, and `readpatch:` describe the run of the
+            // binary; the same facts about its build carry a `build:` prefix.
+            let run = ran.proof();
+            let eng = crate::build::engine_proof_summary(&ran.build_argv, done);
+            push_unique_items(&mut executed, run.executed);
+            push_unique_items(&mut executed, eng.executed);
+            push_unique_items(&mut replayed_verified, eng.replayed_verified);
+            push_unique_items(&mut assumptions, run.assumptions);
+            for item in eng.assumptions {
+                push_unique_items(&mut assumptions, vec![format!("build:{item}")]);
+            }
+            push_unique_items(&mut unverified, run.unverified);
+            push_unique_items(&mut unverified, eng.unverified);
+            for (k, v) in run.witnesses.into_iter().chain(eng.witnesses) {
                 witnesses.entry(k).or_insert(v);
             }
         }
@@ -853,6 +893,31 @@ pub(crate) fn seal_action_with_remote(
     replayed: bool,
     remote_origin: Option<&str>,
 ) -> Result<String> {
+    let proof = action_proof_summary(spec, record, replayed, remote_origin);
+    seal_action_with_proof(
+        home,
+        host,
+        actor,
+        subject,
+        spec,
+        record,
+        remote_origin,
+        proof,
+    )
+}
+
+/// Seal one action evidence record under an already built proof summary.
+#[allow(clippy::too_many_arguments)]
+fn seal_action_with_proof(
+    home: &Home,
+    host: &Host<'_>,
+    actor: &Actor,
+    subject: &Subject,
+    spec: &ActionSpec,
+    record: &xqua_build::ResultRecord,
+    remote_origin: Option<&str>,
+    proof: VerificationSummary,
+) -> Result<String> {
     let evidence = EvidenceLog::new(home, host);
     let mut body = json!({
         "key": record.key,
@@ -903,7 +968,7 @@ pub(crate) fn seal_action_with_remote(
         started_at: record.started_at,
         ended_at: record.ended_at,
         body,
-        proof: Some(action_proof_summary(spec, record, replayed, remote_origin)),
+        proof: Some(proof),
     };
     Ok(evidence.append(action_body)?.id)
 }
@@ -978,7 +1043,7 @@ fn seal_gate(
         };
         let mut body_val = body.to_value();
         match extra {
-            GateExtra::None => {}
+            GateExtra::None | GateExtra::Exec(..) => {}
             GateExtra::Engine(done) => {
                 if let Some(roots) = done.run.test_cache_roots()
                     && (!roots.records.is_empty() || !roots.blobs.is_empty())
@@ -1037,8 +1102,198 @@ pub(crate) struct GateCommand {
     pub(crate) outcome: ProcessOutcome,
 }
 
+/// The run of the binary an `xqua exec` gate built.
+struct ExecGateRun {
+    spec: ActionSpec,
+    record: xqua_build::ResultRecord,
+    /// Argv of the build that produced the binary.
+    build_argv: Vec<String>,
+    /// Action evidence of that build.
+    build_evidence: String,
+    /// Blob id of the binary, equal before and after the run.
+    binary_blob: String,
+}
+
+impl ExecGateRun {
+    fn proof(&self) -> VerificationSummary {
+        let mut proof = action_proof_summary(&self.spec, &self.record, false, None);
+        proof
+            .witnesses
+            .insert("binary_blob".to_string(), self.binary_blob.clone());
+        proof
+            .witnesses
+            .insert("build_evidence".to_string(), self.build_evidence.clone());
+        proof
+    }
+}
+
+/// Run the binary a gate build just produced as the gate's own command: from
+/// the worktree root, with `default_env` (as a plain gate) and the gate's sandbox
+/// and network settings. It is never looked up in, stored to, or attached through the
+/// action cache.
+///
+/// `ceiling: the binary is bound by comparing its digest, device, inode, and
+/// change time before and after the run, revisit: execution from a sealed
+/// descriptor`.
+#[allow(clippy::too_many_arguments)]
+fn run_gate_binary(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    gate: &PreparedGate,
+    exec: &crate::exec::ExecArgs,
+    engine: &xqua_engine::EngineArgs,
+    done: &crate::build::EngineDone,
+    build_evidence: &str,
+    json: bool,
+) -> Result<ExecGateRun> {
+    let bin = crate::exec::sole_bin(&done.run)?;
+    let binary_blob = done
+        .run
+        .uplifted_artifacts
+        .iter()
+        .flatten()
+        .find(|artifact| artifact.kind == "bin" && artifact.path == bin.path)
+        .and_then(|artifact| artifact.blob.clone())
+        .ok_or_else(|| {
+            Error::invariant(
+                "gate.binary_unbound",
+                "the gate build reported no digest for its binary",
+            )
+        })?;
+    // The digest alone misses a binary swapped and restored during the run; a
+    // restore cannot bring back the inode's change time.
+    let identity = || -> Result<Option<(u64, u64, i128)>> {
+        Ok(xqua_os::file_stat(&bin.path)
+            .map_err(|e| Error::from_io("gate.binary_stat", e))?
+            .map(|stat| (stat.dev, stat.ino, stat.ctime_ns)))
+    };
+    let built = identity()?;
+    let check_binary = || -> Result<()> {
+        if xqua_build::hash_regular_file_blob(&bin.path)?.as_ref() == Some(&binary_blob)
+            && identity()? == built
+        {
+            return Ok(());
+        }
+        Err(Error::usage(
+            "gate.binary_changed",
+            format!(
+                "{} is not the binary this gate built; no gate evidence was sealed",
+                bin.path.display()
+            ),
+        ))
+    };
+    check_binary()?;
+
+    // Like any gate action, the command may not start another engine run.
+    let mut env = default_env(&BTreeMap::new());
+    xqua_os::env_upsert(&mut env, xqua_build::IN_ACTION_ENV, "1".to_string());
+    let host_label = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+    let mut argv = vec![bin.path.to_string_lossy().into_owned()];
+    argv.extend(exec.args.iter().cloned());
+    let spec = ActionSpec {
+        tool: ToolId {
+            invoked: bin
+                .path
+                .strip_prefix(&done.root)
+                .unwrap_or(&bin.path)
+                .to_string_lossy()
+                .replace('\\', "/"),
+            tool_path: bin.path.clone(),
+            file_hash: binary_blob.clone(),
+            version_hash: String::new(),
+        },
+        argv,
+        cwd: RelPath::parse(".")?,
+        inputs: gate.inputs.clone(),
+        env,
+        host: host_label.clone(),
+        target: host_label.clone(),
+        outputs: Vec::new(),
+    };
+    // Keyed like a plain gate action, with the binary's digest as the tool hash.
+    // Only `TMPDIR` and the `CARGO_*` names `run_bin` derives from the binary
+    // are left out.
+    let action_key =
+        Scheduler::new(home, host, Budget::from_config(&home.config(host)?)).key(&spec)?;
+    let started_at = host.clock.wall_ms();
+    let ran = crate::exec::run_bin(
+        home,
+        host,
+        done,
+        bin,
+        crate::exec::BinRun {
+            args: &exec.args,
+            cwd: done.root.clone(),
+            env: spec.env.clone(),
+            sandbox: gate.spec.sandbox,
+            network: gate.spec.network,
+            stdio: xqua_build::EphemeralStdio::PipedNullStdin,
+            sink: if json {
+                Box::new(crate::build::EnvelopeSink)
+            } else {
+                Box::new(CliSink)
+            },
+            kill_leftovers: true,
+        },
+    )?;
+    let ended_at = host.clock.wall_ms();
+    check_binary()?;
+
+    let home = &home.renew_lock_deadline(host.clock.mono_ns());
+    let cas = Cas::new(home, host);
+    let record = xqua_build::ResultRecord {
+        key: format!("exec-{}", action_key.key),
+        platform_key: action_key.platform_key,
+        task_key: action_key.task_key,
+        tool: spec.tool.clone(),
+        argv: spec.argv.clone(),
+        cwd: ".".to_string(),
+        env: spec.env.clone(),
+        inputs: spec
+            .inputs
+            .iter()
+            .map(|(mount, tree)| (mount.as_str().to_string(), tree.as_str().to_string()))
+            .collect(),
+        outputs: Vec::new(),
+        output_tree: String::new(),
+        outcome: ran.outcome,
+        stdout_blob: cas.put_blob(&ran.stdout)?.as_str().to_string(),
+        stderr_blob: cas.put_blob(&ran.stderr)?.as_str().to_string(),
+        stdout_truncated: ran.stdout_truncated,
+        stderr_truncated: ran.stderr_truncated,
+        started_at,
+        ended_at,
+        duration_ms: ran.duration_ms,
+        session: context
+            .session
+            .as_ref()
+            .map(|s| s.id.clone())
+            .unwrap_or_default(),
+        checkout: context.checkout.clone(),
+        host: host_label,
+        sandbox: ran.sandbox,
+        network: gate.spec.network,
+        read_patch_status: "untraced".to_string(),
+        read_patch_backend: String::new(),
+        read_patch_blob: String::new(),
+        read_patch_entries: 0,
+        write_patch_blob: None,
+        write_patch_entries: None,
+    };
+    Ok(ExecGateRun {
+        spec,
+        record,
+        build_argv: engine.argv().to_vec(),
+        build_evidence: build_evidence.to_string(),
+        binary_blob,
+    })
+}
+
 /// A declared engine gate: the engine runs in process with the committed
-/// HEAD input tree; one action evidence record, then the gate seal.
+/// HEAD input tree; one action evidence record, then the gate seal. An `xqua
+/// exec` gate (`exec`) then runs the built binary and seals a second action
+/// evidence record, which is the one the gate record names.
 #[allow(clippy::too_many_arguments)]
 fn run_engine_gate(
     home: &Home,
@@ -1046,6 +1301,7 @@ fn run_engine_gate(
     context: &Context,
     gate: &PreparedGate,
     engine: &xqua_engine::EngineArgs,
+    exec: Option<&crate::exec::ExecArgs>,
     inputs: BTreeMap<Mount, xqua_cas::TreeHash>,
     actor: &Actor,
     subject: &Subject,
@@ -1100,7 +1356,29 @@ fn run_engine_gate(
     };
     // The build may have outlasted `--lock-timeout`; it bounds each wait.
     let home = &home.renew_lock_deadline(host.clock.mono_ns());
-    let action_evidence = crate::build::seal_engine_run(home, host, actor, subject, argv, &done)?;
+    let build_argv = if exec.is_some() { engine.argv() } else { argv };
+    let action_evidence =
+        crate::build::seal_engine_run(home, host, actor, subject, build_argv, &done)?;
+    if let Some(exec) = exec
+        && done.run.exit == 0
+    {
+        return finish_exec_gate(
+            home,
+            host,
+            context,
+            gate,
+            exec,
+            engine,
+            &done,
+            &action_evidence,
+            actor,
+            subject,
+            events,
+            argv,
+            json,
+            no_cache,
+        );
+    }
     let outcome = match done.run.state {
         "cancelled" => ProcessOutcome::Cancelled,
         "signaled" => ProcessOutcome::Signaled {
@@ -1200,6 +1478,100 @@ fn run_engine_gate(
         replayed: false,
         remote_origin: None,
         remote: done.run.remote,
+    })
+}
+
+/// Run the binary of a successful `xqua exec` gate build, then seal its action
+/// evidence and the gate.
+#[allow(clippy::too_many_arguments)]
+fn finish_exec_gate(
+    home: &Home,
+    host: &Host<'_>,
+    context: &Context,
+    gate: &PreparedGate,
+    exec: &crate::exec::ExecArgs,
+    engine: &xqua_engine::EngineArgs,
+    done: &crate::build::EngineDone,
+    build_evidence: &str,
+    actor: &Actor,
+    subject: &Subject,
+    events: &EventLog<'_>,
+    argv: &[String],
+    json: bool,
+    no_cache: bool,
+) -> Result<RunResult> {
+    let ran = run_gate_binary(
+        home,
+        host,
+        context,
+        gate,
+        exec,
+        engine,
+        done,
+        build_evidence,
+        json,
+    )
+    .inspect_err(|error| {
+        let _ = events.append(
+            "run.failed",
+            actor.clone(),
+            subject.clone(),
+            json!({"code": error.code}),
+        );
+    })?;
+    // The binary may have outlasted `--lock-timeout`; it bounds each wait.
+    let home = &home.renew_lock_deadline(host.clock.mono_ns());
+    let events = EventLog::new(home, host);
+    let action_evidence = seal_action_with_proof(
+        home,
+        host,
+        actor,
+        subject,
+        &ran.spec,
+        &ran.record,
+        None,
+        ran.proof(),
+    )?;
+    let command = GateCommand {
+        tool: "xqua".to_string(),
+        argv: argv.to_vec(),
+        cwd: ".".to_string(),
+        started_at: done.run.started_at,
+        ended_at: ran.record.ended_at,
+        outcome: ran.record.outcome,
+    };
+    seal_gate(
+        home,
+        host,
+        context,
+        gate,
+        actor,
+        subject,
+        &command,
+        action_evidence.clone(),
+        no_cache,
+        GateExtra::Exec(done, &ran),
+    )?;
+    let record = ran.record;
+    events
+        .append(
+            "run.completed",
+            actor.clone(),
+            subject.clone(),
+            json!({
+                "key": record.key,
+                "exit": record.outcome.exit_code(),
+                "state": record.outcome.as_str(),
+                "sandbox": record.sandbox,
+                "evidence": action_evidence,
+            }),
+        )
+        .map_err(crate::output::event_after_change)?;
+    Ok(RunResult {
+        record,
+        replayed: false,
+        remote_origin: None,
+        remote: done.run.remote.clone(),
     })
 }
 

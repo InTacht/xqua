@@ -12,10 +12,11 @@ use std::{
     time::Duration,
 };
 
-use clap::Args;
+use clap::{Args, Parser};
 use serde_json::{Value, json};
 use xqua_build::{
-    Budget, CancelToken, EphemeralRequest, EphemeralStdio, IN_ACTION_ENV, Scheduler, Sink, Stream,
+    Budget, CancelToken, EphemeralOutcome, EphemeralRequest, EphemeralStdio, IN_ACTION_ENV,
+    Scheduler, Sink, Stream,
 };
 use xqua_home::Home;
 use xqua_os::{Error, Host, ReadPatchMode, Result, SandboxMode, SandboxPolicy};
@@ -156,6 +157,61 @@ impl XtaskArgs {
     }
 }
 
+/// `xqua exec ...` as declared by a gate.
+#[derive(Parser, Debug)]
+#[command(name = "xqua exec", disable_help_flag = true)]
+struct GateExecCli {
+    #[command(flatten)]
+    args: ExecArgs,
+}
+
+/// Parse a declared gate argv of the form `xqua exec ...`; `None` for any other
+/// argv. The gate entry alone owns the session, sandbox, network, and input
+/// verification, so flags that would restate or override them are refused.
+pub(crate) fn parse_gate_argv(argv: &[String]) -> Result<Option<ExecArgs>> {
+    if !matches!(argv, [tool, sub, ..] if tool == "xqua" && sub == "exec") {
+        return Ok(None);
+    }
+    let args = GateExecCli::try_parse_from(&argv[1..])
+        .map_err(|e| Error::usage("exec.bad_args", e.to_string().trim_end().to_string()))?
+        .args;
+    if args.in_session.is_some()
+        || args.sandbox.is_some()
+        || args.read_patch.is_some()
+        || args.network
+    {
+        return Err(Error::usage(
+            "gate.override_forbidden",
+            "a gate argv never accepts --in, --sandbox, --read-patch, or --network on xqua exec; set sandbox and network on the gate",
+        ));
+    }
+    Ok(Some(args))
+}
+
+impl ExecArgs {
+    /// The engine arguments of Phase 1: build the one selected binary.
+    pub(crate) fn engine_args(&self) -> Result<xqua_engine::EngineArgs> {
+        let mut engine_args = xqua_engine::EngineArgs::for_exec(
+            self.package.clone(),
+            self.bin.clone(),
+            self.release,
+            &self.features,
+            self.no_default_features,
+            self.all_features,
+            self.jobs,
+        )?;
+        engine_args.set_presentation(self.quiet, self.progress.into_mode());
+        if let Some(td) = &self.target_dir {
+            engine_args
+                .set_target_dir(xqua_bridge::validate_target_dir_raw(&td.to_string_lossy())?);
+        }
+        if let Some(mp) = &self.manifest_path {
+            engine_args.set_manifest_path(mp.clone());
+        }
+        Ok(engine_args)
+    }
+}
+
 struct NullSink;
 
 impl Sink for NullSink {
@@ -184,16 +240,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
         None => None,
     };
 
-    let mut engine_args = xqua_engine::EngineArgs::for_exec(
-        args.package.clone(),
-        args.bin.clone(),
-        args.release,
-        &args.features,
-        args.no_default_features,
-        args.all_features,
-        args.jobs,
-    )?;
-    engine_args.set_presentation(args.quiet, args.progress.into_mode());
+    let mut engine_args = args.engine_args()?;
     if let Some(mode) = cli_read_patch {
         engine_args.set_read_patch(mode);
     }
@@ -208,10 +255,6 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
     )?;
     if let Some(mp) = canon_mp {
         engine_args.set_manifest_path(mp);
-    }
-    if let Some(td) = &args.target_dir {
-        let valid_td = xqua_bridge::validate_target_dir_raw(&td.to_string_lossy())?;
-        engine_args.set_target_dir(valid_td);
     }
 
     // Phase 1: native build with network = false; flushes WAL barrier and drops
@@ -235,28 +278,7 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
         return Ok((data, exit));
     }
 
-    let root_bin = match built.done.run.uplifted_bins.as_slice() {
-        [only] => only.clone(),
-        [] => {
-            return Err(Error::operational(
-                "exec.no_bin",
-                "build succeeded but produced no uplifted binary to execute",
-            ));
-        }
-        many => {
-            let names: Vec<String> = many
-                .iter()
-                .map(|bin| format!("{}:{}", bin.package, bin.name))
-                .collect();
-            return Err(Error::operational(
-                "exec.ambiguous_bin",
-                format!(
-                    "build selected multiple binaries ({}); pass -p/--package or --bin",
-                    names.join(", ")
-                ),
-            ));
-        }
-    };
+    let root_bin = sole_bin(&built.done.run)?;
 
     // Phase 2: lock-free execution from caller `cwd` with caller env minus
     // `XQUA_IN_ACTION`.
@@ -267,15 +289,109 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
     env.retain(|k, _| !k.eq_ignore_ascii_case(IN_ACTION_ENV));
     #[cfg(not(windows))]
     env.remove(IN_ACTION_ENV);
+    let stdio = if args.json {
+        EphemeralStdio::PipedInheritStdin
+    } else {
+        EphemeralStdio::InheritForeground
+    };
+    let outcome = run_bin(
+        home,
+        host,
+        &built.done,
+        root_bin,
+        BinRun {
+            args: &args.args,
+            cwd,
+            env,
+            sandbox: sandbox_mode,
+            network: args.network,
+            stdio,
+            sink: Box::new(NullSink),
+            kill_leftovers: false,
+        },
+    )?;
+    let exit = outcome.outcome.exit_code();
+    let data = json!({
+        "exit": exit,
+        "phase": "exec",
+        "package": root_bin.package,
+        "bin": root_bin.name,
+        "bin_path": root_bin.path.to_string_lossy(),
+        "sandbox": outcome.sandbox,
+        "network": args.network,
+        "duration_ms": outcome.duration_ms,
+        "stdout": String::from_utf8_lossy(&outcome.stdout),
+        "stderr": String::from_utf8_lossy(&outcome.stderr),
+        "stdout_truncated": outcome.stdout_truncated,
+        "stderr_truncated": outcome.stderr_truncated,
+        "build": built.data,
+    });
+    Ok((data, exit))
+}
+
+/// The one binary a successful Phase 1 build selected.
+pub(crate) fn sole_bin(run: &xqua_engine::EngineRun) -> Result<&xqua_engine::RootBin> {
+    match run.uplifted_bins.as_slice() {
+        [only] => Ok(only),
+        [] => Err(Error::operational(
+            "exec.no_bin",
+            "build succeeded but produced no uplifted binary to execute",
+        )),
+        many => {
+            let names: Vec<String> = many
+                .iter()
+                .map(|bin| format!("{}:{}", bin.package, bin.name))
+                .collect();
+            Err(Error::operational(
+                "exec.ambiguous_bin",
+                format!(
+                    "build selected multiple binaries ({}); pass -p/--package or --bin",
+                    names.join(", ")
+                ),
+            ))
+        }
+    }
+}
+
+/// How Phase 2 runs the built binary.
+pub(crate) struct BinRun<'a> {
+    /// Arguments after the program name.
+    pub(crate) args: &'a [String],
+    /// Working directory.
+    pub(crate) cwd: PathBuf,
+    /// Base environment; the `CARGO_*` identity and `TMPDIR` are added.
+    pub(crate) env: BTreeMap<String, String>,
+    /// OS sandbox mode of this run.
+    pub(crate) sandbox: SandboxMode,
+    /// Allow TCP bind and connect.
+    pub(crate) network: bool,
+    /// Standard I/O wiring.
+    pub(crate) stdio: EphemeralStdio,
+    /// Live output consumer.
+    pub(crate) sink: Box<dyn Sink>,
+    /// Kill background children once the binary exits.
+    pub(crate) kill_leftovers: bool,
+}
+
+/// Phase 2: run the built binary lock-free and uncached.
+pub(crate) fn run_bin(
+    home: &Home,
+    host: &Host<'_>,
+    done: &build::EngineDone,
+    bin: &xqua_engine::RootBin,
+    run: BinRun<'_>,
+) -> Result<EphemeralOutcome> {
+    let config = home.config(host)?;
+    let mut env = run.env;
     xqua_os::env_upsert(
         &mut env,
         "CARGO_MANIFEST_DIR",
-        root_bin.manifest_dir.to_string_lossy().into_owned(),
+        bin.manifest_dir.to_string_lossy().into_owned(),
     );
-    xqua_os::env_upsert(&mut env, "CARGO_PKG_NAME", root_bin.package.clone());
-    xqua_os::env_upsert(&mut env, "CARGO_BIN_NAME", root_bin.name.clone());
+    xqua_os::env_upsert(&mut env, "CARGO_PKG_NAME", bin.package.clone());
+    xqua_os::env_upsert(&mut env, "CARGO_BIN_NAME", bin.name.clone());
 
-    let (scratch, sandbox) = if sandbox_mode == SandboxMode::Off {
+    let (scratch, sandbox) = if run.sandbox == SandboxMode::Off {
         (None, None)
     } else {
         let guard = TempDirGuard::new(home, host)?;
@@ -286,29 +402,22 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
             xqua_os::env_upsert(&mut env, "TMP", tmp.clone());
         }
         xqua_os::env_upsert(&mut env, "TMPDIR", tmp);
-        let canon_cwd = build::canon_simplified(host, &cwd);
         let policy = exec_sandbox(
-            &built.root,
-            &built.done.workspace_root,
-            &built.done.target_dir,
-            &canon_cwd,
+            &done.root,
+            &done.workspace_root,
+            &done.target_dir,
+            &build::canon_simplified(host, &run.cwd),
             guard.path(),
-            &built.done.run.rustc,
-            sandbox_mode,
-            args.network,
+            &done.run.rustc,
+            run.sandbox,
+            run.network,
         );
         (Some(guard), Some(policy))
     };
 
-    let mut argv = Vec::with_capacity(1 + args.args.len());
-    argv.push(root_bin.path.to_string_lossy().into_owned());
-    argv.extend(args.args.iter().cloned());
-
-    let stdio = if args.json {
-        EphemeralStdio::PipedInheritStdin
-    } else {
-        EphemeralStdio::InheritForeground
-    };
+    let mut argv = Vec::with_capacity(1 + run.args.len());
+    argv.push(bin.path.to_string_lossy().into_owned());
+    argv.extend(run.args.iter().cloned());
 
     // Phase 1 installed the global termination flag; bridge it into Phase 2's
     // CancelToken so SIGINT/SIGTERM cleanly cancels the child instead of hanging.
@@ -335,39 +444,24 @@ pub fn run(home: &Home, host: &Host<'_>, args: &ExecArgs) -> Result<(Value, i32)
     if let Ok(exe) = std::env::current_exe() {
         scheduler = scheduler.with_supervisor(exe);
     }
-    let outcome_res = scheduler.run_ephemeral(EphemeralRequest {
-        program: root_bin.path.clone(),
+    if run.kill_leftovers {
+        scheduler = scheduler.with_leftovers_killed();
+    }
+    let outcome = scheduler.run_ephemeral(EphemeralRequest {
+        program: bin.path.clone(),
         argv,
-        workdir: cwd,
+        workdir: run.cwd,
         env,
         cancel: Some(cancel),
         sandbox,
-        stdio,
-        sink: Box::new(NullSink),
+        stdio: run.stdio,
+        sink: run.sink,
     });
 
     stop_poll.store(true, Ordering::SeqCst);
     let _ = poll_handle.join();
     drop(scratch);
-
-    let outcome = outcome_res?;
-    let exit = outcome.outcome.exit_code();
-    let data = json!({
-        "exit": exit,
-        "phase": "exec",
-        "package": root_bin.package,
-        "bin": root_bin.name,
-        "bin_path": root_bin.path.to_string_lossy(),
-        "sandbox": outcome.sandbox,
-        "network": args.network,
-        "duration_ms": outcome.duration_ms,
-        "stdout": String::from_utf8_lossy(&outcome.stdout),
-        "stderr": String::from_utf8_lossy(&outcome.stderr),
-        "stdout_truncated": outcome.stdout_truncated,
-        "stderr_truncated": outcome.stderr_truncated,
-        "build": built.data,
-    });
-    Ok((data, exit))
+    outcome
 }
 
 /// Phase 2 OS sandbox policy for `xqua exec` and `xqua xtask`.
