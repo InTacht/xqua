@@ -2,11 +2,12 @@
 //! and registry build-script runs shared by every checkout of one home. This
 //! is the only module that touches `<home>/build/shared`.
 //!
-//! An entry is immutable once published: it is created by renaming a staged
-//! directory onto an absent name, read only after every destination byte is
-//! hashed against its recorded blob, and removed only by GC under rank 23
-//! exclusive. Divergence or corruption poisons a pre for later lookups
-//! (forward-only).
+//! An entry's outputs are immutable once published: it is created by renaming a
+//! staged directory onto an absent name, read only after every destination byte
+//! is hashed against its recorded blob, and removed only by GC under rank 23
+//! exclusive. The one later write replaces `entry.json` atomically, to add the
+//! `ReadPatch` an untraced entry lacks, when a traced run made equal outputs.
+//! Divergence or corruption poisons a pre for later lookups (forward-only).
 
 use std::{
     collections::BTreeMap,
@@ -249,12 +250,58 @@ pub(crate) enum Lookup {
     OtherKey,
 }
 
+/// Why a lookup refused an entry it found (receipt `shared_reject`).
+///
+/// Reasons are stable names, listed in `docs/build-engine.md`: `untraced`,
+/// `trace_unusable`, `inputs_changed`, `env_changed`, `outside_package`,
+/// `entry_unreadable`, `poisoned`, `local`, or a `verify_read_patch` reason.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SharedReject {
+    /// The stable reason name.
+    pub reason: String,
+    /// The recorded input that differs, when one does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl SharedReject {
+    pub(crate) fn new(reason: &str, path: Option<String>) -> Self {
+        SharedReject {
+            reason: reason.to_string(),
+            path,
+        }
+    }
+
+    /// The first recorded input whose current value differs.
+    pub(crate) fn changed(
+        entry: &Entry,
+        manifest: &BTreeMap<String, String>,
+        env_deps: &BTreeMap<String, String>,
+    ) -> Self {
+        let first = |was: &BTreeMap<String, String>, now: &BTreeMap<String, String>| {
+            was.iter()
+                .find(|(name, value)| now.get(*name) != Some(*value))
+                .map(|(name, _)| name.clone())
+        };
+        match first(entry.manifest(), manifest) {
+            Some(path) => SharedReject::new("inputs_changed", Some(path)),
+            None => SharedReject::new("env_changed", first(entry.env_deps(), env_deps)),
+        }
+    }
+}
+
 /// What a publication did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Published {
     New,
     Discarded,
-    Divergent { ours: String, theirs: String },
+    /// Equal outputs were already published without a trace: `entry.json` now
+    /// records this run's `ReadPatch`.
+    Traced,
+    Divergent {
+        ours: String,
+        theirs: String,
+    },
 }
 
 /// A destination whose bytes did not hash to the entry's blob.
@@ -493,6 +540,12 @@ impl Store {
     pub(crate) fn try_claim_keyed(&self, claim_key: &str) -> Result<Option<Claim>> {
         let path = self.root.join("claims").join(format!("{claim_key}.lock"));
         Ok(xqua_os::try_lock(&path, LockMode::Exclusive)?.map(Claim))
+    }
+
+    /// Exclusive try-lock for replacing the record of entry `key`: the claim
+    /// does not exclude, because it also covers inputs that `key` leaves out.
+    fn try_trace_lock(&self, key: &str) -> Result<Option<Claim>> {
+        self.try_claim_keyed(&format!("trace-{key}"))
     }
 
     fn pre_dir(&self, kind: Kind, pre: &str) -> PathBuf {
@@ -903,6 +956,18 @@ impl Store {
         Ok(true)
     }
 
+    /// Replace the `entry.json` of the published `target` with the stage's
+    /// synced one. Readers see the old record or the new one, never a mix.
+    /// The caller holds `try_trace_lock`: a second replace would restore the
+    /// read-only mode between this one's `set_mode` and its rename.
+    fn replace_entry(stage: &Path, target: &Path) -> Result<()> {
+        set_mode(target, 0o755).map_err(io("build.store_write"))?;
+        let replaced = xqua_os::replace_file(&stage.join("entry.json"), &target.join("entry.json"));
+        set_mode(target, 0o555).map_err(io("build.store_write"))?;
+        replaced.map_err(io("build.store_write"))?;
+        xqua_os::sync_dir_path(target).map_err(io("build.store_write"))
+    }
+
     fn discard(&self, host: &Host<'_>, stage: &Path) {
         if self.trash(host, stage, "build.store_write").is_err() {
             self.mark_pending();
@@ -958,7 +1023,6 @@ impl Store {
             self.ledger_add(&target);
             return Ok(Published::New);
         }
-        self.discard(host, &stage);
         let theirs = std::fs::read(target.join("entry.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<CompileEntry>(&b).ok());
@@ -972,7 +1036,28 @@ impl Store {
             keys::key("xqua/shared-outputs/v1", &[&keys::canon(&all)])
         };
         let ours = digests(&entry);
+        let untraced = theirs
+            .as_ref()
+            .is_some_and(|t| matches!(t.read_patch_status.as_str(), "untraced" | ""));
         let theirs = theirs.map(|t| digests(&t)).unwrap_or_default();
+        let add_trace = ours == theirs
+            && untraced
+            && entry.read_patch_status == "verified"
+            && entry.read_patch.is_some();
+        // The trace is optional: when another run is adding one, or the record
+        // cannot be replaced, the published entry stays as it is.
+        let lock = if add_trace {
+            self.try_trace_lock(&entry.key).ok().flatten()
+        } else {
+            None
+        };
+        let added = lock.is_some() && Self::replace_entry(&stage, &target).is_ok();
+        drop(lock);
+        self.discard(host, &stage);
+        if added {
+            self.touch_used(Kind::Compile, &entry.pre, &entry.key);
+            return Ok(Published::Traced);
+        }
         if ours == theirs {
             return Ok(Published::Discarded);
         }
@@ -2378,6 +2463,73 @@ mod tests {
         assert!(leftovers.is_empty(), "a temp copy was left behind");
     }
 
+    #[cfg(unix)]
+    fn empty_patch() -> xqua_build::ReadPatch {
+        serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "backend": "seccomp-trace-v1",
+            "entries": [],
+            "outside_root": false,
+            "racy": false,
+        }))
+        .expect("patch")
+    }
+
+    /// Several runs may add a trace to one entry at once; none of them fails,
+    /// and a run that finds other outputs meanwhile still poisons the key.
+    #[cfg(unix)]
+    #[test]
+    fn test_concurrent_trace_upgrades() {
+        let (dir, store) = store("upgrade-race");
+        for round in 0..40u8 {
+            let p = pre(100 + round);
+            let at = dir.join(format!("r{round}"));
+            let (entry, srcs) = outputs(&at.join("first"), &p, "k", "same");
+            store
+                .publish_compile(&Host::real(), None, entry, &srcs)
+                .expect("publish");
+            let diverge = round % 2 == 1;
+            let start = std::sync::Barrier::new(6);
+            let results: Vec<Published> = std::thread::scope(|scope| {
+                let runs: Vec<_> = (0..6)
+                    .map(|n| {
+                        let (store, start, p, at) = (&store, &start, &p, &at);
+                        scope.spawn(move || {
+                            let text = if diverge && n == 0 { "other" } else { "same" };
+                            let (mut entry, srcs) = outputs(&at.join(n.to_string()), p, "k", text);
+                            entry.read_patch_status = "verified".to_string();
+                            entry.read_patch = Some(empty_patch());
+                            start.wait();
+                            store.publish_compile(&Host::real(), None, entry, &srcs)
+                        })
+                    })
+                    .collect();
+                runs.into_iter()
+                    .map(|run| run.join().expect("join").expect("publish"))
+                    .collect()
+            });
+            let target = store.pre_dir(Kind::Compile, &p).join("k");
+            assert_eq!(mode(&target), 0o555);
+            let found = store
+                .lookup(Kind::Compile, &p, &mut |_| Ok("k".to_string()))
+                .expect("lookup");
+            if diverge {
+                assert!(
+                    matches!(results[0], Published::Divergent { .. }),
+                    "{results:?}"
+                );
+                assert_eq!(found, Lookup::Poisoned);
+            } else {
+                assert!(results.contains(&Published::Traced), "{results:?}");
+                assert!(
+                    matches!(found, Lookup::Hit(Entry::Compile(ref e))
+                        if e.read_patch == Some(empty_patch())),
+                    "{found:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_shared_publish_atomic() {
         let (dir, store) = store("atomic");
@@ -2422,6 +2574,40 @@ mod tests {
             std::fs::read_dir(store.root().join("tmp")).unwrap().count(),
             0
         );
+        // An equal traced run only adds its trace; a later untraced one does not
+        // take it away.
+        #[cfg(unix)]
+        {
+            let (mut entry, srcs) = outputs(&dir.join("t"), &p, "k", "same");
+            // A verified status without its trace changes nothing.
+            entry.read_patch_status = "verified".to_string();
+            assert_eq!(
+                store
+                    .publish_compile(&Host::real(), None, entry.clone(), &srcs)
+                    .unwrap(),
+                Published::Discarded
+            );
+            entry.read_patch = Some(empty_patch());
+            assert_eq!(
+                store
+                    .publish_compile(&Host::real(), None, entry, &srcs)
+                    .unwrap(),
+                Published::Traced
+            );
+            assert_eq!(mode(&target), 0o555);
+            assert_eq!(mode(&target.join("entry.json")), 0o444);
+            let (entry, srcs) = outputs(&dir.join("u"), &p, "k", "same");
+            assert_eq!(
+                store
+                    .publish_compile(&Host::real(), None, entry, &srcs)
+                    .unwrap(),
+                Published::Discarded
+            );
+            let stored: CompileEntry =
+                serde_json::from_slice(&std::fs::read(target.join("entry.json")).unwrap()).unwrap();
+            assert_eq!(stored.read_patch_status, "verified");
+            assert_eq!(stored.read_patch, Some(empty_patch()));
+        }
         // An output that changed after its digest was taken exits 4.
         let (entry, srcs) = outputs(&dir.join("c"), &pre(6), "k", "x");
         std::fs::write(&srcs["link"], "changed").unwrap();

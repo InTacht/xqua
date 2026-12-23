@@ -3,10 +3,10 @@
 //! least recently used first; (1b) the shared store GC (ranks
 //! 19 and 23 released at its end, then its trash deleted); (2) the bridge GC
 //! for bridge build dirs and vendor dirs; (3) the joint ceiling over engine,
-//! bridge, and shared bytes; (4) low disk, then `build.disk_full`. Steps 3
-//! and 4 try `23x` first, then each engine dir's rank 26, and evict engine
-//! dirs before shared entries. Busy means skip; the pending enginekey is
-//! never a candidate.
+//! bridge, and shared bytes, which leaves the shared store half of the limit;
+//! (4) low disk, then `build.disk_full`. Steps 3 and 4 evict engine dirs
+//! (rank 26 each) before shared entries (a `23x` try). Busy means skip; the
+//! pending enginekey is never a candidate.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -194,7 +194,10 @@ pub(crate) fn collect(
             fail_on_low_disk: false,
         },
     )?);
-    // (3) the joint ceiling: 23x try first, engine dirs, then shared entries.
+    // (3) the joint ceiling: engine dirs, then shared entries. The pending
+    // engine dir stays, so emptying the shared store may never reach the
+    // ceiling: it keeps up to half of it. A store already that small is not
+    // walked, so a run that stays over the ceiling is still a cheap no-op.
     let bridge_bytes = xqua_bridge::build_dir_bytes(host, home)?;
     let joint = config.effective_joint_dir_budget_bytes();
     // The ledger: the shared store's overshoot bound covers this ceiling too.
@@ -204,7 +207,6 @@ pub(crate) fn collect(
         .saturating_add(shared_bytes)
         > joint
     {
-        let hold = shared::gc_try(&store)?;
         evict_lru(
             &mut live,
             &mut engine_bytes,
@@ -212,14 +214,18 @@ pub(crate) fn collect(
             "joint_budget",
             &|b| b.saturating_add(bridge_bytes).saturating_add(shared_bytes) <= joint,
         )?;
-        if let Some(hold) = &hold {
-            let rest = engine_bytes.saturating_add(bridge_bytes);
-            shared::gc_evict(host, &store, hold, "joint_budget", &mut notes, &|s| {
-                s.saturating_add(rest) <= joint
+        let keep = joint
+            .saturating_sub(engine_bytes.saturating_add(bridge_bytes))
+            .max(joint / 2);
+        if shared_bytes > keep
+            && let Some(hold) = shared::gc_try(&store)?
+        {
+            shared::gc_evict(host, &store, &hold, "joint_budget", &mut notes, &|s| {
+                s <= keep
             })?;
+            drop(hold);
+            store.empty_trash(host)?;
         }
-        drop(hold);
-        store.empty_trash(host)?;
     }
     // (4) low disk: 23x try first, engine dirs, then shared entries.
     let low = config.build_low_disk_bytes;
@@ -1563,6 +1569,83 @@ mod tests {
             .collect();
         assert_eq!(evicted, ["a".repeat(16), "b".repeat(16)]);
         assert!(home.path("build/engine/dirs").join(&keep).exists());
+    }
+
+    #[test]
+    fn test_joint_ceiling_keeps_half_for_shared_entries() {
+        let dir = xqua_test_support::scratch("engine-gc-joint-floor");
+        let host = Host::real();
+        let env = MapEnv::new().with_var("XQUA_HOME", dir.to_str().expect("utf8"));
+        let home = Home::resolve(&env, &host).expect("home");
+        home.ensure(&host).expect("ensure");
+        let config = |extra: &str| {
+            let text = format!("[build]\njoint_dir_budget_bytes = 800\n{extra}");
+            std::fs::write(home.path("config.toml"), text).expect("config");
+            home.config(&host).expect("config")
+        };
+        // The engine dir in use is over the ceiling by itself; `other` is not
+        // in use.
+        let (pending, other) = ("a".repeat(16), "b".repeat(16));
+        for key in [&pending, &other] {
+            std::fs::create_dir_all(home.path("build/engine/dirs").join(key)).expect("dir");
+            let owner = Owner {
+                v: 1,
+                checkout_id: "x".to_string(),
+                root: dir.to_string_lossy().into_owned(),
+                toolchain_id: "t".to_string(),
+                target: "h".to_string(),
+                last_used_ms: 1,
+                bytes: 1000,
+            };
+            std::fs::write(owner_path(&home, key), keys::canon(&owner)).expect("owner");
+        }
+        // Entry `n` holds 100 bytes; a higher `n` was used later.
+        let entry = |n: u64| {
+            let pre = format!("{n:064x}");
+            let pre_dir = home.path("build/shared/u").join(&pre[..2]).join(&pre);
+            pre_dir.join("k")
+        };
+        let publish = |n: u64| {
+            let path = entry(n);
+            std::fs::create_dir_all(&path).expect("entry");
+            std::fs::write(path.join("link"), [0u8; 100]).expect("bytes");
+            let used = std::fs::File::create(path.with_file_name("k.used")).expect("used");
+            used.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(n))
+                .expect("mtime");
+        };
+        let left = || -> Vec<u64> { (1..=9).filter(|&n| entry(n).exists()).collect() };
+        let cas = Cas::new(&home, &host);
+        let vendor = "0".repeat(32);
+        let run = |config: &Config| collect(&host, &home, &cas, &pending, &vendor, config);
+
+        // Up to half of the ceiling survives, and engine dirs go first.
+        (1..=4).for_each(publish);
+        run(&config("")).expect("at half");
+        assert_eq!(left(), [1, 2, 3, 4]);
+        assert!(!home.path("build/engine/dirs").join(&other).exists());
+        assert!(home.path("build/engine/dirs").join(&pending).exists());
+
+        // Still over the ceiling, but nothing to trim: the ledger decides, so
+        // an entry it does not list yet is not seen.
+        publish(9);
+        let store = Store::open(&home).expect("store");
+        run(&config("")).expect("no walk");
+        assert_eq!(store.ledger_bytes(), Some(400), "the store was walked");
+        std::fs::remove_dir_all(entry(9)).expect("remove");
+
+        // Above half: down to half, least recently used first.
+        (5..=8).for_each(publish);
+        store.mark_pending();
+        let notes = run(&config("")).expect("above half");
+        assert_eq!(left(), [5, 6, 7, 8]);
+        let trimmed = notes.iter().filter(|n| n.data["reason"] == "joint_budget");
+        assert_eq!(trimmed.count(), 4);
+
+        // Low disk has no floor.
+        let error = run(&config("low_disk_bytes = 9223372036854775807\n")).expect_err("low disk");
+        assert_eq!(error.code, "build.disk_full");
+        assert_eq!(left(), [0u64; 0]);
+        assert!(home.path("build/engine/dirs").join(&pending).exists());
     }
 
     #[test]

@@ -52,8 +52,8 @@ use crate::{
     script::{self, Directives},
     shared::{
         self, Claim, CompileEntry, Corrupt, Entry, FallbackWhy, FileRef, Kind, Lookup,
-        PORTABLE_SCOPE, Placement, Producer, Published, RunEntry, Scope, SharedPushItem, Store,
-        StoreHold,
+        PORTABLE_SCOPE, Placement, Producer, Published, RunEntry, Scope, SharedPushItem,
+        SharedReject, Store, StoreHold,
     },
     statcache::StatCache,
     test_run::{self, TestCacheRoots, TestSummary},
@@ -179,9 +179,19 @@ pub struct UnitReport {
     pub scope: &'static str,
     /// `shared`, `fallback:<why>`, or none for a checkout unit.
     pub placement: Option<String>,
-    /// `hit`, `published`, `discarded`, `divergent`, `poisoned`,
+    /// `hit`, `published`, `traced`, `discarded`, `divergent`, `poisoned`,
     /// `withheld:<why>`, or `local`.
     pub shared: Option<String>,
+    /// What the last shared store lookup found: `hit`, `miss` (no entry), or
+    /// `rejected` (an entry was found and refused); none without a lookup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_lookup: Option<&'static str>,
+    /// Why the found entry was refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_reject: Option<SharedReject>,
+    /// The first input outside the package behind `withheld:outside_pkg`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_withheld_path: Option<String>,
     /// Total milliseconds spent deferred on a busy claim.
     pub claim_wait_ms: u64,
     /// A compile that executed without its claim after the wait.
@@ -656,6 +666,8 @@ struct Defer {
 #[derive(Clone, Debug, Default)]
 struct SharedFacts {
     result: Option<String>,
+    lookup: Option<&'static str>,
+    reject: Option<SharedReject>,
     claim_wait_ms: u64,
     bypassed: bool,
     from: Option<Value>,
@@ -971,6 +983,9 @@ impl PreparedEngine {
                     scope: "checkout",
                     placement: None,
                     shared: None,
+                    shared_lookup: None,
+                    shared_reject: None,
+                    shared_withheld_path: None,
                     claim_wait_ms: 0,
                     claim_bypassed: false,
                     shared_from: None,
@@ -1241,6 +1256,8 @@ impl PreparedEngine {
             co.reports[unit].scope = co.scope[unit].as_str();
             co.reports[unit].placement = co.placement[unit].map(Placement::name);
             co.reports[unit].shared = facts.result;
+            co.reports[unit].shared_lookup = facts.lookup;
+            co.reports[unit].shared_reject = facts.reject;
             co.reports[unit].claim_wait_ms = facts.claim_wait_ms;
             co.reports[unit].claim_bypassed = facts.bypassed;
             co.reports[unit].shared_from = facts.from;
@@ -1868,7 +1885,9 @@ fn run_job(
                 let (published, bytes_down) =
                     store.stage_and_publish_remote_compile(host, remote, *entry)?;
                 let corrupt = match published {
-                    Published::New | Published::Discarded => store.fetch(&entry_clone, &dest)?,
+                    Published::New | Published::Discarded | Published::Traced => {
+                        store.fetch(&entry_clone, &dest)?
+                    }
                     Published::Divergent { .. } => None,
                 };
                 Ok((published, bytes_down, corrupt))
@@ -2505,6 +2524,7 @@ impl Coordinator<'_> {
                 let name = match &outcome {
                     Published::New => "published",
                     Published::Discarded => "discarded",
+                    Published::Traced => "traced",
                     Published::Divergent { ours, theirs } => {
                         self.notes.push(Note {
                             kind: "build.shared_divergent",
@@ -2614,7 +2634,7 @@ impl Coordinator<'_> {
                     if rekeyed != entry.key() {
                         continue;
                     }
-                    if !self.shared_entry_read_patch_fresh(unit, &entry)? {
+                    if self.shared_entry_reject(unit, &entry)?.is_some() {
                         continue;
                     }
                     match &entry {
@@ -2984,7 +3004,7 @@ impl Coordinator<'_> {
             .backend
     }
 
-    fn verify_patch_freshness(&mut self, root: &Path, patch: &ReadPatch) -> Result<Freshness> {
+    fn verify_patch(&mut self, root: &Path, patch: &ReadPatch) -> Result<ReadPatchVerification> {
         let stat = std::cell::RefCell::new(&mut self.stat);
         let mut hash_file = |path: &Path| -> Result<Option<String>> {
             stat.borrow_mut()
@@ -2997,7 +3017,11 @@ impl Coordinator<'_> {
                 .dir_digest(path)
                 .map_err(io("engine.hash"))
         };
-        match verify_read_patch(root, patch, &mut hash_file, &mut hash_dir)? {
+        verify_read_patch(root, patch, &mut hash_file, &mut hash_dir)
+    }
+
+    fn verify_patch_freshness(&mut self, root: &Path, patch: &ReadPatch) -> Result<Freshness> {
+        match self.verify_patch(root, patch)? {
             ReadPatchVerification::Fresh => Ok(Freshness::Fresh),
             ReadPatchVerification::Stale { reason, path } => {
                 let detail = match path {
@@ -3010,13 +3034,6 @@ impl Coordinator<'_> {
                 }))
             }
         }
-    }
-
-    fn verify_patch(&mut self, root: &Path, patch: &ReadPatch) -> Result<bool> {
-        Ok(matches!(
-            self.verify_patch_freshness(root, patch)?,
-            Freshness::Fresh
-        ))
     }
 
     fn check_slot_read_patch(&mut self, unit: usize, slot: &Slot) -> Result<Freshness> {
@@ -3082,86 +3099,115 @@ impl Coordinator<'_> {
         }
     }
 
-    fn verify_shared_entry_patch(&mut self, unit: usize, patch: &ReadPatch) -> Result<bool> {
+    fn shared_patch_reject(
+        &mut self,
+        unit: usize,
+        patch: &ReadPatch,
+    ) -> Result<Option<SharedReject>> {
+        let mut root = self.unit_shared_read_patch_root(unit);
+        let mut expanded = None;
         let pkg_idx = self.graph().units[unit].key.pkg;
         if self.graph().pkg(unit).registry.is_none() {
-            if self.plan.is_external_path_pkg(pkg_idx) {
-                if patch.entries.iter().any(|e| e.path().starts_with("<WS>/")) {
-                    return Ok(false);
-                }
-            } else {
-                let pkg_dir = self.graph().pkg(unit).manifest.dir.clone();
+            if !self.plan.is_external_path_pkg(pkg_idx) {
                 let ws_root = self.plan.inputs.workspace_root.clone();
-                if let Some(expanded) = expand_pkg_patch_to_ws(patch, &pkg_dir, &ws_root) {
-                    return self.verify_patch(&ws_root, &expanded);
-                }
-                if patch.entries.iter().any(|e| e.path().starts_with("<WS>/")) {
-                    return Ok(false);
+                expanded = expand_pkg_patch_to_ws(patch, &root, &ws_root);
+                if expanded.is_some() {
+                    root = ws_root;
                 }
             }
+            if expanded.is_none()
+                && let Some(entry) = patch.entries.iter().find(|e| e.path().starts_with("<WS>/"))
+            {
+                let path = Some(entry.path().to_string());
+                return Ok(Some(SharedReject::new("outside_package", path)));
+            }
         }
-        let root = self.unit_shared_read_patch_root(unit);
-        self.verify_patch(&root, patch)
+        let patch = expanded.as_ref().unwrap_or(patch);
+        Ok(match self.verify_patch(&root, patch)? {
+            ReadPatchVerification::Fresh => None,
+            ReadPatchVerification::Stale { reason, path } => Some(SharedReject { reason, path }),
+        })
     }
 
-    fn shared_entry_read_patch_fresh(&mut self, unit: usize, entry: &Entry) -> Result<bool> {
+    /// Why this run may not use `entry`, whose key already matches; `None`
+    /// when its recorded reads are unchanged.
+    fn shared_entry_reject(&mut self, unit: usize, entry: &Entry) -> Result<Option<SharedReject>> {
         if self.read_patch_mode == ReadPatchMode::Off {
-            return Ok(true);
+            return Ok(None);
         }
+        let unusable = || Some(SharedReject::new("trace_unusable", None));
         let status = entry.read_patch_status();
-        let needs_trace = self.unit_needs_trace(unit);
-        match status {
-            "off" | "truncated" => Ok(false),
-            "verified" => {
-                let Some(patch) = entry.read_patch() else {
-                    return Ok(false);
-                };
-                self.verify_shared_entry_patch(unit, patch)
-            }
-            "untraced" | "" => {
-                if !needs_trace {
-                    if let Some(patch) = entry.read_patch() {
-                        return self.verify_shared_entry_patch(unit, patch);
-                    }
-                    return Ok(true);
-                }
-                let backend = self.read_patch_backend();
-                match read_patch_status_allows_replay(status, self.read_patch_mode, backend, false)
-                {
-                    ReplayPolicy::SkipPhase2 => Ok(true),
-                    ReplayPolicy::MustReexecute => Ok(false),
-                    ReplayPolicy::VerifyBlob => {
-                        let Some(patch) = entry.read_patch() else {
-                            return Ok(false);
-                        };
-                        self.verify_shared_entry_patch(unit, patch)
+        match (status, entry.read_patch()) {
+            ("verified", Some(patch)) => self.shared_patch_reject(unit, patch),
+            ("verified", None) => Ok(unusable()),
+            ("untraced" | "", patch) => {
+                if self.unit_needs_trace(unit) {
+                    let backend = self.read_patch_backend();
+                    match read_patch_status_allows_replay(
+                        status,
+                        self.read_patch_mode,
+                        backend,
+                        false,
+                    ) {
+                        ReplayPolicy::SkipPhase2 => return Ok(None),
+                        ReplayPolicy::MustReexecute => {
+                            return Ok(Some(SharedReject::new("untraced", None)));
+                        }
+                        ReplayPolicy::VerifyBlob if patch.is_none() => return Ok(unusable()),
+                        ReplayPolicy::VerifyBlob => {}
                     }
                 }
+                match patch {
+                    Some(patch) => self.shared_patch_reject(unit, patch),
+                    None => Ok(None),
+                }
             }
-            _ => Ok(false),
+            _ => Ok(unusable()),
         }
     }
 
     /// Look a shared unit's pre up, re-keying each entry against current
     /// inputs and the unit's own environment, and verifying any recorded
     /// `ReadPatch` against `pkg_dir` / `vendor_pkg_dir` before fetch/hit.
+    ///
+    /// A compile entry refused only as `untraced` is a `Miss`: the unit
+    /// executes traced under the shared key and its publication adds the trace,
+    /// so later runs that need one reuse the entry.
     fn lookup(&mut self, unit: usize) -> Result<Lookup> {
         let kind = self.kind(unit);
         let pre = self.pre[unit].clone();
         let store = self.store;
-        let found = store.lookup(kind, &pre, &mut |entry| {
-            self.rekey(unit, entry).map(|(key, _, _)| key)
-        })?;
-        match found {
-            Lookup::Hit(entry) => {
-                if self.shared_entry_read_patch_fresh(unit, &entry)? {
-                    Ok(Lookup::Hit(entry))
-                } else {
-                    Ok(Lookup::OtherKey)
-                }
+        let mut changed = None;
+        let mut found = store.lookup(kind, &pre, &mut |entry| {
+            let (key, manifest, env_deps) = self.rekey(unit, entry)?;
+            if key != entry.key() && changed.is_none() {
+                changed = Some(SharedReject::changed(entry, &manifest, &env_deps));
             }
-            other => Ok(other),
+            Ok(key)
+        })?;
+        let reject = match &found {
+            Lookup::Hit(entry) => self.shared_entry_reject(unit, entry)?,
+            Lookup::Miss => changed,
+            Lookup::OtherKey => {
+                changed.or_else(|| Some(SharedReject::new("entry_unreadable", None)))
+            }
+            Lookup::Poisoned => Some(SharedReject::new("poisoned", None)),
+            Lookup::Local => Some(SharedReject::new("local", None)),
+        };
+        if let (Lookup::Hit(_), Some(reject)) = (&found, &reject) {
+            found = if kind == Kind::Compile && reject.reason == "untraced" {
+                Lookup::Miss
+            } else {
+                Lookup::OtherKey
+            };
         }
+        self.facts[unit].lookup = Some(match (&found, &reject) {
+            (Lookup::Hit(_), _) => "hit",
+            (_, Some(_)) => "rejected",
+            (_, None) => "miss",
+        });
+        self.facts[unit].reject = reject;
+        Ok(found)
     }
 
     fn kind(&self, unit: usize) -> Kind {
@@ -5276,7 +5322,7 @@ impl Coordinator<'_> {
         let mut manifest: BTreeMap<String, String> = BTreeMap::new();
         let mut env_deps: BTreeMap<String, String> = BTreeMap::new();
         let mut outputs: BTreeMap<String, String> = BTreeMap::new();
-        let mut outside_pkg = false;
+        let mut outside_pkg: Option<String> = None;
         let mut env_checkout_leak = false;
         let mut run_remote_withhold = false;
         if is_run {
@@ -5460,8 +5506,9 @@ impl Coordinator<'_> {
                         }) {
                         Some(pkg_rel) => pkg_rel,
                         None => {
-                            outside_pkg = true;
-                            path.to_string_lossy().into_owned()
+                            let outside = path.to_string_lossy().into_owned();
+                            outside_pkg.get_or_insert_with(|| outside.clone());
+                            outside
                         }
                     }
                 } else if shared {
@@ -5605,9 +5652,9 @@ impl Coordinator<'_> {
                             relativize_ws_patch_to_pkg(p, &canon_ws, &canon_pkg)
                         };
                         match rel_res {
-                            Some(rel_patch) => Some(rel_patch),
-                            None => {
-                                outside_pkg = true;
+                            Ok(rel_patch) => Some(rel_patch),
+                            Err(outside) => {
+                                outside_pkg.get_or_insert(outside);
                                 None
                             }
                         }
@@ -5670,7 +5717,7 @@ impl Coordinator<'_> {
             Some("withheld:readpatch_truncated")
         } else if rp_outside_root {
             Some("withheld:outside_root")
-        } else if outside_pkg {
+        } else if outside_pkg.is_some() {
             Some("withheld:outside_pkg")
         } else if env_checkout_leak {
             Some("withheld:checkout_env")
@@ -5681,6 +5728,9 @@ impl Coordinator<'_> {
         };
         if let Some(why) = withheld {
             self.facts[unit].result = Some(why.to_string());
+            if why == "withheld:outside_pkg" {
+                self.reports[unit].shared_withheld_path = outside_pkg;
+            }
             self.claims[unit] = None;
             if is_run {
                 // Its outputs serve this run only; its readers fall back.
@@ -5956,11 +6006,19 @@ fn is_ws_ancestor_clippy_config(ws_rel: &str, canon_ws: &Path, canon_pkg: &Path)
     }
 }
 
+/// A name that linking looks up in its working directory, the workspace root:
+/// `libgcc_s.so.1` (from the `libgcc_s.so` linker script), and with GNU ld each
+/// `-l<name>` argument. Only its absence is portable, and it stays a recorded
+/// input.
+fn is_linker_cwd_probe(path: &str) -> bool {
+    path == "libgcc_s.so.1" || (path.starts_with("-l") && !path.contains('/'))
+}
+
 fn relativize_ws_patch_to_pkg(
     patch: &ReadPatch,
     canon_ws: &Path,
     canon_pkg: &Path,
-) -> Option<ReadPatch> {
+) -> std::result::Result<ReadPatch, String> {
     let mut entries = Vec::with_capacity(patch.entries.len());
     for entry in &patch.entries {
         let converted = match entry {
@@ -5978,24 +6036,26 @@ fn relativize_ws_patch_to_pkg(
                         blob: blob.clone(),
                     }
                 } else {
-                    return None;
+                    return Err(path.clone());
                 }
             }
             ReadPatchEntry::Absent { path } => {
                 if let Some(pkg_rel) = relativize_ws_rel_to_pkg(path, canon_ws, canon_pkg) {
                     ReadPatchEntry::Absent { path: pkg_rel }
-                } else if matches!(path.as_str(), "libgcc_s.so.1" | "Cargo.toml")
+                } else if path == "Cargo.toml"
+                    || is_linker_cwd_probe(path)
                     || is_ws_ancestor_clippy_config(path, canon_ws, canon_pkg)
                 {
                     ReadPatchEntry::Absent {
                         path: format!("<WS>/{path}"),
                     }
                 } else {
-                    return None;
+                    return Err(path.clone());
                 }
             }
             ReadPatchEntry::Dir { path, digest } => ReadPatchEntry::Dir {
-                path: relativize_ws_rel_to_pkg(path, canon_ws, canon_pkg)?,
+                path: relativize_ws_rel_to_pkg(path, canon_ws, canon_pkg)
+                    .ok_or_else(|| path.clone())?,
                 digest: digest.clone(),
             },
             ReadPatchEntry::DirExists { path } => {
@@ -6011,14 +6071,15 @@ fn relativize_ws_patch_to_pkg(
                     // ancestors emit Symlink / Dir above and still withhold.)
                     continue;
                 } else {
-                    return None;
+                    return Err(path.clone());
                 }
             }
             ReadPatchEntry::Symlink { path, target } => {
                 if Path::new(target).is_absolute() {
-                    return None;
+                    return Err(path.clone());
                 }
-                let pkg_rel = relativize_ws_rel_to_pkg(path, canon_ws, canon_pkg)?;
+                let pkg_rel = relativize_ws_rel_to_pkg(path, canon_ws, canon_pkg)
+                    .ok_or_else(|| path.clone())?;
                 let parent_in_pkg = Path::new(&pkg_rel).parent().unwrap_or(Path::new(""));
                 let target_clean = lexical_clean(&parent_in_pkg.join(target));
                 if target_clean.components().any(|c| {
@@ -6029,7 +6090,7 @@ fn relativize_ws_patch_to_pkg(
                             | std::path::Component::Prefix(_)
                     )
                 }) {
-                    return None;
+                    return Err(path.clone());
                 }
                 ReadPatchEntry::Symlink {
                     path: pkg_rel,
@@ -6039,11 +6100,17 @@ fn relativize_ws_patch_to_pkg(
         };
         entries.push(converted);
     }
-    if patch.unexpected_writes || patch.network_attempts || patch.nondet_probes {
-        return None;
+    for (flag, name) in [
+        (patch.unexpected_writes, "unexpected_writes"),
+        (patch.network_attempts, "network_attempts"),
+        (patch.nondet_probes, "nondet_probes"),
+    ] {
+        if flag {
+            return Err(name.to_string());
+        }
     }
     entries.sort();
-    Some(ReadPatch {
+    Ok(ReadPatch {
         v: patch.v,
         backend: patch.backend.clone(),
         entries,
@@ -6857,6 +6924,9 @@ mod tests {
                 ReadPatchEntry::Absent {
                     path: "crates/.clippy.toml".to_string(),
                 },
+                ReadPatchEntry::Absent {
+                    path: "-lc".to_string(),
+                },
                 ReadPatchEntry::File {
                     path: "crates/clippy.toml".to_string(),
                     blob: "33".repeat(32),
@@ -6880,6 +6950,9 @@ mod tests {
                     path: ".".to_string(),
                 },
                 ReadPatchEntry::Absent {
+                    path: "<WS>/-lc".to_string(),
+                },
+                ReadPatchEntry::Absent {
                     path: "<WS>/crates/.clippy.toml".to_string(),
                 },
                 ReadPatchEntry::File {
@@ -6900,9 +6973,11 @@ mod tests {
         assert!(!expanded.entries.contains(&ReadPatchEntry::DirExists {
             path: "crates".to_string()
         }));
-        assert!(expanded.entries.contains(&ReadPatchEntry::Absent {
-            path: "crates/.clippy.toml".to_string()
-        }));
+        for path in ["crates/.clippy.toml", "-lc"] {
+            assert!(expanded.entries.contains(&ReadPatchEntry::Absent {
+                path: path.to_string()
+            }));
+        }
         assert!(expanded.entries.contains(&ReadPatchEntry::File {
             path: "crates/clippy.toml".to_string(),
             blob: "33".repeat(32)
@@ -7027,10 +7102,10 @@ mod tests {
                 nondet_probe_samples: Vec::new(),
             },
         ] {
-            assert!(relativize_ws_patch_to_pkg(&rejected, ws, pkg).is_none());
+            assert!(relativize_ws_patch_to_pkg(&rejected, ws, pkg).is_err());
         }
 
-        let outside = ReadPatch {
+        let mut outside = ReadPatch {
             v: 1,
             backend: "seccomp-trace-v1".to_string(),
             entries: vec![ReadPatchEntry::File {
@@ -7047,7 +7122,19 @@ mod tests {
             nondet_probes: false,
             nondet_probe_samples: Vec::new(),
         };
-        assert!(relativize_ws_patch_to_pkg(&outside, ws, pkg).is_none());
+        assert_eq!(
+            relativize_ws_patch_to_pkg(&outside, ws, pkg),
+            Err("schema.sql".to_string())
+        );
+        // A linker probe that finds a file is an input outside the package.
+        outside.entries = vec![ReadPatchEntry::File {
+            path: "-lc".to_string(),
+            blob: "22".repeat(32),
+        }];
+        assert_eq!(
+            relativize_ws_patch_to_pkg(&outside, ws, pkg),
+            Err("-lc".to_string())
+        );
 
         let escaping_link = ReadPatch {
             v: 1,
@@ -7066,7 +7153,7 @@ mod tests {
             nondet_probes: false,
             nondet_probe_samples: Vec::new(),
         };
-        assert!(relativize_ws_patch_to_pkg(&escaping_link, ws, pkg).is_none());
+        assert!(relativize_ws_patch_to_pkg(&escaping_link, ws, pkg).is_err());
     }
 
     #[test]
