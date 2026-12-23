@@ -1532,6 +1532,7 @@ read_patch = "off"
             .find(|u| u["unit"].as_str().unwrap_or("").starts_with("corelib "))
             .expect("corelib unit");
         assert_eq!(corelib_u1["shared"], "withheld:outside_pkg");
+        assert_eq!(corelib_u1["shared_withheld_path"], "outside.txt");
 
         // Case 2: Portable `corelib` reads `corelib/in_pkg.txt` (inside `corelib` pkg_dir) ->
         // Checkout A publishes; Checkout B with different `in_pkg.txt` gets `Lookup::OtherKey`
@@ -1589,6 +1590,296 @@ read_patch = "off"
             !poisoned_found,
             "ReadPatch mismatch on Lookup must return OtherKey without poisoning shared entry"
         );
+    }
+
+    /// `plain` (untraced under `auto`) and `corelib`, whose macro reads
+    /// `corelib/in_pkg.txt` without rustc naming it in dep-info.
+    fn restore_fixture(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = unique(tag);
+        let home = dir.join("home");
+        write_home_config(&home, "");
+        let ws = dir.join("ws");
+        write_file(
+            &ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"corelib\", \"macros\", \"plain\"]\n",
+        );
+        for (name, extra) in [
+            (
+                "corelib",
+                "[dependencies]\nmacros = { path = \"../macros\" }\n",
+            ),
+            ("macros", "[lib]\nproc-macro = true\n"),
+            ("plain", ""),
+        ] {
+            write_file(
+                &ws.join(name).join("Cargo.toml"),
+                &format!(
+                    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{extra}"
+                ),
+            );
+        }
+        write_file(
+            &ws.join("macros/src/lib.rs"),
+            "extern crate proc_macro;\n\
+             use proc_macro::TokenStream;\n\
+             #[proc_macro]\n\
+             pub fn tag(_: TokenStream) -> TokenStream {\n    \
+                 let s = std::fs::read_to_string(\"corelib/in_pkg.txt\").unwrap();\n    \
+                 format!(\"{:?}\", s.trim()).parse().unwrap()\n\
+             }\n",
+        );
+        write_file(
+            &ws.join("corelib/src/lib.rs"),
+            "pub fn tag() -> &'static str { macros::tag!() }\n",
+        );
+        write_file(&ws.join("corelib/in_pkg.txt"), "alpha\n");
+        write_file(&ws.join("plain/src/lib.rs"), "pub fn one() -> u32 { 1 }\n");
+        write_file(
+            &ws.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"corelib\"\nversion = \"0.1.0\"\ndependencies = [\n \"macros\",\n]\n\n[[package]]\nname = \"macros\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"plain\"\nversion = \"0.1.0\"\n",
+        );
+        adopt_toolchain(&home, &ws);
+        settle();
+        (home, ws)
+    }
+
+    fn remove_store(dir: &Path) {
+        if dir.exists() {
+            let status = Command::new("chmod")
+                .arg("-R")
+                .arg("u+w")
+                .arg(dir)
+                .status()
+                .expect("chmod");
+            assert!(status.success());
+            fs::remove_dir_all(dir).expect("remove");
+        }
+    }
+
+    /// Prune the home the way a CI job does before saving a cache, restore it
+    /// at the same path with new inodes and file times, and drop the target dir.
+    fn prune_and_restore(home: &Path, ws: &Path) {
+        for sub in [
+            "build/engine",
+            "build/cargo",
+            "build/actions",
+            "build/scratch",
+            "build/receipts",
+            "state/trash",
+            "run",
+        ] {
+            remove_store(&home.join(sub));
+        }
+        let saved = home.with_extension("saved");
+        let status = Command::new("cp")
+            .arg("-r")
+            .args([home, saved.as_path()])
+            .status()
+            .expect("cp");
+        assert!(status.success());
+        remove_store(home);
+        fs::rename(&saved, home).expect("restore home");
+        remove_store(&ws.join("target"));
+        settle();
+    }
+
+    fn build_units(home: &Path, ws: &Path, mode: &str) -> Vec<Value> {
+        let out = xqua(
+            home,
+            ws,
+            &["build", "--workspace", "--read-patch", mode, "--json"],
+        );
+        ok(&out, "xqua build");
+        json_stdout(&out)["data"]["receipt"]["units"]
+            .as_array()
+            .expect("units")
+            .clone()
+    }
+
+    fn unit_named<'a>(units: &'a [Value], name: &str) -> &'a Value {
+        units
+            .iter()
+            .find(|u| u["unit"].as_str().unwrap_or("").starts_with(name))
+            .unwrap_or_else(|| panic!("no unit {name} in {units:?}"))
+    }
+
+    /// A pruned and restored home is reused whole, also by runs that require a
+    /// trace after an untraced run published the entries: the first of them
+    /// adds the trace.
+    #[test]
+    fn test_restored_home_reuses_shared_entries() {
+        require_live_seccomp();
+        let (home, ws) = restore_fixture("rp-restore");
+        let first = build_units(&home, &ws, "auto");
+        prune_and_restore(&home, &ws);
+        let same_mode = build_units(&home, &ws, "auto");
+        prune_and_restore(&home, &ws);
+        let refused = build_units(&home, &ws, "require");
+        prune_and_restore(&home, &ws);
+        let reused = build_units(&home, &ws, "require");
+        for units in [&same_mode, &reused] {
+            for u in units {
+                assert_eq!(u["shared"], "hit", "{u}");
+            }
+        }
+
+        // The receipt tells a miss, a refusal, and a hit apart.
+        let missed = unit_named(&first, "plain ");
+        assert_eq!(missed["shared_lookup"], "miss", "{missed}");
+        assert_eq!(missed["shared_reject"], Value::Null, "{missed}");
+        let plain = unit_named(&refused, "plain ");
+        assert_eq!(plain["shared_lookup"], "rejected", "{plain}");
+        assert_eq!(plain["shared_reject"]["reason"], "untraced", "{plain}");
+        assert_eq!(plain["shared"], "traced", "{plain}");
+        assert_eq!(unit_named(&refused, "corelib ")["shared"], "hit");
+        let hit = unit_named(&reused, "plain ");
+        assert_eq!(hit["shared_lookup"], "hit", "{hit}");
+        assert_eq!(hit["shared_reject"], Value::Null, "{hit}");
+    }
+
+    /// After a restore, a changed recorded input rebuilds its unit only, and
+    /// the receipt names the input.
+    #[test]
+    fn test_restored_home_rebuilds_changed_input() {
+        require_live_seccomp();
+        let (home, ws) = restore_fixture("rp-restore-changed");
+        build_units(&home, &ws, "require");
+
+        write_file(&ws.join("corelib/in_pkg.txt"), "beta\n");
+        prune_and_restore(&home, &ws);
+        let units = build_units(&home, &ws, "require");
+        let read = unit_named(&units, "corelib ");
+        assert_ne!(read["shared"], "hit", "{read}");
+        assert_eq!(read["fresh"], false, "{read}");
+        assert_eq!(read["shared_lookup"], "rejected", "{read}");
+        assert_eq!(read["shared_reject"]["reason"], "file_changed", "{read}");
+        assert_eq!(
+            read["shared_reject"]["path"], "corelib/in_pkg.txt",
+            "{read}"
+        );
+        assert_eq!(unit_named(&units, "plain ")["shared"], "hit");
+        assert_eq!(unit_named(&units, "macros ")["shared"], "hit");
+
+        write_file(&ws.join("plain/src/lib.rs"), "pub fn one() -> u32 { 11 }\n");
+        prune_and_restore(&home, &ws);
+        let units = build_units(&home, &ws, "require");
+        let source = unit_named(&units, "plain ");
+        assert_eq!(source["shared"], "published", "{source}");
+        assert_eq!(source["shared_lookup"], "rejected", "{source}");
+        assert_eq!(
+            source["shared_reject"]["reason"], "inputs_changed",
+            "{source}"
+        );
+    }
+
+    /// GNU ld, the default on aarch64, also looks for each `-l<name>` argument in
+    /// the workspace root. That does not keep a linked unit out of the store.
+    #[test]
+    fn test_gnu_ld_probes_stay_shared() {
+        require_live_seccomp();
+        let (home, ws) = restore_fixture("rp-gnu-ld");
+        // rustc links with lld by default on x86_64 only, and rejects
+        // `link-self-contained` elsewhere.
+        let flags = if cfg!(target_arch = "x86_64") {
+            "-Clink-self-contained=no -Clink-arg=-fuse-ld=bfd"
+        } else {
+            "-Clink-arg=-fuse-ld=bfd"
+        };
+        let build = || {
+            let out = command(&home, &ws)
+                .args(["build", "--workspace", "--read-patch", "require", "--json"])
+                .env("RUSTFLAGS", flags)
+                .output()
+                .expect("run xqua");
+            ok(&out, "xqua build");
+            json_stdout(&out)["data"]["receipt"]["units"]
+                .as_array()
+                .expect("units")
+                .clone()
+        };
+        let linked = build();
+        let linked = unit_named(&linked, "macros ");
+        assert_eq!(linked["shared"], "published", "{linked}");
+        prune_and_restore(&home, &ws);
+        let reused = build();
+        assert_eq!(unit_named(&reused, "macros ")["shared"], "hit");
+
+        // The probes stay inputs: a file with such a name refuses the entry.
+        write_file(&ws.join("-lc"), "");
+        prune_and_restore(&home, &ws);
+        let units = build();
+        let refused = unit_named(&units, "macros ");
+        assert_eq!(refused["shared_reject"]["reason"], "absent_created");
+        assert_eq!(refused["shared_reject"]["path"], "-lc", "{refused}");
+    }
+
+    /// Checkouts whose packages differ in a file no unit reads share keys but
+    /// not claims, so they add traces to the same entries at the same time.
+    #[test]
+    fn test_concurrent_checkouts_add_traces() {
+        require_live_seccomp();
+        let dir = unique("rp-trace-race");
+        let home = dir.join("home");
+        write_home_config(&home, "");
+        let names: Vec<String> = (0..30).map(|n| format!("c{n:02}")).collect();
+        let checkouts: Vec<PathBuf> = (0..3).map(|n| dir.join(format!("co{n}/ws"))).collect();
+        for (n, ws) in checkouts.iter().enumerate() {
+            let members: Vec<String> = names.iter().map(|c| format!("{c:?}")).collect();
+            write_file(
+                &ws.join("Cargo.toml"),
+                &format!(
+                    "[workspace]\nresolver = \"2\"\nmembers = [{}]\n",
+                    members.join(", ")
+                ),
+            );
+            let mut lock = "version = 4\n".to_string();
+            for name in &names {
+                let package = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+                write_file(
+                    &ws.join(name).join("Cargo.toml"),
+                    &format!("{package}edition = \"2021\"\n"),
+                );
+                write_file(
+                    &ws.join(name).join("src/lib.rs"),
+                    "pub fn one() -> u32 { 1 }\n",
+                );
+                write_file(&ws.join(name).join("NOTES.txt"), &format!("checkout {n}\n"));
+                lock.push_str(&format!(
+                    "\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n"
+                ));
+            }
+            write_file(&ws.join("Cargo.lock"), &lock);
+            adopt_toolchain(&home, ws);
+        }
+        settle();
+        let check = |ws: &Path, mode: &str| {
+            command(&home, ws)
+                .args(["check", "--workspace", "-j", "2", "--read-patch", mode])
+                .arg("--json")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn")
+        };
+        ok(
+            &check(&checkouts[0], "auto").wait_with_output().unwrap(),
+            "publish",
+        );
+        remove_store(&checkouts[0].join("target"));
+        remove_store(&home.join("build/engine"));
+        let runs: Vec<_> = checkouts.iter().map(|ws| check(ws, "require")).collect();
+        for run in runs {
+            ok(&run.wait_with_output().unwrap(), "concurrent check");
+        }
+
+        // Every entry got its trace.
+        remove_store(&home.join("build/engine"));
+        let out = check(&checkouts[0], "require").wait_with_output().unwrap();
+        ok(&out, "reuse");
+        let body = json_stdout(&out);
+        for u in body["data"]["receipt"]["units"].as_array().expect("units") {
+            assert_eq!(u["shared"], "hit", "{u}");
+        }
     }
 
     #[test]

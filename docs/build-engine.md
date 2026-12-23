@@ -126,6 +126,43 @@ For unsupported target kinds, flags, or projects requiring stock Cargo, `xqua bu
 - **Gates**: `xqua run --gate` re-hashes every committed-HEAD source byte (bypassing stat caches and local path slots), verifies every fetched compile artifact byte-for-byte, forces `RunScript` units (`fallback:gate`) and their readers (`fallback:reads`) to execute locally, and records `shared_from` provenance in the receipt and evidence record.
 - **Budgets, Generation Pruning, & Clean**: Controlled by `config.toml` `[gc]` and `[build]`: `[gc].budget_bytes` (when unset: 20% of the total size of the disk that holds the home, at least 20 GiB and at most 120 GiB, and 20 GiB when the size cannot be read; any other written value wins. `10737418240` counts as unset, because `xqua` 0.10.1 and earlier wrote it into every new `config.toml`; for a limit of about 10 GiB write another number, for example `10000000000`. `xqua doctor` and `xqua store gc --budget --json` show the effective value and its source) caps the effective engine-dir, shared-store, bridge-build, and joint build ceilings (`effective_* = min([build].*, [gc].budget_bytes)`), alongside `[build]` `engine_dir_budget_bytes` (50 GiB), `dir_budget_bytes` (100 GiB), `shared_budget_bytes` (30 GiB), `joint_dir_budget_bytes` (120 GiB), `vendor_budget_bytes` (20 GiB), `target_budget_bytes` (20 GiB, warning only), `low_disk_bytes` (2 GiB), `shared_claim_wait_secs` (120 s), `shared_gc_wait_secs` (30 s), `shared_gc_busy_skips` (3), and `shared_gc_interval_secs` (3600 s). When builds execute or an active engine dir exceeds budget, `<engine dir>/generations.json` tracks per-`(profile, kind, package, target, mode)` slots and prunes superseded binary/test/script/library generations (plus legacy untracked files) without affecting warm no-op builds (`executed == 0` stays at 2 fsyncs and 1 `dirs_read`) or alternating `check`/`build`/`clippy`/`test` modes. `xqua clean` (`--all`, `--keep-latest <N>`, `--in <SESSION>`, `--dry-run`, `--json`) reclaims workspace or home-wide build caches immediately after releasing locks. An append-only `ledger` + `gc.pending` / `gc.last_full` ensures warm no-op builds read zero directories under `build/shared/`.
 
+#### Why a unit was not reused
+
+Each unit in the `--json` receipt that was looked up in `build/shared` carries `shared_lookup`: `hit`, `miss` (no entry was found), or `rejected` (an entry was found and refused). A rejected unit also carries `shared_reject` with a stable `reason` and, when one input is to blame, its recorded `path`:
+
+| `reason` | Meaning |
+| :--- | :--- |
+| `untraced` | The entry has no input trace and this run needs one (`--read-patch require`, or a build script or proc-macro consumer under `auto` on Linux). |
+| `file_changed`, `absent_created`, `dir_changed`, `dir_missing`, `symlink_changed` | A traced read differs now. Files and listings are compared by content, never by time or inode. |
+| `inputs_changed`, `env_changed` | A source or environment value in the key differs. |
+| `outside_package` | The trace names a workspace path that this package cannot resolve. |
+| `trace_unusable`, `version_mismatch`, `outside_root`, `racy_capture`, `unexpected_writes`, `network_attempts`, `nondet_probes` | The recorded trace cannot prove its inputs. |
+| `poisoned`, `local`, `entry_unreadable` | The entry is marked unusable, always stale, or damaged. |
+
+A unit that executed but was not published carries `"shared": "withheld:<why>"`. For `withheld:outside_pkg`, `shared_withheld_path` names the first input outside the package, relative to the workspace root where possible.
+
+An `untraced` compile entry is not a dead end. The unit executes traced under the same key, and when its outputs are equal, publication adds the trace to the entry (`"shared": "traced"`), so later runs that need a trace reuse it. Different outputs poison the key as usual. `ceiling: an untraced build-script run entry is refused without being upgraded, revisit: if a supported Linux host can publish one`. The trace is added to the local store only: a remote cache receives new entries, never an upgraded one. `ceiling: an untraced remote entry stays untraced, so each home that fetches it executes the unit traced once, revisit: when the remote store can replace an entry record`.
+
+#### Saving `XQUA_HOME` in a CI cache
+
+Restore the home at the same absolute path. With no `xqua` process running, these are safe to delete before saving, because no entry in `build/shared` refers to them:
+
+| Directory | Why it is safe |
+| :--- | :--- |
+| `build/engine` | Per-checkout outputs and stat caches; units are fetched from `build/shared` again. |
+| `build/cargo` | `--via cargo` target dirs; Cargo rebuilds them. |
+| `build/actions`, `build/scratch`, `build/receipts` | Task action records, temporary files, and receipt views; tasks run again. |
+| `state/trash`, `run` | Deleted data awaiting removal, and locks and slots of live processes. |
+
+Keep `build/shared` whole: an entry is valid only with all of its files. Keep `build/vendor`, `registry`, and `cas` to avoid fetching and unpacking again.
+
+Two things leave a saved cache with few useful entries:
+
+- **The size limit.** `[gc].budget_bytes` covers `build/engine`, `build/cargo`, and `build/shared` together, checked when a run starts. Engine dirs not in use go first. Shared entries are then evicted, least recently used first, until the total fits or the store is down to half the limit. Engine dirs in use, or locked by another run, are never evicted. The upper bound when a run starts is therefore the larger of the limit and the sum of those dirs, `build/cargo`, and half the limit; a run can grow past it until the next one starts. Low disk space (`[build].low_disk_bytes`) and a smaller `[build].shared_budget_bytes` still evict below half. `gc_notes` in the receipt lists each eviction as `build.evicted` with its `reason`; later runs see plain misses.
+- **Mixed `--read-patch` modes.** Entries published under `auto` are mostly untraced and are refused once by `require`. Use one mode for every step that fills the cache.
+
+Cache actions do not save again after an exact key hit, so a poor cache stays poor. After upgrading `xqua` or changing these settings, change the cache key once.
+
 ### Self-Dogfooding (`make dogfood`)
 
 `xqua` validates its native engine by running `lock --check`, `fetch`, `fmt --check`, `clippy`, `check`, `build`, and `test` over its own 27-crate workspace using an isolated `target/dogfood-home` (`make dogfood`):
