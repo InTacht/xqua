@@ -1758,6 +1758,7 @@ fn remote_refuses_root_bound_action_records() {
         "push --all",
     );
     assert_eq!(pushed["data"]["records_pushed"], 1, "{pushed}");
+    assert_eq!(pushed["data"]["skipped_missing"], 0, "{pushed}");
     let refused = run(&home, &["remote", "push", "--key", &unit, "--json"]);
     assert_eq!(err_code(&refused), "remote.push_non_portable");
     let pull = |home: &Path, key: &str| run(home, &["remote", "pull", "--key", key, "--json"]);
@@ -1771,4 +1772,73 @@ fn remote_refuses_root_bound_action_records() {
     client.put_record(&forged.0, &forged.3).expect("put record");
     let refused = pull(&home_b, &forged.0);
     assert_eq!(err_code(&refused), "remote.pull_non_portable");
+}
+
+/// A record whose read patch is gone cannot be judged, so `--all` leaves it
+/// out, counts it, and pushes the rest. Asked for by key, it is an error.
+#[test]
+fn remote_push_all_skips_records_without_their_read_patch() {
+    let dir = xqua_test_support::scratch("rcas-missing-patch");
+    let home = dir.join("home");
+    let ws = dir.join("ws");
+    let remote = dir.join("remote");
+    std::fs::create_dir_all(&remote).unwrap();
+    write(
+        &home.join("config.toml"),
+        "[gc]\ngrace_secs = 0\n\n[daemon]\nenabled = false\n",
+    );
+    write(
+        &ws.join("xqua.toml"),
+        "[workspace]\nschema = 1\nname = \"ws\"\nmembers = []\n",
+    );
+    let patch = |name: &str| {
+        xqua_cas::canonical_json(&serde_json::json!({
+            "v": 1,
+            "backend": "seccomp-trace-v1",
+            "entries": [{ "kind": "absent", "path": name }],
+        }))
+        .unwrap()
+    };
+    let gone = plant_action_record(&home, "ab", &patch("gone"));
+    plant_action_record(&home, "cd", &patch("kept"));
+    let hash = xqua_cas::hash::hash_bytes(xqua_cas::hash::DOMAIN_BLOB, &patch("gone"));
+    let blob = xqua_cas::hash::hex_encode(&hash);
+    remove_named(&home.join("cas"), &blob);
+
+    let url = file_url(&remote);
+    let push = |args: &[&str]| {
+        let args = [&["remote", "push"], args].concat();
+        let env = [
+            ("XQUA_REMOTE_URL", url.as_str()),
+            ("XQUA_REMOTE_MODE", "read-write"),
+        ];
+        xqua_env(&home, &ws, &args, &env)
+    };
+    let pushed = ok_json(&push(&["--all", "--json"]), "push --all");
+    assert_eq!(pushed["data"]["records_pushed"], 1, "{pushed}");
+    assert_eq!(pushed["data"]["skipped_missing"], 1, "{pushed}");
+    let human = push(&["--all"]);
+    let text = String::from_utf8_lossy(&human.stdout).into_owned();
+    // The two objects of the kept record are there by now.
+    assert!(text.contains(" skipped=3 "), "{text}");
+    let refused = push(&["--key", &gone, "--json"]);
+    assert_eq!(err_code(&refused), "cas.missing");
+}
+
+/// Remove the CAS object `hex` below `dir`, wherever its shards put it.
+fn remove_named(dir: &Path, hex: &str) {
+    let mut removed = false;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read cas") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.to_string_lossy().replace('/', "").ends_with(hex) {
+                std::fs::remove_file(&path).expect("remove blob");
+                removed = true;
+            }
+        }
+    }
+    assert!(removed, "no object {hex}");
 }

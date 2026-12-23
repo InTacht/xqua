@@ -1089,6 +1089,8 @@ struct PushStats {
     test_records_pushed: u64,
     shared_pushed: usize,
     skipped_existing: usize,
+    /// Records whose read patch is not in the local CAS.
+    skipped_missing: usize,
     bytes_up: u64,
 }
 
@@ -1167,7 +1169,9 @@ fn run_push(
     }
 
     if all {
-        for rec in list_exited_zero_records(home, host, &cas)? {
+        let (records, skipped) = list_exited_zero_records(home, host, &cas)?;
+        stats.skipped_missing += skipped;
+        for rec in records {
             push_cas_record(
                 &cas,
                 client.as_ref(),
@@ -1199,6 +1203,7 @@ fn run_push(
         "test_records_pushed": stats.test_records_pushed,
         "shared_pushed": stats.shared_pushed,
         "skipped_existing": stats.skipped_existing,
+        "skipped_missing": stats.skipped_missing,
         "bytes_up": stats.bytes_up,
     });
     if let Some(kid) = effective_sign_key
@@ -1213,7 +1218,7 @@ fn run_push(
         stats.trees_pushed,
         stats.records_pushed,
         stats.shared_pushed,
-        stats.skipped_existing,
+        stats.skipped_existing + stats.skipped_missing,
         stats.bytes_up
     );
     Ok(Output::new(data, human))
@@ -1563,12 +1568,18 @@ fn push_shared_item(
     Ok(())
 }
 
-fn list_exited_zero_records(home: &Home, host: &Host<'_>, cas: &Cas<'_>) -> Result<Vec<CasRecord>> {
+/// The records that `push --all` sends, and how many it leaves out because
+/// nothing can tell what they read.
+fn list_exited_zero_records(
+    home: &Home,
+    host: &Host<'_>,
+    cas: &Cas<'_>,
+) -> Result<(Vec<CasRecord>, usize)> {
     let index_root = home.path("cas/packs/index");
     let mut keys = Vec::new();
     let buckets = match host.fs.read_dir(&index_root) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
         Err(e) => return Err(Error::from_io("cas.list", e)),
     };
     for bucket in buckets {
@@ -1587,26 +1598,33 @@ fn list_exited_zero_records(home: &Home, host: &Host<'_>, cas: &Cas<'_>) -> Resu
     }
     keys.sort();
     let mut records = Vec::new();
+    let mut skipped = 0;
     for key in keys {
         let Ok(bytes) = cas.get_record(&key) else {
             continue;
         };
-        match decode_cas_record(&key, &bytes, "result.corrupt") {
-            Ok(CasRecord::Action(record))
-                if matches!(record.outcome, ProcessOutcome::Exited { exit: 0 })
-                    && !is_root_bound(cas, &record)? =>
+        let Ok(record) = decode_cas_record(&key, &bytes, "result.corrupt") else {
+            continue;
+        };
+        let stays_local = match &record {
+            CasRecord::Action(record)
+                if matches!(record.outcome, ProcessOutcome::Exited { exit: 0 }) =>
             {
-                records.push(CasRecord::Action(record));
+                is_root_bound(cas, record)
             }
-            Ok(CasRecord::Test(record))
-                if record.replay_scope == "portable" && !has_external_reads(cas, &record)? =>
-            {
-                records.push(CasRecord::Test(record));
+            CasRecord::Test(record) if record.replay_scope == "portable" => {
+                has_external_reads(cas, record)
             }
-            _ => {}
+            _ => continue,
+        };
+        match stays_local {
+            Ok(true) => {}
+            Ok(false) => records.push(record),
+            Err(err) if err.code == "cas.missing" => skipped += 1,
+            Err(err) => return Err(err),
         }
     }
-    Ok(records)
+    Ok((records, skipped))
 }
 
 fn decode_record_frame_key_ok(key: &str) -> bool {
