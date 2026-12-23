@@ -189,7 +189,8 @@ pub struct UnitReport {
     /// Why the found entry was refused.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared_reject: Option<SharedReject>,
-    /// The first input outside the package behind `withheld:outside_pkg`.
+    /// The first input outside the package behind `withheld:outside_pkg`,
+    /// relative to the workspace root when inside it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared_withheld_path: Option<String>,
     /// Total milliseconds spent deferred on a busy claim.
@@ -5605,9 +5606,10 @@ impl Coordinator<'_> {
                         }) {
                         Some(pkg_rel) => pkg_rel,
                         None => {
-                            let outside = path.to_string_lossy().into_owned();
-                            outside_pkg.get_or_insert_with(|| outside.clone());
-                            outside
+                            outside_pkg.get_or_insert_with(|| {
+                                receipt_path(path, &self.plan.inputs.workspace_root)
+                            });
+                            path.to_string_lossy().into_owned()
                         }
                     }
                 } else if shared {
@@ -6009,6 +6011,19 @@ fn resolve_within_store_runs(path: &Path, store_runs: &Path) -> Option<String> {
         return None;
     }
     Some(format!("<STORE_RUNS>/{}", parts.join("/")))
+}
+
+/// `path` as a receipt shows it: relative to the workspace root with `/`
+/// separators when inside it, as traced paths are, else absolute, in both cases
+/// without `.` and `..`.
+fn receipt_path(path: &Path, ws_root: &Path) -> String {
+    let clean = xqua_os::simplify_windows_verbatim(lexical_clean(path));
+    let root = xqua_os::simplify_windows_verbatim(lexical_clean(ws_root));
+    let Ok(rel) = clean.strip_prefix(&root) else {
+        return clean.to_string_lossy().into_owned();
+    };
+    let parts: Vec<_> = rel.iter().map(|part| part.to_string_lossy()).collect();
+    parts.join("/")
 }
 
 /// Normalize `path` as `<PKG>` or `<PKG>/<rel>` iff it resolves inside
@@ -6999,6 +7014,20 @@ mod tests {
         assert!(slot.read_patch_status.is_empty());
         assert!(slot.read_patch_backend.is_empty());
         assert!(slot.read_patch.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_receipt_path() {
+        let ws = Path::new("/ws");
+        for (path, want) in [
+            ("/ws/a/p/src/../../../top.txt", "top.txt"),
+            ("/ws/a/./src/lib.rs", "a/src/lib.rs"),
+            ("/ws/a/../../other/x.txt", "/other/x.txt"),
+            ("/ws2/x.txt", "/ws2/x.txt"),
+        ] {
+            assert_eq!(receipt_path(Path::new(path), ws), want);
+        }
     }
 
     #[test]

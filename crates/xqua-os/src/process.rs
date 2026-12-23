@@ -347,6 +347,15 @@ impl ProcessTree {
         self.inner.wait()
     }
 
+    /// Blocking wait that also kills what the child left running in its tree. On
+    /// Unix the group is signalled before the child is reaped, while its id
+    /// cannot be reused. Not for a foreground child.
+    pub fn wait_killing_leftovers(&mut self) -> io::Result<ExitStatus> {
+        self.inner.wait_exited()?;
+        let _ = self.kill();
+        self.wait()
+    }
+
     /// Kill the whole tree.
     pub fn kill(&mut self) -> io::Result<()> {
         self.inner.kill_tree()

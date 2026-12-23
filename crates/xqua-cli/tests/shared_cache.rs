@@ -1723,6 +1723,12 @@ fn test_shared_path_attack_manifest_dir_and_outside_inputs() {
     );
     let dotdot_a = unit(&da, "dotdot_path 0.1.0 (lib)");
     assert_eq!(dotdot_a["shared"], "withheld:outside_pkg");
+    // `include_str!("../../outside.txt")` is named from the workspace root.
+    let named = dotdot_a["shared_withheld_path"].as_str();
+    assert!(
+        matches!(named, Some("outside.rs" | "outside.txt")),
+        "{dotdot_a}"
+    );
     assert_eq!(dotdot_a["stable_path_eligible"], false);
     let sym_a = unit(&da, "sym_alias 0.1.0 (lib)");
     assert_eq!(sym_a["shared"], "withheld:outside_pkg");

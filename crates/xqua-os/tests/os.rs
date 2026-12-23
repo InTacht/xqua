@@ -298,6 +298,21 @@ fn test_os_kill_tree() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn test_os_wait_killing_leftovers() {
+    let dir = scratch("kill-leftovers");
+    let marker = dir.join("grandchild-survived");
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c")
+        .arg(format!("(sleep 1; touch '{}') & exit 7", marker.display()));
+    let mut tree = ProcessTree::spawn(&mut cmd).expect("spawn tree");
+    let status = tree.wait_killing_leftovers().expect("wait");
+    assert_eq!(status.code(), Some(7), "the child's own status is kept");
+    std::thread::sleep(Duration::from_millis(1300));
+    assert!(!marker.exists(), "a grandchild outlived the child");
+}
+
 #[test]
 fn test_os_sharing_probe_honest() {
     let dir = scratch("sharing");

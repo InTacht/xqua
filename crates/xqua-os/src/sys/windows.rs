@@ -983,6 +983,11 @@ impl SysChild {
         }
     }
 
+    /// Block until the child has exited.
+    pub fn wait_exited(&mut self) -> io::Result<()> {
+        self.wait().map(|_| ())
+    }
+
     pub fn kill_tree(&mut self) -> io::Result<()> {
         if !self.job.is_null() && self.job != INVALID_HANDLE_VALUE {
             let ok = unsafe { TerminateJobObject(self.job, 1) };
