@@ -2423,6 +2423,38 @@ read_patch = "off"
         assert_eq!(fx.executed(), 0, "config: must settle");
     }
 
+    /// A macro that only passes through a linked `.cargo` above the root records
+    /// no fact there, so the link does not make its unit stale.
+    #[test]
+    fn test_engine_link_above_the_root_noop() {
+        require_live_seccomp();
+        let fx = ParentFixture::new("rp-parents-link", "");
+        write_file(
+            &fx.ws.join("macros/src/lib.rs"),
+            "extern crate proc_macro;\n\
+             use proc_macro::TokenStream;\n\
+             #[proc_macro]\n\
+             pub fn probe(_: TokenStream) -> TokenStream {\n    \
+                 let up = std::env::current_dir().unwrap().parent().unwrap().to_path_buf();\n    \
+                 std::fs::read(up.join(\".cargo/tool\")).unwrap();\n    \
+                 \"1u8\".parse().unwrap()\n\
+             }\n",
+        );
+        let tool = fx.ws.join("dots/tool");
+        write_file(&tool, "one");
+        std::os::unix::fs::symlink(fx.ws.join("dots"), fx.up.join(".cargo")).expect("symlink");
+        settle();
+        assert!(fx.executed() > 0);
+        settle();
+        assert_eq!(fx.executed(), 0);
+        assert!(fx.slot_patches().iter().all(|patch| patch["v"] == 1));
+
+        write_file(&tool, "two");
+        settle();
+        assert!(fx.executed() > 0, "the file behind the link is an input");
+        assert_eq!(fx.executed(), 0);
+    }
+
     /// Any other read outside the root keeps the unit stale.
     #[test]
     fn test_engine_other_outside_read_stays_stale() {

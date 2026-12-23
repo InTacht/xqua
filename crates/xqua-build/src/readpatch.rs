@@ -455,9 +455,11 @@ pub fn materialize_read_patch_tracked(
 /// does the absence of the well-known certificate directories.
 ///
 /// `ceiling: eligible lookups that an exemption covers (such as ~/.cargo when
-/// ~/.cargo/bin is on PATH) are recorded only next to another fact outside the
-/// root, so that a registry build script which makes only those stays
-/// shareable, revisit: when shared entries can carry facts of this machine`.
+/// ~/.cargo/bin is on PATH), and links outside the root that lead into the root
+/// or an exempt tree (such as a linked ~/.cargo), count only next to another
+/// fact outside the root, so that a registry build script which makes only
+/// those stays shareable, revisit: when shared entries can carry facts of this
+/// machine`.
 pub fn materialize_read_patch_with_parents(
     outcome: TraceOutcome,
     mode: ReadPatchMode,
@@ -1099,16 +1101,10 @@ fn process_raw_event(
                         direct = false;
                         if let Some(lookups) = lookups.as_deref_mut()
                             && !path_is_inside(&cur, canonical_root)
+                            && (is_parent_lookup(&cur, canonical_root) || !is_exempt_external(&cur))
                         {
-                            if is_parent_lookup(&cur, canonical_root) {
-                                return Ok(EventEffect::OutsideRoot(
-                                    cur.to_string_lossy().into_owned(),
-                                ));
-                            }
                             // Where it leads may be dropped, and with it the link.
-                            if !is_exempt_external(&cur) {
-                                lookups.unrecorded.insert(format!("link:{}", cur.display()));
-                            }
+                            lookups.unrecorded.insert(format!("link:{}", cur.display()));
                         }
                         if path_is_inside(&cur, canonical_root)
                             && cur != canonical_root
@@ -3234,6 +3230,19 @@ mod tests {
         }
 
         fn capture_at(&self, events: &[(RawTraceKind, PathBuf)], margin: i128) -> ReadPatch {
+            let parents = ParentCapture {
+                sandbox: "landlock-v4",
+                absent_only: &[&self.cert],
+            };
+            self.materialize(events, margin, Some(parents))
+        }
+
+        fn materialize(
+            &self,
+            events: &[(RawTraceKind, PathBuf)],
+            margin: i128,
+            parents: Option<ParentCapture<'_>>,
+        ) -> ReadPatch {
             use std::os::unix::ffi::OsStrExt;
             let dir = self.up.parent().expect("dir");
             let sentinel = dir.join("sentinel");
@@ -3268,10 +3277,7 @@ mod tests {
                     t0,
                 ),
                 &[],
-                Some(ParentCapture {
-                    sandbox: "landlock-v4",
-                    absent_only: &[&self.cert],
-                }),
+                parents,
             )
             .expect("materialize");
             captured.patch.expect("patch")
@@ -3280,6 +3286,11 @@ mod tests {
         /// A capture that started long after the last change here.
         fn capture(&self, events: &[(RawTraceKind, PathBuf)]) -> ReadPatch {
             self.capture_at(events, 10 * MARGIN_NS)
+        }
+
+        /// The same capture without the rules for lookups above the root.
+        fn capture_plain(&self, events: &[(RawTraceKind, PathBuf)]) -> ReadPatch {
+            self.materialize(events, 10 * MARGIN_NS, None)
         }
 
         /// `fresh`, or why the patch is stale.
@@ -3463,22 +3474,60 @@ mod tests {
         assert_eq!(world.check(&patch), "fresh");
     }
 
-    /// P2: the link itself is recorded nowhere, so retargeting it goes unseen.
+    /// P2: next to a fact, a link at an eligible name counts, also when an
+    /// exemption covers the link. The link itself is recorded nowhere, so
+    /// retargeting it would go unseen.
     #[cfg(unix)]
     #[test]
     fn test_link_at_a_parent_name_is_outside_root() {
-        let world = Parents::new("rp-parent-link");
-        for target in [world.ws.join("dots"), world.exempt.join("dots")] {
+        let mut world = Parents::new("rp-parent-link");
+        let at = world.up.join(".cargo");
+        for exempt in [world.exempt.clone(), at.clone()] {
+            let targets = [world.ws.join("dots"), world.exempt.join("dots")];
+            world.exempt = exempt;
+            for target in targets {
+                fs::create_dir_all(&target).unwrap();
+                fs::write(target.join("config.toml"), b"x").unwrap();
+                link(&target, &at);
+                let config = (RawTraceKind::Content, at.join("config.toml"));
+                let patch = world.capture(&[config, world.fact()]);
+                fs::remove_file(&at).unwrap();
+                fs::create_dir(&at).unwrap();
+                assert_eq!(world.check(&patch), "outside_root", "{target:?}");
+                fs::remove_dir(&at).unwrap();
+            }
+        }
+    }
+
+    /// P2: without a fact, such a link changes nothing, so a unit that finds a
+    /// program through a linked `~/.cargo` stays fresh, and one that reads
+    /// other files through it stays stale.
+    #[cfg(unix)]
+    #[test]
+    fn test_link_at_a_parent_name_alone_changes_nothing() {
+        let world = Parents::new("rp-parent-link-alone");
+        let other = world.up.parent().unwrap().join("other");
+        let at = world.up.join(".cargo");
+        for (target, expected) in [
+            (world.ws.join("dots"), "fresh"),
+            (world.exempt.join("dots"), "fresh"),
+            (other, "outside_root"),
+        ] {
             fs::create_dir_all(&target).unwrap();
             fs::write(target.join("config.toml"), b"x").unwrap();
-            let at = world.up.join(".cargo");
             link(&target, &at);
-            let config = (RawTraceKind::Content, at.join("config.toml"));
-            let patch = world.capture(&[config]);
+            for name in ["config.toml", "config", "tool", "."] {
+                for kind in [RawTraceKind::Path, RawTraceKind::Content, RawTraceKind::Dir] {
+                    let events = [(kind, at.join(name))];
+                    let patch = world.capture(&events);
+                    assert_eq!(patch, world.capture_plain(&events), "{events:?}");
+                    // The target itself is above the exempt `.cargo/bin`.
+                    if name != "." {
+                        assert_eq!(world.check(&patch), expected, "{events:?}");
+                    }
+                }
+            }
             fs::remove_file(&at).unwrap();
-            fs::create_dir(&at).unwrap();
-            assert_eq!(world.check(&patch), "outside_root", "{target:?}");
-            fs::remove_dir(&at).unwrap();
         }
     }
 
