@@ -40,10 +40,10 @@ use crate::{
     action::{ActionKey, ActionSpec, Budget, ProcessOutcome, RelPath, build_key},
     readpatch::{
         CaptureClock, DirDigestResult, NormalizeConfig, READ_PATCH_TRACKED_VERSION, ReadPatch,
-        ReadPatchVerification, ReplayPolicy, StagedSnapshot, collect_output_parent_stats,
-        hash_dir_listing, hash_regular_file_blob, is_immutable_system_tree,
-        materialize_read_patch_tracked, materialize_read_patch_with_parents, record_replay_policy,
-        verify_read_patch,
+        ReadPatchVerification, ReplayPolicy, StagedSnapshot, UnitSandbox,
+        collect_output_parent_stats, hash_dir_listing, hash_regular_file_blob,
+        is_immutable_system_tree, materialize_read_patch_tracked,
+        materialize_read_patch_with_parents, record_replay_policy, verify_read_patch,
     },
     remote::{RemoteActionStore, RemoteObjKind, RemoteObjRef},
     result::{ResultRecord, load_result, store_result},
@@ -860,7 +860,16 @@ impl<'a> Scheduler<'a> {
                 };
                 let captured = if external.parents {
                     let label = run.sandbox.label();
-                    materialize_read_patch_with_parents(run.trace, read_patch, &config, &label)?
+                    let unit_sandbox = UnitSandbox {
+                        label: &label,
+                        policy: sandbox.as_ref(),
+                    };
+                    materialize_read_patch_with_parents(
+                        run.trace,
+                        read_patch,
+                        &config,
+                        unit_sandbox,
+                    )?
                 } else {
                     materialize_read_patch_tracked(
                         run.trace,
@@ -2650,6 +2659,7 @@ mod tests {
             output_reads: false,
             root: None,
             sandbox: None,
+            sandbox_roots: None,
             racy: false,
             unexpected_writes: false,
             unexpected_write_samples: Vec::new(),
@@ -2962,6 +2972,7 @@ mod tests {
             output_reads: false,
             root: None,
             sandbox: None,
+            sandbox_roots: None,
             racy,
             unexpected_writes: false,
             unexpected_write_samples: Vec::new(),

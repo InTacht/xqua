@@ -19,7 +19,7 @@ use xqua_bridge::{Note, Purpose, VendorHold};
 use xqua_build::{
     ActionSpec, DiagnosticSummary, DiagnosticsReport, ProcessOutcome, RUN_CANCELLED, ReadPatch,
     ReadPatchEntry, ReadPatchVerification, RelPath, RemoteActionStore, ReplayPolicy, ResultRecord,
-    RunRequest, Scheduler, Sink, SlotWait, Stream, ToolId, WarmFileHasher,
+    RunRequest, Scheduler, Sink, SlotWait, Stream, ToolId, UnitSandbox, WarmFileHasher,
     read_patch_status_allows_replay, tool_at, verify_read_patch_sandboxed,
 };
 use xqua_cas::{BlobKey, Cas, Confirmed, RootConfirm};
@@ -3098,6 +3098,9 @@ impl Coordinator<'_> {
         root: &Path,
         patch: &ReadPatch,
     ) -> Result<ReadPatchVerification> {
+        let policy = patch
+            .is_root_bound()
+            .then(|| self.unit_policy(unit, self.kind(unit) == Kind::Run));
         let graph = &self.plan.graph;
         let stat = std::cell::RefCell::new(&mut self.stat);
         let mut hash_file = |path: &Path| -> Result<Option<String>> {
@@ -3114,7 +3117,10 @@ impl Coordinator<'_> {
         verify_read_patch_sandboxed(
             root,
             patch,
-            &self.sandbox_label,
+            UnitSandbox {
+                label: &self.sandbox_label,
+                policy: policy.as_ref(),
+            },
             &mut hash_file,
             &mut hash_dir,
         )
@@ -3241,7 +3247,7 @@ impl Coordinator<'_> {
         // Facts of one machine are never published, so this entry is forged.
         if entry
             .read_patch()
-            .is_some_and(|patch| patch.is_root_bound() || patch.has_external_reads())
+            .is_some_and(|patch| !patch.is_shareable())
         {
             return Ok(unusable());
         }
@@ -5839,7 +5845,10 @@ impl Coordinator<'_> {
             // A fact about this machine keeps the unit out of the shared store.
             let external = patch
                 .as_ref()
-                .and_then(|p| p.entries.iter().find(|e| e.is_external()))
+                .and_then(|p| {
+                    let mut facts = p.entries.iter().filter(|e| e.is_external());
+                    facts.find(|e| !e.is_host_fact())
+                })
                 .filter(|_| shared);
             let shared_patch = if let Some(entry) = external {
                 outside_pkg.get_or_insert_with(|| entry.path().to_string());
@@ -6345,6 +6354,7 @@ fn relativize_ws_patch_to_pkg(
         output_reads: false,
         root: None,
         sandbox: None,
+        sandbox_roots: None,
         racy: patch.racy,
         unexpected_writes: false,
         unexpected_write_samples: Vec::new(),
@@ -6356,6 +6366,9 @@ fn relativize_ws_patch_to_pkg(
 }
 
 fn expand_pkg_rel_to_ws(pkg_rel: &str, prefix: &Path) -> String {
+    if Path::new(pkg_rel).is_absolute() {
+        return pkg_rel.to_string();
+    }
     if let Some(ws_rel) = pkg_rel.strip_prefix("<WS>/") {
         return ws_rel.to_string();
     }
@@ -6416,6 +6429,7 @@ fn expand_pkg_patch_to_ws(patch: &ReadPatch, pkg_dir: &Path, ws_root: &Path) -> 
         output_reads: false,
         root: None,
         sandbox: None,
+        sandbox_roots: None,
         racy: patch.racy,
         unexpected_writes: patch.unexpected_writes,
         unexpected_write_samples: patch.unexpected_write_samples.clone(),
@@ -7183,6 +7197,7 @@ mod tests {
             output_reads: false,
             root: None,
             sandbox: None,
+            sandbox_roots: None,
             racy: false,
             unexpected_writes: false,
             unexpected_write_samples: Vec::new(),
@@ -7232,6 +7247,27 @@ mod tests {
             blob: "33".repeat(32)
         }));
 
+        // A host fact names the same path from everywhere.
+        #[cfg(unix)]
+        {
+            let fact = ReadPatchEntry::Absent {
+                path: "/opt/rh".to_string(),
+            };
+            let host = ReadPatch {
+                v: 2,
+                entries: vec![fact.clone()],
+                ..inside.clone()
+            };
+            assert_eq!(
+                expand_pkg_patch_to_ws(&host, pkg, ws).unwrap().entries,
+                [fact]
+            );
+            assert_eq!(
+                relativize_ws_patch_to_pkg(&host, ws, pkg),
+                Err("/opt/rh".to_string())
+            );
+        }
+
         let pkg_deep = Path::new("/ws/a/b/c");
         let deep_patch = ReadPatch {
             v: 1,
@@ -7253,6 +7289,7 @@ mod tests {
             output_reads: false,
             root: None,
             sandbox: None,
+            sandbox_roots: None,
             racy: false,
             unexpected_writes: false,
             unexpected_write_samples: Vec::new(),
@@ -7283,6 +7320,7 @@ mod tests {
                 output_reads: false,
                 root: None,
                 sandbox: None,
+                sandbox_roots: None,
                 racy: false,
                 unexpected_writes: false,
                 unexpected_write_samples: Vec::new(),
@@ -7302,6 +7340,7 @@ mod tests {
                 output_reads: false,
                 root: None,
                 sandbox: None,
+                sandbox_roots: None,
                 racy: false,
                 unexpected_writes: false,
                 unexpected_write_samples: Vec::new(),
@@ -7321,6 +7360,7 @@ mod tests {
                 output_reads: false,
                 root: None,
                 sandbox: None,
+                sandbox_roots: None,
                 racy: false,
                 unexpected_writes: false,
                 unexpected_write_samples: Vec::new(),
@@ -7341,6 +7381,7 @@ mod tests {
                 output_reads: false,
                 root: None,
                 sandbox: None,
+                sandbox_roots: None,
                 racy: false,
                 unexpected_writes: false,
                 unexpected_write_samples: Vec::new(),
@@ -7360,6 +7401,7 @@ mod tests {
                 output_reads: false,
                 root: None,
                 sandbox: None,
+                sandbox_roots: None,
                 racy: false,
                 unexpected_writes: false,
                 unexpected_write_samples: Vec::new(),
@@ -7384,6 +7426,7 @@ mod tests {
             output_reads: false,
             root: None,
             sandbox: None,
+            sandbox_roots: None,
             racy: false,
             unexpected_writes: false,
             unexpected_write_samples: Vec::new(),
@@ -7418,6 +7461,7 @@ mod tests {
             output_reads: false,
             root: None,
             sandbox: None,
+            sandbox_roots: None,
             racy: false,
             unexpected_writes: false,
             unexpected_write_samples: Vec::new(),

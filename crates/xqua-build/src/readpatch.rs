@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use xqua_cas::hash::{DOMAIN_BLOB, hash_stream, hex_encode};
 use xqua_os::{
     Error, FileStat, RawTraceEvent, RawTraceKind, ReadPatchBackend, ReadPatchMode, ReadPatchStatus,
-    Result, TraceOutcome, TraceSetupErrorKind, file_stat,
+    Result, SandboxPolicy, TraceOutcome, TraceSetupErrorKind, file_stat, is_enforced_sandbox_label,
 };
 
 use crate::{action::RelPath, result::ResultRecord};
@@ -22,7 +22,9 @@ use crate::{action::RelPath, result::ResultRecord};
 pub const READ_PATCH_VERSION: u32 = 1;
 /// Schema of a capture that had [mutable external roots](materialize_read_patch_tracked):
 /// reads below them are entries with absolute paths. A binary that only knows
-/// version 1 sees a version mismatch and re-executes.
+/// version 1 sees a version mismatch and re-executes. A native engine unit has
+/// it when its only facts outside the root are
+/// [facts about any host](ReadPatchEntry::is_host_fact).
 pub const READ_PATCH_TRACKED_VERSION: u32 = 2;
 /// Schema of a capture that holds [facts outside the root](materialize_read_patch_with_parents)
 /// recorded without a declared external root. It is bound to one root and one
@@ -41,6 +43,8 @@ pub const MAX_OUTSIDE_ROOT_SAMPLES: usize = 4;
 /// Maximum deterministic sample strings recorded per impurity flag (`unexpected_writes`,
 /// `network_attempts`, `nondet_probes`).
 pub const MAX_IMPURITY_SAMPLES: usize = 4;
+/// Domain separation prefix for the digest of [`UnitSandbox`] roots.
+const SANDBOX_ROOTS_DOMAIN: &str = "xqua/readpatch-sandbox-roots/v1";
 /// Domain separation prefix for `hash_dir_listing`.
 pub const READPATCH_DIR_DOMAIN: &str = "xqua/readpatch-dir/v1";
 /// Same-device racy window margin (1 s, matching `xqua-engine/src/clock.rs`).
@@ -60,6 +64,9 @@ const SHARED_MEMORY: &str = "/dev/shm/";
 /// Certificate directories that TLS libraries look for. Only their absence is
 /// recorded.
 const CERTIFICATE_DIRS: &[&str] = &["/var/ssl", "/opt/etc/ssl"];
+/// Directories that clang looks for on every Linux host. Their absence says
+/// nothing about one machine, so an entry with it can be shared.
+const HOST_PATHS: &[&str] = &["/opt/rh", "/include"];
 const NONDET_HOST_PROBES: &[&str] = &[
     "/etc/machine-id",
     "/var/lib/dbus/machine-id",
@@ -101,6 +108,10 @@ pub struct ReadPatch {
     /// sandbox decides which of these paths the action can read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<String>,
+    /// Digest of the sandbox roots that open a path recorded outside the root.
+    /// Set together with `sandbox`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_roots: Option<String>,
     /// True when any observed file, directory, or symlink fell inside the
     /// pre-spawn racy modification window.
     #[serde(default)]
@@ -135,6 +146,63 @@ impl ReadPatch {
     pub fn is_root_bound(&self) -> bool {
         self.v >= READ_PATCH_PARENTS_VERSION
     }
+
+    /// True when the capture can hold on another machine: it names nothing
+    /// outside the root but [host facts](ReadPatchEntry::is_host_fact).
+    pub fn is_shareable(&self) -> bool {
+        !self.is_root_bound()
+            && self
+                .entries
+                .iter()
+                .filter(|entry| entry.is_external())
+                .all(|entry| self.v == READ_PATCH_TRACKED_VERSION && entry.is_host_fact())
+    }
+}
+
+/// The sandbox that a native engine unit runs in.
+#[derive(Clone, Copy, Debug)]
+pub struct UnitSandbox<'a> {
+    /// Label of what is enforced (`landlock-vN`, `off`, ...).
+    pub label: &'a str,
+    /// Allowed roots.
+    pub policy: Option<&'a SandboxPolicy>,
+}
+
+impl UnitSandbox<'_> {
+    /// Digest of the roots that open an external path of `entries`. Other
+    /// roots, such as the outputs of units that ran before, cannot change what
+    /// the unit learned there.
+    fn roots_digest(&self, entries: &[ReadPatchEntry]) -> String {
+        let mut opened = BTreeSet::new();
+        if let Some(policy) = self.policy
+            && is_enforced_sandbox_label(self.label)
+        {
+            opened = [
+                &policy.ro_paths,
+                &policy.rw_paths,
+                &policy.optional_ro_paths,
+                &policy.rw_files,
+            ]
+            .into_iter()
+            .flatten()
+            .map(|root| canonicalize_lenient(root))
+            .filter(|root| {
+                entries
+                    .iter()
+                    .any(|e| e.is_external() && Path::new(e.path()).starts_with(root))
+            })
+            .collect();
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(SANDBOX_ROOTS_DOMAIN.as_bytes());
+        hasher.update(&[0u8]);
+        for root in &opened {
+            let bytes = os_str_bytes(root.as_os_str());
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
+        hex_encode(hasher.finalize().as_bytes())
+    }
 }
 
 /// One normalized observed filesystem fact relative to the action root, or at
@@ -158,6 +226,12 @@ impl ReadPatchEntry {
     /// True for a fact outside the action root, recorded by absolute path.
     pub fn is_external(&self) -> bool {
         Path::new(self.path()).is_absolute()
+    }
+
+    /// True for the absence of a directory that a compiler looks for on every
+    /// host. Unlike other facts outside the root it may be shared.
+    pub fn is_host_fact(&self) -> bool {
+        matches!(self, ReadPatchEntry::Absent { path } if HOST_PATHS.contains(&path.as_str()))
     }
 
     /// Path carried by this entry.
@@ -350,7 +424,7 @@ struct ObservedFlags {
 
 /// Lookups outside the root in a capture that records them.
 struct ParentLookups<'a> {
-    absent_only: &'a [&'a Path],
+    capture: ParentCapture<'a>,
     /// Eligible lookups that an exemption drops.
     held: BTreeMap<String, ObservedFlags>,
     /// Observations that are dropped without a fact of their own.
@@ -358,9 +432,9 @@ struct ParentLookups<'a> {
 }
 
 impl<'a> ParentLookups<'a> {
-    fn new(absent_only: &'a [&'a Path]) -> Self {
+    fn new(capture: ParentCapture<'a>) -> Self {
         Self {
-            absent_only,
+            capture,
             held: BTreeMap::new(),
             unrecorded: BTreeSet::new(),
         }
@@ -370,8 +444,25 @@ impl<'a> ParentLookups<'a> {
 /// Parameters of a capture that records [`ParentLookups`].
 #[derive(Clone, Copy)]
 struct ParentCapture<'a> {
-    sandbox: &'a str,
-    absent_only: &'a [&'a Path],
+    sandbox: UnitSandbox<'a>,
+    /// Paths whose absence is a fact of this machine.
+    certificates: &'a [&'a str],
+    /// Paths whose absence is a [host fact](ReadPatchEntry::is_host_fact).
+    host: &'a [&'a str],
+}
+
+impl ParentCapture<'_> {
+    fn is_absent_only(&self, path: &Path) -> bool {
+        self.certificates
+            .iter()
+            .chain(self.host)
+            .any(|known| path == Path::new(known))
+    }
+
+    /// True for an absolute path that ties the capture to this machine.
+    fn binds(&self, path: &str) -> bool {
+        Path::new(path).is_absolute() && !self.host.contains(&path)
+    }
 }
 
 #[derive(Clone)]
@@ -450,26 +541,27 @@ pub fn materialize_read_patch_tracked(
 }
 
 /// [`materialize_read_patch`] for a native engine unit that ran under the
-/// sandbox labelled `sandbox`. What cargo looks up in the directories above the
-/// root becomes entries with absolute paths instead of `outside_root`, and so
-/// does the absence of the well-known certificate directories.
+/// `sandbox`. What cargo looks up in the directories above the root becomes
+/// entries with absolute paths instead of `outside_root`, and so does the
+/// absence of the well-known certificate directories and of the directories
+/// that clang looks for on every host.
 ///
 /// `ceiling: eligible lookups that an exemption covers (such as ~/.cargo when
 /// ~/.cargo/bin is on PATH), and links outside the root that lead into the root
 /// or an exempt tree (such as a linked ~/.cargo), count only next to another
 /// fact outside the root, so that a registry build script which makes only
-/// those stays shareable, revisit: when shared entries can carry facts of this
-/// machine`.
+/// those stays shareable. The absence of a directory that clang looks for is no
+/// such fact, revisit: when shared entries can carry facts of this machine`.
 pub fn materialize_read_patch_with_parents(
     outcome: TraceOutcome,
     mode: ReadPatchMode,
     cfg: &NormalizeConfig<'_>,
-    sandbox: &str,
+    sandbox: UnitSandbox<'_>,
 ) -> Result<CapturedReadPatch> {
-    let absent_only: Vec<&Path> = CERTIFICATE_DIRS.iter().map(Path::new).collect();
     let capture = ParentCapture {
         sandbox,
-        absent_only: &absent_only,
+        certificates: CERTIFICATE_DIRS,
+        host: HOST_PATHS,
     };
     materialize(outcome, mode, cfg, &[], Some(capture))
 }
@@ -557,7 +649,7 @@ fn materialize(
     let mut unexpected_write_samples: BTreeSet<String> = BTreeSet::new();
     let mut network_attempt_samples: BTreeSet<String> = BTreeSet::new();
     let mut nondet_probe_samples: BTreeSet<String> = BTreeSet::new();
-    let mut lookups = parents.map(|capture| ParentLookups::new(capture.absent_only));
+    let mut lookups = parents.map(ParentLookups::new);
 
     let (vanished, events): (Vec<_>, Vec<_>) = events
         .into_iter()
@@ -607,10 +699,16 @@ fn materialize(
         }
     }
 
-    // One fact outside the root makes the patch replayable where it was not
-    // before, so everything that an exemption hid has to count as well.
+    // A fact about this machine makes the patch replayable where it was not
+    // before, so some of what was dropped has to count next to it: lookups at
+    // the names cargo uses above the root, links, and directory listings.
+    // ceiling: any other lookup that an exemption covers stays unrecorded, such
+    // as one at a directory above a PATH entry, revisit: when exempt trees are
+    // tracked for engine units too.
     if let Some(lookups) = lookups
-        && observed_paths.keys().any(|p| Path::new(p).is_absolute())
+        && observed_paths
+            .keys()
+            .any(|path| lookups.capture.binds(path))
     {
         outside_samples.extend(lookups.unrecorded);
         observed_paths.extend(lookups.held);
@@ -622,7 +720,7 @@ fn materialize(
         // Resolve it like the read it belongs to; only a recorded path matters.
         racy |= event.abs_path.starts_with(SHARED_MEMORY.as_bytes());
         let mut paths = BTreeMap::new();
-        let mut lookups = parents.map(|capture| ParentLookups::new(capture.absent_only));
+        let mut lookups = parents.map(ParentLookups::new);
         let resolved = process_raw_event(
             &RawTraceEvent {
                 kind: RawTraceKind::Path,
@@ -832,7 +930,9 @@ fn materialize(
     }
 
     entries.sort();
-    let bound = parents.filter(|_| entries.iter().any(ReadPatchEntry::is_external));
+    let bound = parents.filter(|capture| entries.iter().any(|e| capture.binds(e.path())));
+    let external = !tracked.is_empty() || entries.iter().any(ReadPatchEntry::is_external);
+    let sandbox_roots = bound.map(|capture| capture.sandbox.roots_digest(&entries));
     let outside_root = !outside_samples.is_empty();
     let outside_root_samples: Vec<String> = outside_samples
         .into_iter()
@@ -860,10 +960,10 @@ fn materialize(
         patch: Some(ReadPatch {
             v: if bound.is_some() {
                 READ_PATCH_PARENTS_VERSION
-            } else if tracked.is_empty() {
-                READ_PATCH_VERSION
-            } else {
+            } else if external {
                 READ_PATCH_TRACKED_VERSION
+            } else {
+                READ_PATCH_VERSION
             },
             backend: backend.label().to_string(),
             entries,
@@ -871,7 +971,8 @@ fn materialize(
             outside_root_samples,
             output_reads: cfg.record_output_reads,
             root: bound.and_then(|_| canonical_root.to_str().map(str::to_string)),
-            sandbox: bound.map(|capture| capture.sandbox.to_string()),
+            sandbox: bound.map(|capture| capture.sandbox.label.to_string()),
+            sandbox_roots,
             racy,
             unexpected_writes,
             unexpected_write_samples,
@@ -1285,7 +1386,7 @@ fn process_raw_event(
     if let Some(lookups) = lookups.as_deref_mut()
         && matches!(event.kind, RawTraceKind::Path | RawTraceKind::Content)
     {
-        let absent_only = lookups.absent_only.contains(&cur.as_path());
+        let absent_only = lookups.capture.is_absent_only(&cur);
         if absent_only || is_parent_lookup(&cur, canonical_root) {
             let sample = cur.to_string_lossy().into_owned();
             let dropped = is_exempt_external(&cur) || is_exempt_ancestor(&cur);
@@ -1507,12 +1608,11 @@ where
     verify(root, patch, None, hash_file, hash_dir)
 }
 
-/// [`verify_read_patch`] for a unit that would run under the sandbox labelled
-/// `sandbox`.
+/// [`verify_read_patch`] for a unit that would run under `sandbox`.
 pub fn verify_read_patch_sandboxed<FFile, FDir>(
     root: &Path,
     patch: &ReadPatch,
-    sandbox: &str,
+    sandbox: UnitSandbox<'_>,
     hash_file: &mut FFile,
     hash_dir: &mut FDir,
 ) -> Result<ReadPatchVerification>
@@ -1526,7 +1626,7 @@ where
 fn verify<FFile, FDir>(
     root: &Path,
     patch: &ReadPatch,
-    sandbox: Option<&str>,
+    sandbox: Option<UnitSandbox<'_>>,
     hash_file: &mut FFile,
     hash_dir: &mut FDir,
 ) -> Result<ReadPatchVerification>
@@ -1574,7 +1674,10 @@ where
     if patch.is_root_bound() {
         let reason = if patch.root.is_none() || patch.root.as_deref() != canonical_root.to_str() {
             Some("root_moved")
-        } else if sandbox.is_none() || patch.sandbox.as_deref() != sandbox {
+        } else if !sandbox.is_some_and(|sandbox| {
+            patch.sandbox.as_deref() == Some(sandbox.label)
+                && patch.sandbox_roots == Some(sandbox.roots_digest(&patch.entries))
+        }) {
             Some("sandbox_changed")
         } else {
             None
@@ -1930,6 +2033,7 @@ pub fn capture_confined_manifest(
             output_reads: false,
             root: None,
             sandbox: None,
+            sandbox_roots: None,
             racy,
             unexpected_writes: false,
             unexpected_write_samples: Vec::new(),
@@ -3114,6 +3218,7 @@ mod tests {
             output_reads: false,
             root: None,
             sandbox: None,
+            sandbox_roots: None,
             racy: false,
             unexpected_writes: false,
             unexpected_write_samples: Vec::new(),
@@ -3210,6 +3315,7 @@ mod tests {
         ws: PathBuf,
         exempt: PathBuf,
         cert: PathBuf,
+        host: PathBuf,
     }
 
     #[cfg(unix)]
@@ -3221,18 +3327,30 @@ mod tests {
                 ws: up.join("ws"),
                 exempt: dir.join("exempt"),
                 cert: dir.join("var/ssl"),
+                host: dir.join("opt/rh"),
                 up,
             };
             fs::create_dir_all(world.ws.join("src")).expect("ws");
             fs::create_dir_all(&world.exempt).expect("exempt");
             fs::create_dir_all(dir.join("var")).expect("var");
+            fs::create_dir_all(dir.join("opt")).expect("opt");
             world
         }
 
         fn capture_at(&self, events: &[(RawTraceKind, PathBuf)], margin: i128) -> ReadPatch {
+            self.capture_in(events, margin, LANDLOCK)
+        }
+
+        fn capture_in(
+            &self,
+            events: &[(RawTraceKind, PathBuf)],
+            margin: i128,
+            sandbox: UnitSandbox<'_>,
+        ) -> ReadPatch {
             let parents = ParentCapture {
-                sandbox: "landlock-v4",
-                absent_only: &[&self.cert],
+                sandbox,
+                certificates: &[self.cert.to_str().expect("utf8")],
+                host: &[self.host.to_str().expect("utf8")],
             };
             self.materialize(events, margin, Some(parents))
         }
@@ -3295,25 +3413,36 @@ mod tests {
 
         /// `fresh`, or why the patch is stale.
         fn check(&self, patch: &ReadPatch) -> String {
-            check_in(&self.ws, patch, Some("landlock-v4"))
+            check_in(&self.ws, patch, Some(LANDLOCK))
         }
 
         /// The lookup of a missing `up/Cargo.toml`: one fact outside the root.
         fn fact(&self) -> (RawTraceKind, PathBuf) {
             (RawTraceKind::Content, self.up.join("Cargo.toml"))
         }
+
+        /// The lookup of a missing directory that clang tries on every host.
+        fn host_fact(&self) -> (RawTraceKind, PathBuf) {
+            (RawTraceKind::Content, self.host.clone())
+        }
     }
 
     #[cfg(unix)]
-    fn check_in(root: &Path, patch: &ReadPatch, sandbox: Option<&str>) -> String {
+    const LANDLOCK: UnitSandbox<'static> = UnitSandbox {
+        label: "landlock-v4",
+        policy: None,
+    };
+
+    #[cfg(unix)]
+    fn check_in(root: &Path, patch: &ReadPatch, sandbox: Option<UnitSandbox<'_>>) -> String {
         let mut hash_dir = |path: &Path| match hash_dir_listing(path)? {
             DirDigestResult::Digest(digest) => Ok(Some(digest)),
             DirDigestResult::Truncated => Ok(None),
         };
         let mut hash_file = hash_regular_file_blob;
         let verified = match sandbox {
-            Some(label) => {
-                verify_read_patch_sandboxed(root, patch, label, &mut hash_file, &mut hash_dir)
+            Some(sandbox) => {
+                verify_read_patch_sandboxed(root, patch, sandbox, &mut hash_file, &mut hash_dir)
             }
             None => verify_read_patch(root, patch, &mut hash_file, &mut hash_dir),
         };
@@ -3572,13 +3701,58 @@ mod tests {
         assert_eq!(patch.sandbox.as_deref(), Some("landlock-v4"));
         assert_eq!(world.check(&patch), "fresh");
         for label in [Some("landlock-v7"), Some("off"), Some(""), None] {
-            assert_eq!(check_in(&world.ws, &patch, label), "sandbox_changed");
+            let sandbox = label.map(|label| UnitSandbox { label, ..LANDLOCK });
+            assert_eq!(check_in(&world.ws, &patch, sandbox), "sandbox_changed");
         }
         let unlabelled = ReadPatch {
             sandbox: None,
             ..patch
         };
         assert_eq!(world.check(&unlabelled), "sandbox_changed");
+    }
+
+    /// The label says which sandbox was enforced, not what it opened.
+    #[cfg(unix)]
+    #[test]
+    fn test_parent_facts_are_bound_to_the_sandbox_roots() {
+        let world = Parents::new("rp-parent-sandbox-roots");
+        let sandbox = |label, policy| UnitSandbox {
+            label,
+            policy: Some(policy),
+        };
+        let closed = SandboxPolicy {
+            ro_paths: vec![world.ws.clone()],
+            ..SandboxPolicy::default()
+        };
+        let mut other = closed.clone();
+        other.rw_paths.push(world.exempt.clone());
+        let mut opened = closed.clone();
+        opened.optional_ro_paths.push(world.up.clone());
+
+        for (label, before, after, expected) in [
+            ("landlock-v4", &closed, &closed, "fresh"),
+            ("landlock-v4", &closed, &other, "fresh"),
+            ("landlock-v4", &closed, &opened, "sandbox_changed"),
+            ("landlock-v4", &opened, &opened, "fresh"),
+            ("landlock-v4", &opened, &closed, "sandbox_changed"),
+            // Nothing was enforced, so the roots mean nothing.
+            ("off", &closed, &opened, "fresh"),
+        ] {
+            let patch = world.capture_in(&[world.fact()], 10 * MARGIN_NS, sandbox(label, before));
+            assert_eq!(
+                check_in(&world.ws, &patch, Some(sandbox(label, after))),
+                expected,
+                "{label} {before:?} {after:?}"
+            );
+            let undigested = ReadPatch {
+                sandbox_roots: None,
+                ..patch
+            };
+            assert_eq!(
+                check_in(&world.ws, &undigested, Some(sandbox(label, before))),
+                "sandbox_changed"
+            );
+        }
     }
 
     /// P7: moved deeper, every old fact still holds, but cargo now also looks
@@ -3593,7 +3767,7 @@ mod tests {
         fs::create_dir(&deeper).unwrap();
         fs::rename(&world.ws, deeper.join("ws")).unwrap();
         fs::write(deeper.join("Cargo.toml"), b"[workspace]").unwrap();
-        for sandbox in [Some("landlock-v4"), None] {
+        for sandbox in [Some(LANDLOCK), None] {
             assert_eq!(
                 check_in(&deeper.join("ws"), &patch, sandbox),
                 "root_moved",
@@ -3677,6 +3851,145 @@ mod tests {
         fs::remove_dir(&world.cert).unwrap();
         let back = world.capture(&[cert(RawTraceKind::Content)]);
         assert_eq!(world.check(&back), "fresh");
+    }
+
+    /// H1 and H2: absent, it is a fact that holds under every root and sandbox.
+    #[cfg(unix)]
+    #[test]
+    fn test_host_path_is_a_fact_only_when_absent() {
+        let world = Parents::new("rp-host");
+        let absent = world.capture(&[world.host_fact()]);
+        assert_eq!(absent.v, READ_PATCH_TRACKED_VERSION);
+        assert_eq!(
+            (&absent.root, &absent.sandbox, &absent.sandbox_roots),
+            (&None, &None, &None)
+        );
+        assert_eq!(
+            absent.entries,
+            [ReadPatchEntry::Absent {
+                path: world.host.to_str().unwrap().to_string()
+            }]
+        );
+        assert_eq!(world.check(&absent), "fresh");
+        assert_eq!(check_in(&world.exempt, &absent, None), "fresh");
+
+        let opt = world.host.parent().unwrap();
+        link(opt, &world.up.join("linked"));
+        for (kind, path) in [
+            (RawTraceKind::Path, world.host.clone()),
+            (RawTraceKind::Dir, world.host.clone()),
+            (RawTraceKind::WriteCreate, world.host.clone()),
+            (RawTraceKind::Content, opt.join("x/../rh")),
+            (RawTraceKind::Content, world.up.join("linked/rh")),
+            (RawTraceKind::Content, world.host.join("devtoolset")),
+            (RawTraceKind::Content, opt.join("rh2")),
+        ] {
+            let patch = world.capture(&[(kind, path.clone())]);
+            assert_eq!(world.check(&patch), "outside_root", "{kind:?} {path:?}");
+        }
+        let vanished = (RawTraceKind::Vanished, world.host.clone());
+        let patch = world.capture(&[world.host_fact(), vanished]);
+        assert_eq!(world.check(&patch), "racy_capture");
+
+        for create in [
+            |path: &Path| fs::write(path, b"x").unwrap(),
+            |path: &Path| fs::create_dir(path).unwrap(),
+            |path: &Path| link("nowhere", path),
+        ] {
+            create(&world.host);
+            assert_eq!(world.check(&absent), "absent_created");
+            let present = world.capture(&[world.host_fact()]);
+            assert_eq!(world.check(&present), "outside_root");
+            if fs::remove_file(&world.host).is_err() {
+                fs::remove_dir(&world.host).unwrap();
+            }
+            assert_eq!(world.check(&absent), "fresh");
+        }
+    }
+
+    /// H2: any other fact outside the root binds the patch to this machine.
+    #[cfg(unix)]
+    #[test]
+    fn test_host_fact_next_to_a_local_fact_is_bound() {
+        let world = Parents::new("rp-host-bound");
+        for local in [world.fact(), (RawTraceKind::Content, world.cert.clone())] {
+            let patch = world.capture(&[world.host_fact(), local]);
+            assert_eq!(patch.v, READ_PATCH_PARENTS_VERSION);
+            assert_eq!(patch.entries.len(), 2);
+            assert!(patch.root.is_some() && patch.sandbox_roots.is_some());
+            assert!(!patch.is_shareable());
+            assert_eq!(world.check(&patch), "fresh");
+        }
+    }
+
+    /// H3: what an exemption drops stays dropped next to a host fact alone.
+    #[cfg(unix)]
+    #[test]
+    fn test_host_fact_triggers_no_other_rule() {
+        let world = Parents::new("rp-host-trigger");
+        let cargo_home = world.up.join(".cargo");
+        fs::create_dir_all(cargo_home.join("bin")).unwrap();
+        let at = world.up.join("current");
+        fs::write(world.exempt.join("x"), b"x").unwrap();
+        link(&world.exempt, &at);
+        let alone = world.capture(&[world.host_fact()]);
+        for dropped in [
+            (RawTraceKind::Path, cargo_home),
+            (RawTraceKind::Dir, world.up.clone()),
+            (RawTraceKind::Content, at.join("x")),
+        ] {
+            let patch = world.capture(&[world.host_fact(), dropped.clone()]);
+            assert_eq!(patch, alone, "{dropped:?}");
+            // The same event does count next to a fact about this machine.
+            let bound = world.capture(&[world.host_fact(), world.fact(), dropped]);
+            assert!(bound.outside_root || bound.entries.len() > 2, "{bound:?}");
+        }
+    }
+
+    /// H5: only the listed names, only as absent, and only in version 2.
+    #[cfg(unix)]
+    #[test]
+    fn test_only_host_facts_are_shareable() {
+        let world = Parents::new("rp-host-share");
+        let plain = world.capture(&[]);
+        let patch = |v, entries: &[ReadPatchEntry]| ReadPatch {
+            v,
+            entries: entries.to_vec(),
+            ..plain.clone()
+        };
+        let absent = |path: &str| ReadPatchEntry::Absent { path: path.into() };
+        let inside = absent("src/x");
+        let host = [absent("/include"), absent("/opt/rh"), inside.clone()];
+        assert!(patch(1, std::slice::from_ref(&inside)).is_shareable());
+        assert!(patch(2, std::slice::from_ref(&inside)).is_shareable());
+        assert!(patch(2, &host).is_shareable());
+        for v in [1, 3, 4] {
+            assert!(!patch(v, &host).is_shareable(), "version {v}");
+        }
+        assert!(!patch(3, &[]).is_shareable());
+        let path = || "/opt/rh".to_string();
+        for forged in [
+            absent("/opt/rh/x"),
+            absent("/opt/rh/"),
+            absent("/var/ssl"),
+            absent("/Cargo.toml"),
+            ReadPatchEntry::DirExists { path: path() },
+            ReadPatchEntry::File {
+                path: path(),
+                blob: "11".repeat(32),
+            },
+            ReadPatchEntry::Dir {
+                path: path(),
+                digest: "11".repeat(32),
+            },
+            ReadPatchEntry::Symlink {
+                path: path(),
+                target: "x".into(),
+            },
+        ] {
+            let entries = [host[0].clone(), forged];
+            assert!(!patch(2, &entries).is_shareable(), "{entries:?}");
+        }
     }
 
     /// P18.

@@ -1549,6 +1549,7 @@ mod tests {
             output_reads: false,
             root: None,
             sandbox: None,
+            sandbox_roots: None,
             racy: false,
             unexpected_writes: false,
             unexpected_write_samples: Vec::new(),

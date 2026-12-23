@@ -2455,6 +2455,23 @@ read_patch = "off"
         assert_eq!(fx.executed(), 0);
     }
 
+    /// What a unit learned above the root holds for the sandbox it ran in, so
+    /// a switch runs that unit once.
+    #[test]
+    fn test_engine_sandbox_switch_runs_once() {
+        require_live_seccomp();
+        let fx = ParentFixture::new("rp-parents-sandbox", "");
+        fx.executed();
+        settle();
+        assert_eq!(fx.executed(), 0);
+        write_home_config(&fx.home, "\n[build]\nsandbox = \"off\"\n");
+        let switched = fx.build();
+        assert_eq!(switched["receipt"]["sandbox"], "off", "{switched}");
+        assert_eq!(switched["executed"], 1, "{switched}");
+        let again = fx.build();
+        assert_eq!(again["executed"], 0, "{again}");
+    }
+
     /// Any other read outside the root keeps the unit stale.
     #[test]
     fn test_engine_other_outside_read_stays_stale() {
@@ -2480,7 +2497,8 @@ read_patch = "off"
     }
 
     /// Nobody publishes facts about one machine, so an entry that holds some is
-    /// refused, also by a run that checks no read patch.
+    /// refused, also by a run that checks no read patch. The absence of a
+    /// directory that compilers look for everywhere is no such fact.
     #[test]
     fn test_shared_entry_with_external_reads_is_refused() {
         require_live_seccomp();
@@ -2525,8 +2543,25 @@ read_patch = "off"
             fs::write(&path, serde_json::to_vec(&forged).unwrap()).expect("forge");
         };
         let fact = json!({ "kind": "absent", "path": ws.with_file_name("Cargo.toml") });
+        let host = json!({ "kind": "absent", "path": "/opt/rh" });
+        let host_file = json!({ "kind": "file", "path": "/opt/rh", "blob": "11".repeat(32) });
         for mode in ["off", "auto"] {
-            for (v, fact) in [(1, Some(fact.clone())), (3, Some(fact.clone())), (3, None)] {
+            if !Path::new("/opt/rh").exists() {
+                forge(2, Some(host.clone()));
+                clean_checkout();
+                let units = build_units(&home, &ws, mode);
+                let accepted = unit_named(&units, "corelib ");
+                assert_eq!(accepted["shared"], "hit", "{mode}: {accepted}");
+            }
+            for (v, fact) in [
+                (1, Some(fact.clone())),
+                (2, Some(fact.clone())),
+                (3, Some(fact.clone())),
+                (3, None),
+                (1, Some(host.clone())),
+                (3, Some(host.clone())),
+                (2, Some(host_file.clone())),
+            ] {
                 forge(v, fact);
                 clean_checkout();
                 let units = build_units(&home, &ws, mode);
