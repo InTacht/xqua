@@ -1162,6 +1162,16 @@ pub fn file_stat(path: &Path) -> io::Result<Option<super::FileStat>> {
     }
 }
 
+/// Open `path` for reading without waiting: a FIFO without a writer opens at
+/// once instead of blocking. A regular file reads as usual.
+pub fn open_read_nonblocking(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+}
+
 /// Return the hard-link count of `path` without following symlinks, or
 /// `Ok(None)` when `path` does not exist.
 pub fn file_nlink(path: &Path) -> io::Result<Option<u64>> {

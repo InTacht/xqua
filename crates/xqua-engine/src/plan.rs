@@ -148,6 +148,9 @@ pub struct EnginePlan {
     pub(crate) rustc_reads: BTreeMap<String, String>,
     pub(crate) jobs: u32,
     pub(crate) rustdoc: PathBuf,
+    /// The `rustfmt` beside the resolved `rustc`, when that component is
+    /// installed. Build scripts get it as `RUSTFMT`.
+    pub(crate) rustfmt: Option<PathBuf>,
     /// `<toolchain_bin>/clippy-driver`, resolved only when `args.mode == Mode::Clippy`.
     pub(crate) clippy_driver: Option<PathBuf>,
     /// Vendored registry manifests from the dev plan cache, keyed
@@ -721,6 +724,8 @@ pub fn plan_with_cwd(
         .toolchain
         .rustc
         .with_file_name(format!("rustdoc{}", std::env::consts::EXE_SUFFIX));
+    let rustfmt = Some(rustdoc.with_file_name(format!("rustfmt{}", std::env::consts::EXE_SUFFIX)))
+        .filter(|path| path.is_file());
     let read_patch = args.read_patch.unwrap_or(config.build_read_patch);
     Ok(EnginePlan {
         args: args.clone(),
@@ -743,6 +748,7 @@ pub fn plan_with_cwd(
         rustc_reads,
         jobs,
         rustdoc,
+        rustfmt,
         clippy_driver,
         registry_manifests,
         write_plan_cache,

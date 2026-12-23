@@ -153,6 +153,23 @@ impl Layout {
                 && is_artifact_path(value, &self.store_runs))
     }
 
+    /// The real directory of an artifact search path that leads out of the
+    /// engine dir and the shared run roots through a link.
+    pub(crate) fn linked_out(&self, value: &str) -> Option<PathBuf> {
+        let real = |path: &Path| {
+            std::fs::canonicalize(path)
+                .map(xqua_os::simplify_windows_verbatim)
+                .ok()
+        };
+        let target = real(Path::new(search_path(value)))?;
+        let inside = [&self.engine_dir, &self.store_runs]
+            .into_iter()
+            .filter(|root| !root.as_os_str().is_empty())
+            .filter_map(|root| real(root))
+            .any(|root| target.starts_with(root));
+        (!inside).then_some(target)
+    }
+
     pub(crate) fn new(plan: &EnginePlan) -> Self {
         let default_auth = if cfg!(windows) {
             format!("-j --jobserver-auth=xqua-js-{}-pending", plan.enginekey)
@@ -1124,6 +1141,12 @@ pub(crate) fn script_env(
         "RUSTDOC",
         plan.rustdoc.to_string_lossy().into_owned(),
     );
+    // Cargo sets no `RUSTFMT`, and a script then finds the rustup proxy on
+    // `PATH`, which the sandbox denies along with the rest of the cargo home.
+    // A caller's own `RUSTFMT` is not forwarded. `[env]` still wins below.
+    if let Some(rustfmt) = &plan.rustfmt {
+        xqua_os::env_upsert(&mut env, "RUSTFMT", rustfmt.to_string_lossy().into_owned());
+    }
     for dep in &u.deps {
         let d = dep.unit;
         if graph.units[d].key.target != Target::Run || graph.units[d].key.pkg == u.key.pkg {
@@ -1646,6 +1669,7 @@ mod tests {
             rustc_reads: BTreeMap::new(),
             jobs: 1,
             rustdoc: PathBuf::from("/toolchain/bin/rustdoc"),
+            rustfmt: Some(PathBuf::from("/toolchain/bin/rustfmt")),
             clippy_driver,
             registry_manifests: None,
             write_plan_cache: false,
@@ -1962,6 +1986,41 @@ mod tests {
             assert!(check.exec["PATH"].ends_with(";/bin"));
             assert!(build.exec["PATH"].ends_with(";/bin"));
         }
+    }
+
+    #[test]
+    fn test_script_env_rustfmt_is_the_toolchains_and_keyed_without_a_machine_path() {
+        let (kit, mut plan, run) = script_plan("rustfmt-env");
+        let layout = Layout::new(&plan);
+        let out = kit.root.join("out");
+        let runs = vec![None; plan.graph.units.len()];
+        let norm = |plan: &EnginePlan, toolchain: &str| {
+            script_env(plan, &layout, run, &runs, &out, 1).keyed_norm(&crate::keys::Tokens::new(&[
+                (Path::new(toolchain), "<TOOLCHAIN>"),
+            ]))
+        };
+
+        // The caller's value is neither used nor keyed.
+        plan.caller_env
+            .insert("RUSTFMT".into(), "/caller/rustfmt".into());
+        let env = script_env(&plan, &layout, run, &runs, &out, 1);
+        assert_eq!(env.exec["RUSTFMT"], "/toolchain/bin/rustfmt");
+        let here = norm(&plan, "/toolchain");
+        assert_eq!(here["RUSTFMT"], "<TOOLCHAIN>/bin/rustfmt");
+
+        // The same toolchain installed elsewhere keys the same value.
+        plan.rustfmt = Some(PathBuf::from("/other/home/tc/bin/rustfmt"));
+        assert_eq!(norm(&plan, "/other/home/tc")["RUSTFMT"], here["RUSTFMT"]);
+
+        // Without the component the name is unset, and installing it later
+        // changes the key.
+        plan.rustfmt = None;
+        assert!(!norm(&plan, "/toolchain").contains_key("RUSTFMT"));
+
+        // An explicit `[env]` entry keeps its precedence.
+        plan.config_env
+            .insert("RUSTFMT".into(), "/from/config".into());
+        assert_eq!(norm(&plan, "/toolchain")["RUSTFMT"], "/from/config");
     }
 
     #[test]

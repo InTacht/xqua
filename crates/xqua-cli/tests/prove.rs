@@ -514,17 +514,21 @@ fn prove_fuzz_shrink_cas_corpus_gc_and_promote() {
         assert_eq!(error_code(&sym_out), "prove.symlink_refused");
         assert!(!outside.join("reg.rs").exists());
 
-        // Regression check: a pre-spawn `engine.hash` failure on the directory
-        // symlink must return promptly instead of deadlocking `ev_rx`.
+        fs::remove_file(ws.join("app/tests/escape_dir")).expect("remove escape_dir symlink");
+
+        // Regression check: a pre-spawn `engine.hash` failure (a link to
+        // itself) must return promptly instead of deadlocking `ev_rx`.
+        let looped = ws.join("app/tests/looped");
+        std::os::unix::fs::symlink("looped", &looped).expect("create looped symlink");
         // The edit makes `test` compile the lib instead of reusing `build`'s.
         write_file(&ws.join("app/src/lib.rs"), "pub fn ok() -> u8 { 2 }\n");
         let err_test = xqua(&home, &ws, &["test", "--json"]);
         assert!(
             !err_test.status.success(),
-            "directory symlink should fail hashing: {err_test:?}"
+            "a looped symlink should fail hashing: {err_test:?}"
         );
         assert_eq!(error_code(&err_test), "engine.hash");
-        fs::remove_file(ws.join("app/tests/escape_dir")).expect("remove escape_dir symlink");
+        fs::remove_file(looped).expect("remove looped symlink");
     }
 
     // Scenario 2c: clean promote emits `#[test]` file and `xqua test` executes it.

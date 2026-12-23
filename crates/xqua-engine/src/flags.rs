@@ -9,6 +9,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+use serde::Serialize;
 use xqua_bridge::{ConfigFile, Purpose};
 use xqua_cas::hash::{hash, hex_encode};
 use xqua_eco_rust::cfg::{Cfg, Platform};
@@ -958,13 +959,42 @@ fn resolve_executable(raw: &str, path_env: &str, cwd: &Path) -> Option<PathBuf> 
     None
 }
 
-fn push_tool_roots(exe: &Path, candidates: &mut Vec<PathBuf>) {
-    if let Some(root) = xqua_os::toolchain_root(exe) {
-        candidates.push(root);
+/// A path a caller variable asks the sandbox to open.
+struct Candidate {
+    variable: String,
+    path: PathBuf,
+    /// False for a tool with no root to grant (one in the cargo home): it is
+    /// only checked for a [`DroppedRoot`].
+    grantable: bool,
+}
+
+impl Candidate {
+    fn new(variable: &str, path: PathBuf) -> Self {
+        Candidate {
+            variable: variable.to_string(),
+            path,
+            grantable: true,
+        }
     }
-    if let Some(link_root) = xqua_os::toolchain_link_root(exe) {
-        candidates.push(link_root);
+}
+
+fn push_tool_roots(variable: &str, exe: &Path, candidates: &mut Vec<Candidate>) {
+    let roots = [
+        xqua_os::toolchain_root(exe),
+        xqua_os::toolchain_link_root(exe),
+    ];
+    if roots.iter().all(Option::is_none) {
+        candidates.push(Candidate {
+            grantable: false,
+            ..Candidate::new(variable, exe.to_path_buf())
+        });
     }
+    candidates.extend(
+        roots
+            .into_iter()
+            .flatten()
+            .map(|root| Candidate::new(variable, root)),
+    );
 }
 
 fn canonicalize_simplified(path: &Path) -> Option<PathBuf> {
@@ -972,11 +1002,58 @@ fn canonicalize_simplified(path: &Path) -> Option<PathBuf> {
     Some(xqua_os::simplify_windows_verbatim(canon))
 }
 
+/// Why the sandbox does not open a root the caller asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DropReason {
+    /// Below a `$HOME/.*` directory.
+    HiddenHome,
+    /// Inside the xqua home.
+    XquaHome,
+    /// `$HOME` itself or a directory that contains it.
+    Home,
+    /// A filesystem root or a single-component directory.
+    TooBroad,
+}
+
+impl DropReason {
+    /// The rule in words, for a note.
+    pub(crate) fn describe(self) -> &'static str {
+        match self {
+            DropReason::HiddenHome => "it is under a hidden directory of the home folder",
+            DropReason::XquaHome => "it is inside the xqua home",
+            DropReason::Home => "it contains the home folder",
+            DropReason::TooBroad => "it is too close to the filesystem root",
+        }
+    }
+}
+
+/// A compiler or SDK root that a caller variable names and the sandbox does
+/// not open.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct DroppedRoot {
+    /// The variable the path came from.
+    pub variable: String,
+    /// The canonical path.
+    pub path: PathBuf,
+    /// The rule that dropped it.
+    pub reason: DropReason,
+}
+
+/// What [`collect_safe_external_ro_roots`] grants and what it drops.
+#[derive(Debug, Default)]
+pub(crate) struct ExternalRoots {
+    pub(crate) roots: Vec<PathBuf>,
+    pub(crate) dropped: Vec<DroppedRoot>,
+}
+
+/// `Ok` with the canonical root when it may be opened, else the rule that
+/// forbids it. `None` when the path does not exist.
 fn safe_external_ro_root(
     candidate: &Path,
     canon_home_root: &Path,
     user_homes: &[PathBuf],
-) -> Option<PathBuf> {
+) -> Option<std::result::Result<PathBuf, (PathBuf, DropReason)>> {
     let canon = canonicalize_simplified(candidate)?;
     if !canon.is_absolute() {
         return None;
@@ -986,23 +1063,23 @@ fn safe_external_ro_root(
         .filter(|c| matches!(c, Component::Normal(_)))
         .count();
     if normal_count < 2 {
-        return None;
+        return Some(Err((canon, DropReason::TooBroad)));
     }
     if canon.starts_with(canon_home_root) {
-        return None;
+        return Some(Err((canon, DropReason::XquaHome)));
     }
     for user_home in user_homes {
         if user_home.starts_with(&canon) {
-            return None;
+            return Some(Err((canon, DropReason::Home)));
         }
         if let Ok(rel) = canon.strip_prefix(user_home)
             && let Some(Component::Normal(first)) = rel.components().next()
             && first.to_string_lossy().starts_with('.')
         {
-            return None;
+            return Some(Err((canon, DropReason::HiddenHome)));
         }
     }
-    Some(canon)
+    Some(Ok(canon))
 }
 
 fn is_tool_env_var(upper_key: &str) -> bool {
@@ -1110,7 +1187,7 @@ fn extract_flag_dir_paths(val: &str, cwd: &Path, candidates: &mut Vec<PathBuf>) 
 /// In `Purpose::Dev`, derives roots strictly from `linker_arg` and caller-trusted
 /// `cross_script_env`, never repo `.cargo/config.toml` `-L` paths. Rejects `/`,
 /// single-component dirs, `$HOME`, ancestors of `$HOME`, any `$HOME/.*`, and
-/// `starts_with(home_root)`.
+/// `starts_with(home_root)`; each rejection is returned with its variable.
 pub(crate) fn collect_safe_external_ro_roots(
     purpose: Purpose,
     linker_arg: Option<&str>,
@@ -1118,7 +1195,7 @@ pub(crate) fn collect_safe_external_ro_roots(
     path_env: &str,
     cwd: &Path,
     home_root: &Path,
-) -> Vec<PathBuf> {
+) -> ExternalRoots {
     let vars: &[&str] = if cfg!(windows) {
         &["HOME", "USERPROFILE"]
     } else {
@@ -1152,9 +1229,9 @@ fn collect_safe_external_ro_roots_with_homes(
     cwd: &Path,
     home_root: &Path,
     user_homes: &[PathBuf],
-) -> Vec<PathBuf> {
+) -> ExternalRoots {
     if purpose == Purpose::Gate {
-        return Vec::new();
+        return ExternalRoots::default();
     }
 
     let mut candidates = Vec::new();
@@ -1162,7 +1239,7 @@ fn collect_safe_external_ro_roots_with_homes(
     if let Some(raw) = linker_arg
         && let Some(exe) = resolve_executable(raw, path_env, cwd)
     {
-        push_tool_roots(&exe, &mut candidates);
+        push_tool_roots("linker", &exe, &mut candidates);
     }
 
     for (name, val) in cross_script_env {
@@ -1172,23 +1249,27 @@ fn collect_safe_external_ro_roots_with_homes(
             if let Some(first) = tokens.first()
                 && let Some(exe) = resolve_executable(first, path_env, cwd)
             {
-                push_tool_roots(&exe, &mut candidates);
+                push_tool_roots(name, &exe, &mut candidates);
             } else if let Some(exe) = resolve_executable(val, path_env, cwd) {
-                push_tool_roots(&exe, &mut candidates);
+                push_tool_roots(name, &exe, &mut candidates);
             }
         } else if is_dir_env_var(&upper) {
             let p = PathBuf::from(val);
-            candidates.push(if p.is_relative() { cwd.join(p) } else { p });
+            let p = if p.is_relative() { cwd.join(p) } else { p };
+            candidates.push(Candidate::new(name, p));
         } else if is_path_list_env_var(&upper) {
             for entry in std::env::split_paths(val) {
-                candidates.push(if entry.is_relative() {
+                let entry = if entry.is_relative() {
                     cwd.join(entry)
                 } else {
                     entry
-                });
+                };
+                candidates.push(Candidate::new(name, entry));
             }
         } else if is_flags_env_var(&upper) {
-            extract_flag_dir_paths(val, cwd, &mut candidates);
+            let mut dirs = Vec::new();
+            extract_flag_dir_paths(val, cwd, &mut dirs);
+            candidates.extend(dirs.into_iter().map(|dir| Candidate::new(name, dir)));
         }
     }
 
@@ -1196,15 +1277,28 @@ fn collect_safe_external_ro_roots_with_homes(
         .unwrap_or_else(|| xqua_os::simplify_windows_verbatim(home_root.to_path_buf()));
 
     let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
+    let mut out = ExternalRoots::default();
     for candidate in candidates {
-        if out.len() >= MAX_EXTERNAL_RO_ROOTS {
+        if out.roots.len() >= MAX_EXTERNAL_RO_ROOTS {
             break;
         }
-        if let Some(safe) = safe_external_ro_root(&candidate, &canon_home_root, user_homes)
-            && seen.insert(safe.clone())
-        {
-            out.push(safe);
+        match safe_external_ro_root(&candidate.path, &canon_home_root, user_homes) {
+            Some(Ok(safe)) => {
+                if candidate.grantable && seen.insert(safe.clone()) {
+                    out.roots.push(safe);
+                }
+            }
+            Some(Err((path, reason))) => {
+                let dropped = DroppedRoot {
+                    variable: candidate.variable,
+                    path,
+                    reason,
+                };
+                if !out.dropped.contains(&dropped) {
+                    out.dropped.push(dropped);
+                }
+            }
+            None => {}
         }
     }
     out
@@ -1627,6 +1721,7 @@ mod tests {
                 &home_root,
                 std::slice::from_ref(&canon_fake_home),
             )
+            .roots
             .is_empty()
         );
 
@@ -1639,6 +1734,26 @@ mod tests {
             &home_root,
             &[canon_fake_home],
         );
+        let dropped: Vec<(&str, &Path, DropReason)> = roots
+            .dropped
+            .iter()
+            .map(|d| (d.variable.as_str(), d.path.as_path(), d.reason))
+            .collect();
+        let canon_home_root = canonicalize_simplified(&home_root).unwrap();
+        let canon_ssh = canonicalize_simplified(&dot_ssh).unwrap();
+        // On Windows `/` is the root of the base's drive.
+        let canon_fs_root = canonicalize_simplified(base.ancestors().last().unwrap()).unwrap();
+        let args = "BINDGEN_EXTRA_CLANG_ARGS";
+        assert_eq!(
+            dropped,
+            [
+                (args, canon_home_root.as_path(), DropReason::XquaHome),
+                (args, canon_ssh.as_path(), DropReason::HiddenHome),
+                (args, canon_fs_root.as_path(), DropReason::TooBroad),
+                ("SDKROOT", canon_fs_root.as_path(), DropReason::TooBroad),
+            ]
+        );
+        let roots = roots.roots;
         let canon_ok = xqua_os::simplify_windows_verbatim(std::fs::canonicalize(&ok_dir).unwrap());
         assert_eq!(roots, vec![canon_ok]);
 
@@ -1671,7 +1786,8 @@ mod tests {
             &base,
             &home_root,
             &[canonicalize_simplified(&fake_home).unwrap()],
-        );
+        )
+        .roots;
         let canon_sysroot = canonicalize_simplified(&ext_sysroot).unwrap();
         let canon_inc = canonicalize_simplified(&ext_inc).unwrap();
         assert!(cross_roots.contains(&canon_sysroot), "{cross_roots:?}");

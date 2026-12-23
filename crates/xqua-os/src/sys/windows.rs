@@ -1286,6 +1286,11 @@ pub fn file_stat(path: &Path) -> io::Result<Option<super::FileStat>> {
     }))
 }
 
+/// Open `path` for reading; Windows has no FIFO in the file tree to wait for.
+pub fn open_read_nonblocking(path: &Path) -> io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
 static TERMINATION: AtomicBool = AtomicBool::new(false);
 static TERMINATION_ONCE: Once = Once::new();
 

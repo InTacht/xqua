@@ -35,7 +35,7 @@ use crate::{
     clock::{self, Sentinel, Stat},
     depinfo,
     diag::{self, FixCandidate},
-    flags,
+    flags::{self, DroppedRoot},
     graph::{CompileKind, Target, UnitGraph, UnitMode},
     keys::{
         self, ABSENT, BS_KEY, BsPre, ENV_UNKEYED, PreParts, RUSTC_KEY, RustcPre, SCRIPT_OUT,
@@ -55,7 +55,7 @@ use crate::{
         PORTABLE_SCOPE, Placement, Producer, Published, RunEntry, Scope, SharedPushItem,
         SharedReject, Store, StoreHold,
     },
-    statcache::StatCache,
+    statcache::{StatCache, at, linked_out_dir},
     test_run::{self, TestCacheRoots, TestSummary},
     uplift,
 };
@@ -208,6 +208,10 @@ pub struct UnitReport {
     /// Sample external or uncontained paths that triggered `outside_root = true` (omitted when empty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_patch_outside_root_samples: Vec<String>,
+    /// Compiler and SDK roots named by caller variables that the sandbox kept
+    /// closed to this executed build script (omitted when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_dropped_roots: Vec<DroppedRoot>,
     /// Why this unit missed its local slot when `--why-rerun` is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerun_reason: Option<RerunReason>,
@@ -383,6 +387,11 @@ fn io(code: &'static str) -> impl Fn(std::io::Error) -> Error {
     move |e| Error::from_io(code, e)
 }
 
+/// `engine.hash` naming the unit; the stat cache has named the path.
+fn hash_error(graph: &UnitGraph, unit: usize) -> impl Fn(std::io::Error) -> Error {
+    move |e| Error::operational("engine.hash", format!("{}: {e}", graph.label(unit)))
+}
+
 /// Pass the store turnstile (rank 19 shared), hold the vendor dir shared
 /// (rank 21), hold the store shared (rank 23) and release 19, then this
 /// enginekey exclusive (rank 26, waiting up to `--lock-timeout` before
@@ -530,6 +539,27 @@ struct RunProduced {
     directives_blob: String,
     out_dir: String,
     bs_key: String,
+    /// `Coordinator::upstream` of the run.
+    upstream: String,
+}
+
+impl RunProduced {
+    /// What a dependent keys of this run. An `OUT_DIR` digest does not cover
+    /// what is behind a link to a directory, so such a run adds its own key:
+    /// as in cargo, dependents then rebuild whenever an input of the script
+    /// changed. The script may also pass on a path to an output it read, so
+    /// `upstream` is always part of it.
+    fn digest(&self) -> String {
+        let mut fields = vec![self.directives_blob.as_bytes(), self.out_dir.as_bytes()];
+        if linked_out_dir(&self.out_dir) {
+            fields.push(self.bs_key.as_bytes());
+        }
+        if !self.upstream.is_empty() {
+            fields.push(b"upstream");
+            fields.push(self.upstream.as_bytes());
+        }
+        keys::key(SCRIPT_OUT, &fields)
+    }
 }
 
 /// A unit slot.
@@ -717,6 +747,9 @@ struct Coordinator<'r> {
     states: Vec<State>,
     produced: Vec<Option<Produced>>,
     runs: Vec<Option<RunProduced>>,
+    /// Per run: the digest of the dependency outputs its script can read,
+    /// empty without any.
+    upstream: Vec<String>,
     directives: Vec<Option<Directives>>,
     pre: Vec<String>,
     pre_parts: Vec<PreParts>,
@@ -919,7 +952,14 @@ impl PreparedEngine {
             sentinels,
             gate,
         )
-        .with_warm_hasher(plan.inputs.workspace_root.clone(), warm_hasher);
+        .with_warm_hasher(plan.inputs.workspace_root.clone(), warm_hasher)
+        .refusing_links_to(
+            ["HOME", "USERPROFILE"]
+                .into_iter()
+                .filter_map(std::env::var_os)
+                .map(PathBuf::from)
+                .chain([home.root().to_path_buf()]),
+        );
         layout.store_runs = store.root().join("r");
         let toolchain_root = plan
             .inputs
@@ -963,6 +1003,7 @@ impl PreparedEngine {
             states: vec![State::Waiting; n],
             produced: vec![None; n],
             runs: vec![None; n],
+            upstream: vec![String::new(); n],
             directives: vec![None; n],
             pre: vec![String::new(); n],
             pre_parts: vec![PreParts::default(); n],
@@ -993,6 +1034,7 @@ impl PreparedEngine {
                     read_patch_status: String::new(),
                     read_patch_entries: 0,
                     read_patch_outside_root_samples: Vec::new(),
+                    sandbox_dropped_roots: Vec::new(),
                     rerun_reason: None,
                     remote_hit: false,
                 })
@@ -2387,6 +2429,11 @@ impl Coordinator<'_> {
                 if !record.sandbox.is_empty() {
                     self.observed_sandbox = Some(record.sandbox.clone());
                 }
+                if self.graph().units[unit].key.target == Target::Run
+                    && xqua_os::is_enforced_sandbox_label(&record.sandbox)
+                {
+                    self.reports[unit].sandbox_dropped_roots = self.dropped_ro_roots(unit);
+                }
                 if self.read_patch_mode == ReadPatchMode::Off {
                     self.reports[unit].read_patch_status = "off".to_string();
                     self.reports[unit].read_patch_entries = 0;
@@ -2433,6 +2480,15 @@ impl Coordinator<'_> {
                             Some(record.duration_ms),
                         )?;
                         self.print_output(unit, &record, true);
+                        for root in &self.reports[unit].sandbox_dropped_roots {
+                            eprintln!(
+                                "note: {}: the sandbox denies {} (from {}) because {}; move it elsewhere if the script needs it",
+                                self.reports[unit].unit,
+                                root.path.display(),
+                                root.variable,
+                                root.reason.describe(),
+                            );
+                        }
                         Ok(())
                     }
                 }
@@ -2947,7 +3003,7 @@ impl Coordinator<'_> {
                 anc = dir.parent();
             }
         }
-        for root in self.external_ro_roots(unit, is_run) {
+        for root in self.external_ro_roots(unit, is_run).roots {
             if !allowed.contains(&root) {
                 allowed.push(root);
             }
@@ -2955,7 +3011,7 @@ impl Coordinator<'_> {
         allowed
     }
 
-    fn external_ro_roots(&self, unit: usize, is_run: bool) -> Vec<PathBuf> {
+    fn external_ro_roots(&self, unit: usize, is_run: bool) -> flags::ExternalRoots {
         let graph = self.graph();
         let u = &graph.units[unit];
         let linker_arg = if is_run {
@@ -2991,6 +3047,23 @@ impl Coordinator<'_> {
         )
     }
 
+    /// Roots the caller's tool and SDK variables name that the sandbox kept
+    /// closed to this build script, less those another rule opens anyway.
+    fn dropped_ro_roots(&self, unit: usize) -> Vec<DroppedRoot> {
+        let mut dropped = self.external_ro_roots(unit, true).dropped;
+        if !dropped.is_empty() {
+            let policy = self.unit_policy(unit, true);
+            let open: Vec<PathBuf> = [policy.ro_paths, policy.rw_paths, policy.optional_ro_paths]
+                .into_iter()
+                .flatten()
+                .filter_map(|path| std::fs::canonicalize(path).ok())
+                .map(xqua_os::simplify_windows_verbatim)
+                .collect();
+            dropped.retain(|root| !open.iter().any(|path| root.path.starts_with(path)));
+        }
+        dropped
+    }
+
     fn read_patch_backend(&mut self) -> ReadPatchBackend {
         if self.cached_read_patch_probe.is_none() {
             let probe = self.host.fs.read_patch_probe();
@@ -3005,24 +3078,35 @@ impl Coordinator<'_> {
             .backend
     }
 
-    fn verify_patch(&mut self, root: &Path, patch: &ReadPatch) -> Result<ReadPatchVerification> {
+    fn verify_patch(
+        &mut self,
+        unit: usize,
+        root: &Path,
+        patch: &ReadPatch,
+    ) -> Result<ReadPatchVerification> {
+        let graph = &self.plan.graph;
         let stat = std::cell::RefCell::new(&mut self.stat);
         let mut hash_file = |path: &Path| -> Result<Option<String>> {
             stat.borrow_mut()
                 .file(path)
                 .map(|opt| opt.map(|h| h.blob))
-                .map_err(io("engine.hash"))
+                .map_err(hash_error(graph, unit))
         };
         let mut hash_dir = |path: &Path| -> Result<Option<String>> {
             stat.borrow_mut()
                 .dir_digest(path)
-                .map_err(io("engine.hash"))
+                .map_err(hash_error(graph, unit))
         };
         verify_read_patch(root, patch, &mut hash_file, &mut hash_dir)
     }
 
-    fn verify_patch_freshness(&mut self, root: &Path, patch: &ReadPatch) -> Result<Freshness> {
-        match self.verify_patch(root, patch)? {
+    fn verify_patch_freshness(
+        &mut self,
+        unit: usize,
+        root: &Path,
+        patch: &ReadPatch,
+    ) -> Result<Freshness> {
+        match self.verify_patch(unit, root, patch)? {
             ReadPatchVerification::Fresh => Ok(Freshness::Fresh),
             ReadPatchVerification::Stale { reason, path } => {
                 let detail = match path {
@@ -3059,13 +3143,13 @@ impl Coordinator<'_> {
                     }));
                 };
                 let root = self.unit_read_patch_root(unit);
-                self.verify_patch_freshness(&root, patch)
+                self.verify_patch_freshness(unit, &root, patch)
             }
             "untraced" | "" => {
                 if !needs_trace {
                     if let Some(patch) = &slot.read_patch {
                         let root = self.unit_read_patch_root(unit);
-                        return self.verify_patch_freshness(&root, patch);
+                        return self.verify_patch_freshness(unit, &root, patch);
                     }
                     return Ok(Freshness::Fresh);
                 }
@@ -3089,7 +3173,7 @@ impl Coordinator<'_> {
                             }));
                         };
                         let root = self.unit_read_patch_root(unit);
-                        self.verify_patch_freshness(&root, patch)
+                        self.verify_patch_freshness(unit, &root, patch)
                     }
                 }
             }
@@ -3124,7 +3208,7 @@ impl Coordinator<'_> {
             }
         }
         let patch = expanded.as_ref().unwrap_or(patch);
-        Ok(match self.verify_patch(&root, patch)? {
+        Ok(match self.verify_patch(unit, &root, patch)? {
             ReadPatchVerification::Fresh => None,
             ReadPatchVerification::Stale { reason, path } => Some(SharedReject { reason, path }),
         })
@@ -3502,8 +3586,8 @@ impl Coordinator<'_> {
         let out = self.run_out[unit].clone();
         let tree = self
             .stat
-            .tree(&out, &|_| false, &mut |_, _| {})
-            .map_err(io("engine.hash"))?;
+            .out_dir_tree(&out)
+            .map_err(hash_error(&self.plan.graph, unit))?;
         let side = self.side_path(unit, "directives");
         let source = self.store.run_directives(&entry.bs_pre);
         // Bytes only: a copy would carry the store's 0444 mode onto the
@@ -3562,6 +3646,7 @@ impl Coordinator<'_> {
             directives_blob: entry.directives.blob.clone(),
             out_dir: entry.out_dir.clone(),
             bs_key: key.clone(),
+            upstream: self.upstream[unit].clone(),
         });
         self.store.touch_used(Kind::Run, &entry.bs_pre, &key);
         self.key[unit] = key.clone();
@@ -3822,7 +3907,38 @@ impl Coordinator<'_> {
                 &checkout_out,
                 self.plan.jobs,
             );
-            let local_norm = local_env.keyed_norm(unit_tokens);
+            // The script can read below the `OUT_DIR` of a dependency that
+            // gave it `DEP_*` values and of every crate linked into it, so it
+            // reruns when such an output changed. The name cannot be a
+            // variable's.
+            let links = u
+                .deps
+                .iter()
+                .map(|dep| dep.unit)
+                .filter(|&dep| graph.units[dep].key.pkg != u.key.pkg);
+            let linked = self
+                .closure(compile)
+                .into_iter()
+                .filter_map(|dep| graph.own_run(dep));
+            let dep_outputs: BTreeMap<String, String> = links
+                .chain(linked)
+                .filter_map(|run| {
+                    let out = self.runs[run].as_ref()?;
+                    let name = format!("DEP={}", graph.units[run].metadata);
+                    Some((name, out.digest()))
+                })
+                .collect();
+            self.upstream[unit] = if dep_outputs.is_empty() {
+                String::new()
+            } else {
+                keys::key(SCRIPT_OUT, &[&keys::canon(&dep_outputs)])
+            };
+            let keyed_norm = |env: &rustc_args::ScriptEnv, tokens: &Tokens| {
+                let mut norm = env.keyed_norm(tokens);
+                norm.extend(dep_outputs.clone());
+                norm
+            };
+            let local_norm = keyed_norm(&local_env, unit_tokens);
             let portable = static_portable
                 && !local_norm
                     .values()
@@ -3838,7 +3954,7 @@ impl Coordinator<'_> {
                     &checkout_out,
                     self.home_cpu,
                 );
-                let mut norm = env.keyed_norm(&unit_tokens.with(&checkout_out, "<OUT_DIR>"));
+                let mut norm = keyed_norm(&env, &unit_tokens.with(&checkout_out, "<OUT_DIR>"));
                 xqua_os::env_remove(&mut norm, "OUT_DIR");
                 let meta16 = u.metadata.clone();
                 let profile_dir = self.plan.profile.dir();
@@ -3886,7 +4002,7 @@ impl Coordinator<'_> {
                         Some(placement),
                     )
                 } else {
-                    let norm = env.keyed_norm(unit_tokens);
+                    let norm = keyed_norm(&env, unit_tokens);
                     let bs = BsPre {
                         script_digest: &script_digest,
                         env_norm: &norm,
@@ -3961,13 +4077,7 @@ impl Coordinator<'_> {
             if let Some(run) = graph.own_run(dep)
                 && let Some(out) = &self.runs[run]
             {
-                script_digests.insert(
-                    graph.units[run].metadata.clone(),
-                    keys::key(
-                        SCRIPT_OUT,
-                        &[out.directives_blob.as_bytes(), out.out_dir.as_bytes()],
-                    ),
-                );
+                script_digests.insert(graph.units[run].metadata.clone(), out.digest());
             }
         }
         if u.key.target != Target::BuildScript
@@ -3987,18 +4097,24 @@ impl Coordinator<'_> {
             );
         }
         // A -L native directory outside the engine dir and the shared run
-        // roots is digested as a tree.
+        // roots is digested as a tree, also when a link in `OUT_DIR` leads
+        // there.
         for &run in &self.map.to_link[unit] {
             if let Some(directives) = &self.directives[run] {
                 for value in &directives.link_search {
-                    if !self.layout.is_artifact(value) {
-                        let path = PathBuf::from(script::search_path(value));
-                        let digest = self
-                            .stat
-                            .path(&path, &mut |_, _| {})
-                            .map_err(io("engine.hash"))?;
-                        script_digests.insert(format!("native:{}", path.display()), digest);
-                    }
+                    let path = if self.layout.is_artifact(value) {
+                        let Some(path) = self.layout.linked_out(value) else {
+                            continue;
+                        };
+                        path
+                    } else {
+                        PathBuf::from(script::search_path(value))
+                    };
+                    let digest = self
+                        .stat
+                        .path(&path, &mut |_, _| {})
+                        .map_err(hash_error(&self.plan.graph, unit))?;
+                    script_digests.insert(format!("native:{}", path.display()), digest);
                 }
             }
         }
@@ -4008,7 +4124,7 @@ impl Coordinator<'_> {
             self.plan.rustflags_for(u.key.kind),
             &u.key.extra_rustc_args,
         )
-        .map_err(io("engine.hash"))?;
+        .map_err(hash_error(&self.plan.graph, unit))?;
         if let Some(ref digest) = user_inputs {
             script_digests.insert("user:linker-inputs".to_string(), digest.clone());
         }
@@ -4075,11 +4191,13 @@ impl Coordinator<'_> {
                     .as_ref()
                     .unwrap_or(&self.tokens)
                     .apply(&candidate.to_string_lossy());
-                let digest = match clock::stat(&candidate).map_err(io("engine.hash"))? {
+                let digest = match clock::stat(&candidate)
+                    .map_err(|e| hash_error(graph, unit)(at(&candidate, e)))?
+                {
                     Some(st) if !st.is_dir => self
                         .stat
                         .file(&candidate)
-                        .map_err(io("engine.hash"))?
+                        .map_err(hash_error(&self.plan.graph, unit))?
                         .map(|h| h.blob)
                         .unwrap_or_else(|| ABSENT.to_string()),
                     _ => ABSENT.to_string(),
@@ -4570,7 +4688,7 @@ impl Coordinator<'_> {
         };
         self.stat
             .path(&path, &mut |_, _| {})
-            .map_err(io("engine.hash"))
+            .map_err(hash_error(&self.plan.graph, unit))
     }
 
     fn package_tree(&mut self, unit: usize, seen: &mut dyn FnMut(&Path, &Stat)) -> Result<String> {
@@ -4604,7 +4722,9 @@ impl Coordinator<'_> {
                 || path.starts_with(&engine)
                 || path.join("Cargo.toml").is_file()
         };
-        self.stat.tree(&dir, &skip, seen).map_err(io("engine.hash"))
+        self.stat
+            .tree(&dir, &skip, seen)
+            .map_err(hash_error(&self.plan.graph, unit))
     }
 
     fn check_fresh(&mut self, unit: usize) -> Result<Freshness> {
@@ -4751,11 +4871,15 @@ impl Coordinator<'_> {
                 Some(path) if name == "out_dir" => {
                     let current = self
                         .stat
-                        .tree(path, &|_| false, &mut |_, _| {})
-                        .map_err(io("engine.hash"))?;
+                        .out_dir_tree(path)
+                        .map_err(hash_error(&self.plan.graph, unit))?;
                     &current == recorded
                 }
-                Some(path) => match self.stat.file(path).map_err(io("engine.hash"))? {
+                Some(path) => match self
+                    .stat
+                    .file(path)
+                    .map_err(hash_error(&self.plan.graph, unit))?
+                {
                     Some(hashed) => &hashed.blob == recorded,
                     None => false,
                 },
@@ -4807,6 +4931,7 @@ impl Coordinator<'_> {
                 directives_blob: slot.outputs.get("directives").cloned().unwrap_or_default(),
                 out_dir: slot.outputs.get("out_dir").cloned().unwrap_or_default(),
                 bs_key: slot.key.clone(),
+                upstream: self.upstream[unit].clone(),
             });
         } else {
             self.produced[unit] = Some(Produced {
@@ -5127,7 +5252,7 @@ impl Coordinator<'_> {
                 }
             }
         }
-        for root in self.external_ro_roots(unit, is_run) {
+        for root in self.external_ro_roots(unit, is_run).roots {
             if !optional.contains(&root) {
                 optional.push(root);
             }
@@ -5394,7 +5519,7 @@ impl Coordinator<'_> {
                     let digest = self
                         .stat
                         .path(&path, &mut window)
-                        .map_err(io("engine.hash"))?;
+                        .map_err(hash_error(&self.plan.graph, unit))?;
                     if portable_scope {
                         if let Some(pkg_rel) = resolve_within_pkg(&path, &canon_pkg) {
                             manifest.insert(pkg_rel, digest);
@@ -5413,14 +5538,14 @@ impl Coordinator<'_> {
             let directives_blob = self
                 .stat
                 .file(&self.side_path(unit, "directives"))
-                .map_err(io("engine.hash"))?
+                .map_err(hash_error(&self.plan.graph, unit))?
                 .map(|h| h.blob)
                 .unwrap_or_default();
             let out_dir = self.run_out[unit].clone();
             let out_tree = self
                 .stat
-                .tree(&out_dir, &|_| false, &mut |_, _| {})
-                .map_err(io("engine.hash"))?;
+                .out_dir_tree(&out_dir)
+                .map_err(hash_error(&self.plan.graph, unit))?;
             outputs.insert("directives".to_string(), directives_blob.clone());
             outputs.insert("out_dir".to_string(), out_tree.clone());
             let key = keys::key(
@@ -5436,6 +5561,7 @@ impl Coordinator<'_> {
                 directives_blob,
                 out_dir: out_tree,
                 bs_key: key.clone(),
+                upstream: self.upstream[unit].clone(),
             });
             self.key[unit] = key;
         } else {
@@ -5496,7 +5622,7 @@ impl Coordinator<'_> {
                 let digest = self
                     .stat
                     .path(path, &mut window)
-                    .map_err(io("engine.hash"))?;
+                    .map_err(hash_error(&self.plan.graph, unit))?;
                 let key_name = if shared && is_path_pkg {
                     match resolve_within_pkg(path, &canon_pkg)
                         .or_else(|| resolve_within_store_runs(path, &self.layout.store_runs))
@@ -5546,7 +5672,8 @@ impl Coordinator<'_> {
                 let ws_root = &self.plan.inputs.workspace_root;
                 let ceiling = &self.plan.inputs.toolchain_ceiling;
                 for candidate in clippy_config_candidates(pkg_dir, ws_root, ceiling) {
-                    if let Some(st) = clock::stat(&candidate).map_err(io("engine.hash"))?
+                    if let Some(st) = clock::stat(&candidate)
+                        .map_err(|e| hash_error(graph, unit)(at(&candidate, e)))?
                         && window_racy(&st, t0)
                     {
                         racy.set(true);
@@ -5558,7 +5685,7 @@ impl Coordinator<'_> {
                 let digest = self
                     .stat
                     .file(&path)
-                    .map_err(io("engine.hash"))?
+                    .map_err(hash_error(&self.plan.graph, unit))?
                     .map(|h| h.blob)
                     .ok_or_else(|| {
                         Error::invariant(
@@ -5616,7 +5743,9 @@ impl Coordinator<'_> {
                     match rp_entry {
                         ReadPatchEntry::File { path, .. } | ReadPatchEntry::Dir { path, .. } => {
                             let full = rp_root.join(path);
-                            match clock::stat(&full).map_err(io("engine.hash"))? {
+                            match clock::stat(&full)
+                                .map_err(|e| hash_error(graph, unit)(at(&full, e)))?
+                            {
                                 Some(st) => window(&full, &st),
                                 None => {
                                     if vendor_dir.as_ref().is_some_and(|v| full.starts_with(v)) {
