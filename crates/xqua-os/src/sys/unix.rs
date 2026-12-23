@@ -374,6 +374,27 @@ impl SysChild {
         self.child.wait()
     }
 
+    /// Block until the child has exited, without reaping it.
+    pub fn wait_exited(&mut self) -> io::Result<()> {
+        // As `Child::wait` does, so a child reading its input can finish.
+        drop(self.child.stdin.take());
+        loop {
+            // SAFETY: `siginfo_t` is plain data that `waitid` only writes to.
+            let rc = unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                let flags = libc::WEXITED | libc::WNOWAIT;
+                libc::waitid(libc::P_PID, self.child.id(), &mut info, flags)
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+
     pub fn kill_tree(&mut self) -> io::Result<()> {
         if self.own_pgrp {
             let pid = self.child.id() as i32;

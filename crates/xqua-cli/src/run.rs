@@ -1178,7 +1178,7 @@ fn run_gate_binary(
         Err(Error::usage(
             "gate.binary_changed",
             format!(
-                "{} is not the binary this gate built; no gate evidence was sealed",
+                "{} changed or was touched during the run; no gate evidence was sealed",
                 bin.path.display()
             ),
         ))
